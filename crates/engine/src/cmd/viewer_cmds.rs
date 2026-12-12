@@ -8,7 +8,7 @@ use effectcraft_render::RenderOpts;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, comp_id, f_p, has_comp, merge_p, str_p};
+use super::{CommandSpec, always, b_p, bad, comp_id, f_p, has_comp, merge_p, str_p, uint_fit};
 use crate::viewer::{Channel, CustomRgb, SimProfile, Simulation, SnapFeatures, Snapshot};
 use crate::{EngineError, Result, Session, VertexRef, cmd, query};
 
@@ -205,7 +205,7 @@ fn fast_previews(s: &mut Session, p: &Value) -> Result<Value> {
 fn guide_index(s: &Session, p: &Value, cmd: &str) -> Result<(effectcraft_project::ItemId, usize)> {
     let cid = comp_id(s, p)?;
     let n = s.project.comp(cid).ok_or(EngineError::NoComp)?.guides.len();
-    let i = p.get("index").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "missing `index`"))? as usize;
+    let i = uint_fit::<usize>(p, "index")?.ok_or_else(|| bad(cmd, "missing `index`"))?;
     if i >= n {
         return Err(bad(cmd, format!("no guide {i} (the comp has {n})")));
     }

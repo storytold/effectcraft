@@ -222,6 +222,12 @@ Command params are checked against each command's `params` doc. An unknown key, 
 `layer.select {"index": 2}`, returns an error that lists the accepted keys (here `layers, add, toggle`)
 instead of being ignored.
 
+A key a command reads as a whole number (a count, an index, a frame or a uid such as `prop`) takes `2` and `2.0`
+alike, so a client that writes every number as a double works. A value the key cannot read, such as
+`2.5` for a count, `-1` for a count that cannot be negative, `"2"` or `true`, is refused with an
+error that names the command and the key, and nothing changes. Layer, comp and other references keep their own rules. `merge` takes text; a number is
+refused the same way.
+
 ### A typical session
 
 1. `execute_command {"command":"comp.new","params":{"name":"Intro","width":1920,"height":1080,"frameRate":30,"duration":4}}`

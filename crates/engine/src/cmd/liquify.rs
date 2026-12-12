@@ -12,7 +12,7 @@ use effectcraft_project::build::Ids;
 use effectcraft_project::{GroupKind, PropGroup, Uid};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, bad, f_p, has_comp, layer_mut, layer_p, str_p};
+use super::{CommandSpec, bad, f_p, has_comp, layer_mut, layer_p, str_p, uint_p};
 use crate::{EngineError, Result, Session, cmd};
 
 const ID: &str = "ec.distort.liquify";
@@ -60,14 +60,14 @@ fn stroke(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`points` is empty"));
     }
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let t = comp.frame_rate.snap_nearest(super::time_p(s, p, Some(comp)));
+    let t = comp.frame_rate.snap_nearest(super::time_p(s, p, Some(comp))?);
     let layer = comp.layer(lid).ok_or_else(|| bad(cmd, "no layer"))?;
     if layer.effects().is_none() || !layer.source.is_av() {
         return Err(bad(cmd, "Liquify works on footage, solid, text, shape and precomp layers"));
     }
     let lt = layer.layer_time(t);
     let size = effectcraft_render::effect_bounds(&s.project, comp, layer).0;
-    let want = p.get("effect").and_then(Value::as_u64);
+    let want = uint_p(p, "effect")?;
     let (fx_uid, count) = s.edit("Liquify Stroke", None, |proj, _st| {
         let mut next = proj.next_id;
         let l = layer_mut(proj, cid, lid)?;
@@ -124,7 +124,7 @@ fn stroke(s: &mut Session, p: &Value) -> Result<Value> {
 fn clear(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "liquify.clear";
     let (cid, lid) = layer_p(s, p, cmd)?;
-    let want = p.get("effect").and_then(Value::as_u64);
+    let want = uint_p(p, "effect")?;
     s.edit("Clear Liquify Mesh", None, |proj, _| {
         let l = layer_mut(proj, cid, lid)?;
         let fx = l.props.sub_mut("effects").ok_or_else(|| bad(cmd, "no effects"))?;

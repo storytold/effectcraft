@@ -173,6 +173,20 @@ fn get<'a>(a: &'a Value, k: &str) -> Option<&'a Value> {
     a.get(k).filter(|v| !v.is_null())
 }
 
+/// A whole-number argument: `2` and `2.0` alike. `None` when it is left out (or `null`); a
+/// fraction, a negative or a non-number is refused, naming the key.
+fn uint_arg(a: &Value, k: &str) -> Result<Option<u64>> {
+    get(a, k)
+        .map(|v| effectcraft_engine::cmd::whole_u64(v).ok_or_else(|| Error::BadArgs(format!("`{k}` must be a whole number of 0 or more, not {v}"))))
+        .transpose()
+}
+
+/// [`uint_arg`] for a size stored in 32 bits: a number above `u32::MAX` is refused, not wrapped to
+/// a different size (`4294967296` would read as `0`, which `render_frame` takes as full size).
+fn u32_arg(a: &Value, k: &str) -> Result<Option<u32>> {
+    uint_arg(a, k)?.map(|n| u32::try_from(n).map_err(|_| Error::BadArgs(format!("`{k}` must be a whole number from 0 to {}, not {n}", u32::MAX)))).transpose()
+}
+
 fn need<'a>(a: &'a Value, k: &str) -> Result<&'a Value> {
     get(a, k).ok_or_else(|| Error::BadArgs(format!("missing `{k}`")))
 }
@@ -421,7 +435,7 @@ fn add_keyframe(b: &mut Backend, a: &Value) -> Result<Reply> {
 }
 
 fn render_frame(b: &mut Backend, a: &Value) -> Result<Reply> {
-    let max_side = get(a, "max_side").and_then(Value::as_u64).map(|m| m as u32);
+    let max_side = u32_arg(a, "max_side")?;
     let transparent = get(a, "transparent").and_then(Value::as_bool).unwrap_or(false);
     let path = get(a, "path").and_then(Value::as_str);
     let comp = get(a, "comp");
@@ -479,7 +493,11 @@ fn contact_sheet(b: &mut Backend, a: &Value, times: &Value, f: FrameArgs) -> Res
     let times = sheet_times(a, times)?;
     let columns = match get(a, "columns") {
         None => None,
-        Some(c) => Some(c.as_u64().filter(|c| *c >= 1).ok_or_else(|| Error::BadArgs(format!("`columns` must be a whole number of at least 1, not {c}")))?),
+        Some(c) => Some(
+            effectcraft_engine::cmd::whole_u64(c)
+                .filter(|c| *c >= 1)
+                .ok_or_else(|| Error::BadArgs(format!("`columns` must be a whole number of at least 1, not {c}")))?,
+        ),
     };
     let labels = match get(a, "labels") {
         None => true,
@@ -540,7 +558,7 @@ fn save_project(b: &mut Backend, a: &Value) -> Result<Reply> {
 }
 
 fn history(b: &mut Backend, a: &Value, id: &str) -> Result<Reply> {
-    let steps = get(a, "steps").and_then(Value::as_u64).unwrap_or(1).max(1);
+    let steps = uint_arg(a, "steps")?.unwrap_or(1).max(1);
     let mut done = 0;
     for _ in 0..steps {
         match b.exec(id, json!({})) {
@@ -599,7 +617,7 @@ fn batch_tool(b: &mut Backend, a: &Value) -> Result<Reply> {
 // bridge-only tools
 
 fn screenshot(b: &mut Backend, a: &Value) -> Result<Reply> {
-    let max_side = get(a, "max_side").and_then(Value::as_u64).unwrap_or(1600) as u32;
+    let max_side = u32_arg(a, "max_side")?.unwrap_or(1600);
     let keep = get(a, "path").and_then(Value::as_str).map(str::to_string);
     if let (Some(c), Some(p)) = (b.confinement(), &keep) {
         c.check(p, crate::confine::Access::Write)?;

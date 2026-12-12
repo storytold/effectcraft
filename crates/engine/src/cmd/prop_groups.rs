@@ -5,7 +5,7 @@
 use effectcraft_project::{ItemId, LayerId, LayerSource, Node, PropGroup, Uid};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, has_layers, layer_mut, layer_p, layers_p, str_p};
+use super::{CommandSpec, b_p, bad, has_layers, layer_mut, layer_p, layers_p, str_p, uint_fit, uint_p};
 use crate::{EngineError, Result, Session, cmd};
 
 /// Groups that can be renamed, removed, duplicated and reordered: instances in indexed lists.
@@ -16,7 +16,7 @@ fn is_instance(g: &PropGroup) -> bool {
 /// `{layer, prop: uid}` → (comp, layer, group uid), checking that the group is an instance.
 fn group_ref(s: &Session, p: &Value, cmd: &str, need_instance: bool) -> Result<(ItemId, LayerId, Uid)> {
     let (cid, lid) = layer_p(s, p, cmd)?;
-    let uid = p.get("prop").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "missing `prop` (group uid)"))?;
+    let uid = uint_p(p, "prop")?.ok_or_else(|| bad(cmd, "missing `prop` (group uid)"))?;
     let l = s.project.comp(cid).and_then(|c| c.layer(lid)).ok_or(EngineError::NoComp)?;
     let g = l.props.find_group(uid).ok_or_else(|| bad(cmd, format!("no property group @{uid}")))?;
     if need_instance && !is_instance(g) {
@@ -332,8 +332,8 @@ fn shape_contents(root: &PropGroup, uid: Uid, depth: usize) -> Option<&PropGroup
 fn move_to(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "prop.moveGroup";
     let (cid, lid, uid) = group_ref(s, p, c, true)?;
-    let to = p.get("index").and_then(Value::as_u64).ok_or_else(|| bad(c, "missing `index` (1-based)"))? as usize;
-    let destination = p.get("parent").map(|v| v.as_u64().ok_or_else(|| bad(c, "`parent` must be a Contents group uid"))).transpose()?;
+    let to = uint_fit::<usize>(p, "index")?.ok_or_else(|| bad(c, "missing `index` (1-based)"))?;
+    let destination = uint_p(p, "parent")?;
     s.edit("Reorder", None, |proj, _| {
         let l = layer_mut(proj, cid, lid)?;
         let source_parent = l.props.parent_of(uid).ok_or_else(|| bad(c, "group vanished"))?.uid;

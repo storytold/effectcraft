@@ -6,7 +6,7 @@ use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, La
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, has_comp, has_layers, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p};
+use super::{CommandSpec, always, has_comp, has_layers, int_p, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p, uint_p};
 use crate::{EngineError, KeyRef, LinkClip, Result, Session, cmd};
 
 fn can_undo(s: &Session) -> std::result::Result<(), String> {
@@ -1080,7 +1080,8 @@ fn history_list(s: &mut Session, _: &Value) -> Result<Value> {
 /// `steps` along the working line (negative = back, like Undo).
 fn history_goto(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "edit.history.goto";
-    if let Some(n) = p.get("steps").and_then(Value::as_i64) {
+    let index = uint_p(p, "index")?;
+    if let Some(n) = int_p(p, "steps")? {
         for _ in 0..n.unsigned_abs() {
             let moved = if n < 0 { s.undo() } else { s.redo() };
             if !moved {
@@ -1089,9 +1090,12 @@ fn history_goto(s: &mut Session, p: &Value) -> Result<Value> {
         }
     } else {
         let nodes = s.history_tree();
-        let id = match (p.get("id").and_then(Value::as_str), p.get("index").and_then(Value::as_u64)) {
+        let id = match (p.get("id").and_then(Value::as_str), index) {
             (Some(id), _) => id.to_string(),
-            (None, Some(i)) => nodes.get(i as usize).map(|n| n.id.clone()).ok_or_else(|| super::bad(c, format!("no state {i} (0..{})", nodes.len())))?,
+            (None, Some(i)) => nodes
+                .get(usize::try_from(i).unwrap_or(usize::MAX))
+                .map(|n| n.id.clone())
+                .ok_or_else(|| super::bad(c, format!("no state {i} (0..{})", nodes.len())))?,
             _ => return Err(super::bad(c, "give `index`, `id` or `steps`")),
         };
         if !s.goto_history(&id) {

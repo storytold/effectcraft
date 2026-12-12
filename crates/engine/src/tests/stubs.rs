@@ -95,6 +95,19 @@ fn set_first_vertex_and_free_transform() {
 }
 
 #[test]
+fn malformed_explicit_mask_does_not_rotate_the_selected_mask() {
+    let mut s = comp();
+    let (layer, mask) = masked(&mut s);
+    s.execute("mask.selectVertices", json!({"vertices": [{"layer": layer, "mask": mask, "index": 2}]})).unwrap();
+    let before = mask_path(&s, layer, mask);
+    let err = s.execute_checked("path.setFirstVertex", json!({"mask": 1.5})).unwrap_err();
+    assert!(err.to_string().contains("`mask`"), "{err}");
+    assert_eq!(mask_path(&s, layer, mask).vertices, before.vertices);
+    s.execute_checked("path.setFirstVertex", json!({"layer": layer, "mask": mask as f64, "index": 2.0})).unwrap();
+    assert_eq!(mask_path(&s, layer, mask).vertices[0], before.vertices[2]);
+}
+
+#[test]
 fn group_and_ungroup_shapes() {
     let mut s = comp();
     let l = s.execute("layer.newShape", json!({"kind": "rect"})).unwrap()["layer"].as_u64().unwrap();
@@ -256,6 +269,18 @@ fn rq() -> (Session, Arc<MockExporter>) {
     s.exporter = Some(ex.clone());
     s.importer = Some(Arc::new(MockImporter));
     (s, ex)
+}
+
+#[test]
+fn media_browser_rejects_an_invalid_layer_index_before_import() {
+    let (mut s, _) = rq();
+    s.browser = Some(Arc::new(crate::media_browser::FsBrowser));
+    let before = s.project.clone();
+    let err = s.execute_checked("mediaBrowser.import", json!({"paths": ["mock.mov"], "addToComp": true, "index": 1.5})).unwrap_err();
+    assert!(err.to_string().contains("index"), "{err}");
+    assert_eq!(s.project, before, "the invalid drop does not create footage");
+    s.execute_checked("mediaBrowser.import", json!({"paths": ["mock.mov"], "addToComp": true, "index": 1.0})).unwrap();
+    assert_eq!(s.active_comp().unwrap().layers.len(), 1, "an integer-valued decimal inserts the clip");
 }
 
 /// An output path that is absolute on every platform. `/tmp/...` has no drive letter on Windows,

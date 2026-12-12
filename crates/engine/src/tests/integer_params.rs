@@ -1,0 +1,275 @@
+//! A key a command reads as a whole number takes `2` and `2.0` alike (JSON has one number type,
+//! and many encoders write every number as a double); a value it cannot read is refused naming
+//! the command and the key, and nothing changes. `merge` is text.
+
+use serde_json::{Value, json};
+
+use crate::cmd::{int_p, uint_p, whole_i64, whole_u64};
+use effectcraft_project::{ItemId, ItemKind};
+
+use crate::{EngineError, Session};
+
+/// A comp with two solids (three undo steps); the first solid's id.
+fn project() -> (Session, u64) {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "A", "width": 64, "height": 64, "duration": 4})).unwrap();
+    let first = s.execute("layer.newSolid", json!({"name": "one"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.newSolid", json!({"name": "two"})).unwrap();
+    (s, first)
+}
+
+fn undo_steps(s: &Session) -> usize {
+    s.history.undo.len()
+}
+
+/// The invalid-parameters message of a refused call, which must name the command and the key.
+fn refused(s: &mut Session, id: &str, params: Value, key: &str) -> String {
+    match s.execute_checked(id, params.clone()) {
+        Err(EngineError::BadParams { cmd, msg }) => {
+            assert_eq!(cmd, id, "{params}");
+            assert!(msg.contains(&format!("`{key}`")), "{id} {params}: {msg}");
+            msg
+        }
+        other => panic!("{id} {params} should be refused: {other:?}"),
+    }
+}
+
+#[test]
+fn readers_take_whole_numbers_and_refuse_the_rest() {
+    let p = json!({"a": 2, "b": 2.0, "c": -0.0, "d": 2.5, "e": -1, "f": "2", "g": true, "h": null, "i": 1e30, "j": -3.0});
+    assert_eq!(uint_p(&p, "a").unwrap(), Some(2));
+    assert_eq!(uint_p(&p, "b").unwrap(), Some(2));
+    assert_eq!(uint_p(&p, "c").unwrap(), Some(0));
+    for k in ["d", "e", "f", "g", "i", "j"] {
+        assert!(uint_p(&p, k).is_err(), "{k}");
+    }
+    assert_eq!(uint_p(&p, "h").unwrap(), None, "null reads as left out");
+    assert_eq!(uint_p(&p, "missing").unwrap(), None);
+    assert_eq!(int_p(&p, "b").unwrap(), Some(2));
+    assert_eq!(int_p(&p, "e").unwrap(), Some(-1));
+    assert_eq!(int_p(&p, "j").unwrap(), Some(-3));
+    for k in ["d", "f", "g", "i"] {
+        assert!(int_p(&p, k).is_err(), "{k}");
+    }
+    assert_eq!(int_p(&p, "h").unwrap(), None);
+    // Integers past 2^53 keep their exact value.
+    assert_eq!(whole_u64(&json!(9_007_199_254_740_993_u64)), Some(9_007_199_254_740_993));
+    assert_eq!(whole_i64(&json!(-9_007_199_254_740_993_i64)), Some(-9_007_199_254_740_993));
+}
+
+#[test]
+fn history_steps_written_as_a_double_undo_that_many_steps() {
+    let (mut s, _) = project();
+    assert_eq!(undo_steps(&s), 3);
+    s.execute_checked("edit.history", json!({"steps": 2.0})).unwrap();
+    assert_eq!(undo_steps(&s), 1, "two steps undone, as with `2`");
+    s.execute_checked("edit.history", json!({"redo": 2.0})).unwrap();
+    assert_eq!(undo_steps(&s), 3);
+    for bad in [json!(2.5), json!(-1), json!("2"), json!(true)] {
+        refused(&mut s, "edit.history", json!({"steps": bad}), "steps");
+        assert_eq!(undo_steps(&s), 3, "a refused call changes nothing");
+    }
+    // Left out, or null: the list, as before.
+    for p in [json!({}), json!({"steps": null})] {
+        let list = s.execute_checked("edit.history", p).unwrap();
+        assert_eq!(list["undo"].as_array().unwrap().len(), 3);
+    }
+}
+
+#[test]
+fn malformed_secondary_history_arguments_are_refused_before_moving_history() {
+    let (mut s, _) = project();
+    let before = undo_steps(&s);
+    refused(&mut s, "edit.history", json!({"steps": 1, "redo": 2.5}), "redo");
+    refused(&mut s, "edit.history.goto", json!({"steps": -1, "index": 2.5}), "index");
+    assert_eq!(undo_steps(&s), before);
+}
+
+#[test]
+fn invalid_frame_is_refused_when_time_is_given() {
+    let (mut s, _) = project();
+    refused(&mut s, "comp.addMarker", json!({"time": 1.0, "frame": 2.5}), "frame");
+    assert!(s.active_comp().unwrap().markers.is_empty());
+    s.execute_checked("comp.addMarker", json!({"time": 1.0, "frame": 2.0})).unwrap();
+    assert_eq!(s.active_comp().unwrap().markers[0].time.seconds(), 1.0);
+}
+
+#[test]
+fn a_large_positive_frame_step_cannot_send_the_playhead_backwards() {
+    let (mut s, _) = project();
+    s.execute_checked("comp.settings", json!({"duration": 120})).unwrap();
+    s.execute_checked("time.set", json!({"frame": 1800})).unwrap();
+    let before = s.time();
+    s.execute_checked("time.step", json!({"frames": 9_223_372_036_854_774_784.0_f64})).unwrap();
+    assert!(s.time() > before);
+}
+
+/// A count far past the history (and past `usize` on 32-bit targets) is refused at once instead of
+/// being narrowed or looped over; nothing changes.
+#[test]
+fn history_count_far_past_the_history_is_refused_without_looping() {
+    let (mut s, _) = project();
+    s.execute_checked("edit.history", json!({"steps": 1})).unwrap();
+    let (undo, redo) = (s.history.undo.len(), s.history.redo.len());
+    for key in ["steps", "redo"] {
+        for huge in [json!(18446744069414584320.0_f64), json!(4294967296_u64), json!(u64::MAX)] {
+            match s.execute_checked("edit.history", json!({ key: huge })) {
+                Err(EngineError::BadParams { cmd, .. }) => assert_eq!(cmd, "edit.history"),
+                other => panic!("{key} {huge} should be refused: {other:?}"),
+            }
+            assert_eq!((s.history.undo.len(), s.history.redo.len()), (undo, redo), "{key}: a refused call changes nothing");
+        }
+    }
+}
+
+#[test]
+fn layer_tree_depth_written_as_a_double_limits_the_depth() {
+    let (mut s, layer) = project();
+    let whole = s.execute_checked("layer.tree", json!({"layer": layer, "depth": 1})).unwrap();
+    let double = s.execute_checked("layer.tree", json!({"layer": layer, "depth": 1.0})).unwrap();
+    assert_eq!(whole["properties"], double["properties"]);
+    let all = s.execute_checked("layer.tree", json!({"layer": layer})).unwrap();
+    assert_ne!(whole["properties"], all["properties"], "depth 1 is shallower than the default");
+}
+
+#[test]
+fn merge_must_be_text() {
+    let (mut s, layer) = project();
+    let set = |v: i64, merge: Value| json!({"layer": layer, "path": "transform/opacity", "value": v, "merge": merge});
+    let before = undo_steps(&s);
+    refused(&mut s, "prop.set", set(40, json!(7)), "merge");
+    assert_eq!(undo_steps(&s), before, "a refused call changes nothing");
+    s.execute_checked("prop.set", set(40, json!("drag-a"))).unwrap();
+    s.execute_checked("prop.set", set(30, json!("drag-a"))).unwrap();
+    assert_eq!(undo_steps(&s), before + 1, "text merges the two edits into one step");
+    s.execute_checked("prop.set", set(20, Value::Null)).unwrap();
+    assert_eq!(undo_steps(&s), before + 2, "null reads as no merge");
+}
+
+/// Every command here produces the same result and state for `2` and `2.0`, and refuses `2.5`.
+#[test]
+fn integer_keys_of_many_commands_take_doubles_and_refuse_fractions() {
+    type Params = fn(u64, Value) -> Value;
+    let table: [(&str, &str, Params); 9] = [
+        ("edit.history", "steps", |_, v| json!({"steps": v})),
+        ("edit.history", "redo", |_, v| json!({"redo": v})),
+        ("layer.tree", "depth", |l, v| json!({"layer": l, "depth": v})),
+        ("layer.newSolid", "width", |_, v| json!({"width": v})),
+        ("layer.arrange", "index", |l, v| json!({"layers": [l], "to": "front", "index": v})),
+        ("comp.settings", "width", |_, v| json!({"width": v})),
+        ("comp.settings", "motionBlurSamples", |_, v| json!({"motionBlurSamples": v})),
+        ("time.step", "frames", |_, v| json!({"frames": v})),
+        // The frame of `time_p`, which reads the same key for many commands.
+        ("comp.addMarker", "frame", |_, v| json!({"frame": v})),
+    ];
+    for (id, key, params) in &table {
+        let run = |value| {
+            let (mut s, _) = project();
+            let layer = s.active_comp().unwrap().layers[0].id.0;
+            if *key == "redo" {
+                s.execute_checked("edit.history", json!({"steps": 2})).unwrap();
+            }
+            let result = s.execute_checked(id, params(layer, value)).unwrap_or_else(|e| panic!("{id} {key}: {e}"));
+            (s.project.clone(), s.time(), undo_steps(&s), result)
+        };
+        assert_eq!(run(json!(2)), run(json!(2.0)), "{id} accepts both spellings of `{key}`");
+        let (mut s, layer) = project();
+        refused(&mut s, id, params(layer, json!(2.5)), key);
+    }
+}
+
+#[test]
+fn malformed_resize_anchor_is_refused_even_without_a_size_change() {
+    let (mut s, _) = project();
+    let before = s.project.clone();
+    refused(&mut s, "comp.settings", json!({"name": "Would rename", "anchor": 2.5}), "anchor");
+    refused(&mut s, "comp.new", json!({"anchor": 2.5}), "anchor");
+    assert_eq!(s.project, before);
+}
+
+#[test]
+fn nested_crop_accepts_signed_decimal_integers_and_refuses_fractions() {
+    let (mut s, _) = project();
+    s.execute_checked("renderQueue.add", json!({})).unwrap();
+    let before = s.project.clone();
+    refused(&mut s, "renderQueue.setOutputModule", json!({"crop": {"top": 2.5}}), "top");
+    assert_eq!(s.project, before);
+    s.execute_checked("renderQueue.setOutputModule", json!({"crop": {"top": -2.0}})).unwrap();
+    let crop = &s.project.render_queue[0].output.crop;
+    assert!(crop.enabled);
+    assert_eq!(crop.top, -2);
+}
+
+#[test]
+fn a_refused_puppet_mesh_input_keeps_tool_defaults() {
+    let (mut s, _) = project();
+    s.state.selected_layers.clear();
+    s.state.puppet.show_mesh = false;
+    let before = s.state.puppet.clone();
+    refused(&mut s, "puppet.mesh", json!({"showMesh": true, "density": 2, "mesh": 1.5}), "mesh");
+    let err = s.execute("puppet.mesh", json!({"showMesh": true, "frame": 1.5})).unwrap_err();
+    assert!(matches!(err, EngineError::BadParams { msg, .. } if msg.contains("`frame` is a whole number")));
+    assert_eq!(s.state.puppet, before);
+}
+
+#[test]
+fn a_refused_key_transform_does_not_replace_the_active_gesture() {
+    let (mut s, layer) = project();
+    s.execute_checked("comp.settings", json!({"frameRate": 30})).unwrap();
+    let path = "transform/opacity";
+    s.execute_checked("prop.addKey", json!({"layer": layer, "path": path, "time": 0.0, "value": 50})).unwrap();
+    s.execute_checked("keys.selectAll", json!({"layers": [layer]})).unwrap();
+    s.execute_checked("keys.transform", json!({"fromStart": true, "merge": "move", "timeOffset": 1.0})).unwrap();
+    refused(&mut s, "keys.transform", json!({"fromStart": true, "merge": "rejected", "dim": 1.5}), "dim");
+    refused(&mut s, "keys.transform", json!({"fromStart": true, "merge": "rejected", "dims": "0"}), "dims");
+    s.execute_checked("keys.transform", json!({"fromStart": true, "merge": "move", "timeOffset": 2.0, "valueOffset": 5.0, "dims": [0.0]})).unwrap();
+    let prop = s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().props.prop(path).unwrap();
+    assert_eq!(prop.keys[0].time.seconds(), 2.0);
+    assert_eq!(prop.keys[0].value.as_f64(), 55.0);
+}
+
+#[test]
+fn import_into_the_comp_refuses_an_unreadable_index_before_importing() {
+    let (mut s, _) = project();
+    let items = s.project.items.len();
+    let params = json!({"paths": ["missing.png"], "addToComp": true, "index": 2.5});
+    match s.execute("file.import", params) {
+        Err(EngineError::BadParams { cmd, msg }) => assert!(cmd == "file.import" && msg.contains("index"), "{cmd}: {msg}"),
+        other => panic!("should be refused: {other:?}"),
+    }
+    assert_eq!(s.project.items.len(), items, "nothing was imported");
+}
+
+/// The dialogs send floats for sizes (`1280.0`); they used to be ignored.
+#[test]
+fn placeholder_size_written_as_a_double_applies() {
+    let (mut s, _) = project();
+    let r = s.execute_checked("file.importPlaceholder", json!({"name": "P", "width": 1280.0, "height": 720.0})).unwrap();
+    let id = ItemId(r["item"].as_u64().unwrap());
+    match &s.project.item(id).unwrap().kind {
+        ItemKind::Footage(f) => assert_eq!((f.width, f.height), (1280, 720)),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A key a command stores in 32 bits takes up to `u32::MAX`, in either spelling; one more is
+/// refused naming the key, not wrapped to a different number (`2^32` would have read as `0`, and
+/// `2^32 + 3` as `3`).
+#[test]
+fn a_number_too_large_for_the_stored_type_is_refused_not_wrapped() {
+    let (mut s, _) = project();
+    let max = u64::from(u32::MAX);
+    for spelling in [json!(max), json!(max as f64)] {
+        let r = s.execute_checked("paint.options", json!({"customFrames": spelling})).unwrap();
+        assert_eq!(r["customFrames"], max, "{spelling}");
+    }
+    let before = s.execute_checked("paint.options", json!({})).unwrap();
+    for key in ["customFrames", "clonePreset"] {
+        for spelling in [json!(max + 1), json!((max + 1) as f64), json!(max + 4), json!((max + 4) as f64)] {
+            let mut params = json!({});
+            params[key] = spelling;
+            refused(&mut s, "paint.options", params, key);
+        }
+    }
+    assert_eq!(s.execute_checked("paint.options", json!({})).unwrap(), before, "a refused call changes nothing");
+}

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::layer::color_p;
 use super::shape_tool::{self, PaintKind, ShapeTool};
-use super::{CommandSpec, bad, f_p, has_layers, layer_mut, layer_p, layers_p, merge_p};
+use super::{CommandSpec, bad, f_p, has_layers, layer_mut, layer_p, layers_p, merge_p, uint_p};
 use crate::{EngineError, Result, Session, cmd};
 
 fn is_stroke(g: &PropGroup) -> bool {
@@ -23,7 +23,7 @@ fn is_stroke(g: &PropGroup) -> bool {
 fn stroke_ref(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, LayerId, Uid)> {
     let (cid, lid) = layer_p(s, p, cmd)?;
     let l = s.project.comp(cid).and_then(|c| c.layer(lid)).ok_or(EngineError::NoComp)?;
-    if let Some(uid) = p.get("prop").and_then(Value::as_u64) {
+    if let Some(uid) = uint_p(p, "prop")? {
         let g = l.props.find_group(uid).ok_or_else(|| bad(cmd, format!("no property group @{uid}")))?;
         if !is_stroke(g) {
             return Err(bad(cmd, format!("`{}` is not a Stroke or Gradient Stroke", g.name)));

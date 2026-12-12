@@ -1,6 +1,6 @@
 use super::{
-    BlendMode, EngineError, FrameBlend, ItemId, KV, Layer, LayerId, MatteKind, Quality, Result, Session, TrackMatte, Value, b_p, bad, json, layer_mut, layer_p,
-    layers_p, merge_p, resolve_layer, str_p, unlocked,
+    BlendMode, EngineError, FrameBlend, ItemId, KV, Layer, LayerId, MatteKind, Quality, Result, Session, TrackMatte, Value, b_p, bad, int_p, json, layer_mut,
+    layer_p, layers_p, merge_p, resolve_layer, str_p, unlocked,
 };
 
 pub(super) fn set_switch(s: &mut Session, p: &Value) -> Result<Value> {
@@ -187,7 +187,7 @@ pub(super) fn set_comment(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn blend(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let mode = str_p(p, "mode").and_then(BlendMode::from_name);
-    let step = p.get("step").and_then(Value::as_i64).unwrap_or(0);
+    let step = int_p(p, "step")?.unwrap_or(0);
     if mode.is_none() && step == 0 {
         return Err(bad("layer.setBlendMode", "need `mode` (e.g. Multiply) or `step` ±1"));
     }

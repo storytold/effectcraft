@@ -17,6 +17,7 @@ impl Session {
             return Err(EngineError::Other(crate::scriptui::RENDER_WAIT_MESSAGE.into()));
         }
         let spec = commands::find(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        commands::check_merge(id, &params)?;
         if let Err(why) = (spec.enabled)(self) {
             // Explicit targets (agents, scripts) don't need a UI selection.
             // An `instance` identity names its target; a stale one is refused by the command.
@@ -32,7 +33,7 @@ impl Session {
         // Last-resort guard: a panicking command reports an error instead of crashing the app.
         let nesting = crate::replay::Nesting::enter(spec.journal);
         let caught = guard::caught();
-        let r = guard::guarded(&format!("command `{id}`"), || (spec.run)(self, &params));
+        let r = guard::guarded(&format!("command `{id}`"), || (spec.run)(self, &params)).map_err(|e| e.in_command(id));
         let r = crate::replay::after_command(self, id, &params, &nesting, caught, r)?;
         self.learn_observe(id, &params);
         if spec.journal && !nesting.inside_journaled() {

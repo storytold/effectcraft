@@ -5,7 +5,7 @@ use effectcraft_project::{Comp, ItemId, ItemKind, Marker, limits};
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, comp_id, f_p, has_comp, str_p, time_p};
+use super::{CommandSpec, always, b_p, bad, comp_id, f_p, has_comp, str_p, time_p, uint_p};
 use crate::{EngineError, Result, Session, cmd};
 
 pub(crate) fn rate_p(p: &Value) -> Option<FrameRate> {
@@ -20,20 +20,20 @@ fn check_rate(p: &Value, cmd: &str) -> Result<()> {
     }
 }
 
-fn apply_settings(c: &mut Comp, p: &Value) {
+fn apply_settings(c: &mut Comp, p: &Value) -> Result<()> {
+    let anchor = uint_p(p, "anchor")?.unwrap_or(4).min(8);
     let (ow, oh) = (c.width, c.height);
-    if let Some(w) = p.get("width").and_then(Value::as_u64) {
+    if let Some(w) = uint_p(p, "width")? {
         c.width = limits::size(w).max(4);
     }
-    if let Some(h) = p.get("height").and_then(Value::as_u64) {
+    if let Some(h) = uint_p(p, "height")? {
         c.height = limits::size(h).max(4);
     }
     // Advanced › Anchor: where the old frame sits in the resized one (0 = top left … 4 = center …
     // 8 = bottom right). Unparented layers (and all their position keys) move by that offset.
     if (c.width, c.height) != (ow, oh) {
-        let a = p.get("anchor").and_then(Value::as_u64).unwrap_or(4).min(8);
-        let dx = (c.width as f64 - ow as f64) * (a % 3) as f64 / 2.0;
-        let dy = (c.height as f64 - oh as f64) * (a / 3) as f64 / 2.0;
+        let dx = (c.width as f64 - ow as f64) * (anchor % 3) as f64 / 2.0;
+        let dy = (c.height as f64 - oh as f64) * (anchor / 3) as f64 / 2.0;
         if dx != 0.0 || dy != 0.0 {
             for l in c.layers.iter_mut_where(|l| l.parent.is_none()) {
                 if let Some(tr) = l.transform_mut() {
@@ -83,10 +83,10 @@ fn apply_settings(c: &mut Comp, p: &Value) {
     if let Some(a) = f_p(p, "shutterPhase") {
         c.shutter_phase = a.clamp(-360.0, 360.0);
     }
-    if let Some(n) = p.get("motionBlurSamples").and_then(Value::as_u64) {
+    if let Some(n) = uint_p(p, "motionBlurSamples")? {
         c.motion_blur_samples = n.clamp(limits::MOTION_BLUR_SAMPLES.0.into(), limits::MOTION_BLUR_SAMPLES.1.into()) as u32;
     }
-    if let Some(n) = p.get("adaptiveSampleLimit").and_then(Value::as_u64) {
+    if let Some(n) = uint_p(p, "adaptiveSampleLimit")? {
         c.motion_blur_adaptive_limit = n.clamp(limits::ADAPTIVE_SAMPLE_LIMIT.0.into(), limits::ADAPTIVE_SAMPLE_LIMIT.1.into()) as u32;
     }
     if let Some(b) = p.get("preserveFrameRate").and_then(Value::as_bool) {
@@ -95,6 +95,7 @@ fn apply_settings(c: &mut Comp, p: &Value) {
     if let Some(b) = p.get("preserveResolution").and_then(Value::as_bool) {
         c.preserve_resolution = b;
     }
+    Ok(())
 }
 
 fn new_comp(s: &mut Session, p: &Value) -> Result<Value> {
@@ -106,7 +107,7 @@ fn new_comp(s: &mut Session, p: &Value) -> Result<Value> {
     if s.prefs.three_d.default_renderer == "advanced" {
         c.renderer = effectcraft_project::Renderer::Advanced3D;
     }
-    apply_settings(&mut c, p);
+    apply_settings(&mut c, p)?;
     let id = s.edit("New Composition", None, |proj, st| {
         let name = proj.unique_item_name(&name, |_| false);
         let id = proj.add_item(&name, Label::Sandstone, None, ItemKind::Comp(c.into()));
@@ -129,7 +130,7 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
             it.name = n.to_string();
         }
         let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
-        apply_settings(c, p);
+        apply_settings(c, p)?;
         super::model3d::sync_geometry_options(proj, cid);
         Ok(())
     })?;
@@ -251,7 +252,7 @@ fn comp_switch(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn add_marker(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
-    let t = time_p(s, p, s.project.comp(cid));
+    let t = time_p(s, p, s.project.comp(cid))?;
     let comment = str_p(p, "comment").unwrap_or("").to_string();
     s.edit("Add Marker", None, |proj, _| {
         let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;

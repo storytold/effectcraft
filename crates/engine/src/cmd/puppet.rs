@@ -20,7 +20,7 @@ use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
 use super::paint::pt;
-use super::{CommandSpec, bad, f_p, has_comp, layer_mut, layer_p, merge_p, str_p};
+use super::{CommandSpec, bad, f_p, has_comp, int_p, layer_mut, layer_p, merge_p, str_p, uint_p};
 use crate::{EngineError, Result, Session, cmd};
 
 fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
@@ -114,7 +114,7 @@ fn find_puppet(s: &Session, cid: ItemId, lid: LayerId) -> Option<Uid> {
 
 fn snapped(s: &Session, cid: ItemId, p: &Value) -> Result<Tick> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    Ok(comp.frame_rate.snap_nearest(super::time_p(s, p, Some(comp))))
+    Ok(comp.frame_rate.snap_nearest(super::time_p(s, p, Some(comp))?))
 }
 
 fn layer_time(s: &Session, cid: ItemId, lid: LayerId, t: Tick) -> Result<Tick> {
@@ -166,7 +166,7 @@ fn add_pin(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Which mesh: the one under the click (through the current deformation), else a new one.
     let fx_uid = find_puppet(s, cid, lid);
-    let want_mesh = p.get("mesh").and_then(Value::as_u64);
+    let want_mesh = uint_p(p, "mesh")?;
     let new_mesh = p.get("newMesh").and_then(Value::as_bool).unwrap_or(false);
     // (mesh, the pin's rest point, where it is now)
     let mut target: Option<(Uid, [f64; 2], [f64; 2])> = None;
@@ -459,7 +459,7 @@ fn move_pin(s: &mut Session, p: &Value) -> Result<Value> {
     // `madeMesh`: the mesh the press that placed this pin made for it. When the placement takes the
     // pin off it, that mesh is left with no pins and is removed in the same edit (a click at the
     // release point would never have made it). A mesh that was there before the gesture stays.
-    let made = if placed.is_some() { p.get("madeMesh").and_then(Value::as_u64) } else { None };
+    let made = uint_p(p, "madeMesh")?.filter(|_| placed.is_some());
     let opts = MeshOpts { density: s.state.puppet.density, expansion: s.state.puppet.expansion, triangles: s.state.puppet.triangles };
     s.edit("Move Puppet Pin", merge_p(p), |proj, st| {
         let mut next = proj.next_id;
@@ -560,11 +560,22 @@ fn remove_pin(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn mesh_opts(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "puppet.mesh";
+    let want = uint_p(p, "mesh")?;
+    int_p(p, "frame")?;
     let fields: Vec<(&str, f64)> = ["density", "expansion", "triangles"].iter().filter_map(|k| f_p(p, k).map(|v| (*k, v))).collect();
+    let mut options = s.state.puppet.clone();
     if let Some(b) = p.get("showMesh").and_then(Value::as_bool) {
-        s.state.puppet.show_mesh = b;
+        options.show_mesh = b;
+    }
+    for (k, v) in &fields {
+        match *k {
+            "density" => options.density = v.clamp(0.0, 100.0),
+            "expansion" => options.expansion = *v,
+            _ => options.triangles = v.max(10.0),
+        }
     }
     if fields.is_empty() {
+        s.state.puppet = options;
         return Ok(serde_json::to_value(&s.state.puppet).unwrap_or(Value::Null));
     }
     // Without a layer: set the tool defaults for new meshes.
@@ -572,29 +583,15 @@ fn mesh_opts(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid) = match layer_p(s, p, cmd) {
         Ok(x) => x,
         Err(_) if !has_layer => {
-            for (k, v) in &fields {
-                match *k {
-                    "density" => s.state.puppet.density = v.clamp(0.0, 100.0),
-                    "expansion" => s.state.puppet.expansion = *v,
-                    _ => s.state.puppet.triangles = v.max(10.0),
-                }
-            }
+            s.state.puppet = options;
             return Ok(serde_json::to_value(&s.state.puppet).unwrap_or(Value::Null));
         }
         Err(e) => return Err(e),
     };
     let fx = find_puppet(s, cid, lid).ok_or_else(|| bad(cmd, "the layer has no Puppet effect (add a pin first)"))?;
-    let want = p.get("mesh").and_then(Value::as_u64);
     let t = snapped(s, cid, p)?;
     let lt = layer_time(s, cid, lid, t)?;
-    for (k, v) in &fields {
-        match *k {
-            "density" => s.state.puppet.density = v.clamp(0.0, 100.0),
-            "expansion" => s.state.puppet.expansion = *v,
-            _ => s.state.puppet.triangles = v.max(10.0),
-        }
-    }
-    s.edit("Puppet Mesh", merge_p(p), |proj, _| {
+    s.edit("Puppet Mesh", merge_p(p), |proj, st| {
         let l = layer_mut(proj, cid, lid)?;
         let g = l.props.find_group_mut(fx).ok_or_else(|| bad(cmd, "Puppet effect gone"))?;
         let mut done = 0;
@@ -610,7 +607,11 @@ fn mesh_opts(s: &mut Session, p: &Value) -> Result<Value> {
             }
             done += 1;
         }
-        if done == 0 { Err(bad(cmd, "no such mesh")) } else { Ok(()) }
+        if done == 0 {
+            return Err(bad(cmd, "no such mesh"));
+        }
+        st.puppet = options;
+        Ok(())
     })?;
     Ok(Value::Null)
 }

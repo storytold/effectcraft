@@ -812,7 +812,7 @@ fn mask_lock_others(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn add_marker(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
-    let t = time_p(s, p, s.project.comp(cid));
+    let t = time_p(s, p, s.project.comp(cid))?;
     let comment = str_p(p, "comment").unwrap_or_default().to_string();
     if ids.is_empty() {
         s.edit("Add Marker", None, |proj, _| {

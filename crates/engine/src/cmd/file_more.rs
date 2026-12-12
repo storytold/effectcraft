@@ -9,7 +9,7 @@ use effectcraft_project::{AlphaMode, CineonSettings, CineonUnits, Comp, Footage,
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, f_p, has_comp, has_project_selection, str_p};
+use super::{CommandSpec, always, b_p, bad, f_p, has_comp, has_project_selection, str_p, uint_fit, uint_p};
 use crate::sequence::SequenceOptions;
 use crate::{EngineError, Result, Session, cmd, query};
 
@@ -76,7 +76,7 @@ pub fn interpretation_targets(s: &Session, p: &Value, proxy: bool) -> Vec<ItemId
 fn new_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "project.newFolder";
     let name = str_p(p, "name").unwrap_or("Untitled Folder").to_string();
-    let parent = p.get("parent").and_then(Value::as_u64).map(ItemId).filter(|i| s.project.item(*i).is_some_and(|x| x.is_folder()));
+    let parent = uint_p(p, "parent")?.map(ItemId).filter(|i| s.project.item(*i).is_some_and(|x| x.is_folder()));
     let mut items: Vec<ItemId> = vec![];
     if let Some(v) = p.get("items") {
         let Value::Array(a) = v else { return Err(bad(c, "`items` must be an array of item ids or names")) };
@@ -133,10 +133,10 @@ fn rate_of(p: &Value) -> FrameRate {
     f_p(p, "frameRate").map(|f| limits::frame_rate(FrameRate::from_f64(f), FrameRate::FPS_29_97)).unwrap_or(FrameRate::FPS_29_97)
 }
 
-fn placeholder_footage(p: &Value) -> Footage {
-    let w = p.get("width").and_then(Value::as_u64).map_or(1920, limits::size);
-    let h = p.get("height").and_then(Value::as_u64).map_or(1080, limits::size);
-    Footage {
+fn placeholder_footage(p: &Value) -> Result<Footage> {
+    let w = uint_p(p, "width")?.map_or(1920, limits::size);
+    let h = uint_p(p, "height")?.map_or(1080, limits::size);
+    Ok(Footage {
         path: String::new(),
         kind: FootageKind::Video,
         width: w,
@@ -155,12 +155,12 @@ fn placeholder_footage(p: &Value) -> Footage {
         sequence: vec![],
         color_profile: None,
         ..Default::default()
-    }
+    })
 }
 
 fn import_placeholder(s: &mut Session, p: &Value) -> Result<Value> {
     let name = str_p(p, "name").unwrap_or("Placeholder").to_string();
-    let f = placeholder_footage(p);
+    let f = placeholder_footage(p)?;
     let id = s.edit("Import Placeholder", None, |proj, st| {
         let id = proj.add_item(&name, Label::Aqua, None, ItemKind::Footage(f));
         st.project_selection = vec![id];
@@ -169,7 +169,7 @@ fn import_placeholder(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"item": id.0}))
 }
 
-fn solid_from(p: &Value, s: &Session) -> Solid {
+fn solid_from(p: &Value, s: &Session) -> Result<Solid> {
     let (cw, ch) = s.active_comp().map(|c| (c.width, c.height)).unwrap_or((1920, 1080));
     let color = match p.get("color") {
         Some(Value::String(h)) => effectcraft_color::Rgba::from_hex(h).map(|c| [c.r, c.g, c.b]),
@@ -177,16 +177,16 @@ fn solid_from(p: &Value, s: &Session) -> Solid {
         _ => None,
     }
     .unwrap_or([0.5, 0.5, 0.5]);
-    Solid {
+    Ok(Solid {
         color,
-        width: p.get("width").and_then(Value::as_u64).map(limits::size).unwrap_or(cw).max(1),
-        height: p.get("height").and_then(Value::as_u64).map(limits::size).unwrap_or(ch).max(1),
+        width: uint_p(p, "width")?.map(limits::size).unwrap_or(cw).max(1),
+        height: uint_p(p, "height")?.map(limits::size).unwrap_or(ch).max(1),
         pixel_aspect: 1.0,
-    }
+    })
 }
 
 fn import_solid(s: &mut Session, p: &Value) -> Result<Value> {
-    let so = solid_from(p, s);
+    let so = solid_from(p, s)?;
     let name = str_p(p, "name").unwrap_or("Solid").to_string();
     let id = s.edit("Import Solid", None, |proj, st| {
         let folder = proj.folder_named("Solids").unwrap_or_else(|| proj.add_item("Solids", Label::Yellow, None, ItemKind::Folder));
@@ -211,7 +211,7 @@ fn new_comp_from_selection(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("file.newCompFromSelection", "select footage in the Project panel"));
     }
     let single = b_p(p, "single").unwrap_or(false) && items.len() > 1;
-    let from = p.get("dimensionsFrom").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let from = uint_fit::<usize>(p, "dimensionsFrom")?.unwrap_or(0);
     if single && from >= items.len() {
         return Err(bad("file.newCompFromSelection", format!("`dimensionsFrom` must be below {}", items.len())));
     }
@@ -1204,7 +1204,7 @@ fn replace_with_placeholder(s: &mut Session, p: &Value) -> Result<Value> {
             m.insert(k.clone(), v.clone());
         }
     }
-    let f = placeholder_footage(&merged);
+    let f = placeholder_footage(&merged)?;
     s.edit("Replace Footage", None, |proj, _| {
         let it = proj.item_mut(item).ok_or_else(|| bad("file.replaceWithPlaceholder", "no such item"))?;
         it.kind = ItemKind::Footage(f);
@@ -1216,7 +1216,7 @@ fn replace_with_placeholder(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn replace_with_solid(s: &mut Session, p: &Value) -> Result<Value> {
     let item = *items_p(s, p).first().ok_or_else(|| bad("file.replaceWithSolid", "select footage"))?;
-    let mut so = solid_from(p, s);
+    let mut so = solid_from(p, s)?;
     if let Some((w, h)) = s.project.item(item).and_then(|x| x.dimensions())
         && p.get("width").is_none()
     {
