@@ -1537,6 +1537,15 @@ impl Frames {
         self.cache.lock().map(|c| if native { c.budget.min(c.gpu_budget) } else { c.budget }).unwrap_or(0)
     }
 
+    /// The prefetch range starts at offset zero (the current frame). A reserve
+    /// for speculative work must never exclude offset one during playback when
+    /// the hard limits can hold both frames. Paused and idle windows stay small.
+    pub(crate) fn prefetch_window(&self, native: bool, frame_bytes: f64, playing: bool) -> i64 {
+        let capacity = self.preview_budget(native) as f64 / frame_bytes.max(1.0);
+        let normal = ((capacity * 0.9) as i64 - 1).max(0);
+        if playing && capacity >= 2.0 { normal.max(2) } else { normal }
+    }
+
     /// Drops every cached frame and purges the remote server, if there is one.
     pub fn clear(&self) {
         if let Some(r) = &self.remote {

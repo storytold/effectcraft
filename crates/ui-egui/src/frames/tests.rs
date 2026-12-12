@@ -596,6 +596,23 @@ fn native_preview_window_respects_both_eviction_limits() {
     assert_eq!(frames.preview_budget(true), frames.preview_budget(false));
 }
 
+#[test]
+fn playback_can_request_the_next_4k_frame_at_the_gpu_budget_floor() {
+    let frames = Frames::default();
+    frames.set_budget(3 << 30);
+    frames.cache.lock().unwrap().gpu_budget = MIN_GPU_BUDGET;
+    let bytes = 3840 * 2160 * 4;
+    let budget = frames.preview_budget(true);
+    assert!(2 * bytes <= budget && (budget as f64 * 0.9) < (2 * bytes) as f64);
+    let native = frames.prefetch_window(true, bytes as f64, true);
+    let cached = [0];
+    let next = (0..native).find(|frame| !cached.contains(frame));
+    assert_eq!(next, Some(1));
+    assert!(native as usize * bytes <= budget);
+    assert!(frames.prefetch_window(true, bytes as f64, false) < native);
+    assert!(frames.prefetch_window(false, bytes as f64, true) > native);
+}
+
 /// One OOM burst halves once; separate episodes back off to a floor and healthy GPU work recovers.
 #[test]
 fn running_out_of_video_memory_halves_the_gpu_frame_budget() {

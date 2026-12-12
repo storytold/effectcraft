@@ -140,7 +140,7 @@ impl EffectcraftApp {
             return;
         }
         let step = plan.map_or(1, |p| p.step);
-        let fit_ahead = self.frames_that_fit(&c, scale) - 1;
+        let fit_ahead = self.frames.prefetch_window(self.native_preview(), self.frame_bytes(&c, scale), self.playback.playing);
         self.prefetch_playback(&PlaybackPass { cur: lead, ..pass }, fit_ahead);
         self.wake_silent_preview();
         self.pump_meters(ctx, now);
@@ -194,7 +194,8 @@ impl EffectcraftApp {
             let mut cut = p;
             (cut.start, cut.end) = (p.first, (p.first + (fit - 1) * p.step).min(p.end));
             self.playback.plan = Some(cut);
-            self.toast = Some((format!("Preview cut to {fit} of {n} frames: no more fit in the RAM preview (Settings ▸ Memory & CPU)"), now));
+            let message = crate::i18n::tr_args("Preview shortened to {} of {} frames to fit the preview cache.", &[&fit, &n]);
+            self.toast = Some((message, now));
             ctx.request_repaint();
             return true;
         }
@@ -653,8 +654,6 @@ impl EffectcraftApp {
         }
     }
 
-    /// How many viewer frames of `comp` at `scale` the RAM preview budget holds (90 % of it,
-    /// at least one).
     /// The frames of `plan` from `cur` to its end, or as many as fit in the RAM preview, are
     /// cached: sound can play from `cur` in real time.
     fn cached_ahead(&self, plan: &effectcraft_engine::preview::PreviewPlan, series: &FrameKey, cur: i64, fit: i64) -> bool {
@@ -667,7 +666,11 @@ impl EffectcraftApp {
     }
 
     fn preview_budget(&self) -> usize {
-        self.frames.preview_budget(self.gpu.is_some() && self.session.project.settings.gpu_acceleration && self.gpu_display())
+        self.frames.preview_budget(self.native_preview())
+    }
+
+    fn native_preview(&self) -> bool {
+        self.gpu.is_some() && self.session.project.settings.gpu_acceleration && self.gpu_display()
     }
 
     /// Bytes of one comp-sized viewer frame at `scale` (Extended Viewer frames are larger; 32 bpc
