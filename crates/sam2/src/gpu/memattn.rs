@@ -16,9 +16,9 @@ use crate::{Error, Result};
 const DIM: usize = 256;
 const LAYERS: usize = 4;
 
-fn score_len(memory_rows: usize) -> usize {
+fn score_len(memory_rows: usize) -> Result<usize> {
     let queries = GRID * GRID;
-    queries * queries.max(memory_rows)
+    queries.checked_mul(queries.max(memory_rows)).ok_or_else(|| Error::Budget("GPU attention score count overflows".into()))
 }
 
 struct GAttn {
@@ -58,7 +58,7 @@ fn attn(g: &Gpu, w: &Weights, prefix: &str, kv: usize) -> Result<GAttn> {
 impl GpuMemoryAttention {
     /// Reject a bank that cannot fit the score matrix before preparing or uploading its buffers.
     pub(crate) fn check_score_size(&self, memory_rows: usize) -> Result<()> {
-        self.gpu.buffer_size(score_len(memory_rows)).map(|_| ())
+        self.gpu.buffer_size(score_len(memory_rows)?).map(|_| ())
     }
 
     pub fn load(gpu: Arc<Gpu>, w: &Weights) -> Result<GpuMemoryAttention> {
@@ -201,7 +201,7 @@ impl GpuMemoryAttention {
     fn layers(&self, mut x: Buf, mem: &Buf, keys_in: &Buf, m: usize, rotated: usize) -> Result<Buf> {
         let g = &self.gpu;
         let n = GRID * GRID;
-        let scores = g.zeros(score_len(m))?;
+        let scores = g.zeros(score_len(m)?)?;
         for l in &self.layers {
             // self-attention over the frame
             let q_in = self.norm(&x, n, &l.ln1)?;
@@ -242,4 +242,19 @@ impl GpuMemoryAttention {
 pub struct BankFrame<'a> {
     pub features: &'a Buf,
     pub pos: &'a Buf,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unrepresentable_score_count_returns_a_budget_error() {
+        let queries = GRID * GRID;
+        // On 32-bit Windows the first overflowing bank has 1,048,576 memory rows.
+        // Check the same representability boundary on each target without building a bank.
+        let last = usize::MAX / queries;
+        assert_eq!(score_len(last), Ok(queries * last));
+        assert!(matches!(score_len(last + 1), Err(Error::Budget(_))));
+    }
 }
