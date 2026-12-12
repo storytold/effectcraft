@@ -83,8 +83,16 @@ pub struct Widget {
     pub value: f64,
     pub min: f64,
     pub max: f64,
-    /// Checkbox / radio button state.
+    /// Checkbox / radio button state; a toggle icon button's `value` (pressed).
     pub checked: bool,
+    /// An icon button made with `properties: {toggle: true}`: clicking flips its `value`, and it
+    /// is drawn pressed while [`Self::checked`]. Neighbouring toggle buttons in a row with
+    /// `spacing = 0` are drawn joined, as one segmented control.
+    pub toggle: bool,
+    /// The window's default button (`defaultElement`; in a dialog without one, the button named
+    /// or labelled `ok`): drawn in the accent colour.
+    #[serde(rename = "default")]
+    pub is_default: bool,
     /// Drop-down list / list box items.
     pub items: Vec<String>,
     /// Selected item indices.
@@ -832,7 +840,8 @@ pub(crate) fn get(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(serde_json::to_value(s.script_ui.window(id)).unwrap_or(Value::Null))
 }
 
-/// `scriptui.click`: press a button / toggle a checkbox / pick a radio button.
+/// `scriptui.click`: press a button / toggle a checkbox or toggle icon button / pick a radio
+/// button.
 pub(crate) fn click(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "scriptui.click";
     let window = window_p(s, p, c)?;
