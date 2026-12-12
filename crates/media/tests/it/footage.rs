@@ -12,7 +12,7 @@ use std::time::Instant;
 use effectcraft_media::{MediaPool, probe, probe_bytes};
 use effectcraft_project::{AlphaMode, Footage, FootageKind, ItemId};
 use effectcraft_raster::Image;
-use effectcraft_render::FootageSource;
+use effectcraft_render::{FloatCurve, FootageSource};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 
 fn fixtures() -> PathBuf {
@@ -315,6 +315,109 @@ fn h264_frames_at_reduced_sizes() {
         assert!(db > 45.0, "frame {n} at {w}×{h}: {db:.2} dB");
         assert!(Arc::ptr_eq(&sized, &pool.frame_at_size(ItemId(1), &f, t, w, h).expect("frame")), "cached");
     }
+}
+
+/// #4782: an 8-bit 4:2:0 movie's frames at Half, Third and Quarter are kept as 8-bit levels at
+/// that size: the levels of the float frame at that size, to the bit. Asking for them doesn't
+/// stop its full-size frames coming as 8-bit levels.
+#[test]
+fn h264_frames_at_reduced_sizes_as_8_bit_levels() {
+    let Some(p) = h264_mp4() else { return };
+    let f = probe(&p).expect("probe");
+    let pool = MediaPool::new();
+    for (n, (w, h)) in [(0i64, (960, 540)), (1, (640, 360)), (2, (480, 270))] {
+        let t = t_of(f.frame_rate, n);
+        let q8 = pool.frame8(ItemId(1), &f, t, Some((w, h)), FloatCurve::Srgb);
+        let float = pool.frame_with(ItemId(1), &f, t, Some((w, h)), FloatCurve::Srgb).expect("frame");
+        let want: Vec<u8> = float.data.iter().flat_map(|p| effectcraft_raster::quantize_px_u8(*p)).collect();
+        let got = q8.as_ref().map(|q| (q.width, q.height));
+        assert_eq!(got, Some((w, h)), "frame {n}: 8-bit levels at {w}×{h}");
+        assert!(q8.is_some_and(|q| q.rgba == want), "frame {n} at {w}×{h}: not the float frame's levels");
+    }
+    let full = pool.frame8(ItemId(1), &f, t_of(f.frame_rate, 3), None, FloatCurve::Srgb);
+    assert_eq!(full.map(|q| (q.width, q.height)), Some((f.width, f.height)), "full-size 8-bit levels after reduced ones");
+}
+
+/// #4782: a frame the pool can't convert at a reduced size (4:4:4 here) isn't 8-bit levels at
+/// that size, nor at full size for it: the renderer takes the float frame. The movie's
+/// full-size frames are still 8-bit levels.
+#[test]
+fn unscaled_frames_at_reduced_sizes_are_not_8_bit_levels() {
+    let args = ["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=1", "-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", "yuvj444p"];
+    let Some(p) = ffmpeg_fixture("testsrc2_mjpeg444.avi", &args) else { return };
+    let f = probe(&p).expect("probe");
+    let pool = MediaPool::new();
+    for (n, size) in [(0i64, (320, 180)), (1, (160, 90))] {
+        let q8 = pool.frame8(ItemId(1), &f, t_of(f.frame_rate, n), Some(size), FloatCurve::Srgb);
+        assert_eq!(q8.map(|q| (q.width, q.height)), None, "frame {n} at {size:?}");
+    }
+    let full = pool.frame8(ItemId(1), &f, t_of(f.frame_rate, 2), None, FloatCurve::Srgb);
+    assert_eq!(full.map(|q| (q.width, q.height)), Some((f.width, f.height)), "full-size 8-bit levels after reduced requests");
+}
+
+/// #4782: playing a movie whose frames aren't 8-bit levels at Half, asking each frame as levels
+/// and then as float (what the renderer does), keeps one entry per frame: a frame read ahead and
+/// waited for isn't kept again under its 8-bit key.
+#[test]
+fn unscaled_frames_played_at_reduced_size_are_kept_once() {
+    let args = ["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=1", "-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", "yuvj444p"];
+    let Some(p) = ffmpeg_fixture("testsrc2_mjpeg444.avi", &args) else { return };
+    let f = probe(&p).expect("probe");
+    let pool = MediaPool::new();
+    let half = Some((320, 180));
+    let n = 20;
+    for i in 0..n {
+        let t = t_of(f.frame_rate, i);
+        assert!(pool.frame8(ItemId(1), &f, t, half, FloatCurve::Srgb).is_none(), "frame {i}");
+        pool.frame_with(ItemId(1), &f, t, half, FloatCurve::Srgb).expect("frame");
+    }
+    // (plus at most the frame read ahead after the last one)
+    let frames = pool.stats().frames;
+    assert!(frames <= n as usize + 1, "{frames} entries for {n} frames");
+    // Played again, warm: every frame is cached as float at that size, which the 8-bit request
+    // takes as a hit, so nothing is read ahead.
+    settle(&pool);
+    let before = pool.stats().prefetched;
+    for i in 0..n {
+        let t = t_of(f.frame_rate, i);
+        assert!(pool.frame8(ItemId(1), &f, t, half, FloatCurve::Srgb).is_none(), "warm frame {i}");
+        pool.frame_with(ItemId(1), &f, t, half, FloatCurve::Srgb).expect("warm frame");
+    }
+    let after = pool.stats().prefetched;
+    assert_eq!(after, before, "read-ahead started for frames already cached as float");
+}
+
+/// Waits (a bounded while) until no read-ahead is decoding: the cache counters stop changing.
+fn settle(pool: &MediaPool) {
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    let (mut last, mut still) = (pool.stats(), 0);
+    while still < 10 && Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let now = pool.stats();
+        still = if now == last { still + 1 } else { 0 };
+        last = now;
+    }
+}
+
+/// #4782: a 10-bit 4:2:0 movie's frames (VP9 here) at Half are scaled by the pool as an 8-bit
+/// movie's are, but they are not 8-bit levels at that size (nor at full size): its float frames
+/// keep the extra bits.
+#[test]
+fn ten_bit_frames_at_reduced_sizes_are_not_8_bit_levels() {
+    let args = ["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=1", "-c:v", "libvpx-vp9", "-profile:v", "2", "-pix_fmt", "yuv420p10le"];
+    let Some(p) = try_ffmpeg_fixture("vp9_10bit_420.webm", &args) else { return };
+    let f = probe(&p).expect("probe");
+    let pool = MediaPool::new();
+    let half = (f.width / 2, f.height / 2);
+    let Some(float) = pool.frame_with(ItemId(1), &f, Tick::ZERO, Some(half), FloatCurve::Srgb) else {
+        crate::ffmpeg_skip("this build cannot decode 10-bit VP9: skipping");
+        return;
+    };
+    assert_eq!((float.width, float.height), half, "the pool scales 10-bit 4:2:0 frames itself");
+    let q8 = pool.frame8(ItemId(1), &f, t_of(f.frame_rate, 1), Some(half), FloatCurve::Srgb);
+    assert_eq!(q8.map(|q| (q.width, q.height)), None, "8-bit levels of a 10-bit movie at Half");
+    let full = pool.frame8(ItemId(1), &f, t_of(f.frame_rate, 2), None, FloatCurve::Srgb);
+    assert_eq!(full.map(|q| (q.width, q.height)), None, "8-bit levels of a 10-bit movie at full size");
 }
 
 #[test]

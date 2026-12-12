@@ -1130,9 +1130,11 @@ impl<'a> Renderer<'a> {
 
     /// [`Renderer::footage_buf`]'s quantised buffer made from the footage's 8-bit levels
     /// ([`FootageSource::frame8`]), the same pixels to the bit, when nothing before the quantise
-    /// changes them: an 8 bpc render at Full size of plain footage (no masks, colour profile,
-    /// Separate Fields, Frame Blending, Cineon, Invert Alpha or linear light interpretation).
-    /// `None` otherwise, and when the source has no 8-bit frame.
+    /// changes them: an 8 bpc render of plain footage (no masks, colour profile, Separate
+    /// Fields, Frame Blending, Cineon, Invert Alpha or linear light interpretation). At a reduced
+    /// size, only levels the source resampled to that size (laid out as `footage_layout` lays out
+    /// such a float frame; never a proxy's). `None` otherwise, and when the source
+    /// has no 8-bit frame.
     // ponytail: the media pool keeps the 8-bit and the float frame as separate entries, so a
     // movie shown by both a plain and a masked layer in one 8 bpc comp is decoded twice per
     // frame; derive one from the other in the pool if a comp like that turns out common.
@@ -1140,7 +1142,6 @@ impl<'a> Renderer<'a> {
     fn footage_buf8(&self, ctx: &EvalCtx, layer: &Layer, item: ItemId, pf: &Footage, f: &Footage, t: Tick) -> Option<Buf> {
         let plain = self.pipe.levels == Some(255.0)
             && Self::prequantized_footage(layer)
-            && self.reduced_size(f.width, f.height).is_none()
             && self.pipe.media_in(pf).is_none()
             && pf.fields == effectcraft_project::FieldOrder::Off
             && !(pf.invert_alpha || pf.linear_light_applies() || pf.cineon_applies())
@@ -1148,7 +1149,17 @@ impl<'a> Renderer<'a> {
         if !plain {
             return None;
         }
-        let fr = self.read(|| self.footage.frame8(item, pf, t, self.pipe.float_curve(pf)))?;
+        let reduced = self.reduced_size(f.width, f.height);
+        // (a proxy's levels at a reduced size would come back at the proxy's size, never used)
+        if reduced.is_some() && self.proxy_for(item).is_some() {
+            return None;
+        }
+        let fr = self.read(|| self.footage.frame8(item, pf, t, reduced, self.pipe.float_curve(pf)))?;
+        let scale = match reduced {
+            None => 1.0 / if fr.width > 0 { f.width.max(1) as f64 / fr.width as f64 } else { 1.0 },
+            Some(s) if (fr.width, fr.height) == s => self.opts.scale,
+            Some(_) => return None,
+        };
         let n = (fr.width as usize).checked_mul(fr.height as usize)?;
         let px = fr.rgba.as_chunks::<4>().0;
         if px.len() != n {
@@ -1156,8 +1167,7 @@ impl<'a> Renderer<'a> {
         }
         use rayon::prelude::*;
         let data = px.par_iter().map(|&p| effectcraft_raster::expand_u8(p)).collect();
-        let k = if fr.width > 0 { f.width.max(1) as f64 / fr.width as f64 } else { 1.0 };
-        Some(Buf { img: Image { width: fr.width, height: fr.height, data }, offset: [0.0; 2], scale: 1.0 / k })
+        Some(Buf { img: Image { width: fr.width, height: fr.height, data }, offset: [0.0; 2], scale })
     }
 
     /// The layer's source is footage that [`Renderer::source`] hands over already quantised
