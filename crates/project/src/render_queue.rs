@@ -398,7 +398,7 @@ impl RenderSettings {
         let r = self.rate(comp);
         if let Some((a, b)) = self.pulldown.fields(i) {
             // Film frames at 4/5 of the output rate, from the first one starting in the span.
-            let film = FrameRate::new(r.num.saturating_mul(4), r.den.saturating_mul(5));
+            let film = pulldown_film_rate(r);
             let f0 = Self::ceil_frame(film, self.span(comp).0);
             return FrameSample::Fields { first: film.tick_of(f0.saturating_add(a)), second: film.tick_of(f0.saturating_add(b)), upper_first };
         }
@@ -510,6 +510,28 @@ impl RenderSettings {
             ("Use Storage Overflow", if self.storage_overflow { "On" } else { "Off" }.into()),
         ]
     }
+}
+
+/// 4/5 of `r` in wider arithmetic so huge coprime components reduce without saturating.
+fn pulldown_film_rate(r: FrameRate) -> FrameRate {
+    let mut num = i128::from(r.num) * 4;
+    let mut den = i128::from(r.den) * 5;
+    let mut a = num.unsigned_abs();
+    let mut b = den.unsigned_abs();
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let g = a.max(1) as i128;
+    num /= g;
+    den /= g;
+    let max = num.unsigned_abs().max(den.unsigned_abs());
+    let limit = i64::MAX as u128;
+    if max > limit {
+        let scale = max.div_ceil(limit) as i128;
+        num /= scale;
+        den = (den / scale).max(if r.den > 0 { 1 } else { 0 });
+    }
+    FrameRate::new(num as i64, den as i64)
 }
 
 /// Output Module ▸ Format.
@@ -1938,13 +1960,42 @@ mod tests {
     #[test]
     fn huge_frame_rate_does_not_overflow() {
         let c = Comp::new(64, 48, FrameRate::new(25, 1), Tick::from_seconds_f64(2.0));
-        for rate in [FrameRate::new(i64::MAX, 1), FrameRate::new(3_000_000_000_000_000_000, 2_000_000_000_000_000_000)] {
+        for rate in [
+            FrameRate::new(i64::MAX, 1),
+            FrameRate::new(3_000_000_000_000_000_000, 2_000_000_000_000_000_000),
+            FrameRate::new(3_000_000_000_000_000_001, 2_000_000_000_000_000_000),
+        ] {
             for (field_render, pulldown) in
                 [(FieldRender::Off, Pulldown::Off), (FieldRender::UpperFirst, Pulldown::Off), (FieldRender::UpperFirst, Pulldown::Wssww)]
             {
                 let s = RenderSettings { frame_rate: Some(rate), field_render, pulldown, time_span: TimeSpan::LengthOfComp, ..Default::default() };
                 let _ = (s.first_frame(&c), s.frame_count(&c), s.frame_time(&c, 1), s.sample(&c, 1));
                 let _ = (s.frame_time(&c, u64::MAX), s.sample(&c, u64::MAX));
+            }
+        }
+        // Coprime huge components must preserve the 4/5 pulldown film rate, including past the first 5-frame cycle.
+        let huge = RenderSettings {
+            frame_rate: Some(FrameRate::new(3_000_000_000_000_000_001, 2_000_000_000_000_000_000)),
+            field_render: FieldRender::UpperFirst,
+            pulldown: Pulldown::Wssww,
+            time_span: TimeSpan::LengthOfComp,
+            ..Default::default()
+        };
+        let small = RenderSettings {
+            frame_rate: Some(FrameRate::new(3, 2)),
+            field_render: FieldRender::UpperFirst,
+            pulldown: Pulldown::Wssww,
+            time_span: TimeSpan::LengthOfComp,
+            ..Default::default()
+        };
+        for frame in 0..=7 {
+            match (huge.sample(&c, frame), small.sample(&c, frame)) {
+                (FrameSample::Fields { first: hf, second: hs, upper_first: hu }, FrameSample::Fields { first: sf, second: ss, upper_first: su }) => {
+                    assert_eq!(hu, su, "frame {frame}");
+                    assert!((hf.0 - sf.0).abs() <= 1, "frame {frame}: {hf:?} vs {sf:?}");
+                    assert!((hs.0 - ss.0).abs() <= 1, "frame {frame}: {hs:?} vs {ss:?}");
+                }
+                other => panic!("frame {frame}: {other:?}"),
             }
         }
         // An index past i64::MAX clamps forward; it must not wrap to a frame before the start.
