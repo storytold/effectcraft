@@ -58,12 +58,23 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
     let before = home_mark(app);
     let mut r = app.session.execute(id, params).map_err(|e| e.to_string());
     if let Err(e) = &r {
-        app.ui.status = e.clone();
+        let message = e.clone();
+        app.ui.status = message.clone();
+        if id == "layer.applyTextPreset" {
+            app.push_error_toast(crate::ErrorToast::new([message.as_str()], Some(&message)));
+        }
     } else if COPY_COMMANDS.contains(&id) && app.session.state.text_edit.is_none() {
         ctx.copy_text(clipboard_text(&app.session));
     }
     if let Ok(result) = &r {
         app.report_import_errors(id, result);
+        if id == "layer.applyTextPreset"
+            && let Some(message) = result.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).next()
+        {
+            let message = message.to_string();
+            app.ui.status = message.clone();
+            app.push_error_toast(crate::ErrorToast::new([message.as_str()], Some(&message)));
+        }
     }
     // Frontend events below may show the Home screen again (Help ▸ In-App Tutorials).
     leave_home_if_opened(app, before, r.is_ok());

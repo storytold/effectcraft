@@ -156,6 +156,15 @@ fn presets_apply_render_and_round_trip() {
     let b = cov(&s.render(cid, effectcraft_time::Tick::from_seconds_f64(1.0), opts));
     let c = cov(&s.render(cid, effectcraft_time::Tick::from_seconds_f64(3.0), opts));
     assert!(a < b && b < c, "{a} {b} {c}");
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    let layer = &s.active_comp().unwrap().layers[0];
+    let st = layer.props.prop("text/sourceText").unwrap();
+    assert!(st.has_expression(), "typewriterCursor sets sourceText expression");
+    assert_eq!(layer.props.group("text/animators/#1").unwrap().prop("selectors/rangeSelector/start").unwrap().keys.len(), 2);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(!s.active_comp().unwrap().layers[0].props.prop("text/sourceText").unwrap().has_expression());
+    s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "Typewriter"})).unwrap();
     s.execute("layer.addTextSelector", json!({"layer": t, "kind": "wiggly"})).unwrap();
     s.execute("layer.addTextSelector", json!({"layer": t, "kind": "expression"})).unwrap();
     s.execute("layer.enablePerChar3D", json!({"layer": t})).unwrap();
@@ -170,9 +179,60 @@ fn presets_apply_render_and_round_trip() {
 }
 
 #[test]
+fn disabled_source_expression_warning_is_limited_to_cursor_preset() {
+    let (mut s, t) = session();
+    let cid = s.active_comp_id().unwrap();
+    let source_text = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(LayerId(t)).unwrap().props.prop_mut("text/sourceText").unwrap();
+    source_text.expr = Some(effectcraft_project::Expression { text: "value".into(), enabled: false });
+
+    let fade = s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "fadeUpCharacters"})).unwrap();
+    assert!(fade.get("warnings").is_none());
+
+    let cursor = s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    assert!(
+        cursor["warnings"]
+            .as_array()
+            .is_some_and(|warnings| { warnings.first().and_then(serde_json::Value::as_str).is_some_and(|warning| warning.contains("Enable it")) })
+    );
+    let source_text = s.active_comp().unwrap().layers[0].props.prop("text/sourceText").unwrap();
+    let expression = source_text.expr.as_ref().unwrap();
+    assert!(expression.text.starts_with("/* EffectCraft typewriter cursor animators="));
+    assert!(expression.text.contains("eval(\"value\")"));
+    assert!(!expression.enabled);
+}
+
+#[test]
+fn cursor_preset_composes_user_expression_and_adds_animators_each_time() {
+    let (mut s, t) = session();
+    let cid = s.active_comp_id().unwrap();
+    let layer = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(LayerId(t)).unwrap();
+    layer.props.prop_mut("text/sourceText").unwrap().expr = Some(effectcraft_project::Expression { text: "value + \"!\"".into(), enabled: true });
+
+    s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    let layer = &s.active_comp().unwrap().layers[0];
+    let expression = &layer.props.prop("text/sourceText").unwrap().expr.as_ref().unwrap().text;
+    assert!(expression.starts_with("/* EffectCraft typewriter cursor animators="), "{expression}");
+    assert!(expression.contains("value + \\\"!\\\""), "{expression}");
+    assert_eq!(layer.props.group("text/animators").unwrap().groups().count(), 2);
+
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
+    let second = s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    assert_eq!(second["animators"].as_array().unwrap().len(), 2);
+    let layer = &s.active_comp().unwrap().layers[0];
+    let first_start = layer.props.group("text/animators/#1").unwrap().prop("selectors/rangeSelector/start").unwrap();
+    let second_start = layer.props.group("text/animators/#3").unwrap().prop("selectors/rangeSelector/start").unwrap();
+    assert!(first_start.keys.first().unwrap().time.seconds() < 0.01);
+    assert!((second_start.keys.first().unwrap().time.seconds() - 1.0).abs() < 0.01);
+    assert!((second_start.keys.last().unwrap().time.seconds() - 3.0).abs() < 0.01);
+    assert_eq!(layer.props.group("text/animators").unwrap().groups().count(), 4);
+    assert!(layer.props.prop("text/sourceText").unwrap().has_expression());
+}
+
+#[test]
 fn cached_text_presets_keep_the_catalog_and_application_independent() {
     let expected = [
         ("typewriter", "Typewriter"),
+        ("typewriterCursor", "Typewriter with Blinking Cursor"),
         ("fadeUpCharacters", "Fade Up Characters"),
         ("bounceInWords", "Bounce In Words"),
         ("trackingIn", "Tracking In"),

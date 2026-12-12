@@ -3,7 +3,7 @@
 
 use effectcraft_keyframe::{Keyframe, Value as KV};
 use effectcraft_project::build::{self, Ids};
-use effectcraft_project::{Layer, LayerSource, Node, PropGroup};
+use effectcraft_project::{Expression, Layer, LayerSource, Node, ParamUi, PropGroup};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 use std::sync::OnceLock;
@@ -316,6 +316,57 @@ fn set_path(g: &mut PropGroup, path: &str, v: &Value, keys: Option<&Value>, at: 
     }
 }
 
+const COMPOSED_CURSOR_PREFIX: &str = "/* EffectCraft typewriter cursor animators=";
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let decoded = pairs.iter().map(|pair| Some((hex_digit(pair[0])? << 4) | hex_digit(pair[1])?)).collect::<Option<Vec<_>>>()?;
+    String::from_utf8(decoded).ok()
+}
+
+fn composed_cursor_source(expression: &str) -> Option<(String, Vec<String>)> {
+    let marker = expression.lines().next()?.strip_prefix(COMPOSED_CURSOR_PREFIX)?.strip_suffix(" */")?;
+    let (names, source) = marker.split_once(" source=")?;
+    let original = decode_hex(source)?;
+    Some((original, names.split(',').map(str::to_string).filter(|name| !name.is_empty()).collect()))
+}
+
+fn compose_source_text_expression(body: &str, original: &str, animator_names: &[String]) -> std::result::Result<String, String> {
+    let literal = serde_json::to_string(original).map_err(|error| format!("cannot preserve the Source Text expression: {error}"))?;
+    let names_json = serde_json::to_string(animator_names).map_err(|error| format!("cannot encode cursor animator names: {error}"))?;
+    let encoded_source = original.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let names_marker = animator_names.join(",");
+    let style_source = if original.trim() == "value" {
+        "text.sourceText.style"
+    } else {
+        "__cursorSourceValue && __cursorSourceValue.doc ? __cursorSourceValue : text.sourceText.style.setText(String(__cursorSourceValue))"
+    };
+    let setup = format!(
+        "{COMPOSED_CURSOR_PREFIX}{names_marker} source={encoded_source} */\nvar __cursorSourceValue = (function() {{ return eval({literal}); }}).call(this);\nvar __cursorSourceStyle = {style_source};\nvar chars = Array.from(String(__cursorSourceValue));"
+    );
+    let composed = body
+        .replace("var __cursorGroupNames = [\"Typewriter Cursor\"];", &format!("var __cursorGroupNames = {names_json};"))
+        .replace("var chars = Array.from(String(value));", &setup)
+        .replace("text.sourceText.style.setText(cursor, n)", "__cursorSourceStyle.setText(cursor, n)");
+    if composed == body {
+        return Err("the cursor preset's Source Text expression could not be composed".into());
+    }
+    Ok(composed)
+}
+
 fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "layer.applyTextPreset";
     let (cid, lid) = layer_p(s, p, C)?;
@@ -325,6 +376,20 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
         .find(|x| x.get("id").and_then(Value::as_str) == Some(&want) || x.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(&want)))
         .ok_or_else(|| bad(C, format!("no preset {want}")))?;
     let name = preset.get("name").and_then(Value::as_str).unwrap_or("Preset").to_string();
+    let layer = s.project.comp(cid).and_then(|comp| comp.layer(lid)).ok_or_else(|| bad(C, "no layer"))?;
+    let source_expr = layer.props.prop("text/sourceText").and_then(|prop| prop.expr.as_ref()).filter(|expr| !expr.text.trim().is_empty()).cloned();
+    let cursor_preset = preset.get("id").and_then(Value::as_str) == Some("typewriterCursor");
+    let prior_cursor = cursor_preset.then(|| source_expr.as_ref().and_then(|expr| composed_cursor_source(&expr.text))).flatten();
+    let compose_source_expr = if cursor_preset {
+        source_expr
+            .as_ref()
+            .map(|expr| prior_cursor.as_ref().map_or_else(|| expr.text.clone(), |(original, _)| original.clone()))
+            .or_else(|| source_expr.is_none().then(|| "value".to_string()))
+    } else {
+        None
+    };
+    let mut cursor_animator_names = prior_cursor.map_or_else(Vec::new, |(_, names)| names);
+    let preserve_disabled_source_expr = source_expr.as_ref().is_some_and(|expr| !expr.enabled);
     let now = s.time();
     let uids = s.edit(&format!("Apply Text Preset {name}"), None, |proj, _| {
         let mut next = proj.next_id;
@@ -335,9 +400,28 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
         let anims_json = preset.get("animators").and_then(Value::as_array).cloned().unwrap_or_default();
         let anims = l.props.group_mut("text/animators").ok_or_else(|| bad(C, "not a text layer"))?;
         let mut uids = Vec::new();
+        let mut expr_animator_names = Vec::new();
         for a in &anims_json {
-            let aname = a.get("name").and_then(Value::as_str).unwrap_or("Animator");
-            let mut g = build::text_animator(&mut ids, aname, vec![]);
+            let base_name = a.get("name").and_then(Value::as_str).unwrap_or("Animator");
+            let mut aname = base_name.to_string();
+            if preset.get("expr").is_some() && anims.groups().any(|existing| existing.name == aname) {
+                let mut suffix = 2;
+                loop {
+                    let candidate = format!("{base_name} {suffix}");
+                    if !anims.groups().any(|existing| existing.name == candidate) {
+                        aname = candidate;
+                        break;
+                    }
+                    suffix += 1;
+                }
+                if !(cursor_preset && base_name == "Typewriter Cursor") {
+                    expr_animator_names.push((base_name.to_string(), aname.clone()));
+                }
+            }
+            if cursor_preset && base_name == "Typewriter Cursor" {
+                cursor_animator_names.push(aname.clone());
+            }
+            let mut g = build::text_animator(&mut ids, &aname, vec![]);
             let ease = a.get("ease").and_then(Value::as_bool).unwrap_or(false);
             if let Some(Value::Object(props)) = a.get("properties") {
                 for (m, v) in props {
@@ -345,6 +429,16 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                     let keys = a.get("keys").and_then(|k| k.get(m));
                     if let Some(pg) = g.sub_mut("properties") {
                         set_path(pg, m, v, keys, at, ease);
+                    }
+                }
+                if cursor_preset && base_name == "Cursor Color" {
+                    let paint = ids
+                        .prop("cursorPaint", "Cursor Paint", KV::Enum(0))
+                        .with_ui(ParamUi::Popup { options: vec!["Fill".into(), "Stroke".into(), "Fill and Stroke".into()] });
+                    let width = ids.prop("cursorStrokeWidth", "Cursor Stroke Width", KV::Scalar(2.0)).with_ui(ParamUi::Pixels);
+                    if let Some(properties) = g.sub_mut("properties") {
+                        properties.children.push(paint.into());
+                        properties.children.push(width.into());
                     }
                 }
             }
@@ -381,10 +475,36 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
             uids.push(g.uid);
             anims.children.push(g.into());
         }
+        if let Some(Value::Object(exprs)) = preset.get("expr") {
+            for (path, text) in exprs {
+                if let Some(mut body) = text.as_str().filter(|t| !t.trim().is_empty()).map(str::to_string)
+                    && let Some(pr) = l.props.prop_mut(path)
+                    && !pr.static_only
+                {
+                    if path == "text/sourceText" && preserve_disabled_source_expr && !cursor_preset {
+                        continue;
+                    }
+                    for (base_name, unique_name) in &expr_animator_names {
+                        body = body.replace(&format!("\"{base_name}\""), &format!("\"{unique_name}\""));
+                    }
+                    if path == "text/sourceText"
+                        && cursor_preset
+                        && let Some(existing) = compose_source_expr.as_ref()
+                    {
+                        body = compose_source_text_expression(&body, existing, &cursor_animator_names).map_err(|error| bad(C, error))?;
+                    }
+                    pr.expr = Some(Expression { text: body, enabled: !(path == "text/sourceText" && preserve_disabled_source_expr) });
+                }
+            }
+        }
         proj.next_id = next;
         Ok(uids)
     })?;
-    Ok(json!({"animators": uids}))
+    let mut result = json!({"animators": uids});
+    if cursor_preset && preserve_disabled_source_expr {
+        result["warnings"] = json!(["The blinking cursor expression was added, but the Source Text expression is disabled. Enable it for the cursor to work."]);
+    }
+    Ok(result)
 }
 
 fn list_presets(_: &mut Session, _: &Value) -> Result<Value> {
@@ -484,7 +604,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Text Animation Preset",
             [],
             None,
-            "{layer?, preset: typewriter|fadeUpCharacters|bounceInWords|trackingIn|scramble|blurIn|jitter|dropInLines}",
+            "{layer?, preset: typewriter|typewriterCursor|fadeUpCharacters|bounceInWords|trackingIn|scramble|blurIn|jitter|dropInLines}",
             has_text_layer,
             apply_preset
         ),
