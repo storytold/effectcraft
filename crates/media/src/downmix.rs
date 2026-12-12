@@ -8,7 +8,9 @@
 //! reaches both sides at −6 dB. The whole matrix is then scaled by one fixed gain, the reciprocal
 //! of the largest row sum (ffmpeg's default normalisation), so that full-scale input can never
 //! exceed full scale: 5.1 is scaled by 1/(1 + 0.707 + 0.707). Mono stays duplicated at unity and
-//! stereo is untouched.
+//! stereo is untouched. "Unity" for a channel always means that raw gain of 1 before the scaling:
+//! in a layout whose row sum exceeds 1 the channel ends up below it (AAC configuration 7's
+//! outside front pair, raw 1, plays at about 0.29).
 //!
 //! A decoded channel's gains come from where it plays. WAVE / SMPTE order by channel count is what
 //! FilmCraft's AC-3, PCM, FLAC and Opus readers deliver: 3 = L R C, 4 = quad L R Ls Rs,
@@ -32,18 +34,20 @@ const SL: Pair = [FRAC_1_SQRT_2, 0.0];
 const SR: Pair = [0.0, FRAC_1_SQRT_2];
 const CS: Pair = [0.5, 0.5];
 
-/// AAC channel configuration 7 as FilmCraft decodes it (element order, not reordered).
-const CONFIG_7: [Pair; 8] = [FC, FL, FR, SL, SR, SL, SR, LFE];
+/// AAC channel configuration 7 as FilmCraft decodes it (element order, not reordered): C, Lc Rc,
+/// L R, Ls Rs, LFE (ISO/IEC 14496-3's centre, inner front pair, outside front pair, surround pair,
+/// LFE). Both front pairs have the raw unity gain on their own side (before normalisation), as
+/// swresample folds Lc/Rc into L/R.
+const CONFIG_7: [Pair; 8] = [FC, FL, FR, FL, FR, SL, SR, LFE];
 /// AAC channel configuration 4 (C L R Cs), which FilmCraft reorders to L R C Cs.
 const CONFIG_4: [Pair; 4] = [FL, FR, FC, CS];
 
-/// `raw` scaled by the reciprocal of its larger row sum when that exceeds 1 (more than two
-/// channels): full-scale input can never exceed full scale.
+/// `raw` scaled by the reciprocal of its larger row sum when that exceeds 1: full-scale input can
+/// never exceed full scale. Plain mono and stereo already sum to 1 and are untouched.
 fn normalised(raw: &[Pair]) -> Vec<Pair> {
     let mut out = raw.to_vec();
     let peak = out.iter().map(|g| g[0]).sum::<f32>().max(out.iter().map(|g| g[1]).sum::<f32>());
-    // Mono is deliberately left at unity on both sides; so is anything already within range.
-    if out.len() > 2 && peak > 1.0 {
+    if peak > 1.0 {
         for g in &mut out {
             g[0] /= peak;
             g[1] /= peak;
@@ -140,9 +144,12 @@ fn pce_speakers(pce: &ProgramConfig) -> Vec<Pair> {
 
 /// The gains for `count` channels arriving in `order`. FilmCraft decodes as many channels as the
 /// container names, the first ones of the layout where that is fewer (MPEG-TS LATM names 7 of
-/// configuration 7's 8, ffmpeg 4.2 MP4s 2 of a PCE's); more go by count.
+/// configuration 7's 8, ffmpeg 4.2 MP4s 2 of a PCE's); more go by count. A layout of exactly one
+/// front centre channel (a mono program config) is mono and plays like [`stereo_gains`]`(1)`; the
+/// centre of a larger layout keeps its -3 dB, also when only its first channel is decoded.
 pub fn decoded_gains(count: usize, order: &Order) -> Vec<Pair> {
     match order {
+        Order::Speakers(s) if count == 1 && matches!(&**s, [only] if *only == FC) => stereo_gains(1),
         Order::Speakers(s) if count <= s.len() => normalised(s.get(..count).unwrap_or_default()),
         Order::Aac if count == 4 => normalised(&CONFIG_4),
         Order::Aac if count == 8 => normalised(&CONFIG_7),
@@ -177,8 +184,8 @@ mod tests {
                 let g = decoded_gains(n, &order);
                 assert_eq!(g.len(), n);
                 let (l, r) = (g.iter().map(|p| p[0]).sum::<f32>(), g.iter().map(|p| p[1]).sum::<f32>());
+                assert!(l <= 1.0001 && r <= 1.0001, "{n} channels ({order:?}): {l} {r}");
                 if n > 2 {
-                    assert!(l <= 1.0001 && r <= 1.0001, "{n} channels ({order:?}): {l} {r}");
                     assert!(l > 0.0 && r > 0.0);
                 }
             }
@@ -207,7 +214,7 @@ mod tests {
             assert_eq!(aac_order(&AudioSpecificConfig::lc(3, n)), Order::Wav, "configuration {n}");
         }
         assert_eq!(speakers(&aac_order(&AudioSpecificConfig::lc(3, 4))), [FL, FR, FC, CS]);
-        assert_eq!(speakers(&aac_order(&AudioSpecificConfig::lc(3, 7))), [FC, FL, FR, SL, SR, SL, SR, LFE]);
+        assert_eq!(speakers(&aac_order(&AudioSpecificConfig::lc(3, 7))), [FC, FL, FR, FL, FR, SL, SR, LFE]);
         assert_eq!(speakers(&order(PCE_FFMPEG_61)), [FL, FR, FC, LFE, CS, SL, SR], "ffmpeg's 6.1 carries the LFE in a side SCE");
         assert_eq!(speakers(&order(PCE_FILMCRAFT_61)), [FC, FL, FR, SL, SR, CS, LFE], "a centre-first PCE by position");
     }
@@ -233,10 +240,16 @@ mod tests {
     }
 
     #[test]
-    fn a_decode_of_fewer_channels_takes_the_first_of_the_layout_and_more_go_by_count() {
-        assert_eq!(decoded_gains(2, &order(PCE_FILMCRAFT_61)), [FC, FL]);
+    fn a_decode_of_fewer_channels_takes_the_first_of_the_layout_more_go_by_count_and_a_lone_centre_is_mono() {
+        let two = decoded_gains(2, &order(PCE_FILMCRAFT_61));
+        assert_eq!(two, normalised(&[FC, FL]));
+        assert!(two[0][0] + two[1][0] <= 1.0001, "the left side must not clip: {two:?}");
         assert_eq!(decoded_gains(7, &Order::Speakers(CONFIG_7.into())), normalised(&CONFIG_7[..7]));
         assert_eq!(decoded_gains(9, &Order::Speakers(CONFIG_7.into())), stereo_gains(9));
+        // one channel of a larger layout keeps the centre's -3 dB, a genuinely mono PCE plays like indexed mono
+        assert_eq!(decoded_gains(1, &order(PCE_FILMCRAFT_61)), vec![FC]);
+        let mono = ProgramConfig { front: vec![(false, 0)], ..Default::default() };
+        assert_eq!(decoded_gains(1, &Order::Speakers(pce_speakers(&mono).into())), stereo_gains(1));
         assert_eq!(decoded_gains(4, &Order::Aac), normalised(&[FL, FR, FC, CS]));
         assert_eq!(decoded_gains(8, &Order::Aac), normalised(&CONFIG_7));
         for n in [3, 5, 6, 7] {
