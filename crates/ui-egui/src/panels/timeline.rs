@@ -526,7 +526,7 @@ fn cols(x0: f32, width: f32, vis: Vis) -> Cols {
     let comment = next(vis.comment, COMMENT_W);
     let switches = next(vis.switches, SW * 8.0 + 6.0);
     let mode = next(vis.modes, 92.0);
-    let trkmat = next(vis.modes, 112.0);
+    let trkmat = next(vis.modes, 144.0);
     let parent = next(vis.parent, PARENT_W);
     let in_ = next(vis.in_, TIME_W);
     let out = next(vis.out, TIME_W);
@@ -2897,6 +2897,8 @@ fn column_header_icons(app: &mut EffectcraftApp, g: &Tl) {
         htext(cw.mode + 4.0, "Mode");
         htext(cw.mode + 74.0, "T");
         htext(cw.trkmat + 4.0, "Track Matte");
+        paint_alpha_matte_glyph(&hp, Rect::from_center_size(pos2(cw.trkmat + 115.0, hy), vec2(11.0, 11.0)), t.text_dim, t.panel_bg);
+        paint_invert_matte_glyph(&hp, Rect::from_center_size(pos2(cw.trkmat + 133.0, hy), vec2(11.0, 11.0)), t.text_dim);
     }
     if vis.parent {
         icons::paint(&hp, Rect::from_center_size(pos2(cw.parent + 10.0, hy), vec2(12.0, 12.0)), Icon::PickWhip, t.text_dim);
@@ -3433,7 +3435,7 @@ fn layer_matte_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc:
             hint: crate::i18n::tr("Track Matte pick whip: drag onto a layer"),
         },
     );
-    let mr = Rect::from_min_size(pos2(cw.trkmat + 20.0, cy - 9.0), vec2(88.0, 18.0));
+    let mr = Rect::from_min_size(pos2(cw.trkmat + 20.0, cy - 9.0), vec2(84.0, 18.0));
     let label = match layer.track_matte {
         Some(m) => comp.layer(m.layer).map(|l| format!("{} {}", comp.index_of(l.id).unwrap_or(0), l.name)).unwrap_or("None".into()),
         None => "No Track Matte".into(),
@@ -3467,9 +3469,49 @@ fn layer_matte_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc:
             actions.push(a);
         }
     }
-    if layer.track_matte.is_some() {
-        let kr = Rect::from_center_size(pos2(mr.max.x - 26.0, cy), vec2(10.0, 10.0));
-        let _ = kr;
+    if let Some(matte) = layer.track_matte {
+        let is_luma = matches!(matte.kind, MatteKind::Luma | MatteKind::LumaInverted);
+        let is_inv = matches!(matte.kind, MatteKind::AlphaInverted | MatteKind::LumaInverted);
+
+        let luma_r = Rect::from_center_size(pos2(cw.trkmat + 115.0, cy), vec2(14.0, 14.0));
+        let luma_resp = ui.interact(luma_r, egui::Id::unique(("trk-luma", layer.id.0)), Sense::click());
+        lp.rect_filled(luma_r, 1.5, if luma_resp.hovered() { t.hover } else { t.field_bg });
+        if is_luma {
+            icons::paint(&lp, luma_r.shrink(1.0), Icon::Sun, t.icon);
+        } else {
+            paint_alpha_matte_glyph(&lp, luma_r.shrink(1.5), t.icon, t.panel_bg);
+        }
+        widgets::focus_outline(ui, &luma_resp, &t);
+        let luma_tip = crate::i18n::tr(if is_luma { "Luma Matte (click for Alpha Matte)" } else { "Alpha Matte (click for Luma Matte)" });
+        crate::a11y::toggle_button(&luma_resp, luma_tip, is_luma);
+        if luma_resp.hovered() {
+            luma_resp.clone().on_hover_text(luma_tip);
+        }
+        app.auto.add(&format!("timeline.layer.{}.trackMatteLuma", layer.id.0), luma_r, "Toggle Luma Matte");
+        if luma_resp.clicked() {
+            actions
+                .push(("layer.trackMatte".into(), json!({"layers": video_targets(&comp, layer.id, selected), "op": kind_name(matte_toggle_luma(matte.kind))})));
+        }
+
+        let inv_r = Rect::from_center_size(pos2(cw.trkmat + 133.0, cy), vec2(14.0, 14.0));
+        let inv_resp = ui.interact(inv_r, egui::Id::unique(("trk-inv", layer.id.0)), Sense::click());
+        lp.rect_filled(inv_r, 1.5, if inv_resp.hovered() { t.hover } else { t.field_bg });
+        if is_inv {
+            paint_invert_matte_glyph(&lp, inv_r.shrink(1.5), t.icon);
+        }
+        widgets::focus_outline(ui, &inv_resp, &t);
+        let inv_tip = crate::i18n::tr(if is_inv { "Inverted Matte (click to disable)" } else { "Invert Matte" });
+        crate::a11y::toggle_button(&inv_resp, inv_tip, is_inv);
+        if inv_resp.hovered() {
+            inv_resp.clone().on_hover_text(inv_tip);
+        }
+        app.auto.add(&format!("timeline.layer.{}.trackMatteInvert", layer.id.0), inv_r, "Invert Track Matte");
+        if inv_resp.clicked() {
+            actions.push((
+                "layer.trackMatte".into(),
+                json!({"layers": video_targets(&comp, layer.id, selected), "op": kind_name(matte_toggle_invert(matte.kind))}),
+            ));
+        }
     }
 }
 
@@ -5862,12 +5904,40 @@ fn track_matte_pick(layers: &[u64], candidates: &[LayerId], i: usize, choice: &s
     Some(("layer.trackMatte".into(), json!({"layers": layers, "op": kind_name(k)})))
 }
 
+fn paint_alpha_matte_glyph(p: &egui::Painter, r: Rect, fg: Color32, hole: Color32) {
+    p.rect_filled(r, 1.0, fg);
+    p.circle_filled(r.center(), r.width() * 0.28, hole);
+}
+
+fn paint_invert_matte_glyph(p: &egui::Painter, r: Rect, fg: Color32) {
+    p.rect_stroke(r, 0.5, Stroke::new(1.1, fg), egui::StrokeKind::Inside);
+    p.add(egui::Shape::convex_polygon(vec![r.left_top(), r.right_top(), r.left_bottom()], fg, Stroke::NONE));
+}
+
 fn kind_name(k: MatteKind) -> &'static str {
     match k {
         MatteKind::Alpha => "alpha",
         MatteKind::AlphaInverted => "alphaInverted",
         MatteKind::Luma => "luma",
         MatteKind::LumaInverted => "lumaInverted",
+    }
+}
+
+fn matte_toggle_luma(k: MatteKind) -> MatteKind {
+    match k {
+        MatteKind::Alpha => MatteKind::Luma,
+        MatteKind::AlphaInverted => MatteKind::LumaInverted,
+        MatteKind::Luma => MatteKind::Alpha,
+        MatteKind::LumaInverted => MatteKind::AlphaInverted,
+    }
+}
+
+fn matte_toggle_invert(k: MatteKind) -> MatteKind {
+    match k {
+        MatteKind::Alpha => MatteKind::AlphaInverted,
+        MatteKind::AlphaInverted => MatteKind::Alpha,
+        MatteKind::Luma => MatteKind::LumaInverted,
+        MatteKind::LumaInverted => MatteKind::Luma,
     }
 }
 
