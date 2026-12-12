@@ -1050,7 +1050,10 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
             }
             None
         };
-        let mut container_color = video.and_then(|v| v.color.as_ref()).map(color_from_isobmff);
+        // The configuration of the track decoded, never of another the file lists: a fragmented
+        // movie can declare video tracks whose samples never come.
+        let dolby_vision = video.and_then(|v| v.dolby_vision.as_ref()).map(isobmff::DolbyVisionConfig::summary);
+        let mut container_color = video.and_then(|v| v.color.as_ref()).map(color_from_isobmff).or_else(|| base_layer_color(dolby_vision?));
         // As in FilmCraft's reader, which plays the APV files this route does not take: a stream
         // that says full range beats a `colr` box that says limited.
         if let Some(isobmff::CodecConfig::Apv(cfg)) = entry.map(|e| &e.codec)
@@ -1060,10 +1063,7 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
         {
             color.range = Range::Full;
         }
-        // The configuration of the track decoded, never of another the file lists: a fragmented
-        // movie can declare video tracks whose samples never come.
-        let dolby_vision = video.and_then(|v| v.dolby_vision.as_ref()).map(isobmff::DolbyVisionConfig::summary);
-        let color = video_color(container_color, dolby_vision);
+        let color = container_color.unwrap_or(ColorInfo::REC709);
         let (mut width, mut height) =
             video.map(|v| (u32::from(v.width), u32::from(v.height))).filter(|&(w, h)| w > 0 && h > 0).unwrap_or((video_track.width, video_track.height));
         // Probe needs dimensions before decoding. Retain the original rational aperture separately
@@ -1193,8 +1193,8 @@ fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<SharedSource>
         if v_meta.is_some_and(|v| v.alpha_mode == 1) {
             return None;
         }
-        let container_color = v_meta.and_then(|v| v.color.as_ref()).map(color_from_matroska);
-        let color = video_color(container_color, video_track.dolby_vision);
+        let container_color = v_meta.and_then(|v| v.color.as_ref()).map(color_from_matroska).or_else(|| base_layer_color(video_track.dolby_vision?));
+        let color = container_color.unwrap_or(ColorInfo::REC709);
         let (mut width, mut height) = v_meta.map_or((0, 0), |v| (v.pixel_width, v.pixel_height));
         let mut par = matroska_par(v_meta, width, height);
         let rotation = v_meta.and_then(|v| v.display_rotation()).unwrap_or(0) % 4;
@@ -3037,18 +3037,18 @@ fn color_from_isobmff(c: &isobmff::ColorInfo) -> ColorInfo {
     }
 }
 
-/// The colour a video stream is read as: the container's, when it states one; otherwise what a
-/// Dolby Vision record says of its base layer — a record naming an HLG base layer describes the
-/// very stream EffectCraft shows, so such a movie is HLG with no tag of its own — and otherwise
-/// the Rec. 709 a silent container has always been read as.
-fn video_color(container: Option<ColorInfo>, dolby_vision: Option<DolbyVisionSummary>) -> ColorInfo {
-    match container {
-        Some(color) => color,
-        None if dolby_vision.is_some_and(|dv| dv.base_layer() == BaseLayer::Hlg) => {
-            ColorInfo { matrix: Matrix::Bt2020Ncl, transfer: Transfer::Hlg, primaries: Primaries::Bt2020, range: Range::Limited }
-        }
-        None => ColorInfo::REC709,
-    }
+/// The colour a Dolby Vision record gives a stream whose container tags none. The record names the
+/// base layer, which is the stream EffectCraft shows, so an HDR one is no more Rec. 709 than a tagged
+/// one is. It stands where the container's tag would, for the import and the decoded frames alike;
+/// what the stream itself states still wins over both. `None` leaves the Rec. 709 an untagged movie
+/// is read as.
+fn base_layer_color(dolby_vision: DolbyVisionSummary) -> Option<ColorInfo> {
+    let transfer = match dolby_vision.base_layer() {
+        BaseLayer::Hlg => Transfer::Hlg,
+        BaseLayer::Hdr10 | BaseLayer::UltraHdBlurayHdr => Transfer::Pq,
+        _ => return None,
+    };
+    Some(ColorInfo { matrix: Matrix::Bt2020Ncl, transfer, primaries: Primaries::Bt2020, range: Range::Limited })
 }
 
 fn color_from_matroska(c: &matroska::Color) -> ColorInfo {
@@ -3969,6 +3969,65 @@ mod tests {
         assert_eq!(c.transfer, Transfer::Pq);
         assert_eq!(c.matrix, Matrix::Bt2020Ncl);
         assert_eq!(c.range, Range::Limited);
+    }
+
+    /// A movie whose container tags no colour takes it from its Dolby Vision record, which names the
+    /// base layer shown, and its decoded frames are read as that colour too, not only its import.
+    /// A colour the stream states still wins in the frames, and an SDR base layer stays Rec. 709.
+    #[test]
+    fn an_untagged_dolby_vision_movie_takes_its_base_layers_colour() {
+        use craft_video::hevc::{Encoder, EncoderConfig, Frame, Profile};
+        use isobmff::{Brand, DolbyVisionConfig, HevcConfig, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+        use matroska::{BlockAdditionMapping, MkvWriter, MuxOptions, TrackKind, TrackSpec};
+
+        const W: usize = 64;
+        const H: usize = 48;
+        // H.273's code for a property the stream does not state.
+        const UNSPECIFIED: u8 = 2;
+        let stream = |transfer: u8| {
+            let mut config = EncoderConfig::new(W as u32, H as u32, 25, 1);
+            config.profile = Profile::Main10;
+            (config.colour_primaries, config.transfer_characteristics, config.matrix_coeffs) =
+                if transfer == UNSPECIFIED { (UNSPECIFIED, UNSPECIFIED, UNSPECIFIED) } else { (9, transfer, 9) };
+            let mut encoder = Encoder::new(config).expect("encoder");
+            let (y, uv) = (vec![400u16; W * H], vec![512u16; W * H / 4]);
+            let packet = encoder.encode(&Frame { y: &y, u: &uv, v: &uv, y_stride: W, uv_stride: W / 2 }).expect("frame");
+            (encoder.hvcc(), packet.data)
+        };
+        let mp4 = |(hvcc, data): &(Vec<u8>, Vec<u8>), record: DolbyVisionConfig| -> Arc<[u8]> {
+            let mut entry = SampleEntry::hevc(HevcConfig::parse(hvcc).expect("hvcC"), W as u16, H as u16);
+            let video = entry.video.as_mut().expect("a picture entry");
+            (video.color, video.dolby_vision) = (None, Some(record));
+            let mut writer = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)).expect("writer");
+            let track = writer.add_track(TrackConfig::new(entry, 25)).expect("track");
+            writer.write_sample(track, WriteSample { data, duration: 1, composition_offset: 0, is_sync: true }).expect("sample");
+            writer.finish().expect("finish").into_inner().into()
+        };
+        let mkv = |(hvcc, data): &(Vec<u8>, Vec<u8>), record: DolbyVisionConfig| -> Arc<[u8]> {
+            let mut video = TrackSpec::new(TrackKind::Video, "V_MPEGH/ISO/HEVC");
+            video.codec_private = hvcc.clone();
+            video.video_size = Some((W as u32, H as u32));
+            video.default_duration_ns = Some(40_000_000);
+            video.block_addition_mappings = vec![BlockAdditionMapping::dolby_vision(&record)];
+            let mut writer = MkvWriter::new(std::io::Cursor::new(Vec::new()), vec![video], MuxOptions::default()).expect("writer");
+            writer.write_frame(0, 0, true, data, None).expect("frame");
+            writer.finish().expect("finish").into_inner().into()
+        };
+        let hdr = |transfer| ColorInfo { matrix: Matrix::Bt2020Ncl, transfer, primaries: Primaries::Bt2020, range: Range::Limited };
+        // Each base layer compatibility ID, and the colour its movie is read as.
+        for (compatibility, color) in [(4, hdr(Transfer::Hlg)), (1, hdr(Transfer::Pq)), (6, hdr(Transfer::Pq)), (2, ColorInfo::REC709)] {
+            let record = || DolbyVisionConfig::new(8, 4, true, false, true, compatibility).expect("fits");
+            // The stream states nothing, or a transfer that none of the records names.
+            for (stated, in_frames) in [(UNSPECIFIED, color), (14, hdr(Transfer::from_code(14).expect("BT.2020 10-bit")))] {
+                let stream = stream(stated);
+                for (name, bytes) in [("untagged.mp4", mp4(&stream, record())), ("untagged.mkv", mkv(&stream, record()))] {
+                    let source = open_bytes(name, bytes).expect("shared route").expect("opens");
+                    let what = format!("{name}, compatibility ID {compatibility}, stream transfer {stated}");
+                    assert_eq!(source.info().video.as_ref().expect("a picture").color, color, "{what}");
+                    assert_eq!(source.video_frame(FrameRequest::full(Tick::ZERO)).expect("frame").color, in_frames, "{what}");
+                }
+            }
+        }
     }
 
     #[test]
