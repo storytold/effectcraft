@@ -111,6 +111,33 @@ keys. Agents use a panel like a user: `scriptui.list`, `scriptui.get` (its contr
 (`crates/engine/scripts/ScriptUI Panels/`) and the Ease Presets extension below are longer
 examples.
 
+### ScriptUI image lifetime and limits
+
+The egui frontend keeps one mutable texture per visible widget image and per `drawImage`
+operation position in a widget's `onDraw` list. Unchanged image references reuse their decoded
+texture; replacing one updates only that owner, even when another widget still displays the
+same original image. File references keep their existing snapshot behaviour: unchanged paths
+are not reread on every repaint. Unreadable files and invalid images also keep a per-owner
+failure snapshot until the reference changes or the owner is released; they retain no texture.
+Hidden controls/tabs/docks, removed draw operations and closed windows release their frontend
+image references at the end of the next UI pass **in that viewport**; showing them again loads
+their current image. A live native viewport receiving no UI passes keeps its bounded snapshots.
+Closed native viewports are swept by root input, with one root-pass grace for children painted
+after that input snapshot was taken. Engine/script-owned image data is not affected.
+
+Across ScriptUI owners in one egui context, retained images (including failure snapshots) are
+limited to 512 slots, 32 MiB of source-reference strings and 128 MiB of RGBA texture pixels.
+Each source reference and each encoded image is limited to 16 MiB. Header dimensions and the
+aggregate pixel allowance are checked **before decoding or uploading**; the existing 4096-pixel
+per-side decoder limit and its allocation limit are unchanged. File bytes are obtained through
+the existing file service and size-checked before decoding. These are frontend retention/admission
+limits, not a total process-memory limit (decoder scratch space, pending renderer uploads and
+script data are separate).
+An unreadable, invalid or over-budget image uses the existing placeholder rather than evicting
+another visible owner's image. A failed replacement releases the superseded texture, and an
+image refused for lack of room can load on a later repaint after other owners are released.
+Oversized inputs and aggregate-budget rejections are not retained as failure snapshots.
+
 ## Bundled extensions
 
 Optional tools that ship with EffectCraft but are not part of its core: they are scripts on the
