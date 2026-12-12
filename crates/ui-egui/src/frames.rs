@@ -297,6 +297,7 @@ impl DiskSince {
 }
 
 struct Cache {
+    series: craft_preview_policy::snapshot::Snapshot<FrameKey, i64>,
     map: HashMap<FrameKey, Cached>,
     order: VecDeque<FrameKey>,
     bytes: usize,
@@ -337,6 +338,7 @@ impl Cache {
         if let Some(old) = self.map.insert(k, Cached { img, files, since, used, cost_us }) {
             self.forget(&old.img);
         } else {
+            self.series.clear();
             self.order.push_back(k);
         }
         self.bytes += sz;
@@ -421,6 +423,7 @@ impl Cache {
     /// Removes the entry for `k` and releases its image.
     fn remove(&mut self, k: &FrameKey) {
         if let Some(i) = self.map.remove(k) {
+            self.series.clear();
             self.forget(&i.img);
         }
     }
@@ -451,6 +454,7 @@ impl Cache {
             if !self.map.contains_key(&moved)
                 && let Some(img) = self.map.remove(k)
             {
+                self.series.clear();
                 self.map.insert(moved, img);
                 *k = moved;
             }
@@ -512,11 +516,8 @@ pub struct RenderSource {
     pub layer_cache: Arc<LayerCache>,
     /// GPU compositor on the viewer's device (Mercury GPU Acceleration), if available.
     pub gpu: Option<Gpu>,
-    /// Keep GPU frames on the GPU for the viewer (native egui-wgpu textures). Off on the
-    /// desktop: Show Channel / exposure / region-of-interest drawing read the CPU frame texture,
-    /// so GPU frames are read back (the compositing still runs on the GPU). On in the browser
-    /// while the viewer draws plainly, because there frames can't be read back synchronously
-    /// (`EffectcraftApp::gpu_display`).
+    /// Keep eligible viewer frames in native egui-wgpu textures. Such frames
+    /// count against the GPU budget and are not written to the disk cache.
     pub gpu_display: bool,
     /// The persistent disk cache, when enabled.
     pub disk: Option<Arc<DiskCache>>,
@@ -851,6 +852,7 @@ impl Frames {
         #[cfg(target_arch = "wasm32")]
         let queue = Queue::default();
         let cache = Arc::new(Mutex::new(Cache {
+            series: Default::default(),
             map: HashMap::new(),
             order: VecDeque::new(),
             bytes: 0,
@@ -1262,10 +1264,18 @@ impl Frames {
     /// Cached frame numbers of the series of `base` (its comp content, scale, view and render
     /// options) — for the cache bar.
     pub fn cached_frames(&self, base: &FrameKey) -> Vec<i64> {
-        let Ok(c) = self.cache.lock() else { return vec![] };
-        let mut v: Vec<i64> = c.map.keys().filter(|k| k.same_series(base)).map(|k| k.frame).collect();
-        v.sort_unstable();
-        v
+        self.cached_snapshot(base).to_vec()
+    }
+
+    /// Timeline and prefetch share one sorted snapshot until cache membership changes.
+    pub(crate) fn cached_snapshot(&self, base: &FrameKey) -> Arc<[i64]> {
+        let Ok(mut cache) = self.cache.lock() else { return Arc::default() };
+        let Cache { map, series, .. } = &mut *cache;
+        series.read(FrameKey { frame: 0, ..*base }, || {
+            let mut frames: Vec<_> = map.keys().filter(|k| k.same_series(base)).map(|k| k.frame).collect();
+            frames.sort_unstable();
+            frames
+        })
     }
 
     /// Frames of the series of `base` in the disk cache but not in RAM — the blue cache bar.
@@ -1302,9 +1312,17 @@ impl Frames {
         };
         #[cfg(target_arch = "wasm32")]
         let content = content_key(&self.content_keys, &src.project, base.revision, base.comp);
-        let ram: HashSet<i64> = self.cached_frames(base).into_iter().collect();
+        let ram = self.cached_snapshot(base);
+        let mut at = ram.partition_point(|&frame| frame < start);
         let oh = opts_hash(opts);
-        (start..end).filter(|f| !ram.contains(f)).filter(|f| contains(disk_cache::frame_key(content, *f, base.scale, base.view ^ oh))).collect()
+        (start..end)
+            .filter(|f| {
+                let in_ram = ram.get(at) == Some(f);
+                at += usize::from(in_ram);
+                !in_ram
+            })
+            .filter(|f| contains(disk_cache::frame_key(content, *f, base.scale, base.view ^ oh)))
+            .collect()
     }
 
     /// Write the RAM frames of `base`'s series that the disk cache lacks: frames an edit kept
@@ -1491,7 +1509,7 @@ impl Frames {
                 log::error!("could not compute a preview disk-cache key; the cache indicator will retry");
             }
             if let Some(ctx) = &ctx {
-                ctx.request_repaint();
+                ctx.request_repaint_after(craft_preview_policy::BACKGROUND_REPAINT);
             }
         };
         match &self.pool {
@@ -1513,12 +1531,28 @@ impl Frames {
         self.cache.lock().map(|c| c.budget).unwrap_or(0)
     }
 
+    /// Native frames are evicted at either limit. The GPU limit can shrink
+    /// after a failed allocation, even while a cache-first preview is running.
+    pub(crate) fn preview_budget(&self, native: bool) -> usize {
+        self.cache.lock().map(|c| if native { c.budget.min(c.gpu_budget) } else { c.budget }).unwrap_or(0)
+    }
+
+    /// The prefetch range starts at offset zero (the current frame). A reserve
+    /// for speculative work must never exclude offset one during playback when
+    /// the hard limits can hold both frames. Paused and idle windows stay small.
+    pub(crate) fn prefetch_window(&self, native: bool, frame_bytes: f64, playing: bool) -> i64 {
+        let capacity = self.preview_budget(native) as f64 / frame_bytes.max(1.0);
+        let normal = ((capacity * 0.9) as i64 - 1).max(0);
+        if playing && capacity >= 2.0 { normal.max(2) } else { normal }
+    }
+
     /// Drops every cached frame and purges the remote server, if there is one.
     pub fn clear(&self) {
         if let Some(r) = &self.remote {
             r.purge();
         }
         if let Ok(mut c) = self.cache.lock() {
+            c.series.clear();
             c.map.clear();
             c.order.clear();
             c.bytes = 0;
@@ -2029,7 +2063,8 @@ impl Worker {
             && put_disk_frame(dc, *k, &ci, &files, self.virtual_id.as_deref(), *since)
             && let Some(ctx) = &self.ctx
         {
-            ctx.request_repaint();
+            // The frame itself was already presented to the UI by finish().
+            ctx.request_repaint_after(craft_preview_policy::BACKGROUND_REPAINT);
         }
         true
     }

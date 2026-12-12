@@ -98,6 +98,19 @@ impl EffectcraftApp {
         // play back, and frames cached by a preview stay on screen when it stops.
         let res = self.viewer_res();
         let full = res.scale(zoom, ppp);
+        let viewer = &self.ui.viewer;
+        let editing = viewer.interacting || viewer.property_interacting;
+        if res.is_auto() && self.session.active_comp_id().is_some_and(|comp| self.cpu_preview(comp, full)) {
+            if viewer.cpu_preview == craft_preview_policy::Mode::Accuracy {
+                return full;
+            }
+            // The existing Fast Previews switch controls adaptive drags, including Off.
+            let (_, factor) = self.session.state.viewer.fast_previews.render(editing);
+            let limit = viewer.cpu_preview.scale_limit(true, editing || self.playback.playing, editing && factor < 1.0);
+            if limit < 1.0 {
+                return full.min((full * limit).max(self.session.prefs.adaptive_limit()));
+            }
+        }
         // A preview that couldn't keep up stepped down (`step_down`).
         if self.playback.playing
             && res.is_auto()
@@ -121,6 +134,10 @@ impl EffectcraftApp {
     /// The key of frame 0 of `comp`'s viewer frames at `scale` (the content, view and render
     /// options are the same for every frame: loops compute this once).
     pub fn frame_series(&self, comp: ItemId, scale: f64) -> FrameKey {
+        self.series_with_opts(comp, scale, &self.frame_opts(comp, scale))
+    }
+
+    fn series_with_opts(&self, comp: ItemId, scale: f64, opts: &RenderOpts) -> FrameKey {
         FrameKey {
             revision: self.session.revision,
             content: self.frames.content_of(&self.session.project, self.session.revision, comp),
@@ -128,7 +145,12 @@ impl EffectcraftApp {
             frame: 0,
             scale: (scale * 1000.0).round() as u32,
             view: self.view_hash(comp),
-            opts: frames::opts_hash(&self.frame_opts(comp, scale)) ^ self.roto_model_stamp() ^ self.lut_stamp() ^ self.purge_stamp(),
+            // Native textures cannot satisfy a later CPU-only request.
+            opts: frames::opts_hash(opts)
+                ^ self.roto_model_stamp()
+                ^ self.lut_stamp()
+                ^ self.purge_stamp()
+                ^ (u64::from(cfg!(not(target_arch = "wasm32")) && self.gpu_display()) << 63),
         }
     }
 
@@ -220,16 +242,28 @@ impl EffectcraftApp {
 
     /// Render options of viewer frames of `comp` at `scale`.
     pub fn frame_opts(&self, comp: ItemId, scale: f64) -> RenderOpts {
+        let base = self.viewer_base_scale.filter(|(id, _)| *id == comp).map_or(scale, |(_, s)| s);
         let (draft, _) = self.session.state.viewer.fast_previews.render(self.ui.viewer.interacting || self.ui.viewer.property_interacting);
         let roi = self.viewer_region(comp);
         RenderOpts {
             scale,
             motion_blur: true,
             guides: true,
-            draft: self.ui.viewer.fast_preview || draft,
+            draft: self.ui.viewer.fast_preview
+                || draft
+                || (self.ui.viewer.cpu_preview == craft_preview_policy::Mode::Performance
+                    && (self.cpu_preview(comp, scale) || (base != scale && self.cpu_preview(comp, base)))
+                    && (self.playback.playing || self.ui.viewer.interacting || self.ui.viewer.property_interacting)),
             view: self.session.view_camera(comp),
             roi,
-            backend: effectcraft_engine::render::Backend::Auto,
+            // The desktop opt-in requests a resident chain. Auto benchmarks
+            // individual frames with a blocking GPU wait and may switch to CPU.
+            // The worker still retries in software if the GPU rejects a frame.
+            backend: if cfg!(not(target_arch = "wasm32")) && self.gpu_display() {
+                effectcraft_engine::render::Backend::Gpu
+            } else {
+                effectcraft_engine::render::Backend::Auto
+            },
             nested_switches: self.session.prefs.general.switches_affect_nested_comps,
             draft_shadows: self.session.prefs.three_d.realtime_shadows,
             // 32 bpc: half-float frames without the HDR step; the display pass applies it after
@@ -247,9 +281,11 @@ impl EffectcraftApp {
         request: fn(&frames::Frames, &frames::RenderSource, FrameKey, ItemId, Tick, RenderOpts),
     ) {
         let Some(c) = self.session.project.comp(comp) else { return };
-        let key = self.frame_key(comp, frame, scale);
         let t = c.frame_rate.tick_of(frame);
         let opts = self.frame_opts(comp, scale);
+        // A worker can finish an Auto measurement between calls. Hash the exact
+        // options queued below instead of independently querying the picker twice.
+        let key = FrameKey { frame, ..self.series_with_opts(comp, scale, &opts) };
         request(&self.frames, &self.render_source(), key, comp, t, opts);
     }
 }

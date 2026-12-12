@@ -403,6 +403,16 @@ fn focus(ctx: &egui::Context) -> Outcome {
 /// layout fields ([`set_ui_layout`]). An unknown tool, workspace or theme name, or an invalid
 /// viewer value, replies with an error after the earlier fields were already applied.
 fn set_ui(app: &mut EffectcraftApp, ctx: &egui::Context, p: &Value) -> Outcome {
+    if let Some(name) = p.get("cpuPreview").and_then(Value::as_str) {
+        let Some(mode) = craft_preview_policy::Mode::ALL.into_iter().find(|mode| mode.label().eq_ignore_ascii_case(name)) else {
+            return err(format!("unknown CPU preview mode `{name}`"));
+        };
+        app.ui.viewer.cpu_preview = mode;
+        app.playback.adaptive = None;
+    }
+    if let Some(direct) = p.get("directGpu").and_then(Value::as_bool) {
+        app.ui.viewer.direct_gpu = direct;
+    }
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     if let Some(t) = s("tool") {
         match Tool::from_name(t) {
@@ -926,6 +936,14 @@ pub fn inspect(app: &EffectcraftApp, ctx: &egui::Context) -> Value {
         let automation_id = automation.map(|e| e.id.as_str());
         json!({"id": format!("{:016x}", id.value()), "rect": rect, "automationId": automation_id, "registryCandidates": candidates})
     });
+    let transfers = app.gpu.as_ref().map(|gpu| {
+        let counts = gpu.context().transfer_stats();
+        json!({
+            "uploads": counts.uploads, "uploadedBytes": counts.upload_bytes,
+            "readbacks": counts.readbacks, "readbackBytes": counts.readback_bytes,
+            "retainedPoolBytes": gpu.context().pool_retained_bytes(),
+        })
+    });
     let mut ui = json!(app.ui);
     // The viewer's Resolution is the active comp's (kept in the project).
     if let Some(v) = ui.get_mut("viewer").and_then(Value::as_object_mut) {
@@ -935,6 +953,8 @@ pub fn inspect(app: &EffectcraftApp, ctx: &egui::Context) -> Value {
         "window": [size.x, size.y],
         "pixelsPerPoint": ctx.pixels_per_point(),
         "fps": app.fps,
+        "frameNumber": ctx.cumulative_frame_nr(),
+        "passNumber": ctx.cumulative_pass_nr(),
         "ui": ui,
         "playing": app.playback.playing,
         "time": app.session.time().seconds(),
@@ -949,6 +969,10 @@ pub fn inspect(app: &EffectcraftApp, ctx: &egui::Context) -> Value {
         "workspaceStorageError": app.workspace_store.error,
         "dialog": app.dialog.map(|d| format!("{d:?}")),
         "renderMs": app.frames.last_ms.lock().map(|v| *v).unwrap_or(0.0),
+        "gpuPreview": {
+            "adapter": app.gpu_adapter(), "note": app.session.accel_note,
+            "eligible": app.gpu_display(), "resident": app.viewer_on_gpu(), "transfers": transfers
+        },
     })
 }
 

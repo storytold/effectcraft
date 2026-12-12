@@ -2923,7 +2923,15 @@ fn cache_bars(app: &mut EffectcraftApp, g: &Tl) {
     let p = g.p.clone();
     // Cache bar (green: cached frames of what the viewer shows: its resolution, view and options).
     let series = app.shown_series(cid);
-    let cached = app.frames.cached_frames(&series);
+    let clip = wa_row.intersect(p.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let cached = app.frames.cached_snapshot(&series);
+    // Keep partial frames at both ends, including compositions beyond the disk index limit.
+    let first = (tm.t(clip.min.x) / fd).floor() as i64;
+    let end = (tm.t(clip.max.x) / fd).ceil() as i64;
+    let cached = &cached[cached.partition_point(|&f| f < first)..cached.partition_point(|&f| f < end.max(first))];
     let cy0 = wa_row.max.y - 4.0;
     let mut run: Option<(i64, i64)> = None;
     let draw_run = |a: i64, b: i64| {
@@ -2931,7 +2939,7 @@ fn cache_bars(app: &mut EffectcraftApp, g: &Tl) {
         let x1 = tm.x((b + 1) as f64 * fd);
         p.rect_filled(Rect::from_min_max(pos2(x0, cy0), pos2(x1, cy0 + 2.5)), 0.0, t.cache_green);
     };
-    for f in cached {
+    for &f in cached {
         run = match run {
             Some((a, b)) if f == b + 1 => Some((a, f)),
             Some((a, b)) => {
@@ -2948,7 +2956,6 @@ fn cache_bars(app: &mut EffectcraftApp, g: &Tl) {
     if app.session.disk_cache.is_some() || app.frames.remote_disk() {
         let frames = comp.frame_rate.frame_at(comp.duration);
         let opts = app.frame_opts(cid, series.scale as f64 / 1000.0);
-        let clip = wa_row.intersect(p.clip_rect());
         let range = disk_bar_range(&tm, clip, fd, frames);
         let disk = app.frames.disk_frames(&app.render_source(), &series, range, &opts);
         let blue_painter = p.with_clip_rect(clip);

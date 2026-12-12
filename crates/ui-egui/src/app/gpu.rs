@@ -20,17 +20,36 @@ impl EffectcraftApp {
         }
     }
 
-    /// Keep GPU-composited viewer frames on the GPU (drawn from their texture). The browser can't
-    /// read frames back (its thread can't wait for the GPU), so there the viewer shows GPU frames
-    /// directly whenever it draws them plainly (RGB, no exposure, no region of interest); the
-    /// desktop reads them back (see [`frames::RenderSource::gpu_display`]).
-    fn gpu_display(&self) -> bool {
+    pub(crate) fn cpu_preview(&self, comp: effectcraft_engine::project::ItemId, scale: f64) -> bool {
+        use effectcraft_engine::render::{Accelerator, AutoKey};
+        let Some(gpu) = &self.gpu else { return true };
+        if !self.session.project.settings.gpu_acceleration {
+            return true;
+        }
+        if self.gpu_display() || self.viewer_region(comp).is_some() {
+            return false;
+        }
+        gpu.auto_pick().is_some_and(|pick| pick.prefers_cpu(AutoKey::new(comp, scale, false)))
+    }
+
+    /// The native fast path shares the window device. Preserve the normal
+    /// CPU-backed path for float readouts, display transforms and crops.
+    pub(crate) fn gpu_display(&self) -> bool {
         let v = &self.session.state.viewer;
-        cfg!(target_arch = "wasm32")
-            && v.channel == effectcraft_engine::viewer::Channel::Rgb
+        let plain = v.channel == effectcraft_engine::viewer::Channel::Rgb
             && v.exposure == 0.0
             && self.session.state.region_of_interest.is_none()
-            && self.ui.viewer.extended.is_none()
+            && self.ui.viewer.extended.is_none();
+        if cfg!(target_arch = "wasm32") {
+            return plain;
+        }
+        plain
+            && self.ui.viewer.direct_gpu
+            && self.gpu.is_some()
+            && self.session.project.settings.gpu_acceleration
+            && self.wgpu.is_some()
+            && self.session.project.settings.bit_depth.levels() == Some(255.0)
+            && effectcraft_engine::viewer::DisplayColor::of(&self.session).is_none()
     }
 
     /// The UI draws its panels and handles input such as dropped files. Until the fonts are
@@ -70,6 +89,7 @@ impl EffectcraftApp {
         self.session.accel_note = Some(format!("GPU preview retired: {}", failure.reason));
         self.session.layer_cache.clear();
         self.gpu = None;
+        crate::prefs_live::release_native_video(self);
         if let Some(rs) = &self.wgpu {
             let mut renderer = rs.renderer.write();
             if let Some((id, _, _)) = &self.viewer_native {

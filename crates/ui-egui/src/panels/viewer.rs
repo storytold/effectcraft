@@ -394,6 +394,7 @@ fn phase_frame(app: &mut EffectcraftApp, v: &mut Vw<'_>) {
     let painter = v.painter.clone();
     let comp = v.comp;
     // Frame.
+    app.viewer_base_scale = Some((cid, app.viewer_res().scale(zoom, ppp)));
     let scale = app.viewer_scale(zoom, ppp);
     if !app.playback.playing {
         // Queue the frame on screen before any prefetch.
