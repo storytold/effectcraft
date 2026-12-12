@@ -20,17 +20,27 @@ impl EffectcraftApp {
         }
     }
 
-    /// Keep GPU-composited viewer frames on the GPU (drawn from their texture). The browser can't
-    /// read frames back (its thread can't wait for the GPU), so there the viewer shows GPU frames
-    /// directly whenever it draws them plainly (RGB, no exposure, no region of interest); the
-    /// desktop reads them back (see [`frames::RenderSource::gpu_display`]).
-    fn gpu_display(&self) -> bool {
+    pub(crate) fn cpu_preview(&self) -> bool {
+        self.gpu.is_none() || !self.session.project.settings.gpu_acceleration
+    }
+
+    /// The native fast path shares the window device. Preserve the normal
+    /// CPU-backed path for float readouts, display transforms and crops.
+    pub(crate) fn gpu_display(&self) -> bool {
         let v = &self.session.state.viewer;
-        cfg!(target_arch = "wasm32")
-            && v.channel == effectcraft_engine::viewer::Channel::Rgb
+        let plain = v.channel == effectcraft_engine::viewer::Channel::Rgb
             && v.exposure == 0.0
             && self.session.state.region_of_interest.is_none()
-            && self.ui.viewer.extended.is_none()
+            && self.ui.viewer.extended.is_none();
+        if cfg!(target_arch = "wasm32") {
+            return plain;
+        }
+        plain
+            && self.ui.viewer.direct_gpu
+            && !self.cpu_preview()
+            && self.wgpu.is_some()
+            && self.session.project.settings.bit_depth.levels() == Some(255.0)
+            && effectcraft_engine::viewer::DisplayColor::of(&self.session).is_none()
     }
 
     /// The UI draws its panels and handles input such as dropped files. Until the fonts are

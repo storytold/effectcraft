@@ -3694,3 +3694,19 @@ fn an_effect_found_by_a_short_route_is_not_hidden_by_a_deep_one() {
     nest(&mut s, root, fx);
     assert!(comp_has_effects(&s.project, root));
 }
+
+#[test]
+fn timeline_snapshot_tracks_series_and_eviction() {
+    let frames = Frames::default();
+    let a = key(1, 0, 0);
+    insert(&frames, a);
+    let first = frames.cached_snapshot(&a);
+    assert!(std::sync::Arc::ptr_eq(&first, &frames.cached_snapshot(&key(1, 3, 0))));
+    insert(&frames, key(1, 2, 0));
+    assert_eq!(&*first, &[0]);
+    assert_eq!(&*frames.cached_snapshot(&a), &[0, 2]);
+    assert!(frames.cached_snapshot(&FrameKey { scale: a.scale + 1, ..a }).is_empty());
+    assert_eq!(frames.cached_snapshot(&a).len(), 2);
+    frames.set_budget(16);
+    assert!(frames.cached_snapshot(&a).len() < 2);
+}

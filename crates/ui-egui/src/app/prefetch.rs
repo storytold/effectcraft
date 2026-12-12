@@ -237,7 +237,7 @@ impl EffectcraftApp {
                 Some(if f > wb { wa + (f - wb - 1).rem_euclid((wb - wa + 1).max(1)) } else { f })
             }
         };
-        let cached = self.frames.cached_frames(&series);
+        let cached = self.frames.cached_snapshot(&series);
         let uncached = |f: i64| cached.binary_search(&f).is_err();
         let first = match plan.filter(|_| self.playback.playing) {
             Some(p) => (0..fit_ahead.min((p.end - p.start) / p.step.max(1) + 1))
@@ -421,7 +421,7 @@ impl EffectcraftApp {
     /// (a picture off the plan's frame step) or never reach (a sound behind the picture).
     fn latest_cached_before(&self, pass: &PlaybackPass<'_>, target: i64) -> Option<i64> {
         let PlaybackPass { plan, series, cur, window, looping, .. } = *pass;
-        let cached = self.frames.cached_frames(&series);
+        let cached = self.frames.cached_snapshot(&series);
         let mut best = None;
         for k in 1..=(window.last - window.first + 1).max(1) {
             let Some(f) = plan.map_or(Some(cur + k), |p| p.frame_after(cur, k)) else { break };
@@ -551,7 +551,7 @@ impl EffectcraftApp {
     /// near the end of a preview that doesn't loop: its cached tail is a full lead). See
     /// [`lead_of`].
     fn cached_lead(&self, pass: &PlaybackPass<'_>, max: i64) -> (i64, i64) {
-        lead_of(|k| pass.frame_after(pass.cur, k), &self.frames.cached_frames(&pass.series), max)
+        lead_of(|k| pass.frame_after(pass.cur, k), &self.frames.cached_snapshot(&pass.series), max)
     }
 
     /// Settings ▸ Previews ▸ Lower Resolution When Playback Can't Keep Up: a preview at
@@ -566,7 +566,8 @@ impl EffectcraftApp {
         let since = pb.adaptive.map_or(pb.starting_since, |(_, t)| t);
         let step = pb.plan.map_or(1, |p| p.step).max(1) as f64;
         let lower = scale * 0.5;
-        if !self.session.prefs.previews.adaptive_playback
+        if (self.cpu_preview() && self.ui.viewer.cpu_preview != craft_preview_policy::Mode::Adaptive)
+            || !self.session.prefs.previews.adaptive_playback
             || pb.res.is_some()
             || !self.viewer_res().is_auto()
             || now - since < 2.0
@@ -655,7 +656,7 @@ impl EffectcraftApp {
     /// The frames of `plan` from `cur` to its end, or as many as fit in the RAM preview, are
     /// cached: sound can play from `cur` in real time.
     fn cached_ahead(&self, plan: &effectcraft_engine::preview::PreviewPlan, series: &FrameKey, cur: i64, fit: i64) -> bool {
-        let cached = self.frames.cached_frames(series);
+        let cached = self.frames.cached_snapshot(series);
         (0..fit).map_while(|k| plan.frame_after(cur, k)).take_while(|f| *f >= cur).all(|f| cached.binary_search(&f).is_ok())
     }
 

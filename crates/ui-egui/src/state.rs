@@ -306,6 +306,8 @@ pub struct ViewerState {
     pub channel: String,
     pub show_layer_controls: bool,
     pub fast_preview: bool,
+    pub cpu_preview: craft_preview_policy::Mode,
+    pub direct_gpu: bool,
     /// View ▸ Show Guides / Snap to Guides / Lock Guides / Snap to Grid.
     pub guides: bool,
     pub snap_guides: bool,
@@ -348,6 +350,8 @@ impl Default for ViewerState {
             channel: "RGB".into(),
             show_layer_controls: true,
             fast_preview: false,
+            cpu_preview: Default::default(),
+            direct_gpu: false,
             guides: true,
             snap_guides: false,
             lock_guides: false,

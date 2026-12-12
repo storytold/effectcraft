@@ -199,3 +199,17 @@ fn fast_previews_off_keeps_full_resolution() {
     assert!(!draft(&f.h));
     release(&mut f.h, from);
 }
+
+#[test]
+fn cpu_modes_only_lower_auto_while_moving() {
+    use craft_preview_policy::Mode;
+    let mut f = fixture("adaptive");
+    let app = f.h.state_mut();
+    app.ui.viewer.property_interacting = true;
+    app.ui.viewer.cpu_preview = Mode::Accuracy;
+    let full = app.viewer_scale(1.0, 1.0);
+    app.ui.viewer.cpu_preview = Mode::Performance;
+    assert!(app.viewer_scale(1.0, 1.0) < full);
+    app.ui.viewer.property_interacting = false;
+    assert_eq!(app.viewer_scale(1.0, 1.0), full);
+}

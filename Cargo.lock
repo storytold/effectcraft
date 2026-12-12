@@ -1740,6 +1740,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-preview-policy"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=4961fd3da583bd989c5408cbe76962698b401915#4961fd3da583bd989c5408cbe76962698b401915"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "craft-ps"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=842aedc3b7fdd1500d095ba4fd62a7b60e8b04da#842aedc3b7fdd1500d095ba4fd62a7b60e8b04da"
@@ -3062,6 +3070,7 @@ dependencies = [
  "craft-host",
  "craft-keymap",
  "craft-mime",
+ "craft-preview-policy",
  "craft-theme",
  "craft-ui",
  "craft-update",

@@ -237,7 +237,14 @@ fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let update = !app.playback.playing || v.output_during_playback;
     let key = app.viewer_shown.as_ref().map(|(_, k)| *k);
     let cur: Option<(FrameKey, egui::TextureHandle)> = ctx.data(|d| d.get_temp(tex_id));
+    // The native viewer texture already belongs to this egui renderer. It
+    // changes in place, so the freeze-on-play option still needs its own copy.
+    let native = app.viewer_native.as_ref().and_then(|(id, k, frame)| {
+        (v.output_during_playback && key == Some(*k) && app.viewer_shown == Some((Some(*id), *k)))
+            .then_some((*id, [frame.width as usize, frame.height as usize]))
+    });
     let tex = match (update, key, cur) {
+        _ if native.is_some() => None,
         (true, Some(k), Some((ck, t))) if ck == k => Some(t),
         (true, Some(k), prev) => match app.viewer_pixels() {
             Some(img) => {
@@ -270,11 +277,11 @@ fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
     ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("effectcraft-video-preview"), builder, |vctx, _| {
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(vctx, |ui| {
             let area = ui.max_rect();
-            if let Some(t) = &tex {
-                let [w, h] = t.size().map(|x| x.max(1) as f32);
+            if let Some((id, size)) = native.or_else(|| tex.as_ref().map(|t| (t.id(), t.size()))) {
+                let [w, h] = size.map(|x| x.max(1) as f32);
                 let s = (area.width() / w).min(area.height() / h);
                 let r = Rect::from_center_size(area.center(), egui::vec2(w * s, h * s));
-                ui.painter().image(t.id(), r, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                ui.painter().image(id, r, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
             }
         });
         if vctx.input(|i| i.viewport().close_requested()) {
