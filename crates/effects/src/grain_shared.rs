@@ -545,6 +545,7 @@ mod tests {
             (id == 7).then(|| LayerPixels {
                 buf: Buf { img: self.layer.clone(), offset: [0.0; 2], scale: 1.0 },
                 size: [self.layer.width as f64, self.layer.height as f64],
+                footprint: None,
             })
         }
         fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
@@ -555,7 +556,7 @@ mod tests {
         }
         fn layer_at(&self, id: u64, _: f64, _: bool) -> Option<LayerPixels> {
             let img = self.other.clone().filter(|_| id == 7)?;
-            Some(LayerPixels { size: [img.width as f64, img.height as f64], buf: Buf { img, offset: [0.0; 2], scale: 1.0 } })
+            Some(LayerPixels { size: [img.width as f64, img.height as f64], buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, footprint: None })
         }
     }
 
@@ -775,7 +776,7 @@ mod tests {
     }
     impl MaskedHost {
         fn px(&self, img: &Image) -> LayerPixels {
-            LayerPixels { buf: Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }, size: [48.0, 48.0] }
+            LayerPixels { buf: Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }, size: [48.0, 48.0], footprint: None }
         }
     }
     impl EffectHost for MaskedHost {

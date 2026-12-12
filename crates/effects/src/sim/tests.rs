@@ -383,7 +383,7 @@ struct TexHost(Image);
 impl crate::EffectHost for TexHost {
     fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
         let s = [self.0.width as f64, self.0.height as f64];
-        Some(crate::LayerPixels { buf: Buf { img: self.0.clone(), offset: [0.0; 2], scale: 1.0 }, size: s })
+        Some(crate::LayerPixels { buf: Buf { img: self.0.clone(), offset: [0.0; 2], scale: 1.0 }, size: s, footprint: None })
     }
     fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
         None
@@ -472,7 +472,7 @@ fn particle_world_texture_layer_with_a_content_sized_buffer() {
     }
     let content = Image::filled(4, 4, [0.0, 1.0, 0.0, 1.0]);
     let render = |buf: Buf| {
-        let host = PixelsHost(crate::LayerPixels { buf, size: [8.0, 8.0] });
+        let host = PixelsHost(crate::LayerPixels { buf, size: [8.0, 8.0], footprint: None });
         let env = EffectEnv { host: Some(&host), ..Default::default() };
         run_fx("ec.sim.ccparticleworld", &pw_textured_vals(Some(1)), Image::new(48, 48), 1.0, env).img
     };

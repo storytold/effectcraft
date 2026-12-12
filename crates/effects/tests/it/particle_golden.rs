@@ -19,7 +19,7 @@ struct Host;
 impl EffectHost for Host {
     fn layer(&self, id: u64, _: bool) -> Option<LayerPixels> {
         let img = other(id);
-        Some(LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [W as f64, H as f64] })
+        Some(LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [W as f64, H as f64], footprint: None })
     }
     fn layer_at(&self, id: u64, comp_time: f64, _: bool) -> Option<LayerPixels> {
         // A frame that changes with time (Particle Playground's Layer Map times).
@@ -28,7 +28,7 @@ impl EffectHost for Host {
         for p in img.data.iter_mut() {
             p[0] = (p[0] + k).min(1.0) * p[3];
         }
-        Some(LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [W as f64, H as f64] })
+        Some(LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [W as f64, H as f64], footprint: None })
     }
     fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
         None

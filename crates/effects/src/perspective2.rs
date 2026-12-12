@@ -46,7 +46,7 @@ fn env_uv(mapping: u32, r: [f64; 3]) -> (f64, f64) {
 }
 
 fn cc_environment(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let env = ctx.layer_param("environment", true).unwrap_or_else(|| LayerPixels { buf: b.clone(), size: ctx.layer_size });
+    let env = ctx.layer_param("environment", true).unwrap_or_else(|| LayerPixels { buf: b.clone(), size: ctx.layer_size, footprint: None });
     let env_img = if ctx.params.b("filterEnvironment") {
         let s = 2.0 * env.buf.scale;
         effectcraft_raster::gaussian_blur(&env.buf.img, s, s, true)
@@ -246,7 +246,8 @@ mod tests {
     fn environment_reflects_env_layer() {
         // A flat layer reflects the environment straight back: with a uniform green environment,
         // opaque pixels become green, transparent stay transparent.
-        let env = LayerPixels { buf: Buf { img: Image::filled(16, 8, [0.0, 1.0, 0.0, 1.0]), offset: [0.0; 2], scale: 1.0 }, size: [16.0, 8.0] };
+        let env =
+            LayerPixels { buf: Buf { img: Image::filled(16, 8, [0.0, 1.0, 0.0, 1.0]), offset: [0.0; 2], scale: 1.0 }, size: [16.0, 8.0], footprint: None };
         let host = Host(env);
         let e = EffectEnv { host: Some(&host), ..Default::default() };
         let o = run_fx("ec.perspective.ccenvironment", &[("environment", Value::Layer(Some(9)))], img(), 0.0, e);

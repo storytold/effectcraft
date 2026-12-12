@@ -217,7 +217,7 @@ fn radio_waves_mask_contours_profile_reflection_and_birth() {
                     img.set(x, y, [1.0, 1.0, 1.0, 1.0]);
                 }
             }
-            Some(crate::LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [64.0, 64.0] })
+            Some(crate::LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [64.0, 64.0], footprint: None })
         }
         fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
             None

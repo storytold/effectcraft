@@ -1,5 +1,10 @@
 use super::frames::frame_blend_mode;
-use super::{Arc, Buf, EffectHost, EvalCtx, FrameBlend, ItemKind, Layer, LayerPixels, LayerSource, Params, Renderer, Tick, three_d};
+use super::{
+    Arc, Buf, EffectHost, EvalCtx, FrameBlend, Image, ItemKind, Layer, LayerPixels, LayerSource, Mat3, ParallelIterator, Params, Renderer, Tick, three_d, vec2,
+};
+use effectcraft_effects::{BufGrid, Footprint};
+use effectcraft_geom::Vec2;
+use rayon::prelude::{IndexedParallelIterator, ParallelSliceMut};
 
 /// Layer parameters and audio for effects (see [`effectcraft_effects::EffectHost`]). What it
 /// hands out is in effect space (see [`effect_bounds`]): the other layer's for its pixels, the
@@ -11,6 +16,9 @@ pub(crate) struct FxHost<'r, 'a, 'c> {
     /// Where the stack's effect space starts in layer coordinates (zero on adjustment layers,
     /// whose effects run on the comp below).
     pub(crate) origin: [f64; 2],
+    /// The stack runs on the comp below (an adjustment layer composited), not on the layer's
+    /// own source (any layer's content, an adjustment layer's too when another effect reads it).
+    pub(crate) adjustment: bool,
     /// Index of the effect being rendered (bounds `self_at` to effects before it).
     pub(crate) index: usize,
     pub(crate) original: Option<&'c Buf>,
@@ -24,8 +32,45 @@ impl FxHost<'_, '_, '_> {
         if layer_space {
             buf.rebase(origin);
         }
-        LayerPixels { buf, size }
+        LayerPixels { buf, size, footprint: None }
     }
+}
+
+/// The grid a Comp-space read ([`EffectHost::to_comp_space`]) is resampled onto: the effect's
+/// `input` grown by whole pixels to cover the stack's rectangle too (`extent` pixels from the
+/// effect-space origin), so the read lines up pixel for pixel with the buffer it is fitted to
+/// and reaches what earlier effects added around the layer. With no input known, the rectangle
+/// at `scale` (the read's own). The input's grid is used as it is, a buffer the renderer already
+/// holds; a larger one is held to a solid's pixel count by lowering its scale
+/// ([`capped_size`]: whoever reads it resamples by its scale). `None` when it has no finite size.
+pub(crate) fn comp_space_grid(extent: [f64; 2], input: Option<BufGrid>, scale: f64) -> Option<BufGrid> {
+    let g = input.unwrap_or(BufGrid { width: 0, height: 0, offset: [0.0; 2], scale });
+    // In the input's pixels: it spans 0..its size, the rectangle `offset..offset + extent·scale`.
+    let span = |offset: f64, extent: f64, n: u32| (offset.floor().min(0.0), (offset + extent * g.scale).ceil().max(f64::from(n)));
+    let ((x0, x1), (y0, y1)) = (span(g.offset[0], extent[0], g.width), span(g.offset[1], extent[1], g.height));
+    let (w, h) = (x1 - x0, y1 - y0);
+    if !(g.scale.is_finite() && g.scale > 0.0 && w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0) {
+        return None;
+    }
+    if (w, h) == (f64::from(g.width), f64::from(g.height)) {
+        return Some(g);
+    }
+    let (k, width, height) = super::pipeline::capped_size(w, h, 1.0);
+    Some(BufGrid { width, height, offset: [(g.offset[0] - x0) * k, (g.offset[1] - y0) * k], scale: g.scale * k })
+}
+
+/// Comp point `c` in the effect space of the layer `from_comp` maps the comp into. With `depth`
+/// (that layer's camera depth, see [`EffectHost::to_comp_space`]), `None` where the camera does not
+/// see it: behind the eye or nearer than the near plane, as `three_d::compose` cuts it.
+fn seen_at(from_comp: &Mat3, c: Vec2, depth: Option<[f64; 3]>) -> Option<Vec2> {
+    let Some(d) = depth else { return Some(from_comp.apply(c)) };
+    let m = &from_comp.0;
+    let w = m[2][0] * c.x + m[2][1] * c.y + m[2][2];
+    if w <= 0.0 {
+        return None;
+    }
+    let q = vec2((m[0][0] * c.x + m[0][1] * c.y + m[0][2]) / w, (m[1][0] * c.x + m[1][1] * c.y + m[1][2]) / w);
+    (d[0] * q.x + d[1] * q.y + d[2] >= three_d::camera::NEAR).then_some(q)
 }
 
 /// The comp's camera and first light relative to `layer`, in its layer pixels (see
@@ -94,6 +139,58 @@ impl EffectHost for FxHost<'_, '_, '_> {
         let sub = self.r.nested();
         let buf = (*sub.layer_input(self.ctx, other, 0)?).clone();
         Some(self.pixels(other, buf, false))
+    }
+
+    fn to_comp_space(&self, id: u64, px: LayerPixels, input: Option<BufGrid>) -> LayerPixels {
+        let Some(other) = self.ctx.layer(effectcraft_project::LayerId(id)) else { return px };
+        // Where each effect space sits in the comp, and the rectangle the stack works on. A
+        // stack run on the comp below is already in comp space; its effects still fit a layer
+        // parameter to the adjustment layer's own size (`fit_layer`), so the result reports that
+        // size to be used as it is.
+        let (size, _) = self.ctx.effect_bounds(self.layer);
+        let (own_to_comp, extent) = if self.adjustment {
+            (Mat3::default(), [self.ctx.comp.width as f64, self.ctx.comp.height as f64])
+        } else {
+            (self.ctx.layer_to_comp(self.layer).0 * Mat3::translate(vec2(self.origin[0], self.origin[1])), size)
+        };
+        // A 3D model or primitive is read as the comp's pixels already (`Renderer::solo_3d`).
+        let other_to_comp = if other.source.is_model() { Mat3::default() } else { self.ctx.effect_to_comp(other) };
+        // Both effect spaces sit in the same place in the comp: the read already lines up.
+        if own_to_comp == other_to_comp && px.size == size {
+            return px;
+        }
+        // Nothing finite to resample onto: keep the layer-space read.
+        let Some(grid) = comp_space_grid(extent, input, px.buf.scale) else { return px };
+        let mut img = Image::new(grid.width, grid.height);
+        let mut on = vec![false; grid.width as usize * grid.height as usize];
+        // A 3D layer is cut where the comp's camera does not see it, as the 3D compositor cuts it
+        // (`three_d::compose`): the camera depth of a point of its effect space, under a
+        // perspective camera.
+        let depth = (other.is_3d() && !other.source.is_model())
+            .then(|| {
+                let cam = three_d::active_camera(self.ctx);
+                let d = (cam.view * self.ctx.world_matrix(other)).0[2];
+                let o = self.ctx.effect_bounds(other).1;
+                (!cam.ortho).then_some([d[0], d[1], d[0] * o[0] + d[1] * o[1] + d[3]])
+            })
+            .flatten();
+        // A layer with no extent in the comp (a zero scale) covers none of it: transparent.
+        if let Some(from_comp) = other_to_comp.inverse() {
+            let (src, area) = (&px.buf, px.size);
+            img.rows_mut().zip(on.par_chunks_mut(grid.width.max(1) as usize)).for_each(|((y, row), on)| {
+                for (x, (out, on)) in row.iter_mut().zip(on).enumerate() {
+                    let c = own_to_comp.apply(vec2((x as f64 + 0.5 - grid.offset[0]) / grid.scale, (y as f64 + 0.5 - grid.offset[1]) / grid.scale));
+                    let Some(q) = seen_at(&from_comp, c, depth) else { continue };
+                    let (sx, sy) = (q.x * src.scale + src.offset[0], q.y * src.scale + src.offset[1]);
+                    if sx.is_finite() && sy.is_finite() {
+                        *out = src.img.sample_bilinear(sx, sy);
+                        *on = (0.0..area[0]).contains(&q.x) && (0.0..area[1]).contains(&q.y);
+                    }
+                }
+            });
+        }
+        let footprint = Some(Footprint { grid, on: on.into() });
+        LayerPixels { buf: Buf { img, offset: grid.offset, scale: grid.scale }, size, footprint }
     }
 
     /// The audio of footage layer `id` from `start`, or `None` when the layer is not footage.

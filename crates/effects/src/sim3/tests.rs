@@ -422,7 +422,11 @@ fn layer_map_shows_the_map_layer_at_its_time_offset() {
         }
         fn layer_at(&self, _: u64, t: f64, _: bool) -> Option<crate::LayerPixels> {
             let v = (t as f32 / 4.0).clamp(0.0, 1.0);
-            Some(crate::LayerPixels { buf: Buf { img: Image::filled(6, 6, [v, 0.0, 1.0 - v, 1.0]), offset: [0.0; 2], scale: 1.0 }, size: [6.0, 6.0] })
+            Some(crate::LayerPixels {
+                buf: Buf { img: Image::filled(6, 6, [v, 0.0, 1.0 - v, 1.0]), offset: [0.0; 2], scale: 1.0 },
+                size: [6.0, 6.0],
+                footprint: None,
+            })
         }
     }
     let render = |kind: u32, offset: f64| {
