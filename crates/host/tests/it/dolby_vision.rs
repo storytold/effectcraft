@@ -9,9 +9,9 @@ use std::io::Cursor;
 use std::sync::OnceLock;
 
 use craft_media::isobmff::{
-    Brand, ColorInfo, DolbyVisionConfig, FourCc, FragmentedWriter, HevcConfig, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions,
+    Brand, CodecConfig, ColorInfo, DolbyVisionConfig, FourCc, FragmentedWriter, HevcConfig, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions,
 };
-use craft_media::matroska::{BlockAdditionMapping, MkvWriter, MuxOptions, TrackKind, TrackSpec};
+use craft_media::matroska::{self, BlockAdditionMapping, MkvWriter, MuxOptions, TrackKind, TrackSpec};
 use effectcraft_engine::Session;
 use effectcraft_engine::render::RenderOpts;
 use effectcraft_project::{Footage, ItemId, ItemKind};
@@ -102,20 +102,63 @@ fn movie(format: &[u8; 4], dv: Option<DolbyVisionConfig>, fragmented: bool) -> V
     movie_of(vec![track(entry(format, HLG, dv), true)], fragmented)
 }
 
-/// The stream in a Matroska movie's one track, with configuration `dv` where Matroska keeps it: in
-/// a block addition mapping of the track.
-fn matroska(dv: Option<DolbyVisionConfig>) -> Vec<u8> {
+/// A sound track in a codec EffectCraft doesn't decode, as the spatial audio a phone records. It
+/// sends the whole movie, its picture too, to FilmCraft's reader: EffectCraft's own declines it.
+fn undecoded_sound() -> (TrackConfig, Vec<WriteSample<'static>>) {
+    let codec = FourCc(*b"apac");
+    // An audio sample entry: data reference 1, 2 channels, 16 bits, 48 kHz.
+    let mut raw = vec![0; 28];
+    (raw[7], raw[17], raw[19]) = (1, 2, 16);
+    raw[24..26].copy_from_slice(&48_000u16.to_be_bytes());
+    let entry = SampleEntry::audio(codec, CodecConfig::Unknown { fourcc: codec, raw }, 2, 48_000.0, 16);
+    (TrackConfig::new(entry, 48_000), vec![WriteSample { data: &[0; 16], duration: 6_400, composition_offset: 0, is_sync: true }])
+}
+
+/// The stream in a Matroska movie's video track, with configuration `dv` where Matroska keeps it:
+/// in a block addition mapping of the track. With `undecoded_sound`, a sound track beside it that
+/// sends the movie to FilmCraft's reader, as [`undecoded_sound`] does a MOV.
+fn matroska(dv: Option<DolbyVisionConfig>, undecoded_sound: bool) -> Vec<u8> {
     let frame_ns = 1_000_000_000 / i64::from(FPS);
-    let mut track = TrackSpec::new(TrackKind::Video, "V_MPEGH/ISO/HEVC");
-    track.codec_private = stream().hvcc.clone();
-    track.video_size = Some((W as u32, H as u32));
-    track.default_duration_ns = Some(frame_ns as u64);
-    track.block_addition_mappings = dv.iter().map(BlockAdditionMapping::dolby_vision).collect();
-    let mut w = MkvWriter::new(Cursor::new(Vec::new()), vec![track], MuxOptions::default()).expect("writer");
+    let mut video = TrackSpec::new(TrackKind::Video, "V_MPEGH/ISO/HEVC");
+    video.codec_private = stream().hvcc.clone();
+    video.video_size = Some((W as u32, H as u32));
+    video.color =
+        Some(matroska::Color { primaries: Some(9), transfer_characteristics: Some(18), matrix_coefficients: Some(9), range: Some(1), ..Default::default() });
+    video.default_duration_ns = Some(frame_ns as u64);
+    video.block_addition_mappings = dv.iter().map(BlockAdditionMapping::dolby_vision).collect();
+    let mut tracks = vec![video];
+    if undecoded_sound {
+        let mut sound = TrackSpec::new(TrackKind::Audio, "A_APAC");
+        sound.audio = Some((48_000.0, 2, None));
+        tracks.push(sound);
+    }
+    let mut w = MkvWriter::new(Cursor::new(Vec::new()), tracks, MuxOptions::default()).expect("writer");
     for (i, (data, key)) in stream().frames.iter().enumerate() {
         w.write_frame(0, i as i64 * frame_ns, *key, data, None).expect("frame");
+        if undecoded_sound {
+            w.write_frame(1, i as i64 * frame_ns, true, &[0; 16], None).expect("sound");
+        }
     }
     w.finish().expect("finish").into_inner()
+}
+
+/// The stream with configuration `dv` in every container, entry type and layout, each once as
+/// EffectCraft's own reader opens it and once as FilmCraft's does: file names and movies.
+fn movies(dv: fn() -> Option<DolbyVisionConfig>) -> Vec<(String, Vec<u8>)> {
+    let mut movies = Vec::new();
+    for (reader, filmcraft) in [("own", false), ("filmcraft", true)] {
+        movies.push((format!("{reader}.mkv"), matroska(dv(), filmcraft)));
+        for format in [b"hvc1", b"dvh1", b"dvhe"] {
+            for fragmented in [false, true] {
+                let mut tracks = vec![track(entry(format, HLG, dv()), true)];
+                if filmcraft {
+                    tracks.push(undecoded_sound());
+                }
+                movies.push((format!("{reader}-{}-{fragmented}.mov", String::from_utf8_lossy(format)), movie_of(tracks, fragmented)));
+            }
+        }
+    }
+    movies
 }
 
 /// An iPhone recording's configuration: profile 8, base layer compatibility ID 4 (HLG).
@@ -239,9 +282,9 @@ fn mean(frame: &[[f32; 4]]) -> f32 {
     frame.iter().map(|p| p[0] + p[1] + p[2]).sum::<f32>() / frame.len() as f32
 }
 
-/// `dvh1`, `dvhe` and an iPhone recording's `hvc1` with Dolby Vision 8.4 show their base layer: every
-/// frame as the same stream in a plain `hvc1` movie shows it, each frame its own. The footage
-/// records the configuration it was read from.
+/// `dvh1`, `dvhe` and an iPhone recording's `hvc1` with Dolby Vision 8.4 show their base layer,
+/// whichever reader opens them: every frame as the same stream in a plain `hvc1` movie shows it,
+/// each frame its own. The footage records the configuration it was read from.
 #[test]
 fn dolby_vision_8_4_shows_every_frame_as_the_plain_hevc_movie_does() {
     let dir = folder();
@@ -252,14 +295,11 @@ fn dolby_vision_8_4_shows_every_frame_as_the_plain_hevc_movie_does() {
         assert!(mean(&pair[1]) > mean(&pair[0]), "each frame is brighter than the one before");
     }
     let recorded = iphone().map(|c| c.summary());
-    for format in [b"hvc1", b"dvh1", b"dvhe"] {
-        for fragmented in [false, true] {
-            let name = format!("{}-{fragmented}.mov", String::from_utf8_lossy(format));
-            let (s, r) = import(&dir, &name, &movie(format, iphone(), fragmented));
-            assert_eq!((&r["errors"], &r["warnings"]), (&json!([]), &json!([])), "{name}: {r}");
-            assert_eq!(footage(&s, &r).dolby_vision, recorded, "{name}");
-            assert!(frames(&s) == plain, "{name} shows other frames than the plain hvc1 movie");
-        }
+    for (name, bytes) in movies(iphone) {
+        let (s, r) = import(&dir, &name, &bytes);
+        assert_eq!((&r["errors"], &r["warnings"]), (&json!([]), &json!([])), "{name}: {r}");
+        assert_eq!(footage(&s, &r).dolby_vision, recorded, "{name}");
+        assert!(frames(&s) == plain, "{name} shows other frames than the plain hvc1 movie");
     }
 }
 
@@ -282,37 +322,29 @@ fn an_iphone_recording_names_its_configuration_and_keeps_it_when_saved() {
     assert_eq!(footage(&back, &r).dolby_vision, footage(&s, &r).dolby_vision);
 }
 
-/// Matroska keeps the configuration in a block addition mapping of the track, not in a box: an
-/// iPhone recording's is read from there, and the footage records and names it as it does the
-/// same recording's in a MOV.
+/// An iPhone recording's base layer is HLG, and its import says so twice: the configuration names
+/// the base layer, and the footage is HLG that is shown tone mapped to SDR. That holds in every
+/// container, Matroska's block addition mapping included, and whichever reader opens the movie.
 #[test]
-fn a_matroska_recording_names_its_configuration_as_the_mov_does() {
+fn an_iphone_recording_names_its_hlg_base_layer_and_imports_tone_mapped() {
     let dir = folder();
-    let (mut mov, m) = import(&dir, "iphone.mov", &movie(b"hvc1", iphone(), false));
-    let (mut mkv, k) = import(&dir, "iphone.mkv", &matroska(iphone()));
-    assert_eq!((&k["errors"], &k["warnings"]), (&json!([]), &json!([])), "{k}");
-    let recorded = footage(&mov, &m).dolby_vision;
-    assert!(recorded.is_some());
-    assert_eq!(footage(&mkv, &k).dolby_vision, recorded);
-    let named = |s: &mut Session, r: &Value| s.execute("item.metadata", json!({"item": r["items"][0]})).expect("metadata")["item"]["dolbyVision"].clone();
-    let shown = named(&mut mkv, &k);
-    assert!(shown.is_string(), "{shown}");
-    assert_eq!(shown, named(&mut mov, &m));
+    for (name, bytes) in movies(iphone) {
+        let (mut s, r) = import(&dir, &name, &bytes);
+        let f = footage(&s, &r);
+        assert!(f.tone_map_hdr_applies(), "{name}: {:?}, Tone Map HDR to SDR {}", f.color_profile, f.tone_map_hdr);
+        let m = s.execute("item.metadata", json!({"item": r["items"][0]})).expect("metadata");
+        assert_eq!((&m["item"]["dolbyVision"], &m["item"]["toneMapHdr"]), (&json!("Dolby Vision 8.4 (HLG base layer)"), &json!(true)), "{name}: {m}");
+    }
 }
 
 /// Profile 5 has no base layer that shows without the Dolby Vision metadata: File ▸ Import makes
-/// nothing and says so, naming the profile, whatever container and entry type hold it and however
-/// the movie is laid out. The browser's import (from memory) refuses it too.
+/// nothing and says so, naming the profile, whatever container and entry type hold it, however the
+/// movie is laid out and whichever reader opens it. The browser's import (from memory) refuses it
+/// too.
 #[test]
 fn profile_5_fails_to_import_naming_the_profile() {
     let dir = folder();
-    let mut movies = vec![("p5.mkv".to_string(), matroska(profile_5()))];
-    for format in [b"dvh1", b"dvhe", b"hvc1"] {
-        for fragmented in [false, true] {
-            movies.push((format!("p5-{}-{fragmented}.mov", String::from_utf8_lossy(format)), movie(format, profile_5(), fragmented)));
-        }
-    }
-    for (name, bytes) in movies {
+    for (name, bytes) in movies(profile_5) {
         let (s, r) = import(&dir, &name, &bytes);
         assert_eq!(r["items"], json!([]), "{name}: {r}");
         let errors = r["errors"].to_string();

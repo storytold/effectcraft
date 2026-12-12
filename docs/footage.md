@@ -166,7 +166,8 @@ tracks alike and in Matroska files, which keep the configuration in the video tr
 addition mapping, and leaves the Dolby Vision metadata out. The Project panel's details, Interpret
 Footage and the Metadata panel name the configuration a movie carries, for example
 `Dolby Vision 8.4 (HLG base layer)`: profile 8, with a base layer compatible with HLG (the second
-number: 1 HDR10, 2 SDR, 4 HLG, 6 Ultra HD Blu-ray).
+number: 1 HDR10, 2 SDR, 4 HLG, 6 Ultra HD Blu-ray). An HLG base layer imports as any HLG video
+does, with Tone Map HDR to SDR on.
 
 A Dolby Vision stream without such a base layer (profile 5) has no picture EffectCraft can show
 without the metadata, and File ▸ Import refuses it with a message naming the profile. What is
