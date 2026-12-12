@@ -156,7 +156,16 @@ pub(crate) fn catalog_characters(language: &str) -> Vec<char> {
 
 /// Translate one interface string: the current language's row for `text`, or `text` itself.
 pub(crate) fn tr(text: &str) -> &str {
-    catalog(current()).and_then(|c| c.get(text)).copied().unwrap_or(text)
+    catalog(current())
+        .and_then(|c| c.get(text))
+        .copied()
+        .or_else(|| {
+            let translated = super::indian_tsv_tr(current(), text)?;
+            // A TSV row with a different number of `{}` placeholders would make `tr_args` drop an
+            // argument, so keep the English template instead.
+            (translated.matches("{}").count() == text.matches("{}").count()).then_some(translated)
+        })
+        .unwrap_or(text)
 }
 
 /// Translate an interface string that carries values: each `{}` takes the next argument. A missing
