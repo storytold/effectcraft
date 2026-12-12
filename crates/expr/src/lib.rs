@@ -58,6 +58,11 @@ pub const MAX_RUNS: usize = 20_000;
 /// Native builds only (the web build has no clock here; loops stop at the loop limit there).
 pub const MAX_TIME: std::time::Duration = std::time::Duration::from_secs(5);
 
+#[cfg(test)]
+thread_local! {
+    static PENDING_VALUE_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Start the work budget of an outermost evaluation.
 fn budget_start() {
     RUNS.with(|r| r.set(0));
@@ -213,6 +218,10 @@ fn evaluate_out(
                     }
                     budget_left()?;
                     // May evaluate other expressions (nested frames above ours).
+                    #[cfg(test)]
+                    if matches!(&m, Req::Value { .. }) {
+                        PENDING_VALUE_RESOLUTIONS.with(|count| count.set(count.get() + 1));
+                    }
                     let r = resolver.resolve(&m);
                     FRAMES.with(|f| f.borrow_mut().get_mut(depth).map(|fr| fr.memo.insert(m, r)));
                 }

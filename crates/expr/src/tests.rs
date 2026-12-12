@@ -2265,7 +2265,9 @@ fn json_string_length_matches_the_serialized_one() {
 fn caught_repeated_host_requests_are_deduplicated() {
     let f = fx();
     let text = "for (var i = 0; i < 5; i++) { try { thisComp.layer('B').transform.opacity.valueAtTime(0); } catch (e) {} } thisComp.layer('B').transform.opacity.valueAtTime(0)";
+    crate::PENDING_VALUE_RESOLUTIONS.with(|count| count.set(0));
     assert_close!(f.num(text, 0.0), 100.0);
+    assert_eq!(crate::PENDING_VALUE_RESOLUTIONS.with(|count| count.get()), 1, "the repeated read should resolve only once");
 }
 
 /// Reading a script's result can run getters; detaching checks the time budget between values
