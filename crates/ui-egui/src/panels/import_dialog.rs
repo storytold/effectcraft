@@ -100,10 +100,16 @@ pub struct Draft {
 }
 
 impl Draft {
+    /// An edited, nonempty name or path takes precedence over the picked rows.
+    fn typed_name(&self) -> Option<&str> {
+        let name = self.file_name.trim();
+        (self.file_name != self.shown && !name.is_empty()).then_some(name)
+    }
+
     /// Whether the `<format> Sequence` checkbox is ticked: as the user left it, else whether the
-    /// selection is a collapsed sequence.
+    /// selection is a collapsed sequence and still supplies the files to import.
     fn sequence(&self) -> bool {
-        self.user_sequence.unwrap_or(self.auto_sequence)
+        self.user_sequence.unwrap_or_else(|| self.auto_sequence && self.typed_name().is_none())
     }
 }
 
@@ -310,7 +316,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 });
             });
             foot.add_space(6.0);
-            if !d.note.is_empty() && d.sequence() {
+            if d.typed_name().is_none() && !d.note.is_empty() && d.sequence() {
                 foot.label(egui::RichText::new(&d.note).color(t.text_dim));
             }
             foot.horizontal(|ui| {
@@ -321,14 +327,19 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     acts.push(Act::Collapse(on));
                 }
                 ui.add_space(12.0);
-                let name = if d.ext.is_empty() { tr("Sequence").to_string() } else { format!("{} {}", d.ext, tr("Sequence")) };
-                let mut sequence = d.sequence();
-                let seq = ui.add_enabled(d.can_sequence, egui::Checkbox::new(&mut sequence, name.as_str()));
+                let (can_sequence, ext) = match d.typed_name() {
+                    Some(path) if effectcraft_engine::sequence::sequenceable(path) => (true, extension(path).to_ascii_uppercase()),
+                    Some(_) => (false, String::new()),
+                    None => (d.can_sequence, d.ext.clone()),
+                };
+                let name = if ext.is_empty() { tr("Sequence").to_string() } else { format!("{ext} {}", tr("Sequence")) };
+                let mut sequence = can_sequence && d.sequence();
+                let seq = ui.add_enabled(can_sequence, egui::Checkbox::new(&mut sequence, name.as_str()));
                 regs.push(("importDialog.sequence".into(), seq.rect, name.clone()));
-                if sequence != d.sequence() {
+                if seq.changed() {
                     d.user_sequence = Some(sequence);
                 }
-                let as_sequence = d.can_sequence && sequence;
+                let as_sequence = can_sequence && sequence;
                 let alpha = ui.add_enabled(as_sequence, egui::Checkbox::new(&mut d.alphabetical, tr("Force alphabetical order")));
                 regs.push(("importDialog.alphabetical".into(), alpha.rect, "Force alphabetical order".into()));
                 ui.add_space(12.0);
@@ -741,8 +752,7 @@ fn import_params(d: &Draft, sequence: bool) -> Value {
 /// File Name field (a folder typed there opens).
 fn import(app: &mut EffectcraftApp, b: &dyn mb::Browser, services: &dyn effectcraft_engine::Services) {
     let d = &app.dialog_state.import;
-    let typed = d.file_name.trim();
-    let (paths, params) = if d.file_name != d.shown && !typed.is_empty() {
+    let (paths, params) = if let Some(typed) = d.typed_name() {
         let path = std::path::Path::new(typed);
         let path = if path.is_absolute() { path.to_path_buf() } else { std::path::Path::new(&d.folder).join(path) };
         let path = path.to_string_lossy().to_string();
@@ -753,11 +763,7 @@ fn import(app: &mut EffectcraftApp, b: &dyn mb::Browser, services: &dyn effectcr
             app.ui.status = format!("{typed}: {}", tr("no such file"));
             return;
         }
-        let one = vec![path];
-        let can = !effectcraft_engine::sequence::sequences(services, &one, d.alphabetical).is_empty();
-        let mut params = import_params(d, can && d.sequence());
-        params["preserveSequenceRuns"] = json!(false);
-        (one, params)
+        typed_file_import(d, services, path)
     } else {
         let folders: Vec<String> = d.rows.iter().filter(|r| r.entry.is_dir && d.selected.contains(&r.entry.path)).map(|r| r.entry.path.clone()).collect();
         let (files, params) = picked_import(d);
@@ -773,6 +779,15 @@ fn import(app: &mut EffectcraftApp, b: &dyn mb::Browser, services: &dyn effectcr
     let command = d.command.clone();
     app.dialog = None;
     crate::menus::import_picked(app, &command, &params, paths);
+}
+
+/// What Import sends for a typed file, with it as the only candidate for a sequence.
+fn typed_file_import(d: &Draft, services: &dyn effectcraft_engine::Services, path: String) -> (Vec<String>, Value) {
+    let paths = vec![path];
+    let sequence = d.sequence() && !effectcraft_engine::sequence::sequences(services, &paths, d.alphabetical).is_empty();
+    let mut params = import_params(d, sequence);
+    params["preserveSequenceRuns"] = json!(false);
+    (paths, params)
 }
 
 /// What Import sends for the picked rows: their files and the command's parameters, with the
@@ -906,6 +921,46 @@ mod tests {
         pick(d, frame, false, false);
         selection_changed(d);
         assert!(!d.sequence(), "the next Import starts with Sequence off");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_typed_frame_after_a_collapsed_run_imports_as_a_still_unless_sequence_is_ticked() {
+        use effectcraft_engine::sequence::{SequenceOptions, Source, group};
+
+        let dir = std::env::temp_dir().join(format!("ec-import-typed-frame-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<String> = (1..=3)
+            .map(|n| {
+                let file = dir.join(format!("plate_{n:04}.png"));
+                std::fs::write(&file, b"").unwrap();
+                file.to_string_lossy().to_string()
+            })
+            .collect();
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.hooks.import_browser = true;
+        app.dialog_state.import.folder = dir.to_string_lossy().to_string();
+        assert!(open(&mut app, "file.import", &json!({})));
+        let browser = app.session.media_browser().unwrap();
+        let services = app.session.services.as_ref();
+        let d = &mut app.dialog_state.import;
+        relist(d, browser.as_ref(), true);
+        pick(d, 0, false, false);
+        selection_changed(d);
+        assert!(d.sequence(), "the collapsed row ticks Sequence");
+
+        d.file_name = "plate_0002.png".into();
+        assert_eq!(d.typed_name(), Some("plate_0002.png"));
+        let (paths, params) = typed_file_import(d, services, files[1].clone());
+        assert!(!d.sequence(), "a typed name clears the automatic tick");
+        assert_eq!(params["sequence"], json!(false));
+        assert_eq!(group(services, &paths, SequenceOptions::for_import(&params)), vec![Source::File(files[1].clone())]);
+
+        d.user_sequence = Some(true);
+        let (paths, params) = typed_file_import(d, services, files[1].clone());
+        assert!(d.sequence(), "a typed name keeps an explicit tick");
+        assert_eq!(params["sequence"], json!(true));
+        assert_eq!(group(services, &paths, SequenceOptions::for_import(&params)), vec![Source::Sequence { files, alphabetical: false }]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
