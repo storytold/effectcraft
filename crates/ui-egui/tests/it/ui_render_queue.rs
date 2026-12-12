@@ -6,7 +6,7 @@ use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
 use egui::{Event, Modifiers, Pos2, pos2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -100,4 +100,50 @@ fn clicking_the_output_file_name_opens_the_save_dialog() {
     click_with(&mut h, at, Modifiers::ALT);
     assert_eq!(asked.borrow().len(), 1, "Alt-click does not open the dialog");
     assert_eq!(editing(&h).map(|(item, _)| item), Some(id), "the template editor is open");
+}
+
+/// #4213: an item's context menu offers Reveal in Explorer / Finder / File Manager (File ▸ Reveal
+/// in Finder's words), available once the item has rendered.
+#[test]
+fn reveal_is_offered_once_the_item_has_rendered() {
+    let dir = std::env::temp_dir().join(format!("effectcraft-ui-rq-reveal-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("Comp.mp4");
+    let mut s = Session::default();
+    let comp = s.execute("comp.new", json!({"name": "Comp", "width": 320, "height": 180, "duration": 1})).unwrap()["comp"].as_u64().unwrap();
+    s.execute("renderQueue.add", json!({"comp": comp, "output": out.to_string_lossy()})).unwrap();
+    let mut app = Some(EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| app.take().expect("app"));
+    h.state_mut().show_panel(PanelKind::RenderQueue);
+    h.run_steps(4);
+    let label = effectcraft_engine::menus::entries().into_iter().find(|(_, e)| e.command == "file.revealInFinder").unwrap().1.label.clone();
+    let right_click = |h: &mut Harness<'_, EffectcraftApp>| {
+        let e = h.state().auto.find("renderQueue.item.1.row").expect("the queue row").clone();
+        let p = pos2(e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0);
+        h.input_mut().events.push(Event::PointerMoved(p));
+        for pressed in [true, false] {
+            h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            h.step();
+        }
+        h.run_steps(3);
+    };
+
+    right_click(&mut h);
+    assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, &label).accesskit_node().is_disabled(), "nothing to reveal before a render");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+
+    // As a finished render leaves it: the file on disk and its path on the item.
+    std::fs::write(&out, b"x").unwrap();
+    std::sync::Arc::make_mut(&mut h.state_mut().session.project).render_queue[0].last_output = Some(out.to_string_lossy().into_owned());
+    right_click(&mut h);
+    let button = h.get_by_role_and_label(egui::accesskit::Role::Button, &label);
+    assert!(!button.accesskit_node().is_disabled(), "the rendered item can be revealed");
+    button.click();
+    h.run_steps(3);
+    assert!(h.state().ui.status.is_empty(), "the reveal ran without an error: {}", h.state().ui.status);
+    let _ = std::fs::remove_dir_all(&dir);
 }

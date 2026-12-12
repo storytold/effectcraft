@@ -65,6 +65,7 @@ const REFUSED: &[&str] = &[
     "effect.helpers.scan",
     "effect.helpers.load",
     "file.revealInFinder",
+    "renderQueue.revealOutput",
     "layer.openSource",
     "help.revealLogFile",
     // Hands the footage file to the platform's default application.

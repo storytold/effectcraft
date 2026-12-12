@@ -382,6 +382,8 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     };
     let batch = batch_size();
     let mut bytes = 0u64;
+    // Where frame 0 went: storage overflow can move it out of the output folder.
+    let first = std::sync::Mutex::new(None);
     let mut i = 0;
     while i < st.total {
         let end = (i + batch).min(st.total);
@@ -394,6 +396,9 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 write_still(cx, &mut buf, &img, comp, StillOutput { format: fmt, channels, size: (w, h), quality: cx.output.quality })?;
                 let data = buf.into_inner();
                 let path = cx.place(&path, data.len() as u64);
+                if k == 0 {
+                    *first.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path.clone());
+                }
                 let mut f = cx.create(&path)?;
                 std::io::Write::write_all(&mut f, &data).map_err(io)?;
                 f.finish()
@@ -405,8 +410,9 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         st.advance(end - i)?;
         i = end;
     }
+    let first = first.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     Ok(Report {
-        path: sequence_path(cx.path, f0),
+        path: first.unwrap_or_else(|| sequence_path(cx.path, f0)),
         frames: 0,
         width: w,
         height: h,
