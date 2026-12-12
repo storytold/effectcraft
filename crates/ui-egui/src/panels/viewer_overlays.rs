@@ -105,35 +105,60 @@ pub(crate) fn mask_edge_at<'a>(paths: &'a [PathInfo], map: &ViewerMap, pos: Pos2
 }
 
 fn segment_where(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f32, keep: impl Fn(&PathInfo) -> bool) -> Option<(LayerId, u64, usize, f64)> {
-    const SAMPLES: usize = 48;
     let mut best: Option<(f32, (LayerId, u64, usize, f64))> = None;
     for p in paths.iter().filter(|p| keep(p)) {
         for i in 0..p.sp.vertices.len() {
             let Some(c) = segment(&p.sp, i) else { continue };
-            let at = |k: usize| {
-                let q = cubic(c[0], c[1], c[2], c[3], k as f64 / SAMPLES as f64);
-                let cq = p.m.apply(gv2(q[0], q[1]));
-                map.to_screen([cq.x, cq.y])
-            };
-            // The distance to each straight piece between two samples, not to the samples alone:
-            // a press on a long straight edge between two samples is on the outline.
-            let mut from = at(0);
-            for k in 0..SAMPLES {
-                let to = at(k + 1);
-                let piece = to - from;
-                let len2 = piece.length_sq();
-                let s = if len2 > 0.0 { ((pos - from).dot(piece) / len2).clamp(0.0, 1.0) } else { 0.0 };
-                let d = (from + piece * s).distance(pos);
-                if d < tol && best.as_ref().is_none_or(|b| d < b.0) {
-                    // Not at the vertices themselves: they are taken as points.
-                    let t = ((k as f64 + f64::from(s)) / SAMPLES as f64).clamp(1.0 / SAMPLES as f64, (SAMPLES - 1) as f64 / SAMPLES as f64);
-                    best = Some((d, (p.layer, p.uid, i, t)));
-                }
-                from = to;
+            let Some((d, t)) = nearest_on_segment(c, &p.m, map, pos) else { continue };
+            if d < tol && best.as_ref().is_none_or(|b| d < b.0) {
+                // Not at the vertices themselves: they are taken as points.
+                best = Some((d, (p.layer, p.uid, i, t.clamp(1.0 / 48.0, 47.0 / 48.0))));
             }
         }
     }
     best.map(|b| b.1)
+}
+
+/// The screen distance from `pos` to the cubic `c` (path space, `m` takes it to the comp) and the
+/// Bezier parameter of the nearest point. An affine `m` keeps it a cubic on screen, so the nearest
+/// point is exact however big or magnified the curve is. A projective one (a 3D layer) is measured to
+/// the straight pieces between 48 points of the curve.
+fn nearest_on_segment(c: [[f64; 2]; 4], m: &Mat3, map: &ViewerMap, pos: Pos2) -> Option<(f32, f64)> {
+    let screen = |q: [f64; 2]| {
+        let cq = m.apply(gv2(q[0], q[1]));
+        map.to_screen([cq.x, cq.y])
+    };
+    if m.is_affine() {
+        let pt = |q: [f64; 2]| {
+            let s = screen(q);
+            kurbo::Point::new(f64::from(s.x), f64::from(s.y))
+        };
+        if !(0..4).all(|j| pt(c[j]).is_finite()) {
+            return None;
+        }
+        let n = kurbo::ParamCurveNearest::nearest(
+            &kurbo::CubicBez::new(pt(c[0]), pt(c[1]), pt(c[2]), pt(c[3])),
+            kurbo::Point::new(f64::from(pos.x), f64::from(pos.y)),
+            1e-3,
+        );
+        return Some((n.distance_sq.sqrt() as f32, n.t));
+    }
+    const PIECES: usize = 48;
+    let at = |k: usize| screen(cubic(c[0], c[1], c[2], c[3], k as f64 / PIECES as f64));
+    let mut best: Option<(f32, f64)> = None;
+    let mut from = at(0);
+    for k in 0..PIECES {
+        let to = at(k + 1);
+        let piece = to - from;
+        let len2 = piece.length_sq();
+        let s = if len2 > 0.0 { ((pos - from).dot(piece) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        let d = (from + piece * s).distance(pos);
+        if best.is_none_or(|b| d < b.0) {
+            best = Some((d, (k as f64 + f64::from(s)) / PIECES as f64));
+        }
+        from = to;
+    }
+    best
 }
 
 /// The open path whose last vertex lies within `tol` points of `pos`: the Pen resumes it there.
@@ -1153,6 +1178,32 @@ mod tests {
             }
         }
         worst
+    }
+
+    /// A big curved outline, magnified: a press on the curve is a hit wherever it lies along it, also
+    /// halfway between the points an even sampling would take (a quarter circle of radius 1562.5 at 32x
+    /// zoom lies 7 points from the chord between two of 48 samples, beyond the 6-point reach).
+    #[test]
+    fn a_magnified_curved_mask_outline_is_hit_everywhere_along_it() {
+        let radius = 1562.5_f64;
+        let k = radius * 0.552_284_749_830_793_6;
+        let sp = ShapePath {
+            vertices: vec![[0.0, -radius], [radius, 0.0]],
+            in_tangents: vec![[0.0, 0.0], [0.0, -k]],
+            out_tangents: vec![[k, 0.0], [0.0, 0.0]],
+            closed: false,
+            feather: vec![],
+        };
+        let paths = [PathInfo { layer: LayerId(1), uid: 1, m: Mat3::IDENTITY, sp: sp.clone(), is_mask: true, feather: vec![] }];
+        let map = ViewerMap { origin: Pos2::ZERO, zoom: 32.0, comp: [640.0, 400.0], area: Rect::EVERYTHING };
+        let c = segment(&sp, 0).unwrap();
+        for step in [0.5, 10.5, 20.5, 30.5, 40.5, 47.5] {
+            let q = cubic(c[0], c[1], c[2], c[3], step / 48.0);
+            let on_curve = map.to_screen([q[0], q[1]]);
+            assert!(mask_edge_at(&paths, &map, on_curve, 6.0).is_some(), "a press on the curve {step} pieces along misses the outline");
+        }
+        let off_curve = map.to_screen([0.0, -radius]) + egui::vec2(0.0, -40.0);
+        assert!(mask_edge_at(&paths, &map, off_curve, 6.0).is_none(), "a press far from the outline is not a hit");
     }
 
     #[test]
