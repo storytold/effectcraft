@@ -339,6 +339,18 @@ mod accel_tests {
     }
 
     #[test]
+    fn yuv420_requires_the_full_compositor_canvas() {
+        let Some(g) = crate::tests::gpu() else { return };
+        let s = scene(96, 60);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, roi: Some([4.0, 2.0, 80.0, 48.0]), ..opts() });
+        r.accel = Some(g);
+        let bg = [0.2, 0.3, 0.4];
+        let crop = Yuv420Crop { x: 3, y: 5, width: 64, height: 40 };
+        assert!(g.comp_frame_yuv420(&r, s.cid, Tick::ZERO, bg).is_none());
+        assert!(g.comp_frame_yuv420_cropped(&r, s.cid, Tick::ZERO, bg, crop).is_none());
+    }
+
+    #[test]
     fn odd_sized_comps_fall_back_to_the_cpu() {
         let Some(g) = crate::tests::gpu() else { return };
         let s = scene(97, 61);

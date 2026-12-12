@@ -380,13 +380,7 @@ impl Gpu {
         let _ = self.ctx.poll_readbacks(wgpu::PollType::Wait { submission_index: None, timeout: Some(crate::readback::TIMEOUT) });
     }
 
-    fn render_yuv420(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3], crop: Option<Yuv420Crop>) -> Option<Vec<u8>> {
-        self.ctx.check_health().ok()?;
-        if !self.ctx.can_readback() || self.ctx.deferred.is_some() {
-            return None;
-        }
-        let (w, h) = walk::frame_size(r, comp, t)?;
-        let crop = crop.unwrap_or(Yuv420Crop { x: 0, y: 0, width: w, height: h });
+    fn render_yuv420(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3], crop: Yuv420Crop) -> Option<Vec<u8>> {
         // Check the packer's output size before recording compositor work.
         if !yuv::supported(crop.width, crop.height) || !yuv::fits_limits(crop.width, crop.height, &self.ctx.device.limits()) {
             return None;
@@ -429,11 +423,22 @@ impl Accelerator for Gpu {
     }
 
     fn comp_frame_yuv420(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3]) -> Option<Vec<u8>> {
-        self.render_yuv420(r, comp, t, bg, None)
+        self.ctx.check_health().ok()?;
+        if !self.ctx.can_readback() || self.ctx.deferred.is_some() {
+            return None;
+        }
+        // Sizes the kernel can't take fall back before any GPU work, not after a render.
+        let (w, h) = walk::frame_size(r, comp, t)?;
+        self.render_yuv420(r, comp, t, bg, Yuv420Crop { x: 0, y: 0, width: w, height: h })
     }
 
     fn comp_frame_yuv420_cropped(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3], crop: Yuv420Crop) -> Option<Vec<u8>> {
-        self.render_yuv420(r, comp, t, bg, Some(crop))
+        self.ctx.check_health().ok()?;
+        // Export crop coordinates are relative to the full rendered frame.
+        if r.opts.roi.is_some() || !self.ctx.can_readback() || self.ctx.deferred.is_some() {
+            return None;
+        }
+        self.render_yuv420(r, comp, t, bg, crop)
     }
 
     fn supports_effect(&self, id: &str) -> bool {
