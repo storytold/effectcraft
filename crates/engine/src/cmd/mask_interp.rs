@@ -76,7 +76,11 @@ pub(crate) fn mask_uid(s: &Session, layer: &Layer, p: &Value) -> Option<Uid> {
                 let n = n.as_u64()?;
                 masks.groups().find(|g| g.uid == n).or_else(|| masks.groups().nth((n as usize).checked_sub(1)?)).map(|g| g.uid)
             }
-            Value::String(name) => masks.groups().find(|g| &g.name == name).map(|g| g.uid),
+            Value::String(name) => match super::id_ref(k) {
+                Some(r) => masks.groups().find(|g| Some(g.uid) == r.uid()),
+                None => masks.groups().find(|g| &g.name == name),
+            }
+            .map(|g| g.uid),
             _ => None,
         };
     }
@@ -102,6 +106,11 @@ pub(crate) fn mask_uid(s: &Session, layer: &Layer, p: &Value) -> Option<Uid> {
         (Some(g), None) => Some(g.uid),
         _ => None,
     }
+}
+
+/// The supplied `mask` value as the caller wrote it, for errors that name the reference.
+fn mask_ref(k: &Value) -> String {
+    k.as_str().map_or_else(|| k.to_string(), str::to_owned)
 }
 
 /// The selected layer and mask, if any (the Tracker panel's mask mode).
@@ -154,7 +163,10 @@ fn track_mask(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
-    let uid = mask_uid(s, layer, p).ok_or_else(|| bad(CMD, format!("layer `{}` has no such mask (select one or pass `mask`)", layer.name)))?;
+    let uid = mask_uid(s, layer, p).ok_or_else(|| match p.get("mask") {
+        Some(k) => bad(CMD, format!("layer `{}` has no mask {}", layer.name, mask_ref(k))),
+        None => bad(CMD, format!("layer `{}` has no such mask (select one or pass `mask`)", layer.name)),
+    })?;
     if !layer.has_video() || matches!(layer.source, effectcraft_project::LayerSource::Text | effectcraft_project::LayerSource::Shape) {
         return Err(bad(CMD, "the layer has no pixels to track"));
     }
@@ -457,7 +469,10 @@ fn interpolate(s: &mut Session, p: &Value) -> Result<Value> {
             .find_map(|k| masks.groups().find(|g| g.get("path").is_some_and(|pr| pr.uid == k.prop)).map(|g| g.uid))
             .or_else(|| mask_uid(s, layer, p)),
     }
-    .ok_or_else(|| bad(CMD, "no such mask (select two Mask Path keyframes or pass `mask`)"))?;
+    .ok_or_else(|| match p.get("mask") {
+        Some(k) => bad(CMD, format!("no such mask {}", mask_ref(k))),
+        None => bad(CMD, "no such mask (select two Mask Path keyframes or pass `mask`)"),
+    })?;
     let mg = layer.props.find_group(uid).ok_or_else(|| bad(CMD, "no mask"))?;
     let path_prop = mg.get("path").ok_or_else(|| bad(CMD, "the mask has no path"))?;
     // Key times (layer time): explicit, else selected keys on this Mask Path.
