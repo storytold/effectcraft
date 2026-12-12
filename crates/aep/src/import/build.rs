@@ -266,6 +266,8 @@ fn import_footage(project: &mut Project, cx: &mut Ctx<'_>, item: &AepItem<'_, '_
     let mut sequence = Vec::new();
     if let Some(seq) = sequence_info.as_ref().filter(|s| !path.is_empty() && s.frame_count() > 0) {
         let frames = seq.frame_count();
+        // The path comes from Windows or macOS whatever the host is: its own separator decides,
+        // not the host's path grammar.
         let sep = if path.contains('\\') { '\\' } else { '/' };
         let folder = path.trim_end_matches(['\\', '/']).to_string();
         // One name is the folder, a separator and the file name. A numbered name is as wide as the

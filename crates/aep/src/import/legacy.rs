@@ -17,24 +17,29 @@ pub(crate) struct LegacyAlias {
     suffix: String,
     /// Whether a `pfix` or `sfix` chunk was read at all.
     naming: bool,
-    /// The `sspc` numbering (first frame, last frame, digits).
-    start: u32,
-    end: u32,
-    digits: u32,
+    /// The `sspc` numbering (first frame, last frame, digits); absent when `sspc` is.
+    start: Option<u32>,
+    end: Option<u32>,
+    digits: Option<u32>,
 }
 
 impl LegacyAlias {
-    /// The sequence's naming and numbering, or `None` for a still, or a sequence whose naming was
-    /// not stored (then the import reports it and links the folder).
+    /// The sequence's naming and numbering, or `None` for a still, or a sequence whose naming or
+    /// numbering was not stored (then the import reports it and links the folder).
     pub fn sequence_info(&self) -> Option<SequenceInfo> {
-        (self.is_sequence && self.naming).then(|| SequenceInfo {
+        if !(self.is_sequence && self.naming) {
+            return None;
+        }
+        Some(SequenceInfo {
             prefix: self.prefix.clone(),
             suffix: self.suffix.clone(),
-            start: self.start,
-            end: self.end,
-            digits: self.digits,
+            start: self.start?,
+            end: self.end?,
+            digits: self.digits?,
             files: Vec::new(),
         })
+        // Recorded zeros are After Effects' "not stored": no frame name is invented from them.
+        .filter(|s| s.digits > 0 && s.end >= s.start)
     }
 }
 
@@ -53,12 +58,7 @@ pub(crate) fn legacy_alias(item: &Item<'_, '_>) -> Option<LegacyAlias> {
     let path = body.get(14..14_usize.checked_add(len)?)?;
     let path = path.split(|b| *b == 0).next().unwrap_or(path);
     let path = String::from_utf8_lossy(path);
-    // Windows records put a backslash before the drive letter (`\E:\...`).
-    let path = match path.strip_prefix('\\') {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,
-        _ => path.as_ref(),
-    }
-    .to_string();
+    let path = windows_path(&path).to_string();
     let is_sequence = file_type == [0xff, 0xff, 0xff, 0xfe].as_slice();
     // The naming sits between the alias and the `opti`, as with `Als2`.
     let mut prefix = String::new();
@@ -86,9 +86,9 @@ pub(crate) fn legacy_alias(item: &Item<'_, '_>) -> Option<LegacyAlias> {
         prefix,
         suffix,
         naming,
-        start: sspc.and_then(|b| be_u32(b, 172)).unwrap_or(0),
-        end: sspc.and_then(|b| be_u32(b, 176)).unwrap_or(0),
-        digits: sspc.and_then(|b| be_u32(b, 180)).unwrap_or(0),
+        start: sspc.and_then(|b| be_u32(b, 172)),
+        end: sspc.and_then(|b| be_u32(b, 176)),
+        digits: sspc.and_then(|b| be_u32(b, 180)),
     })
 }
 
@@ -98,7 +98,28 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
+/// `path` without the backslash Windows records put before the drive letter (`\E:\...`). The
+/// check keys on the `:` byte, so it is the same on every host.
+fn windows_path(path: &str) -> &str {
+    match path.strip_prefix('\\') {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,
+        _ => path,
+    }
+}
+
 /// The big-endian `u32` at `at`.
 fn be_u32(bytes: &[u8], at: usize) -> Option<u32> {
     bytes.get(at..at.checked_add(4)?)?.try_into().ok().map(u32::from_be_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::windows_path;
+
+    #[test]
+    fn a_windows_drive_prefix_is_stripped_but_a_unc_path_is_not() {
+        assert_eq!(windows_path("\\E:\\x\\art.png"), "E:\\x\\art.png");
+        assert_eq!(windows_path("E:\\x\\art.png"), "E:\\x\\art.png");
+        assert_eq!(windows_path("\\server\\share\\a.png"), "\\server\\share\\a.png");
+    }
 }

@@ -76,10 +76,24 @@ fn an_old_binary_sequence_alias_reads_its_naming() {
     let f = the_footage(&p);
     assert_eq!(f.kind, FootageKind::Sequence);
     let names = file_names(&f);
-    assert!(!names.is_empty());
-    assert!(names.iter().all(|n| n.starts_with("shot_") && n.ends_with(".png")), "{names:?}");
+    assert_eq!(names, ["shot_0001.png", "shot_0002.png", "shot_0003.png"], "the exact names the legacy numbering gives");
     assert!(f.path.starts_with(folder), "{}", f.path);
     assert!(!r.report.missing_footage.iter().any(|m| m.ends_with("(no path stored)")), "{:?}", r.report.missing_footage);
+}
+
+/// #4503: a folder alias with no `sspc` numbering stays a folder (and warns) instead of
+/// inventing a frame named with zeros.
+#[test]
+fn an_old_binary_sequence_alias_without_numbering_links_the_folder() {
+    let folder = "C:\\x\\seq";
+    let bytes = without_numbering(&with_legacy_alias([0xff, 0xff, 0xff, 0xfe], folder, Some(("shot_", ".png"))));
+    let (p, r) = run(&bytes, true);
+    let r = r.unwrap();
+    let f = the_footage(&p);
+    assert!(f.sequence.is_empty(), "{:?}", file_names(&f));
+    assert_eq!(f.path, folder);
+    let found = losses(&r, LossCategory::DamagedData);
+    assert!(found.iter().any(|d| d.contains("naming not read")), "{found:?}");
 }
 
 #[test]
@@ -148,11 +162,28 @@ fn with_first_file(bytes: &[u8], name: &str) -> Vec<u8> {
     write(&file).unwrap()
 }
 
+/// `bytes` with its footage item's `sspc` sequence numbering (first frame, last frame, digits)
+/// zeroed - the size fields stay, so the item is still read.
+fn without_numbering(bytes: &[u8]) -> Vec<u8> {
+    let mut file: AepFile<'_> = parse(bytes).unwrap();
+    visit(&mut file.chunks, &mut |c| {
+        if c.is(b"sspc") {
+            for at in [172, 176, 180] {
+                set_data(c, at, &0u32.to_be_bytes());
+            }
+        }
+    });
+    write(&file).unwrap()
+}
+
 /// The project whose one footage item has the older binary alias record (`Pin /LIST Alas/alas`)
 /// instead of the JSON `Als2`, its own name emptied, and `pfix` / `sfix` naming when given.
 ///
 /// The `alas` body is the record the issue describes: `01 00 00 0d`, the file type, four zero
 /// bytes, the NUL-terminated path length as a little-endian `u16`, the path and a NUL, `01 1d`.
+/// It writes the same layout `legacy_alias` reads, so these tests prove the reader and the
+/// fixture agree - not that the layout is what real old After Effects files store. No captured
+/// old `.aep` is committed.
 fn with_legacy_alias(file_type: [u8; 4], path: &str, naming: Option<(&str, &str)>) -> Vec<u8> {
     let mut body = vec![0x01, 0x00, 0x00, 0x0d];
     body.extend_from_slice(&file_type);
