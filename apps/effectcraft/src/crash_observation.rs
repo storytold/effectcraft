@@ -66,10 +66,12 @@ impl Observation {
         #[cfg(windows)]
         {
             let waiting = target_system(pid);
-            let _ = std::thread::Builder::new().name("ec-exit-status".into()).spawn(move || {
+            if let Err(e) = std::thread::Builder::new().name("ec-exit-status".into()).spawn(move || {
                 let status = waiting.process(pid).and_then(|p| p.wait());
                 let _ = send.send(status);
-            });
+            }) {
+                log::warn!("crash observation: starting the exit watcher failed: {e}");
+            }
         }
         #[cfg(not(windows))]
         drop(send);
