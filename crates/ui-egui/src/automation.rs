@@ -38,7 +38,9 @@ impl Registry {
             response_id: None,
         });
         element.id.clear();
-        element.id.write_fmt(id).expect("writing to a String");
+        if element.id.write_fmt(id).is_err() {
+            return;
+        }
         if element.label != label {
             element.label.clear();
             element.label.push_str(label);
