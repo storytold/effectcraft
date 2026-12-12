@@ -651,8 +651,24 @@ impl Text {
         // Expressions read the name (`thisProperty.name`) and seed `random`/`wiggle` with the
         // uid: the uid is written for a property with an expression. UI hints and the 2D/3D-only
         // and hold-only flags say where and how it can be edited, not what it evaluates to.
-        let Property { uid, match_id, name, value, keys, expr, ui: _, spatial, hold_only: _, three_d_only: _, two_d_only: _, shown_dims: _, static_only: _ } =
-            pr;
+        // A swatch link writes the swatch's colour into `value` after every edit (#3362), so the
+        // value carries the colour: the link itself doesn't evaluate.
+        let Property {
+            uid,
+            match_id,
+            name,
+            value,
+            keys,
+            expr,
+            ui: _,
+            spatial,
+            hold_only: _,
+            three_d_only: _,
+            two_d_only: _,
+            shown_dims: _,
+            static_only: _,
+            swatch: _,
+        } = pr;
         self.str("prop", match_id);
         self.str("name", name);
         if expr.is_some() {

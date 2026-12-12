@@ -470,6 +470,31 @@ build real projects through these interfaces; they are worked examples of everyt
   `--values` to render those defaults, or use the same options with `render-frame` for a PNG.
   Values must fit in 1 MiB. Invalid JSON, unknown controls and invalid values fail before rendering.
   Template mode cannot be combined with `--project`, `--demo`, `--bridge`, `--queue` or `--comp`.
+* **Swatches** (#3362; commands only, there is no panel yet): a **palette** is a named group of
+  swatches with its own **themes** (`Light`, `Dark`, a sponsor's colours; the first is the base). A
+  **swatch** is a named colour with its own colour space (`srgb` unless `space` says otherwise);
+  `swatch.edit` with `theme` and `themeColor` gives it another colour in one theme, and a theme
+  without one shows the swatch's own colour. `swatch.setTheme` shows a palette in one theme, and
+  each palette switches on its own. A **link** ties a colour property (`swatch.link {layer, path,
+  swatch}`) or a solid (`item`) to a swatch. After every edit the swatch's colour is written into
+  the linked value in the same undo step (converted into the working space when the project is
+  colour managed), so the renderer, scripts, Essential Graphics and exports all read an ordinary
+  colour. Scripts see it as the property's `value`. **Writing unlinks:** `prop.set`, `setValue`,
+  Solid Settings, a new keyframe or an expression on a linked colour drops the link and keeps what
+  was written. A colour with keyframes or an expression can't be linked: remove them first. Animation presets keep colours, not
+  links. **Deleting** a swatch (`swatch.delete`) or a
+  palette (`swatch.deletePalette`) unlinks what used it and keeps the colour it showed;
+  `swatch.delete {replaceWith}` links it to another swatch instead. Deleting a theme does not
+  unlink: a palette that showed it goes back to its base, and what links to it follows. Deleting
+  a base theme makes the next theme the base. Ids: `swatch.list`, `newPalette`, `editPalette`, `deletePalette`,
+  `new`, `edit`, `delete`, `newTheme`, `editTheme`, `deleteTheme`, `setTheme`, `link`, `unlink`,
+  `usage` (what links to a swatch) and `adopt` (links the colours and solids that already match a
+  swatch, red, green, blue and alpha; `dryRun` only counts). Colours are `[r, g, b(, a)]` in 0 to
+  1 (or beyond, for wide-gamut colours) or `#rrggbb` / `#rrggbbaa`. Import Project and template
+  import merge the incoming swatches by key, then by palette, name and colours, rename a clash
+  and report `merged`, `added`, `renamed` and `skipped` under `swatches`; template export carries
+  the swatches its comps use. A project holds at most 10 000 swatches and 10 000 palettes, and a
+  palette 256 themes.
 * **History**: Levels of Undo defaults to 32 (`prefs.set {"key":"general.undoLevels","value":99}`);
   `history` lists branches and `history {"goto": id}` jumps between them. A command that changes
   nothing (a value set to what it already is) records no undo step. `get_state` reports `dirty`
