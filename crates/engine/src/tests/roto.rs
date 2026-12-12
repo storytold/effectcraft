@@ -346,6 +346,142 @@ fn freeze_caches_the_mattes() {
     assert_eq!(s.execute("roto.status", json!({"layer": clip.0, "effect": uid})).unwrap()["frozen"], false);
 }
 
+use effectcraft_project::{Footage, ItemId};
+use effectcraft_render::FootageSource;
+use effectcraft_time::Tick;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex};
+
+/// A footage source that stops the first frame read after it is installed: it reports to the
+/// test that a running job is inside that read, and waits until the test has edited the project
+/// and lets it go, so an edit lands while a job is mid-run.
+struct Gate {
+    inner: Arc<dyn FootageSource>,
+    armed: AtomicBool,
+    inside: Condvar,
+    released: Condvar,
+    state: Mutex<GateState>,
+}
+
+#[derive(PartialEq)]
+enum GateState {
+    Waiting,
+    Inside,
+    Released,
+}
+
+impl Gate {
+    fn install(s: &mut Session) -> Arc<Gate> {
+        let gate = Arc::new(Gate {
+            inner: s.footage.clone(),
+            armed: AtomicBool::new(true),
+            inside: Condvar::new(),
+            released: Condvar::new(),
+            state: Mutex::new(GateState::Waiting),
+        });
+        s.footage = gate.clone();
+        gate
+    }
+
+    /// Block until the armed read is inside the running job.
+    fn wait_running(&self) {
+        let (state, timeout) =
+            self.inside.wait_timeout_while(self.state.lock().unwrap(), std::time::Duration::from_secs(120), |s| *s != GateState::Inside).unwrap();
+        drop(state);
+        assert!(!timeout.timed_out(), "no footage frame was read by the running job");
+    }
+
+    fn release(&self) {
+        *self.state.lock().unwrap() = GateState::Released;
+        self.released.notify_all();
+    }
+}
+
+impl FootageSource for Gate {
+    fn frame(&self, item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<Image>> {
+        if self.armed.swap(false, Relaxed) {
+            let mut state = self.state.lock().unwrap();
+            *state = GateState::Inside;
+            self.inside.notify_all();
+            let (guard, timeout) = self.released.wait_timeout_while(state, std::time::Duration::from_secs(120), |s| *s != GateState::Released).unwrap();
+            drop(guard);
+            assert!(!timeout.timed_out(), "the test never released the gate");
+        }
+        self.inner.frame(item, footage, t)
+    }
+}
+
+/// Make the clip HLG footage with the tone map on, so turning the tone map off changes the
+/// frames the analysis works from (and the analysis keys with them).
+fn as_hlg(s: &mut Session, clip: LayerId) {
+    use effectcraft_project::{ColorSpace, ItemKind};
+    let cid = s.active_comp_id().unwrap();
+    s.edit("assign HLG", None, |p, _| {
+        let item = p.comp(cid).unwrap().layer(clip).unwrap().source.item().unwrap();
+        if let ItemKind::Footage(f) = &mut p.item_mut(item).unwrap().kind {
+            f.color_profile = Some(ColorSpace::Rec2100Hlg);
+            f.tone_map_hdr = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A Freeze whose input key changes while it runs does not save its mattes: the edit that
+/// changed the key dropped the saved caches, so a late save would sit there as the current
+/// freeze while the renderer refuses it, and the panel would offer Unfreeze for nothing.
+#[test]
+fn freeze_saves_only_while_its_input_key_holds() {
+    let (mut s, clip, _uid) = painted(center, "disk-late-freeze.mov");
+    s.execute("roto.span", json!({"layer": clip.0, "end": 3})).unwrap();
+    as_hlg(&mut s, clip);
+    let gate = Gate::install(&mut s);
+    s.execute_checked("roto.freeze", json!({"layer": clip.0})).unwrap();
+    gate.wait_running();
+    // Tone mapping off: the frames the freeze works from are now the old ones.
+    let item = s.active_comp().unwrap().layer(clip).unwrap().source.item().unwrap();
+    s.execute_checked("file.interpretFootage", json!({"item": item.0, "toneMapHdr": false})).unwrap();
+    gate.release();
+    let t0 = std::time::Instant::now();
+    while s.roto_job.is_some() {
+        assert!(t0.elapsed().as_secs() < 300);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        s.poll_roto(false);
+    }
+    let st = s.execute("roto.status", json!({"layer": clip.0})).unwrap();
+    assert_eq!(st["frozen"], false, "a freeze made from the superseded frames was saved: {st}");
+    let said = s.drain_events().into_iter().any(|e| matches!(e, crate::Event::Toast { message, .. } if message.contains("changed while freezing")));
+    assert!(said, "the job did not say why it dropped its result");
+}
+
+/// The same for saved tracking: Propagate may save the tracker's frames only while the input
+/// key and the strokes still match what the job started from.
+#[test]
+fn propagate_saves_only_while_its_input_key_holds() {
+    hold_roto_cache_test_lock();
+    let (mut s, clip, uid) = painted(center, "disk-late-propagate.mov");
+    s.execute("roto.span", json!({"layer": clip.0, "end": 3})).unwrap();
+    as_hlg(&mut s, clip);
+    let gate = Gate::install(&mut s);
+    effectcraft_effects::roto::set_model(Some(std::sync::Arc::new(Exact)));
+    s.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both"})).unwrap();
+    gate.wait_running();
+    let item = s.active_comp().unwrap().layer(clip).unwrap().source.item().unwrap();
+    s.execute_checked("file.interpretFootage", json!({"item": item.0, "toneMapHdr": false})).unwrap();
+    gate.release();
+    let t0 = std::time::Instant::now();
+    while s.roto_job.is_some() {
+        assert!(t0.elapsed().as_secs() < 300);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        s.poll_roto(false);
+    }
+    effectcraft_effects::roto::set_model(None);
+    // The tracker did follow its frames: saving is what must stop, so an empty result here
+    // would prove nothing.
+    let g = s.active_comp().unwrap().layer(clip).unwrap().props.find_group(uid).unwrap();
+    assert!(crate::roto::str_of(g, effectcraft_effects::roto::TRACKED).is_empty(), "tracking made from the superseded frames was saved");
+}
+
 #[test]
 fn propagation_is_deterministic_and_runs_in_background() {
     let (mut s, clip, uid) = painted(center, "disk-bg.mov");

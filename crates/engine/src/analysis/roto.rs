@@ -165,8 +165,11 @@ pub struct RotoInfo {
     pub effect: Uid,
     pub task: RotoTask,
     /// What the job was started from: the strokes (Roto Brush) or the prompt (Object Matte); a
-    /// Freeze result is dropped when it changed.
+    /// result is dropped when it changed.
     strokes: String,
+    /// The input key the frames were read under; a result is dropped when it changed too, since
+    /// the edit that changed it dropped the saved caches this result belongs to.
+    key: String,
     /// The job works on an Object Matte.
     pub object_matte: bool,
 }
@@ -227,6 +230,19 @@ fn set_str(g: &mut PropGroup, m: &str, v: String) {
 /// effects above the Roto Brush.
 pub fn input_key(p: &Project, comp: ItemId, layer: &Layer, uid: Uid) -> String {
     frames_key::input_key(p, comp, layer, uid)
+}
+
+/// Why a finished job's result no longer belongs to its instance, in the plain words a message
+/// wants: the strokes (Roto Brush) or prompt (Object Matte) it started from, or the input key of
+/// the frames it read, no longer match; `None` while they all hold. An edit that changes the
+/// input key also drops the saved caches, so a late result made from the old frames would sit on
+/// the instance as a current one while the renderer refused to use it.
+fn changed_during_job(p: &Project, comp: ItemId, layer: &Layer, uid: Uid, strokes: &str, key: &str) -> Option<&'static str> {
+    let g = layer.props.find_group(uid)?;
+    if guard_of(g) != strokes {
+        return Some(if is_object_matte(g) { "prompt" } else { "strokes" });
+    }
+    (input_key(p, comp, layer, uid) != key).then_some("input")
 }
 
 fn saved_input_matches(p: &Project, comp: ItemId, layer: &Layer, uid: Uid, saved: &str) -> bool {
@@ -895,6 +911,7 @@ impl Session {
             object_matte,
         };
         let strokes = guard_of(g);
+        let key = input_key(&self.project, comp, l, effect);
         if !wait && self.offloads() {
             drop(work);
             self.offload_analysis(match task {
@@ -903,7 +920,7 @@ impl Session {
             })?;
             return Ok(n);
         }
-        let job = RotoJob::new(comp, layer, RotoInfo { effect, task, strokes, object_matte });
+        let job = RotoJob::new(comp, layer, RotoInfo { effect, task, strokes, key, object_matte });
         {
             // Known before the worker starts (the progress shows at once).
             let mut st = lock(&job.shared.state);
@@ -917,13 +934,13 @@ impl Session {
         Ok(n)
     }
 
-    /// Save the tracker's frames in the instance, unless its strokes changed while it tracked. No undo
-    /// step: the frames are a cache of the strokes and the span (a stale copy is ignored).
-    fn save_tracks(&mut self, cid: ItemId, lid: LayerId, uid: Uid, strokes: &str, json: String) {
+    /// Save the tracker's frames in the instance, unless its strokes or input key changed while it
+    /// tracked. No undo step: the frames are a cache of the strokes and the span (a stale copy is
+    /// ignored).
+    fn save_tracks(&mut self, cid: ItemId, lid: LayerId, uid: Uid, strokes: &str, key: &str, json: String) {
         let p = Arc::make_mut(&mut self.project);
-        if let Some(g) = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_group_mut(uid))
-            && guard_of(g) == strokes
-        {
+        let holds = p.comp(cid).and_then(|c| c.layer(lid)).is_some_and(|l| changed_during_job(p, cid, l, uid, strokes, key).is_none());
+        if holds && let Some(g) = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_group_mut(uid)) {
             set_str(g, TRACKED, json);
         }
     }
@@ -951,24 +968,25 @@ impl Session {
                 self.events.push(Event::Toast { message: format!("{name}: {verb} {} frame(s) in {:.1} s", st.done, st.elapsed), error: false });
                 // The frames the tracker followed are saved with the instance.
                 if let Some(json) = lock(&job.shared.out.saved).take() {
-                    self.save_tracks(job.comp, job.layer, job.effect, &job.strokes, json);
+                    self.save_tracks(job.comp, job.layer, job.effect, &job.strokes, &job.key, json);
                 }
                 // Rendered frames depend on the cache: redraw.
                 self.bump();
             }
             RotoTask::Freeze => {
                 let Some(fc) = lock(&job.shared.out.frozen).take() else { return true };
-                let (cid, lid, uid, strokes) = (job.comp, job.layer, job.effect, job.strokes.clone());
-                let what = if job.object_matte { "prompt" } else { "strokes" };
+                let (cid, lid, uid, strokes, key) = (job.comp, job.layer, job.effect, job.strokes.clone(), job.key.clone());
                 let r = self.edit("Freeze", None, |p, _| {
-                    let g = p
-                        .comp_mut(cid)
-                        .and_then(|c| c.layer_mut(lid))
-                        .and_then(|l| l.props.find_group_mut(uid))
-                        .ok_or_else(|| crate::EngineError::Other(format!("the {name} effect was removed")))?;
-                    if guard_of(g) != strokes {
+                    let gone = format!("the {name} effect was removed");
+                    let l = p
+                        .comp(cid)
+                        .and_then(|c| c.layer(lid))
+                        .filter(|l| l.props.find_group(uid).is_some())
+                        .ok_or_else(|| crate::EngineError::Other(gone.clone()))?;
+                    if let Some(what) = changed_during_job(p, cid, l, uid, &strokes, &key) {
                         return Err(crate::EngineError::Other(format!("the {what} changed while freezing")));
                     }
+                    let g = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_group_mut(uid)).ok_or(crate::EngineError::Other(gone))?;
                     set_str(g, FROZEN, fc.to_json());
                     Ok(())
                 });
