@@ -654,3 +654,23 @@ fn renaming_a_model_a_text_expression_reads_changes_the_key_and_the_text() {
     assert_ne!(effectcraft_engine::render::disk_cache::comp_content_key(&s.project, cid), key, "the comp's frames on disk hold the old name");
     assert!(shown(&mut s).contains("table.glb"), "the text shows the new name: {}", shown(&mut s));
 }
+
+/// A session starts its effect helpers when the user opted in (`EFFECTCRAFT_HELPERS=1`), and
+/// reports what the scan could not start; without the opt-in nothing starts.
+#[test]
+fn helpers_start_with_the_session_only_when_opted_in() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SCANS: AtomicUsize = AtomicUsize::new(0);
+    fn scan(_: bool) -> serde_json::Value {
+        SCANS.fetch_add(1, Ordering::SeqCst);
+        json!({"errors": ["/helpers/effectcraft-helper-x: cannot start"]})
+    }
+    let mut s = effectcraft_engine::Session {
+        helpers: Some(effectcraft_engine::HelperHooks { scan, load: |_| Err(String::new()), list: || json!({}) }),
+        ..Default::default()
+    };
+    assert!(super::start_helpers_when(&mut s, false).is_empty());
+    assert_eq!(SCANS.load(Ordering::SeqCst), 0, "no opt-in, no scan");
+    assert_eq!(super::start_helpers_when(&mut s, true), ["/helpers/effectcraft-helper-x: cannot start"]);
+    assert_eq!(SCANS.load(Ordering::SeqCst), 1);
+}

@@ -11,10 +11,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use effectcraft_project::render_queue::{
-    OutputFormat, OutputModule, PostRenderAction, RenderQueueItem, RenderStatus, RenderTiming, TemplateVars, expand_template,
+    EffectsMode, FrameSample, OutputFormat, OutputModule, PostRenderAction, RenderQueueItem, RenderSettings, RenderStatus, RenderTiming, TemplateVars,
+    expand_template,
 };
-use effectcraft_project::{ItemId, ItemKind, LayerSource, Project};
+use effectcraft_project::{Comp, ItemId, ItemKind, Layer, LayerSource, Project};
 use effectcraft_render::{ExprHost, FootageSource};
+use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -540,6 +542,55 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
     s.finished = true;
 }
 
+/// The top-level composition times an item's output frames actually sample.
+struct QueuedSamples<'a> {
+    settings: &'a RenderSettings,
+    frames: u64,
+    first: Tick,
+    last: Tick,
+}
+
+impl<'a> QueuedSamples<'a> {
+    fn new(settings: &'a RenderSettings, comp: &Comp) -> Self {
+        let frames = settings.frame_count(comp);
+        let (first, _) = Self::times(settings.sample(comp, 0));
+        let (_, last) = Self::times(settings.sample(comp, frames - 1));
+        Self { settings, frames, first, last }
+    }
+
+    fn times(sample: FrameSample) -> (Tick, Tick) {
+        match sample {
+            FrameSample::Progressive(time) => (time, time),
+            FrameSample::Fields { first, second, .. } => (first, second),
+        }
+    }
+
+    fn includes(&self, comp: &Comp, layer: &Layer) -> bool {
+        if layer.is_active_at(self.first) || layer.is_active_at(self.last) {
+            return true;
+        }
+        if layer.in_point > self.last || layer.out_point <= self.first {
+            return false;
+        }
+
+        // The last sample of each frame is nondecreasing, including 3:2 pulldown.
+        // Find the first frame that might sample the layer, then check both of its fields.
+        let mut low = 0;
+        let mut high = self.frames - 1;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let (_, last) = Self::times(self.settings.sample(comp, mid));
+            if last < layer.in_point {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        let (first, last) = Self::times(self.settings.sample(comp, low));
+        layer.is_active_at(first) || layer.is_active_at(last)
+    }
+}
+
 impl Session {
     /// The project's name for `[projectName]` (file stem, or "Untitled Project").
     pub fn project_name(&self) -> String {
@@ -690,6 +741,62 @@ impl Session {
             }
         }
         (items, problems)
+    }
+
+    /// The ids of the enabled effects that the next Render would run through and that nothing
+    /// provides: a project made with a plug-in or external helper that is not loaded here. The
+    /// render leaves such an effect out without an error. Looks at the queued items'
+    /// compositions and the compositions nested in them, with each item's sampled times
+    /// and Render Settings ▸ Effects (All On / All Off) applied.
+    pub fn queued_missing_effects(&self) -> Vec<String> {
+        let mut stack: Vec<_> = self
+            .project
+            .render_queue
+            .iter()
+            .filter(|item| item.is_queued())
+            .filter_map(|item| {
+                let comp = self.project.comp(item.comp)?;
+                Some((item.comp, item.settings.effects, Some(QueuedSamples::new(&item.settings, comp))))
+            })
+            .collect();
+        let mut seen_nested = Vec::new();
+        let mut missing = std::collections::BTreeSet::new();
+        while let Some((id, mode, samples)) = stack.pop() {
+            // Items of the same top-level comp can have different frame rates or field times.
+            if samples.is_none() {
+                if seen_nested.contains(&(id, mode)) {
+                    continue;
+                }
+                seen_nested.push((id, mode));
+            }
+            let Some(comp) = self.project.comp(id) else { continue };
+            // Nested comps may be stretched or time-remapped. Keep their full duration
+            // as a conservative bound once their wrapper can take part in the render.
+            let sampled = |layer: &&Layer| match &samples {
+                Some(samples) => samples.includes(comp, layer),
+                None => layer.in_point < comp.duration && layer.out_point > Tick::ZERO,
+            };
+            for layer in comp.layers.iter().filter(sampled) {
+                if let LayerSource::Comp { item } = layer.source {
+                    stack.push((item, mode, None));
+                }
+                // The renderer runs no effect of a layer with its Effects switch off (after the
+                // item's All On / All Off has been applied to it).
+                let effects_on = match mode {
+                    EffectsMode::Current => layer.switches.effects,
+                    EffectsMode::AllOn => true,
+                    EffectsMode::AllOff => false,
+                };
+                if !effects_on {
+                    continue;
+                }
+                missing.extend(layer.effects().into_iter().flat_map(|fx| fx.groups()).filter_map(|g| match &g.kind {
+                    effectcraft_project::GroupKind::Effect { effect } if g.enabled && crate::effects::find(effect).is_none() => Some(effect.clone()),
+                    _ => None,
+                }));
+            }
+        }
+        missing.into_iter().collect()
     }
 
     /// Start rendering every queued item, refusing outputs that replace footage, proxies or

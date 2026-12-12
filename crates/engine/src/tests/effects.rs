@@ -1560,3 +1560,86 @@ fn scripts_start_effect_helpers_only_with_file_access() {
     s.execute("prefs.set", json!({"key": "scripting.allowScriptsWriteFiles", "value": true})).unwrap();
     assert!(s.execute_for_script("effect.helpers.scan", json!({})).is_ok());
 }
+
+/// A composition `outer` that draws `inner` through a layer, and an effect nothing provides on
+/// the layer `a` of `inner`. `outer` is queued. Returns the session, `inner`, `outer`, the
+/// effect's layer, the effect group and the nested-composition layer.
+fn queued_comp_with_missing_effect() -> (Session, effectcraft_project::ItemId, effectcraft_project::ItemId, u64, u64, u64) {
+    use effectcraft_project::{GroupKind, LayerSource};
+    let (mut s, a, _) = comp_with_two_solids();
+    let inner = s.active_comp_id().unwrap();
+    let fx = apply(&mut s, a, "Gaussian Blur");
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(inner).unwrap().layer_mut(LayerId(a)).unwrap().props.find_group_mut(fx).unwrap().kind =
+        GroupKind::Effect { effect: "vendor.helper.gone".into() };
+    let outer = effectcraft_project::ItemId(
+        s.execute("comp.new", json!({"name": "Outer", "width": 640, "height": 360, "frameRate": 30, "duration": 10})).unwrap()["comp"].as_u64().unwrap(),
+    );
+    let wrapper = s.execute("layer.newSolid", json!({"width": 64, "height": 64})).unwrap()["layer"].as_u64().unwrap();
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(outer).unwrap().layer_mut(LayerId(wrapper)).unwrap().source = LayerSource::Comp { item: inner };
+    s.execute("renderQueue.add", json!({"comp": outer.0})).unwrap();
+    (s, inner, outer, a, fx, wrapper)
+}
+
+/// A render leaves out an effect nothing provides, without an error. The Render Queue names the
+/// enabled ones its queued compositions use, also from a nested composition, so a caller can
+/// refuse the render (#4204). Nothing else is named: not an effect or a layer's effects that are
+/// turned off, and not a composition nobody queued.
+#[test]
+fn the_queue_names_the_missing_effects_its_render_would_leave_out() {
+    let (mut s, inner, _outer, a, fx, _) = queued_comp_with_missing_effect();
+    assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"]);
+    // Turned off, it is not run, so nothing is left out.
+    s.execute("effect.toggle", json!({"layer": a, "comp": inner.0, "effect": fx, "value": false})).unwrap();
+    assert!(s.queued_missing_effects().is_empty());
+    s.execute("effect.toggle", json!({"layer": a, "comp": inner.0, "effect": fx, "value": true})).unwrap();
+    assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"]);
+    // A layer with its Effects switch off runs none of its effects either.
+    let set_effects_switch = |s: &mut Session, on: bool| {
+        std::sync::Arc::make_mut(&mut s.project).comp_mut(inner).unwrap().layer_mut(LayerId(a)).unwrap().switches.effects = on;
+    };
+    set_effects_switch(&mut s, false);
+    assert!(s.queued_missing_effects().is_empty());
+    set_effects_switch(&mut s, true);
+    assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"]);
+    // A queue that holds only an unrelated composition has nothing to leave out.
+    s.execute("renderQueue.remove", json!({"index": 1})).unwrap();
+    let other = s.execute("comp.new", json!({"name": "Other", "width": 64, "height": 36, "duration": 1})).unwrap()["comp"].as_u64().unwrap();
+    s.execute("renderQueue.add", json!({"comp": other})).unwrap();
+    assert!(s.queued_missing_effects().is_empty());
+}
+
+/// The render applies the item's Effects setting (All On / All Off) to every layer before it
+/// draws, so the queue names the effects it would then run (#4204). A nested composition that
+/// its wrapper layer never draws (outside the outer composition's time) takes no part, but one
+/// whose wrapper only has its Effects switch off does.
+#[test]
+fn the_queue_follows_each_items_effects_setting_and_skips_nested_layers_that_never_draw() {
+    let (mut s, inner, outer, a, _, wrapper) = queued_comp_with_missing_effect();
+    let switch = |s: &mut Session, comp, layer, on: bool| {
+        std::sync::Arc::make_mut(&mut s.project).comp_mut(comp).unwrap().layer_mut(LayerId(layer)).unwrap().switches.effects = on;
+    };
+    // The layer's own switch is off: only "All On" runs its effect, and "All Off" runs none.
+    switch(&mut s, inner, a, false);
+    assert!(s.queued_missing_effects().is_empty());
+    s.execute("renderQueue.setRenderSettings", json!({"index": 1, "effects": "allOn"})).unwrap();
+    assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"]);
+    s.execute("renderQueue.setRenderSettings", json!({"index": 1, "effects": "allOff"})).unwrap();
+    switch(&mut s, inner, a, true);
+    assert!(s.queued_missing_effects().is_empty());
+    s.execute("renderQueue.setRenderSettings", json!({"index": 1, "effects": "current"})).unwrap();
+    assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"]);
+    // The same composition queued twice, the second time with All Off: the first item still runs it.
+    s.execute("renderQueue.add", json!({"comp": outer.0})).unwrap();
+    s.execute("renderQueue.setRenderSettings", json!({"index": 2, "effects": "allOff"})).unwrap();
+    assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"]);
+    s.execute("renderQueue.remove", json!({"index": 2})).unwrap();
+    // Only the wrapper's own Effects switch is off: the composition inside still draws.
+    switch(&mut s, outer, wrapper, false);
+    assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"]);
+    // The wrapper is outside the 10 s of the outer composition: nothing inside it is drawn.
+    {
+        let l = std::sync::Arc::make_mut(&mut s.project).comp_mut(outer).unwrap().layer_mut(LayerId(wrapper)).unwrap();
+        (l.in_point, l.out_point) = (Tick::from_seconds_f64(20.0), Tick::from_seconds_f64(30.0));
+    }
+    assert!(s.queued_missing_effects().is_empty());
+}
