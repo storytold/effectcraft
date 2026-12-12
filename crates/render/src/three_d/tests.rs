@@ -798,6 +798,18 @@ fn a_memo_ignores_other_projects() {
     assert_ne!(a.eye, b.eye, "the other project's camera is its own");
 }
 
+/// A frame drawn on the CPU without asking for an accelerator first (the viewer, when Auto picks
+/// the CPU) works its camera out once too.
+#[test]
+fn a_frame_drawn_straight_on_the_cpu_runs_the_cameras_expressions_once() {
+    let (p, cid, _) = moving_camera_comp(5);
+    let host = CameraCounting(std::sync::atomic::AtomicUsize::new(0));
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    r.expr = Some(&host);
+    r.comp_frame_cpu(cid, Tick::from_seconds_f64(0.5));
+    assert_eq!(host.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
 /// The same lag in playback: each 3D layer of a rendered frame asked for the camera again. A
 /// frame of five 3D layers now runs the camera's expressions as often as a frame of one.
 #[test]

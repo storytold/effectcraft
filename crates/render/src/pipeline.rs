@@ -693,6 +693,7 @@ impl<'a> Renderer<'a> {
     /// [`Self::comp_frame`] on the CPU compositor only.
     pub fn comp_frame_cpu(&self, comp_id: ItemId, t: Tick) -> Image {
         let Some(comp) = self.project.comp(comp_id) else { return Image::new(1, 1) };
+        let _memo = self.frame_memo(comp_id, t);
         let s = self.opts.scale;
         let (w, h) = frame_size(comp.width, comp.height, s);
         // Region of interest on a comp with 3D layers: render the frame and crop it. A region
