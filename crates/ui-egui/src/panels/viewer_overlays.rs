@@ -105,18 +105,31 @@ pub(crate) fn mask_edge_at<'a>(paths: &'a [PathInfo], map: &ViewerMap, pos: Pos2
 }
 
 fn segment_where(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f32, keep: impl Fn(&PathInfo) -> bool) -> Option<(LayerId, u64, usize, f64)> {
+    const SAMPLES: usize = 48;
     let mut best: Option<(f32, (LayerId, u64, usize, f64))> = None;
     for p in paths.iter().filter(|p| keep(p)) {
         for i in 0..p.sp.vertices.len() {
             let Some(c) = segment(&p.sp, i) else { continue };
-            for k in 1..48 {
-                let t = k as f64 / 48.0;
-                let q = cubic(c[0], c[1], c[2], c[3], t);
+            let at = |k: usize| {
+                let q = cubic(c[0], c[1], c[2], c[3], k as f64 / SAMPLES as f64);
                 let cq = p.m.apply(gv2(q[0], q[1]));
-                let d = map.to_screen([cq.x, cq.y]).distance(pos);
+                map.to_screen([cq.x, cq.y])
+            };
+            // The distance to each straight piece between two samples, not to the samples alone:
+            // a press on a long straight edge between two samples is on the outline.
+            let mut from = at(0);
+            for k in 0..SAMPLES {
+                let to = at(k + 1);
+                let piece = to - from;
+                let len2 = piece.length_sq();
+                let s = if len2 > 0.0 { ((pos - from).dot(piece) / len2).clamp(0.0, 1.0) } else { 0.0 };
+                let d = (from + piece * s).distance(pos);
                 if d < tol && best.as_ref().is_none_or(|b| d < b.0) {
+                    // Not at the vertices themselves: they are taken as points.
+                    let t = ((k as f64 + f64::from(s)) / SAMPLES as f64).clamp(1.0 / SAMPLES as f64, (SAMPLES - 1) as f64 / SAMPLES as f64);
                     best = Some((d, (p.layer, p.uid, i, t)));
                 }
+                from = to;
             }
         }
     }

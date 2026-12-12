@@ -1271,6 +1271,57 @@ fn a_mask_outline_selects_and_moves_that_mask() {
     }
 }
 
+/// One mask with a long straight top edge, selected through `mask.new`; returns its uid.
+fn long_edge_mask(h: &mut Harness<'_, EffectcraftApp>) -> u64 {
+    let plate = layer_id(h, "Plate");
+    let s = &mut h.state_mut().session;
+    s.execute("layer.select", json!({"layers": [plate]})).unwrap();
+    let uid = s
+        .execute("mask.new", json!({"layer": plate, "vertices": [[20.0, 100.0], [620.0, 100.0], [620.0, 300.0], [20.0, 300.0]], "closed": true}))
+        .unwrap()["mask"]
+        .as_u64()
+        .unwrap();
+    s.execute("layer.select", json!({"layers": [plate]})).unwrap();
+    s.execute("mask.selectVertices", json!({"vertices": []})).unwrap();
+    h.run_steps(2);
+    uid
+}
+
+fn mask_points(h: &Harness<'_, EffectcraftApp>, uid: u64) -> Vec<[f64; 2]> {
+    let l = h.state().session.active_comp().unwrap().layers.iter().find(|l| l.name == "Plate").unwrap().clone();
+    l.masks().unwrap().groups().find(|g| g.uid == uid).unwrap().get("path").unwrap().value.as_path().unwrap().vertices.clone()
+}
+
+/// The outline is hit along its whole length, also halfway between the points the hit test samples
+/// on a long edge (a press there used to miss and select nothing).
+#[test]
+fn a_mask_outline_is_hit_between_its_sample_points() {
+    let mut h = harness();
+    let uid = long_edge_mask(&mut h);
+    // Halfway between the 10th and 11th of the 48 samples of the top edge.
+    let (a, b) = (screen(&h, [20.0 + 600.0 * 10.0 / 48.0, 100.0]), screen(&h, [20.0 + 600.0 * 11.0 / 48.0, 100.0]));
+    assert!(a.distance(b) / 2.0 > 6.5, "the test needs samples further apart than the hit distance: {}", a.distance(b));
+    click(&mut h, a.lerp(b, 0.5));
+    let mut picked: Vec<usize> = h.state().session.state.selected_vertices.iter().filter(|v| v.mask == uid).map(|v| v.index).collect();
+    picked.sort();
+    assert_eq!(picked, [0, 1, 2, 3], "a click between two samples of the outline selects the mask's points");
+}
+
+/// A layer scaled to nothing across has no inverse: a press on its collapsed outline moves nothing.
+#[test]
+fn a_mask_outline_of_a_collapsed_layer_is_not_dragged() {
+    let mut h = harness();
+    let uid = long_edge_mask(&mut h);
+    let plate = layer_id(&h, "Plate");
+    h.state_mut().session.execute("prop.set", json!({"layer": plate, "path": "transform/scale", "value": [0.0, 100.0, 100.0]})).unwrap();
+    h.run_steps(2);
+    let before = mask_points(&h, uid);
+    // The collapsed left and right edges lie on one vertical line through the layer's centre.
+    let at = screen(&h, [320.0, 200.0]);
+    drag(&mut h, at, at + vec2(0.0, 12.0));
+    assert_eq!(mask_points(&h, uid), before, "a drag on a collapsed outline leaves the mask where it was");
+}
+
 /// #999: a mask vertex dragged against the edge of the Composition panel pans the view, and the
 /// vertex keeps moving while the pointer is held there, as in After Effects.
 #[test]

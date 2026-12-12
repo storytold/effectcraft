@@ -1447,14 +1447,16 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
             }),
             // A press on a mask's outline selects that mask's points and a drag moves them all, for every
             // mask of the layer, not only through its points.
-            Tool::Selection if ov::mask_edge_at(&paths, &map, press, 6.0).is_some() => ov::mask_edge_at(&paths, &map, press, 6.0).map(|p| {
+            Tool::Selection if ov::mask_edge_at(&paths, &map, press, 6.0).is_some() => ov::mask_edge_at(&paths, &map, press, 6.0).and_then(|p| {
+                // As the point branch: a layer with no inverse (scaled to nothing) is not dragged.
+                let inv = p.m.inverse()?;
                 let all: Vec<serde_json::Value> = (0..p.sp.vertices.len()).map(|index| json!({"layer": p.layer.0, "mask": p.uid, "index": index})).collect();
                 let held = app.session.state.selected_vertices.iter().filter(|v| v.layer == p.layer && v.mask == p.uid).count();
                 if held != all.len() {
                     let _ = app.session.execute("mask.selectVertices", json!({"vertices": all, "add": mods.shift}));
                 }
                 let at = map.to_comp(press);
-                Gesture::Vertices { start: at, src: at, applied: [0.0; 2], inv: p.m.inverse().unwrap_or(Mat3::IDENTITY), layer: p.layer }
+                Some(Gesture::Vertices { start: at, src: at, applied: [0.0; 2], inv, layer: p.layer })
             }),
             // Everything starts where the button went down: by the time the pointer has moved
             // far enough to count as a drag it may have left a small handle.
