@@ -134,13 +134,14 @@ pub fn picture_image(bytes: &[u8]) -> Option<image::DynamicImage> {
 }
 
 /// The size and alpha of an OpenEXR file's main picture ([`picture_image`]) from its headers
-/// alone (import; a file without one is its display window, opaque). `None` when it is not a
-/// readable EXR.
-pub(crate) fn picture_size(bytes: &[u8]) -> Option<(u32, u32, bool)> {
+/// alone (import; a file without one is its display window, opaque), and whether it has one.
+/// `None` when it is not a readable EXR.
+pub(crate) fn picture_size(bytes: &[u8]) -> Option<(u32, u32, bool, bool)> {
     let mut src = std::io::Cursor::new(bytes);
     let index = crate::exr_index::build(&mut src, FileStamp::Virtual).ok()?;
     let (w, h) = index.size();
-    Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?, index.picture.as_ref().is_some_and(|p| p.has_alpha())))
+    let picture = index.picture.as_ref();
+    Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?, picture.is_some_and(|p| p.has_alpha()), picture.is_some()))
 }
 
 /// The black picture of a file without a main picture, `w` × `h`, opaque (no alpha channel).
