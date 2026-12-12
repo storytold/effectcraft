@@ -22,7 +22,7 @@ use effectcraft_project::render_queue::{AudioFormat, Channels};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 use web_time::Instant;
 
-use crate::encode::{mix, pcm_bytes};
+use crate::encode::{Codes, mix, output_codes, pcm_bytes};
 use crate::pipeline::Stage;
 use crate::{Cx, ExportError, Report, Result, State, batch_size, io, wants_audio};
 
@@ -70,6 +70,21 @@ pub(crate) fn el_uint(out: &mut Vec<u8>, id: u32, v: u64) {
 
 pub(crate) fn el_float(out: &mut Vec<u8>, id: u32, v: f64) {
     el(out, id, &v.to_be_bytes());
+}
+
+/// Video ▸ `Colour` (RFC 9559): the frames' matrix, range, transfer and primaries as H.273 code
+/// points, with Range 1 (broadcast), the limited range every encoder here writes (#2925). VP9's
+/// own `color_space` only carries the matrix and range, so without this a Rec. 2020, P3, PQ or
+/// HLG render reads as BT.709. Each writer passes the codes of its own conversion, since the VP9
+/// and AV1 paths convert to Y'CbCr separately. Renders have no mastering display or content light
+/// levels, so there is no `MasteringMetadata`, `MaxCLL` or `MaxFALL` to write.
+fn colour(video: &mut Vec<u8>, c: Codes) {
+    let mut colour = vec![];
+    el_uint(&mut colour, 0x55B1, c.matrix.into()); // MatrixCoefficients
+    el_uint(&mut colour, 0x55B9, 1); // Range: broadcast
+    el_uint(&mut colour, 0x55BA, c.transfer.into()); // TransferCharacteristics
+    el_uint(&mut colour, 0x55BB, c.primaries.into()); // Primaries
+    el(video, 0x55B0, &colour);
 }
 
 pub(crate) fn el_str(out: &mut Vec<u8>, id: u32, s: &str) {
@@ -149,8 +164,9 @@ pub(crate) fn frame_ms(rate: FrameRate, k: u64) -> i64 {
 }
 
 /// The video TrackEntry body (track 1): codec id, optional CodecPrivate, default duration and
-/// size; `alpha` adds the alpha-mode flags.
-pub(crate) fn video_track(codec: &str, private: Option<&[u8]>, rate: FrameRate, w: u32, h: u32, alpha: bool) -> Vec<u8> {
+/// size; `alpha` adds the alpha-mode flags; `codes` describes the frames as the writer converted
+/// them ([`colour`]).
+pub(crate) fn video_track(codec: &str, private: Option<&[u8]>, rate: FrameRate, w: u32, h: u32, alpha: bool, codes: Codes) -> Vec<u8> {
     let mut v = vec![];
     el_uint(&mut v, 0xD7, 1);
     el_uint(&mut v, 0x73C5, 1);
@@ -170,6 +186,7 @@ pub(crate) fn video_track(codec: &str, private: Option<&[u8]>, rate: FrameRate, 
     if alpha {
         el_uint(&mut video, 0x53C0, 1);
     }
+    colour(&mut video, codes);
     el(&mut v, 0xE0, &video);
     v
 }
@@ -302,7 +319,10 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     let path = job.place(job.path, 1);
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
     let mut file = job.timed(Stage::Write, || job.create(&path))?;
-    let v = video_track("V_VP9", None, rate, w, h, alpha);
+    // craft-video's `vp9::rgba_to_yuv420` converts with BT.709 whatever the output space, and the
+    // bitstream says `CS_BT_709`, so this track says matrix 1 too.
+    let codes = Codes { matrix: 1, ..output_codes(&job.project.settings, job.output.channels) };
+    let v = video_track("V_VP9", None, rate, w, h, alpha, codes);
     let (head, size_pos, seg_start) = webm_head(duration_ms, &v, &audio);
     job.timed(Stage::Write, || file.write_all(&head).map_err(io))?;
     let mut seg_len = head.len() as u64 - seg_start;

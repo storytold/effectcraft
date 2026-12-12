@@ -54,7 +54,8 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     let path = job.place(job.path, 1);
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
     let mut file = job.timed(Stage::Write, || job.create(&path))?;
-    let v = video_track("V_AV1", Some(&venc.av1c()), rate, w, h, false);
+    // The codes the encoder converts with and writes to its sequence header (`hevc_av1::Av1`).
+    let v = video_track("V_AV1", Some(&venc.av1c()), rate, w, h, false, codes);
     let (head, size_pos, seg_start) = webm_head(duration_ms, &v, &audio);
     job.timed(Stage::Write, || file.write_all(&head).map_err(io))?;
     let mut seg_len = head.len() as u64 - seg_start;
