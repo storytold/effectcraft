@@ -416,10 +416,15 @@ fn finish_job(s: &mut Session) {
     }
 }
 
+/// Switch the clip's tone map: the frames an analysis works from, and its keys, follow it.
+fn set_tone_map(s: &mut Session, clip: LayerId, on: bool) {
+    let item = s.active_comp().unwrap().layer(clip).unwrap().source.item().unwrap();
+    s.execute_checked("file.interpretFootage", json!({"item": item.0, "toneMapHdr": on})).unwrap();
+}
+
 /// Switch the clip's tone map off, which changes the frames an analysis works from.
 fn tone_map_off(s: &mut Session, clip: LayerId) {
-    let item = s.active_comp().unwrap().layer(clip).unwrap().source.item().unwrap();
-    s.execute_checked("file.interpretFootage", json!({"item": item.0, "toneMapHdr": false})).unwrap();
+    set_tone_map(s, clip, false);
 }
 
 /// Make the clip HLG footage with the tone map on, so turning the tone map off changes the
@@ -456,6 +461,77 @@ fn freeze_saves_only_while_its_input_key_holds() {
     let st = s.execute("roto.status", json!({"layer": clip.0})).unwrap();
     assert_eq!(st["frozen"], false, "a freeze made from the superseded frames was saved: {st}");
     assert!(toasts(&mut s).iter().any(|(m, _)| m.contains("changed while freezing")), "the job did not say why it dropped its result");
+}
+
+/// Save `uid`'s Input Key the way a release before tone mapping saved it, so `sync` keeps that
+/// key as long as the legacy signature matches. Returns it.
+fn stamp_legacy_input_key(s: &mut Session, clip: LayerId, uid: u64) -> String {
+    let cid = s.active_comp_id().unwrap();
+    let old = {
+        let comp = s.project.comp(cid).unwrap();
+        let layer = comp.layer(clip).unwrap();
+        let size = crate::roto::layer_size(&s.project, comp, layer);
+        let sig = crate::analysis::frames_key::legacy::signatures(&s.project, cid, layer).into_iter().next().unwrap();
+        let old = crate::analysis::frames_key::legacy::input_key_of(sig, layer, uid, size);
+        assert_ne!(old, crate::roto::input_key(&s.project, cid, layer, uid), "the legacy key must not be the one the session works out");
+        old
+    };
+    s.edit("save a released key", None, |p, _| {
+        let g = p.comp_mut(cid).unwrap().layer_mut(clip).unwrap().props.find_group_mut(uid).unwrap();
+        g.get_mut(effectcraft_effects::roto::INPUT_KEY).unwrap().value = effectcraft_keyframe::Value::Str(old.clone());
+        Ok(())
+    })
+    .unwrap();
+    let g = s.active_comp().unwrap().layer(clip).unwrap().props.find_group(uid).unwrap();
+    assert_eq!(crate::roto::str_of(g, effectcraft_effects::roto::INPUT_KEY), old, "sync keeps a legacy key while it matches");
+    old
+}
+
+/// An instance of an older project keeps its legacy key while that matches, and a freeze hashes
+/// it. Tone mapping switched on and off again while the job reads its first frame gives the same
+/// frames but replaces the saved key, so the mattes are dropped and the job says the input changed.
+#[test]
+fn freeze_with_a_legacy_key_dropped_when_tone_mapping_flips_mid_job() {
+    let (mut s, clip, uid) = painted(center, "disk-legacy-late-freeze.mov");
+    s.execute("roto.span", json!({"layer": clip.0, "end": 3})).unwrap();
+    as_hlg(&mut s, clip);
+    tone_map_off(&mut s, clip);
+    stamp_legacy_input_key(&mut s, clip, uid);
+    let gate = Gate::install(&mut s);
+    s.execute_checked("roto.freeze", json!({"layer": clip.0})).unwrap();
+    gate.wait_running();
+    set_tone_map(&mut s, clip, true);
+    tone_map_off(&mut s, clip);
+    gate.release();
+    finish_job(&mut s);
+    let st = s.execute("roto.status", json!({"layer": clip.0})).unwrap();
+    assert_eq!(st["frozen"], false, "a freeze hashed with the superseded legacy key was saved: {st}");
+    assert!(toasts(&mut s).iter().any(|(m, _)| m.contains("the input changed while freezing")), "the job did not say why it dropped its result");
+}
+
+/// While its legacy key holds, an older project's Freeze is saved and the renderer uses it.
+#[test]
+fn freeze_saves_and_renders_under_a_legacy_key() {
+    let (mut s, clip, uid) = painted(center, "disk-legacy-freeze.mov");
+    s.execute("roto.span", json!({"layer": clip.0, "end": 3})).unwrap();
+    as_hlg(&mut s, clip);
+    tone_map_off(&mut s, clip);
+    let old = stamp_legacy_input_key(&mut s, clip, uid);
+    let live: Vec<Vec<f32>> = (0..=3).map(|f| alpha_at(&s, f)).collect();
+    s.execute_checked("roto.freeze", json!({"layer": clip.0})).unwrap();
+    finish_job(&mut s);
+    let st = s.execute("roto.status", json!({"layer": clip.0})).unwrap();
+    assert_eq!(st["frozen"], true, "an older project's Freeze was refused: {st}");
+    assert!(toasts(&mut s).iter().any(|(m, _)| m.contains("froze")), "the job did not report the freeze");
+    let g = s.active_comp().unwrap().layer(clip).unwrap().props.find_group(uid).unwrap();
+    assert_eq!(crate::roto::str_of(g, effectcraft_effects::roto::INPUT_KEY), old);
+    forget(&s, clip, uid);
+    s.layer_cache = Default::default();
+    for (f, want) in live.iter().enumerate() {
+        let got = alpha_at(&s, f as u32);
+        let worst = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst <= 1.0 / 255.0 + 1e-4, "frame {f}: the frozen matte does not render: {worst}");
+    }
 }
 
 /// Propagate with `model` while the tone map is switched off during the job: the session once the
@@ -564,12 +640,12 @@ fn offloaded_propagation_streams_segmentations_back() {
 
 /// A Freeze the platform runs in a job worker: the result is held until the test runs `off`,
 /// so an edit can land on the host while the worker is busy, as it does in the browser.
-fn offloaded_freeze(name: &str) -> (Session, LayerId, std::sync::Arc<crate::tests::offload::Deferred>) {
-    let (mut s, clip, _uid) = painted(center, name);
+fn offloaded_freeze(name: &str) -> (Session, LayerId, u64, std::sync::Arc<crate::tests::offload::Deferred>) {
+    let (mut s, clip, uid) = painted(center, name);
     s.execute("roto.span", json!({"layer": clip.0, "end": 3})).unwrap();
     let off = std::sync::Arc::new(crate::tests::offload::Deferred::default());
     s.offload = Some(off.clone());
-    (s, clip, off)
+    (s, clip, uid, off)
 }
 
 fn toasts(s: &mut Session) -> Vec<(String, bool)> {
@@ -585,7 +661,7 @@ fn toasts(s: &mut Session) -> Vec<(String, bool)> {
 /// A worker's Freeze of frames that changed on the host meanwhile is refused, and the job says why.
 #[test]
 fn an_offloaded_freeze_is_refused_when_its_input_changed() {
-    let (mut s, clip, off) = offloaded_freeze("disk-offload-late-input.mov");
+    let (mut s, clip, _uid, off) = offloaded_freeze("disk-offload-late-input.mov");
     as_hlg(&mut s, clip);
     s.execute_checked("roto.freeze", json!({"layer": clip.0})).unwrap();
     assert_eq!(off.kinds(), [crate::offload::JobKind::RotoFreeze]);
@@ -600,7 +676,7 @@ fn an_offloaded_freeze_is_refused_when_its_input_changed() {
 /// The same when the strokes change.
 #[test]
 fn an_offloaded_freeze_is_refused_when_the_strokes_changed() {
-    let (mut s, clip, off) = offloaded_freeze("disk-offload-late-strokes.mov");
+    let (mut s, clip, _uid, off) = offloaded_freeze("disk-offload-late-strokes.mov");
     s.execute_checked("roto.freeze", json!({"layer": clip.0})).unwrap();
     s.execute_checked("roto.stroke", json!({"layer": clip.0, "frame": 2, "points": [center(2)], "radius": 4})).unwrap();
     off.run(s.footage.clone());
@@ -613,13 +689,31 @@ fn an_offloaded_freeze_is_refused_when_the_strokes_changed() {
 /// With nothing changed, the worker's Freeze is saved.
 #[test]
 fn an_offloaded_freeze_saves_when_nothing_changed() {
-    let (mut s, clip, off) = offloaded_freeze("disk-offload-freeze.mov");
+    let (mut s, clip, _uid, off) = offloaded_freeze("disk-offload-freeze.mov");
     s.execute_checked("roto.freeze", json!({"layer": clip.0})).unwrap();
     off.run(s.footage.clone());
     assert!(s.poll_offload());
     let st = s.execute("roto.status", json!({"layer": clip.0})).unwrap();
     assert_eq!(st["frozen"], true, "the worker's freeze did not land: {st}");
     assert!(toasts(&mut s).iter().any(|(m, _)| m.contains("froze")), "the job did not report the freeze");
+}
+
+/// The same when the saved key is an older release's, which tone mapping switched on and off again
+/// on the host replaces.
+#[test]
+fn an_offloaded_freeze_is_refused_when_a_legacy_key_is_rewritten() {
+    let (mut s, clip, uid, off) = offloaded_freeze("disk-offload-legacy-late.mov");
+    as_hlg(&mut s, clip);
+    tone_map_off(&mut s, clip);
+    stamp_legacy_input_key(&mut s, clip, uid);
+    s.execute_checked("roto.freeze", json!({"layer": clip.0})).unwrap();
+    set_tone_map(&mut s, clip, true);
+    tone_map_off(&mut s, clip);
+    off.run(s.footage.clone());
+    assert!(s.poll_offload(), "the reply was handled");
+    let st = s.execute("roto.status", json!({"layer": clip.0})).unwrap();
+    assert_eq!(st["frozen"], false, "a worker's freeze hashed with the superseded legacy key was saved: {st}");
+    assert!(toasts(&mut s).iter().any(|(m, _)| m.contains("the input changed while freezing")), "the job did not say why it refused its result");
 }
 
 /// Object Matte: one click on the disk on frame 0 isolates it there and on the frames it is

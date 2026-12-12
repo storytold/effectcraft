@@ -232,34 +232,35 @@ pub fn input_key(p: &Project, comp: ItemId, layer: &Layer, uid: Uid) -> String {
 pub(crate) struct Started {
     /// The strokes (Roto Brush) or the prompt (Object Matte).
     guard: String,
-    /// The input key the frames are read under: the edit that changes it drops the saved caches
-    /// that the result belongs to.
+    /// The Input Key saved on the instance, which the mattes and the saved tracking hash. Not one
+    /// worked out again: the saved one can be an older release's, and an edit undone by the next
+    /// replaces it although the frames are the same again.
     key: String,
 }
 
 impl Started {
-    pub(crate) fn of(p: &Project, comp: ItemId, layer: &Layer, g: &PropGroup) -> Started {
-        Started { guard: guard_of(g), key: input_key(p, comp, layer, g.uid) }
+    pub(crate) fn of(g: &PropGroup) -> Started {
+        Started { guard: guard_of(g), key: str_of(g, INPUT_KEY) }
     }
 }
 
 /// Why a finished job's result no longer belongs to its instance, in the plain words a message
-/// wants: the strokes (Roto Brush) or prompt (Object Matte) it started from, or the input key of
-/// the frames it read, no longer match; `None` while they all hold. An edit that changes the
-/// input key also drops the saved caches, so a late result made from the old frames would sit on
-/// the instance as a current one while the renderer refused to use it.
-fn changed_during_job(p: &Project, comp: ItemId, layer: &Layer, uid: Uid, started: &Started) -> Option<&'static str> {
+/// wants: the strokes (Roto Brush) or prompt (Object Matte) it started from, or the Input Key
+/// saved on the instance, no longer match; `None` while they all hold. [`sync`] replaces the saved
+/// key when an edit changes the frames, and the renderer refuses mattes made under another key,
+/// so such a result would sit on the instance as a current one without ever being used.
+fn changed_during_job(layer: &Layer, uid: Uid, started: &Started) -> Option<&'static str> {
     let g = layer.props.find_group(uid)?;
     if guard_of(g) != started.guard {
         return Some(if is_object_matte(g) { "prompt" } else { "strokes" });
     }
-    (input_key(p, comp, layer, uid) != started.key).then_some("input")
+    (str_of(g, INPUT_KEY) != started.key).then_some("input")
 }
 
 /// [`changed_during_job`] for a worker's result. `None` too when the layer or the effect is gone,
 /// which writing the result reports.
 pub(crate) fn result_refused(p: &Project, comp: ItemId, layer: LayerId, uid: Uid, started: &Started) -> Option<&'static str> {
-    p.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| changed_during_job(p, comp, l, uid, started))
+    p.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| changed_during_job(l, uid, started))
 }
 
 fn saved_input_matches(p: &Project, comp: ItemId, layer: &Layer, uid: Uid, saved: &str) -> bool {
@@ -927,7 +928,7 @@ impl Session {
             task,
             object_matte,
         };
-        let started = Started::of(&self.project, comp, l, g);
+        let started = Started::of(g);
         if !wait && self.offloads() {
             drop(work);
             self.offload_analysis(match task {
@@ -950,12 +951,12 @@ impl Session {
         Ok(n)
     }
 
-    /// Save the tracker's frames in the instance, unless its strokes or input key changed while it
-    /// tracked; then nothing is saved and it returns what changed. No undo step: the frames are a
-    /// cache of the strokes and the span (a stale copy is ignored).
+    /// Save the tracker's frames in the instance, unless its strokes or saved Input Key changed
+    /// while it tracked; then nothing is saved and it returns what changed. No undo step: the
+    /// frames are a cache of the strokes and the span (a stale copy is ignored).
     fn save_tracks(&mut self, cid: ItemId, lid: LayerId, uid: Uid, started: &Started, json: String) -> Option<&'static str> {
         let p = Arc::make_mut(&mut self.project);
-        if let Some(what) = p.comp(cid).and_then(|c| c.layer(lid)).and_then(|l| changed_during_job(p, cid, l, uid, started)) {
+        if let Some(what) = p.comp(cid).and_then(|c| c.layer(lid)).and_then(|l| changed_during_job(l, uid, started)) {
             return Some(what);
         }
         if let Some(g) = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_group_mut(uid)) {
@@ -1008,7 +1009,7 @@ impl Session {
                         .and_then(|c| c.layer(lid))
                         .filter(|l| l.props.find_group(uid).is_some())
                         .ok_or_else(|| crate::EngineError::Other(gone.clone()))?;
-                    if let Some(what) = changed_during_job(p, cid, l, uid, &started) {
+                    if let Some(what) = changed_during_job(l, uid, &started) {
                         return Err(crate::EngineError::Other(format!("the {what} changed while freezing")));
                     }
                     let g = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_group_mut(uid)).ok_or(crate::EngineError::Other(gone))?;
