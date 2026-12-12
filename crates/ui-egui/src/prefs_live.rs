@@ -11,21 +11,35 @@ use serde_json::json;
 use crate::EffectcraftApp;
 use crate::frames::FrameKey;
 
+/// A file a drop brought in, and whether a folder walk found it (a folder's numbered stills
+/// import as sequences; a loose file beside it stays a still).
+#[cfg(not(target_arch = "wasm32"))]
+struct DroppedFile {
+    path: String,
+    from_folder: bool,
+}
+
 /// A drop's paths, with folders walked recursively into the files an import takes (the same
 /// filter a picked folder gets: no hidden entries, no project files), without duplicates.
-/// Folders that hold none are returned separately so the drop can say why nothing happened
-/// instead of staying silent.
+/// Folders that hold none, and folders that could not be read, are returned separately so the
+/// drop can say why nothing happened instead of staying silent.
 #[cfg(not(target_arch = "wasm32"))]
-fn expand_dropped(paths: Vec<String>) -> (Vec<String>, Vec<String>) {
+fn expand_dropped(paths: Vec<String>) -> (Vec<DroppedFile>, Vec<String>, Vec<String>) {
     use effectcraft_engine::media_browser::kind_of;
     use std::collections::HashSet;
 
-    fn walk(dir: &std::path::Path, files: &mut Vec<String>, seen: &mut HashSet<String>, depth: usize) {
+    fn walk(dir: &std::path::Path, files: &mut Vec<DroppedFile>, found: &mut usize, seen: &mut HashSet<String>, unreadable: &mut Vec<String>, depth: usize) {
         // A runaway tree (or a deep one) stops here rather than on the stack.
         if depth > 32 {
             return;
         }
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(_) => {
+                unreadable.push(dir.to_string_lossy().into_owned());
+                return;
+            }
+        };
         let mut entries: Vec<_> = entries.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
@@ -35,31 +49,38 @@ fn expand_dropped(paths: Vec<String>) -> (Vec<String>, Vec<String>) {
             let path = entry.path();
             let Ok(kind) = entry.file_type() else { continue };
             if kind.is_dir() {
-                walk(&path, files, seen, depth + 1);
+                walk(&path, files, found, seen, unreadable, depth + 1);
                 continue;
             }
             let path = path.to_string_lossy().into_owned();
-            if matches!(kind_of(&path), Some(k) if k != "project") && seen.insert(path.clone()) {
-                files.push(path);
+            if matches!(kind_of(&path), Some(k) if k != "project") {
+                // Counted even when the drop already had it: the folder is not empty then.
+                *found += 1;
+                if seen.insert(path.clone()) {
+                    files.push(DroppedFile { path, from_folder: true });
+                }
             }
         }
     }
 
     let mut files = Vec::new();
     let mut empty = Vec::new();
+    let mut unreadable = Vec::new();
     let mut seen = HashSet::new();
     for path in paths {
         if std::path::Path::new(&path).is_dir() {
-            let before = files.len();
-            walk(std::path::Path::new(&path), &mut files, &mut seen, 0);
-            if files.len() == before {
+            let before = unreadable.len();
+            let mut found = 0usize;
+            walk(std::path::Path::new(&path), &mut files, &mut found, &mut seen, &mut unreadable, 0);
+            // A folder that could not be read is reported as that, not as empty.
+            if found == 0 && unreadable.len() == before {
                 empty.push(path);
             }
         } else if seen.insert(path.clone()) {
-            files.push(path);
+            files.push(DroppedFile { path, from_folder: false });
         }
     }
-    (files, empty)
+    (files, empty, unreadable)
 }
 
 /// Settings read once per tick, before any paint (they must keep working while hidden).
@@ -104,10 +125,11 @@ pub fn dropped_files(app: &mut EffectcraftApp, ui: &egui::Ui, bounds: Rect) {
         }
         (paths, skipped)
     });
-    let had_folder = paths.iter().any(|p| std::path::Path::new(p).is_dir());
-    let (paths, empty_folders) = expand_dropped(paths);
+    let (dropped, empty_folders, unreadable_folders) = expand_dropped(paths);
+    let from_folder: Vec<String> = dropped.iter().filter(|f| f.from_folder).map(|f| f.path.clone()).collect();
+    let paths: Vec<String> = dropped.into_iter().map(|f| f.path).collect();
 
-    if paths.is_empty() && skipped == 0 && empty_folders.is_empty() {
+    if paths.is_empty() && skipped == 0 && empty_folders.is_empty() && unreadable_folders.is_empty() {
         return;
     }
 
@@ -115,6 +137,9 @@ pub fn dropped_files(app: &mut EffectcraftApp, ui: &egui::Ui, bounds: Rect) {
     let mut import_reported_errors = false;
     for folder in &empty_folders {
         errors.push(crate::i18n::tr_args("No importable files in dropped folder {}", &[&folder.as_str()]));
+    }
+    for folder in &unreadable_folders {
+        errors.push(crate::i18n::tr_args("Cannot read dropped folder {}", &[&folder.as_str()]));
     }
     if skipped != 0 {
         errors.push(crate::i18n::tr_args("Skipped {} dropped file(s) without a local path. Use File ▸ Import ▸ File…", &[&skipped]));
@@ -203,31 +228,42 @@ pub fn dropped_files(app: &mut EffectcraftApp, ui: &egui::Ui, bounds: Rect) {
         // A dropped Photoshop file asks how to import it (the Import Photoshop File dialog, its
         // Import Kind starting at Default Drag Import As), as File ▸ Import ▸ File… does (#678).
         let layered = rest.iter().any(|p| p.rsplit('.').next().is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "psd" | "psb" | "pcraft")));
-        let mut params = json!({
-            "paths": rest,
-            "drag": true,
-            "addToComp": !has_project && (at.is_some() || over_timeline),
-            "position": at,
-            "background": true
-        });
-        // While the losses prompt of a project dropped with it shows, a Photoshop file imports
-        // with Default Drag Import As: one dialog at a time.
-        if !layered || crate::panels::aep_losses::asking(app) {
-            params["importAs"] = json!(app.session.prefs.drag_import_as());
-        }
-        if alt {
-            params["sequence"] = json!(false);
-        } else if had_folder {
-            // A folder's numbered stills import as sequences (what the engine did while it
-            // expanded the folder itself); the drop now hands it the files.
-            params["sequence"] = json!(true);
-        }
-
-        match crate::menus::invoke(app, &ctx, "file.import", params) {
-            Ok(result) => {
-                import_reported_errors = result["errors"].as_array().is_some_and(|errors| errors.iter().any(Value::is_string));
+        // Origin is kept per file: only the files a folder walk found take part in sequences.
+        let groups: Vec<(Vec<String>, bool)> = if alt {
+            vec![(rest, false)]
+        } else {
+            let (seq, stills): (Vec<String>, Vec<String>) = rest.into_iter().partition(|p| from_folder.contains(p));
+            let mut groups = Vec::new();
+            if !seq.is_empty() {
+                groups.push((seq, true));
             }
-            Err(e) => errors.push(crate::i18n::tr_args("Cannot import dropped files: {}", &[&e])),
+            if !stills.is_empty() {
+                groups.push((stills, false));
+            }
+            groups
+        };
+        for (paths, sequence) in groups {
+            let mut params = json!({
+                "paths": paths,
+                "drag": true,
+                "addToComp": !has_project && (at.is_some() || over_timeline),
+                "position": at,
+                "background": true
+            });
+            // While the losses prompt of a project dropped with it shows, a Photoshop file imports
+            // with Default Drag Import As: one dialog at a time.
+            if !layered || crate::panels::aep_losses::asking(app) {
+                params["importAs"] = json!(app.session.prefs.drag_import_as());
+            }
+            if sequence {
+                params["sequence"] = json!(true);
+            }
+            match crate::menus::invoke(app, &ctx, "file.import", params) {
+                Ok(result) => {
+                    import_reported_errors |= result["errors"].as_array().is_some_and(|errors| errors.iter().any(Value::is_string));
+                }
+                Err(e) => errors.push(crate::i18n::tr_args("Cannot import dropped files: {}", &[&e])),
+            }
         }
     }
 
@@ -373,10 +409,12 @@ mod tests {
         for p in ["notes.txt", "project.ecproj", ".hidden.png"] {
             std::fs::write(dir.join(p), b"x")?;
         }
-        let (files, empty) = expand_dropped(vec![dir.to_string_lossy().into_owned()]);
-        let names: Vec<String> = files.iter().map(|f| name(f)).collect();
-        assert_eq!(names, ["a.png", "b.png", "c.png"], "{files:?}");
+        let (files, empty, unreadable) = expand_dropped(vec![dir.to_string_lossy().into_owned()]);
+        let names: Vec<String> = files.iter().map(|f| name(&f.path)).collect();
+        assert_eq!(names, ["a.png", "b.png", "c.png"], "{names:?}");
+        assert!(files.iter().all(|f| f.from_folder), "a folder's files keep their origin");
         assert!(empty.is_empty());
+        assert!(unreadable.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -386,9 +424,10 @@ mod tests {
         let dir = base("empty")?;
         std::fs::write(dir.join("readme.txt"), b"x")?;
         let path = dir.to_string_lossy().into_owned();
-        let (files, empty) = expand_dropped(vec![path.clone()]);
+        let (files, empty, unreadable) = expand_dropped(vec![path.clone()]);
         assert!(files.is_empty());
         assert_eq!(empty, [path]);
+        assert!(unreadable.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -400,9 +439,24 @@ mod tests {
         std::fs::write(&file, b"x")?;
         let folder = dir.to_string_lossy().into_owned();
         let file = file.to_string_lossy().into_owned();
-        let (files, empty) = expand_dropped(vec![folder, file.clone()]);
-        assert_eq!(files, [file]);
+        let (files, empty, _) = expand_dropped(vec![folder, file.clone()]);
+        assert_eq!(files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(), [file]);
         assert!(empty.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A folder dropped after one of its files is not empty: the file is a duplicate, not a miss.
+    #[test]
+    fn a_folder_dropped_after_one_of_its_files_is_not_empty() -> std::io::Result<()> {
+        let dir = base("reverse")?;
+        let file = dir.join("a.png");
+        std::fs::write(&file, b"x")?;
+        let folder = dir.to_string_lossy().into_owned();
+        let file = file.to_string_lossy().into_owned();
+        let (files, empty, _) = expand_dropped(vec![file.clone(), folder]);
+        assert_eq!(files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(), [file]);
+        assert!(empty.is_empty(), "the folder holds an importable file");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
