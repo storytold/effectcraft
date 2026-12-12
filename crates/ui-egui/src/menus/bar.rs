@@ -115,10 +115,11 @@ pub fn menu_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
             egui::Popup::close_id(&ctx, top);
         }
     }
-    if let Some((id, params)) = clicked.map(|(id, params)| menu_choice(app, id, params))
-        && let Err(e) = invoke(app, &ctx, &id, if params.is_null() { json!({}) } else { params })
-    {
-        app.ui.status = e;
+    if let Some((id, params)) = clicked.map(|(id, params)| menu_choice(app, id, params)) {
+        match invoke(app, &ctx, &id, if params.is_null() { json!({}) } else { params }) {
+            Ok(result) => super::frontend::show_command_result_errors(app, &id, &result),
+            Err(e) => app.ui.status = e,
+        }
     }
     // What the next frame starts from: the open title, and a title press still in progress.
     let open = nav.open_index(&ctx);
@@ -207,7 +208,13 @@ fn menu_nodes(
                 let browsing = nav.browsing();
                 let egui::InnerResponse { inner, response } = ui.menu_button((gutter(false), shown.as_str()), |ui| {
                     ui.set_min_width(if children.len() > 30 { 200.0 } else { 240.0 });
-                    crate::widgets::menu_scroll(ui, browsing, |ui| menu_nodes(app, ui, children, clicked, nav, depth + 1));
+                    crate::widgets::menu_scroll(ui, browsing, |ui| {
+                        if label == "Blending Mode" {
+                            ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| menu_nodes(app, ui, children, clicked, nav, depth + 1));
+                        } else {
+                            menu_nodes(app, ui, children, clicked, nav, depth + 1);
+                        }
+                    });
                 });
                 let response = browse_hover(nav, response);
                 nav.entry(ui, depth, &response, true);
@@ -304,7 +311,11 @@ fn menu_entry(app: &EffectcraftApp, ui: &mut egui::Ui, e: &MenuEntry) -> egui::R
         return out.response;
     }
     let mut b = egui::Button::new((check, label));
-    if let Some(s) = entry_shortcut(app, e) {
+    let shortcut = entry_shortcut(app, e).or_else(|| {
+        // Display the context-sensitive marker key without registering a second native accelerator.
+        (e.command == "layer.addMarker").then(|| app.session.shortcuts().shortcut_of("comp.addMarker", &Value::Null).map(str::to_owned)).flatten()
+    });
+    if let Some(s) = shortcut {
         b = b.shortcut_text(shortcut_text(&s));
     }
     ui.add_enabled(enabled, b)

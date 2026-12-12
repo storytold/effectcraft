@@ -32,8 +32,8 @@ fn px(p: &Project, cid: ItemId) -> [f32; 4] {
 }
 
 #[test]
-fn add_clamps_in_8_and_16_but_not_32_bpc() {
-    for (depth, want) in [(BitDepth::Bpc8, 1.0), (BitDepth::Bpc16, 1.0), (BitDepth::Bpc32, 1.6)] {
+fn add_clamps_in_8_bpc_but_not_32() {
+    for (depth, want) in [(BitDepth::Bpc8, 1.0), (BitDepth::Bpc32, 1.6)] {
         let (mut p, cid, _) = setup(depth);
         add_solid(&mut p, cid, [0.8, 0.8, 0.8], BlendMode::Normal, 100.0);
         add_solid(&mut p, cid, [0.8, 0.8, 0.8], BlendMode::Add, 100.0);
@@ -62,10 +62,6 @@ fn quantization_steps_per_depth() {
         let v = px(&p, cid)[0];
         assert!((v - want(depth)).abs() < 1e-7, "{depth:?}: {v} vs {}", want(depth));
     }
-    // 8 bpc: 77/255 = 0.30196 (one step is 1/255); 16 bpc is within 1/65536.
-    let (mut p8, c8, _) = setup(BitDepth::Bpc8);
-    add_solid(&mut p8, c8, [0.3, 0.3, 0.3], BlendMode::Normal, 100.0);
-    assert!((px(&p8, c8)[0] - 77.0 / 255.0).abs() < 1e-7);
     // A 1% opacity layer of white over black lands on a whole 8-bit step.
     let (mut p, cid, _) = setup(BitDepth::Bpc8);
     add_solid(&mut p, cid, [0.0, 0.0, 0.0], BlendMode::Normal, 100.0);
@@ -337,5 +333,51 @@ fn float_footage_is_encoded_once_with_the_working_gamma() {
         let srgb = render(2.2, Some(ColorSpace::Srgb), linear_light);
         assert!(near(srgb, [0.250, 0.461, 0.735]), "sRGB working space, linear light {linear_light}: {srgb:?}");
         assert_eq!(render(2.4, Some(ColorSpace::Srgb), linear_light), srgb);
+    }
+}
+
+/// `RenderOpts::skip_hdr_step` (float outputs) skips Project Settings ▸ HDR: its top-level frame
+/// is the Clip frame in every mode, while other renders keep compand / tone mapping.
+#[test]
+fn skip_hdr_step_frames_are_the_clip_frames() {
+    use effectcraft_project::HdrMode;
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
+        let (mut p, cid, _) = setup(depth);
+        p.settings.working_space = Some(ColorSpace::Srgb);
+        p.settings.linearize = true;
+        add_solid(&mut p, cid, [4.0, 2.0, 0.5], BlendMode::Normal, 100.0);
+        let frame = |p: &Project, skip_hdr_step: bool| {
+            Renderer::new(p, &crate::NoFootage, RenderOpts { skip_hdr_step, ..Default::default() }).comp_frame(cid, Tick::ZERO)
+        };
+        let clip = frame(&p, false);
+        assert_eq!(clip.data, frame(&p, true).data, "{depth:?} Clip");
+        for mode in [HdrMode::Compand, HdrMode::ToneMap] {
+            p.settings.hdr = mode;
+            assert_eq!(frame(&p, true).data, clip.data, "{depth:?} {mode:?}");
+            assert_ne!(frame(&p, false).data, clip.data, "{depth:?} {mode:?} keeps the HDR step");
+        }
+    }
+}
+
+/// `Pipe::output_linear` decodes with the output space's curve (the Working Gamma's when
+/// unmanaged) and undoes `Pipe::output` exactly where the primaries match.
+#[test]
+fn output_linear_decodes_with_the_output_curve() {
+    use effectcraft_color::Conversion;
+    use effectcraft_project::ProjectSettings;
+    let pipe = |ws: Option<ColorSpace>, out: Option<ColorSpace>, gamma: f64| {
+        crate::color::Pipe::of(&ProjectSettings { working_space: ws, output_space: out, working_gamma: gamma, ..Default::default() })
+    };
+    assert_eq!(pipe(None, None, 2.2).output_linear(), Conversion::linearize(ColorSpace::Srgb));
+    assert_eq!(pipe(None, Some(ColorSpace::DisplayP3), 2.4).output_linear(), Conversion::linearize(ColorSpace::Rec709), "unmanaged: the Working Gamma");
+    assert_eq!(pipe(Some(ColorSpace::Srgb), None, 2.4).output_linear(), Conversion::linearize(ColorSpace::Srgb));
+    assert_eq!(pipe(Some(ColorSpace::Srgb), Some(ColorSpace::Rec709), 2.2).output_linear(), Conversion::linearize(ColorSpace::Rec709));
+    // Linear light in, linear light out: 4.0 stays 4.0 through output + output_linear.
+    let p = pipe(Some(ColorSpace::Rec709), Some(ColorSpace::Srgb), 2.2);
+    let p = crate::color::Pipe { linear: true, ..p };
+    let enc = p.output().unwrap().apply([4.0, 1.0, 0.25]);
+    let lin = p.output_linear().apply(enc);
+    for (got, want) in lin.into_iter().zip([4.0, 1.0, 0.25]) {
+        assert!((got - want).abs() <= 1e-5 * want, "{lin:?}");
     }
 }

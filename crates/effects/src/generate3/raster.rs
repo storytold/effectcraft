@@ -1,6 +1,7 @@
-use super::{Buf, EffectCtx, IndexedParallelIterator, ParallelIterator, ParallelSliceMut, Plane, Px, smoothstep};
+use super::{Buf, EffectCtx, IndexedParallelIterator, ParallelIterator, ParallelSliceMut, Plane, smoothstep};
+pub(super) use crate::util::over;
 
-// ---------------------------------------------------------------- shared rasterisation
+// shared rasterisation
 
 /// A round-capped line segment in buffer pixels with radius `r` and intensity `v`.
 #[derive(Clone, Copy, Debug)]
@@ -104,12 +105,6 @@ pub(crate) fn trim_poly(pts: &[[f64; 2]], closed: bool, s0: f64, s1: f64) -> Vec
     out
 }
 
-#[inline]
-pub(super) fn over(dst: Px, src: Px) -> Px {
-    let k = 1.0 - src[3];
-    [src[0] + dst[0] * k, src[1] + dst[1] * k, src[2] + dst[2] * k, src[3] + dst[3] * k]
-}
-
 /// Mask `idx` (1-based; 0 = none) mapped to buffer pixels.
 pub(crate) fn mask_px(ctx: &EffectCtx, b: &Buf, idx: usize) -> Option<(Vec<[f64; 2]>, bool, bool)> {
     let m = ctx.env.masks.get(idx.checked_sub(1)?)?;
@@ -144,7 +139,7 @@ pub(super) fn chaikin(pts: &[[f64; 2]], iters: usize) -> Vec<[f64; 2]> {
     cur
 }
 
-// ---------------------------------------------------------------- Scribble
+// Scribble
 
 /// Scan runs (start, end along direction `d`) of the fill region on the line `n·p = s`.
 pub(super) fn scan_runs(polys: &[(Vec<[f64; 2]>, bool, bool)], fill: u32, ew: f64, d: [f64; 2], n: [f64; 2], s: f64, out: &mut Vec<(f64, f64)>) {

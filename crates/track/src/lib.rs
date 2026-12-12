@@ -35,79 +35,9 @@ use effectcraft_raster::Image;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+pub use effectcraft_project::tracking::{LowConfidence as ConfidenceAction, TrackerOptions as TrackOptions};
 pub use plane::{Channel, Plane};
 pub use solve::{Homography, angle_and_length, unwrap_degrees};
-
-/// What to do when a frame's confidence is below the threshold.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ConfidenceAction {
-    /// Keep the match anyway.
-    Continue,
-    /// Stop the analysis before this frame.
-    Stop,
-    /// Ignore the match and continue the previous motion.
-    Extrapolate,
-    /// Keep the match and re-sample the feature from this frame.
-    #[default]
-    Adapt,
-}
-
-impl ConfidenceAction {
-    pub const ALL: [ConfidenceAction; 4] = [ConfidenceAction::Continue, ConfidenceAction::Stop, ConfidenceAction::Extrapolate, ConfidenceAction::Adapt];
-    pub fn label(self) -> &'static str {
-        match self {
-            ConfidenceAction::Continue => "Continue Tracking",
-            ConfidenceAction::Stop => "Stop Tracking",
-            ConfidenceAction::Extrapolate => "Extrapolate Motion",
-            ConfidenceAction::Adapt => "Adapt Feature",
-        }
-    }
-    pub fn from_name(s: &str) -> Option<ConfidenceAction> {
-        let n = s.to_ascii_lowercase().replace([' ', '_', '-'], "");
-        ConfidenceAction::ALL.into_iter().find(|a| {
-            format!("{a:?}").to_ascii_lowercase() == n
-                || a.label().to_ascii_lowercase().replace(' ', "") == n
-                || a.label().to_ascii_lowercase().replace(' ', "").starts_with(&n)
-        })
-    }
-}
-
-/// Motion Tracker Options that affect matching.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct TrackOptions {
-    pub channel: Channel,
-    /// Pre-process blur radius in pixels (0 = off).
-    pub blur: f64,
-    /// Pre-process edge enhancement.
-    pub enhance: bool,
-    /// Sub-pixel positioning (else whole-pixel matches).
-    pub subpixel: bool,
-    /// Re-sample the feature on every frame.
-    pub adapt_every_frame: bool,
-    /// Confidence threshold in percent for `action`.
-    pub threshold: f64,
-    pub action: ConfidenceAction,
-    /// Also estimate each feature's rotation and scale while matching (follows rotating or
-    /// zooming features without adapting).
-    pub track_shape: bool,
-}
-
-impl Default for TrackOptions {
-    fn default() -> Self {
-        TrackOptions {
-            channel: Channel::Luminance,
-            blur: 0.0,
-            enhance: false,
-            subpixel: true,
-            adapt_every_frame: false,
-            threshold: 80.0,
-            action: ConfidenceAction::Adapt,
-            track_shape: true,
-        }
-    }
-}
 
 /// One track point's regions (layer pixels).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -359,6 +289,9 @@ impl<'a> Scorer<'a> {
     }
 }
 
+/// The largest pre-tracking blur (pixels), as the options command allows.
+const MAX_BLUR: f64 = 100.0;
+
 /// The pre-processed pixels around one point: a pyramid of a crop. Plane coordinates are image
 /// pixels minus `origin`, divided by `2^level`.
 struct Crop {
@@ -369,7 +302,10 @@ struct Crop {
 impl Crop {
     /// Crop image pixels `[c - ext, c + ext]` (image pixel coordinates), pre-processed.
     fn new(frame: &Frame, opts: &TrackOptions, c: [f64; 2], ext: [f64; 2], levels: usize) -> Crop {
-        let sigma = opts.blur.max(0.0) / 2.0;
+        // A stored blur or search area past the frame adds only repeated edge pixels: both are
+        // held to what the frame can use, so a few project numbers cannot size a huge crop.
+        let sigma = opts.blur.clamp(0.0, MAX_BLUR) / 2.0;
+        let ext = [ext[0].clamp(0.0, frame.img.width as f64), ext[1].clamp(0.0, frame.img.height as f64)];
         let margin = (sigma * 3.0).ceil() + 3.0 + if opts.enhance { 6.0 } else { 0.0 } + (1 << levels) as f64;
         let x0 = (c[0] - ext[0] - margin).floor();
         let y0 = (c[1] - ext[1] - margin).floor();
@@ -801,6 +737,21 @@ impl Tracker {
     pub fn is_empty(&self) -> bool {
         self.points.is_empty()
     }
+}
+
+pub(crate) fn json_or_none<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
+    if s.trim().is_empty() {
+        return None;
+    }
+    serde_json::from_str(s).ok()
+}
+
+pub(crate) fn frame_index(frames: usize, start: f64, frame_duration: f64, layer_time: f64) -> Option<usize> {
+    if frames == 0 || frame_duration <= 0.0 {
+        return None;
+    }
+    let i = ((layer_time - start) / frame_duration).round();
+    Some(i.clamp(0.0, (frames - 1) as f64) as usize)
 }
 
 #[cfg(test)]

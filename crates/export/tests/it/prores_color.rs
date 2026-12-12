@@ -5,6 +5,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use craft_media::isobmff::{ColorInfo, TrackKind};
 use effectcraft_color::Label;
 use effectcraft_export::render_queue::{Channels, OutputFormat, OutputModule, RenderSettings, TimeSpan, sequence_path};
 use effectcraft_export::{Job, export};
@@ -12,7 +13,6 @@ use effectcraft_media::MediaPool;
 use effectcraft_project::{ColorSpace, Comp, ItemKind, LayerSource, Project, Solid, build};
 use effectcraft_render::{FootageSource, NoFootage};
 use effectcraft_time::{FrameRate, Tick};
-use filmcraft_isobmff::{ColorInfo, TrackKind};
 
 struct Row {
     name: &'static str,
@@ -97,6 +97,7 @@ fn ffprobe_tags(path: &Path) -> Option<Vec<String>> {
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_primaries,color_transfer,color_space", "-of", "default=nw=1"])
         .arg(path)
         .output()
+        .inspect_err(|_| crate::ffmpeg_skip("ffprobe not found: skipping the oracle"))
         .ok()?;
     assert!(out.status.success(), "ffprobe rejected {}: {}", path.display(), String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -114,7 +115,7 @@ fn prores_colr_describes_the_frames() {
         render(row, &path);
 
         let bytes = std::fs::read(&path).expect("read movie");
-        let mov = filmcraft_isobmff::open(bytes.as_slice()).expect("demux");
+        let mov = craft_media::isobmff::open(bytes.as_slice()).expect("demux");
         let track = mov.tracks.iter().find(|t| t.kind == TrackKind::Video).expect("video track");
         let [primaries, transfer, matrix] = row.codes;
         let colr = track.entries[0].video.as_ref().and_then(|v| v.color.clone());

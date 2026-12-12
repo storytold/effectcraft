@@ -1,13 +1,54 @@
-use super::engine::{MERCURY, PS2, PState, PW_EFFECT_CAMERA, Phys, norm3, particle_look, pw_state, type_sprite};
+use super::common::h;
+use super::engine::{MERCURY, PS2, PState, PW_EFFECT_CAMERA, Particle, Phys, SPS, norm3, particle_look, pw_state, steps_at, type_sprite};
 use super::sprites::{Acc, Post, Sprite, SpritePlan, aa, raster, splat, sprite_bbox};
 use super::{Buf, EffectCtx, Image, IntoParallelRefIterator, ParallelIterator, SimCache, Value, unpremul};
 
-// ------------------------------------------------------------------ CC Particle World
+// CC Particle World
 
 pub(super) static PW_CACHE: SimCache<PState> = SimCache::new(6);
 
 /// Particles per second per unit of CC Particle World's Birth Rate.
 pub(super) const PW_RATE: f64 = 120.0;
+
+pub(super) const PW_ROTATION: &str = "particle/rotation/";
+/// Existing Star and textured sprites spin at two radians per second.
+pub(super) const PW_ROTATION_SPEED: f64 = 360.0 / std::f64::consts::PI;
+const PW_SPEED: &str = "particle/rotation/speed";
+const PW_VARIATION: &str = "particle/rotation/speedVariation";
+
+fn spin_radians(degrees: f64) -> f64 {
+    degrees.clamp(-3600.0, 3600.0).to_radians()
+}
+
+/// Cumulative rotation over the last N simulation steps. Sample the live particles'
+/// shared interval once, so changing a keyframed speed doesn't reset existing angles.
+fn spin_history(ctx: &EffectCtx, particles: &[Particle], end: u64, speed: f64, variation: f64) -> Option<Vec<[f64; 2]>> {
+    let host = ctx.env.host?;
+    let index = ctx.env.effect_index;
+    let speed_static = host.param_is_static(index, PW_SPEED);
+    let variation_static = host.param_is_static(index, PW_VARIATION);
+    if speed_static && variation_static {
+        return None;
+    }
+    let first = u64::from(particles.iter().map(|q| q.birth_step).min()?);
+    let count = end - first;
+    let sample = |id, time| host.param_at(index, id, time).map(|v| v.as_f64()).filter(|v| v.is_finite());
+    let mut total = [0.0; 2];
+    let mut varies = false;
+    let mut angles = Vec::with_capacity(count as usize + 1);
+    angles.push(total);
+    for step in (first..end).rev() {
+        let t = step as f64 / SPS;
+        let rate = if speed_static { speed } else { sample(PW_SPEED, t).map_or(speed, spin_radians) };
+        let spread = if variation_static { variation } else { sample(PW_VARIATION, t).map_or(variation, |v| v.clamp(0.0, 100.0) / 100.0) };
+        varies |= rate != speed || spread != variation;
+        total[0] += rate / SPS;
+        total[1] += rate * spread / SPS;
+        angles.push(total);
+    }
+    // With no varying samples, preserve the original age-based angle and its rounding.
+    varies.then_some(angles)
+}
 
 /// CC Particle World's physics.
 pub(super) fn pw_phys(ctx: &EffectCtx) -> Phys {
@@ -15,7 +56,6 @@ pub(super) fn pw_phys(ctx: &EffectCtx) -> Phys {
     Phys {
         rate: pr.f("birthRate").max(0.0) * PW_RATE,
         life: pr.f("longevity").max(0.0) as f32,
-        producer: [pr.f("producer/producerX") as f32, pr.f("producer/producerY") as f32, pr.f("producer/producerZ") as f32],
         radius: [pr.f("producer/radiusX").max(0.0) as f32, pr.f("producer/radiusY").max(0.0) as f32, pr.f("producer/radiusZ").max(0.0) as f32],
         anim: pr.e("physics/animation"),
         speed: pr.f("physics/velocity") as f32 * 0.5,
@@ -215,6 +255,13 @@ pub(super) fn particle_world_plan(ctx: &EffectCtx, b: &Buf) -> Option<SpritePlan
     let max_op = pr.f("particle/maxOpacity") as f32 / 100.0;
     let s = b.scale as f32;
     let cam = PwCamera::new(ctx, b);
+    let setting = |id, default| pr.get(id).map(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(default);
+    let initial = setting("particle/rotation/initial", 0.0).rem_euclid(360.0).to_radians() as f32;
+    let spin = spin_radians(setting(PW_SPEED, PW_ROTATION_SPEED));
+    let spread = (setting("particle/rotation/initialVariation", 360.0).clamp(0.0, 360.0) / 360.0) as f32;
+    let speed_variation = setting(PW_VARIATION, 0.0).clamp(0.0, 100.0) / 100.0;
+    let end = steps_at(ctx.time);
+    let spin_history = spin_history(ctx, &st.parts, end, spin, speed_variation);
     let mut list: Vec<(f32, Sprite)> = st
         .parts
         .par_iter()
@@ -222,7 +269,22 @@ pub(super) fn particle_world_plan(ctx: &EffectCtx, b: &Buf) -> Option<SpritePlan
             let PwSeen { depth, x, y, k, v } = cam.see(q.p, q.v, lw, lh, b)?;
             let (c, size) = particle_look(q, birth, death, bs, ds, svar, max_op);
             let r = size * 0.5 * lw * k * s * 0.25;
-            let sp = type_sprite(kind, x, y, r, c, [v[0] * lw * k * s, v[1] * lw * k * s], (q.id % 628) as f32 * 0.01 + q.age * 2.0);
+            // Keep the original phase distribution at the default 360° spread.
+            let phase = (q.id % 628) as f32 * 0.01 * spread;
+            let [angle, random_angle] = if let Some(history) = &spin_history {
+                // Exactly the whole simulation steps after birth, plus the same deterministic
+                // fraction of the birth step that was used to start the particle's motion.
+                let whole = (end - u64::from(q.birth_step) - 1) as usize;
+                let frac = f64::from(h(q.id, 12, phys.seed));
+                let a = history[whole];
+                let b = history[whole + 1];
+                std::array::from_fn(|i| (a[i] + (b[i] - a[i]) * frac) as f32)
+            } else {
+                let angle = q.age * spin as f32;
+                [angle, angle * speed_variation as f32]
+            };
+            let jitter = if random_angle == 0.0 { 0.0 } else { random_angle * (2.0 * crate::util::hash1(q.id, 0, phys.seed) - 1.0) };
+            let sp = type_sprite(kind, x, y, r, c, [v[0] * lw * k * s, v[1] * lw * k * s], initial + phase + angle + jitter);
             Some((depth, sp))
         })
         .collect();
@@ -239,7 +301,7 @@ fn particle_sprites(sprites: Vec<Sprite>, mode: u32) -> SpritePlan {
     SpritePlan { sprites, tints: vec![], acc: if mode == 2 { Acc::Add } else { Acc::Over }, post: Post::Replace }
 }
 
-// ------------------------------------------------------------------ CC Particle Systems II
+// CC Particle Systems II
 
 pub(super) static PS2_CACHE: SimCache<PState> = SimCache::new(6);
 
@@ -251,12 +313,10 @@ pub(super) fn ps2_phys(ctx: &EffectCtx) -> Phys {
     let pr = ctx.params;
     let lh = ctx.layer_size[1] as f32;
     let unit = lh.max(1.0);
-    let pos = pr.v2("producer/position");
     let dir = (pr.f("physics/direction") as f32).to_radians();
     Phys {
         rate: pr.f("birthRate").max(0.0) * PS2_RATE,
         life: pr.f("longevity").max(0.0) as f32,
-        producer: [pos[0] as f32 / unit, pos[1] as f32 / unit, 0.0],
         radius: [pr.f("producer/radiusX").max(0.0) as f32 / unit, pr.f("producer/radiusY").max(0.0) as f32 / unit, 0.0],
         anim: [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9][pr.e("physics/animation").min(9) as usize],
         speed: pr.f("physics/velocity") as f32 * 0.25,
@@ -302,7 +362,7 @@ pub(super) fn particle_systems2_plan(ctx: &EffectCtx, b: &Buf) -> SpritePlan {
     particle_sprites(sprites, pr.e("particle/transferMode"))
 }
 
-// ------------------------------------------------------------------ CC Mr. Mercury
+// CC Mr. Mercury
 
 pub(super) static MERCURY_CACHE: SimCache<PState> = SimCache::new(6);
 
@@ -321,12 +381,10 @@ pub struct Blob {
 pub(super) fn mercury_phys(ctx: &EffectCtx) -> Phys {
     let pr = ctx.params;
     let unit = (ctx.layer_size[1] as f32).max(1.0);
-    let pos = pr.v2("producer");
     let dir = (pr.f("direction") as f32).to_radians();
     Phys {
         rate: pr.f("birthRate").max(0.0) * MERCURY_RATE,
         life: pr.f("longevity").max(0.0) as f32,
-        producer: [pos[0] as f32 / unit, pos[1] as f32 / unit, 0.0],
         radius: [pr.f("radiusX").max(0.0) as f32 / unit, pr.f("radiusY").max(0.0) as f32 / unit, 0.0],
         anim: [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9][pr.e("animation").min(9) as usize],
         speed: pr.f("velocity") as f32 * 0.3,

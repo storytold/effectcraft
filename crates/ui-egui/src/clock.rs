@@ -38,11 +38,6 @@ impl AppClock {
             *t = (*t + seconds.max(0.0)).max(0.0);
         }
     }
-
-    /// Whether the clock is test-driven.
-    pub fn is_manual(&self) -> bool {
-        self.manual.is_some()
-    }
 }
 
 impl Default for AppClock {

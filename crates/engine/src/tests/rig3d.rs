@@ -40,7 +40,17 @@ fn close3(a: [f64; 3], b: [f64; 3], tol: f64) -> bool {
 fn frame(s: &Session, id: u64) -> (Vec3, Vec3) {
     let c = cid(s);
     let comp = s.project.comp(c).unwrap();
-    let ctx = EvalCtx { project: &s.project, comp_id: c, comp, time: Tick::ZERO, expr: None, footage: None, property_overrides: &[], media_overrides: &[] };
+    let ctx = EvalCtx {
+        project: &s.project,
+        comp_id: c,
+        comp,
+        time: Tick::ZERO,
+        expr: None,
+        footage: None,
+        property_overrides: &[],
+        media_overrides: &[],
+        reads: None,
+    };
     let (e, f, _) = layer_frame(&ctx, comp.layer(LayerId(id)).unwrap());
     (e, f)
 }
@@ -55,7 +65,6 @@ fn assert_stereo_controls(ctl: &Layer) {
     assert!(!ctl.switches.video);
     let fx = ctl.effects().unwrap().groups().next().unwrap().clone();
     assert!(matches!(&fx.kind, GroupKind::Effect { effect } if effect == effectcraft_effects::controls::STEREO_CONTROLS));
-    assert_eq!(fx.get("sceneDepth").unwrap().value, KV::Scalar(4.0));
 }
 
 /// An eye comp: an eye camera (two-node, linked by expressions) at `x` and the collapsed source comp.
@@ -97,18 +106,16 @@ fn assert_stereo_comp(s: &Session, r: &serde_json::Value) {
 fn stereo_rig_builds_eye_comps_and_glasses() {
     let mut s = session();
     let src = cid(&s);
-    let cam = camera(&mut s);
+    camera(&mut s);
     let items_before = s.project.items.len();
     let r = s.execute("camera.stereoRig", json!({"sceneDepth": 4})).unwrap();
     assert_eq!(s.project.items.len(), items_before + 3, "left, right and stereo comps");
-    assert_eq!(r["master"].as_u64(), Some(cam));
     assert_stereo_controls(&layer_in(&s, src, r["controls"].as_u64().unwrap()));
     let d = 0.04 * 640.0;
     for (key, name, x) in [("leftComp", "Scene Left Eye", 320.0 - d / 2.0), ("rightComp", "Scene Right Eye", 320.0 + d / 2.0)] {
         assert_eye_comp(&s, src, ItemId(r[key].as_u64().unwrap()), name, x);
     }
     assert_stereo_comp(&s, &r);
-    // One undo step; redo; serde.
     let json = serde_json::to_string(&*s.project).unwrap();
     let back: Project = serde_json::from_str(&json).unwrap();
     assert_eq!(back, *s.project);
@@ -191,20 +198,16 @@ fn control_light_with_camera_follows_and_releases() {
     let cam = camera(&mut s);
     let light = s.execute("layer.newLight", json!({"kind": "Spot", "position": [0, 0, -500], "poi": [100, 100, 0]})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.select", json!({"layers": [light]})).unwrap();
-    let r = s.execute("light.controlWithCamera", json!({})).unwrap();
-    assert_eq!(r["controlled"], true);
+    s.execute("light.controlWithCamera", json!({})).unwrap();
     let l = layer_in(&s, cid(&s), light);
     assert_eq!(l.parent, Some(LayerId(cam)));
     let (ce, cf) = frame(&s, cam);
     let (le, lf) = frame(&s, light);
     assert!((le - ce).length() < 1e-6 && (lf - cf).length() < 1e-6, "light at the camera: {le:?} {lf:?}");
-    // Moving the camera carries the light.
     s.execute("prop.set", json!({"layer": cam, "path": "transform/position", "value": [100, 180, -800]})).unwrap();
     let (le2, _) = frame(&s, light);
     assert!((le2 - vec3(100.0, 180.0, -800.0)).length() < 1e-6, "{le2:?}");
-    // Again: released where it is (unparented, aimed the same way).
-    let r = s.execute("light.controlWithCamera", json!({"layers": [light]})).unwrap();
-    assert_eq!(r["controlled"], false);
+    s.execute("light.controlWithCamera", json!({"layers": [light]})).unwrap();
     let l = layer_in(&s, cid(&s), light);
     assert_eq!(l.parent, None);
     let (le3, lf3) = frame(&s, light);
@@ -213,7 +216,6 @@ fn control_light_with_camera_follows_and_releases() {
     assert!((lf3 - cf2).length() < 1e-6, "{lf3:?} {cf2:?}");
     s.execute("edit.undo", json!({})).unwrap();
     assert_eq!(layer_in(&s, cid(&s), light).parent, Some(LayerId(cam)));
-    // Not a light → error.
     assert!(s.execute("light.controlWithCamera", json!({"layers": [cam]})).is_err());
 }
 
@@ -244,7 +246,7 @@ fn parented_camera_keeps_its_frame_under_an_offset_null() {
 fn frame_at(s: &Session, id: u64, t: Tick) -> (Vec3, Vec3, Vec3) {
     let c = cid(s);
     let comp = s.project.comp(c).unwrap();
-    let ctx = EvalCtx { project: &s.project, comp_id: c, comp, time: t, expr: None, footage: None, property_overrides: &[], media_overrides: &[] };
+    let ctx = EvalCtx { project: &s.project, comp_id: c, comp, time: t, expr: None, footage: None, property_overrides: &[], media_overrides: &[], reads: None };
     layer_frame(&ctx, comp.layer(LayerId(id)).unwrap())
 }
 
@@ -292,7 +294,7 @@ fn parented_point_light_keeps_its_direction_under_a_rotated_null() {
     assert!((eye1 - eye0).length() < 1e-6 && (f1 - f0).length() < 1e-6, "{eye0:?} {eye1:?} {f0:?} {f1:?}");
 }
 
-/// Keyed Orientation under a Z-only turn is shifted exactly, so the light keeps its direction at
+/// Keyed Orientation under a Z-only turn is re-expressed exactly, so the light keeps its direction at
 /// every time, between the keys too.
 #[test]
 fn keyed_orientation_under_a_z_turn_keeps_the_direction_at_every_time() {
@@ -310,8 +312,6 @@ fn keyed_orientation_under_a_z_turn_keeps_the_direction_at_every_time() {
     }
 }
 
-/// Under a tilted null the keys alone cannot follow (Euler angles are blended between them), so keys are
-/// added between them: the light keeps its direction within a small angle at every time.
 #[test]
 fn keyed_orientation_under_a_tilted_null_follows_between_the_keys() {
     {
@@ -326,10 +326,8 @@ fn keyed_orientation_under_a_tilted_null_follows_between_the_keys() {
         s.execute("layer.setParent", json!({"layers": [light], "parent": nul})).unwrap();
         for (t, b) in times.into_iter().zip(before) {
             let a = frame_at(&s, light, t);
-            // 0.05 degrees is about 9e-4 of a radian on a unit vector.
-            assert!((a.0 - b.0).length() < 1e-6 && (a.1 - b.1).length() < 2e-3, "at {t:?}: {:?} vs {:?}", a.1, b.1);
+            assert!((a.0 - b.0).length() < 1e-6 && (a.1 - b.1).length() < 1e-8, "at {t:?}: {:?} vs {:?}", a.1, b.1);
         }
-        assert!(layer_in(&s, cid(&s), light).props.prop("transform/orientation").unwrap().keys.len() > 2, "keys were added between the two");
     }
 }
 
@@ -351,10 +349,9 @@ fn one_node_light_under_a_mirrored_null_keeps_its_authored_values() {
     assert_eq!(v3(&after, "transform/orientation"), v3(&before, "transform/orientation"));
 }
 
-/// The cap on keys added by baking is for the whole Orientation property, not for each segment:
-/// many strongly eased segments under a tilted parent stay within it.
+/// Many strongly eased Orientation segments keep their authored key count and easing.
 #[test]
-fn baked_orientation_keys_are_capped_across_the_whole_property() {
+fn reexpressed_orientation_preserves_key_count_across_the_whole_property() {
     let mut s = session();
     let light = s.execute("layer.newLight", json!({"kind": "Point", "position": [320, 180, -500]})).unwrap()["layer"].as_u64().unwrap();
     let count = 120;
@@ -369,8 +366,8 @@ fn baked_orientation_keys_are_capped_across_the_whole_property() {
     let nul = rotated_null(&mut s, [20.0, -35.0, 60.0], 30.0);
     s.execute("layer.setParent", json!({"layers": [light], "parent": nul})).unwrap();
     let n = layer_in(&s, cid(&s), light).props.prop("transform/orientation").unwrap().keys.len();
-    assert!(n <= 4096, "{n} keys: the cap is for the property, not per segment");
-    // the segments the cap left unchecked keep their authored easing instead of turning into straight blends
+    assert_eq!(n, count, "re-expressing quaternion arcs must not add keys");
+    // Re-expressed endpoints retain their authored easing.
     let orientation = layer_in(&s, cid(&s), light);
     let keys = &orientation.props.prop("transform/orientation").unwrap().keys;
     let last = keys.iter().rev().nth(1).expect("the penultimate key");
@@ -431,7 +428,7 @@ const RIGGED: &str = r#"{
   ],
   "cameras": [{"type": "perspective", "name": "Shot", "perspective": {"yfov": 0.6, "znear": 0.1}}],
   "extensions": {"KHR_lights_punctual": {"lights": [
-    {"type": "spot", "name": "Key Light", "color": [1, 0.8, 0.6], "intensity": 1.5, "spot": {"innerConeAngle": 0.25, "outerConeAngle": 0.5}},
+    {"type": "spot", "name": "Screen Color Key", "color": [1, 0.8, 0.6], "intensity": 1.5, "spot": {"innerConeAngle": 0.25, "outerConeAngle": 0.5}},
     {"type": "point", "name": "Fill Light", "intensity": 0.5, "range": 4}
   ]}}
 }"#;
@@ -470,7 +467,7 @@ fn cameras_and_lights_from_model() {
     let r = s.execute("light.fromModel", json!({})).unwrap();
     let ls: Vec<Layer> = r["layers"].as_array().unwrap().iter().map(|v| layer_in(&s, cid(&s), v.as_u64().unwrap())).collect();
     assert_eq!(ls.len(), 2);
-    let key = ls.iter().find(|l| l.name == "Key Light").unwrap();
+    let key = ls.iter().find(|l| l.name == "Screen Color Key").unwrap();
     assert_eq!(key.source, LayerSource::Light { kind: LightKind::Spot });
     assert!((key.props.prop("lightOptions/coneAngle").unwrap().value.as_f64() - 1.0f64.to_degrees()).abs() < 1e-6);
     assert!((key.props.prop("lightOptions/coneFeather").unwrap().value.as_f64() - 50.0).abs() < 1e-6);

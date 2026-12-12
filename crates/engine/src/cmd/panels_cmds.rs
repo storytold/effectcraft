@@ -1,4 +1,4 @@
-//! Commands behind the Progress, Media Browser, Metadata and Lumetri Scopes panels.
+//! Commands behind the Progress, Media Browser, Metadata and Video Scopes panels.
 
 use effectcraft_project::ItemId;
 use effectcraft_raster::Image;
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::{CommandSpec, always, b_p, bad, f_p, str_p};
 use crate::{EngineError, Result, Session, cmd, media_browser as mb, query};
 
-// ---------------------------------------------------------------- Progress
+// Progress
 
 fn jobs_list(s: &mut Session, _: &Value) -> Result<Value> {
     s.poll_jobs();
@@ -27,7 +27,7 @@ fn jobs_wait(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"finished": s.job_log}))
 }
 
-// ---------------------------------------------------------------- Media Browser
+// Media Browser
 
 fn browser(s: &Session) -> Result<std::sync::Arc<dyn mb::Browser>> {
     s.media_browser().ok_or_else(|| EngineError::Other("the Media Browser is not available in this build".into()))
@@ -131,7 +131,7 @@ fn file_info(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(v)
 }
 
-// ---------------------------------------------------------------- Metadata
+// Metadata
 
 fn item_ref(s: &Session, p: &Value) -> Option<ItemId> {
     match p.get("item") {
@@ -159,7 +159,7 @@ fn project_comment(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- Lumetri Scopes
+// Video Scopes
 
 /// The comp frame the scopes read (the viewer's image: over the comp background), at most
 /// `max_side` pixels on the long side.
@@ -257,7 +257,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("project.setProjectComment", "Project Comment", [], None, "{comment}", always, project_comment),
         query!(
             "scopes.analyze",
-            "Lumetri Scopes",
+            "Video Scopes",
             "{comp?, time?|frame?, scope?: waveformRgb|waveformLuma|waveformYc|vectorscopeYuv|vectorscopeHls|histogram|paradeRgb|paradeYuv, standard?: rec601|rec709|rec2020, float?, clamp?, size?}",
             scopes_analyze
         ),

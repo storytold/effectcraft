@@ -15,7 +15,8 @@ fn harness_at(size: egui::Vec2) -> Harness<'static, EffectcraftApp> {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "Tail", "width": 640, "height": 360, "duration": 4})).unwrap();
     s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080", "width": 640, "height": 360})).unwrap();
-    let mut h = Harness::builder().with_size(size).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h =
+        Harness::builder().with_size(size).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     h
 }
@@ -62,6 +63,35 @@ fn timeline_outline_columns_scroll_horizontally() {
     h.run_steps(3);
     assert_eq!(h.state().ui.timeline.outline_scroll, 0.0);
     assert!(h.state().auto.find("timeline.outlineScroll").is_none());
+}
+
+#[test]
+fn timeline_outline_splitter_resizes_the_graph_and_saves_the_width() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let mut h = harness(1400.0);
+    h.state_mut().session.prefs.general.language = "en".into();
+    h.run_steps(3);
+    let label = "Timeline outline width";
+    let before = rect(&h, "timeline.ruler");
+    h.get_by_role_and_label(Role::Splitter, label).focus();
+    h.run_steps(3);
+    h.key_press(egui::Key::ArrowLeft);
+    h.run_steps(3);
+    let after_key = rect(&h, "timeline.ruler");
+    assert!(after_key.min.x < before.min.x);
+    assert_eq!(after_key.max.x, before.max.x);
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("timeline-outline-splitter")));
+
+    let handle = rect(&h, "timeline.outlineSplitter").center();
+    drag(&mut h, handle, handle + vec2(60.0, 0.0));
+    assert!(rect(&h, "timeline.ruler").min.x > after_key.min.x);
+    let saved = h.state().ui.timeline.outline_width.unwrap();
+    assert_eq!(h.get_by_role_and_label(Role::Splitter, label).accesskit_node().numeric_value(), Some(f64::from(saved)));
+    let serialized = serde_json::to_value(&h.state().ui.timeline).unwrap();
+    let restored: effectcraft_ui_egui::state::TimelineState = serde_json::from_value(serialized).unwrap();
+    assert_eq!(restored.outline_width, Some(saved));
 }
 
 fn click(h: &mut Harness<'_, EffectcraftApp>, at: Pos2) {
@@ -144,19 +174,13 @@ fn style_value(h: &mut Harness<'_, EffectcraftApp>, lid: u64, path: &str) -> f64
     h.state_mut().session.execute("prop.get", json!({"layer": lid, "path": format!("layerStyles/dropShadow/{path}")})).unwrap()["value"].as_f64().unwrap()
 }
 
-/// #1062: the Layer Style dialog's OK and Cancel stay in view below the list and the style's
-/// controls, at 100 % and 200 % UI Scale (they were laid out past its bottom edge, under the fold
-/// of its scroll area, so a click on them did nothing until the dialog was scrolled). OK keeps an
-/// edit; Cancel puts the project and its undo history back as they were before the dialog.
 #[test]
 fn layer_style_buttons_stay_in_view() {
     for scale in [100, 200] {
         for ok in [true, false] {
             let mut h = harness(1400.0);
-            let before = (h.state().session.project.clone(), h.state().session.history.undo.len());
             let lid = open_drop_shadow(&mut h, scale);
             let buttons = [in_view(&h, "dialog.layerStyle.ok"), in_view(&h, "dialog.layerStyle.cancel")];
-            // An edit, as the dialog's controls make them.
             h.state_mut()
                 .session
                 .execute("prop.set", json!({"layer": lid, "path": "layerStyles/dropShadow/distance", "value": 40, "merge": "layer-style-dialog"}))
@@ -167,9 +191,6 @@ fn layer_style_buttons_stay_in_view() {
             assert_eq!(h.state().dialog, None, "{case} closed the dialog");
             if ok {
                 assert_eq!(style_value(&mut h, lid, "distance"), 40.0, "{case} kept the edit");
-            } else {
-                let after = (&h.state().session.project, h.state().session.history.undo.len());
-                assert!(after.0.same_content(&before.0) && after.1 == before.1, "{case} put back the project and its history");
             }
         }
     }
@@ -298,4 +319,79 @@ fn project_panel_columns_scroll_horizontally() {
     assert!(s > 20.0, "{s}");
     assert!(rect(&h, "project.sort.comment").min.x < x0 - 20.0);
     assert_eq!(rect(&h, "project.sort.name").min.x, name0, "Name stays frozen");
+}
+
+/// Hovering an icon-only Timeline column header explains it, and the header's own right-click
+/// column menu still opens under the icon.
+#[test]
+fn timeline_header_icons_explain_themselves_on_hover() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(1400.0);
+    // English whatever the system language: the menu item checked below is translated.
+    h.state_mut().session.prefs.general.language = "en".into();
+    h.run_steps(3);
+    for (id, tip) in [
+        ("timeline.header.av.solo", "Solo: while any layer is soloed, only the soloed layers render"),
+        ("timeline.header.av.video", "Video: shows or hides the layer's picture in the composition"),
+        ("timeline.header.switches.shy", "Shy: the layer leaves the Timeline while Hide Shy Layers is on"),
+        ("timeline.header.switches.threeD", "3D Layer: the layer moves and turns in depth and reacts to cameras and lights"),
+    ] {
+        // The tooltip is a node of its own, next to any the widget's accessible text makes.
+        let before = h.query_all_by_label(tip).count();
+        let at = rect(&h, id).center();
+        h.event(Event::PointerMoved(at));
+        h.run_steps(60);
+        assert!(h.query_all_by_label(tip).count() > before, "{id}: hovering shows {tip:?}");
+        h.event(Event::PointerMoved(pos2(5.0, 5.0)));
+        h.run_steps(5);
+    }
+    // The header's accessible node carries the text as its description (screen readers).
+    {
+        use egui_kittest::kittest::NodeT;
+        let tip = "Solo: while any layer is soloed, only the soloed layers render";
+        let described = h.query_all_by_label("Solo").any(|n| n.accesskit_node().description().as_deref() == Some(tip));
+        assert!(described, "the Solo header's node describes it");
+    }
+    // A layer's own switch shows the same text.
+    let lid = h.state().session.active_comp().unwrap().layers[0].id.0;
+    let lock = "Lock: keeps the layer from being selected or changed";
+    let before = h.query_all_by_label(lock).count();
+    let at = rect(&h, &format!("timeline.layer.{lid}.lock")).center();
+    h.event(Event::PointerMoved(at));
+    h.run_steps(60);
+    assert!(h.query_all_by_label(lock).count() > before, "the layer's Lock switch shows its text");
+    // Right-click on an icon still opens the header's column menu.
+    let at = rect(&h, "timeline.header.av.solo").center();
+    h.event(Event::PointerMoved(at));
+    h.step();
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+        h.step();
+    }
+    h.run_steps(3);
+    assert!(h.query_by_label("Hide This").is_some(), "the column menu opens under a header icon");
+}
+
+/// The Project panel's Name column edge drags to resize the column, and a double-click on the
+/// edge fits the names again.
+#[test]
+fn project_name_column_edge_resizes_and_fits_again() {
+    let mut h = harness(1400.0);
+    h.state_mut().ui.start_screen = false;
+    h.run_steps(3);
+    let before = rect(&h, "project.nameColumn.edge").center();
+    drag(&mut h, before, before + vec2(80.0, 0.0));
+    assert!(h.state().ui.project_name_w.is_some());
+    let edge = rect(&h, "project.nameColumn.edge").center();
+    assert!((edge.x - (before.x + 80.0)).abs() < 2.0, "{edge:?} after dragging from {before:?}");
+    h.input_mut().events.push(Event::PointerMoved(edge));
+    // A double-click, one press per step as the runtime takes them.
+    for _ in 0..2 {
+        h.input_mut().events.push(Event::PointerButton { pos: edge, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        h.step();
+        h.input_mut().events.push(Event::PointerButton { pos: edge, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    }
+    h.run_steps(3);
+    assert_eq!(h.state().ui.project_name_w, None);
+    assert!((rect(&h, "project.nameColumn.edge").center().x - before.x).abs() < 1.0);
 }

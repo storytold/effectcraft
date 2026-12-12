@@ -69,7 +69,7 @@ pub(crate) struct Item<'a> {
 /// Depth of field of a plane for an accelerator to apply ([`Plane3d::dof`]): pad the buffer by
 /// `pad` transparent pixels, boost its highlights, then blur it at each of `levels` with
 /// [`super::bokeh::kernel_spans`] and blend the levels by each pixel's `radius` (padded buffer
-/// pixels, row-major) with [`super::bokeh::level_weight`] — what the CPU's depth of field does.
+/// pixels, row-major), as the CPU's depth of field does.
 #[derive(Clone, Debug)]
 pub struct PlaneDof {
     pub pad: u32,
@@ -185,6 +185,52 @@ pub(crate) fn view_size(r: &Renderer, ctx: &EvalCtx) -> (f64, f64) {
     (c.width as f64, c.height as f64)
 }
 
+/// The layer-space rectangle of a 3D layer that this render's output can show: the output frame
+/// (padded by two pixels) projected back onto the layer's plane, the way [`geo`] draws it. `None`
+/// when that can't be bounded: an orthographic camera, depth of field (its blur reads past the
+/// frame), motion blur (each sub-sample sees another part), or a frame corner whose ray misses the
+/// plane in front of the camera (a plane seen towards its horizon). An empty rectangle when the
+/// whole content is behind the camera.
+pub(crate) fn visible_clip(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<kurbo::Rect> {
+    let cam = camera_for(r, ctx);
+    if cam.ortho || cam.dof.is_some() || mb_samples(r, ctx, layer) > 1 {
+        return None;
+    }
+    let comp = view_size(r, ctx);
+    let s = r.opts.scale;
+    let outer = r.collapse3d.map_or(Mat4::IDENTITY, |c| c.world);
+    let world = outer * ctx.world_matrix(layer);
+    let (off, w, h) = match r.roi_offset() {
+        Some((x, y, w, h)) => ((x, y), w as f64, h as f64),
+        None => ((0.0, 0.0), (comp.0 * s).round(), (comp.1 * s).round()),
+    };
+    let proj = Mat4::translate(vec3(-off.0, -off.1, 0.0)) * Mat4::scale(vec3(s, s, 1.0)) * cam.projection(comp.0, comp.1);
+    let hinv = (proj * world).plane_to_mat3().inverse()?;
+    let cv = cam.view * world;
+    let depth = |u: f64, v: f64| cv.0[2][0] * u + cv.0[2][1] * v + cv.0[2][3];
+    if let Some(b) = crate::content_bounds(ctx, layer)
+        && [(b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3])].iter().all(|&(u, v)| depth(u, v) < NEAR)
+    {
+        return Some(kurbo::Rect::ZERO);
+    }
+    const PAD: f64 = 2.0;
+    let mut rect: Option<kurbo::Rect> = None;
+    for (sx, sy) in [(-PAD, -PAD), (w + PAD, -PAD), (w + PAD, h + PAD), (-PAD, h + PAD)] {
+        let m = &hinv.0;
+        let qz = m[2][0] * sx + m[2][1] * sy + m[2][2];
+        if qz <= 1e-300 {
+            return None;
+        }
+        let (u, v) = ((m[0][0] * sx + m[0][1] * sy + m[0][2]) / qz, (m[1][0] * sx + m[1][1] * sy + m[1][2]) / qz);
+        if !u.is_finite() || !v.is_finite() || depth(u, v) < NEAR {
+            return None;
+        }
+        let p = kurbo::Rect::new(u, v, u, v);
+        rect = Some(rect.map_or(p, |r| r.union(p)));
+    }
+    rect
+}
+
 /// Number of motion-blur sub-samples for a layer.
 fn mb_samples(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> usize {
     if r.opts.motion_blur && ctx.comp.enable_motion_blur && r.layer_motion_blur(layer) {
@@ -203,9 +249,11 @@ pub(crate) fn prepare<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, ord
 /// Prepare a layer as planes: one per character for per-character 3D text, else one.
 pub(crate) fn prepare_all<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: usize, out: (u32, u32), in_run: bool) -> Vec<Item<'a>> {
     if crate::text::per_char_3d(ctx, layer) {
-        return crate::text::per_char_planes(ctx, layer, r.opts.scale)
+        return crate::text::per_char_planes(&r.with_reads(ctx), layer, r.opts.scale)
             .into_iter()
-            .filter_map(|(buf, m)| prepare_with(r, ctx, layer, order, out, in_run, PlaneInput { buf: r.to_blend(Arc::new(buf), None), local: m }))
+            .filter_map(|(buf, m)| {
+                prepare_with(r, ctx, layer, order, out, in_run, PlaneInput { buf: r.to_blend(Arc::new(buf), None, &Arc::default()), local: m })
+            })
             .collect();
     }
     prepare(r, ctx, layer, order, out, in_run).into_iter().collect()
@@ -567,66 +615,104 @@ fn collapsed_items<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, layer: &'a Layer, co
     items
 }
 
+const FRAGMENT_SPAN: usize = 64;
+
+/// Index a row only when spans save enough candidate visits to pay for building
+/// the index. The vectors retain their capacity between rows on a worker.
+fn index_row<T: Copy>(active: &[T], width: usize, bounds: impl Fn(T) -> [i64; 2], bins: &mut Vec<Vec<T>>) -> bool {
+    let count = width.div_ceil(FRAGMENT_SPAN);
+    if active.len() < 4 || count < 2 {
+        return false;
+    }
+    let coverage = |item| {
+        let [left, right] = bounds(item).map(|x| x.clamp(0, width as i64) as usize);
+        if left < right { left / FRAGMENT_SPAN..right.div_ceil(FRAGMENT_SPAN) } else { 0..0 }
+    };
+    let visits: usize = active.iter().copied().map(|item| coverage(item).len()).sum();
+    if visits >= active.len() * count / 2 {
+        return false;
+    }
+    bins.resize_with(count, Vec::new);
+    bins.iter_mut().for_each(Vec::clear);
+    for &item in active {
+        for bin in &mut bins[coverage(item)] {
+            bin.push(item);
+        }
+    }
+    true
+}
+
 /// Per-pixel depth-sorted compositing of prepared planes.
 fn composite(canvas: &mut Image, items: &[Item], lights: &[LightState], casters: &[&Item], seed: u32) {
     let w = canvas.width as usize;
-    canvas.rows_mut().for_each(|(y, row)| {
-        let yi = y as i64;
-        let active: Vec<&Item> = items.iter().filter(|it| it.draw && yi >= it.bbox[1] && yi < it.bbox[3]).collect();
-        if active.is_empty() {
-            return;
-        }
-        let mut frags: Vec<(f64, usize, Px, usize)> = Vec::with_capacity(active.len());
-        for x in 0..w {
-            let xi = x as i64;
-            frags.clear();
-            for (k, it) in active.iter().enumerate() {
-                if xi < it.bbox[0] || xi >= it.bbox[2] {
+    canvas.rows_mut().for_each_init(
+        || (Vec::new(), Vec::new(), Vec::new()),
+        |(active, bins, frags), (y, row)| {
+            let yi = y as i64;
+            active.clear();
+            active.extend(items.iter().filter(|it| it.draw && yi >= it.bbox[1] && yi < it.bbox[3]));
+            if active.is_empty() {
+                return;
+            }
+            let indexed = index_row(active, w, |it| [it.bbox[0], it.bbox[2]], bins);
+            for (span, pixels) in row.chunks_mut(FRAGMENT_SPAN).enumerate() {
+                let candidates = if indexed { bins[span].as_slice() } else { active.as_slice() };
+                if candidates.is_empty() {
                     continue;
                 }
-                if let Some((z, px)) = fragment(it, x as f64 + 0.5, y as f64 + 0.5, lights, casters) {
-                    let px = match &it.matte {
-                        Some(m) => {
-                            let f = m[y * w + x];
-                            [px[0] * f, px[1] * f, px[2] * f, px[3] * f]
+                for (i, pixel) in pixels.iter_mut().enumerate() {
+                    let x = span * FRAGMENT_SPAN + i;
+                    let xi = x as i64;
+                    frags.clear();
+                    for (k, it) in candidates.iter().enumerate() {
+                        if xi < it.bbox[0] || xi >= it.bbox[2] {
+                            continue;
                         }
-                        None => px,
-                    };
-                    if px[3] > 0.0 || px[0] != 0.0 || px[1] != 0.0 || px[2] != 0.0 {
-                        frags.push((z, it.order, px, k));
+                        if let Some((z, px)) = fragment(it, x as f64 + 0.5, y as f64 + 0.5, lights, casters) {
+                            let px = match &it.matte {
+                                Some(m) => {
+                                    let f = m[y * w + x];
+                                    [px[0] * f, px[1] * f, px[2] * f, px[3] * f]
+                                }
+                                None => px,
+                            };
+                            if px[3] > 0.0 || px[0] != 0.0 || px[1] != 0.0 || px[2] != 0.0 {
+                                frags.push((z, it.order, px, k));
+                            }
+                        }
                     }
+                    if frags.is_empty() {
+                        continue;
+                    }
+                    // Far → near; (near-)coplanar fragments in stack order (lower layer first).
+                    for i in 1..frags.len() {
+                        let mut j = i;
+                        while j > 0 && before(&frags[j], &frags[j - 1]) {
+                            frags.swap(j, j - 1);
+                            j -= 1;
+                        }
+                    }
+                    let mut d = *pixel;
+                    for (_, _, px, k) in frags.iter() {
+                        let it = candidates[*k];
+                        let mut s = *px;
+                        let op = it.opacity * if it.preserve { d[3] } else { 1.0 };
+                        for c in s.iter_mut() {
+                            *c *= op;
+                        }
+                        let mode = it.layer.blend_mode;
+                        let n = if matches!(mode, BlendMode::Dissolve | BlendMode::DancingDissolve) {
+                            hash_noise(x as u32, y as u32, seed ^ it.layer.id.0 as u32)
+                        } else {
+                            0.5
+                        };
+                        d = blend_pixel(mode, d, s, n);
+                    }
+                    *pixel = d;
                 }
             }
-            if frags.is_empty() {
-                continue;
-            }
-            // Far → near; (near-)coplanar fragments in stack order (lower layer first).
-            for i in 1..frags.len() {
-                let mut j = i;
-                while j > 0 && before(&frags[j], &frags[j - 1]) {
-                    frags.swap(j, j - 1);
-                    j -= 1;
-                }
-            }
-            let mut d = row[x];
-            for (_, _, px, k) in &frags {
-                let it = active[*k];
-                let mut s = *px;
-                let op = it.opacity * if it.preserve { d[3] } else { 1.0 };
-                for c in s.iter_mut() {
-                    *c *= op;
-                }
-                let mode = it.layer.blend_mode;
-                let n = if matches!(mode, BlendMode::Dissolve | BlendMode::DancingDissolve) {
-                    hash_noise(x as u32, y as u32, seed ^ it.layer.id.0 as u32)
-                } else {
-                    0.5
-                };
-                d = blend_pixel(mode, d, s, n);
-            }
-            row[x] = d;
-        }
-    });
+        },
+    );
 }
 
 #[inline]
@@ -757,7 +843,7 @@ fn occlusion(c: &Item, p: Vec3, l: &LightState) -> [f32; 3] {
     out
 }
 
-// ------------------------------------------------------------------ accelerator export
+// accelerator export
 
 /// A Classic 3D run prepared for an accelerator ([`Renderer::prepare_3d_run`]): every plane
 /// with its geometry, material and buffer, ready for the per-pixel depth sort, lighting and
@@ -839,7 +925,7 @@ pub(crate) fn gpu_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u3
     Some(Run3d { planes, casters, lights: g.lights, seed: run[0].id.0 as u32 })
 }
 
-// ------------------------------------------------------------------ auxiliary render pass
+// auxiliary render pass
 
 /// One surface seen through an output pixel (aux pass).
 #[derive(Clone, Copy)]
@@ -1103,4 +1189,28 @@ pub(crate) fn draw_sky(r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut 
             *d = [p[0] * op + d[0] * k, p[1] * op + d[1] * k, p[2] * op + d[2] * k, p[3] * op + d[3] * k];
         }
     });
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::{FRAGMENT_SPAN, index_row};
+
+    #[test]
+    fn sparse_rows_only_visit_candidates_in_each_span() {
+        let width = 3839;
+        let mut active = vec![(-9, 3), (61, 65), (62, 130), (3829, 3872), (3840, 3900), (-40, -2)];
+        active.extend((1..25).map(|i| (i * 131, i * 131 + 100)));
+        let mut bins = Vec::new();
+        assert!(index_row(&active, width, |(left, right)| [left, right], &mut bins));
+        let visits: usize = bins.iter().map(Vec::len).sum();
+        assert!(visits * 12 < active.len() * bins.len());
+        for x in 0..width {
+            let covers = |(left, right): &&(i64, i64)| *left <= x as i64 && (x as i64) < *right;
+            let original: Vec<_> = active.iter().filter(covers).collect();
+            let indexed: Vec<_> = bins[x / FRAGMENT_SPAN].iter().filter(covers).collect();
+            assert_eq!(indexed, original, "pixel {x}");
+        }
+        let dense = vec![(0, width as i64); 16];
+        assert!(!index_row(&dense, width, |(left, right)| [left, right], &mut bins));
+    }
 }

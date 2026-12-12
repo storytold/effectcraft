@@ -3,11 +3,7 @@ use super::{
     Align2, Color32, EffectcraftApp, EvalCtx, FxPick, GroupKind, Icon, Layer, Node, ParamUi, PropGroup, Property, Rect, Sense, Stroke, Tokens, Value, fw,
     icons, json, pos2, vec2, widgets,
 };
-
-fn triangle(p: &egui::Painter, c: egui::Pos2, left: bool, col: Color32) {
-    let (dx, h) = (if left { -3.5 } else { 3.5 }, 4.0);
-    p.add(egui::Shape::convex_polygon(vec![pos2(c.x + dx, c.y), pos2(c.x - dx, c.y - h), pos2(c.x - dx, c.y + h)], col, Stroke::NONE));
-}
+use crate::panels::properties::triangle;
 
 /// The layer and whether the time is on a key, for the key navigator.
 #[derive(Clone, Copy)]
@@ -91,6 +87,14 @@ struct PropCx<'a> {
 }
 
 impl PropCx<'_> {
+    /// Editing uses the session clock even when this panel's idle readout is held.
+    fn live_value(&self, app: &EffectcraftApp) -> Option<Value> {
+        let cid = app.session.active_comp_id()?;
+        let comp = app.session.active_comp()?;
+        let ctx = EvalCtx { expr: app.session.expr.as_deref(), ..EvalCtx::new(&app.session.project, cid, comp, app.session.time()) };
+        Some(ctx.value(self.layer, self.prop))
+    }
+
     /// The tokens of the value fields: red while an expression drives the parameter (#1306).
     fn value_tokens(&self) -> Tokens {
         self.t.for_value(self.prop.has_expression())
@@ -126,6 +130,18 @@ impl PropCx<'_> {
         }
         app.auto.add(&format!("effectControls.prop.{uid}.twirl"), tw, &prop.name);
     }
+}
+
+/// Shows property `uid` of layer `layer` in the Timeline: its layer and groups twirled open, the
+/// property scrolled to and the Timeline brought forward (After Effects' Reveal in Timeline,
+/// which a double-click on the property's name does; #1497).
+fn reveal_in_timeline(app: &mut EffectcraftApp, ctx: &egui::Context, layer: u64, uid: u64) {
+    app.ui.timeline.search.clear();
+    app.ui.timeline.scroll_to = Some(crate::state::ScrollTo::Property(uid));
+    if let Err(e) = crate::menus::frontend(app, ctx, "timeline.revealProps", json!({"props": [{"layer": layer, "prop": uid}]})) {
+        app.ui.status = e;
+    }
+    app.show_panel(crate::dock::PanelKind::Timeline);
 }
 
 /// One property row: stopwatch, name, value control (and the keyframe navigator). Returns the
@@ -167,13 +183,24 @@ fn prop_row(
             },
         );
         app.auto.add(&format!("effectControls.prop.{uid}.stopwatch"), swr, &prop.name);
-        if resp.clicked() {
+        if resp.clicked() && ui.input(|i| i.modifiers.alt) {
+            // Alt+click adds an expression (or removes it), as in the Timeline. Effect Controls
+            // has no expression field: the property shows in the Timeline with its new
+            // expression's editor taking the keyboard, as After Effects does (#1460).
+            actions.push(("prop.setExpression".into(), json!({"layer": layer.id.0, "prop": uid})));
+            if prop.expr.is_none() {
+                reveal_in_timeline(app, ui.ctx(), layer.id.0, uid);
+            }
+            crate::panels::timeline::expression_toggled(app, ui.ctx(), prop);
+        } else if resp.clicked() {
             actions.push(("prop.toggleAnimation".into(), json!({"layer": layer.id.0, "prop": uid, "selected": true})));
         }
     }
     if prop.is_animated() {
+        // Key navigation edits the live playhead even when value readouts are held.
+        let now = app.session.time();
         let half = ectx.comp.frame_duration().0 / 2;
-        let on_key = prop.keys.iter().any(|k| (layer.comp_time(k.time).0 - ectx.time.0).abs() <= half);
+        let on_key = prop.keys.iter().any(|k| (layer.comp_time(k.time).0 - now.0).abs() <= half);
         key_navigator(app, ui, p, KeyNav { layer_id: layer.id.0, on_key }, prop, r, actions);
     }
     let value = ectx.value(layer, prop);
@@ -201,12 +228,7 @@ fn prop_row(
     p.with_clip_rect(name_clip.intersect(p.clip_rect())).text(pos2(swr.max.x + 6.0, cy), Align2::LEFT_CENTER, &prop.name, Tokens::ui(12.0), t.text);
     let name_response = ui.interact(name_clip, egui::Id::unique(("ec-prop-name", uid)), Sense::click());
     if name_response.double_clicked() {
-        app.ui.timeline.search.clear();
-        app.ui.timeline.scroll_to = Some(crate::state::ScrollTo::Property(uid));
-        if let Err(e) = crate::menus::frontend(app, ui.ctx(), "timeline.revealProps", json!({"props": [{"layer": layer.id.0, "prop": uid}]})) {
-            app.ui.status = e;
-        }
-        app.show_panel(crate::dock::PanelKind::Timeline);
+        reveal_in_timeline(app, ui.ctx(), layer.id.0, uid);
     }
     app.auto.add(&format!("effectControls.prop.{uid}.name"), name_clip, &prop.name);
     // With several layers selected the edit applies to the same effect property of each (#491).
@@ -219,6 +241,8 @@ fn prop_row(
         Value::Vec2(_) | Value::Vec3(_) => dims = value_vector(app, ui, &cx, &value, actions),
         Value::Color(_) => value_color(app, ui, &cx, &value, actions),
         Value::Bool(_) => value_toggle(app, ui, &cx, &value, actions),
+        // Cryptomatte's Layer: the Cryptomatte layers the footage's metadata names.
+        Value::Enum(_) if crate::panels::fx_editors::is_crypto_layer(group, prop) => value_crypto_layer(app, ui, &cx, &value, actions),
         Value::Enum(_) => value_popup(app, ui, &cx, &value, actions),
         Value::Layer(_) => value_layer_ref(app, ui, &cx, &value, actions),
         // EXtractoR's red / green / blue / alpha: a popup of the footage's OpenEXR channels (#295).
@@ -258,20 +282,23 @@ fn value_mask(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
     }
 }
 
+/// Draws an angle property's value cell as revolutions plus degrees and queues a set action when it is edited.
 fn value_angle(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &Value, actions: &mut Actions) {
     let Value::Scalar(v) = value else {
         return;
     };
     let PropCx { uid, cy, vx, prop, .. } = *cx;
-    let (rr, dr, nv) = fw::angle_field(ui, pos2(vx, cy - 9.0), egui::Id::unique(("ec-v", uid)), *v, 1, &cx.value_tokens());
+    let (rr, dr, nv, step) = fw::angle_field_step(ui, pos2(vx, cy - 9.0), egui::Id::unique(("ec-v", uid)), *v, 1, &cx.value_tokens());
     app.auto.add(&format!("effectControls.prop.{uid}.value"), rr.union(dr), &fw::format_angle(*v, 1));
     app.auto.add(&format!("effectControls.prop.{uid}.revolutions"), rr, &prop.name);
     if let Some(nv) = nv {
         cx.set(actions, json!(nv));
+        widgets::mark_step(actions.last_mut(), step);
     }
     cx.twirl_open(app, ui);
 }
 
+/// Draws a single-number property's value cell with its range, unit suffix and scrub speed, and queues a set action when it is edited.
 fn value_scalar(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &Value, actions: &mut Actions) {
     let Value::Scalar(v) = value else {
         return;
@@ -286,7 +313,7 @@ fn value_scalar(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value:
         _ => "",
     };
     let speed = widgets::slider_scrub_speed(&prop.ui);
-    let (vr, nv, _) = widgets::hot_number_at(
+    let (vr, nv, _, step) = widgets::hot_number_step_at(
         ui,
         pos2(vx, cy - 9.0),
         egui::Id::unique(("ec-v", uid)),
@@ -297,6 +324,7 @@ fn value_scalar(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value:
     app.auto.add(&format!("effectControls.prop.{uid}.value"), vr, &prop.name);
     if let Some(nv) = nv {
         cx.set(actions, json!(nv));
+        widgets::mark_step(actions.last_mut(), step);
     }
     // AE hides a slider param's slider until its twirl is opened (see `slider_row`).
     if matches!(prop.ui, ParamUi::Slider { .. }) {
@@ -304,6 +332,8 @@ fn value_scalar(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value:
     }
 }
 
+/// Draws one numeric cell per component of a point or vector property, with the pick crosshair for points.
+/// Returns the cell rectangles.
 fn value_vector(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &Value, actions: &mut Actions) -> Vec<Rect> {
     let mut dims = vec![];
     let PropCx { t, uid, cy, vx, layer, prop, .. } = *cx;
@@ -324,7 +354,7 @@ fn value_vector(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value:
         x += 22.0;
     }
     for d in 0..n.min(c.len()) {
-        let (vr, nv, _) = widgets::hot_number_at(
+        let (vr, nv, _, step) = widgets::hot_number_step_at(
             ui,
             pos2(x, cy - 9.0),
             egui::Id::unique(("ec-v", uid, d)),
@@ -343,6 +373,7 @@ fn value_vector(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value:
             if let Some((_, a)) = actions.last_mut() {
                 a["dims"] = json!([d]);
             }
+            widgets::mark_step(actions.last_mut(), step);
         }
         x = vr.max.x + 8.0;
     }
@@ -369,7 +400,13 @@ fn value_color(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: 
         toggle_pick(app, "color", layer, prop);
     }
     app.auto.add(&format!("effectControls.prop.{uid}.eyedropper"), er, &prop.name);
-    let mut rgb = [c[0] as f32, c[1] as f32, c[2] as f32];
+    // The picker can extend outside the panel, so its edits must not start from a held readout.
+    let live = widgets::popup_is_open(ui, pop).then(|| cx.live_value(app)).flatten();
+    let color = match live {
+        Some(Value::Color(color)) => color,
+        _ => *c,
+    };
+    let mut rgb = [color[0] as f32, color[1] as f32, color[2] as f32];
     if crate::widgets::color_popup(ui, pop, sr.left_bottom(), &mut rgb) {
         cx.set(actions, json!([rgb[0], rgb[1], rgb[2], 1.0]));
     }
@@ -381,10 +418,12 @@ fn value_toggle(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value:
     };
     let PropCx { t, uid, cy, vx, p, prop, .. } = *cx;
     let cr = Rect::from_min_size(pos2(vx, cy - 8.0), vec2(16.0, 16.0));
-    if widgets::checkbox(ui, cr, *b, &t, egui::Id::unique(("ec-b", uid))).changed() {
+    let label = p.text(pos2(cr.max.x + 6.0, cy), Align2::LEFT_CENTER, &prop.name, Tokens::ui(12.0), t.text_dim);
+    let resp = widgets::checkbox_labelled(ui, cr, label, *b, &t, egui::Id::unique(("ec-b", uid)));
+    widgets::checkbox_semantics(&resp, &prop.name, *b != resp.changed());
+    if resp.changed() {
         cx.set_step(actions, json!(!b));
     }
-    p.text(pos2(cr.max.x + 6.0, cy), Align2::LEFT_CENTER, &prop.name, Tokens::ui(12.0), t.text_dim);
     app.auto.add(&format!("effectControls.prop.{uid}.value"), cr, &prop.name);
 }
 
@@ -404,6 +443,33 @@ fn value_popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: 
         if let Some(ni) = widgets::popup_menu(ui, pop, dr.left_bottom(), options, Some(*i as usize)) {
             cx.set_step(actions, json!(ni));
         }
+    }
+}
+
+/// Cryptomatte's Layer popup: the Cryptomatte layers of the layer's OpenEXR footage (the three
+/// standard ones when there are none). The stored value stays the index
+/// [`effectcraft_engine::effects::crypto_layer_name`] reads, so older projects load unchanged.
+fn value_crypto_layer(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &Value, actions: &mut Actions) {
+    let Value::Enum(i) = value else {
+        return;
+    };
+    let PropCx { t, uid, cy, vx, r, p, layer, prop, .. } = *cx;
+    // The channels of the frame the render just read: decoded files are cached.
+    let aux = app.session.layer_channels(layer.id);
+    let (choices, shown) = effectcraft_engine::effects::crypto_layer_menu(aux.as_deref(), *i as usize);
+    let names: Vec<String> = choices.iter().map(|c| c.1.clone()).collect();
+    let widest = names.iter().map(|o| p.layout_no_wrap(o.clone(), Tokens::ui(11.5), t.text).size().x).fold(0.0, f32::max);
+    let dr = Rect::from_min_size(pos2(vx, cy - 9.0), vec2((widest + 30.0).clamp(80.0, (r.max.x - vx - 56.0).max(80.0)), 18.0));
+    let pop = egui::Id::unique(("ec-epop", uid));
+    if widgets::dropdown(ui, dr, shown.as_deref().unwrap_or(""), &t, egui::Id::unique(("ec-e", uid))).clicked() {
+        widgets::open_popup(ui, pop);
+    }
+    app.auto.add(&format!("effectControls.prop.{uid}.value"), dr, &prop.name);
+    let cur = names.iter().position(|n| Some(n) == shown.as_ref());
+    if let Some(ni) = widgets::popup_menu(ui, pop, dr.left_bottom(), &names, cur)
+        && let Some(c) = choices.get(ni)
+    {
+        cx.set_step(actions, json!(c.0));
     }
 }
 
@@ -505,7 +571,11 @@ fn value_text(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
     }
     let bid = egui::Id::unique(("ec-text", uid));
     let mut buf: String = ui.data(|d| d.get_temp(bid)).unwrap_or_else(|| s.to_owned());
+    let edited_id = bid.with("edited");
+    let mut edited: bool = ui.data(|d| d.get_temp(edited_id)).unwrap_or(false);
     let resp = widgets::text_field(ui, fr, &mut buf, "", &t);
+    // Focus alone can display a held playback value. Only an actual edit may overwrite the live value on blur.
+    edited = (edited && !resp.gained_focus()) || resp.changed();
     // Cut off by a narrow panel (a long Selection): the whole text on hover.
     let cut = !resp.has_focus() && ui.painter().layout_no_wrap(buf.clone(), egui::TextStyle::Body.resolve(ui.style()), t.text).size().x > fr.width() - 17.0;
     let resp = if cut { resp.on_hover_text(buf.clone()) } else { resp };
@@ -513,12 +583,26 @@ fn value_text(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), &prop.name));
     app.auto.add(&format!("effectControls.prop.{uid}.value"), fr, &prop.name);
     if resp.lost_focus() {
-        if buf != *s && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": uid, "value": buf})));
+        if edited && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // A click outside the panel can restore its held display clock before this commit.
+            let live = cx.live_value(app);
+            let current = match &live {
+                Some(Value::Str(current)) => current,
+                _ => s,
+            };
+            if buf != *current {
+                actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": uid, "value": buf})));
+            }
         }
-        ui.data_mut(|d| d.remove::<String>(bid));
+        ui.data_mut(|d| {
+            d.remove::<String>(bid);
+            d.remove::<bool>(edited_id);
+        });
     } else if resp.has_focus() {
-        ui.data_mut(|d| d.insert_temp(bid, buf));
+        ui.data_mut(|d| {
+            d.insert_temp(bid, buf);
+            d.insert_temp(edited_id, edited);
+        });
     }
 }
 

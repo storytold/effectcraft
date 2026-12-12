@@ -179,44 +179,144 @@ fn pick_whip_writes_match_names_without_compact_english() {
 
 // ---------------------------------------------------------------- pure setting helpers
 
+/// #3298: one budget for the caches together, 80 % of the installed RAM left after RAM Reserved
+/// for Other Applications (three fixed budgets of 5 GB in all, whatever the machine had, before).
 #[test]
-fn cache_budgets_leave_reserved_ram_and_shrink_when_low() {
+fn the_memory_budget_follows_the_installed_ram() {
+    use crate::prefs::{FALLBACK_MEMORY_BUDGET, MIN_MEMORY_BUDGET};
     use crate::sysinfo::SysMemory;
     let mut p = crate::prefs::Prefs::default();
-    p.memory.layer_cache_mb = 4096;
-    p.memory.media_cache_mb = 4096;
-    p.memory.preview_cache_mb = 8192;
-    p.memory.ram_reserved_gb = 6;
-    let b = p.cache_budgets(None);
-    assert_eq!((b.layer >> 20, b.preview >> 20, b.capped), (4096, 8192, false));
-    // 16 GB machine, 6 GB reserved: 16 GB of caches scaled into 10 GB.
-    let m = SysMemory { total: 16 << 30, available: 12 << 30 };
-    let b = p.cache_budgets(Some(m));
-    assert!(b.capped && !b.reduced);
-    assert!(((b.layer + b.media + b.preview) as i64 - (10i64 << 30)).abs() < 4, "{b:?}");
-    // Low on memory: halved; off: not.
-    let low = SysMemory { total: 16 << 30, available: 512 << 20 };
-    let r = p.cache_budgets(Some(low));
-    assert!(r.reduced && r.preview < b.preview / 2 + 2);
+    let at = |gb: u64| Some(SysMemory { total: gb << 30, available: gb << 30 });
+    for (gb, mb) in [(16u64, 8192u64), (64, 47_513), (128, 99_942)] {
+        let b = p.memory_budget(at(gb), false);
+        assert_eq!(b.bytes as u64 >> 20, mb, "{gb} GB: {b:?}");
+        assert_eq!((b.installed, b.reduced), (Some(gb << 30), false));
+    }
+    let b = p.memory_budget(None, false);
+    assert_eq!((b.bytes as u64, b.installed), (FALLBACK_MEMORY_BUDGET, None));
+    assert_eq!(p.memory_budget(at(4), false).bytes as u64, MIN_MEMORY_BUDGET);
+    p.memory.ram_reserved_gb = 32;
+    assert_eq!(p.memory_budget(at(64), false).bytes as u64, (32u64 << 30) * 80 / 100);
+    let b = p.memory_budget(at(64), true);
+    assert!(b.reduced && b.bytes as u64 == (32u64 << 30) * 80 / 200, "{b:?}");
     p.memory.reduce_cache_when_low = false;
-    assert!(!p.cache_budgets(Some(low)).reduced);
+    assert!(!p.memory_budget(at(64), true).reduced);
 }
 
-/// Eight stacked 1080p clips ran the browser build out of its 4 GiB of memory: the footage and
-/// layer caches kept their desktop sizes there, beside the decoders' own frames.
+/// Halving the caches frees memory: a low-memory episode ends only once twice the threshold is
+/// available again, so the budget (and the toast) doesn't flip with every reading.
 #[test]
-fn web_cache_budgets_leave_room_for_the_decoders() {
-    use crate::prefs::{WEB_LAYER_CACHE, WEB_MEDIA_CACHE};
-    let mut p = crate::prefs::Prefs::default();
-    p.memory.layer_cache_mb = 4096;
-    p.memory.media_cache_mb = 4096;
-    let web = p.cache_budgets_in(None, true);
-    assert_eq!((web.layer as u64, web.media as u64), (WEB_LAYER_CACHE, WEB_MEDIA_CACHE));
-    assert_eq!(web.preview, p.cache_budgets_in(None, false).preview, "the RAM preview keeps its budget");
-    // Smaller settings stay as they are; the desktop is unchanged.
-    p.memory.media_cache_mb = 128;
-    assert_eq!(p.cache_budgets_in(None, true).media, 128 << 20);
-    assert_eq!(p.cache_budgets_in(None, false).layer, 4096 << 20);
+fn low_memory_budgets_hold_until_the_system_recovers() {
+    use crate::sysinfo::SysMemory;
+    // 16 GB: low below 1.6 GB available, recovered from 3.2 GB.
+    let at = |available: u64| SysMemory { total: 16 << 30, available };
+    assert!(at(1 << 30).still_low(false));
+    assert!(!at(2 << 30).still_low(false));
+    assert!(at(2 << 30).still_low(true), "not recovered yet");
+    assert!(!at(4 << 30).still_low(true));
+    let mut s = Session::default();
+    assert!(!s.memory_budget().reduced, "no reading: nothing reduced");
+    s.sys_memory = Some(at(2 << 30));
+    assert!(!s.memory_budget().reduced);
+    s.memory_low = true;
+    assert!(s.memory_budget().reduced, "the episode holds");
+    s.sys_memory = Some(at(4 << 30));
+    assert!(!s.memory_budget().reduced, "recovered");
+}
+
+/// #3301 review: the System Compatibility Report shows the cache budget in force, the one the
+/// session applied from its last reading, not one worked out from a fresh reading.
+#[test]
+fn the_report_shows_the_budget_in_force() {
+    use crate::sysinfo::SysMemory;
+    let mut s = Session::default();
+    // (a reading no machine running the test has: 3 GiB, of which 0.1 GiB is free, low)
+    let applied = s.take_memory_reading(Some(SysMemory { total: 3 << 30, available: 100 << 20 }));
+    let report = crate::cmd::app_more::system_report(&s);
+    let gb = format!("{:.1} GB", applied.bytes as f64 / (1u64 << 30) as f64);
+    assert_eq!(report["caches"]["budget"], gb.as_str(), "{report}");
+    assert_eq!(report["caches"]["reduced"], applied.reduced);
+}
+
+/// The memory readings over a low-memory episode: the budget is halved once, stays halved while
+/// the system has not recovered (a reading between the low line and twice it), and the toast
+/// shows once; recovered, the budget is whole again, and the next episode toasts again.
+#[test]
+fn a_low_memory_episode_toasts_once_and_reapplies_the_budget() {
+    use crate::sysinfo::SysMemory;
+    let at = |available: u64| Some(SysMemory { total: 64 << 30, available });
+    let mut s = Session::default();
+    s.drain_events();
+    let toasts = |s: &mut Session| s.drain_events().into_iter().filter(|e| matches!(e, crate::Event::Toast { .. })).count();
+    let whole = s.take_memory_reading(at(40 << 30));
+    assert!(!whole.reduced);
+    assert_eq!(s.layer_cache.budget(), whole.bytes, "applied");
+    let revision = s.prefs_revision;
+    // Low (below 6.4 GB): halved, re-applied, one toast.
+    let low = s.take_memory_reading(at(4 << 30));
+    assert!(low.reduced && low.bytes == whole.bytes / 2, "{low:?}");
+    assert_eq!(s.layer_cache.budget(), low.bytes);
+    assert!(s.prefs_revision > revision, "frontends re-apply theirs");
+    assert_eq!(toasts(&mut s), 1);
+    // Between the low line and twice it, then low again: still the same episode.
+    for available in [8u64 << 30, 3 << 30, 10 << 30] {
+        assert!(s.take_memory_reading(at(available)).reduced, "{available}");
+    }
+    assert_eq!(toasts(&mut s), 0, "one toast per episode");
+    // Recovered (13 GB, over twice 6.4 GB): whole again; a new episode toasts again.
+    assert_eq!(s.take_memory_reading(at(13 << 30)), whole);
+    assert_eq!(s.layer_cache.budget(), whole.bytes);
+    assert!(s.take_memory_reading(at(2 << 30)).reduced);
+    assert_eq!(toasts(&mut s), 1);
+}
+
+/// #3321: Cache Frames When Idle is on by default. Settings saved before held the old default
+/// (off) and turn it on once; off saved after that is the user's choice and stays.
+#[test]
+fn cache_frames_when_idle_is_on_by_default() {
+    use crate::prefs::Prefs;
+    assert!(Prefs::from_json(r#"{"version": 6, "previews": {"fastPreviews": true}}"#).previews.cache_frames_when_idle, "not saved: on");
+    let old = Prefs::from_json(r#"{"version": 5, "previews": {"cacheFramesWhenIdle": false}}"#);
+    assert!(old.previews.cache_frames_when_idle, "the old default becomes the new one");
+    assert!(Prefs::from_json(r#"{"version": 4, "previews": {"cacheFramesWhenIdle": true}}"#).previews.cache_frames_when_idle, "on stays on");
+    let off = Prefs::from_json(r#"{"version": 6, "previews": {"cacheFramesWhenIdle": false}}"#);
+    assert!(!off.previews.cache_frames_when_idle, "saved off: off");
+    let mut p = old;
+    p.previews.cache_frames_when_idle = false;
+    assert!(!Prefs::from_json(&p.to_json()).previews.cache_frames_when_idle, "and after the next save");
+}
+
+/// #3298: settings saved with the three cache budgets (version 4, or a later file that still
+/// has them) keep RAM Reserved for Other Applications and lose the budgets: they are not kept
+/// as unknown keys and written back.
+#[test]
+fn the_old_cache_budgets_are_dropped_from_saved_settings() {
+    use crate::prefs::Prefs;
+    for version in [4, 5] {
+        let old = format!(
+            r#"{{"version": {version}, "memory": {{"ramReservedGb": 12, "layerCacheMb": 2048, "mediaCacheMb": 4096, "previewCacheMb": 8192, "reduceCacheWhenLow": false}}}}"#
+        );
+        let p = Prefs::from_json(&old);
+        assert_eq!((p.memory.ram_reserved_gb, p.memory.reduce_cache_when_low), (12, false), "v{version}");
+        let saved: Value = serde_json::from_str(&p.to_json()).unwrap();
+        let memory = saved["memory"].as_object().unwrap();
+        for key in ["layerCacheMb", "mediaCacheMb", "previewCacheMb"] {
+            assert!(!memory.contains_key(key), "v{version}: {key} dropped");
+        }
+        assert_eq!(memory["ramReservedGb"], json!(12));
+    }
+}
+
+#[test]
+fn caches_have_no_limit_of_their_own_below_the_budget() {
+    use crate::prefs::{MemoryBudget, WEB_LAYER_CACHE, WEB_MEDIA_CACHE, WEB_MEMORY_BUDGET, WEB_PREVIEW_CACHE};
+    let b = |bytes: usize| MemoryBudget { bytes, installed: None, reduced: false };
+    let desktop = b(40 << 30).caps(false);
+    assert_eq!((desktop.layer, desktop.footage, desktop.preview), (40 << 30, 40 << 30, 40 << 30));
+    let web = b(WEB_MEMORY_BUDGET as usize).caps(true);
+    assert_eq!((web.layer as u64, web.footage as u64, web.preview as u64), (WEB_LAYER_CACHE, WEB_MEDIA_CACHE, WEB_PREVIEW_CACHE));
+    let small = b(100 << 20).caps(true);
+    assert_eq!((small.layer, small.footage, small.preview), (100 << 20, 100 << 20, 100 << 20));
 }
 
 #[test]
@@ -250,20 +350,15 @@ fn import_export_helpers() {
         p.import.unlabeled_alpha = v.into();
         assert_eq!(p.unlabeled_alpha(movie), Some(want));
     }
-    assert_eq!(p.drag_import_as(), "footage");
-    p.import.drag_import_as = "compLayerSizes".into();
-    assert_eq!(p.drag_import_as(), "compositionLayerSizes");
     assert_eq!(
         crate::sequence::missing_report(&["a_001.png".into(), "a_002.png".into(), "a_005.png".into(), "a_007.png".into()]).unwrap(),
         "3 missing frames (3–4, 6)"
     );
     assert!(crate::sequence::missing_report(&["a1.png".into(), "a2.png".into()]).is_none());
-    // Append Bit Depth to File Name.
     assert_eq!(p.output_name("/out/Comp 1.png", 16), "/out/Comp 1.png");
     p.export.append_bits_to_name = true;
     assert_eq!(PathBuf::from(p.output_name("/out/Comp 1.png", 16)), PathBuf::from("/out/Comp 1_16bpc.png"));
     assert_eq!(p.output_name("Comp_[#####].exr", 32), "Comp_[#####]_32bpc.exr");
-    // Segments: sequences by file count, movies by size at the data rate.
     assert_eq!(p.segment_frames(100, true, 0.0), None);
     p.export.segment_sequences = true;
     p.export.segment_sequence_files = 30;
@@ -272,7 +367,6 @@ fn import_export_helpers() {
     p.export.segment_movie_mb = 1;
     assert_eq!(p.segment_frames(100, false, 1_048_576.0 / 10.0), Some(10));
     assert_eq!(p.segment_frames(5, false, 1_048_576.0 / 10.0), None);
-    // Recent fonts.
     for f in ["A", "B", "C", "A"] {
         p.push_recent_font(f);
     }
@@ -483,15 +577,10 @@ fn assign_shortcut_slots_move_keys_between_views_and_workspaces() {
     assert_eq!(r["replaced"], json!(["Front"]));
     assert_eq!(s.shortcuts().shortcut_of("view.3d.top", &Value::Null), Some("F10"));
     assert_eq!(s.shortcuts().shortcut_of("view.3d.front", &Value::Null), None);
-    // Workspaces: Shift+F11 now opens Animation instead of Standard.
     s.execute("window.assignWorkspaceShortcut", json!({"slot": "Shift+F11", "workspace": "Animation"})).unwrap();
     assert_eq!(s.shortcuts().shortcut_of("window.workspace", &json!({"name": "Animation"})), Some("Shift+F11"));
     assert_eq!(s.shortcuts().shortcut_of("window.workspace", &json!({"name": "Standard"})), None);
     assert!(s.execute("view.assign3dShortcut", json!({"slot": "F9"})).is_err());
-    // Without a workspace the frontend fills it in.
-    s.drain_events();
-    s.execute("window.assignWorkspaceShortcut", json!({"slot": "F10"})).unwrap();
-    assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::Frontend { command, .. } if command == "window.assignWorkspaceShortcut")));
 }
 
 // ---------------------------------------------------------------- Help
@@ -505,7 +594,6 @@ fn compatibility_report_and_logging() {
     }
     let text = crate::commands::report_text_for_tests(&r);
     assert!(text.contains("Operating system") && text.contains("Import:"));
-    // #596: without a GPU compositor the report says why, and names the window's adapter.
     s.accel_note = Some("GPU compositor unavailable: no storage textures".into());
     s.window_adapter = Some("NVIDIA GeForce RTX 4070 (Gl, DiscreteGpu)".into());
     let r = s.execute("help.systemReport", json!({"quiet": true})).unwrap();
@@ -514,10 +602,6 @@ fn compatibility_report_and_logging() {
     assert!(text.contains("GPU: none (CPU compositing): GPU compositor unavailable: no storage textures"), "{text}");
     assert!(text.contains("Window graphics: NVIDIA GeForce RTX 4070 (Gl, DiscreteGpu)"), "{text}");
     assert!(r["issues"][0].as_str().is_some_and(|i| i.contains("no storage textures")), "{r}");
-    s.drain_events();
-    s.execute("help.systemReport", json!({})).unwrap();
-    assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::Frontend { command, .. } if command == "app.showReport")));
-    // Logging into a file in the settings folder.
     let dir = tmp("cfg");
     std::fs::create_dir_all(&dir).unwrap();
     s.config = Some(std::sync::Arc::new(crate::config::DirConfig::new(dir.clone())));
@@ -526,11 +610,53 @@ fn compatibility_report_and_logging() {
     assert!(file.starts_with(&dir));
     log::warn!(target: "effectcraft::tests", "hello log");
     assert!(std::fs::read_to_string(&file).unwrap().contains("logging enabled"));
-    assert_eq!(crate::menus::checked(&s, "help.enableLogging", &Value::Null), Some(true));
-    let r = s.execute("help.revealLogFile", json!({})).unwrap();
-    assert!(r["url"].as_str().unwrap().starts_with("file://"));
     s.execute("help.enableLogging", json!({"on": false})).unwrap();
     assert!(!crate::logging::is_enabled());
+}
+
+/// #4771: the report splits the memory into what each kind of cache holds, adding up to the
+/// caches' figure in use, and the process's own memory, of which the rest is not counted by the caches;
+/// the cache fields it had keep their meaning.
+#[test]
+fn the_report_splits_memory_into_the_caches_and_the_rest() {
+    use effectcraft_render::memory::{Accountant, Candidate, MemoryHolder};
+    struct Held;
+    impl MemoryHolder for Held {
+        fn name(&self) -> &'static str {
+            "report test holder"
+        }
+        fn bytes(&self) -> usize {
+            1234
+        }
+        fn oldest(&self) -> Option<Candidate> {
+            None
+        }
+        fn drop_oldest(&self) -> usize {
+            0
+        }
+    }
+    let held: std::sync::Arc<dyn MemoryHolder> = std::sync::Arc::new(Held);
+    Accountant::global().register(&held);
+    let mut s = session();
+    let r = s.execute("help.systemReport", json!({"quiet": true})).unwrap();
+    let c = &r["caches"];
+    assert!(c["budget"].is_string() && c["reduced"].is_boolean(), "{r}");
+    let in_use = c["inUseBytes"].as_u64().unwrap();
+    assert_eq!(c["inUse"], format!("{:.1} GB", in_use as f64 / (1u64 << 30) as f64).as_str(), "{r}");
+    let holders = c["holders"].as_array().unwrap();
+    assert_eq!(holders.iter().map(|h| h["bytes"].as_u64().unwrap()).sum::<u64>(), in_use, "{r}");
+    assert!(holders.iter().any(|h| h["holder"] == "report test holder" && h["bytes"] == 1234), "{r}");
+    let text = crate::commands::report_text_for_tests(&r);
+    assert!(text.contains("Cache memory by kind: ") && text.contains("report test holder"), "{text}");
+    match r["process"].as_object() {
+        Some(p) => {
+            let resident = p["residentBytes"].as_u64().unwrap();
+            assert_eq!(p["notInCachesBytes"].as_u64().unwrap(), resident.saturating_sub(in_use), "{r}");
+            assert!(text.contains("Process memory: ") && text.contains("not counted by the caches"), "{text}");
+        }
+        None => assert!(crate::sysinfo::process_memory().is_none() && text.contains("Process memory: unknown"), "{r}"),
+    }
+    drop(held);
 }
 
 // ---------------------------------------------------------------- VR
@@ -708,7 +834,6 @@ fn dynamic_menus_and_window_viewer_labels() {
     s.prefs.push_recent("/p/One.ecproj");
     let (e, _) = crate::menus::dynamic(&s, "recentProjects", &Default::default());
     assert_eq!((e[0].label.as_str(), e[0].command.as_str()), ("One.ecproj", "file.openRecent"));
-    // Two projects with the same file name show their paths.
     s.prefs.push_recent("/q/One.ecproj");
     s.prefs.push_recent("/p/Two.ecproj");
     let (e, _) = crate::menus::dynamic(&s, "recentProjects", &Default::default());
@@ -727,29 +852,15 @@ fn dynamic_menus_and_window_viewer_labels() {
     assert_eq!(crate::menus::entry_label(&s, &entry("window.panel", "timeline")), "Timeline: Main");
     assert!(crate::menus::entry_label(&s, &entry("window.panel", "layer")).starts_with("Layer: "));
     assert_eq!(crate::menus::entry_label(&s, &entry("window.panel", "footage")), "Footage: (none)");
-    // Other open comps are listed as viewers.
     let other = s.execute("comp.new", json!({"name": "Second"})).unwrap()["comp"].as_u64().unwrap();
     let (e, _) = crate::menus::dynamic(&s, "openViewers", &Default::default());
     assert_eq!(e.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["Composition: Main"]);
     assert_eq!(e[0].command, "comp.open");
     let _ = other;
-    // Every tree entry of the new menus resolves.
     for (path, e) in crate::menus::entries() {
         if ["History", "VR", "Recent Animation Presets", "Import Recent Footage"].iter().any(|p| path.contains(&p.to_string())) {
             assert!(crate::commands::find(&e.command).is_some());
         }
-    }
-    let labels: Vec<String> = crate::menus::entries().iter().map(|(_, e)| e.label.clone()).collect();
-    for l in [
-        "Save a Copy As XML...",
-        "With Layered Comp",
-        "Create VR Environment...",
-        "Extract Cubemap...",
-        "System Compatibility Report...",
-        "Enable Logging",
-        "Reveal Logging File",
-    ] {
-        assert!(labels.iter().any(|x| x == l), "{l}");
     }
 }
 

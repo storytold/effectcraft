@@ -15,7 +15,7 @@ use effectcraft_geom::{Mat3, vec2};
 use effectcraft_raster::Sampling;
 
 use crate::context::{Enc, Params};
-use crate::effects::{GBuf, gaussian_blur};
+use crate::effects::{GBuf, dims_xy, gaussian_blur, run_no_aux};
 use crate::ops;
 
 /// Compute entry points in `fx_stylize.wgsl`.
@@ -40,39 +40,7 @@ pub(crate) const KERNELS: &[&str] = &[
 ];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.stylize.posterize",
-    "ec.stylize.threshold",
-    "ec.stylize.ccthreshold",
-    "ec.stylize.ccthresholdrgb",
-    "ec.stylize.strobe",
-    "ec.stylize.ccvignette",
-    "ec.stylize.scatter",
-    "ec.stylize.brushstrokes",
-    "ec.stylize.roughenedges",
-    "ec.stylize.texturize",
-    "ec.stylize.motiontile",
-    "ec.stylize.cckaleida",
-    "ec.stylize.ccrepetile",
-    "ec.distort.mirror",
-    "ec.distort.offset",
-    "ec.distort.polar",
-    "ec.distort.spherize",
-    "ec.distort.cornerpin",
-    "ec.distort.opticscompensation",
-    "ec.distort.magnify",
-    "ec.distort.ccslant",
-    "ec.distort.ccsmear",
-    "ec.distort.ccsplit",
-    "ec.distort.ccsplit2",
-    "ec.distort.cctiler",
-    "ec.distort.ccgriddler",
-    "ec.distort.liquify",
-    "ec.distort.twirllegacy",
-    "ec.distort.ccripplepulse",
-    "ec.distort.ccpowerpin",
-    "ec.distort.ccflomotion",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::STYLIZE;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -115,26 +83,18 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
     }
 }
 
-/// Run a same-size per-pixel kernel over the buffer.
-fn run(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, data: Option<&wgpu::Buffer>) -> Option<GBuf> {
-    let out = e.scratch(b.img.width, b.img.height);
-    e.pixels(entry, p, &b.img, None, &out, data);
-    b.img = out;
-    Some(b)
-}
-
 /// util::layer_rect.
 fn layer_rect(ctx: &EffectCtx, b: &GBuf) -> (f64, f64, f64, f64) {
     effectcraft_effects::util::layer_rect_at(ctx, b.offset, b.scale)
 }
 
-// ---------------------------------------------------------------- per-pixel (fxs_point)
+// per-pixel (fxs_point)
 
 fn point(e: &mut Enc, mode: u32, f: impl FnOnce(&mut Params), b: GBuf) -> Option<GBuf> {
     let mut p = Params::default();
     p.u[0][0] = mode;
     f(&mut p);
-    run(e, "fxs_point", &p, b, None)
+    run_no_aux(e, "fxs_point", &p, b, None)
 }
 
 fn posterize(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -184,7 +144,7 @@ fn strobe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         ctx.params.f("strobeDuration"),
         ctx.params.f("strobePeriod"),
         ctx.params.f("randomStrobeProbability") / 100.0,
-        ctx.seed,
+        effectcraft_effects::strobe_seed(ctx),
     );
     if !on {
         return Some(b);
@@ -232,13 +192,13 @@ fn vignette(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     )
 }
 
-// ---------------------------------------------------------------- warps (fxs_warp)
+// warps (fxs_warp)
 
 fn warp(e: &mut Enc, mode: u32, f: impl FnOnce(&mut Params), b: GBuf, data: Option<&wgpu::Buffer>) -> Option<GBuf> {
     let mut p = Params::default();
     p.u[0][0] = mode;
     f(&mut p);
-    run(e, "fxs_warp", &p, b, data)
+    run_no_aux(e, "fxs_warp", &p, b, data)
 }
 
 fn mirror(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -273,6 +233,10 @@ fn polar(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 }
 
 fn cc_slant(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Set Color; the CPU effect renders it.
+    if ctx.params.b("setColor") {
+        return None;
+    }
     let k = ctx.params.f("slant") / 100.0;
     let height = ctx.params.f("height") / 100.0;
     if k == 0.0 && (height - 1.0).abs() < 1e-12 {
@@ -300,6 +264,10 @@ fn cc_slant(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 }
 
 fn cc_smear(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Flat Tip Type; the CPU effect renders it.
+    if ctx.params.e("tipType") == 1 {
+        return None;
+    }
     let reach = ctx.params.f("reach") / 100.0;
     if !ctx.adjustment {
         b.pad(e, effectcraft_effects::cc_smear_pad(ctx, [b.img.width, b.img.height], b.offset, b.scale))?;
@@ -401,6 +369,10 @@ fn optics_compensation(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf
 }
 
 fn kaleida(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Floating Center; the CPU effect renders it.
+    if ctx.params.b("floatingCenter") {
+        return None;
+    }
     let c = b.to_px(ctx.params.v2("center"));
     let size = ctx.params.f("size").max(1.0) / 100.0;
     let mode = ctx.params.e("mirroring");
@@ -498,21 +470,28 @@ fn power_pin(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let (x0, y0) = (-ex[1] / 100.0 * lw, -ex[0] / 100.0 * lh);
     let (x1, y1) = (lw + ex[2] / 100.0 * lw, lh + ex[3] / 100.0 * lh);
     let corners = [ctx.params.v2("topLeft"), ctx.params.v2("topRight"), ctx.params.v2("bottomRight"), ctx.params.v2("bottomLeft")];
+    let domain = effectcraft_effects::power_pin_domain([x0, y0, x1, y1], [lw, lh]);
+    // Match the CPU's legacy handling of unextended source domains.
+    let guard_sheets = persp > 0.0 && domain != [0.0, 0.0, 1.0, 1.0];
     if !ctx.adjustment {
-        let mut need = 0.0f64;
-        for c in &corners {
-            let (px, py) = b.to_px(*c);
-            need = need.max(-px).max(-py).max(px - b.img.width as f64).max(py - b.img.height as f64);
-        }
-        if need > 0.0 {
-            b.pad(e, need.ceil().min(4096.0) as u32 + 1)?;
+        let q = corners.map(|c| {
+            let (x, y) = b.to_px(c);
+            [x, y]
+        });
+        let size = [b.img.width, b.img.height];
+        if let Some(sides) = effectcraft_effects::power_pin_partial_padding(q, domain, persp, size) {
+            b.pad_sides(e, sides)?;
+        } else {
+            let pad = effectcraft_effects::power_pin_pad(q, domain, persp, size);
+            b.pad(e, pad)?;
         }
     }
     let q = corners.map(|c| {
         let p = b.to_px(c);
         vec2(p.0, p.1)
     });
-    let Some(inv) = Mat3::square_to_quad(q).inverse() else { return Some(b) };
+    let fwd = Mat3::square_to_quad(q);
+    let Some(inv) = fwd.inverse() else { return Some(b) };
     let r = inv.0.map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, 0.0]);
     let (sc, off) = (b.scale, b.offset);
     warp(
@@ -524,6 +503,8 @@ fn power_pin(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
             p.f[4] = r[2];
             p.f[5] = [x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32];
             p.f[6] = [sc as f32, off[0] as f32, off[1] as f32, 0.0];
+            p.f[10] = domain.map(|v| v as f32);
+            p.f[11] = [fwd.0[2][0] as f32, fwd.0[2][1] as f32, fwd.0[2][2] as f32, if guard_sheets { 1.0 } else { 0.0 }];
             if persp < 1.0 {
                 let rel = |i: usize| [(q[i].x - q[0].x) as f32, (q[i].y - q[0].y) as f32];
                 let (q1, q2, q3) = (rel(1), rel(2), rel(3));
@@ -531,6 +512,7 @@ fn power_pin(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
                 p.f[8] = [q1[0], q1[1], q2[0], q2[1]];
                 p.f[9] = [q3[0], q3[1], 0.0, 0.0];
             }
+            p.f[9][2] = effectcraft_effects::POWER_PIN_SHEET_EPSILON;
         },
         b,
         None,
@@ -538,6 +520,10 @@ fn power_pin(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 }
 
 fn flo_motion(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Finer Controls; the CPU effect renders it.
+    if ctx.params.b("finerControls") {
+        return None;
+    }
     let knots = [(ctx.params.v2("knot1"), ctx.params.f("amount1") / 100.0), (ctx.params.v2("knot2"), ctx.params.f("amount2") / 100.0)];
     if knots.iter().all(|k| k.1 == 0.0) {
         return Some(b);
@@ -557,10 +543,10 @@ fn flo_motion(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     }
     p.f[2] = [falloff as f32, radius as f32, lw as f32, lh as f32];
     p.f[3] = [b.scale as f32, b.offset[0] as f32, b.offset[1] as f32, 0.0];
-    run(e, "fxs_flomotion", &p, b, None)
+    run_no_aux(e, "fxs_flomotion", &p, b, None)
 }
 
-// ---------------------------------------------------------------- separable tables
+// separable tables
 
 /// Per-column `fx(x + 0.5)` then per-row `fy(y + 0.5)`, `k` values each.
 fn axis_table<const K: usize>(w: u32, h: u32, fx: impl Fn(f64) -> [f64; K], fy: impl Fn(f64) -> [f64; K]) -> Vec<f32> {
@@ -575,7 +561,7 @@ fn table(e: &mut Enc, b: GBuf, data: &[f32], repeat: bool, blend: f32) -> Option
     p.u[0] = [b.img.width, repeat as u32, 0, 0];
     p.f[0][0] = blend;
     let buf = e.data(data);
-    run(e, "fxs_table", &p, b, Some(&buf))
+    run_no_aux(e, "fxs_table", &p, b, Some(&buf))
 }
 
 fn offset(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -622,7 +608,7 @@ fn cc_griddler(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     p.f[0] = [cr as f32, sr as f32, hs as f32, vs as f32];
     p.f[1][0] = (0.45 * t) as f32;
     let buf = e.data(&data);
-    run(e, "fxs_griddler", &p, b, Some(&buf))
+    run_no_aux(e, "fxs_griddler", &p, b, Some(&buf))
 }
 
 fn motion_tile(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -654,6 +640,10 @@ fn motion_tile(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 }
 
 fn repetile(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Blend Borders; the CPU effect renders it.
+    if ctx.params.f("blendBorders") > 0.0 {
+        return None;
+    }
     let s = b.scale;
     let (r, l, d, u) = (
         ctx.params.f("expandRight").max(0.0) * s,
@@ -727,10 +717,10 @@ fn magnify(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     p.f[0] = [size as f32, feather as f32, op, mag as f32];
     p.f[1][0] = (size - feather) as f32;
     let buf = e.data(&data);
-    run(e, "fxs_magnify", &p, b, Some(&buf))
+    run_no_aux(e, "fxs_magnify", &p, b, Some(&buf))
 }
 
-// ---------------------------------------------------------------- stylize2.rs
+// stylize2.rs
 
 fn scatter(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let amt = ctx.params.f("amount") * b.scale;
@@ -741,7 +731,7 @@ fn scatter(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let mut p = Params::default();
     p.u[0] = [ctx.params.e("grain"), seed, 0, 0];
     p.f[0][0] = amt as f32;
-    run(e, "fxs_scatter", &p, b, None)
+    run_no_aux(e, "fxs_scatter", &p, b, None)
 }
 
 fn brush_strokes(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -777,7 +767,7 @@ fn brush_strokes(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     p.u[0] = [w, ncx, ctx.params.e("paintSurface"), h];
     p.f[0][0] = blend;
     let buf = e.data(&data);
-    run(e, "fxs_brush", &p, b, Some(&buf))
+    run_no_aux(e, "fxs_brush", &p, b, Some(&buf))
 }
 
 fn roughen_edges(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
@@ -867,10 +857,21 @@ fn texturize(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     Some(b)
 }
 
-// ---------------------------------------------------------------- distort.rs
+// distort.rs
 
 fn corner_pin(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let (w, h) = (ctx.layer_size[0].max(1.0), ctx.layer_size[1].max(1.0));
+    // Grow to hold the whole quad, like the CPU `corner_pin`.
+    if !ctx.adjustment {
+        let pts = ["ul", "ur", "lr", "ll"].map(|k| {
+            let p = b.to_px(ctx.params.v2(k));
+            [p.0, p.1]
+        });
+        let (lo, hi) = effectcraft_effects::quad_bounds(&pts);
+        if let Some(sides) = effectcraft_effects::grow_sides(lo, hi, b.img.width, b.img.height) {
+            b.pad_sides(e, sides)?;
+        }
+    }
     let q = ["ul", "ur", "lr", "ll"].map(|k| {
         let p = b.to_px(ctx.params.v2(k));
         vec2(p.0, p.1)
@@ -883,20 +884,12 @@ fn corner_pin(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     Some(b)
 }
 
-// ---------------------------------------------------------------- Glow / Transform extras
+// Glow / Transform extras
 
 /// Glow settings the base kernel in `effects.rs` leaves to the CPU (another Glow Operation or
 /// the Arbitrary Map) and [`glow`] implements.
 pub(crate) fn glow_extra(ctx: &EffectCtx) -> bool {
     ctx.params.e("colors") == 2 || effectcraft_effects::glow_operation(ctx) != BlendMode::Add
-}
-
-fn dims_xy(dim: u32) -> (f64, f64) {
-    match dim {
-        1 => (1.0, 0.0),
-        2 => (0.0, 1.0),
-        _ => (1.0, 1.0),
-    }
 }
 
 /// misc::glow with any Glow Operation and the Arbitrary Map.

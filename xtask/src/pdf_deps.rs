@@ -5,8 +5,8 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const REV: &str = "92d392cff132eaf53e13afff77f38b5c11b73aa0";
-const PACKAGES: &[(&str, &str)] = &[("craft-pdf", "0.1.0"), ("hayro-syntax", "0.7.2"), ("hayro-jbig2", "0.3.0")];
+const REV: &str = "842aedc3b7fdd1500d095ba4fd62a7b60e8b04da";
+const PACKAGES: &[(&str, &str)] = &[("craft-pdf", "0.1.0"), ("craft-ps", "0.1.0"), ("hayro-syntax", "0.7.2"), ("hayro-jbig2", "0.3.0")];
 
 pub fn run(root: &Path) -> Result<(), String> {
     let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
@@ -33,19 +33,21 @@ fn validate(metadata: &Value) -> Result<(), String> {
             return Err(format!("{name}: expected exactly {version} from {source}"));
         }
     }
-    for (name, allowed) in [("craft-pdf", "read"), ("hayro-syntax", "std")] {
+    // craft-pdf's `fonts` feature has no dependencies: it adds the single-byte encoding tables
+    // and the Standard-14 font metrics, no font files or CMaps.
+    for (name, allowed) in [("craft-pdf", &["fonts", "read"][..]), ("craft-ps", &["read"]), ("hayro-syntax", &["std"])] {
         let package = packages.iter().find(|p| p["name"] == name).ok_or_else(|| format!("missing {name}"))?;
         let node = nodes.iter().find(|n| n["id"] == package["id"]).ok_or_else(|| format!("{name}: missing resolved node"))?;
         let features = node["features"].as_array().ok_or_else(|| format!("{name}: missing resolved features"))?;
-        if features.len() != 1 || features.first().and_then(Value::as_str) != Some(allowed) {
-            return Err(format!("{name}: expected only the {allowed} feature"));
+        if !features.iter().map(Value::as_str).eq(allowed.iter().map(|f| Some(*f))) {
+            return Err(format!("{name}: expected only the {} features", allowed.join(", ")));
         }
     }
     for package in packages {
         let name = package["name"].as_str().unwrap_or("");
         let active = nodes.iter().any(|node| node["id"] == package["id"]);
         if active && matches!(name, "hayro" | "hayro-interpret" | "hayro-cmap" | "krilla") {
-            return Err(format!("{name}: EffectCraft must use craft-pdf with only the read feature"));
+            return Err(format!("{name}: EffectCraft must use craft-pdf with only the read and fonts features"));
         }
     }
     Ok(())
@@ -61,7 +63,8 @@ mod tests {
             json!({"id": name, "name": name, "version": version, "source": format!("git+https://github.com/storytold/craft-libs?rev={REV}#{REV}")})
         }).collect();
         json!({"packages": packages, "resolve": {"nodes": [
-            {"id": "hayro-syntax", "features": ["std"]}, {"id": "craft-pdf", "features": ["read"]}
+            {"id": "hayro-syntax", "features": ["std"]}, {"id": "craft-pdf", "features": ["fonts", "read"]},
+            {"id": "craft-ps", "features": ["read"]}
         ]}})
     }
 

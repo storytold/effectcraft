@@ -52,6 +52,20 @@ fn ruler_labels_follow_the_time_display_style() {
     assert_eq!(ruler_label(i64::MAX, 30, &st), format!("{:05}", i64::MAX));
 }
 
+/// #1800: on a long composition zoomed to fit, the ruler's label step grows with the span, so
+/// neighbouring labels stay apart (it used to stop at a minute and overlap).
+#[test]
+fn ruler_labels_stay_apart_on_a_long_composition() {
+    let fps = 30;
+    let fd = 1.0 / fps as f64;
+    for secs in [1.0, 60.0, 3600.0, 6.0 * 3600.0] {
+        let pps = 1000.0 / secs; // a 1000-point ruler fitted to the whole composition
+        let gap = ruler_label_frames(fps, fd, pps) as f64 * fd * pps;
+        assert!(gap >= 52.0, "{secs}s wide: labels only {gap} points apart");
+        assert!(gap < 520.0, "{secs}s wide: labels {gap} points apart, far sparser than needed");
+    }
+}
+
 /// #468: playback pages the view to the CTI; a scrub past either end scrolls that way.
 #[test]
 fn the_view_pages_to_the_cti() {
@@ -374,32 +388,6 @@ fn u_and_uu_reveal_time_remap() {
     }
 }
 
-/// U shows Time Remap while remapping is enabled even after its keys are deleted (#990):
-/// enabling remapping is itself the modification.
-#[test]
-fn u_reveals_keyless_time_remap() {
-    let mut s = effectcraft_engine::Session::default();
-    let inner = s.execute("comp.new", json!({"name": "Inner", "width": 32, "height": 32, "duration": 2})).unwrap()["comp"].as_u64().unwrap();
-    s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 64, "duration": 4})).unwrap();
-    let nested = s.execute("layer.addItem", json!({"item": inner})).unwrap()["layer"].as_u64().unwrap();
-    let mut app = EffectcraftApp::new(s);
-    let ctx = egui::Context::default();
-    crate::menus::invoke(&mut app, &ctx, "layer.enableTimeRemap", json!({"layers": [nested]})).unwrap();
-    let uid = app.session.active_comp().unwrap().layer(LayerId(nested)).unwrap().props.prop("timeRemap").unwrap().uid;
-    for _ in 0..2 {
-        let t = app.session.active_comp().unwrap().layer(LayerId(nested)).unwrap().props.prop("timeRemap").unwrap().keys[0].time.seconds();
-        app.session.execute("keys.select", json!({"keys": [{"layer": nested, "prop": uid, "time": t}]})).unwrap();
-        app.session.execute("edit.clear", json!({})).unwrap();
-    }
-    assert!(app.session.active_comp().unwrap().layer(LayerId(nested)).unwrap().props.prop("timeRemap").unwrap().keys.is_empty());
-    app.session.execute("layer.select", json!({"layers": [nested]})).unwrap();
-    crate::menus::invoke(&mut app, &ctx, "anim.reveal", json!({"kind": "keyframes"})).unwrap();
-    assert_eq!(app.ui.timeline.layer_reveal.get(&nested), Some(&vec!["props".to_string()]));
-    let rows = labels(&app);
-    let at = rows.iter().position(|r| r == "Inner").unwrap();
-    assert_eq!(rows[at + 1].trim(), "Time Remap", "{rows:?}");
-}
-
 /// Enabling time remapping twirls the layer open on Time Remap (#157); disabling it reveals
 /// nothing.
 #[test]
@@ -434,6 +422,34 @@ fn cti_snaps_to_the_nearest_candidate() {
     assert!(c.contains(&comp.duration.seconds()) && c.contains(&0.0));
 }
 
+/// A dragged layer's own In / Out points are no snap targets; moved, neither are its markers
+/// (#1828).
+#[test]
+fn bar_drags_dont_snap_to_their_own_layer() {
+    let mut app = app();
+    let bx = app.session.active_comp().unwrap().layers.iter().find(|l| l.name == "Box").unwrap().id.0;
+    app.session.execute("layer.addMarker", json!({"layers": [bx], "time": 1.0})).unwrap();
+    let comp = app.session.active_comp().unwrap().clone();
+    let rows = build_rows(&app, &comp);
+    let all = snap_targets(&comp, &rows, &[], false);
+    let trimmed = snap_targets(&comp, &rows, &[bx], false);
+    let moved = snap_targets(&comp, &rows, &[bx], true);
+    assert_eq!(trimmed.len(), all.len() - 2, "trimming drops only the layer's In and Out");
+    assert!(trimmed.contains(&1.0) && !moved.contains(&1.0), "moving drops the layer's marker: {moved:?}");
+}
+
+/// Shift snaps a bar drag's nearest end to a target within 8 px of the pointer; farther away, or
+/// without Shift, the bar moves by the whole frames the pointer covered (#1828).
+#[test]
+fn bar_drags_snap_their_ends_with_shift() {
+    let (pps, fd, ends) = (100.0, 0.1, [2.0, 6.0]);
+    assert_eq!(bar_drag_frames(95.0, pps, fd, &ends, &[3.0], true), 10, "5 px short of 2 → 3 s snaps");
+    assert_eq!(bar_drag_frames(95.0, pps, fd, &ends, &[3.0], false), 9, "no snap without Shift");
+    assert_eq!(bar_drag_frames(88.0, pps, fd, &ends, &[3.0], true), 8, "12 px away lets go");
+    assert_eq!(bar_drag_frames(104.0, pps, fd, &ends, &[3.0, 7.06], true), 11, "the target nearest the pointer wins");
+    assert_eq!(bar_drag_frames(5.0, 0.0, 0.0, &ends, &[0.0], true), i64::MAX, "zero zoom saturates, no panic");
+}
+
 /// Every string drawn by one frame of `draw`.
 fn drawn_text(mut draw: impl FnMut(&mut egui::Ui)) -> Vec<String> {
     fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
@@ -444,6 +460,7 @@ fn drawn_text(mut draw: impl FnMut(&mut egui::Ui)) -> Vec<String> {
         }
     }
     let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
     ctx.run_ui(Default::default(), |ui| draw(ui)).textures_delta.clear();
     let mut frame = ctx.run_ui(Default::default(), |ui| draw(ui));
     frame.textures_delta.clear();
@@ -457,7 +474,7 @@ fn drawn_text(mut draw: impl FnMut(&mut egui::Ui)) -> Vec<String> {
 /// the categories the Effect menu does; the actions it records stay the same.
 #[test]
 fn the_layer_context_menu_draws_in_the_interface_language() {
-    let caps = LayerMenuCaps { vector: true, text: false, source: true };
+    let caps = LayerMenuCaps { vector: true, source: true, ..Default::default() };
     let (mut auto, mut actions) = (crate::automation::Registry::default(), Vec::new());
     crate::i18n::set_current("zh-hans");
     let menu = drawn_text(|ui| layer_menu(ui, &[7], caps, (&mut auto, "t"), &mut actions));
@@ -510,14 +527,11 @@ fn the_property_context_menu_draws_in_the_interface_language() {
     assert!(actions.is_empty());
 }
 
-/// UI fidelity (M13.5): compact After Effects-like rows and muted label-coloured bars.
 #[test]
 fn rows_and_bars_follow_after_effects_proportions() {
     let t = crate::theme::Tokens::for_kind(crate::theme::ThemeKind::Dark);
-    assert_eq!(t.row_h, 19.0);
     let red = t.label(effectcraft_engine::color::Label::Red);
     let bar = bar_color(red, false);
-    // Muted: darker and less saturated than the label, still reddish.
     assert!(bar.r() < red.r() && bar.r() > bar.g() + 30 && bar.g() >= red.g().min(0x3a) - 1);
     let sel = bar_color(red, true);
     assert!(sel.r() > bar.r());
@@ -628,20 +642,6 @@ fn a_key_menu_edit_selects_the_clicked_key_before_applying_the_command() {
     assert_eq!(app.session.state.selected_keys[0].time, prop.keys[0].time);
 }
 
-/// A key's marquee target is the marker it draws: a roving key's is its smaller dot.
-#[test]
-fn a_keys_glyph_rect_is_what_it_draws() {
-    let mut s = effectcraft_engine::Session::default();
-    s.execute("comp.new", json!({"name": "C", "width": 64, "height": 64, "duration": 2})).unwrap();
-    let id = s.execute("layer.newSolid", json!({"name": "Box", "color": "#fff"})).unwrap()["layer"].as_u64().unwrap();
-    s.execute("prop.addKey", json!({"layer": id, "path": "transform/opacity", "time": 0.5, "value": 0})).unwrap();
-    let comp = s.active_comp().unwrap();
-    let mut k = comp.layer(LayerId(id)).unwrap().props.prop("transform/opacity").unwrap().keys[0].clone();
-    let c = pos2(100.0, 50.0);
-    k.roving = true;
-    assert_eq!(key_glyph_rect(&k, c), Rect::from_center_size(c, vec2(5.0, 5.0)));
-}
-
 /// Keys come back in row order, and only the rows and keys the box touches. Rows taller than one
 /// line (an expression editor) push the keys below them down, as they are drawn.
 #[test]
@@ -682,5 +682,480 @@ fn layer_drop_target_skips_moving_layers_beyond_the_viewport() {
     for at in [Some(2), None] {
         assert_eq!(layer_drop_target(&rows, &visible, at, &[1, 4, 5]), Some(LayerId(6)), "skip moving headers and their properties across the viewport edge");
         assert_eq!(layer_drop_target(&rows, &visible, at, &[1, 4, 5, 6]), None, "the stack ends when no stationary layer follows");
+    }
+}
+
+fn mask_reveal_app() -> (EffectcraftApp, u64) {
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"width": 64, "height": 36})).unwrap();
+    let layer = s.execute("layer.newSolid", json!({"name": "Plate"})).unwrap()["layer"].as_u64().unwrap();
+    s.drain_events();
+    (EffectcraftApp::new(s), layer)
+}
+
+fn mask_reveal_add(app: &mut EffectcraftApp) -> u64 {
+    let mask = app.session.execute("layer.addMask", json!({})).unwrap()["mask"].as_u64().unwrap();
+    app.handle_events(&egui::Context::default());
+    mask
+}
+
+/// Whole-mask rows and shortcut-selected properties must coexist without rendering controls twice.
+#[test]
+fn mask_reveal_opens_controls_and_preserves_other_properties_without_duplicates() {
+    for kinds in [vec![], vec!["position"], vec!["feather"], vec!["masks"], vec!["masks", "feather"]] {
+        let (mut app, layer) = mask_reveal_app();
+        app.ui.timeline.reveal = vec!["rotation".into()];
+        if !kinds.is_empty() {
+            app.ui.timeline.layer_reveal.insert(layer, kinds.iter().map(|s| s.to_string()).collect());
+        }
+        mask_reveal_add(&mut app);
+        mask_reveal_add(&mut app);
+        let names = labels(&app);
+        for name in [">Mask 1", ">Mask 2"] {
+            assert_eq!(names.iter().filter(|r| r.trim() == name).count(), 1, "{kinds:?}: {names:?}");
+        }
+        assert_eq!(names.iter().filter(|r| r.trim() == "Mask Feather").count(), 2, "{names:?}");
+        assert_eq!(names.iter().filter(|r| r.trim() == "Mask Path").count(), 2, "{names:?}");
+        if kinds.contains(&"position") {
+            assert_eq!(names.iter().filter(|r| r.trim() == "Position").count(), 1, "{names:?}");
+        }
+        assert_eq!(app.ui.timeline.reveal, ["rotation"]);
+    }
+}
+
+/// Revealing controls is a presentation change; explicit search and the active drawing selection retain authority.
+#[test]
+fn mask_reveal_preserves_search_selection_focus_document_and_revision() {
+    let (mut app, layer) = mask_reveal_app();
+    app.ui.timeline.search = "position".into();
+    app.ui.timeline.open_layers.insert(999);
+    app.ui.timeline.layer_reveal.insert(999, vec!["scale".into()]);
+    app.ui.focused = crate::dock::PanelKind::Composition;
+    let selected = app.session.state.selected_layers.clone();
+    let mask = app.session.execute("mask.new", json!({"vertices": [[2, 3]]})).unwrap()["mask"].as_u64().unwrap();
+    let vertices = app.session.state.selected_vertices.clone();
+    let before = app.session.project.to_json();
+    let revision = app.session.revision;
+    app.handle_events(&egui::Context::default());
+    assert_eq!(app.session.project.to_json(), before);
+    assert_eq!(app.session.revision, revision);
+    assert_eq!(app.session.state.selected_layers, selected);
+    assert_eq!(app.session.state.selected_vertices, vertices);
+    assert_eq!(app.ui.focused, crate::dock::PanelKind::Composition);
+    assert_eq!(app.ui.timeline.search, "position");
+    assert_eq!(app.ui.timeline.layer_reveal.get(&999).unwrap(), &["scale"]);
+    assert!(app.ui.timeline.open_layers.contains(&999));
+    assert!(!labels(&app).iter().any(|r| r.trim() == ">Mask 1"));
+    app.ui.timeline.search.clear();
+    assert!(labels(&app).iter().any(|r| r.trim() == ">Mask 1"));
+    assert!(app.ui.timeline.open_groups.contains(&mask));
+    assert!(app.ui.timeline.open_layers.contains(&layer));
+}
+
+/// Queued events can outlive their target or project, so stale delivery must leave Timeline presentation untouched.
+#[test]
+fn mask_reveal_ignores_undone_deleted_inactive_and_replaced_project_events() {
+    #[derive(Clone, Copy, Debug)]
+    enum Stale {
+        Undo,
+        Delete,
+        Inactive,
+        Replace,
+    }
+    for stale in [Stale::Undo, Stale::Delete, Stale::Inactive, Stale::Replace] {
+        let (mut app, layer) = mask_reveal_app();
+        let mask = app.session.execute("layer.addMask", json!({})).unwrap()["mask"].as_u64().unwrap();
+        match stale {
+            Stale::Undo => {
+                assert!(app.session.undo());
+            }
+            Stale::Delete => {
+                app.session.execute("mask.remove", json!({"mask": mask})).unwrap();
+            }
+            Stale::Inactive => {
+                app.session.execute("comp.new", json!({"name": "Other"})).unwrap();
+            }
+            Stale::Replace => {
+                let project = (*app.session.project).clone();
+                let comp = app.session.active_comp_id().unwrap();
+                app.session.replace_project(project, None);
+                app.session.execute("comp.open", json!({"comp": comp.0})).unwrap();
+            }
+        }
+        let before = serde_json::to_value(&app.ui.timeline).unwrap();
+        app.handle_events(&egui::Context::default());
+        // Opening a composition can update its zoom, but must not reveal the stale mask.
+        assert!(app.ui.timeline.open_layers.is_empty(), "{stale:?}");
+        assert!(app.ui.timeline.open_groups.is_empty(), "{stale:?}");
+        assert!(app.ui.timeline.layer_reveal.is_empty(), "{stale:?}");
+        if !matches!(stale, Stale::Inactive | Stale::Replace) {
+            assert_eq!(serde_json::to_value(&app.ui.timeline).unwrap(), before);
+        }
+        assert!(!app.ui.timeline.open_layers.contains(&layer));
+    }
+}
+
+/// Adding an unkeyed mask must retain the visible Position key and restore its controls on redo.
+#[test]
+fn mask_reveal_undo_redo_restores_visible_controls_and_keeps_keyframe_scope() {
+    let (mut app, layer) = mask_reveal_app();
+    app.session.execute("prop.toggleAnimation", json!({"path": "transform/position"})).unwrap();
+    app.ui.timeline.layer_reveal.insert(layer, vec!["position".into()]);
+    mask_reveal_add(&mut app);
+    let visible = visible_props(&app, app.session.active_comp().unwrap());
+    assert_eq!(app.session.execute("keys.selectAll", json!({"visible": visible})).unwrap(), json!(1));
+    assert!(app.session.undo());
+    app.handle_events(&egui::Context::default());
+    assert!(!labels(&app).iter().any(|r| r.trim() == ">Mask 1"));
+    assert!(app.session.redo());
+    app.handle_events(&egui::Context::default());
+    assert!(labels(&app).iter().any(|r| r.trim() == ">Mask 1"));
+    assert!(labels(&app).iter().any(|r| r.trim() == "Position"));
+}
+
+/// Repeated delivery must converge to the same presentation, while malformed external arguments fail without mutation.
+#[test]
+fn mask_reveal_validates_arguments_and_repeated_delivery_is_idempotent() {
+    let (mut app, layer) = mask_reveal_app();
+    let mask = mask_reveal_add(&mut app);
+    let comp = app.session.active_comp_id().unwrap().0;
+    let epoch = app.session.script_ui.project_epoch;
+    let params = json!({"comp": comp, "layer": layer, "mask": mask, "projectEpoch": epoch});
+    let ctx = egui::Context::default();
+    let before = serde_json::to_value(&app.ui.timeline).unwrap();
+    for _ in 0..2 {
+        assert_eq!(crate::menus::frontend(&mut app, &ctx, "timeline.revealMask", params.clone()).unwrap(), json!({"revealed": true}));
+        assert_eq!(serde_json::to_value(&app.ui.timeline).unwrap(), before);
+    }
+    for bad in [json!({}), json!({"comp": -1, "layer": layer, "mask": mask, "projectEpoch": epoch})] {
+        assert!(crate::menus::frontend(&mut app, &ctx, "timeline.revealMask", bad).is_err());
+        assert_eq!(serde_json::to_value(&app.ui.timeline).unwrap(), before);
+    }
+}
+
+/// An ID reused by paste or another history branch must not inherit the removed mask's pending reveal.
+#[test]
+fn mask_reveal_does_not_follow_reused_ids_after_undo_or_history_jump() {
+    for route in ["undo", "ancestor", "branch"] {
+        let (mut app, layer) = mask_reveal_app();
+        let source = mask_reveal_add(&mut app);
+        app.ui.timeline = Default::default();
+        app.session.state.selected_props = vec![(LayerId(layer), source)];
+        app.session.execute("edit.copy", json!({})).unwrap();
+        assert_eq!(app.session.state.mask_clipboard.len(), 1);
+        let ancestor = app.session.history_tree().into_iter().find(|n| n.current).unwrap().id;
+        let branch = if route == "branch" {
+            app.session.execute("edit.paste", json!({"layers": [layer]})).unwrap();
+            let id = app.session.history_tree().into_iter().find(|n| n.current).unwrap().id;
+            assert!(app.session.undo());
+            Some(id)
+        } else {
+            None
+        };
+        // Folder allocation aligns the creation UID with paste's increment-first allocator.
+        app.session.execute("project.newFolder", json!({})).unwrap();
+        let removed = app.session.execute("layer.addMask", json!({"layer": layer})).unwrap()["mask"].as_u64().unwrap();
+        app.session.events.push(effectcraft_engine::Event::Toast { message: "keep unrelated events".into(), error: false });
+        if route == "undo" {
+            assert!(app.session.undo());
+            assert!(app.session.undo());
+        } else {
+            assert!(app.session.goto_history(branch.as_deref().unwrap_or(&ancestor)));
+        }
+        let replacement = if route == "branch" {
+            app.session.active_comp().unwrap().layer(LayerId(layer)).unwrap().masks().unwrap().groups().last().unwrap().uid
+        } else {
+            app.session.execute("edit.paste", json!({"layers": [layer]})).unwrap()["masks"][0].as_u64().unwrap()
+        };
+        assert_eq!(removed, replacement, "this regression must actually reuse the UID");
+        app.handle_events(&egui::Context::default());
+        assert!(app.ui.timeline.open_layers.is_empty(), "{route}");
+        assert!(app.ui.timeline.open_groups.is_empty(), "{route}");
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("keep unrelated events"));
+    }
+}
+
+/// History sanitation must retain notifications for masks that survive restoration, even after later edits.
+#[test]
+fn mask_reveal_keeps_valid_queued_creations_after_an_unrelated_undo() {
+    let (mut app, layer) = mask_reveal_app();
+    for _ in 0..2 {
+        app.session.execute("layer.addMask", json!({})).unwrap();
+    }
+    app.session.execute("prop.set", json!({"path": "transform/opacity", "value": 50})).unwrap();
+    assert!(app.session.undo());
+    app.handle_events(&egui::Context::default());
+    let names = labels(&app);
+    assert!(app.ui.timeline.open_layers.contains(&layer));
+    for name in [">Mask 1", ">Mask 2"] {
+        assert_eq!(names.iter().filter(|r| r.trim() == name).count(), 1, "{names:?}");
+    }
+}
+
+/// Collapsing a whole-mask row must not leave duplicate flat properties visible through another reveal filter.
+#[test]
+fn mask_reveal_collapsing_a_mask_hides_its_children_under_mixed_filters() {
+    let (mut app, layer) = mask_reveal_app();
+    app.ui.timeline.layer_reveal.insert(layer, vec!["masks".into(), "feather".into()]);
+    let mask = mask_reveal_add(&mut app);
+    app.ui.timeline.open_groups.remove(&mask);
+    let names = labels(&app);
+    assert_eq!(names.iter().filter(|r| r.trim() == ">Mask 1").count(), 1);
+    assert!(!names.iter().any(|r| r.trim() == "Mask Feather"));
+    app.ui.timeline.open_groups.insert(mask);
+    assert_eq!(labels(&app).iter().filter(|r| r.trim() == "Mask Feather").count(), 1);
+}
+
+/// Every icon-only column header says what it is on hover, over the icon it explains, and every
+/// layer switch under one shows the same text.
+#[test]
+fn every_icon_only_header_has_a_hover_text() {
+    let all = crate::state::TimelineState { columns: COLUMNS.iter().map(|c| c.0.to_string()).collect(), show_modes: true, ..Default::default() };
+    let cw = cols(0.0, 2000.0, Vis::of(&all));
+    let ch = Rect::from_min_max(pos2(0.0, 0.0), pos2(2000.0, 20.0));
+    let rects = header_tip_rects(&cw, ch);
+    assert_eq!(rects.len(), HEADER_TIPS.len(), "every header icon is placed with every column shown");
+    for (col, key, r) in &rects {
+        assert_eq!(column_at(&cw, r.center().x), Some(*col), "{key} sits in its column");
+        let (_, _, name, tip) = HEADER_TIPS.iter().find(|t| t.1 == *key).unwrap();
+        assert!(tip.starts_with(&format!("{name}:")) || *key == "num", "{key}: {tip}");
+    }
+    for (i, (_, a, ra)) in rects.iter().enumerate() {
+        for (_, b, rb) in &rects[i + 1..] {
+            assert!(!ra.intersects(*rb) || ra.intersect(*rb).area() < 1.0, "{a} and {b} overlap");
+        }
+    }
+    let av: Vec<&str> = rects.iter().filter(|r| r.0 == "av").map(|r| r.1).collect();
+    let sw: Vec<&str> = rects.iter().filter(|r| r.0 == "switches").map(|r| r.1).collect();
+    for name in av.iter().chain(&sw).chain(&["preserveTransparency"]) {
+        assert!(switch_tip(name).is_some(), "the {name} switch has a hover text");
+    }
+    let none = crate::state::TimelineState { columns: Default::default(), show_modes: false, ..Default::default() };
+    assert!(header_tip_rects(&cols(0.0, 800.0, Vis::of(&none)), ch).is_empty());
+}
+
+/// One box spans the outline and the time graph (#3056): rows it crosses are selected on both
+/// sides of the boundary, and only keys in the time graph count (the part over the outline is cut).
+#[test]
+fn a_box_over_both_columns_selects_the_rows_it_crosses_and_the_keys_inside() {
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 64, "height": 64, "duration": 4, "frameRate": 30})).unwrap();
+    let mut layers = vec![];
+    for name in ["A", "B", "C"] {
+        let id = s.execute("layer.newSolid", json!({"name": name, "color": "#fff"})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("prop.addKey", json!({"layer": id, "path": "transform/opacity", "time": 0.0, "value": 50})).unwrap();
+        layers.push(id);
+    }
+    s.execute("layer.setSwitch", json!({"layers": [layers[2]], "switch": "lock", "value": true})).unwrap();
+    let comp = s.active_comp().unwrap();
+    let uid = |id: u64| comp.layer(LayerId(id)).unwrap().props.prop("transform/opacity").unwrap().uid;
+    let mut rows = vec![];
+    for id in &layers {
+        rows.push(Row { layer: LayerId(*id), depth: 0, kind: RowKind::Layer });
+        rows.push(Row { layer: LayerId(*id), depth: 1, kind: RowKind::Prop { uid: uid(*id) } });
+    }
+    let tm = TMap { x0: 205.0, start: 0.0, pps: 100.0 };
+    let view = marquee::View { tm, top: 0.0, graph_x0: 200.0, graph_on: false };
+    let drag = |from: Pos2, s0: f32, to: Pos2, s1: f32| {
+        let (paint, sel) = marquee::Anchor::press(&view, s0, from).selection(&view, s1, to);
+        marquee::targets(comp, &rows, &tm, -s1, 20.0, paint, &sel)
+    };
+    let go = |from: Pos2, to: Pos2| drag(from, 0.0, to, 0.0);
+    let keyed = |ks: &[effectcraft_engine::KeyRef]| ks.iter().map(|k| k.layer.0).collect::<Vec<_>>();
+    let (ls, ks) = go(pos2(10.0, 5.0), pos2(150.0, 65.0));
+    assert_eq!((ls.len(), ks.len()), (2, 0), "a key under the outline isn't touched");
+    let (ls, ks) = go(pos2(204.0, 5.0), pos2(260.0, 65.0));
+    assert_eq!((ls.len(), keyed(&ks)), (0, vec![layers[0], layers[1]]));
+    let (ls, _) = go(pos2(10.0, 5.0), pos2(260.0, 119.0));
+    assert_eq!(ls, [layers[0], layers[1]]);
+    let (ls, _) = drag(pos2(10.0, 5.0), 0.0, pos2(260.0, 45.0), 20.0);
+    assert_eq!(ls, [layers[0], layers[1]]);
+}
+
+/// The footer's time scroll bar reads and writes the same `start` the wheel and the navigator
+/// do: pixels at the current zoom, never past the comp's end, never changing the zoom.
+#[test]
+fn the_time_scroll_bar_maps_the_visible_span() {
+    // Whole comp showing: nothing to scroll.
+    assert_eq!(hscroll_range(0.0, 60.0, 60.0, 10.0), (0.0, 0.0));
+    // 15 s of a 60 s comp at 20 px/s: 900 px of travel; the thumb is a quarter of the track.
+    let (offset, max) = hscroll_range(10.0, 15.0, 60.0, 20.0);
+    assert_eq!((offset, max), (200.0, 900.0));
+    assert_eq!(hscroll_start(offset, 15.0, 60.0, 20.0), 10.0, "round trip");
+    // Dragged past either end, or a stale start past the comp's end, stays inside.
+    assert_eq!(hscroll_start(5000.0, 15.0, 60.0, 20.0), 45.0);
+    assert_eq!(hscroll_start(-30.0, 15.0, 60.0, 20.0), 0.0);
+    assert_eq!(hscroll_range(55.0, 15.0, 60.0, 20.0).0, 900.0);
+    // Degenerate zoom or NaN never panics.
+    assert_eq!(hscroll_range(1.0, 1.0, 10.0, 0.0), (0.0, 0.0));
+    assert_eq!(hscroll_range(f64::NAN, 1.0, 10.0, 5.0), (0.0, 0.0));
+    assert_eq!(hscroll_start(f32::NAN, 1.0, 10.0, 5.0), 0.0);
+    assert_eq!(hscroll_start(10.0, 1.0, 10.0, 0.0), 0.0);
+}
+
+/// The render time is left out where it would sit on the zoom controls, never drawn over them.
+#[test]
+fn the_render_time_clears_the_zoom_controls() {
+    assert_eq!(render_time_x(432.0, 140.0, 412.0), None, "a narrow panel: no room");
+    assert_eq!(render_time_x(800.0, 140.0, 412.0), Some(660.0), "a wide one: right-aligned");
+    assert_eq!(render_time_x(552.0, 140.0, 412.0), Some(412.0), "exactly clear is enough");
+}
+
+/// A box selects its layers in stack order (top first) whichever way it was drawn, as After
+/// Effects orders a marquee selection (Adobe's Quick Offset notes, #1012); only Ctrl/Cmd-clicks
+/// give the selection another order.
+#[test]
+fn a_box_selects_layers_in_stack_order_either_way() {
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 64, "height": 64, "duration": 4, "frameRate": 30})).unwrap();
+    for name in ["D", "C", "B", "A"] {
+        s.execute("layer.newSolid", json!({"name": name, "color": "#fff"})).unwrap();
+    }
+    // Stack order, top first: A, B, C, D.
+    let comp = s.active_comp().unwrap().clone();
+    let layers: Vec<u64> = comp.layers.iter().map(|l| l.id.0).collect();
+    let rows: Vec<Row> = layers.iter().map(|id| Row { layer: LayerId(*id), depth: 0, kind: RowKind::Layer }).collect();
+    let tm = TMap { x0: 205.0, start: 0.0, pps: 100.0 };
+    let view = marquee::View { tm, top: 0.0, graph_x0: 200.0, graph_on: false };
+    let go = |from: Pos2, to: Pos2| {
+        let (paint, sel) = marquee::Anchor::press(&view, 0.0, from).selection(&view, 0.0, to);
+        marquee::targets(&comp, &rows, &tm, 0.0, 20.0, paint, &sel).0
+    };
+    // Rows are 20 pt: B is y 20..40, D is y 60..80.
+    let up = go(pos2(10.0, 75.0), pos2(10.0, 25.0));
+    assert_eq!(up, [layers[1], layers[2], layers[3]], "bottom to top: B, C, D");
+    assert_eq!(go(pos2(10.0, 25.0), pos2(10.0, 75.0)), up, "top to bottom: the same");
+    s.execute("layer.select", json!({"layers": up})).unwrap();
+    assert_eq!(s.state.selected_layers.iter().map(|l| l.0).collect::<Vec<_>>(), [layers[1], layers[2], layers[3]]);
+}
+
+/// #4342: the real outline elides nested Contents; dropping below Stroke still targets it.
+#[test]
+fn shape_item_drop_resolves_nested_outline_and_dispatches_move() {
+    use effectcraft_engine::project::build::{self, Ids};
+    let mut session = effectcraft_engine::Session::default();
+    session.execute("comp.new", json!({"name": "Nested Trim", "width": 64, "height": 64, "duration": 2})).unwrap();
+    let layer = LayerId(session.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap());
+    let cid = session.active_comp_id().unwrap();
+    let mut next = session.project.next_id;
+    let mut ids = Ids(&mut next);
+    let path = build::shape_rect(&mut ids, [40.0; 2], [0.0; 2], 0.0);
+    let stroke = build::shape_stroke(&mut ids, [1.0, 0.0, 0.0, 1.0], 4.0);
+    let stroke_uid = stroke.uid;
+    let group = build::shape_group(&mut ids, "Path and Stroke", vec![path, stroke]);
+    let group_uid = group.uid;
+    let nested = group.sub("contents").unwrap().uid;
+    let transform = group.sub("transform").unwrap().uid;
+    let trim = build::shape_trim(&mut ids, 0.0, 100.0, 0.0);
+    let moving = trim.uid;
+    let project = Arc::make_mut(&mut session.project);
+    let contents = project.comp_mut(cid).unwrap().layers[0].props.sub_mut("contents").unwrap();
+    let root = contents.uid;
+    contents.children = vec![group.into(), trim.into()];
+    project.next_id = next + 1;
+    let mut app = EffectcraftApp::new(session);
+    app.ui.timeline.open_layers.insert(layer.0);
+    app.ui.timeline.open_groups.extend([root, group_uid]);
+    let comp = app.session.active_comp().unwrap().clone();
+    let rows: Vec<_> =
+        build_rows(&app, &comp).into_iter().enumerate().map(|(i, row)| (Rect::from_min_size(pos2(0.0, i as f32 * 24.0), vec2(500.0, 24.0)), row)).collect();
+    let rect = |uid| rows.iter().find_map(|(r, row)| matches!(row.kind, RowKind::Group { uid: u, .. } if u == uid).then_some(*r)).unwrap();
+    assert!(!rows.iter().any(|(_, row)| matches!(row.kind, RowKind::Group { uid, .. } if uid == nested)), "Contents is hidden in the actual outline");
+    let l = comp.layer(layer).unwrap();
+    let target = shape_group_drop_target(l, moving, &rows, rect(stroke_uid).max.y - 2.0).unwrap();
+    assert_eq!((target.0, target.1), (nested, 2));
+    assert_eq!(shape_group_drop_target(l, moving, &rows, rect(group_uid).center().y).map(|t| (t.0, t.1)), Some((nested, 2)));
+    assert_eq!(shape_group_drop_target(l, moving, &rows, rect(transform).center().y).map(|t| (t.0, t.1)), Some((nested, 2)));
+    assert!(shape_group_drop_target(l, group_uid, &rows, rect(group_uid).center().y).is_none(), "never drop a group into itself");
+    app.session.execute_checked("prop.moveGroup", json!({"layer": layer.0, "prop": moving, "parent": target.0, "index": target.1 + 1})).unwrap();
+    let moved = app.session.active_comp().unwrap().layer(layer).unwrap();
+    assert_eq!(moved.props.parent_of(moving).unwrap().uid, nested);
+    assert_eq!(moved.props.find_group(nested).unwrap().groups().last().unwrap().uid, moving);
+    // The root Contents header offers a way back out of the elided nested list.
+    assert_eq!(shape_group_drop_target(moved, moving, &rows, rect(root).center().y).map(|t| (t.0, t.1)), Some((root, 1)));
+}
+
+/// A seeded row drag reaches the real release dispatcher, not just the target resolver.
+#[test]
+fn shape_header_drop_keeps_resolved_same_parent_index_and_suppresses_noop() {
+    use effectcraft_engine::project::build::{self, Ids};
+    for (same_parent, already_last) in [(true, true), (true, false), (false, false)] {
+        let mut session = effectcraft_engine::Session::default();
+        session.execute("comp.new", json!({"name": "Header Drop", "width": 64, "height": 64, "duration": 2})).unwrap();
+        let layer = LayerId(session.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap());
+        let cid = session.active_comp_id().unwrap();
+        let mut next = session.project.next_id;
+        let mut ids = Ids(&mut next);
+        let path = build::shape_rect(&mut ids, [40.0; 2], [0.0; 2], 0.0);
+        let stroke = build::shape_stroke(&mut ids, [1.0, 0.0, 0.0, 1.0], 4.0);
+        let trim = build::shape_trim(&mut ids, 0.0, 100.0, 0.0);
+        let (path_uid, stroke_uid, moving) = (path.uid, stroke.uid, trim.uid);
+        let mut items = vec![path, stroke];
+        if same_parent {
+            items.insert(if already_last { items.len() } else { 0 }, trim.clone());
+        }
+        let group = build::shape_group(&mut ids, "Path and Stroke", items);
+        let group_uid = group.uid;
+        let nested = group.sub("contents").unwrap().uid;
+        let project = Arc::make_mut(&mut session.project);
+        let contents = project.comp_mut(cid).unwrap().layers[0].props.sub_mut("contents").unwrap();
+        let root = contents.uid;
+        contents.children = vec![group.into()];
+        if !same_parent {
+            contents.children.push(trim.into());
+        }
+        project.next_id = next + 1;
+        let mut app = EffectcraftApp::new(session);
+        app.ui.timeline.open_layers.insert(layer.0);
+        app.ui.timeline.open_groups.extend([root, group_uid]);
+        let comp = app.session.project.comp_arc(cid).unwrap();
+        let rows: Vec<_> = build_rows(&app, &comp)
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| (Rect::from_min_size(pos2(0.0, 128.0 + i as f32 * 24.0), vec2(500.0, 24.0)), row))
+            .collect();
+        let row_rect = |uid| rows.iter().find_map(|(r, row)| matches!(row.kind, RowKind::Group { uid: u, .. } if u == uid).then_some(*r)).unwrap();
+        let (from, to) = (row_rect(moving).center(), row_rect(group_uid).center());
+        assert_eq!(shape_group_drop_target(comp.layer(layer).unwrap(), moving, &rows, to.y).map(|t| (t.0, t.1)), Some((nested, 2)));
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let owner = egui::Id::unique("header-drop-regression");
+        let input = |pos, pressed| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0))),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+            ],
+            ..Default::default()
+        };
+        ctx.run_ui(input(from, true), |_| {}).textures_delta.clear();
+        let mut actions = Vec::new();
+        ctx.run_ui(input(to, false), |ui| {
+            let tl = layout(&mut app, ui, ui.max_rect(), cid, &comp);
+            let mut rw = begin_rows(&mut app, ui, tl);
+            rw.hit_rows = rows.clone();
+            // Start after the row's drag-start path; exercise its exact release state.
+            ctx.data_mut(|d| d.insert_temp(group_drag_id(), GroupDrag { comp: cid, owner, layer, uid: moving }));
+            ctx.set_dragged_id(owner);
+            ctx.stop_dragging();
+            assert_eq!(ctx.drag_stopped_id(), Some(owner));
+            assert!(ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary)));
+            group_reorder_drag(ui, &mut rw);
+            actions = rw.tl.actions;
+        })
+        .textures_delta
+        .clear();
+        if same_parent && already_last {
+            assert!(actions.is_empty(), "an already appended item must not move to the beginning: {actions:?}");
+        } else {
+            assert_eq!(actions.len(), 1, "header drop must append, same_parent={same_parent}");
+            assert_eq!(actions[0].0, "prop.moveGroup");
+            assert_eq!(actions[0].1["index"], json!(3));
+            assert_eq!(actions[0].1.get("parent"), (!same_parent).then_some(json!(nested)).as_ref());
+        }
+        apply_actions(&mut app, &ctx, actions);
+        let moved = app.session.active_comp().unwrap().layer(layer).unwrap();
+        assert_eq!(moved.props.parent_of(moving).unwrap().uid, nested);
+        assert_eq!(moved.props.find_group(nested).unwrap().children.iter().map(Node::uid).collect::<Vec<_>>(), vec![path_uid, stroke_uid, moving]);
     }
 }

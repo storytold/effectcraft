@@ -120,7 +120,7 @@ fn boost(@builtin(global_invocation_id) id: vec3<u32>) {
     let gain = P.f0.x;
     if (gain > 0.0 && p.w > 0.0) {
         let a = p.w;
-        let c = p.xyz / a;
+        let c = unpremul_rgb(p.xyz, a);
         let l = luminance(c);
         let thr = clamp(P.f0.y, 0.0, 1.0);
         if (!(l < thr || (thr >= 1.0 && l < 1.0))) {
@@ -237,7 +237,8 @@ fn finish(@builtin(global_invocation_id) id: vec3<u32>) {
     var p = acc[id.y * w + id.x];
     if (P.u0.z == 1u && p.w > 1e-6) {
         let a = p.w;
-        p = vec4<f32>(linear_to_srgb(p.x / a) * a, linear_to_srgb(p.y / a) * a, linear_to_srgb(p.z / a) * a, a);
+        let rgb = unpremul_rgb(p.xyz, a);
+        p = vec4<f32>(linear_to_srgb(rgb.x) * a, linear_to_srgb(rgb.y) * a, linear_to_srgb(rgb.z) * a, a);
     }
     let q = vec2<i32>(i32(id.x), i32(id.y));
     if (P.u0.w == 1u) {
