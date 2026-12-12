@@ -767,7 +767,7 @@ fn phase_scene(app: &mut EffectcraftApp, ectx: &EvalCtx, v: &mut Vw<'_>) {
         && layer.is_active_at(time)
     {
         let (m, _) = l2c(ectx, layer);
-        track_hits = super::tracker::draw_overlay(app, &painter, &map, &m, layer, tu, time);
+        track_hits = super::tracker::draw_overlay(app, &painter, &map, &m, (layer, tu), time, "viewer");
     }
 
     // Warp Stabilizer banner over the layer being analysed ("Analyzing in background (step 1
