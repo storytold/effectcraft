@@ -47,6 +47,8 @@ pub(crate) fn rollback(app: &mut EffectcraftApp, checkpoint: Checkpoint, applied
     // One step for what was done meanwhile, from the project before the dialog: Undo takes it back.
     let label = app.session.history.undo.get(applied.undo_len).map(|(label, _)| label.clone()).unwrap_or_else(|| "Edit".to_string());
     let mut history = checkpoint.history;
+    // The checkpoint's project is a step now, with the id it had; the merged project is a new state.
+    history.archive_current(&checkpoint.project);
     history.undo.push((label, checkpoint.project));
     history.redo.clear();
     history.merge_key = None;

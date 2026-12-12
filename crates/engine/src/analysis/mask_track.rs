@@ -388,7 +388,7 @@ impl Session {
             return self.offload_analysis(crate::offload::WorkerJob::MaskTrack { comp, layer, mask, direction, path, method, times });
         }
         let levels = self.prefs.general.undo_levels as usize;
-        self.history.record("Track Mask", self.project.clone(), levels);
+        self.history.record_current("Track Mask", &mut self.project, levels);
         let job = MaskTrackJob::new(work.comp, work.layer, MaskInfo { mask, direction });
         self.mask_job = Some(job.start("mask-track", wait, |sh| async move { run_work(work, &sh).await })?);
         self.poll_mask_track();

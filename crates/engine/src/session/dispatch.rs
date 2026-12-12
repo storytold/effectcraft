@@ -17,6 +17,11 @@ impl Session {
             return Err(EngineError::Other(crate::scriptui::RENDER_WAIT_MESSAGE.into()));
         }
         let spec = commands::find(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        // A state id that is not the current one is refused as bad params even when the command
+        // is disabled (an empty undo stack), so the caller learns the state moved on.
+        if matches!(id, "edit.undo" | "edit.redo" | "edit.history") {
+            commands::check_expect(self, &params, id)?;
+        }
         if let Err(why) = (spec.enabled)(self) {
             // Explicit targets (agents, scripts) don't need a UI selection.
             // An `instance` identity names its target; a stale one is refused by the command.

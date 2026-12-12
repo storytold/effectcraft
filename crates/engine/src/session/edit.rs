@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use super::{Arc, EditorState, EngineError, Event, History, ItemId, Project, Result, Session, camera_track, commands, roto, warp};
+use super::{Arc, EditorState, EngineError, Event, ItemId, Project, Result, Session, camera_track, commands, roto, warp};
 
 impl Session {
     /// Apply an undoable edit. `merge`: consecutive edits with the same key fold into one step.
@@ -48,7 +48,8 @@ impl Session {
     /// content the project and history are left as they were (only editor-state changes from `f`
     /// are kept) and no revision is bumped; otherwise the previous project is recorded as an
     /// undo step under `label`, unless it merges with the current merge key (then the redo branch
-    /// is dropped). An `Err` from `f` propagates with the session unchanged.
+    /// is dropped and no step is added, but the current state gets a new id). An `Err` from `f`
+    /// propagates with the session unchanged.
     fn edit_inner(&mut self, label: &str, merge: Option<&str>, f: &mut dyn FnMut(&mut Project, &mut EditorState) -> Result<()>) -> Result<()> {
         if self.script_ui.render_host.is_some() {
             return Err(EngineError::Other(crate::scriptui::RENDER_WAIT_MESSAGE.into()));
@@ -93,6 +94,9 @@ impl Session {
             self.history.record(label, before, levels);
         } else {
             self.history.abandon_redo(&before);
+            // The edit folds into the previous step: no new undo step, but the project is a
+            // different state now, so an id read before it must not pass `expect` any more.
+            self.history.renew_current();
         }
         self.history.merge_key = merge.map(str::to_string);
         self.project = Arc::new(p);
@@ -157,6 +161,13 @@ impl Session {
         }
     }
 
+    /// The state `left` was the current one and the state with id `id` is now: the history holds
+    /// `left` under the id it had, and `id` is the current state's id.
+    fn swap_current_state(&mut self, left: &Arc<Project>, id: u64) {
+        let left_id = std::mem::replace(&mut self.history.current_id, id);
+        self.history.register(left, left_id);
+    }
+
     /// Undoes one step: the current project goes onto the redo stack, per-comp Resolution is kept
     /// as it was, the merge key is cleared, selections are sanitized for the replaced state (the
     /// on-canvas editor gets a new IME epoch only when its own document changed) and the session is
@@ -168,7 +179,9 @@ impl Session {
         let Some((label, p)) = self.history.undo.pop() else { return false };
         let edited = commands::text_edit::active_editor_snapshot(self);
         let probe = commands::kept_crypto_probe(self);
+        let id = self.history.id_of(&p);
         let cur = std::mem::replace(&mut self.project, p);
+        self.swap_current_state(&cur, id);
         self.keep_view_settings(&cur);
         self.history.merge_key = None;
         self.sanitize_after_replacement(edited.as_ref());
@@ -189,7 +202,9 @@ impl Session {
         let Some((label, p)) = self.history.redo.pop() else { return false };
         let edited = commands::text_edit::active_editor_snapshot(self);
         let probe = commands::kept_crypto_probe(self);
+        let id = self.history.id_of(&p);
         let cur = std::mem::replace(&mut self.project, p);
+        self.swap_current_state(&cur, id);
         self.keep_view_settings(&cur);
         self.history.merge_key = None;
         self.sanitize_after_replacement(edited.as_ref());
@@ -279,7 +294,7 @@ impl Session {
         // The set of footage effects read the channels of is sent again, even when it is empty.
         self.aux_footage = None;
         self.aux_needs = None;
-        self.history = History::default();
+        self.history.restart();
         let same_project_reload = self.reverting && path.is_some() && self.path == path;
         // Clear inputs now, before another edit can reuse a layer ID discarded by Revert.
         let project = &self.project;

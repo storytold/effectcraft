@@ -8,11 +8,13 @@
 //! every state as a tree and [`Session::goto_history`] jumps to any of them, on any branch: the
 //! path to the target becomes the working line, and the line you left becomes a branch.
 //!
-//! States are whole-project snapshots (`Arc<Project>`), identified by their address while the
-//! history holds them ([`HistoryNode::id`]), so ids stay valid across undo, redo and jumps.
+//! States are whole-project snapshots (`Arc<Project>`). Each state has an id ([`HistoryNode::id`])
+//! that no other state of the session ever has, and that it keeps across undo, redo and jumps.
+//! The id is a number from a session-wide counter, not the snapshot's address: an address is
+//! handed to the next snapshot once the history lets go of the old one, an id never is.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use effectcraft_project::Project;
 use serde::Serialize;
@@ -33,6 +35,55 @@ pub struct History {
     pub merge_key: Option<String>,
     /// Alternative futures kept when a new step was made after undoing.
     pub branches: Vec<Branch>,
+    /// Id of the current state, which the history does not store (it is the session's project).
+    /// It becomes the id of the step the current state turns into, and the state moved to takes
+    /// its own id from here. A fresh history starts with id 0, which no other state ever gets.
+    pub current_id: u64,
+    /// The ids of the states held, shared by every copy of the history so that a copy kept for
+    /// a rollback never hands out an id again.
+    pub(crate) ids: Arc<Mutex<StateIds>>,
+}
+
+/// The ids of a session's states: a counter and the id of every snapshot the history holds.
+#[derive(Default)]
+pub(crate) struct StateIds {
+    /// Ids handed out so far; the next one is this plus one, so 0 is never handed out.
+    issued: u64,
+    /// The id of each held snapshot by its address, with a weak handle to the snapshot. The handle
+    /// keeps the allocation, so the address cannot name another snapshot while the entry exists;
+    /// an entry whose snapshot is gone is dropped (and the address may then be reused).
+    held: HashMap<usize, (Weak<Project>, u64)>,
+}
+
+impl StateIds {
+    /// A new id, one no state has had. The counter stops at its end rather than wrapping.
+    fn issue(&mut self) -> u64 {
+        self.issued = self.issued.saturating_add(1);
+        self.issued
+    }
+
+    /// The id of a held snapshot: its own, or a new one when it has none yet.
+    fn id_of(&mut self, p: &Arc<Project>) -> u64 {
+        if let Some((_, id)) = self.held.get(&key(p)) {
+            return *id;
+        }
+        let id = self.issue();
+        self.insert(p, id);
+        id
+    }
+
+    /// Remember `id` for the snapshot unless it already has one.
+    fn register(&mut self, p: &Arc<Project>, id: u64) {
+        if !self.held.contains_key(&key(p)) {
+            self.insert(p, id);
+        }
+    }
+
+    fn insert(&mut self, p: &Arc<Project>, id: u64) {
+        // Snapshots nothing holds any more: their ids are never given again, their entries go.
+        self.held.retain(|_, (w, _)| w.strong_count() > 0);
+        self.held.insert(key(p), (Arc::downgrade(p), id));
+    }
 }
 
 /// A line of states that grows from another state of the history.
@@ -50,7 +101,8 @@ pub struct Branch {
 pub struct HistoryNode {
     /// Position in the listing (depth-first, the working line's continuation first).
     pub index: usize,
-    /// Stable id of the state while the history keeps it.
+    /// Id of the state (`s` and hexadecimal digits): never given to another state of the
+    /// session, and kept across undo, redo and jumps.
     pub id: String,
     /// The step that made this state ([`ROOT_LABEL`] for the oldest).
     pub label: String,
@@ -70,15 +122,17 @@ fn key(p: &Arc<Project>) -> usize {
     Arc::as_ptr(p) as usize
 }
 
-/// Id of a state (its address while the history holds it).
-pub fn state_id(p: &Arc<Project>) -> String {
-    format!("s{:x}", key(p))
+/// The text of a state's id, as `edit.history.list` writes it.
+pub fn state_id(id: u64) -> String {
+    format!("s{id:x}")
 }
 
 /// The whole tree as an arena (internal).
 struct Arena {
     label: Vec<String>,
     state: Vec<Arc<Project>>,
+    /// The id of each state.
+    id: Vec<u64>,
     parent: Vec<Option<usize>>,
     children: Vec<Vec<usize>>,
     /// Index of each working-line state, oldest first, and the current state's position in it.
@@ -88,7 +142,7 @@ struct Arena {
 
 impl Arena {
     fn build(h: &History, current: &Arc<Project>) -> Arena {
-        let mut a = Arena { label: vec![], state: vec![], parent: vec![], children: vec![], line: vec![], current: 0 };
+        let mut a = Arena { label: vec![], state: vec![], id: vec![], parent: vec![], children: vec![], line: vec![], current: 0 };
         let add = |a: &mut Arena, label: String, st: Arc<Project>, parent: Option<usize>| {
             let i = a.state.len();
             a.label.push(label);
@@ -143,6 +197,10 @@ impl Arena {
                 break;
             }
         }
+        // The current state carries its own id; every other state has the one it was given.
+        let mut ids = h.ids();
+        let cur = a.current;
+        a.id = a.state.iter().enumerate().map(|(i, st)| if i == cur { h.current_id } else { ids.id_of(st) }).collect();
         a
     }
 
@@ -168,7 +226,7 @@ impl Arena {
             let line = on_line[n];
             out.push(HistoryNode {
                 index: out.len(),
-                id: state_id(&self.state[n]),
+                id: state_id(self.id[n]),
                 label: self.label[n].clone(),
                 parent: self.parent[n].and_then(|p| order.get(&p).copied()),
                 depth,
@@ -189,12 +247,53 @@ impl Arena {
 }
 
 impl History {
+    fn ids(&self) -> MutexGuard<'_, StateIds> {
+        self.ids.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The id of a state the history holds (a new one when it has none yet).
+    pub fn id_of(&self, p: &Arc<Project>) -> u64 {
+        self.ids().id_of(p)
+    }
+
+    /// Note the id of a state the history holds, unless it has one.
+    pub fn register(&self, p: &Arc<Project>, id: u64) {
+        self.ids().register(p, id);
+    }
+
+    /// A state the history is about to hold, as it was the current one: it keeps the id the
+    /// current state has, and the state that takes its place as current gets a new id.
+    pub fn archive_current(&mut self, state: &Arc<Project>) {
+        let id = self.current_id;
+        let mut ids = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        ids.register(state, id);
+        self.current_id = ids.issue();
+    }
+
+    /// The current state changed in place without a step of its own (an edit folded into the
+    /// previous one by its merge key): it is a new state, so it gets an id no caller can hold.
+    pub fn renew_current(&mut self) {
+        let id = self.ids().issue();
+        self.current_id = id;
+    }
+
     /// Record a new step made from `before`: the redo line (if any) is kept as a branch.
     pub fn record(&mut self, label: &str, before: Arc<Project>, levels: usize) {
+        self.archive_current(&before);
         self.abandon_redo(&before);
         self.undo.push((label.to_string(), before.clone()));
         self.merge_key = None;
         self.trim(levels, &before);
+    }
+
+    /// Record a step made from `current`, the session's project, which the caller keeps editing in
+    /// place afterwards (an analysis that writes results as they come). The state archived keeps
+    /// the allocation it had, and `current` becomes a copy: two states with ids of their own never
+    /// share a snapshot, because the ids are told apart by the snapshot's address.
+    pub fn record_current(&mut self, label: &str, current: &mut Arc<Project>, levels: usize) {
+        let fresh = Arc::new(Project::clone(current));
+        let before = std::mem::replace(current, fresh);
+        self.record(label, before, levels);
     }
 
     /// Keep the undone states as a branch growing from `from` (the state a new step starts from).
@@ -254,9 +353,17 @@ impl History {
         self.branches.retain(|_| k.next().unwrap_or(false));
     }
 
-    /// Drop everything (Edit ▸ Purge ▸ Undo, New / Open Project).
+    /// Drop every state but the current one (Edit ▸ Purge ▸ Undo). The current state keeps its id,
+    /// and no id handed out so far is ever handed out again.
     pub fn clear(&mut self) {
-        *self = History::default();
+        *self = History { current_id: self.current_id, ids: self.ids.clone(), ..History::default() };
+    }
+
+    /// Start over for another project (New / Open Project): [`History::clear`], and the project
+    /// that is current now is a new state with an id of its own.
+    pub fn restart(&mut self) {
+        self.clear();
+        self.renew_current();
     }
 
     /// The history as a tree, given the current state.
@@ -276,13 +383,18 @@ impl Session {
         self.history.tree(&self.project)
     }
 
+    /// The id of the current state, as `edit.history.list` writes it.
+    pub fn current_state_id(&self) -> String {
+        state_id(self.history.current_id)
+    }
+
     /// Jump to any state of the history (`id` from [`HistoryNode::id`]), including states on
     /// other branches: the path to it becomes the working line (its undone continuation the
     /// redo line), and the line left behind is kept as a branch. Returns false for an unknown
     /// id.
     pub fn goto_history(&mut self, id: &str) -> bool {
         let a = Arena::build(&self.history, &self.project);
-        let Some(target) = a.state.iter().position(|s| state_id(s) == id) else { return false };
+        let Some(target) = a.id.iter().position(|&i| state_id(i) == id) else { return false };
         if target == a.current {
             return true;
         }
@@ -357,6 +469,9 @@ impl Session {
         let edited = crate::commands::text_edit::active_editor_snapshot(self);
         let probe = crate::commands::kept_crypto_probe(self);
         let cur = std::mem::replace(&mut self.project, a.state[target].clone());
+        // The state left is held by the history now, under the id it had as the current one.
+        self.history.register(&cur, self.history.current_id);
+        self.history.current_id = a.id[target];
         self.keep_view_settings(&cur);
         self.history.undo = undo;
         self.history.redo = redo;

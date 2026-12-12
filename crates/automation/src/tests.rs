@@ -481,6 +481,11 @@ fn fake_app() -> u16 {
 
 /// [`fake_app`], answering `render.frame` with `render_frame`.
 fn fake_app_with(render_frame: fn(&Session, &Value) -> Value) -> u16 {
+    fake_app_logged(render_frame, None)
+}
+
+/// [`fake_app_with`], appending every request it receives (`{id, method, params}`) to `log`.
+fn fake_app_logged(render_frame: fn(&Session, &Value) -> Value, log: Option<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -489,6 +494,9 @@ fn fake_app_with(render_frame: fn(&Session, &Value) -> Value) -> u16 {
         let mut session = Session::default();
         for line in BufReader::new(stream).lines() {
             let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if let Some(log) = &log {
+                log.lock().unwrap().push(msg.clone());
+            }
             let p = &msg["params"];
             let reply = match msg["method"].as_str().unwrap() {
                 "engine.execute" => match session.execute(p["command"].as_str().unwrap(), p["params"].clone()) {
@@ -2215,4 +2223,123 @@ fn the_missing_footage_default_holds_for_reference_params_and_null() {
     assert!(e.contains("allowMissing"), "{e}");
     assert!(!out.exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `undo`, `redo` and `history` tools pass `expect` on: a state id that is not the current
+/// one is refused, naming both ids and changing nothing; the current one works as without it.
+#[test]
+fn undo_redo_and_history_tools_refuse_a_wrong_expect() {
+    let mut s = server();
+    call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "Main"}}));
+    let current = |s: &mut McpServer| -> String {
+        let h = call_json(s, "history", json!({}));
+        h["states"].as_array().unwrap().iter().find(|n| n["current"] == true).unwrap()["id"].as_str().unwrap().to_string()
+    };
+    let solid = |s: &mut McpServer, name: &str| {
+        call_json(s, "execute_command", json!({"command": "layer.newSolid", "params": {"name": name, "color": "#ff0000", "width": 10, "height": 10}}));
+    };
+    solid(&mut s, "A");
+    let a = current(&mut s);
+    solid(&mut s, "B");
+    let b = current(&mut s);
+
+    let (c, err) = call(&mut s, "undo", json!({"expect": a}));
+    let text = c[0]["text"].as_str().unwrap();
+    assert!(err && text.contains(&format!("`{a}`")) && text.contains(&format!("`{b}`")), "{c:?}");
+    assert_eq!(current(&mut s), b, "a refused undo changes nothing");
+    call_json(&mut s, "undo", json!({"expect": b}));
+    assert_eq!(current(&mut s), a);
+
+    let (c, err) = call(&mut s, "redo", json!({"expect": b}));
+    assert!(err && c[0]["text"].as_str().unwrap().contains(&format!("`{b}`")), "{c:?}");
+    assert_eq!(current(&mut s), a);
+    call_json(&mut s, "redo", json!({"expect": a}));
+    assert_eq!(current(&mut s), b);
+
+    let (c, err) = call(&mut s, "history", json!({"goto": a, "expect": a}));
+    assert!(err && c[0]["text"].as_str().unwrap().contains(&format!("`{b}`")), "{c:?}");
+    assert_eq!(current(&mut s), b);
+    call_json(&mut s, "history", json!({"goto": a, "expect": b}));
+    assert_eq!(current(&mut s), a);
+}
+
+/// The id of the current state in the `history` tool's listing.
+fn current_state(s: &mut McpServer) -> String {
+    let h = call_json(s, "history", json!({}));
+    h["states"].as_array().unwrap().iter().find(|n| n["current"] == true).unwrap()["id"].as_str().unwrap().to_string()
+}
+
+fn new_solid(s: &mut McpServer, name: &str) {
+    call_json(s, "execute_command", json!({"command": "layer.newSolid", "params": {"name": name, "color": "#ff0000", "width": 10, "height": 10}}));
+}
+
+/// Several steps with `expect` are one guarded call: a wrong id refuses all of them, an id read
+/// before another controller's edit refuses the next call and leaves that edit alone, and when the
+/// history runs out `steps` in the answer says how many were taken.
+#[test]
+fn multi_step_undo_and_redo_are_guarded_as_one_call() {
+    let mut s = server();
+    call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "Main"}}));
+    new_solid(&mut s, "A");
+    let a = current_state(&mut s);
+    new_solid(&mut s, "B");
+    new_solid(&mut s, "C");
+    let c = current_state(&mut s);
+
+    let (r, err) = call(&mut s, "undo", json!({"steps": 2, "expect": a}));
+    let text = r[0]["text"].as_str().unwrap();
+    assert!(err && text.contains(&format!("`{a}`")) && text.contains(&format!("`{c}`")), "{r:?}");
+    assert_eq!(current_state(&mut s), c, "a refused call takes back no step");
+
+    let done = call_json(&mut s, "undo", json!({"steps": 2, "expect": c}));
+    assert_eq!(done["steps"], 2, "{done}");
+    assert_eq!(current_state(&mut s), a);
+    // Only two steps can be put back: the answer counts them.
+    let done = call_json(&mut s, "redo", json!({"steps": 5, "expect": a}));
+    assert_eq!(done["steps"], 2, "{done}");
+    assert_eq!(current_state(&mut s), c);
+
+    // Another controller edits after the id was read: the guarded call is refused and the edit
+    // stays, instead of being the target of a later step.
+    call_json(&mut s, "undo", json!({"expect": c}));
+    let held = current_state(&mut s);
+    new_solid(&mut s, "D");
+    let d = current_state(&mut s);
+    let (r, err) = call(&mut s, "undo", json!({"steps": 2, "expect": held}));
+    let text = r[0]["text"].as_str().unwrap();
+    assert!(err && text.contains(&format!("`{held}`")) && text.contains(&format!("`{d}`")), "{r:?}");
+    assert_eq!(current_state(&mut s), d);
+}
+
+/// Bridged, the tool sends one `engine.execute` for all steps, carrying `steps` and the guard, so
+/// an edit by the window or another controller cannot fall between two requests; an id that is no
+/// longer current comes back as the app's refusal and nothing is taken back.
+#[test]
+fn bridged_multi_step_undo_is_one_guarded_request() {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let port = fake_app_logged(fake_render_frame, Some(log.clone()));
+    let mut s = McpServer::new(Backend::bridge(&port.to_string(), crate::SignIn::None).unwrap());
+    call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "Main"}}));
+    for name in ["A", "B", "C"] {
+        new_solid(&mut s, name);
+    }
+    let c = current_state(&mut s);
+    let requests = |command: &str| -> Vec<Value> {
+        let log = log.lock().unwrap();
+        log.iter().filter(|m| m["method"] == "engine.execute" && m["params"]["command"] == command).map(|m| m["params"]["params"].clone()).collect()
+    };
+
+    let done = call_json(&mut s, "undo", json!({"steps": 2, "expect": c}));
+    assert_eq!(done["steps"], 2, "{done}");
+    assert_eq!(requests("edit.undo"), [json!({"steps": 2, "expect": c})], "one request for both steps");
+
+    // The id read before another controller's edit no longer matches: the app refuses the request.
+    let held = current_state(&mut s);
+    new_solid(&mut s, "D");
+    let d = current_state(&mut s);
+    let (r, err) = call(&mut s, "undo", json!({"steps": 2, "expect": held}));
+    let text = r[0]["text"].as_str().unwrap();
+    assert!(err && text.contains(&format!("`{held}`")) && text.contains(&format!("`{d}`")), "{r:?}");
+    assert_eq!(current_state(&mut s), d, "the other edit was not taken back");
+    assert_eq!(requests("edit.undo").len(), 2, "the refused call was one request too");
 }
