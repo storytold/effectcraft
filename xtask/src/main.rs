@@ -403,8 +403,7 @@ fn serve_dir(dir: &std::path::Path, port: u16) -> Result<(), String> {
     println!("serving {} on http://127.0.0.1:{port}/", dir.display());
     for stream in listener.incoming().flatten() {
         let dir = dir.to_path_buf();
-        // A client that connects and sends nothing gives its thread back after the timeout.
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+        set_serve_timeouts(&stream);
         // Out of threads: drop this connection rather than panic the server.
         let _ = std::thread::Builder::new().spawn(move || {
             let mut stream = stream;
@@ -449,6 +448,12 @@ fn serve_dir(dir: &std::path::Path, port: u16) -> Result<(), String> {
         });
     }
     Ok(())
+}
+
+fn set_serve_timeouts(stream: &std::net::TcpStream) {
+    // A client that stops sending or reading gives its thread back after the timeout.
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
 }
 
 /// The file under `dir` a request for `path` serves: only its normal components are kept (no
@@ -1045,6 +1050,20 @@ mod ci_env_tests {
 
 #[cfg(test)]
 mod serve_tests {
+    #[test]
+    fn served_connections_have_matching_read_and_write_timeouts() -> std::io::Result<()> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let _client = std::net::TcpStream::connect_timeout(&listener.local_addr()?, std::time::Duration::from_secs(1))?;
+        let (stream, _) = listener.accept()?;
+
+        super::set_serve_timeouts(&stream);
+
+        let read_timeout = stream.read_timeout()?;
+        assert!(read_timeout.is_some(), "served connections must not read indefinitely");
+        assert_eq!(stream.write_timeout()?, read_timeout, "served connections must bound writes as well as reads");
+        Ok(())
+    }
+
     #[test]
     fn served_files_stay_inside_the_served_folder() {
         let dir = std::path::Path::new("/srv/dist");
