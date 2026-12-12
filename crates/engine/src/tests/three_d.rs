@@ -646,3 +646,40 @@ fn layout_panes_choose_their_view() {
     let old: Views3D = serde_json::from_value(json!({"current": "Front"})).unwrap();
     assert_eq!((old.current, old.pane(0), old.pane(1), old.pane(2)), (View3D::Front, View3D::Top, View3D::Front, View3D::Right));
 }
+
+/// A 3D view lock (`view.lock`) belongs to one view of one comp: without `value` it flips the
+/// current view's lock, `view` names another view, and the lock follows its view when the
+/// viewer switches to it, while the same view of another comp stays unlocked.
+#[test]
+fn a_view_lock_belongs_to_its_view_in_its_comp() {
+    let mut s = session();
+    let locked = |s: &mut Session| s.execute("view.get3D", json!({})).unwrap()["locked"].as_bool().unwrap();
+    assert!(!locked(&mut s), "views start unlocked");
+    assert_eq!(s.execute("view.lock", json!({})).unwrap()["view"], "activeCamera", "the current view by default");
+    assert!(locked(&mut s));
+    s.execute("view.lock", json!({})).unwrap();
+    assert!(!locked(&mut s), "a second toggle unlocks it");
+    s.execute("view.lock", json!({"view": "custom1", "value": true})).unwrap();
+    s.execute("view.lock", json!({"view": "custom1", "value": true})).unwrap();
+    assert!(!locked(&mut s), "locking another view leaves the current one alone");
+    s.execute("view.3d.custom1", json!({})).unwrap();
+    assert!(locked(&mut s), "`value` sets the lock, it does not flip it; the lock follows its view");
+    s.execute("comp.new", json!({"name": "D", "width": 640, "height": 360, "duration": 2})).unwrap();
+    s.execute("view.3d.custom1", json!({})).unwrap();
+    assert!(!locked(&mut s), "another comp's Custom View 1 has its own lock");
+    assert!(s.execute("view.lock", json!({"view": "sideways"})).is_err());
+}
+
+/// The lock is the viewer's: commands (scripts, View ▸ Reset 3D View, the camera commands) still
+/// move a locked view, since they are chosen on purpose.
+#[test]
+fn commands_still_move_a_locked_view() {
+    let mut s = session();
+    let cid = s.active_comp_id().unwrap();
+    s.execute("view.3d.custom1", json!({})).unwrap();
+    s.execute("view.lock", json!({"value": true})).unwrap();
+    let eye = |s: &Session| s.state.views3d[&cid].cam(View3D::Custom1, 640.0, 360.0).eye;
+    let before = eye(&s);
+    s.execute("camera.orbit", json!({"yaw": 20})).unwrap();
+    assert!(dist3(eye(&s), before) > 1.0, "the orbit moved the locked view");
+}
