@@ -27,6 +27,7 @@ use effectcraft_project::{
     LayerSource, LightKind, Marker, MaskMode, MaskMotionBlur, Node, PrimitiveKind, Project, PropGroup, Property, Solid, SourceLayer, Switches, TrackMatte, Uid,
     essential, styles::GlobalLight,
 };
+use effectcraft_render::color::Pipe;
 use effectcraft_time::{FrameRate, Tick};
 
 pub(crate) mod legacy;
@@ -207,7 +208,7 @@ impl Text {
         self.layer_source(&layer.source);
         if let Some(item) = layer.source.item() {
             match p.item(item).map(|i| &i.kind) {
-                Some(ItemKind::Footage(f)) => self.footage(f),
+                Some(ItemKind::Footage(f)) => self.footage(f, Pipe::of(&p.settings)),
                 Some(ItemKind::Solid(s)) => self.solid(s),
                 // Its contents are in an [`analysis_key`], not here: Roto Brush keys are made from this.
                 Some(ItemKind::Comp(c)) => {
@@ -271,7 +272,8 @@ impl Text {
         self.num("par", *pixel_aspect);
     }
 
-    fn footage(&mut self, f: &Footage) {
+    /// Footage `f` in a project with the colour pipeline `pipe`.
+    fn footage(&mut self, f: &Footage, pipe: Pipe) {
         let Footage {
             path,
             kind,
@@ -297,12 +299,17 @@ impl Text {
             invert_alpha,
             linear_light,
             preserve_rgb,
+            // Written as the conversion it makes (below).
+            tone_map_hdr: _,
             cineon,
             data,
             page,
             alphabetical,
             start_timecode,
             file_timecode,
+            // The Dolby Vision configuration describes the file; the frames are its base layer's
+            // whatever it says.
+            dolby_vision: _,
             // Markers annotate the footage; they never change its frames.
             markers: _,
             placed_page,
@@ -356,6 +363,16 @@ impl Text {
         self.field("invertAlpha", invert_alpha);
         self.field("linearLight", linear_light);
         self.field("preserveRgb", preserve_rgb);
+        // Tone Map HDR to SDR, as the conversion it makes and only while it makes one: whether
+        // it does depends on the project's working and output spaces too, so changing either
+        // alone changes the frames. Footage it makes none for (the switch off, another profile,
+        // an HDR output) keeps the key it had before the switch existed.
+        if let Some(target) = pipe.hlg_to_sdr(f) {
+            self.opt("toneMapHdr", Some(&target), |t, (to, linear)| {
+                t.word(to.id());
+                t.field("linear", linear);
+            });
+        }
         self.cineon(cineon);
         self.opt("data", data.as_ref(), |t, d| t.str("text", d));
         self.field("page", page);
@@ -529,7 +546,7 @@ impl Text {
         self.layer_source(source);
         if let Some(item) = source.item() {
             match p.item(item).map(|i| &i.kind) {
-                Some(ItemKind::Footage(f)) => self.footage(f),
+                Some(ItemKind::Footage(f)) => self.footage(f, Pipe::of(&p.settings)),
                 Some(ItemKind::Solid(s)) => self.solid(s),
                 Some(ItemKind::Comp(_)) => self.comp_contents(p, item, depth.saturating_add(1), seen),
                 Some(ItemKind::Folder) | None => self.word("item=none"),

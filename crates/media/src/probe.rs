@@ -27,7 +27,7 @@ pub fn probe(path: impl AsRef<Path>) -> Result<Footage> {
     let path = path.as_ref();
     // A movie is read in place (its index), not loaded whole.
     if let Some(src) = crate::stream::probe_source(path) {
-        let mut f = footage_from_source(&path.to_string_lossy(), &src?);
+        let mut f = footage_from_source(&path.to_string_lossy(), &src?)?;
         if ext_of(path) == "wav"
             && let Ok(bytes) = crate::read_regular_file(path)
         {
@@ -58,16 +58,29 @@ fn side_file_reader(model: &Path) -> impl Fn(&str) -> Option<Vec<u8>> + use<> {
 }
 
 thread_local! {
-    /// What the last model probed on this thread left out (see [`probe_noting`]).
-    static MODEL_WARNING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// What the last file opened on this thread left out of itself (see [`note_left_out`]).
+    static LEFT_OUT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-/// [`probe`], and what the import left out of the file (a 3D model's textures over the limits),
-/// for the user.
+/// Note what a file being read leaves out of itself (a 3D model's textures over the limits, a
+/// movie's streams nothing can play), in plain words that name the file. The [`probe_noting`] or
+/// [`probe_bytes_noting`] reading the file returns it, and the import shows it to the user.
+pub(crate) fn note_left_out(note: String) {
+    LEFT_OUT.with(|n| *n.borrow_mut() = Some(note));
+}
+
+/// Run `probe` and return the note it leaves with its footage. A note left before it, by a source
+/// opened to play on this thread, is another file's and is dropped first.
+fn collect_left_out(probe: impl FnOnce() -> Result<Footage>) -> Result<(Footage, Option<String>)> {
+    LEFT_OUT.with(|n| n.borrow_mut().take());
+    let footage = probe()?;
+    Ok((footage, LEFT_OUT.with(|n| n.borrow_mut().take())))
+}
+
+/// [`probe`], and what the import left out of the file (a 3D model's textures over the limits,
+/// a movie's streams nothing can play), for the user.
 pub fn probe_noting(path: impl AsRef<Path>) -> Result<(Footage, Option<String>)> {
-    MODEL_WARNING.with(|w| w.borrow_mut().take());
-    let f = probe(path)?;
-    Ok((f, MODEL_WARNING.with(|w| w.borrow_mut().take())))
+    collect_left_out(|| probe(path))
 }
 
 /// Probe a 3D model (glTF 2.0 / OBJ / STL / FBX): a [`FootageKind::Model`] item whose duration is its
@@ -75,7 +88,9 @@ pub fn probe_noting(path: impl AsRef<Path>) -> Result<(Footage, Option<String>)>
 pub fn probe_model(path: &str, bytes: &[u8], resolve: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Footage> {
     let m = effectcraft_model::load(path, bytes, resolve).map_err(|e| MediaError::Decode(format!("{path}: {e}")))?;
     let s = m.summary();
-    MODEL_WARNING.with(|w| *w.borrow_mut() = (!m.warnings.is_empty()).then(|| format!("{path}: {}", m.warnings.join("; "))));
+    if !m.warnings.is_empty() {
+        note_left_out(format!("{path}: {}", m.warnings.join("; ")));
+    }
     let dur = s.animations.iter().map(|a| a.1).fold(0.0f64, f64::max);
     let codec = match effectcraft_model::format_of(path) {
         Some("obj") => "OBJ",
@@ -140,12 +155,18 @@ pub fn probe_bytes(path: &str, bytes: Arc<[u8]>) -> Result<Footage> {
     // A WAV's cue points and XMP markers become the footage's markers.
     let markers = crate::wav_markers::read(&bytes);
     let src = crate::stream::open_bytes(&name, bytes)?;
-    let mut f = footage_from_source(path, &src);
+    let mut f = footage_from_source(path, &src)?;
     f.markers = markers;
     turn_footage(&mut f, turn);
     correct_rate(&mut f, rate);
     trim_to_edits(&mut f, shown);
     Ok(f)
+}
+
+/// [`probe_bytes`], and what the import left out of the file (see [`probe_noting`]): for the
+/// importers that probe bytes, as the browser's does.
+pub fn probe_bytes_noting(path: &str, bytes: Arc<[u8]>) -> Result<(Footage, Option<String>)> {
+    collect_left_out(|| probe_bytes(path, bytes))
 }
 
 /// A movie lasts as long as its video edit list shows (#2592): the reader reports the media
@@ -195,10 +216,28 @@ fn turn_footage(f: &mut Footage, turn: Orientation) {
     }
 }
 
-pub(crate) fn footage_from_source(path: &str, src: &crate::stream::MediaSource) -> Footage {
-    match src {
+/// Footage `path` as the source opened for it describes it. A movie whose Dolby Vision base layer
+/// doesn't show without the Dolby Vision metadata (profile 5) is refused, with the profile named:
+/// EffectCraft shows only the base layer and doesn't apply the metadata, so its colours would be
+/// wrong. Which configuration that is, and whether its base layer shows, is the source's report
+/// of the track it decodes. A movie whose frames change configuration partway is refused too: one
+/// decoder and one colour profile, its first frame's, serve the whole clip, so the frames after an
+/// HLG part that are HDR10 or profile 5 would show in wrong colours with nothing to say so.
+pub(crate) fn footage_from_source(path: &str, src: &crate::stream::MediaSource) -> Result<Footage> {
+    let f = match src {
         crate::stream::MediaSource::Craft(s) => footage_from_craft_info(path, s.info()),
         crate::stream::MediaSource::Film(s) => footage_from_info(path, s.info()),
+    };
+    if let crate::stream::MediaSource::Film(s) = src
+        && s.info().video.as_ref().is_some_and(|v| v.dolby_vision_switches)
+    {
+        return Err(MediaError::Unsupported("Dolby Vision configuration changes partway through the video, so EffectCraft can't show it".into()));
+    }
+    match f.dolby_vision {
+        Some(dv) if !dv.base_layer_compatible() => {
+            Err(MediaError::Unsupported(format!("Dolby Vision profile {} has no HDR10, SDR or HLG base layer, so EffectCraft can't show it", dv.profile)))
+        }
+        _ => Ok(f),
     }
 }
 
@@ -217,6 +256,7 @@ pub(crate) fn footage_from_craft_info(path: &str, info: &craft_media_source::Med
         (None, Some(a)) => a.codec.clone(),
         _ => String::new(),
     };
+    let color_profile = v.and_then(|v| profile_of_craft(&v.color));
     Footage {
         path: path.to_string(),
         kind,
@@ -234,10 +274,19 @@ pub(crate) fn footage_from_craft_info(path: &str, info: &craft_media_source::Med
         codec,
         missing: false,
         sequence: Vec::new(),
-        color_profile: v.and_then(|v| profile_of_craft(&v.color)),
+        color_profile,
+        tone_map_hdr: tone_map_hdr_on_import(color_profile),
         file_timecode: v.and(info.start_timecode),
+        dolby_vision: v.and_then(|v| v.dolby_vision),
         ..Default::default()
     }
+}
+
+/// Interpret Footage ▸ Tone Map HDR to SDR as footage with the colour profile `profile` imports:
+/// on for Rec. 2100 HLG video (phone HDR recordings), which SDR projects then show as an SDR
+/// display does.
+fn tone_map_hdr_on_import(profile: Option<effectcraft_project::ColorSpace>) -> bool {
+    profile == Some(effectcraft_project::ColorSpace::Rec2100Hlg)
 }
 
 pub(crate) fn profile_of_craft(c: &craft_color::ColorInfo) -> Option<effectcraft_project::ColorSpace> {
@@ -266,6 +315,7 @@ pub(crate) fn footage_from_info(path: &str, info: &filmcraft_media::MediaInfo) -
         (None, Some(a)) => a.codec.clone(),
         _ => String::new(),
     };
+    let color_profile = v.and_then(|v| profile_of(&v.color));
     Footage {
         path: path.to_string(),
         kind,
@@ -283,9 +333,11 @@ pub(crate) fn footage_from_info(path: &str, info: &filmcraft_media::MediaInfo) -
         codec,
         missing: false,
         sequence: Vec::new(),
-        color_profile: v.and_then(|v| profile_of(&v.color)),
+        color_profile,
+        tone_map_hdr: tone_map_hdr_on_import(color_profile),
         // counted in video frames, so only with a video stream
         file_timecode: v.and(info.start_timecode),
+        dolby_vision: v.and_then(|v| v.dolby_vision),
         ..Default::default()
     }
 }
@@ -505,6 +557,79 @@ mod tests {
         for (primaries, transfer, want) in rows {
             let c = filmcraft_color::ColorInfo { primaries, transfer, ..filmcraft_color::ColorInfo::REC709 };
             assert_eq!(profile_of(&c), want, "{primaries:?} + {transfer:?}");
+        }
+    }
+
+    /// HLG video imports with Interpret Footage ▸ Tone Map HDR to SDR on, through craft-libs'
+    /// movie source (MP4 and MOV) and FilmCraft's alike; other video (PQ too) with it off.
+    #[test]
+    fn hlg_video_imports_tone_mapped() {
+        let craft = |(primaries, transfer)| {
+            let video = craft_media_source::VideoStreamInfo {
+                width: 16,
+                height: 9,
+                frame_rate: Default::default(),
+                par: (1, 1),
+                codec: "HEVC".into(),
+                pixel_format: String::new(),
+                color: craft_color::ColorInfo { primaries, transfer, ..craft_color::ColorInfo::REC709 },
+                has_alpha: false,
+                bitrate: None,
+                hdr: None,
+                dolby_vision: None,
+            };
+            let info = craft_media_source::MediaInfo {
+                name: "clip.mov".into(),
+                kind: craft_media_source::MediaKind::Movie,
+                duration: craft_time::Tick::ZERO,
+                video: Some(video),
+                audio_streams: Vec::new(),
+                container: "mov".into(),
+                start_timecode: None,
+                file_size: None,
+            };
+            footage_from_craft_info("/m/clip.mov", &info)
+        };
+        let film = |(primaries, transfer)| {
+            let video = filmcraft_media::VideoStreamInfo {
+                width: 16,
+                height: 9,
+                frame_rate: Default::default(),
+                par: (1, 1),
+                codec: "HEVC".into(),
+                pixel_format: String::new(),
+                color: filmcraft_color::ColorInfo { primaries, transfer, ..filmcraft_color::ColorInfo::REC709 },
+                has_alpha: false,
+                bitrate: None,
+                hdr: None,
+                color_assumed: None,
+                dolby_vision: None,
+                dolby_vision_switches: false,
+            };
+            let info = filmcraft_media::MediaInfo {
+                name: "clip.mov".into(),
+                kind: filmcraft_media::MediaKind::Movie,
+                duration: filmcraft_time::Tick::ZERO,
+                video: Some(video),
+                audio_streams: Vec::new(),
+                container: "mov".into(),
+                start_timecode: None,
+                drop_frame_timecode: false,
+                file_size: None,
+            };
+            footage_from_info("/m/clip.mov", &info)
+        };
+        use craft_color::{Primaries as P, Transfer as T};
+        use filmcraft_color::{Primaries as FP, Transfer as FT};
+        for (in_craft, in_film, hlg) in [
+            ((P::Bt2020, T::Hlg), (FP::Bt2020, FT::Hlg), true),
+            ((P::Bt2020, T::Pq), (FP::Bt2020, FT::Pq), false),
+            ((P::Bt2020, T::Bt709), (FP::Bt2020, FT::Bt709), false),
+            ((P::Bt709, T::Bt709), (FP::Bt709, FT::Bt709), false),
+        ] {
+            for (source, f) in [("craft-libs", craft(in_craft)), ("FilmCraft", film(in_film))] {
+                assert_eq!((f.tone_map_hdr, f.tone_map_hdr_applies()), (hlg, hlg), "{source}: {:?}", f.color_profile);
+            }
         }
     }
 
