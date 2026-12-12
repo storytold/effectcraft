@@ -401,65 +401,30 @@ pub(crate) fn effect_category(children: &[MenuNode], source: &str) -> Option<Str
     (!children.is_empty() && children.iter().all(|c| matches!(c, MenuNode::Item(e) if e.command == "effect.apply"))).then(|| effects::category(source))
 }
 
-/// Shortcut-assignment labels for the “Assign Shortcut to …” submenus, one branch per language.
+/// Shortcut-assignment labels for the “Assign Shortcut to …” submenus, one row per language.
+/// Column 1 is the “Assign Shortcut to Workspace” template, column 2 is “Assign Shortcut to 3D View”.
+/// Each template contains “{name}” which is replaced by the extracted name from `shown`.
+const ASSIGN_SHORTCUT: &[(&str, &str, &str)] = &[
+    ("pl", "Przypisz skrót do obszaru roboczego „{name}”", "Przypisz skrót do widoku 3D „{name}”"),
+    ("cs", "Přiřadit zkratku pracovnímu prostoru „{name}“", "Přiřadit zkratku 3D zobrazení „{name}“"),
+    ("uk", "Призначити скорочення для робочого простору «{name}»", "Призначити скорочення для вигляду 3D «{name}»"),
+    ("ja", "ワークスペース「{name}」にショートカットを割り当て", "「{name}」にショートカットを割り当て"),
+    ("zh-hans", "为工作区“{name}”指定快捷键", "为 3D 视图“{name}”指定快捷键"),
+    ("zh-hant", "為工作區“{name}”指定快速鍵", "為 3D 檢視“{name}”指定快速鍵"),
+    ("es", "Asignar método abreviado al espacio de trabajo “{name}”", "Asignar método abreviado a la vista 3D “{name}”"),
+    ("pt-br", "Atribuir atalho à área de trabalho “{name}”", "Atribuir atalho à visualização 3D “{name}”"),
+    ("ka", "მალსახმობის მინიჭება სამუშაო სივრცისთვის „{name}“", "მალსახმობის მინიჭება 3D ხედისთვის „{name}“"),
+    ("sv", "Tilldela kortkommando till arbetslayouten ”{name}”", "Tilldela kortkommando till 3D-vyn ”{name}”"),
+    ("bs", "Dodijeli prečac za radni prostor „{name}“", "Dodijeli prečac za 3D pogled „{name}“"),
+];
+
+/// Shortcut-assignment labels for the “Assign Shortcut to …” submenus.
 fn assign_shortcut(language: &str, source: &str, shown: &str) -> Option<String> {
     let named = shown.strip_prefix("Assign Shortcut to “")?;
-    match language {
-        "pl" => match source {
-            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("Przypisz skrót do obszaru roboczego „{name}”")),
-            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("Przypisz skrót do widoku 3D „{name}”")),
-            _ => None,
-        },
-        "cs" => match source {
-            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("Přiřadit zkratku pracovnímu prostoru „{name}“")),
-            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("Přiřadit zkratku 3D zobrazení „{name}“")),
-            _ => None,
-        },
-        "uk" => match source {
-            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("Призначити скорочення для робочого простору «{name}»")),
-            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("Призначити скорочення для вигляду 3D «{name}»")),
-            _ => None,
-        },
-        "ja" => match source {
-            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("ワークスペース「{name}」にショートカットを割り当て")),
-            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("「{name}」にショートカットを割り当て")),
-            _ => None,
-        },
-        "zh-hans" => match source {
-            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("为工作区“{name}”指定快捷键")),
-            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("为 3D 视图“{name}”指定快捷键")),
-            _ => None,
-        },
-        "zh-hant" => match source {
-            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("為工作區“{name}”指定快速鍵")),
-            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("為 3D 檢視“{name}”指定快速鍵")),
-            _ => None,
-        },
-        "es" => match source {
-            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("Asignar método abreviado al espacio de trabajo “{name}”")),
-            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("Asignar método abreviado a la vista 3D “{name}”")),
-            _ => None,
-        },
-        "pt-br" => match source {
-            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("Atribuir atalho à área de trabalho “{name}”")),
-            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("Atribuir atalho à visualização 3D “{name}”")),
-            _ => None,
-        },
-        "ka" => match source {
-            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("მალსახმობის მინიჭება სამუშაო სივრცისთვის „{name}“")),
-            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("მალსახმობის მინიჭება 3D ხედისთვის „{name}“")),
-            _ => None,
-        },
-        "sv" => match source {
-            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("Tilldela kortkommando till arbetslayouten ”{name}”")),
-            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("Tilldela kortkommando till 3D-vyn ”{name}”")),
-            _ => None,
-        },
-        "bs" => match source {
-            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("Dodijeli prečac za radni prostor „{name}“")),
-            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("Dodijeli prečac za 3D pogled „{name}“")),
-            _ => None,
-        },
+    let (workspace, view) = ASSIGN_SHORTCUT.iter().find(|(lang, ..)| *lang == language).map(|(_, w, v)| (*w, *v))?;
+    match source {
+        "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| workspace.replace("{name}", name)),
+        "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| view.replace("{name}", name)),
         _ => None,
     }
 }
