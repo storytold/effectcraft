@@ -381,6 +381,15 @@ pub fn check_lut_files() -> u64 {
     lut_generation()
 }
 
+/// Held by the tests that fill the shared LUT cache past its bound or call [`check_lut_files`]:
+/// a test filling the cache evicts another's result mid-test, and two checks running at once can
+/// leave one returning before the other has forgotten a result or noted a stamp.
+#[cfg(test)]
+pub(crate) fn serial_lut_test() -> MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[cfg(test)]
 pub(crate) fn followed_stamp(path: &str) -> Option<FileStamp> {
     followed().files.get(path).map(|(s, _)| *s)
