@@ -21,7 +21,8 @@
 //!   `MxfFile::read_pcm`. Fallback: compressed sound, video that needs reordering, or other codecs.
 //! - **AVI / MPEG-TS / MPEG-PS**: shared; AVI also accepts complete 24/32-bit `BI_RGB` streams.
 //!   Fallback: other codecs (`Mjpeg`, `Mpeg4Video`, `Theora`, `Apv`), other raw AVI layouts, or
-//!   declined audio.
+//!   declined audio. MPEG-TS/PS leave out `Opus` and `Mpeg4Video` streams, and refuse a file with
+//!   nothing else.
 //! - **YUV4MPEG2 (`Y4M`)**: `craft_media_source::y4m`. Fallback: files it reports as unsupported
 //!   (for example a frame above the shared media buffer limit).
 //! - **Standalone audio**: `craft_audio::Decoder` with `decode-native` for `WAV`, `AIFF`,
@@ -1663,20 +1664,25 @@ fn clean_ts_packet_index<S: ByteSource + ?Sized>(file: &mpegts::File, source: &S
     source.read_at(0, prefix).is_ok() && (0..5).all(|i| prefix.get(i * packet_size + sync_offset) == Some(&0x47))
 }
 
+/// Whether the demuxer names a stream that neither this route nor FilmCraft's reader plays. Nothing
+/// decodes MPEG-4 Part 2. Opus puts several packets under one timestamp and carries its own start
+/// and end trims, which the audio timeline doesn't read: most of the sound would be lost.
+fn unplayed_mpeg_stream(stream: &mpegts::Stream) -> bool {
+    matches!(stream.codec, mpegts::Codec::Opus | mpegts::Codec::Mpeg4Part2)
+}
+
 fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes) -> Option<Result<SharedSource>> {
     let file = mpegts::open(&*source).ok()?;
     let origin_pts = file.streams.iter().filter_map(|s| s.pts_range().map(|(lo, _)| lo)).min().unwrap_or(0);
-    let video_idx = file.streams.iter().position(|s| s.kind() == mpegts::Kind::Video && !s.units.is_empty());
-    let audio_candidates: Vec<(usize, usize, CodecParams, u64)> = file
-        .streams
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.kind() == mpegts::Kind::Audio && !s.units.is_empty())
-        .map(|(idx, s)| (idx, s.units.len(), s.codec_params(), 0))
-        .collect();
+    let plays = |s: &mpegts::Stream, kind| s.kind() == kind && !s.units.is_empty() && !unplayed_mpeg_stream(s);
+    let video_idx = file.streams.iter().position(|s| plays(s, mpegts::Kind::Video));
+    let audio_candidates: Vec<(usize, usize, CodecParams, u64)> =
+        file.streams.iter().enumerate().filter(|(_, s)| plays(s, mpegts::Kind::Audio)).map(|(idx, s)| (idx, s.units.len(), s.codec_params(), 0)).collect();
 
     if video_idx.is_none() && audio_candidates.is_empty() {
-        return None;
+        // FilmCraft's reader would open such a file as a picture of no size or as silence.
+        let unplayed = file.streams.iter().find(|s| unplayed_mpeg_stream(s))?;
+        return Some(Err(MediaError::Unsupported(format!("{} in {}", unplayed.codec.name(), fmt.name()))));
     }
 
     let (video, duration) = if let Some(v_idx) = video_idx {
@@ -5254,9 +5260,24 @@ mod tests {
         assert!(after.misses > before.misses, "the first shared read is a miss");
     }
 
-    fn generated_two_frame_ts() -> Vec<u8> {
+    /// A transport stream whose frame `i` of every stream starts 40 ms after frame `i - 1`.
+    fn generated_ts(streams: &[(mpegts::mux::Codec, &[Vec<u8>])]) -> Vec<u8> {
+        use mpegts::mux::{Config, Frame, Muxer, Stream};
+
+        let specs: Vec<Stream> = (0x100..).zip(streams).map(|(pid, (codec, _))| Stream::new(pid, *codec)).collect();
+        let mut mux = Muxer::new(Vec::new(), Config::default(), &specs).unwrap();
+        for i in 0..streams.iter().map(|(_, frames)| frames.len()).max().unwrap_or(0) {
+            for (stream, (_, frames)) in streams.iter().enumerate() {
+                if let Some(data) = frames.get(i) {
+                    mux.write_frame(stream, &Frame { data, pts: 90_000 + i as i64 * 3_600, dts: None, key: true }).unwrap();
+                }
+            }
+        }
+        mux.finish().unwrap()
+    }
+
+    fn two_h264_frames() -> Vec<Vec<u8>> {
         use craft_video::h264::{Encoder, EncoderConfig, YuvFrame};
-        use mpegts::mux::{Codec, Config, Frame, Muxer, Stream};
 
         let mut config = EncoderConfig::new(16, 16, 25, 1);
         config.intra_only = true;
@@ -5270,12 +5291,37 @@ mod tests {
         }
         packets.extend(encoder.flush());
         assert_eq!(packets.len(), 2);
-        let mut mux = Muxer::new(Vec::new(), Config::default(), &[Stream::new(0x100, Codec::H264)]).unwrap();
-        for packet in packets {
-            assert!(packet.keyframe);
-            mux.write_frame(0, &Frame { data: &packet.data, pts: packet.pts, dts: Some(packet.dts), key: true }).unwrap();
+        assert!(packets.iter().all(|p| p.keyframe && p.dts == p.pts));
+        packets.into_iter().map(|p| p.data).collect()
+    }
+
+    fn generated_two_frame_ts() -> Vec<u8> {
+        generated_ts(&[(mpegts::mux::Codec::H264, &two_h264_frames())])
+    }
+
+    #[test]
+    fn mpeg_streams_nothing_plays_are_left_out_and_alone_refused() {
+        use craft_audio::aac::{Encoder, EncoderConfig};
+        use mpegts::mux::Codec;
+
+        let picture = two_h264_frames();
+        let tone: Vec<f32> = (0..4096).map(|i| (f64::from(i) * 0.13).sin() as f32 * 0.4).collect();
+        let sound = Encoder::new(EncoderConfig::cbr(48_000, 1, 96_000).with_adts(true)).unwrap().encode(&[&tone]);
+        // An Opus packet of one 20 ms frame, and an MPEG-4 Part 2 visual object sequence and picture.
+        let opus = vec![vec![0xF8, 0xFF, 0xFE]; 8];
+        let part2 = vec![vec![0, 0, 1, 0xB0, 1, 0, 0, 1, 0xB6, 0x10, 0x60]; 8];
+
+        for (name, streams, video, audio) in [
+            ("Opus sound", [(Codec::H264, &picture[..]), (Codec::Opus { channels: 2 }, &opus[..])], true, false),
+            ("MPEG-4 Part 2 picture", [(Codec::Mpeg4Part2, &part2[..]), (Codec::AacAdts, &sound[..])], false, true),
+        ] {
+            let footage = crate::probe::probe_bytes("mixed.ts", generated_ts(&streams).into()).unwrap();
+            assert_eq!((footage.has_video, footage.has_audio), (video, audio), "{name}");
         }
-        mux.finish().unwrap()
+        for (codec, frames, name) in [(Codec::Opus { channels: 2 }, &opus[..], "Opus"), (Codec::Mpeg4Part2, &part2[..], "MPEG-4 Part 2")] {
+            let refused = crate::probe::probe_bytes("alone.ts", generated_ts(&[(codec, frames)]).into());
+            assert!(matches!(&refused, Err(crate::MediaError::Unsupported(why)) if why.contains(name)), "{name}: {refused:?}");
+        }
     }
 
     #[test]
