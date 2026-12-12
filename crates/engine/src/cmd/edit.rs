@@ -649,6 +649,77 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!(new.iter().map(|l| l.0).collect::<Vec<_>>()))
 }
 
+/// Largest keyframe text `edit.pasteKeyframeText` reads (a clipboard can hold anything).
+const MAX_KEYFRAME_PASTE: usize = 4 << 20;
+
+/// `t` moved to the nearest multiple of the comp's frame duration `fd`.
+fn on_frame(t: Tick, fd: Tick) -> Tick {
+    if fd.0 <= 0 {
+        return t;
+    }
+    Tick((t.0 + fd.0 / 2).div_euclid(fd.0) * fd.0)
+}
+
+/// `edit.pasteKeyframeText`: After Effects keyframe text (the system clipboard's, pasted from
+/// After Effects or another app) applied to the matching properties of the selected layers as one
+/// undo step. Headers match the ones `keys.copy` writes, so our own text round-trips. Returns
+/// `{keys, unmatched}`.
+fn paste_keyframe_text(s: &mut Session, p: &Value) -> Result<Value> {
+    let c = "edit.pasteKeyframeText";
+    let text = str_p(p, "text").ok_or_else(|| super::bad(c, "missing `text` (After Effects keyframe text)"))?;
+    if text.len() > MAX_KEYFRAME_PASTE {
+        return Err(super::bad(c, format!("the keyframe text is larger than {} MB", MAX_KEYFRAME_PASTE >> 20)));
+    }
+    let Some((fps, blocks)) = crate::interchange::keyframe_text::parse(text) else {
+        return Err(super::bad(c, "the text is not After Effects keyframe data"));
+    };
+    let cid = s.active_comp_id().ok_or(EngineError::NoComp)?;
+    let ids = s.state.selected_layers.clone();
+    if ids.is_empty() {
+        return Err(EngineError::Other("select a layer to paste into".into()));
+    }
+    let fps = fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or_else(|| s.active_comp().map_or(24.0, |cp| cp.frame_rate.as_f64()));
+    let now = s.time();
+    let mut keys = 0usize;
+    let mut matched: Vec<String> = Vec::new();
+    s.edit("Paste Keyframe Text", None, |proj, _| {
+        let fd = proj.comp(cid).map(|c| c.frame_duration()).unwrap_or(Tick(1));
+        for lid in &ids {
+            let l = super::layer_mut(proj, cid, *lid)?;
+            if l.switches.locked {
+                continue;
+            }
+            let targets = crate::interchange::keyframe_text::targets(l);
+            for b in &blocks {
+                let Some(t) = targets.iter().find(|t| t.header == b.header) else { continue };
+                if !matched.contains(&b.header) {
+                    matched.push(b.header.clone());
+                }
+                for (frame, nums) in &b.rows {
+                    let comp_t = match frame {
+                        // Keyframe text counts whole frames: land on the comp's frame grid.
+                        Some(f) => on_frame(Tick::from_seconds_f64(*f / fps), fd),
+                        None => now,
+                    };
+                    let lt = l.layer_time(comp_t);
+                    let Some(pr) = l.props.find_mut(t.uid) else { continue };
+                    let v = t.value(pr, nums);
+                    // A row with a frame animates the property; a static row keeps it static.
+                    if frame.is_some() && pr.keys.is_empty() {
+                        pr.set_animated(true, lt);
+                    }
+                    pr.set_value_at(lt, v);
+                    keys += 1;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    // A header is unmatched only when no selected layer had it.
+    let unmatched: Vec<String> = blocks.iter().filter(|b| !matched.contains(&b.header)).map(|b| b.header.clone()).collect();
+    Ok(json!({"keys": keys, "unmatched": unmatched}))
+}
+
 /// Largest SVG text `edit.pasteSvg` reads (a clipboard can hold anything).
 const MAX_SVG_PASTE: usize = 64 << 20;
 
@@ -1018,6 +1089,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{svg: SVG markup, name?, comp?} → {layer, skipped} (Edit ▸ Paste runs it for SVG on the system clipboard)",
             has_comp,
             paste_svg
+        ),
+        cmd!(
+            "edit.pasteKeyframeText",
+            "Paste Keyframe Text",
+            [],
+            None,
+            "{text: After Effects keyframe text} → {keys, unmatched} (Edit ▸ Paste runs it for keyframe text on the system clipboard)",
+            has_layers,
+            paste_keyframe_text
         ),
         cmd!(
             "edit.pasteReversedKeyframes",

@@ -301,8 +301,21 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     // was copied, so SVG there was copied after anything copied in the app.
     if id == "edit.paste" && no_params(&params) && app.session.state.text_edit.is_none() {
         let text = ctx.data_mut(|d| d.remove_temp::<String>(system_paste_id())).or_else(|| app.hooks.clipboard_text.as_ref().and_then(|f| f()));
-        if let Some(svg) = text.filter(|t| effectcraft_engine::vector::is_svg_text(t)) {
+        if let Some(svg) = text.as_ref().filter(|t| effectcraft_engine::vector::is_svg_text(t)) {
             return run_engine(app, ctx, "edit.pasteSvg", json!({"svg": svg}));
+        }
+        // Keyframe text copied in another app, when EffectCraft's own clipboard holds nothing
+        // richer (its own paste keeps easing and tangents).
+        let st = &app.session.state;
+        let own_clip_empty = st.clipboard.is_empty()
+            && st.key_clipboard.is_empty()
+            && st.value_clipboard.is_empty()
+            && st.effect_clipboard.is_empty()
+            && st.contents_clipboard.is_empty()
+            && st.mask_clipboard.is_empty()
+            && st.link_clipboard.is_none();
+        if own_clip_empty && let Some(kf) = text.as_ref().filter(|t| effectcraft_engine::keyframe_text::is_keyframe_text(t)) {
+            return run_engine(app, ctx, "edit.pasteKeyframeText", json!({"text": kf}));
         }
     }
     // Clear follows panel focus, including the Edit menu and keyboard shortcut. An open text
