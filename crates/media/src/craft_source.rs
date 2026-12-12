@@ -9,14 +9,14 @@
 //! ## Route Matrix (`crates/media`)
 //! Video codecs admitted by [`supports_video_codec`] in every container: `H264`, `Hevc`, `Av1`,
 //! `Vp9`, `Vp8`, `ProRes`, `Dnxhd`, `Mpeg2Video` and `Ffv1`. Audio goes through
-//! `craft_audio::TrackDecoder` whenever it accepts the track (including `Pcm`); a track it declines
-//! sends the whole file to `filmcraft-codecs`.
+//! `craft_audio::TrackDecoder` whenever it accepts the track (including `Pcm`); `Vorbis`, or a
+//! track it declines, sends the whole file to `filmcraft-codecs`.
 //! - **ISO-BMFF (`MP4`/`MOV`/`M4A`)**: shared, plus strictly admitted video-only `Apv` MP4.
 //!   Fallback: `Mjpeg`, `Mpeg4Video`, other `Apv`, or declined audio.
 //! - **Matroska / WebM (`MKV`/`MKA`/`WebM`)**: shared, with `CodecDelay` + `SeekPreRoll` timing.
 //!   Fallback: `alpha_mode == 1` (`BlockAdditional` alpha), unreadable or compressed frame
-//!   encodings, `V_FFV1` without `CodecPrivate`, `Mjpeg`/`Theora`/`Apv`, or declined audio
-//!   (for example `Vorbis`).
+//!   encodings, `V_FFV1` without `CodecPrivate`, `Mjpeg`/`Theora`/`Apv`, `Vorbis`, or declined
+//!   audio.
 //! - **MXF (OP1a/OP-Atom)**: shared, with sound `Pcm` and `Aes3` (D-10) read by
 //!   `MxfFile::read_pcm`. Fallback: compressed sound, video that needs reordering, or other codecs.
 //! - **AVI / MPEG-TS / MPEG-PS**: shared; AVI also accepts complete 24/32-bit `BI_RGB` streams.
@@ -25,8 +25,8 @@
 //! - **YUV4MPEG2 (`Y4M`)**: `craft_media_source::y4m`. Fallback: files it reports as unsupported
 //!   (for example a frame above the shared media buffer limit).
 //! - **Standalone audio**: `craft_audio::Decoder` with `decode-native` for `WAV`, `AIFF`,
-//!   `MP3`/`MP2`/`MP1`, `AAC` (ADTS), `AC-3` and `Ogg` (`Opus`); bounded FLAC uses the shared
-//!   native FLAC decoder. Fallback: `Ogg Vorbis`, `CAF`, or FLAC and WAV/AIFF input the shared
+//!   `MP3`/`MP2`/`MP1`, `AAC` (ADTS), `AC-3` and `Ogg` (`Opus` and `Vorbis`); bounded FLAC uses
+//!   the shared native FLAC decoder. Fallback: `CAF`, or FLAC and WAV/AIFF input the shared
 //!   readers decline.
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -748,6 +748,12 @@ where
     for (idx, sample_count, params, _codec_delay_ns) in candidates {
         if audio_tracks.len() >= MAX_AUDIO_STREAMS {
             break;
+        }
+        // A Vorbis packet's length depends on the block size of the packet before it, which
+        // `AudioStarts` doesn't know. At their rounded container timestamps the packets overlap or
+        // leave holes, a click at most joins; FilmCraft's reader places them back to back.
+        if params.codec == CodecId::Vorbis {
+            return None;
         }
         let n = AUDIO_LOOKAHEAD.min(sample_count);
         let mut lookahead = Vec::with_capacity(n);
@@ -3097,6 +3103,8 @@ fn estimate_matroska_frame_rate(track: &matroska::Track) -> FrameRate {
 mod flac_tracks_tests;
 #[cfg(all(test, any(unix, windows)))]
 mod raw_avi_tests;
+#[cfg(test)]
+mod vorbis_tracks_tests;
 
 #[cfg(test)]
 mod tests {
