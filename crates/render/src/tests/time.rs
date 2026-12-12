@@ -246,3 +246,66 @@ fn abi2_plugin_layers_key_on_layer_time() {
     let (reader, c2) = plugin_scene(Arc::new(NeighbourReader { m: manifest("org.test.render.time-key.reader") }));
     assert_ne!(key(&reader, c2, 0.25), key(&reader, c2, 0.5), "an ABI 2 plug-in keys on the layer time");
 }
+
+/// Plug-ins (and the external helpers behind them) see what a render is for and its quality:
+/// the viewer by default, an export or a draft when the render options say so (#4203).
+#[test]
+fn plugins_see_the_render_purpose_and_draft() {
+    use std::sync::Mutex;
+
+    use effectcraft_effects::plugin::PluginHost;
+
+    use crate::RenderPurpose;
+
+    struct Probe {
+        m: PluginManifest,
+        seen: Mutex<Vec<(RenderPurpose, bool)>>,
+    }
+
+    impl EffectPlugin for Probe {
+        fn manifest(&self) -> &PluginManifest {
+            &self.m
+        }
+
+        fn render(&self, _frame: &mut PluginFrame, _params: &PluginParams, _time: f64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn render_v2(&self, _frame: &mut PluginFrame, _params: &PluginParams, _time: f64, host: &dyn PluginHost) -> Result<(), String> {
+            self.seen.lock().map_err(|e| e.to_string())?.push((host.purpose(), host.draft()));
+            Ok(())
+        }
+    }
+
+    let m = PluginManifest {
+        api: 2,
+        id: "org.test.render.purpose".into(),
+        name: "Purpose".into(),
+        category: "Test Plug-ins".into(),
+        version: "1".into(),
+        author: String::new(),
+        description: String::new(),
+        params: vec![],
+    };
+    let probe = Arc::new(Probe { m, seen: Mutex::new(vec![]) });
+    let mut p = Project::default();
+    let comp = Comp::new(20, 10, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+    let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+    let sid = p.add_item("Solid", Label::Red, None, ItemKind::Solid(Solid { color: [1.0, 1.0, 1.0], width: 20, height: 10, pixel_aspect: 1.0 }));
+    let mut l = build::layer(&mut p, &comp, "Solid", LayerSource::Solid { item: sid }, (20, 10), None);
+    let spec = register_plugin(probe.clone()).unwrap();
+    let mut next = p.next_id;
+    let g = effectcraft_effects::instantiate(spec, &mut Ids(&mut next), spec.name, [20.0, 10.0]);
+    p.next_id = next;
+    l.props.sub_mut("effects").unwrap().children.push(g.into());
+    p.comp_mut(cid).unwrap().layers.push(l);
+
+    for opts in [
+        crate::RenderOpts::default(),
+        crate::RenderOpts { purpose: RenderPurpose::Export, ..Default::default() },
+        crate::RenderOpts { purpose: RenderPurpose::Thumbnail, draft: true, ..Default::default() },
+    ] {
+        crate::Renderer::new(&p, &crate::NoFootage, opts).comp_frame(cid, Tick::ZERO);
+    }
+    assert_eq!(*probe.seen.lock().unwrap(), [(RenderPurpose::Viewer, false), (RenderPurpose::Export, false), (RenderPurpose::Thumbnail, true)]);
+}

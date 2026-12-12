@@ -606,9 +606,27 @@ pub trait EffectHost: Sync {
     }
 }
 
+/// What a render is for. Native plug-ins (through external helpers) use it to choose fast
+/// preview settings or full quality.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RenderPurpose {
+    /// The viewer, during play, scrub or an edit (and anything that does not say).
+    #[default]
+    Viewer,
+    /// A render-queue, CLI or Save Frame export.
+    Export,
+    /// A Project panel thumbnail.
+    Thumbnail,
+}
+
 /// Extra context the renderer may supply (all optional; `Default` is "nothing known").
 #[derive(Clone, Copy, Default)]
 pub struct EffectEnv<'a> {
+    /// What this render is for.
+    pub purpose: RenderPurpose,
+    /// Draft quality (the viewer's Fast Preview, or Render Settings ▸ Quality ▸ Draft).
+    pub draft: bool,
     /// The layer's masks (enabled ones, top to bottom).
     pub masks: &'a [MaskShape],
     pub host: Option<&'a dyn EffectHost>,

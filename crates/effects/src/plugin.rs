@@ -326,6 +326,14 @@ pub trait PluginHost {
     fn frame_range(&self) -> Option<(f64, f64)> {
         None
     }
+    /// What this render is for (viewer, export, thumbnail). `Viewer` when the host does not say.
+    fn purpose(&self) -> crate::RenderPurpose {
+        crate::RenderPurpose::Viewer
+    }
+    /// Whether this is a draft-quality render. `false` when the host does not say.
+    fn draft(&self) -> bool {
+        false
+    }
 }
 
 /// The [`PluginHost::instance_key`] of the effect `ctx` renders: its instance seed (stable per
@@ -700,6 +708,14 @@ impl PluginHost for RenderHost<'_, '_> {
 
     fn frame_range(&self) -> Option<(f64, f64)> {
         self.ctx.env.layer_span
+    }
+
+    fn purpose(&self) -> crate::RenderPurpose {
+        self.ctx.env.purpose
+    }
+
+    fn draft(&self) -> bool {
+        self.ctx.env.draft
     }
 }
 

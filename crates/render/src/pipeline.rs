@@ -890,6 +890,8 @@ impl<'a> Renderer<'a> {
         }
         let host = FxHost { r: self, ctx, layer, origin, index: 0, original: original.as_ref() };
         let env = EffectEnv {
+            purpose: self.opts.purpose,
+            draft: self.opts.draft,
             masks: &mask_shapes,
             host: Some(&host),
             comp_time: ctx.time.seconds(),
