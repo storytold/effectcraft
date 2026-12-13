@@ -606,10 +606,11 @@ async fn propagate(s: &mut Session, comp: ItemId, layer: LayerId, effect: Uid, d
         post(WorkerReply::Segs { segs });
     }
     if let Some(e) = s.events.iter().find_map(|e| match e {
-        Event::Toast { message, error: true } => Some(message.clone()),
+        Event::Toast { message, error: true } => Some(message.as_str()),
         _ => None,
     }) {
-        return Err(e);
+        let object_matte = s.project.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| l.props.find_group(effect)).is_some_and(crate::roto::is_object_matte);
+        return Err(crate::roto::JobWords::of(object_matte).reason(e).to_string());
     }
     Ok(())
 }
@@ -907,8 +908,8 @@ impl Session {
             // jobs are named by their undo step.
             let roto = (kind == JobKind::RotoPropagate).then(|| crate::roto::JobWords::of(object_matte));
             if let Some(e) = p.error {
-                let name = roto.map_or(kind.label(), |w| w.name);
-                self.events.push(Event::Toast { message: format!("{name}: {e}"), error: true });
+                let message = roto.map_or_else(|| format!("{}: {e}", kind.label()), |w| w.failed(&e));
+                self.events.push(Event::Toast { message, error: true });
             } else if p.cancelled {
                 let message = match roto {
                     Some(w) => {

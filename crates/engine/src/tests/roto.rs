@@ -1547,3 +1547,19 @@ fn clearing_strokes_rejects_invalid_object_filters_without_editing() {
         assert_eq!(s.project.to_json(), before);
     }
 }
+
+/// While an Object Matte propagates in a job worker, a second one is refused in its name; when it
+/// fails inside the worker, it is named once, as when it fails here.
+#[test]
+fn an_offloaded_object_matte_names_itself_once_when_refused_or_failed() {
+    let (mut s, clip, uid, off) = offloaded_object_matte("object-matte-offload-failed.mov");
+    let propagate = |s: &mut Session| s.execute_checked("objectMatte.propagate", json!({"layer": clip.0, "effect": uid}));
+    propagate(&mut s).unwrap();
+    let refused = format!("{:?}", propagate(&mut s).unwrap_err());
+    assert!(refused.contains("\"an Object Matte job is already running\""), "{refused}");
+    // A worker that cannot read the layer's frames fails the job from inside.
+    off.run(Session::default().footage.clone());
+    assert!(s.poll_offload());
+    let t = toasts(&mut s);
+    assert_eq!(t.iter().filter(|(_, error)| *error).map(|(m, _)| m.as_str()).collect::<Vec<_>>(), ["Object Matte: frame 0 could not be segmented"], "{t:?}");
+}

@@ -154,11 +154,33 @@ impl Progress for RotoProgress {
 pub(crate) struct JobWords {
     pub(crate) name: &'static str,
     verb: &'static str,
+    /// The job, with its article.
+    job: &'static str,
 }
 
 impl JobWords {
     pub(crate) fn of(object_matte: bool) -> JobWords {
-        if object_matte { JobWords { name: "Object Matte", verb: "tracked" } } else { JobWords { name: "Roto Brush", verb: "propagated" } }
+        if object_matte {
+            JobWords { name: "Object Matte", verb: "tracked", job: "an Object Matte job" }
+        } else {
+            JobWords { name: "Roto Brush", verb: "propagated", job: "a Roto Brush job" }
+        }
+    }
+
+    /// What a job that failed with `reason` says.
+    pub(crate) fn failed(self, reason: &str) -> String {
+        format!("{}: {reason}", self.name)
+    }
+
+    /// The reason in what [`JobWords::failed`] said. A job worker relays the reason alone, as the
+    /// session that started the job words it again.
+    pub(crate) fn reason(self, message: &str) -> &str {
+        message.strip_prefix(self.name).and_then(|m| m.strip_prefix(": ")).unwrap_or(message)
+    }
+
+    /// The refusal to start another job while this one runs.
+    pub(crate) fn already_running(self) -> String {
+        format!("{} is already running", self.job)
     }
 
     /// What a propagation that computed `frames` frames in `elapsed` seconds says.
@@ -780,7 +802,13 @@ impl Session {
     }
 
     pub fn is_roto_running(&self) -> bool {
-        self.roto_job.as_ref().is_some_and(|j| !j.is_finished()) || self.offloaded_roto().is_some()
+        self.running_roto().is_some()
+    }
+
+    /// The words of the job running here or in a job worker, if one is.
+    fn running_roto(&self) -> Option<JobWords> {
+        let here = self.roto_job.as_ref().filter(|j| !j.is_finished()).map(|j| j.info.object_matte);
+        here.or_else(|| self.offloaded_roto().map(|(j, _)| j.object_matte)).map(JobWords::of)
     }
 
     pub fn roto_progress(&self) -> Option<RotoProgress> {
@@ -882,9 +910,9 @@ impl Session {
         if self.uses_roto_model(comp, layer, effect) && !(task == RotoTask::Freeze && self.freeze_is_saved(comp, layer, effect)) {
             self.ensure_roto_model(wait)?;
         }
-        if self.is_roto_running() {
+        if let Some(running) = self.running_roto() {
             if !wait {
-                return Err("a Roto Brush job is already running".into());
+                return Err(running.already_running());
             }
             self.stop_roto();
             Job::finish(&mut self.roto_job);
@@ -991,7 +1019,7 @@ impl Session {
         let words = JobWords::of(job.object_matte);
         let name = words.name;
         if let Some(e) = &st.error {
-            self.events.push(Event::Toast { message: format!("{name}: {e}"), error: true });
+            self.events.push(Event::Toast { message: words.failed(e), error: true });
             self.bump();
             return true;
         }
