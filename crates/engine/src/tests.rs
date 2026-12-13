@@ -91,6 +91,13 @@ pub(super) fn out_dir(name: &str) -> std::path::PathBuf {
     d
 }
 
+/// A path `name` in a folder of its own that is removed with the returned guard.
+pub(super) fn tmp(name: &str) -> (tempfile::TempDir, String) {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join(name).to_string_lossy().to_string();
+    (d, path)
+}
+
 pub(super) fn open(json: &str) -> Session {
     let mut s = Session::default();
     s.replace_project(Project::from_json(json).unwrap(), None);
