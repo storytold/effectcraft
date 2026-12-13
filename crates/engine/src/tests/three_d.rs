@@ -68,6 +68,74 @@ fn camera_settings_one_node_keeps_view() {
 }
 
 #[test]
+fn reset_camera_pose_edits_only_the_current_frame_and_keeps_the_lens() {
+    let mut s = session();
+    let camera = s.execute("layer.newCamera", json!({"zoom": 720, "dof": true})).unwrap()["layer"].as_u64().unwrap();
+    let path = "transform/position";
+    s.execute("prop.addKey", json!({"layer": camera, "path": path, "time": 0.0, "value": [10, 20, -300]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": camera, "path": path, "time": 1.0, "value": [40, 50, -350]})).unwrap();
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
+    let keys = |s: &Session| s.active_comp().unwrap().layer(effectcraft_project::LayerId(camera)).unwrap().props.prop(path).unwrap().keys.clone();
+    let original = keys(&s);
+
+    s.execute_checked("layer.resetCameraPose", json!({"layer": camera})).unwrap();
+    let reset = keys(&s);
+    assert_eq!(reset.len(), original.len());
+    assert_eq!(reset[0], original[0]);
+    assert_eq!(reset[1].value.as_vec3(), [320.0, 180.0, -720.0]);
+    assert_eq!(prop(&s, camera, "cameraOptions/zoom").as_f64(), 720.0);
+    assert!(prop(&s, camera, "cameraOptions/dof").as_bool());
+    assert!(s.undo());
+    assert_eq!(keys(&s), original);
+
+    s.execute("layer.setSwitch", json!({"layers": [camera], "switch": "locked", "value": true})).unwrap();
+    assert!(s.execute("layer.resetCameraPose", json!({"layer": camera})).is_err());
+    assert_eq!(keys(&s), original);
+}
+
+#[test]
+fn reset_camera_pose_uses_the_rendered_zoom_and_comp_space_under_a_parent() {
+    use effectcraft_geom::vec3;
+    use effectcraft_keyframe::Value;
+    use effectcraft_project::{Layer, LayerId, Property};
+    use effectcraft_render::{EvalCtx, ExprHost, three_d::camera};
+
+    struct DoubleZoom;
+    impl ExprHost for DoubleZoom {
+        fn eval(&self, _: &EvalCtx, _: &Layer, p: &Property, value: &Value) -> Result<Value, String> {
+            assert_eq!(p.match_id, "zoom");
+            Ok(Value::Scalar(value.as_f64() * 2.0))
+        }
+    }
+
+    for kind in ["oneNode", "twoNode"] {
+        let mut s = session();
+        s.expr = Some(std::sync::Arc::new(DoubleZoom));
+        let parent = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layer": parent, "switch": "threeD", "value": true})).unwrap();
+        for (path, value) in
+            [("transform/position", json!([100, 50, 30])), ("transform/orientation", json!([25, 30, 45])), ("transform/scale", json!([140, 80, 110]))]
+        {
+            s.execute("prop.set", json!({"layer": parent, "path": path, "value": value})).unwrap();
+        }
+        let cam = s.execute("layer.newCamera", json!({"type": kind, "zoom": 720})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setParent", json!({"layers": [cam], "parent": parent, "compensate": false})).unwrap();
+        s.execute("prop.setExpression", json!({"layer": cam, "path": "cameraOptions/zoom", "expression": "value * 2"})).unwrap();
+        s.execute_checked("layer.resetCameraPose", json!({"layer": cam})).unwrap();
+        let comp_id = s.active_comp_id().unwrap();
+        let comp = s.active_comp().unwrap();
+        let ctx = crate::cmd::expr_tools::eval_ctx(&s, comp_id, comp, s.time());
+        let camera_layer = comp.layer(LayerId(cam)).unwrap();
+        let reset = camera::layer_camera(&ctx, camera_layer);
+        assert_eq!(reset.zoom, 1440.0);
+        assert!((reset.eye - vec3(320.0, 180.0, -1440.0)).length() < 1e-6, "{kind}: {:?}", reset.eye);
+        assert!((reset.forward() - vec3(0.0, 0.0, 1.0)).length() < 1e-6);
+        assert!((reset.down() - vec3(0.0, 1.0, 0.0)).length() < 1e-6);
+        assert_eq!(camera::is_two_node(camera_layer), kind == "twoNode");
+    }
+}
+
+#[test]
 fn new_light_and_change_type() {
     let mut s = session();
     let id = s

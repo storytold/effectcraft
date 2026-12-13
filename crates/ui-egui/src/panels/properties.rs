@@ -73,14 +73,13 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     };
     let watch = super::drag_preview::DragWatch::begin(app);
     let project = app.session.project.clone();
-    let expr = app.session.expr.clone();
-    let now = app.session.time();
+    let display = crate::property_display::PropertyDisplay::new(app, ui, rect, app.session.time());
     let ectx = EvalCtx {
         project: &project,
         comp_id: cid,
         comp: &comp,
-        time: now,
-        expr: expr.as_deref(),
+        time: display.time,
+        expr: display.expr(),
         footage: None,
         property_overrides: &[],
         media_overrides: &[],
@@ -226,14 +225,14 @@ fn key_navigator(
     p: &egui::Painter,
     layer: &Layer,
     pr: &Property,
-    ectx: &EvalCtx,
     nav: [Rect; 3],
 ) -> Option<(String, serde_json::Value)> {
     let t = app.tokens;
     let uid = pr.uid;
     // On a key exactly at the current layer time, the one `prop.toggleKey` removes (as in the
     // Timeline); a key a part of a frame away (after a frame rate change) is not.
-    let on_key = effectcraft_engine::keyframe::key_at(&pr.keys, layer.layer_time(ectx.time)).is_some();
+    // Key navigation edits the live playhead even when value readouts are held.
+    let on_key = effectcraft_engine::keyframe::key_at(&pr.keys, layer.layer_time(app.session.time())).is_some();
     let mut command = None;
     let cells = [("prev", "Previous keyframe"), ("key", "Add or remove keyframe"), ("next", "Next keyframe")];
     for ((what, action), cr) in cells.into_iter().zip(nav) {
@@ -289,7 +288,7 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
     // is not animated shows its stopwatch where the diamond goes.
     let nav = widgets::key_nav_cells(r.min.x - PAD + NAV_INSET, cy, r.height(), &t);
     if pr.is_animated() {
-        actions.extend(key_navigator(app, ui, p, layer, pr, ectx, nav));
+        actions.extend(key_navigator(app, ui, p, layer, pr, nav));
     } else {
         let swr = Rect::from_center_size(nav[1].center(), vec2(14.0, 14.0));
         let resp = ui.interact(swr, egui::Id::unique(("props-sw", uid)), Sense::click());

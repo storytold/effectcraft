@@ -55,6 +55,22 @@ fn rotate_tool_accumulates_revolutions() {
     assert_eq!(rotate_value(15.0, f64::NAN, false), 15.0);
 }
 
+/// Both drag and keyboard steps must divide by depth even on a front-facing 3D layer.
+#[test]
+fn vertex_steps_follow_the_projected_plane() {
+    let front = Mat3([[500.0, 0.0, 0.0], [0.0, 500.0, 0.0], [0.0, 0.0, 1000.0]]);
+    let step = path_vertex_delta(&front.inverse().unwrap(), [18.0, 16.0], [1.0, 0.0]).unwrap();
+    assert!((step[0] - 2.0).abs() < 1e-9 && step[1].abs() < 1e-9, "{step:?}");
+
+    let tilted = Mat3([[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.01, 0.0, 2.0]]);
+    let inv = tilted.inverse().unwrap();
+    let start = tilted.apply(gv2(20.0, 25.0));
+    let end = tilted.apply(gv2(29.0, 23.0));
+    let delta = path_vertex_delta(&inv, [start.x, start.y], [end.x - start.x, end.y - start.y]).unwrap();
+    assert!((delta[0] - 9.0).abs() < 1e-9 && (delta[1] + 2.0).abs() < 1e-9, "{delta:?}");
+    assert!(path_vertex_delta(&inv, [start.x, start.y], [250.0, 0.0]).is_none());
+}
+
 /// #1042: a path vertex lying under, or just beside, a bounding-box handle is grabbed
 /// instead of the handle; away from every handle the reach is unchanged.
 #[test]

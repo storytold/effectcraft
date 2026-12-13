@@ -1,5 +1,6 @@
 //! The Environment light through the app's GPU compositor (egui_kittest with wgpu): adding one
-//! visibly changes the viewer's GPU frames (#2436). Skips without a GPU adapter (CI).
+//! visibly changes the viewer's GPU frames (#2436). Skips without a GPU adapter, unless
+//! `EFFECTCRAFT_REQUIRE_GPU=1` (CI).
 
 use effectcraft_engine::Session;
 use effectcraft_engine::project::Renderer;
@@ -16,8 +17,7 @@ use crate::ui_gpu::wait_for_compositor;
 #[test]
 fn environment_light_lights_the_scene_on_the_gpu() {
     let _device = crate::gpu_test::lock();
-    let Some(probe) = effectcraft_gpu::Gpu::headless() else {
-        eprintln!("no GPU adapter: skipping");
+    let Some(probe) = crate::gpu_test::require_gpu("environment_light_lights_the_scene_on_the_gpu", effectcraft_gpu::Gpu::try_headless()) else {
         return;
     };
     let adapter = effectcraft_engine::render::Accelerator::name(&probe);
@@ -54,4 +54,9 @@ fn environment_light_lights_the_scene_on_the_gpu() {
     assert_eq!(before.len(), after.len());
     let diff = before.iter().zip(&after).filter(|(a, b)| a != b).count();
     assert!(diff > 500, "a red Environment light at 100 % changed only {diff} GPU pixels");
+    // Stop the frame workers as the app does before it quits (`on_exit`; the harness doesn't run
+    // it). On llvmpipe a frame takes over a second, so paused prefetch or idle caching starts a
+    // background frame in the last steps, and the process exited with it still on the device:
+    // the driver's exit handlers crashed under it (SIGSEGV after "ok").
+    assert!(h.state().frames.shutdown(std::time::Duration::from_secs(60)), "frame renders still running after 60 s");
 }

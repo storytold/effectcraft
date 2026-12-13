@@ -375,6 +375,7 @@ pub const EFFECTS: &[(&str, &str)] = &[
     ("ec.noise.fractal", "ADBE Fractal Noise"),
     ("ec.noise.median", "ADBE Median"),
     ("ec.noise.addgrain", "VISINF Grain Implant"),
+    ("ec.noise.removegrain", "VISINF Grain Removal"),
     ("ec.noise.dustscratches", "ADBE Dust & Scratches"),
     ("ec.noise.turbulent", "ADBE AIF Perlin Noise 3D"),
     ("ec.perspective.dropshadow", "ADBE Drop Shadow"),
@@ -674,6 +675,7 @@ mod tests {
         "ec.blur.ccradialfast",
         "ec.channel.removecolormatting",
         "ec.color.cccolorneutralizer",
+        "ec.color.cctoner",
         "ec.color.colorstabilizer",
         "ec.distort.ccbendit",
         "ec.distort.ccpowerpin",
@@ -684,7 +686,7 @@ mod tests {
     ];
 
     /// How many `EFFECTS` entries the AEP importer does not convert (it reports them as unmapped).
-    const ONLY_IN_SCRIPT_NAMES: usize = 86;
+    const ONLY_IN_SCRIPT_NAMES: usize = 85;
 
     #[test]
     fn effect_names_agree_with_the_aep_effect_map() {

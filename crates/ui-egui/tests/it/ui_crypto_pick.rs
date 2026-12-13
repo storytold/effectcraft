@@ -622,14 +622,11 @@ fn clicks_wait_for_the_probe_and_edits_popups_dialogs_and_comp_switches_end_or_b
 
 /// On the GPU compositor (egui_kittest with wgpu on the headless compositor's adapter, as in
 /// `ui_gpu.rs`; lavapipe on CI-like boxes): hover and click name what the GPU viewer shows, at
-/// each Resolution. Skips without a GPU adapter.
+/// each Resolution. Skips without a GPU adapter, unless `EFFECTCRAFT_REQUIRE_GPU=1`.
 #[test]
 fn picks_on_the_gpu_viewer() {
     let _gpu = crate::gpu_test::lock();
-    let Some(probe) = effectcraft_gpu::Gpu::headless() else {
-        eprintln!("no GPU adapter: skipping");
-        return;
-    };
+    let Some(probe) = crate::gpu_test::require_gpu("picks_on_the_gpu_viewer", effectcraft_gpu::Gpu::try_headless()) else { return };
     let adapter = effectcraft_engine::render::Accelerator::name(&probe);
     drop(probe);
     let mut setup = egui_kittest::wgpu::default_wgpu_setup();
@@ -1579,6 +1576,16 @@ fn a_click_measures_its_drag_to_the_release_not_the_pointer_after() {
 fn a_click_while_playing_says_stop_playback_and_the_message_stays() {
     let (s, _ids) = crypto_session("playmove", 960, 540, true);
     let mut h = harness_dt(s, vec2(1280.0, 800.0), 1.0, 420.0, 0.02);
+    // The status line's 5 s expiry reads the app clock: a manual one kept at the harness's time
+    // makes the 0.02 s steps below stand for the time they count, however slow the machine
+    // (a coverage shard ran the 4.6 s of steps in over 5 s of real time and the hint expired).
+    h.state_mut().use_manual_clock();
+    let t = h.ctx.input(|i| i.time);
+    h.state_mut().clock_mut().advance(t);
+    let step = |h: &mut Harness<'static, EffectcraftApp>| {
+        h.state_mut().clock_mut().advance(0.02);
+        h.step();
+    };
     arm(&mut h, &_ids);
     let a = comp_to_screen(&h.ctx, [260.0, 150.0]).unwrap();
     h.event(Event::PointerMoved(a));
@@ -1587,21 +1594,21 @@ fn a_click_while_playing_says_stop_playback_and_the_message_stays() {
     // The hint has shown for 4.6 s when the click comes.
     let t0 = h.ctx.input(|i| i.time);
     while h.ctx.input(|i| i.time) - t0 < 4.6 {
-        h.step();
+        step(&mut h);
     }
     assert_eq!(h.state().ui.status, hint);
     play_at(&mut h, 9);
-    h.step();
+    step(&mut h);
     button(&mut h, a, true, Modifiers::NONE);
-    h.step();
+    step(&mut h);
     play_at(&mut h, 10);
     button(&mut h, a, false, Modifiers::NONE);
-    h.step();
+    step(&mut h);
     assert!(h.state().playback.playing);
     assert_eq!(h.state().ui.status, "Pick not made: stop playback to pick", "said at the release");
     let t1 = h.ctx.input(|i| i.time);
     while h.ctx.input(|i| i.time) - t1 < 1.5 {
-        h.step();
+        step(&mut h);
     }
     assert_eq!(h.state().ui.status, "Pick not made: stop playback to pick", "still shown 1.5 s later");
     let _ = std::fs::remove_dir_all(&_ids.dir);

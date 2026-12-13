@@ -683,6 +683,36 @@ fn render_frame_never_writes_over_footage_or_the_project() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// #4365: `render` fails when the footage its composition uses is gone, instead of writing a
+/// file without it; `--allow-missing` renders it anyway.
+#[test]
+fn render_fails_for_missing_footage_unless_allowed() {
+    let root = tmp("render-missing-footage");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let (clip, project, out) = (root.join("clip.png"), root.join("p.ecproj"), root.join("out.gif"));
+    let (c, p, o) = (clip.to_str().unwrap(), project.to_str().unwrap(), out.to_str().unwrap());
+    ok_json(&["render-frame", "--max-side", "64", "--out", c]);
+    let imported = json!({"paths": [c]}).to_string();
+    ok_json(&["run", "file.import", &imported, "comp.new", r#"{"name":"T","width":64,"height":36,"duration":1}"#, "--empty", "--save-as", p]);
+    let summary = ok_json(&["exec", "project.summary", "--project", p]);
+    let footage = summary["items"].as_array().unwrap().iter().find(|i| i["name"] == "clip.png").unwrap()["id"].as_u64().unwrap();
+    ok_json(&["run", "layer.addItem", &json!({"comp": "T", "item": footage}).to_string(), "--project", p, "--save"]);
+    std::fs::remove_file(&clip).unwrap();
+    let render = |extra: &[&str]| {
+        run_json(&[&["render", "--project", p, "--format", "gif", "--start", "0", "--end", "0.1", "--resolution", "quarter", "--out", o][..], extra].concat())
+    };
+    let (code, v) = render(&[]);
+    assert_eq!(code, 1, "{v}");
+    let error = v["error"].as_str().unwrap();
+    assert!(error.contains("clip.png") && error.contains("is missing") && error.contains("allowMissing"), "{v}");
+    assert!(!out.exists(), "nothing was rendered");
+    let (code, v) = render(&["--allow-missing"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(out.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Two queue items on one file are refused by the render before anything is written, with the
 /// file as it was.
 #[test]

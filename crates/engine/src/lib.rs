@@ -150,6 +150,8 @@ pub struct Session {
     pub storage_quota: Option<Arc<dyn effectcraft_project::render_queue::StorageQuota>>,
     /// The running (or finished, not yet polled) render.
     pub render_job: Option<render_queue::RenderJob>,
+    /// Latest Render Queue outcome in this open project.
+    pub last_render_item: Option<render_queue::LastRenderItem>,
     /// The running (or finished, not yet polled) track analysis.
     pub track_job: Option<tracking::TrackJob>,
     /// The running (or finished, not yet polled) mask track.
@@ -381,7 +383,7 @@ impl Default for Session {
             path: None,
             project_stamp: None,
             project_stamp_unverified: false,
-            state: EditorState { snapping: true, view_layout: 1, ..Default::default() },
+            state: EditorState { view_layout: 1, ..Default::default() },
             services: Arc::new(FsServices),
             footage: Arc::new(NoFootage),
             expr: None,
@@ -393,6 +395,7 @@ impl Default for Session {
             exporter: None,
             storage_quota: None,
             render_job: None,
+            last_render_item: None,
             track_job: None,
             mask_job: None,
             warp_job: None,

@@ -46,4 +46,7 @@ jobs:
       # only, its 1.46 GB entry is worth less than the room it takes in the 10 GB Actions cache that
       # the PR gates restore from. Each analysis builds its archive from source instead.
       build-cache: false
-    secrets: inherit
+    # Only the secrets the reusable workflow declares, not every repository secret.
+    secrets:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_CLOUD_PAT: ${{ secrets.SONAR_CLOUD_PAT }}

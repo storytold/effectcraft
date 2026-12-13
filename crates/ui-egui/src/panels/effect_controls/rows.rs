@@ -87,6 +87,14 @@ struct PropCx<'a> {
 }
 
 impl PropCx<'_> {
+    /// Editing uses the session clock even when this panel's idle readout is held.
+    fn live_value(&self, app: &EffectcraftApp) -> Option<Value> {
+        let cid = app.session.active_comp_id()?;
+        let comp = app.session.active_comp()?;
+        let ctx = EvalCtx { expr: app.session.expr.as_deref(), ..EvalCtx::new(&app.session.project, cid, comp, app.session.time()) };
+        Some(ctx.value(self.layer, self.prop))
+    }
+
     /// The tokens of the value fields: red while an expression drives the parameter (#1306).
     fn value_tokens(&self) -> Tokens {
         self.t.for_value(self.prop.has_expression())
@@ -189,8 +197,10 @@ fn prop_row(
         }
     }
     if prop.is_animated() {
+        // Key navigation edits the live playhead even when value readouts are held.
+        let now = app.session.time();
         let half = ectx.comp.frame_duration().0 / 2;
-        let on_key = prop.keys.iter().any(|k| (layer.comp_time(k.time).0 - ectx.time.0).abs() <= half);
+        let on_key = prop.keys.iter().any(|k| (layer.comp_time(k.time).0 - now.0).abs() <= half);
         key_navigator(app, ui, p, KeyNav { layer_id: layer.id.0, on_key }, prop, r, actions);
     }
     let value = ectx.value(layer, prop);
@@ -390,7 +400,13 @@ fn value_color(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: 
         toggle_pick(app, "color", layer, prop);
     }
     app.auto.add(&format!("effectControls.prop.{uid}.eyedropper"), er, &prop.name);
-    let mut rgb = [c[0] as f32, c[1] as f32, c[2] as f32];
+    // The picker can extend outside the panel, so its edits must not start from a held readout.
+    let live = widgets::popup_is_open(ui, pop).then(|| cx.live_value(app)).flatten();
+    let color = match live {
+        Some(Value::Color(color)) => color,
+        _ => *c,
+    };
+    let mut rgb = [color[0] as f32, color[1] as f32, color[2] as f32];
     if crate::widgets::color_popup(ui, pop, sr.left_bottom(), &mut rgb) {
         cx.set(actions, json!([rgb[0], rgb[1], rgb[2], 1.0]));
     }
@@ -555,7 +571,11 @@ fn value_text(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
     }
     let bid = egui::Id::unique(("ec-text", uid));
     let mut buf: String = ui.data(|d| d.get_temp(bid)).unwrap_or_else(|| s.to_owned());
+    let edited_id = bid.with("edited");
+    let mut edited: bool = ui.data(|d| d.get_temp(edited_id)).unwrap_or(false);
     let resp = widgets::text_field(ui, fr, &mut buf, "", &t);
+    // Focus alone can display a held playback value. Only an actual edit may overwrite the live value on blur.
+    edited = (edited && !resp.gained_focus()) || resp.changed();
     // Cut off by a narrow panel (a long Selection): the whole text on hover.
     let cut = !resp.has_focus() && ui.painter().layout_no_wrap(buf.clone(), egui::TextStyle::Body.resolve(ui.style()), t.text).size().x > fr.width() - 17.0;
     let resp = if cut { resp.on_hover_text(buf.clone()) } else { resp };
@@ -563,12 +583,26 @@ fn value_text(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), &prop.name));
     app.auto.add(&format!("effectControls.prop.{uid}.value"), fr, &prop.name);
     if resp.lost_focus() {
-        if buf != *s && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": uid, "value": buf})));
+        if edited && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // A click outside the panel can restore its held display clock before this commit.
+            let live = cx.live_value(app);
+            let current = match &live {
+                Some(Value::Str(current)) => current,
+                _ => s,
+            };
+            if buf != *current {
+                actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": uid, "value": buf})));
+            }
         }
-        ui.data_mut(|d| d.remove::<String>(bid));
+        ui.data_mut(|d| {
+            d.remove::<String>(bid);
+            d.remove::<bool>(edited_id);
+        });
     } else if resp.has_focus() {
-        ui.data_mut(|d| d.insert_temp(bid, buf));
+        ui.data_mut(|d| {
+            d.insert_temp(bid, buf);
+            d.insert_temp(edited_id, edited);
+        });
     }
 }
 

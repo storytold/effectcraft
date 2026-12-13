@@ -223,6 +223,7 @@ impl EffectcraftApp {
                 }
                 effectcraft_engine::Event::Toast { message, error } => {
                     if error {
+                        let message = crate::i18n::catalog_unavailable_message(self, &message).unwrap_or(message);
                         self.push_error_toast(crate::ErrorToast::new([message.as_str()], None));
                     } else {
                         self.toast = Some((message, self.now));
@@ -239,6 +240,7 @@ impl EffectcraftApp {
                 effectcraft_engine::Event::PurgeCaches => {
                     self.frames.clear();
                     crate::panels::project::forget_thumbnails(ctx);
+                    crate::property_display::forget(ctx);
                     // (frames made after it get keys of their own: see `Self::purge_stamp`)
                     self.purges = self.purges.wrapping_add(1);
                 }

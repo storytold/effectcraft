@@ -168,6 +168,52 @@ fn camera_settings(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+fn has_selected_camera(s: &Session) -> std::result::Result<(), String> {
+    let (cid, lid) = target(s, &Value::Null, "layer.resetCameraPose", true).map_err(|error| error.to_string())?;
+    if s.project.comp(cid).and_then(|comp| comp.layer(lid)).is_some_and(|layer| !layer.switches.locked) {
+        Ok(())
+    } else {
+        Err("unlock the selected camera".into())
+    }
+}
+
+fn reset_camera_pose(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "layer.resetCameraPose";
+    let (cid, lid) = target(s, p, CMD, true)?;
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
+    if layer.switches.locked {
+        return Err(bad(CMD, "the layer is locked"));
+    }
+    let t = time_p(s, p, Some(comp));
+    let ctx = super::expr_tools::eval_ctx(s, cid, comp, t);
+    let inv = camera::parent_world(&ctx, layer).inverse().ok_or_else(|| bad(CMD, "the parent transform cannot be inverted"))?;
+    let zoom = camera::layer_camera(&ctx, layer).zoom;
+    let centre = vec3(f64::from(comp.width) * 0.5, f64::from(comp.height) * 0.5, 0.0);
+    let forward = vec3(0.0, 0.0, 1.0);
+    let down = vec3(0.0, 1.0, 0.0);
+    let eye = inv.apply(centre - forward * zoom);
+    let poi = inv.apply(centre);
+    let aim = camera::basis_rotation(inv.apply_vec(forward), inv.apply_vec(down));
+    // A two-node camera adds its POI basis before Orientation. Store only the correction.
+    let orient = if camera::is_two_node(layer) { camera::basis_rotation(poi - eye, down).transpose() * aim } else { aim };
+    let orient = orient.orientation_angles();
+    s.edit("Reset Camera Pose", None, |project, _| {
+        let layer = layer_mut(project, cid, lid)?;
+        let local_time = layer.layer_time(t);
+        if let Some(transform) = layer.transform_mut() {
+            super::layer::update_position(transform, local_time, |_| [eye.x, eye.y, eye.z]);
+        }
+        set_at(layer, "transform/poi", t, KV::Vec3([poi.x, poi.y, poi.z]));
+        set_at(layer, "transform/orientation", t, KV::Vec3([orient.x, orient.y, orient.z]));
+        for path in ["transform/rotationX", "transform/rotationY", "transform/rotation"] {
+            set_at(layer, path, t, KV::Scalar(0.0));
+        }
+        Ok(())
+    })?;
+    Ok(Value::Null)
+}
+
 // lights
 
 fn light_kind_p(p: &Value, k: &str) -> Option<LightKind> {
@@ -891,6 +937,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{layer?, name?, type?, preset?, zoom?, focalLength?, angleOfView?, dof?, focusDistance?, aperture?, fStop?, blurLevel?, position?, poi?}",
             has_comp,
             camera_settings
+        ),
+        cmd!(
+            "layer.resetCameraPose",
+            "Reset Camera Pose at Current Time",
+            ["Layer", "Camera"],
+            None,
+            "{layer?, comp?, time?: seconds, frame?}: resets camera position, point of interest, orientation and rotation at the target time using the current lens",
+            has_selected_camera,
+            reset_camera_pose
         ),
         cmd!(
             "layer.lightSettings",
