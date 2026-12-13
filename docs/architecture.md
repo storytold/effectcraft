@@ -48,7 +48,7 @@ cpal or muda. Everything in L0 to L4, the egui UI and the web app also build for
 | L5 | `automation` | The MCP server, headless or bridged to the running app |
 | L6 | apps `effectcraft`, `effectcraft-cli`, `effectcraft-web` | Desktop app; command-line tool (render, exec, get/set, MCP); the browser app (wasm32, [web.md](web.md)) |
 
-Allowed same-layer edges: `path → keyframe, raster`, `text → path`, `pdf → svg, text`, `effects → project, text, path, track`,
+Allowed same-layer edges: `path → keyframe, raster`, `text → path`, `pdf → svg, text`, `effects → project, text, path, track`, `track → project` (the tracker options),
 `media / expr / export / gpu → render`, `export → media`, `lottie → format`, `host → engine, script`,
 `script → engine`.
 
@@ -408,7 +408,7 @@ Preserve Transparency / blend kernels (a 3D track matte renders solo through the
 Environment Light Background layers draw their sky in a kernel (`adv_sky`, from
 `Renderer::sky_draw`) before the rest of the run, in Classic and Advanced 3D comps. Wireframe
 outlines draw on the GPU from the CPU's pixel list (`Renderer::wireframe_pixels`). GPU effects
-(`effects::GPU_EFFECTS`, 280 of them: blurs, colour correction, keying incl. Screen Color Key, mattes,
+(`effects::gpu_ids`, 280 of them: blurs, colour correction, keying incl. Screen Color Key, mattes,
 channel, stylize, distortion and warps (Warp, Bezier Warp, Smear, Reshape, Two-Point Bend, CC Page
 Turn, Flexible Bend, Organic Displacement), Cartoon, bevels, shapes, the transitions (CC light family, CC
 transitions, Block Dissolve), perspective (Radial Shadow, Cylinder Wrap / Sphere / Spotlight /
@@ -750,7 +750,8 @@ The shortcut dispatcher and the menus read the active preset. See
 
 ## 6a. Premiere Pro interop (timeline interchange)
 
-After Effects' File ▸ Import / Export ▸ Adobe Premiere Pro Project… go through the public
+After Effects' File ▸ Import / Export ▸ Adobe Premiere Pro Project… (EffectCraft's File ▸ Import ▸
+Timeline Interchange File… and File ▸ Export ▸ Adobe Premiere Pro Project…) go through the public
 interchange formats Premiere Pro itself reads and writes, not the native `.prproj` file (it has no
 public specification; supporting it awaits a decision). `crates/interchange` (L3, no file I/O)
 maps FilmCraft's timeline model (`filmcraft-project`, parsed and written by `filmcraft-interchange`,

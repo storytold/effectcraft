@@ -124,6 +124,7 @@ impl Default for Project {
             render_queue: Vec::new(),
             render_templates: Default::default(),
             render_prefs: Default::default(),
+            instance_ids: Default::default(),
         }
     }
 }
@@ -278,10 +279,6 @@ impl Project {
     }
     pub fn folder_named(&self, name: &str) -> Option<ItemId> {
         self.items.values().find(|i| i.is_folder() && i.name == name).map(|i| i.id)
-    }
-    /// Find the comp that contains `layer`.
-    pub fn comp_of_layer(&self, layer: LayerId) -> Option<ItemId> {
-        self.comps().find(|(_, c)| c.layer(layer).is_some()).map(|(id, _)| *id)
     }
     /// The compositions whose layers use `item` as their source (footage, solid, 3D model or
     /// precomp), each with how many of its layers do, ordered by comp name then id. Only direct

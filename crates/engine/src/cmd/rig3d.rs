@@ -96,8 +96,6 @@ fn focus_distance(ctx: &EvalCtx, cam: &Layer) -> f64 {
     st.zoom
 }
 
-// ---------------------------------------------------------------- stereo 3D rig
-
 /// Stereo rig settings (Stereo 3D Controls).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StereoParams {
@@ -317,8 +315,6 @@ fn stereo_rig(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r)
 }
 
-// ---------------------------------------------------------------- orbit null
-
 /// Create Orbit Null: a 3D null at the camera's point of interest becomes the camera's parent,
 /// so rotating the null orbits the camera around what it looks at.
 fn orbit_null(s: &mut Session, p: &Value) -> Result<Value> {
@@ -362,8 +358,6 @@ fn orbit_null(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     Ok(r)
 }
-
-// ---------------------------------------------------------------- control light with camera
 
 /// Control Light with Camera: the light rides on the camera (parented at the camera's eye,
 /// shining where it looks). Again (or `on: false`) releases it where it is.
@@ -423,7 +417,7 @@ fn control_light(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"controlled": on, "camera": cam_id.0, "lights": lights.iter().map(|l| l.0).collect::<Vec<_>>()}))
 }
 
-// ---------------------------------------------------------------- cameras and lights from models
+// cameras and lights from models
 
 /// Model layers a "from 3D Model" command reads: `layers`/`layer`, else the selected model layers.
 fn model_layers(s: &Session, p: &Value, comp: &Comp, cmd: &str) -> Result<Vec<LayerId>> {
@@ -523,8 +517,6 @@ fn from_model(s: &mut Session, p: &Value, lights: bool) -> Result<Value> {
     })?;
     Ok(json!({"layers": made}))
 }
-
-// ---------------------------------------------------------------- environment background
 
 /// Create Environment Light Background Layer: a layer showing the environment light's image as
 /// the scene's backdrop (an equirectangular sky drawn through the camera).
