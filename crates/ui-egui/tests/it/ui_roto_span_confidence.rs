@@ -69,6 +69,9 @@ fn effect_controls_offer_full_roto_span_only_when_saved_strokes_are_in_range() {
     session.prefs.general.language = "en".into();
     session.execute("comp.new", json!({"name": "View", "frameRate": 30, "duration": 8})).unwrap();
     let id = session.execute("layer.newSolid", json!({"name": "Box", "width": 80, "height": 80})).unwrap()["layer"].as_u64().unwrap();
+    // The stroke would otherwise queue automatic propagation, and while that job runs the button is
+    // disabled, so the click below would depend on how fast the runner finishes it.
+    session.execute("roto.options", json!({"autoPropagate": false})).unwrap();
     let stroke = session.execute("roto.stroke", json!({"layer": id, "points": [[20.0, 40.0], [60.0, 40.0]], "radius": 6})).unwrap();
     let effect = stroke["effect"].as_u64().unwrap();
     session.execute("layer.select", json!({"layers": [id]})).unwrap();

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::{Arc, EditorState, EngineError, Event, History, ItemId, Project, Result, Session, camera_track, commands, roto, warp};
 
 impl Session {
@@ -59,6 +61,8 @@ impl Session {
         effectcraft_project::styles::sync_global_light(&before, &mut p);
         // Essential Properties of precomp layers follow their comps' Essential Graphics.
         effectcraft_project::essential::sync_project(&before, &mut p);
+        // Every template instance has an identity, so a caller can tell when its instance is gone.
+        effectcraft_project::essential::assign_instance_ids(&mut p);
         // Warp Stabilizer analyses made from other frames are cleared (and queued again).
         for w in warp::invalidate(&before, &mut p) {
             if !self.warp_pending.contains(&w) {
@@ -224,6 +228,7 @@ impl Session {
             job.wait();
         }
         self.render_job = None;
+        self.last_render_item = None;
         self.stored_paths = Default::default();
         self.stop_track();
         self.track_job = None;
@@ -242,6 +247,11 @@ impl Session {
         self.script_ui.project_epoch = self.script_ui.project_epoch.wrapping_add(1);
         p.fix_next_id();
         let lost = upgrade_effects(&mut p);
+        // The instances of the new project have identities of their own: no caller holds one yet.
+        // An in-memory snapshot (a clone of a project in use) may carry identities; drop them so
+        // none outlives the replacement.
+        p.instance_ids = Default::default();
+        effectcraft_project::essential::assign_instance_ids(&mut p);
         // Let go of what the closed project's footage and proxies decoded (frames, decoders,
         // models), and of what the new project's files decoded under an earlier project: the
         // media layer keys them by path, and the files may have changed since (#1070).
@@ -270,7 +280,23 @@ impl Session {
         self.aux_footage = None;
         self.aux_needs = None;
         self.history = History::default();
-        self.state = EditorState { view_layout: 1, ..Default::default() };
+        let same_project_reload = self.reverting && path.is_some() && self.path == path;
+        // Clear inputs now, before another edit can reuse a layer ID discarded by Revert.
+        let project = &self.project;
+        let mut layer_ids = None;
+        self.state.clear_effect_clipboard_layer_references(|id| {
+            if !same_project_reload {
+                return true;
+            }
+            let existing = layer_ids.get_or_insert_with(|| project.comps().flat_map(|(_, comp)| comp.layers.iter().map(|l| l.id.0)).collect::<HashSet<_>>());
+            !existing.contains(&id)
+        });
+        self.state = EditorState {
+            view_layout: 1,
+            effect_clipboard: std::mem::take(&mut self.state.effect_clipboard),
+            effect_clipboard_cleared_layer_references: self.state.effect_clipboard_cleared_layer_references,
+            ..Default::default()
+        };
         self.path = path;
         // The stamp is installed by the caller that actually read the file (file.open), from
         // the stamp observed with those bytes. New/demo projects have no file stamp.

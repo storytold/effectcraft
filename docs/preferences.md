@@ -152,6 +152,8 @@ Commands (CLI, MCP, control channel):
 - `composition.motionPath`, `composition.motionPathSeconds`, `composition.motionPathKeyframes`:
   how much of a position motion path the viewer draws (all, none, N seconds or N keyframes
   around the current time)
+- `composition.moveEntireMotionPath` (off): dragging a layer with the Selection tool moves
+  all its Position keys together. Dragging a visible path key still edits that key.
 - `previews.showInternalWireframes`: outlines of the layers inside a selected collapsed precomp
 - `previews.zoomQuality`: Faster = nearest-neighbour viewer scaling, More Accurate = averaged
   (bilinear, mipmapped) when the frame is shown below 100 %; magnified frames show their pixels as

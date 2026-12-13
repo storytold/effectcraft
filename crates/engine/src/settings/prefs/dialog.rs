@@ -163,6 +163,7 @@ pub fn pages() -> Vec<Page> {
                 ),
                 s("composition.motionPathSeconds", "Seconds", Kind::Float(0.0, 3600.0, "s"), true),
                 s("composition.motionPathKeyframes", "Keyframes", Kind::Int(1, 10_000, ""), true),
+                s("composition.moveEntireMotionPath", "Move Entire Motion Path When Dragging", B, true),
                 Section("Display"),
                 s("composition.showRenderingProgress", "Show Rendering Progress in Info Panel and Flowchart", B, true),
                 s("composition.hardwareAcceleratePanels", "Hardware Accelerate Composition, Layer and Footage Panels", B, false),

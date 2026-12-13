@@ -14,7 +14,7 @@ use effectcraft_render::{FloatCurve, FootageSource};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 use image::metadata::Orientation;
 
-use crate::convert::{AlphaOp, dynamic_to_image, frame_to_image_in, frame_to_image_scaled, frame_to_rgba8, turned};
+use crate::convert::{AlphaOp, dynamic_to_image, frame_to_image_in, frame_to_image_scaled, frame_to_rgba8, frame_to_rgba8_scaled, turned};
 use crate::downmix::Order;
 use crate::gif_anim::{self, Anim};
 use crate::reads;
@@ -792,9 +792,12 @@ impl Drop for Owner<'_> {
                 let took = effectcraft_render::memory::tick().saturating_sub(self.started);
                 let mut key = self.key.clone();
                 // (asked as 8-bit levels but not 8-bit: kept as the float frame it is, which the
-                // renderer asks for next)
+                // renderer asks for next; at a reduced size it may be an 8-bit frame the pool
+                // doesn't scale, so only a full-size one marks the movie `wide`)
                 if key.q8 && matches!(img, Pixels::F32(_)) {
-                    c.wide.insert(key.path.clone());
+                    if key.size == (0, 0) {
+                        c.wide.insert(key.path.clone());
+                    }
                     key.q8 = false;
                 }
                 c.lru.insert_took(key, img.clone(), files.clone(), budget, Some(took));
@@ -967,15 +970,16 @@ impl MediaPool {
     }
 
     /// [`FootageSource::frame8`]: `None` (the renderer then asks for the float frame) for
-    /// anything but an 8-bit movie frame shown as decoded, and on errors.
-    fn frame8_of(&self, footage: &Footage, t: Tick, float: FloatCurve) -> Option<Arc<Frame8>> {
+    /// anything but an 8-bit movie frame shown as decoded or, at a `size`, one the pool scales
+    /// itself (opaque 4:2:0), and on errors.
+    fn frame8_of(&self, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Frame8>> {
         if footage.missing || footage.kind != FootageKind::Video || gif_anim::is_animated(footage) {
             return None;
         }
         if lock(&self.inner.cache).wide.contains(footage.path.as_str()) {
             return None;
         }
-        match Inner::frame_px(&self.inner, footage, t, true, None, float, true, None, None) {
+        match Inner::frame_px(&self.inner, footage, t, true, size, float, true, None, None) {
             Ok(Pixels::Q8(f)) => Some(f),
             _ => None,
         }
@@ -1501,6 +1505,18 @@ impl Inner {
                 reads::note_all(&files);
                 return Ok(img);
             }
+            // A movie frame at a reduced size kept as float (one that isn't 8-bit levels at that
+            // size, #4782): the float frame, not decoded again.
+            if loc.key.q8
+                && movie
+                && loc.key.size != (0, 0)
+                && let Some((img, files)) = c.lru.get(&Key { q8: false, ..loc.key.clone() })
+            {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                drop(c);
+                reads::note_all(&files);
+                return Ok(img);
+            }
             // A still decoded already for another size: resampled from its whole picture.
             if !movie {
                 let whole = c.lru.get(&source.key).or_else(|| c.recent(&source.key).map(|(img, files)| (Pixels::F32(img), files)));
@@ -1521,6 +1537,10 @@ impl Inner {
                 // another size is not in the frame cache)
                 Waited::Got((Ok(whole), files)) => {
                     reads::note_all(&files);
+                    // (not 8-bit levels: the decoding request kept it under the float key)
+                    if loc.key.q8 && matches!(whole, Pixels::F32(_)) {
+                        return Ok(whole);
+                    }
                     return Ok(self.keep(&loc.key, shape(whole), files, generation));
                 }
                 // The other request was called off (#329), not this one: ask again (and decode
@@ -1659,7 +1679,9 @@ impl Inner {
             let mut next = Self::locate(footage, next_t, float);
             next.key.size = loc.key.size;
             next.key.q8 = loc.key.q8;
-            if next.key != loc.key && !c.lru.map.contains_key(&next.key) && !c.inflight.contains_key(&next.key) {
+            // A sized 8-bit frame kept as float is a hit for `frame_px` too (#4782).
+            let float_hit = next.key.q8 && next.key.size != (0, 0) && c.lru.map.contains_key(&Key { q8: false, ..next.key.clone() });
+            if next.key != loc.key && !float_hit && !c.lru.map.contains_key(&next.key) && !c.inflight.contains_key(&next.key) {
                 self.prefetch(footage, next_t, size, float, loc.key.q8, c.forgets);
             }
         }
@@ -1852,13 +1874,21 @@ impl Inner {
                     1.0
                 };
                 let vf = src.video_frame(mt, scale).inspect_err(|e| self.note_problem(path, &footage.codec, e))?;
-                if w > 0
-                    && (vf.width(), vf.height()) == side((footage.width, footage.height))
-                    && let Some(img) = frame_to_image_scaled(&vf, w, h)
-                {
-                    return Ok(f32(turned(img, turn)));
+                if w > 0 && (vf.width(), vf.height()) == side((footage.width, footage.height)) {
+                    // (8-bit levels of the float frame at that size, to the bit, #4782)
+                    if loc.key.q8
+                        && turn == Orientation::NoTransforms
+                        && let Some(f) = frame_to_rgba8_scaled(&vf, w, h)
+                    {
+                        return Ok(Pixels::Q8(Arc::new(f)));
+                    }
+                    if let Some(img) = frame_to_image_scaled(&vf, w, h) {
+                        return Ok(f32(turned(img, turn)));
+                    }
                 }
+                // (a frame asked for at a reduced size is never full-size 8-bit levels)
                 if loc.key.q8
+                    && w == 0
                     && turn == Orientation::NoTransforms
                     && let Some(f) = frame_to_rgba8(&vf, op)
                 {
@@ -1988,8 +2018,8 @@ impl FootageSource for MediaPool {
     fn reads_rows(&self, footage: &Footage, t: Tick) -> bool {
         !footage.missing && self.inner.reads_rows(footage, t)
     }
-    fn frame8(&self, _item: ItemId, footage: &Footage, t: Tick, float: FloatCurve) -> Option<Arc<Frame8>> {
-        self.frame8_of(footage, t, float)
+    fn frame8(&self, _item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Frame8>> {
+        self.frame8_of(footage, t, size, float)
     }
 
     fn problem(&self, footage: &Footage) -> Option<String> {

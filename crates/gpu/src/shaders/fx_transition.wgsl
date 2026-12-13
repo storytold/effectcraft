@@ -25,7 +25,7 @@ fn ftr_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 // util::unpremul's colour.
 fn ftr_unpremul(p: vec4<f32>) -> vec3<f32> {
     if (p.w > 1e-6) {
-        return p.xyz / p.w;
+        return unpremul_rgb(p.xyz, p.w);
     }
     return vec3<f32>(0.0);
 }
@@ -839,7 +839,13 @@ fn ftr_env(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ex = fract_euclid(uv.x) * P.f[1].z * es + P.f[1].x;
     let ey = clamp(uv.y, 0.0, 1.0) * P.f[1].w * es + P.f[1].y;
     let env = ftr_row_bilinear_clamped(ex, ey);
-    let ec = env.xyz * (1.0 / max(env.w, 1e-3));
+    let env_alpha = max(env.w, 1e-3);
+    var ec: vec3<f32>;
+    if (unpremul_needs_scaling(env.xyz, env_alpha)) {
+        ec = unpremul_rgb(env.xyz, env_alpha);
+    } else {
+        ec = env.xyz * (1.0 / env_alpha);
+    }
     textureStore(out, p, vec4<f32>(ec * a, a));
 }
 

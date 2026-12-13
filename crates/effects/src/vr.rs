@@ -357,15 +357,22 @@ fn cube_grid(kind: u32) -> ((u32, u32), [(u32, u32); 6]) {
     }
 }
 
+pub(crate) const FULL_DOME: u32 = 8;
+
 /// A projection: frame position (pixels) ↔ view direction.
 #[derive(Clone, Copy, Debug)]
 pub struct Proj {
     pub kind: u32,
-    /// Horizontal field of view in degrees (sphere map and 2D only).
+    /// Field of view in degrees for the sphere map, 2D and FullDome projections.
     pub fov: f64,
 }
 
 impl Proj {
+    /// Whether both projections map the frame identically before any rotation.
+    pub fn same_projection(self, other: Self) -> bool {
+        self.kind == other.kind && (!matches!(self.kind, 4 | 5 | FULL_DOME) || self.fov == other.fov)
+    }
+
     /// Direction seen at frame position (x, y) of a `w`×`h` frame (None outside the image).
     pub fn dir(&self, x: f64, y: f64, w: f64, h: f64) -> Option<V3> {
         match self.kind {
@@ -385,15 +392,16 @@ impl Proj {
                 let (fw, r, u) = FACES[f];
                 Some(norm([fw[0] + a * r[0] - b * u[0], fw[1] + a * r[1] - b * u[1], fw[2] + a * r[2] - b * u[2]]))
             }
-            8 => {
-                // FullDome: 180° angular fisheye centred on the zenith (+Y), front at the bottom.
+            FULL_DOME => {
+                // Angular fisheye centred on the zenith (+Y), front at the bottom.
+                let half = (self.fov.clamp(1.0, 360.0) / 2.0).to_radians();
                 let s = w.min(h) / 2.0;
                 let (u, v) = ((x - w / 2.0) / s, (y - h / 2.0) / s);
                 let r = (u * u + v * v).sqrt();
                 if r > 1.0 {
                     return None;
                 }
-                let th = r * std::f64::consts::FRAC_PI_2;
+                let th = r * half;
                 let (cu, cv) = if r > 1e-12 { (u / r, v / r) } else { (0.0, 0.0) };
                 // Local: forward = +Y, image right = +X, image down = +Z.
                 Some([th.sin() * cu, th.cos(), th.sin() * cv])
@@ -443,14 +451,15 @@ impl Proj {
                 let (x0, y0) = (c as f64 * cw, rr as f64 * ch);
                 Some((x0 + (a + 1.0) * 0.5 * cw, y0 + (b + 1.0) * 0.5 * ch, Some([x0, y0, x0 + cw, y0 + ch])))
             }
-            8 => {
-                let th = d[1].clamp(-1.0, 1.0).acos();
-                if th > std::f64::consts::FRAC_PI_2 + 1e-9 {
+            FULL_DOME => {
+                let half = (self.fov.clamp(1.0, 360.0) / 2.0).to_radians();
+                let l = d[0].hypot(d[2]);
+                let th = l.atan2(d[1]);
+                if th > half + 1e-9 {
                     return None;
                 }
                 let s = w.min(h) / 2.0;
-                let r = th / std::f64::consts::FRAC_PI_2;
-                let l = (d[0] * d[0] + d[2] * d[2]).sqrt();
+                let r = th / half;
                 let (cu, cv) = if l > 1e-12 { (d[0] / l, d[2] / l) } else { (0.0, 0.0) };
                 Some((w / 2.0 + cu * r * s, h / 2.0 + cv * r * s, None))
             }
@@ -921,12 +930,23 @@ fn vr_rotate(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
+/// Resolve the same VR Converter parameters for both renderers. Existing FullDome projects
+/// used 180°, independently of the generic horizontal FOV saved on the instance.
+pub fn converter_projections(params: &crate::Params) -> [Proj; 2] {
+    [("sourceProjection", "sourceHorizontalFov", "sourceFullDomeFov"), ("targetProjection", "targetHorizontalFov", "targetFullDomeFov")].map(
+        |(projection, horizontal_fov, dome_fov)| {
+            let kind = params.e(projection);
+            let fov = if kind == FULL_DOME { params.get(dome_fov).map(Value::as_f64).unwrap_or(180.0) } else { params.f(horizontal_fov) };
+            Proj { kind, fov }
+        },
+    )
+}
+
 fn vr_converter(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let from = Proj { kind: ctx.params.e("sourceProjection"), fov: ctx.params.f("sourceHorizontalFov") };
-    let to = Proj { kind: ctx.params.e("targetProjection"), fov: ctx.params.f("targetHorizontalFov") };
+    let [from, to] = converter_projections(ctx.params);
     let (t, pn, r) = (ctx.params.f("tilt"), ctx.params.f("pan"), ctx.params.f("roll"));
     let width = gf(ctx, "outputFrameWidth", 0.0);
-    if width < 1.0 && from.kind == to.kind && (!matches!(from.kind, 4 | 5) || from.fov == to.fov) && t == 0.0 && pn == 0.0 && r == 0.0 {
+    if width < 1.0 && from.same_projection(to) && t == 0.0 && pn == 0.0 && r == 0.0 {
         return b;
     }
     let mut m = rot_params(ctx);
@@ -1586,6 +1606,8 @@ pub fn specs() -> Vec<EffectSpec> {
                 ang("pan", "Pan (Y Axis)"),
                 ang("roll", "Roll (Z Axis)"),
                 p("invertRotation", "Invert Rotation", Value::Bool(false), ParamUi::Checkbox),
+                p("sourceFullDomeFov", "Source FullDome FOV", num(180.0), slider(1.0, 360.0, 1.0, 360.0, 1)),
+                p("targetFullDomeFov", "Target FullDome FOV", num(180.0), slider(1.0, 360.0, 1.0, 360.0, 1)),
             ],
             vr_converter,
         ),
@@ -1971,6 +1993,27 @@ mod tests {
         let cw = 128.0 / 3.0;
         let d = eac.dir(cw + 0.25 * cw, 16.0, 128.0, 64.0).unwrap();
         assert!((d[0].atan2(d[2]).to_degrees() + 22.5).abs() < 0.5, "{d:?}");
+    }
+
+    #[test]
+    fn fulldome_fov_changes_both_projection_directions_without_changing_the_default() {
+        let img = sphere_img(128, 64);
+        let render = |vals: &[(&str, Value)]| run_fx("ec.vr.converter", vals, img.clone(), 0.0, EffectEnv::default()).img;
+        let dome = Value::Enum(FULL_DOME);
+        let target = render(&[("targetProjection", dome.clone())]);
+        let legacy = render(&[("targetProjection", dome.clone()), ("targetHorizontalFov", num(24.2))]);
+        assert_eq!(legacy, target);
+        let narrow = render(&[("targetProjection", dome.clone()), ("targetFullDomeFov", num(90.0))]);
+        // A 90° dome's rim sees higher elevation (more green) than a 180° dome's rim.
+        assert!(narrow.get(64, 62)[1] > target.get(64, 62)[1] + 0.2);
+
+        let default = render(&[("sourceProjection", dome.clone()), ("targetProjection", Value::Enum(0))]);
+        let narrow = render(&[("sourceProjection", dome.clone()), ("targetProjection", Value::Enum(0)), ("sourceFullDomeFov", num(90.0))]);
+        assert_eq!(default.get(64, 25)[3], 1.0);
+        assert_eq!(narrow.get(64, 25)[3], 0.0);
+
+        let changed = render(&[("sourceProjection", dome.clone()), ("targetProjection", dome), ("targetFullDomeFov", num(120.0))]);
+        assert_ne!(changed, img, "two domes with different fields of view still need reprojecting");
     }
 
     #[test]
