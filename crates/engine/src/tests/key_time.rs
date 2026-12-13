@@ -95,6 +95,39 @@ fn stretched_and_reversed_keys_use_the_comp_frame_grid_for_both_bases() {
 }
 
 #[test]
+fn subframe_key_and_snapped_key_coexist_on_a_reversed_layer() {
+    let (mut s, layer) = offset_layer(18.0, -200.0);
+    let path = "transform/opacity";
+    let mut params = json!({"layer": layer, "path": path, "time": 1.501, "timeBase": "layer", "value": 20});
+    let snapped = s.execute_checked("prop.addKey", params.clone()).unwrap();
+    assert_seconds(&snapped["compTime"], 15.0);
+    let before = prop(&s, layer, path);
+
+    params["snapToFrame"] = json!(false);
+    params["value"] = json!(80);
+    let exact = s.execute_checked("prop.addKey", params).unwrap();
+    assert_seconds(&exact["layerTime"], 1.501);
+    assert_seconds(&exact["compTime"], 14.998);
+    let both = prop(&s, layer, path);
+    assert_eq!(both.keys.len(), 2);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(prop(&s, layer, path), before);
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(prop(&s, layer, path), both);
+}
+
+#[test]
+fn compressed_layers_preserve_the_first_tick_after_start() {
+    for stretch in [75.0, -75.0] {
+        let (mut s, layer) = offset_layer(11.0, stretch);
+        let at = Tick::from_seconds_f64(11.0) + Tick(1);
+        let params = json!({"layer": layer, "path": "transform/opacity", "time": at.seconds(), "timeBase": "comp", "snapToFrame": false, "value": 80});
+        let reply = s.execute_checked("prop.addKey", params).unwrap();
+        assert_eq!(Tick::from_seconds_f64(reply["compTime"].as_f64().unwrap()), at);
+    }
+}
+
+#[test]
 fn invalid_key_time_arguments_leave_properties_and_history_unchanged() {
     let (mut s, layer) = offset_layer(10.5, 100.0);
     let before = prop(&s, layer, "transform/opacity");

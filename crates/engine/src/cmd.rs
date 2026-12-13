@@ -170,6 +170,7 @@ pub(crate) use params::{
     b_p, bad, comp_id, f_p, frontend, layer_mut, layer_p, layers_or, layers_p, merge_p, popup_options, resolve_effect_path, resolve_layer, selectable,
     selected_leaf_props, str_p, time_p, unlocked, visible_p,
 };
+pub use prop::key_comp_time;
 pub use schema::{accepted_params, check_params, params_schema};
 
 pub fn command_specs() -> &'static [CommandSpec] {

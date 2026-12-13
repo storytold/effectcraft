@@ -286,12 +286,15 @@ see [agents.md](agents.md).
 Keyframe command times (`prop.set`, `prop.addKey`, `keys.set`, `keys.select`) default to layer
 seconds. Set `timeBase: "comp"` for comp seconds; `keys.set.newTime` and every
 `keys.select.keys[].time` use the same input base. Omitted `prop.set` or `prop.addKey` times use
-the target comp's CTI. Supplied write times snap to its nearest comp frame before conversion
-to stored layer time, including on stretched or reversed layers. Existing `keys.set` neighbor
+the target comp's CTI. By default, supplied write times snap to its nearest comp frame before conversion
+to stored layer time, including on stretched or reversed layers. Pass `snapToFrame: false` to
+`prop.addKey` to keep subframe times in either time base. Existing `keys.set` neighbor
 constraints and roving adjustment can change the final stored time.
 
 Explicit bases add `layerTime` and `compTime` to unsplit `prop.set` and `prop.addKey` replies,
-alongside `value` or `count`. Separated Position `prop.set` keeps an array of per-axis replies.
+alongside `value` or `count`. With an explicit `timeBase` and `snapToFrame: false`, `prop.addKey`
+also returns the zero-based `index` of the inserted or replaced key.
+Separated Position `prop.set` keeps an array of per-axis replies.
 Explicit `keys.select` replies contain `count` and `keys[]`, with timing on each key in the
 resulting selection. Key metadata's `time` remains layer seconds regardless of the input base.
 Without `timeBase`, these three commands retain their existing JSON value/count replies,
