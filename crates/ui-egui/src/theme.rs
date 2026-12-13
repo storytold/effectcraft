@@ -18,6 +18,9 @@ pub enum ThemeKind {
     #[default]
     Dark,
     Darker,
+    /// One flat dark grey, near-black panel gaps, three clearly different text levels and a lit
+    /// edge round each layer bar.
+    Charcoal,
     Light,
 }
 
@@ -26,6 +29,7 @@ impl ThemeKind {
         match s.to_ascii_lowercase().as_str() {
             "dark" | "default" => Some(ThemeKind::Dark),
             "darker" | "darkest" => Some(ThemeKind::Darker),
+            "charcoal" => Some(ThemeKind::Charcoal),
             "light" => Some(ThemeKind::Light),
             _ => None,
         }
@@ -36,6 +40,7 @@ impl ThemeKind {
         match self {
             ThemeKind::Dark => "dark",
             ThemeKind::Darker => "darker",
+            ThemeKind::Charcoal => "charcoal",
             ThemeKind::Light => "light",
         }
     }
@@ -202,6 +207,45 @@ impl Tokens {
                 tl_ruler_bg: Color32::from_rgb(0x19, 0x19, 0x19),
                 field_bg: Color32::from_rgb(0x0e, 0x0e, 0x0e),
                 pasteboard: Color32::from_rgb(0x11, 0x11, 0x11),
+                ..dark
+            },
+            ThemeKind::Charcoal => Tokens {
+                app_bg: Color32::from_rgb(0x08, 0x08, 0x08),
+                header_bg: Color32::from_rgb(0x1b, 0x1b, 0x1b),
+                panel_bg: Color32::from_rgb(0x1b, 0x1b, 0x1b),
+                tab_text: Color32::from_rgb(0xc6, 0xc6, 0xc6),
+                tab_text_active: Color32::from_rgb(0xff, 0xff, 0xff),
+                focus: Color32::from_rgb(0x56, 0xa0, 0xff),
+                accent: Color32::from_rgb(0x2a, 0x63, 0xd4),
+                accent_hover: Color32::from_rgb(0x35, 0x6f, 0xdc),
+                text: Color32::from_rgb(0xe8, 0xe8, 0xe8),
+                text_dim: Color32::from_rgb(0xc6, 0xc6, 0xc6),
+                text_faint: Color32::from_rgb(0xa7, 0xa7, 0xa7),
+                icon: Color32::from_rgb(0xc6, 0xc6, 0xc6),
+                icon_active: Color32::from_rgb(0xff, 0xff, 0xff),
+                hover: Color32::from_rgb(0x29, 0x29, 0x29),
+                pressed: Color32::from_rgb(0x3d, 0x3d, 0x3d),
+                field_bg: Color32::from_rgb(0x11, 0x11, 0x11),
+                field_border: Color32::from_rgb(0x70, 0x70, 0x70),
+                separator: Color32::from_rgb(0x33, 0x33, 0x33),
+                row: Color32::from_rgb(0x1b, 0x1b, 0x1b),
+                row_alt: Color32::from_rgb(0x20, 0x20, 0x20),
+                row_selected: Color32::from_rgb(0x3a, 0x3a, 0x3a),
+                hot_text: Color32::from_rgb(0x56, 0xa0, 0xff),
+                tl_bg: Color32::from_rgb(0x1b, 0x1b, 0x1b),
+                tl_ruler_bg: Color32::from_rgb(0x1b, 0x1b, 0x1b),
+                tl_ruler_tick: Color32::from_rgb(0x70, 0x70, 0x70),
+                tl_ruler_text: Color32::from_rgb(0xc6, 0xc6, 0xc6),
+                cti: Color32::from_rgb(0x56, 0xa0, 0xff),
+                keyframe: Color32::from_rgb(0xc6, 0xc6, 0xc6),
+                keyframe_selected: Color32::from_rgb(0x56, 0xa0, 0xff),
+                pasteboard: Color32::from_rgb(0x1b, 0x1b, 0x1b),
+                timecode: Color32::from_rgb(0x56, 0xa0, 0xff),
+                fx_header: Color32::from_rgb(0x26, 0x26, 0x26),
+                fx_header_active: Color32::from_rgb(0x1c, 0x2b, 0x47),
+                tl_graph_selected: Color32::from_rgb(0x29, 0x29, 0x29),
+                switch_well: Color32::from_rgb(0x11, 0x11, 0x11),
+                expr_bg: Color32::from_rgb(0x11, 0x11, 0x11),
                 ..dark
             },
             ThemeKind::Light => Tokens {

@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use crate::i18n::{tr, tr_args};
 use crate::icons::{self, Icon};
-use crate::theme::Tokens;
+use crate::theme::{ThemeKind, Tokens};
 use crate::{EffectcraftApp, widgets};
 
 mod marquee;
@@ -3767,6 +3767,9 @@ fn layer_bar_paint(g: &Rw, rc: &RowCtx<'_>) -> (Rect, Color32) {
     let lc = t.label(layer.label);
     let fill = bar_color(lc, is_sel);
     gp.rect_filled(bar, 0.0, fill);
+    if t.kind == ThemeKind::Charcoal {
+        gp.rect_stroke(bar, 0.0, Stroke::new(1.0, Color32::from_white_alpha(40)), StrokeKind::Inside);
+    }
     if is_sel {
         gp.rect_stroke(bar, 0.0, Stroke::new(1.0, Color32::from_white_alpha(90)), StrokeKind::Inside);
     }
