@@ -556,7 +556,9 @@ impl LutProfile {
 /// present, as the ICC specification says).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Profile {
-    Matrix(RgbProfile),
+    // Boxed: inline, the matrix payload's three tone curves would set the size of every
+    // profile, LUT-based ones included.
+    Matrix(Box<RgbProfile>),
     Lut(LutProfile),
 }
 
@@ -589,7 +591,7 @@ pub fn parse_profile(b: &[u8]) -> Result<Profile, String> {
         _ => return Err("unknown profile connection space".into()),
     };
     let tags = tag_table(b)?;
-    let Some(a2b) = tags.get("A2B0") else { return parse(b).map(Profile::Matrix) };
+    let Some(a2b) = tags.get("A2B0") else { return parse(b).map(|p| Profile::Matrix(Box::new(p))) };
     let a2b = parse_lut(a2b, false).map_err(|e| format!("A2B0: {e}"))?;
     if a2b.inputs != 3 || a2b.outputs != 3 {
         return Err("A2B0 must map 3 device channels to 3 PCS values".into());
@@ -1066,6 +1068,13 @@ mod tests {
         }
         // A matrix/TRC profile still parses as one.
         assert!(matches!(parse_profile(&write_matrix_profile("m", P709, D65, 2.2)).unwrap(), Profile::Matrix(_)));
+    }
+
+    // Clippy's variant-size lint catches an inline matrix payload only with 4-byte pointers, and
+    // CI runs clippy for the host target, so this test is what holds the layout.
+    #[test]
+    fn a_profile_is_smaller_than_its_matrix_payload() {
+        assert!(std::mem::size_of::<Profile>() < std::mem::size_of::<RgbProfile>());
     }
 
     #[test]
