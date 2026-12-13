@@ -921,9 +921,9 @@ project's folder and may not write files or use the network unless the user turn
 Scripting & Expressions ▸ Allow Scripts to Write Files and Access Network.
 
 A failing expression doesn't fail a render or a script: the frame just falls back to the
-property's value. `render-frame`, `render` and `script` run the same check as the app's expression
-error bar (`expr.errors`) and print each failure on stderr as `warning: expression error: <text>`
-(the text names the property, layer and comp); with `--json` the list is also in `expressionErrors`
+property's value. `render-frame`, `render` and `script` print each failing expression on stderr as
+`warning: expression error: <text>`, in the words of the app's expression error bar (the text names
+the property, layer and comp); with `--json` the list is also in `expressionErrors`
 (`render`: per entry of `rendered`). The exit code stays 0. `render-frame` and `render` report every
 expression that failed while they rendered, in any comp they rendered (nested comps included, at
 the times they are drawn at), each once (`render`: on any frame it rendered), plus the syntax

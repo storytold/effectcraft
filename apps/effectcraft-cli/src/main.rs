@@ -917,24 +917,7 @@ fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
             let f = b.render_to_file(comp.as_ref(), time, max_side, args.flag("--transparent"), &out)?;
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             let mut info = json!({"path": out, "comp": f.comp, "time": f.time, "width": f.width, "height": f.height, "ms": (ms * 10.0).round() / 10.0});
-            // What the render hit, in every comp it drew, plus the syntax errors that disabled an
-            // expression in the rendered comp, which it never evaluates. An app that doesn't name
-            // what it hit (an older bridge) gets the rendered comp's own check instead; one without
-            // the query gets a "could not check" warning, not a clean result.
-            let reply = b.exec("expr.errors", json!({"comp": f.comp, "time": f.time}));
-            let check = match f.expression_errors {
-                Some(hit) => syntax_errors(reply).map(|mut errors| {
-                    for e in hit {
-                        if !errors.contains(&e) {
-                            errors.push(e);
-                        }
-                    }
-                    errors
-                }),
-                None => expression_errors(reply),
-            };
-            warn_expression_errors(&check);
-            let errors = check.unwrap_or_default();
+            let errors = frame_expression_errors(&mut b, f.expression_errors, &f.comp, f.time);
             if !errors.is_empty() {
                 info["expressionErrors"] = json!(errors);
             }
@@ -1262,6 +1245,33 @@ fn syntax_errors(r: Result<Value, impl std::fmt::Display>) -> ExpressionCheck {
             .collect()
     })
     .map_err(|e| e.to_string())
+}
+
+/// After `render-frame`: warn on stderr about each failing expression and return them. What the
+/// render hit (`hit`), in every comp it drew, plus the syntax errors that disabled an expression in
+/// the rendered comp, which it never evaluates. An app that doesn't name what it hit (an older
+/// bridge, `hit` is `None`) gets the rendered comp's own check instead; one without the query gets
+/// a "could not check" warning, not a clean result. What the render hit is kept when the syntax
+/// check can't run.
+fn frame_expression_errors(b: &mut Backend, hit: Option<Vec<String>>, comp: &Value, time: f64) -> Vec<String> {
+    let reply = b.exec("expr.errors", json!({"comp": comp, "time": time}));
+    let (check, hit) = match hit {
+        Some(hit) => (syntax_errors(reply), hit),
+        None => (expression_errors(reply), vec![]),
+    };
+    if let Err(e) = &check {
+        note!("warning: could not check expressions: {e}");
+    }
+    let mut errors = check.unwrap_or_default();
+    for e in hit {
+        if !errors.contains(&e) {
+            errors.push(e);
+        }
+    }
+    for e in &errors {
+        note!("warning: expression error: {e}");
+    }
+    errors
 }
 
 /// After `render`: warn on stderr about each failing expression and add `expressionErrors` to the
