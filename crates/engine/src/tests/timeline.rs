@@ -752,18 +752,45 @@ fn time_set_round_trips_negative_displayed_timecode() {
     assert_eq!(s.execute("time.set", json!({"timecode": "-0:00:00:02"})).unwrap()["frame"], 10, "relative when the comp starts at 0");
 }
 
-/// Typed drop-frame timecode follows craft-time: overflowing fields carry before the drop-frame
-/// count, so `0;00;90;00` is the label `0;01;30;00` (EffectCraft's own copy counted 90 s of 30
-/// frames, 2700, which shows as `0;01;30;02`).
 #[test]
-fn time_set_carries_overflowing_drop_frame_fields() {
+fn migration_timecode_preserves_nominal_overflow_and_valid_drop_labels() {
     let mut s = Session::default();
-    s.execute("comp.new", json!({"name": "DF", "width": 64, "height": 64, "frameRate": 29.97, "duration": 600})).unwrap();
-    let mut frame = |tc: &str| s.execute("time.set", json!({"timecode": tc})).unwrap()["frame"].as_i64().unwrap();
-    assert_eq!(frame("0;01;30;00"), 2698);
-    assert_eq!(frame("0;00;90;00"), 2698, "90 s carries to 0;01;30;00");
-    assert_eq!(frame("0;00;59;45"), 1813, "45 frames carry to 0;01;00;15");
-    assert_eq!(frame("0:00:90:00"), 2700, "colon fields stay non-drop");
+    s.execute("comp.new", json!({"frameRate": 29.97, "duration": 600})).unwrap();
+    let rate = s.active_comp().unwrap().frame_rate;
+    for (tc, frame) in [("0;01;30;00", 2698), ("0;00;90;00", 2700), ("0;00;59;45", 1815), ("0:00:90:00", 2700), ("9000", 2700)] {
+        assert_eq!(s.execute("time.set", json!({"timecode": tc})).unwrap()["frame"], frame, "{tc}");
+        s.execute("comp.settings", json!({"startTimecode": tc})).unwrap();
+        assert_eq!(s.active_comp().unwrap().display_start, rate.tick_of(frame), "{tc}");
+        s.execute("comp.settings", json!({"startTime": 0})).unwrap();
+    }
+    // The settings fields use drop-frame for valid labels even without a semicolon.
+    for tc in ["0:01:30:00", "13000"] {
+        assert_eq!(crate::cmd::time::composition_timecode(tc, rate).unwrap(), rate.tick_of(2698));
+    }
+}
+
+#[test]
+fn migration_timecode_rejects_oversize_before_editing() {
+    let (mut s, _) = setup();
+    s.execute("time.set", json!({"frame": 10})).unwrap();
+    let before = s.time();
+    for tc in ["99999999999999:00:00:00", "-99999999999999:00:00:00", "+9223372036854775807"] {
+        assert!(s.execute("time.set", json!({"timecode":tc})).is_err());
+        assert_eq!(s.time(), before);
+        for cmd in ["comp.settings", "comp.new"] {
+            assert!(s.execute(cmd, json!({"startTimecode":tc, "width":64, "name":"bad"})).is_err());
+            let c = s.active_comp().unwrap();
+            assert_eq!(c.width, 400);
+            assert_eq!(c.display_start, effectcraft_time::Tick::ZERO);
+        }
+    }
+}
+
+#[test]
+fn migration_tiny_render_rate_stays_positive() {
+    let (mut s, _) = setup();
+    s.execute("renderQueue.add", json!({"frameRate":0.0001})).unwrap();
+    assert_eq!(s.project.render_queue[0].settings.frame_rate, Some(effectcraft_time::FrameRate::new(1, 1000)));
 }
 
 /// Frames display style: typed digits are a frame count, so 00100 is frame 100, not 1 s (#530).
@@ -1742,7 +1769,7 @@ fn convert_expression_to_keyframes_refuses_a_layer_of_millions_of_frames() {
 fn convert_expression_to_keyframes_refuses_a_frame_rate_that_is_not_positive() {
     let (mut s, l) = setup();
     s.execute("prop.setExpression", json!({"layer": l, "path": "transform/rotation", "expression": "value"})).unwrap();
-    // A denominator of 0 makes a frame duration of 0: the sampling loop never advanced.
+    // Reject invalid rates before sampling, even though craft-time supplies a fallback duration.
     let cid = s.active_comp_id().unwrap();
     let num = {
         let rate = &mut std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().frame_rate;

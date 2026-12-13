@@ -286,3 +286,21 @@ fn edits_do_no_disk_cache_file_work() {
     assert_eq!(dc.file_checks(), 0, "no file looked at for the disk cache");
     let _ = std::fs::remove_dir_all(&cache);
 }
+
+#[test]
+fn migration_tiny_sequence_rate_survives_interpret_save_and_reopen() {
+    let dir = folder(&RUN);
+    let mut s = session();
+    let item = s.execute("file.import", json!({"paths":[at(&dir, "shot_0001.png")], "sequence":true, "frameRate":0.0001})).unwrap()["items"][0].clone();
+    let rate = FrameRate::new(1, 1000);
+    assert_eq!(footage(&s, &item).1.frame_rate, rate);
+    s.execute("file.interpretFootage", json!({"items":[item],"frameRate":24})).unwrap();
+    s.execute("file.interpretFootage", json!({"items":[item],"frameRate":0.0001})).unwrap();
+    assert_eq!(footage(&s, &item).1.frame_rate, rate);
+    let path = at(&dir, "sequence.ecproj");
+    s.execute("file.save", json!({"path":path})).unwrap();
+    let mut reopened = session();
+    reopened.execute("file.open", json!({"path":path})).unwrap();
+    assert_eq!(footage(&reopened, &item).1.frame_rate, rate);
+    std::fs::remove_dir_all(dir).unwrap();
+}

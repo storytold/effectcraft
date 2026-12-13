@@ -139,7 +139,7 @@ pub fn parse_camera(text: &str, rate: effectcraft_time::FrameRate, comp_w: f64) 
     let t = text.trim_start();
     if t.starts_with('{') || t.starts_with('[') {
         let v: Value = serde_json::from_str(t).map_err(|e| format!("camera JSON: {e}"))?;
-        let rate = v.get("frameRate").and_then(Value::as_f64).map(effectcraft_time::FrameRate::from_f64).unwrap_or(rate);
+        let rate = v.get("frameRate").and_then(Value::as_f64).map(effectcraft_project::limits::decimal_rate).unwrap_or(rate);
         let frames = v.get("frames").or(Some(&v)).and_then(Value::as_array).ok_or("camera JSON: expected `frames`")?;
         let v3 = |x: Option<&Value>| -> Option<[f64; 3]> {
             let a = x?.as_array()?;

@@ -230,3 +230,26 @@ fn a_previewing_dialog_can_be_dragged_by_its_title() {
     assert_eq!(solid_size(&h, l), [200, 150]);
     assert_eq!(center(&h, "dialog.solid.ok"), moved, "it stays where it was put");
 }
+
+#[test]
+fn migration_composition_fields_preserve_frames_and_refuse_oversize() {
+    let mut h = harness(|s| {
+        s.execute("comp.settings", json!({"frameRate":29.97})).unwrap();
+    });
+    open(&mut h, "comp.settings", json!({}));
+    for (field, text, next) in [
+        ("dialog.comp.startTimecode", "0:00:90:00", "dialog.comp.duration"),
+        ("dialog.comp.duration", "9000", "dialog.comp.startTimecode"),
+        ("dialog.comp.startTimecode", "99999999999999:00:00:00", "dialog.comp.duration"),
+    ] {
+        click(&mut h, field);
+        h.input_mut().events.push(Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND });
+        h.input_mut().events.push(Event::Text(text.into()));
+        h.run_steps(2);
+        click(&mut h, next);
+    }
+    click(&mut h, "dialog.comp.ok");
+    let c = h.state().session.active_comp().unwrap();
+    assert_eq!(c.display_start, c.frame_rate.tick_of(2700));
+    assert_eq!(c.duration, c.frame_rate.tick_of(2700));
+}

@@ -6,7 +6,7 @@ use crate::i18n::{tr, tr_args};
 use crate::icons::Icon;
 use effectcraft_engine::prefs::CompPreset;
 use effectcraft_engine::project::Resolution;
-use effectcraft_engine::time::{FrameRate, format_timecode_frames, parse_timecode_relative};
+use effectcraft_engine::time::{FrameRate, format_timecode_frames};
 use egui::{Color32, vec2};
 use serde_json::json;
 
@@ -171,8 +171,8 @@ fn timecode_field(ui: &mut egui::Ui, buf: &mut Option<String>, secs: &mut f64, r
         *buf = Some(text.clone());
     }
     if r.lost_focus() {
-        if let Ok(f) = parse_timecode_relative(&text, rate, df, 0) {
-            *secs = rate.tick_of(f.max(min_frames)).seconds();
+        if let Ok(t) = effectcraft_engine::cmd::time::composition_timecode(&text, rate) {
+            *secs = t.max(rate.tick_of(min_frames)).seconds();
         }
         *buf = None;
     }
