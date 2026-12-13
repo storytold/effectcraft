@@ -1342,6 +1342,7 @@ mod tests {
             version: String::new(),
             author: String::new(),
             description: String::new(),
+            imports: Vec::new(),
             params: Vec::new(),
         };
         let param = |index| PluginParam {

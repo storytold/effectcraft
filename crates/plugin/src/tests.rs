@@ -199,7 +199,7 @@ fn abi_violations_fail_to_load_with_reasons() {
     let m = edit(&base, "(param $scale f64) (result i32)", "(param $scale f32) (result i32)");
     assert!(load_err(load_wasm(m.as_bytes(), "x.wat")).contains("ec_render"));
     // WebAssembly ABIs other than 1 and 2.
-    for v in ["0", "-1", "2147483647"] {
+    for v in ["0", "-1", "3", "2147483647"] {
         let m = edit(
             &base,
             "(func (export \"ec_api_version\") (result i32) i32.const 1)",
@@ -412,6 +412,7 @@ fn neighbour_image(red: f32) -> effectcraft_effects::plugin::PluginImage {
     effectcraft_effects::plugin::PluginImage { width: 2, height: 1, pixels: vec![[red, 0.0, 0.0, 1.0]; 2], origin: [0.0; 2], scale: 1.0 }
 }
 
+/// A host with frames at two layer times.
 struct Host {
     time: f64,
     fps: f64,
@@ -457,6 +458,7 @@ fn abi_v2_receives_neighbour_frames_and_times() {
     let p = effectcraft_effects::plugin::plugin("org.test.neighbours").unwrap();
     assert!(effectcraft_effects::plugin::reads_other_times("org.test.neighbours"));
     assert!(effectcraft_effects::is_time_dependent("org.test.neighbours"));
+    // The module has no parameters, so the flattened vector is empty.
     let params = effectcraft_effects::plugin::PluginParams { manifest: p.manifest(), flat: &[], texts: &[] };
     let mut px = vec![[0.0f32; 4]; 2];
     let host = Host { time: 0.5, fps: 4.0, prev: Some((0.25, neighbour_image(0.1))), next: Some((0.75, neighbour_image(0.6))) };
@@ -483,4 +485,112 @@ fn abi_v2_without_a_host_gets_zeroed_neighbours() {
     assert!(!effectcraft_effects::plugin::reads_other_times("org.test.neighbours.v1"));
     assert!(!effectcraft_effects::is_time_dependent("org.test.neighbours.v1"));
     assert!(gain.id.starts_with("org.test."));
+}
+
+/// An ABI 2 module that imports `ec.param_at`, reads its own `speed` parameter at layer time
+/// 2.5 and writes the value into red. Its manifest declares the import.
+fn param_at_module(id: &str) -> String {
+    let manifest = format!(
+        r#"{{"api":2,"id":"{id}","name":"ParamAt {id}","category":"Test Plug-ins","version":"1","imports":["param_at"],"params":[]}}"#
+    );
+    param_at_module_with(&manifest)
+}
+
+/// The same module with a caller-supplied manifest (so a test can omit or change `imports`).
+fn param_at_module_with(manifest: &str) -> String {
+    let len = manifest.len();
+    let escaped = manifest.replace('\\', "\\\\").replace('"', "\\\"");
+    format!(
+        r#"(module
+  (import "ec" "param_at" (func $param_at (param i32 i32 f64) (result f64)))
+  (memory (export "memory") 2)
+  (data (i32.const 16) "{escaped}")
+  (data (i32.const 512) "speed")
+  (func (export "ec_api_version") (result i32) i32.const 2)
+  (func (export "ec_manifest_ptr") (result i32) i32.const 16)
+  (func (export "ec_manifest_len") (result i32) i32.const {len})
+  (func (export "ec_alloc") (param i32) (result i32) i32.const 1024)
+  (func (export "ec_render2")
+    (param $px i32) (param $w i32) (param $h i32) (param $params i32) (param $np i32)
+    (param $t f64) (param $scale f64)
+    (param $prev i32) (param $prev_t f64) (param $next i32) (param $next_t f64) (param $flags i32)
+    (result i32)
+    local.get $px
+    i32.const 512
+    i32.const 5
+    f64.const 2.5
+    call $param_at
+    f32.demote_f64
+    f32.store
+    i32.const 0))"#
+    )
+}
+
+/// A host that answers `param_at` for `speed`: 10 × the requested layer time.
+struct ParamAtHost;
+
+impl effectcraft_effects::plugin::PluginHost for ParamAtHost {
+    fn input_at(&self, _layer_time: f64) -> Option<effectcraft_effects::plugin::PluginImage> {
+        None
+    }
+
+    fn layer_input(&self, _param_id: &str, _layer_time: f64) -> Option<effectcraft_effects::plugin::PluginImage> {
+        None
+    }
+
+    fn params_at(&self, _layer_time: f64) -> Option<(Vec<f64>, Vec<String>)> {
+        None
+    }
+
+    fn param_at(&self, id: &str, layer_time: f64) -> Option<f64> {
+        (id == "speed").then_some(layer_time * 10.0)
+    }
+
+    fn frame_rate(&self) -> f64 {
+        4.0
+    }
+
+    fn time(&self) -> f64 {
+        0.5
+    }
+}
+
+#[test]
+fn abi_v2_param_at_reads_own_parameters_at_another_time() {
+    load_wasm(param_at_module("org.test.paramat").as_bytes(), "paramat.wat").unwrap();
+    let p = effectcraft_effects::plugin::plugin("org.test.paramat").unwrap();
+    let params = effectcraft_effects::plugin::PluginParams { manifest: p.manifest(), flat: &[], texts: &[] };
+    let mut px = vec![[0.0f32; 4]; 2];
+    let host = ParamAtHost;
+    let mut frame = effectcraft_effects::plugin::PluginFrame { width: 2, height: 1, pixels: &mut px, scale: 1.0, origin: [0.0; 2], layer_size: [2.0, 1.0] };
+    p.render_v2(&mut frame, &params, 0.5, &host).unwrap();
+    assert!((px[0][0] - 25.0).abs() < 1e-6, "param_at(speed, 2.5) = 25: {px:?}");
+}
+
+#[test]
+fn param_at_must_be_declared() {
+    let undeclared = param_at_module_with(
+        r#"{"api":2,"id":"org.test.paramat.undeclared","name":"ParamAt","category":"Test Plug-ins","version":"1","params":[]}"#,
+    );
+    assert!(load_err(load_wasm(undeclared.as_bytes(), "paramat-undeclared.wat")).contains("does not list it"));
+}
+
+#[test]
+fn param_at_needs_abi_2_and_refuses_unknown_imports() {
+    // The manifest declares it but the module does not import it.
+    let unimported = module_with(
+        r#"{"api":2,"id":"org.test.paramat.unimported","name":"ParamAt","category":"Test Plug-ins","version":"1","imports":["param_at"],"params":[]}"#,
+        "",
+    );
+    assert!(load_err(load_wasm(unimported.as_bytes(), "unimported.wat")).contains("does not import"));
+    // The import is not free: param_at is an ABI 2 feature.
+    let v1 = param_at_module("org.test.paramat.v1")
+        .replace("(func (export \"ec_api_version\") (result i32) i32.const 2)", "(func (export \"ec_api_version\") (result i32) i32.const 1)");
+    assert!(load_err(load_wasm(v1.as_bytes(), "v1.wat")).contains("needs WebAssembly ABI 2"));
+    // Unknown imports are still refused, and the manifest cannot smuggle one in.
+    let unknown = param_at_module("org.test.paramat.unknown").replace("(import \"ec\" \"param_at\"", "(import \"env\" \"now\"");
+    assert!(load_err(load_wasm(unknown.as_bytes(), "unknown.wat")).contains("import"));
+    let bad_manifest =
+        module_with(r#"{"api":2,"id":"org.test.paramat.bad","name":"Bad","category":"Test Plug-ins","version":"1","imports":["now"],"params":[]}"#, "");
+    assert!(load_err(load_wasm(bad_manifest.as_bytes(), "bad.wat")).contains("unknown import"));
 }
