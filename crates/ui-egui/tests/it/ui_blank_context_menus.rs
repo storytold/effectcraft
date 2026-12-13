@@ -108,6 +108,37 @@ fn remove_guide_follows_the_clicked_guide_when_the_list_changes() {
     assert_eq!(left, vec![500.0], "the clicked guide at 320 is removed, not the one that took its old index");
 }
 
+/// A right-click nearer one guide than another removes the nearer one, not the first in the list.
+#[test]
+fn remove_guide_picks_the_nearest_guide() {
+    let mut h = harness();
+    h.state_mut().session.execute("view.guideGrid", json!({"columns": 2, "rows": 2})).unwrap();
+    h.run_steps(3);
+    let comp = rect(&h, "viewer.comp");
+    let at = |x: f32, y: f32| pos2(comp.min.x + comp.width() * x / 640.0, comp.min.y + comp.height() * y / 360.0);
+    // On the column at x=320, 3 px above the row at y=180: the column is nearer.
+    right_click(&mut h, at(320.0, 177.0));
+    assert!(h.state().auto.find("viewer.context.removeGuide").is_some());
+    h.get_by_label("Remove Guide").click();
+    h.run_steps(3);
+    let guides = h.state().session.active_comp().unwrap().guides.clone();
+    assert!(!guides.iter().any(|g| g.vertical && (g.position - 320.0).abs() < 1e-6), "the vertical guide under the pointer is removed");
+    assert!(guides.iter().any(|g| !g.vertical && (g.position - 180.0).abs() < 1e-6), "the nearby row guide stays");
+}
+
+/// With overlays hidden during playback, an invisible guide is not offered for removal.
+#[test]
+fn remove_guide_is_not_offered_while_overlays_are_hidden() {
+    let mut h = harness();
+    h.state_mut().session.execute("view.addGuide", json!({"position": 320})).unwrap();
+    h.state_mut().playback.playing = true;
+    h.state_mut().playback.overlays = false;
+    h.run_steps(1);
+    let comp = rect(&h, "viewer.comp");
+    right_click(&mut h, pos2(comp.min.x + comp.width() / 2.0, comp.center().y));
+    assert!(h.state().auto.find("viewer.context.removeGuide").is_none());
+}
+
 /// Right-clicking the composition in the viewer offers Composition Settings…, which opens on the
 /// comp the viewer shows.
 #[test]

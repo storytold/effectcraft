@@ -125,7 +125,9 @@ fn guide_grid(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let area_w = w - margin_left - margin_right;
     let area_h = h - margin_top - margin_bottom;
-    if area_w <= 0.0 || area_h <= 0.0 {
+    // Only a requested axis needs room; margins alone can meet or cross and still put their
+    // edge guides in the comp.
+    if (columns > 0 && area_w <= 0.0) || (rows > 0 && area_h <= 0.0) {
         return Err(bad("view.guideGrid", "the margins leave no room inside the composition"));
     }
     let mut lines: Vec<(bool, f64)> = Vec::new();

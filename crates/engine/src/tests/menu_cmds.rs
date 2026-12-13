@@ -989,6 +989,20 @@ fn guide_grid_clears_guides_and_refuses_a_layout_that_does_not_fit() {
 }
 
 #[test]
+fn guide_grid_checks_room_only_on_axes_that_have_columns_or_rows() {
+    let mut s = comp_640x360();
+    // Columns with crossed margins on the row axis: the columns do not use area_h.
+    s.execute("view.guideGrid", json!({"columns": 2, "marginTop": 200, "marginBottom": 200})).unwrap();
+    assert_eq!(s.active_comp().unwrap().guides.len(), 5, "3 column edges and 2 margin lines");
+    s.execute("view.clearGuides", json!({})).unwrap();
+    // Margins that meet still put their edge guide in the comp.
+    s.execute("view.guideGrid", json!({"marginLeft": 320, "marginRight": 320})).unwrap();
+    assert_eq!(s.active_comp().unwrap().guides.len(), 1);
+    // A requested axis with no room still refuses.
+    assert!(s.execute("view.guideGrid", json!({"columns": 2, "marginLeft": 400, "marginRight": 400})).is_err());
+}
+
+#[test]
 fn remaining_stubs_are_disabled_and_refuse_to_run() {
     let mut s = comp_640x360();
     for id in ["layer.autoTrace", "layer.sceneEditDetection", "layer.create", "track.motion"] {
