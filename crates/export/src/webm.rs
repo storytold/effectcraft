@@ -129,8 +129,10 @@ fn cluster(frames: &mut [Frame]) -> Vec<u8> {
                 // packet goes out as a BlockGroup: Block, then DiscardPadding (RFC 9559
                 // section 5.1.3.5.7).
                 Some(ns) => {
+                    // A Block's flags byte is reserved, so it stays 0x00 even for a key frame:
+                    // only a SimpleBlock carries the key-frame bit (RFC 9559 sections 10.1-10.2).
                     let mut g = vec![];
-                    el(&mut g, 0xA1, &block(f.track, rel, if f.key { 0x80 } else { 0x00 }, &f.data));
+                    el(&mut g, 0xA1, &block(f.track, rel, 0x00, &f.data));
                     el_sint(&mut g, 0x75A2, ns);
                     el(&mut body, 0xA0, &g);
                 }

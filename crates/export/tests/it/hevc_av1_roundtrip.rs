@@ -234,6 +234,78 @@ fn av1_webm_with_opus() {
     ffmpeg_check(&path, Some("libdav1d"), 0.08);
 }
 
+// Matroska element IDs the block checks walk (RFC 9559).
+const SEGMENT_ID: u32 = 0x1853_8067;
+const CLUSTER_ID: u32 = 0x1F43_B675;
+const BLOCK_GROUP_ID: u32 = 0xA0;
+const BLOCK_ID: u32 = 0xA1;
+const SIMPLE_BLOCK_ID: u32 = 0xA3;
+
+/// Length of an EBML variable-length integer whose first byte is `b`.
+fn vint_len(b: u8) -> usize {
+    assert_ne!(b, 0, "an EBML VINT does not start with 0x00");
+    b.leading_zeros() as usize + 1
+}
+
+/// The value bits of a VINT (marker bit stripped) and its length in bytes.
+fn read_vint(data: &[u8]) -> (u64, usize) {
+    let n = vint_len(data[0]);
+    let mask = if n == 8 { 0 } else { 0xFF >> n };
+    let mut v = (data[0] & mask) as u64;
+    for &b in &data[1..n] {
+        v = (v << 8) | b as u64;
+    }
+    (v, n)
+}
+
+/// The (ID, payload) of each element in a master element's body.
+fn ebml_children(body: &[u8]) -> Vec<(u32, &[u8])> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < body.len() {
+        let id_len = vint_len(body[i]);
+        let id = body[i..i + id_len].iter().fold(0u32, |v, &b| (v << 8) | b as u32);
+        let (size, size_len) = read_vint(&body[i + id_len..]);
+        let start = i + id_len + size_len;
+        let end = start + size as usize;
+        assert!(end <= body.len(), "element {id:#x} overruns its parent");
+        out.push((id, &body[start..end]));
+        i = end;
+    }
+    out
+}
+
+/// (TrackNumber, flags byte) from a Block or SimpleBlock payload.
+fn block_header(b: &[u8]) -> (u64, u8) {
+    let (track, n) = read_vint(b);
+    // After the track VINT come the 2-byte relative timestamp and the flags.
+    (track, b[n + 2])
+}
+
+/// (TrackNumber, flags) of every Block inside a BlockGroup, and of every SimpleBlock.
+fn block_flags(bytes: &[u8]) -> (Vec<(u64, u8)>, Vec<(u64, u8)>) {
+    let mut in_group = vec![];
+    let mut simple = vec![];
+    for (id, segment) in ebml_children(bytes) {
+        if id != SEGMENT_ID {
+            continue;
+        }
+        for (id, cluster) in ebml_children(segment) {
+            if id != CLUSTER_ID {
+                continue;
+            }
+            for (id, body) in ebml_children(cluster) {
+                match id {
+                    SIMPLE_BLOCK_ID => simple.push(block_header(body)),
+                    BLOCK_GROUP_ID => in_group.extend(ebml_children(body).into_iter().filter(|(id, _)| *id == BLOCK_ID).map(|(_, b)| block_header(b))),
+                    _ => {}
+                }
+            }
+        }
+    }
+    (in_group, simple)
+}
+
 /// The MKV entry (AV1 video + Opus audio) reopens through the Matroska demuxer as DocType
 /// `matroska`, with an AV1 video track and a stereo Opus audio track at 48 kHz whose decoded
 /// samples cover the exported project range.
@@ -261,6 +333,23 @@ fn mkv_av1_opus_roundtrip() {
     let info = mkv.tracks[a].audio.as_ref().expect("the audio track's Audio element");
     assert_eq!(info.sampling_frequency, 48_000.0);
     assert_eq!(info.channels, 2, "the output module is stereo");
+
+    // RFC 9559 §10.1-10.2: a Block's flags byte is reserved, so the Block carrying the final
+    // Opus packet inside its BlockGroup is 0x00 even though the packet is a key frame; only a
+    // SimpleBlock has the 0x80 key-frame bit.
+    let (blocks, simple) = block_flags(&bytes);
+    assert!(!blocks.is_empty(), "the padded final Opus packet is a Block in a BlockGroup");
+    for (track, flags) in &blocks {
+        assert_eq!(*flags, 0x00, "Block flags of track {track} are reserved, got {flags:#04x}");
+    }
+    let (vnum, anum) = (mkv.tracks[v].number, mkv.tracks[a].number);
+    for (track, flags) in &simple {
+        if *track == anum {
+            assert_eq!(*flags & 0x80, 0x80, "an Opus SimpleBlock keeps its key-frame bit");
+        }
+    }
+    let first_video = simple.iter().find(|(t, _)| *t == vnum).expect("video SimpleBlocks");
+    assert_eq!(first_video.1 & 0x80, 0x80, "the first AV1 frame is a key frame in a SimpleBlock");
 
     // Decode every Opus packet: with the pre-skip trimmed at the start (`CodecDelay`) and
     // the final packet's `DiscardPadding` trimmed at the end, the samples are exactly the
@@ -314,6 +403,15 @@ fn webm_low_bitrate_opus_modes() {
         } else {
             crate::ffmpeg_skip("ffmpeg not found: skipping the audio oracle");
         }
+        // The VP9 writer's final padded Opus packet is a BlockGroup: its Block's flags byte
+        // is reserved 0x00, while key-frame SimpleBlocks keep 0x80 (RFC 9559 §10.1-10.2).
+        let bytes = std::fs::read(&path).expect("read the WebM");
+        let (blocks, simple) = block_flags(&bytes);
+        assert!(!blocks.is_empty(), "{name}: the padded final Opus packet is a Block in a BlockGroup");
+        for (track, flags) in &blocks {
+            assert_eq!(*flags, 0x00, "{name}: Block flags of track {track} are reserved, got {flags:#04x}");
+        }
+        assert!(simple.iter().any(|(_, flags)| flags & 0x80 != 0), "{name}: key-frame SimpleBlocks keep 0x80");
     }
 }
 

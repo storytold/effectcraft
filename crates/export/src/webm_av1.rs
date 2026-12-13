@@ -34,14 +34,19 @@ fn cluster(blocks: &mut [Block]) -> Vec<u8> {
         let rel = (b.ms - base).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
         let mut p = vint(b.track);
         p.extend_from_slice(&rel.to_be_bytes());
-        p.push(if b.key { 0x80 } else { 0x00 });
-        p.extend_from_slice(&b.data);
         match b.discard_ns {
-            None => el(&mut body, 0xA3, &p),
+            None => {
+                p.push(if b.key { 0x80 } else { 0x00 });
+                p.extend_from_slice(&b.data);
+                el(&mut body, 0xA3, &p);
+            }
             // A SimpleBlock cannot carry DiscardPadding, so the padded final audio packet
             // goes out as a BlockGroup: Block, then DiscardPadding (RFC 9559 section
-            // 5.1.3.5.7).
+            // 5.1.3.5.7). A Block's flags byte is reserved, so it stays 0x00 even for a key
+            // frame: only a SimpleBlock carries the key-frame bit (sections 10.1-10.2).
             Some(ns) => {
+                p.push(0x00);
+                p.extend_from_slice(&b.data);
                 let mut g = vec![];
                 el(&mut g, 0xA1, &p);
                 el_sint(&mut g, 0x75A2, ns);
