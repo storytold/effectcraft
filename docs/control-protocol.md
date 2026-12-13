@@ -253,7 +253,8 @@ effect is selected in Effect Controls, no eyedropper armed; label: the Selection
 Viewer state that agents drive headless too: `view.snapping`, `view.snappingOptions
 {edgesExtended?, collapsedFeatures?, toggle?}` (the Tools bar's Snapping options,
 `header.snappingOptions`: After Effects' Snap Edges Extended and Snap to Features in Collapsed
-Compositions and Text Layers), `view.channel {channel, colorized?}`,
+Compositions and Text Layers). Layer snapping starts off. Hold Ctrl (Command on macOS) to snap
+while dragging, or turn on the Snapping checkbox to snap without a modifier. `view.channel {channel, colorized?}`,
 `view.exposure {stops | delta}`, `view.resetExposure`, `view.takeSnapshot`, `view.showSnapshot`,
 `view.fastPreviewMode {mode}` (one mode each, for shortcuts:
 `view.fastPreviews.off|adaptive|draft|fastDraft|wireframe`, and for the channels

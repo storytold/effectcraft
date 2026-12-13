@@ -6,6 +6,8 @@
 //! never travel over the pipe: they live in the **frame exchange file** named in
 //! [`Request::Hello`] and are addressed by [`ImageRef`]s (byte offset + size).
 
+use std::collections::BTreeMap;
+
 use effectcraft_effects::plugin::PluginManifest;
 use serde::{Deserialize, Serialize};
 
@@ -77,6 +79,9 @@ pub struct RenderRequest {
     /// Text / hidden parameter strings.
     #[serde(default)]
     pub texts: Vec<String>,
+    /// Stored keyframe times in layer seconds by declared parameter id. Static parameters are omitted.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub key_times: BTreeMap<String, Vec<f64>>,
     pub frame_rate: f64,
     /// The layer's source range in layer-time seconds, when it has one.
     #[serde(default)]

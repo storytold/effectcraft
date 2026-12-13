@@ -5,7 +5,7 @@
 
 fn fxt_straight(px: vec4<f32>) -> vec3<f32> {
     if (px.w > 1e-6) {
-        return px.xyz / px.w;
+        return unpremul_rgb(px.xyz, px.w);
     }
     return vec3<f32>(0.0);
 }
@@ -26,20 +26,14 @@ fn fxt_lv(i: u32, v: f32, clip_b: bool, clip_w: bool) -> f32 {
     if (data[o + 5u] != 0.0) {
         return v;
     }
-    var t = (v - data[o]) / max(data[o + 1u] - data[o], 1e-6);
-    if (clip_b) {
-        t = max(t, 0.0);
-    }
-    if (clip_w) {
-        t = min(t, 1.0);
-    }
-    // color2::LEVELS_IC_CURVE_LIMIT keeps the curve finite. WGSL leaves an overflowing pow
-    // indeterminate, so a curve past the bound saturates before pow: |t|^(1/g) > 1e30 once
-    // log2|t| / g > 99.66; between 1e30 and 2^99.7 the clamp gives the same 1e30.
-    // A branch, not select: select evaluates both sides, so pow would still run.
+    let input = levels_input(v, data[o], data[o + 1u], clip_b, clip_w);
+    let t = input.value;
+    // The CPU's infinite normalised input takes the Levels IC curve cap, even with high
+    // gamma. Keep the overflow flag instead of applying gamma to the finite stand-in.
+    // For finite inputs above the cap, branch before pow so WGSL never evaluates an overflow.
     let g = max(data[o + 2u], 0.01);
     var curve = sign(t) * 1e30;
-    if (!(abs(t) > 1.0 && log2(abs(t)) / g > 99.7)) {
+    if (!input.beyond_f32 && !(abs(t) > 1.0 && log2(abs(t)) / g > 99.7)) {
         curve = clamp(levels_gamma(t, g), -1e30, 1e30);
     }
     return data[o + 3u] + (data[o + 4u] - data[o + 3u]) * curve;
@@ -541,7 +535,10 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             var r = c;
             if (!straight_skip) {
                 for (var i = 0u; i < 3u; i++) {
-                    r[i] = fxt_level(0u, c[i]);
+                    // Levels saturates its own infinite inputs after clipping and gamma.
+                    // Keep that case distinct from a finite colour that needed scaled division.
+                    let v = select(c[i], px[i], a > 1e-6 && levels_is_inf(px[i]));
+                    r[i] = fxt_level(0u, v);
                 }
             }
             // The master pass writes premultiplied values; the channel pass reads them back.

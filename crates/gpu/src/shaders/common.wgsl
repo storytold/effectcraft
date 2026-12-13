@@ -248,58 +248,14 @@ fn powz(x: f32, y: f32) -> f32 {
 // indeterminate, so these rescale with frexp/ldexp. A curve near 2^128, or a normalised input
 // beyond f32 at a gamma other than 1, goes through log2/exp2 (about 1e-5 relative). They also
 // differ on a NaN pixel: see `levels_level`.
-const F32_MAX: f32 = 0x1.fffffep+127f;
 const LEVELS_DIRECT_LOG2: f32 = 127.9997;
 const LEVELS_OVERFLOW_LOG2: f32 = 129.0;
-
-struct LevelsValue {
-    value: f32,
-    beyond_f32: bool,
-}
 
 fn levels_gamma(t: f32, g: f32) -> f32 {
     if (t >= 0.0) {
         return powz(t, 1.0 / g);
     }
     return -powz(-t, 1.0 / g);
-}
-
-// ±inf, by its bits: WGSL lets an implementation assume a float operand is finite.
-fn levels_is_inf(x: f32) -> bool {
-    return (bitcast<u32>(x) & 0x7fffffffu) == 0x7f800000u;
-}
-
-fn levels_scaled(mantissa: f32, exponent: i32) -> LevelsValue {
-    let m = frexp(mantissa);
-    let e = m.exp + exponent;
-    if (e > 128) {
-        return LevelsValue(sign(mantissa) * F32_MAX, true);
-    }
-    return LevelsValue(ldexp(m.fract, e), false);
-}
-
-// Below this magnitude an operand leaves room for any quotient or product with another such
-// operand (exponents within ±63), so ordinary pixels skip the frexp split. A NaN takes the direct
-// path too, so it stays NaN.
-const LEVELS_DIRECT_OPERAND: f32 = 0x1p+63f;
-
-fn levels_quotient(x: f32, d: f32) -> LevelsValue {
-    if (!(abs(x) >= LEVELS_DIRECT_OPERAND) && abs(d) >= 1.0 / LEVELS_DIRECT_OPERAND) {
-        return LevelsValue(x / d, false);
-    }
-    // frexp is undefined for an infinity. An infinite quotient saturates, as on the CPU.
-    if (levels_is_inf(x)) {
-        return LevelsValue(sign(x) * sign(d) * F32_MAX, true);
-    }
-    if (levels_is_inf(d)) {
-        return LevelsValue(0.0, false);
-    }
-    let a = frexp(x);
-    let b = frexp(d);
-    if (a.exp - b.exp <= 126) {
-        return LevelsValue(x / d, false);
-    }
-    return levels_scaled(a.fract / b.fract, a.exp - b.exp);
 }
 
 fn levels_product(x: f32, y: f32) -> LevelsValue {
@@ -615,6 +571,9 @@ fn blend_pixel(mode: u32, dst: vec4<f32>, src: vec4<f32>, noise: f32) -> vec4<f3
             if (sa <= 0.0 || noise >= sa) {
                 return dst;
             }
+            if (sa < 0x1p-126f || unpremul_needs_scaling(src.xyz, sa)) {
+                return vec4<f32>(unpremul_rgb(src.xyz, sa), 1.0);
+            }
             let inv = 1.0 / sa;
             return vec4<f32>(src.xyz * inv, 1.0);
         }
@@ -632,8 +591,8 @@ fn blend_pixel(mode: u32, dst: vec4<f32>, src: vec4<f32>, noise: f32) -> vec4<f3
     if (da <= 0.0) {
         return src;
     }
-    var cs = src.xyz / sa;
-    var cb = dst.xyz / da;
+    var cs = unpremul_rgb(src.xyz, sa);
+    var cb = unpremul_rgb(dst.xyz, da);
     if (!supports_hdr(mode)) {
         cs = clamp(cs, vec3<f32>(0.0), vec3<f32>(1.0));
         cb = clamp(cb, vec3<f32>(0.0), vec3<f32>(1.0));
