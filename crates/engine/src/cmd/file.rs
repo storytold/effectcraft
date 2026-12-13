@@ -861,6 +861,8 @@ fn ocio_config_setting(
                 }
                 notes.push(note(format!("Can't read the OCIO config ({e}); using the built-in ACES config instead."), from_env));
             }
+            // Fails closed: the session's file service refused a file the config needs.
+            Resolved::Denied(e) => return Err(bad(cmd, format!("can't use this OCIO config: {e}"))),
             Resolved::Refused(e) => {
                 if switched {
                     return Err(bad(cmd, format!("can't use this OCIO config: {e}")));

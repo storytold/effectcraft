@@ -47,7 +47,7 @@ use std::sync::Arc;
 
 use crate::file_cache::{self, Registered};
 
-use super::ocio::{ACES_CG, ACES2065_1, Cdl, D65, FileXform, P3, REC709, REC2020, Space, Tf, load_file, matrix, sp};
+use super::ocio::{ACES_CG, ACES2065_1, Cdl, D65, FileXform, P3, REC709, REC2020, Space, Tf, load_file, matrix, parse_file, sp};
 
 /// Deepest YAML nesting read (configs use about ten levels).
 pub const MAX_YAML_DEPTH: usize = 64;
@@ -686,7 +686,7 @@ pub fn builtin(style: &str) -> Option<Xf> {
 }
 
 impl Xf {
-    fn from_yaml(y: &Yaml, dir: &Path, search: &[String]) -> Xf {
+    fn from_yaml(y: &Yaml, dir: &Path, search: &[String], files: &Files) -> Xf {
         let tag = y.tag().unwrap_or("");
         let body = match y {
             Yaml::Tagged(_, b) => b.as_ref(),
@@ -721,7 +721,7 @@ impl Xf {
                     _ => 1,
                 };
                 let ccc = body.get("cccid").or_else(|| body.get("ccc_id")).and_then(Yaml::str).unwrap_or("").to_string();
-                let xf = resolve(&src, dir, search).and_then(|p| load_file(&p.to_string_lossy()));
+                let xf = files.load(&src, dir, search);
                 Xf::File { src, xf, interp, ccc }
             }
             "ExponentTransform" => Xf::Exponent(vec3_of(body.get("value"), 1.0)),
@@ -790,7 +790,9 @@ impl Xf {
                 looks_bypass: body.flag("looks_bypass", false),
                 data_bypass: body.flag("data_bypass", true),
             })),
-            "GroupTransform" => Xf::Group(body.get("children").map(|c| c.seq().iter().map(|t| Xf::from_yaml(t, dir, search)).collect()).unwrap_or_default()),
+            "GroupTransform" => {
+                Xf::Group(body.get("children").map(|c| c.seq().iter().map(|t| Xf::from_yaml(t, dir, search, files)).collect()).unwrap_or_default())
+            }
             other => Xf::Unsupported(other.to_string()),
         };
         if inverse { Xf::Inverse(Box::new(xf)) } else { xf }
@@ -878,11 +880,21 @@ impl Xf {
     }
 }
 
+/// Where a FileTransform source may be, in the order it is looked for: an absolute path is
+/// itself; a relative one is on the search path, then in the config's folder `dir`.
+fn candidates(src: &str, dir: &Path, search: &[String]) -> Vec<PathBuf> {
+    if src.trim().is_empty() {
+        return vec![];
+    }
+    let p = Path::new(src);
+    if p.is_absolute() {
+        return vec![p.to_path_buf()];
+    }
+    search.iter().map(|s| dir.join(s).join(src)).chain([dir.join(src)]).collect()
+}
+
 /// Find a FileTransform source on the search path (relative to the config's folder).
 fn resolve(src: &str, dir: &Path, search: &[String]) -> Option<PathBuf> {
-    if src.trim().is_empty() {
-        return None;
-    }
     // (a candidate not there is noted: the config is read again once it appears)
     let found = |c: PathBuf| {
         let there = c.exists();
@@ -891,13 +903,47 @@ fn resolve(src: &str, dir: &Path, search: &[String]) -> Option<PathBuf> {
         }
         there.then_some(c)
     };
-    let p = Path::new(src);
-    if p.is_absolute() {
-        return found(p.to_path_buf());
+    candidates(src, dir, search).into_iter().find_map(found)
+}
+
+/// A caller's lookup of a file a config's `FileTransform` names ([`Config::parse_with`]): its
+/// bytes, `None` when it isn't there, or why it may not be read.
+pub type FileLookup<'a> = &'a dyn Fn(&Path) -> Result<Option<Vec<u8>>, String>;
+
+/// How a config's `FileTransform`s find and read their files: from the filesystem through the
+/// shared caches ([`load_file`]), or only through a caller's [`FileLookup`].
+struct Files<'a> {
+    lookup: Option<FileLookup<'a>>,
+    /// The first refusal of `lookup`: the parse fails with it, and nothing more is looked up.
+    refused: std::cell::RefCell<Option<String>>,
+}
+
+impl Files<'_> {
+    /// The transform in the file `src` names, found as [`resolve`] finds it.
+    fn load(&self, src: &str, dir: &Path, search: &[String]) -> Option<Arc<FileXform>> {
+        let Some(lookup) = self.lookup else {
+            return resolve(src, dir, search).and_then(|p| load_file(&p.to_string_lossy()));
+        };
+        if self.refused.borrow().is_some() {
+            return None;
+        }
+        for c in candidates(src, dir, search) {
+            match lookup(&c) {
+                Ok(None) => {}
+                // The first file there is the one read, as from the filesystem (a file that isn't
+                // text or a transform gives none).
+                Ok(Some(bytes)) => {
+                    let ext = c.extension().and_then(std::ffi::OsStr::to_str).unwrap_or("");
+                    return String::from_utf8(bytes).ok().and_then(|t| parse_file(&t, ext)).map(Arc::new);
+                }
+                Err(e) => {
+                    *self.refused.borrow_mut() = Some(e);
+                    return None;
+                }
+            }
+        }
+        None
     }
-    let mut dirs: Vec<PathBuf> = search.iter().map(|s| dir.join(s)).collect();
-    dirs.push(dir.to_path_buf());
-    dirs.into_iter().map(|d| d.join(src)).find_map(found)
 }
 
 /// A config's `search_path` (a `:`-separated string or a list).
@@ -1018,6 +1064,22 @@ pub struct Config {
 impl Config {
     /// Parse config text; FileTransform sources resolve against `dir`.
     pub fn parse(text: &str, dir: &Path) -> Result<Config, String> {
+        Self::parse_files(text, dir, &Files { lookup: None, refused: Default::default() })
+    }
+
+    /// [`Config::parse`], with every file its `FileTransform`s name found and read by `lookup`
+    /// only, never from the filesystem directly or from a cache (a session whose reads go
+    /// through its file service). A file `lookup` refuses fails the parse with its reason.
+    pub fn parse_with(text: &str, dir: &Path, lookup: FileLookup) -> Result<Config, String> {
+        let files = Files { lookup: Some(lookup), refused: Default::default() };
+        let cfg = Self::parse_files(text, dir, &files)?;
+        match files.refused.into_inner() {
+            Some(e) => Err(e),
+            None => Ok(cfg),
+        }
+    }
+
+    fn parse_files(text: &str, dir: &Path, files: &Files) -> Result<Config, String> {
         let y = parse_yaml(text);
         if !matches!(y, Yaml::Map(_)) {
             return Err("not an OCIO config (expected a YAML mapping)".into());
@@ -1029,7 +1091,7 @@ impl Config {
         };
         // The first of `keys` an entry has, as a transform.
         let xf = |entry: &Yaml, keys: &[&str]| {
-            keys.iter().find_map(|k| entry.get(k)).filter(|v| !matches!(v, Yaml::Null)).map(|v| Xf::from_yaml(v, dir, &search_path))
+            keys.iter().find_map(|k| entry.get(k)).filter(|v| !matches!(v, Yaml::Null)).map(|v| Xf::from_yaml(v, dir, &search_path, files))
         };
         let mut spaces = vec![];
         for (list, display) in [("colorspaces", false), ("display_colorspaces", true)] {

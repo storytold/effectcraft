@@ -524,7 +524,10 @@ file services can see it: an agent confined to its automation roots (`--automati
 gets the built-in config for a config elsewhere, and while confined `ocioConfig` must be an
 absolute path inside the roots. A confined session also checks every file the config's FileTransforms
 could open (each search-path candidate of every FileTransform however deeply nested, before any is touched; a `..` in one counts as outside; the config text checked is the text loaded)
-and doesn't load a config that reaches outside the roots, saying which file. (The OCIO effects'
+and doesn't load a config that reaches outside the roots, saying which file. It finds and reads those
+files through its file services only, never from the filesystem directly; when the services refuse
+one, choosing or keeping that config in Project Settings is an error and the settings stay as they
+were. (The OCIO effects'
 own config and LUT parameters are not covered by this.) The active
 config is, in order: the `OCIO` environment variable (read once by the host into
 `Session::ocio_env`), the project's config, the built-in one. The variable overrides the project's

@@ -364,14 +364,79 @@ fn a_confined_session_does_not_load_a_config_whose_luts_are_outside_its_folders(
     s.execute("comp.new", json!({"width": 8, "height": 8, "duration": 1})).unwrap();
     let r = s.execute("file.projectSettings", json!({"ocioConfig": inside_cfg.to_string_lossy()})).unwrap();
     assert_eq!(r["ocio"]["loaded"], true, "LUTs inside the folders load: {r}");
-    let r = s.execute("file.projectSettings", json!({"ocioConfig": outside_cfg.to_string_lossy()})).unwrap();
-    assert_eq!(r["ocio"]["loaded"], false, "{r}");
-    assert!(r["ocio"]["error"].as_str().is_some_and(|e| e.contains("FileTransform")), "{r}");
+    // Refused: an error, and the settings stay as they were.
+    let before = s.project.settings.clone();
+    let e = s.execute("file.projectSettings", json!({"ocioConfig": outside_cfg.to_string_lossy()})).unwrap_err().to_string();
+    assert!(e.contains("FileTransform"), "{e}");
+    assert_eq!(s.project.settings, before);
     // Unconfined sessions load it as before.
     let mut u = session();
     let r = u.execute("file.projectSettings", json!({"ocioConfig": outside_cfg.to_string_lossy()})).unwrap();
     assert_eq!(r["ocio"]["loaded"], true, "{r}");
     let _ = std::fs::remove_dir_all(d);
+}
+
+/// A confined session's file service, in memory: every file it holds is inside its folder, and
+/// it refuses to read the ones in `denied`.
+struct Served {
+    root: PathBuf,
+    files: std::collections::HashMap<String, Vec<u8>>,
+    denied: Vec<String>,
+    reads: std::sync::Mutex<Vec<String>>,
+}
+impl crate::Services for Served {
+    fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        if self.denied.iter().any(|d| d == path) {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"));
+        }
+        self.reads.lock().unwrap().push(path.to_string());
+        self.files.get(path).cloned().ok_or_else(|| std::io::ErrorKind::NotFound.into())
+    }
+    fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    }
+    fn stamp(&self, path: &str) -> Option<(u64, u128)> {
+        self.files.get(path).map(|f| (f.len() as u64, 0))
+    }
+    fn read_restricted(&self) -> bool {
+        true
+    }
+    fn may_read(&self, path: &str) -> bool {
+        Path::new(path).starts_with(&self.root)
+    }
+}
+
+/// A confined session finds and reads a config's LUTs through its file service: a permitted LUT
+/// loads from it, and one it denies makes choosing the config an error that changes nothing.
+#[test]
+fn a_confined_session_reads_config_luts_through_its_file_service() {
+    let root = PathBuf::from(if cfg!(windows) { r"C:\ec-served" } else { "/ec-served" });
+    let at = |name: &str| root.join(name).to_string_lossy().into_owned();
+    let with_lut = |src: &str| {
+        format!(
+            "{}  - !<Look>\n    name: Graded\n    process_space: Studio Working\n    transform: !<FileTransform> {{src: {src}}}\n",
+            config_text(ColorSpace::AcesCg, true)
+        )
+    };
+    let lut = b"Version 1\nFrom 0.0 1.0\nLength 2\nComponents 1\n{\n0.0\n1.0\n}\n".to_vec();
+    let files = [
+        (at("permitted.ocio"), with_lut("permitted.spi1d").into_bytes()),
+        (at("permitted.spi1d"), lut.clone()),
+        (at("denied.ocio"), with_lut("denied.spi1d").into_bytes()),
+        (at("denied.spi1d"), lut),
+    ];
+    let served =
+        std::sync::Arc::new(Served { root: root.clone(), files: files.into_iter().collect(), denied: vec![at("denied.spi1d")], reads: Default::default() });
+    let mut s = Session { services: served.clone(), ..Default::default() };
+    s.execute("comp.new", json!({"width": 8, "height": 8, "duration": 1})).unwrap();
+    let r = s.execute("file.projectSettings", json!({"ocioConfig": at("permitted.ocio")})).unwrap();
+    assert_eq!(r["ocio"]["loaded"], true, "{r}");
+    assert_eq!(r["ocio"]["unsupportedTransforms"], json!([]), "the LUT was found and read: {r}");
+    assert!(served.reads.lock().unwrap().contains(&at("permitted.spi1d")), "read through the service");
+    let before = s.project.settings.clone();
+    let e = s.execute("file.projectSettings", json!({"ocioConfig": at("denied.ocio"), "bitDepth": 16})).unwrap_err().to_string();
+    assert!(e.contains("denied.spi1d"), "{e}");
+    assert_eq!(s.project.settings, before, "nothing is committed");
 }
 
 #[test]

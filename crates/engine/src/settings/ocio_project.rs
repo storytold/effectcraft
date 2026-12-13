@@ -153,16 +153,36 @@ pub enum Resolved {
     Unreadable(String),
     /// A config that can't give a working space.
     Refused(String),
+    /// A config the session's file service refused to read, or one of the files its
+    /// `FileTransform`s read: nothing is changed for it.
+    Denied(String),
     /// A config and the working space of its scene-linear space.
     Space(ColorSpace),
+}
+
+/// Why a config file isn't read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unread {
+    /// It can't be (missing, a path not followed): the built-in config stands in.
+    Unreadable(String),
+    /// The session's file service refused the config or a file its `FileTransform`s read.
+    Denied(String),
+}
+
+impl Unread {
+    fn into_text(self) -> String {
+        match self {
+            Unread::Unreadable(e) | Unread::Denied(e) => e,
+        }
+    }
 }
 
 /// Whether the session may read a config file, and why not: the file exists and the session's
 /// [`crate::Services`] may read it (an agent confined to its folders can't), and the path wasn't
 /// refused when the project was opened ([`resolve_stored`]).
-/// A session confined to some folders returns the config text it checked (`Some`), which is the
-/// text loaded, so the file can't be swapped between the check and the load.
-pub type Readable<'a> = &'a dyn Fn(&str) -> Result<Option<String>, String>;
+/// A session confined to some folders returns the config it loaded itself (`Some`): the config
+/// and every file its `FileTransform`s read are found and read through its file service only.
+pub type Readable<'a> = &'a dyn Fn(&str) -> Result<Option<Config>, Unread>;
 
 /// What the active config depends on besides the project: the `OCIO` environment variable, the
 /// studio default and which files can be read.
@@ -185,10 +205,10 @@ pub struct Notice {
 /// refused when the project opened (a URL, another system's path), else a relative path
 /// (resolved against the project's folder when it is chosen or opened, [`resolve_stored`], so
 /// one left over has no folder).
-fn gate(p: &str, readable: Readable) -> Result<Option<String>, String> {
+fn gate(p: &str, readable: Readable) -> Result<Option<Config>, Unread> {
     let checked = readable(p)?;
     if !std::path::Path::new(p).is_absolute() {
-        return Err(relative_reason(p));
+        return Err(Unread::Unreadable(relative_reason(p)));
     }
     Ok(checked)
 }
@@ -198,14 +218,11 @@ fn relative_reason(p: &str) -> String {
     format!("{p}: a relative path, and the project has no folder to take it from")
 }
 
-/// The config at `p`: from the text a confined session checked, else read (and cached) by
+/// The config at `p`: the one a confined session loaded, else read (and cached) by
 /// [`load_config`].
-fn load_checked(p: &str, checked: Option<String>) -> Result<std::sync::Arc<Config>, String> {
+fn load_checked(p: &str, checked: Option<Config>) -> Result<std::sync::Arc<Config>, String> {
     match checked {
-        Some(text) => {
-            let dir = std::path::Path::new(p).parent().unwrap_or(std::path::Path::new("."));
-            Config::parse(&text, dir).map(std::sync::Arc::new)
-        }
+        Some(cfg) => Ok(std::sync::Arc::new(cfg)),
         None => load_config(p),
     }
 }
@@ -216,7 +233,8 @@ pub fn resolve(path: Option<&str>, readable: Readable) -> Resolved {
     let Some(p) = some_path(path) else { return Resolved::BuiltIn };
     let checked = match gate(p, readable) {
         Ok(t) => t,
-        Err(e) => return Resolved::Unreadable(e),
+        Err(Unread::Unreadable(e)) => return Resolved::Unreadable(e),
+        Err(Unread::Denied(e)) => return Resolved::Denied(e),
     };
     match load_checked(p, checked) {
         Err(e) => Resolved::Unreadable(e),
@@ -237,7 +255,7 @@ pub struct Loaded {
 /// Read the active config of `st` ([`gate`], then [`load_checked`]).
 pub fn load_active(ctx: Ctx, st: &ProjectSettings) -> Loaded {
     let active = active(ctx.env, st, ctx.studio);
-    let config = active.path.as_deref().map(|p| gate(p, ctx.readable).and_then(|checked| load_checked(p, checked)));
+    let config = active.path.as_deref().map(|p| gate(p, ctx.readable).map_err(Unread::into_text).and_then(|checked| load_checked(p, checked)));
     Loaded { active, config }
 }
 
@@ -393,7 +411,7 @@ fn seed_from(readable: Readable, active: &Active, mut next: ProjectSettings, st:
             *st = next;
             return Some(Notice { text: format!("{from} can't be read ({e}); the new project uses the built-in ACES config until it can."), once: from_env });
         }
-        Resolved::Refused(e) => return Some(Notice { text: format!("{from} can't be used for new projects: {e}."), once: from_env }),
+        Resolved::Refused(e) | Resolved::Denied(e) => return Some(Notice { text: format!("{from} can't be used for new projects: {e}."), once: from_env }),
         Resolved::BuiltIn => next.working_space = Some(ColorSpace::AcesCg),
     }
     *st = next;
@@ -419,34 +437,55 @@ pub fn resolve_stored(st: &mut ProjectSettings, doc: Option<&str>) -> Option<(St
 impl crate::Session {
     /// [`Readable`] for this session: the path wasn't refused when the project opened, and the
     /// session's services can see the file.
-    pub fn ocio_readable(&self) -> impl Fn(&str) -> Result<Option<String>, String> + use<> {
+    pub fn ocio_readable(&self) -> impl Fn(&str) -> Result<Option<Config>, Unread> + use<> {
         let services = self.services.clone();
         let refused = self.ocio_refused.clone();
         move |p: &str| {
             if let Some((_, why)) = refused.as_ref().filter(|(r, _)| r == p) {
-                return Err(why.clone());
+                return Err(Unread::Unreadable(why.clone()));
             }
             // Not looked up: a relative path would be found from the working directory.
             if !std::path::Path::new(p).is_absolute() {
-                return Err(relative_reason(p));
+                return Err(Unread::Unreadable(relative_reason(p)));
             }
             if services.stamp(p).is_none() {
-                return Err(format!("{p}: not found, or outside the folders this session may read"));
+                return Err(Unread::Unreadable(format!("{p}: not found, or outside the folders this session may read")));
             }
-            // Confined (an agent's automation roots): the files the config's FileTransforms may
-            // open are read outside the services, so each one is checked before loading it.
+            // Confined (an agent's automation roots): the config and every file its
+            // FileTransforms read are found and read through the services only, never from the
+            // filesystem directly. A read the services refuse fails the load.
             if services.read_restricted() {
-                let text = services.read_file(p).map_err(|e| format!("{p}: {e}"))?;
-                let text = String::from_utf8(text).map_err(|_| format!("{p}: not a text file"))?;
+                let text = services.read_file(p).map_err(|e| {
+                    let why = format!("{p}: {e}");
+                    if e.kind() == std::io::ErrorKind::PermissionDenied { Unread::Denied(why) } else { Unread::Unreadable(why) }
+                })?;
+                let text = String::from_utf8(text).map_err(|_| Unread::Unreadable(format!("{p}: not a text file")))?;
+                let outside = |c: &str| format!("{p}: a FileTransform of the config reads {c}, outside the folders this session may read");
+                let is_outside = |c: &str| std::path::Path::new(c).components().any(|x| matches!(x, std::path::Component::ParentDir)) || !services.may_read(c);
                 let dir = std::path::Path::new(p).parent().unwrap_or(std::path::Path::new("."));
                 for c in effectcraft_effects::ocio_config::file_candidates(&text, dir) {
                     let c = c.to_string_lossy();
-                    let up = std::path::Path::new(c.as_ref()).components().any(|x| matches!(x, std::path::Component::ParentDir));
-                    if up || !services.may_read(&c) {
-                        return Err(format!("{p}: a FileTransform of the config reads {c}, outside the folders this session may read"));
+                    if is_outside(&c) {
+                        return Err(Unread::Denied(outside(&c)));
                     }
                 }
-                return Ok(Some(text));
+                let lookup = |c: &std::path::Path| -> Result<Option<Vec<u8>>, String> {
+                    let c = c.to_string_lossy();
+                    if is_outside(&c) {
+                        return Err(outside(&c));
+                    }
+                    if services.stamp(&c).is_none() {
+                        return Ok(None);
+                    }
+                    services.read_file(&c).map(Some).map_err(|e| format!("{p}: a FileTransform of the config reads {c}, which this session can't read ({e})"))
+                };
+                let refusals = std::cell::Cell::new(false);
+                let lookup = |c: &std::path::Path| lookup(c).inspect_err(|_| refusals.set(true));
+                return match Config::parse_with(&text, dir, &lookup) {
+                    Ok(cfg) => Ok(Some(cfg)),
+                    Err(e) if refusals.get() => Err(Unread::Denied(e)),
+                    Err(e) => Err(Unread::Unreadable(e)),
+                };
             }
             Ok(None)
         }
