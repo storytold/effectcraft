@@ -137,10 +137,10 @@ fn line(a: [f64; 2], b: [f64; 2]) -> Value {
     json!((0..=8).map(|k| [a[0] + (b[0] - a[0]) * k as f64 / 8.0, a[1] + (b[1] - a[1]) * k as f64 / 8.0]).collect::<Vec<_>>())
 }
 
-/// A session with the clip (the Track solid removed) and foreground / background strokes on
-/// frame 0. `name`: the footage file name (segmentations are cached process-wide by content key,
+/// A session at frame 0 with the disk moving along `path` as its only layer (the Track solid
+/// removed). `name`: the footage file name (segmentations are cached process-wide by content key,
 /// which includes the footage's identity: different clips need different names).
-fn painted(path: fn(u32) -> [f64; 2], name: &str) -> (Session, LayerId, u64) {
+fn clip_named(path: fn(u32) -> [f64; 2], name: &str) -> (Session, LayerId) {
     hold_roto_cache_test_lock();
     let (mut s, clip, solid) = setup(move |f| draw(path(f)));
     let cid = s.active_comp_id().unwrap();
@@ -155,6 +155,12 @@ fn painted(path: fn(u32) -> [f64; 2], name: &str) -> (Session, LayerId, u64) {
     })
     .unwrap();
     s.execute("time.set", json!({"time": 0})).unwrap();
+    (s, clip)
+}
+
+/// [`clip_named`] with foreground / background strokes on frame 0.
+fn painted(path: fn(u32) -> [f64; 2], name: &str) -> (Session, LayerId, u64) {
+    let (mut s, clip) = clip_named(path, name);
     let c = path(0);
     let r =
         s.execute_checked("roto.stroke", json!({"layer": clip.0, "points": line([c[0] - 22.0, c[1] - 8.0], [c[0] + 22.0, c[1] + 8.0]), "radius": 6})).unwrap();
@@ -720,20 +726,7 @@ fn an_offloaded_freeze_is_refused_when_a_legacy_key_is_rewritten() {
 /// followed to; the Input Key follows the layer's frames; bad prompts are refused.
 #[test]
 fn object_matte_from_a_click() {
-    hold_roto_cache_test_lock();
-    let (mut s, clip, solid) = setup(|f| draw(center(f)));
-    let cid = s.active_comp_id().unwrap();
-    s.edit("remove solid", None, |p, _| {
-        p.comp_mut(cid).unwrap().layers.retain(|l| l.id != solid);
-        for it in p.items.values_mut() {
-            if let effectcraft_project::ItemKind::Footage(f) = &mut it.kind {
-                f.path = "object-matte.mov".into();
-            }
-        }
-        Ok(())
-    })
-    .unwrap();
-    s.execute("time.set", json!({"time": 0})).unwrap();
+    let (mut s, clip) = clip_named(center, "object-matte.mov");
     let c = center(0);
     let r = s.execute_checked("objectMatte.apply", json!({"layer": clip.0, "point": c, "after": 6})).unwrap();
     assert_eq!(r["frame"], 0);
@@ -793,13 +786,7 @@ fn object_matte_from_a_click() {
 
 #[test]
 fn object_matte_reprompt_updates_the_instance() {
-    let (mut s, clip, solid) = setup(|f| draw(center(f)));
-    let cid = s.active_comp_id().unwrap();
-    s.edit("remove solid", None, |p, _| {
-        p.comp_mut(cid).unwrap().layers.retain(|l| l.id != solid);
-        Ok(())
-    })
-    .unwrap();
+    let (mut s, clip) = clip_named(center, "object-matte-reprompt.mov");
     let c = center(0);
     let r = s
         .execute_checked(
@@ -831,19 +818,8 @@ fn object_matte_reprompt_updates_the_instance() {
 /// without segmenting again.
 #[test]
 fn object_matte_background_job_cancel_and_freeze() {
-    hold_roto_cache_test_lock();
-    let (mut s, clip, solid) = setup(|f| draw(center(f)));
+    let (mut s, clip) = clip_named(center, "object-matte-job.mov");
     let cid = s.active_comp_id().unwrap();
-    s.edit("remove solid", None, |p, _| {
-        p.comp_mut(cid).unwrap().layers.retain(|l| l.id != solid);
-        for it in p.items.values_mut() {
-            if let effectcraft_project::ItemKind::Footage(f) = &mut it.kind {
-                f.path = "object-matte-job.mov".into();
-            }
-        }
-        Ok(())
-    })
-    .unwrap();
     let c = center(0);
     let r = s.execute_checked("objectMatte.apply", json!({"layer": clip.0, "point": c, "before": 0, "after": 24, "frame": 0})).unwrap();
     let uid = r["effect"].as_u64().unwrap();
@@ -1019,19 +995,9 @@ fn object_matte_mattes_persist_in_the_disk_cache() {
     let enable = |s: &mut Session| {
         s.execute_checked("prefs.set", json!({"values": {"disk.diskCacheFolder": dir.to_string_lossy(), "disk.diskCacheEnabled": true}})).unwrap();
     };
-    let (mut s, clip, solid) = setup(|f| draw(center(f)));
+    let (mut s, clip) = clip_named(center, "object-matte-disk.mov");
     enable(&mut s);
     let cid = s.active_comp_id().unwrap();
-    s.edit("remove solid", None, |p, _| {
-        p.comp_mut(cid).unwrap().layers.retain(|l| l.id != solid);
-        for it in p.items.values_mut() {
-            if let effectcraft_project::ItemKind::Footage(f) = &mut it.kind {
-                f.path = "object-matte-disk.mov".into();
-            }
-        }
-        Ok(())
-    })
-    .unwrap();
     let c = center(0);
     let r = s.execute_checked("objectMatte.apply", json!({"layer": clip.0, "point": c, "before": 0, "after": 5, "frame": 0})).unwrap();
     let uid = r["effect"].as_u64().unwrap();
