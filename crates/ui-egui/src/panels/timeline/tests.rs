@@ -254,6 +254,34 @@ fn uu_reveals_modified_shape_contents_under_their_groups() {
 }
 
 #[test]
+fn uu_does_not_open_an_empty_layer_for_hidden_shape_edits() {
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"width": 640, "height": 360, "duration": 2})).unwrap();
+    let shape = s.execute("layer.newShape", json!({"kind": "rect", "size": [200, 200], "fill": "#ff0000", "fillBlend": "multiply"})).unwrap();
+    let id = shape["layer"].as_u64().unwrap();
+    let size = s.active_comp().unwrap().layer(LayerId(id)).unwrap().props.prop("contents/group/contents/rect/size").unwrap().uid;
+    let mut app = EffectcraftApp::new(s);
+    let ctx = egui::Context::default();
+    let reveal = |app: &mut EffectcraftApp| crate::menus::invoke(app, &ctx, "anim.reveal", json!({"kind": "modified"})).unwrap();
+    let check_closed = |app: &mut EffectcraftApp| {
+        assert_eq!(reveal(app)["props"], json!([]));
+        assert!(!app.ui.timeline.open_layers.contains(&id));
+        assert!(app.ui.timeline.reveal_props.is_empty());
+    };
+
+    // Fill Blend Mode affects the picture but has no Timeline row.
+    check_closed(&mut app);
+    app.session.execute("prop.set", json!({"layer": id, "prop": size, "value": [500, 800]})).unwrap();
+    assert_eq!(reveal(&mut app)["props"], json!([{"layer": id, "prop": size}]));
+    assert!(labels(&app).iter().any(|label| label.trim() == "Size"));
+
+    app.session.execute("prop.set", json!({"layer": id, "prop": size, "value": [200, 200]})).unwrap();
+    check_closed(&mut app);
+    app.session.execute("prop.setExpression", json!({"layer": id, "path": "contents/group/contents/fill/blend", "expression": "value"})).unwrap();
+    check_closed(&mut app);
+}
+
+#[test]
 fn columns_toggle_and_layout() {
     let mut app = app();
     let tl = &mut app.ui.timeline;

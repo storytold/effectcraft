@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use effectcraft_keyframe::{Interp, Keyframe, Value as KV};
 use effectcraft_project::build::{self, Ids};
-use effectcraft_project::{GroupKind, Layer, LayerId, LayerSource, Node, Project, PropGroup, Property, Uid};
+use effectcraft_project::{GroupKind, Layer, LayerId, LayerSource, Node, ParamUi, Project, PropGroup, Property, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
@@ -615,9 +615,6 @@ fn remove_all_animators(s: &mut Session, p: &Value) -> Result<Value> {
 /// Whether a static property differs from the value a fresh layer would have. Transform
 /// defaults depend on the source size and comp size.
 fn modified(pr: &Property, group: &str, default_anchor: [f64; 2], comp_center: [f64; 2]) -> bool {
-    if group == "contents" && pr.match_id == build::MERGE_KEEP_GROUP_PAINT {
-        return false;
-    }
     if pr.is_animated() || pr.expr.is_some() {
         return true;
     }
@@ -664,19 +661,17 @@ fn default_group(top: &PropGroup, l: &Layer, fresh: &Layer) -> Option<PropGroup>
 
 /// Static properties of `g` whose value differs from the same property of `default` (matched by
 /// match id; properties `default` lacks have no known default and are left out).
-fn changed_from(g: &PropGroup, default: &PropGroup, out: &mut Vec<Uid>) {
+fn changed_from(g: &PropGroup, default: &PropGroup, add: &mut impl FnMut(&Property)) {
     for c in &g.children {
         match c {
-            // This compatibility flag preserves older artwork and has no Timeline control.
-            Node::Prop(pr) if g.match_id == "merge" && pr.match_id == build::MERGE_KEEP_GROUP_PAINT => {}
             Node::Prop(pr) => {
                 if !pr.is_animated() && pr.expr.is_none() && default.get(&pr.match_id).is_some_and(|d| d.value != pr.value) {
-                    out.push(pr.uid);
+                    add(pr);
                 }
             }
             Node::Group(sg) => {
                 if let Some(d) = default.sub(&sg.match_id) {
-                    changed_from(sg, d, out);
+                    changed_from(sg, d, add);
                 }
             }
         }
@@ -685,7 +680,7 @@ fn changed_from(g: &PropGroup, default: &PropGroup, out: &mut Vec<Uid>) {
 
 /// Static changes inside shape Contents, comparing each item with its own Add-menu defaults.
 /// A group can hold more than one item of the same kind, including nested groups.
-fn changed_shape_contents(contents: &PropGroup, out: &mut Vec<Uid>) {
+fn changed_shape_contents(contents: &PropGroup, add: &mut impl FnMut(&Property)) {
     let mut defaults = BTreeMap::new();
     let mut items: Vec<_> = contents.children.iter().rev().filter_map(Node::as_group).collect();
     while let Some(item) = items.pop() {
@@ -706,14 +701,16 @@ fn changed_shape_contents(contents: &PropGroup, out: &mut Vec<Uid>) {
             Some(group)
         });
         if let Some(default) = default {
-            changed_from(item, default, out);
+            changed_from(item, default, add);
         }
         // Extra dash/gap pairs exist only after the user adds them to a stroke.
         if matches!(kind, "stroke" | "gstroke")
             && let Some(dashes) = item.sub("dashes")
         {
             let extra = build::EXTRA_DASHES.into_iter().flat_map(|(dash, gap)| [dash, gap]).filter_map(|id| dashes.get(id));
-            out.extend(extra.filter(|p| !p.is_animated() && p.expr.is_none()).map(|p| p.uid));
+            for pr in extra.filter(|p| !p.is_animated() && p.expr.is_none()) {
+                add(pr);
+            }
         }
         if let Some(nested) = item.sub("contents") {
             items.extend(nested.children.iter().rev().filter_map(Node::as_group));
@@ -775,11 +772,22 @@ fn reveal(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => modified(pr, &top.match_id, anchor, center),
             };
             let mut found = vec![];
-            top.walk("", &mut |_, pr| {
-                if hit(pr) {
+            let modified_contents = kind == "modified" && top.match_id == "contents";
+            // Hidden shape properties (e.g. Fill Blend Mode) have no Timeline row.
+            // Counting one as a UU match would open an empty layer.
+            let mut add = |pr: &Property| {
+                if !modified_contents || !matches!(pr.ui, ParamUi::Hidden) {
                     found.push(pr.uid);
                 }
+            };
+            top.walk("", &mut |_, pr| {
+                if hit(pr) {
+                    add(pr);
+                }
             });
+            if modified_contents {
+                changed_shape_contents(top, &mut add);
+            }
             // Modified: masks count as modifications in full (AE reveals them).
             if kind == "modified" && top.match_id == "masks" {
                 for g in top.groups() {
@@ -810,11 +818,8 @@ fn reveal(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             if let Some(fresh) = &fresh {
-                if top.match_id == "contents" {
-                    changed_shape_contents(top, &mut found);
-                }
                 if let Some(default) = default_group(top, l, fresh) {
-                    changed_from(top, &default, &mut found);
+                    changed_from(top, &default, &mut |pr| found.push(pr.uid));
                 }
                 // Every layer style counts in full, like an effect; so does each overridden
                 // Essential Property.
