@@ -537,6 +537,28 @@ fn subframe_add_key_returns_the_inserted_index_on_a_stretched_layer() {
 }
 
 #[test]
+fn subframe_edit_at_reported_time_replaces_the_key_after_rounding_up() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("Long offset", 100, 100, 1, 10800, 25);
+        var l = c.layers.addNull();
+        l.startTime = -7200;
+        l.stretch = 99;
+        l.outPoint = c.duration;
+        var p = l.transform.rotation;
+        var t = 10799.996;
+        p.setValueAtTime(t, 17);
+        p.setValueAtTime(p.keyTime(1), 38);
+        [p.numKeys, p.valueAtTime(t, true)]
+        "#,
+    );
+    // This long offset rounds the first comp-time estimate one tick past the key.
+    assert_eq!(o.result, json!([1, 38]));
+}
+
+#[test]
 fn subframe_hold_changes_at_the_requested_comp_time_on_a_stretched_layer() {
     let mut s = session();
     let o = ok(

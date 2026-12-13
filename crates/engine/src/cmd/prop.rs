@@ -219,16 +219,17 @@ pub(crate) fn key_time(layer: &Layer, frame_rate: FrameRate, p: &Value, param: &
 }
 
 /// Choose a comp tick that maps back to this key when one exists.
-/// Stretch truncates toward the layer start. If that lands just outside the key,
-/// look outward over the span of one layer tick for a comp time that samples it.
+/// Scaling can round past the key in either direction. Search toward the key
+/// from the sampled layer time, accounting for reversed playback.
 pub fn key_comp_time(layer: &Layer, time: Tick) -> Tick {
     let t = layer.comp_time(time);
-    if layer.layer_time(t) == time {
+    let sampled = layer.layer_time(t);
+    if sampled == time {
         return t;
     }
     let stretch = layer.effective_stretch();
-    // The comp offset may already have truncated to zero on a compressed layer.
-    let direction = if stretch < 0.0 { -time.0.signum() } else { time.0.signum() };
+    let step = (time - sampled).0.signum();
+    let direction = if stretch < 0.0 { -step } else { step };
     let span = (stretch.abs() / 100.0).ceil() as i64;
     (1..=span).map(|i| t + Tick(i * direction)).find(|&ct| layer.layer_time(ct) == time).unwrap_or(t)
 }
