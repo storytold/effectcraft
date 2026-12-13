@@ -12,7 +12,7 @@ use effectcraft_time::Tick;
 
 use crate::encode::VideoEncoder;
 use crate::pipeline::Stage;
-use crate::webm::{CLUSTER, OpusTrack, el, el_uint, finish_segment, frame_ms, video_track, vint, webm_head};
+use crate::webm::{CLUSTER, OpusTrack, el, el_sint, el_uint, finish_segment, frame_ms, video_track, vint, webm_head};
 use crate::{Cx, Report, Result, State, batch_size, io, wants_audio};
 
 struct Block {
@@ -20,6 +20,9 @@ struct Block {
     track: u64,
     key: bool,
     data: Vec<u8>,
+    /// `DiscardPadding` in nanoseconds for a BlockGroup audio packet (its padded tail);
+    /// `None` writes a SimpleBlock.
+    discard_ns: Option<i64>,
 }
 
 fn cluster(blocks: &mut [Block]) -> Vec<u8> {
@@ -33,7 +36,18 @@ fn cluster(blocks: &mut [Block]) -> Vec<u8> {
         p.extend_from_slice(&rel.to_be_bytes());
         p.push(if b.key { 0x80 } else { 0x00 });
         p.extend_from_slice(&b.data);
-        el(&mut body, 0xA3, &p);
+        match b.discard_ns {
+            None => el(&mut body, 0xA3, &p),
+            // A SimpleBlock cannot carry DiscardPadding, so the padded final audio packet
+            // goes out as a BlockGroup: Block, then DiscardPadding (RFC 9559 section
+            // 5.1.3.5.7).
+            Some(ns) => {
+                let mut g = vec![];
+                el(&mut g, 0xA1, &p);
+                el_sint(&mut g, 0x75A2, ns);
+                el(&mut body, 0xA0, &g);
+            }
+        }
     }
     let mut out = vec![];
     el(&mut out, CLUSTER, &body);
@@ -67,8 +81,9 @@ async fn matroska_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<
     job.timed(Stage::Write, || file.write_all(&head).map_err(io))?;
     let mut seg_len = head.len() as u64 - seg_start;
 
-    let mut audio_until =
-        |until: Tick, blocks: &mut Vec<Block>, finish: bool| audio.until(job, until, finish, |ms, data| blocks.push(Block { ms, track: 2, key: true, data }));
+    let mut audio_until = |until: Tick, blocks: &mut Vec<Block>, finish: bool| {
+        audio.until(job, until, finish, |ms, data, discard_ns| blocks.push(Block { ms, track: 2, key: true, data, discard_ns }))
+    };
 
     let batch = batch_size();
     let mut i = 0;
@@ -90,7 +105,7 @@ async fn matroska_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<
         for (j, px) in frames.iter().enumerate() {
             let k = i + j as u64;
             for p in job.timed(Stage::Encode, || venc.encode(px, k))? {
-                blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data });
+                blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data, discard_ns: None });
             }
         }
         let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };

@@ -262,24 +262,29 @@ fn mkv_av1_opus_roundtrip() {
     assert_eq!(info.sampling_frequency, 48_000.0);
     assert_eq!(info.channels, 2, "the output module is stereo");
 
-    // Decode every Opus packet: the samples cover the exported range (the comp's span at
-    // 48 kHz) within the padding the encoder adds to finish its last packet. The per-channel
-    // count is the same for mono or stereo, so the channel count is checked too.
+    // Decode every Opus packet: with the pre-skip trimmed at the start (`CodecDelay`) and
+    // the final packet's `DiscardPadding` trimmed at the end, the samples are exactly the
+    // exported range (the comp's span at 48 kHz). The per-channel count is the same for mono
+    // or stereo, so the channel count is checked too.
     let mut dec = opus::Decoder::new(head).expect("OpusHead");
     dec.set_trim_pre_skip(true);
     assert_eq!(dec.channels(), 2);
-    let mut decoded = 0usize;
-    for i in 0..mkv.tracks[a].samples.len() {
-        let packet = mkv.read_sample(bytes.as_slice(), a, i).expect("read an Opus packet");
-        decoded += dec.decode(Some(&packet)).expect("decode an Opus packet")[0].len();
+    let (mut decoded, mut discard_ns) = (0usize, None);
+    for packet in matroska::Demuxer::from_slice(&bytes).expect("packet demuxer") {
+        let packet = packet.expect("read a packet");
+        if packet.track == a {
+            decoded += dec.decode(Some(&packet.data)).expect("decode an Opus packet")[0].len();
+            discard_ns = packet.discard_padding_ns;
+        }
     }
+    let discard_ns = discard_ns.expect("the last audio packet carries DiscardPadding");
+    assert!(discard_ns > 0, "the padded final packet carries DiscardPadding, got {discard_ns}");
+    let discard_samples = ((discard_ns as u64 * 48_000 + 500_000_000) / 1_000_000_000) as usize;
     let comp = p.comp(cid).expect("the comp");
     let s = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
     let (start, end) = s.span(comp);
     let range = (end.to_units_floor(48_000) - start.to_units_floor(48_000)) as usize;
-    let packet = opus::Encoder::FRAME_SIZE;
-    assert!(decoded >= range, "decoded {decoded} samples, less than the {range}-sample project range");
-    assert!(decoded < range + 2 * packet, "decoded {decoded} samples, more than {range} plus two packets of padding");
+    assert_eq!(decoded - discard_samples, range, "audible samples after both trims: {decoded} decoded - {discard_samples} discarded != {range} source samples");
 }
 
 /// Low-bitrate WebM audio goes through Opus SILK (voice) or hybrid (audio) coding and still
