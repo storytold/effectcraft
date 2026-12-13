@@ -1767,9 +1767,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 let origin = [src[0] + applied[0], src[1] + applied[1]];
                 let delta = [total[0] - applied[0], total[1] - applied[1]];
                 if let Some(d) = path_vertex_delta(&inv, origin, delta) {
-                    if d != [0.0; 2] {
-                        let _ = app.session.execute("mask.moveVertices", json!({"delta": d, "merge": merge}));
-                    }
+                    move_dragged_vertices(app, ectx, v.comp, (layer, d), delta, &merge);
                     ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Vertices { start, src, applied: total, inv, layer }));
                 }
             }
@@ -2294,13 +2292,14 @@ mod view;
 
 use frame::{empty_state, rect_of, show_frame};
 pub(crate) use frame::{extended_region, minify_factor, snap_to_pixels, styled_line, zoom_sampler, zoom_texture_options};
+use geometry::move_dragged_vertices;
 use geometry::{
     HandleDrag, anchor_in_comp, cam_state, drag_axis, drag_ratio, handle_axes, handle_cursor, handle_point, one_axis, project_segment, quad_intersects_box,
     rotate_value, rotation_sign, selected_others, snap_handle, turn_delta,
 };
 #[cfg(test)]
 use geometry::{box_corners, project_clipped};
-pub(crate) use geometry::{from_effect_space, fx2c, l2c, layer_outline, layer_quad, path_vertex_delta};
+pub(crate) use geometry::{from_effect_space, fx2c, l2c, layer_outline, layer_quad, path_vertex_delta, vertices_by_layer};
 use gesture::{Gesture, HANDLE, ROTO_HINT, pen_id, roi_drag, roi_handles, vertex_grab_radius};
 pub(crate) use shapes::{click_pick, layer_at, layer_at_including_locked, layer_hit, layers_at, pick, selectable_layers};
 use shapes::{create_shape, draw_shape_ghost, shape_drag};
