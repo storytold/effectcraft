@@ -1895,7 +1895,9 @@ impl Inner {
                     return Ok(Pixels::Q8(Arc::new(f)));
                 }
                 let buf = lock(&self.cache).lru.take_spare(vf.width() as usize * vf.height() as usize);
-                Ok(f32(turned(frame_to_image_in(&vf, op, buf)?, turn)))
+                // a frame whose pixels cannot be made is as much a problem with the movie as one that cannot be decoded
+                let img = frame_to_image_in(&vf, op, buf).inspect_err(|e| self.note_problem(path, &footage.codec, e))?;
+                Ok(f32(turned(img, turn)))
             }
         }
     }
