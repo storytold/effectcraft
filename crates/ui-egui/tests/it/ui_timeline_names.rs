@@ -1,0 +1,94 @@
+//! A property's name never covers its value in the Timeline: a name too long for its place is cut short, and pointing
+//! at it shows all of it.
+use effectcraft_engine::Session;
+use effectcraft_engine::project::PropGroup;
+use effectcraft_ui_egui::{EffectcraftApp, dock::PanelKind};
+use egui::{Event, Rect, Shape, pos2, vec2};
+use egui_kittest::Harness;
+use serde_json::json;
+
+fn uids(g: &PropGroup, groups: &mut Vec<u64>, props: &mut Vec<(u64, String)>) {
+    groups.push(g.uid);
+    props.extend(g.props().map(|p| (p.uid, p.name.clone())));
+    for s in g.groups() {
+        uids(s, groups, props);
+    }
+}
+
+/// The Timeline on the layer that `commands` make, with all of its groups open, and the layer's properties.
+fn harness(commands: &[(&str, serde_json::Value)]) -> (Harness<'static, EffectcraftApp>, Vec<(u64, String)>) {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"width": 320, "height": 180, "duration": 4})).unwrap();
+    for (id, params) in commands {
+        s.execute(id, params.clone()).unwrap();
+    }
+    let layer = s.active_comp().unwrap().layers[0].clone();
+    let (mut groups, mut props) = (vec![], vec![]);
+    uids(&layer.props, &mut groups, &mut props);
+    s.state.selected_layers = vec![layer.id];
+    let mut app = EffectcraftApp::new(s);
+    app.show_panel(PanelKind::Timeline);
+    app.ui.timeline.open_layers.insert(layer.id.0);
+    app.ui.timeline.open_groups.extend(groups);
+    let mut h = Harness::builder().with_size(vec2(1728.0, 3000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
+    h.run_steps(4);
+    (h, props)
+}
+
+fn rect(h: &Harness<'_, EffectcraftApp>, id: &str) -> Option<Rect> {
+    h.state().auto.find(id).map(|e| Rect::from_min_size(pos2(e.rect[0], e.rect[1]), vec2(e.rect[2], e.rect[3])))
+}
+
+/// What is drawn of the text that starts where the name does, and what it reads.
+fn drawn_name(h: &Harness<'_, EffectcraftApp>, name: Rect) -> (Rect, String) {
+    let texts = h.output().shapes.iter().filter_map(|c| match &c.shape {
+        Shape::Text(t) => Some((t.visual_bounding_rect().intersect(c.clip_rect), t)),
+        _ => None,
+    });
+    let mut at_name = texts.filter(|(r, t)| (t.pos.x - name.min.x).abs() < 1.0 && name.y_range().contains(r.center().y));
+    let (r, t) = at_name.next().expect("the name is drawn");
+    (r, t.galley.rows.iter().flat_map(|row| row.glyphs.iter().map(|g| g.chr)).collect())
+}
+
+/// Every name of `props` shown ends before its value starts. Returns how many rows were seen.
+fn assert_names_end_before_values(h: &Harness<'_, EffectcraftApp>, props: &[(u64, String)]) -> usize {
+    let mut seen = 0;
+    for (uid, name) in props {
+        let find = |key: &str| rect(h, &format!("timeline.prop.{uid}.{key}"));
+        let (Some(at), Some(value)) = (find("name"), find("value.0").or(find("value"))) else { continue };
+        let (drawn, _) = drawn_name(h, at);
+        assert!(drawn.max.x <= value.min.x, "{name}: drawn to {}, its value starts at {}", drawn.max.x, value.min.x);
+        seen += 1;
+    }
+    seen
+}
+
+#[test]
+fn a_long_property_name_ends_before_its_value() {
+    let (mut h, props) = harness(&[("layer.newText", json!({"text": "Title"}))]);
+    assert!(assert_names_end_before_values(&h, &props) > 5);
+
+    let uid = props.iter().find(|(_, name)| name == "Inter-Character Blending").unwrap().0;
+    let at = rect(&h, &format!("timeline.prop.{uid}.name")).unwrap();
+    let shown = drawn_name(&h, at).1;
+    assert!(shown.starts_with("Inter-Character") && shown.ends_with('…'), "{shown}");
+    h.event(Event::PointerMoved(at.center()));
+    h.run_steps(60);
+    let whole = |h: &Harness<'_, EffectcraftApp>| {
+        h.output().shapes.iter().any(|c| matches!(&c.shape, Shape::Text(t) if t.galley.text() == "Inter-Character Blending" && !t.galley.elided))
+    };
+    assert!(whole(&h), "pointing at a name cut short shows all of it");
+}
+
+/// The mark of an expression stays at the end of a name cut short.
+#[test]
+fn a_long_property_name_keeps_its_expression_mark() {
+    let (mut h, props) = harness(&[("layer.newSolid", json!({})), ("effect.apply", json!({"effect": "Color Grading"}))]);
+    let uid = props.iter().find(|(_, name)| name == "Green Curve Highlights").unwrap().0;
+    let layer = h.state().session.active_comp().unwrap().layers[0].id.0;
+    h.state_mut().session.execute("prop.setExpression", json!({"layer": layer, "prop": uid, "expression": "value"})).unwrap();
+    h.run_steps(3);
+    assert!(assert_names_end_before_values(&h, &props) > 5);
+    let shown = drawn_name(&h, rect(&h, &format!("timeline.prop.{uid}.name")).unwrap()).1;
+    assert!(shown.contains('…') && shown.ends_with('='), "{shown}");
+}
