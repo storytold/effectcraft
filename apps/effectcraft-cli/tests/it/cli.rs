@@ -602,6 +602,38 @@ a.layers.add(inner);",
     assert_eq!(err.matches("warning: expression error:").count(), 2, "{err}");
 }
 
+/// `render` names what it hit and the syntax errors that disabled an expression, not an expression
+/// that fails only on a layer it doesn't draw: the render never evaluates it (#3459).
+#[test]
+fn render_leaves_out_failures_it_never_evaluates() {
+    let jsx = tmp("render-undrawn-expr-errors.jsx");
+    std::fs::write(
+        &jsx,
+        "var c = app.project.items.addComp('S', 160, 90, 1, 1, 24);
+var seen = c.layers.addSolid([1, 0, 0], 'Seen', 160, 90, 1);
+seen.property('Rotation').expression = '1 +';
+var off = c.layers.addSolid([0, 1, 0], 'Off', 160, 90, 1);
+off.property('Opacity').expression = 'nope';
+off.enabled = false;",
+    )
+    .unwrap();
+    let proj = tmp("render-undrawn-expr-errors.ecproj");
+    let out = bin().args(["script", jsx.to_str().unwrap(), "--save-as", proj.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let gif = tmp("render-undrawn-expr-errors.gif");
+    let out = bin()
+        .args(["render", "--project", proj.to_str().unwrap(), "--comp", "S", "--format", "gif", "--end", "0.1", "--out", gif.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let errors = v["rendered"][0]["expressionErrors"].as_array().unwrap_or_else(|| panic!("no expressionErrors: {v}"));
+    assert_eq!(errors.len(), 1, "{v}");
+    assert!(errors[0].as_str().is_some_and(|e| e.contains("SyntaxError") && e.contains("'Seen'")), "{v}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("'Off'"), "{err}");
+}
+
 #[test]
 fn errors_are_json() {
     let (code, v) = run_json(&["exec", "no.such.command", "--empty"]);

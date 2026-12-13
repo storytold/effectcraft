@@ -1213,8 +1213,8 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
                     note!("timing: {}", t.summary());
                 }
                 results.push(json!({"comp": name, "output": it.last_output, "seconds": it.render_time, "timing": it.last_timing, "timingSummary": it.last_timing.as_ref().map(|t| t.summary())}));
-                // Checked at the first output frame (on the frame grid, at or after the span's start), besides
-                // what the render itself hit.
+                // Besides what the render itself hit, the syntax errors that disabled an expression, read
+                // at the first output frame (on the frame grid, at or after the span's start).
                 let start = s.project.comp(it.comp).map(|c| it.settings.frame_time(c, 0).seconds()).unwrap_or(0.0);
                 checks.push((results.len() - 1, it.id, it.comp.0, start));
             }
@@ -1233,19 +1233,37 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     Ok(())
 }
 
+/// The syntax errors that disabled an expression, from an `expr.errors` reply: the part of the error
+/// bar a render can't hit, as it never evaluates those expressions. `Err` as in [`expression_errors`].
+fn syntax_errors(r: Result<Value, impl std::fmt::Display>) -> ExpressionCheck {
+    r.map(|r| {
+        let text = r["text"].as_array().cloned().unwrap_or_default();
+        r["errors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .zip(text)
+            .filter(|(e, _)| e["disabled"] == true)
+            .filter_map(|(_, t)| t.as_str().map(str::to_string))
+            .collect()
+    })
+    .map_err(|e| e.to_string())
+}
+
 /// After `render`: warn on stderr about each failing expression and add `expressionErrors` to the
 /// result of the item that hit it. Two sources: the failures the render itself hit on any frame, in
-/// any comp it rendered (the session records them as it renders), and `expr.errors` at the item's
-/// first frame, which also names the syntax errors that disabled an expression (a render never
-/// evaluates those). Each item lists every failure once, and a failure is warned about once even
-/// when several items hit it. `checks` holds each rendered item's (result index, queue item id,
-/// comp id, first frame time).
+/// any comp it rendered (the session records them as it renders), and the syntax errors that
+/// disabled an expression in the item's comp, which a render never evaluates ([`syntax_errors`] of
+/// `expr.errors` at its first frame). An expression that fails only where the render doesn't
+/// evaluate it (a layer it doesn't draw) isn't reported. Each item lists every failure once, and a
+/// failure is warned about once even when several items hit it. `checks` holds each rendered
+/// item's (result index, queue item id, comp id, first frame time).
 fn attach_expression_errors(s: &mut effectcraft_engine::Session, results: &mut [Value], checks: Vec<(usize, u64, u64, f64)>) {
     let mut warned = std::collections::HashSet::new();
     let mut checked: std::collections::HashMap<(u64, u64), ExpressionCheck> = std::collections::HashMap::new();
     for (i, item, comp, time) in checks {
         let start =
-            checked.entry((comp, time.to_bits())).or_insert_with(|| expression_errors(s.execute("expr.errors", json!({"comp": comp, "time": time})))).clone();
+            checked.entry((comp, time.to_bits())).or_insert_with(|| syntax_errors(s.execute("expr.errors", json!({"comp": comp, "time": time})))).clone();
         let mut errors = start.clone().unwrap_or_default();
         for (_, found) in s.render_expression_errors().iter().filter(|(id, _)| *id == item) {
             for e in found {

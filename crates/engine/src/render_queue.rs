@@ -653,6 +653,8 @@ impl Session {
 
     /// The failing expressions each item of the last finished render hit on any frame it
     /// rendered, in any comp it rendered (queue item id, failures; items with none are left out).
+    /// They stay until the next render finishes, so a render that fails to start keeps them, and
+    /// are cleared when the project is replaced.
     /// Each property is listed once, and the render still succeeds: a failing expression falls
     /// back to the property's value (#3459).
     pub fn render_expression_errors(&self) -> &[(u64, Vec<crate::cmd::expr_tools::ExprError>)] {
@@ -725,7 +727,6 @@ impl Session {
         if self.is_rendering() {
             return Err("a render is already in progress".into());
         }
-        self.render_expr_errors.clear();
         self.poll_render();
         let exporter = self.exporter.clone().ok_or("export is not available in this build")?;
         let formats = exporter.formats();
