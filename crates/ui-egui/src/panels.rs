@@ -508,6 +508,40 @@ mod panel_menu_viewport_tests {
         }
     }
 
+    /// Each entry spans the menu with its label at the left edge, and a press past the end of the
+    /// label takes it.
+    #[test]
+    fn the_menus_entries_span_it_with_their_labels_at_the_left() {
+        fn labels(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| labels(s, out)),
+                egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                _ => {}
+            }
+        }
+        let mut app = EffectcraftApp::new(Session::default());
+        let ctx = egui::Context::default();
+        open(&ctx, egui::ViewportId::ROOT);
+        let menu = (0..3).filter_map(|_| pass(&mut app, &ctx, egui::ViewportId::ROOT, 1200.0, vec![])).last().unwrap();
+        let mut texts = vec![];
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 400.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| panel_menu_popup(&mut app, ui));
+        out.shapes.iter().for_each(|c| labels(&c.shape, &mut texts));
+        out.textures_delta.clear();
+        assert!(texts.len() > 4, "the menu's entries: {texts:?}");
+        for (text, rect) in &texts {
+            assert!(rect.min.x - menu.min.x < 20.0, "{text:?} starts at the left edge: {rect:?} in {menu:?}");
+        }
+        let close = texts.iter().find(|(text, _)| text == "Close Panel").expect("the Close Panel entry").1;
+        let past = egui::pos2(menu.max.x - 12.0, close.center().y);
+        assert!(past.x > close.max.x + 20.0, "past the label's end: {past:?}, {close:?}");
+        pass(&mut app, &ctx, egui::ViewportId::ROOT, 1200.0, press(past));
+        assert!(is_open(&ctx), "a press inside the menu keeps it open");
+        let release = egui::Event::PointerButton { pos: past, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+        pass(&mut app, &ctx, egui::ViewportId::ROOT, 1200.0, vec![release]);
+        assert!(!is_open(&ctx), "and its release takes the entry");
+    }
+
     #[test]
     fn a_window_narrowed_under_the_open_menu_narrows_the_menu() {
         let mut app = EffectcraftApp::new(Session::default());
