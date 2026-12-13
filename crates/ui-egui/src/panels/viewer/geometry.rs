@@ -1,5 +1,6 @@
 use super::ov::parent_to_comp;
 use super::{CameraState, Comp, EffectcraftApp, EvalCtx, Layer, LayerId, Mat3, Pos2, VIEW_CAM, gv2, three_d, vec2};
+use effectcraft_engine::VertexRef;
 
 /// The camera the viewer shows (view camera or the comp's active camera).
 pub(super) fn cam_state(ctx: &EvalCtx) -> CameraState {
@@ -62,6 +63,48 @@ pub(crate) fn path_vertex_delta(inv: &Mat3, origin: [f64; 2], delta: [f64; 2]) -
     }
     let d = [b[0] / b[2] - a[0] / a[2], b[1] / b[2] - a[1] / a[2]];
     d.iter().all(|v| v.is_finite()).then_some(d)
+}
+
+/// The selected path points layer by layer, in selection order: each layer's first selected point
+/// and its points as a `mask.moveVertices` `vertices` list. Layers have their own transforms, so
+/// one comp-space move is a different layer-space delta on each (#4817).
+pub(crate) fn vertices_by_layer(sel: &[VertexRef]) -> Vec<(VertexRef, Vec<serde_json::Value>)> {
+    let mut out: Vec<(VertexRef, Vec<serde_json::Value>)> = vec![];
+    for v in sel {
+        let me = serde_json::json!({"layer": v.layer.0, "mask": v.mask, "index": v.index});
+        match out.iter_mut().find(|(first, _)| first.layer == v.layer) {
+            Some((_, list)) => list.push(me),
+            None => out.push((*v, vec![me])),
+        }
+    }
+    out
+}
+
+/// The comp-space step `delta` as the layer-space step of `v`'s path at `v`: its layer's (and, on
+/// a shape layer, its shape group's) transform through the current 3D view.
+fn vertex_step(ctx: &EvalCtx, comp: &Comp, v: VertexRef, delta: [f64; 2]) -> Option<[f64; 2]> {
+    let layer = comp.layer(v.layer)?;
+    let item = effectcraft_engine::render::shapes::item_matrix(ctx, layer, v.mask).unwrap_or(Mat3::IDENTITY);
+    let m = l2c(ctx, layer).0 * item;
+    let value = ctx.value(layer, layer.props.find_group(v.mask)?.get("path")?);
+    let point = value.as_path()?.vertices.get(v.index)?;
+    let at = m.apply(gv2(point[0], point[1]));
+    path_vertex_delta(&m.inverse()?, [at.x, at.y], delta)
+}
+
+/// A drag step of the selected path points: `lead` is the grabbed point's layer and its
+/// layer-space step, `delta` the same step in the comp. Each other layer's points take `delta`
+/// through their own layer's transform, so all of them move the same distance in the comp (#4817).
+pub(super) fn move_dragged_vertices(app: &mut EffectcraftApp, ctx: &EvalCtx, comp: &Comp, lead: (LayerId, [f64; 2]), delta: [f64; 2], merge: &str) {
+    let moves: Vec<_> = vertices_by_layer(&app.session.state.selected_vertices)
+        .into_iter()
+        .filter_map(|(first, list)| Some((list, if first.layer == lead.0 { lead.1 } else { vertex_step(ctx, comp, first, delta)? })))
+        .collect();
+    for (list, d) in moves {
+        if d != [0.0; 2] {
+            let _ = app.session.execute("mask.moveVertices", serde_json::json!({"vertices": list, "delta": d, "merge": merge}));
+        }
+    }
 }
 
 /// The closed polygon `poly` (layer pixels) through `m`, clipped to the part in front of the

@@ -3771,6 +3771,62 @@ fn arrow_keys_nudge_the_selected_mask_points() {
     assert_eq!(h.state().session.history.undo.len(), undo + 2, "one undo step per press");
 }
 
+/// A mask on Plate (100 %) and one on Box (scaled to 200 %), the first point of each selected.
+fn points_on_two_layers(h: &mut Harness<'_, EffectcraftApp>) {
+    let (plate, boxed) = (layer_id(h, "Plate"), layer_id(h, "Box"));
+    let s = &mut h.state_mut().session;
+    s.execute("layer.select", json!({"layers": [plate, boxed]})).unwrap();
+    s.execute("prop.set", json!({"layer": boxed, "path": "transform/scale", "value": [200, 200, 100]})).unwrap();
+    s.execute("mask.new", json!({"layer": plate, "vertices": [[100.0, 60.0], [500.0, 60.0], [500.0, 300.0], [100.0, 300.0]], "closed": true})).unwrap();
+    s.execute("mask.new", json!({"layer": boxed, "vertices": [[10.0, 10.0], [70.0, 10.0], [70.0, 70.0], [10.0, 70.0]], "closed": true})).unwrap();
+    let comp = s.active_comp().unwrap();
+    let mask = |l: u64| comp.layer(LayerId(l)).unwrap().masks().unwrap().groups().next().unwrap().uid;
+    let picked = json!([{"layer": plate, "mask": mask(plate), "index": 0}, {"layer": boxed, "mask": mask(boxed), "index": 0}]);
+    s.execute("mask.selectVertices", json!({"vertices": picked})).unwrap();
+    h.state_mut().ui.tool = Tool::Selection;
+    h.run_steps(2);
+}
+
+/// How far the first mask point of Plate and of Box moved from where `points_on_two_layers` put
+/// them, in each layer's own pixels.
+fn first_point_steps(h: &Harness<'_, EffectcraftApp>) -> [[f64; 2]; 2] {
+    let (p, b) = (mask_path(h, "Plate").vertices[0], mask_path(h, "Box").vertices[0]);
+    [[p[0] - 100.0, p[1] - 60.0], [b[0] - 10.0, b[1] - 10.0]]
+}
+
+/// #4817: selected mask points on layers with different transforms move the same distance in the
+/// comp when one is dragged, so half as many layer pixels on a layer scaled to 200 %, in one undo
+/// step.
+#[test]
+fn dragging_mask_points_of_two_layers_moves_them_alike_in_the_comp() {
+    let mut h = harness();
+    points_on_two_layers(&mut h);
+    let undo = h.state().session.history.undo.len();
+    // Box's point (10, 10) is at (260, 120) in the comp: 320 + (10 - 40) × 2.
+    let (from, to) = (screen(&h, [260.0, 120.0]), screen(&h, [283.0, 151.0]));
+    drag(&mut h, from, to);
+    let [plate, boxed] = first_point_steps(&h);
+    assert!(boxed[0] > 1.0 && boxed[1] > 1.0, "the dragged point moved: {boxed:?}");
+    assert!((plate[0] - 2.0 * boxed[0]).abs() < 1e-6 && (plate[1] - 2.0 * boxed[1]).abs() < 1e-6, "Plate {plate:?}, Box {boxed:?}");
+    assert_eq!(h.state().session.history.undo.len(), undo + 1, "one undo step for the drag");
+}
+
+/// #4817: the arrow keys too: one press moves the points of both layers the same distance in the
+/// comp, in one undo step.
+#[test]
+fn arrow_keys_nudge_mask_points_of_two_layers_alike_in_the_comp() {
+    let mut h = harness();
+    points_on_two_layers(&mut h);
+    let undo = h.state().session.history.undo.len();
+    key(&mut h, egui::Key::ArrowRight, egui::Modifiers::NONE);
+    let [plate, boxed] = first_point_steps(&h);
+    assert!(boxed[0] > 0.0, "Box's point moved: {boxed:?}");
+    assert!((plate[0] - 2.0 * boxed[0]).abs() < 1e-6 && plate[1] == 0.0 && boxed[1] == 0.0, "Plate {plate:?}, Box {boxed:?}");
+    assert_eq!(h.state().session.history.undo.len(), undo + 1, "one undo step per press");
+    key(&mut h, egui::Key::ArrowRight, egui::Modifiers::NONE);
+    assert_eq!(h.state().session.history.undo.len(), undo + 2, "the next press is its own step");
+}
+
 /// A comp wider than the GPU's texture limit at Full resolution shows its frame (averaged down
 /// into a texture the renderer accepts) instead of failing the upload (#201: 11000×2200).
 #[test]

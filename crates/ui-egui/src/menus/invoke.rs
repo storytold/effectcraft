@@ -140,16 +140,25 @@ fn nudge(app: &mut EffectcraftApp, ctx: &egui::Context, dir: &str) -> Result<Val
     // Screen pixels per comp pixel.
     let zoom = (app.ui.viewer.zoom.unwrap_or_else(|| crate::panels::viewer::last_fit(ctx)) * ctx.pixels_per_point()) as f64;
     let k = if zoom.is_finite() && zoom > 1e-6 { 1.0 / zoom } else { 1.0 };
-    if let Some(&v) = st.selected_vertices.first() {
-        return match vertex_delta(app, v, [x * k, y * k]) {
-            Some(d) => run_engine(app, ctx, "mask.moveVertices", json!({"delta": d})),
-            None => Ok(Value::Null),
-        };
+    if !st.selected_vertices.is_empty() {
+        // One command per layer, each with the step through that layer's transform (#4817), all
+        // in the one undo step of this key press.
+        let moves: Vec<_> = crate::panels::viewer::vertices_by_layer(&st.selected_vertices)
+            .into_iter()
+            .filter_map(|(first, list)| Some((list, vertex_delta(app, first, [x * k, y * k])?)))
+            .collect();
+        let mut moved = Value::Null;
+        app.session.history.merge_key = None;
+        for (list, d) in moves {
+            moved = run_engine(app, ctx, "mask.moveVertices", json!({"vertices": list, "delta": d, "merge": "nudge-vertices"}))?;
+        }
+        app.session.history.merge_key = None;
+        return Ok(moved);
     }
     run_engine(app, ctx, "layer.nudge", json!({"x": x * k, "y": y * k}))
 }
 
-/// Like a drag, every selected point takes the first one's local-space delta.
+/// Like a drag, every selected point of a layer takes the layer's first one's local-space delta.
 fn vertex_delta(app: &EffectcraftApp, v: effectcraft_engine::VertexRef, d: [f64; 2]) -> Option<[f64; 2]> {
     use effectcraft_engine::geom::vec2;
     use effectcraft_engine::render::{EvalCtx, three_d};
