@@ -26,10 +26,30 @@ impl EffectcraftApp {
         if !self.session.project.settings.gpu_acceleration {
             return true;
         }
-        if self.gpu_display() || self.viewer_region(comp).is_some() {
+        if self.gpu_display_at(comp, scale) {
             return false;
         }
+        // ROI bypasses Auto timing. Native 2D crops can still stay on the GPU,
+        // while a pasteboard outside the composition and 3D views cannot.
+        if let Some([x, y, w, h]) = self.viewer_region(comp) {
+            return cfg!(target_arch = "wasm32")
+                || self
+                    .session
+                    .project
+                    .comp(comp)
+                    .is_none_or(|c| x < 0.0 || y < 0.0 || x + w > f64::from(c.width) || y + h > f64::from(c.height) || c.has_3d());
+        }
         gpu.auto_pick().is_some_and(|pick| pick.prefers_cpu(AutoKey::new(comp, scale, false)))
+    }
+
+    pub(super) fn gpu_display_at(&self, comp: effectcraft_engine::project::ItemId, scale: f64) -> bool {
+        self.gpu_display() && self.session.project.comp(comp).is_some_and(|c| self.native_window_fits(c, scale))
+    }
+
+    pub(crate) fn native_window_fits(&self, comp: &effectcraft_engine::project::Comp, scale: f64) -> bool {
+        // A silent clock needs a cached successor. Keep the requested resolution
+        // and use RAM-backed frames if two native textures cannot coexist.
+        cfg!(target_arch = "wasm32") || !self.playback.playing || self.frames.preview_budget(true) as f64 >= 2.0 * self.frame_bytes(comp, scale)
     }
 
     /// The native fast path shares the window device. Preserve the normal

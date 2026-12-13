@@ -210,6 +210,12 @@ fn cpu_modes_only_lower_auto_while_moving() {
     let full = app.viewer_scale(1.0, 1.0);
     app.ui.viewer.cpu_preview = Mode::Performance;
     assert!(app.viewer_scale(1.0, 1.0) < full);
+    app.ui.viewer.cpu_preview = Mode::Adaptive;
+    app.playback.playing = true;
+    app.playback.adaptive = Some((full * 0.25, 0.0));
+    assert_eq!(app.viewer_scale(1.0, 1.0), full * 0.25);
+    app.playback.playing = false;
+    assert_eq!(app.viewer_scale(1.0, 1.0), full * 0.5);
     app.ui.viewer.property_interacting = false;
     assert_eq!(app.viewer_scale(1.0, 1.0), full);
 }

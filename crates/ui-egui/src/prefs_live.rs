@@ -258,6 +258,10 @@ fn native_video(app: &mut EffectcraftApp, update: bool) -> Option<(egui::Texture
     app.video_native.map(|(id, _, size)| (id, size))
 }
 
+fn video_update(app: &EffectcraftApp, has_cpu_frame: bool) -> bool {
+    !app.playback.playing || app.session.prefs.video.output_during_playback || (app.video_native.is_none() && !has_cpu_frame)
+}
+
 #[test]
 fn frozen_native_video_holds_the_second_screen_frame_until_updates_resume() {
     let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
@@ -265,10 +269,16 @@ fn frozen_native_video_holds_the_second_screen_frame_until_updates_resume() {
     let held = egui::TextureId::User(3);
     app.video_native = Some((held, last, [640, 360]));
     app.viewer_shown = Some((Some(egui::TextureId::User(4)), FrameKey { frame: 13, ..last }));
+    app.playback.playing = true;
+    app.session.prefs.video.output_during_playback = false;
+    assert!(!video_update(&app, false));
     assert_eq!(native_video(&mut app, false), Some((held, [640, 360])));
     // Resuming on a CPU frame releases the frozen GPU binding.
     assert!(native_video(&mut app, true).is_none());
     assert!(app.video_native.is_none());
+    // Frozen output needs one frame when re-enabled, then holds either kind.
+    assert!(video_update(&app, false));
+    assert!(!video_update(&app, true));
 }
 
 /// Video ▸ Enable Video Preview Output: a second native window with the current composition
@@ -276,17 +286,18 @@ fn frozen_native_video_holds_the_second_screen_frame_until_updates_resume() {
 /// external display first); Video Output During Playback off holds the last frame while playing.
 fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let focused = ctx.input(|i| i.focused);
+    let tex_id = egui::Id::unique("video-preview-tex");
     if !video_preview_active(app, focused) {
         if !app.session.prefs.video.enable_output {
             release_native_video(app);
+            ctx.data_mut(|d| d.remove::<(FrameKey, egui::TextureHandle)>(tex_id));
         }
         return;
     }
     let v = app.session.prefs.video.clone();
-    let tex_id = egui::Id::unique("video-preview-tex");
-    let update = !app.playback.playing || v.output_during_playback;
     let key = app.viewer_shown.as_ref().map(|(_, k)| *k);
     let cur: Option<(FrameKey, egui::TextureHandle)> = ctx.data(|d| d.get_temp(tex_id));
+    let update = video_update(app, cur.is_some());
     let native = native_video(app, update);
     let tex = match (update, key, cur) {
         _ if native.is_some() => None,

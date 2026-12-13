@@ -108,7 +108,14 @@ impl EffectcraftApp {
             let (_, factor) = self.session.state.viewer.fast_previews.render(editing);
             let limit = viewer.cpu_preview.scale_limit(true, editing || self.playback.playing, editing && factor < 1.0);
             if limit < 1.0 {
-                return full.min((full * limit).max(self.session.prefs.adaptive_limit()));
+                let reduced = full.min((full * limit).max(self.session.prefs.adaptive_limit()));
+                if viewer.cpu_preview == craft_preview_policy::Mode::Adaptive
+                    && self.playback.playing
+                    && let Some((scale, _)) = self.playback.adaptive
+                {
+                    return reduced.min(scale);
+                }
+                return reduced;
             }
         }
         // A preview that couldn't keep up stepped down (`step_down`).
@@ -150,7 +157,7 @@ impl EffectcraftApp {
                 ^ self.roto_model_stamp()
                 ^ self.lut_stamp()
                 ^ self.purge_stamp()
-                ^ (u64::from(cfg!(not(target_arch = "wasm32")) && self.gpu_display()) << 63),
+                ^ (u64::from(opts.backend == effectcraft_engine::render::Backend::Gpu) << 63),
         }
     }
 
@@ -259,7 +266,7 @@ impl EffectcraftApp {
             // The desktop opt-in requests a resident chain. Auto benchmarks
             // individual frames with a blocking GPU wait and may switch to CPU.
             // The worker still retries in software if the GPU rejects a frame.
-            backend: if cfg!(not(target_arch = "wasm32")) && self.gpu_display() {
+            backend: if cfg!(not(target_arch = "wasm32")) && self.gpu_display_at(comp, scale) {
                 effectcraft_engine::render::Backend::Gpu
             } else {
                 effectcraft_engine::render::Backend::Auto
@@ -286,7 +293,11 @@ impl EffectcraftApp {
         // A worker can finish an Auto measurement between calls. Hash the exact
         // options queued below instead of independently querying the picker twice.
         let key = FrameKey { frame, ..self.series_with_opts(comp, scale, &opts) };
-        request(&self.frames, &self.render_source(), key, comp, t, opts);
+        let mut source = self.render_source();
+        if cfg!(not(target_arch = "wasm32")) {
+            source.gpu_display = opts.backend == effectcraft_engine::render::Backend::Gpu;
+        }
+        request(&self.frames, &source, key, comp, t, opts);
     }
 }
 

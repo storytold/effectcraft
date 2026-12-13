@@ -140,7 +140,7 @@ impl EffectcraftApp {
             return;
         }
         let step = plan.map_or(1, |p| p.step);
-        let fit_ahead = self.frames.prefetch_window(self.native_preview(), self.frame_bytes(&c, scale), self.playback.playing);
+        let fit_ahead = self.frames.prefetch_window(self.native_preview(&c, scale), self.frame_bytes(&c, scale), self.playback.playing);
         self.prefetch_playback(&PlaybackPass { cur: lead, ..pass }, fit_ahead);
         self.wake_silent_preview();
         self.pump_meters(ctx, now);
@@ -299,7 +299,7 @@ impl EffectcraftApp {
         self.playback.start_frame = cur;
         // `prefetch_playback` requests every uncached frame of offsets 0..window from here.
         let window = (ahead * 3).min(fit - 1);
-        let budget = self.preview_budget();
+        let budget = self.frames.preview_budget(self.native_preview(comp, scale));
         let need = self.frames.get(&FrameKey { frame: cur, ..series }).map(|img| startup_frames(ahead, window, budget, img.bytes()));
         if need.is_some() && self.playback.first_cached.is_none() {
             self.playback.first_cached = Some(now);
@@ -662,20 +662,16 @@ impl EffectcraftApp {
     }
 
     fn frames_that_fit(&self, comp: &effectcraft_engine::project::Comp, scale: f64) -> i64 {
-        ((self.preview_budget() as f64 * 0.9 / self.frame_bytes(comp, scale)) as i64).max(1)
+        ((self.frames.preview_budget(self.native_preview(comp, scale)) as f64 * 0.9 / self.frame_bytes(comp, scale)) as i64).max(1)
     }
 
-    fn preview_budget(&self) -> usize {
-        self.frames.preview_budget(self.native_preview())
-    }
-
-    fn native_preview(&self) -> bool {
-        self.gpu.is_some() && self.session.project.settings.gpu_acceleration && self.gpu_display()
+    fn native_preview(&self, comp: &effectcraft_engine::project::Comp, scale: f64) -> bool {
+        self.gpu.is_some() && self.session.project.settings.gpu_acceleration && self.gpu_display() && self.native_window_fits(comp, scale)
     }
 
     /// Bytes of one comp-sized viewer frame at `scale` (Extended Viewer frames are larger; 32 bpc
     /// frames are half floats, twice the bytes of 8-bit ones).
-    fn frame_bytes(&self, comp: &effectcraft_engine::project::Comp, scale: f64) -> f64 {
+    pub(super) fn frame_bytes(&self, comp: &effectcraft_engine::project::Comp, scale: f64) -> f64 {
         let side = |n: u32| (n as f64 * scale).ceil().max(1.0);
         side(comp.width) * side(comp.height) * frames::frame_pixel_bytes(&self.session.project.settings) as f64
     }

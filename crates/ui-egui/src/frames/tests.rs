@@ -597,6 +597,24 @@ fn native_preview_window_respects_both_eviction_limits() {
 }
 
 #[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn playback_keeps_full_5k_in_ram_when_the_gpu_has_one_slot() {
+    let mut session = effectcraft_engine::Session::default();
+    session.execute("comp.new", serde_json::json!({"width": 5120, "height": 2880, "duration": 1})).unwrap();
+    let mut app = crate::EffectcraftApp::new(session);
+    app.frames.set_budget(1 << 30);
+    app.frames.cache.lock().unwrap().gpu_budget = MIN_GPU_BUDGET;
+    app.playback.playing = true;
+    let comp = app.session.active_comp().unwrap();
+    let native = app.native_window_fits(comp, 1.0);
+    assert!(!native);
+    assert!(app.frames.prefetch_window(native, 5120.0 * 2880.0 * 4.0, true) >= 2);
+    assert!(app.native_window_fits(comp, 0.5));
+    app.playback.playing = false;
+    assert!(app.native_window_fits(comp, 1.0));
+}
+
+#[test]
 fn playback_can_request_the_next_4k_frame_at_the_gpu_budget_floor() {
     let frames = Frames::default();
     frames.set_budget(3 << 30);
