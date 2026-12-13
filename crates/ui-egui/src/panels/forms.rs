@@ -1774,6 +1774,16 @@ mod tests {
         assert!(!f.tone_map_hdr && f.color_profile == Some(ColorSpace::Rec2100Hlg));
     }
 
+    /// Draws one frame of the open dialog with `input`, and returns what it gives the platform.
+    fn draw_dialog(app: &mut EffectcraftApp, ctx: &egui::Context, input: egui::RawInput) -> egui::PlatformOutput {
+        let mut out = ctx.run_ui(input, |ui| {
+            app.auto.begin_frame();
+            crate::panels::dialogs::show(app, ui.ctx());
+        });
+        out.textures_delta.clear();
+        out.platform_output
+    }
+
     /// Draws the open form with the accessibility tree on and checks that every control the form
     /// shows is named by its field's translated label, with the role its kind takes and what it
     /// holds: a spin button's number, a text field's text, a check box's state, a drop-down's
@@ -1782,14 +1792,8 @@ mod tests {
         use egui::accesskit::{Role, Toggled};
         ctx.enable_accesskit();
         // A dialog's first frame only measures it; the second one is what a screen reader reads.
-        let mut draw = || {
-            ctx.run_ui(Default::default(), |ui| {
-                app.auto.begin_frame();
-                crate::panels::dialogs::show(app, ui.ctx());
-            })
-        };
-        draw().textures_delta.clear();
-        let tree = draw().platform_output.accesskit_update.expect("a frame drawn with the accessibility tree on");
+        draw_dialog(app, ctx, Default::default());
+        let tree = draw_dialog(app, ctx, Default::default()).accesskit_update.expect("a frame drawn with the accessibility tree on");
         let f = &app.dialog_state.form;
         let mut checked = 0;
         for fl in f.fields.iter().filter(|fl| f.shows(fl)) {
@@ -1810,7 +1814,10 @@ mod tests {
                 FieldKind::Number { value, .. } => assert_eq!(node.numeric_value(), Some(*value), "{name}"),
                 FieldKind::Text(s) | FieldKind::Path { value: s, .. } | FieldKind::SavePath(s) => assert_eq!(node.value(), Some(s.as_str()), "{name}"),
                 FieldKind::Bool(b) => assert_eq!(node.toggled(), Some(if *b { Toggled::True } else { Toggled::False }), "{name}"),
-                FieldKind::Choice { options, sel } => assert_eq!(node.value(), Some(tr(&options[*sel].0)), "{name}"),
+                FieldKind::Choice { options, sel } => {
+                    assert_eq!(node.value(), Some(tr(&options[*sel].0)), "{name}");
+                    assert_eq!(node.is_expanded(), Some(false), "{name}: its list is closed");
+                }
                 FieldKind::StringList { .. } | FieldKind::Note(_) => {}
             }
             checked += 1;
@@ -1844,6 +1851,38 @@ mod tests {
             assert!(app.dialog_state.form.fields.iter().any(has), "{command} has no {kind} field");
             assert_controls_named_by_labels(&mut app, &ctx);
         }
+    }
+
+    /// A form's drop-down says it is expanded while its list is open, as a screen reader needs to
+    /// know where the choices went.
+    #[test]
+    fn a_form_choice_is_expanded_while_its_list_is_open() {
+        use egui::accesskit::Role;
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        app.session.execute("comp.new", json!({"name": "Spot", "width": 64, "height": 36, "frameRate": 25, "duration": 1})).unwrap();
+        crate::menus::invoke(&mut app, &ctx, "file.exportTimeline", json!({})).unwrap();
+        let label =
+            app.dialog_state.form.fields.iter().find(|fl| matches!(fl.kind, FieldKind::Choice { .. })).map(|fl| tr(&fl.label).to_string()).expect("a choice");
+        ctx.enable_accesskit();
+        let mut draw = |events: Vec<egui::Event>| {
+            let tree = draw_dialog(&mut app, &ctx, egui::RawInput { events, ..Default::default() })
+                .accesskit_update
+                .expect("a frame drawn with the accessibility tree on");
+            tree.nodes.into_iter().map(|(_, n)| n).find(|n| n.role() == Role::ComboBox && n.label() == Some(label.as_str()))
+        };
+        // A dialog's first frame only measures it.
+        draw(vec![]);
+        let closed = draw(vec![]).expect("the choice's node");
+        assert_eq!(closed.is_expanded(), Some(false), "{label}");
+        let b = closed.bounds().expect("the choice's bounds");
+        let at = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        draw(vec![egui::Event::PointerMoved(at), press(true)]);
+        draw(vec![press(false)]);
+        let open = draw(vec![]).expect("the choice's node");
+        assert_eq!(open.is_expanded(), Some(true), "{label}: its list is open");
     }
 
     /// Interpret Footage shows Cineon Settings for DPX footage only. The converted points show in

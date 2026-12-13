@@ -114,14 +114,16 @@ pub(crate) fn choice_button(r: &Response, label: &str, description: &str, presse
     });
 }
 
-/// A drop-down: `label` says what it sets and `value` is what it is set to.
+/// A drop-down: `label` says what it sets and `value` is what it is set to. It is expanded while
+/// its list is open: egui's `ComboBox` and `Popup::menu` keep that list under the control's id.
 pub(crate) fn combo_box(r: &Response, label: &str, value: &str, enabled: bool) {
+    let open = egui::Popup::is_id_open(&r.ctx, egui::Popup::default_response_id(r));
     node(r, |n| {
         n.set_role(Role::ComboBox);
         n.set_label(label);
         n.set_value(value);
         n.set_has_popup(HasPopup::Menu);
-        n.set_expanded(false);
+        n.set_expanded(open);
         if !enabled {
             n.set_disabled();
         }
