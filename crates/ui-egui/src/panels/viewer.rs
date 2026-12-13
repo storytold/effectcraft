@@ -897,6 +897,7 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
     let resp = ui.interact(area, crate::framework::viewer_id(), Sense::click_and_drag());
     crate::framework::host_canvas(ui.ctx());
     let menu_hits_id = egui::Id::unique(("viewer-menu-hits", cid.0));
+    let menu_guide_id = egui::Id::unique(("viewer-menu-guide", cid.0));
     // A right-click an overlay took (the Cryptomatte eyedropper's) opens the menu too.
     let forwarded = ui.data_mut(|d| d.remove_temp::<egui::Pos2>(egui::Id::unique(FORWARDED_SECONDARY)));
     if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.secondary_clicked()).or(forwarded) {
@@ -909,6 +910,7 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
         let point = map.to_comp(pos);
         let hits: Vec<(u64, String)> = layers_at(ectx, point).map(|l| (l.id.0, l.name.clone())).collect();
         ui.data_mut(|d| d.insert_temp(menu_hits_id, hits));
+        ui.data_mut(|d| d.insert_temp(menu_guide_id, vt::guide_at(app, comp, &map, pos)));
     }
     let context_layers: Vec<u64> =
         app.session.state.selected_layers.iter().filter(|id| comp.layer(**id).is_some_and(|l| !l.switches.locked)).map(|id| id.0).collect();
@@ -918,6 +920,18 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
     let open = forwarded.map(|_| egui::containers::SetOpenCommand::Bool(true));
     if open.is_some() { menu.open_memory(open) } else { menu }.show(|ui| {
         let hits = ui.data(|d| d.get_temp::<Vec<(u64, String)>>(menu_hits_id)).unwrap_or_default();
+        // A right-click on a guide (otherwise it takes a drag to the rulers to remove one).
+        if let Some((index, _)) = ui.data(|d| d.get_temp::<Option<(usize, bool)>>(menu_guide_id)).flatten() {
+            let params = json!({"comp": cid.0, "index": index});
+            let label = "Remove Guide";
+            let response = ui.button(crate::i18n::context_item("view.removeGuide", &params, label));
+            app.auto.add("viewer.context.removeGuide", response.rect, label);
+            if response.clicked() {
+                context_actions.push(("view.removeGuide".into(), params));
+                ui.close();
+            }
+            ui.separator();
+        }
         if !hits.is_empty() {
             ui.menu_button(crate::i18n::tr("Select"), |ui| {
                 crate::widgets::menu_scroll(ui, false, |ui| {

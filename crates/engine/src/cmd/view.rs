@@ -81,6 +81,110 @@ fn clear_guides(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+/// A count (`columns`, `rows`): a whole number from 0 to 100, rounded.
+fn guide_count(p: &Value, key: &str) -> Result<Option<u32>> {
+    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let n = v.as_f64().ok_or_else(|| bad("view.guideGrid", format!("`{key}` must be a number")))?;
+    if !n.is_finite() || !(0.0..=100.0).contains(&n) {
+        return Err(bad("view.guideGrid", format!("`{key}` must be a count from 0 to 100")));
+    }
+    Ok(Some(n.round() as u32))
+}
+
+/// A length in comp pixels (`columnGutter`, `marginTop`…): finite and not negative.
+fn guide_px(p: &Value, key: &str) -> Result<Option<f64>> {
+    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let n = v.as_f64().ok_or_else(|| bad("view.guideGrid", format!("`{key}` must be a number of pixels")))?;
+    if !n.is_finite() || n < 0.0 {
+        return Err(bad("view.guideGrid", format!("`{key}` must be a non-negative number of pixels")));
+    }
+    Ok(Some(n))
+}
+
+/// View ▸ Guide Grid...: columns and rows of guides from counts, gutters and margins, instead of
+/// one guide's pixel position at a time. Column edges and row edges become guides; margin edges
+/// do too. A zero gutter puts two column edges on one line, so lines closer than 0.01 px merge.
+fn guide_grid(s: &mut Session, p: &Value) -> Result<Value> {
+    let cid = comp_id(s, p)?;
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    let (w, h) = (f64::from(comp.width), f64::from(comp.height));
+    let columns = guide_count(p, "columns")?.unwrap_or(0);
+    let rows = guide_count(p, "rows")?.unwrap_or(0);
+    let gutter = guide_px(p, "gutter")?;
+    let column_gutter = guide_px(p, "columnGutter")?.or(gutter).unwrap_or(0.0);
+    let row_gutter = guide_px(p, "rowGutter")?.or(gutter).unwrap_or(0.0);
+    let margin = guide_px(p, "margin")?;
+    let margin_top = guide_px(p, "marginTop")?.or(margin).unwrap_or(0.0);
+    let margin_left = guide_px(p, "marginLeft")?.or(margin).unwrap_or(0.0);
+    let margin_bottom = guide_px(p, "marginBottom")?.or(margin).unwrap_or(0.0);
+    let margin_right = guide_px(p, "marginRight")?.or(margin).unwrap_or(0.0);
+    let percent = p.get("percent").and_then(Value::as_bool).unwrap_or(false);
+    let clear = p.get("clear").and_then(Value::as_bool).unwrap_or(false);
+    if columns == 0 && rows == 0 && margin_top == 0.0 && margin_left == 0.0 && margin_bottom == 0.0 && margin_right == 0.0 {
+        return Err(bad("view.guideGrid", "give columns, rows or a margin"));
+    }
+    let area_w = w - margin_left - margin_right;
+    let area_h = h - margin_top - margin_bottom;
+    if area_w <= 0.0 || area_h <= 0.0 {
+        return Err(bad("view.guideGrid", "the margins leave no room inside the composition"));
+    }
+    let mut lines: Vec<(bool, f64)> = Vec::new();
+    if margin_left > 0.0 {
+        lines.push((true, margin_left));
+    }
+    if margin_right > 0.0 {
+        lines.push((true, w - margin_right));
+    }
+    if margin_top > 0.0 {
+        lines.push((false, margin_top));
+    }
+    if margin_bottom > 0.0 {
+        lines.push((false, h - margin_bottom));
+    }
+    let mut edges = |vertical: bool, start: f64, length: f64, count: u32, gap: f64| -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let gaps = gap * f64::from(count.saturating_sub(1));
+        if count > 1 && gaps >= length {
+            let axis = if vertical { "column" } else { "row" };
+            return Err(bad("view.guideGrid", format!("the {axis} gutters need {gaps} px, more than the {length} px between the margins")));
+        }
+        let size = (length - gaps) / f64::from(count);
+        for i in 0..count {
+            let at = start + f64::from(i) * (size + gap);
+            lines.push((vertical, at));
+            lines.push((vertical, at + size));
+        }
+        Ok(())
+    };
+    edges(true, margin_left, area_w, columns, column_gutter)?;
+    edges(false, margin_top, area_h, rows, row_gutter)?;
+    lines.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    lines.dedup_by(|a, b| a.0 == b.0 && (a.1 - b.1).abs() < 0.01);
+    let guides: Vec<Guide> = lines
+        .into_iter()
+        .map(|(vertical, position)| {
+            let mut g = Guide { vertical, position, percent: false };
+            if percent {
+                g.set_percent(true, comp.width, comp.height);
+            }
+            g
+        })
+        .collect();
+    let added = guides.len();
+    let vertical = guides.iter().filter(|g| g.vertical).count();
+    let total = s.edit("Guide Grid", None, |proj, _| {
+        let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
+        if clear {
+            c.guides.clear();
+        }
+        c.guides.extend(guides);
+        Ok(c.guides.len())
+    })?;
+    Ok(json!({"guides": total, "added": added, "vertical": vertical, "horizontal": added - vertical, "cleared": clear}))
+}
+
 fn export_guides(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad("view.exportGuides", "missing `path`"))?;
     s.refuse_export(path)?;
@@ -189,6 +293,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{orientation?: vertical|horizontal, position? (percent of the comp)}",
             has_comp,
             add_percent_guide
+        ),
+        cmd!(
+            "view.guideGrid",
+            "Guide Grid...",
+            ["View"],
+            None,
+            "{comp?, columns? (0..=100), rows? (0..=100), columnGutter? (px), rowGutter? (px), gutter? (px for both), marginLeft? (px), marginTop? (px), marginRight? (px), marginBottom? (px), margin? (px for all four), clear? (clear the existing guides first), percent? (percentage guides)}",
+            has_comp,
+            guide_grid
         ),
         cmd!("view.convertGuides", "Convert Guides to Percentage", ["View"], None, "{comp?, to?: percent|pixels, index?}", has_guides, convert_guides),
         cmd!("view.clearGuides", "Clear Guides", ["View"], None, "{comp?}", has_guides, clear_guides),

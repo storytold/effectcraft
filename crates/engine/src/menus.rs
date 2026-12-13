@@ -1190,6 +1190,7 @@ View
   Lock Guides | view.lockGuides
   Add Guide... | view.addGuide
   Add Percentage Guide... | view.addPercentGuide
+  Guide Grid... | view.guideGrid
   Convert Guides to Percentage | view.convertGuides {"to":"percent"}
   Convert Guides to Pixels | view.convertGuides {"to":"pixels"}
   Clear Guides | view.clearGuides

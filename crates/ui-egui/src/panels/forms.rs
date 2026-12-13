@@ -535,6 +535,57 @@ fn pcraft_note() -> Field {
     Field::note("pcraftNote", "Composition uses canvas-sized saved pixels. Masks, effects and profiles may differ; use Footage for the saved appearance.")
 }
 
+/// Whether a guide dialog (`view.addGuide`, `view.addPercentGuide`, `view.guideGrid`) is invoked
+/// without the parameters that answer it, so it asks for them.
+fn guide_form_missing(id: &str, p: &Value) -> bool {
+    match id {
+        "view.guideGrid" => {
+            !has(p, &["columns", "rows", "gutter", "columnGutter", "rowGutter", "margin", "marginTop", "marginLeft", "marginBottom", "marginRight"])
+        }
+        _ => !has(p, &["position"]),
+    }
+}
+
+/// The fields of a guide dialog; `comp` sizes Add Guide's default position.
+fn guide_form(id: &str, comp: Option<&effectcraft_engine::project::Comp>) -> (String, Vec<Field>) {
+    match id {
+        // Counts, gutters and margins, so a whole layout needs no per-guide pixel math. Zero
+        // columns (or rows) leaves that axis alone.
+        "view.guideGrid" => (
+            "Guide Grid".into(),
+            vec![
+                Field::num("columns", "Columns (0 for none)", 3.0),
+                Field::num("columnGutter", "Column Gutter (pixels)", 0.0),
+                Field::num("rows", "Rows (0 for none)", 3.0),
+                Field::num("rowGutter", "Row Gutter (pixels)", 0.0),
+                Field::num("marginTop", "Margin: Top (pixels)", 0.0),
+                Field::num("marginLeft", "Margin: Left (pixels)", 0.0),
+                Field::num("marginBottom", "Margin: Bottom (pixels)", 0.0),
+                Field::num("marginRight", "Margin: Right (pixels)", 0.0),
+                Field::bool("clear", "Clear Existing Guides", false),
+                Field::bool("percent", "Percentage Guides", false),
+            ],
+        ),
+        "view.addPercentGuide" => (
+            "Add Percentage Guide".into(),
+            vec![
+                Field::choice("orientation", "Orientation", &[("Vertical", json!("vertical")), ("Horizontal", json!("horizontal"))], 0),
+                Field::num("position", "Position (percent of the composition)", 50.0),
+            ],
+        ),
+        _ => {
+            let (w, _) = comp.map(|c| (c.width, c.height)).unwrap_or((1920, 1080));
+            (
+                "Add Guide".into(),
+                vec![
+                    Field::choice("orientation", "Orientation", &[("Vertical", json!("vertical")), ("Horizontal", json!("horizontal"))], 0),
+                    Field::num("position", "Position (pixels)", w as f64 / 2.0),
+                ],
+            )
+        }
+    }
+}
+
 /// If `id` is a dialog command invoked without its parameters, open its form and return true.
 pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
     let s = &app.session;
@@ -681,23 +732,8 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
             let shown = comp.map(|c| crate::panels::timecode(s, c, t)).unwrap_or_default();
             ("Go to Time".into(), vec![Field::text("timecode", "Time", &shown)])
         }
-        "view.addGuide" if !has(p, &["position"]) => {
-            let (w, _) = comp.map(|c| (c.width, c.height)).unwrap_or((1920, 1080));
-            (
-                "Add Guide".into(),
-                vec![
-                    Field::choice("orientation", "Orientation", &[("Vertical", json!("vertical")), ("Horizontal", json!("horizontal"))], 0),
-                    Field::num("position", "Position (pixels)", w as f64 / 2.0),
-                ],
-            )
-        }
-        "view.addPercentGuide" if !has(p, &["position"]) => (
-            "Add Percentage Guide".into(),
-            vec![
-                Field::choice("orientation", "Orientation", &[("Vertical", json!("vertical")), ("Horizontal", json!("horizontal"))], 0),
-                Field::num("position", "Position (percent of the composition)", 50.0),
-            ],
-        ),
+        // View ▸ Add Guide…, Add Percentage Guide… and Guide Grid….
+        id @ ("view.addGuide" | "view.addPercentGuide" | "view.guideGrid") if guide_form_missing(id, p) => guide_form(id, comp),
         // Several items selected: After Effects' New Composition from Selection dialog.
         "file.newCompFromSelection"
             if s.state.project_selection.len() > 1 && !has(p, &["single", "dimensionsFrom", "duration", "sequence", "addToRenderQueue"]) =>
@@ -1192,6 +1228,25 @@ mod tests {
             assert_eq!(app.dialog_state.form.title, "Import PhotoCraft File");
             assert_eq!(app.dialog_state.form.params()["page"], json!(1.0), "{pdf}");
         }
+    }
+
+    /// View ▸ Guide Grid… asks for counts, gutters and margins instead of a pixel position, and OK
+    /// builds the guides from them; a zero gutter merges the touching column edges.
+    #[test]
+    fn guide_grid_form_builds_rows_and_columns() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.execute("comp.new", json!({"name": "Main", "width": 640, "height": 360, "frameRate": 24, "duration": 4})).unwrap();
+        let reply = crate::menus::invoke(&mut app, &egui::Context::default(), "view.guideGrid", json!({})).unwrap();
+        assert_eq!(reply["dialog"], "view.guideGrid");
+        let f = &app.dialog_state.form;
+        assert_eq!(f.title, "Guide Grid");
+        assert!(f.fields.iter().any(|field| field.key == "columns"));
+        assert!(f.fields.iter().any(|field| field.key == "marginTop"));
+        let params = f.params();
+        assert_eq!((params["columns"].clone(), params["rows"].clone()), (json!(3.0), json!(3.0)));
+        let (command, params) = (f.command.clone(), params);
+        app.session.execute(&command, params).unwrap();
+        assert_eq!(app.session.active_comp().unwrap().guides.len(), 8, "three columns and three rows put four lines on each axis");
     }
 
     #[test]

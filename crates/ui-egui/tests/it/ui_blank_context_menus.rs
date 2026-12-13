@@ -73,6 +73,20 @@ fn blank_viewer_menu_creates_a_3d_primitive() {
     assert!(matches!(comp.layers[0].source, LayerSource::Primitive { kind: PrimitiveKind::Cube }));
 }
 
+/// Right-clicking a guide offers Remove Guide, which removes just that guide.
+#[test]
+fn right_clicking_a_guide_removes_it() {
+    let mut h = harness();
+    h.state_mut().session.execute("view.addGuide", json!({"position": 320})).unwrap();
+    h.run_steps(3);
+    let comp = rect(&h, "viewer.comp");
+    right_click(&mut h, pos2(comp.min.x + comp.width() / 2.0, comp.center().y));
+    assert!(h.state().auto.find("viewer.context.removeGuide").is_some());
+    h.get_by_label("Remove Guide").click();
+    h.run_steps(3);
+    assert!(h.state().session.active_comp().unwrap().guides.is_empty());
+}
+
 /// Right-clicking the composition in the viewer offers Composition Settings…, which opens on the
 /// comp the viewer shows.
 #[test]
