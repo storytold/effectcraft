@@ -49,6 +49,7 @@ impl EffectcraftApp {
             auto: Default::default(),
             frames: Frames::default(),
             playback: Playback::default(),
+            preview_ui_generation: 0,
             dialog: None,
             hooks: Hooks::default(),
             fps: 60.0,

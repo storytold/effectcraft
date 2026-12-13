@@ -228,16 +228,20 @@ fn prefs_commands_get_set_reset_and_persist() {
     let mut s = Session { config: Some(store.clone()), ..Default::default() };
     s.execute_checked("prefs.set", json!({"key": "general.recentItems", "value": 4})).unwrap();
     assert_eq!(s.execute("prefs.get", json!({"key": "general.recentItems"})).unwrap(), json!(4));
-    s.execute("prefs.set", json!({"values": {"autoSave.maxVersions": 9, "grids.gridSpacing": 50}})).unwrap();
+    s.execute("prefs.set", json!({"values": {"autoSave.maxVersions": 9, "grids.gridSpacing": 50, "previews.freezePropertyValuesDuringPlayback": true}}))
+        .unwrap();
     assert!(s.execute("prefs.set", json!({"key": "nope.nope", "value": 1})).is_err());
     let saved = store.read(PREFS_FILE).unwrap();
     let mut s2 = Session { config: Some(store.clone()), ..Default::default() };
     s2.load_settings();
     assert_eq!(s2.prefs.general.recent_items, 4);
     assert_eq!(s2.prefs.auto_save.max_versions, 9);
+    assert!(s2.prefs.previews.freeze_property_values_during_playback);
     assert!(saved.contains("\"maxVersions\": 9"));
     s2.execute("prefs.reset", json!({"page": "project"})).unwrap();
     assert_eq!(s2.prefs.auto_save.max_versions, 5);
+    s2.execute("prefs.reset", json!({"page": "previews"})).unwrap();
+    assert!(!s2.prefs.previews.freeze_property_values_during_playback);
     assert!(s2.execute("prefs.pages", json!({})).unwrap().as_array().unwrap().len() >= 17);
     s2.execute("prefs.open", json!({"page": "Auto-Save"})).unwrap();
     assert!(

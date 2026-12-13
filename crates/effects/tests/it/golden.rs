@@ -121,9 +121,10 @@ pub(crate) const LIBM_VARIANTS: &[(&str, &str, u64, &str)] = &[
 /// [`LIBM_VARIANTS`].
 ///
 /// A Linux table applies only under the glibc release its header names. Under another release
-/// (a contributor's distribution) the test checks determinism only and says so; on GitHub
-/// Actions (`GITHUB_ACTIONS=true`, the PR gate) that fails instead, so the gate cannot stop
-/// checking when its runner image moves to a new glibc.
+/// (a contributor's distribution, or a CI job on another runner image such as SonarCloud's
+/// coverage run) the test checks determinism only and says so; with `GOLDEN_GLIBC_STRICT=1`
+/// (set by the PR gate, ci.yml) that fails instead, so the gate cannot stop checking when its
+/// runner image moves to a new glibc.
 ///
 /// With `GOLDEN_BLESS=1` it writes this platform's table from `got` instead, to re-pin after an
 /// intended change (docs/testing.md, Golden hashes): a case that renders one of its variants
@@ -149,7 +150,7 @@ pub(crate) fn check(tables: &Tables, got: &[(String, u64)]) {
         let name = |v: Option<&str>| v.map_or_else(|| "unknown".to_string(), |v| format!("glibc {v}"));
         let msg =
             format!("the {} golden table for {platform} was pinned with {}, this host runs {}", tables.name, name(pinned_glibc), name(host_glibc.as_deref()));
-        assert!(std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true"), "{msg}: re-pin it (docs/testing.md, Golden hashes)");
+        assert!(std::env::var("GOLDEN_GLIBC_STRICT").as_deref() != Ok("1"), "{msg}: re-pin it (docs/testing.md, Golden hashes)");
         eprintln!("{msg}: checking determinism only");
         return;
     }

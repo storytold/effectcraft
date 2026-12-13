@@ -195,7 +195,7 @@ impl AuxChannels {
     }
 }
 
-pub use craft_exr::channels::split_channel;
+pub use craft_exr::channels::{is_depth, split_channel};
 
 /// The Cryptomatte layer a channel name's first rank `R` belongs to (`CryptoObject00.R` →
 /// `CryptoObject`), any case of the component letter.

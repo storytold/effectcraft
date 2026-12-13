@@ -407,6 +407,42 @@ fn an_axis_key_with_the_button_held_still_runs_its_shortcut() {
     h.step();
 }
 
+/// With Preferences' "move the entire motion path" an axis key holds every key of the path to its
+/// axis too, and let go it frees the whole drag again, measured from where it began. Breaks if the
+/// steps already made are kept when the key changes what the drag moves.
+#[test]
+fn an_axis_key_keeps_a_whole_motion_path_on_its_axis_and_lets_it_go_again() {
+    for (keys, across) in [(vec![(4, egui::Key::X, true)], false), (vec![(3, egui::Key::X, true), (6, egui::Key::X, false)], true)] {
+        let (mut h, solid) = gizmo_harness(200, 200);
+        let s = &mut h.state_mut().session;
+        s.execute("prefs.set", json!({"key": "composition.moveEntireMotionPath", "value": true})).unwrap();
+        s.execute("view.snapping", json!({"value": false})).unwrap();
+        for (time, x) in [(0.0, 320.0), (1.0, 380.0)] {
+            s.execute("prop.addKey", json!({"layer": solid, "path": "transform/position", "time": time, "value": [x, 180.0, 0.0]})).unwrap();
+        }
+        s.execute("time.set", json!({"time": 0.0})).unwrap();
+        settle(&mut h);
+        let path = |h: &Harness<'_, EffectcraftApp>| -> Vec<[f64; 3]> {
+            let layer = h.state().session.active_comp().unwrap().layer(effectcraft_project::LayerId(solid)).unwrap();
+            layer.props.prop("transform/position").unwrap().keys.iter().map(|k| k.value.as_vec3()).collect()
+        };
+        let before = path(&h);
+        let from = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(-50.0, -50.0);
+        drag_with_keys(&mut h, from, from + egui::vec2(40.0, 25.0), &keys);
+        let after = path(&h);
+        assert_eq!((before.len(), after.len()), (2, 2));
+        for (a, b) in before.iter().zip(&after) {
+            assert!(b[0] - a[0] > 1.0, "{keys:?}: along X: {before:?} -> {after:?}");
+            assert_eq!((b[1] - a[1]).abs() > 1.0, across, "{keys:?}: across it: {before:?} -> {after:?}");
+        }
+        let moved = |i: usize| [0, 1, 2].map(|k| after[i][k] - before[i][k]);
+        assert!((0..3).all(|k| (moved(0)[k] - moved(1)[k]).abs() < 1e-6), "the path keeps its shape: {before:?} -> {after:?}");
+        if across {
+            assert!((moved(0)[0] / moved(0)[1] - 40.0 / 25.0).abs() < 0.01, "back on the free path from the start: {after:?}");
+        }
+    }
+}
+
 /// Keys that arrive in one frame run in the order they were pressed, though an axis key among them
 /// waits for the viewer: with the button held still, Y then V ends on the Selection tool and V then
 /// Y on Pan Behind. In the frame that starts a drag the axis key keeps that drag on its axis and

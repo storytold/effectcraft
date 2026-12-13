@@ -3286,10 +3286,7 @@ mod frame_files {
 /// memory, their own budget) are left alone, even when they are the least recently shown.
 #[test]
 fn the_accountant_trims_only_frames_in_ram() {
-    let Some(gpu) = Gpu::headless() else {
-        eprintln!("no GPU adapter: skipped");
-        return;
-    };
+    let Some(gpu) = crate::gpu_test::require_gpu("the_accountant_trims_only_frames_in_ram", Gpu::try_headless()) else { return };
     let texture = gpu.device().create_texture(&eframe::wgpu::TextureDescriptor {
         label: None,
         size: eframe::wgpu::Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
@@ -3429,10 +3426,7 @@ fn gpu_renders_in_flight_stay_within_the_cap() {
 #[test]
 fn gpu_worker_routes_admit_display_readback_and_auto_effects() {
     use effectcraft_engine::render::{Accelerator, Backend};
-    let Some(gpu) = Gpu::headless() else {
-        eprintln!("GPU worker route test skipped: no adapter");
-        return;
-    };
+    let Some(gpu) = crate::gpu_test::require_gpu("gpu_worker_routes_admit_display_readback_and_auto_effects", Gpu::try_headless()) else { return };
     let (frames, mut src, key, _, _, _) = disk_fixture(&[]);
     let mut session = effectcraft_engine::Session::default();
     session.execute("comp.new", serde_json::json!({"width": 16, "height": 16, "duration": 1})).unwrap();

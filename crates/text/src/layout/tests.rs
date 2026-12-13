@@ -75,10 +75,92 @@ fn true_small_caps_and_superscripts_with_faux_fallback() {
 }
 
 #[test]
-fn tracking_adds_a_thousandth_em_per_cluster() {
-    let kern = measure("AVAVAV", &st(100.0));
-    let tracked = measure("AVAVAV", &TextStyle { tracking: 100.0, ..st(100.0) });
-    assert!((tracked - kern - 6.0 * 10.0).abs() < 0.5, "{tracked} {kern}");
+fn tracking_adds_a_thousandth_em_between_clusters() {
+    let base = st(100.0);
+    let spaced = TextStyle { tracking: 100.0, ..base.clone() };
+    let kern = measure("AVAVAV", &base);
+    let tracked = measure("AVAVAV", &spaced);
+    assert!((tracked - kern - 5.0 * 10.0).abs() < 0.5, "{tracked} {kern}");
+    assert!((measure("A", &spaced) - measure("A", &base)).abs() < 0.01);
+}
+
+#[test]
+fn tracking_keeps_the_rightmost_glyph_at_the_alignment_anchor() {
+    let base = st(100.0);
+    let spaced = TextStyle { tracking: 100.0, ..base.clone() };
+    let p = ParagraphStyle { align: Align::Right, ..Default::default() };
+    for text in ["AVAVAV", "אבגדה", "AV אבג"] {
+        let plain = layout_uncached(text, &base, &p);
+        let tracked = layout_uncached(text, &spaced, &p);
+        let a = plain.glyphs.last().unwrap();
+        let b = tracked.glyphs.last().unwrap();
+        assert_eq!(a.cluster, b.cluster);
+        assert!((a.x - b.x).abs() < 0.01, "{text}: {}", a.x - b.x);
+    }
+}
+
+#[test]
+fn terminal_tracking_does_not_move_to_a_different_bidi_style_run() {
+    // The first Hebrew cluster is visually last, but the logical last cluster has no tracking.
+    let text = "I אבג";
+    let rightmost = "I ".len();
+    let next = "I א".len();
+    let base = st(100.0);
+    let spaced = TextStyle { tracking: 300.0, ..base.clone() };
+    let runs = |em: TextStyle| [(0..rightmost, base.clone()), (rightmost..next, em), (next..text.len(), base.clone())];
+    let plain = layout_rich_uncached(text, &runs(base.clone()), &[ParagraphStyle::default()]);
+    for every_line in [false, true] {
+        let p = ParagraphStyle { width: Some(plain.lines[0].width + 2.0), every_line, ..Default::default() };
+        let tracked = layout_rich_uncached(text, &runs(spaced.clone()), &[p]);
+        assert_eq!(tracked.lines.len(), 1);
+        assert_eq!(tracked.glyphs.last().unwrap().cluster, rightmost);
+        for (a, b) in plain.glyphs.iter().zip(&tracked.glyphs) {
+            assert_eq!(a.cluster, b.cluster);
+            assert!((a.x - b.x).abs() < 0.01, "extra gap before cluster {}", b.cluster);
+        }
+    }
+}
+
+#[test]
+fn bidi_tracking_with_a_separator_does_not_underestimate_the_wrapped_line() {
+    let prefix = "I\tאבג";
+    let text = "I\tאבג XXXXXXXXXX";
+    let last = "I\tאב".len();
+    let base = st(100.0);
+    let spaced = TextStyle { tracking: 300.0, ..base.clone() };
+    let prefix_runs = [(0..last, base.clone()), (last..prefix.len(), base.clone())];
+    let plain = layout_rich_uncached(prefix, &prefix_runs, &[ParagraphStyle::default()]);
+    let width = plain.lines[0].width + 15.0;
+    let runs = [(0..last, base.clone()), (last..prefix.len(), spaced), (prefix.len()..text.len(), base)];
+    let p = ParagraphStyle { width: Some(width), ..ParagraphStyle::default() };
+    let tracked = layout_rich_uncached(text, &runs, &[p]);
+    assert!(tracked.lines[0].width <= width + 0.01, "the first line can break before the wider RTL run");
+}
+
+#[test]
+fn negative_rtl_tracking_does_not_wrap_the_earlier_ltr_line() {
+    let ltr = "II II II II\t";
+    let text = "II II II II\tאבג";
+    let base = st(100.0);
+    let narrow = TextStyle { tracking: -300.0, ..base.clone() };
+    let width = measure("II II", &base) + 2.0;
+    let runs = [(0..ltr.len(), base), (ltr.len()..text.len(), narrow)];
+    let p = ParagraphStyle { width: Some(width), ..ParagraphStyle::default() };
+    let tracked = layout_rich_uncached(text, &runs, &[p]);
+    assert_eq!(text[tracked.lines[0].range.clone()].trim_end(), "II II");
+}
+
+#[test]
+fn tracking_does_not_wrap_a_line_that_fits_without_a_trailing_step() {
+    let spaced = TextStyle { tracking: 100.0, ..st(100.0) };
+    let width = measure("II II", &spaced) + 2.0;
+    for every_line in [false, true] {
+        let p = ParagraphStyle { width: Some(width), align: Align::Right, every_line, ..Default::default() };
+        let text = "II II II II";
+        let result = layout_uncached(text, &spaced, &p);
+        let lines: Vec<_> = result.lines.iter().map(|l| text[l.range.clone()].trim()).collect();
+        assert_eq!(lines, ["II II", "II II"]);
+    }
 }
 
 #[test]
@@ -499,7 +581,8 @@ fn a_later_vertical_run_keeps_the_first_line_baseline() {
 /// with a full scan for ascending, descending and unordered clusters.
 #[test]
 fn item_glyphs_in_matches_a_full_scan() {
-    let glyph = |cluster| ShapedGlyph { face: 0, id: cluster as u32, cluster, adv: 1.0, pre: 0.0, dx: 0.0, dy: 0.0, size: 10.0, run: 0, rise: 0.0 };
+    let glyph =
+        |cluster| ShapedGlyph { face: 0, id: cluster as u32, cluster, adv: 1.0, pre: 0.0, dx: 0.0, dy: 0.0, size: 10.0, run: 0, rise: 0.0, tracking: None };
     let asc: Vec<usize> = vec![0, 0, 1, 3, 3, 3, 5, 8];
     let desc: Vec<usize> = asc.iter().rev().copied().collect();
     let mixed: Vec<usize> = vec![3, 0, 5, 1, 8, 3, 0, 3];
