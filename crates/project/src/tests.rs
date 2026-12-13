@@ -766,3 +766,246 @@ fn properties_the_renderer_reads_elsewhen_keep_the_whole_span() {
     );
     assert_eq!(b.keyframe_spans(&a, true, false), None);
 }
+
+/// #3316: a trim keeps the frames it only moved, and marks the frames whose comp time
+/// expressions or comp-time effects read, or that a cut layer samples across.
+#[test]
+fn a_trim_keeps_shifted_frames_and_marks_comp_time() {
+    use crate::build::{self, Ids};
+    use crate::{Expression, GroupKind, LayerSource};
+    use effectcraft_color::Label;
+
+    let fr = FrameRate::FPS_30;
+    let mut p = Project::default();
+    let comp = Comp::new(64, 36, fr, Tick::from_seconds_f64(4.0));
+    let cid = p.add_item("Main", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+    let solid = p.add_item("Red", Label::Red, None, ItemKind::Solid(Solid { color: [1.0, 0.0, 0.0], width: 64, height: 36, pixel_aspect: 1.0 }));
+    let mut layer = |name: &str, from: i64, to: i64| {
+        let mut l = build::layer(&mut p, &comp, name, LayerSource::Solid { item: solid }, (64, 36), None);
+        (l.start_time, l.in_point, l.out_point) = (fr.tick_of(from), fr.tick_of(from), fr.tick_of(to));
+        l
+    };
+    let plain = layer("Plain", 30, 90);
+    let expr = layer("Expr", 45, 75);
+    let timecode = layer("Timecode", 30, 45);
+    let (plain_id, expr_id, timecode_id) = (plain.id, expr.id, timecode.id);
+    {
+        let c = p.comp_mut(cid).unwrap();
+        c.layers.push(plain);
+        c.layers.push(expr);
+        c.layers.push(timecode);
+    }
+    let (a, b) = (fr.tick_of(30), fr.tick_of(90));
+    let trimmed = |p: &Project| {
+        let mut q = p.clone();
+        let c = q.comp_mut(cid).unwrap();
+        for l in c.layers.iter_mut() {
+            l.start_time -= a;
+            l.in_point = (l.in_point - a).max(Tick::ZERO);
+            l.out_point = (l.out_point - a).min(b - a);
+        }
+        c.duration = b - a;
+        c.work_area = (Tick::ZERO, b - a);
+        q
+    };
+    // Nothing in these layers reads comp time: every frame keeps drawing the same.
+    let clean = trimmed(&p);
+    let carry = clean.trim_carry(&p, cid, &p.heard_layers()).expect("the trim");
+    assert_eq!(carry.shift, 30);
+    assert!(carry.dirty.is_empty(), "{:?}", carry.dirty);
+
+    // An expression and a comp-time text effect reach the frames they draw.
+    p.comp_mut(cid).unwrap().layer_mut(expr_id).unwrap().props.prop_mut("transform/opacity").unwrap().expr =
+        Some(Expression { text: "time * 10".into(), enabled: true });
+    let mut ids = Ids(&mut p.next_id);
+    let mut g = ids.group("1", "Timecode");
+    g.kind = GroupKind::Effect { effect: "ec.text.timecode".into() };
+    p.comp_mut(cid).unwrap().layer_mut(timecode_id).unwrap().props.sub_mut("effects").unwrap().children.push(g.into());
+    let heard = p.heard_layers();
+    let q = trimmed(&p);
+    let carry = q.trim_carry(&p, cid, &heard).expect("the trim");
+    assert_eq!(carry.shift, 30);
+    let dirty = |f: i64| carry.dirty.iter().any(|(s, e)| fr.frame_at(*s) <= f && f <= fr.frame_at(*e));
+    assert!(dirty(0) && dirty(14) && dirty(15) && dirty(44), "dirty spans {:?}", carry.dirty);
+    assert!(!dirty(50) && !dirty(59), "dirty spans {:?}", carry.dirty);
+
+    // Undo: the trimmed frames move back, and the layers' time-dependent spans are in the
+    // restored comp's time.
+    let back = p.trim_carry(&q, cid, &heard).expect("the undo");
+    assert_eq!(back.shift, -30);
+    let dirty = |f: i64| back.dirty.iter().any(|(s, e)| fr.frame_at(*s) <= f && f <= fr.frame_at(*e));
+    assert!(dirty(35) && dirty(50) && dirty(70), "dirty spans {:?}", back.dirty);
+    assert!(!dirty(10), "dirty spans {:?}", back.dirty);
+    assert_eq!(plain_id, p.comp(cid).unwrap().layers[0].id);
+}
+
+/// #3316 review: an effect samples a precomp's nested comp past the precomp layer's own span
+/// (Set Channels reads it at every comp time it covers), so a trim that changes the nested comp's
+/// expressions must invalidate the sampler's whole span, not only where the precomp shows.
+#[test]
+fn a_trim_invalidates_a_layer_sampling_a_dirty_nested_comp() {
+    use crate::build::{self, Ids};
+    use crate::{Expression, GroupKind};
+    use effectcraft_color::Label;
+
+    let fr = FrameRate::FPS_30;
+    let mut p = Project::default();
+    let main = Comp::new(64, 36, fr, Tick::from_seconds_f64(4.0));
+    let cid = p.add_item("Main", Label::Sandstone, None, ItemKind::Comp(main.clone().into()));
+    let inner = Comp::new(64, 36, fr, Tick::from_seconds_f64(4.0));
+    let inner_id = p.add_item("Inner", Label::None, None, ItemKind::Comp(inner.clone().into()));
+    let solid = p.add_item("Red", Label::Red, None, ItemKind::Solid(Solid { color: [1.0, 0.0, 0.0], width: 64, height: 36, pixel_aspect: 1.0 }));
+    let mut dot = build::layer(&mut p, &inner, "Dot", LayerSource::Solid { item: solid }, (64, 36), None);
+    dot.props.prop_mut("transform/opacity").unwrap().expr = Some(Expression { text: "comp(\"Main\").duration * 20".into(), enabled: true });
+    p.comp_mut(inner_id).unwrap().layers.push(dot);
+
+    let timing = |l: &mut crate::Layer, from: i64, to: i64| {
+        (l.start_time, l.in_point, l.out_point) = (fr.tick_of(from), fr.tick_of(from), fr.tick_of(to));
+    };
+    let mut pre = build::layer(&mut p, &main, "Pre", LayerSource::Comp { item: inner_id }, (64, 36), None);
+    timing(&mut pre, 30, 60);
+    let pre_id = pre.id;
+    let mut sampler = build::layer(&mut p, &main, "Sampler", LayerSource::Solid { item: solid }, (64, 36), None);
+    timing(&mut sampler, 30, 75);
+    let sampler_id = sampler.id;
+    let mut ids = Ids(&mut p.next_id);
+    let mut fx = ids.group("setchannels", "Set Channels");
+    fx.kind = GroupKind::Effect { effect: "ec.channel.setchannels".into() };
+    fx.children.push(ids.prop("sourceLayer4", "Source Layer 4", Value::Layer(Some(pre_id.0))).into());
+    sampler.props.group_mut("effects").unwrap().children.push(fx.into());
+    let mut plain = build::layer(&mut p, &main, "Plain", LayerSource::Solid { item: solid }, (64, 36), None);
+    timing(&mut plain, 75, 90);
+    p.comp_mut(cid).unwrap().layers.extend([pre, sampler, plain]);
+
+    let (a, b) = (fr.tick_of(30), fr.tick_of(90));
+    let trimmed = |p: &Project| {
+        let mut q = p.clone();
+        let c = q.comp_mut(cid).unwrap();
+        for l in c.layers.iter_mut() {
+            l.start_time -= a;
+            l.in_point = (l.in_point - a).max(Tick::ZERO);
+            l.out_point = (l.out_point - a).min(b - a);
+        }
+        c.duration = b - a;
+        c.work_area = (Tick::ZERO, b - a);
+        q
+    };
+    let q = trimmed(&p);
+    let carry = q.trim_carry(&p, cid, &p.heard_layers()).expect("the trim");
+    assert_eq!(carry.shift, 30);
+    let dirty = |f: i64| carry.dirty.iter().any(|(s, e)| fr.frame_at(*s) <= f && f <= fr.frame_at(*e));
+    assert!(dirty(0) && dirty(30) && dirty(44), "the sampler reads the dirty precomp past its end: {:?}", carry.dirty);
+    assert!(!dirty(50) && !dirty(59), "the plain layer draws the same: {:?}", carry.dirty);
+
+    let back = p.trim_carry(&q, cid, &p.heard_layers()).expect("the undo");
+    assert_eq!(back.shift, -30);
+    let dirty = |f: i64| back.dirty.iter().any(|(s, e)| fr.frame_at(*s) <= f && f <= fr.frame_at(*e));
+    assert!(dirty(30) && dirty(35) && dirty(74), "the undo: {:?}", back.dirty);
+    assert!(!dirty(80) && !dirty(89), "the undo: {:?}", back.dirty);
+
+    // An environment layer lights every 3D frame: no frame of the comp can be kept.
+    let mut env = p.clone();
+    env.comp_mut(cid).unwrap().layer_mut(sampler_id).unwrap().environment = true;
+    let q = trimmed(&env);
+    assert!(q.trim_carry(&env, cid, &env.heard_layers()).is_none());
+}
+
+/// #3316 review: a comp-time effect is drawn at shutter samples outside the layer's own span, so
+/// the trim widens its dirty span by the comp's shutter margin, as the expression path does.
+#[test]
+fn a_trim_widens_comp_time_effect_spans_by_the_shutter_margin() {
+    use crate::GroupKind;
+    use crate::build::{self, Ids};
+    use effectcraft_color::Label;
+
+    let fr = FrameRate::FPS_30;
+    let mut p = Project::default();
+    let mut comp = Comp::new(64, 36, fr, Tick::from_seconds_f64(4.0));
+    (comp.shutter_angle, comp.shutter_phase) = (720.0, 360.0);
+    let cid = p.add_item("Main", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+    let solid = p.add_item("Red", Label::Red, None, ItemKind::Solid(Solid { color: [1.0, 0.0, 0.0], width: 64, height: 36, pixel_aspect: 1.0 }));
+    let mut timecode = build::layer(&mut p, &comp, "Timecode", LayerSource::Solid { item: solid }, (64, 36), None);
+    (timecode.start_time, timecode.in_point, timecode.out_point) = (fr.tick_of(60), fr.tick_of(60), fr.tick_of(75));
+    let mut ids = Ids(&mut p.next_id);
+    let mut g = ids.group("1", "Timecode");
+    g.kind = GroupKind::Effect { effect: "ec.text.timecode".into() };
+    timecode.props.sub_mut("effects").unwrap().children.push(g.into());
+    p.comp_mut(cid).unwrap().layers.push(timecode);
+
+    let (a, b) = (fr.tick_of(30), fr.tick_of(90));
+    let mut q = p.clone();
+    {
+        let c = q.comp_mut(cid).unwrap();
+        for l in c.layers.iter_mut() {
+            l.start_time -= a;
+            l.in_point = (l.in_point - a).max(Tick::ZERO);
+            l.out_point = (l.out_point - a).min(b - a);
+        }
+        c.duration = b - a;
+        c.work_area = (Tick::ZERO, b - a);
+    }
+    let carry = q.trim_carry(&p, cid, &p.heard_layers()).expect("the trim");
+    let dirty = |f: i64| carry.dirty.iter().any(|(s, e)| fr.frame_at(*s) <= f && f <= fr.frame_at(*e));
+    // The layer moves to 30..45; with this shutter its samples reach three frames before it.
+    assert!(dirty(27) && dirty(30) && dirty(45), "the shutter reaches before the layer: {:?}", carry.dirty);
+    assert!(!dirty(26), "the margin is bounded: {:?}", carry.dirty);
+}
+
+/// #3316 review: layers ending at or just before the work area's start (or starting at or just
+/// after its end) within the comp's shutter margin affect the edge frames through shutter
+/// sub-samples, and asymmetric shutter margins reach in the `(-before, +after)` direction.
+#[test]
+fn a_trim_marks_edge_layers_within_shutter_reach_dirty() {
+    use crate::build;
+    use effectcraft_color::Label;
+
+    let fr = FrameRate::FPS_30;
+    let mut p = Project::default();
+    // Forward-shifted shutter (`phase = 360°, angle = 360°`): a frame at `t` samples `[t + fd,
+    // t + 2*fd]`, so `before = 2*fd, after = 0`. A layer starting right at `b` (`out_edge`) is
+    // sampled by frames `b - 2*fd` and `b - fd`, while a layer ending at `a` (`in_edge`) is not
+    // sampled by any frame at `t >= a`.
+    let mut comp = Comp::new(64, 36, fr, Tick::from_seconds_f64(4.0));
+    (comp.shutter_angle, comp.shutter_phase) = (360.0, 360.0);
+    let cid = p.add_item("Main", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+    let mut cam_in = build::layer(&mut p, &comp, "CamIn", LayerSource::Camera, (64, 36), None);
+    (cam_in.start_time, cam_in.in_point, cam_in.out_point) = (Tick::ZERO, Tick::ZERO, fr.tick_of(30));
+    let mut cam_out = build::layer(&mut p, &comp, "CamOut", LayerSource::Camera, (64, 36), None);
+    (cam_out.start_time, cam_out.in_point, cam_out.out_point) = (fr.tick_of(90), fr.tick_of(90), fr.tick_of(120));
+    p.comp_mut(cid).unwrap().layers.extend([cam_in, cam_out]);
+
+    let (a, b) = (fr.tick_of(30), fr.tick_of(90));
+    let trim = |src: &Project| {
+        let mut q = src.clone();
+        let c = q.comp_mut(cid).unwrap();
+        for l in c.layers.iter_mut() {
+            l.start_time -= a;
+            l.in_point = (l.in_point - a).max(Tick::ZERO);
+            l.out_point = (l.out_point - a).min(b - a);
+        }
+        c.duration = b - a;
+        c.work_area = (Tick::ZERO, b - a);
+        q
+    };
+
+    let q = trim(&p);
+    let carry = q.trim_carry(&p, cid, &p.heard_layers()).expect("the forward shutter trim");
+    let dirty = |f: i64| carry.dirty.iter().any(|(s, e)| fr.frame_at(*s) <= f && f <= fr.frame_at(*e));
+    assert!(dirty(58) && dirty(59), "forward shutter reaches CamOut at the trim end: {:?}", carry.dirty);
+    assert!(!dirty(0), "forward shutter does not sample CamIn before the trim start: {:?}", carry.dirty);
+
+    // Centered 360° shutter (`phase = -180°, angle = 360°`, `before = 0.5*fd, after = 0.5*fd`):
+    // a layer ending just before `a` (within `after`) still overlaps frame 0's shutter, while one
+    // ending further back does not.
+    {
+        let c = p.comp_mut(cid).unwrap();
+        (c.shutter_angle, c.shutter_phase) = (360.0, -180.0);
+        c.layers[0].out_point = fr.tick_of(30) - Tick(fr.frame_duration().0 / 4);
+        c.layers[1].in_point = fr.tick_of(91);
+    }
+    let q = trim(&p);
+    let carry = q.trim_carry(&p, cid, &p.heard_layers()).expect("the centered shutter trim");
+    let dirty = |f: i64| carry.dirty.iter().any(|(s, e)| fr.frame_at(*s) <= f && f <= fr.frame_at(*e));
+    assert!(dirty(0), "CamIn ending within after-shutter reach invalidates frame 0: {:?}", carry.dirty);
+    assert!(!dirty(59), "CamOut starting a full frame past the trim end is out of reach: {:?}", carry.dirty);
+}
