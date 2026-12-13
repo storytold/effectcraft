@@ -24,7 +24,7 @@ const GAP: f32 = 2.0;
 /// The input id of layout position `pos`: the sensor of the pane while it is inactive, the
 /// viewer's own interaction while it is active.
 pub(super) fn input_id(pos: usize) -> egui::Id {
-    egui::Id::unique(("viewer-interact", pos))
+    crate::framework::viewer_id(pos)
 }
 
 /// The active layout position of comp `cid`'s viewer. A comp with no 3D layer keeps the viewer as

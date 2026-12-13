@@ -4,7 +4,7 @@ use super::{
     SpritePlan, Value, h, hs, layer_or_self, unpremul,
 };
 
-// ------------------------------------------------------------------ Card Dance
+// Card Dance
 
 pub(super) const CD_SOURCES: &[&str] =
     &["None", "Intensity 1", "Red 1", "Green 1", "Blue 1", "Alpha 1", "Intensity 2", "Red 2", "Green 2", "Blue 2", "Alpha 2"];
@@ -85,8 +85,6 @@ pub(super) fn card_dance_plan(ctx: &EffectCtx, b: &Buf) -> PiecePlan {
     sort_far_first(&mut pieces);
     PiecePlan { pieces, front: PieceTex::Layer, back: back.map(PieceTex::Image) }
 }
-
-// ------------------------------------------------------------------ Shatter
 
 /// Shatter's Pattern options; the last, Custom, takes its pieces from Custom Shatter Map.
 pub(super) const SHATTER_PATTERNS: &[&str] = &["Bricks", "Glass", "Hexagons", "Squares", "Triangles", "Custom"];
@@ -266,7 +264,6 @@ pub(super) fn shatter_impl(ctx: &EffectCtx, b: &Buf) -> ShatterPlan {
     let gradient = ctx.layer_param("gradient/gradientLayer", true).map(|o| crate::util::fit_layer(ctx, b, &o, true));
     let threshold = pr.get("gradient/shatterThreshold").map(Value::as_f64).unwrap_or(0.0) / 100.0;
     let invert_gradient = pr.b("gradient/invertGradient");
-    // Textures.
     let tex_color = pr.get("textures/color").map(|v| v.as_color()).unwrap_or([1.0; 4]);
     let tex_opacity = pr.get("textures/opacity").map(Value::as_f64).unwrap_or(1.0).clamp(0.0, 1.0) as f32;
     let front = Face::from(ctx, b, "textures/frontMode", "textures/frontLayer", 1);

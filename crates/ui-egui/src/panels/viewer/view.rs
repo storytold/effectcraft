@@ -133,7 +133,7 @@ pub(super) fn aux_views(
             }
         }
         if comp.has_3d() {
-            draw_rigs(app, &pp, &map, &ectx, &selected, cam, through_active, Some(v.id()));
+            draw_rigs(app, &pp, &map, &ectx, &selected, cam, through_active, Some(v.id()), None);
             multiview::draw_selection(app, &pp, &map, &ectx, pos, (!through_active).then_some(cam));
         }
         let label = label_of(v);
@@ -144,7 +144,8 @@ pub(super) fn aux_views(
         // which stays on top and takes its own presses. A comp with no 3D layer keeps its side
         // panes passive pictures, as before.
         if comp.has_3d() {
-            ui.interact(r, multiview::input_id(pos), Sense::click_and_drag());
+            // (no Tab stop, unlike the viewer itself: the keys act in the active pane)
+            ui.interact(r, multiview::input_id(pos), Sense::CLICK | Sense::DRAG);
             corners.push(selector_rect(r));
             // The rulers' strips (empty here): a press there is a ruler's once the pane is
             // active, so it does not activate the pane.
@@ -497,6 +498,7 @@ mod pane_tests {
         }
         let mut h = egui_kittest::Harness::builder()
             .with_size(egui::vec2(800.0, 600.0))
+            .with_context_setup(crate::framework::install_headless)
             .wgpu()
             .build_eframe(|_| crate::EffectcraftApp::new(effectcraft_engine::Session::default()));
         // GPU frames come once the compositor (built on a worker thread) is attached to the

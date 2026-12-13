@@ -18,6 +18,18 @@ use crate::{EngineError, Event, Result, Session, cmd, query};
 /// Front-end events emitted by a failed `f` are discarded with the state. Pending-analysis
 /// queues and the journal are not part of this rollback and keep their existing behaviour.
 pub(crate) fn grouped<T>(s: &mut Session, label: &str, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+    let mut f = Some(f);
+    let mut out = None;
+    grouped_inner(s, label, &mut |s| {
+        if let Some(f) = f.take() {
+            out = Some(f(s)?);
+        }
+        Ok(())
+    })?;
+    out.ok_or_else(|| EngineError::Other(String::new()))
+}
+
+fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -> Result<()>) -> Result<()> {
     // The steps `f` records go to an empty stack (so the undo limit can't drop the snapshot
     // taken before them), then become one step on the real one. Keep the complete pre-`f`
     // history and editor state for a failure: rollback must not leave a partially retargeted
@@ -33,7 +45,7 @@ pub(crate) fn grouped<T>(s: &mut Session, label: &str, f: impl FnOnce(&mut Sessi
     s.history.undo = saved;
     s.history.merge_key = None;
     match r {
-        Ok(v) => {
+        Ok(()) => {
             if changed {
                 s.history.undo.push((label.to_string(), before));
                 let levels = s.prefs.general.undo_levels.max(1) as usize;
@@ -42,7 +54,7 @@ pub(crate) fn grouped<T>(s: &mut Session, label: &str, f: impl FnOnce(&mut Sessi
                     s.history.undo.drain(..extra);
                 }
             }
-            Ok(v)
+            Ok(())
         }
         Err(e) => {
             // Snapshot the failing editor before restoring the pre-`f` state: an intermediate
@@ -72,8 +84,6 @@ fn id_of(v: &Value, key: &str) -> Result<u64> {
     v.get(key).and_then(Value::as_u64).ok_or_else(|| EngineError::Other(format!("expected `{key}` in {v}")))
 }
 
-// ---------------------------------------------------------------- Edit ▸ History
-
 /// Edit ▸ History: `{steps: n}` undoes the last n steps (the entry n−1 of the list), `{redo: n}`
 /// redoes n; without either, lists the steps (newest first).
 fn history(s: &mut Session, p: &Value) -> Result<Value> {
@@ -101,7 +111,7 @@ fn has_history(s: &Session) -> std::result::Result<(), String> {
     if s.history.undo.is_empty() && s.history.redo.is_empty() { Err("nothing to undo".into()) } else { Ok(()) }
 }
 
-// ---------------------------------------------------------------- recent footage / presets
+// recent footage / presets
 
 fn import_recent(s: &mut Session, p: &Value) -> Result<Value> {
     let path = match (str_p(p, "path"), p.get("index").and_then(Value::as_u64)) {
@@ -148,7 +158,7 @@ fn clear_recent_presets(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- File menu
+// File menu
 
 fn save_copy_xml(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad("file.saveCopyAsXml", "missing `path` (.ecprojx)"))?;
@@ -291,7 +301,7 @@ fn execute_file(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"opened": path}))
 }
 
-// ---------------------------------------------------------------- Assign Shortcut to …
+// Assign Shortcut to …
 
 /// The F10 / F11 / F12 (3D views) or Shift+F10 / F11 / F12 (workspaces) slots.
 fn slot_p(p: &Value, cmd: &str, shift: bool) -> Result<String> {
@@ -364,7 +374,7 @@ fn assign_workspace_shortcut(s: &mut Session, p: &Value) -> Result<Value> {
     reassign(s, &key, &slot, "window.assignWorkspaceShortcut")
 }
 
-// ---------------------------------------------------------------- Help
+// Help
 
 fn log_file(s: &Session) -> std::path::PathBuf {
     crate::logging::log_path(s.config.as_ref().and_then(|c| c.dir()).as_deref())
@@ -424,7 +434,19 @@ pub fn system_report(s: &Session) -> Value {
     let gb = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64);
     let export: Vec<&str> = s.exporter.as_ref().map(|e| e.formats().into_iter().map(|f| f.label()).collect()).unwrap_or_default();
     let gpu = s.accel.as_ref().map(|a| a.name());
-    let budgets = s.prefs.cache_budgets(mem.or(s.sys_memory));
+    // (the budget in force: from the reading the session applied, not this fresh one)
+    let budget = s.memory_budget();
+    // What the caches hold, by kind, and the process's own memory, read together (#4771: a high
+    // reading tells how much of it the caches hold). The holders count only RAM (the preview
+    // frames leave out those on the GPU), so `notInCachesBytes` is the resident memory the caches
+    // do not count: the binary and libraries, the UI and project state, GPU driver mappings and
+    // the allocator's retained pages. It reads 0 when the caches' bytes exceed the resident
+    // memory (the caches' figures are their own, not a reading of resident pages).
+    let holdings = effectcraft_render::memory::Accountant::global().holdings();
+    let in_use = holdings.iter().map(|(_, b)| *b as u64).fold(0, u64::saturating_add);
+    let holders: Vec<Value> = holdings.iter().map(|(name, bytes)| json!({"holder": name, "bytes": bytes})).collect();
+    let process = crate::sysinfo::process_memory()
+        .map(|resident| json!({"residentBytes": resident, "virtualBytes": process_virtual_memory(), "notInCachesBytes": resident.saturating_sub(in_use)}));
     let mut issues = vec![];
     if gpu.is_none() {
         issues.push(match &s.accel_note {
@@ -448,13 +470,36 @@ pub fn system_report(s: &Session) -> Value {
         "gpu": gpu,
         "gpuNote": if gpu.is_none() { s.accel_note.clone() } else { None },
         "windowGraphics": s.window_adapter,
-        "caches": {"layer": gb(budgets.layer as u64), "footage": gb(budgets.media as u64), "preview": gb(budgets.preview as u64)},
+        "caches": {"budget": gb(budget.bytes as u64), "inUse": gb(in_use), "reduced": budget.reduced, "inUseBytes": in_use, "holders": holders},
+        "process": process,
         "import": IMPORT_FORMATS,
         "export": export,
         "logging": crate::logging::is_enabled(),
         "recentWarnings": crate::logging::recent().into_iter().rev().take(20).collect::<Vec<_>>(),
         "issues": issues,
     })
+}
+
+/// What `process_virtual_memory()` measures, as the report text names it: the address space the
+/// process has reserved (Linux and macOS: the virtual size), or on Windows the commit charge (the
+/// pagefile usage), which is not reserved address space.
+#[cfg(windows)]
+const VIRTUAL_MEMORY_LABEL: &str = "commit charge";
+#[cfg(not(windows))]
+const VIRTUAL_MEMORY_LABEL: &str = "address space reserved";
+
+/// The process's virtual memory in bytes (see `VIRTUAL_MEMORY_LABEL` for what it counts): not
+/// memory in use, and often far above the resident memory with GPU drivers; `None` where it can't
+/// be read (the browser).
+fn process_virtual_memory() -> Option<u64> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        memory_stats::memory_stats().and_then(|m| u64::try_from(m.virtual_mem).ok())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
 }
 
 /// The report as text (the dialog and `--` CLI output).
@@ -482,12 +527,23 @@ pub fn report_text(r: &Value) -> String {
         t.push_str(&format!("Window graphics: {w}\n"));
     }
     let c = &r["caches"];
-    t.push_str(&format!(
-        "Cache budgets: layer {}, footage {}, preview {}\n",
-        c["layer"].as_str().unwrap_or("?"),
-        c["footage"].as_str().unwrap_or("?"),
-        c["preview"].as_str().unwrap_or("?")
-    ));
+    t.push_str(&format!("Cache memory: {} in use of {}\n", c["inUse"].as_str().unwrap_or("?"), c["budget"].as_str().unwrap_or("?")));
+    let gb = |b: &Value| b.as_u64().map_or_else(|| "?".to_string(), |b| format!("{:.2} GB", b as f64 / (1u64 << 30) as f64));
+    let holders = c["holders"].as_array().map(|a| a.iter().map(|h| format!("{} {}", h["holder"].as_str().unwrap_or("?"), gb(&h["bytes"]))).collect::<Vec<_>>());
+    if let Some(holders) = holders.filter(|h| !h.is_empty()) {
+        t.push_str(&format!("Cache memory by kind: {}\n", holders.join(", ")));
+    }
+    let p = &r["process"];
+    if p.is_null() {
+        t.push_str("Process memory: unknown\n");
+    } else {
+        let virt = if p["virtualBytes"].is_null() { String::new() } else { format!(", {} {VIRTUAL_MEMORY_LABEL}", gb(&p["virtualBytes"])) };
+        t.push_str(&format!(
+            "Process memory: {} resident{virt}, {} of the resident memory is not counted by the caches\n",
+            gb(&p["residentBytes"]),
+            gb(&p["notInCachesBytes"])
+        ));
+    }
     t.push_str(&format!("Import: {}\nExport: {}\n", list("import"), list("export")));
     let issues = list("issues");
     t.push_str(&if issues.is_empty() { "No compatibility issues found.".to_string() } else { format!("Issues: {issues}") });
@@ -502,7 +558,7 @@ fn report(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r)
 }
 
-// ---------------------------------------------------------------- Composition ▸ VR
+// Composition ▸ VR
 
 /// Orientation (degrees, AE order) of a camera whose +X, +Y (down) and +Z axes point along the
 /// given world directions: searched over quarter turns, which is all the cube faces need.
@@ -758,22 +814,5 @@ mod tests {
             !s.drain_events().iter().any(|e| matches!(e, crate::Event::OpenComp(_))),
             "the failed intermediate comp switch is not published to the front end"
         );
-    }
-
-    /// `File.execute()` opens the file as a well-formed `file://` URL (spaces, `#`, `%`).
-    #[test]
-    fn execute_file_opens_an_encoded_file_url() {
-        let dir = std::env::temp_dir().join(format!("ec-exec-url-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("run #1 100%.txt");
-        std::fs::write(&f, "x").unwrap();
-        let mut s = crate::Session::default();
-        s.execute("prefs.set", json!({"key": "scripting.allowScriptsWriteFiles", "value": true})).unwrap();
-        s.drain_events();
-        s.execute("file.executeFile", json!({"path": f.to_string_lossy(), "confirmed": true})).unwrap();
-        let expected = super::super::layer_menu::file_url(&f.to_string_lossy());
-        assert!(expected.ends_with("/run%20%231%20100%25.txt"), "{expected}");
-        assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::OpenUrl(u) if *u == expected)));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

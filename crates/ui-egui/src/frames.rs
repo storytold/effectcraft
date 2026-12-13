@@ -172,6 +172,15 @@ impl FrameImage {
     fn is_gpu(&self) -> bool {
         matches!(self, FrameImage::Gpu(_))
     }
+    /// Held outside the cache too (a viewer showing it): dropping the cache's entry frees
+    /// nothing yet.
+    fn held_elsewhere(&self) -> bool {
+        match self {
+            FrameImage::Cpu(i) => Arc::strong_count(i) > 1,
+            FrameImage::CpuF16(i) => Arc::strong_count(i) > 1,
+            FrameImage::Gpu(i) => Arc::strong_count(i) > 1,
+        }
+    }
 }
 
 /// A viewer frame: its comp's content, the frame, scale, view and render options. `revision` is
@@ -271,6 +280,10 @@ struct Cached {
     /// (`None`: rendered without a disk cache, or elsewhere; never written from here).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     since: Option<DiskSince>,
+    /// When it was last shown or stored, for the memory accountant (`memory::tick`).
+    used: u64,
+    /// What rendering it took, in microseconds (a typical cost when not timed).
+    cost_us: u64,
 }
 
 /// A disk cache and its drop generation ([`DiskCache::drop_generation`]) when a render started.
@@ -321,14 +334,22 @@ impl Cache {
         self.insert_with(k, img, None, None);
     }
     /// [`Cache::insert`] with the source files the frame was made of and the disk cache's drop
-    /// generation when its render started (tests).
+    /// generation when its render started.
     #[cfg(test)]
     fn insert_with(&mut self, k: FrameKey, img: FrameImage, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>) {
-        self.insert_frame(k, img, files, since, false);
+        self.insert_frame(k, img, files, since, None, false);
     }
-    /// A frame with the source files it was made of and the disk cache's drop generation when its
-    /// render started; `pane`: a side pane's frame.
-    fn insert_frame(&mut self, k: FrameKey, img: FrameImage, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>, pane: bool) {
+    /// Keep a frame with the source files it was made of, the disk cache drop generation when its
+    /// render started, and what rendering it took (`None`: not timed); `pane`: a side pane's frame.
+    fn insert_frame(
+        &mut self,
+        k: FrameKey,
+        img: FrameImage,
+        files: Option<Arc<ReadFiles>>,
+        since: Option<DiskSince>,
+        took: Option<std::time::Duration>,
+        pane: bool,
+    ) {
         // An earlier revision of the frame a side pane waits for (it asked for the next one
         // meanwhile): the pane shows it until that one lands (`Frames::get_for_viewer`).
         for (wanted, landed) in self.panes.iter().zip(self.landed.iter_mut()) {
@@ -342,7 +363,12 @@ impl Cache {
             }
         }
         let (sz, gpu) = (img.bytes(), img.is_gpu());
-        if let Some(old) = self.map.insert(k, Cached { img, pane, files, since }) {
+        let cost_us = took.map_or_else(
+            || effectcraft_engine::render::memory::default_cost(sz, effectcraft_engine::render::memory::DEFAULT_PREVIEW_US_PER_MB),
+            |t| u64::try_from(t.as_micros()).unwrap_or(u64::MAX).max(1),
+        );
+        let used = effectcraft_engine::render::memory::tick();
+        if let Some(old) = self.map.insert(k, Cached { img, pane, files, since, used, cost_us }) {
             self.forget(&old.img);
         } else {
             self.order.push_back(k);
@@ -389,10 +415,14 @@ impl Cache {
     /// first, then frames of another scale than the one on screen (a zoom or resolution change).
     /// The frames the side panes wait for never go (`None` when only they are left).
     fn victim(&self) -> Option<usize> {
-        if let Some(i) = self.order.iter().position(|k| self.spare_pane_frame(k)) {
+        self.victim_of(|_| true)
+    }
+    /// [`Cache::victim`] among the frames `eligible` accepts (in the same order).
+    fn victim_of(&self, eligible: impl Fn(&FrameKey) -> bool) -> Option<usize> {
+        if let Some(i) = self.order.iter().position(|k| self.spare_pane_frame(k) && eligible(k)) {
             return Some(i);
         }
-        let free = |k: &FrameKey| !self.waited_for(k);
+        let free = |k: &FrameKey| !self.waited_for(k) && eligible(k);
         if let Some(s) = self.scale
             && let Some(i) = self.order.iter().position(|k| k.scale != s && free(k))
         {
@@ -408,6 +438,11 @@ impl Cache {
             }
         }
         farthest.map(|(_, i)| i)
+    }
+    /// [`Cache::victim`] among the frames in RAM (a GPU frame's bytes are video memory) nobody
+    /// else holds: what the memory accountant may drop to free RAM now.
+    fn free_victim(&self) -> Option<usize> {
+        self.victim_of(|k| self.map.get(k).is_some_and(|c| !c.img.is_gpu() && !c.img.held_elsewhere()))
     }
     /// Video memory: drop the oldest GPU frames past their own budget, side panes' frames first
     /// (never the ones they wait for), then frames of another scale than the one on screen (a
@@ -459,6 +494,9 @@ impl Cache {
     }
     /// Shown again: last in line for eviction.
     fn touch(&mut self, k: &FrameKey) {
+        if let Some(c) = self.map.get_mut(k) {
+            c.used = effectcraft_engine::render::memory::tick();
+        }
         if let Some(i) = self.order.iter().rposition(|o| o == k)
             && let Some(k) = self.order.remove(i)
         {
@@ -491,6 +529,45 @@ impl Cache {
             let Some(old) = self.victim().and_then(|i| self.order.remove(i)) else { break };
             self.remove(&old);
         }
+    }
+}
+
+/// The preview frames (in RAM; GPU frames have their own budget) in the common memory budget
+/// (#3271, #3298): each frame is worth what rendering it took, per byte. The frame offered is
+/// the one the cache would evict next ([`Cache::free_victim`]: it spares the frames a playing
+/// preview shows next).
+struct PreviewMemory(Arc<Mutex<Cache>>);
+
+impl effectcraft_engine::render::memory::MemoryHolder for PreviewMemory {
+    fn name(&self) -> &'static str {
+        "preview frames"
+    }
+    fn bytes(&self) -> usize {
+        self.0.lock().map(|c| c.bytes.saturating_sub(c.gpu_bytes)).unwrap_or(0)
+    }
+    // (only frames in RAM: dropping a GPU frame frees no RAM, and loses a viewer frame)
+    /// A frame a playing preview shows next is protected: the accountant lets it keep the caches
+    /// over the budget by a bounded amount while other items can go instead (#3301: one rendered
+    /// from cached layers costs little, and older footage outlived it, so the preview played into
+    /// live renders). A frame costs at least a typical render
+    /// ([`effectcraft_engine::render::memory::DEFAULT_PREVIEW_US_PER_MB`]): a quick one still
+    /// stands for a whole comp.
+    fn oldest(&self) -> Option<effectcraft_engine::render::memory::Candidate> {
+        use effectcraft_engine::render::memory::{Candidate, DEFAULT_PREVIEW_US_PER_MB, default_cost};
+        let c = self.0.lock().ok()?;
+        let k = c.order.get(c.free_victim()?)?;
+        let f = c.map.get(k)?;
+        let bytes = f.img.bytes();
+        let protected = c.playhead.as_ref().is_some_and(|p| p.ahead(k).is_some());
+        let cost_us = f.cost_us.max(default_cost(bytes, DEFAULT_PREVIEW_US_PER_MB));
+        Some(Candidate { used: f.used, bytes, cost_us, protected })
+    }
+    fn drop_oldest(&self) -> usize {
+        let Ok(mut c) = self.0.lock() else { return 0 };
+        let Some(old) = c.free_victim().and_then(|i| c.order.remove(i)) else { return 0 };
+        let bytes = c.map.get(&old).map_or(0, |f| f.img.bytes());
+        c.remove(&old);
+        bytes
     }
 }
 
@@ -726,6 +803,8 @@ pub fn comp_has_effects(project: &Project, comp: ItemId) -> bool {
 
 pub struct Frames {
     cache: Arc<Mutex<Cache>>,
+    /// The preview frames in the common memory budget (#3271), held here (registered weakly).
+    _memory: Arc<dyn effectcraft_engine::render::memory::MemoryHolder>,
     /// Keys queued or rendering.
     inflight: Arc<Mutex<HashSet<FrameKey>>>,
     /// Pending jobs, picked by priority when a pool thread frees up (the viewer's frame first).
@@ -747,6 +826,12 @@ pub struct Frames {
     #[cfg(not(target_arch = "wasm32"))]
     content_key_jobs: Arc<Mutex<ContentKeyJobs>>,
     gpu_retired: Arc<AtomicBool>,
+    /// [`Frames::shutdown`] was called: the workers start no more frames.
+    #[cfg(not(target_arch = "wasm32"))]
+    closing: Arc<AtomicBool>,
+    /// Pool and lane threads inside [`Worker::drain`] (see [`Frames::shutdown`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    draining: Arc<std::sync::atomic::AtomicUsize>,
     /// [`comp_content`] identities by (revision, comp), with the project that keeps an identity
     /// found by [`Frames::identity`] in another project.
     identities: Mutex<HashMap<(u64, u64), Identity>>,
@@ -833,21 +918,25 @@ impl Frames {
         let queue = Queue { idle_lanes: (0..lanes.len()).collect(), lanes: lanes.len(), gpu_limit: 1, ..Default::default() };
         #[cfg(target_arch = "wasm32")]
         let queue = Queue::default();
+        let cache = Arc::new(Mutex::new(Cache {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            gpu_bytes: 0,
+            budget: 3 << 30,
+            gpu_budget: GPU_BUDGET,
+            gpu_pressure: None,
+            gpu_adjusted: None,
+            playhead: None,
+            scale: None,
+            panes: [None; 4],
+            landed: [None; 4],
+        }));
+        let memory: Arc<dyn effectcraft_engine::render::memory::MemoryHolder> = Arc::new(PreviewMemory(cache.clone()));
+        effectcraft_engine::render::memory::Accountant::global().register(&memory);
         Frames {
-            cache: Arc::new(Mutex::new(Cache {
-                map: HashMap::new(),
-                order: VecDeque::new(),
-                bytes: 0,
-                gpu_bytes: 0,
-                budget: 3 << 30,
-                gpu_budget: GPU_BUDGET,
-                gpu_pressure: None,
-                gpu_adjusted: None,
-                playhead: None,
-                scale: None,
-                panes: [None; 4],
-                landed: [None; 4],
-            })),
+            cache,
+            _memory: memory,
             inflight: Arc::new(Mutex::new(HashSet::new())),
             queue: Arc::new(Mutex::new(queue)),
             #[cfg(not(target_arch = "wasm32"))]
@@ -868,6 +957,10 @@ impl Frames {
             #[cfg(not(target_arch = "wasm32"))]
             content_key_jobs: Arc::default(),
             gpu_retired: Arc::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            closing: Arc::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            draining: Arc::default(),
             identities: Mutex::default(),
             bases: Mutex::default(),
             keepers: Mutex::default(),
@@ -1034,6 +1127,31 @@ impl Frames {
         if let Some(ctx) = &self.ctx {
             ctx.request_repaint();
         }
+    }
+
+    /// Stops the frame workers before the app exits: queued frames are dropped, the viewer's
+    /// running frames are called off, and this waits up to `limit` for the frames still
+    /// rendering. Rayon's pools don't join their threads, so without it `main` returned while a
+    /// worker was still polling or reading back from the GPU, and the exit handlers that tear
+    /// the driver's device down crashed it (SIGSEGV or abort at exit). `false` if workers were
+    /// still rendering at `limit`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn shutdown(&self, limit: std::time::Duration) -> bool {
+        self.closing.store(true, Ordering::SeqCst);
+        if let Ok(mut q) = self.queue.lock() {
+            q.jobs.clear();
+            for (_, cancel) in &q.urgent_cancels {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        let end = std::time::Instant::now() + limit;
+        while self.draining.load(Ordering::SeqCst) > 0 {
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        true
     }
 
     /// Actual native frame-worker capacity, including the OS fallback pool.
@@ -1304,6 +1422,10 @@ impl Frames {
                     // (only with the generation its render started at, for this cache: a frame
                     // made of a file Reload Footage dropped since holds the pixels from before)
                     let since = c.since.as_ref().and_then(|s| s.for_cache(&dc)).filter(|s| !dc.dropped_since(files, *s))?;
+                    // (only a frame that costs more to render again than to read back, #3301)
+                    if !dc.pays_off(c.img.bytes(), c.cost_us) {
+                        return None;
+                    }
                     let dk = disk_cache::frame_key(content, k.frame, k.scale, k.view ^ oh);
                     let tries = written.1.get(&dk).copied().unwrap_or(0);
                     (tries < 2 && !dc.contains(disk_cache::Kind::Frame, dk) && !dc.frame_pending(dk) && queued.insert(dk))
@@ -1624,6 +1746,21 @@ impl Frames {
         self.queue.lock().map(|q| q.urgent_running > 0 || q.jobs.iter().any(|j| j.urgent)).unwrap_or(false)
     }
 
+    /// Give exports the workers used by automatic preview caching. Already running frames
+    /// finish normally; cached frames and explicit viewer requests remain available.
+    pub fn suspend_background(&self, suspended: bool) {
+        let Ok(mut q) = self.queue.lock() else { return };
+        q.background_suspended = suspended;
+        if suspended && let Ok(mut inf) = self.inflight.lock() {
+            q.jobs.retain(|j| {
+                if !j.urgent {
+                    inf.remove(&j.key);
+                }
+                j.urgent
+            });
+        }
+    }
+
     fn request_with(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts, want: Want) {
         let urgent = want == Want::Viewer;
         let pane = match want {
@@ -1670,6 +1807,9 @@ impl Frames {
         if cached {
             return;
         }
+        if q.background_suspended && !urgent {
+            return;
+        }
         let Ok(mut inf) = self.inflight.lock() else { return };
         // Jobs for an older project revision can never be shown: drop them.
         let before = q.jobs.len();
@@ -1702,8 +1842,9 @@ impl Frames {
             // into the cache. During edits the viewer advances through compatible completed
             // revisions; scrubbing holds its last frame until the requested time is in (#284).
             // Other comps' viewer frames become prefetch.
+            let suspended = q.background_suspended;
             q.jobs.retain(|j| {
-                let superseded = j.urgent && j.key != key && j.key.comp == key.comp;
+                let superseded = j.key != key && ((j.urgent && j.key.comp == key.comp) || suspended);
                 if superseded {
                     inf.remove(&j.key);
                 }
@@ -1768,6 +1909,10 @@ impl Frames {
             content_keys: self.content_keys.clone(),
             virtual_id: self.virtual_id.clone(),
             gpu_retired: self.gpu_retired.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            closing: self.closing.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            draining: self.draining.clone(),
         }
     }
 
@@ -1909,6 +2054,10 @@ struct Worker {
     content_keys: ContentKeys,
     virtual_id: Option<Arc<dyn Fn(&str) -> Option<(u64, u64)> + Send + Sync>>,
     gpu_retired: Arc<AtomicBool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    closing: Arc<AtomicBool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    draining: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1919,24 +2068,27 @@ thread_local! {
     static DRAINING_LANE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Clears [`DRAINING`] when the drain ends, even by a panic.
+/// Clears [`DRAINING`] and leaves the count of drains ([`Frames::shutdown`] waits for it) when
+/// the drain ends, even by a panic.
 #[cfg(not(target_arch = "wasm32"))]
-struct Draining;
+struct Draining<'a>(&'a std::sync::atomic::AtomicUsize);
 
 #[cfg(not(target_arch = "wasm32"))]
-impl Draining {
-    fn enter(lane: Option<usize>) -> Option<Self> {
+impl<'a> Draining<'a> {
+    fn enter(lane: Option<usize>, count: &'a std::sync::atomic::AtomicUsize) -> Option<Self> {
         if DRAINING.replace(true) {
             return None;
         }
         DRAINING_LANE.set(lane.is_some());
-        Some(Self)
+        count.fetch_add(1, Ordering::SeqCst);
+        Some(Self(count))
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl Drop for Draining {
+impl Drop for Draining<'_> {
     fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
         DRAINING_LANE.set(false);
         DRAINING.set(false);
     }
@@ -1966,8 +2118,9 @@ impl Worker {
     /// `lane`: the lane this runs on (see [`Queue::idle_lanes`]), `None` on the pool.
     #[cfg(not(target_arch = "wasm32"))]
     fn drain(&self, lane: Option<usize>) {
-        let Some(_reset) = Draining::enter(lane) else { return };
-        while self.run_next(lane) {}
+        let Some(_reset) = Draining::enter(lane, &self.draining) else { return };
+        // (`closing` is read after joining the count: `shutdown` sets it before reading the count)
+        while !self.closing.load(Ordering::SeqCst) && self.run_next(lane) {}
     }
 
     /// Render the queued job that matters most right now, on lane `lane` (`None`: on
@@ -2032,10 +2185,13 @@ impl Worker {
         // and compression. Persistence still runs on this worker, using the same snapshot.
         let since = disk.as_ref().map(|(dc, _, since)| DiskSince::of(dc, *since));
         self.finish(&job, ci.clone(), Some(files.clone()), since, t0);
+        let took_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         // The GPU's part is done; storing it on disk is the CPU's.
         drop(slot);
         if !disk_hit
             && let Some((dc, k, since)) = &disk
+            // (only a frame that costs more to render again than to read back, #3301)
+            && dc.pays_off(ci.bytes(), took_us)
             && put_disk_frame(dc, *k, &ci, &files, self.virtual_id.as_deref(), *since)
             && let Some(ctx) = &self.ctx
         {
@@ -2083,6 +2239,7 @@ impl Worker {
         if urgent && let Ok(mut l) = self.last.lock() {
             *l = t0.elapsed().as_secs_f64() * 1000.0;
         }
+        let ram = if img.is_gpu() { 0 } else { img.bytes() };
         {
             // A side pane's job someone else asked for while it rendered lands as theirs. The
             // queue stays locked until the frame is stored: `request_with` holds it from its cache
@@ -2092,9 +2249,11 @@ impl Worker {
             if let Ok(mut c) = self.cache.lock()
                 && (!img.is_gpu() || !self.gpu_retired.load(Ordering::Acquire))
             {
-                c.insert_frame(key, img, files, since, pane);
+                c.insert_frame(key, img, files, since, Some(t0.elapsed()), pane);
             }
         }
+        // (with the locks released: the accountant asks every cache for its bytes)
+        effectcraft_engine::render::memory::Accountant::global().note_growth(ram);
         self.release(key, urgent);
     }
 
@@ -2341,6 +2500,7 @@ impl Job {
 #[derive(Default)]
 struct Queue {
     jobs: Vec<Job>,
+    background_suspended: bool,
     running: HashSet<FrameKey>,
     /// Running frames someone other than a side pane asked for: they land as theirs, not as a
     /// side pane's (the first frames evicted).

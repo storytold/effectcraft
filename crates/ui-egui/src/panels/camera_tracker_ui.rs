@@ -147,7 +147,7 @@ fn triangle_at(hits: &[Hit], hp: Pos2) -> Option<[u32; 3]> {
     None
 }
 
-fn run(app: &mut EffectcraftApp, ctx: &egui::Context, cmd: &str, p: serde_json::Value) {
+pub(crate) fn run(app: &mut EffectcraftApp, ctx: &egui::Context, cmd: &str, p: serde_json::Value) {
     if let Err(e) = crate::menus::invoke(app, ctx, cmd, p) {
         app.ui.status = e;
     }
@@ -347,7 +347,7 @@ pub fn viewer_hook(
         && app.dialog.is_none()
         && !selected.is_empty()
         && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
-        && !ctx.egui_wants_keyboard_input()
+        && !crate::framework::widget_has_keyboard(&ctx)
     {
         run(app, &ctx, "camera.deletePoints", json!({"layer": a.layer.0, "effect": a.uid, "points": selected}));
     }

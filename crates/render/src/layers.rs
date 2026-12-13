@@ -5,6 +5,23 @@ use super::{
     MatteKind, ParallelIterator, Quality, Region, Renderer, Sampling, Tick, WarpOpts, cache, color, composite_warp_changed, masks, styles, vec2,
 };
 
+/// Bounded path probes shared by ordinary placement and paired effect-domain travel.
+const SHUTTER_PROBES: usize = 8;
+
+/// Source raster geometry, kept separate from its pixels so cache lookup does not draw it.
+#[derive(Clone, Copy)]
+struct SourceWindow {
+    size: [u32; 2],
+    offset: [f64; 2],
+    scale: f64,
+}
+
+impl SourceWindow {
+    fn of(buf: &Buf) -> Self {
+        Self { size: [buf.img.width, buf.img.height], offset: buf.offset, scale: buf.scale }
+    }
+}
+
 /// Blend policy for placing a layer, including optional output-depth quantization.
 struct PlacementBlend {
     mode: BlendMode,
@@ -151,18 +168,22 @@ impl<'a> Renderer<'a> {
 
     /// Buffer pixel → output pixel matrix for the layer at the context time.
     fn buf_matrix(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf) -> Mat3 {
-        let (l2c, _) = ctx.layer_to_comp(layer);
-        self.place_matrix(self.outer.map_or(l2c, |o| o * l2c), buf)
+        self.window_matrix(ctx, layer, SourceWindow::of(buf))
+    }
+
+    fn window_matrix(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow) -> Mat3 {
+        let l2c = if ctx.effects_in_comp(layer) { Mat3::IDENTITY } else { ctx.layer_to_comp(layer).0 };
+        self.place_matrix(self.outer.map_or(l2c, |o| o * l2c), window)
     }
 
     /// Buffer pixel → output pixel matrix for a layer → (top-level) comp matrix.
-    fn place_matrix(&self, l2c: Mat3, buf: &Buf) -> Mat3 {
+    fn place_matrix(&self, l2c: Mat3, window: SourceWindow) -> Mat3 {
         let s = self.opts.scale;
         self.out_matrix()
             * Mat3::scale(vec2(s, s))
             * l2c
-            * Mat3::scale(vec2(1.0 / buf.scale, 1.0 / buf.scale))
-            * Mat3::translate(vec2(-buf.offset[0], -buf.offset[1]))
+            * Mat3::scale(vec2(1.0 / window.scale, 1.0 / window.scale))
+            * Mat3::translate(vec2(-window.offset[0], -window.offset[1]))
     }
 
     /// The collapsed precomp layers this comp is drawn through, outermost first.
@@ -211,13 +232,17 @@ impl<'a> Renderer<'a> {
     /// [`Self::buf_matrix`] for the motion-blur sub-sample `dt` seconds into the shutter: the
     /// layer moves if it is motion blurred, the collapsed precomps above it if theirs are.
     fn buf_matrix_at(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, dt: f64) -> Mat3 {
+        self.window_matrix_at(ctx, layer, SourceWindow::of(buf), dt)
+    }
+
+    fn window_matrix_at(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow, dt: f64) -> Mat3 {
         if self.through_lost || self.links().next().is_none() {
-            return self.buf_matrix(&ctx.at(ctx.time + Tick::from_seconds_f64(dt)), layer, buf);
+            return self.window_matrix(&ctx.at(ctx.time + Tick::from_seconds_f64(dt)), layer, window);
         }
         let (outer, t) = self.outer_at(ctx, dt);
         let lctx = if self.mb_on(ctx, layer) { ctx.at(t) } else { *ctx };
-        let (l2c, _) = lctx.layer_to_comp(layer);
-        self.place_matrix(outer.map_or(l2c, |o| o * l2c), buf)
+        let l2c = if ctx.effects_in_comp(layer) { Mat3::IDENTITY } else { lctx.layer_to_comp(layer).0 };
+        self.place_matrix(outer.map_or(l2c, |o| o * l2c), window)
     }
 
     /// Shape and text content that animates within the shutter (paths, Trim Paths, text
@@ -238,6 +263,127 @@ impl<'a> Renderer<'a> {
         let k0 = key(*times.first()?)?;
         let moves = [times.get(n / 2), times.last()].into_iter().flatten().any(|t| key(*t) != Some(k0));
         moves.then_some(times)
+    }
+
+    /// Placement samples for a shape whose transform is baked before composition-space
+    /// effects. Probe returning paths independently of the preferred sample count, then use
+    /// the ordinary adaptive range without changing source or mask sampling.
+    pub(crate) fn effect_source_times(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Vec<Tick>> {
+        self.effect_source_times_with(ctx, layer, None)
+    }
+
+    pub(crate) fn effect_source_times_with(&self, ctx: &EvalCtx, layer: &Layer, source: Option<&Buf>) -> Option<Vec<Tick>> {
+        if self.paired_effect_source_for(ctx, layer).is_some() {
+            return None;
+        }
+        let content = self.content_times(ctx, layer);
+        if !ctx.effects_in_comp(layer) || !self.mb_on(ctx, layer) {
+            return content;
+        }
+        let sh = self.shutter(ctx);
+        if sh.angle <= 0.0 {
+            return content;
+        }
+        let preferred = if self.opts.draft { 4 } else { (sh.samples as usize).clamp(2, 64) };
+        let probes = preferred.max(SHUTTER_PROBES);
+        let matrix = |i| ctx.at(self.outer_at(ctx, sh.offset(i, probes)).1).layer_to_comp(layer).0.0;
+        let first = matrix(0);
+        if !(1..probes).any(|i| matrix(i) != first) {
+            return content;
+        }
+        let samples = if self.opts.draft {
+            4
+        } else {
+            let window = match source {
+                Some(source) => SourceWindow::of(source),
+                None => self.effect_source_window(ctx, layer, content.as_deref())?,
+            };
+            adaptive_samples(self.window_effect_travel(ctx, layer, window), sh.samples, sh.limit)
+        };
+        Some((0..samples).map(|i| self.outer_at(ctx, sh.offset(i, samples)).1).collect())
+    }
+
+    /// Predict the source's raster geometry without building its pixels. Masks retain this
+    /// window; content blur unions the same per-time windows and uses the same fallback limits.
+    fn effect_source_window(&self, ctx: &EvalCtx, layer: &Layer, times: Option<&[Tick]>) -> Option<SourceWindow> {
+        let at = |ctx: &EvalCtx| {
+            let contents = layer.props.sub("contents")?;
+            let scale = self.raster_scale(ctx, layer);
+            let window = super::shapes::raster_bounds(ctx, layer, contents)
+                .map(|bounds| bounds.intersect(kurbo::Rect::new(-20000.0, -20000.0, 20000.0, 20000.0)))
+                .and_then(|bounds| super::text::raster_window(bounds, scale, self.raster_clip(ctx, layer)));
+            let (width, height, offset) = window.unwrap_or((1, 1, [0.0; 2]));
+            Some(SourceWindow { size: [width, height], offset, scale })
+        };
+        let Some(times) = times else { return at(ctx) };
+        let windows: Vec<_> = times.iter().filter_map(|time| at(&ctx.at(*time))).collect();
+        let scale = windows.first()?.scale;
+        let offset = [0, 1].map(|axis| windows.iter().map(|window| window.offset[axis]).fold(f64::MIN, f64::max));
+        let width = windows.iter().map(|window| offset[0] - window.offset[0] + window.size[0] as f64).fold(0.0, f64::max).ceil();
+        let height = windows.iter().map(|window| offset[1] - window.offset[1] + window.size[1] as f64).fold(0.0, f64::max).ceil();
+        if windows.iter().any(|window| (window.scale - scale).abs() > 1e-9) || !(width * height).is_finite() || width * height > (1u64 << 26) as f64 {
+            return at(ctx);
+        }
+        Some(SourceWindow { size: [width as u32, height as u32], offset, scale })
+    }
+
+    /// Whether a comp-space shape effect needs child and collapsed-ancestor motion sampled together.
+    /// A single pre-averaged child buffer would otherwise combine unrelated shutter times at placement.
+    pub fn paired_effect_motion(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        if self.paired_effect_source.is_some()
+            || self.through_lost
+            || !ctx.effects_in_comp(layer)
+            || !self.mb_on(ctx, layer)
+            || !self.links().any(|link| link.blur)
+        {
+            return false;
+        }
+        let shutter = self.shutter(ctx);
+        if shutter.angle <= 0.0 {
+            return false;
+        }
+        // Preferred endpoints alone can agree after a full excursion. Keep at least the
+        // bounded travel probes, while retaining finer preferred-time detection too.
+        let samples = (if self.opts.draft { 4 } else { shutter.samples.clamp(2, 64) as usize }).max(SHUTTER_PROBES);
+        let (first_outer, first_time) = self.outer_at(ctx, shutter.offset(0, samples));
+        let first_child = ctx.at(first_time).layer_to_comp(layer).0;
+        let mut child_moves = false;
+        let mut outer_moves = false;
+        for i in 1..samples {
+            let (outer, time) = self.outer_at(ctx, shutter.offset(i, samples));
+            child_moves |= ctx.at(time).layer_to_comp(layer).0 != first_child;
+            outer_moves |= outer != first_outer;
+        }
+        child_moves && outer_moves
+    }
+
+    /// Streams correlated effect/placement samples, keeping only one masked source and one result at a time.
+    /// Source/content and mask blur retain their original policy; only the baked transform and outer placement
+    /// advance together. The caller averages complete layer composites, including their blend and opacity.
+    pub fn sample_paired_effect_motion(
+        &self,
+        ctx: &EvalCtx,
+        layer: &Layer,
+        mut draw: impl FnMut(&Renderer<'_>, &EvalCtx<'_>, f32) -> Option<()>,
+    ) -> Option<()> {
+        let source = self.masked_source(ctx, layer)?;
+        let shutter = self.shutter(ctx);
+        let samples = if self.opts.draft { 4 } else { adaptive_samples(self.paired_effect_travel(ctx, layer, &source), shutter.samples, shutter.limit) };
+        for i in 0..samples {
+            let (outer, time) = self.outer_at(ctx, shutter.offset(i, samples));
+            let sample = Renderer {
+                outer,
+                through: [None; super::opts::MAX_THROUGH],
+                through_lost: false,
+                // These pixels also depend on the original masked source's context. Do not store them under
+                // an ordinary instantaneous-layer key or replace the unchanged renderer's cached buffers.
+                cache: None,
+                paired_effect_source: Some((ctx.comp_id, layer.id.0, time, &source)),
+                ..*self
+            };
+            draw(&sample, &ctx.at(time), 1.0 / samples as f32)?;
+        }
+        Some(())
     }
 
     /// The layer's source drawn at each of `times` and averaged (premultiplied) on the union of
@@ -271,7 +417,7 @@ impl<'a> Renderer<'a> {
         // by this renderer: the switches it passes down (Switches Affect Nested Comps, the
         // precomp layers above, motion blur on) change those pixels, not just the layers' own.
         let k = if cache::reads_layers(ctx, layer) { cache::derive(k, self.nested_look()) } else { k };
-        let Some(times) = self.content_times(ctx, layer) else { return Some(k) };
+        let Some(times) = self.effect_source_times(ctx, layer) else { return Some(k) };
         times.iter().try_fold(cache::derive(k, 0x6d62_6c72), |d, t| Some(cache::derive(d, cache::layer_key(&ctx.at(*t), layer, 1.0, false, false)?)))
     }
 
@@ -313,7 +459,7 @@ impl<'a> Renderer<'a> {
     /// at least Samples Per Frame and at most the comp's Adaptive Sample Limit; a layer that
     /// does not move within the shutter is drawn once.
     fn mb_samples(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf) -> usize {
-        if !self.blurred(ctx, layer) {
+        if self.paired_effect_source_for(ctx, layer).is_some() || !self.blurred(ctx, layer) {
             return 1;
         }
         let travel = self.shutter_travel(ctx, layer, buf);
@@ -327,17 +473,49 @@ impl<'a> Renderer<'a> {
         adaptive_samples(travel, sh.samples, sh.limit)
     }
 
+    /// The paired source can cross a composition-space effect field even when child and ancestor transforms
+    /// cancel in the final image. Count that traversal too, at the output scale and at each probed ancestor scale.
+    /// Keeping ancestor-only travel also preserves the density of the previous placement sampler.
+    /// The same field traversal sizes unpaired sampling when only the child moves.
+    fn paired_effect_travel(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf) -> f64 {
+        self.window_effect_travel(ctx, layer, SourceWindow::of(buf))
+    }
+
+    fn window_effect_travel(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow) -> f64 {
+        let shutter = self.shutter(ctx);
+        let placements: [(Mat3, Mat3); SHUTTER_PROBES] = std::array::from_fn(|i| {
+            let (outer, time) = self.outer_at(ctx, shutter.offset(i, SHUTTER_PROBES));
+            (outer.unwrap_or(Mat3::IDENTITY), ctx.at(time).layer_to_comp(layer).0)
+        });
+        let mut travel = self.window_shutter_travel(ctx, layer, window);
+        travel = travel.max(Self::corner_travel(window, |i| self.place_matrix(placements[i].1, window)));
+        travel = travel.max(Self::corner_travel(window, |i| self.place_matrix(placements[i].0 * placements[i].1, window)));
+        // A changing ancestor scale must not hide the child's field traversal behind a smaller center-time scale.
+        // The matrices were evaluated once above; these additional bounded probes only apply stored transforms.
+        for (outer, _) in &placements {
+            travel = travel.max(Self::corner_travel(window, |i| self.place_matrix(*outer * placements[i].1, window)));
+        }
+        travel
+    }
+
     /// Largest distance (output pixels) a corner of the layer buffer moves during the shutter,
     /// measured along the path at a few points.
     fn shutter_travel(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf) -> f64 {
-        let sh = self.shutter(ctx);
-        let (w, h) = (buf.img.width as f64, buf.img.height as f64);
+        self.window_shutter_travel(ctx, layer, SourceWindow::of(buf))
+    }
+
+    fn window_shutter_travel(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow) -> f64 {
+        let shutter = self.shutter(ctx);
+        Self::corner_travel(window, |i| self.window_matrix_at(ctx, layer, window, shutter.offset(i, SHUTTER_PROBES)))
+    }
+
+    fn corner_travel(window: SourceWindow, mut matrix: impl FnMut(usize) -> Mat3) -> f64 {
+        let (w, h) = (window.size[0] as f64, window.size[1] as f64);
         let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h), (w * 0.5, h * 0.5)];
-        const PROBES: usize = 8;
         let mut prev: Option<Vec<effectcraft_geom::Vec2>> = None;
         let mut travel = vec![0.0f64; corners.len()];
-        for i in 0..PROBES {
-            let m = self.buf_matrix_at(ctx, layer, buf, sh.offset(i, PROBES));
+        for i in 0..SHUTTER_PROBES {
+            let m = matrix(i);
             let pts: Vec<_> = corners.iter().map(|&(x, y)| m.apply(vec2(x, y))).collect();
             if let Some(p) = &prev {
                 for (k, (a, b)) in p.iter().zip(&pts).enumerate() {
@@ -437,6 +615,25 @@ impl<'a> Renderer<'a> {
         }
         if layer.switches.adjustment {
             self.draw_adjustment(ctx, layer, canvas, opacity);
+            return Region::Full;
+        }
+        if self.paired_effect_motion(ctx, layer) {
+            let backdrop = canvas.clone();
+            let mut accumulated = Image::new(canvas.width, canvas.height);
+            let mut sample_canvas = backdrop.clone();
+            let sampled = self.sample_paired_effect_motion(ctx, layer, |sample, at, weight| {
+                sample_canvas.data.clone_from(&backdrop.data);
+                sample.draw_layer(at, layer, &mut sample_canvas, blank);
+                for (dst, src) in accumulated.data.iter_mut().zip(&sample_canvas.data) {
+                    for channel in 0..4 {
+                        dst[channel] += src[channel] * weight;
+                    }
+                }
+                Some(())
+            });
+            if sampled.is_some() {
+                *canvas = accumulated;
+            }
             return Region::Full;
         }
         let mut timing = self.profile.map(|_| LayerTiming { depth: self.depth, layer: layer.name.clone(), ..Default::default() });

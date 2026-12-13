@@ -2,9 +2,13 @@
 //! it the active pane, and the same press selects or drags there, through that pane's view (as in
 //! After Effects). The side panes draw frames the background renderer made.
 
+use std::sync::{Arc, Mutex};
+
 use effectcraft_engine::Session;
 use effectcraft_engine::render::three_d::{View3D, Views3D};
+use effectcraft_engine::render::{NoFootage, Renderer};
 use effectcraft_ui_egui::EffectcraftApp;
+use effectcraft_ui_egui::frames::{RemoteDone, RemoteFrame, RemoteFrames, RemoteJob, to_color_image};
 use egui::{Event, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use serde_json::json;
@@ -13,6 +17,11 @@ use serde_json::json;
 /// the centre and a camera at `[320, 180, -300]` looking at it. Returns the harness and the
 /// solid's id.
 fn harness(layout: u8) -> (Harness<'static, EffectcraftApp>, u64) {
+    harness_rendering(layout, None)
+}
+
+/// As [`harness`], its frames rendered by `frames` from the start (`None`: on the frame workers).
+fn harness_rendering(layout: u8, frames: Option<Arc<Held>>) -> (Harness<'static, EffectcraftApp>, u64) {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
     let solid = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 200, "height": 200})).unwrap()["layer"].as_u64().unwrap();
@@ -20,15 +29,56 @@ fn harness(layout: u8) -> (Harness<'static, EffectcraftApp>, u64) {
     s.execute("layer.newCamera", json!({"position": [320, 180, -300], "poi": [320, 180, 0]})).unwrap();
     s.execute("layer.select", json!({"layers": [solid]})).unwrap();
     s.execute("view.layout", json!({"views": layout})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| {
+            let mut app = EffectcraftApp::new(s);
+            app.frames.set_remote(frames.map(|f| f as Arc<dyn RemoteFrames>));
+            app
+        });
     settle(&mut h);
     (h, solid)
+}
+
+/// Renders every frame as it is handed over, or keeps it rendering between [`Held::hold`] and
+/// [`Held::release`]: which frames have landed does not depend on how busy the machine is.
+#[derive(Default)]
+struct Held(Mutex<(bool, Vec<(RemoteJob, RemoteDone)>)>);
+
+impl RemoteFrames for Held {
+    fn slots(&self) -> usize {
+        1024
+    }
+    fn start(&self, job: RemoteJob, done: RemoteDone) {
+        let mut held = self.0.lock().unwrap();
+        if held.0 {
+            held.1.push((job, done));
+        } else {
+            drop(held);
+            Self::finish(job, done);
+        }
+    }
+}
+
+impl Held {
+    fn hold(&self) {
+        self.0.lock().unwrap().0 = true;
+    }
+    fn release(&self) {
+        let jobs = std::mem::take(&mut *self.0.lock().unwrap()).1;
+        jobs.into_iter().for_each(|(job, done)| Self::finish(job, done));
+    }
+    fn finish(job: RemoteJob, done: RemoteDone) {
+        let image = Renderer::new(&job.project, &NoFootage, job.opts).comp_frame(job.comp, job.t);
+        let rgba = to_color_image(&image).pixels.iter().flat_map(|c| c.to_array()).collect();
+        done(Ok(RemoteFrame { width: image.width, height: image.height, rgba, ms: 1.0 }));
+    }
 }
 
 /// Step the UI until background frame renders have landed.
 fn settle(h: &mut Harness<'_, EffectcraftApp>) {
     for _ in 0..600 {
         h.step();
+        h.state().frames.dispatch_remote();
         if h.state().frames.inflight() == 0 && h.state().frames.last_ms.lock().map(|v| *v > 0.0).unwrap_or(false) {
             break;
         }
@@ -301,13 +351,15 @@ fn rect_of(h: &Harness<'_, EffectcraftApp>, id: &str) -> egui::Rect {
 /// view): until its own frame has come, its side-pane picture stands in.
 #[test]
 fn a_newly_active_pane_never_shows_the_previous_panes_frame() {
-    let (mut h, _) = harness(4);
+    let frames = Arc::new(Held::default());
+    let (mut h, _) = harness_rendering(4, Some(frames.clone()));
     let (top, main) = (rect_of(&h, "viewer.pane.0"), rect_of(&h, "viewer.pane.3"));
     let drawn = images(&h);
     let in_rect = |r: egui::Rect| drawn.iter().filter(|(_, b)| r.contains_rect(*b)).map(|(t, _)| *t).collect::<Vec<_>>();
     let main_frame = *in_rect(main).first().unwrap_or_else(|| panic!("the active pane draws its frame"));
     let top_picture = *in_rect(top).first().unwrap_or_else(|| panic!("the Top pane draws its picture"));
     // Press in the Top pane: in that pass it is the active pane and its own frame is not there yet.
+    frames.hold();
     let at = empty_point(&h, 0);
     h.event(Event::PointerMoved(at));
     h.step();
@@ -320,19 +372,11 @@ fn a_newly_active_pane_never_shows_the_previous_panes_frame() {
     // The bottom-right pane, a side pane now, starts with the frame it showed while active.
     let side: Vec<egui::TextureId> = images(&h).into_iter().filter(|(_, b)| main.contains_rect(*b)).map(|(t, _)| t).collect();
     assert!(side.contains(&main_frame), "the bottom-right pane shows its last frame until its own picture lands: {side:?}");
+    frames.release();
     h.event(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: false, modifiers: Modifiers::NONE });
     settle(&mut h);
     let now: Vec<egui::TextureId> = images(&h).into_iter().filter(|(_, b)| top.contains_rect(*b)).map(|(t, _)| t).collect();
     assert!(!now.is_empty() && !now.contains(&top_picture), "then the viewer's own frame: {now:?}");
-}
-
-/// A frame source that starts every frame and never finishes it: the frames stay rendering.
-struct Never;
-impl effectcraft_ui_egui::frames::RemoteFrames for Never {
-    fn slots(&self) -> usize {
-        1024
-    }
-    fn start(&self, _: effectcraft_ui_egui::frames::RemoteJob, _: effectcraft_ui_egui::frames::RemoteDone) {}
 }
 
 /// A pane switched from Top to Left whose Left frame is still rendering shows no picture, not
@@ -340,11 +384,12 @@ impl effectcraft_ui_egui::frames::RemoteFrames for Never {
 /// through Left's projection on Top's picture.
 #[test]
 fn a_pane_never_shows_another_views_picture_while_its_frame_renders() {
-    let (mut h, _) = harness(4);
+    let frames = Arc::new(Held::default());
+    let (mut h, _) = harness_rendering(4, Some(frames.clone()));
     let top = rect_of(&h, "viewer.pane.0");
     let in_top = |h: &Harness<'_, EffectcraftApp>| images(h).into_iter().filter(|(_, b)| top.contains_rect(*b)).map(|(t, _)| t).collect::<Vec<_>>();
     let top_picture = *in_top(&h).first().unwrap_or_else(|| panic!("the Top pane draws its picture"));
-    h.state_mut().frames.set_remote(Some(std::sync::Arc::new(Never)));
+    frames.hold();
     h.state_mut().session.execute("view.setPaneView", json!({"position": 0, "view": "left"})).unwrap();
     h.run_steps(4);
     assert_eq!(views(&h).view_at(0), View3D::Left);
@@ -710,7 +755,10 @@ fn four_view_frame_time() {
     s.execute("file.openDemoProject", json!({})).unwrap();
     s.execute("comp.open", json!({"comp": "3D Showcase"})).unwrap();
     s.execute("view.layout", json!({"views": 4})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     settle(&mut h);
     let mut ms = vec![];
     for f in 0..60 {
@@ -721,4 +769,21 @@ fn four_view_frame_time() {
     }
     ms.sort_by(f64::total_cmp);
     println!("4-view step median {:.2} ms, p90 {:.2} ms", ms[30], ms[54]);
+}
+
+/// The active pane is the window's document canvas in every layout position: focused, it leaves the
+/// keys to the app as the one viewer does. Breaks if only the bottom-right pane counts as the viewer.
+#[test]
+fn a_focused_pane_leaves_the_keys_to_the_app() {
+    use craft_ui::runtime::focus::{FocusTarget, request};
+    let (mut h, _) = harness(4);
+    h.state_mut().session.execute("view.activatePane", json!({"position": 0})).unwrap();
+    settle(&mut h);
+    let pane = egui::Id::unique(("viewer-interact", 0usize));
+    request(&h.ctx, FocusTarget::Id(pane));
+    h.run_steps(2);
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(pane), "the active pane has the focus");
+    h.key_press(egui::Key::H);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool, effectcraft_ui_egui::state::Tool::Hand, "a tool shortcut runs");
 }

@@ -120,7 +120,7 @@ fn end(id: u64) {
     });
 }
 
-// ---------------------------------------------------------------- worker side
+// worker side
 
 fn post(msg: &JsValue, transfer: Option<&js_sys::Array>) {
     let scope: web_sys::DedicatedWorkerGlobalScope = js_sys::global().unchecked_into();
@@ -133,7 +133,7 @@ fn post(msg: &JsValue, transfer: Option<&js_sys::Array>) {
     }
 }
 
-fn obj(pairs: &[(&str, JsValue)]) -> JsValue {
+pub(crate) fn obj(pairs: &[(&str, JsValue)]) -> JsValue {
     let o = js_sys::Object::new();
     for (k, v) in pairs {
         let _ = js_sys::Reflect::set(&o, &JsValue::from_str(k), v);

@@ -61,7 +61,7 @@ nothing is left behind if either side dies. Helpers may map the file instead of 
 | `{"op":"describe"}` | `{"op":"effects","effects":[{"manifest":{…},"padding":true}],"errors":["…"]}` | `manifest` is a [plug-in API 2 manifest](plugins.md#plug-in-api-2-native-plug-ins) (id, name, category, params). `padding: true` means EffectCraft asks `padding` before each render. |
 | `{"op":"load","path":"…"}` | `effects` (only the new ones) or `error` | A file or folder the user picked. Replayed after a restart. |
 | `{"op":"padding","effect":"…","instance":7,"time":1.0,"scale":1.0,"layer_size":[w,h],"flat":[…],"texts":[…]}` | `{"op":"padding","pixels":3}` | Transparent pixels to add on each side before the render (at most 4096). |
-| `{"op":"render","effect":"…","instance":7,"time":1.0,"frame":<image ref>,"layer_size":[w,h],"flat":[…],"texts":[…],"frame_rate":30,"frame_range":[0,10]}` | callbacks, then `{"op":"done"}` or `{"op":"error","message":"…"}` | Process `frame` in place: read it, write the result to the same ref, reply `done`. `flat` / `texts` are the parameter values flattened by plug-in API 2 rules. `instance` identifies the applied effect (stable across frames). `frame_range` is the layer's source range in layer-time seconds, or `null`. |
+| `{"op":"render","effect":"…","instance":7,"time":1.0,"frame":<image ref>,"layer_size":[w,h],"flat":[…],"texts":[…],"key_times":{"amount":[0.0,0.5]},"frame_rate":30,"frame_range":[0,10]}` | callbacks, then `{"op":"done"}` or `{"op":"error","message":"…"}` | Process `frame` in place: read it, write the result to the same ref, reply `done`. `flat` / `texts` are the parameter values flattened by plug-in API 2 rules. `key_times` is optional and lists stored key times in ascending layer seconds by declared parameter id. Static parameters are omitted. `instance` identifies the applied effect (stable across frames). `frame_range` is the layer's source range in layer-time seconds, or `null`. |
 | `{"op":"destroy","instance":7}` | none | The instance is gone; free what it holds. |
 | `{"op":"ping"}` | `{"op":"pong"}` | Heartbeat. |
 | `{"op":"shutdown"}` | none | Exit. |
@@ -96,3 +96,6 @@ use `effectcraft_helper_host::serve::serve` with a `Provider` that lists `Effect
 `crates/helper-host/tests/it/main.rs` is a complete example and the protocol test that runs
 in `cargo xtask ci`. An unofficial OpenFX helper built this way lives in its own repository,
 [ec-extension-ofx](https://github.com/glumbis/ec-extension-ofx).
+
+Hardware video encoding through a helper is specified, as a proposal, in
+[video-helper-protocol.md](video-helper-protocol.md) ([RFC-0031](https://github.com/storytold/craft-contrib/blob/main/rfcs/0031-hardware-video-helper.md)).

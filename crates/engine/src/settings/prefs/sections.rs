@@ -88,6 +88,7 @@ page!(CompositionPrefs {
     motion_path: String = "keyframes".into(),
     motion_path_seconds: f64 = 15.0,
     motion_path_keyframes: u32 = 15,
+    move_entire_motion_path: bool = false,
     show_rendering_progress: bool = true,
     hardware_accelerate_panels: bool = true,
 });
@@ -104,6 +105,8 @@ page!(Previews {
     show_internal_wireframes: bool = false,
     cache_frames_when_idle: bool = true,
     fast_previews: bool = false,
+    /// Hold property readouts during preview; active controls still read live values.
+    freeze_property_values_during_playback: bool = false,
     /// `faster` or `moreAccurate`.
     zoom_quality: String = "moreAccurate".into(),
     show_gpu_info: bool = false,
@@ -128,10 +131,11 @@ page!(Appearance {
     brightness: f64 = 0.0,
     /// The size of the whole interface in percent (75–200), on top of the display's own scale.
     ui_scale: u32 = 100,
+    /// Open Quick Apply in a compact bar by the pointer.
+    quick_apply_at_pointer: bool = false,
     use_label_color_for_handles: bool = true,
     use_label_color_for_tabs: bool = true,
     cycle_mask_colors: bool = true,
-    use_gradients: bool = true,
     /// macOS: draw the menu bar inside the window instead of the system menu bar.
     in_window_menu_bar_mac: bool = false,
 });
@@ -199,16 +203,20 @@ page!(Disk {
     disk_cache_folder: String = String::new(),
     media_cache_folder: String = String::new(),
     conformed_media_folder: String = String::new(),
+    /// Copy footage on network shares to a local folder in the background (#3271).
+    localize_footage: bool = false,
+    /// Where the local copies go (empty: beside the media cache).
+    localize_folder: String = String::new(),
+    /// The most the local copies take (GB).
+    localize_max_gb: u32 = 20,
+    /// Path prefixes counted as network footage besides UNC paths (`P:\`), `;`-separated.
+    network_footage_locations: String = String::new(),
 });
 
 page!(Memory {
+    /// RAM Reserved for Other Applications (GB): EffectCraft's caches share most of the rest
+    /// (see [`crate::prefs::Prefs::memory_budget`]).
     ram_reserved_gb: u32 = 6,
-    /// Processed-layer cache budget (MB).
-    layer_cache_mb: u32 = 1024,
-    /// Decoded footage frame cache budget (MB).
-    media_cache_mb: u32 = 1024,
-    /// RAM preview (viewer frame) cache budget (MB).
-    preview_cache_mb: u32 = 3072,
     reduce_cache_when_low: bool = true,
     /// GPU Frames Rendered at Once (Render Queue): `auto` (from the GPU memory a frame
     /// measured, 1 to 3) or `1`, `2`, `3`. `EFFECTCRAFT_GPU_INFLIGHT` overrides it.

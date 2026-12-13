@@ -287,11 +287,23 @@ File.prototype = {
   copy: function (to) { return JSON.parse(__file("copy", this.__path, __str(to))); },
   rename: function () { throw __err("File.rename is not supported"); },
   execute: function () { return JSON.parse(__file("execute", this.__path)); },
-  openDlg: function () { return null; },
-  saveDlg: function () { return null; },
+  openDlg: function (prompt, filter, multiSelect) { return __pickFile("open", prompt, filter, multiSelect, this.__path); },
+  saveDlg: function (prompt, filter) { return __pickFile("save", prompt, filter, false, this.__path); },
 };
-File.openDialog = function () { return null; };
-File.saveDialog = function () { return null; };
+// The app's file dialog (#2778): a File (an array of them with multiSelect), a Folder for
+// "folder", or null when cancelled, and where no dialog can be shown (the Script Console, the
+// web, headless runs). Filters are strings ("*.jsx", "Audio:*.mp3;*.wav"); a function (macOS)
+// offers every file.
+function __pickFile(kind, prompt, filter, multiSelect, start) {
+  var opt = function (v) { return v === undefined || v === null ? null : __str(v); };
+  var r = JSON.parse(__fileDialog(kind, opt(prompt), typeof filter === "string" ? filter : null, !!multiSelect, opt(start)));
+  if (!r || !r.length) return null;
+  if (kind === "folder") return new Folder(r[0]);
+  if (kind === "open" && multiSelect) return r.map(function (p) { return new File(p); });
+  return new File(r[0]);
+}
+File.openDialog = function (prompt, filter, multiSelect) { return __pickFile("open", prompt, filter, multiSelect); };
+File.saveDialog = function (prompt, filter) { return __pickFile("save", prompt, filter, false); };
 File.decode = function (s) { return decodeURIComponent(s); };
 File.encode = function (s) { return encodeURIComponent(s); };
 File.fs = "EffectCraft";
@@ -354,9 +366,9 @@ Folder.prototype = {
     }
     return out;
   },
-  selectDlg: function () { return null; },
+  selectDlg: function (prompt) { return __pickFile("folder", prompt, null, false, this.__path); },
 };
-Folder.selectDialog = function () { return null; };
+Folder.selectDialog = function (prompt) { return __pickFile("folder", prompt, null, false); };
 Object.defineProperty(Folder, "current", { get: function () { var d = __get("app").projectDir; return d ? new Folder(d) : null; } });
 Object.defineProperty(Folder, "temp", { get: function () { return null; } });
 Object.defineProperty(Folder, "desktop", { get: function () { return null; } });
@@ -1262,10 +1274,16 @@ Layer.prototype = {
   get parent() { var p = this.__info().parent; return p === null ? null : __layer(this.__comp, p); },
   set parent(v) { __call("layer.setParent", this.__p({ parent: v ? v.__id : null })); },
   setParentWithJump: function (v) { __call("layer.setParent", this.__p({ parent: v ? v.__id : null, compensate: false })); },
-  get autoOrient() { return AutoOrientType[{ Off: "NO_AUTO_ORIENT", AlongPath: "ALONG_PATH", TowardsCamera: "CHARACTERS_TOWARD_CAMERA", TowardsPointOfInterest: "CAMERA_OR_POINT_OF_INTEREST" }[this.__info().autoOrient]]; },
+  // CAMERA_OR_POINT_OF_INTEREST is Orient Towards Camera on a 3D layer and Orient Towards Point of Interest on a camera or light;
+  // a text layer in towards-camera mode reads back as CHARACTERS_TOWARD_CAMERA.
+  get autoOrient() {
+    var i = this.__info();
+    return AutoOrientType[{ Off: "NO_AUTO_ORIENT", AlongPath: "ALONG_PATH", TowardsCamera: i.kind === "text" ? "CHARACTERS_TOWARD_CAMERA" : "CAMERA_OR_POINT_OF_INTEREST", TowardsPointOfInterest: "CAMERA_OR_POINT_OF_INTEREST" }[i.autoOrient]];
+  },
   set autoOrient(v) {
     var m = { 4212: "off", 4213: "alongPath", 4214: "towardsPointOfInterest", 4215: "towardsCamera" }[v];
     if (!m) throw __err("Bad AutoOrientType value " + v);
+    if (m === "towardsPointOfInterest") { var k = this.__info().kind; if (k !== "camera" && k !== "light") m = "towardsCamera"; }
     __call("layer.autoOrient", this.__p({ mode: m }));
   },
   get marker() { return new MarkerProperty(this.__comp, this); },
@@ -1763,6 +1781,12 @@ FootageSource.prototype = {
   get file() { var i = this.__info(); return i.kind !== "solid" && i.file ? new File(i.file) : null; },
   get missingFootagePath() { var i = this.__info(); return i.footageMissing ? i.file : ""; },
   get loop() { return this.__info().loop; },
+  // Interpret Footage ▸ Loop: how many times the footage plays in a row.
+  set loop(v) {
+    v = __num(v, "loop");
+    if (!Number.isFinite(v) || v < 1) throw __err("loop must be 1 or more");
+    __call("file.interpretFootage", { items: [this.__item.__id], loop: v });
+  },
   get hasAlpha() { return false; },
   get nativeFrameRate() { return this.__info().nativeFrameRate || 0; },
   get displayFrameRate() { return this.__info().frameRate; },

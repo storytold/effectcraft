@@ -48,6 +48,36 @@ any other branch (`gh workflow run release.yml --ref <branch>`), it is a dry run
 sign nothing (Linux, Flatpak, FreeBSD, web) build and check everything, the macOS and Windows
 jobs are refused by the environment's branch rule, and no draft release is made.
 
+## Release-ref nightly preparation
+
+The Windows, Linux and macOS preparation for the isolated `EffectCraft Nightly` channel is
+documented in [`nightly-release-preparation.md`](nightly-release-preparation.md). The producer
+(`nightly.yml`, default branch) and the signer (`nightly-sign.yml`, `release`) keep only their exact
+context guards: they run when one of the reviewed manual actors dispatches them, never on a schedule,
+and the v3 policy is installed at [`.github/nightly-signing-policy.json`](../.github/nightly-signing-policy.json).
+Stable `release.yml`, its schedule, tags, concurrency, environment values and environment rules are
+unchanged.
+
+Every Linux Nightly format starts the GUI through the Nightly profile
+(`--launch-profile nightly-v1 --profile-root <dir> --`), so its settings, logs, plug-ins, recovery
+and caches are its own: the deb/rpm wrapper, the AppImage `AppRun`, the Flatpak wrapper, the Arch
+launcher and the `effectcraft` launcher inside the flat Nightly tar (the GUI beside it is
+`effectcraft-bin`). A wrapper answers `--version`/`-V` first, and passes an already-selected profile
+through, because after the injected `--` either would be a file name. The Nightly Flatpak is the one
+sandbox whose own instance id (`ai.storyteller.effectcraft.nightly`) may carry a profile.
+
+Initial installation **and later signer/policy updates** ride an already-intended reviewed stable
+release sync, with an appropriate version/build state. Every release-branch push may rebuild or
+update a stable draft, or refuse an already-published version. An urgent change that cannot wait
+means pausing nightlies with the existing workflow controls and requesting one bounded maintenance
+push with its exact stable consequences understood. Pausing must never require a release push. Do
+not bypass CI, overwrite a stable release or make a dummy version bump.
+
+Nightlies share the existing Windows signing identity with stable, so a suspected key or signing
+service compromise affects **both** channels: stop the nightly workflows, notify the release
+maintainers privately, and have the identity's owner revoke/rotate it and assess already-signed
+packages.
+
 ## What gets built
 
 | Platform | Artifacts | Built on |
@@ -134,3 +164,15 @@ and a warning in the job summary, never a failed build.
 |---|---|
 | macOS (Developer ID signing and notarization) | `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `KEYCHAIN_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` |
 | Windows (a certificate, or Azure Trusted Signing) | `WINDOWS_CERTIFICATE`, `WINDOWS_CERTIFICATE_PASSWORD`, or `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_CERT_PROFILE` |
+
+## Flatpak OCI images
+
+The release run builds and signs the Flatpak OCI images but pushes no registry tag
+(`stage-flatpak-oci: true`, storytold/craft-common-actions#536). Publishing the draft starts the
+Release workflow's `flatpak-oci` job, which pushes the staged images to
+`ghcr.io/storytold/effectcraft` (`<version>-<arch>` and, for a stable version, `stable-<arch>`), so
+nothing reaches Flatpak users while the release is a draft. Publish in the GitHub UI or with `gh`
+as yourself: a release published with the workflow's `GITHUB_TOKEN` fires no `release` event. If
+the job fails, rerun it, or run the Release workflow by hand on `release` with `flatpak-oci-tag`
+set to the tag (`v1.2.3`). The staged images expire with the run's artifacts (90 days by default),
+so publish before then, or push to `release` again to rebuild the draft.

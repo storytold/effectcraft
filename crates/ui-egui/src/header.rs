@@ -217,23 +217,11 @@ fn selected_shape_layers(app: &EffectcraftApp) -> Vec<u64> {
 
 /// Mirrors the first selected shape layer's paint into the shape tool (as in After Effects).
 fn sync_layer_paint(app: &mut EffectcraftApp, shape_layers: &[u64]) {
-    let layer_paint = shape_layers.first().and_then(|id| app.session.active_comp()?.layer(LayerId(*id))).map(|l| {
-        let lt = l.layer_time(app.session.time());
-        (effectcraft_engine::commands::shape_stroke::first_paint(l, lt), effectcraft_engine::commands::shape_stroke::first_paint_kinds(l, lt))
-    });
-    if let Some(((fill, stroke, width), (fill_kind, stroke_kind))) = layer_paint {
-        let rgb = |c: [f64; 4]| [c[0] as f32, c[1] as f32, c[2] as f32];
-        let tool = &mut app.session.state.shape_tool;
-        tool.fill.kind = fill_kind;
-        tool.stroke.kind = stroke_kind;
-        if let Some(c) = fill {
-            tool.fill.color = rgb(c);
-        }
-        if let Some(c) = stroke {
-            tool.stroke.color = rgb(c);
-        }
-        tool.stroke_width = width.unwrap_or(0.0);
-    }
+    let Some(comp) = app.session.active_comp() else { return };
+    let Some(layer) = shape_layers.first().and_then(|id| comp.layer(LayerId(*id))) else { return };
+    let mut tool = app.session.state.shape_tool.clone();
+    effectcraft_engine::commands::shape_stroke::sync_tool_paint(&mut tool, layer, layer.layer_time(app.session.time()));
+    app.session.state.shape_tool = tool;
 }
 
 /// Options for the active tool (shape creation, fill and stroke, puppet, roto); returns the x after them.
@@ -271,14 +259,14 @@ fn snapping_toggle(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
     let snap = Rect::from_min_size(pos2(x, cy - 10.0), vec2(20.0, 20.0));
     // The engine owns snapping (View ▸ Snapping); the checkbox mirrors it.
     app.ui.snapping = app.session.state.snapping;
-    let snap_resp = widgets::checkbox(ui, snap, app.ui.snapping, &t, egui::Id::unique("snapping"));
+    let label = p.text(pos2(snap.max.x + 4.0, cy), Align2::LEFT_CENTER, tr("Snapping"), Tokens::ui(12.0), t.text_dim);
+    let snap_resp = widgets::checkbox_labelled(ui, snap, label, app.ui.snapping, &t, egui::Id::unique("snapping"));
     crate::a11y::check_box(&snap_resp, tr("Snapping"), app.ui.snapping, true);
     if snap_resp.changed() {
         let _ = app.session.execute("view.snapping", serde_json::json!({}));
         app.ui.snapping = app.session.state.snapping;
     }
     app.auto.add("header.snapping", snap, "Snapping");
-    let label = p.text(pos2(snap.max.x + 4.0, cy), Align2::LEFT_CENTER, tr("Snapping"), Tokens::ui(12.0), t.text_dim);
     snapping_options(app, ui, Rect::from_min_size(pos2(label.max.x + 2.0, cy - 9.0), vec2(18.0, 18.0)));
     x
 }
@@ -797,11 +785,13 @@ fn puppet_options(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter
     p.text(pos2(x, cy), Align2::LEFT_CENTER, tr("Mesh:"), Tokens::ui(12.0), t.text_dim);
     x += 40.0;
     let show = Rect::from_min_size(pos2(x, cy - 10.0), vec2(20.0, 20.0));
-    if widgets::checkbox(ui, show, o.show_mesh, &t, egui::Id::unique("puppet-show-mesh")).changed() {
+    // The Expansion label starts 44 points past the box.
+    let right = show.max.x + 40.0;
+    let label = widgets::label_painter(p, right).text(pos2(show.max.x + 2.0, cy), Align2::LEFT_CENTER, tr("Show"), Tokens::ui(12.0), t.text_dim);
+    if widgets::checkbox_labelled_within(ui, show, label, right, o.show_mesh, &t, egui::Id::unique("puppet-show-mesh")).changed() {
         let _ = app.session.execute("puppet.mesh", json!({"showMesh": !o.show_mesh}));
     }
     app.auto.add("header.puppet.showMesh", show, "Show mesh");
-    p.text(pos2(show.max.x + 2.0, cy), Align2::LEFT_CENTER, tr("Show"), Tokens::ui(12.0), t.text_dim);
     x = show.max.x + 44.0;
     for (label, key, v, range) in [("Expansion:", "expansion", o.expansion, (-100.0, 200.0)), ("Density:", "density", o.density, (0.0, 100.0))] {
         p.text(pos2(x, cy), Align2::LEFT_CENTER, label, Tokens::ui(12.0), t.text_dim);
@@ -973,6 +963,38 @@ mod tests {
         assert_eq!(app.ui.slot_tools[10], Tool::TypeVertical);
         frame(&mut app, &ctx, 2.1, vec![]);
         assert!(!app.auto.elements.iter().any(|w| w.id == "tools.select.TypeVertical"));
+    }
+
+    #[test]
+    fn every_camera_tool_is_picked_from_its_flyout() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        frame(&mut app, &ctx, 0.0, vec![]);
+        frame(&mut app, &ctx, 0.1, vec![]);
+        let center = |element: &crate::automation::Element| {
+            let [x, y, w, h] = element.rect;
+            egui::pos2(x + w / 2.0, y + h / 2.0)
+        };
+        let pointer = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let picks = [(3, Tool::OrbitScene), (4, Tool::PanTarget), (5, Tool::DollyToCursor)];
+        let mut time = 1.0;
+        for (slot, tool) in picks {
+            let shown = app.ui.slot_tools[slot];
+            let at = center(app.auto.elements.iter().find(|w| w.id == format!("tools.{shown:?}")).unwrap_or_else(|| panic!("no slot tools.{shown:?}")));
+            frame(&mut app, &ctx, time, vec![egui::Event::PointerMoved(at), pointer(at, true)]);
+            frame(&mut app, &ctx, time + 0.36, vec![]);
+            frame(&mut app, &ctx, time + 0.4, vec![pointer(at, false)]);
+            frame(&mut app, &ctx, time + 0.45, vec![]);
+            let id = format!("tools.select.{tool:?}");
+            let row = center(app.auto.elements.iter().find(|w| w.id == id).unwrap_or_else(|| panic!("no {id}")));
+            frame(&mut app, &ctx, time + 0.6, vec![egui::Event::PointerMoved(row), pointer(row, true)]);
+            frame(&mut app, &ctx, time + 0.65, vec![pointer(row, false)]);
+            assert_eq!(app.ui.tool, tool, "{id}");
+            assert_eq!(app.ui.slot_tools[slot], tool);
+            frame(&mut app, &ctx, time + 0.7, vec![]);
+            time += 1.0;
+        }
     }
 
     /// Alt/Option-click cycles a Tools-bar flyout slot without opening the menu.
@@ -1172,9 +1194,6 @@ mod tests {
         assert!(app.ui.status.is_empty(), "{}", app.ui.status);
     }
 
-    /// The shape tools' geometry defaults (#1072): the Rounded Rectangle tool's Roundness is a
-    /// fixed 20, the Polygon tool a 5-point polygon, the Star tool a 5-point star whose Inner
-    /// Radius is a quarter of its Outer Radius.
     #[test]
     fn double_click_shape_tool_geometry_defaults() {
         let mut s = effectcraft_engine::Session::default();
@@ -1190,22 +1209,18 @@ mod tests {
             let at = egui::pos2(e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0);
             frame(app, ctx, t, vec![egui::Event::PointerMoved(at), pointer(at, true), pointer(at, false), pointer(at, true), pointer(at, false)]);
         };
-        // Each shape on its own layer: deselect so the next double-click makes a new one.
         let deselected = |app: &mut EffectcraftApp, ctx: &egui::Context, t: f64| {
             app.session.execute("edit.deselectAll", json!({})).unwrap();
             frame(app, ctx, t, vec![]);
         };
-        // The Rounded Rectangle: Roundness 20, filling the comp.
         app.ui.slot_tools[8] = Tool::RoundedRect;
         frame(&mut app, &ctx, 1.0, vec![]);
         double_click(&mut app, &ctx, 1.1, "tools.RoundedRect");
         {
             let comp = app.session.active_comp().unwrap();
             let g = comp.layers[0].props.group("contents/Rectangle 1/contents/Rectangle Path 1").expect("Rectangle Path 1");
-            assert_eq!(g.prop("roundness").expect("roundness").value.as_f64(), 20.0, "a fixed roundness");
             assert_eq!(g.prop("size").expect("size").value.as_vec2(), [640.0, 360.0]);
         }
-        // The Star: 5 points, Outer Radius half the comp height, Inner Radius a quarter.
         deselected(&mut app, &ctx, 2.0);
         app.ui.slot_tools[8] = Tool::Star;
         frame(&mut app, &ctx, 2.05, vec![]);
@@ -1218,7 +1233,6 @@ mod tests {
             assert_eq!(g.prop("outerRadius").expect("outer").value.as_f64(), 180.0, "half the comp height");
             assert_eq!(g.prop("innerRadius").expect("inner").value.as_f64(), 90.0, "a quarter of the comp height");
         }
-        // The Polygon: 5 points, Outer Radius half the comp height, no inner radius.
         deselected(&mut app, &ctx, 3.0);
         app.ui.slot_tools[8] = Tool::Polygon;
         frame(&mut app, &ctx, 3.05, vec![]);

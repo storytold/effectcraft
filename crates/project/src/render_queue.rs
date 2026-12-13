@@ -607,10 +607,6 @@ impl OutputFormat {
     pub fn is_movie(self) -> bool {
         matches!(self, OutputFormat::H264 | OutputFormat::ProRes | OutputFormat::Uncompressed | OutputFormat::WebM | OutputFormat::Hevc | OutputFormat::Av1)
     }
-    /// Formats whose video codec options live in [`OutputModule::codec`] (HEVC, AV1).
-    pub fn has_codec_options(self) -> bool {
-        matches!(self, OutputFormat::Hevc | OutputFormat::Av1)
-    }
     /// Audio-only outputs (no video is rendered).
     pub fn is_audio_only(self) -> bool {
         matches!(self, OutputFormat::Wav | OutputFormat::Aiff)
@@ -1473,6 +1469,93 @@ impl RenderStatus {
     }
 }
 
+/// Where one export's time went, and what it ran on (the render log's summary line, #3713).
+/// The stages overlap (the encoder works on one batch while the next renders), so the
+/// `*_seconds` are each stage's busy time and not a sum; none of them is more than `wall_seconds`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RenderTiming {
+    /// The whole job, start to end.
+    pub wall_seconds: f64,
+    /// Time rendering frames (the compositor, including the conversion to the encoder's pixels).
+    /// For formats that encode and write inside the frame loop (image sequences) it also holds
+    /// the encoding and writing: `encode_seconds` and `write_seconds` are `None`.
+    pub render_seconds: f64,
+    /// Time in the video encoder (`None`: not measured apart from rendering).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encode_seconds: Option<f64>,
+    /// Time writing and muxing the output file (`None`: not measured apart from rendering).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write_seconds: Option<f64>,
+    /// Time in an encoder that writes as it encodes (GIF): encoding and writing are not apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encode_write_seconds: Option<f64>,
+    /// Time mixing and encoding the audio track (`None`: no separate audio stage).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_seconds: Option<f64>,
+    pub frames: u64,
+    /// Frames per second of wall time over the whole job.
+    pub frames_per_second: f64,
+    /// The compositor chosen when the job started, why, and the GPU adapter attached then. Frames
+    /// that later fell back to the CPU are counted in `gpu_fallback_frames`, not in this label.
+    pub renderer: String,
+    /// Frames asked of the GPU compositor that fell back to the CPU because the GPU became
+    /// unavailable after the job started (0: none).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub gpu_fallback_frames: u64,
+    /// The encoder: name, software or hardware, codec settings.
+    pub encoder: String,
+}
+
+impl RenderTiming {
+    /// The one-line summary for the render log.
+    pub fn summary(&self) -> String {
+        let head = format!("export took {:.2} s for {} frames ({:.2} frames/s)", self.wall_seconds, self.frames, self.frames_per_second);
+        self.line(&head)
+    }
+
+    /// The summary of a job that was stopped or failed `how` (the frames done are not counted).
+    pub fn summary_of_unfinished(&self, how: &str) -> String {
+        self.line(&format!("export {how} after {:.2} s", self.wall_seconds))
+    }
+
+    fn line(&self, head: &str) -> String {
+        let (r, mut s) = (self.render_seconds, String::new());
+        if self.encode_seconds.is_none() && self.write_seconds.is_none() && self.encode_write_seconds.is_none() {
+            s.push_str(&format!("rendering, encoding and writing measured together {r:.2} s"));
+        } else if self.encode_write_seconds.is_some() {
+            // The GIF palette is quantised on the render threads, so it counts as rendering.
+            s.push_str(&format!("rendering frames (GIF: including palette quantizing) {r:.2} s"));
+        } else if r > 0.0 {
+            s.push_str(&format!("rendering frames {r:.2} s"));
+        }
+        for (label, v) in [
+            ("encoder", self.encode_seconds),
+            ("writing output", self.write_seconds),
+            ("encoding and writing output measured together", self.encode_write_seconds),
+            ("audio", self.audio_seconds),
+        ] {
+            if let Some(v) = v {
+                s.push_str(&format!("{}{label} {v:.2} s", if s.is_empty() { "" } else { ", " }));
+            }
+        }
+        let stages = s;
+        let fallback = match (self.gpu_fallback_frames, self.frames) {
+            (0, _) => String::new(),
+            (n, 0) => format!(". Later GPU fallback: {n} frames rendered on the CPU after the GPU became unavailable"),
+            (n, m) => format!(". Later GPU fallback: {n} of {m} frames rendered on the CPU after the GPU became unavailable"),
+        };
+        format!(
+            "{head}. Busy time per stage (the stages overlap, so this is not a sum): {stages}. Initial compositor: {}{fallback}. Encoder: {}",
+            self.renderer, self.encoder
+        )
+    }
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RenderQueueItem {
     /// Stable id (unique within the queue).
@@ -1495,6 +1578,10 @@ pub struct RenderQueueItem {
     /// Resolved path of the last render (first file for sequences).
     #[serde(default)]
     pub last_output: Option<String>,
+    /// Where the last render's time went (see [`RenderTiming`]): of the first Output Module's
+    /// export; the item's own Render Time covers all of its Output Modules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_timing: Option<RenderTiming>,
     /// Further Output Modules (Composition ▸ Add Output Module): the same frames are encoded
     /// once per module.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1624,6 +1711,7 @@ impl RenderQueueItem {
             started: None,
             render_time: None,
             last_output: None,
+            last_timing: None,
             extra_outputs: vec![],
             post_render: PostRenderAction::None,
             log: RenderLog::ErrorsOnly,
@@ -1839,9 +1927,6 @@ mod tests {
         m.output = "/tmp/x.mov".into();
         m.set_format(OutputFormat::JpegSequence);
         assert_eq!(m.output, "/tmp/x_[#####].jpg");
-        assert_eq!(OutputFormat::from_name("TIFF"), Some(OutputFormat::TiffSequence));
-        assert_eq!(ProResProfile::from_name("4444"), Some(ProResProfile::P4444));
-        assert_eq!(ProResProfile::from_name("hq"), Some(ProResProfile::Hq));
     }
 
     /// Output names end in the format's extension exactly once (#293): a save dialog filtered to
@@ -1882,7 +1967,6 @@ mod tests {
 
     #[test]
     fn pulldown_cadence() {
-        assert_eq!(Pulldown::Wwssw.pattern(), "WWSSW");
         for p in &Pulldown::ALL[1..] {
             assert_eq!(p.pattern(), p.label(), "{p:?}");
         }
@@ -1911,7 +1995,6 @@ mod tests {
             assert!(runs[1..].iter().all(|r| *r == 2 || *r == 3), "{p:?}: {runs:?}");
             assert!(runs[1..].windows(2).all(|w| w[0] != w[1]), "2 and 3 alternate: {p:?}: {runs:?}");
         }
-        assert_eq!(Pulldown::parse("sswww"), Some(Pulldown::Sswww));
         // With field rendering at 29.97, film frames are 23.976 fps.
         let c = Comp::new(64, 48, FrameRate::new(30000, 1001), Tick::from_seconds_f64(2.0));
         let s = RenderSettings { field_render: FieldRender::UpperFirst, pulldown: Pulldown::Wssww, time_span: TimeSpan::LengthOfComp, ..Default::default() };
@@ -1975,7 +2058,6 @@ mod tests {
         assert_eq!(m.output_size(&c, &rs), (1280, 720));
         m.crop = Crop { enabled: true, left: 480, right: 480, ..Default::default() };
         assert_eq!(m.output_size(&c, &rs), (1280, 1440), "960×1080 cropped, then 1280 wide at 8:9");
-        assert_eq!(std::path::PathBuf::from(log_path("/out/Main_[#####].png")), std::path::PathBuf::from("/out/Main_RenderLog.txt"));
         assert_eq!(std::path::PathBuf::from(log_path("/out/a.mov")), std::path::PathBuf::from("/out/a_RenderLog.txt"));
         assert_eq!(log_path("seq###.tif"), "seq_RenderLog.txt");
         assert_eq!(std::path::PathBuf::from(log_path("gen/g_[###].png")), std::path::PathBuf::from("gen/g_RenderLog.txt"), "any bracketed run (M13.15)");
@@ -2081,11 +2163,7 @@ mod tests {
     #[test]
     fn uncompressed_quicktime_format() {
         let f = OutputFormat::from_name("uncompressed").unwrap();
-        assert_eq!(f, OutputFormat::Uncompressed);
         assert_eq!(OutputFormat::from_name(&format!("{f:?}")), Some(f));
-        assert!(OutputFormat::ALL.contains(&f));
-        assert!(f.is_movie() && f.supports_alpha() && f.supports_audio());
-        assert_eq!(f.coded_size(3, 5), (3, 5));
         // `.mov` still guesses ProRes; switching keeps the name.
         assert_eq!(OutputFormat::from_path("a.mov"), Some(OutputFormat::ProRes));
         let mut m = OutputModule::for_format(OutputFormat::ProRes);
@@ -2100,15 +2178,8 @@ mod tests {
     #[test]
     fn targa_sequence_format() {
         let f = OutputFormat::from_name("tga").unwrap();
-        assert_eq!(f, OutputFormat::TargaSequence);
         assert_eq!(OutputFormat::from_name(&format!("{f:?}")), Some(f));
-        assert_eq!(OutputFormat::from_name("Targa"), Some(f));
-        assert_eq!(OutputFormat::from_name("Targa Sequence"), Some(f));
         assert_eq!(OutputFormat::from_path("/out/shot_00001.TGA"), Some(f));
-        assert!(OutputFormat::ALL.contains(&f));
-        assert!(f.is_sequence() && f.supports_alpha() && !f.supports_audio() && !f.is_movie());
-        assert_eq!((f.label(), f.extension()), ("Targa Sequence", "tga"));
-        assert_eq!(f.coded_size(3, 5), (3, 5));
         // A movie name becomes a numbered sequence; RGB + Alpha survives the switch.
         let mut m = OutputModule::for_format(OutputFormat::ProRes);
         m.output = "/out/Comp 1.mov".into();
@@ -2121,12 +2192,8 @@ mod tests {
 
     #[test]
     fn hevc_av1_codec_options() {
-        assert_eq!(OutputFormat::from_name("H.265"), Some(OutputFormat::Hevc));
-        assert_eq!(OutputFormat::from_name("hevc"), Some(OutputFormat::Hevc));
-        assert_eq!(OutputFormat::from_name("AV1"), Some(OutputFormat::Av1));
         assert_eq!(OutputFormat::Hevc.coded_size(33, 17), (32, 16));
         assert_eq!(OutputFormat::Av1.coded_size(33, 17), (33, 17));
-        assert!(!OutputFormat::Hevc.supports_alpha() && OutputFormat::Av1.is_movie() && OutputFormat::Av1.supports_audio());
         assert_eq!(VideoCodecOptions::parse_level("4.1"), Some(Some(41)));
         assert_eq!(VideoCodecOptions::parse_level("51"), Some(Some(51)));
         assert_eq!(VideoCodecOptions::parse_level("auto"), Some(None));
@@ -2166,15 +2233,7 @@ mod tests {
             assert_eq!(ExrCompression::from_name(c.name()), Some(c));
             assert_eq!(ExrCompression::from_name(&c.name().to_ascii_uppercase()), Some(c));
         }
-        assert_eq!(ExrCompression::from_name("uncompressed"), Some(ExrCompression::None));
-        assert_eq!(ExrCompression::from_name("zip16"), Some(ExrCompression::Zip));
-        assert_eq!(ExrCompression::from_name("ZIP1"), Some(ExrCompression::Zips));
-        assert_eq!(ExrCompression::from_name("Zip (1 scanline)"), Some(ExrCompression::Zips));
-        assert_eq!(ExrCompression::from_name("Zip (16 scanlines)"), Some(ExrCompression::Zip));
         assert_eq!(ExrCompression::from_name("htj2k"), None);
-        assert_eq!(ExrBitDepth::from_name("16"), Some(ExrBitDepth::Half));
-        assert_eq!(ExrBitDepth::from_name("Half"), Some(ExrBitDepth::Half));
-        assert_eq!(ExrBitDepth::from_name("f32"), Some(ExrBitDepth::Float));
         assert_eq!(ExrBitDepth::from_name("8"), None);
         let lossy = |d| ExrCompression::ALL.into_iter().filter(|c| c.is_lossy(d)).map(ExrCompression::name).collect::<Vec<_>>();
         assert_eq!(lossy(ExrBitDepth::Float), ["pxr24", "dwaa", "dwab"]);

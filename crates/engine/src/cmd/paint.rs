@@ -140,7 +140,7 @@ fn color_p(v: Option<&Value>) -> Option<[f64; 4]> {
     Some([g(0, 0.0), g(1, 0.0), g(2, 0.0), g(3, 1.0)])
 }
 
-fn pt(v: Option<&Value>) -> Option<[f64; 2]> {
+pub(crate) fn pt(v: Option<&Value>) -> Option<[f64; 2]> {
     let a = v?.as_array()?;
     Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?])
 }
