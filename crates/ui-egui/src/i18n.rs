@@ -288,6 +288,16 @@ fn menu_catalog(language: &str) -> Option<&'static [(&'static str, &'static str,
     })
 }
 
+/// Reuse the displayed command names when a missing community catalog points to local installation.
+pub(crate) fn catalog_unavailable_message(app: &EffectcraftApp, error: &str) -> Option<String> {
+    let error = error.strip_prefix("Plug-in Library: ").unwrap_or(error);
+    (error == effectcraft_engine::library::COMMUNITY_CATALOG_UNAVAILABLE).then(|| {
+        let menu = label(app, "", "Effect");
+        let install = label(app, "effect.plugins.install", "Install Effect Plug-in...");
+        tr_args("The community plug-in catalog is unavailable. To install a downloaded .wasm plug-in, choose {} ▸ {}", &[&menu, &install])
+    })
+}
+
 /// A command's label drawn outside the menu bar (the dock's tab titles, the workspace bar), in the
 /// language the panels draw in: the menu bar's row for (`command`, `source`), else the panel
 /// catalog's row for `source`, else `source`. `…` also finds a menu bar row written `...`.

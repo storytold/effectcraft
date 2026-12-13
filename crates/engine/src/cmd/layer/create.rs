@@ -418,5 +418,10 @@ pub(super) fn add_item(s: &mut Session, p: &Value) -> Result<Value> {
         set_anchor(&mut l, anchor);
         insert_layer_at(proj, st, cid, l, index)
     })?;
-    Ok(json!({"layer": id.0}))
+    // A precomp of a template (Essential Properties) is an instance: answer its identity.
+    let mut out = json!({"layer": id.0});
+    if let Some(n) = s.project.instance_ids.get(cid, id) {
+        out["instance"] = json!(n);
+    }
+    Ok(out)
 }

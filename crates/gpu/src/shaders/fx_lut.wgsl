@@ -608,7 +608,7 @@ fn fxl_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(out, p, px);
         return;
     }
-    var c = px.xyz / a;
+    var c = unpremul_rgb(px.xyz, a);
     if (P.u[0].x == 0u && a <= 1e-6) {
         c = vec3<f32>(0.0);
     }

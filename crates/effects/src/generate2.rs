@@ -220,8 +220,16 @@ pub fn flare_ghosts(lens: u32) -> Vec<Ghost> {
     }
 }
 
+/// Shared CPU/GPU Lens Flare controls. Absent controls retain the original look.
+pub fn flare_style(params: &crate::Params) -> (f64, f64, [f32; 4], [f32; 4]) {
+    let length = params.get("spikeLength").map_or(100.0, Value::as_f64);
+    let angle = params.f("spikeRotation").rem_euclid(360.0).to_radians();
+    (angle, 0.3 * (length / 100.0).clamp(0.0, 4.0), params.color("flareColor"), params.color("spikeColor"))
+}
+
 fn lens_flare(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let f = b.to_px(ctx.params.v2("flareCenter"));
+    let (rotation, length, flare_color, spike_color) = flare_style(ctx.params);
     let bright = (ctx.params.f("flareBrightness") / 100.0) as f32;
     let lens = ctx.params.e("lensType");
     let blend = (ctx.params.f("blendWithOriginal") / 100.0) as f32;
@@ -239,14 +247,9 @@ fn lens_flare(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let r = (dx * dx + dy * dy).sqrt() / diag;
         let th = dy.atan2(dx);
         let core = 1.5 * (-(r / core_k).powi(2)).exp() + 0.25 * (-r / 0.12).exp();
-        let streak = (rays * 0.5 * th).cos().abs().powi(40) * (-r / 0.3).exp() * 0.35;
+        let streak = if length > 0.0 { (rays * 0.5 * (th - rotation)).cos().abs().powi(40) * (-r / length).exp() * 0.35 } else { 0.0 };
         let halo = (-((r - halo_r) / 0.012).powi(2)).exp() * 0.12;
-        let base = (core + streak) as f32;
-        let mut l = [base, base * 0.95, base * 0.85];
-        let hal = halo as f32;
-        l[0] += hal * 0.6;
-        l[1] += hal * 0.8;
-        l[2] += hal;
+        let mut l = [halo as f32 * 0.6, halo as f32 * 0.8, halo as f32];
         for g in &gs {
             let gx = f.0 + (c.0 - f.0) * g.t;
             let gy = f.1 + (c.1 - f.1) * g.t;
@@ -256,7 +259,11 @@ fn lens_flare(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 l[i] += g.c[i] * g.k * v;
             }
         }
-        let l = l.map(|v| v * bright);
+        let warm = [1.0, 0.95, 0.85];
+        let l = std::array::from_fn(|i| {
+            let center = ((core * flare_color[i] as f64 + streak * spike_color[i] as f64) as f32) * warm[i];
+            (center + l[i] * flare_color[i]) * bright
+        });
         let la = l[0].max(l[1]).max(l[2]).min(1.0);
         let o = add_light(px, l, la);
         crate::util::lerp4(o, px, blend)
@@ -1116,6 +1123,10 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("flareBrightness", "Flare Brightness", num(100.0), slider(0.0, 300.0, 10.0, 300.0, 0)),
                 p("lensType", "Lens Type", Value::Enum(0), popup(&["50-300mm Zoom", "35mm Prime", "105mm Prime"])),
                 p("blendWithOriginal", "Blend With Original", num(0.0), pct()),
+                p("spikeRotation", "Spike Rotation", num(0.0), ang()),
+                p("spikeLength", "Spike Length", num(100.0), slider(0.0, 400.0, 0.0, 200.0, 0)),
+                p("flareColor", "Flare Color", col(1.0, 1.0, 1.0), ParamUi::Color),
+                p("spikeColor", "Spike Color", col(1.0, 1.0, 1.0), ParamUi::Color),
             ],
             lens_flare,
         ),

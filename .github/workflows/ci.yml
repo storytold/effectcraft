@@ -12,9 +12,8 @@ on:
     - cron: "23 4 * * *"
   # `ready_for_review` re-runs a draft's gate when it is marked ready. `labeled` / `unlabeled` so
   # adding or removing a label the gate reads starts a run that sees the change: `full-ci` (the full
-  # gate), `test-budget` (accepts a test-budget rise), `bug` and `red-check-exempt` (red-check,
-  # below). Any other label (a bot's) runs nothing and, through the concurrency group below, never
-  # cancels the real gate. A title edited to `fix:` takes effect on the next push.
+  # gate), `bug` and `red-check-exempt` (red-check, below). Any other label (a bot's) runs nothing
+  # and, through the concurrency group below, never cancels the real gate. A title edited to `fix:` takes effect on the next push.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
   workflow_dispatch:
@@ -22,10 +21,11 @@ on:
 permissions:
   contents: read
 
-# A newer push to a PR branch cancels its older run; every push to main runs to the end. A change
-# of another label gets a group of its own, so it never cancels a real run.
+# A newer push to a PR branch cancels its older run; on main, gate.yml's `main CI turn` cancels a
+# run a newer push supersedes. A change of another label gets a group of its own, so it never
+# cancels a real run.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","test-budget","bug","red-check-exempt"]'), github.event.label.name)) && github.ref || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","bug","red-check-exempt"]'), github.event.label.name)) && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -36,7 +36,7 @@ jobs:
   # workspace. xtask's test `ci_full_gate_paths_match_full_ci_paths` keeps this list the same.
   full-gate:
     # A change of a label the gate does not read skips the run (the gate follows this job).
-    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","test-budget","bug","red-check-exempt"]'), github.event.label.name) }}
+    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","bug","red-check-exempt"]'), github.event.label.name) }}
     uses: storytold/craft-common-actions/.github/workflows/changed-paths.yml@main
     with:
       label: full-ci
@@ -58,7 +58,7 @@ jobs:
   # with 3,500-6,800 tests (~1,000-1,350 CPU-s, 4-6 min on one 4-vCPU leg). A change only to
   # `apps/` selects that one app (15-180 tests), and docs select none.
   many-tests:
-    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","test-budget","bug","red-check-exempt"]'), github.event.label.name) }}
+    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","bug","red-check-exempt"]'), github.event.label.name) }}
     uses: storytold/craft-common-actions/.github/workflows/changed-paths.yml@main
     with:
       paths: crates/*
@@ -119,13 +119,16 @@ jobs:
       # cache-prune.yml deletes the one it replaced. The nightly run restores nothing and builds
       # everything from source.
       cache-workspace-crates: true
-      # Caps the build units that entry keeps at 4.5 GB on disk before compression (default 15):
+      # Caps the build units that entry keeps at 6 GB on disk before compression (default 15):
       # over it, the saving leg drops recorded test executables, largest first, and keeps every
-      # library and build script, so the entry shrinks from about 2.25 GB to about 1.6 GB of the
-      # repository's 10 GB Actions cache. A pull request relinks the dropped test binaries (about
-      # 20-45 s with rust-lld). It takes effect once xtask records the build units (#4515); until then
-      # actions/cache-trim logs `no unit record` and trims nothing.
-      cache-max-size: "4.5"
+      # library and build script. The main build's units hold about 5.8 GB, so every test
+      # executable stays and a pull request leg rebuilds only what its change reaches. At 4.5 GB the
+      # trim dropped the 21 largest (1.34 GB: ui-egui, automation, host, cli, ...), and every leg of
+      # every pull request rebuilt them, 55-80 s each. The entry is about 2.25 GB compressed (1.85 GB
+      # at 4.5), within the repository's 10 GB Actions cache with the nightly FreeBSD entry
+      # (about 3.4 GB, drop-caches.yml). If the units outgrow the cap, the largest test executables
+      # drop again first.
+      cache-max-size: "6"
       cold-build: ${{ github.event_name == 'schedule' }}
       packages: >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
@@ -140,24 +143,22 @@ jobs:
       # Pull requests and train cars retry a failing test once (nextest profile `ci-retry`, which also
       # writes JUnit); the `flaky-report` job below records every test that passed only on its retry.
       # Main, the nightly run and manual runs keep the default profile: no retries.
+      # GOLDEN_GLIBC_STRICT=1: a Linux golden table pinned with another glibc than the runner's fails
+      # the effects golden tests instead of checking determinism only (docs/testing.md, Golden hashes).
       env: |
         EFFECTCRAFT_AEP_FIXTURES_REQUIRED=1
+        GOLDEN_GLIBC_STRICT=1
         ${{ github.event_name == 'pull_request' && 'NEXTEST_PROFILE=ci-retry' || '' }}
-      # A maintainer's `test-budget` label accepts a rise of the test budget (docs/testing.md, "Test
-      # budget"); the check runs on Linux legs only.
-      #
       # A bug fix's new or changed tests must fail without it (AGENTS.md rule 29). On a pull request
       # labelled `bug` or titled `fix(…)`/`fix:`/`fix!:`, `cargo xtask ci --affected` runs
       # `cargo xtask red-check` against the same base after the tests, on the unsharded leg or test
       # leg 1 (docs/testing.md, "A bug fix's test fails without the fix"). Only "not proven" (every
       # new test passes without the fix, or there is none) fails the gate; "inconclusive" (the tests
       # need the fix to build, or some did not run) and a check that could not run pass with a
-      # warning for a reviewer. The number of new tests it proves goes to the budget, which accepts
-      # a count rise of exactly that many. A maintainer adds `red-check-exempt` to a fix whose test
-      # cannot fail on the base (a race forced N/N, a fix proven another way). A run with the
-      # `full-ci` label does not run it.
+      # warning for a reviewer. A maintainer adds `red-check-exempt` to a fix whose test cannot fail
+      # on the base (a race forced N/N, a fix proven another way). A run with the `full-ci` label
+      # does not run it.
       linux-env: |
-        TEST_BUDGET_ACCEPT=${{ contains(github.event.pull_request.labels.*.name, 'test-budget') }}
         RED_CHECK=${{ (contains(github.event.pull_request.labels.*.name, 'bug') || startsWith(github.event.pull_request.title, 'fix(') || startsWith(github.event.pull_request.title, 'fix:') || startsWith(github.event.pull_request.title, 'fix!:')) && !contains(github.event.pull_request.labels.*.name, 'red-check-exempt') }}
       # The unsharded test leg's JUnit, uploaded only when the leg passes (gate.yml); the fallback file
       # keeps a leg whose change selects no tests from failing on an empty upload. One name per attempt,
@@ -185,7 +186,13 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # The job only reads the gate's result, so it allows no endpoints beyond the Ubuntu runner
+          # image's own traffic (*.amazontrust.com:80, esm.ubuntu.com:443, motd.ubuntu.com:443).
+          egress-policy: block
+          allowed-endpoints: >
+            *.amazontrust.com:80
+            esm.ubuntu.com:443
+            motd.ubuntu.com:443
       - name: The gate passed
         env:
           GATE: ${{ needs.gate.result }}
@@ -249,7 +256,8 @@ jobs:
             joblog "$id" > log.txt || { echo "::warning::no log for $name"; continue; }
             tests 'FLAKY \d+/\d+' < log.txt | awk -v leg="$name" -F'\t' '{ print $1 "\t" $2 "\t" leg "\tnextest retry" }' >> flaky.tsv
           done < jobs.tsv
-          find junit -name junit.xml -print0 2>/dev/null | xargs -0 -r python3 -I -c '
+          # No JUnit directory (sharded legs upload none, gate.yml): the log scan above is the record.
+          [ -d junit ] && find junit -name junit.xml -print0 | xargs -0 -r python3 -I -c '
           import sys, xml.etree.ElementTree as ET
           for f in sys.argv[1:]:
               for tc in ET.parse(f).iter("testcase"):

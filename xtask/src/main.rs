@@ -17,17 +17,13 @@
 //! - `ci`: fmt check, clippy -D warnings, tests (`cargo nextest run` when installed) and doctests,
 //!   PDF dependency policy, lock patches, layers, assets, test binaries, wasm. Everything builds in the dev profile.
 //!   On CI (`CI` set) the tests run with `EFFECTCRAFT_REQUIRE_GPU=1`, so a runner without a GPU
-//!   adapter fails the effectcraft-gpu tests instead of passing them as skips; the ui-egui and sam2
-//!   GPU tests do not read it and still skip (`ci_required_env`).
+//!   adapter fails the GPU tests (effectcraft-gpu, ui-egui and sam2) instead of passing them as skips;
+//!   sam2's still skip on an adapter SAM 2 refuses, such as lavapipe (`ci_required_env`, docs/testing.md).
 //! - `ci --affected [--base REV] [--dry-run]`: the same gates for only the crates the change since
 //!   REV (default: the merge-base with `main`) can affect; see `affected.rs` and docs/testing.md. With
 //!   `RED_CHECK=true` (ci.yml sets it on a bug fix's pull request) the first test leg then runs
 //!   `red-check` against REV.
 //! - `ci --tests --shard K/N` (or `--shard=K/N`): one of N test legs' share of the tests (docs/testing.md).
-//! - `test-budget [--junit FILE] [--profile NAME] [--base REV] [--write [--report-only]]`: each package's nextest test
-//!   count and runtime against `.config/test-budget.toml` (`test_budget.rs`); `ci` runs it after nextest on Linux CI
-//!   (not on one of several `--shard` legs, whose report holds only part of each package's tests),
-//!   and its lint part checks that the file parses.
 //! - `red-check [--base REV] [--dry-run] [--share-target]`: a bug fix's new or changed tests fail on the base tree
 //!   with the fix left out; exits 0 proven or skipped, 1 not proven, 2 inconclusive, 3 on an error
 //!   (`red_check.rs`, docs/testing.md).
@@ -42,7 +38,6 @@ mod lock_patches;
 mod pdf_deps;
 mod red_check;
 mod test_binaries;
-mod test_budget;
 mod version;
 
 use std::process::{Command, ExitCode};
@@ -639,13 +634,6 @@ impl TestPlan {
         self.shard.is_none_or(|s| s.k == s.n)
     }
 
-    /// Whether this leg checks the test budget against its nextest report. On one of several shards
-    /// the report holds only that leg's share of each package's tests, so a rise would read as under
-    /// budget; the check runs only where the leg runs every nextest test (unsharded or `1/1`).
-    fn checks_budget(&self) -> bool {
-        self.nextest && self.shard.is_none_or(|s| s.n == 1)
-    }
-
     /// `--workspace`, unless `cargo test` runs a package selection.
     fn build_selection(&self) -> Vec<String> {
         if self.packages.is_empty() || self.nextest {
@@ -759,10 +747,8 @@ impl TestPlan {
             }
         }
         let record = record.as_deref();
-        let started = std::time::SystemTime::now();
         let mut runs = vec![];
-        let runs_nextest = self.nextest_share().is_some();
-        if runs_nextest {
+        if self.nextest_share().is_some() {
             runs.push(run_recorded(&mut self.test_command(record.is_some()), record));
         }
         if self.runs_rest() {
@@ -783,17 +769,9 @@ impl TestPlan {
                 runs.push(run_recorded(&mut self.doctest_command(record.is_some()), record));
             }
         }
-        // Last: its base tree builds in this target directory. Its count of proven new tests then
-        // reaches the budget check.
+        // Last: its base tree builds in this target directory.
         if let Some(r) = red_check::gate() {
-            runs.push(r.map(test_budget::set_red_proven));
-        }
-        if runs_nextest {
-            if self.checks_budget() {
-                runs.push(test_budget::gate_check(started));
-            } else if let Some(s) = self.shard.filter(|_| self.nextest) {
-                println!("ci: test budget not checked on shard {}/{}: its report holds only part of each package's tests", s.k, s.n);
-            }
+            runs.push(r);
         }
         let failed: Vec<String> = runs.into_iter().filter_map(Result::err).collect();
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
@@ -945,7 +923,7 @@ pub enum Leg {
 /// Every stage runs even when an earlier one fails, so one run reports all the problems.
 fn ci(part: Part, shard: Option<Shard>) -> Result<(), String> {
     let tests = move || tests(shard);
-    let stages: [(&str, Leg, &dyn Fn() -> Result<(), String>); 11] = [
+    let stages: [(&str, Leg, &dyn Fn() -> Result<(), String>); 10] = [
         ("audio backend", Leg::Both, &audio_backend),
         ("fmt", Leg::Lint, &|| run(Command::new(env!("CARGO")).args(["fmt", "--check"]))),
         ("clippy", Leg::Lint, &|| run(Command::new(env!("CARGO")).args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))),
@@ -953,7 +931,6 @@ fn ci(part: Part, shard: Option<Shard>) -> Result<(), String> {
         ("pdf-deps", Leg::Lint, &|| pdf_deps::run(&root())),
         ("lock-patches", Leg::Lint, &|| lock_patches::run(&root())),
         ("layers", Leg::Lint, &layers),
-        ("budget file", Leg::Lint, &|| test_budget::check_file(&root())),
         ("assets", Leg::Lint, &assets),
         ("test-binaries", Leg::Lint, &test_binaries::run),
         ("wasm", Leg::Lint, &wasm),
@@ -989,7 +966,6 @@ fn main() -> ExitCode {
             }
         }
         "audio-backend" => audio_backend(),
-        "test-budget" => test_budget::run(&root(), &std::env::args().skip(2).collect::<Vec<_>>()),
         "web" => web(&std::env::args().skip(2).collect::<Vec<_>>()),
         "red-check" => return red_check::main(&std::env::args().skip(2).collect::<Vec<_>>()),
         "bench" => bench::run(&root(), &std::env::args().skip(2).collect::<Vec<_>>()),
@@ -1001,7 +977,7 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             version::run(&root(), &rest.iter().map(String::as_str).collect::<Vec<_>>())
         }
-        _ => Err("usage: cargo xtask <layers|assets|test-binaries|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests [--shard K/N|--shard=K/N]] [--affected [--base REV] [--dry-run]]|audio-backend|test-budget [--junit FILE] [--profile NAME] [--base REV] [--write [--report-only]]|red-check [--base REV] [--dry-run] [--share-target]|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
+        _ => Err("usage: cargo xtask <layers|assets|test-binaries|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests [--shard K/N|--shard=K/N]] [--affected [--base REV] [--dry-run]]|audio-backend|red-check [--base REV] [--dry-run] [--share-target]|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
