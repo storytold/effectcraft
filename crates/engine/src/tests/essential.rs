@@ -279,6 +279,7 @@ fn template_import_writes_media_only_into_its_media_folder() {
     let mut entries = effectcraft_lottie::zip::read_stored(&std::fs::read(&src).unwrap());
     std::fs::remove_file(&src).unwrap();
     let abs = root.join("abs").join("x").to_string_lossy().replace('\\', "/");
+    let mut names = Vec::new();
     for name in [
         "../x",
         "media/../../x",
@@ -294,10 +295,22 @@ fn template_import_writes_media_only_into_its_media_folder() {
         "media/4/clip.png",
         "media/5/clip.png",
     ] {
-        entries.push((name.to_string(), b"data".to_vec()));
+        // The shared writer refuses unsafe names. Build a valid archive, then
+        // change only the fixture's two filename fields without moving payloads.
+        let placeholder = format!("#{:0>width$}#", names.len(), width = name.len() - 2);
+        names.push((placeholder.clone(), name.to_string()));
+        entries.push((placeholder, b"data".to_vec()));
     }
     let path = dir.join("T.ectemplate");
-    std::fs::write(&path, effectcraft_lottie::zip::store(&entries)).unwrap();
+    let mut archive = effectcraft_lottie::zip::try_store(&entries).unwrap();
+    for (placeholder, name) in names {
+        let offsets: Vec<_> = archive.windows(placeholder.len()).enumerate().filter_map(|(i, w)| (w == placeholder.as_bytes()).then_some(i)).collect();
+        assert_eq!(offsets.len(), 2);
+        for offset in offsets {
+            archive[offset..offset + name.len()].copy_from_slice(name.as_bytes());
+        }
+    }
+    std::fs::write(&path, archive).unwrap();
     s.execute("essential.importTemplate", json!({"path": path.to_string_lossy()})).unwrap();
 
     let media = dir.join("T Media");
