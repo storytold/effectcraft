@@ -87,6 +87,27 @@ fn right_clicking_a_guide_removes_it() {
     assert!(h.state().session.active_comp().unwrap().guides.is_empty());
 }
 
+/// The Remove Guide item follows the guide that was right-clicked even if the guide list changes
+/// while the menu is open; the old stored index would remove a different guide.
+#[test]
+fn remove_guide_follows_the_clicked_guide_when_the_list_changes() {
+    let mut h = harness();
+    for position in [100.0, 320.0, 500.0] {
+        h.state_mut().session.execute("view.addGuide", json!({"position": position})).unwrap();
+    }
+    h.run_steps(3);
+    let comp = rect(&h, "viewer.comp");
+    right_click(&mut h, pos2(comp.min.x + comp.width() / 2.0, comp.center().y));
+    assert!(h.state().auto.find("viewer.context.removeGuide").is_some());
+    // Automation removes the left guide while the menu is open.
+    h.state_mut().session.execute("view.removeGuide", json!({"index": 0})).unwrap();
+    h.run_steps(1);
+    h.get_by_label("Remove Guide").click();
+    h.run_steps(3);
+    let left: Vec<f64> = h.state().session.active_comp().unwrap().guides.iter().map(|g| g.position).collect();
+    assert_eq!(left, vec![500.0], "the clicked guide at 320 is removed, not the one that took its old index");
+}
+
 /// Right-clicking the composition in the viewer offers Composition Settings…, which opens on the
 /// comp the viewer shows.
 #[test]

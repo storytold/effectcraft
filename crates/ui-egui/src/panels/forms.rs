@@ -546,8 +546,10 @@ fn guide_form_missing(id: &str, p: &Value) -> bool {
     }
 }
 
-/// The fields of a guide dialog; `comp` sizes Add Guide's default position.
-fn guide_form(id: &str, comp: Option<&effectcraft_engine::project::Comp>) -> (String, Vec<Field>) {
+/// The fields of a guide dialog; `comp` sizes Add Guide's default position, and `p` keeps values
+/// the caller already supplied (the fields otherwise overwrite the command's parameters).
+fn guide_form(id: &str, comp: Option<&effectcraft_engine::project::Comp>, p: &Value) -> (String, Vec<Field>) {
+    let orientation = usize::from(p.get("orientation").and_then(Value::as_str) == Some("horizontal"));
     match id {
         // Counts, gutters and margins, so a whole layout needs no per-guide pixel math. Zero
         // columns (or rows) leaves that axis alone.
@@ -562,14 +564,14 @@ fn guide_form(id: &str, comp: Option<&effectcraft_engine::project::Comp>) -> (St
                 Field::num("marginLeft", "Margin: Left (pixels)", 0.0),
                 Field::num("marginBottom", "Margin: Bottom (pixels)", 0.0),
                 Field::num("marginRight", "Margin: Right (pixels)", 0.0),
-                Field::bool("clear", "Clear Existing Guides", false),
-                Field::bool("percent", "Percentage Guides", false),
+                Field::bool("clear", "Clear Existing Guides", p.get("clear").and_then(Value::as_bool).unwrap_or(false)),
+                Field::bool("percent", "Percentage Guides", p.get("percent").and_then(Value::as_bool).unwrap_or(false)),
             ],
         ),
         "view.addPercentGuide" => (
             "Add Percentage Guide".into(),
             vec![
-                Field::choice("orientation", "Orientation", &[("Vertical", json!("vertical")), ("Horizontal", json!("horizontal"))], 0),
+                Field::choice("orientation", "Orientation", &[("Vertical", json!("vertical")), ("Horizontal", json!("horizontal"))], orientation),
                 Field::num("position", "Position (percent of the composition)", 50.0),
             ],
         ),
@@ -578,7 +580,7 @@ fn guide_form(id: &str, comp: Option<&effectcraft_engine::project::Comp>) -> (St
             (
                 "Add Guide".into(),
                 vec![
-                    Field::choice("orientation", "Orientation", &[("Vertical", json!("vertical")), ("Horizontal", json!("horizontal"))], 0),
+                    Field::choice("orientation", "Orientation", &[("Vertical", json!("vertical")), ("Horizontal", json!("horizontal"))], orientation),
                     Field::num("position", "Position (pixels)", w as f64 / 2.0),
                 ],
             )
@@ -733,7 +735,7 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
             ("Go to Time".into(), vec![Field::text("timecode", "Time", &shown)])
         }
         // View ▸ Add Guide…, Add Percentage Guide… and Guide Grid….
-        id @ ("view.addGuide" | "view.addPercentGuide" | "view.guideGrid") if guide_form_missing(id, p) => guide_form(id, comp),
+        id @ ("view.addGuide" | "view.addPercentGuide" | "view.guideGrid") if guide_form_missing(id, p) => guide_form(id, comp, p),
         // Several items selected: After Effects' New Composition from Selection dialog.
         "file.newCompFromSelection"
             if s.state.project_selection.len() > 1 && !has(p, &["single", "dimensionsFrom", "duration", "sequence", "addToRenderQueue"]) =>
@@ -1247,6 +1249,25 @@ mod tests {
         let (command, params) = (f.command.clone(), params);
         app.session.execute(&command, params).unwrap();
         assert_eq!(app.session.active_comp().unwrap().guides.len(), 8, "three columns and three rows put four lines on each axis");
+    }
+
+    /// A caller's clear/percent values survive the Guide Grid dialog, and a supplied orientation
+    /// survives the Add Guide dialogs; the fields used to reset them to their defaults.
+    #[test]
+    fn guide_forms_keep_supplied_toggles_and_orientation() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.execute("comp.new", json!({"name": "Main", "width": 640, "height": 360, "frameRate": 24, "duration": 4})).unwrap();
+        let ctx = egui::Context::default();
+        let reply = crate::menus::invoke(&mut app, &ctx, "view.guideGrid", json!({"clear": true, "percent": true})).unwrap();
+        assert_eq!(reply["dialog"], "view.guideGrid");
+        let params = app.dialog_state.form.params();
+        assert_eq!((params["clear"].clone(), params["percent"].clone()), (json!(true), json!(true)));
+        for id in ["view.addGuide", "view.addPercentGuide"] {
+            app.dialog = None;
+            let reply = crate::menus::invoke(&mut app, &ctx, id, json!({"orientation": "horizontal"})).unwrap();
+            assert_eq!(reply["dialog"], id);
+            assert_eq!(app.dialog_state.form.params()["orientation"], json!("horizontal"), "{id}");
+        }
     }
 
     #[test]

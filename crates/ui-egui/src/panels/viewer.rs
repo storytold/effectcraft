@@ -910,7 +910,10 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
         let point = map.to_comp(pos);
         let hits: Vec<(u64, String)> = layers_at(ectx, point).map(|l| (l.id.0, l.name.clone())).collect();
         ui.data_mut(|d| d.insert_temp(menu_hits_id, hits));
-        ui.data_mut(|d| d.insert_temp(menu_guide_id, vt::guide_at(app, comp, &map, pos)));
+        // The guide's axis and position, not its index: the list can change while the menu is
+        // open (automation, another view), and an index would then name another guide.
+        let guide = vt::guide_at(app, comp, &map, pos).and_then(|(index, _)| comp.guides.get(index).map(|g| (g.vertical, g.position)));
+        ui.data_mut(|d| d.insert_temp(menu_guide_id, guide));
     }
     let context_layers: Vec<u64> =
         app.session.state.selected_layers.iter().filter(|id| comp.layer(**id).is_some_and(|l| !l.switches.locked)).map(|id| id.0).collect();
@@ -920,8 +923,12 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
     let open = forwarded.map(|_| egui::containers::SetOpenCommand::Bool(true));
     if open.is_some() { menu.open_memory(open) } else { menu }.show(|ui| {
         let hits = ui.data(|d| d.get_temp::<Vec<(u64, String)>>(menu_hits_id)).unwrap_or_default();
-        // A right-click on a guide (otherwise it takes a drag to the rulers to remove one).
-        if let Some((index, _)) = ui.data(|d| d.get_temp::<Option<(usize, bool)>>(menu_guide_id)).flatten() {
+        // A right-click on a guide (otherwise it takes a drag to the rulers to remove one). Find
+        // the clicked guide again by its axis and position, so a changed list cannot redirect the
+        // removal to another guide.
+        let clicked = ui.data(|d| d.get_temp::<Option<(bool, f64)>>(menu_guide_id)).flatten();
+        let index = clicked.and_then(|(vertical, position)| comp.guides.iter().position(|g| g.vertical == vertical && (g.position - position).abs() < 1e-9));
+        if let Some(index) = index {
             let params = json!({"comp": cid.0, "index": index});
             let label = "Remove Guide";
             let response = ui.button(crate::i18n::context_item("view.removeGuide", &params, label));
