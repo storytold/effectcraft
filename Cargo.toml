@@ -116,8 +116,8 @@ craft-psd = { version = "0.1.0", git = "https://github.com/storytold/craft-libs"
 
 # footage decoding: FilmCraft's pure-Rust crates, pinned to a revision (plan/adr/0001).
 # Only `crates/media`, `crates/export` and `crates/interchange` may depend on these.
-# Temporary: the rev is unmerged, the head of storytold/filmcraft#6041, whose reader gives an untagged
-# Dolby Vision movie its base layer's colour. It moves to a merged rev once that PR merges.
+# At this rev, in FilmCraft's main, its reader gives an untagged Dolby Vision movie its base layer's
+# colour.
 filmcraft-codecs = { git = "https://github.com/storytold/filmcraft", rev = "b414cbe241f36858e68618bbf0f805fa32a34ab7" }
 filmcraft-media = { git = "https://github.com/storytold/filmcraft", rev = "b414cbe241f36858e68618bbf0f805fa32a34ab7" }
 filmcraft-frame = { git = "https://github.com/storytold/filmcraft", rev = "b414cbe241f36858e68618bbf0f805fa32a34ab7" }
