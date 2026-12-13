@@ -26,6 +26,7 @@ mod export_overwrite;
 mod face;
 mod fidelity;
 mod frame_export;
+mod frame_expr_errors;
 mod fuzz_open;
 mod history;
 mod import_photocraft;

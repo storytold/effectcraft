@@ -634,6 +634,77 @@ off.enabled = false;",
     assert!(!err.contains("'Off'"), "{err}");
 }
 
+/// `render-frame` names a failing expression in any comp it draws, nested ones included, at the
+/// time it draws each, and none in a comp it doesn't draw (#3496): it reports what the render
+/// evaluated, so it follows the renderer. A precomp layer with its eye off, another layer soloed,
+/// an opacity of 0, or a guide layer (`render-frame` draws none) isn't drawn; one read as a track
+/// matte or by an effect, eye off or not, and an adjustment layer's source, are. A precomp layer
+/// that starts later shows its comp at an earlier time.
+#[test]
+fn render_frame_reports_expression_errors_in_the_comps_it_draws() {
+    let jsx = tmp("render-frame-nested.jsx");
+    std::fs::write(
+        &jsx,
+        "var inner = app.project.items.addComp('Inner', 160, 90, 1, 1, 24);
+inner.layers.addSolid([1, 0, 0], 'Red', 160, 90, 1).property('Opacity').expression = 'time < 0.4 ? value : nope';
+function outer(name) {
+  var c = app.project.items.addComp(name, 160, 90, 1, 1, 24);
+  var solid = c.layers.addSolid([0, 0, 1], 'Blue', 160, 90, 1);
+  return [c.layers.add(inner), solid];
+}
+outer('Shown');
+outer('Hidden')[0].enabled = false;
+outer('Solo')[1].solo = true;
+outer('Adjustment')[0].adjustmentLayer = true;
+outer('Transparent')[0].property('Opacity').setValue(0);
+outer('Guide')[0].guideLayer = true;
+var m = outer('Matte');
+m[0].enabled = false;
+m[1].setTrackMatte(m[0], TrackMatteType.ALPHA);
+function displaced(name) {
+  var d = outer(name);
+  d[0].enabled = false;
+  d[1].property('ADBE Effect Parade').addProperty('ADBE Displacement Map').property('Displacement Map Layer').setValue(d[0].index);
+  return d;
+}
+displaced('Map');
+displaced('MapEffectsOff')[1].effectsActive = false;
+outer('Later')[0].startTime = 0.3;",
+    )
+    .unwrap();
+    let proj = tmp("render-frame-nested.ecproj");
+    let out = bin().args(["script", jsx.to_str().unwrap(), "--save-as", proj.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let p = proj.to_str().unwrap();
+    let png = tmp("render-frame-nested.png");
+    for (comp, drawn) in [
+        ("Shown", true),
+        ("Hidden", false),
+        ("Solo", false),
+        ("Adjustment", true),
+        ("Transparent", false),
+        ("Guide", false),
+        ("Matte", true),
+        ("Map", true),
+        ("MapEffectsOff", false),
+        ("Later", false),
+    ] {
+        let out = bin().args(["render-frame", "--project", p, "--comp", comp, "--time", "0.5", "--out", png.to_str().unwrap(), "--json"]).output().unwrap();
+        assert!(out.status.success(), "{comp}: {}", String::from_utf8_lossy(&out.stderr));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        if drawn {
+            let errors = v["expressionErrors"].as_array().unwrap_or_else(|| panic!("{comp}: no expressionErrors: {v}"));
+            assert_eq!(errors.len(), 1, "{comp}: {v}");
+            assert!(errors[0].as_str().is_some_and(|e| e.contains("nope") && e.contains("comp 'Inner'")), "{comp}: {v}");
+            assert_eq!(err.matches("warning: expression error:").count(), 1, "{comp}: {err}");
+        } else {
+            assert!(v.get("expressionErrors").is_none(), "{comp}: {v}");
+            assert!(!err.contains("expression error"), "{comp}: {err}");
+        }
+    }
+}
+
 #[test]
 fn errors_are_json() {
     let (code, v) = run_json(&["exec", "no.such.command", "--empty"]);

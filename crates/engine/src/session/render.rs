@@ -197,6 +197,29 @@ impl Session {
         Ok((img.width, img.height, img.to_rgba8()))
     }
 
+    /// [`Session::render_rgba8_alpha`], also naming the expressions that failed while drawing the
+    /// frame, as the error bar's text, once per property: in every comp it draws, nested ones
+    /// included, at the times it draws them (#3496). A failing expression draws as its property's
+    /// value, so the frame alone can't say it failed. A layer the layer cache serves is still
+    /// evaluated: its cache key holds the values of its animated properties.
+    pub fn render_rgba8_noting_errors(&self, comp: ItemId, t: Tick, max_side: u32, transparent: bool) -> Result<(u32, u32, Vec<u8>, Vec<String>)> {
+        let c = self.project.comp(comp).ok_or(EngineError::NoComp)?;
+        let long = c.width.max(c.height).max(1) as f64;
+        let scale = if max_side == 0 { 1.0 } else { (max_side as f64 / long).min(1.0) };
+        let recorder = self.expr.as_deref().map(crate::cmd::expr_tools::ExprRecorder::new);
+        let mut r = self.renderer(RenderOpts { scale, backend: effectcraft_render::Backend::Auto, ..Default::default() });
+        r.expr = recorder.as_ref().map(|r| r as &dyn effectcraft_render::ExprHost);
+        let img = r.comp_frame(comp, t);
+        let rgba = if transparent { img.to_rgba8() } else { img.to_rgba8_over(c.background) };
+        let errors = recorder
+            .map(|r| r.take())
+            .unwrap_or_default()
+            .iter()
+            .map(|e| e.describe(self.project.item(ItemId(e.comp)).map(|i| i.name.as_str()).unwrap_or_default()))
+            .collect();
+        Ok((img.width, img.height, rgba, errors))
+    }
+
     /// Make the media layer and the layer cache let go of what they decoded from `footage`'s
     /// files (it keys frames by path, so an overwritten file would keep showing its old pixels).
     pub(crate) fn forget_decoded(&self, footage: &effectcraft_project::Footage) {

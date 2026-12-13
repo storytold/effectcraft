@@ -76,6 +76,9 @@ pub struct Frame {
     pub time: f64,
     pub width: u32,
     pub height: u32,
+    /// The expressions that failed while drawing the frame, in every comp it draws, as the error
+    /// bar's text (#3496); `None` when an older app doesn't say.
+    pub expression_errors: Option<Vec<String>>,
 }
 
 /// A rendered comp frame as straight RGBA8 pixels, for callers that compose frames.
@@ -335,12 +338,12 @@ impl Backend {
                 }
                 let cid = s.resolve_comp(comp).map_err(|_| no_comp(comp))?;
                 let t = time.map(Tick::from_seconds_f64).unwrap_or_else(|| s.time());
-                let (w, h, rgba) = s.render_rgba8_alpha(cid, t, max_side, transparent)?;
+                let (w, h, rgba, errors) = s.render_rgba8_noting_errors(cid, t, max_side, transparent)?;
                 let png = encode_png(w, h, rgba, max_side)?;
                 if let Some(path) = path {
                     s.write_output(path, &png)?;
                 }
-                Ok(Frame { png, comp: json!(cid.0), time: t.seconds(), width: w, height: h })
+                Ok(Frame { png, comp: json!(cid.0), time: t.seconds(), width: w, height: h, expression_errors: Some(errors) })
             }
             Target::Bridge(b) => {
                 let mut p = frame_params(comp, time, max_side, transparent);
@@ -356,7 +359,9 @@ impl Backend {
                 }
                 let raw = frame_png(&r)?;
                 let (png, width, height) = recompress_png(&raw, max_side)?;
-                Ok(Frame { png, comp: r["comp"].clone(), time: r["time"].as_f64().unwrap_or(0.0), width, height })
+                // An older app leaves the list out.
+                let errors = r.get("expressionErrors").and_then(Value::as_array).map(|e| e.iter().filter_map(Value::as_str).map(str::to_string).collect());
+                Ok(Frame { png, comp: r["comp"].clone(), time: r["time"].as_f64().unwrap_or(0.0), width, height, expression_errors: errors })
             }
         }
     }
