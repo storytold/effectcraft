@@ -148,6 +148,25 @@ impl Progress for RotoProgress {
     }
 }
 
+/// The words a job's messages use, the same whether it ran here or in a worker: the effect's
+/// name, and what its propagation did to the frames.
+#[derive(Clone, Copy)]
+pub(crate) struct JobWords {
+    pub(crate) name: &'static str,
+    verb: &'static str,
+}
+
+impl JobWords {
+    pub(crate) fn of(object_matte: bool) -> JobWords {
+        if object_matte { JobWords { name: "Object Matte", verb: "tracked" } } else { JobWords { name: "Roto Brush", verb: "propagated" } }
+    }
+
+    /// What a propagation that computed `frames` frames in `elapsed` seconds says.
+    pub(crate) fn propagated(self, frames: u64, elapsed: f64) -> String {
+        format!("{}: {} {frames} frame(s) in {elapsed:.1} s", self.name, self.verb)
+    }
+}
+
 /// A Roto Brush job's results.
 #[derive(Default)]
 pub struct RotoOut {
@@ -768,15 +787,13 @@ impl Session {
         self.roto_job.as_ref().map(|j| j.progress()).or_else(|| {
             self.offloaded_roto().map(|(j, task)| {
                 let p = &j.progress;
-                let object_matte =
-                    self.project.comp(j.comp).and_then(|c| c.layer(j.layer)).and_then(|l| l.props.find_group(j.uid)).is_some_and(is_object_matte);
                 RotoProgress {
                     task: Some(task),
                     done: p.done,
                     total: p.total,
                     elapsed: p.elapsed,
                     fps: crate::offload::rate(p.done, p.elapsed),
-                    object_matte,
+                    object_matte: j.object_matte,
                     ..Default::default()
                 }
             })
@@ -971,7 +988,8 @@ impl Session {
             return false;
         }
         let Some((job, st)) = Job::finish(&mut self.roto_job) else { return false };
-        let name = if job.object_matte { "Object Matte" } else { "Roto Brush" };
+        let words = JobWords::of(job.object_matte);
+        let name = words.name;
         if let Some(e) = &st.error {
             self.events.push(Event::Toast { message: format!("{name}: {e}"), error: true });
             self.bump();
@@ -984,8 +1002,7 @@ impl Session {
         }
         match job.task {
             RotoTask::Propagate => {
-                let verb = if job.object_matte { "tracked" } else { "propagated" };
-                let mut msg = format!("{name}: {verb} {} frame(s) in {:.1} s", st.done, st.elapsed);
+                let mut msg = words.propagated(st.done, st.elapsed);
                 // The frames a Roto Brush's tracker followed are saved with the instance.
                 if let Some(json) = lock(&job.shared.out.saved).take() {
                     let had_tracks = !json.is_empty();

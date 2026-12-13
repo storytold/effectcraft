@@ -634,7 +634,7 @@ fn offloaded_propagation_streams_segmentations_back() {
     assert!(s.revision > rev, "frames are redrawn");
     let st = s.execute("roto.status", json!({"layer": clip.0})).unwrap();
     assert_eq!(st["computed"], json!([0, 1, 2, 3, 4, 5]), "{st}");
-    assert!(s.events.iter().any(|e| matches!(e, crate::Event::Toast { message, error: false } if message.contains("propagated 6 frame"))));
+    assert!(s.events.iter().any(|e| matches!(e, crate::Event::Toast { message, error: false } if message.starts_with("Roto Brush: propagated 6 frame"))));
     let a = s.execute("roto.status", json!({"layer": clip.0, "frame": 5, "matte": true})).unwrap()["matte"].clone();
     forget(&s, clip, uid);
     let b = s.execute("roto.status", json!({"layer": clip.0, "frame": 5, "matte": true})).unwrap()["matte"].clone();
@@ -720,6 +720,59 @@ fn an_offloaded_freeze_is_refused_when_a_legacy_key_is_rewritten() {
     let st = s.execute("roto.status", json!({"layer": clip.0})).unwrap();
     assert_eq!(st["frozen"], false, "a worker's freeze hashed with the superseded legacy key was saved: {st}");
     assert!(toasts(&mut s).iter().any(|(m, _)| m.contains("the input changed while freezing")), "the job did not say why it refused its result");
+}
+
+/// An Object Matte on frames 0-3 whose jobs the platform runs in a job worker, held until the
+/// test runs `off`.
+fn offloaded_object_matte(name: &str) -> (Session, LayerId, u64, std::sync::Arc<crate::tests::offload::Deferred>) {
+    let (mut s, clip) = clip_named(center, name);
+    let r = s.execute_checked("objectMatte.apply", json!({"layer": clip.0, "point": center(0), "before": 0, "after": 3, "frame": 0})).unwrap();
+    let uid = r["effect"].as_u64().unwrap();
+    let off = std::sync::Arc::new(crate::tests::offload::Deferred::default());
+    s.offload = Some(off.clone());
+    (s, clip, uid, off)
+}
+
+/// An Object Matte's propagation in a job worker names the Object Matte, as it does when it runs
+/// here: what it tracked, that it stopped, or why it failed.
+#[test]
+fn an_offloaded_object_matte_reports_in_its_own_words() {
+    let (mut s, clip, uid, off) = offloaded_object_matte("object-matte-offload-words.mov");
+    let propagate = |s: &mut Session| s.execute_checked("objectMatte.propagate", json!({"layer": clip.0, "effect": uid})).unwrap();
+
+    propagate(&mut s);
+    assert_eq!(off.kinds(), [crate::offload::JobKind::RotoPropagate]);
+    off.run(s.footage.clone());
+    assert!(s.poll_offload());
+    let t = toasts(&mut s);
+    assert!(t.iter().any(|(m, error)| !error && m.starts_with("Object Matte: tracked")), "{t:?}");
+
+    propagate(&mut s);
+    s.execute_checked("roto.cancel", json!({})).unwrap();
+    assert!(s.poll_offload());
+    let t = toasts(&mut s);
+    assert!(t.iter().any(|(m, _)| m.starts_with("Object Matte: stopped")), "{t:?}");
+
+    propagate(&mut s);
+    off.fail("frame 2 could not be segmented");
+    assert!(s.poll_offload());
+    let t = toasts(&mut s);
+    assert!(t.iter().any(|(m, error)| *error && m.starts_with("Object Matte: ") && m.ends_with("frame 2 could not be segmented")), "{t:?}");
+}
+
+/// The job is named as it starts: an Object Matte removed before the worker replies is still the
+/// one the progress and the finished job name.
+#[test]
+fn an_offloaded_object_matte_keeps_its_name_when_removed() {
+    let (mut s, clip, uid, off) = offloaded_object_matte("object-matte-offload-removed.mov");
+    s.execute_checked("objectMatte.propagate", json!({"layer": clip.0, "effect": uid})).unwrap();
+    s.execute_checked("effect.remove", json!({"layer": clip.0, "effect": uid})).unwrap();
+    let banner = s.roto_progress().unwrap().banner();
+    assert!(banner.starts_with("Tracking Object Matte"), "{banner}");
+    off.run(s.footage.clone());
+    assert!(s.poll_offload());
+    let t = toasts(&mut s);
+    assert!(t.iter().any(|(m, _)| m.starts_with("Object Matte: tracked")), "{t:?}");
 }
 
 /// Object Matte: one click on the disk on frame 0 isolates it there and on the frames it is
