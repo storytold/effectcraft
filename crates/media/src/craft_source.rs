@@ -3050,7 +3050,7 @@ fn mxf_picture_color(file: &MxfFile, source: &dyn ByteSource, track_idx: usize) 
     let color = resolve_color(tags, Some(descriptor));
     // Only opt in when the managed compositor can represent the resolved primaries/transfer.
     // The general profile mapper also approximates some other pairs for existing routes.
-    match crate::probe::profile_of_craft(&color) {
+    match crate::probe::profile_of(&color) {
         Some(ColorSpace::Rec2100Pq | ColorSpace::Rec2100Hlg) => Some((color, descriptor)),
         Some(ColorSpace::Rec709) if color.primaries == Primaries::Bt709 => Some((color, descriptor)),
         _ => None,
@@ -3484,7 +3484,7 @@ mod tests {
     ) {
         use crate::stream::DecodedFrame;
 
-        let (range, film_range) = if full_range { (Range::Full, filmcraft_color::Range::Full) } else { (Range::Limited, filmcraft_color::Range::Limited) };
+        let range = if full_range { Range::Full } else { Range::Limited };
 
         let boundary = step - craft_time::TICKS_PER_SECOND / 50_000;
         for (at, i) in [(step, 1), (0, 0), (boundary - 1, 0), (boundary, 1), (step - 1, 1), (0, 0)] {
@@ -3492,7 +3492,7 @@ mod tests {
             let DecodedFrame::Craft(new) = shared.video_frame(time, 1.0).unwrap() else { panic!("shared frame") };
             let DecodedFrame::Film(old) = film.video_frame(time, 1.0).unwrap() else { panic!("legacy frame") };
             assert_eq!(new.color, ColorInfo { range, ..ColorInfo::REC709 });
-            assert_eq!(old.color, filmcraft_color::ColorInfo { range: film_range, ..filmcraft_color::ColorInfo::REC709 });
+            assert_eq!(old.color, new.color);
             // Film carries the presentation position in its cache key, not its APV pixel payload.
             assert_eq!(old.pts.0, 0);
             assert_eq!(new.pts.0, old.pts.0);

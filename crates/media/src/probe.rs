@@ -256,7 +256,7 @@ pub(crate) fn footage_from_craft_info(path: &str, info: &craft_media_source::Med
         (None, Some(a)) => a.codec.clone(),
         _ => String::new(),
     };
-    let color_profile = v.and_then(|v| profile_of_craft(&v.color));
+    let color_profile = v.and_then(|v| profile_of(&v.color));
     Footage {
         path: path.to_string(),
         kind,
@@ -289,7 +289,10 @@ fn tone_map_hdr_on_import(profile: Option<effectcraft_project::ColorSpace>) -> b
     profile == Some(effectcraft_project::ColorSpace::Rec2100Hlg)
 }
 
-pub(crate) fn profile_of_craft(c: &craft_color::ColorInfo) -> Option<effectcraft_project::ColorSpace> {
+/// The colour profile a video stream declares (H.273 primaries / transfer from the bitstream or
+/// container). `None` (interpreted as sRGB) for Rec. 709 primaries with an sRGB curve. BT.2020
+/// with a PQ or HLG curve is Rec. 2100 (HDR10, HLG), not Rec. 2020's 2.4 gamma (#2849).
+pub(crate) fn profile_of(c: &craft_color::ColorInfo) -> Option<effectcraft_project::ColorSpace> {
     use craft_color::{Primaries, Transfer};
     use effectcraft_project::ColorSpace;
     match (c.primaries, c.transfer) {
@@ -339,22 +342,6 @@ pub(crate) fn footage_from_info(path: &str, info: &filmcraft_media::MediaInfo) -
         file_timecode: v.and(info.start_timecode),
         dolby_vision: v.and_then(|v| v.dolby_vision),
         ..Default::default()
-    }
-}
-
-/// The colour profile a video stream declares (H.273 primaries / transfer from the bitstream or
-/// container). `None` (interpreted as sRGB) for Rec. 709 primaries with an sRGB curve. BT.2020
-/// with a PQ or HLG curve is Rec. 2100 (HDR10, HLG), not Rec. 2020's 2.4 gamma (#2849).
-fn profile_of(c: &filmcraft_color::ColorInfo) -> Option<effectcraft_project::ColorSpace> {
-    use effectcraft_project::ColorSpace;
-    use filmcraft_color::{Primaries, Transfer};
-    match (c.primaries, c.transfer) {
-        (Primaries::Bt2020, Transfer::Pq) => Some(ColorSpace::Rec2100Pq),
-        (Primaries::Bt2020, Transfer::Hlg) => Some(ColorSpace::Rec2100Hlg),
-        (Primaries::Bt2020, _) => Some(ColorSpace::Rec2020),
-        (Primaries::P3D65, _) => Some(ColorSpace::DisplayP3),
-        (_, Transfer::Bt709) => Some(ColorSpace::Rec709),
-        _ => None,
     }
 }
 
@@ -544,8 +531,8 @@ mod tests {
     /// #2849: a stream's primaries and curve pick its profile; BT.2020 with PQ or HLG is Rec. 2100.
     #[test]
     fn stream_colour_picks_the_profile() {
+        use craft_color::{Primaries, Transfer};
         use effectcraft_project::ColorSpace;
-        use filmcraft_color::{Primaries, Transfer};
         let rows = [
             (Primaries::Bt2020, Transfer::Pq, Some(ColorSpace::Rec2100Pq)),
             (Primaries::Bt2020, Transfer::Hlg, Some(ColorSpace::Rec2100Hlg)),
@@ -555,7 +542,7 @@ mod tests {
             (Primaries::Bt709, Transfer::Srgb, None),
         ];
         for (primaries, transfer, want) in rows {
-            let c = filmcraft_color::ColorInfo { primaries, transfer, ..filmcraft_color::ColorInfo::REC709 };
+            let c = craft_color::ColorInfo { primaries, transfer, ..craft_color::ColorInfo::REC709 };
             assert_eq!(profile_of(&c), want, "{primaries:?} + {transfer:?}");
         }
     }
@@ -598,7 +585,7 @@ mod tests {
                 par: (1, 1),
                 codec: "HEVC".into(),
                 pixel_format: String::new(),
-                color: filmcraft_color::ColorInfo { primaries, transfer, ..filmcraft_color::ColorInfo::REC709 },
+                color: craft_color::ColorInfo { primaries, transfer, ..craft_color::ColorInfo::REC709 },
                 has_alpha: false,
                 bitrate: None,
                 hdr: None,
@@ -620,14 +607,8 @@ mod tests {
             footage_from_info("/m/clip.mov", &info)
         };
         use craft_color::{Primaries as P, Transfer as T};
-        use filmcraft_color::{Primaries as FP, Transfer as FT};
-        for (in_craft, in_film, hlg) in [
-            ((P::Bt2020, T::Hlg), (FP::Bt2020, FT::Hlg), true),
-            ((P::Bt2020, T::Pq), (FP::Bt2020, FT::Pq), false),
-            ((P::Bt2020, T::Bt709), (FP::Bt2020, FT::Bt709), false),
-            ((P::Bt709, T::Bt709), (FP::Bt709, FT::Bt709), false),
-        ] {
-            for (source, f) in [("craft-libs", craft(in_craft)), ("FilmCraft", film(in_film))] {
+        for (color, hlg) in [((P::Bt2020, T::Hlg), true), ((P::Bt2020, T::Pq), false), ((P::Bt2020, T::Bt709), false), ((P::Bt709, T::Bt709), false)] {
+            for (source, f) in [("craft-libs", craft(color)), ("FilmCraft", film(color))] {
                 assert_eq!((f.tone_map_hdr, f.tone_map_hdr_applies()), (hlg, hlg), "{source}: {:?}", f.color_profile);
             }
         }

@@ -35,7 +35,6 @@ craft-media-source = { workspace = true, features = ["y4m"] }
 craft-time = { workspace = true }
 craft-video = { workspace = true, features = ["h264-decode", "hevc-decode", "vp9-decode", "vp8-decode", "av1-decode", "prores", "dnx", "mpeg2-decode", "ffv1", "apv-decode", "threads"] }
 filmcraft-frame = { workspace = true }
-filmcraft-color = { workspace = true }
 filmcraft-time = { workspace = true }
 half = { workspace = true }
 image = { workspace = true, features = ["gif", "webp", "tiff", "bmp", "exr", "tga", "hdr"] }

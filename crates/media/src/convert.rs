@@ -6,11 +6,11 @@
 //! Values stay gamma-encoded: like After Effects, footage pixels enter the working space as they
 //! are encoded in the file. Alpha follows the footage's [`AlphaMode`] interpretation.
 
+use craft_color::{Matrix, Range};
 use effectcraft_project::{AlphaMode, Footage};
 use effectcraft_raster::{Image, Px, quantize_px_u8};
 use effectcraft_render::FloatCurve;
 use effectcraft_render::disk_cache::Frame8;
-use filmcraft_color::{Matrix, Range};
 use filmcraft_frame::{Chroma, PixelData, VideoFrame};
 use rayon::prelude::*;
 
@@ -87,10 +87,22 @@ impl AlphaOp {
 /// Borrowed frame view so both `craft_frame::VideoFrame` and `filmcraft_frame::VideoFrame`
 /// convert through the same pixel pipeline without copying.
 pub(crate) enum PixelsRef<'a> {
+    /// A FilmCraft picture that is still on the graphics card. FilmCraft gives one only to a
+    /// caller that asks for it, as nothing here does.
+    Nv12(&'a VideoFrame),
     Rgba8(&'a [u8]),
     RgbaF32(&'a [f32]),
-    Yuv8 { planes: [&'a [u8]; 3], chroma: Chroma, alpha: Option<&'a [u8]> },
-    Yuv16 { planes: [&'a [u16]; 3], chroma: Chroma, bits: u32, alpha: Option<&'a [u16]> },
+    Yuv8 {
+        planes: [&'a [u8]; 3],
+        chroma: Chroma,
+        alpha: Option<&'a [u8]>,
+    },
+    Yuv16 {
+        planes: [&'a [u16]; 3],
+        chroma: Chroma,
+        bits: u32,
+        alpha: Option<&'a [u16]>,
+    },
 }
 
 pub(crate) struct FrameView<'a> {
@@ -104,6 +116,7 @@ pub(crate) struct FrameView<'a> {
 impl<'a> From<&'a VideoFrame> for FrameView<'a> {
     fn from(f: &'a VideoFrame) -> Self {
         let data = match &f.data {
+            PixelData::Nv12(_) => PixelsRef::Nv12(f),
             PixelData::Rgba8(d) => PixelsRef::Rgba8(d),
             PixelData::RgbaF32(d) => PixelsRef::RgbaF32(d),
             PixelData::Yuv8 { planes, chroma, alpha } => {
@@ -134,16 +147,7 @@ impl<'a> From<&'a craft_frame::VideoFrame> for FrameView<'a> {
                 PixelsRef::Yuv16 { planes: [&planes[0], &planes[1], &planes[2]], chroma: chroma(*c), bits: *bits, alpha: alpha.as_deref().map(|a| &a[..]) }
             }
         };
-        let matrix = match f.color.matrix {
-            craft_color::Matrix::Bt601 => Matrix::Bt601,
-            craft_color::Matrix::Bt709 => Matrix::Bt709,
-            craft_color::Matrix::Bt2020Ncl => Matrix::Bt2020Ncl,
-        };
-        let range = match f.color.range {
-            craft_color::Range::Limited => Range::Limited,
-            craft_color::Range::Full => Range::Full,
-        };
-        FrameView { width: f.width, height: f.height, data, matrix, range }
+        FrameView { width: f.width, height: f.height, data, matrix: f.color.matrix, range: f.color.range }
     }
 }
 
@@ -159,12 +163,13 @@ impl<'a> From<&'a crate::stream::DecodedFrame> for FrameView<'a> {
 /// Convert a FilmCraft frame to an [`Image`].
 #[cfg(test)]
 pub(crate) fn frame_to_image<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp) -> Image {
-    frame_to_image_in(f, op, Vec::new())
+    frame_to_image_in(f, op, Vec::new()).expect("CPU pixels")
 }
 
 /// Convert a decoded frame to an [`Image`], reusing `buf`'s allocation when it is large enough
-/// (every pixel is overwritten, so a recycled frame's contents do not matter).
-pub(crate) fn frame_to_image_in<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp, mut buf: Vec<Px>) -> Image {
+/// (every pixel is overwritten, so a recycled frame's contents do not matter). Fails only for a
+/// picture on the graphics card that can't be read back.
+pub(crate) fn frame_to_image_in<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp, mut buf: Vec<Px>) -> crate::Result<Image> {
     let f = f.into();
     let (w, h) = (f.width as usize, f.height as usize);
     if buf.len() != w * h {
@@ -172,9 +177,13 @@ pub(crate) fn frame_to_image_in<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp, mu
     }
     let mut img = Image { width: f.width, height: f.height, data: buf };
     if w == 0 || h == 0 {
-        return img;
+        return Ok(img);
     }
     match f.data {
+        PixelsRef::Nv12(frame) => {
+            let cpu = frame.cpu_pixels().map_err(crate::MediaError::Decode)?;
+            return frame_to_image_in(&cpu, op, img.data);
+        }
         PixelsRef::Rgba8(d) => convert_rgba8(&mut img.data, d, w, op, |p| p),
         PixelsRef::RgbaF32(d) => {
             // linear premultiplied → encoded premultiplied
@@ -199,13 +208,14 @@ pub(crate) fn frame_to_image_in<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp, mu
             convert_yuv(&mut img.data, YuvSource { size: (w, h), chroma, planes, alpha, amax }, &yuv, op, |p| p);
         }
     }
-    img
+    Ok(img)
 }
 
 /// An 8-bit frame as [`frame_to_image_in`] converts it and an 8 bpc render then quantises it
 /// ([`effectcraft_raster::quantize_px`]), kept as the 8-bit levels: expanded with
 /// [`effectcraft_raster::expand_u8`] it is that quantised image to the bit, in a quarter of
-/// the memory. `None` for frames with more than 8 bits (10/12-bit Y'CbCr, float).
+/// the memory. `None` for frames with more than 8 bits (10/12-bit Y'CbCr, float) and for those
+/// still on the graphics card.
 pub(crate) fn frame_to_rgba8<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp) -> Option<Frame8> {
     let f = f.into();
     let (w, h) = (f.width as usize, f.height as usize);
@@ -216,7 +226,7 @@ pub(crate) fn frame_to_rgba8<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp) -> Op
             PixelsRef::Yuv8 { planes, chroma, alpha } => {
                 convert_yuv(&mut px, YuvSource { size: (w, h), chroma, planes, alpha, amax: 255.0 }, &Yuv::new(f.matrix, f.range, 8), op, quantize_px_u8)
             }
-            PixelsRef::RgbaF32(_) | PixelsRef::Yuv16 { .. } => return None,
+            PixelsRef::Nv12(_) | PixelsRef::RgbaF32(_) | PixelsRef::Yuv16 { .. } => return None,
         }
     }
     Some(Frame8 { width: f.width, height: f.height, rgba: px.into_flattened() })
@@ -579,6 +589,41 @@ mod tests {
             par: (1, 1),
             pts: Tick::ZERO,
         }
+    }
+
+    /// A picture on the graphics card is read back once, for the conversion that can report a failure.
+    #[test]
+    fn a_picture_on_the_graphics_card_is_read_back_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        /// Gives its planes up once.
+        #[derive(Debug, Default)]
+        struct Surface(AtomicUsize);
+        impl filmcraft_frame::Nv12Surface for Surface {
+            fn textures(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn download(&self) -> Result<[Arc<Vec<u8>>; 3], String> {
+                match self.0.fetch_add(1, Ordering::Relaxed) {
+                    0 => Ok([Arc::new(vec![63; 8]), Arc::new(vec![102; 2]), Arc::new(vec![240; 2])]),
+                    _ => Err("the device is gone".into()),
+                }
+            }
+        }
+        let surface = Arc::new(Surface::default());
+        let frame = filmcraft_frame::VideoFrame {
+            width: 4,
+            height: 2,
+            data: filmcraft_frame::PixelData::Nv12(surface.clone()),
+            color: ColorInfo::REC709,
+            par: (1, 1),
+            pts: filmcraft_time::Tick::ZERO,
+        };
+        let op = AlphaOp::new(AlphaMode::Straight, [0.0; 3]);
+        assert!(frame_to_rgba8(&frame, op).is_none() && frame_to_image_scaled(&frame, 2, 1).is_none());
+        assert_eq!(surface.0.load(Ordering::Relaxed), 0);
+        assert_eq!(frame_to_image(&frame, op).data, frame_to_image(&yuv_frame(63, 102, 240, ColorInfo::REC709), op).data);
+        assert_eq!(surface.0.load(Ordering::Relaxed), 1);
+        assert!(matches!(frame_to_image_in(&frame, op, Vec::new()), Err(crate::MediaError::Decode(e)) if e == "the device is gone"));
     }
 
     #[test]
