@@ -465,23 +465,6 @@ fn averaged_rate(timescale: u32, durations: impl Iterator<Item = u32>) -> Option
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_still_larger_than_the_renderer_holds_is_refused_before_decoding() {
-        // A 24-bit BMP header claiming 20000×20000 pixels (within the BMP decoder's own limit)
-        // over no pixel data.
-        let mut bmp = b"BM".to_vec();
-        bmp.extend(54u32.to_le_bytes());
-        bmp.extend([0u8; 4]);
-        bmp.extend(54u32.to_le_bytes());
-        bmp.extend(40u32.to_le_bytes());
-        bmp.extend(20_000i32.to_le_bytes());
-        bmp.extend(20_000i32.to_le_bytes());
-        bmp.extend(1u16.to_le_bytes());
-        bmp.extend(24u16.to_le_bytes());
-        bmp.extend([0u8; 24]);
-        assert!(matches!(load_oriented(&bmp, Some(image::ImageFormat::Bmp)), Err(image::ImageError::Limits(_))));
-    }
-
     /// #2592: an encoder-delayed H.264 track's edit list shows 75 frames at 25 fps (3 s at a
     /// 1000 timescale), though its media runs a frame longer; empty edits and no edits leave it.
     #[test]

@@ -217,7 +217,7 @@ fn convert(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(out, p, s);
         return;
     }
-    var c = s.xyz / a;
+    var c = unpremul_rgb(s.xyz, a);
     let dc = P.u[0].x;
     if (dc != 0u) {
         c = vec3<f32>(curve_decode(dc, c.x), curve_decode(dc, c.y), curve_decode(dc, c.z));
@@ -391,7 +391,7 @@ fn glow_bright(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let thr = P.f[0].x;
-    var l = luminance(px.xyz / a);
+    var l = luminance(unpremul_rgb(px.xyz, a));
     if (P.u[0].y != 0u) {
         l = a;
     }
@@ -413,7 +413,7 @@ fn glow_bright(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Original colours, per channel (effects::misc::glow_bright_channel): gain 8.0 is
         // effects::GLOW_GAIN, 0.0611 is effects::GLOW_KNEE (checked by the test
         // glow_constants_match_the_cpu).
-        let c = max(8.0 * (px.xyz / a - vec3<f32>(thr - 0.0611)), vec3<f32>(0.0));
+        let c = max(8.0 * (unpremul_rgb(px.xyz, a) - vec3<f32>(thr - 0.0611)), vec3<f32>(0.0));
         textureStore(out, p, vec4<f32>(c * a, ga));
     }
 }
@@ -536,6 +536,17 @@ fn lattice(ix: i32, iy: i32, iz: i32, seed: u32) -> f32 {
     return f32(h & 0xffffu) / 65535.0;
 }
 
+const LATTICE_COORDINATE_MAX: f32 = 2147483520.0;
+
+fn lattice_coordinate(x: f32) -> f32 {
+    return clamp(x, -LATTICE_COORDINATE_MAX, LATTICE_COORDINATE_MAX);
+}
+
+fn scaled_lattice_coordinate(x: f32, scale: f32) -> f32 {
+    let reach = 2.0 * LATTICE_COORDINATE_MAX / scale;
+    return lattice_coordinate(clamp(x, -reach, reach) * scale);
+}
+
 fn fade(t: f32) -> f32 {
     return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
 }
@@ -550,7 +561,10 @@ fn value_noise_linear_z(x: f32, y: f32, z: f32, seed: u32) -> f32 {
     return value_noise_z(x, y, z, seed, false);
 }
 
-fn value_noise_z(x: f32, y: f32, z: f32, seed: u32, ease_z: bool) -> f32 {
+fn value_noise_z(x_in: f32, y_in: f32, z_in: f32, seed: u32, ease_z: bool) -> f32 {
+    let x = lattice_coordinate(x_in);
+    let y = lattice_coordinate(y_in);
+    let z = lattice_coordinate(z_in);
     let x0 = floor(x);
     let y0 = floor(y);
     let z0 = floor(z);
@@ -598,12 +612,15 @@ fn soft_linear_slice(ix: i32, iy: i32, iz: i32, wx: vec3<f32>, wy: vec3<f32>, se
     return sum;
 }
 
-fn soft_linear_noise(x: f32, y: f32, z: f32, seed: u32) -> f32 {
-    let x0 = floor(x + 0.5);
-    let y0 = floor(y + 0.5);
+fn soft_linear_noise(x_in: f32, y_in: f32, z_in: f32, seed: u32) -> f32 {
+    let x = lattice_coordinate(x_in + 0.5);
+    let y = lattice_coordinate(y_in + 0.5);
+    let z = lattice_coordinate(z_in);
+    let x0 = floor(x);
+    let y0 = floor(y);
     let z0 = floor(z);
-    let wx = bspline(x + 0.5 - x0);
-    let wy = bspline(y + 0.5 - y0);
+    let wx = bspline(x - x0);
+    let wy = bspline(y - y0);
     let a = soft_linear_slice(i32(x0), i32(y0), i32(z0), wx, wy, seed);
     let b = soft_linear_slice(i32(x0), i32(y0), i32(z0) + 1, wx, wy, seed);
     let n = a + (b - a) * (z - z0);
@@ -619,7 +636,7 @@ fn put(px: vec4<f32>, g: vec3<f32>, ga: f32, blend_orig: f32) -> vec4<f32> {
 
 // Straight-colour map helper: skips transparent pixels (Image::map_straight).
 fn straight(px: vec4<f32>) -> vec3<f32> {
-    return px.xyz / px.w;
+    return unpremul_rgb(px.xyz, px.w);
 }
 
 // u[0].x = op:
@@ -749,20 +766,10 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let ow = P.f[1].x;
                 var o = vec3<f32>(0.0);
                 for (var i = 0; i < 3; i++) {
-                    var t = (c[i] - ib) / max(iw - ib, 1e-6);
-                    if (P.u[0].y != 0u) {
-                        t = max(t, 0.0);
-                    }
-                    if (P.u[0].z != 0u) {
-                        t = min(t, 1.0);
-                    }
-                    // color_fx::levels_gamma: unclipped values below 0 mirror the curve.
-                    if (t >= 0.0) {
-                        t = powz(t, 1.0 / g);
-                    } else {
-                        t = -powz(-t, 1.0 / g);
-                    }
-                    o[i] = ob + (ow - ob) * t;
+                    // Levels saturates its own infinite inputs after clipping and gamma (as in
+                    // fx_tone's Levels), so pass an infinity through rather than unpremul_rgb's F32_MAX.
+                    let v = select(c[i], px[i], levels_is_inf(px[i]));
+                    o[i] = levels_level(v, ib, iw, g, ob, ow, P.u[0].y != 0u, P.u[0].z != 0u);
                 }
                 px = vec4<f32>(o * a, a);
             }
@@ -833,7 +840,7 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
                 var c = vec3<f32>(0.0);
                 var aa = max(a, 0.0);
                 if (a > 1e-6) {
-                    c = px.xyz / a;
+                    c = unpremul_rgb(px.xyz, a);
                     aa = a;
                 }
                 var o = vec3<f32>(0.0);
@@ -896,7 +903,7 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (o + 1u == n_oct && frac > 0.0) {
                     w = frac;
                 }
-                var n = soft_linear_noise(u * f, v * f, evo + f32(o) * 7.31, seed + o);
+                var n = soft_linear_noise(scaled_lattice_coordinate(u, f), scaled_lattice_coordinate(v, f), evo + f32(o) * 7.31, seed + o);
                 let s = n * 2.0 - 1.0;
                 if (kind == 1u) {
                     n = 1.0 - s * s;
@@ -972,7 +979,7 @@ fn bokeh_boost(@builtin(global_invocation_id) gid: vec3<u32>) {
     let satk = P.f[0].z;
     if (c.w > 0.0 && gain > 0.0) {
         let a = c.w;
-        let rgb = c.xyz / a;
+        let rgb = unpremul_rgb(c.xyz, a);
         let l = 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z;
         if (!(l < thr || (thr >= 1.0 && l < 1.0))) {
             var over = 1.0;

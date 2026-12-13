@@ -213,7 +213,7 @@ pub fn rig_rotation(ctx: &EvalCtx, layer: &Layer) -> Mat4 {
     }
 }
 
-// ---------------------------------------------------------------- auto-orient
+// auto-orient
 
 /// Direction of travel of a layer's position (parent space) at the context time.
 ///
@@ -423,8 +423,6 @@ pub fn active_camera(ctx: &EvalCtx) -> CameraState {
     }
 }
 
-// ---------------------------------------------------------------- 3D views
-
 /// The viewer's 3D views (View ▸ Switch 3D View).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum View3D {
@@ -492,9 +490,6 @@ impl View3D {
     pub fn from_id(s: &str) -> Option<View3D> {
         let k: String = s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
         View3D::ALL.into_iter().find(|v| v.id().eq_ignore_ascii_case(&k) || v.label().replace(' ', "").eq_ignore_ascii_case(&k))
-    }
-    pub fn is_ortho(self) -> bool {
-        matches!(self, View3D::Front | View3D::Left | View3D::Top | View3D::Back | View3D::Right | View3D::Bottom)
     }
 }
 
@@ -587,8 +582,6 @@ impl Views3D {
         (self.current != View3D::ActiveCamera).then(|| self.cam(self.current, w, h).state())
     }
 }
-
-// ---------------------------------------------------------------- camera tools
 
 /// A camera as edited by the tools: position, point of interest, zoom (two-node form).
 #[derive(Clone, Copy, Debug, PartialEq)]

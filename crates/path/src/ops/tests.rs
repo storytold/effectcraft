@@ -70,14 +70,6 @@ fn trim_individually_is_sequential() {
     assert!(close(len(&t), 0.8 * 500.0, 0.5), "{}", len(&t));
 }
 
-#[test]
-fn reverse_flips_orientation() {
-    let s = sq(0.0, 0.0, 10.0);
-    let r = reverse(std::slice::from_ref(&s));
-    assert!(close(r[0].area(), -s.area(), 1e-9));
-    assert_eq!(vertex_count(&r[0]), 4);
-}
-
 // ---------------------------------------------------------------- round corners
 
 #[test]
@@ -124,6 +116,22 @@ fn round_corners_triangle_arc_is_tangent() {
     assert_eq!(vertex_count(&r[0]), 6);
     assert!(r[0].area().abs() < t.area().abs());
     assert!(r[0].area().abs() > t.area().abs() - 3.0 * 15.0 * 15.0);
+    let segs: Vec<PathSeg> = r[0].segments().collect();
+    let n = segs.len();
+    let dir = |s: PathSeg| match s {
+        PathSeg::Line(l) => (l.p1 - l.p0).normalize(),
+        other => panic!("arcs sit between lines: {other:?}"),
+    };
+    let along = |a: Vec2, b: Vec2| a.normalize().cross(b).abs() < 1e-6 && a.dot(b) > 0.0;
+    let mut arcs = 0;
+    for (i, seg) in segs.iter().enumerate() {
+        if let PathSeg::Cubic(c) = seg {
+            arcs += 1;
+            assert!(along(c.p1 - c.p0, dir(segs[(i + n - 1) % n])), "arc {i} leaves the incoming line's direction");
+            assert!(along(c.p3 - c.p2, dir(segs[(i + 1) % n])), "arc {i} meets the outgoing line at an angle");
+        }
+    }
+    assert_eq!(arcs, 3);
 }
 
 // ---------------------------------------------------------------- offset

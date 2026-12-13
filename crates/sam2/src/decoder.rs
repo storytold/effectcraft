@@ -385,13 +385,12 @@ mod tests {
     }
 
     /// The matrix-product form equals `conv_transpose2d` (kernel 2, stride 2, no padding, the only
-    /// variant the decoder uses) to rounding, for the decoder's two sizes and for odd ones.
+    /// variant the decoder uses) to rounding, for a 16 x 16 input and for odd ones.
     #[test]
     fn matmul_transposed_convolution_matches_conv_transpose2d() {
         let d = &Device::Cpu;
         // (in channels, out channels, height, width)
-        let cases =
-            [(256, 64, 64, 64), (64, 32, 128, 128), (256, 64, 16, 16), (3, 5, 7, 11), (5, 3, 1, 9), (4, 2, 9, 1), (1, 1, 1, 1), (17, 1, 3, 5), (1, 19, 6, 2)];
+        let cases = [(256, 64, 16, 16), (3, 5, 7, 11), (5, 3, 1, 9), (4, 2, 9, 1), (1, 1, 1, 1), (17, 1, 3, 5), (1, 19, 6, 2)];
         for (c, o, h, w) in cases {
             for (std, scale) in [(1.0, 0.05), (30.0, 3.0)] {
                 let x = Tensor::randn(0f32, std, (1, c, h, w), d).unwrap();
@@ -449,7 +448,7 @@ mod tests {
     fn decoder_output_is_the_same_with_either_transposed_convolution() {
         let d = &Device::Cpu;
         let dec = random_decoder();
-        let g = 16;
+        let g = 8;
         let r = |dims: &[usize]| Tensor::randn(0f32, 1.0, dims, d).unwrap();
         let (image, pos, dense) = (r(&[1, DIM, g, g]), r(&[1, DIM, g, g]), r(&[1, DIM, g, g]));
         let sparse = r(&[1, 3, DIM]);

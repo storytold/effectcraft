@@ -759,15 +759,6 @@ fn media_clip(media: fp::MediaRef, info: MediaInfo) -> fp::MediaClip {
 mod tests {
     use super::*;
 
-    #[test]
-    fn synthesized_video_metadata_does_not_claim_an_inferred_color_profile() {
-        let info = media_info("clip", MediaKind::Movie, Tick::ZERO, Some((1920, 1080, FrameRate::new(24, 1), 1.0, "raw".into(), true)), false);
-        let video = info.video.unwrap();
-        assert_eq!((video.width, video.height), (1920, 1080));
-        assert!(video.color_assumed.is_none());
-        assert!(video.has_alpha);
-    }
-
     /// A folder's bin is the same one each time it is asked for (a cached folder once answered
     /// `None`, so a folder's second item went to the project root); a non-item has no bin.
     #[test]

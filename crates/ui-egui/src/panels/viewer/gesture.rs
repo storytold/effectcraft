@@ -1,3 +1,7 @@
+use std::sync::Weak;
+
+use effectcraft_engine::project::Project;
+
 use super::{EffectcraftApp, LayerId, Mat3, Pos2, Rect, Tick, Tool, ViewerMap, ov, vec2};
 
 /// What a drag in the viewer is doing.
@@ -9,6 +13,17 @@ pub(super) enum Gesture {
         start: [f64; 2],
         /// The grabbed layer's feature nearest the pointer (comp px at the start): it snaps.
         snap_src: Option<[f64; 2]>,
+        /// Applied comp-space delta and the project snapshot that owns it, when moving the whole path.
+        applied_path: Option<([f64; 2], Weak<Project>)>,
+    },
+    /// A light source or its Point of Interest dragged in its camera-facing plane.
+    Light {
+        layer: LayerId,
+        path: &'static str,
+        start: [f64; 2],
+        initial: [f64; 3],
+        ax: [f64; 3],
+        ay: [f64; 3],
     },
     Camera {
         tool: Tool,
@@ -93,11 +108,15 @@ pub(super) enum Gesture {
         vertex: [f64; 2],
         inv: Mat3,
     },
-    /// Dragging a Puppet pin (comp → layer matrix inverse).
+    /// Dragging a Puppet pin (comp → layer matrix inverse). `place`: a Starch or Overlap pin this
+    /// drag placed, which goes on the mesh under the release point (as a click there would).
+    /// `made_mesh`: the mesh the press made for that pin, removed if the pin leaves it empty.
     PuppetPin {
         layer: LayerId,
         pin: u64,
         inv: Mat3,
+        place: bool,
+        made_mesh: Option<u64>,
     },
     /// Rotating an Advanced / Bend pin by its ring: the pin's screen centre, the pointer's last
     /// angle (radians) and the rotation so far (°, accumulated so it can pass a full turn).

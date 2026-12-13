@@ -17,6 +17,12 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 image = { workspace = true }
 effectcraft-model = { workspace = true }
+# `effectcraft-cli mcp` in the open window: the shared live client and agent settings
+# (`craft-control`), and the challenge handshake of the window's control server (`craft-automation`).
+craft-automation = { workspace = true, features = ["agents"] }
+craft-control = { workspace = true, features = ["agents"] }
+# The `--control` token file's "written at" time in messages.
+chrono = { workspace = true }
 
 [dev-dependencies]
 effectcraft-script = { workspace = true }

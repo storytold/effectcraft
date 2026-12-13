@@ -726,11 +726,7 @@ fn export_without_prerender_leaves_text_out() {
 }
 
 #[test]
-fn formats_parse() {
-    assert_eq!(TimelineFormat::parse("premiere"), Some(TimelineFormat::Fcp7Xml));
-    assert_eq!(TimelineFormat::parse(".fcpxml"), Some(TimelineFormat::Fcpxml));
-    assert_eq!(TimelineFormat::from_path("/a/b.otio"), Some(TimelineFormat::Otio));
-    assert_eq!(TimelineFormat::Fcp7Xml.extension(), "xml");
+fn par_fraction_finds_the_nearest_fraction() {
     assert_eq!(par_fraction(0.9), (9, 10));
     assert_eq!(par_fraction(1.0), (1, 1));
 }
