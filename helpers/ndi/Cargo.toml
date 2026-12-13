@@ -1,0 +1,23 @@
+[package]
+name = "effectcraft-helper-ndi"
+description = "EffectCraft's NDI output helper: sends the Video Preview frames to the network through the user's installed NDI runtime. Outside the workspace because it needs unsafe code to call that runtime"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Standalone, like examples/plugins/posterize-bands: the app's workspace forbids `unsafe`, and
+# loading a proprietary runtime needs it. Build with `cargo build --release` in this folder and
+# put the program in `helpers/` next to the EffectCraft executable.
+[workspace]
+
+[dependencies]
+# ISC. Opens the NDI runtime library the user installed; nothing from it is bundled here.
+libloading = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 2
+lto = true
+panic = "abort"

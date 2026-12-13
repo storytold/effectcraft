@@ -256,7 +256,9 @@ Commands (CLI, MCP, control channel):
   caches doesn't end the episode at once, and the toast saying so shows once per episode
 - `video.enableOutput`, `video.device`, `video.outputDuringPlayback`, `video.mirrorOnMonitor`,
   `video.disableWhenBackground`: Video Preview, a second window (or full screen on the display
-  it is on) showing the composition frame, Mercury Transmit-style
+  it is on) showing the composition frame, Mercury Transmit-style. `video.device` `"ndi"` sends the
+  frame to the network as an NDI source instead, at the composition's size, through a helper
+  program ([ndi-helper-protocol.md](ndi-helper-protocol.md))
 - `threeD.showReferenceAxes`: world X/Y/Z axes in the viewer corner of comps with 3D layers
 - `threeD.extendedViewer`: 3D layers reaching beyond the comp frame are outlined on the
   pasteboard

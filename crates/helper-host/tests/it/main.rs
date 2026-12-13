@@ -3,6 +3,7 @@
 //! `--effectcraft-helper` it is the helper, otherwise it runs the checks, starting itself as
 //! the helper. (`harness = false`: libtest would reject the helper argument.)
 
+mod ndi;
 mod video;
 
 use std::io::Write;
@@ -304,6 +305,7 @@ fn run_checks() -> bool {
     );
 
     all &= video::run_checks(&exe);
+    all &= ndi::run_checks(&exe);
 
     effectcraft_helper_host::stop_all();
     let _ = std::fs::remove_dir_all(&state);
@@ -316,6 +318,13 @@ const TEST_NAME: &str = "helper_protocol";
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == HELPER_ARG) {
+        if ndi::is_fake() {
+            if let Err(e) = ndi::serve_fake() {
+                eprintln!("fake ndi helper: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         if video::is_fake() {
             if let Err(e) = video::serve_fake() {
                 eprintln!("fake video helper: {e}");

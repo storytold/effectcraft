@@ -438,6 +438,9 @@ pub struct EffectcraftApp {
     /// The texture the viewer draws and its frame key (CPU or GPU frame).
     /// (`None` texture: a half-float frame, drawn by the display pass.)
     pub(crate) viewer_shown: Option<(Option<egui::TextureId>, FrameKey)>,
+    /// Video ▸ Video Device ▸ NDI: the helper that is sending the preview, while it is on.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) ndi_preview: Option<prefs_live::NdiPreview>,
     /// A Cryptomatte eyedropper probe is being built (one at a time, re-arming included).
     pub(crate) crypto_probe_busy: Arc<std::sync::atomic::AtomicBool>,
     /// Last displayed image (Info panel colour, eyedroppers, histograms). GPU frames and
