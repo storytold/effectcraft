@@ -87,7 +87,7 @@ fn words(v: &[u32]) -> [u32; PARAM_WORDS] {
     out
 }
 
-fn u32_of(v: usize, what: &str) -> Result<u32> {
+pub(crate) fn u32_of(v: usize, what: &str) -> Result<u32> {
     u32::try_from(v).map_err(|_| Error::Compute(format!("{what} {v} does not fit a GPU index")))
 }
 

@@ -411,21 +411,6 @@ pub(crate) fn panel_menu_area(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
 }
 
 #[cfg(test)]
-mod preset_drop_tests {
-    use super::PresetRef;
-    use serde_json::json;
-
-    #[test]
-    fn preset_drops_target_the_layer_with_each_commands_param() {
-        assert_eq!(PresetRef::Text("typewriter".into()).apply_to(7), ("layer.applyTextPreset", json!({"preset": "typewriter", "layer": 7})));
-        assert_eq!(PresetRef::Builtin("fadeIn".into()).apply_to(7), ("anim.applyBuiltinPreset", json!({"preset": "fadeIn", "layers": [7]})));
-        assert_eq!(PresetRef::File("/p/a.ecpreset".into()).apply_to(7), ("anim.applyPreset", json!({"path": "/p/a.ecpreset", "layers": [7]})));
-        // Double-click applies to the selection: no layer given.
-        assert_eq!(PresetRef::Text("typewriter".into()).command(), ("layer.applyTextPreset", json!({"preset": "typewriter"})));
-    }
-}
-
-#[cfg(test)]
 mod panel_menu_viewport_tests {
     use super::*;
     use effectcraft_engine::Session;

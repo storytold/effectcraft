@@ -109,7 +109,6 @@ pub fn pass_modes(ctx: &EvalCtx, layer: &Layer) -> Vec<BlendMode> {
     ["dropShadow", "outerGlow"].iter().filter_map(|id| g.sub(id).filter(|s| s.enabled)).map(|s| style_blend_mode(ctx.e(layer, s, "blendMode"))).collect()
 }
 
-// ------------------------------------------------------------------------------------------
 // Evaluated styles
 
 struct Shadow {
@@ -343,7 +342,6 @@ fn reach(s: &Styles) -> f64 {
     r
 }
 
-// ------------------------------------------------------------------------------------------
 // Distance fields
 
 /// "Infinite" squared distance (finite so parabola intersections stay exact in f64).
@@ -422,7 +420,6 @@ fn grown(sdf: f32, r: f32) -> f32 {
     (r + 0.5 - sdf).clamp(0.0, 1.0)
 }
 
-// ------------------------------------------------------------------------------------------
 // Helpers
 
 /// Soft shape: content grown by `spread` of `size`, blurred by the rest (`inverse` = the
@@ -540,7 +537,6 @@ fn glow_intensity(alpha: &Plane, d: &Lazy, g: &Glow, s: f64, inner: bool) -> Pla
     soft_shape(alpha, d, size, g.spread, inner).map(|v| (v * 2.0).min(1.0))
 }
 
-// ------------------------------------------------------------------------------------------
 // Rendering
 
 /// Render the layer's styles around its processed `content` (layer size `layer_size` in layer
@@ -561,7 +557,7 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
     let d = Lazy(std::sync::OnceLock::new());
     let seed = layer.id.0 as u32;
 
-    // ---- exterior passes
+    // exterior passes
     let mut passes = vec![];
     if let Some(ds) = &styles.drop {
         let shape = soft_shape(&alpha, &d, ds.size * s, ds.spread, false);
@@ -586,7 +582,6 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
         passes.push((Buf { img, offset: buf.offset, scale: buf.scale }, gl.mode));
     }
 
-    // ---- body
     let mut body = buf.img.clone();
     if !bl.interior_group && bl.fill < 1.0 {
         body.scale_alpha(bl.fill);

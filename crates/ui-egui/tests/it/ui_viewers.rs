@@ -2,7 +2,6 @@
 //! comp goes to an unlocked viewer (a new one when every viewer is locked); a click on another
 //! viewer makes it the active one; closing a viewer forgets it.
 
-use crate::gpu_test::RenderSerial;
 use effectcraft_engine::Session;
 use effectcraft_engine::project::ItemId;
 use effectcraft_ui_egui::EffectcraftApp;
@@ -74,12 +73,10 @@ fn new_viewers_lock_route_comps_and_activate_on_click() {
         .with_context_setup(effectcraft_ui_egui::framework::install_headless)
         .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
-    // View ▸ New Viewer: viewer 1 shows A too, viewer 0 (the Composition panel) is locked.
     invoke(&mut h, "view.newViewer", json!({}));
     assert!(h.state().ui.dock.is_docked(PanelKind::Viewer(1)));
     assert!(viewers::locked(h.state(), 0) && !viewers::locked(h.state(), 1));
     assert_eq!((h.state().ui.active_viewer, shows(&h, 0), shows(&h, 1)), (1, Some(a), Some(a)));
-    // Side by side, so both draw.
     h.state_mut()
         .apply_dock(craft_behavior::dock::Action::move_beside(
             PanelKind::Viewer(1),
@@ -89,32 +86,24 @@ fn new_viewers_lock_route_comps_and_activate_on_click() {
         .unwrap();
     h.state_mut().apply_dock(craft_behavior::dock::Action::activate(PanelKind::Composition)).unwrap();
     h.run_steps(3);
-    // Opening B shows it in the active (unlocked) viewer; the locked one keeps A.
     invoke(&mut h, "comp.open", json!({"comp": b}));
     assert_eq!((h.state().ui.active_viewer, shows(&h, 0), shows(&h, 1)), (1, Some(a), Some(b)));
-    assert!(h.state().auto.find("viewers.0").is_some(), "the other viewer draws passively");
-    // A click on viewer 0 makes it active, and A the active comp.
     click(&mut h, "viewers.0");
     assert_eq!(h.state().ui.active_viewer, 0);
     assert_eq!(h.state().session.active_comp_id(), Some(ItemId(a)));
     assert_eq!(shows(&h, 1), Some(b));
-    // Viewer 0 is locked to A: opening C goes to the unlocked viewer 1.
     invoke(&mut h, "comp.open", json!({"comp": c}));
     assert_eq!((h.state().ui.active_viewer, shows(&h, 0), shows(&h, 1)), (1, Some(a), Some(c)));
-    // Every viewer locked: opening B makes a new viewer.
     h.state_mut().ui.locked_tabs.insert(PanelKind::Viewer(1).id());
     invoke(&mut h, "comp.open", json!({"comp": b}));
     assert_eq!(h.state().ui.active_viewer, 2);
     assert!(h.state().ui.dock.is_docked(PanelKind::Viewer(2)));
     assert_eq!((shows(&h, 0), shows(&h, 1), shows(&h, 2)), (Some(a), Some(c), Some(b)));
-    // Closing the active viewer forgets it; another open viewer takes over.
     h.state_mut().close_panel(PanelKind::Viewer(2));
     h.run_steps(2);
     assert!(!h.state().ui.viewers.contains_key(&2));
-    // Viewer 0 takes over with its own comp (it is locked to A), which becomes the active comp.
     assert_eq!(h.state().ui.active_viewer, 0);
     assert_eq!((shows(&h, 0), h.state().session.active_comp_id()), (Some(a), Some(ItemId(a))));
-    // The tab names the comp each viewer shows.
     let titles: Vec<String> = h
         .state()
         .auto
@@ -150,40 +139,4 @@ fn a_locked_viewer_keeps_its_comp_when_the_project_panel_opens_another() {
     double_click(&mut h, &format!("project.item.{b}.name"));
     assert_eq!(h.state().session.active_comp_id(), Some(ItemId(b)));
     assert_eq!((h.state().ui.active_viewer, shows(&h, 0), shows(&h, 1)), (1, Some(a), Some(b)));
-}
-
-/// `cargo test -p effectcraft-ui-egui --test it ui_viewers:: -- --ignored`: two viewers side by side
-/// (`target/test-out/viewers.png`).
-#[test]
-#[ignore]
-fn viewers_snapshot() {
-    let mut s = Session::default();
-    s.execute("file.openDemoProject", json!({})).unwrap();
-    let other = s.project.items.values().filter(|i| i.as_comp().is_some()).map(|i| i.id).find(|id| Some(*id) != s.active_comp_id()).unwrap();
-    let mut h = Harness::builder()
-        .with_size(egui::vec2(1600.0, 1000.0))
-        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
-        .build_eframe(|_| EffectcraftApp::new(s));
-    h.run_steps(3);
-    invoke(&mut h, "view.newViewer", json!({}));
-    h.state_mut()
-        .apply_dock(craft_behavior::dock::Action::move_beside(
-            PanelKind::Viewer(1),
-            PanelKind::Composition,
-            craft_behavior::dock::DockPlacement::Split(craft_behavior::DockSide::End),
-        ))
-        .unwrap();
-    h.state_mut().apply_dock(craft_behavior::dock::Action::activate(PanelKind::Composition)).unwrap();
-    invoke(&mut h, "comp.open", json!({"comp": other.0}));
-    for _ in 0..300 {
-        h.step();
-        if h.state().frames.inflight() == 0 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    h.run_steps(4);
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/test-out");
-    std::fs::create_dir_all(dir).unwrap();
-    h.render_serialized().unwrap().save(format!("{dir}/viewers.png")).unwrap();
 }

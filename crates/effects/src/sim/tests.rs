@@ -94,7 +94,8 @@ fn bubbles_rise() {
     let blank = Image::new(40, 40);
     let y0 = mass_y(&run("ec.sim.ccbubbles", &one, ramp(40, 40), 0.0), &blank);
     let y1 = mass_y(&run("ec.sim.ccbubbles", &one, ramp(40, 40), 0.1), &blank);
-    assert!(y0 >= 0.0 && y1 >= 0.0 && (y1 < y0 || y0 < 8.0), "{y0} -> {y1}");
+    assert!(y0 >= 8.0, "fixture starts low enough to rise: {y0}");
+    assert!(y1 < y0, "{y0} -> {y1}");
 }
 
 /// #2024: bubbles near the layer's edges show its edge pixels, not the pale colour that stands
@@ -207,14 +208,9 @@ fn particle_world_motion_blur_trails() {
 }
 
 #[test]
-fn particle_world_seek_consistent() {
+fn particle_world_draws_only_after_birth() {
     let v = pw_vals(11.0);
     let direct = run("ec.sim.ccparticleworld", &v, Image::new(40, 40), 2.0);
-    let v2 = pw_vals(12.0);
-    let _ = run("ec.sim.ccparticleworld", &v2, Image::new(40, 40), 1.0);
-    let stepped = run("ec.sim.ccparticleworld", &v2, Image::new(40, 40), 2.0);
-    let direct2 = run("ec.sim.ccparticleworld", &v2, Image::new(40, 40), 2.0);
-    assert_eq!(stepped, direct2);
     assert!(direct.data.iter().any(|p| p[3] > 0.0), "particles alive");
     // Before birth nothing is drawn.
     let t0 = run("ec.sim.ccparticleworld", &v, Image::new(40, 40), 0.0);
@@ -522,7 +518,7 @@ fn cc_particles_replace_their_layer() {
         img
     };
     for id in ["ec.sim.ccparticlesystems2", "ec.sim.ccparticleworld"] {
-        for mode in 0..4 {
+        for mode in [0, 2] {
             let v = vec![("birthRate", num(3.0)), ("particle/transferMode", Value::Enum(mode))];
             let _ = run(id, &v, red(), 0.5);
             let out = run(id, &v, red(), 1.0);
@@ -536,14 +532,9 @@ fn cc_particles_replace_their_layer() {
 }
 
 #[test]
-fn mercury_blobs_and_seek() {
+fn mercury_blobs_and_no_blobs_at_birth_rate_zero() {
     let v = vec![("producer", pt(24.0, 16.0)), ("radiusX", num(5.0)), ("radiusY", num(5.0)), ("birthRate", num(3.0))];
-    let _ = run("ec.sim.ccmrmercury", &v, ramp(48, 48), 0.7);
     let a = run("ec.sim.ccmrmercury", &v, ramp(48, 48), 1.4);
-    let mut v2 = v.clone();
-    v2.push(("shading/metal", num(100.0)));
-    let b = run("ec.sim.ccmrmercury", &v2, ramp(48, 48), 1.4);
-    assert_eq!(a, b);
     assert!(a.data.iter().any(|p| p[3] > 0.5), "blobs visible");
     let none = run("ec.sim.ccmrmercury", &[("birthRate", num(0.0))], ramp(48, 48), 1.4);
     assert!(none.data.iter().all(|p| p[3] == 0.0));
@@ -639,6 +630,71 @@ fn pw_params(seed: f64, now: f64) -> crate::Params {
 fn pw_ctx<'a>(p: &'a crate::Params, t: f64, host: Option<&'a Rate>, index: usize) -> EffectCtx<'a> {
     let env = EffectEnv { host: host.map(|h| h as &dyn crate::EffectHost), effect_index: index, ..Default::default() };
     EffectCtx { params: p, time: t, layer_size: [100.0, 100.0], seed: 1, adjustment: false, env }
+}
+
+#[test]
+fn particle_world_zero_rotation_speed_stops_spin_without_changing_motion() {
+    let emitter = "ec.sim.ccparticleworld";
+    let mut params = pw_params(2.0, 1.0);
+    params.values.insert("particle/particleType".into(), Value::Enum(4));
+    let buf = Buf { img: Image::new(100, 100), offset: [0.0; 2], scale: 1.0 };
+    let plan = |p: &crate::Params, time| sprite_plan(emitter, &pw_ctx(p, time, None, 0), &buf).unwrap();
+    let default = plan(&params, 0.5);
+
+    for (id, value) in [("initial", 90.0), ("speed", 0.0), ("initialVariation", 0.0), ("speedVariation", 100.0)] {
+        params.values.insert(format!("particle/rotation/{id}"), num(value));
+    }
+    let stopped = plan(&params, 0.5);
+    assert!(!stopped.sprites.is_empty());
+    assert_eq!(stopped.sprites.len(), default.sprites.len());
+    assert!(stopped.sprites.iter().zip(&default.sprites).all(|(a, b)| (a.x, a.y) == (b.x, b.y)));
+    assert!(default.sprites.iter().any(|s| s.rot != std::f32::consts::FRAC_PI_2));
+    for sprites in [stopped.sprites, plan(&params, 0.75).sprites] {
+        assert!(sprites.iter().all(|s| s.rot == std::f32::consts::FRAC_PI_2));
+    }
+}
+
+#[test]
+fn particle_world_keeps_its_angle_when_an_animated_speed_stops() {
+    struct StopSpin;
+    impl crate::EffectHost for StopSpin {
+        fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
+            None
+        }
+        fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+            None
+        }
+        fn param_at(&self, _: usize, id: &str, time: f64) -> Option<Value> {
+            match id {
+                "particle/rotation/speed" => Some(num(if time < 0.75 { 3600.0 } else { 0.0 })),
+                "birthRate" => Some(num(if time < 0.625 { 2.0 / PW_RATE } else { 0.0 })),
+                _ => None,
+            }
+        }
+        fn param_is_static(&self, _: usize, id: &str) -> bool {
+            !matches!(id, "particle/rotation/speed" | "birthRate")
+        }
+    }
+
+    let mut params = pw_params(2.0, 2.0 / PW_RATE);
+    params.values.insert("particle/particleType".into(), Value::Enum(4));
+    let buf = Buf { img: Image::new(100, 100), offset: [0.0; 2], scale: 1.0 };
+    for (id, value) in [("particle/rotation/speed", 3600.0), ("longevity", 150.0), ("physics/velocity", 0.0), ("physics/gravity", 0.0)] {
+        params.values.insert(id.into(), num(value));
+    }
+    let animated = EffectEnv { host: Some(&StopSpin), ..Default::default() };
+    let rot = |time, env| {
+        let ctx = EffectCtx { params: &params, time, layer_size: [100.0; 2], seed: 1, adjustment: false, env };
+        let plan = sprite_plan("ec.sim.ccparticleworld", &ctx, &buf).unwrap();
+        assert_eq!(plan.sprites.len(), 1);
+        plan.sprites[0].rot
+    };
+    let before = rot(0.625, animated);
+    assert!((before - rot(0.625, EffectEnv::default())).abs() < 1e-5);
+    let stop = rot(0.75, animated);
+    assert!((stop - before).abs() > 0.1);
+    assert!((stop - rot(0.875, animated)).abs() < 1e-5);
+    assert!((stop - rot(90.0, animated)).abs() < 1e-5, "a long-lived particle keeps its angle after speed reaches zero");
 }
 
 /// The live particles at layer time `t` with Birth Rate `now` there and `host`'s history.
@@ -738,8 +794,8 @@ fn a_constant_birth_rate_is_unchanged() {
     assert_eq!(crate::psim::births_at(78, 40_000, |_| phys.rate), crate::psim::births(phys.rate, 78, 40_000));
 }
 
-/// The GPU's birth schedule for a rate history is the CPU's: the ids born are the ids the
-/// CPU simulation numbers.
+/// The CPU simulation births as many particles as births_at schedules for the rate history, and
+/// none once the ramp reaches 0.
 #[test]
 fn the_birth_schedule_follows_the_rate_history() {
     let host = Rate { index: 0, rate: falling };

@@ -1,0 +1,61 @@
+name: Drop caches
+
+# Deletes this branch's Actions cache entries whose key matches `key-pattern`, for the workflows
+# whose saved cache is not worth its share of the repository's 10 GB cache budget (FreeBSD, the
+# Windows ARM64 package, the nightly tests). The shared workflows they call always save on main and
+# have no input to stop it, so the caller runs this job right after each saving job, which keeps the
+# entry for a minute or two instead of a day. Without it GitHub evicts the least recently used entry
+# a pull request still restores.
+on:
+  workflow_call:
+    inputs:
+      key-pattern:
+        description: "Regular expression (jq `test`) matched against each cache key of the run's branch"
+        type: string
+        required: true
+
+# The callers grant only actions: write; it reads no repository contents.
+permissions: {}
+
+jobs:
+  drop:
+    name: drop cache entries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          # Allows only api.github.com:443, for the gh api cache list and delete calls (no step uses github.com),
+          # and the Ubuntu runner image's own traffic (*.amazontrust.com:80, esm.ubuntu.com:443, motd.ubuntu.com:443).
+          egress-policy: block
+          allowed-endpoints: >
+            *.amazontrust.com:80
+            esm.ubuntu.com:443
+            motd.ubuntu.com:443
+            api.github.com:443
+      # The cache list can lag a just-saved entry, so look a few times before giving up.
+      - name: Delete matching entries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          PATTERN: ${{ inputs.key-pattern }}
+        run: |
+          set -euo pipefail
+          for pass in 1 2 3 4; do
+            found=0
+            while read -r id size key; do
+              [ -n "$id" ] || continue
+              found=1
+              echo "Deleting $key ($size bytes, id $id)"
+              gh api -X DELETE "repos/$REPO/actions/caches/$id" --silent \
+                || echo "::warning::could not delete $key"
+            done < <(gh api --paginate "repos/$REPO/actions/caches?ref=$REF&per_page=100" \
+              --jq '.actions_caches[] | select(.key | test(env.PATTERN)) | "\(.id) \(.size_in_bytes) \(.key)"')
+            [ "$found" = 0 ] || exit 0
+            [ "$pass" = 4 ] || sleep 15
+          done
+          echo "No entry on $REF matches $PATTERN"

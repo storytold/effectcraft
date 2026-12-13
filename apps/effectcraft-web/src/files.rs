@@ -117,6 +117,15 @@ impl Services for WebServices {
             .map(|d| d.to_vec())
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("{path}: open it with File ▸ Open (or drop it on the page)")))
     }
+    /// Checks the size before copying the stored bytes.
+    fn read_pcraft(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        let data =
+            get(path).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("{path}: open it with File ▸ Open (or drop it on the page)")))?;
+        if data.len() as u64 > effectcraft_engine::PCRAFT_MAX_INPUT {
+            return Err(effectcraft_engine::pcraft_too_large());
+        }
+        Ok(data.to_vec())
+    }
     fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
         put(path, data.into());
         let quiet = {
@@ -211,20 +220,10 @@ pub fn flush_downloads() {
 /// A `.zip` with the files stored uncompressed (PKWARE APPNOTE 6.3: local headers, central
 /// directory, end record; no data descriptors, no ZIP64).
 pub fn zip_store(entries: &[(String, Arc<[u8]>)]) -> Vec<u8> {
-    fn crc32(d: &[u8]) -> u32 {
-        let mut c = !0u32;
-        for &b in d {
-            c ^= b as u32;
-            for _ in 0..8 {
-                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-            }
-        }
-        !c
-    }
     let mut out = Vec::new();
     let mut central = Vec::new();
     for (name, data) in entries {
-        let (crc, n, off) = (crc32(data), data.len() as u32, out.len() as u32);
+        let (crc, n, off) = (crc32fast::hash(data), data.len() as u32, out.len() as u32);
         let common = |v: &mut Vec<u8>| {
             v.extend_from_slice(&20u16.to_le_bytes()); // version needed
             v.extend_from_slice(&0x0800u16.to_le_bytes()); // flags: UTF-8 names

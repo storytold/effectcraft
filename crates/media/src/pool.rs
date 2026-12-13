@@ -14,7 +14,7 @@ use effectcraft_render::{FloatCurve, FootageSource};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 use image::metadata::Orientation;
 
-use crate::convert::{AlphaOp, dynamic_to_image, frame_to_image_in, frame_to_image_scaled, frame_to_rgba8, turned};
+use crate::convert::{AlphaOp, dynamic_to_image, frame_to_image_in, frame_to_image_scaled, frame_to_rgba8, frame_to_rgba8_scaled, turned};
 use crate::downmix::Order;
 use crate::gif_anim::{self, Anim};
 use crate::reads;
@@ -792,9 +792,12 @@ impl Drop for Owner<'_> {
                 let took = effectcraft_render::memory::tick().saturating_sub(self.started);
                 let mut key = self.key.clone();
                 // (asked as 8-bit levels but not 8-bit: kept as the float frame it is, which the
-                // renderer asks for next)
+                // renderer asks for next; at a reduced size it may be an 8-bit frame the pool
+                // doesn't scale, so only a full-size one marks the movie `wide`)
                 if key.q8 && matches!(img, Pixels::F32(_)) {
-                    c.wide.insert(key.path.clone());
+                    if key.size == (0, 0) {
+                        c.wide.insert(key.path.clone());
+                    }
                     key.q8 = false;
                 }
                 c.lru.insert_took(key, img.clone(), files.clone(), budget, Some(took));
@@ -967,15 +970,16 @@ impl MediaPool {
     }
 
     /// [`FootageSource::frame8`]: `None` (the renderer then asks for the float frame) for
-    /// anything but an 8-bit movie frame shown as decoded, and on errors.
-    fn frame8_of(&self, footage: &Footage, t: Tick, float: FloatCurve) -> Option<Arc<Frame8>> {
+    /// anything but an 8-bit movie frame shown as decoded or, at a `size`, one the pool scales
+    /// itself (opaque 4:2:0), and on errors.
+    fn frame8_of(&self, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Frame8>> {
         if footage.missing || footage.kind != FootageKind::Video || gif_anim::is_animated(footage) {
             return None;
         }
         if lock(&self.inner.cache).wide.contains(footage.path.as_str()) {
             return None;
         }
-        match Inner::frame_px(&self.inner, footage, t, true, None, float, true, None, None) {
+        match Inner::frame_px(&self.inner, footage, t, true, size, float, true, None, None) {
             Ok(Pixels::Q8(f)) => Some(f),
             _ => None,
         }
@@ -1501,6 +1505,18 @@ impl Inner {
                 reads::note_all(&files);
                 return Ok(img);
             }
+            // A movie frame at a reduced size kept as float (one that isn't 8-bit levels at that
+            // size, #4782): the float frame, not decoded again.
+            if loc.key.q8
+                && movie
+                && loc.key.size != (0, 0)
+                && let Some((img, files)) = c.lru.get(&Key { q8: false, ..loc.key.clone() })
+            {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                drop(c);
+                reads::note_all(&files);
+                return Ok(img);
+            }
             // A still decoded already for another size: resampled from its whole picture.
             if !movie {
                 let whole = c.lru.get(&source.key).or_else(|| c.recent(&source.key).map(|(img, files)| (Pixels::F32(img), files)));
@@ -1521,6 +1537,10 @@ impl Inner {
                 // another size is not in the frame cache)
                 Waited::Got((Ok(whole), files)) => {
                     reads::note_all(&files);
+                    // (not 8-bit levels: the decoding request kept it under the float key)
+                    if loc.key.q8 && matches!(whole, Pixels::F32(_)) {
+                        return Ok(whole);
+                    }
                     return Ok(self.keep(&loc.key, shape(whole), files, generation));
                 }
                 // The other request was called off (#329), not this one: ask again (and decode
@@ -1659,7 +1679,9 @@ impl Inner {
             let mut next = Self::locate(footage, next_t, float);
             next.key.size = loc.key.size;
             next.key.q8 = loc.key.q8;
-            if next.key != loc.key && !c.lru.map.contains_key(&next.key) && !c.inflight.contains_key(&next.key) {
+            // A sized 8-bit frame kept as float is a hit for `frame_px` too (#4782).
+            let float_hit = next.key.q8 && next.key.size != (0, 0) && c.lru.map.contains_key(&Key { q8: false, ..next.key.clone() });
+            if next.key != loc.key && !float_hit && !c.lru.map.contains_key(&next.key) && !c.inflight.contains_key(&next.key) {
                 self.prefetch(footage, next_t, size, float, loc.key.q8, c.forgets);
             }
         }
@@ -1852,13 +1874,21 @@ impl Inner {
                     1.0
                 };
                 let vf = src.video_frame(mt, scale).inspect_err(|e| self.note_problem(path, &footage.codec, e))?;
-                if w > 0
-                    && (vf.width(), vf.height()) == side((footage.width, footage.height))
-                    && let Some(img) = frame_to_image_scaled(&vf, w, h)
-                {
-                    return Ok(f32(turned(img, turn)));
+                if w > 0 && (vf.width(), vf.height()) == side((footage.width, footage.height)) {
+                    // (8-bit levels of the float frame at that size, to the bit, #4782)
+                    if loc.key.q8
+                        && turn == Orientation::NoTransforms
+                        && let Some(f) = frame_to_rgba8_scaled(&vf, w, h)
+                    {
+                        return Ok(Pixels::Q8(Arc::new(f)));
+                    }
+                    if let Some(img) = frame_to_image_scaled(&vf, w, h) {
+                        return Ok(f32(turned(img, turn)));
+                    }
                 }
+                // (a frame asked for at a reduced size is never full-size 8-bit levels)
                 if loc.key.q8
+                    && w == 0
                     && turn == Orientation::NoTransforms
                     && let Some(f) = frame_to_rgba8(&vf, op)
                 {
@@ -1988,8 +2018,8 @@ impl FootageSource for MediaPool {
     fn reads_rows(&self, footage: &Footage, t: Tick) -> bool {
         !footage.missing && self.inner.reads_rows(footage, t)
     }
-    fn frame8(&self, _item: ItemId, footage: &Footage, t: Tick, float: FloatCurve) -> Option<Arc<Frame8>> {
-        self.frame8_of(footage, t, float)
+    fn frame8(&self, _item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Frame8>> {
+        self.frame8_of(footage, t, size, float)
     }
 
     fn problem(&self, footage: &Footage) -> Option<String> {
@@ -2108,10 +2138,30 @@ fn describe_problem(codec: &str, e: &MediaError) -> String {
         MediaError::Cancelled => "the decode was called off",
     };
     let mut unsupported = matches!(e, MediaError::Unsupported(_));
-    while let Some(rest) = ["decode error: ", "unsupported media: ", "unsupported: ", "I/O error: "].iter().find_map(|p| detail.strip_prefix(p)) {
-        unsupported |= detail.starts_with("unsupported");
-        detail = rest;
+    loop {
+        if let Some(rest) = ["decode error: ", "unsupported media: ", "unsupported video: ", "malformed video: ", "unsupported: ", "I/O error: "]
+            .iter()
+            .find_map(|p| detail.strip_prefix(p))
+        {
+            unsupported |= detail.starts_with("unsupported");
+            detail = rest;
+        } else if !codec.is_empty()
+            && let Some(rest) = detail.strip_prefix(codec).and_then(|s| s.strip_prefix(": "))
+        {
+            detail = rest;
+        } else {
+            break;
+        }
     }
+    // Present the stream's chroma sampling, not the shared decoder's H.264 syntax-field number.
+    let detail = if codec == "H.264" {
+        [("chroma_format_idc 0 ", "monochrome "), ("chroma_format_idc 2 ", "4:2:2 chroma "), ("chroma_format_idc 3 ", "4:4:4 chroma ")]
+            .into_iter()
+            .find_map(|(syntax, label)| detail.strip_prefix(syntax).map(|rest| format!("{label}{rest}")))
+            .unwrap_or_else(|| detail.to_owned())
+    } else {
+        detail.to_owned()
+    };
     let what = if codec.is_empty() { "This video" } else { codec };
     if unsupported { format!("{what} isn't supported by the built-in decoder: {detail}") } else { format!("{what} can't be decoded: {detail}") }
 }
@@ -2400,6 +2450,34 @@ mod tests {
         c.insert(k(true), Pixels::Q8(Arc::new(Frame8 { width: 16, height: 16, rgba: vec![0; 16 * 16 * 4] })), Arc::default(), usize::MAX);
         assert!(matches!(c.get(&k(false)), Some((Pixels::F32(_), _))) && matches!(c.get(&k(true)), Some((Pixels::Q8(_), _))));
         assert_eq!(c.bytes, (16 * 16 * 16 + 64) + (16 * 16 * 4 + 64));
+    }
+
+    /// The shared decoder's real messages read without their wrappers or the H.264 syntax-field
+    /// number, and stay "unsupported" or "can't be decoded" as the decoder said.
+    #[test]
+    fn describe_problem_unwraps_shared_decoder_errors() {
+        let unsupported = |s: &str| MediaError::Unsupported(s.into());
+        assert_eq!(
+            describe_problem("H.264", &unsupported("H.264: unsupported: chroma_format_idc 2 (only 4:2:0 is implemented)")),
+            "H.264 isn't supported by the built-in decoder: 4:2:2 chroma (only 4:2:0 is implemented)"
+        );
+        assert_eq!(
+            describe_problem("H.264", &unsupported("H.264: chroma_format_idc 0 stream")),
+            "H.264 isn't supported by the built-in decoder: monochrome stream"
+        );
+        assert_eq!(describe_problem("H.264", &unsupported("chroma_format_idc 3 stream")), "H.264 isn't supported by the built-in decoder: 4:4:4 chroma stream");
+        // The relabel is H.264's own field: another codec keeps the text.
+        assert_eq!(
+            describe_problem("HEVC", &unsupported("chroma_format_idc 2 stream")),
+            "HEVC isn't supported by the built-in decoder: chroma_format_idc 2 stream"
+        );
+        // A wrapped "unsupported" inside a decode error still counts as unsupported.
+        assert_eq!(
+            describe_problem("VP9", &MediaError::Decode("decode error: unsupported video: VP9: profile 3".into())),
+            "VP9 isn't supported by the built-in decoder: profile 3"
+        );
+        assert_eq!(describe_problem("VP9", &MediaError::Decode("malformed video: VP9: bad frame header".into())), "VP9 can't be decoded: bad frame header");
+        assert_eq!(describe_problem("", &MediaError::Decode("malformed video: truncated".into())), "This video can't be decoded: truncated");
     }
 
     /// #482: an OpenEXR file with HTJ2K compression (which the decoder lacks) says so on import
@@ -2814,6 +2892,20 @@ mod tests {
         assert!(started.elapsed() < WAIT_LIMIT);
     }
 
+    /// #4195: the shared decoders poll `craft_media_source::cancel`; `cancellable` must install
+    /// that context too (FilmCraft re-exports the same flag, so this guards the aliasing).
+    #[test]
+    fn cancellable_sets_the_shared_decoder_cancel_context() {
+        let pool = MediaPool::new();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let (mut film, mut craft) = (false, false);
+        pool.cancellable(&cancel, &mut || {
+            film = filmcraft_media::cancel::cancelled();
+            craft = craft_media_source::cancel::cancelled();
+        });
+        assert!(film && craft, "both names see the request's flag");
+    }
+
     /// #3269: a whole still kept for a second size is kept within its own cap, and not after
     /// the frame cache has moved on.
     #[test]
@@ -2861,13 +2953,13 @@ mod tests {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         {
             let (calls, inner) = (calls.clone(), Arc::downgrade(&pool.inner));
-            // The first decode (of the old file) waits for a request to join it (2 s at most)
+            // The first decode (of the old file) waits for a request to join it (300 ms at most)
             // and answers with a black picture; later ones decode the file.
             *lock(&pool.inner.gate) = Some(Arc::new(move || {
                 if calls.fetch_add(1, Ordering::SeqCst) > 0 {
                     return None;
                 }
-                let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(300);
                 while inner.upgrade().is_some_and(|i| i.waiting.load(Ordering::SeqCst) < 1) && std::time::Instant::now() < until {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }

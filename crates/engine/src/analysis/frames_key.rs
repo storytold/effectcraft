@@ -21,7 +21,6 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use effectcraft_color::ColorSpace;
 use effectcraft_keyframe::{Ease, FeatherPoint, Gradient, Interp, Keyframe, ShapePath, Value};
 use effectcraft_project::{
     AlphaMode, CineonSettings, CineonUnits, Comp, Expression, FeatherFalloff, FieldOrder, Footage, FootageKind, GroupKind, ItemId, ItemKind, Layer,
@@ -344,7 +343,7 @@ impl Text {
         for s in sequence {
             self.str("file", s);
         }
-        self.opt("profile", color_profile.as_ref(), |t, c| t.word(color_space(*c)));
+        self.opt("profile", color_profile.as_ref(), |t, c| t.word(c.id()));
         self.opt("layer", layer.as_ref(), |t, l| t.source_layer(l));
         self.field(
             "fields",
@@ -760,18 +759,5 @@ fn interp(i: Interp) -> &'static str {
         Interp::Linear => "linear",
         Interp::Bezier => "bezier",
         Interp::Hold => "hold",
-    }
-}
-
-fn color_space(c: ColorSpace) -> &'static str {
-    match c {
-        ColorSpace::Srgb => "srgb",
-        ColorSpace::Rec709 => "rec709",
-        ColorSpace::Rec2020 => "rec2020",
-        ColorSpace::DisplayP3 => "p3",
-        ColorSpace::AcesCg => "acescg",
-        ColorSpace::Aces2065 => "aces2065",
-        ColorSpace::Rec2100Pq => "rec2100pq",
-        ColorSpace::Rec2100Hlg => "rec2100hlg",
     }
 }

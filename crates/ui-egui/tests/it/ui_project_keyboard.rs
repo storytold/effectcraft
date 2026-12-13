@@ -3,12 +3,13 @@
 //! reach screen readers with names, roles and states; a row focused with Tab keeps the arrows, and
 //! keyboard focus follows the selection.
 
+use crate::support::click;
 use effectcraft_engine::Session;
 use effectcraft_engine::project::{ItemId, ItemKind};
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
 use egui::accesskit::Role;
-use egui::{Event, Key, Modifiers, Pos2, pos2};
+use egui::{Event, Key, Modifiers};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
@@ -29,22 +30,6 @@ fn harness() -> (Harness<'static, EffectcraftApp>, ItemId, ItemId, ItemId) {
         .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     (h, folder, comp, solid)
-}
-
-fn center(h: &Harness<'_, EffectcraftApp>, id: &str) -> Pos2 {
-    let e = h.state().auto.find(id).unwrap_or_else(|| panic!("no {id}")).clone();
-    pos2(e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0)
-}
-
-fn click(h: &mut Harness<'_, EffectcraftApp>, id: &str) {
-    let p = center(h, id);
-    h.input_mut().events.push(Event::PointerMoved(p));
-    h.step();
-    for pressed in [true, false] {
-        h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
-        h.step();
-    }
-    h.run_steps(3);
 }
 
 /// Press and release `key` with `modifiers` (one frame each), then let the UI settle.

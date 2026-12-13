@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use effectcraft_aep::export::{ExportOptions, ExportResult, export};
+use effectcraft_aep::import::{ImportOptions, import};
 use effectcraft_color::Label;
 use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_project::{Comp, ItemId, ItemKind, Layer, LayerSource, Project, Solid, build};
@@ -97,4 +98,12 @@ pub fn decoded(c: &effectcraft_aep::Chunk<'static>) -> effectcraft_aep::Chunk<'s
         Body::Chunks(children) => Chunk { id: c.id, body: Body::Chunks(kids(children)), pad: c.pad },
         _ => c.clone(),
     }
+}
+
+pub(crate) fn reimport(bytes: &[u8]) -> Project {
+    let mut p = Project::default();
+    let none = |_: &str| false;
+    let opts = ImportOptions { allow_losses: true, ..ImportOptions::new(&none) };
+    import(&mut p, bytes, &opts).expect("import");
+    p
 }

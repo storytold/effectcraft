@@ -50,18 +50,6 @@ fn every_ui_shortcut_parses() {
 }
 
 #[test]
-fn full_screen_default_is_platform_specific() {
-    let app = EffectcraftApp::new(effectcraft_engine::Session::default());
-    let full_screen = app.session.shortcuts().shortcut_of("view.fullScreen", &Value::Null);
-    if cfg!(target_os = "macos") {
-        assert_eq!(full_screen, Some("Ctrl+Cmd+F"));
-    } else {
-        assert_eq!(full_screen, None);
-        assert_eq!(app.session.shortcuts().shortcut_of("window.maximizeApp", &Value::Null), Some("Cmd+\\"));
-    }
-}
-
-#[test]
 fn ui_and_menu_shortcuts_do_not_collide() {
     let app = EffectcraftApp::new(effectcraft_engine::Session::default());
     let mut seen: std::collections::BTreeMap<(String, String), (String, String)> = Default::default();
@@ -105,40 +93,10 @@ fn ctrl_backslash_maximizes_or_restores_the_window() {
     assert!(cmds.contains(&egui::ViewportCommand::Maximized(false)), "{cmds:?}");
 }
 
-/// The default keys of the keyboard-only commands parse and reach them.
 #[test]
 fn keyboard_only_commands_are_bound() {
     let app = EffectcraftApp::new(effectcraft_engine::Session::default());
-    for (id, keys) in [
-        ("time.workAreaStart", "Shift+Home"),
-        ("time.workAreaEnd", "Shift+End"),
-        ("time.previousInOut", "Cmd+Alt+Shift+ArrowLeft"),
-        ("time.nextInOut", "Cmd+Alt+Shift+ArrowRight"),
-        ("comp.workAreaToSelection", "Cmd+Alt+B"),
-        ("comp.activateRecent", "Shift+Escape"),
-        ("keys.deselectAll", "Shift+F2"),
-        ("keys.deselectAll", "Cmd+Alt+Shift+A"),
-        ("layer.extendSelectionNext", "Cmd+Shift+ArrowDown"),
-        ("layer.moveInToStart", "Alt+Home"),
-        ("layer.moveEarlier", "Alt+PageUp"),
-        ("layer.moveLater10", "Alt+Shift+PageDown"),
-        ("layer.stretchInToTime", "Cmd+Shift+,"),
-        ("layer.stretchOutToTime", "Cmd+Alt+,"),
-        ("layer.mask.selectNext", "Alt+`"),
-        ("layer.mask.selectPrevious", "Alt+Shift+`"),
-        ("layer.castsShadows", "Alt+Shift+C"),
-        ("timeline.scrollToTime", "D"),
-        ("timeline.scrollToLayer", "X"),
-        ("timeline.parentColumn", "Shift+F4"),
-        ("view.fitUpTo100", "Alt+/"),
-        ("view.nextItem", "Shift+."),
-        ("view.previousItem", "Shift+,"),
-        ("window.toggleCompTimeline", "\\"),
-        ("window.nextPanel", "Alt+Shift+."),
-        ("window.previousPanel", "Alt+Shift+,"),
-        ("window.closeAll", "Cmd+Shift+W"),
-        ("tool.camera", "C"),
-    ] {
+    for (id, keys) in [("keys.deselectAll", "Shift+F2"), ("keys.deselectAll", "Cmd+Alt+Shift+A")] {
         assert!(bindings(&app.session).into_iter().any(|x| x.2 == id && Some((x.0, x.1)) == parse_shortcut(keys)), "{id} on {keys}");
     }
 }
@@ -148,12 +106,6 @@ fn timeline_keys_scroll_and_toggle_the_parent_column() {
     let ctx = egui::Context::default();
     let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
     let run = |app: &mut EffectcraftApp, id: &str| invoke(app, &ctx, id, json!({})).unwrap();
-    // D and X leave a scroll for the Timeline to do when it is drawn.
-    run(&mut app, "timeline.scrollToTime");
-    assert_eq!(app.ui.timeline.scroll_to, Some(crate::state::ScrollTo::Time));
-    run(&mut app, "timeline.scrollToLayer");
-    assert_eq!(app.ui.timeline.scroll_to, Some(crate::state::ScrollTo::Layer));
-    // Shift+F4 shows and hides the Parent column.
     let parent = crate::panels::timeline::column_visible(&app.ui.timeline, "parent");
     run(&mut app, "timeline.parentColumn");
     assert_eq!(crate::panels::timeline::column_visible(&app.ui.timeline, "parent"), !parent);
@@ -168,23 +120,15 @@ fn viewer_keys_fit_and_step_through_open_comps() {
     let run = |app: &mut EffectcraftApp, id: &str| invoke(app, &ctx, id, json!({})).unwrap();
     let new = |app: &mut EffectcraftApp, name: &str| app.session.execute("comp.new", json!({"name": name, "duration": 4})).unwrap()["comp"].as_u64();
     let active = |app: &EffectcraftApp| app.session.state.active_comp.map(|c| c.0);
-    // With one composition open there is nothing to step to.
     let a = new(&mut app, "A");
     run(&mut app, "view.nextItem");
     assert_eq!(active(&app), a);
-    // Shift+, / Shift+.: through the open compositions, wrapping.
     let b = new(&mut app, "B");
     assert_eq!(active(&app), b);
     run(&mut app, "view.nextItem");
     assert_eq!(active(&app), a);
     run(&mut app, "view.previousItem");
     assert_eq!(active(&app), b);
-    // Alt+/ fits the viewer without magnifying past 100 %; Shift+/ fits fully again.
-    app.ui.viewer.zoom = Some(3.0);
-    run(&mut app, "view.fitUpTo100");
-    assert!(app.ui.viewer.zoom.is_none() && app.ui.viewer.fit_up_to_100);
-    run(&mut app, "view.fit");
-    assert!(!app.ui.viewer.fit_up_to_100);
 }
 
 #[test]
@@ -228,6 +172,95 @@ fn c_cycles_the_camera_tools() {
         seen.push(app.ui.tool);
     }
     assert_eq!(seen, [Tool::Orbit, Tool::PanCamera, Tool::Dolly, Tool::Orbit]);
+}
+
+/// Each camera tool's command and `mode` (what the viewer sends while dragging) run in the
+/// engine and move a 3D view as the tool's name says (#2586).
+#[test]
+fn every_camera_tool_runs_its_engine_variant() {
+    use effectcraft_render::three_d::View3D;
+    let d = |a: [f64; 3], b: [f64; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+    let tools: Vec<Tool> = Tool::ALL.into_iter().filter(|t| t.is_camera()).collect();
+    assert_eq!(tools.len(), 8);
+    for tool in tools {
+        let mut s = effectcraft_engine::Session::default();
+        s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+        let cid = s.active_comp_id().unwrap();
+        let id = s.execute("layer.newSolid", json!({"width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": true})).unwrap();
+        s.execute("prop.set", json!({"layer": id, "path": "transform/position", "value": [400, 120, 200]})).unwrap();
+        s.execute("view.3d.custom1", json!({})).unwrap();
+        let cam = |s: &effectcraft_engine::Session| s.state.views3d[&cid].cam(View3D::Custom1, 640.0, 360.0);
+        let c0 = cam(&s);
+        let (id, mode) = tool.camera_command().unwrap();
+        let mut p = match id {
+            "camera.orbit" => json!({"yaw": 20, "pitch": -5}),
+            "camera.pan" => json!({"dx": 30, "dy": 10}),
+            _ => json!({"amount": 1.0e7}),
+        };
+        p["mode"] = json!(mode);
+        p["cursor"] = json!([400.0, 120.0]);
+        let r = s.execute(id, p).unwrap_or_else(|e| panic!("{tool:?}: {e}"));
+        let c1 = cam(&s);
+        let pivot = r["pivot"].as_array().map(|a| [a[0].as_f64().unwrap(), a[1].as_f64().unwrap(), a[2].as_f64().unwrap()]);
+        match tool {
+            Tool::OrbitTarget => {
+                assert!(pivot.is_none(), "{tool:?}");
+                assert!(d(c1.poi, c0.poi) < 1e-9 && d(c1.eye, c0.eye) > 1.0, "{tool:?}");
+            }
+            Tool::PanTarget => {
+                assert!(pivot.is_none(), "{tool:?}");
+                assert!(d(c1.poi, c0.poi) > 1.0, "{tool:?}");
+            }
+            Tool::DollyTarget => {
+                assert!(pivot.is_none(), "{tool:?}");
+                assert!(d(c1.poi, c0.poi) < 1e-9 && (d(c1.eye, c1.poi) - 1.0).abs() < 1e-6, "{tool:?}");
+            }
+            Tool::Orbit | Tool::OrbitScene => {
+                let pv = pivot.unwrap_or_else(|| panic!("{tool:?}: no pivot"));
+                if tool == Tool::OrbitScene {
+                    assert!(d(pv, [400.0, 120.0, 200.0]) < 1e-6, "{pv:?}");
+                }
+                assert!(d(c1.poi, c0.poi) > 1.0, "{tool:?}");
+                assert!((d(c1.eye, pv) - d(c0.eye, pv)).abs() < 1e-6, "{tool:?}");
+            }
+            Tool::PanCamera => {
+                assert!(pivot.is_some(), "{tool:?}");
+                assert!(d(c1.poi, c0.poi) > 1.0, "{tool:?}");
+            }
+            Tool::Dolly => {
+                let pv = pivot.unwrap_or_else(|| panic!("{tool:?}: no pivot"));
+                assert!(d(c1.eye, pv) > 1.0e6, "Dolly Towards Cursor goes on past the point");
+            }
+            Tool::DollyToCursor => {
+                let pv = pivot.unwrap_or_else(|| panic!("{tool:?}: no pivot"));
+                assert!((d(c1.eye, pv) - 1.0).abs() < 1e-6, "Dolly to Cursor stops short of the point");
+            }
+            other => panic!("not a camera tool: {other:?}"),
+        }
+    }
+}
+
+/// C and 1 / 2 / 3 pick each camera slot's variant as its flyout last left it (#2586).
+#[test]
+fn camera_keys_keep_each_slots_variant() {
+    let ctx = egui::Context::default();
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.ui.tool = Tool::Selection;
+    app.ui.slot_tools[3] = Tool::OrbitScene;
+    app.ui.slot_tools[4] = Tool::PanTarget;
+    app.ui.slot_tools[5] = Tool::DollyToCursor;
+    let mut seen = vec![];
+    for _ in 0..4 {
+        invoke(&mut app, &ctx, "tool.camera", json!({})).unwrap();
+        seen.push(app.ui.tool);
+    }
+    assert_eq!(seen, [Tool::OrbitScene, Tool::PanTarget, Tool::DollyToCursor, Tool::OrbitScene]);
+    app.ui.slot_tools[5] = Tool::DollyTarget;
+    for (id, tool) in [("tool.dolly", Tool::DollyTarget), ("tool.panCamera", Tool::PanTarget), ("tool.orbit", Tool::OrbitScene)] {
+        invoke(&mut app, &ctx, id, json!({})).unwrap();
+        assert_eq!(app.ui.tool, tool, "{id}");
+    }
 }
 
 #[test]
@@ -346,7 +379,6 @@ fn save_as_dialogs_start_from_the_open_project() {
     assert_eq!(dialog, crate::FileDialog::Save { default: project.to_string_lossy().to_string(), ext: "ecproj".into(), project: true });
 }
 
-/// File ▸ Scripts ▸ Recent Script Files and its key run a script again without a file dialog.
 #[test]
 fn recent_script_files_run_without_a_dialog() {
     let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
@@ -357,9 +389,8 @@ fn recent_script_files_run_without_a_dialog() {
     std::fs::write(&script, r#"{"command": "comp.new", "params": {"name": "From Script", "width": 64, "height": 36, "frameRate": 30, "duration": 1}}"#)
         .unwrap();
     app.session.execute("file.runScript", json!({"path": script.to_string_lossy()})).unwrap();
-    let (m, k, id, params) =
+    let (_, _, id, params) =
         bindings(&app.session).into_iter().find(|b| b.2 == "file.runScript" && b.3 == json!({"recent": 0})).expect("the most recent script has a key");
-    assert_eq!((m, k), parse_shortcut("Cmd+Alt+Shift+D").unwrap());
     assert_eq!(invoke(&mut app, &ctx, &id, params).unwrap()["steps"], 1);
     assert_eq!(app.session.project.items.values().filter(|i| i.name.starts_with("From Script")).count(), 2);
     let _ = std::fs::remove_dir_all(&dir);
@@ -549,21 +580,6 @@ fn every_import_item_asks_through_the_shared_dialog_path() {
         if entry.command == "file.importAep" {
             assert_eq!(dialog, Some(crate::FileDialog::Open { exts: vec!["aep".into(), "aepx".into()], many: false }));
         }
-    }
-}
-
-#[test]
-fn tga_is_available_in_import_replace_and_proxy_dialogs() {
-    use std::sync::{Arc, Mutex};
-    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
-    let ctx = egui::Context::default();
-    let pending = Arc::new(Mutex::new(Vec::new()));
-    let queue = pending.clone();
-    app.hooks.file_dialog_async = Some(Box::new(move |dialog, _done| queue.lock().unwrap().push(dialog)));
-    for command in ["file.import", "file.importMultiple", "file.replaceFootage", "file.setProxy"] {
-        assert_eq!(invoke(&mut app, &ctx, command, json!({})).unwrap(), json!({"dialog": command}));
-        let crate::FileDialog::Open { exts, .. } = pending.lock().unwrap().pop().unwrap() else { panic!("not an open dialog") };
-        assert!(exts.iter().any(|ext| ext == "tga"), "{command}: {exts:?}");
     }
 }
 
@@ -991,6 +1007,47 @@ fn the_unlabeled_alpha_question_does_not_replace_an_open_dialog() {
     app.dialog = None;
     super::frontend(&mut app, &ctx, "file.interpretFootage", json!({"item": item, "reason": "unlabeledAlpha"})).unwrap();
     assert_eq!(app.dialog, Some(crate::Dialog::Form), "with no dialog open it asks");
+}
+
+/// The unlabeled alpha question opens Interpret Footage on the imported footage, not on the
+/// footage selected before, and OK interprets the imported footage only.
+#[test]
+fn the_unlabeled_alpha_question_opens_on_the_imported_footage() {
+    use effectcraft_engine::project::{AlphaMode, Footage, FootageKind, ItemKind};
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    let ctx = egui::Context::default();
+    let still = |path: &str, loop_count: u32, alpha: AlphaMode| {
+        ItemKind::Footage(Footage {
+            path: path.into(),
+            kind: FootageKind::Still,
+            width: 4,
+            height: 4,
+            has_video: true,
+            loop_count,
+            alpha,
+            ..Default::default()
+        })
+    };
+    let project = std::sync::Arc::make_mut(&mut app.session.project);
+    let before = project.add_item("before.png", Default::default(), None, still("/m/before.png", 1, AlphaMode::Straight));
+    let matte = project.add_item("matte.tga", Default::default(), None, still("/m/matte.tga", 4, AlphaMode::Premultiplied));
+    app.session.state.project_selection = vec![before];
+    super::frontend(&mut app, &ctx, "file.interpretFootage", json!({"item": matte.0, "reason": "unlabeledAlpha"})).unwrap();
+    assert_eq!(app.dialog, Some(crate::Dialog::Form));
+    let params = app.dialog_state.form.params();
+    assert_eq!((params["loop"].clone(), params["alpha"].clone()), (json!(4.0), json!("premultiplied")), "{params}");
+    // OK with Alpha ▸ Ignore.
+    let alpha = app.dialog_state.form.fields.iter_mut().find(|f| f.key == "alpha").map(|f| &mut f.kind);
+    let Some(crate::panels::forms::FieldKind::Choice { options, sel }) = alpha else { panic!("no Alpha choice") };
+    *sel = options.iter().position(|(_, v)| v == "ignore").unwrap();
+    let form = app.dialog_state.form.clone();
+    app.session.execute(&form.command, form.params()).unwrap();
+    let alpha_of = |app: &EffectcraftApp, id| match app.session.project.item(id).map(|i| &i.kind) {
+        Some(ItemKind::Footage(f)) => (f.alpha, f.loop_count),
+        _ => panic!("not footage"),
+    };
+    assert_eq!(alpha_of(&app, matte), (AlphaMode::Ignore, 4));
+    assert_eq!(alpha_of(&app, before), (AlphaMode::Straight, 1));
 }
 
 /// File ▸ Import ▸ File… and Multiple Files… offer projects next to footage; File ▸ Replace

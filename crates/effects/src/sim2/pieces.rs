@@ -1,13 +1,11 @@
 use super::shatter::{ShatterPlan, card_dance_plan, shatter_impl};
 use super::{Acc, Buf, EffectCtx, Image, Lighting, Proj, raster, unpremul};
+pub(super) use crate::card3d::inv3;
+use crate::card3d::mat_mul;
 
-// ------------------------------------------------------------------ 3D pieces
+// 3D pieces
 
 pub(crate) type M3 = [[f64; 3]; 3];
-
-fn mat_mul(a: &M3, b: &M3) -> M3 {
-    std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum()))
-}
 
 /// Rotation from Euler angles (radians), applied X then Y then Z.
 pub(super) fn rot_xyz(x: f64, y: f64, z: f64) -> M3 {
@@ -34,20 +32,6 @@ pub(crate) fn rot_axis(axis: [f64; 3], angle: f64) -> M3 {
         [t * x * y + s * z, t * y * y + c, t * y * z - s * x],
         [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
     ]
-}
-
-pub(super) fn inv3(m: &M3) -> Option<M3> {
-    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-    if det.abs() < 1e-12 {
-        return None;
-    }
-    let d = 1.0 / det;
-    Some([
-        [(m[1][1] * m[2][2] - m[1][2] * m[2][1]) * d, (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * d, (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * d],
-        [(m[1][2] * m[2][0] - m[1][0] * m[2][2]) * d, (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * d, (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * d],
-        [(m[1][0] * m[2][1] - m[1][1] * m[2][0]) * d, (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * d, (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * d],
-    ])
 }
 
 /// Perspective camera looking down +z at the layer plane z = 0, `d` pixels away, centred on

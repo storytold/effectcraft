@@ -1,5 +1,4 @@
-//! Timeline documents → compositions (File ▸ Import ▸ Adobe Premiere Pro Project / Timeline
-//! Interchange…).
+//! Timeline documents → compositions (File ▸ Import ▸ Timeline Interchange File…).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -477,7 +476,7 @@ impl Importer<'_> {
         if is_adjustment {
             l.switches.adjustment = true;
         }
-        // ---- timing
+        // timing
         let start = tick_in(ti.start);
         let dur = tick_in(ti.duration);
         // A zero, tiny (below 1e-9) or non-finite speed plays at 100 %. Otherwise the layer's
@@ -542,7 +541,7 @@ impl Importer<'_> {
         }
         l.in_point = l.in_point.max(Tick::ZERO);
         l.out_point = l.out_point.min(comp.duration).max(l.in_point + comp.frame_duration());
-        // ---- switches
+        // switches
         if audio_track {
             l.switches.video = false;
             l.switches.audio = ti.enabled && !track.muted;
