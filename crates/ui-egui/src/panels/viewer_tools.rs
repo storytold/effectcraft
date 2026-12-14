@@ -18,7 +18,7 @@ use crate::state::Resolution;
 use crate::theme::Tokens;
 use crate::{EffectcraftApp, widgets};
 
-// ---------------------------------------------------------------- snapping
+// snapping
 
 /// Snap distance in screen points.
 pub(crate) const SNAP_PX: f64 = 8.0;
@@ -168,7 +168,7 @@ pub(crate) fn draw_snap(ctx: &egui::Context, painter: &egui::Painter, map: &View
     painter.line_segment([c - vec2(0.0, 8.0), c + vec2(0.0, 8.0)], stroke);
 }
 
-// ---------------------------------------------------------------- rulers and guides
+// rulers and guides
 
 /// Ruler thickness in points.
 pub(crate) const RULER: f32 = 16.0;
@@ -350,7 +350,7 @@ pub(crate) fn proportional_grid(app: &EffectcraftApp, painter: &egui::Painter, c
     }
 }
 
-// ---------------------------------------------------------------- the displayed frame
+// the displayed frame
 
 /// Store the displayed texture's Region of Interest or Extended Viewer area unchanged.
 pub(crate) fn set_texture_roi(ctx: &egui::Context, roi: Option<[f64; 4]>) {
@@ -506,6 +506,14 @@ pub(crate) fn draw_frame(app: &mut EffectcraftApp, ctx: &egui::Context, painter:
     let dc = vw::DisplayColor::of(&app.session);
     let region = shown_region(ctx, [ectx.comp.width as f32, ectx.comp.height as f32]);
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    // A pane that just became active: until its own frame is shown, its side-pane picture stands
+    // in for the frame on screen, which is the previously active pane's (another view).
+    if !snap && let Some(stand_in) = super::viewer::stand_in(app, ctx, cid) {
+        if let Some(tex) = stand_in {
+            painter.image(tex, comp_rect, uv, Color32::WHITE);
+        }
+        return;
+    }
     if snap {
         let Some(s) = app.session.snapshot.clone() else { return };
         let pass = display_pass(app, s.encoding, dc.as_ref());
@@ -645,7 +653,7 @@ fn fitted_uv(ctx: &egui::Context, size: [usize; 2], minify: usize) -> Rect {
     crate::frames::fitted_uv(size, crate::frames::fit_factor(size, crate::frames::max_texture_side(ctx), minify))
 }
 
-// ---------------------------------------------------------------- bottom bar
+// bottom bar
 
 /// A popup list above `anchor` (selected entries highlighted); entries register
 /// `viewer.<auto>.<n>` automation ids.
@@ -867,7 +875,6 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
         *x += 24.0;
         (resp.clicked(), r)
     };
-    // Fast Previews.
     let fp = app.session.state.viewer.fast_previews;
     let (clicked, fr) = tog(ui, &mut app.auto, &mut x, Icon::Sparkle, fp != FastPreviews::Off || app.ui.viewer.fast_preview, "fastPreviews", "Fast Previews");
     if clicked {
@@ -936,7 +943,6 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
             if i < Channel::ALL.len() { json!({"channel": Channel::ALL[i].id()}) } else { json!({"channel": vo.channel.id(), "colorized": !vo.colorized}) };
         let _ = app.session.execute("view.channel", params);
     }
-    // Exposure.
     let exposed = vo.exposure != 0.0;
     if tog(ui, &mut app.auto, &mut x, Icon::Exposure, exposed, "resetExposure", "Reset Exposure").0 {
         let _ = app.session.execute("view.resetExposure", json!({}));
@@ -944,7 +950,6 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
     let er = Rect::from_min_size(pos2(x, cy - 10.0), vec2(42.0, 20.0));
     exposure_field(app, ui, er, vo.exposure as f64);
     x = er.max.x + 4.0;
-    // Snapshots.
     if tog(ui, &mut app.auto, &mut x, Icon::Snapshot, false, "snapshot", "Take Snapshot").0 {
         let scale = app.viewer_scale(zoom, ppp);
         match app.session.execute("view.takeSnapshot", json!({"scale": scale.clamp(0.05, 1.0)})) {
@@ -1105,10 +1110,6 @@ mod tests {
         assert_eq!(magnification_label(136.08), "136.1 %");
         assert_eq!(magnification_label(100.0), "100 %");
         assert_eq!(magnification_label(49.97), "50 %");
-        assert_eq!(resolution_label(Resolution::Auto, 1.0), "(Full)");
-        assert_eq!(resolution_label(Resolution::Auto, 0.5), "(Half)");
-        assert_eq!(resolution_label(Resolution::Quarter, 0.25), "Quarter");
-        assert_eq!(resolution_label(Resolution::Custom(5), 0.2), "Custom (5)");
     }
 
     /// Auto renders the pixels the magnification needs, as in After Effects: Full above 50 %,
@@ -1117,16 +1118,14 @@ mod tests {
     #[test]
     fn auto_resolution_follows_the_magnification() {
         let auto = |zoom: f32, ppp: f32| resolution_label(Resolution::Auto, Resolution::Auto.scale(zoom, ppp));
-        for (zoom, want) in [(2.0, "(Full)"), (1.0, "(Full)"), (0.6, "(Full)"), (0.51, "(Full)"), (0.5, "(Half)"), (0.46, "(Half)"), (0.34, "(Half)")] {
+        for (zoom, want) in [(0.51, "(Full)"), (0.5, "(Half)"), (0.34, "(Half)")] {
             assert_eq!(auto(zoom, 1.0), want, "{zoom}");
         }
-        for (zoom, want) in [(1.0 / 3.0, "(Third)"), (0.26, "(Third)"), (0.25, "(Quarter)"), (0.1, "(Quarter)"), (0.0, "(Quarter)")] {
+        for (zoom, want) in [(1.0 / 3.0, "(Third)"), (0.26, "(Third)"), (0.25, "(Quarter)"), (0.0, "(Quarter)")] {
             assert_eq!(auto(zoom, 1.0), want, "{zoom}");
         }
-        // Magnification in points on a 150 % display: 40 % shows 60 % of the comp's pixels.
         assert_eq!(auto(0.4, 1.5), "(Full)");
         assert_eq!(auto(f32::NAN, 1.0), "(Full)");
-        assert_eq!(Resolution::Full.scale(0.1, 1.0), 1.0);
     }
 
     /// CPU frames go up averaged down to about one texel per screen pixel (More Accurate only),

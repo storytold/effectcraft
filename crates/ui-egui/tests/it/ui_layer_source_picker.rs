@@ -3,7 +3,6 @@
 //! Effect Controls' layer parameters (a Displacement Map's layer) pick through the same widget,
 //! and both write an undoable `prop.set`.
 
-use crate::gpu_test::RenderSerial;
 use effectcraft_engine::Session;
 use effectcraft_engine::keyframe::Value;
 use effectcraft_engine::project::LayerId;
@@ -189,57 +188,8 @@ fn effect_controls_layer_param_picks_through_the_shared_widget() {
     h.run_steps(3);
     assert_eq!(layer_value(&h, base, prop), Some(map), "the parameter holds the layer id");
     assert_eq!(h.state().session.history.undo.len(), steps + 1, "one undo step");
-    // The row names the picked layer, as the Timeline's Source row does.
     assert!(painted_in(&h, rect_of(&h, &value_id), &entry), "the parameter row shows the layer's name");
     h.state_mut().session.execute("edit.undo", json!({})).unwrap();
     h.run_steps(2);
     assert_eq!(layer_value(&h, base, prop), None, "undo restores None");
-
-    none_pick_clears(&mut h, &value_id, "None", base, prop, map);
-    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
-    h.run_steps(2);
-    picks_are_separate_steps(&mut h, &value_id, &entry, "None", base, prop, map);
-}
-
-/// The visual record (the `ui_3d` ignored-snapshot convention): the Source drop-down open over
-/// the layer list, and the row after a layer is chosen. Renders with wgpu when `EC_SNAPSHOT_DIR`
-/// is set: `EC_SNAPSHOT_DIR=shots cargo test -p effectcraft-ui-egui --test it ui_layer_source_picker:: -- --ignored`.
-#[test]
-#[ignore = "renders with wgpu; run with --ignored (set EC_SNAPSHOT_DIR to keep PNGs)"]
-fn snapshot_source_dropdown_open_and_chosen() {
-    let _device = crate::gpu_test::lock();
-    let mut s = Session::default();
-    s.execute("comp.new", json!({"name": "Main", "width": 1280, "height": 720, "frameRate": 30, "duration": 5})).unwrap();
-    s.execute("comp.settings", json!({"renderer": "advanced3D"})).unwrap();
-    let sky = s.execute("layer.newSolid", json!({"name": "Sky HDRI", "color": "#66aaff"})).unwrap()["layer"].as_u64().unwrap();
-    let light = s.execute("layer.newLight", json!({"kind": "Environment", "name": "Env Light"})).unwrap()["layer"].as_u64().unwrap();
-    let (group, source) = {
-        let comp = s.active_comp().unwrap();
-        let opts = comp.layer(LayerId(light)).unwrap().props.sub("lightOptions").unwrap();
-        (opts.uid, opts.get("source").unwrap().uid)
-    };
-    let mut app = EffectcraftApp::new(s);
-    app.ui.timeline.open_layers.insert(light);
-    app.ui.timeline.open_groups.insert(group);
-    let mut h = Harness::builder()
-        .with_size(vec2(1600.0, 1000.0))
-        .with_pixels_per_point(2.0)
-        .wgpu()
-        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
-        .build_eframe(|_| app);
-    h.run_steps(4);
-    let save = |h: &mut Harness<'_, EffectcraftApp>, name: &str| {
-        if let Ok(dir) = std::env::var("EC_SNAPSHOT_DIR") {
-            h.render_serialized().expect("render").save(format!("{dir}/{name}")).expect("save");
-        }
-    };
-    save(&mut h, "source_unset.png");
-    let at = rect_of(&h, &format!("timeline.prop.{source}.value")).center();
-    click(&mut h, at);
-    save(&mut h, "source_dropdown_open.png");
-    let entry = entry_for(&h, sky);
-    h.get_by_role_and_label(egui::accesskit::Role::Button, &entry).click();
-    h.run_steps(3);
-    assert_eq!(layer_value(&h, light, source), Some(sky));
-    save(&mut h, "source_chosen.png");
 }

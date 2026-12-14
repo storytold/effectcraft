@@ -279,6 +279,17 @@ pub(crate) fn frame_to_image_scaled<'a>(f: impl Into<FrameView<'a>>, w: u32, h: 
     Some(if (half.width, half.height) == (w, h) { half } else { effectcraft_raster::resample(&half, w, h) })
 }
 
+/// [`frame_to_image_scaled`] of an 8-bit frame as its 8-bit levels ([`quantize_px_u8`] of each
+/// pixel, #4782). `None` for deeper frames and those it doesn't scale.
+pub(crate) fn frame_to_rgba8_scaled<'a>(f: impl Into<FrameView<'a>>, w: u32, h: u32) -> Option<Frame8> {
+    let f = f.into();
+    if !matches!(f.data, PixelsRef::Yuv8 { .. }) {
+        return None;
+    }
+    let img = frame_to_image_scaled(f, w, h)?;
+    Some(Frame8 { width: img.width, height: img.height, rgba: img.data.par_iter().flat_map_iter(|p| quantize_px_u8(*p)).collect() })
+}
+
 /// An opaque 4:2:0 frame of even size `w` × `h` converted at half that size (see
 /// [`frame_to_image_scaled`]); `None` when the planes are too short.
 fn half_420<T: Sample>(w: usize, h: usize, [luma, cb, cr]: [&[T]; 3], k: &Yuv) -> Option<Image> {
@@ -677,48 +688,5 @@ mod tests {
         }
         let wide = frame(PixelData::RgbaF32(Arc::new(vec![0.5; w * h * 4])));
         assert!(frame_to_rgba8(&wide, AlphaOp::new(AlphaMode::Straight, [0.0; 3])).is_none());
-    }
-
-    /// `cargo test -p effectcraft-media --lib bench -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn bench_convert_1080p() {
-        let (w, h) = (1920usize, 1080usize);
-        let f = VideoFrame {
-            width: w as u32,
-            height: h as u32,
-            data: PixelData::Yuv8 {
-                planes: [Arc::new((0..w * h).map(|i| (i % 251) as u8).collect()), Arc::new(vec![100; w * h / 4]), Arc::new(vec![150; w * h / 4])],
-                chroma: Chroma::C420,
-                alpha: None,
-            },
-            color: ColorInfo::REC709,
-            par: (1, 1),
-            pts: Tick::ZERO,
-        };
-        let op = AlphaOp::new(AlphaMode::Straight, [0.0; 3]);
-        for _ in 0..3 {
-            let t = std::time::Instant::now();
-            for _ in 0..20 {
-                std::hint::black_box(Image::new(1920, 1080));
-            }
-            eprintln!("alloc {:?}", t.elapsed() / 20);
-            let t = std::time::Instant::now();
-            for _ in 0..20 {
-                std::hint::black_box(frame_to_image(&f, op));
-            }
-            eprintln!("convert {:?}", t.elapsed() / 20);
-            let mut keep = Vec::new();
-            let t = std::time::Instant::now();
-            for _ in 0..20 {
-                keep.push(frame_to_image(&f, op));
-            }
-            eprintln!("convert into fresh memory {:?}", t.elapsed() / 20);
-            let t = std::time::Instant::now();
-            for _ in 0..20 {
-                std::hint::black_box(frame_to_image_scaled(&f, 640, 360));
-            }
-            eprintln!("convert at a third {:?}", t.elapsed() / 20);
-        }
     }
 }

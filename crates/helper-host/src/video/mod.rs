@@ -31,6 +31,8 @@ pub fn find_video_helper() -> Option<PathBuf> {
     find_video_helper_in(exe.parent()?)
 }
 
+/// [`find_video_helper`] for a given executable folder; `exe_dir` must be the running executable's
+/// folder (tests pass a temporary one).
 pub fn find_video_helper_in(exe_dir: &Path) -> Option<PathBuf> {
     let name = program_file_name();
     let mut dirs = vec![exe_dir.join("helpers")];

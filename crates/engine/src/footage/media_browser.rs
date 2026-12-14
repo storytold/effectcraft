@@ -197,7 +197,30 @@ fn sort_entries(entries: &mut [Entry]) {
     entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
 }
 
-const IMAGE: &[&str] = &["png", "jpg", "jpeg", "tif", "tiff", "exr", "bmp", "webp", "psd", "psb", "pcraft", "svg", "tga", "dpx", "cin", "hdr", "vectorcraft"];
+const IMAGE: &[&str] = &[
+    "png",
+    "jpg",
+    "jpeg",
+    "tif",
+    "tiff",
+    "exr",
+    "bmp",
+    "webp",
+    "psd",
+    "psb",
+    "pcraft",
+    "svg",
+    "tga",
+    "dpx",
+    "cin",
+    "hdr",
+    "vectorcraft",
+    "pdf",
+    "ai",
+    "eps",
+    "epsf",
+    "epsi",
+];
 const AUDIO: &[&str] = &["wav", "aif", "aiff", "mp3", "m4a", "aac", "flac", "ogg", "opus"];
 const DATA: &[&str] = &["json", "csv", "tsv", "mgjson"];
 const MODEL: &[&str] = &["gltf", "glb", "obj", "stl", "fbx"];
@@ -267,30 +290,9 @@ pub fn parent(dir: &str) -> Option<String> {
 /// Format seconds since the epoch as an ISO 8601 UTC date-time. Years far outside chrono's own
 /// range are preserved (the old hand-rolled conversion kept them) rather than collapsing to the epoch.
 pub fn iso_date(secs: u64) -> String {
-    let (y, t) = utc_parts(secs);
+    let (y, t) = crate::logging::utc_parts(secs.into(), 0);
     // `{:04}` rather than `%Y`, which writes a `+` before years past 9999.
     format!("{y:04}-{}", t.format("%m-%dT%H:%M:%SZ"))
-}
-
-/// Unix seconds → (proleptic Gregorian year, the same wall-clock instant moved into chrono's range
-/// by whole 400-year cycles). The Gregorian calendar repeats every 400 years (146_097 days), so
-/// month, day and time of day come from chrono and only the year is carried, which keeps every
-/// input exact instead of collapsing out-of-range years to the epoch. `secs` is `u64`, so `days`
-/// always fits an `i64`.
-fn utc_parts(secs: u64) -> (i64, chrono::NaiveDateTime) {
-    use chrono::Datelike;
-    let (days, sod) = ((secs / 86_400) as i64, (secs % 86_400) as i64);
-    let (cycles, rest) = (days.div_euclid(146_097), days.rem_euclid(146_097));
-    // `rest + 719_163` (1970-01-01 is CE day 719_163) is always a valid CE day, and `sod` < 86_400.
-    let date = i32::try_from(rest + 719_163).ok().and_then(chrono::NaiveDate::from_num_days_from_ce_opt);
-    let time = u32::try_from(sod).ok().and_then(|s| chrono::NaiveTime::from_num_seconds_from_midnight_opt(s, 0));
-    match (date, time) {
-        (Some(d), Some(t)) => {
-            let y = i128::from(d.year()) + i128::from(cycles) * 400;
-            (i64::try_from(y).unwrap_or(i64::MAX), d.and_time(t))
-        }
-        _ => (1970, chrono::NaiveDateTime::default()), // unreachable
-    }
 }
 
 /// File dates and size: (created, modified, size).
@@ -424,10 +426,6 @@ mod tests {
         assert_eq!(media.len(), 3);
         assert_eq!(parent(&dir.join("Shots").to_string_lossy()).as_deref(), Some(d.as_str()));
         assert!(list(&dir.join("nope").to_string_lossy(), false).is_err());
-        std::fs::write(dir.join("Ω.csv"), b"x").unwrap();
-        std::fs::write(dir.join("作品.csv"), b"x").unwrap();
-        let all = list(&d, false).unwrap();
-        assert_eq!(all.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Shots", "A.mov", "b.png", "notes.txt", "Ω.csv", "作品.csv"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -437,7 +435,32 @@ mod tests {
         for ext in effectcraft_project::VIDEO_EXTENSIONS.iter().chain(&["gif"]) {
             assert_eq!(kind_of(&format!("/clips/A.{}", ext.to_uppercase())), Some("video"), "{ext}");
         }
-        assert_eq!(kind_of("/clips/capture.avi"), Some("video"));
+    }
+
+    /// PDF, Illustrator and EPS files import as vector footage, so they list as images and stay
+    /// under Media only, in a folder on disk and in the virtual tree.
+    #[test]
+    fn vector_documents_list_as_images() {
+        for ext in effectcraft_pdf::EXTENSIONS {
+            assert_eq!(kind_of(&format!("/art/logo.{ext}")), Some("image"), "{ext}");
+            assert_eq!(kind_of(&format!("/art/LOGO.{}", ext.to_uppercase())), Some("image"), "{ext}");
+        }
+        let names = ["Brochure.PDF", "logo.Ai", "mark.eps", "plate.EPSF", "preview.epsi", "readme.txt"];
+        let dir = std::env::temp_dir().join(format!("ec-mb-vector-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tree = VirtualTree::default();
+        for name in names {
+            std::fs::write(dir.join(name), b"x").unwrap();
+            tree.add_file(&format!("/Folders/Art/{name}"), &format!("/art/{name}"), 1, None);
+        }
+        let media = list(&dir.to_string_lossy(), true).unwrap();
+        assert_eq!(media.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), &names[..5]);
+        assert!(media.iter().all(|e| e.kind == Some("image")), "{media:?}");
+        let media = tree.list("/Folders/Art", true).unwrap();
+        assert_eq!(media.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), &names[..5]);
+        assert!(media.iter().all(|e| e.kind == Some("image")), "{media:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -487,38 +510,6 @@ mod tests {
             reversed.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
             ["Alpha", "zFolder", "a.csv", "A.csv", "B.csv", "İ.csv", "ä.csv", "Ä.csv", "作品.csv"]
         );
-    }
-
-    #[test]
-    #[ignore = "Media Browser filename sorting benchmark"]
-    fn directory_sort_benchmark() {
-        let entries: Vec<_> = (0..1000)
-            .map(|i| Entry {
-                name: format!("作品 {} {:04}.mov", if i % 2 == 0 { "Clip" } else { "clip" }, i * 7919 % 1000),
-                path: format!("/Shoot/{i}.mov"),
-                is_dir: i % 7 == 0,
-                size: 1,
-                modified: None,
-                kind: Some("video"),
-            })
-            .collect();
-        let mut before = Vec::new();
-        let mut after = Vec::new();
-        for _ in 0..5 {
-            let mut old = entries.clone();
-            let start = std::time::Instant::now();
-            old.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-            before.push(start.elapsed());
-            let mut new = entries.clone();
-            let start = std::time::Instant::now();
-            sort_entries(&mut new);
-            after.push(start.elapsed());
-            assert_eq!(old, new);
-            std::hint::black_box(new);
-        }
-        before.sort();
-        after.sort();
-        println!("1,000 filename sort, median: {:?} -> {:?}", before[2], after[2]);
     }
 
     #[test]

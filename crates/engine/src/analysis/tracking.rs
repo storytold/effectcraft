@@ -5,11 +5,11 @@
 //! The algorithms are in `effectcraft-track`; the property layout in
 //! `effectcraft_project::tracking`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use effectcraft_geom::{Mat3, vec2};
-use effectcraft_project::tracking::{LowConfidence, TrackChannel, TrackKind, TrackerOptions, TrackerSettings};
+use effectcraft_project::tracking::{TrackKind, TrackerSettings};
 use effectcraft_project::{Comp, ItemId, Keyframe, Layer, LayerId, Project, PropGroup, Uid, Value};
 use effectcraft_raster::Image;
 use effectcraft_render::{EvalCtx, ExprHost, FootageSource, LayerCache, Renderer};
@@ -17,6 +17,7 @@ use effectcraft_time::Tick;
 use effectcraft_track as trk;
 use serde::{Deserialize, Serialize};
 
+use crate::analysis::job::{Job, Progress, Shared};
 use crate::{Event, Session};
 
 /// Tracker panel ▸ Analyze buttons.
@@ -43,29 +44,6 @@ impl Direction {
     }
     pub fn forward(self) -> bool {
         matches!(self, Direction::Forward | Direction::FrameForward)
-    }
-}
-
-/// Track options for the algorithms.
-pub fn track_options(o: &TrackerOptions) -> trk::TrackOptions {
-    trk::TrackOptions {
-        channel: match o.channel {
-            TrackChannel::Rgb => trk::Channel::Rgb,
-            TrackChannel::Luminance => trk::Channel::Luminance,
-            TrackChannel::Saturation => trk::Channel::Saturation,
-        },
-        blur: o.blur,
-        enhance: o.enhance,
-        subpixel: o.subpixel,
-        adapt_every_frame: o.adapt_every_frame,
-        threshold: o.threshold,
-        action: match o.action {
-            LowConfidence::Continue => trk::ConfidenceAction::Continue,
-            LowConfidence::Stop => trk::ConfidenceAction::Stop,
-            LowConfidence::Extrapolate => trk::ConfidenceAction::Extrapolate,
-            LowConfidence::Adapt => trk::ConfidenceAction::Adapt,
-        },
-        track_shape: o.track_shape,
     }
 }
 
@@ -149,37 +127,29 @@ pub struct FrameResult {
     pub points: Vec<(Uid, trk::PointResult, [f64; 2])>,
 }
 
-#[derive(Default)]
-pub struct TrackShared {
-    pub cancel: AtomicBool,
-    pub state: Mutex<TrackProgress>,
-    pub frames: Mutex<Vec<FrameResult>>,
+impl Progress for TrackProgress {
+    fn finished(&self) -> bool {
+        self.finished
+    }
 }
+
+/// The analysed frames are the job's results.
+pub type TrackShared = Shared<TrackProgress, Mutex<Vec<FrameResult>>>;
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+#[cfg(test)]
+pub(crate) use crate::analysis::job::BETWEEN_READS;
+
 /// A running (or finished, not yet polled) analysis.
-pub struct TrackJob {
-    pub shared: Arc<TrackShared>,
-    thread: Option<std::thread::JoinHandle<()>>,
-    pub comp: ItemId,
-    pub layer: LayerId,
+pub type TrackJob = Job<TrackProgress, Mutex<Vec<FrameResult>>, TrackInfo>;
+
+/// The tracker a [`TrackJob`] analyses, and which way.
+pub struct TrackInfo {
     pub tracker: Uid,
     pub direction: Direction,
-}
-
-impl TrackJob {
-    pub fn is_finished(&self) -> bool {
-        lock(&self.shared.state).finished
-    }
-    pub fn progress(&self) -> TrackProgress {
-        lock(&self.shared.state).clone()
-    }
-    pub fn cancel(&self) {
-        self.shared.cancel.store(true, Ordering::Relaxed);
-    }
 }
 
 /// What the worker needs, detached from the session.
@@ -254,12 +224,12 @@ pub(crate) async fn run_work(w: Work, shared: &TrackShared) {
     }
     let Some(first) = frame_at(w.times[0]).await else { return fail("the layer has no pixels to track") };
     let specs: Vec<trk::PointSpec> = w.points.iter().map(|p| p.spec).collect();
-    let mut tracker = trk::Tracker::new(track_options(&w.settings.options), &specs, &trk::Frame { img: &first.0, offset: first.1 });
+    let mut tracker = trk::Tracker::new(w.settings.options.clone(), &specs, &trk::Frame { img: &first.0, offset: first.1 });
     let ref_c: Vec<[f64; 2]> = specs.iter().map(|s| s.center).collect();
     let ref_a: Vec<[f64; 2]> = w.points.iter().map(|p| [p.spec.center[0] + p.attach_offset[0], p.spec.center[1] + p.attach_offset[1]]).collect();
     let rot_scale = w.settings.rotation || w.settings.scale;
     // The start frame keeps its regions and gets keys too.
-    lock(&shared.frames).push(FrameResult {
+    lock(&shared.out).push(FrameResult {
         comp_time: w.times[0],
         layer_time: layer.layer_time(w.times[0]),
         points: w
@@ -293,7 +263,7 @@ pub(crate) async fn run_work(w: Work, shared: &TrackShared) {
         }
         let centers: Vec<[f64; 2]> = res.iter().map(|p| p.center).collect();
         let attach = attach_points(w.settings.kind, rot_scale, &ref_c, &ref_a, &centers);
-        lock(&shared.frames).push(FrameResult {
+        lock(&shared.out).push(FrameResult {
             comp_time: w.times[k],
             layer_time: layer.layer_time(w.times[k]),
             points: w.points.iter().zip(res).zip(attach).map(|((p, r), a)| (p.uid, r, a)).collect(),
@@ -367,27 +337,10 @@ impl Session {
             let Work { comp, layer, settings, points, times, .. } = work;
             return self.offload_analysis(crate::offload::WorkerJob::Track { comp, layer, tracker, direction, settings, points, times });
         }
-        let wait = wait || cfg!(target_arch = "wasm32");
         let levels = self.prefs.general.undo_levels as usize;
         self.history.record("Analyze Track", self.project.clone(), levels);
-        let shared = Arc::new(TrackShared::default());
-        let (comp, layer) = (work.comp, work.layer);
-        let thread = if wait {
-            crate::offload::run_or_queue({
-                let sh = shared.clone();
-                async move { run_work(work, &sh).await }
-            });
-            None
-        } else {
-            let sh = shared.clone();
-            Some(
-                std::thread::Builder::new()
-                    .name("track-analyze".into())
-                    .spawn(move || effectcraft_render::passes::block_on(run_work(work, &sh)))
-                    .map_err(|e| e.to_string())?,
-            )
-        };
-        self.track_job = Some(TrackJob { shared, thread, comp, layer, tracker, direction });
+        let job = TrackJob::new(work.comp, work.layer, TrackInfo { tracker, direction });
+        self.track_job = Some(job.start("track-analyze", wait, |sh| async move { run_work(work, &sh).await })?);
         self.poll_track();
         Ok(())
     }
@@ -396,8 +349,7 @@ impl Session {
     /// job once it finished. Frontends call this every frame while tracking.
     pub fn poll_track(&mut self) -> bool {
         let Some(job) = &self.track_job else { return false };
-        let frames = std::mem::take(&mut *lock(&job.shared.frames));
-        let finished = job.is_finished();
+        let (frames, finished) = job.take_new();
         let changed = !frames.is_empty();
         if changed {
             write_frames(Arc::make_mut(&mut self.project), job, &frames);
@@ -408,11 +360,7 @@ impl Session {
             }
             self.bump();
         }
-        if finished && let Some(mut job) = self.track_job.take() {
-            if let Some(t) = job.thread.take() {
-                let _ = t.join();
-            }
-            let st = job.progress();
+        if finished && let Some((_, st)) = Job::finish(&mut self.track_job) {
             let msg = match (&st.error, st.cancelled, st.low_confidence_stop) {
                 (Some(e), _, _) => format!("Tracking stopped: {e}"),
                 (None, true, _) => format!("Tracking stopped after {} frame(s)", st.done),
@@ -424,8 +372,6 @@ impl Session {
         changed || finished
     }
 }
-
-// ---------------------------------------------------------------- apply
 
 /// Apply Dimensions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -607,6 +553,46 @@ pub fn apply(p: &mut Project, cid: ItemId, src: LayerId, tracker: Uid, dims: Dim
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The worker adds its last frame and finishes between a poll's two reads: that frame still
+    /// gets keyed before the job is dropped.
+    #[test]
+    fn a_frame_added_as_the_job_finishes_is_keyed() {
+        use crate::tests::track::{H, W, frame_time, setup};
+        let (mut s, clip, _) = setup(|_| Image::new(W, H));
+        s.execute("track.motion", serde_json::json!({})).unwrap();
+        let comp = s.active_comp_id().unwrap();
+        let (tracker, point) = {
+            let (g, _) = s.active_comp().unwrap().layer(clip).unwrap().trackers().next().unwrap();
+            (g.uid, g.track_points().next().unwrap().uid)
+        };
+        let frame = move |f: u32| FrameResult {
+            comp_time: frame_time(f),
+            layer_time: frame_time(f),
+            points: vec![(
+                point,
+                trk::PointResult { center: [f as f64, 0.0], confidence: 100.0, rotation: 0.0, scale: 1.0, status: trk::Status::Tracked },
+                [f as f64, 0.0],
+            )],
+        };
+        let job = TrackJob::new(comp, clip, TrackInfo { tracker, direction: Direction::Forward });
+        let shared = job.shared.clone();
+        lock(&shared.out).push(frame(0));
+        s.track_job = Some(job);
+        assert!(s.poll_track());
+        assert!(s.track_job.is_some());
+        BETWEEN_READS.set(Some(Box::new(move || {
+            lock(&shared.out).push(frame(1));
+            lock(&shared.state).finished = true;
+        })));
+        for _ in 0..2 {
+            s.poll_track();
+        }
+        assert!(s.track_job.is_none());
+        let l = s.active_comp().unwrap().layer(clip).unwrap();
+        let keys = l.trackers().next().unwrap().0.track_points().next().unwrap().get("featureCenter").unwrap().keys.len();
+        assert_eq!(keys, 2, "the frame added as the job finished was dropped");
+    }
 
     #[test]
     fn attach_points_follow_the_track() {

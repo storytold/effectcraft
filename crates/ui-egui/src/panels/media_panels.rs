@@ -22,7 +22,7 @@ use super::panel_kit as kit;
 use crate::theme::Tokens;
 use crate::{EffectcraftApp, widgets};
 
-// ---------------------------------------------------------------- Media Browser
+// Media Browser
 
 type Thumb = Option<(egui::TextureHandle, [u32; 2])>;
 type Listing = (f64, Arc<Result<Vec<mb::Entry>, String>>);
@@ -258,7 +258,7 @@ pub fn media_browser(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
 }
 
-// ---------------------------------------------------------------- Metadata
+// Metadata
 
 fn rows_of(v: &Value) -> Vec<(String, String)> {
     let Some(o) = v.as_object() else { return vec![] };
@@ -341,8 +341,6 @@ pub fn metadata(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         y += 18.0;
     }
 }
-
-// ---------------------------------------------------------------- Progress
 
 pub fn progress(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
@@ -431,53 +429,4 @@ pub fn import_card(app: &mut EffectcraftApp, ui: &mut egui::Ui, full: Rect) -> f
         bottom = r.min.y - 8.0;
     }
     full.max.y - 16.0 - bottom
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "Media Browser warm listing cache benchmark"]
-    fn listing_cache_benchmark() {
-        let ctx = egui::Context::default();
-        let entries: Vec<_> = (0..1000)
-            .map(|i| mb::Entry {
-                name: format!("Clip {i:04}.mov"),
-                path: format!("/Shoot/作品 Clip {i:04}.mov"),
-                is_dir: false,
-                size: 1,
-                modified: None,
-                kind: Some("video"),
-            })
-            .collect();
-        let old_id = egui::Id::unique("old-list");
-        let new_id = egui::Id::unique("new-list");
-        ctx.data_mut(|d| {
-            d.insert_temp(old_id, (0.0, Ok::<_, String>(entries.clone())));
-            d.insert_temp(new_id, (0.0, Arc::new(Ok::<_, String>(entries))));
-        });
-        let (_, original) = ctx.data(|d| d.get_temp::<Listing>(new_id)).unwrap();
-        assert_eq!(original.as_ref().as_ref().unwrap()[0].name, "Clip 0000.mov");
-        let mut before = Vec::new();
-        let mut after = Vec::new();
-        for _ in 0..5 {
-            let start = std::time::Instant::now();
-            for _ in 0..1000 {
-                let _ = std::hint::black_box(ctx.data(|d| d.get_temp::<(f64, Result<Vec<mb::Entry>, String>)>(old_id)).unwrap());
-            }
-            before.push(start.elapsed());
-            let start = std::time::Instant::now();
-            for _ in 0..1000 {
-                std::hint::black_box(ctx.data(|d| d.get_temp::<Listing>(new_id)).unwrap());
-            }
-            after.push(start.elapsed());
-        }
-        let (_, cached) = ctx.data(|d| d.get_temp::<Listing>(new_id)).unwrap();
-        assert!(Arc::ptr_eq(&original, &cached));
-        assert_eq!(cached.as_ref().as_ref().unwrap().last().unwrap().name, "Clip 0999.mov");
-        before.sort();
-        after.sort();
-        println!("1,000 Media Browser entries, median per warm cache lookup: {:?} -> {:?}", before[2] / 1000, after[2] / 1000);
-    }
 }

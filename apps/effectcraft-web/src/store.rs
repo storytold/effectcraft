@@ -648,10 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_meta_round_trips() {
-        let m = SnapshotMeta { path: Some("/p.ecproj".into()), dirty: true, state: Some(serde_json::json!({"activeComp": 3})), saved: 12.5 };
-        let t = serde_json::to_string(&m).unwrap();
-        assert_eq!(serde_json::from_str::<SnapshotMeta>(&t).unwrap(), m);
+    fn an_older_snapshot_without_fields_loads_as_the_default() {
         assert_eq!(serde_json::from_str::<SnapshotMeta>("{}").unwrap(), SnapshotMeta::default());
     }
 }

@@ -34,7 +34,7 @@ fn get_at(l: &Layer, path: &str, t: Tick) -> Option<KV> {
     l.props.prop(path).map(|pr| pr.value_at(l.layer_time(t)))
 }
 
-// ---------------------------------------------------------------- cameras
+// cameras
 
 /// Parse a camera type: `oneNode`/`twoNode` (or "One-Node Camera"…). Some(true) = two-node.
 fn two_node_p(p: &Value) -> Option<bool> {
@@ -168,7 +168,53 @@ fn camera_settings(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- lights
+fn has_selected_camera(s: &Session) -> std::result::Result<(), String> {
+    let (cid, lid) = target(s, &Value::Null, "layer.resetCameraPose", true).map_err(|error| error.to_string())?;
+    if s.project.comp(cid).and_then(|comp| comp.layer(lid)).is_some_and(|layer| !layer.switches.locked) {
+        Ok(())
+    } else {
+        Err("unlock the selected camera".into())
+    }
+}
+
+fn reset_camera_pose(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "layer.resetCameraPose";
+    let (cid, lid) = target(s, p, CMD, true)?;
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
+    if layer.switches.locked {
+        return Err(bad(CMD, "the layer is locked"));
+    }
+    let t = time_p(s, p, Some(comp));
+    let ctx = super::expr_tools::eval_ctx(s, cid, comp, t);
+    let inv = camera::parent_world(&ctx, layer).inverse().ok_or_else(|| bad(CMD, "the parent transform cannot be inverted"))?;
+    let zoom = camera::layer_camera(&ctx, layer).zoom;
+    let centre = vec3(f64::from(comp.width) * 0.5, f64::from(comp.height) * 0.5, 0.0);
+    let forward = vec3(0.0, 0.0, 1.0);
+    let down = vec3(0.0, 1.0, 0.0);
+    let eye = inv.apply(centre - forward * zoom);
+    let poi = inv.apply(centre);
+    let aim = camera::basis_rotation(inv.apply_vec(forward), inv.apply_vec(down));
+    // A two-node camera adds its POI basis before Orientation. Store only the correction.
+    let orient = if camera::is_two_node(layer) { camera::basis_rotation(poi - eye, down).transpose() * aim } else { aim };
+    let orient = orient.orientation_angles();
+    s.edit("Reset Camera Pose", None, |project, _| {
+        let layer = layer_mut(project, cid, lid)?;
+        let local_time = layer.layer_time(t);
+        if let Some(transform) = layer.transform_mut() {
+            super::layer::update_position(transform, local_time, |_| [eye.x, eye.y, eye.z]);
+        }
+        set_at(layer, "transform/poi", t, KV::Vec3([poi.x, poi.y, poi.z]));
+        set_at(layer, "transform/orientation", t, KV::Vec3([orient.x, orient.y, orient.z]));
+        for path in ["transform/rotationX", "transform/rotationY", "transform/rotation"] {
+            set_at(layer, path, t, KV::Scalar(0.0));
+        }
+        Ok(())
+    })?;
+    Ok(Value::Null)
+}
+
+// lights
 
 fn light_kind_p(p: &Value, k: &str) -> Option<LightKind> {
     let v = str_p(p, k)?;
@@ -305,7 +351,7 @@ fn light_settings(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- 3D views
+// 3D views
 
 fn views(s: &mut Session, cid: ItemId) -> &mut Views3D {
     s.state.views3d.entry(cid).or_default()
@@ -331,19 +377,56 @@ fn set_3d_view(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(switch_view(s, cid, v))
 }
 
-/// The view of one pane of the View Layout: pane 0 is the main view (the same as Switch 3D View),
-/// panes 1 to 3 are the extra views of a 2- or 4-view layout. UI state, not part of the project.
+/// The view of one pane of the View Layout, named by its layout `position` (0 top-left,
+/// 1 top-right, 2 bottom-left, 3 bottom-right) or, numbered as before, by `pane`: 0 is the
+/// active pane (the same as Switch 3D View), 1 to 3 are positions 0 to 2. The answer echoes a
+/// `pane` it was given. UI state, not part of the project.
 fn set_pane_view(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "view.setPaneView";
     let cid = comp_id(s, p)?;
-    let v = view_p(p, "view.setPaneView")?;
-    let pane = p.get("pane").and_then(Value::as_u64).filter(|n| *n <= 3).ok_or_else(|| bad("view.setPaneView", "pane: 0 (main view) to 3"))? as usize;
-    if pane == 0 {
-        switch_view(s, cid, v);
-    } else {
-        views(s, cid).set_pane(pane - 1, v);
-    }
+    let v = view_p(p, CMD)?;
+    let active = views(s, cid).active();
+    let given = |k: &str| p.get(k).filter(|v| !v.is_null());
+    let (pane, pos) = match (given("position"), given("pane")) {
+        (Some(_), Some(_)) => return Err(bad(CMD, "give `position` or `pane`, not both")),
+        (Some(x), None) => (None, x.as_u64().filter(|n| *n <= 3).ok_or_else(|| bad(CMD, "position: 0 to 3"))? as usize),
+        (None, Some(x)) => {
+            let pane = x.as_u64().filter(|n| *n <= 3).ok_or_else(|| bad(CMD, "pane: 0 (the active pane) to 3"))? as usize;
+            (Some(pane), pane.checked_sub(1).unwrap_or(active))
+        }
+        (None, None) => return Err(bad(CMD, "pane: 0 (the active pane) to 3, or position: 0 to 3")),
+    };
     let vs = views(s, cid);
-    Ok(json!({"pane": pane, "view": v.id(), "views": [vs.current.id(), vs.pane(0).id(), vs.pane(1).id(), vs.pane(2).id()]}))
+    if vs.view_at(pos) != v {
+        vs.set_view_at(pos, v);
+    }
+    let mut out = json!({
+        "position": pos,
+        "view": v.id(),
+        "views": [vs.current.id(), vs.view_at(0).id(), vs.view_at(1).id(), vs.view_at(2).id()],
+        "positions": (0..4).map(|i| vs.view_at(i).id()).collect::<Vec<_>>(),
+        "activePosition": vs.active(),
+    });
+    if let (Some(n), Some(o)) = (pane, out.as_object_mut()) {
+        o.insert("pane".into(), json!(n));
+    }
+    Ok(out)
+}
+
+/// Make a pane of the View Layout the active one (a press in it does this, as in After Effects):
+/// the commands that act on the current 3D view (View ▸ Switch 3D View, the camera tools…) then
+/// act on it. `position` must be one the layout shows.
+fn activate_pane(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "view.activatePane";
+    let cid = comp_id(s, p)?;
+    let pos = p.get("position").and_then(Value::as_u64).filter(|n| *n <= 3).ok_or_else(|| bad(CMD, "position: 0 to 3"))? as usize;
+    let n = s.state.view_layout.max(1);
+    let vs = views(s, cid);
+    if !vs.shown(n).contains(&pos) {
+        return Err(bad(CMD, format!("position {pos} is not shown in the {n}-view layout")));
+    }
+    vs.activate(pos);
+    Ok(json!({"position": pos, "view": vs.current.id()}))
 }
 
 macro_rules! view_cmd {
@@ -463,6 +546,9 @@ fn get_3d(s: &mut Session, p: &Value) -> Result<Value> {
         "view": vs.current.id(),
         "label": vs.current.label(),
         "locked": vs.is_locked(vs.current),
+
+        "activePosition": vs.active(),
+        "positions": (0..4).map(|i| vs.view_at(i).id()).collect::<Vec<_>>(),
         "views": View3D::ALL.iter().map(|v| v.id()).collect::<Vec<_>>(),
         "camera": {"eye": [cam.eye.x, cam.eye.y, cam.eye.z], "forward": [f.x, f.y, f.z], "zoom": cam.zoom, "ortho": cam.ortho},
         "activeCameraLayer": active,
@@ -470,7 +556,7 @@ fn get_3d(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
-// ---------------------------------------------------------------- camera tools
+// camera tools
 
 #[derive(Clone, Copy)]
 enum ToolOp {
@@ -740,7 +826,7 @@ fn auto_orient(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- look at / camera from view
+// look at / camera from view
 
 /// World-space points spanning the layers' content at comp time `t` (content-box corners
 /// through each layer's world matrix; cameras and lights contribute their position).
@@ -906,6 +992,15 @@ pub fn specs() -> Vec<CommandSpec> {
             camera_settings
         ),
         cmd!(
+            "layer.resetCameraPose",
+            "Reset Camera Pose at Current Time",
+            ["Layer", "Camera"],
+            None,
+            "{layer?, comp?, time?: seconds, frame?}: resets camera position, point of interest, orientation and rotation at the target time using the current lens",
+            has_selected_camera,
+            reset_camera_pose
+        ),
+        cmd!(
             "layer.lightSettings",
             "Light Settings...",
             [],
@@ -928,9 +1023,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set View of Pane",
             [],
             None,
-            "{pane: 0 (main) | 1 | 2 | 3, view: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3, comp?}",
+            "{pane?: 0 (the active pane) | 1 | 2 | 3 (= position pane - 1), position?: 0..3 (top-left, top-right, bottom-left, bottom-right; instead of pane), view: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3, comp?} → {position, view, views, positions, activePosition, pane (when given)}",
             has_comp,
             set_pane_view
+        ),
+        cmd!(
+            "view.activatePane",
+            "Activate Pane",
+            [],
+            None,
+            "{position: 0..3 (a pane the view layout shows: top-left, top-right, bottom-left, bottom-right), comp?} → {position, view}",
+            has_comp,
+            activate_pane
         ),
         cmd!("view.3d.activeCamera", "Active Camera", ["View", "Switch 3D View"], Some("F12"), "{comp?}", has_comp, view_active),
         cmd!("view.3d.default", "Default", ["View", "Switch 3D View"], None, "{comp?}", has_comp, view_default),
@@ -987,6 +1091,11 @@ pub fn specs() -> Vec<CommandSpec> {
             has_comp,
             dolly
         ),
-        query!("view.get3D", "3D View State", "{comp?} → current 3D view, view camera, active camera layer, lights", get_3d),
+        query!(
+            "view.get3D",
+            "3D View State",
+            "{comp?} → current 3D view (the active pane's), activePosition, view of each position, view camera, active camera layer, lights",
+            get_3d
+        ),
     ]
 }
