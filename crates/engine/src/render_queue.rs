@@ -10,6 +10,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use effectcraft_project::output_version::{self, VERSION_TOKEN};
 use effectcraft_project::render_queue::{
     OutputFormat, OutputModule, PostRenderAction, RenderQueueItem, RenderStatus, RenderTiming, TemplateVars, expand_template,
 };
@@ -335,6 +336,26 @@ pub(crate) fn default_output_base(home: Option<std::path::PathBuf>) -> Option<st
     Some(if movies.is_dir() { movies } else { home })
 }
 
+/// The most names of an output folder that are read to count versions.
+const MAX_LISTED: usize = 20_000;
+
+/// The most steps from the counted version number to a name no file has.
+const MAX_VERSION_STEPS: u32 = 10_000;
+
+/// The names in `folder`, at most [`MAX_LISTED`]: names only, nothing below the folder, no file
+/// is opened and no link is followed. Empty when the folder cannot be read (it does not exist
+/// yet, or this is the web build).
+fn folder_names(folder: &std::path::Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
+    entries.take(MAX_LISTED).filter_map(|entry| entry.ok()?.file_name().into_string().ok()).collect()
+}
+
+/// Whether nothing on disk has the name `path`: not a file, a folder or a link (also one that
+/// points nowhere, so the link is not looked through). The web build has no folder to look in.
+fn is_free(path: &std::path::Path) -> bool {
+    cfg!(target_arch = "wasm32") || std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// Bits per channel an output format writes for a project bit depth (named in the file when
 /// Settings ▸ Export ▸ Append Bit Depth to File Name is on).
 pub fn output_bits(format: OutputFormat, depth: effectcraft_project::BitDepth) -> u32 {
@@ -554,13 +575,87 @@ impl Session {
     /// extension exactly once ([`OutputFormat::with_extension`]), relative paths resolved against
     /// the project's folder (an unsaved project's against ~/Movies or home). `None` when the comp is gone or the
     /// output is empty ("Needs Output").
+    ///
+    /// With the Version Number token (`_r[versionNumber]`) this is the file the next render
+    /// writes ([`Session::versioned_output`]); a token that cannot be filled in is left as it is
+    /// (rendering the item then fails with the reason).
     pub fn resolve_output(&self, item: &RenderQueueItem) -> Option<String> {
-        let comp = self.project.comp(item.comp)?;
-        let name = self.project.item(item.comp).map(|i| i.name.clone()).unwrap_or_default();
         let tpl = item.output.output.trim();
         if tpl.is_empty() {
             return None;
         }
+        if tpl.contains(VERSION_TOKEN)
+            && let Ok(path) = self.versioned_output(item)
+        {
+            return Some(path);
+        }
+        // The format's extension exactly once, whatever the name or a save dialog added (#293).
+        let p = item.output.format.with_extension(&self.template_text(item, tpl)?);
+        self.in_output_folder(&p)
+    }
+
+    /// The file the next render of an item with the Version Number token writes: the token is
+    /// one more than the highest version of the name in the output folder
+    /// ([`output_version::next_number`]), then stepped up until no file has the name, so the
+    /// automatic number never lands on a file that is there. Fails with the reason when the
+    /// token cannot be used.
+    ///
+    /// The folder is read on every call (its names only: no file is opened and no link is
+    /// followed) and nothing is kept, so a render never starts from a stale number.
+    pub(crate) fn versioned_output(&self, item: &RenderQueueItem) -> Result<String, String> {
+        let place = || output_version::TOKEN_PLACE.to_string();
+        let tpl = item.output.output.trim();
+        let format = item.output.format;
+        if format.is_sequence() {
+            return Err(output_version::NO_SEQUENCES.into());
+        }
+        if let Some(problem) = output_version::token_problem(tpl) {
+            return Err(problem.into());
+        }
+        // The text around the token is expanded on its own, so a composition's name can neither
+        // bring a second token in nor move this one.
+        let (before, after) = tpl.split_once(VERSION_TOKEN).ok_or_else(place)?;
+        let before = self.template_text(item, before).ok_or("composition missing")?;
+        let after = self.template_text(item, after).ok_or("composition missing")?;
+        // The format's extension exactly once, as for every output; the name must still end
+        // where the token stands.
+        let whole = format.with_extension(&format!("{before}{after}"));
+        let extension = whole
+            .strip_prefix(before.as_str())
+            .and_then(|rest| rest.strip_prefix('.'))
+            .filter(|extension| !extension.is_empty() && !extension.contains(['.', '/', '\\']))
+            .ok_or_else(place)?;
+        // (folder)/(name)(separator)(letter)
+        let lettered = self.in_output_folder(&before).ok_or_else(place)?;
+        let lettered = std::path::Path::new(&lettered);
+        let folder = lettered.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+        let file = lettered.file_name().and_then(|name| name.to_str()).ok_or_else(place)?;
+        let mut end = file.char_indices().rev();
+        let (Some((_, letter)), Some((at, separator))) = (end.next(), end.next()) else { return Err(place()) };
+        let name = &file[..at];
+        if name.is_empty() {
+            return Err(place());
+        }
+        let names = folder_names(&folder);
+        let mut number = output_version::next_number(names.iter().map(String::as_str), name, extension);
+        for _ in 0..MAX_VERSION_STEPS {
+            let candidate = folder.join(format!("{}.{extension}", output_version::with_ending(name, separator, letter, number)));
+            // Anything under the name counts, also a link that points nowhere; a name that cannot
+            // be looked at is not taken as free.
+            if is_free(&candidate) {
+                return Ok(candidate.to_string_lossy().to_string());
+            }
+            let Some(next) = number.checked_add(1) else { break };
+            number = next;
+        }
+        Err(format!("no free version number for {name}.{extension}"))
+    }
+
+    /// `text` (a piece of an Output To template) with the item's tokens expanded. `None` when the
+    /// comp is gone.
+    fn template_text(&self, item: &RenderQueueItem, text: &str) -> Option<String> {
+        let comp = self.project.comp(item.comp)?;
+        let name = self.project.item(item.comp).map(|i| i.name.clone()).unwrap_or_default();
         let (w, h) = item.output.output_size(comp, &item.settings);
         let rate = item.settings.rate(comp);
         let n = item.settings.frame_count(comp) as i64;
@@ -568,11 +663,14 @@ impl Session {
         let pname = self.project_name();
         let vars =
             TemplateVars { comp_name: &name, project_name: &pname, width: w, height: h, frame_rate: rate.as_f64(), start_frame: f0, end_frame: f0 + n - 1 };
-        // The format's extension exactly once, whatever the name or a save dialog added (#293).
-        let p = item.output.format.with_extension(&expand_template(tpl, item.output.format, &vars));
-        let path = std::path::Path::new(&p);
+        Some(expand_template(text, item.output.format, &vars))
+    }
+
+    /// An expanded output path as it is when absolute, else in the folder relative outputs go to.
+    fn in_output_folder(&self, p: &str) -> Option<String> {
+        let path = std::path::Path::new(p);
         if path.is_absolute() {
-            return Some(p);
+            return Some(p.to_string());
         }
         // Settings ▸ Export ▸ Default Output Folder, else the project's folder.
         let folder = self.prefs.export.default_output_folder.trim();
@@ -662,14 +760,25 @@ impl Session {
         for om in it.output_modules() {
             let mut m = it.clone();
             m.output = om.clone();
-            match self.resolve_output(&m) {
+            // Version Number: the token is filled in here, once for this render, or the item
+            // fails with the reason before anything is written.
+            let automatic = om.output.contains(VERSION_TOKEN) && self.project.comp(it.comp).is_some();
+            let resolved = if automatic { Some(self.versioned_output(&m).map_err(RenderStatus::Failed)?) } else { self.resolve_output(&m) };
+            match resolved {
                 Some(p) if formats.is_none_or(|f| f.contains(&om.format)) => {
                     // Settings ▸ Export: Append Bit Depth to File Name, Segment Sequences /
                     // Movie Files.
                     let bits =
                         if om.format == OutputFormat::ExrSequence { om.exr_bit_depth.bits() } else { output_bits(om.format, self.project.settings.bit_depth) };
-                    let p = self.prefs.output_name(&p, bits);
-                    modules.extend(self.segments(&m, &p));
+                    let named = self.prefs.output_name(&p, bits);
+                    let outputs = self.segments(&m, &named);
+                    // Those settings change the name after the number was chosen: the file
+                    // written would not be the one that was checked, every render would take the
+                    // same number and write over the last one.
+                    if automatic && !matches!(outputs.as_slice(), [(_, only)] if *only == p) {
+                        return Err(RenderStatus::Failed(output_version::NOT_WITH_NAME_SETTINGS.into()));
+                    }
+                    modules.extend(outputs);
                 }
                 Some(_) => return Err(RenderStatus::Failed(format!("{} export is not available", om.format.label()))),
                 None if self.project.comp(it.comp).is_none() => return Err(RenderStatus::Failed("composition missing".into())),
@@ -712,6 +821,8 @@ impl Session {
         let exporter = self.exporter.clone().ok_or("export is not available in this build")?;
         let formats = exporter.formats();
         let (mut items, mut problems) = self.queued_outputs(&formats);
+        // Why an item cannot start at all, for the reply when nothing else renders.
+        let cannot_start = problems.iter().find_map(|(_, status)| if let RenderStatus::Failed(reason) = status { Some(reason.clone()) } else { None });
         let replacing = self.check_outputs(&items);
         let unreadable = if allow_missing { Vec::new() } else { self.unreadable_footage(&items, &replacing) };
         let refused: Vec<crate::output_guard::Refused> = replacing.iter().chain(&unreadable).cloned().collect();
@@ -741,7 +852,7 @@ impl Session {
         }
         if items.is_empty() {
             return Err(match refused.as_slice() {
-                [] => "nothing is queued: add a composition (Composition ▸ Add to Render Queue) and tick Render".into(),
+                [] => cannot_start.unwrap_or_else(|| "nothing is queued: add a composition (Composition ▸ Add to Render Queue) and tick Render".into()),
                 [only] => only.reason.clone(),
                 [first, ..] if unreadable.is_empty() => format!("{} items would replace files the project reads; first: {}", refused.len(), first.reason),
                 [first, ..] => format!("{} items were not rendered; first: {}", refused.len(), first.reason),

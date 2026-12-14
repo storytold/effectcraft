@@ -193,6 +193,9 @@ page!(Export {
     segment_movies: bool = false,
     segment_movie_mb: u32 = 1024,
     append_bits_to_name: bool = false,
+    /// Add Version Number to File Name: a new Render Queue item whose name the app picks ends
+    /// in `_r[versionNumber]`, so each render writes the next free version (`Comp 1_r2.mp4`).
+    version_number: bool = false,
 });
 
 page!(Audio {

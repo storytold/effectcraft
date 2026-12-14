@@ -290,6 +290,7 @@ pub fn pages() -> Vec<Page> {
                 s("export.segmentMovies", "Segment Movie Files", B, true),
                 s("export.segmentMovieMb", "Segment Size", Kind::Int(1, 1_000_000, "MB"), true),
                 s("export.appendBitsToName", "Append Bit Depth to File Name", B, true),
+                s("export.versionNumber", "Add Version Number to File Name", B, true),
             ],
         },
         Page {
