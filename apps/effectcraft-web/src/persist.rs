@@ -201,13 +201,9 @@ pub fn snapshot(s: &Session, now: f64, min_secs: f64) {
     }
     let c = config();
     if rev != s.revision {
-        if let Err(e) = c.write(SNAPSHOT, &s.project.to_json()) {
-            log::warn!("saving the session snapshot: {e}");
-        }
+        let _ = c.write(SNAPSHOT, &s.project.to_json());
     }
-    if let Err(e) = c.write(SNAPSHOT_META, &serde_json::to_string(&SnapshotMeta { saved: js_sys::Date::now(), ..meta }).unwrap_or_default()) {
-        log::warn!("saving the session metadata: {e}");
-    }
+    let _ = c.write(SNAPSHOT_META, &serde_json::to_string(&SnapshotMeta { saved: js_sys::Date::now(), ..meta }).unwrap_or_default());
     SNAP.with(|c| c.set((s.revision, now)));
     LAST_META.with(|m| *m.borrow_mut() = key);
 }
