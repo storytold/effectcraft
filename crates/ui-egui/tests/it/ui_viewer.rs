@@ -3811,6 +3811,22 @@ fn dragging_mask_points_of_two_layers_moves_them_alike_in_the_comp() {
     assert_eq!(h.state().session.history.undo.len(), undo + 1, "one undo step for the drag");
 }
 
+/// #4817: a selected point a layer's path no longer has (an animated path with fewer points at
+/// this time) does not keep that layer's other selected points from moving with the drag.
+#[test]
+fn a_missing_selected_point_does_not_hold_back_its_layers_other_points() {
+    let mut h = harness();
+    points_on_two_layers(&mut h);
+    let s = &mut h.state_mut().session;
+    let first = s.state.selected_vertices[0];
+    s.state.selected_vertices.insert(0, effectcraft_engine::VertexRef { index: 9, ..first });
+    let (from, to) = (screen(&h, [260.0, 120.0]), screen(&h, [283.0, 151.0]));
+    drag(&mut h, from, to);
+    let [plate, boxed] = first_point_steps(&h);
+    assert!(boxed[0] > 1.0 && boxed[1] > 1.0, "the dragged point moved: {boxed:?}");
+    assert!((plate[0] - 2.0 * boxed[0]).abs() < 1e-6 && (plate[1] - 2.0 * boxed[1]).abs() < 1e-6, "Plate {plate:?}, Box {boxed:?}");
+}
+
 /// #4817: the arrow keys too: one press moves the points of both layers the same distance in the
 /// comp, in one undo step.
 #[test]

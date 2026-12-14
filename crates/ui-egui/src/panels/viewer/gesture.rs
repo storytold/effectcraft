@@ -91,13 +91,15 @@ pub(super) enum Gesture {
         start: Pos2,
     },
     /// Dragging selected mask / shape path vertices: press point, the grabbed vertex (comp px,
-    /// it snaps), the comp-space move applied so far and comp → path space.
+    /// it snaps), the comp-space move applied so far and comp → path space; `others`, the
+    /// comp-space move applied so far to each other layer's selected points.
     Vertices {
         start: [f64; 2],
         src: [f64; 2],
         applied: [f64; 2],
         inv: Mat3,
         layer: LayerId,
+        others: Vec<(LayerId, [f64; 2])>,
     },
     /// Dragging a vertex's Bezier tangent (both sides symmetric unless Alt breaks them).
     Tangent {

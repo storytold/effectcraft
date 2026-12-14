@@ -145,7 +145,7 @@ fn nudge(app: &mut EffectcraftApp, ctx: &egui::Context, dir: &str) -> Result<Val
         // in the one undo step of this key press.
         let moves: Vec<_> = crate::panels::viewer::vertices_by_layer(&st.selected_vertices)
             .into_iter()
-            .filter_map(|(first, list)| Some((list, vertex_delta(app, first, [x * k, y * k])?)))
+            .filter_map(|(refs, list)| Some((list, refs.iter().find_map(|v| vertex_delta(app, *v, [x * k, y * k]))?)))
             .collect();
         let mut moved = Value::Null;
         app.session.history.merge_key = None;
@@ -158,7 +158,7 @@ fn nudge(app: &mut EffectcraftApp, ctx: &egui::Context, dir: &str) -> Result<Val
     run_engine(app, ctx, "layer.nudge", json!({"x": x * k, "y": y * k}))
 }
 
-/// Like a drag, every selected point of a layer takes the layer's first one's local-space delta.
+/// Like a drag, every selected point of a layer takes the local-space delta at one of them (`v`).
 fn vertex_delta(app: &EffectcraftApp, v: effectcraft_engine::VertexRef, d: [f64; 2]) -> Option<[f64; 2]> {
     use effectcraft_engine::geom::vec2;
     use effectcraft_engine::render::{EvalCtx, three_d};

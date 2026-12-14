@@ -1443,7 +1443,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     let _ = app.session.execute("mask.selectVertices", json!({"vertices": [me], "add": mods.shift}));
                 }
                 let src = h.l2c.apply(gv2(h.vertex[0], h.vertex[1]));
-                Some(Gesture::Vertices { start: map.to_comp(press), src: [src.x, src.y], applied: [0.0; 2], inv, layer: h.layer })
+                Some(Gesture::Vertices { start: map.to_comp(press), src: [src.x, src.y], applied: [0.0; 2], inv, layer: h.layer, others: vec![] })
             }),
             // Everything starts where the button went down: by the time the pointer has moved
             // far enough to count as a drag it may have left a small handle.
@@ -1755,7 +1755,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                     draw_shape_ghost(&painter, &map, app, &d, &t);
                 }
             }
-            Gesture::Vertices { start, src, applied, inv, layer } => {
+            Gesture::Vertices { start, src, applied, inv, layer, mut others } => {
                 // The grabbed vertex snaps (to other layers' vertices and features, guides, grid);
                 // Shift keeps it to one axis, as a layer move does (#1964), snapping too (#3229).
                 let raw = [cpt[0] - start[0], cpt[1] - start[1]];
@@ -1766,10 +1766,10 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 let total = [want[0] + c[0], want[1] + c[1]];
                 let origin = [src[0] + applied[0], src[1] + applied[1]];
                 let delta = [total[0] - applied[0], total[1] - applied[1]];
-                if let Some(d) = path_vertex_delta(&inv, origin, delta) {
-                    move_dragged_vertices(app, ectx, v.comp, (layer, d), delta, &merge);
-                    ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Vertices { start, src, applied: total, inv, layer }));
-                }
+                let d = path_vertex_delta(&inv, origin, delta);
+                move_dragged_vertices(app, ectx, v.comp, (layer, d), total, &mut others, &merge);
+                let applied = if d.is_some() { total } else { applied };
+                ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Vertices { start, src, applied, inv, layer, others }));
             }
             Gesture::Overlay(d) => match d {
                 ov::Drag::Guide { index, vertical } => {
