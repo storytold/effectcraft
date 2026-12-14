@@ -438,6 +438,26 @@ pub struct SnapshotMeta {
     pub saved: f64,
 }
 
+impl SnapshotMeta {
+    /// Read stored metadata. Unreadable text gives the default together with a diagnostic that
+    /// says where it broke but not what it holds (it holds the project's path and editor state,
+    /// which serde_json would quote in a type error).
+    pub fn parse(text: &str) -> (SnapshotMeta, Option<String>) {
+        match serde_json::from_str(text) {
+            Ok(m) => (m, None),
+            Err(e) => {
+                let kind = match e.classify() {
+                    serde_json::error::Category::Io => "read",
+                    serde_json::error::Category::Syntax => "syntax",
+                    serde_json::error::Category::Data => "data",
+                    serde_json::error::Category::Eof => "truncated",
+                };
+                (SnapshotMeta::default(), Some(format!("unreadable metadata ({kind} error at line {} column {})", e.line(), e.column())))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -212,10 +212,10 @@ pub fn snapshot(s: &Session, now: f64, min_secs: f64) {
 pub fn restore(s: &mut Session) -> bool {
     let c = config();
     let (Some(json), Some(meta)) = (c.read(SNAPSHOT), c.read(SNAPSHOT_META)) else { return false };
-    let meta: SnapshotMeta = serde_json::from_str(&meta).unwrap_or_else(|e| {
-        log::warn!("restoring the last session: unreadable metadata: {e}");
-        SnapshotMeta::default()
-    });
+    let (meta, problem) = SnapshotMeta::parse(&meta);
+    if let Some(problem) = problem {
+        log::warn!("restoring the last session: {problem}");
+    }
     let p = match Project::from_json(&json) {
         Ok(p) => p,
         Err(e) => {
