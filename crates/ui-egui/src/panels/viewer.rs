@@ -1218,6 +1218,28 @@ fn middle_pan(app: &mut EffectcraftApp, ui: &egui::Ui, resp: &egui::Response, v:
 /// One layer of a Move: its id, start Position and the Position's per-comp-axis weights.
 type MoveLayer = (LayerId, [f64; 3], [f64; 3], [f64; 3]);
 
+/// The Liquify effect a Selection-tool drag at `cpt` brushes (#4719): one selected in Effect
+/// Controls or the Timeline (the effect or one of its properties), enabled, on a selected, active
+/// layer under the point. Its own Tool, Brush Size and Brush Pressure apply.
+fn begin_liquify(app: &EffectcraftApp, ectx: &EvalCtx, cpt: [f64; 2]) -> Option<Gesture> {
+    let st = &app.session.state;
+    st.selected_props.iter().rev().filter(|(l, _)| st.selected_layers.contains(l)).find_map(|(lid, uid)| {
+        let layer = ectx.comp.layer(*lid).filter(|l| l.switches.effects)?;
+        let fx = layer.effects()?.groups().find(|g| {
+            g.enabled
+                && matches!(&g.kind, effectcraft_engine::project::GroupKind::Effect { effect } if effect == super::fx_editors::LIQUIFY)
+                && (g.uid == *uid || g.find(*uid).is_some())
+        })?;
+        if !layer_hit(ectx, *lid, cpt) {
+            return None;
+        }
+        // 2D shape effects run in comp space. For 3D, use the viewer's current camera.
+        let inv = if layer.is_3d() { fx2c(ectx, layer) } else { ectx.effect_to_comp(layer) }.inverse()?;
+        let p = inv.apply(gv2(cpt[0], cpt[1]));
+        Some(Gesture::Liquify { layer: *lid, effect: fx.uid, inv, points: vec![[p.x, p.y]] })
+    })
+}
+
 /// The merge key of the drag in progress: every step it writes folds into one undo step.
 fn drag_merge_key(ui: &egui::Ui) -> String {
     format!("viewer-drag-{}", ui.data(|d| d.get_temp::<u64>(egui::Id::unique("viewer-drag-n")).unwrap_or(0)))
@@ -1493,6 +1515,8 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                                 .collect(),
                         })
                     })
+                } else if let Some(stroke) = begin_liquify(app, ectx, cpt) {
+                    Some(stroke)
                 } else if let Some(l) = pick(app, ectx, cpt, mods.shift) {
                     let layers: Vec<MoveLayer> = app
                         .session
@@ -1644,6 +1668,17 @@ fn set_move_positions(app: &mut EffectcraftApp, layers: &[MoveLayer], d: [f64; 2
         let v = json!([p0[0] + ax[0] * d[0] + ay[0] * d[1], p0[1] + ax[1] * d[0] + ay[1] * d[1], p0[2] + ax[2] * d[0] + ay[2] * d[1]]);
         let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/position", "value": v, "merge": merge}));
     }
+}
+
+/// A Liquify drag step: the pointer's point (effect space) joins the stroke, drawn as it goes.
+fn liquify_step(painter: &egui::Painter, map: &ViewerMap, color: Color32, inv: &Mat3, points: &mut Vec<[f64; 2]>, cpt: [f64; 2]) {
+    let p = inv.apply(gv2(cpt[0], cpt[1]));
+    if points.last() != Some(&[p.x, p.y]) {
+        points.push([p.x, p.y]);
+    }
+    let fm = inv.inverse().unwrap_or(Mat3::IDENTITY);
+    let line: Vec<Pos2> = points.iter().map(|q| fm.apply(gv2(q[0], q[1]))).map(|c| map.to_screen([c.x, c.y])).collect();
+    painter.add(egui::Shape::line(line, Stroke::new(1.5, color)));
 }
 
 fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
@@ -1866,6 +1901,10 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 let _ = app.session.execute("track.setPoint", q);
             }
             Gesture::ObjectMatteBox { start } => super::object_matte_tool::draw_box(app, &painter, start, pos),
+            Gesture::Liquify { layer, effect, inv, mut points } => {
+                liquify_step(&painter, &map, t.accent, &inv, &mut points, cpt);
+                ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Liquify { layer, effect, inv, points }));
+            }
             Gesture::Marquee { start } | Gesture::PinMarquee { start } => {
                 let r = Rect::from_two_pos(start, pos);
                 painter.rect_filled(r, 0.0, t.accent.gamma_multiply(0.12));
@@ -1938,6 +1977,22 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                     super::puppet_tool::reveal_pin(app, layer, pin)
                 }
                 Gesture::ObjectMatteBox { start } => super::object_matte_tool::apply(app, ectx, &map, start, Some(pos), mods.shift),
+                // One stroke, one undo step; the effect's Tool, Brush Size and Pressure apply.
+                Gesture::Liquify { layer, effect, inv, mut points } => {
+                    let c = map.to_comp(pos);
+                    let p = inv.apply(gv2(c[0], c[1]));
+                    if points.last() != Some(&[p.x, p.y]) {
+                        points.push([p.x, p.y]);
+                    }
+                    if let Some(l) = comp.layer(layer) {
+                        let tool = l.props.find_group(effect).and_then(|g| g.get("tool")).map(|p| ectx.value(l, p).as_enum()).unwrap_or(0);
+                        let tool = effectcraft_engine::effects::distort4::LIQUIFY_TOOLS.get(tool as usize).copied().unwrap_or("warp");
+                        let q = json!({"layer": layer.0, "effect": effect, "tool": tool, "points": points});
+                        if let Err(e) = app.session.execute("liquify.stroke", q) {
+                            app.ui.status = e.to_string();
+                        }
+                    }
+                }
                 Gesture::Create { tool, start } => {
                     let end = map.to_comp(pos);
                     create_shape(app, tool, start, end, mods);

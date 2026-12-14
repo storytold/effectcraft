@@ -278,3 +278,75 @@ fn every_3d_view_finds_its_japanese_row() {
     }
     crate::i18n::ui::set_current("en");
 }
+
+/// #4719: with Liquify just added (so selected in Effect Controls), a Selection-tool drag in the
+/// Composition viewer paints a Warp stroke into the effect, in one undo step, instead of moving
+/// the layer. Once the effect is deselected, the same drag moves the layer again.
+#[test]
+fn liquify_drag_in_the_viewer_strokes_instead_of_moving_the_layer() {
+    let mut session = effectcraft_engine::Session::default();
+    session.execute("comp.new", json!({"width": 320, "height": 180, "duration": 2})).unwrap();
+    session.execute("layer.newShape", json!({"kind": "rect"})).unwrap();
+    let lid = session.active_comp().unwrap().layers[0].id;
+    session.execute("effect.apply", json!({"layers": [lid.0], "effect": "Liquify"})).unwrap();
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(vec2(1200.0, 800.0))
+        .with_context_setup(crate::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(session));
+    h.run_steps(4);
+    assert_eq!(h.state().ui.tool, Tool::Selection);
+    let position = |h: &egui_kittest::Harness<'_, EffectcraftApp>| {
+        let c = h.state().session.active_comp().unwrap();
+        c.layer(lid).unwrap().transform().unwrap().get("position").unwrap().value.clone()
+    };
+    let strokes = |h: &egui_kittest::Harness<'_, EffectcraftApp>| {
+        let c = h.state().session.active_comp().unwrap();
+        let fx = c.layer(lid).unwrap().effects().unwrap().groups().next().unwrap();
+        match &fx.get("distortionMesh").unwrap().value {
+            effectcraft_engine::keyframe::Value::Str(s) => effectcraft_engine::effects::distort4::parse_strokes(s),
+            _ => vec![],
+        }
+    };
+    let drag = |h: &mut egui_kittest::Harness<'_, EffectcraftApp>| {
+        let ctx = h.ctx.clone();
+        let a = super::comp_to_screen(&ctx, [120.0, 90.0]).unwrap();
+        let b = super::comp_to_screen(&ctx, [200.0, 90.0]).unwrap();
+        h.event(egui::Event::PointerMoved(a));
+        h.step();
+        h.event(egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        for i in 1..=8 {
+            h.event(egui::Event::PointerMoved(a + (b - a) * (i as f32 / 8.0)));
+            h.step();
+        }
+        h.event(egui::Event::PointerButton { pos: b, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.run_steps(2);
+    };
+    let before = position(&h);
+    let undo_depth = h.state().session.history.undo.len();
+    drag(&mut h);
+    assert_eq!(position(&h), before, "the Liquify drag must not move the layer");
+    let s = strokes(&h);
+    assert_eq!(s.len(), 1, "one Warp stroke");
+    assert_eq!(effectcraft_engine::effects::distort4::LIQUIFY_TOOLS[s[0].tool], "warp");
+    // The stroke runs left to right across the layer, in its effect space.
+    let (first, last) = (s[0].points.first().unwrap(), s[0].points.last().unwrap());
+    // A 2D shape receives effects after placement, in composition coordinates.
+    assert!((first[0] - 120.0).abs() < 1.0 && (last[0] - 200.0).abs() < 1.0, "{:?}", s[0].points);
+    assert!((first[1] - 90.0).abs() < 1.0 && (last[1] - 90.0).abs() < 1.0);
+    assert_eq!(h.state().session.history.undo.len(), undo_depth + 1, "one undo step");
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert!(strokes(&h).is_empty(), "undo removes the stroke");
+
+    h.state_mut().session.execute("prop.set", json!({"layer": lid.0, "path": "effects/#1/tool", "value": 5})).unwrap();
+    drag(&mut h);
+    assert_eq!(effectcraft_engine::effects::distort4::LIQUIFY_TOOLS[strokes(&h)[0].tool], "bloat");
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+
+    // Deselected, the drag is the Selection tool's move again.
+    h.state_mut().session.execute("edit.deselectAll", json!({})).unwrap();
+    h.run_steps(2);
+    drag(&mut h);
+    assert_ne!(position(&h), before, "with nothing selected the drag moves the layer");
+    assert!(strokes(&h).is_empty(), "and paints nothing");
+}
