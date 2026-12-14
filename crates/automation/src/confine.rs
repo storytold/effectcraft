@@ -383,6 +383,8 @@ impl Confinement {
                     Some(s) if matches!(id, "render.preRender" | "file.createProxy") && !looks_like_path(s) => {}
                     Some(s) => {
                         gave_a_file |= v.is_string();
+                        // The engine trims the OCIO config path before reading it: check that path.
+                        let s = if id == "file.projectSettings" { s.trim() } else { s };
                         self.check(s, access)?;
                         if QUEUES_AN_OUTPUT.contains(&id) || id.starts_with("renderQueue.") {
                             self.check_render_folder(s)?;
@@ -917,6 +919,9 @@ mod tests {
         }
         // An empty OCIO config clears it: not a path to check.
         assert!(c.check_command("file.projectSettings", &serde_json::json!({"ocioConfig": ""})).is_ok());
+        // Spaces around it are trimmed, as the engine does; outside the roots is still refused.
+        assert!(c.check_command("file.projectSettings", &serde_json::json!({"ocioConfig": format!("  {}  ", p(&read, "c.ocio"))})).is_ok());
+        assert!(c.check_command("file.projectSettings", &serde_json::json!({"ocioConfig": format!("  {}  ", p(&outside, "c.ocio"))})).is_err());
         // What the engine checks an OCIO config's LUT files with before loading it.
         let services = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), c.clone());
         assert!(services.read_restricted() && services.may_read(&p(&read, "a.cube")) && !services.may_read(&p(&outside, "a.cube")));

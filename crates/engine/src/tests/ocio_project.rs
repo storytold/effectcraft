@@ -68,6 +68,22 @@ fn toasts(s: &mut Session) -> Vec<String> {
         .collect()
 }
 
+/// An `aces_interchange` role that names a data space, or a scene-linear space that clamps
+/// negative values, isn't taken for ACES2065-1: data passes through, and a clamp is no matrix.
+#[test]
+fn a_data_interchange_or_a_clamping_space_is_not_aces2065() {
+    let parse = |t: &str| Config::parse(t, Path::new(".")).unwrap();
+    let data = "ocio_profile_version: 2\nroles:\n  scene_linear: Studio Working\n  aces_interchange: Raw\n  default: Studio Archive\n\
+                colorspaces:\n  - !<ColorSpace>\n    name: Studio Archive\n  - !<ColorSpace>\n    name: Studio Working\n    \
+                to_scene_reference: !<MatrixTransform> {matrix: [2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1]}\n  \
+                - !<ColorSpace>\n    name: Raw\n    isdata: true\n";
+    assert!(ocio_project::resolve_working_space(&parse(data)).is_err(), "a data space names no primaries");
+    let clamp = "ocio_profile_version: 2\nroles:\n  scene_linear: Studio Working\n  aces_interchange: Studio Archive\n  default: Studio Archive\n\
+                 colorspaces:\n  - !<ColorSpace>\n    name: Studio Archive\n  - !<ColorSpace>\n    name: Studio Working\n    \
+                 to_scene_reference: !<RangeTransform> {min_in_value: 0, min_out_value: 0}\n";
+    assert!(ocio_project::resolve_working_space(&parse(clamp)).is_err(), "a clamp below zero is not ACES2065-1");
+}
+
 #[test]
 fn scene_linear_is_identified_by_its_numbers_not_its_name() {
     let parse = |t: &str| Config::parse(t, Path::new(".")).unwrap();
@@ -81,6 +97,27 @@ fn scene_linear_is_identified_by_its_numbers_not_its_name() {
     // Without the aces_interchange role nothing anchors the numbers: refused, not guessed.
     let e = ocio_project::resolve_working_space(&parse(&config_text(ColorSpace::AcesCg, false))).unwrap_err();
     assert!(e.contains("aces_interchange"), "{e}");
+}
+
+/// Choosing another config sets its working space, unless the same command asks for one it
+/// can't use: that is refused, as it is with the config unchanged, and nothing is changed.
+#[test]
+fn a_config_switch_refuses_a_working_space_it_cannot_use() {
+    let d = tmp("switch-ws");
+    let (a, b) = (write_config(&d, "a.ocio", ColorSpace::AcesCg), write_config(&d, "b.ocio", ColorSpace::AcesCg));
+    let missing = d.join("gone.ocio").to_string_lossy().into_owned();
+    let mut s = session();
+    s.execute("file.projectSettings", json!({"ocioConfig": a})).unwrap();
+    let before = s.project.settings.clone();
+    for (cfg, why) in [(&b, "a readable config"), (&missing, "an unreadable config"), (&String::new(), "the built-in config")] {
+        let r = s.execute("file.projectSettings", json!({"ocioConfig": cfg, "workingSpace": "srgb"}));
+        assert!(r.is_err(), "{why}: {r:?}");
+        assert_eq!(s.project.settings, before, "{why}");
+    }
+    // Resent unchanged (the form), the config's working space is still chosen for it.
+    s.execute("file.projectSettings", json!({"ocioConfig": b, "workingSpace": "acescg"})).unwrap();
+    assert_eq!(s.project.settings.ocio_config.as_deref(), Some(b.as_str()));
+    let _ = std::fs::remove_dir_all(d);
 }
 
 #[test]
@@ -527,5 +564,77 @@ fn opening_a_project_reads_its_config_once() {
     let r = o.execute("file.open", json!({"path": path.to_string_lossy()})).unwrap();
     assert_eq!((&r["ocio"]["loaded"], r["ocioNotice"].is_string()), (&json!(true), true), "{r}");
     assert_eq!(reads.load(Ordering::Relaxed), 1, "{r}");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Choosing a config in a confined session reads it once, for both the check of its working
+/// space and the status the command reports.
+#[test]
+fn choosing_a_config_reads_it_once() {
+    use std::sync::atomic::Ordering;
+    let d = tmp("choose-once");
+    let cfg = write_config(&d, "studio.ocio", ColorSpace::AcesCg);
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut s = Session { services: std::sync::Arc::new(Counted(Rooted(d.clone()), reads.clone())), ..Default::default() };
+    s.execute("comp.new", json!({"width": 8, "height": 8, "duration": 1})).unwrap();
+    let r = s.execute("file.projectSettings", json!({"ocioConfig": cfg})).unwrap();
+    assert_eq!((&r["ocio"]["loaded"], &r["ocio"]["workingSpace"]), (&json!(true), &json!("acescg")), "{r}");
+    assert_eq!(reads.load(Ordering::Relaxed), 1, "{r}");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// With a relative default and an `OCIO` variable whose config is missing, a new project says
+/// both; the variable's notice once per session, the relative default's every time.
+#[test]
+fn a_relative_default_is_still_said_when_the_variable_config_is_missing() {
+    let d = tmp("relative-missing-env");
+    let mut s = Session { ocio_env: Some(d.join("gone.ocio").to_string_lossy().into_owned()), ..Default::default() };
+    s.execute("prefs.set", json!({"key": "project.defaultOcioConfig", "value": "configs/studio.ocio"})).unwrap();
+    s.drain_events();
+    for first in [true, false] {
+        let r = s.execute("file.newProject", json!({})).unwrap();
+        let notice = r["ocioNotice"].as_str().unwrap_or_default().to_string();
+        assert!(notice.contains("relative") && notice.contains("can't be read"), "{r}");
+        let said = toasts(&mut s);
+        assert!(said.iter().any(|t| t.contains("relative")), "{said:?}");
+        assert_eq!(said.iter().any(|t| t.contains("can't be read")), first, "{said:?}");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A batch that fails is rolled back with the project's OCIO refusal and with the `OCIO`
+/// variable's notice still to give (its toast was dropped with the batch's events).
+#[test]
+fn a_failed_batch_restores_the_ocio_refusal_and_the_variable_notice() {
+    let d = tmp("batch-rollback");
+    let mut s = Session { ocio_env: Some(d.join("gone.ocio").to_string_lossy().into_owned()), ..Default::default() };
+    s.ocio_refused = Some(("ftp://studio/config.ocio".into(), "a URL".into()));
+    let steps = json!({"steps": [{"command": "file.newProject"}, {"command": "no.such.command"}]});
+    assert!(s.execute("engine.batch", steps).is_err());
+    assert_eq!(s.ocio_refused, Some(("ftp://studio/config.ocio".into(), "a URL".into())));
+    s.drain_events();
+    s.execute("file.newProject", json!({})).unwrap();
+    assert!(toasts(&mut s).iter().any(|t| t.contains("can't be read")), "the variable's notice is still given");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A config path that names a FIFO (a project file can store any path) is refused at once
+/// rather than waiting for a writer, and the built-in config stands in.
+#[cfg(unix)]
+#[test]
+fn a_fifo_config_is_refused_without_waiting() {
+    let d = tmp("fifo");
+    let fifo = d.join("studio.ocio");
+    if !std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
+        return; // No mkfifo here.
+    }
+    let path = fifo.to_string_lossy().into_owned();
+    let readable = Session::default().ocio_readable();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(matches!(ocio_project::resolve(Some(&path), &readable), ocio_project::Resolved::Unreadable(_)));
+    });
+    let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+    assert_eq!(got, Ok(true), "refused as unreadable, without blocking");
     let _ = std::fs::remove_dir_all(d);
 }

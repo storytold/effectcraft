@@ -32,14 +32,15 @@ fn new_project(s: &mut Session, _: &Value) -> Result<Value> {
         return Ok(json!({"template": tpl, "ocio": ocio, "ocioNotice": notice.map(|n| n.text)}));
     }
     let mut proj = Project::default();
-    let notice = s.seed_new_project_color(&mut proj.settings);
+    let notices = s.seed_new_project_color(&mut proj.settings);
     s.replace_project(proj, None);
     s.update_sentinel();
-    if let Some(n) = &notice {
+    for n in &notices {
         s.ocio_notify(n);
     }
-    if s.project.settings.color_engine == effectcraft_project::ColorEngine::Ocio || notice.is_some() {
-        return Ok(json!({"ocio": s.ocio_status(), "ocioNotice": notice.map(|n| n.text)}));
+    if s.project.settings.color_engine == effectcraft_project::ColorEngine::Ocio || !notices.is_empty() {
+        let text = (!notices.is_empty()).then(|| notices.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join(" "));
+        return Ok(json!({"ocio": s.ocio_status(), "ocioNotice": text}));
     }
     Ok(Value::Null)
 }
@@ -778,6 +779,7 @@ fn ocio_config_setting(
     readable: crate::ocio_project::Readable,
     before: (bool, Option<effectcraft_project::ColorSpace>),
     notes: &mut Vec<crate::ocio_project::Notice>,
+    loaded: &mut Option<crate::ocio_project::LoadedConfig>,
 ) -> Result<()> {
     use crate::ocio_project::{self, Notice, Resolved};
     use effectcraft_project::{ColorEngine, ColorSpace, HdrMode};
@@ -845,9 +847,12 @@ fn ocio_config_setting(
         let aces_only = |proj: &effectcraft_project::Project| proj.settings.working_space.is_some_and(|w| w.is_linear());
         let from_env = active.source == ocio_project::Source::Env;
         let note = |text: String, once: bool| Notice { text, once };
-        match ocio_project::resolve(active.path.as_deref(), readable) {
+        let (resolved, config) = ocio_project::resolve_loaded(active.path.as_deref(), readable);
+        *loaded = Some(config);
+        match resolved {
+            // An automatic working space never replaces one this command was given.
             Resolved::BuiltIn => {
-                if switched && !aces_only(proj) {
+                if switched && !ws_given && !aces_only(proj) {
                     proj.settings.working_space = Some(ColorSpace::AcesCg);
                 }
                 if !aces_only(proj) {
@@ -857,6 +862,9 @@ fn ocio_config_setting(
             // Never blocks: the built-in config stands in (and its working spaces).
             Resolved::Unreadable(e) => {
                 if !aces_only(proj) {
+                    if ws_given {
+                        return Err(bad(cmd, "the OCIO built-in config's working spaces are acescg and aces2065"));
+                    }
                     proj.settings.working_space = Some(ColorSpace::AcesCg);
                 }
                 notes.push(note(format!("Can't read the OCIO config ({e}); using the built-in ACES config instead."), from_env));
@@ -873,7 +881,7 @@ fn ocio_config_setting(
                 notes.push(note(format!("The OCIO config can't set the working space ({e}); the project keeps its working space."), from_env));
             }
             Resolved::Space(ws) => {
-                if switched {
+                if switched && !ws_given {
                     proj.settings.working_space = Some(ws);
                 } else if proj.settings.working_space != Some(ws) {
                     if ws_given {
@@ -899,6 +907,8 @@ fn project_settings(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = s.path.clone();
     let readable = s.ocio_readable();
     let mut notes: Vec<crate::ocio_project::Notice> = vec![];
+    // The active config as the settings were checked against it, for the status (not read twice).
+    let mut loaded = None;
     s.edit("Project Settings", None, |proj, _| {
         if let Some(b) = str_p(p, "bitDepth") {
             proj.settings.bit_depth = match b {
@@ -959,7 +969,7 @@ fn project_settings(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => return Err(bad(cmd, format!("workingGamma: 2.2|2.4, not `{g}`"))),
             };
         }
-        ocio_config_setting(proj, p, (env.as_deref(), doc.as_deref()), &readable, (was_ocio, ws_before), &mut notes)?;
+        ocio_config_setting(proj, p, (env.as_deref(), doc.as_deref()), &readable, (was_ocio, ws_before), &mut notes, &mut loaded)?;
         if let Some(h) = str_p(p, "hdr") {
             proj.settings.hdr = match h.to_ascii_lowercase().replace([' ', '-', '_'], "").as_str() {
                 "clip" | "off" | "none" => HdrMode::Clip,
@@ -1004,7 +1014,10 @@ fn project_settings(s: &mut Session, p: &Value) -> Result<Value> {
         s.ocio_notify(n);
     }
     let mut out = serde_json::to_value(&s.project.settings).unwrap_or_default();
-    out["ocio"] = s.ocio_status();
+    out["ocio"] = match loaded {
+        Some(config) => s.ocio_status_with(config),
+        None => s.ocio_status(),
+    };
     out["notes"] = json!(notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>());
     Ok(out)
 }

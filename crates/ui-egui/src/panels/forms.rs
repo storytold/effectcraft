@@ -1317,7 +1317,10 @@ mod tests {
         let form = Form { title, command: "file.projectSettings".into(), base: json!({}), fields };
         let mut p = form.params();
         assert_eq!(p["ocioConfig"], "/studio/a.ocio");
-        s.execute("file.projectSettings", p.clone()).expect("the displayed form is accepted");
+        s.execute("file.projectSettings", p).expect("the displayed form is accepted");
+        // Opened again, as the dialog builds it from the settings now.
+        let (title, fields) = project_settings_form(&s);
+        p = Form { title, command: "file.projectSettings".into(), base: json!({}), fields }.params();
         p["ocioConfig"] = json!("");
         s.execute("file.projectSettings", p).expect("clearing the displayed field is accepted");
         assert!(s.project.settings.ocio_config.is_none());

@@ -89,9 +89,19 @@ pub fn ocio_working_spaces() -> impl Iterator<Item = ColorSpace> {
 }
 
 /// Colours a working space is identified with: primaries, white, greys, over-range and
-/// saturated mixes (a curve or a different matrix moves at least one of them).
-const PROBES: [[f64; 3]; 8] =
-    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.18, 0.18, 0.18], [0.02, 0.02, 0.02], [4.0, 0.5, 0.05], [0.1, 0.6, 0.3]];
+/// saturated mixes, and a negative component (a curve, a clamp or a different matrix moves at
+/// least one of them).
+const PROBES: [[f64; 3]; 9] = [
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0],
+    [1.0, 1.0, 1.0],
+    [0.18, 0.18, 0.18],
+    [0.02, 0.02, 0.02],
+    [4.0, 0.5, 0.05],
+    [0.1, 0.6, 0.3],
+    [-0.5, 0.5, 2.0],
+];
 
 /// How far (relative to the value, at least absolute 1e-3) a converted probe may be from the
 /// working space's own conversion: configs write their matrices to 6–10 digits, while the
@@ -114,6 +124,10 @@ pub fn resolve_working_space(cfg: &Config) -> Result<(String, ColorSpace), Strin
             sl.name
         )
     })?;
+    // A data space passes values through unconverted: it names no primaries.
+    if aces.is_data || aces.display {
+        return Err(format!("the config's aces_interchange space `{}` is a data or display space, not ACES2065-1", aces.name));
+    }
     let path = cfg.path(sl, aces);
     let unsupported = path.unsupported_list();
     if !unsupported.is_empty() {
@@ -230,18 +244,30 @@ fn load_checked(p: &str, checked: Option<Config>) -> Result<std::sync::Arc<Confi
 /// Resolve the config at `path` (`None`: built-in). Only an absolute path is read: a relative
 /// one is resolved against the project's folder when it is chosen or opened ([`resolve_stored`]).
 pub fn resolve(path: Option<&str>, readable: Readable) -> Resolved {
-    let Some(p) = some_path(path) else { return Resolved::BuiltIn };
+    resolve_loaded(path, readable).0
+}
+
+/// A config as read for [`Loaded`]: `None` for the built-in config, else it or why not.
+pub type LoadedConfig = Option<Result<std::sync::Arc<Config>, String>>;
+
+/// [`resolve`], with the config it read, so that a status of the same config needn't read it
+/// again ([`crate::Session::ocio_status_with`]).
+pub fn resolve_loaded(path: Option<&str>, readable: Readable) -> (Resolved, LoadedConfig) {
+    let Some(p) = some_path(path) else { return (Resolved::BuiltIn, None) };
     let checked = match gate(p, readable) {
         Ok(t) => t,
-        Err(Unread::Unreadable(e)) => return Resolved::Unreadable(e),
-        Err(Unread::Denied(e)) => return Resolved::Denied(e),
+        Err(Unread::Unreadable(e)) => return (Resolved::Unreadable(e.clone()), Some(Err(e))),
+        Err(Unread::Denied(e)) => return (Resolved::Denied(e.clone()), Some(Err(e))),
     };
     match load_checked(p, checked) {
-        Err(e) => Resolved::Unreadable(e),
-        Ok(cfg) => match resolve_working_space(&cfg) {
-            Ok((_, ws)) => Resolved::Space(ws),
-            Err(e) => Resolved::Refused(e),
-        },
+        Err(e) => (Resolved::Unreadable(e.clone()), Some(Err(e))),
+        Ok(cfg) => {
+            let resolved = match resolve_working_space(&cfg) {
+                Ok((_, ws)) => Resolved::Space(ws),
+                Err(e) => Resolved::Refused(e),
+            };
+            (resolved, Some(Ok(cfg)))
+        }
     }
 }
 
@@ -249,7 +275,7 @@ pub fn resolve(path: Option<&str>, readable: Readable) -> Resolved {
 pub struct Loaded {
     active: Active,
     /// The config, or why it can't be read (`None`: the built-in config).
-    config: Option<Result<std::sync::Arc<Config>, String>>,
+    config: LoadedConfig,
 }
 
 /// Read the active config of `st` ([`gate`], then [`load_checked`]).
@@ -372,11 +398,11 @@ pub fn status_of(ctx: Ctx, st: &ProjectSettings, loaded: &Loaded) -> Value {
 /// Config, or with the `OCIO` environment variable's config, and the working space of the
 /// active config's scene_linear role. A default that can't be used leaves the project as it
 /// is and says why. (A template keeps its own settings.)
-pub fn seed_new_project(ctx: Ctx, st: &mut ProjectSettings) -> Option<Notice> {
+pub fn seed_new_project(ctx: Ctx, st: &mut ProjectSettings) -> Vec<Notice> {
     let studio = ctx.studio.unwrap_or("").trim();
     let env = some_path(ctx.env);
     if studio.is_empty() && env.is_none() {
-        return None;
+        return vec![];
     }
     let mut next = st.clone();
     next.ocio_config = (!studio.is_empty()).then(|| studio.to_string());
@@ -391,12 +417,13 @@ pub fn seed_new_project(ctx: Ctx, st: &mut ProjectSettings) -> Option<Notice> {
         let bad =
             Notice { text: format!("The default OCIO config ({studio}) is a relative path: give an absolute path in Settings ▸ Project."), once: false };
         if !from_env {
-            return Some(bad);
+            return vec![bad];
         }
         next.ocio_config = None;
-        return seed_from(ctx.readable, &active, next, st, from).or(Some(bad));
+        // Both are said: the variable's config's own notice is given once per session.
+        return std::iter::once(bad).chain(seed_from(ctx.readable, &active, next, st, from)).collect();
     }
-    seed_from(ctx.readable, &active, next, st, from)
+    seed_from(ctx.readable, &active, next, st, from).into_iter().collect()
 }
 
 /// The end of [`seed_new_project`]: `next`, with the working space of the active config, becomes
@@ -507,7 +534,7 @@ impl crate::Session {
     }
 
     /// [`seed_new_project`] for this session's environment and settings.
-    pub fn seed_new_project_color(&self, st: &mut ProjectSettings) -> Option<Notice> {
+    pub fn seed_new_project_color(&self, st: &mut ProjectSettings) -> Vec<Notice> {
         let readable = self.ocio_readable();
         let ctx = Ctx { env: self.ocio_env.as_deref(), studio: Some(&self.prefs.project.default_ocio_config), readable: &readable };
         seed_new_project(ctx, st)
@@ -518,6 +545,15 @@ impl crate::Session {
         let readable = self.ocio_readable();
         let ctx = Ctx { env: self.ocio_env.as_deref(), studio: Some(&self.prefs.project.default_ocio_config), readable: &readable };
         notice(ctx, &self.project.settings)
+    }
+
+    /// [`Session::ocio_status`] of the active config `config`, already read by
+    /// [`resolve_loaded`] (for the open project's settings).
+    pub fn ocio_status_with(&self, config: LoadedConfig) -> Value {
+        let readable = self.ocio_readable();
+        let ctx = Ctx { env: self.ocio_env.as_deref(), studio: Some(&self.prefs.project.default_ocio_config), readable: &readable };
+        let st = &self.project.settings;
+        status_of(ctx, st, &Loaded { active: active(ctx.env, st, ctx.studio), config })
     }
 
     /// [`Session::ocio_notice`] and [`Session::ocio_status`] from one read of the config, for a
@@ -538,13 +574,13 @@ impl crate::Session {
             return;
         }
         let mut st = self.project.settings.clone();
-        let notice = self.seed_new_project_color(&mut st);
+        let notices = self.seed_new_project_color(&mut st);
         if st != self.project.settings {
             std::sync::Arc::make_mut(&mut self.project).settings = st;
             self.mark_saved();
         }
-        if let Some(n) = notice {
-            self.ocio_notify(&n);
+        for n in &notices {
+            self.ocio_notify(n);
         }
     }
 }
