@@ -19,14 +19,21 @@ use std::time::{Duration, Instant};
 use effectcraft_engine::prefs::{PREFS_FILE, Prefs};
 use eframe::wgpu::Backends;
 
-fn read_prefs(path: &Path) -> Prefs {
+/// Preferences read from the settings file, or the defaults when it is missing or unreadable.
+struct StoredPrefs {
+    prefs: Prefs,
+    /// The settings file exists but couldn't be read (the kind of error): it must not be
+    /// replaced with `prefs`, which are only the defaults.
+    unreadable: Option<std::io::ErrorKind>,
+}
+
+fn read_prefs(path: &Path) -> StoredPrefs {
     match std::fs::read_to_string(path) {
-        Ok(text) => Prefs::from_json(&text),
+        Ok(text) => StoredPrefs { prefs: Prefs::from_json(&text), unreadable: None },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => StoredPrefs { prefs: Prefs::default(), unreadable: None },
         Err(e) => {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                log::warn!("reading {} failed: {e}", path.display());
-            }
-            Prefs::default()
+            log::warn!("reading {} failed: {e}", path.display());
+            StoredPrefs { prefs: Prefs::default(), unreadable: Some(e.kind()) }
         }
     }
 }
@@ -128,7 +135,7 @@ impl Launch {
         }
         let Some(dir) = dir else { return Launch::default() };
         let prefs_path = dir.join(PREFS_FILE);
-        let mut prefs = read_prefs(&prefs_path);
+        let prefs = read_prefs(&prefs_path).prefs;
         let marker = dir.join(MARKER);
         let Some(lock) = acquire_guard(dir) else {
             let backends = (prefs.startup.window_graphics == "gl").then_some(Backends::GL);
@@ -136,13 +143,20 @@ impl Launch {
             return Launch { backends, source, ..Launch::default() };
         };
         // Read again while owning the guard: another launch may have just changed preferences.
-        prefs = read_prefs(&prefs_path);
+        let StoredPrefs { mut prefs, unreadable } = read_prefs(&prefs_path);
         let mut notice = None;
         if marker.exists() && prefs.startup.window_graphics == "auto" && cfg!(not(target_os = "macos")) {
             prefs.startup.window_graphics = "gl".into();
-            match std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&prefs_path, prefs.to_json())) {
-                Ok(()) => log::warn!("the last launch stopped as its window opened: switching Window Graphics to OpenGL"),
-                Err(e) => log::warn!("the last launch stopped as its window opened; saving Window Graphics failed: {e}"),
+            if let Some(kind) = unreadable {
+                log::warn!(
+                    "the last launch stopped as its window opened: using OpenGL for this launch; not saving Window \
+                     Graphics over an unreadable settings file ({kind})"
+                );
+            } else {
+                match std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&prefs_path, prefs.to_json())) {
+                    Ok(()) => log::warn!("the last launch stopped as its window opened: switching Window Graphics to OpenGL"),
+                    Err(e) => log::warn!("the last launch stopped as its window opened; saving Window Graphics failed: {e}"),
+                }
             }
             notice = Some(
                 "EffectCraft's last launch stopped as its window opened, so it now draws with OpenGL \
@@ -207,10 +221,14 @@ pub fn opengl_failed(dir: Option<&Path>) {
     let Some(dir) = dir else { return };
     let Some(_lock) = acquire_guard(dir) else { return };
     let prefs_path = dir.join(PREFS_FILE);
-    let mut prefs = read_prefs(&prefs_path);
-    prefs.startup.window_graphics = "auto".into();
-    if let Err(e) = std::fs::write(&prefs_path, prefs.to_json()) {
-        log::warn!("saving Window Graphics failed: {e}");
+    let StoredPrefs { mut prefs, unreadable } = read_prefs(&prefs_path);
+    if let Some(kind) = unreadable {
+        log::warn!("not resetting Window Graphics over an unreadable settings file ({kind})");
+    } else {
+        prefs.startup.window_graphics = "auto".into();
+        if let Err(e) = std::fs::write(&prefs_path, prefs.to_json()) {
+            log::warn!("saving Window Graphics failed: {e}");
+        }
     }
     if let Err(e) = std::fs::remove_file(dir.join(MARKER))
         && e.kind() != std::io::ErrorKind::NotFound
@@ -407,6 +425,32 @@ mod tests {
         assert!(l.notice.is_none());
         l.exited();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A settings file that exists but can't be read keeps its bytes, both when a crashed launch
+    /// switches this one to OpenGL and when failed OpenGL goes back to Automatic.
+    #[test]
+    fn an_unreadable_settings_file_is_not_replaced_with_defaults() {
+        let _spawn_lock = crate::test_child_spawn_lock();
+        let dir = fresh_dir("prefs-unreadable");
+        // Not UTF-8, so it can't be read as text.
+        let original: &[u8] = b"{\"startup\":{\"window_graphics\":\"\xff\xfe\"}}";
+        std::fs::write(dir.join(PREFS_FILE), original).unwrap();
+        std::fs::write(dir.join(MARKER), b"stale-marker").unwrap();
+        let l = Launch::begin(Some(&dir), false);
+        if cfg!(not(target_os = "macos")) {
+            assert_eq!(l.backends, Some(Backends::GL), "this launch still falls back to OpenGL");
+            assert!(l.notice.is_some());
+            assert_eq!(l.source, BackendSource::InterruptedStartup);
+        }
+        assert!(l.lock.is_some());
+        assert!(l.marker.is_some());
+        assert_eq!(std::fs::read(dir.join(PREFS_FILE)).unwrap(), original, "the OpenGL switch replaced the settings");
+        drop(l);
+        opengl_failed(Some(&dir));
+        assert_eq!(std::fs::read(dir.join(PREFS_FILE)).unwrap(), original, "the reset to Automatic replaced the settings");
+        assert!(!dir.join(MARKER).exists(), "failed OpenGL still removes the marker");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The guard file is never removed or replaced: unlinking a locked file would let the next
