@@ -139,7 +139,7 @@ fn segment_where(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f32, keep:
 /// The screen distance from `pos` to the cubic `c` (path space, `m` takes it to the comp) and the
 /// Bezier parameter of the nearest point. An affine `m` keeps it a cubic on screen, so the nearest
 /// point is exact however big or magnified the curve is. A projective one (a 3D layer) is measured to
-/// straight pieces, split until none bulges more than a quarter point.
+/// straight pieces, split until none lies more than about half a point off its chord.
 fn nearest_on_segment(c: [[f64; 2]; 4], m: &Mat3, map: &ViewerMap, pos: Pos2) -> Option<(f32, f64)> {
     let screen = |q: [f64; 2]| {
         let cq = m.apply(gv2(q[0], q[1]));
@@ -160,8 +160,11 @@ fn nearest_on_segment(c: [[f64; 2]; 4], m: &Mat3, map: &ViewerMap, pos: Pos2) ->
         );
         return Some((n.distance_sq.sqrt() as f32, n.t));
     }
-    // Not a cubic on screen: split the 48 pieces further wherever a piece's middle lies more than a
-    // quarter point off its chord, so the distance is exact to about that much at any magnification.
+    // Not a cubic on screen: split the 48 pieces further wherever a piece lies more than a quarter
+    // point off its chord at its middle or at a quarter point. The middle alone is not enough: a
+    // piece that bends one way and then the other has its middle on the chord. A cubic piece is
+    // off its chord by t(1-t)(U+Vt), which the three samples bound to about twice the largest of
+    // them, so the distance is exact to about half a point at any magnification.
     const PIECES: usize = 48;
     const MAX_DEPTH: u32 = 12;
     let at = |t: f64| screen(cubic(c[0], c[1], c[2], c[3], t));
@@ -172,10 +175,11 @@ fn nearest_on_segment(c: [[f64; 2]; 4], m: &Mat3, map: &ViewerMap, pos: Pos2) ->
     while let Some((t0, p0, t1, p1, depth)) = work.pop() {
         let tm = (t0 + t1) / 2.0;
         let pm = at(tm);
-        let dev = pm.distance(p0.lerp(p1, 0.5));
+        let off = |part: f32| at(t0 + (t1 - t0) * f64::from(part)).distance(p0.lerp(p1, part));
+        let dev = pm.distance(p0.lerp(p1, 0.5)).max(off(0.25)).max(off(0.75));
         if !(dev <= 0.25 || depth >= MAX_DEPTH) {
             // Out of reach: the piece lies within its three points' box widened by its bulge.
-            let reach = 2.0 * dev + 0.5;
+            let reach = 2.5 * dev + 0.5;
             let bounds = Rect::from_min_max(p0.min(p1).min(pm), p0.max(p1).max(pm)).expand(reach);
             let far = bounds.distance_to_pos(pos);
             if far > best.map_or(f32::INFINITY, |b| b.0) {
@@ -1178,6 +1182,35 @@ mod tests {
         let n = vertices.len();
         let sp = ShapePath { vertices, in_tangents: vec![[0.0; 2]; n], out_tangents: vec![[0.0; 2]; n], closed, feather: Vec::new() };
         PathInfo { layer: LayerId(3), uid: 7, m: Mat3::IDENTITY, sp, is_mask: true, feather: Vec::new() }
+    }
+
+    /// A piece of a 3D layer's outline that bends one way and then the other has its middle on its
+    /// chord. It is split all the same, so a press on the curve is found on the curve.
+    #[test]
+    fn an_s_shaped_piece_of_a_projected_outline_is_measured_on_the_curve() {
+        // x(t) = a (t - ts), y(t) = k (t - ts)^3: the bend turns over at `ts`, the middle of one of
+        // the pieces the search starts from
+        let ts = 23.5 / 48.0;
+        let (a, k) = (1000.0, 7.5e5);
+        let power = [[-a * ts, -k * ts * ts * ts], [a, 3.0 * k * ts * ts], [0.0, -3.0 * k * ts], [0.0, k]];
+        let sum = |parts: &[(f64, usize)]| [0, 1].map(|axis| parts.iter().map(|(by, term)| by * power[*term][axis]).sum::<f64>());
+        let c = [
+            sum(&[(1.0, 0)]),
+            sum(&[(1.0, 0), (1.0 / 3.0, 1)]),
+            sum(&[(1.0, 0), (2.0 / 3.0, 1), (1.0 / 3.0, 2)]),
+            sum(&[(1.0, 0), (1.0, 1), (1.0, 2), (1.0, 3)]),
+        ];
+        // the faintest perspective: not a cubic on screen any more
+        let m = Mat3([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1e-12, 0.0, 1.0]]);
+        assert!(!m.is_affine());
+        let map = ViewerMap { origin: Pos2::ZERO, zoom: 64.0, comp: [1920.0, 1080.0], area: Rect::EVERYTHING };
+        // a point of the curve a quarter into that piece, where it is farthest from the chord
+        let t = ts + 0.25 / 48.0;
+        let q = cubic(c[0], c[1], c[2], c[3], t);
+        let on = m.apply(gv2(q[0], q[1]));
+        let (d, found) = nearest_on_segment(c, &m, &map, map.to_screen([on.x, on.y])).unwrap();
+        assert!(d < 1.0, "a press on the curve is measured {d} points from it");
+        assert!((found - t).abs() < 0.25 / 48.0, "found at {found}, pressed at {t}");
     }
 
     fn circle() -> ShapePath {
