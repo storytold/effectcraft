@@ -80,6 +80,8 @@ struct Inner {
     /// ([`crate::memory::MemoryHolder::refills`]).
     evicted: std::collections::VecDeque<u64>,
     refills: u64,
+    /// Miss count through which recent refills suggest a scan larger than RAM.
+    scan_until: u64,
 }
 
 /// Keys of evicted buffers remembered to tell a refill (#3271).
@@ -89,6 +91,22 @@ impl Inner {
     /// The least recently used entry's key.
     fn oldest_key(&self) -> Option<u64> {
         self.order.first_key_value().map(|(_, k)| *k)
+    }
+
+    /// On a repeating scan, always evicting the oldest layer discards each one
+    /// just before it is needed again. Among a bounded window of old layers,
+    /// drop the cheapest to rebuild per byte, breaking ties against the newest
+    /// so equal-cost scans also retain reusable entries. Periodic LRU turnover
+    /// prevents a change of working set from pinning once-expensive old layers.
+    fn scan_victim(&self) -> Option<u64> {
+        const WINDOW: usize = 16;
+        if self.misses.is_multiple_of(WINDOW as u64) {
+            return self.oldest_key();
+        }
+        self.order.values().take(WINDOW).copied().reduce(|a, b| {
+            let (x, y) = (&self.map[&a], &self.map[&b]);
+            if u128::from(x.cost_us) * (y.bytes.max(1) as u128) < u128::from(y.cost_us) * (x.bytes.max(1) as u128) { a } else { b }
+        })
     }
 
     /// The least recently used entry nobody else holds (a render using its buffer): what the
@@ -177,6 +195,7 @@ impl LayerCache {
                 missed_at: HashMap::new(),
                 evicted: Default::default(),
                 refills: 0,
+                scan_until: 0,
             }),
             disk: Mutex::new(None),
             store: Mutex::new(None),
@@ -255,6 +274,8 @@ impl LayerCache {
                 if let Some(at) = g.evicted.iter().position(|k| *k == key) {
                     g.evicted.remove(at);
                     g.refills += 1;
+                    // Revert to normal LRU after one cacheful of unrelated misses.
+                    g.scan_until = g.misses.saturating_add(g.map.len().min(EVICTED_KEPT) as u64);
                 }
                 drop(g);
                 let store = self.persistent();
@@ -399,6 +420,14 @@ impl LayerCache {
         if self.made_before_a_drop(&files) {
             return (buf, files);
         }
+        if g.scan_until != 0 && g.misses <= g.scan_until {
+            // Make only the space needed. Publish afterwards so other workers
+            // can still share this render, even when it was cheap to produce.
+            while g.bytes > g.budget - bytes {
+                let Some(victim) = g.scan_victim() else { break };
+                g.evict(victim);
+            }
+        }
         g.put(key, Entry { buf: buf.clone(), files: files.clone(), bytes, last_use: now, used: crate::memory::tick(), cost_us });
         if g.bytes > g.budget {
             // Evict least-recently used entries down to 3/4 of the budget.
@@ -427,6 +456,8 @@ impl LayerCache {
         if let Ok(mut g) = self.inner.lock() {
             g.map.clear();
             g.order.clear();
+            g.evicted.clear();
+            g.scan_until = 0;
             g.bytes = 0;
         }
     }
@@ -1106,6 +1137,56 @@ mod shared_insert_tests {
     use super::LayerCache;
     use effectcraft_effects::Buf;
     use effectcraft_raster::Image;
+
+    #[test]
+    fn a_repeated_layer_scan_over_budget_keeps_reusable_pixels() {
+        let bytes = 4 * 4 * std::mem::size_of::<effectcraft_raster::Px>();
+        let cache = LayerCache::new(16 * bytes);
+        for pass in 0..3 {
+            let before = cache.stats().hits;
+            for layer in 0..40 {
+                let key = if pass == 2 && layer == 39 { 100 } else { layer };
+                let (buf, _) = cache.get(key).unwrap_or_else(|| {
+                    let mut img = Image::new(4, 4);
+                    img.set(0, 0, [key as f32, 0.0, 0.0, 1.0]);
+                    let buf = Arc::new(Buf { img, offset: [0.0; 2], scale: 1.0 });
+                    cache.insert_mem(key, buf, Default::default(), Some(std::time::Duration::from_micros(20)))
+                });
+                assert_eq!(buf.img.data[0][0], key as f32);
+                assert!(cache.stats().bytes <= cache.budget());
+            }
+            if pass > 0 {
+                assert!(cache.stats().hits - before >= 8, "at least half a cacheful survives a scan");
+            }
+        }
+        cache.set_budget(4 * bytes);
+        assert!(cache.stats().bytes <= 4 * bytes);
+        cache.clear();
+        assert_eq!(cache.stats().entries, 0);
+        assert_eq!(cache.inner.lock().unwrap().scan_until, 0);
+    }
+
+    #[test]
+    fn scan_eviction_prefers_expensive_layers_and_returns_to_lru() {
+        let bytes = 4 * 4 * std::mem::size_of::<effectcraft_raster::Px>();
+        let cache = LayerCache::new(4 * bytes);
+        let put = |key, micros| {
+            assert!(cache.get(key).is_none());
+            let buf = Arc::new(Buf { img: Image::new(4, 4), offset: [0.0; 2], scale: 1.0 });
+            cache.insert_mem(key, buf, Default::default(), Some(std::time::Duration::from_micros(micros)));
+        };
+        // Overflow to three entries. A refill of 1 signals a scan.
+        for key in 1..=5 {
+            put(key, if key == 3 { 1000 } else { 1 });
+        }
+        put(1, 1);
+        put(2, 1);
+        assert!(cache.holds(3), "the oldest, expensive layer survives the refill");
+        for key in 6..=15 {
+            put(key, 1);
+        }
+        assert!(!cache.holds(3), "the old working set gives way to new layers");
+    }
 
     /// #3301 review: the memory accountant is offered only buffers nobody else holds; dropping
     /// one a render still holds would free nothing, and its bytes would be counted as freed.
