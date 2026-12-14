@@ -949,15 +949,16 @@ fn guide_grid_draws_columns_rows_and_margins() {
     let mut h: Vec<f64> = c.guides.iter().filter(|g| !g.vertical).map(|g| g.position).collect();
     v.sort_by(f64::total_cmp);
     h.sort_by(f64::total_cmp);
-    // 620 px between the margins, 3 columns of 193 1/3 px with 20 px gutters; the margin edges
-    // are the first and last column edges already.
-    assert_eq!(v.len(), 6, "{v:?}");
-    for (got, want) in v.iter().zip([10.0, 203.0 + 1.0 / 3.0, 223.0 + 1.0 / 3.0, 416.0 + 2.0 / 3.0, 436.0 + 2.0 / 3.0, 630.0]) {
+    // 620 px between the margins, 3 columns of 193 1/3 px with 20 px gutters: a guide at each
+    // margin and one through each gutter's center.
+    assert_eq!(v.len(), 4, "{v:?}");
+    for (got, want) in v.iter().zip([10.0, 213.0 + 1.0 / 3.0, 426.0 + 2.0 / 3.0, 630.0]) {
         assert!((got - want).abs() < 1e-6, "{v:?}");
     }
-    // 340 px between the margins, 2 rows of 165 px with a 10 px gutter.
-    assert_eq!(h.len(), 4, "{h:?}");
-    for (got, want) in h.iter().zip([10.0, 175.0, 185.0, 350.0]) {
+    // 340 px between the margins, 2 rows of 165 px with a 10 px gutter: one guide through the
+    // gutter's center.
+    assert_eq!(h.len(), 3, "{h:?}");
+    for (got, want) in h.iter().zip([10.0, 180.0, 350.0]) {
         assert!((got - want).abs() < 1e-6, "{h:?}");
     }
     // One undo takes the whole grid away.

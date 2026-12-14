@@ -101,9 +101,10 @@ fn guide_px(p: &Value, key: &str) -> Result<Option<f64>> {
     Ok(Some(n))
 }
 
-/// View ▸ Guide Grid...: columns and rows of guides from counts, gutters and margins, instead of
-/// one guide's pixel position at a time. Column edges and row edges become guides; margin edges
-/// do too. A zero gutter puts two column edges on one line, so lines closer than 0.01 px merge.
+/// View ▸ Guide Grid...: a single-line grid of guides from counts, gutters and margins, instead of
+/// one guide's pixel position at a time. Each margin edge gets a guide, and each gutter gets one
+/// through its center (After Effects' guides are single lines; there are no paired column edges).
+/// A zero gutter puts the divisions on the cell boundaries; lines closer than 0.01 px merge.
 fn guide_grid(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
@@ -153,10 +154,11 @@ fn guide_grid(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad("view.guideGrid", format!("the {axis} gutters need {gaps} px, more than the {length} px between the margins")));
         }
         let size = (length - gaps) / f64::from(count);
-        for i in 0..count {
-            let at = start + f64::from(i) * (size + gap);
-            lines.push((vertical, at));
-            lines.push((vertical, at + size));
+        lines.push((vertical, start));
+        lines.push((vertical, start + length));
+        for i in 0..count.saturating_sub(1) {
+            let end = start + f64::from(i) * (size + gap) + size;
+            lines.push((vertical, end + gap / 2.0));
         }
         Ok(())
     };
@@ -301,7 +303,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Guide Grid...",
             ["View"],
             None,
-            "{comp?, columns? (0..=100), rows? (0..=100), columnGutter? (px), rowGutter? (px), gutter? (px for both), marginLeft? (px), marginTop? (px), marginRight? (px), marginBottom? (px), margin? (px for all four), clear? (clear the existing guides first), percent? (percentage guides)}",
+            "{comp?, columns? (0..=100), rows? (0..=100), columnGutter? (px), rowGutter? (px), gutter? (px for both), marginLeft? (px), marginTop? (px), marginRight? (px), marginBottom? (px), margin? (px for all four), clear? (clear the existing guides first), percent? (percentage guides); guides sit at margin edges and gutter centers}",
             has_comp,
             guide_grid
         ),

@@ -566,6 +566,7 @@ fn guide_form(id: &str, comp: Option<&effectcraft_engine::project::Comp>, p: &Va
                 Field::num("marginRight", "Margin: Right (pixels)", 0.0),
                 Field::bool("clear", "Clear Existing Guides", p.get("clear").and_then(Value::as_bool).unwrap_or(false)),
                 Field::bool("percent", "Percentage Guides", p.get("percent").and_then(Value::as_bool).unwrap_or(false)),
+                Field::note("guideGridNote", "One guide per margin edge and gutter center."),
             ],
         ),
         "view.addPercentGuide" => (
