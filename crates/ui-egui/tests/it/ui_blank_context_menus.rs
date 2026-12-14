@@ -108,6 +108,25 @@ fn remove_guide_follows_the_clicked_guide_when_the_list_changes() {
     assert_eq!(left, vec![500.0], "the clicked guide at 320 is removed, not the one that took its old index");
 }
 
+/// A pixel guide and a percentage guide can share the same raw position; the menu removes the
+/// guide that was right-clicked, not its namesake in the other unit.
+#[test]
+fn remove_guide_distinguishes_pixel_and_percentage_guides() {
+    let mut h = harness();
+    h.state_mut().session.execute("view.addGuide", json!({"position": 50})).unwrap();
+    h.state_mut().session.execute("view.addGuide", json!({"position": 50, "percent": true})).unwrap();
+    h.run_steps(3);
+    let comp = rect(&h, "viewer.comp");
+    // The percentage guide sits at 50% (320 px); the pixel guide is at 50 px.
+    right_click(&mut h, pos2(comp.min.x + comp.width() * 320.0 / 640.0, comp.center().y));
+    assert!(h.state().auto.find("viewer.context.removeGuide").is_some());
+    h.get_by_label("Remove Guide").click();
+    h.run_steps(3);
+    let guides = h.state().session.active_comp().unwrap().guides.clone();
+    assert!(!guides.iter().any(|g| g.vertical && g.percent), "the percentage guide is removed");
+    assert!(guides.iter().any(|g| g.vertical && !g.percent && (g.position - 50.0).abs() < 1e-9), "the pixel guide stays");
+}
+
 /// A right-click nearer one guide than another removes the nearer one, not the first in the list.
 #[test]
 fn remove_guide_picks_the_nearest_guide() {
