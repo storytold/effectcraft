@@ -79,6 +79,24 @@ fn analyses_saved_by_0_22_survive_edits_that_keep_their_frames() {
     assert!(cleared(&s));
 }
 
+/// A key an earlier release saved stops matching once the footage's profile is marked as read from
+/// the file (Apply Interpretation can copy the mark), since that changes how its frames decode.
+#[test]
+fn a_detected_profile_rejects_keys_from_earlier_releases() {
+    let s = open(include_str!("fixtures/tracked-0.22.ecproj"));
+    let mut p = (*s.project).clone();
+    if let Some(effectcraft_project::ItemKind::Footage(f)) = p.item_mut(FOOTAGE).map(|i| &mut i.kind) {
+        f.color_profile = Some(effectcraft_project::ColorSpace::AcesCg);
+    }
+    let layer = p.comp(COMP).unwrap().layer(CLIP).unwrap().clone();
+    let old = crate::analysis::frames_key::legacy::signatures(&p, COMP, &layer).remove(0);
+    assert!(crate::analysis::frames_key::key_matches(&p, COMP, &layer, &old, |s, _| s), "an assigned profile still matches");
+    if let Some(effectcraft_project::ItemKind::Footage(f)) = p.item_mut(FOOTAGE).map(|i| &mut i.kind) {
+        f.color_profile_detected = true;
+    }
+    assert!(!crate::analysis::frames_key::key_matches(&p, COMP, &layer, &old, |s, _| s));
+}
+
 /// Solving again reuses the 0.22 tracks rather than tracking the (here offline) footage again.
 #[test]
 fn camera_tracker_solves_again_from_tracks_saved_by_0_22() {

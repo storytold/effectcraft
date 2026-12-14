@@ -540,13 +540,47 @@ fn an_assigned_aces_profile_renders_the_same_after_reopening() {
     let path = dir.join("assigned.ecproj");
     s.execute("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
     let saved = std::fs::read_to_string(&path).unwrap();
-    assert!(!saved.contains("colorProfileDetected"), "saved as an older project would be");
+    assert!(!saved.contains("color_profile_detected"), "saved as an older project would be");
     let mut o = session();
     o.execute("file.open", json!({"path": path.to_string_lossy()})).unwrap();
     let c = o.active_comp_id().unwrap();
     let reopened = px(&o, c, 0.0, RenderOpts::default(), 1, 1);
     assert!(apart(reopened, assigned) < 1e-4, "{reopened:?} vs {assigned:?}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Reload Footage reads a profile that was read from the file again, as the file has it now; a
+/// profile assigned in Interpret Footage stays.
+#[test]
+fn reload_rereads_a_detected_profile_and_keeps_an_assigned_one() {
+    use effectcraft_project::ColorSpace;
+    use std::sync::Mutex;
+    /// Probes every file as tagged with the primaries set here.
+    struct Tagged(Arc<Mutex<Option<ColorSpace>>>);
+    impl crate::Importer for Tagged {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            let tag = *self.0.lock().unwrap();
+            let f = Probe.probe(path)?;
+            Ok(Footage { color_profile: tag, color_profile_detected: tag.is_some(), ..f })
+        }
+    }
+    let tag = Arc::new(Mutex::new(Some(ColorSpace::AcesCg)));
+    let mut s = Session { footage: Arc::new(Synthetic), importer: Some(Arc::new(Tagged(tag.clone()))), ..Default::default() };
+    let profile = |s: &Session, i: ItemId| match &s.project.item(i).unwrap().kind {
+        ItemKind::Footage(f) => (f.color_profile, f.color_profile_detected),
+        _ => panic!("not footage"),
+    };
+    let detected = import(&mut s, "/m/plate.exr");
+    let assigned = import(&mut s, "/m/graded.exr");
+    s.execute("file.interpretFootage", json!({"item": assigned.0, "colorProfile": "aces2065"})).unwrap();
+    assert_eq!(profile(&s, assigned), (Some(ColorSpace::Aces2065), false));
+    *tag.lock().unwrap() = Some(ColorSpace::Aces2065);
+    s.execute("file.reloadFootage", json!({"items": [detected.0, assigned.0]})).unwrap();
+    assert_eq!(profile(&s, detected), (Some(ColorSpace::Aces2065), true), "the file's new primaries");
+    *tag.lock().unwrap() = None;
+    s.execute("file.reloadFootage", json!({"items": [detected.0, assigned.0]})).unwrap();
+    assert_eq!(profile(&s, detected), (None, false), "the file no longer carries primaries");
+    assert_eq!(profile(&s, assigned), (Some(ColorSpace::Aces2065), false), "the assigned profile stays");
 }
 
 /// Color ▸ Cineon Settings: Logarithmic Conversion turns a DPX file's log code values into the
