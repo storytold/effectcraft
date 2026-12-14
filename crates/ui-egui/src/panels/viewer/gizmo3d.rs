@@ -12,6 +12,7 @@ use effectcraft_engine::render::EvalCtx;
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, Vec2, vec2};
 use serde_json::json;
 
+use super::tools::{AXIS_COLORS, Arrow, axis_arrows};
 use super::{EffectcraftApp, Gesture, Tool, ViewerMap, alt_copies, cam_state, project_segment, resize_cursor, rotate_value, three_d, turn_delta};
 
 const NAMES: [&str; 3] = ["x", "y", "z"];
@@ -125,6 +126,41 @@ impl Mode {
     }
 }
 
+/// A selected 3D layer's gizmo in one pane of the viewer.
+pub(super) struct Gizmo {
+    /// The arrows drawn: all but in Rotate, which shows rings in their place (in Scale they are the
+    /// handles' axes, taking no press). A locked layer has no rings, so it keeps its arrows there
+    /// too.
+    pub(super) arrows: Vec<Arrow>,
+    /// A press on an arrow takes it.
+    pub(super) grabs_arrows: bool,
+    /// The rings and the scale handles: none on a locked layer.
+    pub(super) parts: Vec<Part>,
+}
+
+/// The gizmo `mode` offers for 3D layer `l` with anchor point `a` (layer pixels) through the
+/// current 3D view (`VIEW_CAM`) and `map`: the active pane's and the side panes' of a view layout
+/// alike.
+pub(super) fn gizmo(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, mode: Mode) -> Gizmo {
+    let free = !l.switches.locked;
+    let mut arrows = axis_arrows(ectx, l, a, map);
+    let mut parts = if free && mode.rings() { rings(ectx, l, a, map) } else { vec![] };
+    if free && mode.scale_handles() {
+        let dirs = axis_dirs(ectx, l, a, map);
+        parts.extend(arrows.iter().filter_map(|g| scale_handle(l.id, g.axis, g.tail, g.tip, dirs.get(g.axis).copied().flatten())));
+    }
+    if free && !mode.draws_arrows() {
+        arrows.clear();
+    }
+    Gizmo { arrows, grabs_arrows: free && mode.grabs_arrows(), parts }
+}
+
+/// The stretch of arrow `g` a press takes: its inner part stays on the anchor point, which drags
+/// the layer freely.
+pub(super) fn arrow_grab(g: &Arrow) -> [Pos2; 2] {
+    [g.tail + (g.tip - g.tail) * 0.35, g.tip]
+}
+
 /// The scale handle of axis `axis` of layer `layer` beyond its arrow from `tail` (on the anchor
 /// point) to `tip` (screen points): out along `along`, the layer's own axis on screen
 /// ([`axis_dirs`]), as far past the arrow's length as 72 points are past 60, and never nearer the
@@ -132,7 +168,7 @@ impl Mode {
 /// the axis is foreshortened. The arrow shrinks with the axis' Scale, to a stub at 0%, but the
 /// handle stays on the axis; only an axis pointing at the camera (`along` None) takes its
 /// arrow's (stub's) direction.
-pub(super) fn scale_handle(layer: LayerId, axis: usize, tail: Pos2, tip: Pos2, along: Option<Vec2>) -> Option<Part> {
+fn scale_handle(layer: LayerId, axis: usize, tail: Pos2, tip: Pos2, along: Option<Vec2>) -> Option<Part> {
     let len = (tip - tail).length();
     if !len.is_finite() {
         return None;
@@ -150,7 +186,7 @@ pub(super) fn scale_handle(layer: LayerId, axis: usize, tail: Pos2, tip: Pos2, a
 /// Orientation and Rotations and its parents', pointing the other way where its Scale is negative,
 /// as its arrow does. None for an axis under 12 of 60 points on screen (pointing at the camera, or
 /// nearly) and for every axis when the anchor point is behind the camera.
-pub(super) fn axis_dirs(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap) -> [Option<Vec2>; 3] {
+fn axis_dirs(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap) -> [Option<Vec2>; 3] {
     let none = [None; 3];
     let (Some(tr), Some(frames)) = (l.transform(), rotation_frames(ectx, l)) else { return none };
     let turned = frames[2] * Mat4::rotate_z(ectx.f(l, tr, "rotation", 0.0));
@@ -192,7 +228,7 @@ fn rotation_frames(ectx: &EvalCtx, l: &Layer) -> Option<[Mat4; 3]> {
 /// is left to the anchor point, as the arrows leave theirs. A ring seen edge-on, or so nearly that
 /// it is under 3 points across, is left out (not drawn, not grabbed), as is one whose plane the
 /// view cannot be traced back to. No rings when the anchor point is behind the camera.
-pub(super) fn rings(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap) -> Vec<Part> {
+fn rings(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap) -> Vec<Part> {
     let Some(frames) = rotation_frames(ectx, l) else { return vec![] };
     let r = RING / (map.zoom as f64).max(1e-6);
     let pc = cam_state(ectx).projection(map.comp[0] as f64, map.comp[1] as f64);
@@ -318,22 +354,25 @@ pub(super) fn cursor(part: &Part) -> egui::CursorIcon {
     }
 }
 
-/// Draw `parts` in their axes' `colors` (X, Y, Z): the rings as lines, the scale handles as
+/// Draw `gizmo`: the rings as lines, the arrows over them, and the scale handles over those as
 /// squares edged like the box handles.
-pub(super) fn draw(painter: &egui::Painter, parts: &[Part], colors: [Color32; 3]) {
-    for part in parts {
-        let color = colors.get(part.axis).copied().unwrap_or(Color32::WHITE);
-        match &part.kind {
-            PartKind::Ring { runs, .. } => {
-                for run in runs {
-                    painter.add(egui::Shape::line(run.clone(), Stroke::new(1.5, color)));
-                }
+pub(super) fn draw(painter: &egui::Painter, gizmo: &Gizmo) {
+    let color = |part: &Part| AXIS_COLORS.get(part.axis).copied().unwrap_or(Color32::WHITE);
+    for part in &gizmo.parts {
+        if let PartKind::Ring { runs, .. } = &part.kind {
+            for run in runs {
+                painter.add(egui::Shape::line(run.clone(), Stroke::new(1.5, color(part))));
             }
-            PartKind::Scale { at, .. } => {
-                let r = Rect::from_center_size(*at, vec2(SCALE_SIZE, SCALE_SIZE));
-                painter.rect_filled(r, 0.0, color);
-                painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::from_black_alpha(120)), StrokeKind::Outside);
-            }
+        }
+    }
+    for g in &gizmo.arrows {
+        painter.arrow(g.tail, g.tip - g.tail, Stroke::new(2.0, g.color));
+    }
+    for part in &gizmo.parts {
+        if let PartKind::Scale { at, .. } = &part.kind {
+            let r = Rect::from_center_size(*at, vec2(SCALE_SIZE, SCALE_SIZE));
+            painter.rect_filled(r, 0.0, color(part));
+            painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::from_black_alpha(120)), StrokeKind::Outside);
         }
     }
 }
@@ -351,17 +390,21 @@ fn same_reach(a: &Part, b: &Part) -> bool {
     }
 }
 
-/// Register the automation ids of `parts`: `viewer.gizmo.{layer}.scale.{x|y|z}` on each scale
-/// handle, `viewer.gizmo.{layer}.ring.{x|y|z}` at the ring's point nearest `corner` (the viewer's
-/// top-right corner) among those where a press takes that ring. A press on an id takes its part:
+/// Register the automation ids of `parts`, shown in `area`: `{prefix}.{layer}.scale.{x|y|z}` on each
+/// scale handle, `{prefix}.{layer}.ring.{x|y|z}` at the ring's point nearest the top-right corner of
+/// `area` among those where a press takes that ring. A press on an id takes its part:
 /// the arrows' grabbed stretches `arrows` come first, as on a press. A part no press reaches (one
-/// under another selected layer's gizmo) gets no id. A part shaped exactly as one before it is
+/// under another selected layer's gizmo, or outside `area`) gets no id. A part shaped exactly as one before it is
 /// such a part and is passed over without trying its points, so selected layers stacked on one
 /// anchor point cost no more than one.
-pub(super) fn register(app: &mut EffectcraftApp, parts: &[Part], arrows: &[[Pos2; 2]], corner: Pos2) {
+pub(super) fn register(app: &mut EffectcraftApp, prefix: &str, parts: &[Part], arrows: &[[Pos2; 2]], area: Rect) {
+    let corner = area.right_top();
     let own = |part: &Part, q: Pos2| handle_reach(part, q).or_else(|| ring_reach(part, q)).is_some();
     let grabs = |part: &Part, q: Pos2| {
-        !arrows.iter().any(|s| segment_distance(q, *s) < ARROW_GRAB) && own(part, q) && part_at(parts, q).is_some_and(|hit| std::ptr::eq(hit, part))
+        area.contains(q)
+            && !arrows.iter().any(|s| segment_distance(q, *s) < ARROW_GRAB)
+            && own(part, q)
+            && part_at(parts, q).is_some_and(|hit| std::ptr::eq(hit, part))
     };
     for (i, part) in parts.iter().enumerate() {
         if parts.iter().take(i).any(|before| same_reach(before, part)) {
@@ -374,7 +417,7 @@ pub(super) fn register(app: &mut EffectcraftApp, parts: &[Part], arrows: &[[Pos2
         candidates.sort_by(|a, b| a.distance(corner).total_cmp(&b.distance(corner)));
         let Some(name) = NAMES.get(part.axis) else { continue };
         if let Some(q) = candidates.into_iter().find(|q| grabs(part, *q)) {
-            app.auto.add(&format!("viewer.gizmo.{}.{kind}.{name}", part.layer.0), Rect::from_center_size(q, vec2(12.0, 12.0)), label);
+            app.auto.add(&format!("{prefix}.{}.{kind}.{name}", part.layer.0), Rect::from_center_size(q, vec2(12.0, 12.0)), label);
         }
     }
 }
