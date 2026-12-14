@@ -128,8 +128,54 @@ impl EffectcraftApp {
             frame: 0,
             scale: (scale * 1000.0).round() as u32,
             view: self.view_hash(comp),
-            opts: frames::opts_hash(&self.frame_opts(comp, scale)) ^ self.roto_model_stamp(),
+            opts: frames::opts_hash(&self.frame_opts(comp, scale)) ^ self.key_stamps(),
         }
+    }
+
+    /// The parts of a viewer frame's key the project does not hold (the Roto Brush model in use,
+    /// LUT files changed on disk, purged caches): every frame key the viewers ask for carries them.
+    fn key_stamps(&self) -> u64 {
+        self.roto_model_stamp() ^ self.lut_stamp() ^ self.purge_stamp()
+    }
+
+    /// The frame the side pane at layout position `pos` of the view layout shows: frame `frame` of
+    /// `comp` at `scale` through the 3D view camera `view` (`None`: through the comp's own camera,
+    /// as an Active Camera pane or a 2D comp's panes show it), a draft of the whole frame. As a
+    /// passive viewer's: the cached frame, or while that renders (an edit, a drag) the newest
+    /// completed revision of the same frame after `drawn`, the frame the pane drew last, never
+    /// another time or view. Until the exact frame is cached it stays asked for, one queued frame
+    /// per pane (`Frames::request_pane`); a frame the pane has drawn is not asked for again. The
+    /// key of the exact frame comes back either way.
+    pub(crate) fn pane_frame(
+        &self,
+        comp: ItemId,
+        frame: i64,
+        scale: f64,
+        view: Option<effectcraft_engine::render::three_d::CameraState>,
+        pos: usize,
+        drawn: Option<FrameKey>,
+    ) -> (FrameKey, Option<(FrameKey, frames::FrameImage)>) {
+        let opts = RenderOpts { view, draft: true, roi: None, ..self.frame_opts(comp, scale) };
+        let view_key = view_key(view);
+        let key = FrameKey {
+            revision: self.session.revision,
+            content: self.frames.content_of(&self.session.project, self.session.revision, comp),
+            comp: comp.0,
+            frame,
+            scale: (scale * 1000.0).round() as u32,
+            view: view_key,
+            opts: frames::opts_hash(&opts) ^ self.key_stamps(),
+        };
+        if drawn == Some(key) {
+            return (key, None);
+        }
+        let got = self.frames.get_for_viewer(&key, drawn.as_ref());
+        if got.as_ref().is_none_or(|(k, _)| *k != key)
+            && let Some(c) = self.session.project.comp(comp)
+        {
+            self.frames.request_pane(&self.render_source(), key, comp, c.frame_rate.tick_of(frame), opts, pos);
+        }
+        (key, got)
     }
 
     /// Changes when the Roto Brush model in use does: a frame drawn with the classic fallback while the model loaded
@@ -140,6 +186,21 @@ impl EffectcraftApp {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         id.hash(&mut h);
         h.finish() | 1
+    }
+
+    /// Changes when a LUT file in use changed on disk (#3493): the frame on screen and the ones
+    /// still rendering were made with the old LUT, so the new ones must not share their keys
+    /// (the viewers show a frame again only when its key changes). 0 until a LUT file changes.
+    fn lut_stamp(&self) -> u64 {
+        self.lut_generation.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
+
+    /// Changes when the caches are purged (Event::PurgeCaches: footage reloaded, Purge): the
+    /// frames on screen and the ones still rendering may show the files as they were, and a reload
+    /// that changes no metadata keeps the project's revision, so the new frames must not share
+    /// their keys (#3539; the viewers show a frame again only when its key changes). 0 until then.
+    fn purge_stamp(&self) -> u64 {
+        self.purges.wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
     }
 
     /// The frame series the viewer of `comp` shows now (its scale, view and options, for the
@@ -168,13 +229,7 @@ impl EffectcraftApp {
             r.map(f64::to_bits).hash(&mut h);
         }
         let Some(cam) = self.session.view_camera(comp) else { return if roi.is_some() { h.finish() | 1 } else { 0 } };
-        for row in cam.view.0 {
-            for v in row {
-                v.to_bits().hash(&mut h);
-            }
-        }
-        cam.zoom.to_bits().hash(&mut h);
-        cam.ortho.hash(&mut h);
+        hash_camera(&cam, &mut h);
         h.finish() | 1
     }
 
@@ -236,5 +291,131 @@ impl EffectcraftApp {
         let t = c.frame_rate.tick_of(frame);
         let opts = self.frame_opts(comp, scale);
         request(&self.frames, &self.render_source(), key, comp, t, opts);
+    }
+}
+
+/// Hash a 3D view camera (its view matrix, zoom and projection) into `h`, for frame keys.
+/// The `view` of a frame key rendered through the 3D view camera `view` (0: through the comp's
+/// own camera). The viewer's own key carries the same hash while no region is shown
+/// ([`EffectcraftApp::view_hash`]).
+pub(crate) fn view_key(view: Option<effectcraft_engine::render::three_d::CameraState>) -> u64 {
+    view.map_or(0, |cam| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        hash_camera(&cam, &mut h);
+        std::hash::Hasher::finish(&h) | 1
+    })
+}
+
+fn hash_camera(cam: &effectcraft_engine::render::three_d::CameraState, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    for row in cam.view.0 {
+        for v in row {
+            v.to_bits().hash(h);
+        }
+    }
+    cam.zoom.to_bits().hash(h);
+    cam.ortho.hash(h);
+}
+
+#[cfg(test)]
+mod tests {
+    /// The LUT generation is process-wide: a test that changes a LUT file moves it for every
+    /// viewer in the process, so the tests that read frame keys run one at a time.
+    static LUT_GENERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// #3493: the viewer shows the frame again once the LUT file it was graded with changes,
+    /// though its key was otherwise the same (same project revision, frame and options).
+    #[test]
+    fn the_viewer_shows_a_lut_file_changed_on_disk() {
+        let _serial = LUT_GENERATION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let lut = dir.path().join("viewer.cube");
+        let write = |text: &str, secs: u64| {
+            std::fs::write(&lut, text).unwrap();
+            let f = std::fs::File::options().write(true).open(&lut).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
+        };
+        write("LUT_1D_SIZE 2\n0 0 0\n0 0 0\n", 1_000);
+        let mut session = effectcraft_engine::Session::default();
+        session.execute("comp.new", serde_json::json!({"width": 64, "height": 36, "duration": 2})).unwrap();
+        session.execute("layer.newSolid", serde_json::json!({"color": "#808080"})).unwrap();
+        session.execute("effect.apply", serde_json::json!({"layer": 1, "effect": "Apply Color LUT"})).unwrap();
+        session.execute("prop.set", serde_json::json!({"layer": 1, "path": "effects/#1/lut", "value": lut.to_string_lossy()})).unwrap();
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .with_context_setup(crate::framework::install_headless)
+            .build_eframe(|_| crate::EffectcraftApp::new(session));
+        let centre = |h: &egui_kittest::Harness<'_, crate::EffectcraftApp>| {
+            h.state().viewer_image.as_ref().map(|img| img.pixels[img.pixels.len() / 2 + img.size[0] / 2].r())
+        };
+        let settle = |h: &mut egui_kittest::Harness<'_, crate::EffectcraftApp>, want: u8| {
+            for _ in 0..400 {
+                h.step();
+                if centre(h) == Some(want) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("the viewer shows {:?}, not {want}", centre(h));
+        };
+        settle(&mut harness, 0);
+        write("LUT_1D_SIZE 2\n1 1 1\n1 1 1\n", 2_000);
+        // (what the app's watcher does every two seconds)
+        effectcraft_engine::lut_reload::check();
+        settle(&mut harness, 255);
+    }
+
+    /// #3539: a still re-saved at the same size and reloaded as changed on disk keeps the project
+    /// as it was (same revision and content key); the viewers showed the old picture, the new
+    /// frame having the key of the one on screen. A reload's purge gives the frames new keys, once.
+    #[test]
+    fn the_viewers_show_a_still_reloaded_at_the_same_size() {
+        let _serial = LUT_GENERATION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("still.png");
+        let save = |rgb: [u8; 3]| image::RgbaImage::from_pixel(64, 36, image::Rgba([rgb[0], rgb[1], rgb[2], 255])).save(&png).unwrap();
+        save([255, 0, 0]);
+        let mut session = effectcraft_host::session();
+        session.execute("comp.new", serde_json::json!({"width": 64, "height": 36, "duration": 2})).unwrap();
+        let cid = session.active_comp_id().unwrap();
+        let item = session.execute("file.import", serde_json::json!({"paths": [png.to_string_lossy()]})).unwrap()["items"][0].clone();
+        session.execute("layer.addItem", serde_json::json!({"item": item})).unwrap();
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .with_context_setup(crate::framework::install_headless)
+            .build_eframe(|_| crate::EffectcraftApp::new(session));
+        let centre = |h: &egui_kittest::Harness<'_, crate::EffectcraftApp>| {
+            h.state().viewer_image.as_ref().map(|img| img.pixels[img.pixels.len() / 2 + img.size[0] / 2].r())
+        };
+        let settle = |h: &mut egui_kittest::Harness<'_, crate::EffectcraftApp>, want: u8| {
+            for _ in 0..400 {
+                h.step();
+                if centre(h) == Some(want) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("the viewer shows {:?}, not {want}", centre(h));
+        };
+        settle(&mut harness, 255);
+        // (every viewer, passive ones too, asks for its frame by this key)
+        let key = |h: &egui_kittest::Harness<'_, crate::EffectcraftApp>| h.state().frame_key(cid, 0, 1.0);
+        let before = key(&harness);
+        harness.step();
+        assert_eq!(key(&harness), before, "no purge, the same key: nothing is uploaded again");
+        // Reload Footage Changed on Disk: the app's watcher saw the file's stamp move.
+        let path = png.to_string_lossy().into_owned();
+        let stamps = |n| vec![(path.clone(), Some((n, u128::from(n))))];
+        effectcraft_engine::footage_reload::apply_stamps(&mut harness.state_mut().session, stamps(1)).unwrap();
+        save([0, 0, 255]);
+        let revision = harness.state().session.revision;
+        let reloaded = effectcraft_engine::footage_reload::apply_stamps(&mut harness.state_mut().session, stamps(2)).unwrap();
+        assert_eq!(reloaded["files"], 1, "{reloaded}");
+        assert_eq!(harness.state().session.revision, revision, "the project is as it was");
+        settle(&mut harness, 0);
+        let after = key(&harness);
+        assert_ne!(after, before, "the reloaded frame has a key of its own");
+        harness.step();
+        assert_eq!(key(&harness), after, "one new key per purge");
     }
 }

@@ -172,6 +172,15 @@ impl FrameImage {
     fn is_gpu(&self) -> bool {
         matches!(self, FrameImage::Gpu(_))
     }
+    /// Held outside the cache too (a viewer showing it): dropping the cache's entry frees
+    /// nothing yet.
+    fn held_elsewhere(&self) -> bool {
+        match self {
+            FrameImage::Cpu(i) => Arc::strong_count(i) > 1,
+            FrameImage::CpuF16(i) => Arc::strong_count(i) > 1,
+            FrameImage::Gpu(i) => Arc::strong_count(i) > 1,
+        }
+    }
 }
 
 /// A viewer frame: its comp's content, the frame, scale, view and render options. `revision` is
@@ -201,6 +210,12 @@ impl FrameKey {
     /// Whether `self` is a frame of the same comp content, scale, view and options as `base`.
     pub fn same_series(&self, base: &FrameKey) -> bool {
         FrameKey { frame: base.frame, ..*self } == *base
+    }
+
+    /// Whether `self` and `o` are the same frame of a comp (time, scale, view and options),
+    /// whatever the comp's content: two revisions of it during an edit.
+    fn same_frame(&self, o: &FrameKey) -> bool {
+        (self.comp, self.frame, self.scale, self.view, self.opts) == (o.comp, o.frame, o.scale, o.view, o.opts)
     }
 }
 
@@ -255,6 +270,8 @@ impl Playhead {
 /// ([`Frames::persist_missing`]).
 struct Cached {
     img: FrameImage,
+    /// A side pane's frame (a view of a 2- or 4-view layout; see [`Frames::request_pane`]).
+    pane: bool,
     /// (the browser's frames are stored by its frame workers, not from here)
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     files: Option<Arc<ReadFiles>>,
@@ -263,6 +280,10 @@ struct Cached {
     /// (`None`: rendered without a disk cache, or elsewhere; never written from here).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     since: Option<DiskSince>,
+    /// When it was last shown or stored, for the memory accountant (`memory::tick`).
+    used: u64,
+    /// What rendering it took, in microseconds (a typical cost when not timed).
+    cost_us: u64,
 }
 
 /// A disk cache and its drop generation ([`DiskCache::drop_generation`]) when a render started.
@@ -298,6 +319,12 @@ struct Cache {
     playhead: Option<Playhead>,
     /// Scale of the frame on screen (the newest urgent request): frames of other scales go first.
     scale: Option<u32>,
+    /// The frame each side pane of the view layout asked for last (by layout position), until the
+    /// pane has drawn it.
+    panes: [Option<FrameKey>; 4],
+    /// For each position, the newest earlier revision of that frame that has landed: the pane
+    /// shows it while the frame it asked for renders (a drag in the active pane).
+    landed: [Option<FrameKey>; 4],
 }
 
 impl Cache {
@@ -308,9 +335,40 @@ impl Cache {
     }
     /// [`Cache::insert`] with the source files the frame was made of and the disk cache's drop
     /// generation when its render started.
+    #[cfg(test)]
     fn insert_with(&mut self, k: FrameKey, img: FrameImage, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>) {
+        self.insert_frame(k, img, files, since, None, false);
+    }
+    /// Keep a frame with the source files it was made of, the disk cache drop generation when its
+    /// render started, and what rendering it took (`None`: not timed); `pane`: a side pane's frame.
+    fn insert_frame(
+        &mut self,
+        k: FrameKey,
+        img: FrameImage,
+        files: Option<Arc<ReadFiles>>,
+        since: Option<DiskSince>,
+        took: Option<std::time::Duration>,
+        pane: bool,
+    ) {
+        // An earlier revision of the frame a side pane waits for (it asked for the next one
+        // meanwhile): the pane shows it until that one lands (`Frames::get_for_viewer`).
+        for (wanted, landed) in self.panes.iter().zip(self.landed.iter_mut()) {
+            if let Some(w) = wanted
+                && k != *w
+                && k.revision < w.revision
+                && k.same_frame(w)
+                && landed.is_none_or(|l| l.revision < k.revision)
+            {
+                *landed = Some(k);
+            }
+        }
         let (sz, gpu) = (img.bytes(), img.is_gpu());
-        if let Some(old) = self.map.insert(k, Cached { img, files, since }) {
+        let cost_us = took.map_or_else(
+            || effectcraft_engine::render::memory::default_cost(sz, effectcraft_engine::render::memory::DEFAULT_PREVIEW_US_PER_MB),
+            |t| u64::try_from(t.as_micros()).unwrap_or(u64::MAX).max(1),
+        );
+        let used = effectcraft_engine::render::memory::tick();
+        if let Some(old) = self.map.insert(k, Cached { img, pane, files, since, used, cost_us }) {
             self.forget(&old.img);
         } else {
             self.order.push_back(k);
@@ -322,21 +380,57 @@ impl Cache {
         self.evict_to_budget();
         self.evict_gpu();
     }
+    /// The frames the side panes wait for, until each pane has drawn its own: the frame it asked
+    /// for and the newest earlier revision of it that has landed. Never evicted, and not counted
+    /// against the budgets, so side panes never push the viewer's or the preview's frames out (at
+    /// most six frames, two for each side pane: other positions wait for none, see
+    /// [`Frames::retain_panes`]).
+    fn waited_for(&self, k: &FrameKey) -> bool {
+        self.panes.iter().chain(&self.landed).any(|p| p.as_ref() == Some(k))
+    }
+    /// The bytes of the frames the side panes wait for (GPU frames only, with `gpu`), each once.
+    fn waited_bytes(&self, gpu: bool) -> usize {
+        let mut seen: Vec<&FrameKey> = Vec::with_capacity(8);
+        let mut bytes = 0;
+        for k in self.panes.iter().chain(&self.landed).flatten() {
+            if seen.contains(&k) {
+                continue;
+            }
+            seen.push(k);
+            if let Some(c) = self.map.get(k).filter(|c| !gpu || c.img.is_gpu()) {
+                bytes += c.img.bytes();
+            }
+        }
+        bytes
+    }
+    /// A side pane's frame that no pane waits for any more.
+    fn spare_pane_frame(&self, k: &FrameKey) -> bool {
+        self.map.get(k).is_some_and(|c| c.pane) && !self.waited_for(k)
+    }
     /// The frame to evict next: the least recently shown, but while a preview plays, the least
     /// recently shown of the frames it doesn't reach, then the one it reaches last. Plain LRU
     /// evicted the frames just ahead of the playhead first (rendered a while ago, not shown yet)
     /// to keep the ones just shown, so a preview longer than the cache played into a gap that
-    /// prefetch kept refilling while it evicted the next frames (#595). Frames of another scale
-    /// than the one on screen go first (a zoom or resolution change).
+    /// prefetch kept refilling while it evicted the next frames (#595). Side panes' frames go
+    /// first, then frames of another scale than the one on screen (a zoom or resolution change).
+    /// The frames the side panes wait for never go (`None` when only they are left).
     fn victim(&self) -> Option<usize> {
+        self.victim_of(|_| true)
+    }
+    /// [`Cache::victim`] among the frames `eligible` accepts (in the same order).
+    fn victim_of(&self, eligible: impl Fn(&FrameKey) -> bool) -> Option<usize> {
+        if let Some(i) = self.order.iter().position(|k| self.spare_pane_frame(k) && eligible(k)) {
+            return Some(i);
+        }
+        let free = |k: &FrameKey| !self.waited_for(k) && eligible(k);
         if let Some(s) = self.scale
-            && let Some(i) = self.order.iter().position(|k| k.scale != s)
+            && let Some(i) = self.order.iter().position(|k| k.scale != s && free(k))
         {
             return Some(i);
         }
-        let Some(p) = &self.playhead else { return (!self.order.is_empty()).then_some(0) };
+        let Some(p) = &self.playhead else { return self.order.iter().position(free) };
         let mut farthest: Option<(i64, usize)> = None;
-        for (i, k) in self.order.iter().enumerate() {
+        for (i, k) in self.order.iter().enumerate().filter(|(_, k)| free(k)) {
             match p.ahead(k) {
                 None => return Some(i),
                 Some(d) if farthest.is_none_or(|(f, _)| d > f) => farthest = Some((d, i)),
@@ -345,13 +439,20 @@ impl Cache {
         }
         farthest.map(|(_, i)| i)
     }
-    /// Video memory: drop the oldest GPU frames past their own budget, frames of another scale
-    /// than the one on screen first (a zoom or resolution change).
+    /// [`Cache::victim`] among the frames in RAM (a GPU frame's bytes are video memory) nobody
+    /// else holds: what the memory accountant may drop to free RAM now.
+    fn free_victim(&self) -> Option<usize> {
+        self.victim_of(|k| self.map.get(k).is_some_and(|c| !c.img.is_gpu() && !c.img.held_elsewhere()))
+    }
+    /// Video memory: drop the oldest GPU frames past their own budget, side panes' frames first
+    /// (never the ones they wait for), then frames of another scale than the one on screen (a
+    /// zoom or resolution change).
     fn evict_gpu(&mut self) {
-        while self.gpu_bytes > self.gpu_budget {
-            let is_gpu = |k: &FrameKey| self.map.get(k).is_some_and(|c| c.img.is_gpu());
-            let other_scale = self.order.iter().position(|k| Some(k.scale) != self.scale && is_gpu(k));
-            let Some(i) = other_scale.or_else(|| self.order.iter().position(is_gpu)) else { break };
+        while self.gpu_bytes.saturating_sub(self.waited_bytes(true)) > self.gpu_budget {
+            let is_gpu = |k: &FrameKey| self.map.get(k).is_some_and(|c| c.img.is_gpu()) && !self.waited_for(k);
+            let pane = self.order.iter().position(|k| is_gpu(k) && self.spare_pane_frame(k));
+            let other_scale = || self.order.iter().position(|k| Some(k.scale) != self.scale && is_gpu(k));
+            let Some(i) = pane.or_else(other_scale).or_else(|| self.order.iter().position(is_gpu)) else { break };
             if let Some(old) = self.order.remove(i) {
                 self.remove(&old);
             }
@@ -393,6 +494,9 @@ impl Cache {
     }
     /// Shown again: last in line for eviction.
     fn touch(&mut self, k: &FrameKey) {
+        if let Some(c) = self.map.get_mut(k) {
+            c.used = effectcraft_engine::render::memory::tick();
+        }
         if let Some(i) = self.order.iter().rposition(|o| o == k)
             && let Some(k) = self.order.remove(i)
         {
@@ -421,10 +525,49 @@ impl Cache {
         }
     }
     fn evict_to_budget(&mut self) {
-        while self.bytes > self.budget {
+        while self.bytes.saturating_sub(self.waited_bytes(false)) > self.budget {
             let Some(old) = self.victim().and_then(|i| self.order.remove(i)) else { break };
             self.remove(&old);
         }
+    }
+}
+
+/// The preview frames (in RAM; GPU frames have their own budget) in the common memory budget
+/// (#3271, #3298): each frame is worth what rendering it took, per byte. The frame offered is
+/// the one the cache would evict next ([`Cache::free_victim`]: it spares the frames a playing
+/// preview shows next).
+struct PreviewMemory(Arc<Mutex<Cache>>);
+
+impl effectcraft_engine::render::memory::MemoryHolder for PreviewMemory {
+    fn name(&self) -> &'static str {
+        "preview frames"
+    }
+    fn bytes(&self) -> usize {
+        self.0.lock().map(|c| c.bytes.saturating_sub(c.gpu_bytes)).unwrap_or(0)
+    }
+    // (only frames in RAM: dropping a GPU frame frees no RAM, and loses a viewer frame)
+    /// A frame a playing preview shows next is protected: the accountant lets it keep the caches
+    /// over the budget by a bounded amount while other items can go instead (#3301: one rendered
+    /// from cached layers costs little, and older footage outlived it, so the preview played into
+    /// live renders). A frame costs at least a typical render
+    /// ([`effectcraft_engine::render::memory::DEFAULT_PREVIEW_US_PER_MB`]): a quick one still
+    /// stands for a whole comp.
+    fn oldest(&self) -> Option<effectcraft_engine::render::memory::Candidate> {
+        use effectcraft_engine::render::memory::{Candidate, DEFAULT_PREVIEW_US_PER_MB, default_cost};
+        let c = self.0.lock().ok()?;
+        let k = c.order.get(c.free_victim()?)?;
+        let f = c.map.get(k)?;
+        let bytes = f.img.bytes();
+        let protected = c.playhead.as_ref().is_some_and(|p| p.ahead(k).is_some());
+        let cost_us = f.cost_us.max(default_cost(bytes, DEFAULT_PREVIEW_US_PER_MB));
+        Some(Candidate { used: f.used, bytes, cost_us, protected })
+    }
+    fn drop_oldest(&self) -> usize {
+        let Ok(mut c) = self.0.lock() else { return 0 };
+        let Some(old) = c.free_victim().and_then(|i| c.order.remove(i)) else { return 0 };
+        let bytes = c.map.get(&old).map_or(0, |f| f.img.bytes());
+        c.remove(&old);
+        bytes
     }
 }
 
@@ -632,18 +775,36 @@ pub trait RemoteFrames: Send + Sync {
 
 /// Whether a comp (or a comp it nests) has a layer with enabled effects.
 pub fn comp_has_effects(project: &Project, comp: ItemId) -> bool {
-    fn walk(p: &Project, comp: ItemId, depth: usize) -> bool {
-        let Some(c) = p.comp(comp) else { return false };
-        c.layers.iter().any(|l| {
-            l.switches.effects && l.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled))
-                || depth < 16 && matches!(l.source, effectcraft_engine::project::LayerSource::Comp { item } if walk(p, item, depth + 1))
-        })
+    // Breadth first with a visited set: each comp is looked at once, at its shallowest level, so a
+    // comp first met deep in one chain is still found by a shorter route (a result memoised by
+    // comp alone would depend on the depth it was first reached at).
+    let mut seen = std::collections::HashSet::from([comp]);
+    let mut level = vec![comp];
+    // Comps nested up to 16 levels below the first are searched.
+    for _ in 0..=16 {
+        let mut next = vec![];
+        for id in level {
+            let Some(c) = project.comp(id) else { continue };
+            for l in &c.layers {
+                if l.switches.effects && l.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled)) {
+                    return true;
+                }
+                if let effectcraft_engine::project::LayerSource::Comp { item } = l.source
+                    && seen.insert(item)
+                {
+                    next.push(item);
+                }
+            }
+        }
+        level = next;
     }
-    walk(project, comp, 0)
+    false
 }
 
 pub struct Frames {
     cache: Arc<Mutex<Cache>>,
+    /// The preview frames in the common memory budget (#3271), held here (registered weakly).
+    _memory: Arc<dyn effectcraft_engine::render::memory::MemoryHolder>,
     /// Keys queued or rendering.
     inflight: Arc<Mutex<HashSet<FrameKey>>>,
     /// Pending jobs, picked by priority when a pool thread frees up (the viewer's frame first).
@@ -665,6 +826,12 @@ pub struct Frames {
     #[cfg(not(target_arch = "wasm32"))]
     content_key_jobs: Arc<Mutex<ContentKeyJobs>>,
     gpu_retired: Arc<AtomicBool>,
+    /// [`Frames::shutdown`] was called: the workers start no more frames.
+    #[cfg(not(target_arch = "wasm32"))]
+    closing: Arc<AtomicBool>,
+    /// Pool and lane threads inside [`Worker::drain`] (see [`Frames::shutdown`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    draining: Arc<std::sync::atomic::AtomicUsize>,
     /// [`comp_content`] identities by (revision, comp), with the project that keeps an identity
     /// found by [`Frames::identity`] in another project.
     identities: Mutex<HashMap<(u64, u64), Identity>>,
@@ -751,8 +918,25 @@ impl Frames {
         let queue = Queue { idle_lanes: (0..lanes.len()).collect(), lanes: lanes.len(), gpu_limit: 1, ..Default::default() };
         #[cfg(target_arch = "wasm32")]
         let queue = Queue::default();
+        let cache = Arc::new(Mutex::new(Cache {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            gpu_bytes: 0,
+            budget: 3 << 30,
+            gpu_budget: GPU_BUDGET,
+            gpu_pressure: None,
+            gpu_adjusted: None,
+            playhead: None,
+            scale: None,
+            panes: [None; 4],
+            landed: [None; 4],
+        }));
+        let memory: Arc<dyn effectcraft_engine::render::memory::MemoryHolder> = Arc::new(PreviewMemory(cache.clone()));
+        effectcraft_engine::render::memory::Accountant::global().register(&memory);
         Frames {
-            cache: Arc::new(Mutex::new(Cache { map: HashMap::new(), order: VecDeque::new(), bytes: 0, gpu_bytes: 0, budget: 3 << 30, gpu_budget: GPU_BUDGET, gpu_pressure: None, gpu_adjusted: None, playhead: None, scale: None })),
+            cache,
+            _memory: memory,
             inflight: Arc::new(Mutex::new(HashSet::new())),
             queue: Arc::new(Mutex::new(queue)),
             #[cfg(not(target_arch = "wasm32"))]
@@ -773,6 +957,10 @@ impl Frames {
             #[cfg(not(target_arch = "wasm32"))]
             content_key_jobs: Arc::default(),
             gpu_retired: Arc::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            closing: Arc::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            draining: Arc::default(),
             identities: Mutex::default(),
             bases: Mutex::default(),
             keepers: Mutex::default(),
@@ -939,6 +1127,31 @@ impl Frames {
         if let Some(ctx) = &self.ctx {
             ctx.request_repaint();
         }
+    }
+
+    /// Stops the frame workers before the app exits: queued frames are dropped, the viewer's
+    /// running frames are called off, and this waits up to `limit` for the frames still
+    /// rendering. Rayon's pools don't join their threads, so without it `main` returned while a
+    /// worker was still polling or reading back from the GPU, and the exit handlers that tear
+    /// the driver's device down crashed it (SIGSEGV or abort at exit). `false` if workers were
+    /// still rendering at `limit`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn shutdown(&self, limit: std::time::Duration) -> bool {
+        self.closing.store(true, Ordering::SeqCst);
+        if let Ok(mut q) = self.queue.lock() {
+            q.jobs.clear();
+            for (_, cancel) in &q.urgent_cancels {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        let end = std::time::Instant::now() + limit;
+        while self.draining.load(Ordering::SeqCst) > 0 {
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        true
     }
 
     /// Actual native frame-worker capacity, including the OS fallback pool.
@@ -1209,6 +1422,10 @@ impl Frames {
                     // (only with the generation its render started at, for this cache: a frame
                     // made of a file Reload Footage dropped since holds the pixels from before)
                     let since = c.since.as_ref().and_then(|s| s.for_cache(&dc)).filter(|s| !dc.dropped_since(files, *s))?;
+                    // (only a frame that costs more to render again than to read back, #3301)
+                    if !dc.pays_off(c.img.bytes(), c.cost_us) {
+                        return None;
+                    }
                     let dk = disk_cache::frame_key(content, k.frame, k.scale, k.view ^ oh);
                     let tries = written.1.get(&dk).copied().unwrap_or(0);
                     (tries < 2 && !dc.contains(disk_cache::Kind::Frame, dk) && !dc.frame_pending(dk) && queued.insert(dk))
@@ -1374,6 +1591,7 @@ impl Frames {
         if let Ok(mut c) = self.cache.lock() {
             c.map.clear();
             c.order.clear();
+            (c.panes, c.landed) = ([None; 4], [None; 4]);
             c.bytes = 0;
             c.gpu_bytes = 0;
             c.gpu_budget = GPU_BUDGET;
@@ -1472,6 +1690,52 @@ impl Frames {
         self.request_with(src, key, comp, t, opts, Want::Background);
     }
 
+    /// Queue the frame the side pane at layout position `pos` (0 to 3) of a 2- or 4-view layout
+    /// shows. It renders as prefetch does. It never goes to the disk cache. The RAM cache keeps
+    /// it, and the newest earlier revision of it that lands meanwhile, until the pane asks for
+    /// another frame, has drawn this one ([`Frames::release_pane`]) or is no longer drawn
+    /// ([`Frames::retain_panes`]).
+    pub fn request_pane(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts, pos: usize) {
+        let Ok(pos) = u8::try_from(pos) else { return };
+        if usize::from(pos) >= 4 {
+            return;
+        }
+        let src = RenderSource { disk: None, ..src.clone() };
+        self.request_with(&src, key, comp, t, opts, Want::Pane(pos));
+    }
+
+    /// The side pane at layout position `pos` has drawn the frame it asked for: the cache keeps
+    /// that frame and its earlier revision for the pane no more (the pane holds its own picture);
+    /// they count against the budget again.
+    pub fn release_pane(&self, pos: usize) {
+        let Ok(mut c) = self.cache.lock() else { return };
+        let c = &mut *c;
+        if let Some((slot, landed)) = c.panes.get_mut(pos).zip(c.landed.get_mut(pos)) {
+            (*slot, *landed) = (None, None);
+        }
+        c.evict_to_budget();
+        c.evict_gpu();
+    }
+
+    /// Side panes show at layout positions `side` only (this viewer pass): the cache keeps no
+    /// frame for any other position. A position the layout hides, the active one, or one of a
+    /// viewer no longer drawn would never draw the frame it asked for, so never release it.
+    pub fn retain_panes(&self, side: &[usize]) {
+        let Ok(mut c) = self.cache.lock() else { return };
+        let c = &mut *c;
+        let mut released = false;
+        for (pos, (slot, landed)) in c.panes.iter_mut().zip(c.landed.iter_mut()).enumerate() {
+            if !side.contains(&pos) && (slot.is_some() || landed.is_some()) {
+                (*slot, *landed) = (None, None);
+                released = true;
+            }
+        }
+        if released {
+            c.evict_to_budget();
+            c.evict_gpu();
+        }
+    }
+
     /// Queue the frame the viewer is showing: it jumps ahead of every prefetch job.
     pub fn request_urgent(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts) {
         self.request_with(src, key, comp, t, opts, Want::Viewer);
@@ -1482,16 +1746,60 @@ impl Frames {
         self.queue.lock().map(|q| q.urgent_running > 0 || q.jobs.iter().any(|j| j.urgent)).unwrap_or(false)
     }
 
+    /// Give exports the workers used by automatic preview caching. Already running frames
+    /// finish normally; cached frames and explicit viewer requests remain available.
+    pub fn suspend_background(&self, suspended: bool) {
+        let Ok(mut q) = self.queue.lock() else { return };
+        q.background_suspended = suspended;
+        if suspended && let Ok(mut inf) = self.inflight.lock() {
+            q.jobs.retain(|j| {
+                if !j.urgent {
+                    inf.remove(&j.key);
+                }
+                j.urgent
+            });
+        }
+    }
+
     fn request_with(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts, want: Want) {
         let urgent = want == Want::Viewer;
+        let pane = match want {
+            Want::Pane(p) => Some(p),
+            _ => None,
+        };
+        // The queue is locked first and held through the cache check, as a finishing job holds
+        // it while it stores its frame (`finish_key`): a frame rendering for a side pane that
+        // this request claims either lands claimed or is found here.
+        let Ok(mut q) = self.queue.lock() else { return };
         // The frame on screen sets the scale evictions keep: a prefetch or a passive viewer at
         // another zoom must not evict the active viewer's frames.
         let cached = self
             .cache
             .lock()
             .map(|mut c| {
+                let c = &mut *c;
                 if urgent {
                     c.scale = Some(key.scale);
+                }
+                match pane.map(usize::from).and_then(|p| c.panes.get_mut(p).zip(c.landed.get_mut(p))) {
+                    Some((slot, landed)) => {
+                        // Another frame (not a later revision of it): its earlier revision is no
+                        // use to the pane any more.
+                        if landed.is_some_and(|l| !l.same_frame(&key)) {
+                            *landed = None;
+                        }
+                        *slot = Some(key);
+                    }
+                    // A frame someone else asks for is no side pane's frame any more; one still
+                    // rendering lands as theirs (see `finish_key`).
+                    None => match c.map.get_mut(&key) {
+                        Some(e) => e.pane = false,
+                        None => {
+                            if q.running.contains(&key) {
+                                q.claimed.insert(key);
+                            }
+                        }
+                    },
                 }
                 c.map.contains_key(&key)
             })
@@ -1499,13 +1807,33 @@ impl Frames {
         if cached {
             return;
         }
-        let Ok(mut q) = self.queue.lock() else { return };
+        if q.background_suspended && !urgent {
+            return;
+        }
         let Ok(mut inf) = self.inflight.lock() else { return };
         // Jobs for an older project revision can never be shown: drop them.
         let before = q.jobs.len();
         q.jobs.retain(|j| j.key.revision >= key.revision);
         if q.jobs.len() < before {
             inf.retain(|k| k.revision >= key.revision || q.running.contains(k));
+        }
+        if let Some(p) = pane {
+            // A side pane waits for its newest frame only: its queued frames of other keys go
+            // (scrubbing queued one per pane and pass, and the pane's current frame waited
+            // behind them); the ones rendering finish into the cache.
+            q.jobs.retain(|j| {
+                let superseded = j.pane == Some(p) && j.key != key && !j.urgent;
+                if superseded {
+                    inf.remove(&j.key);
+                }
+                !superseded
+            });
+        } else {
+            // A queued frame someone else asks for is no side pane's frame any more: it lands as
+            // theirs, and the pane's next frame does not drop it.
+            for j in q.jobs.iter_mut().filter(|j| j.key == key) {
+                j.pane = None;
+            }
         }
         if urgent {
             // Only the newest viewer frame is urgent. The comp's earlier viewer frames that
@@ -1514,8 +1842,9 @@ impl Frames {
             // into the cache. During edits the viewer advances through compatible completed
             // revisions; scrubbing holds its last frame until the requested time is in (#284).
             // Other comps' viewer frames become prefetch.
+            let suspended = q.background_suspended;
             q.jobs.retain(|j| {
-                let superseded = j.urgent && j.key != key && j.key.comp == key.comp;
+                let superseded = j.key != key && ((j.urgent && j.key.comp == key.comp) || suspended);
                 if superseded {
                     inf.remove(&j.key);
                 }
@@ -1546,7 +1875,7 @@ impl Frames {
         }
         q.seq += 1;
         let seq = q.seq;
-        let job = Job { key, src: src.clone(), comp, t, opts, urgent, background: want == Want::Background, seq, cancel: Arc::default() };
+        let job = Job { key, src: src.clone(), comp, t, opts, urgent, background: want == Want::Background, pane, seq, cancel: Arc::default() };
         // A lane's frame: a busy lane takes the next job when it is done, an idle one starts now.
         #[cfg(not(target_arch = "wasm32"))]
         let on_lane = q.on_lane(&job);
@@ -1580,6 +1909,10 @@ impl Frames {
             content_keys: self.content_keys.clone(),
             virtual_id: self.virtual_id.clone(),
             gpu_retired: self.gpu_retired.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            closing: self.closing.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            draining: self.draining.clone(),
         }
     }
 
@@ -1640,8 +1973,10 @@ impl Frames {
             };
             // The GPU compositor here keeps the frame on the GPU, but runs layer effects on the
             // CPU (this thread can't wait for readbacks): frames with effects go to workers
-            // that render them on their own GPU.
-            let gpu_here = job.src.gpu.is_some() && job.src.gpu_display && !(remote.gpu() && comp_has_effects(&job.src.project, job.comp));
+            // that render them on their own GPU. A side pane's frame always goes to the workers:
+            // here it would render on the interface thread again.
+            let gpu_here =
+                job.pane.is_none() && job.src.gpu.is_some() && job.src.gpu_display && !(remote.gpu() && comp_has_effects(&job.src.project, job.comp));
             if gpu_here {
                 let t0 = web_time::Instant::now();
                 // (A frame kept on the GPU is not written to the disk cache: its files are not
@@ -1655,11 +1990,12 @@ impl Frames {
                 *b += 1;
             }
             started += 1;
-            let (key, urgent) = (job.key, job.urgent);
+            let (key, urgent, pane) = (job.key, job.urgent, job.pane.is_some());
             let fw = self.worker();
             let busy = self.remote_busy.clone();
             let t0 = web_time::Instant::now();
-            let disk_key = remote.disk().then(|| frame_disk_key(&w.content_keys, &job.src.project, &key, opts_hash(&job.opts)));
+            // (a side pane's frames stay out of the disk cache)
+            let disk_key = (remote.disk() && !pane).then(|| frame_disk_key(&w.content_keys, &job.src.project, &key, opts_hash(&job.opts)));
             let rj = RemoteJob { project: job.src.project.clone(), revision: key.revision, comp: job.comp, t: job.t, opts: job.opts, disk_key };
             remote.start(
                 rj,
@@ -1670,7 +2006,7 @@ impl Frames {
                     match r {
                         Ok(f) => {
                             let img = egui::ColorImage::from_rgba_premultiplied([f.width as usize, f.height as usize], &f.rgba);
-                            fw.finish_key(key, urgent, FrameImage::Cpu(Arc::new(img)), None, None, t0);
+                            fw.finish_key(key, urgent, pane, FrameImage::Cpu(Arc::new(img)), None, None, t0);
                         }
                         Err(e) => {
                             // Not rendered (a stale revision, a lost worker): the viewer asks again.
@@ -1718,6 +2054,10 @@ struct Worker {
     content_keys: ContentKeys,
     virtual_id: Option<Arc<dyn Fn(&str) -> Option<(u64, u64)> + Send + Sync>>,
     gpu_retired: Arc<AtomicBool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    closing: Arc<AtomicBool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    draining: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1728,24 +2068,27 @@ thread_local! {
     static DRAINING_LANE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Clears [`DRAINING`] when the drain ends, even by a panic.
+/// Clears [`DRAINING`] and leaves the count of drains ([`Frames::shutdown`] waits for it) when
+/// the drain ends, even by a panic.
 #[cfg(not(target_arch = "wasm32"))]
-struct Draining;
+struct Draining<'a>(&'a std::sync::atomic::AtomicUsize);
 
 #[cfg(not(target_arch = "wasm32"))]
-impl Draining {
-    fn enter(lane: Option<usize>) -> Option<Self> {
+impl<'a> Draining<'a> {
+    fn enter(lane: Option<usize>, count: &'a std::sync::atomic::AtomicUsize) -> Option<Self> {
         if DRAINING.replace(true) {
             return None;
         }
         DRAINING_LANE.set(lane.is_some());
-        Some(Self)
+        count.fetch_add(1, Ordering::SeqCst);
+        Some(Self(count))
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl Drop for Draining {
+impl Drop for Draining<'_> {
     fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
         DRAINING_LANE.set(false);
         DRAINING.set(false);
     }
@@ -1775,8 +2118,9 @@ impl Worker {
     /// `lane`: the lane this runs on (see [`Queue::idle_lanes`]), `None` on the pool.
     #[cfg(not(target_arch = "wasm32"))]
     fn drain(&self, lane: Option<usize>) {
-        let Some(_reset) = Draining::enter(lane) else { return };
-        while self.run_next(lane) {}
+        let Some(_reset) = Draining::enter(lane, &self.draining) else { return };
+        // (`closing` is read after joining the count: `shutdown` sets it before reading the count)
+        while !self.closing.load(Ordering::SeqCst) && self.run_next(lane) {}
     }
 
     /// Render the queued job that matters most right now, on lane `lane` (`None`: on
@@ -1841,10 +2185,13 @@ impl Worker {
         // and compression. Persistence still runs on this worker, using the same snapshot.
         let since = disk.as_ref().map(|(dc, _, since)| DiskSince::of(dc, *since));
         self.finish(&job, ci.clone(), Some(files.clone()), since, t0);
+        let took_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         // The GPU's part is done; storing it on disk is the CPU's.
         drop(slot);
         if !disk_hit
             && let Some((dc, k, since)) = &disk
+            // (only a frame that costs more to render again than to read back, #3301)
+            && dc.pays_off(ci.bytes(), took_us)
             && put_disk_frame(dc, *k, &ci, &files, self.virtual_id.as_deref(), *since)
             && let Some(ctx) = &self.ctx
         {
@@ -1873,19 +2220,40 @@ impl Worker {
     /// Store a finished frame (with the source files it was made of, when known) and release its
     /// job.
     fn finish(&self, job: &Job, img: FrameImage, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>, t0: web_time::Instant) {
-        self.finish_key(job.key, job.urgent, img, files, since, t0);
+        self.finish_key(job.key, job.urgent, job.pane.is_some(), img, files, since, t0);
     }
 
-    /// Stores a finished frame in the cache with its read files, records the render time for urgent jobs, then releases the job.
-    fn finish_key(&self, key: FrameKey, urgent: bool, img: FrameImage, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>, t0: web_time::Instant) {
+    /// Stores a finished frame in the cache with its read files (`pane`: a side pane's frame),
+    /// records the render time for urgent jobs, then releases the job.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_key(
+        &self,
+        key: FrameKey,
+        urgent: bool,
+        pane: bool,
+        img: FrameImage,
+        files: Option<Arc<ReadFiles>>,
+        since: Option<DiskSince>,
+        t0: web_time::Instant,
+    ) {
         if urgent && let Ok(mut l) = self.last.lock() {
             *l = t0.elapsed().as_secs_f64() * 1000.0;
         }
-        if let Ok(mut c) = self.cache.lock()
-            && (!img.is_gpu() || !self.gpu_retired.load(Ordering::Acquire))
+        let ram = if img.is_gpu() { 0 } else { img.bytes() };
         {
-            c.insert_with(key, img, files, since);
+            // A side pane's job someone else asked for while it rendered lands as theirs. The
+            // queue stays locked until the frame is stored: `request_with` holds it from its cache
+            // check to its claim, so a request either claims the frame first or finds it stored.
+            let q = self.queue.lock().ok();
+            let pane = pane && !q.as_ref().is_some_and(|q| q.claimed.contains(&key));
+            if let Ok(mut c) = self.cache.lock()
+                && (!img.is_gpu() || !self.gpu_retired.load(Ordering::Acquire))
+            {
+                c.insert_frame(key, img, files, since, Some(t0.elapsed()), pane);
+            }
         }
+        // (with the locks released: the accountant asks every cache for its bytes)
+        effectcraft_engine::render::memory::Accountant::global().note_growth(ram);
         self.release(key, urgent);
     }
 
@@ -1896,6 +2264,7 @@ impl Worker {
         }
         if let Ok(mut q) = self.queue.lock() {
             q.running.remove(&key);
+            q.claimed.remove(&key);
             if urgent {
                 q.urgent_running = q.urgent_running.saturating_sub(1);
                 if let Some(i) = q.urgent_cancels.iter().position(|(k, _)| *k == key) {
@@ -2101,6 +2470,8 @@ enum Want {
     Viewer,
     Prefetch,
     Background,
+    /// The side pane at this layout position (see [`Frames::request_pane`]).
+    Pane(u8),
 }
 
 struct Job {
@@ -2112,6 +2483,8 @@ struct Job {
     urgent: bool,
     /// Nobody waits for it (see [`Frames::request_background`]).
     background: bool,
+    /// The side pane that asked for it (see [`Frames::request_pane`]).
+    pane: Option<u8>,
     seq: u64,
     /// Set when the viewer no longer waits for this frame (see [`Frames::request_urgent`]).
     cancel: Arc<AtomicBool>,
@@ -2127,7 +2500,11 @@ impl Job {
 #[derive(Default)]
 struct Queue {
     jobs: Vec<Job>,
+    background_suspended: bool,
     running: HashSet<FrameKey>,
+    /// Running frames someone other than a side pane asked for: they land as theirs, not as a
+    /// side pane's (the first frames evicted).
+    claimed: HashSet<FrameKey>,
     urgent_running: usize,
     /// The running viewer (urgent) frames and how to call them off.
     urgent_cancels: Vec<(FrameKey, Arc<AtomicBool>)>,

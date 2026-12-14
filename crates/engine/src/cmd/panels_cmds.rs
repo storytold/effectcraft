@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::{CommandSpec, always, b_p, bad, f_p, str_p};
 use crate::{EngineError, Result, Session, cmd, media_browser as mb, query};
 
-// ---------------------------------------------------------------- Progress
+// Progress
 
 fn jobs_list(s: &mut Session, _: &Value) -> Result<Value> {
     s.poll_jobs();
@@ -27,7 +27,7 @@ fn jobs_wait(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"finished": s.job_log}))
 }
 
-// ---------------------------------------------------------------- Media Browser
+// Media Browser
 
 fn browser(s: &Session) -> Result<std::sync::Arc<dyn mb::Browser>> {
     s.media_browser().ok_or_else(|| EngineError::Other("the Media Browser is not available in this build".into()))
@@ -131,7 +131,7 @@ fn file_info(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(v)
 }
 
-// ---------------------------------------------------------------- Metadata
+// Metadata
 
 fn item_ref(s: &Session, p: &Value) -> Option<ItemId> {
     match p.get("item") {
@@ -159,7 +159,7 @@ fn project_comment(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- Video Scopes
+// Video Scopes
 
 /// The comp frame the scopes read (the viewer's image: over the comp background), at most
 /// `max_side` pixels on the long side.

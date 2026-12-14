@@ -12,8 +12,6 @@ use super::layer::{color_p, index_p, insert_layer, insert_layer_at, place, posit
 use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_layers, layer_mut, layer_p, layers_p, str_p};
 use crate::{EngineError, Result, Session, cmd};
 
-// ---------------------------------------------------------------- geometry options
-
 /// Add Geometry Options (Bevel Style, Bevel Depth, Hole Bevel Depth, Extrusion Depth) to a text
 /// or shape layer that has none.
 pub(crate) fn add_geometry_options(next_id: &mut u64, l: &mut Layer) {
@@ -99,7 +97,7 @@ pub(crate) fn report_switch(s: &mut Session, cid: ItemId, switched: bool, why: &
     }
 }
 
-// ---------------------------------------------------------------- model layers
+// model layers
 
 /// Set a property's value at comp time `t` (adds a key when it is animated).
 fn set_at(l: &mut Layer, path: &str, t: Tick, v: KV) -> bool {
@@ -283,7 +281,7 @@ fn new_primitive(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"layer": id.0, "kind": kind.label(), "advanced3d": true}))
 }
 
-// ---------------------------------------------------------------- environment layer
+// environment layer
 
 fn environment(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
@@ -311,7 +309,7 @@ fn environment(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"environment": on, "layers": ids.iter().map(|l| l.0).collect::<Vec<_>>()}))
 }
 
-// ---------------------------------------------------------------- materials
+// materials
 
 fn material_set(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
