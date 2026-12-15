@@ -406,8 +406,10 @@ pub fn add_source(src: &dyn FontSource) -> usize {
             n += 1;
         }
     }
-    // A new face can belong to one of a script's usual families.
-    family_faces_cache().write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    drop(d);
+    if n > 0 {
+        faces_added();
+    }
     n
 }
 
@@ -416,9 +418,70 @@ pub fn add_font_data(data: Vec<u8>) -> Vec<FaceId> {
     let data = Arc::new(data);
     let names = read_faces_bytes(&data);
     let mut d = db().write().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let ids = names.into_iter().map(|n| push(&mut d, info_from(n, FaceData::Shared(data.clone()), "user"))).collect();
-    family_faces_cache().write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    let ids: Vec<FaceId> = names.into_iter().map(|n| push(&mut d, info_from(n, FaceData::Shared(data.clone()), "user"))).collect();
+    if !ids.is_empty() {
+        // (under the list's lock, which every add takes: the faces and the fingerprint that names
+        // them arrive together)
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        ADDED_FONTS.load(std::sync::atomic::Ordering::SeqCst).hash(&mut h);
+        data.hash(&mut h);
+        ADDED_FONTS.store(h.finish() | 1, std::sync::atomic::Ordering::SeqCst);
+    }
+    drop(d);
+    if !ids.is_empty() {
+        faces_added();
+    }
     ids
+}
+
+/// A fingerprint of the font files given to [`add_font_data`], in the order given; 0 without
+/// any. The disk cache's frame and layer keys include it, so pixels drawn with those fonts and
+/// without them are not taken for each other: on the web a session's text can be drawn before a
+/// font is added, and its frame workers get the page's fonts in the page's order.
+pub fn added_fonts_fingerprint() -> u64 {
+    ADDED_FONTS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+static ADDED_FONTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Forget what was worked out without the faces just added (#3996): a script's usual families
+/// (a new face can belong to one), the fallback searches (one that found nothing may find the new
+/// face) and the text laid out with them (text in the new family, or that fell back, lays out
+/// again).
+fn faces_added() {
+    invalidate(|| {
+        family_faces_cache().write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        fallback_cache().write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        crate::layout::clear_cache();
+    });
+}
+
+/// Run `clear` (dropping cached lookups) between two steps of [`FACES_ADDED`], like a seqlock: the
+/// count is odd while the caches are being cleared. A lookup reads the count before it starts and
+/// stores its result only if [`may_cache`] says so, so neither a lookup that was running when the
+/// faces arrived nor one that started while the caches were half cleared (and may have read an
+/// entry about to be dropped) can put back a result made without the new faces.
+fn invalidate(clear: impl FnOnce()) {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    FACES_ADDED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    clear();
+    FACES_ADDED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Advanced twice by every [`invalidate`]: odd while the caches are being cleared.
+static FACES_ADDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The current [`FACES_ADDED`] count, read by a lookup before it starts.
+pub(crate) fn faces_generation() -> u64 {
+    FACES_ADDED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Whether a lookup that read `generation` when it started may store its result: no cache was
+/// being cleared then, and none has been since. Call it under the lock of the cache it stores in.
+pub(crate) fn may_cache(generation: u64) -> bool {
+    generation.is_multiple_of(2) && faces_generation() == generation
 }
 
 /// Held for a whole system scan: a concurrent caller waits for the complete list instead of
@@ -1125,6 +1188,7 @@ fn fallback_with_locale(c: char, prefer: FaceId, locale: impl FnOnce() -> CjkLoc
         }
     }
     let key = (c as u32 >> 8, prefer);
+    let generation = faces_generation();
     if let Some(cached) = fallback_cache().read().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).copied() {
         match cached {
             Some(id) if face(id).has_char(c) => return id,
@@ -1136,7 +1200,10 @@ fn fallback_with_locale(c: char, prefer: FaceId, locale: impl FnOnce() -> CjkLoc
         scan_system();
     }
     let found = system_fallback(c, &p.info.style);
-    fallback_cache().write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, found);
+    let mut cache = fallback_cache().write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if may_cache(generation) {
+        cache.insert(key, found);
+    }
     found.unwrap_or(prefer)
 }
 
@@ -1144,6 +1211,7 @@ fn fallback_with_locale(c: char, prefer: FaceId, locale: impl FnOnce() -> CjkLoc
 /// for `script`, in the order they are tried, each in the style of `prefer`. For CJK, the other CJK
 /// languages' families follow in the locale's order.
 fn family_faces(script: FallbackScript, prefer: &Face, locale: CjkLocale) -> Arc<Vec<FaceId>> {
+    let generation = faces_generation();
     if let Some(faces) = family_faces_cache().read().unwrap_or_else(std::sync::PoisonError::into_inner).get(&(script, prefer.id, locale)) {
         return faces.clone();
     }
@@ -1160,7 +1228,10 @@ fn family_faces(script: FallbackScript, prefer: &Face, locale: CjkLocale) -> Arc
     let style = &prefer.info.style;
     let faces: Arc<Vec<FaceId>> =
         Arc::new(order.into_iter().flat_map(|s| families_for(s, locale)).filter_map(|fam| resolve_in(fam, style)).map(|r| r.face).collect());
-    family_faces_cache().write().unwrap_or_else(std::sync::PoisonError::into_inner).insert((script, prefer.id, locale), faces.clone());
+    let mut cache = family_faces_cache().write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if may_cache(generation) {
+        cache.insert((script, prefer.id, locale), faces.clone());
+    }
     faces
 }
 
