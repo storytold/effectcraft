@@ -401,12 +401,13 @@ fn value_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, auto: &str, ty: Opt
             let mut rect = lr;
             for (d, &old) in comps.iter().enumerate() {
                 let mut x = old;
+                let unit = if d + 1 == comps.len() { "%" } else { "" };
                 let r = ui.add(
                     egui::DragValue::new(&mut x)
                         .speed(0.5)
-                        .suffix(if d + 1 == comps.len() { "%" } else { "" })
+                        .suffix(unit)
                         .max_decimals(1)
-                        .custom_parser(|text| crate::num_math::calc(text, None)),
+                        .custom_parser(|text| crate::num_math::calc(crate::num_math::without_unit(text, unit), None)),
                 );
                 app.auto.add(&format!("{auto}.{d}"), r.rect, &p.name);
                 rect = rect.union(r.rect);
@@ -433,7 +434,7 @@ fn value_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, auto: &str, ty: Opt
         }
         ControlType::Angle => {
             let mut a = v.as_f64();
-            let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut a).speed(1.0).suffix("°").max_decimals(1)));
+            let r = ui.add(crate::widgets::drag_value_unit(egui::DragValue::new(&mut a).speed(1.0).max_decimals(1), "°"));
             if r.changed() {
                 out = Some(json!(a));
             }
@@ -462,7 +463,7 @@ fn value_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, auto: &str, ty: Opt
                     }
                 }
             });
-            let r3 = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.size).speed(0.5).range(1.0..=2000.0).suffix(" px").max_decimals(1)));
+            let r3 = ui.add(crate::widgets::drag_value_unit(egui::DragValue::new(&mut d.size).speed(0.5).range(1.0..=2000.0).max_decimals(1), " px"));
             app.auto.add(&format!("{auto}.font"), r1.response.rect, "Font");
             app.auto.add(&format!("{auto}.style"), r2.response.rect, "Style");
             app.auto.add(&format!("{auto}.size"), r3.rect, "Size");
@@ -475,7 +476,7 @@ fn value_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, auto: &str, ty: Opt
             // One percentage for every axis.
             let comps = v.components();
             let mut x = comps.first().copied().unwrap_or(100.0);
-            let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut x).speed(0.5).suffix("%").max_decimals(1)));
+            let r = ui.add(crate::widgets::drag_value_unit(egui::DragValue::new(&mut x).speed(0.5).max_decimals(1), "%"));
             if r.changed() {
                 out = Some(json!(vec![x; comps.len().max(1)]));
             }

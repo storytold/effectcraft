@@ -107,7 +107,7 @@ pub fn hot_number_step_at(
             // Typed arithmetic reads too (`960/2`), a leading `*`, `/` or `+` applied to the value
             // shown (#3195).
             if !ui.input(|i| i.key_pressed(egui::Key::Escape))
-                && let Some(typed) = crate::num_math::read(buf.trim().trim_end_matches(suffix), true)
+                && let Some(typed) = crate::num_math::read(crate::num_math::without_unit(&buf, suffix), true)
             {
                 let v = match typed {
                     crate::num_math::Typed::Value(v) => Some(v),
@@ -224,6 +224,17 @@ pub fn hot_int_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: i64, s
 /// (relative to the value) is left to hot text, where it would otherwise compound (#3195).
 pub fn drag_value(value: egui::DragValue<'_>) -> impl egui::Widget {
     let value = value.custom_parser(|text| crate::num_math::calc(text, None));
+    move |ui: &mut Ui| {
+        let response = ui.add(value);
+        crate::pointer_wrap::track(&response);
+        response
+    }
+}
+
+/// [`drag_value`] for a field that writes `suffix` after its number: the unit typed by hand after the number
+/// ("200 px", "200px") is read too.
+pub fn drag_value_unit<'a>(value: egui::DragValue<'a>, suffix: &'a str) -> impl egui::Widget + 'a {
+    let value = value.suffix(suffix).custom_parser(move |text| crate::num_math::calc(crate::num_math::without_unit(text, suffix), None));
     move |ui: &mut Ui| {
         let response = ui.add(value);
         crate::pointer_wrap::track(&response);

@@ -446,7 +446,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     .speed(0.5)
                     .max_decimals(1)
                     .suffix("%")
-                    .custom_parser(|text| crate::num_math::calc(text, None)),
+                    .custom_parser(|text| crate::num_math::calc(crate::num_math::without_unit(text, "%"), None)),
             );
             app.auto.add("dialog.gradient.location", r.rect, "Location");
             if r.changed() {
@@ -465,7 +465,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                             .speed(0.5)
                             .max_decimals(1)
                             .suffix("%")
-                            .custom_parser(|text| crate::num_math::calc(text, None)),
+                            .custom_parser(|text| crate::num_math::calc(crate::num_math::without_unit(text, "%"), None)),
                     );
                     app.auto.add("dialog.gradient.opacity", r.rect, "Opacity");
                     if r.changed() {
