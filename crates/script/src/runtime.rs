@@ -212,9 +212,10 @@ fn leave_comp(s: &mut Session, id: &str, c: effectcraft_engine::project::ItemId,
 /// Run a keyframe command that acts on the selected keys (`keys.velocity`, `keys.interpolation`,
 /// `keys.delete`) on the keys `targets` names instead (`[{layer, prop, index}]`, 0-based, in the
 /// command's comp): After Effects' per-key methods (`setTemporalEaseAtKey`, `removeKey`…) leave
-/// the user's key selection as it was. Selected keys that no longer exist drop out of it.
-fn exec_on_keys(s: &mut Session, id: &str, params: J, targets: &J) -> Result<J, String> {
-    use effectcraft_engine::KeyRef;
+/// the user's key selection as it was. The commands take the keys as their own `keys` and `comp`,
+/// so neither the active comp nor any selection is touched on the way. Each key goes by its stored
+/// place (`index`), not by a time, so a key on a retimed layer needs no time conversion to be found.
+fn exec_on_keys(s: &mut Session, id: &str, mut params: J, targets: &J) -> Result<J, String> {
     use effectcraft_engine::project::{ItemId, LayerId};
     let cid = params.get("comp").and_then(J::as_u64).map(ItemId).or(s.state.active_comp).ok_or("no composition is open")?;
     let comp = s.project.comp(cid).ok_or("the composition no longer exists")?;
@@ -227,21 +228,11 @@ fn exec_on_keys(s: &mut Session, id: &str, params: J, targets: &J) -> Result<J, 
         if l.switches.locked {
             return Err(format!("Can not change keyframes of \"{}\": the layer is locked", l.name));
         }
-        let key = l.props.find(prop).and_then(|pr| pr.keys.get(usize::try_from(index).ok()?)).ok_or("the keyframe no longer exists")?;
-        keys.push(KeyRef { layer: LayerId(layer), prop, time: key.time });
+        l.props.find(prop).and_then(|pr| pr.keys.get(usize::try_from(index).ok()?)).ok_or("the keyframe no longer exists")?;
+        keys.push(json!({"layer": layer, "prop": prop, "index": index}));
     }
-    // Make the keys' comp active before selecting them: activating a comp brings back the key
-    // selection it had, which would replace these keys and leave the command nothing to act on
-    // when the comp isn't the active one (#1531).
-    let prev = s.state.active_comp;
-    s.activate_comp(cid);
-    let saved = std::mem::replace(&mut s.state.selected_keys, keys);
-    let r = exec(s, id, params);
-    let comp = s.active_comp();
-    let exists = |k: &KeyRef| comp.and_then(|c| c.layer(k.layer)).and_then(|l| l.props.find(k.prop)).is_some_and(|pr| pr.keys.iter().any(|x| x.time == k.time));
-    s.state.selected_keys = saved.into_iter().filter(exists).collect();
-    leave_comp(s, id, cid, prev);
-    r
+    params.as_object_mut().ok_or("the command's parameters must be an object")?.insert("keys".into(), J::Array(keys));
+    s.execute_for_script(id, params).map_err(|e| e.to_string())
 }
 
 /// `__query(kind, json)` → JSON.

@@ -31,6 +31,7 @@ mod history;
 mod import_photocraft;
 mod import_project;
 mod instance3d;
+mod key_edit_comp;
 mod key_metadata_order;
 mod key_time;
 mod keyframe_text;
