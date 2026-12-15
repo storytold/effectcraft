@@ -33,6 +33,8 @@ struct TaskState {
     total: u64,
     message: String,
     finished: bool,
+    /// The work panicked: the task failed even if a cancel was asked first.
+    panicked: bool,
 }
 
 impl TaskCtl {
@@ -132,9 +134,18 @@ impl Session {
         let run = {
             let (ctl, result) = (ctl.clone(), result.clone());
             move || {
-                let r = work(&ctl);
+                // On this thread no command guard runs: a panic in the work becomes the task's
+                // error, so the task still finishes (as failed) instead of listing as running
+                // until the project closes.
+                let what = format!("background task `{kind}`");
+                let (r, panicked) = match crate::guard::guarded(&what, || Ok(work(&ctl))) {
+                    Ok(r) => (r, false),
+                    Err(e) => (Err(e.to_string()), true),
+                };
                 *lock(&result) = Some(r);
-                lock(&ctl.state).finished = true;
+                let mut st = lock(&ctl.state);
+                st.panicked = panicked;
+                st.finished = true;
             }
         };
         let thread = if wait {
@@ -160,6 +171,7 @@ impl Session {
             let _ = th.join();
         }
         let r = lock(&t.result).take();
+        let panicked = lock(&t.ctl.state).panicked;
         let cancelled = t.ctl.cancelled();
         let (status, message, result) = match r {
             Some(Ok(apply)) if !cancelled => match apply(self) {
@@ -168,6 +180,8 @@ impl Session {
                 Err(e) => ("failed", e.to_string(), Value::Null),
             },
             Some(Ok(_)) => ("cancelled", String::new(), Value::Null),
+            // The work never returned, so a cancel asked before the panic did not end it.
+            Some(Err(e)) if panicked => ("failed", e, Value::Null),
             Some(Err(e)) if cancelled || e == crate::render_queue::CANCELLED => ("cancelled", String::new(), Value::Null),
             Some(Err(e)) => ("failed", e, Value::Null),
             None => ("failed", "the task stopped".into(), Value::Null),

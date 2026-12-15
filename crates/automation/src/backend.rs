@@ -25,6 +25,50 @@ enum Target {
     Live(Box<crate::agents::Live>),
 }
 
+/// A render an agent or the CLI starts fails for an item whose footage is missing or unreadable
+/// (outside the read roots) unless the caller gives `allowMissing` (#4365): the file would
+/// otherwise be written without that footage and look like a good render. The engine's own default
+/// stays "render anyway" for the window and for scripts, so this sets it for `renderQueue.render`,
+/// also as a step of `engine.batch`. A step whose params are a `$N` reference is refused: the
+/// result it stands for is only known once the batch runs, too late to set the default.
+fn refuse_missing_footage(id: &str, params: &mut Value) -> Result<()> {
+    const GIVE_AN_OBJECT: &str =
+        "renderQueue.render takes its params as an object here, not a reference: write them out, with allowMissing if the render may leave footage out";
+    fn default_off(params: &mut Value) -> Result<()> {
+        let Some(o) = params.as_object_mut() else { return Err(Error::BadArgs(GIVE_AN_OBJECT.into())) };
+        // `null` is an unset value, not an answer.
+        match o.get_mut("allowMissing") {
+            None => {
+                o.insert("allowMissing".into(), json!(false));
+            }
+            Some(v) if v.is_null() => *v = json!(false),
+            Some(_) => {}
+        }
+        Ok(())
+    }
+    match id {
+        "renderQueue.render" => default_off(params)?,
+        "engine.batch" => {
+            for step in params.get_mut("steps").and_then(Value::as_array_mut).into_iter().flatten() {
+                if step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) != Some("renderQueue.render") {
+                    continue;
+                }
+                match step.get_mut("params") {
+                    Some(p) if p.is_null() => *p = json!({"allowMissing": false}),
+                    Some(p) => default_off(p)?,
+                    None => {
+                        if let Some(o) = step.as_object_mut() {
+                            o.insert("params".into(), json!({"allowMissing": false}));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// A rendered comp frame.
 pub struct Frame {
     pub png: Vec<u8>,
@@ -145,7 +189,7 @@ impl Backend {
         if let Some(inner) = self.routed()? {
             return lock(&inner).exec(id, params);
         }
-        let params = if params.is_null() { json!({}) } else { params };
+        let mut params = if params.is_null() { json!({}) } else { params };
         if let Some(c) = self.confinement.clone() {
             for lookup in c.check_command(id, &params)? {
                 let found = match lookup {
@@ -155,6 +199,7 @@ impl Backend {
                 c.check_lookup(&lookup, &found)?;
             }
         }
+        refuse_missing_footage(id, &mut params)?;
         self.run(id, params)
     }
 

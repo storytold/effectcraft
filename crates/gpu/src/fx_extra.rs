@@ -13,14 +13,7 @@ use crate::effects::{GBuf, f4, gaussian_blur, run};
 pub(crate) const KERNELS: &[&str] = &["fxe_circle", "fxe_ellipse", "fxe_iris", "fxe_alpha", "fxe_bevel_alpha", "fxe_bevel_edges"];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.generate.circle",
-    "ec.generate.ellipse",
-    "ec.transition.iriswipe",
-    "ec.perspective.bevelalpha",
-    "ec.perspective.beveledges",
-    "ec.obsolete.gaussianlegacy",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::EXTRA;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {

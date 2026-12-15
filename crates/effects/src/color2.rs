@@ -882,6 +882,7 @@ fn cc_toner(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let stops: Vec<[f32; 3]> = match ctx.params.e("tones") {
         0 => vec![g("shadows"), g("highlights")],
         2 => vec![g("shadows"), g("darktones"), g("midtones"), g("brights"), g("highlights")],
+        3 => vec![g("midtones"); 2],
         _ => vec![g("shadows"), g("midtones"), g("highlights")],
     };
     let blend = (ctx.params.f("blend") / 100.0).clamp(0.0, 1.0) as f32;
@@ -1106,7 +1107,7 @@ pub fn specs() -> Vec<EffectSpec> {
             "ec.color.cctoner",
             "Multi-Tone Tint",
             vec![
-                p("tones", "Tones", Value::Enum(1), popup(&["Duotone", "Tritone", "Pentone"])),
+                p("tones", "Tones", Value::Enum(1), popup(&["Duotone", "Tritone", "Pentone", "Solid"])),
                 p("highlights", "Highlights", col(1.0, 1.0, 1.0), ParamUi::Color),
                 p("brights", "Brights", col(0.86, 0.78, 0.64), ParamUi::Color),
                 p("midtones", "Midtones", col(0.55, 0.43, 0.28), ParamUi::Color),

@@ -6,9 +6,9 @@
 //! frontend's [`AudioFeed`] and maps it onto the device's channels (mono: L+R average; extra
 //! channels: silence), converting to the device's sample format.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -36,6 +36,10 @@ fn wait_to_play(feed: &AudioFeed, stop: &mpsc::Receiver<()>) -> bool {
     }
 }
 
+/// The largest sample below +1.0. Integer formats scale by 2^(bits-1), so exactly +1.0 would
+/// land one past their maximum (24-bit: 8_388_608 against 8_388_607).
+const FULL_SCALE_MAX: f32 = f32::from_bits(1.0_f32.to_bits() - 1);
+
 pub struct CpalOut {
     out: AudioOutput,
     rate: u32,
@@ -44,22 +48,56 @@ pub struct CpalOut {
     thread: Option<JoinHandle<()>>,
 }
 
-/// Names of the output devices (Settings ▸ Audio).
-pub fn devices() -> Vec<String> {
-    let host = cpal::default_host();
-    #[allow(deprecated)]
-    host.output_devices().map(|d| d.filter_map(|d| d.name().ok()).collect()).unwrap_or_default()
+/// One host per process: the PulseAudio host opens a server connection and a reactor thread that
+/// are never closed, so a host per device lookup would pile them up (Settings ▸ Audio looks up
+/// every frame).
+fn host() -> &'static cpal::Host {
+    static HOST: OnceLock<cpal::Host> = OnceLock::new();
+    HOST.get_or_init(cpal::default_host)
 }
 
-/// The named output device, or the default one.
-fn device(name: &str) -> Option<cpal::Device> {
-    let host = cpal::default_host();
-    if !name.is_empty() {
-        #[allow(deprecated)]
-        let found = host.output_devices().ok().and_then(|mut d| d.find(|d| d.name().ok().as_deref() == Some(name)));
-        if found.is_some() {
-            return found;
+/// Include the backend identifier in the stored label so identical device names remain selectable.
+fn output_devices(host: &cpal::Host) -> Vec<(String, cpal::DeviceDescription, cpal::Device)> {
+    #[allow(deprecated)]
+    host.output_devices()
+        .into_iter()
+        .flatten()
+        .filter_map(|device| {
+            let description = device.description().ok()?;
+            let label = match device.id() {
+                Ok(id) => format!("{} ({id})", description.name()),
+                Err(_) => description.name().to_owned(),
+            };
+            Some((label, description, device))
+        })
+        .collect()
+}
+
+pub fn devices() -> Vec<String> {
+    output_devices(host()).into_iter().map(|(label, _, _)| label).collect()
+}
+
+/// Older preferences contain an ALSA PCM id, a card name, or the full description.
+fn legacy_name_matches(saved: &str, name: &str, driver: Option<&str>) -> bool {
+    driver == Some(saved) || name == saved || name.split_once(", ").is_some_and(|(card, _)| card == saved)
+}
+
+fn device(saved: &str) -> Option<cpal::Device> {
+    let host = host();
+    if !saved.is_empty() {
+        let mut devices = output_devices(host);
+        let selected = devices
+            .iter()
+            .position(|(label, _, _)| label == saved)
+            .or_else(|| {
+                let (_, id) = saved.strip_suffix(')')?.rsplit_once(" (")?;
+                devices.iter().position(|(_, _, dev)| dev.id().is_ok_and(|current| current.to_string() == id))
+            })
+            .or_else(|| devices.iter().position(|(_, desc, _)| legacy_name_matches(saved, desc.name(), desc.driver())));
+        if let Some(index) = selected {
+            return Some(devices.swap_remove(index).2);
         }
+        log::warn!("saved audio output '{saved}' is unavailable; using the default device");
     }
     host.default_output_device()
 }
@@ -72,10 +110,10 @@ pub fn open(out: &AudioOutput) -> Option<Box<dyn AudioDevice>> {
     // (otherwise the preview is mixed at that rate and resampled to the device's).
     let supports = |r: u32| {
         dev.supported_output_configs()
-            .map(|mut c| c.any(|c| c.channels() == cfg.channels() && c.min_sample_rate().0 <= r && r <= c.max_sample_rate().0))
+            .map(|mut c| c.any(|c| c.channels() == cfg.channels() && c.min_sample_rate() <= r && r <= c.max_sample_rate()))
             .unwrap_or(false)
     };
-    let rate = if out.rate > 0 && supports(out.rate) { out.rate } else { cfg.sample_rate().0 };
+    let rate = if out.rate > 0 && supports(out.rate) { out.rate } else { cfg.sample_rate() };
     Some(Box::new(CpalOut { out: out.clone(), rate, latency: Arc::new(AtomicU64::new(0)), stop: None, thread: None }))
 }
 
@@ -89,10 +127,10 @@ fn run<T: SizedSample + FromSample<f32>>(
     let ch = cfg.channels as usize;
     // Output mapping: device channels (0-based) for left and right; out of range → 1 and 2.
     let (left, right) = if map.0 < ch && map.1 < ch { map } else { (0, 1) };
-    let rate = cfg.sample_rate.0 as f64;
+    let rate = cfg.sample_rate as f64;
     let mut stereo: Vec<f32> = Vec::new();
     dev.build_output_stream(
-        cfg,
+        *cfg,
         move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
             let frames = out.len() / ch.max(1);
             stereo.resize(frames * 2, 0.0);
@@ -109,12 +147,12 @@ fn run<T: SizedSample + FromSample<f32>>(
                     } else {
                         0.0
                     };
-                    *o = T::from_sample(v.clamp(-1.0, 1.0));
+                    *o = T::from_sample(v.clamp(-1.0, FULL_SCALE_MAX));
                 }
             }
             // Frames between "handed over" and "audible": device latency plus this buffer.
             let ts = info.timestamp();
-            let dev_lat = ts.playback.duration_since(&ts.callback).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+            let dev_lat = ts.playback.duration_since(ts.callback).as_secs_f64();
             latency.store((dev_lat * rate) as u64 + frames as u64, Ordering::Relaxed);
         },
         |e| log::warn!("audio output: {e}"),
@@ -151,10 +189,10 @@ impl AudioDevice for CpalOut {
                     }
                 };
                 let mut cfg: cpal::StreamConfig = sup.config();
-                cfg.sample_rate = cpal::SampleRate(rate);
-                // A short period only where the default one is long (ALSA/PulseAudio on Linux, #554),
-                // and only within what the device reports it takes.
-                if cfg!(target_os = "linux") {
+                cfg.sample_rate = rate;
+                // A short period only where the default one is long (ALSA/PulseAudio on Linux and
+                // FreeBSD, #554), and only within what the device reports it takes.
+                if cfg!(any(target_os = "linux", target_os = "freebsd")) {
                     let want = preferred_buffer_frames(rate);
                     cfg.buffer_size = match sup.buffer_size() {
                         cpal::SupportedBufferSize::Range { min, max } if *min <= *max => cpal::BufferSize::Fixed(want.clamp(*min, *max)),
@@ -164,8 +202,11 @@ impl AudioDevice for CpalOut {
                 let build = |cfg: &cpal::StreamConfig| match sup.sample_format() {
                     cpal::SampleFormat::F32 => run::<f32>(&dev, cfg, feed.clone(), latency.clone(), map),
                     cpal::SampleFormat::I16 => run::<i16>(&dev, cfg, feed.clone(), latency.clone(), map),
+                    cpal::SampleFormat::U8 => run::<u8>(&dev, cfg, feed.clone(), latency.clone(), map),
                     cpal::SampleFormat::U16 => run::<u16>(&dev, cfg, feed.clone(), latency.clone(), map),
                     cpal::SampleFormat::I32 => run::<i32>(&dev, cfg, feed.clone(), latency.clone(), map),
+                    cpal::SampleFormat::I24 => run::<cpal::I24>(&dev, cfg, feed.clone(), latency.clone(), map),
+                    cpal::SampleFormat::F64 => run::<f64>(&dev, cfg, feed.clone(), latency.clone(), map),
                     f => Err(format!("unsupported sample format {f:?}")),
                 };
                 let stream = match build(&cfg) {
@@ -224,6 +265,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn saved_alsa_choices_match_the_card_or_pcm_id() {
+        let description = "PCH, Headphones";
+        assert!(legacy_name_matches("PCH", description, Some("hw:0")));
+        assert!(legacy_name_matches("hw:0", description, Some("hw:0")));
+        assert!(!legacy_name_matches("hw:1", description, Some("hw:0")));
+    }
+
+    #[test]
     fn wait_to_play_returns_once_the_feeder_has_samples() {
         let feed = Arc::new(AudioFeed::default());
         let (_tx, rx) = mpsc::channel();
@@ -234,6 +283,13 @@ mod tests {
         feed.push(&[0.1, 0.2]);
         assert!(h.join().unwrap());
         assert_eq!(feed.queued_frames(), 1);
+    }
+
+    #[test]
+    fn full_scale_positive_stays_within_i24() {
+        let convert = |v: f32| <cpal::I24 as FromSample<f32>>::from_sample_(v.clamp(-1.0, FULL_SCALE_MAX));
+        assert!(convert(1.0) == cpal::I24::new(8_388_607).unwrap());
+        assert!(convert(-1.0) == cpal::I24::new(-8_388_608).unwrap());
     }
 
     #[test]

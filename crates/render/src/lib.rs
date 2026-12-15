@@ -36,7 +36,7 @@ use effectcraft_project::{Comp, Footage, FootageKind, FrameBlend, GroupKind, Ite
 pub use effectcraft_raster::Image;
 use effectcraft_raster::{WarpOpts, composite_warp_changed};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
-pub use eval::{EvalCtx, ExprHost, effect_bounds, source_size};
+pub use eval::{EvalCtx, ExprHost, effect_bounds, source_effect_bounds, source_size};
 use rayon::prelude::*;
 
 mod accel;
@@ -111,6 +111,8 @@ pub struct Renderer<'a> {
     through_lost: bool,
     /// Layer-space consumers must not use the viewport raster optimization.
     pub(crate) whole_raster: bool,
+    /// Original masked source of one correlated child/outer shutter sample. Only this layer may use it.
+    paired_effect_source: Option<(ItemId, u64, Tick, &'a Buf)>,
 }
 
 #[cfg(test)]

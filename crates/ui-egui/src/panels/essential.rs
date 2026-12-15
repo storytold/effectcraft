@@ -24,6 +24,7 @@ use crate::i18n::{tr, tr_args};
 use effectcraft_engine::keyframe::Value as KV;
 use effectcraft_engine::project::essential::{self, ControlType, EgControl, EgKind};
 use effectcraft_engine::project::{ItemId, ItemKind, LayerSource, ParamUi, Property};
+use effectcraft_engine::time::Tick;
 use egui::{Rect, RichText};
 use serde_json::{Value, json};
 
@@ -40,9 +41,10 @@ fn primary(app: &EffectcraftApp) -> Option<ItemId> {
 
 pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let ctx = ui.ctx().clone();
+    let time = crate::property_display::PropertyDisplay::new(app, ui, rect, app.session.time()).time;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(8.0)).layout(egui::Layout::top_down(egui::Align::Min)));
     let mut out = None;
-    egui::ScrollArea::vertical().id_salt("eg-panel").auto_shrink([false, false]).show(&mut child, |ui| out = Some(body(app, ui)));
+    egui::ScrollArea::vertical().id_salt("eg-panel").auto_shrink([false, false]).show(&mut child, |ui| out = Some(body(app, ui, time)));
     let Some((actions, invoke)) = out else { return };
     for (id, p) in actions {
         if let Err(e) = app.session.execute(&id, p) {
@@ -61,7 +63,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
 /// Add Formatting / Add Selected As / Media Replacement / Export Template buttons and the selected
 /// instance's properties. Returns the `essential.*` commands to run directly and the ones that go
 /// through the menu/frontend layer; with no comp it shows a hint and returns empty lists.
-fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui) -> (Actions, Actions) {
+fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, time: Tick) -> (Actions, Actions) {
     let t = app.tokens;
     let ctx = ui.ctx().clone();
     let mut actions: Actions = vec![];
@@ -119,7 +121,7 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui) -> (Actions, Actions) {
         if eg.controls.is_empty() {
             ui.label(RichText::new(tr("Drag properties here from the timeline,\nor use Animation > Add Property to Essential Graphics.")).color(t.text_faint));
         }
-        controls(app, ui, cid, &eg.controls, None, &mut actions);
+        controls(app, ui, cid, &eg.controls, None, &mut actions, time);
     });
     let drop_rect = list.response.rect.expand2(egui::vec2(0.0, 4.0));
     app.auto.add("essential.dropZone", drop_rect, "Drag properties here");
@@ -180,12 +182,12 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui) -> (Actions, Actions) {
     });
 
     // The selected instance's Essential Properties.
-    instance(app, ui, &mut actions);
+    instance(app, ui, &mut actions, time);
     (actions, invoke)
 }
 
 /// One list of controls (top level or a group's children).
-fn controls(app: &mut EffectcraftApp, ui: &mut egui::Ui, cid: ItemId, list: &[EgControl], group: Option<u64>, actions: &mut Actions) {
+fn controls(app: &mut EffectcraftApp, ui: &mut egui::Ui, cid: ItemId, list: &[EgControl], group: Option<u64>, actions: &mut Actions, time: Tick) {
     let t = app.tokens;
     let n = list.len();
     for (i, c) in list.iter().enumerate() {
@@ -225,7 +227,7 @@ fn controls(app: &mut EffectcraftApp, ui: &mut egui::Ui, cid: ItemId, list: &[Eg
                         let r = ui.label(RichText::new(text).color(t.accent).size(10.0)).on_hover_text(&tip);
                         app.auto.add(&format!("essential.control.{}.badge", c.id), r.rect, &tip);
                     }
-                    let src = essential::source_prop(&app.session.project, cid, c).map(|(l, p)| (l.id.0, l.layer_time(app.session.time()), p.clone()));
+                    let src = essential::source_prop(&app.session.project, cid, c).map(|(l, p)| (l.id.0, l.layer_time(time), p.clone()));
                     match src {
                         Some((layer, lt, p)) => {
                             let v = p.value_at(lt);
@@ -264,7 +266,7 @@ fn controls(app: &mut EffectcraftApp, ui: &mut egui::Ui, cid: ItemId, list: &[Eg
         });
         app.auto.add(&format!("essential.control.{}.row", c.id), row.response.rect, &c.name);
         if let EgKind::Group { children } = &c.kind {
-            ui.indent(("eg-group", c.id), |ui| controls(app, ui, cid, children, Some(c.id), actions));
+            ui.indent(("eg-group", c.id), |ui| controls(app, ui, cid, children, Some(c.id), actions, time));
         }
     }
 }
@@ -497,14 +499,14 @@ fn value_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, auto: &str, ty: Opt
 
 /// Essential Properties of the selected precomp layer: per-instance values, overrides marked ●,
 /// Revert and Push to Comp.
-fn instance(app: &mut EffectcraftApp, ui: &mut egui::Ui, actions: &mut Actions) {
+fn instance(app: &mut EffectcraftApp, ui: &mut egui::Ui, actions: &mut Actions, time: Tick) {
     let t = app.tokens;
     let Some(comp) = app.session.active_comp_arc() else { return };
     let Some(layer) = app.session.state.selected_layers.iter().filter_map(|l| comp.layer(*l)).find(|l| essential::group(l).is_some()).cloned() else { return };
     let LayerSource::Comp { item: src } = layer.source else { return };
     let Some(eg) = app.session.project.comp(src).and_then(|c| c.essential.clone()) else { return };
     let over = essential::overridden(&layer);
-    let lt = layer.layer_time(app.session.time());
+    let lt = layer.layer_time(time);
     ui.separator();
     ui.label(RichText::new(tr_args("Essential Properties — {}", &[&layer.name])).strong());
     let group = essential::group(&layer).cloned().unwrap_or_else(|| effectcraft_engine::project::PropGroup::new(0, "", ""));

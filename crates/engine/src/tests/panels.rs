@@ -15,6 +15,10 @@ use serde_json::{Value, json};
 
 use crate::Session;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "content_fill_edge_blend.rs"]
+mod content_fill_edge_blend;
+
 const FPS: u32 = 25;
 
 /// Footage computed per frame.
@@ -71,6 +75,49 @@ fn tmp(name: &str) -> std::path::PathBuf {
 }
 
 // ---------------------------------------------------------------- Progress
+
+#[test]
+fn a_background_task_that_panics_ends_as_failed() {
+    let mut s = Session::default();
+    let r = s.spawn_task("test", "Panics", false, |_| panic!("boom")).unwrap();
+    let id = r["job"].as_str().unwrap().to_string();
+    let waited = s.execute("jobs.wait", json!({})).unwrap();
+    assert!(s.tasks.is_empty(), "the panicked task is still listed");
+    let rec = waited["finished"].as_array().unwrap().iter().find(|j| j["id"] == json!(id)).cloned().unwrap();
+    assert_eq!(rec["status"], json!("failed"));
+    let msg = rec["message"].as_str().unwrap();
+    assert!(msg.contains("test") && msg.contains("boom"), "{msg}");
+    let listed = s.execute("jobs.list", json!({})).unwrap();
+    assert!(listed["running"].as_array().unwrap().is_empty());
+    // A task whose work returns an error is recorded as before.
+    s.spawn_task("test", "Fails", false, |_| Err("no luck".into())).unwrap();
+    s.execute("jobs.wait", json!({})).unwrap();
+    let last = s.job_log.last().unwrap();
+    assert_eq!((last.status.as_str(), last.message.as_str()), ("failed", "no luck"));
+}
+
+#[test]
+fn a_background_task_that_panics_after_a_cancel_ends_as_failed() {
+    let mut s = Session::default();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let r = s
+        .spawn_task("test", "Panics late", false, move |ctl| {
+            // The test releases the work only once `jobs.cancel` has answered; the timeout only
+            // guards against a hang, and ends with a panic the assertions below reject.
+            release_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the work was never released");
+            assert!(ctl.cancelled(), "the work was released before the cancel");
+            panic!("boom after cancel")
+        })
+        .unwrap();
+    let id = r["job"].as_str().unwrap().to_string();
+    assert_eq!(s.execute("jobs.cancel", json!({"job": id})).unwrap()["cancelled"], json!(true));
+    release_tx.send(()).unwrap();
+    s.execute("jobs.wait", json!({})).unwrap();
+    assert!(s.tasks.is_empty(), "the panicked task is still listed");
+    let last = s.job_log.last().unwrap();
+    assert_eq!(last.status, "failed");
+    assert!(last.message.contains("boom after cancel"), "{}", last.message);
+}
 
 #[test]
 fn progress_lists_and_cancels_jobs() {
