@@ -135,7 +135,7 @@ fn comp_s() -> Value {
     json!({"type": ["integer", "string"], "description": "Composition item id or name; omit for the active comp."})
 }
 fn layer_s() -> Value {
-    json!({"type": ["integer", "string"], "description": "Layer id (from get_comp), \"#n\" (1-based index from the top) or layer name."})
+    json!({"type": ["integer", "string"], "description": "Layer id (from get_comp), \"@id\", \"#n\" or layer name. A bare number is an id, else the 1-based place it spells; \"@id\" is that id and nothing else and is refused when no layer has it (use it for an id kept across calls); \"#n\" is a 1-based place from the top."})
 }
 fn path_s() -> Value {
     json!({"type": "string", "description": "Property path from get_layer: match ids joined by `/`, `#n` for the nth child, or `@uid`. E.g. `transform/position`, `transform/opacity`, `transform/scale`, `transform/rotation`, `effects/#1/blurriness`, `masks/#1/feather`, `@57`."})
