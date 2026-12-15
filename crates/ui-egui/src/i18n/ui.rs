@@ -10519,6 +10519,7 @@ mod tests {
         ("panels/fx_editors.rs", include_str!("../panels/fx_editors.rs")),
         ("panels/graph.rs", include_str!("../panels/graph.rs")),
         ("panels/home.rs", include_str!("../panels/home.rs")),
+        ("panels/import_dialog.rs", include_str!("../panels/import_dialog.rs")),
         ("panels/info.rs", include_str!("../panels/info.rs")),
         ("panels/key_dialogs.rs", include_str!("../panels/key_dialogs.rs")),
         ("panels/layer_panel.rs", include_str!("../panels/layer_panel.rs")),
