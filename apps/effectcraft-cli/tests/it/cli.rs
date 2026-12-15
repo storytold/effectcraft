@@ -59,6 +59,20 @@ fn the_caches_follow_the_installed_ram() {
     assert_eq!(v["caches"]["budget"], gb(want), "{v}");
 }
 
+/// A command that fails before opening a device must still flush its last sample.
+/// The diagnostic stream must not corrupt the automation response on stdout.
+#[test]
+fn gpu_trace_flushes_on_early_exit_and_stays_on_stderr() {
+    let output = bin().env("CRAFT_GPU_TRACE_MS", "500").args(["render", "--gpu", "--autosave", "--json"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let sample = stderr.lines().filter_map(|line| line.strip_prefix("CRAFT_GPU ")).next_back().expect("final sample");
+    let sample: Value = serde_json::from_str(sample).unwrap();
+    assert_eq!(sample["final"], true);
+    assert_eq!(sample["gpuTransfers"]["readbacks"], 0);
+}
+
 #[test]
 fn info_and_commands() {
     let v = ok_json(&["info"]);

@@ -53,6 +53,7 @@
 
 use std::io::Write;
 
+mod gpu_trace;
 mod project_lock;
 mod template;
 
@@ -361,7 +362,10 @@ fn main() {
         fail_usage("missing subcommand");
     }
     let cmd = args.pos.remove(0);
-    match run(&cmd, &args, json_out) {
+    let trace = gpu_trace::start(&cmd, &args);
+    let result = run(&cmd, &args, json_out);
+    drop(trace);
+    match result {
         Ok(()) if stdout_broken() => std::process::exit(1),
         Ok(()) => {}
         Err(Failure::Usage(e)) => fail_usage(&e),

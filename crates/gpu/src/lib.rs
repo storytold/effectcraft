@@ -86,6 +86,7 @@ mod memcap;
 mod ops;
 mod particles;
 mod readback;
+pub mod transfers;
 mod upload;
 mod walk;
 mod yuv;
