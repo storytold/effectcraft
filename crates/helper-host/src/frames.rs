@@ -33,6 +33,16 @@ impl Exchange {
         // (the helper runs as the same user).
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        // FILE_FLAG_DELETE_ON_CLOSE: Windows removes the file when the last handle closes, also
+        // when EffectCraft or the helper is killed or crashes (`Drop` does not run then).
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.custom_flags(0x0400_0000);
+            static SWEPT: std::sync::Once = std::sync::Once::new();
+            let d = dir.clone();
+            SWEPT.call_once(|| drop(std::thread::Builder::new().name("frames-sweep".into()).spawn(move || sweep(&d))));
+        }
         let file = opts.open(&path)?;
         Ok(Exchange { file, path, owned: true })
     }
@@ -94,6 +104,21 @@ impl Drop for Exchange {
     }
 }
 
+/// Remove exchange files in `dir` that no process has open: left by EffectCraft versions without
+/// delete-on-close that were killed or crashed. A file in use can't be opened without sharing.
+#[cfg(windows)]
+fn sweep(dir: &Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("effectcraft-helper-") && name.ends_with(".frames") && OpenOptions::new().read(true).share_mode(0).open(e.path()).is_ok() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,6 +140,36 @@ mod tests {
         let p = a.path().to_path_buf();
         a.unlink();
         drop(a);
+        drop(b);
+        assert!(!p.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_left_file_is_swept_and_one_in_use_is_kept() {
+        let dir = std::env::temp_dir().join(format!("ec-sweep-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (left, used) = (dir.join("effectcraft-helper-1-0-1.frames"), dir.join("effectcraft-helper-2-0-2.frames"));
+        std::fs::write(&left, b"x").unwrap();
+        std::fs::write(&used, b"x").unwrap();
+        let other = dir.join("other.frames");
+        std::fs::write(&other, b"x").unwrap();
+        let held = File::open(&used).unwrap();
+        sweep(&dir);
+        assert!(!left.exists() && used.exists() && other.exists());
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_file_goes_when_the_last_handle_closes() {
+        let mut a = Exchange::create().unwrap();
+        let p = a.path().to_path_buf();
+        let b = Exchange::open(&p).unwrap();
+        a.owned = false; // as if EffectCraft were killed: its handle closes, nothing removes the file
+        drop(a);
+        assert!(p.exists(), "still open by the helper");
         drop(b);
         assert!(!p.exists());
     }
