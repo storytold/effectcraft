@@ -83,6 +83,7 @@ pub(crate) mod watch_folder;
 #[cfg(test)]
 pub(crate) use app_more::report_text as report_text_for_tests;
 pub(crate) use app_more::view_command;
+pub(crate) use edit::check_expect;
 #[cfg(test)]
 pub(crate) use file::open as open_for_tests;
 #[cfg(test)]

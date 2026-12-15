@@ -541,16 +541,12 @@ fn save_project(b: &mut Backend, a: &Value) -> Result<Reply> {
 
 fn history(b: &mut Backend, a: &Value, id: &str) -> Result<Reply> {
     let steps = get(a, "steps").and_then(Value::as_u64).unwrap_or(1).max(1);
-    let mut done = 0;
-    for _ in 0..steps {
-        match b.exec(id, json!({})) {
-            Ok(_) => done += 1,
-            Err(e) if done == 0 => return Err(e),
-            Err(_) => break,
-        }
-    }
+    // One request, so the engine takes all the steps as one command: an edit by the window or by
+    // another controller cannot come between two of them, and `expect` guards the whole call. The
+    // steps stop early when the history runs out; the engine's answer counts them.
+    let done = b.exec(id, obj(&[("steps", Some(&json!(steps))), ("expect", get(a, "expect"))]))?;
     let s = b.exec("project.summary", json!({}))?;
-    json_reply(json!({"steps": done, "undoStack": s["undo"]}))
+    json_reply(json!({"steps": done["steps"], "undoStack": s["undo"]}))
 }
 
 fn undo(b: &mut Backend, a: &Value) -> Result<Reply> {
@@ -577,11 +573,14 @@ fn script_ui_tool(b: &mut Backend, a: &Value) -> Result<Reply> {
 
 fn history_tool(b: &mut Backend, a: &Value) -> Result<Reply> {
     if let Some(g) = get(a, "goto") {
-        let p = match g {
+        let mut p = match g {
             Value::String(id) if id.parse::<u64>().is_err() => json!({"id": id}),
             Value::String(n) => json!({"index": n.parse::<u64>().unwrap_or(0)}),
             v => json!({"index": v}),
         };
+        if let (Some(expect), Some(m)) = (get(a, "expect"), p.as_object_mut()) {
+            m.insert("expect".into(), expect.clone());
+        }
         b.exec("edit.history.goto", p)?;
     }
     json_reply(b.exec("edit.history.list", json!({}))?)
@@ -894,23 +893,41 @@ static TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "undo",
-        description: "Undo the last `steps` edits (default 1). Returns the remaining undo stack.",
+        description: "Undo the last `steps` edits (default 1) in one engine command. Returns {steps (how many were undone: fewer than asked when the history ran out), undoStack}. With `expect` (a state id from `history`) the call is refused, changing nothing, when that state is not the current one, so an edit another controller made meanwhile is not taken back; it is checked once, before the first step, and no edit can come between the steps.",
         bridge_only: false,
-        schema: || schema(json!({"steps": {"type": "integer", "minimum": 1}}), &[]),
+        schema: || {
+            schema(
+                json!({"steps": {"type": "integer", "minimum": 1}, "expect": {"type": "string", "description": "State id (from history) the call expects to leave; refused, changing nothing, when it is not the current state."}}),
+                &[],
+            )
+        },
         run: undo,
     },
     ToolDef {
         name: "redo",
-        description: "Redo `steps` undone edits (default 1).",
+        description: "Redo `steps` undone edits (default 1) in one engine command. Returns {steps (how many were redone: fewer than asked when the history ran out), undoStack}. With `expect` (a state id from `history`) the call is refused, changing nothing, when that state is not the current one; it is checked once, before the first step, and no edit can come between the steps.",
         bridge_only: false,
-        schema: || schema(json!({"steps": {"type": "integer", "minimum": 1}}), &[]),
+        schema: || {
+            schema(
+                json!({"steps": {"type": "integer", "minimum": 1}, "expect": {"type": "string", "description": "State id (from history) the call expects to leave; refused, changing nothing, when it is not the current state."}}),
+                &[],
+            )
+        },
         run: redo,
     },
     ToolDef {
         name: "history",
-        description: "The branching undo history (History panel): without arguments lists every state {index, id, label, parent, depth (0 = working line, >0 = branch), current, future}; undoing and then editing keeps the undone states as a branch. With `goto` (an index or id from the listing) jumps to that state, on any branch, without losing the others.",
+        description: "The branching undo history (History panel): without arguments lists every state {index, id, label, parent, depth (0 = working line, >0 = branch), current, future}; undoing and then editing keeps the undone states as a branch. With `goto` (an index or id from the listing) jumps to that state, on any branch, without losing the others. A state's id is never given to another state of the session. With `expect` (the id of the state you think is current) the jump is made only while that state is the current one.",
         bridge_only: false,
-        schema: || schema(json!({"goto": {"type": ["integer", "string"], "description": "State index or id to jump to (edit.history.goto)."}}), &[]),
+        schema: || {
+            schema(
+                json!({
+                    "goto": {"type": ["integer", "string"], "description": "State index or id to jump to (edit.history.goto)."},
+                    "expect": {"type": "string", "description": "State id (from history) the call expects to leave; refused, changing nothing, when it is not the current state."}
+                }),
+                &[],
+            )
+        },
         run: history_tool,
     },
     ToolDef {
