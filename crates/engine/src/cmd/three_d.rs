@@ -389,13 +389,9 @@ fn set_pane_view(s: &mut Session, p: &Value) -> Result<Value> {
     let given = |k: &str| p.get(k).filter(|v| !v.is_null());
     let (pane, pos) = match (given("position"), given("pane")) {
         (Some(_), Some(_)) => return Err(bad(CMD, "give `position` or `pane`, not both")),
-        (Some(_), None) => (
-            None,
-            uint_fit::<usize>(p, "position")?.filter(|n| *n <= 3).ok_or_else(|| bad(CMD, "position: 0 to 3"))?,
-        ),
+        (Some(_), None) => (None, uint_fit::<usize>(p, "position")?.filter(|n| *n <= 3).ok_or_else(|| bad(CMD, "position: 0 to 3"))?),
         (None, Some(_)) => {
-            let pane =
-                uint_fit::<usize>(p, "pane")?.filter(|n| *n <= 3).ok_or_else(|| bad(CMD, "pane: 0 (the active pane) to 3"))?;
+            let pane = uint_fit::<usize>(p, "pane")?.filter(|n| *n <= 3).ok_or_else(|| bad(CMD, "pane: 0 (the active pane) to 3"))?;
             (Some(pane), pane.checked_sub(1).unwrap_or(active))
         }
         (None, None) => return Err(bad(CMD, "pane: 0 (the active pane) to 3, or position: 0 to 3")),
