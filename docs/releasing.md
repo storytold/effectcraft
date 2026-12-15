@@ -164,3 +164,15 @@ and a warning in the job summary, never a failed build.
 |---|---|
 | macOS (Developer ID signing and notarization) | `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `KEYCHAIN_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` |
 | Windows (a certificate, or Azure Trusted Signing) | `WINDOWS_CERTIFICATE`, `WINDOWS_CERTIFICATE_PASSWORD`, or `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_CERT_PROFILE` |
+
+## Flatpak OCI images
+
+The release run builds and signs the Flatpak OCI images but pushes no registry tag
+(`stage-flatpak-oci: true`, storytold/craft-common-actions#536). Publishing the draft starts the
+Release workflow's `flatpak-oci` job, which pushes the staged images to
+`ghcr.io/storytold/effectcraft` (`<version>-<arch>` and, for a stable version, `stable-<arch>`), so
+nothing reaches Flatpak users while the release is a draft. Publish in the GitHub UI or with `gh`
+as yourself: a release published with the workflow's `GITHUB_TOKEN` fires no `release` event. If
+the job fails, rerun it, or run the Release workflow by hand on `release` with `flatpak-oci-tag`
+set to the tag (`v1.2.3`). The staged images expire with the run's artifacts (90 days by default),
+so publish before then, or push to `release` again to rebuild the draft.

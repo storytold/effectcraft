@@ -1,12 +1,12 @@
 //! How the CC particle systems' particles look over their life, shared by Particle Emitter 3D and
 //! 2D: Opacity Map, Color Map (with Particle Emitter 3D's Custom Color Map) and the rotation of
-//! the rotating particle types (Rotation Speed, Initial Rotation, Rotation Axis, Align To
-//! Direction).
+//! the rotating particle types (Rotation Axis, Align To Direction; the spin itself, Initial and
+//! Random Rotation and Rotation Speed, is Particle Emitter 3D's own).
 //!
 //! Every default reproduces how the particles looked before these controls existed, so saved
 //! projects render unchanged.
 
-use super::common::{fd, h};
+use super::common::h;
 
 /// Particle ▸ Opacity Map: opacity over the particle's life. The first is the quick fade in and
 /// gentler fade out the particles always had.
@@ -49,38 +49,34 @@ pub(super) fn custom_stops(pr: &crate::Params) -> [[f32; 4]; 5] {
     ["colorAtBirth", "colorAt25", "colorAt50", "colorAt75", "colorAtDeath"].map(|id| pr.color(&format!("particle/customColorMap/{id}")))
 }
 
-/// The rotation controls of a particle system.
+/// The rotation controls of a particle system that change how a spinning sprite is drawn
+/// (Particle Emitter 3D's Rotation Axis and Align To Direction).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Spin {
-    /// Initial Rotation as a fraction of a whole turn (1 = any starting angle).
-    initial: f32,
-    /// Rotation Speed relative to the default (2 radians per second).
-    speed: f32,
     axis: u32,
     align: bool,
 }
 
 impl Spin {
-    /// Particle Emitter 3D's rotation controls (`default_speed`: Rotation Speed's default, in
-    /// degrees per second).
-    pub(super) fn from(pr: &crate::Params, default_speed: f64) -> Spin {
-        let ratio = |v: f64, d: f64| if v == d { 1.0 } else { (v / d) as f32 };
-        Spin {
-            initial: ratio(fd(pr, "particle/initialRotation", 360.0).clamp(0.0, 360.0), 360.0),
-            speed: ratio(fd(pr, "particle/rotationSpeed", default_speed), default_speed),
-            axis: pr.e("particle/rotationAxis"),
-            align: pr.b("particle/texture/alignToDirection"),
-        }
+    /// Particle Emitter 3D's Rotation Axis and Texture ▸ Align To Direction.
+    pub(super) fn from(pr: &crate::Params) -> Spin {
+        Spin { axis: pr.e("particle/rotationAxis"), align: pr.b("particle/texture/alignToDirection") }
     }
 
     /// The spin particles always had (Particle Emitter 2D).
-    pub(super) const DEFAULT: Spin = Spin { initial: 1.0, speed: 1.0, axis: 0, align: false };
+    pub(super) const DEFAULT: Spin = Spin { axis: 0, align: false };
 
     /// The in-plane angle (radians) of particle `id` at `age` seconds moving at screen velocity
-    /// `v`, and the factor its size is drawn at (turning about X or Y narrows it).
+    /// `v` with the default spin (2 radians per second from any starting angle), and the factor
+    /// its size is drawn at.
     pub(super) fn at(&self, id: u32, age: f32, v: [f32; 2]) -> (f32, f32) {
-        let start = (id % 628) as f32 * 0.01 * self.initial;
-        let turn = age * 2.0 * self.speed;
+        self.orient(id, (id % 628) as f32 * 0.01, age * 2.0, v)
+    }
+
+    /// The in-plane angle (radians) of particle `id` that starts at `start` and has turned by
+    /// `turn` radians, moving at screen velocity `v`, and the factor its size is drawn at
+    /// (turning about X or Y narrows it).
+    pub(super) fn orient(&self, id: u32, start: f32, turn: f32, v: [f32; 2]) -> (f32, f32) {
         let axis = match self.axis {
             3 => (h(id, 21, 0x5eed) * 3.0) as u32 % 3,
             a => a,

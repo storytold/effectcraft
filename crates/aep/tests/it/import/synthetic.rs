@@ -915,9 +915,28 @@ fn a_photoshop_layer_as_big_as_the_document_off_its_corner_is_reported() {
 /// reported; the merged image itself (index -1) is no layer.
 #[test]
 fn a_photoshop_layer_without_pixels_keeps_the_merged_image() {
-    let (p, r) = run(&as_psd_layer(4, [0; 4], "Levels 1", (1000, 1000)), true);
-    let found = losses(&r.unwrap(), LossCategory::UnsupportedItems);
-    assert!(found.iter().any(|d| d.contains("'Levels 1/art.psd'") && d.contains("without pixels")), "{found:?}");
+    let bytes = as_psd_layer(4, [0; 4], "Levels 1", (1000, 1000));
+    let mut file = parse(&bytes).unwrap();
+    // Glow is on this same footage layer in the composition. Give its instance and
+    // definitions an unmapped match name while preserving the original records.
+    visit(&mut file.chunks, &mut |chunk| {
+        if chunk.is(b"tdmn") && chunk.bytes().is_some_and(|data| data.starts_with(b"ADBE Glo2\0")) {
+            set_data(chunk, 0, b"EC TestFX");
+        }
+    });
+    let (p, r) = run(&write(&file).unwrap(), true);
+    let r = r.unwrap();
+    let found = losses(&r, LossCategory::UnsupportedItems);
+    assert!(
+        found.iter().any(|d| {
+            d.contains("'Levels 1/art.psd'")
+                && d.contains("standalone footage uses the merged Photoshop image")
+                && d.contains("composition effects are reported separately")
+        }),
+        "{found:?}"
+    );
+    let effects = losses(&r, LossCategory::Effects);
+    assert!(effects.iter().any(|detail| detail.contains("(EC TestFX)")), "{effects:?}");
     assert_eq!(the_footage(&p).layer, None);
     let (p, _) = run(&as_psd_layer(-1, [0; 4], "", (1000, 1000)), true);
     assert_eq!(the_footage(&p).layer, None);

@@ -32,19 +32,7 @@ pub(crate) const KERNELS: &[&str] = &[
 ];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.distort.turbulentdisplace",
-    "ec.distort.displacementmap",
-    "ec.distort.wavewarp",
-    "ec.distort.ripple",
-    "ec.distort.twirl",
-    "ec.distort.bulge",
-    "ec.distort.cclens",
-    "ec.distort.meshwarp",
-    "ec.stylize.mosaic",
-    "ec.stylize.findedges",
-    "ec.stylize.emboss",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::DISTORT;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {

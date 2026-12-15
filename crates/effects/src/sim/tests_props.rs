@@ -24,8 +24,10 @@ const ADDED: &[(&str, &[&str])] = &[
             "particle/texture/scatter",
             "particle/texture/textureTime",
             "particle/texture/alignToDirection",
-            "particle/rotationSpeed",
-            "particle/initialRotation",
+            "particle/rotation/speed",
+            "particle/rotation/initial",
+            "particle/rotation/initialVariation",
+            "particle/rotation/speedVariation",
             "particle/rotationAxis",
             "particle/opacityMap",
             "particle/colorMap",
@@ -812,8 +814,8 @@ fn emitter_3d_rotation_controls_turn_square_particles() {
     };
     let base = sq(&[]);
     for extra in [
-        ("particle/rotationSpeed", num(0.0)),
-        ("particle/initialRotation", num(0.0)),
+        ("particle/rotation/speed", num(0.0)),
+        ("particle/rotation/initialVariation", num(0.0)),
         ("particle/rotationAxis", Value::Enum(1)),
         ("particle/texture/alignToDirection", Value::Bool(true)),
     ] {

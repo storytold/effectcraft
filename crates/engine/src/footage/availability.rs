@@ -68,22 +68,41 @@ pub(crate) fn sources_match(s: &Session, sources: &[Source]) -> bool {
 /// Resolve accepted paths once for the worker. Refused document paths retain an empty probe
 /// list, which reports missing without contacting the filesystem or a foreign share.
 pub(crate) fn sources(s: &Session) -> Vec<Source> {
-    let mut out = Vec::new();
-    for (id, proxy, f) in entries(s) {
-        let paths: Vec<String> = if s.stored_paths.check(f).is_ok() {
-            std::iter::once(&f.path).chain(&f.sequence).filter_map(|p| s.stored_path(p).ok()?.to_str().map(str::to_string)).collect()
-        } else {
-            Vec::new()
-        };
-        let folder = paths
-            .first()
-            .and_then(|p| std::path::Path::new(p).parent())
-            .filter(|dir| !dir.as_os_str().is_empty() && paths.iter().all(|p| std::path::Path::new(p).parent() == Some(*dir)))
-            .and_then(|p| p.to_str())
-            .map(str::to_string);
-        out.push(Source { id, proxy, footage: f.clone(), paths, folder });
-    }
-    out
+    entries(s).map(|(id, proxy, f)| source_of(s, id, proxy, f)).collect()
+}
+
+/// The source of one footage (an item's original, or its proxy when `proxy`), with its paths
+/// resolved as [`sources`] does.
+pub(crate) fn source_of(s: &Session, id: ItemId, proxy: bool, f: &Footage) -> Source {
+    let paths: Vec<String> = if s.stored_paths.check(f).is_ok() {
+        std::iter::once(&f.path).chain(&f.sequence).filter_map(|p| s.stored_path(p).ok()?.to_str().map(str::to_string)).collect()
+    } else {
+        Vec::new()
+    };
+    let folder = paths
+        .first()
+        .and_then(|p| std::path::Path::new(p).parent())
+        .filter(|dir| !dir.as_os_str().is_empty() && paths.iter().all(|p| std::path::Path::new(p).parent() == Some(*dir)))
+        .and_then(|p| p.to_str())
+        .map(str::to_string);
+    Source { id, proxy, footage: f.clone(), paths, folder }
+}
+
+/// For each source the first file it lacks (its own path when it has none to probe), `None` when
+/// every file is there: a sequence lacks a file when any of its frames is gone (the render reads
+/// each frame it lists), unlike [`scan`], which the watcher uses and which treats a sequence as
+/// available while any frame exists.
+pub(crate) fn first_absent_file(sources: &[Source], services: &dyn Services) -> Vec<Option<String>> {
+    let mut files = BTreeMap::new();
+    sources
+        .iter()
+        .map(|source| {
+            if source.paths.is_empty() {
+                return Some(source.footage.path.clone());
+            }
+            source.paths.iter().find(|p| !*files.entry((*p).clone()).or_insert_with(|| services.exists(p))).cloned()
+        })
+        .collect()
 }
 
 /// Each unique file is checked at most once per pass. Sequences are available while any frame
