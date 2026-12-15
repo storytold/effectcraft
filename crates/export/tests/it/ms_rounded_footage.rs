@@ -140,3 +140,19 @@ fn ntsc_and_variable_rate_footage_is_not_pulled_to_a_round_rate() {
     let f = effectcraft_media::probe(&path).expect("probe");
     assert!(!FrameRate::COMMON.contains(&f.frame_rate) && (f.frame_rate.as_f64() - 1000.0 / 45.0).abs() < 0.01, "{:?}", f.frame_rate);
 }
+
+/// #4834: a phone clip that slows down part-way has its median frame in the short transition, a
+/// rate no part of the clip plays at. It imports at the standard rate it starts at.
+#[test]
+fn a_clip_that_changes_rate_part_way_imports_at_the_standard_rate_it_starts_at() {
+    let path = out_dir("changing_rate").join("slows-down.mp4");
+    // 25 fps, then a few frames at 23.8 fps, then 20.8 fps.
+    write_movie(&path, &[vec![40; 250], vec![42; 40], vec![48; 250]].concat());
+    assert_eq!(effectcraft_media::probe(&path).expect("probe").frame_rate, FrameRate::FPS_25);
+    let bytes: Arc<[u8]> = std::fs::read(&path).expect("read").into();
+    assert_eq!(effectcraft_media::probe_bytes("slows-down.mp4", bytes).expect("probe bytes").frame_rate, FrameRate::FPS_25);
+    // A clip that plays mostly at one rate keeps it, however it starts and though it is no standard rate.
+    let path = out_dir("changing_rate").join("mostly-20.mp4");
+    write_movie(&path, &[vec![40; 250], vec![50; 300]].concat());
+    assert_eq!(effectcraft_media::probe(&path).expect("probe").frame_rate, FrameRate::new(20, 1));
+}

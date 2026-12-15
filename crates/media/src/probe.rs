@@ -427,12 +427,36 @@ pub(crate) fn video_turn(bytes: &[u8]) -> Orientation {
 /// The frame rate of an MP4/MOV movie's video track when the reader's own estimate, the median
 /// frame duration, misreads it. Phones and messaging apps store frame times rounded to whole
 /// milliseconds: a 30 fps clip's frames last 33 or 34 ms and a 60 fps clip's 16 or 17 ms, whose
-/// median reads as 30.303 or 58.824 fps. `None` for other containers and for movies the median
-/// reads right.
+/// median reads as 30.303 or 58.824 fps. A clip that changes rate part-way can have its median in
+/// the transition ([`opening_rate`]). `None` for other containers and for movies the median reads
+/// right.
 fn video_rate(bytes: &[u8]) -> Option<FrameRate> {
     let file = craft_media::isobmff::open(bytes).ok()?;
     let t = file.tracks.iter().find(|t| t.kind == craft_media::isobmff::TrackKind::Video && !t.samples.is_empty())?;
-    averaged_rate(t.timescale, t.samples.iter().take(240).map(|s| s.duration))
+    averaged_rate(t.timescale, t.samples.iter().take(OPENING_FRAMES).map(|s| s.duration))
+        .or_else(|| opening_rate(t.timescale, t.samples.iter().map(|s| s.duration)))
+}
+
+/// The frames at the start of a movie its rate is read from.
+const OPENING_FRAMES: usize = 240;
+
+/// The standard rate a movie starts at, when the median of all its frame durations is a rate it
+/// hardly plays at (#4834): a phone clip that goes from 30 to 24 fps has its median in the few
+/// frames between. `None` when the movie does not start at exactly a standard rate, when the median
+/// is within 0.5 % of one, or when most frames last as long as the median (the movie's own rate).
+fn opening_rate(timescale: u32, durations: impl Iterator<Item = u32>) -> Option<FrameRate> {
+    let mut durs: Vec<u64> = durations.filter(|&d| d > 0).map(u64::from).collect();
+    let mut opening: Vec<u64> = durs.iter().copied().take(OPENING_FRAMES).collect();
+    opening.sort_unstable();
+    let start = i128::from(*opening.get(opening.len() / 2)?);
+    let rate = FrameRate::COMMON.into_iter().find(|r| i128::from(timescale) * i128::from(r.den) == start * i128::from(r.num))?;
+    durs.sort_unstable();
+    let median = *durs.get(durs.len() / 2)?;
+    if crate::craft_source::snap_common_fps(f64::from(timescale) / median as f64).is_some() {
+        return None;
+    }
+    let at_median = durs.iter().filter(|d| d.abs_diff(median).saturating_mul(200) <= median).count();
+    (at_median * 2 <= durs.len()).then_some(rate)
 }
 
 /// The standard rate ([`FrameRate::COMMON`]) within 0.5 % of what the frame durations near their
