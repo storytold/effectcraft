@@ -68,7 +68,7 @@ fn mask_popup() -> ParamUi {
 }
 
 /// Index of the screen's primary channel and the two others (larger-in-screen first).
-fn primary(s: [f32; 3]) -> (usize, usize, usize) {
+pub fn primary(s: [f32; 3]) -> (usize, usize, usize) {
     let pi = if s[1] >= s[0] && s[1] >= s[2] {
         1
     } else if s[2] >= s[0] {

@@ -48,6 +48,13 @@ pub fn param_shown(effect: &str, param: &str, value: &dyn Fn(&str) -> Option<eff
             }
             None => true,
         },
+        "ec.vr.converter" => match param {
+            "sourceHorizontalFov" => e("sourceProjection") != crate::vr::FULL_DOME,
+            "targetHorizontalFov" => e("targetProjection") != crate::vr::FULL_DOME,
+            "sourceFullDomeFov" => e("sourceProjection") == crate::vr::FULL_DOME,
+            "targetFullDomeFov" => e("targetProjection") == crate::vr::FULL_DOME,
+            _ => true,
+        },
         "ec.sim.carddance" | "ec.transition.cardwipe" => crate::card3d::shown(param, &e).unwrap_or(true),
         "ec.sim.shatter" => match param {
             "shape/customShatterMap" | "shape/whiteTilesFixed" => e("shape/pattern") == 5,

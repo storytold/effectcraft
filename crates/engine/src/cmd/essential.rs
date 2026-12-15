@@ -555,9 +555,31 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ------------------------------------------------------------------------------ instances
 
-/// The precomp layer (an instance) and its source comp.
+/// The composition and layer of the live instance `instance` names. An identity that names none
+/// (its project was replaced, an undo or history jump removed it, its layer was deleted) is
+/// refused with [`EngineError::InstanceGone`], and nothing changes.
+fn instance_place(s: &Session, v: &Value, cmd: &str) -> Result<(ItemId, LayerId)> {
+    let id = v.as_u64().ok_or_else(|| bad(cmd, "`instance` is the number that essential.importTemplate, essential.instance and comp.info answer"))?;
+    s.project
+        .instance_ids
+        .find(id)
+        .filter(|(c, l)| s.project.comp(*c).and_then(|c| c.layer(*l)).is_some_and(|l| essential::group(l).is_some()))
+        .ok_or_else(|| EngineError::InstanceGone(id.to_string()))
+}
+
+/// The precomp layer (an instance) and its source comp. `instance` (an identity) names the
+/// instance itself; without it `comp` and `layer` (or the selection) name it by its ids.
 fn instance(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, LayerId, ItemId)> {
-    let (cid, lid) = layer_p(s, p, cmd)?;
+    let (cid, lid) = match p.get("instance").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let place = instance_place(s, v, cmd)?;
+            if p.get("layer").is_some_and(|l| !l.is_null()) && layer_p(s, p, cmd)? != place {
+                return Err(bad(cmd, "`instance` and `layer` name different layers"));
+            }
+            place
+        }
+        None => layer_p(s, p, cmd)?,
+    };
     let l = s.project.comp(cid).and_then(|c| c.layer(lid)).ok_or(EngineError::NoComp)?;
     match l.source {
         LayerSource::Comp { item } if essential::group(l).is_some() => Ok((cid, lid, item)),
@@ -613,7 +635,7 @@ fn instance_json(s: &mut Session, p: &Value) -> Result<Value> {
             "overridden": pr.as_ref().is_some_and(|x| over.contains(&x.uid)),
         }));
     }
-    Ok(json!({"layer": lid.0, "comp": src.0, "name": eg.name, "controls": out}))
+    Ok(json!({"layer": lid.0, "instance": s.project.instance_ids.get(cid, lid), "comp": src.0, "name": eg.name, "controls": out}))
 }
 
 /// Set an instance's value for a control (`value`, or `item` for Media Replacement).
@@ -965,14 +987,20 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(ids)
     })?;
     let mut layer = Value::Null;
+    let mut instance = Value::Null;
     if let Some(cid) = target
         && s.project.comp(cid).is_some()
     {
         let r = s.execute("layer.addItem", json!({"comp": cid.0, "item": new_comp.0, "time": 0.0}))?;
         layer = r["layer"].clone();
+        instance = r["instance"].clone();
     }
     s.toast(format!("Imported template “{name}”"));
-    Ok(json!({"comp": new_comp.0, "items": ids, "layer": layer, "name": name}))
+    let mut out = json!({"comp": new_comp.0, "items": ids, "layer": layer, "name": name});
+    if !instance.is_null() {
+        out["instance"] = instance;
+    }
+    Ok(out)
 }
 
 /// Read a template's manifest without importing it (Essential Graphics / agents).
@@ -1060,9 +1088,17 @@ pub fn specs() -> Vec<CommandSpec> {
             super::always,
             import_template
         ),
-        cmd!("essential.set", "Set Essential Property", [], None, "{layer, control: id|name, value | item (media)}", has_instance, set_override),
-        cmd!("essential.pushToComp", "Push Override Values to Source", [], None, "{layer, control? (default: all overridden)}", has_instance, push_to_comp),
-        cmd!("essential.revert", "Revert", [], None, "{layer, control? (default: all overridden)}", has_instance, revert),
+        cmd!("essential.set", "Set Essential Property", [], None, "{instance? | layer, control: id|name, value | item (media)}", has_instance, set_override),
+        cmd!(
+            "essential.pushToComp",
+            "Push Override Values to Source",
+            [],
+            None,
+            "{instance? | layer, control? (default: all overridden)}",
+            has_instance,
+            push_to_comp
+        ),
+        cmd!("essential.revert", "Revert", [], None, "{instance? | layer, control? (default: all overridden)}", has_instance, revert),
         cmd!("effect.editDropdown", "Edit Dropdown Menu", [], None, "{layer, path?|prop?, items: [string]}", has_comp, edit_dropdown),
         query!("essential.list", "Essential Graphics controls", "{comp?, supported?: bool}", list),
         query!("essential.canAdd", "Can Add Property to Essential Graphics", "{layer, path|prop, as?} → {ok, type?, reason?}", can_add),
@@ -1075,7 +1111,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_comp,
             open_in_eg
         ),
-        query!("essential.instance", "Essential Properties of a precomp layer", "{layer}", instance_json),
+        query!("essential.instance", "Essential Properties of a precomp layer", "{instance? | layer}", instance_json),
         query!("essential.templateInfo", "Read a template's manifest", "{path}", template_info),
     ]
 }

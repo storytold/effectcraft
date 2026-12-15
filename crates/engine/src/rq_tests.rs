@@ -192,6 +192,42 @@ fn background_render_and_stop() {
     assert_eq!(s.project.render_queue[1].status.label(), "User Stopped");
 }
 
+/// A rendered item reads Done with its Render box unticked, so the next Render leaves it alone
+/// (#4723). Ticking the box or editing the item queues it again.
+#[test]
+fn a_rendered_item_is_done_and_unticked_so_the_next_render_skips_it() {
+    let (mut s, ex) = rq_session();
+    let first = s.execute("renderQueue.add", json!({"output": crate::tests::stubs::tmp_out("rq/once.mp4")})).unwrap()["item"].as_u64().unwrap();
+    let r = s.execute("renderQueue.render", json!({})).unwrap();
+    assert_eq!(r["items"][0]["statusLabel"], "Done");
+    assert_eq!(r["items"][0]["render"], false, "the reply of the render shows the box unticked: {r}");
+    assert_eq!(s.project.render_queue[0].status, RenderStatus::Done);
+    assert!(!s.project.render_queue[0].render, "Done item is unticked");
+
+    // A second item: only it renders, the finished one is not taken again.
+    s.execute("renderQueue.add", json!({"output": crate::tests::stubs::tmp_out("rq/twice.mp4")})).unwrap();
+    s.execute("renderQueue.render", json!({})).unwrap();
+    let log: Vec<_> = ex.log.lock().unwrap().iter().map(std::path::PathBuf::from).collect();
+    assert_eq!(
+        log,
+        [std::path::PathBuf::from(crate::tests::stubs::tmp_out("rq/once.mp4")), std::path::PathBuf::from(crate::tests::stubs::tmp_out("rq/twice.mp4"))]
+    );
+    assert!(s.project.render_queue.iter().all(|i| i.status == RenderStatus::Done && !i.render));
+
+    // Ticking the box queues a finished item again.
+    s.execute("renderQueue.setRender", json!({"item": first})).unwrap();
+    assert!(s.project.render_queue[0].render);
+    assert_eq!(s.project.render_queue[0].status, RenderStatus::Queued);
+    s.execute("renderQueue.render", json!({})).unwrap();
+    assert_eq!(ex.log.lock().unwrap().len(), 3);
+
+    // Editing a finished item queues it again and ticks its box.
+    assert!(!s.project.render_queue[0].render);
+    s.execute("renderQueue.setRenderSettings", json!({"item": first, "resolution": "half"})).unwrap();
+    assert!(s.project.render_queue[0].render);
+    assert_eq!(s.project.render_queue[0].status, RenderStatus::Queued);
+}
+
 #[test]
 fn without_exporter() {
     let mut s = demo();

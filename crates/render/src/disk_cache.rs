@@ -547,6 +547,9 @@ pub struct DiskCache {
     /// Frame and layer entries compressed for a queued write ([`DiskCache::encodes`]).
     encodes: AtomicU64,
     tmp_counter: AtomicU64,
+    /// [`DiskCache::link_frame`] may hard-link; not in a Nightly profile, whose launch check
+    /// refuses any file with more than one link (copies instead).
+    hard_links: AtomicBool,
     queue: Arc<(Mutex<Queue>, Condvar)>,
     /// Layer buffers that took less than this to render are not written (ms).
     min_layer_ms: AtomicU64,
@@ -713,6 +716,7 @@ impl DiskCache {
             file_checks: AtomicU64::new(0),
             encodes: AtomicU64::new(0),
             tmp_counter: AtomicU64::new(0),
+            hard_links: AtomicBool::new(PROFILE_ROOT.get().is_none()),
             queue: Arc::new((
                 Mutex::new(Queue {
                     frames: Default::default(),
@@ -1495,9 +1499,12 @@ impl DiskCache {
 
     /// Make the frame at key `from` the frame at key `to` too (an edit that can't change it gave
     /// its comp a new content key): a hard link to the same file, or a copy where the file system
-    /// has no links. `false` when `from` isn't cached, `to` already is, or the file system
-    /// refused. (Entries don't contain their key, so the same file serves both.)
+    /// has no links or the cache is in a Nightly profile. `false` when `from` isn't cached, `to`
+    /// already is, the file system refused, or files were dropped ([`DiskCache::drop_files`])
+    /// while the link was made. (Entries don't contain their key, so the same file serves both.)
     pub fn link_frame(&self, from: u128, to: u128) -> bool {
+        // (taken before the pending drops are looked at, as `drops_now` does)
+        let since = self.drop_generation();
         // (while files are being dropped, `from` may be made of one: it renders again instead)
         if !self.contains(Kind::Frame, from) || self.contains(Kind::Frame, to) || self.is_dropping() {
             return false;
@@ -1506,24 +1513,38 @@ impl DiskCache {
         let Some(parent) = dst.parent() else { return false };
         let n = self.tmp_counter.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!("{to:032x}.tmp.{}.{n}", std::process::id()));
-        let linked = std::fs::create_dir_all(parent)
-            .and_then(|()| std::fs::hard_link(&src, &tmp).or_else(|_| std::fs::copy(&src, &tmp).map(|_| ())))
-            .and_then(|()| std::fs::metadata(&tmp))
-            .and_then(|m| std::fs::rename(&tmp, &dst).map(|()| m.len()));
-        let bytes = match linked {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                // (gone meanwhile: another process evicted it)
-                let _ = std::fs::remove_file(&tmp);
-                return false;
-            }
+        let copy = || std::fs::copy(&src, &tmp).map(|_| ());
+        let hard_links = self.hard_links.load(Ordering::Relaxed);
+        let made = std::fs::create_dir_all(parent)
+            .and_then(|()| if hard_links { std::fs::hard_link(&src, &tmp).or_else(|_| copy()) } else { copy() })
+            .and_then(|()| std::fs::metadata(&tmp));
+        #[cfg(test)]
+        if made.is_ok()
+            && let Some(hook) = AFTER_LINK_MADE.with(std::cell::Cell::get)
+        {
+            hook(self, from);
+        }
+        let Ok(bytes) = made.map(|m| m.len()) else {
+            // (gone meanwhile: another process evicted it)
+            let _ = std::fs::remove_file(&tmp);
+            return false;
         };
         // (a link shares its file, but counts in full: the cache only ever errs small)
         self.evict_to(self.limit_bytes().saturating_sub(bytes));
-        if let Ok(mut g) = self.index.lock() {
+        // Published under the queue's lock, as a queued write is: a drop recorded since the start
+        // may have swept `from` without seeing `to` (the copy holds what was made before it), so
+        // the link is refused; one recorded after this queues its sweep behind it, and the sweep
+        // then finds `to` in the index.
+        let q = self.queue.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let published = q.drops.generation == since && std::fs::rename(&tmp, &dst).is_ok();
+        if published && let Ok(mut g) = self.index.lock() {
             g.insert(Kind::Frame, to, bytes);
         }
-        true
+        drop(q);
+        if !published {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        published
     }
 
     /// Write a frame synchronously (tests); a list that can't be stored is not.
@@ -1920,6 +1941,10 @@ thread_local! {
     /// Sealed entries [`try_seal_format`] can't get memory for on this thread: those over this
     /// many bytes (tests).
     static NO_SEAL_OVER: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    /// Called by [`DiskCache::link_frame`] on this thread with the cache and the key linked
+    /// from, once the temporary file is made and before it is published (tests: what happens
+    /// meanwhile).
+    static AFTER_LINK_MADE: std::cell::Cell<Option<fn(&DiskCache, u128)>> = const { std::cell::Cell::new(None) };
 }
 
 /// The name and plane of a plane entry's pixels ([`encode_plane_after`]) of `expect` (width, height);
@@ -2249,6 +2274,88 @@ mod tests {
         let _ = std::fs::remove_file(dc.path(Kind::Frame, 1));
         dc.forget(Kind::Frame, 1);
         assert_eq!(dc.get_frame(2, None).map(|f| f.0).map(|f| f.rgba), Some(rgba), "the link outlives the original");
+    }
+
+    /// In a Nightly profile (no hard links) a linked frame is a copy: it serves the new key, and
+    /// neither file has a second link for the profile's launch check to refuse.
+    #[cfg(unix)]
+    #[test]
+    fn link_frame_without_hard_links_leaves_every_file_single_linked() {
+        use std::os::unix::fs::MetadataExt;
+        let dc = DiskCache::open(tmpdir("link-copy"), 1 << 30).unwrap();
+        dc.hard_links.store(false, Ordering::Relaxed);
+        let rgba: Vec<u8> = (0..16).collect();
+        dc.put_frame_now(1, 2, 2, &rgba, &ReadFiles::default());
+        assert!(dc.link_frame(1, 2));
+        assert_eq!(dc.get_frame(2, None).map(|f| f.0).map(|f| f.rgba), Some(rgba));
+        for key in [1, 2] {
+            assert_eq!(std::fs::metadata(dc.path(Kind::Frame, key)).unwrap().nlink(), 1, "key {key}");
+        }
+    }
+
+    /// Outside a Nightly profile a linked frame is a hard link: both keys share one file, so
+    /// bytes added through one key's path show through the other's.
+    #[test]
+    fn link_frame_with_hard_links_shares_the_file() {
+        use std::io::Write;
+        let dc = DiskCache::open(tmpdir("link-hard"), 1 << 30).unwrap();
+        dc.hard_links.store(true, Ordering::Relaxed);
+        let rgba: Vec<u8> = (0..16).collect();
+        dc.put_frame_now(1, 2, 2, &rgba, &ReadFiles::default());
+        assert!(dc.link_frame(1, 2));
+        assert_eq!(dc.get_frame(2, None).map(|f| f.0).map(|f| f.rgba), Some(rgba));
+        let read = |key| std::fs::read(dc.path(Kind::Frame, key)).unwrap();
+        let before = read(2);
+        std::fs::File::options().append(true).open(dc.path(Kind::Frame, 1)).unwrap().write_all(b"shared").unwrap();
+        assert!(read(2).len() > before.len(), "one file under both keys");
+        assert_eq!(read(1), read(2));
+    }
+
+    /// Reload Footage dropping the source files of a frame while it is linked to a new key (the
+    /// temporary file made, not yet published), the drop's sweep still queued or already done:
+    /// the link is refused, leaves no temporary file, and the new key is a miss, with hard
+    /// links and without.
+    #[test]
+    fn a_drop_while_a_frame_is_linked_publishes_nothing() {
+        use crate::reads::{FileStamp, ReadFile};
+        fn drop_sources(dc: &DiskCache, from: u128) {
+            let files = dc.entry_files(Kind::Frame, from).unwrap();
+            dc.drop_files(files.files().iter().map(|f| f.path.clone()));
+        }
+        fn drop_sources_and_sweep(dc: &DiskCache, from: u128) {
+            drop_sources(dc, from);
+            dc.flush();
+            assert!(!dc.is_dropping() && !dc.contains(Kind::Frame, from));
+        }
+        let dir = tmpdir("link-drop");
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.png");
+        std::fs::write(&a, b"aa").unwrap();
+        let a = a.to_string_lossy().to_string();
+        let files: ReadFiles = [ReadFile::new(a.as_str(), FileStamp::native(&a).unwrap())].into_iter().collect();
+        for hard_links in [true, false] {
+            for during in [drop_sources as fn(&DiskCache, u128), drop_sources_and_sweep] {
+                let cache = dir.join("cache");
+                let _ = std::fs::remove_dir_all(&cache);
+                let dc = DiskCache::open(&cache, 1 << 30).unwrap();
+                dc.hard_links.store(hard_links, Ordering::Relaxed);
+                dc.put_frame_now(1, 1, 1, &[1; 4], &files);
+                AFTER_LINK_MADE.with(|h| h.set(Some(during)));
+                let linked = dc.link_frame(1, 2);
+                AFTER_LINK_MADE.with(|h| h.set(None));
+                dc.flush();
+                assert!(!linked, "hard links {hard_links}: refused");
+                assert!(!dc.contains(Kind::Frame, 2) && dc.get_frame(2, None).is_none(), "hard links {hard_links}: a miss");
+                let parent = dc.path(Kind::Frame, 2).parent().unwrap().to_path_buf();
+                let left: Vec<_> = std::fs::read_dir(&parent).map(|d| d.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
+                assert!(left.is_empty(), "hard links {hard_links}: {left:?} left in {}", parent.display());
+                // Linked again once the drop is done: the frame (written again) is served.
+                dc.put_frame_now(1, 1, 1, &[3; 4], &files);
+                assert!(dc.link_frame(1, 2));
+                assert_eq!(dc.get_frame(2, None).map(|f| f.0.rgba), Some(vec![3; 4]));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn buf(seed: u32, w: u32, h: u32) -> Buf {

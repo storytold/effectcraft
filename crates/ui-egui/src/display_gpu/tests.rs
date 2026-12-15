@@ -1,5 +1,6 @@
 //! The display pass on a real device (any wgpu adapter; CI runs lavapipe), held to its CPU
-//! reference `DisplayPass::pixel`. Skips without an adapter.
+//! reference `DisplayPass::pixel`. Skips without an adapter or device, unless
+//! `EFFECTCRAFT_REQUIRE_GPU=1` (set on CI): then it fails (`crate::gpu_test::require_gpu`).
 
 use std::sync::{Arc, Mutex};
 
@@ -25,11 +26,13 @@ struct Dev {
     cpu: bool,
 }
 
+/// The test device, or `None` (the test skips) without a GPU, unless `EFFECTCRAFT_REQUIRE_GPU=1`.
 fn device() -> Option<Dev> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle().with_env());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
-    let (device, queue) =
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("display pass tests"), ..Default::default() })).ok()?;
+    let made = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()));
+    let adapter = crate::gpu_test::require_gpu("display pass tests", made)?;
+    let made = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("display pass tests"), ..Default::default() }));
+    let (device, queue) = crate::gpu_test::require_gpu("display pass tests", made)?;
     let info = adapter.get_info();
     eprintln!("display pass tests on {:?} ({:?})", info.name, info.device_type);
     // (macOS CI runners' Metal is a virtual "Apple Paravirtual device": it rounds like a software one)
@@ -138,7 +141,7 @@ fn grey(l: f32) -> [f32; 4] {
 #[test]
 fn hdr_values_on_the_gpu() {
     let _g = DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(d) = device() else { return eprintln!("no wgpu adapter: skipping") };
+    let Some(d) = device() else { return };
     let gpu = DisplayGpu::new(&d.device);
     let ls = [0.25f32, 0.5, 1.0, 2.0, 4.0, 16.0];
     let f = frame(&ls.map(grey), 6, SRGB);
@@ -164,7 +167,7 @@ fn hdr_values_on_the_gpu() {
 #[test]
 fn exposure_zero_parity_on_the_gpu() {
     let _g = DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(d) = device() else { return eprintln!("no wgpu adapter: skipping") };
+    let Some(d) = device() else { return };
     let gpu = DisplayGpu::new(&d.device);
     let pass = DisplayPass::new(Channel::Rgb, false, 0.0, SRGB, None);
     for alpha in [1.0f32, 0.5] {
@@ -194,7 +197,7 @@ fn exposure_zero_parity_on_the_gpu() {
 #[test]
 fn the_shader_is_the_reference() {
     let _g = DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(d) = device() else { return eprintln!("no wgpu adapter: skipping") };
+    let Some(d) = device() else { return };
     let gpu = DisplayGpu::new(&d.device);
     let px: Vec<[f32; 4]> = (0..16 * 16)
         .map(|i| {
@@ -276,7 +279,7 @@ fn the_shader_is_the_reference() {
 #[test]
 fn rgba8_frames_match_the_cpu_pass() {
     let _g = DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(d) = device() else { return eprintln!("no wgpu adapter: skipping") };
+    let Some(d) = device() else { return };
     let gpu = DisplayGpu::new(&d.device);
     let px: Vec<egui::Color32> = (0..256 * 16)
         .map(|i| {
@@ -317,7 +320,7 @@ fn rgba8_frames_match_the_cpu_pass() {
 #[test]
 fn mips_average_the_level_above() {
     let _g = DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(d) = device() else { return eprintln!("no wgpu adapter: skipping") };
+    let Some(d) = device() else { return };
     let gpu = DisplayGpu::new(&d.device);
     let px: Vec<[f32; 4]> = (0..37 * 21).map(|i| [(i % 37) as f32 / 36.0, (i / 37) as f32 / 20.0, 0.3, 1.0]).collect();
     let f = frame(&px, 37, SRGB);
@@ -408,7 +411,7 @@ fn render_egui(
 #[test]
 fn the_displayed_texture_lands_where_the_viewer_draws_it() {
     let _g = DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(d) = device() else { return eprintln!("no wgpu adapter: skipping") };
+    let Some(d) = device() else { return };
     let gpu = DisplayGpu::new(&d.device);
     let mut renderer =
         egui_wgpu::Renderer::new(&d.device, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::RendererOptions { dithering: false, ..Default::default() });
@@ -504,7 +507,7 @@ fn the_displayed_texture_lands_where_the_viewer_draws_it() {
 #[test]
 fn bakes_run_again_when_frame_pass_or_lut_change() {
     let _g = DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(d) = device() else { return eprintln!("no wgpu adapter: skipping") };
+    let Some(d) = device() else { return };
     let gpu = DisplayGpu::new(&d.device);
     let rs = render_state(&d);
     let px: Vec<[f32; 4]> = (0..16).map(|i| [i as f32 / 15.0, 0.4, 0.7, 1.0]).collect();

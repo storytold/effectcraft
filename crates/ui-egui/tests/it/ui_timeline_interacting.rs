@@ -94,6 +94,14 @@ fn playhead_drag_draws_a_draft() {
     assert_draft_while_dragging(&mut f, pos2(ruler.min.x + 40.0, ruler.max.y - 3.0), vec2(200.0, 0.0));
 }
 
+/// The Timeline's timecode display scrubs the time like the playhead, so it draws a draft too.
+#[test]
+fn timecode_drag_draws_a_draft() {
+    let mut f = fixture("adaptive");
+    let from = rect(&f.h, "timeline.timecode").center();
+    assert_draft_while_dragging(&mut f, from, vec2(60.0, 0.0));
+}
+
 #[test]
 fn layer_bar_drag_draws_a_draft() {
     let mut f = fixture("adaptive");

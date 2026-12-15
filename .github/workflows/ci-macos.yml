@@ -31,3 +31,14 @@ jobs:
       os: '["macos-15"]'
       timeout-minutes: 120
       main-ci-interval-minutes: 120
+      # As in ci.yml: test binaries without debug info or symbols, and the dev-profile workspace
+      # crates without line tables, so the build directory and this leg's cache entry stay small.
+      dev-strip: true
+      dev-debug: "0"
+      # The After Effects corpus, as in ci.yml (same pinned cache entry, shared across OSes).
+      # Required: without it the corpus tests skip, so the macOS leg ran none of them.
+      setup-command: cargo xtask aep-corpus && echo "EFFECTCRAFT_AEP_FIXTURES=$PWD/corpus/aep" >> "$GITHUB_ENV"
+      cache-paths: corpus/aep
+      cache-key: aep-corpus
+      cache-key-files: crates/aep/tests/fixtures/corpus.lock
+      env: EFFECTCRAFT_AEP_FIXTURES_REQUIRED=1
