@@ -1,0 +1,37 @@
+[package]
+name = "effectcraft-mobile"
+description = "EffectCraft mobile app (Android): touch-first shell over the shared egui frontend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+name = "effectcraft_mobile"
+path = "src/lib.rs"
+
+[[bin]]
+name = "effectcraft-mobile"
+path = "src/main.rs"
+
+[dependencies]
+effectcraft-engine = { workspace = true }
+effectcraft-host = { workspace = true }
+effectcraft-ui-egui = { workspace = true }
+egui = { workspace = true }
+log = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { workspace = true, features = ["default_fonts", "wgpu", "android-native-activity"] }
+android_logger = "0.14"
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
+cpal = { workspace = true }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+eframe = { workspace = true, features = ["default_fonts", "wgpu"] }
+env_logger = "0.11"

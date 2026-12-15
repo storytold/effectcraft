@@ -22,9 +22,14 @@ fn state_id() -> Id {
 pub(crate) fn track(response: &Response) {
     if response.dragged_by(PointerButton::Primary) {
         let pass = response.ctx.cumulative_pass_nr();
+        let touch = response.ctx.input(|i| i.any_touches());
         response.ctx.data_mut(|d| {
             let state = d.get_temp_mut_or_default::<State>(state_id());
             state.numeric = Some((response.id, pass));
+            #[cfg(any(not(target_arch = "wasm32"), test))]
+            if touch { state.disabled = true; }
+            #[cfg(not(any(not(target_arch = "wasm32"), test)))]
+            let _ = touch;
         });
     }
 }
@@ -51,8 +56,8 @@ pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -
             raw.events.push(Event::PointerButton { pos: pos - state.offset, button: PointerButton::Primary, pressed: false, modifiers });
         }
         let touch = injected || raw.events.iter().any(|e| matches!(e, Event::Touch { .. }));
+        // On touch/mobile there is no cursor to wrap; keep numeric drag logic active.
         if lost_focus
-            || touch
             || raw.events.iter().any(|e| matches!(e, Event::WindowFocused(false) | Event::PointerButton { button: PointerButton::Primary, .. }))
         {
             let ended = state.numeric.is_some();
@@ -62,6 +67,10 @@ pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -
                 ..Default::default()
             };
             return ended;
+        }
+        #[cfg(any(not(target_arch = "wasm32"), test))]
+        if touch {
+            state.disabled = true;
         }
         if state.numeric.is_none() {
             return false;
@@ -114,6 +123,10 @@ fn finish_frame(ctx: &Context, bounds: Rect, warp: impl FnOnce(Pos2) -> Option<P
         return;
     }
     if state.disabled || state.pending.is_some() {
+        return;
+    }
+    // Touch input has no OS cursor to warp.
+    if ctx.input(|i| i.any_touches()) {
         return;
     }
     let Some(from) = virtual_pos.map(|p| p - state.offset) else { return };
