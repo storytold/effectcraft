@@ -868,7 +868,7 @@ on stdout. Errors print `{"error": ...}` and exit with status 1; usage errors, s
 option, exit with status 2 before anything runs.
 
 For a local `render`, `render-frame` or `bench` with `--gpu`, set `CRAFT_GPU_TRACE_MS=500` to
-sample image transfers every half second. The interval in milliseconds is clamped to 50–60000.
+sample image transfers every half second. The interval in milliseconds is clamped to 50 to 60000.
 Each sample is a `CRAFT_GPU ` prefix followed by JSON on stderr. The last sample has `final: true`.
 Stdout and `--json` output stay unchanged.
 
