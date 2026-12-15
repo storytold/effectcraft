@@ -611,6 +611,19 @@ impl<'a> Renderer<'a> {
         Renderer { accel, ..*self }
     }
 
+    /// The layer's first video effect (expression controls aside) has no accelerator kernel:
+    /// a GPU-resident stack would upload the source only to read it straight back for it.
+    pub fn first_effect_on_cpu(&self, layer: &Layer) -> bool {
+        let Some(fx) = layer.effects() else { return false };
+        let first = fx.groups().filter(|g| g.enabled).find_map(|g| match &g.kind {
+            GroupKind::Effect { effect } => {
+                effectcraft_effects::find(effect).filter(|s| !effectcraft_effects::audio_fx::is_audio_effect(s.id) && !s.id.starts_with("ec.control."))
+            }
+            _ => None,
+        });
+        first.is_some_and(|s| !(s.gpu && self.active_accel().is_some_and(|a| a.supports_effect(s.id))))
+    }
+
     /// The accelerator to use for this render, if any (see [`Backend`]).
     pub fn active_accel(&self) -> Option<&'a dyn Accelerator> {
         let a = self.accel?;

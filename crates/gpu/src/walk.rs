@@ -340,6 +340,9 @@ fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, can
         || styles::active(ctx, layer)
         // Unchanged since the last frame: the cached result uploads once (the usual path).
         || r.layer_is_static(ctx, layer)
+        // A CPU effect first (an OFX plug-in): the usual path runs it on the decoded frame and
+        // uploads once, instead of upload, readback, effect, upload.
+        || r.first_effect_on_cpu(layer)
     {
         return None;
     }
