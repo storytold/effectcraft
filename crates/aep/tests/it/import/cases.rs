@@ -459,13 +459,17 @@ fn losses_are_refused_unless_allowed_and_a_refusal_changes_nothing() {
     assert!(try_import!(&mut p, "000-base.aep", false).is_ok());
 }
 
-/// #3543: a pseudo effect (expression controls) is kept as a placeholder, but it renders
-/// nothing in After Effects either, so it is no loss and the import needs no permission.
+/// #3543: a pseudo effect (expression controls) is kept as a placeholder and not called a
+/// missing plug-in, but its `Pseudo/…` match names can't all be addressed: a control-reference
+/// loss, so a normal import asks for permission.
 #[test]
-fn a_pseudo_effect_is_kept_without_a_loss() {
+fn a_pseudo_effect_is_kept_and_reported_as_a_control_reference_loss() {
     let mut p = Project::default();
-    let r = try_import!(&mut p, "077-fx-dropdown-default.aep", false).unwrap();
-    assert_eq!(r.report.count(LossCategory::Effects), 0, "{:?}", r.report.losses);
+    let err = try_import!(&mut p, "077-fx-dropdown-default.aep", false).unwrap_err();
+    assert!(err.to_string().contains("effects: 1"), "{err}");
+    let r = try_import!(&mut p, "077-fx-dropdown-default.aep", true).unwrap();
+    assert_eq!(r.report.count(LossCategory::Effects), 1, "{:?}", r.report.losses);
+    assert!(r.report.losses[0].details[0].contains("kept flat"), "{:?}", r.report.losses);
     assert_eq!(r.report.imported.placeholder_effects, 1);
     assert!(!p.items.is_empty());
 }
