@@ -1228,6 +1228,31 @@ fn hlg_to_sdr_conversion_matches_the_references_and_the_cpu() {
     }
 }
 
+/// The convert kernel's HLG → SDR stage reads NaN and infinite channels as the CPU conversion
+/// does: a NaN channel as 0 and an infinite one as the largest finite value of its sign, beside
+/// finite channels that keep their light.
+#[test]
+fn hlg_to_sdr_conversion_reads_non_finite_channels_as_the_cpu_does() {
+    let Some(g) = gpu() else { return };
+    let (nan, inf) = (f32::NAN, f32::INFINITY);
+    let pixels = [[nan, 0.6, 0.4], [0.6, nan, nan], [inf, 0.5, 0.3], [0.5, -inf, 0.7], [inf, inf, inf], [-inf, 0.4, nan], [nan, nan, nan]];
+    let mut img = Image::new(pixels.len() as u32, 1);
+    for (p, c) in img.data.iter_mut().zip(pixels) {
+        *p = [c[0], c[1], c[2], 1.0];
+    }
+    let input = g.ctx.upload_image(&img).unwrap();
+    for (to, linear) in [(ColorSpace::Rec2020, true), (ColorSpace::Srgb, false)] {
+        let c = effectcraft_color::Conversion::hlg_to_sdr(to, linear);
+        let mut cpu = img.clone();
+        effectcraft_render::color::convert(&mut cpu, &c);
+        let mut e = crate::context::Enc::new(&g.ctx);
+        let out = crate::ops::convert(&mut e, &input, &c);
+        let got = e.download(&out).expect("download");
+        let d = diff(&cpu, &got, 1e-4);
+        assert_eq!(d.over, 0, "{to:?} linear {linear}: max {:.6}, worst {:?}", d.max, d.worst);
+    }
+}
+
 /// HLG footage tone-mapped for SDR (Interpret Footage ▸ Tone Map HDR to SDR) renders on the GPU
 /// as on the CPU at every depth, with and without a working space, under other layers.
 #[test]
