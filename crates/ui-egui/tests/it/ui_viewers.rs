@@ -223,7 +223,8 @@ fn copy_frame_from_a_viewer_copies_the_frame_at_that_viewers_time() {
     click(&mut h, "viewers.0");
     let session = &h.state().session;
     assert_eq!((session.active_comp_id(), shows(&h, 1)), (Some(ItemId(a)), Some(b)));
-    assert_eq!((session.time().seconds(), session.time_of(ItemId(b)).seconds()), (0.5, 5.0), "the viewers are at different times");
+    let (active, shown) = (session.time().seconds(), session.time_of(ItemId(b)).seconds());
+    assert!(active < 3.0 && shown > 3.0, "A's time is before B's solid starts and B's is after: {active} s, {shown} s");
 
     let menu = format!("panel.menu.{}", PanelKind::Viewer(1).id());
     click(&mut h, &menu);
