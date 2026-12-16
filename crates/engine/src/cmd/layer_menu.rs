@@ -570,7 +570,11 @@ pub(crate) fn target_masks(s: &Session, p: &Value) -> Result<(ItemId, Vec<(Layer
         }
         return Ok((cid, out));
     }
+    let explicit_layers = p.get("layers").is_some_and(Value::is_array) || p.get("layer").is_some_and(|v| !v.is_null());
     for (lid, uid) in &s.state.selected_props {
+        if s.active_comp_id() != Some(cid) || (explicit_layers && !ids.contains(lid)) {
+            continue;
+        }
         let Some(masks) = comp.layer(*lid).and_then(|l| l.masks()) else { continue };
         for g in masks.groups() {
             if g.uid == *uid || g.find(*uid).is_some() {
@@ -732,8 +736,10 @@ fn reshaped(c: &str, old: &ShapePath, b: [f64; 4], shape: MaskShape) -> Result<S
         MaskShape::Ellipse => ShapePath::ellipse(centre, w, h),
     };
     refuse_flat_box(c, b, [true, true])?;
-    if old.vertices.len() >= 3 {
-        super::mask::align_like(&mut new, old);
+    if old.vertices.len() >= 3
+        && let Some(from) = path_box(old)
+    {
+        super::mask::align_like(&mut new, &fit_path(old, from, b));
     }
     if new.vertices.len() == old.vertices.len() {
         new.feather = old.feather.clone();

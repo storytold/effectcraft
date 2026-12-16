@@ -493,6 +493,35 @@ fn mask_shape_with_a_mask_changes_only_that_mask() {
 }
 
 #[test]
+fn mask_shape_explicit_layer_takes_priority_over_another_layers_selected_mask() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let ma = s.execute("layer.addMask", json!({"layer": a})).unwrap()["mask"].as_u64().unwrap();
+    let b = solid(&mut s, "#00ff00");
+    let mb = s.execute("layer.addMask", json!({"layer": b})).unwrap()["mask"].as_u64().unwrap();
+    let original = mask_path(&s, a, ma);
+    s.state.selected_props = vec![(effectcraft_project::LayerId(a), ma)];
+    let query = s.execute("layer.mask.bounds", json!({"layer": b})).unwrap();
+    assert_eq!(query["mask"], mb);
+    s.execute("layer.mask.shape", json!({"layers": [b], "bounds": [3, 4, 90, 80]})).unwrap();
+    assert_eq!(mask_path(&s, a, ma), original);
+    assert_eq!(mask_bounds(&mut s, b, mb), [3.0, 4.0, 90.0, 80.0]);
+}
+
+#[test]
+fn mask_shape_moving_a_keyed_rectangle_preserves_corresponding_corners() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let m = s.execute("layer.addMask", json!({"layer": a, "rect": [100, 100, 100, 100]})).unwrap()["mask"].as_u64().unwrap();
+    let path = layer(&s, a).masks().unwrap().find_group(m).unwrap().get("path").unwrap().uid;
+    s.execute("prop.addKey", json!({"layer": a, "prop": path, "time": 0})).unwrap();
+    s.set_time(Tick::from_seconds_f64(1.0));
+    s.execute("layer.mask.shape", json!({"layer": a, "mask": m, "shape": "rect", "bounds": [0, 0, 100, 100]})).unwrap();
+    s.set_time(Tick::from_seconds_f64(0.5));
+    assert_eq!(mask_bounds(&mut s, a, m), [50.0, 50.0, 150.0, 150.0]);
+}
+
+#[test]
 fn mask_set_keys_the_target_compositions_playhead() {
     let mut s = comp_640x360();
     let cid = s.active_comp_id().unwrap();
