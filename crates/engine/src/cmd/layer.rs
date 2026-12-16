@@ -235,7 +235,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform",
             ["Layer", "Transform"],
             None,
-            "{layers?, op: reset|center|fit|fitWidth|fitHeight|flipH|flipV}",
+            "{layer?, layers?, op: reset|center|fit|fitWidth|fitHeight|flipH|flipV|offsetPosition, delta? [x,y,z] (offsetPosition translates Position and every key in parent space), merge?}",
             has_layers,
             transform_op
         ),

@@ -1022,7 +1022,16 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
             }
             None
         };
-        let container_color = video_track.video().and_then(|v| v.color.as_ref()).map(color_from_isobmff);
+        let mut container_color = video_track.video().and_then(|v| v.color.as_ref()).map(color_from_isobmff);
+        // Match FilmCraft's MP4 reader. An explicit full-range apvC overrides
+        // limited nclx range without replacing the container's other tags.
+        if let Some(isobmff::CodecConfig::Apv(cfg)) = video_track.codec()
+            && cfg.color_description_present
+            && cfg.full_range
+            && let Some(color) = &mut container_color
+        {
+            color.range = Range::Full;
+        }
         let color = container_color.unwrap_or(ColorInfo::REC709);
         let (mut width, mut height) = video_track
             .video()
@@ -1068,7 +1077,8 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
             Ok(d) => d,
             Err(e) => return Some(Err(MediaError::Decode(e.to_string()))),
         };
-        let v_info = VideoStreamInfo { width, height, frame_rate, par, codec: codec_name, pixel_format, color, has_alpha, bitrate, hdr: None };
+        let v_info =
+            VideoStreamInfo { width, height, frame_rate, par, codec: codec_name, pixel_format, color, has_alpha, bitrate, hdr: None, dolby_vision: None };
         let v_state = VideoState::packet(video_decoder);
         (Some(v_info), Some(v_state), FramePresentation { container_color, par, rotation, aperture }, duration)
     } else {
@@ -1188,6 +1198,7 @@ fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<SharedSource>
             has_alpha: coded_alpha,
             bitrate: None,
             hdr: None,
+            dolby_vision: None,
         };
         let v_state = VideoState::packet(video_decoder);
         (Some(v_info), Some(v_state), container_color, par, rotation, duration)
@@ -1423,6 +1434,7 @@ fn open_parsed_mxf(name: &str, source: SharedBytes, file: mxf::MxfFile) -> Optio
             has_alpha,
             bitrate: None,
             hdr: None,
+            dolby_vision: None,
         };
         let v_state = VideoState::packet(video_decoder);
         (Some(v_info), Some(v_state), FramePresentation { container_color, par, rotation: 0, aperture: None }, duration)
@@ -1478,6 +1490,7 @@ fn default_video_info(width: u32, height: u32, frame_rate: FrameRate, codec: &Co
         has_alpha: false,
         bitrate: None,
         hdr: None,
+        dolby_vision: None,
     }
 }
 
@@ -1943,7 +1956,7 @@ impl CraftMediaSource {
             }
             let decoded = DecodedVideoFrame::try_from(decoded).map_err(|e| MediaError::Decode(e.to_string()))?;
             let mut frame = to_craft_frame(decoded, self.presentation, Tick::ZERO)?;
-            // Film's explicit nclx wins for APV YUV, even when the AU says full range.
+            // Use the range resolved from nclx and apvC at open time.
             // The shared converter preserves both coded and per-AU auxiliary alpha.
             if let Some(color) = self.presentation.container_color {
                 frame.color = color;
@@ -3251,7 +3264,14 @@ mod tests {
         alpha: Vec<Option<Vec<u16>>>,
     }
 
-    fn generated_apv_mp4(brand: isobmff::Brand, coded_alpha: bool, incomplete_config: bool, coarse_timebase: bool, rec709: bool) -> ApvFixture {
+    fn generated_apv_mp4(
+        brand: isobmff::Brand,
+        coded_alpha: bool,
+        incomplete_config: bool,
+        coarse_timebase: bool,
+        rec709: bool,
+        full_range: bool,
+    ) -> ApvFixture {
         use std::io::Cursor;
 
         use craft_video::apv::{Encoder, EncoderConfig, Frame, Profile, decode_frame};
@@ -3260,12 +3280,12 @@ mod tests {
         let profile = if coded_alpha { Profile::P4444_10 } else { Profile::P422_10 };
         let mut config = EncoderConfig::new(profile, 16, 16);
         config.qp = Some(16);
-        // The APV header and apvC both disagree with the authoritative explicit nclx.
+        // The APV header and apvC disagree with the Rec.709 nclx tags.
         config.color_description_present = true;
         config.color.primaries = 9;
         config.color.transfer = 16;
         config.color.matrix = 9;
-        config.color.full_range = true;
+        config.color.full_range = full_range;
         let mut encoder = Encoder::with_config(config).unwrap();
         let mut record = encoder.decoder_config_record();
         if incomplete_config {
@@ -3312,7 +3332,14 @@ mod tests {
         ApvFixture { bytes: writer.finish().unwrap().into_inner().into(), y: expected_y, alpha: expected_alpha }
     }
 
-    fn assert_apv_seek_parity(shared: &crate::stream::MediaSource, film: &crate::stream::MediaSource, step: i64, y: &[Vec<u16>], alpha: &[Option<Vec<u16>>]) {
+    fn assert_apv_seek_parity(
+        shared: &crate::stream::MediaSource,
+        film: &crate::stream::MediaSource,
+        step: i64,
+        y: &[Vec<u16>],
+        alpha: &[Option<Vec<u16>>],
+        full_range: bool,
+    ) {
         use crate::stream::DecodedFrame;
 
         let boundary = step - craft_time::TICKS_PER_SECOND / 50_000;
@@ -3320,8 +3347,14 @@ mod tests {
             let time = effectcraft_time::Tick(at);
             let DecodedFrame::Craft(new) = shared.video_frame(time, 1.0).unwrap() else { panic!("shared frame") };
             let DecodedFrame::Film(old) = film.video_frame(time, 1.0).unwrap() else { panic!("legacy frame") };
-            assert_eq!(new.color, ColorInfo::REC709);
-            assert_eq!(old.color, filmcraft_color::ColorInfo::REC709);
+            let mut expected = ColorInfo::REC709;
+            let mut film_expected = filmcraft_color::ColorInfo::REC709;
+            if full_range {
+                expected.range = Range::Full;
+                film_expected.range = filmcraft_color::Range::Full;
+            }
+            assert_eq!(new.color, expected);
+            assert_eq!(old.color, film_expected);
             // Film carries the presentation position in its cache key, not its APV pixel payload.
             assert_eq!(old.pts.0, 0);
             assert_eq!(new.pts.0, old.pts.0);
@@ -3422,8 +3455,8 @@ mod tests {
         use effectcraft_project::{AlphaMode, ColorSpace};
 
         let step = craft_time::TICKS_PER_SECOND / 25;
-        for coded_alpha in [false, true] {
-            let ApvFixture { bytes, y, alpha } = generated_apv_mp4(isobmff::Brand::Mp4, coded_alpha, false, false, true);
+        for (coded_alpha, full_range) in [(false, true), (true, true), (false, false), (true, false)] {
+            let ApvFixture { bytes, y, alpha } = generated_apv_mp4(isobmff::Brand::Mp4, coded_alpha, false, false, true, full_range);
             let path = "paired-apv.mp4";
             assert_ne!(y[0], y[1], "regression requires visibly different frames");
             assert_eq!(alpha[0].is_some(), coded_alpha);
@@ -3452,7 +3485,7 @@ mod tests {
             assert_eq!(shared_video.bitrate, film_video.bitrate);
 
             let film = Opened::Film(direct_film);
-            assert_apv_seek_parity(&shared, &film, step, &y, &alpha);
+            assert_apv_seek_parity(&shared, &film, step, &y, &alpha, full_range);
         }
     }
 
@@ -3460,7 +3493,7 @@ mod tests {
     fn apv_mov_incomplete_apvc_and_coarse_timebase_keep_the_playable_film_route() {
         use crate::stream::MediaSource as Opened;
         for (brand, incomplete, coarse) in [(isobmff::Brand::Mov, false, false), (isobmff::Brand::Mp4, true, false), (isobmff::Brand::Mp4, false, true)] {
-            let bytes = generated_apv_mp4(brand, false, incomplete, coarse, true).bytes;
+            let bytes = generated_apv_mp4(brand, false, incomplete, coarse, true, true).bytes;
             let parsed = isobmff::open(bytes.as_ref()).unwrap();
             assert_eq!(parsed.is_quicktime, brand == isobmff::Brand::Mov);
             // Byte routing, independent of the apparent extension.
@@ -3476,7 +3509,7 @@ mod tests {
         use effectcraft_project::ColorSpace;
 
         // Same fine-timebase isom encode as the admitted test, differing only in nclx.
-        let bytes = generated_apv_mp4(isobmff::Brand::Mp4, false, false, false, false).bytes;
+        let bytes = generated_apv_mp4(isobmff::Brand::Mp4, false, false, false, false, true).bytes;
         let parsed = isobmff::open(bytes.as_ref()).unwrap();
         assert_eq!(parsed.major_brand.0, *b"isom");
         assert_eq!(parsed.tracks[0].timescale, 25_000);

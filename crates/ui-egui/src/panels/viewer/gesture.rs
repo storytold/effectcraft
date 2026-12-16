@@ -1,3 +1,7 @@
+use std::sync::Weak;
+
+use effectcraft_engine::project::Project;
+
 use super::{EffectcraftApp, LayerId, Mat3, Pos2, Rect, Tick, Tool, ViewerMap, ov, vec2};
 
 /// What a drag in the viewer is doing.
@@ -9,6 +13,17 @@ pub(super) enum Gesture {
         start: [f64; 2],
         /// The grabbed layer's feature nearest the pointer (comp px at the start): it snaps.
         snap_src: Option<[f64; 2]>,
+        /// Applied comp-space delta and the project snapshot that owns it, when moving the whole path.
+        applied_path: Option<([f64; 2], Weak<Project>)>,
+    },
+    /// A light source or its Point of Interest dragged in its camera-facing plane.
+    Light {
+        layer: LayerId,
+        path: &'static str,
+        start: [f64; 2],
+        initial: [f64; 3],
+        ax: [f64; 3],
+        ay: [f64; 3],
     },
     Camera {
         tool: Tool,

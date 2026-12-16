@@ -52,6 +52,20 @@ fn ruler_labels_follow_the_time_display_style() {
     assert_eq!(ruler_label(i64::MAX, 30, &st), format!("{:05}", i64::MAX));
 }
 
+/// #1800: on a long composition zoomed to fit, the ruler's label step grows with the span, so
+/// neighbouring labels stay apart (it used to stop at a minute and overlap).
+#[test]
+fn ruler_labels_stay_apart_on_a_long_composition() {
+    let fps = 30;
+    let fd = 1.0 / fps as f64;
+    for secs in [1.0, 60.0, 3600.0, 6.0 * 3600.0] {
+        let pps = 1000.0 / secs; // a 1000-point ruler fitted to the whole composition
+        let gap = ruler_label_frames(fps, fd, pps) as f64 * fd * pps;
+        assert!(gap >= 52.0, "{secs}s wide: labels only {gap} points apart");
+        assert!(gap < 520.0, "{secs}s wide: labels {gap} points apart, far sparser than needed");
+    }
+}
+
 /// #468: playback pages the view to the CTI; a scrub past either end scrolls that way.
 #[test]
 fn the_view_pages_to_the_cti() {
