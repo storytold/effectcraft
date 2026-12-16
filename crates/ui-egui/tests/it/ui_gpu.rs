@@ -189,6 +189,56 @@ fn viewer_draws_gpu_frames_that_match_the_cpu() {
     }
 }
 
+/// A text layer with a Background (the box behind its text): the GPU viewer shows the same
+/// frame as the CPU viewer, box included. (The box is drawn into the layer's picture, which both
+/// composite; this guards that it stays so.)
+#[test]
+fn viewer_draws_text_background_on_the_gpu_as_on_the_cpu() {
+    let _device = crate::gpu_test::lock();
+    let Some(probe) = effectcraft_gpu::Gpu::headless() else {
+        eprintln!("no GPU adapter: skipping");
+        return;
+    };
+    let adapter = effectcraft_engine::render::Accelerator::name(&probe);
+    let gl = adapter.ends_with("(Gl)");
+    drop(probe);
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .with_pixels_per_point(1.0)
+        .wgpu_setup(same_adapter(adapter))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(Session::default()));
+    wait_for_compositor(&mut h);
+    if gl && h.state().gpu_adapter().is_none() {
+        eprintln!("egui-wgpu's GL device has WebGL2 limits: the viewer stays on the CPU, skipping");
+        return;
+    }
+    assert!(h.state().gpu_adapter().is_some(), "GPU compositor on egui-wgpu's device");
+    let s = &mut h.state_mut().session;
+    s.execute("comp.new", json!({"name": "Caption", "width": 320, "height": 180, "duration": 2})).unwrap();
+    let t = s.execute("layer.newText", json!({"text": "Two lines\nof text", "size": 32})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setTextBackground", json!({"layer": t})).unwrap();
+    s.execute("prop.set", json!({"layer": t, "path": "text/background/color", "value": [1, 0, 0, 1]})).unwrap();
+    s.execute("prop.set", json!({"layer": t, "path": "text/background/fit", "value": 1})).unwrap();
+    s.execute("prop.set", json!({"layer": t, "path": "text/background/radius", "value": 6})).unwrap();
+    settle(&mut h);
+    let gpu_px = h.state_mut().viewer_pixels().expect("read back the GPU frame");
+    h.state_mut().session.execute("render.backend", json!({"backend": "cpu"})).unwrap();
+    settle(&mut h);
+    let cpu_px = h.state_mut().viewer_pixels().expect("CPU frame");
+    assert_eq!(gpu_px.size, cpu_px.size);
+    let reddish = cpu_px.pixels.iter().filter(|p| p.r() > 100 && p.g() < 40 && p.b() < 40).count();
+    assert!(reddish > 200, "the CPU frame shows the box: {reddish} reddish pixels");
+    let mut worst = 0i32;
+    let mut over = 0usize;
+    for (a, b) in gpu_px.pixels.iter().zip(&cpu_px.pixels) {
+        let d = a.to_array().iter().zip(b.to_array()).map(|(x, y)| (*x as i32 - y as i32).abs()).max().unwrap_or(0);
+        worst = worst.max(d);
+        over += usize::from(d > 1);
+    }
+    assert!(over * 1000 <= gpu_px.pixels.len() * 3 && worst <= 4, "viewer GPU vs CPU: {over} pixels > 1/255, worst {worst}/255");
+}
+
 /// Once the graphics device is lost, eframe's renderer cannot stage buffers and egui-wgpu
 /// panicked on the main thread drawing the next frame (#591). The app now draws nothing,
 /// auto-saves unsaved changes and closes its window instead.

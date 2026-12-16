@@ -257,6 +257,10 @@ pub(crate) fn export_text(ex: &mut Ex, layer: &Layer, fonts: &mut Vec<Font>) -> 
     if tg.sub("pathOptions").and_then(|p| p.get("path")).is_some_and(|p| p.value.as_enum() > 0) {
         ex.warn(format!("{label}: text on a path is not exported"));
     }
+    // The box behind the text has no place in the file.
+    if tg.sub("background").is_some_and(|g| g.get("enabled").is_none_or(|p| p.value.as_bool() || !p.keys.is_empty() || p.has_expression())) {
+        ex.warn(format!("{label}: Background is not exported"));
+    }
     TextData {
         documents: Some(TextDocs { keys: Some(docs), ..Default::default() }),
         ranges: Some(animators),

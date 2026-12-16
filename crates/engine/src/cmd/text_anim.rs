@@ -278,6 +278,121 @@ fn enable_per_char(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"perChar3d": on}))
 }
 
+/// Whether the layer's Background shows: the group is there and Show is on.
+pub(super) fn text_background_on(l: &Layer) -> bool {
+    l.props.group("text/background").is_some_and(|g| g.get("enabled").is_none_or(|p| p.value.as_bool()))
+}
+
+/// Why the layer's Background, though on, is not drawn at the current time (text on a path,
+/// vertical text, per-character 3D): the renderer's reason, in English.
+fn text_background_not_drawn(s: &Session, cid: effectcraft_project::ItemId, lid: effectcraft_project::LayerId) -> Option<&'static str> {
+    let comp = s.project.comp(cid)?;
+    let layer = comp.layer(lid)?;
+    let ctx = effectcraft_render::EvalCtx {
+        footage: Some(s.footage.as_ref()),
+        expr: s.expr.as_deref(),
+        ..effectcraft_render::EvalCtx::new(&s.project, cid, comp, s.time_of(cid))
+    };
+    match effectcraft_render::text::background(&ctx, layer) {
+        effectcraft_render::text::BackgroundState::NotDrawn(why) => Some(why),
+        _ => None,
+    }
+}
+
+/// Layer ▸ a box behind the text that follows the text's laid-out size. The group is made the
+/// first time it is turned on; off keeps the group and its settings; `remove` takes it out of
+/// the layer (and so of the saved project).
+fn set_text_background(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "layer.setTextBackground";
+    let (cid, lid) = layer_p(s, p, C)?;
+    let layer = s.project.comp(cid).and_then(|c| c.layer(lid)).ok_or_else(|| bad(C, "no such layer"))?;
+    if !matches!(layer.source, LayerSource::Text) || layer.props.sub("text").is_none() {
+        return Err(bad(C, "not a text layer"));
+    }
+    let group = layer.props.group("text/background").map(|g| g.uid);
+    let cur = text_background_on(layer);
+    if b_p(p, "remove") == Some(true) {
+        if let Some(k) = ["enabled", "toggle"].into_iter().find(|k| p.get(*k).is_some()) {
+            return Err(bad(C, format!("`remove` can't be used with `{k}`")));
+        }
+        // Nothing to remove: no undo step.
+        if group.is_some() {
+            s.edit("Remove Text Background", None, |proj, _| {
+                let text = layer_mut(proj, cid, lid)?.props.sub_mut("text").ok_or_else(|| bad(C, "not a text layer"))?;
+                text.children.retain(|n| n.match_id() != "background");
+                Ok(())
+            })?;
+        }
+        return Ok(json!({"background": false, "group": null}));
+    }
+    let on = b_p(p, "enabled").unwrap_or(if b_p(p, "toggle") == Some(true) { !cur } else { true });
+    let uid = if on == cur {
+        // Nothing to change (also: off for a layer that has no Background): no undo step.
+        group
+    } else {
+        let label = match (group, on) {
+            (None, _) => "Add Text Background",
+            (_, true) => "Show Text Background",
+            (_, false) => "Hide Text Background",
+        };
+        Some(s.edit(label, None, |proj, _| {
+            let mut next = proj.next_id;
+            let mut ids = Ids(&mut next);
+            let text = layer_mut(proj, cid, lid)?.props.sub_mut("text").ok_or_else(|| bad(C, "not a text layer"))?;
+            if text.sub("background").is_none() {
+                let at = text.children.iter().position(|n| n.match_id() == "animators").unwrap_or(text.children.len());
+                text.children.insert(at, build::text_background(&mut ids).into());
+            }
+            let bg = text.sub_mut("background").ok_or_else(|| bad(C, "the Background could not be added"))?;
+            match bg.get_mut("enabled") {
+                Some(show) => show.value = KV::Bool(on),
+                // A group from a file without its Show property (it then counts as on).
+                None => {
+                    let mut show = ids.prop("enabled", "Show", KV::Bool(on)).with_ui(effectcraft_project::ParamUi::Checkbox);
+                    show.static_only = true;
+                    bg.children.insert(0, show.into());
+                }
+            }
+            let uid = bg.uid;
+            proj.next_id = next;
+            Ok(uid)
+        })?)
+    };
+    let mut out = json!({"background": on, "group": uid});
+    if on && let Some(why) = text_background_not_drawn(s, cid, lid) {
+        out["notDrawn"] = json!(why);
+    }
+    Ok(out)
+}
+
+/// The layer's Background boxes at `time` (comp seconds; default the current time), in layer
+/// space with padding, the corner radius as drawn, whether it is drawn, and why not.
+fn background_rects(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "text.backgroundRects";
+    let (cid, lid) = layer_p(s, p, C)?;
+    let time = p.get("time").and_then(Value::as_f64).filter(|t| t.is_finite()).map_or_else(|| s.time_of(cid), Tick::from_seconds_f64);
+    let comp = s.project.comp(cid).ok_or_else(|| bad(C, "no such composition"))?;
+    let layer = comp.layer(lid).ok_or_else(|| bad(C, "no such layer"))?;
+    if !matches!(layer.source, LayerSource::Text) {
+        return Err(bad(C, "not a text layer"));
+    }
+    let ctx = effectcraft_render::EvalCtx {
+        footage: Some(s.footage.as_ref()),
+        expr: s.expr.as_deref(),
+        ..effectcraft_render::EvalCtx::new(&s.project, cid, comp, time)
+    };
+    use effectcraft_render::text::BackgroundState;
+    Ok(match effectcraft_render::text::background(&ctx, layer) {
+        BackgroundState::Drawn(b) => json!({
+            "rects": b.rects.iter().map(|r| [r.x0, r.y0, r.x1, r.y1]).collect::<Vec<_>>(),
+            "radius": b.radius,
+            "drawn": b.color[3] > 0.0,
+        }),
+        BackgroundState::NotDrawn(why) => json!({"rects": [], "radius": 0.0, "drawn": false, "notDrawn": why}),
+        BackgroundState::None => json!({"rects": [], "radius": 0.0, "drawn": false}),
+    })
+}
+
 /// JSON → property value shaped like `like`.
 pub(super) fn json_value(v: &Value, like: &KV) -> Option<KV> {
     Some(match v {
@@ -488,6 +603,15 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("layer.enablePerChar3D", "Enable Per-character 3D", [], None, "{layer?, enabled?: bool, toggle?: bool}", has_text_layer, enable_per_char),
         cmd!(
+            "layer.setTextBackground",
+            "Text Background",
+            [],
+            None,
+            "{layer?, enabled?: bool, toggle?: bool, remove?: bool}",
+            has_text_layer,
+            set_text_background
+        ),
+        cmd!(
             "layer.applyTextPreset",
             "Apply Text Animation Preset",
             [],
@@ -506,6 +630,7 @@ pub fn specs() -> Vec<CommandSpec> {
             font_axes
         ),
         query!("text.presets", "Text Animation Presets", "{}", list_presets),
+        query!("text.backgroundRects", "Text Background Rectangles", "{layer?, time?}", background_rects),
         query!("text.animatorProperties", "Text Animator Properties", "{}", list_kinds),
     ]
 }

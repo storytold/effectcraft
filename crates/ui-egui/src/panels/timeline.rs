@@ -6044,6 +6044,10 @@ fn text_anim_popups(
     if key == "animate" {
         opts.push(tr(if per_char { "Disable Per-character 3D" } else { "Enable Per-character 3D" }).to_string());
         acts.push(("layer.enablePerChar3D".into(), json!({"layer": layer.id.0, "enabled": !per_char})));
+        // The box behind the text (`text/background`); a group without Show counts as on.
+        let background = layer.props.group("text/background").is_some_and(|g| g.get("enabled").is_none_or(|q| q.value.as_bool()));
+        opts.push(tr(if background { "Hide Background" } else { "Show Background" }).to_string());
+        acts.push(("layer.setTextBackground".into(), json!({"layer": layer.id.0, "enabled": !background})));
         opts.push("-".into());
         acts.push((String::new(), json!(null)));
         for (k, l) in TEXT_ANIMATOR_KINDS {

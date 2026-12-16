@@ -167,6 +167,10 @@ fn report_extras(text: &PropGroup, what: &str, col: &mut Collector) {
                     col.lose(LossCategory::TextLayers, format!("{what}: {} are not written", g.name));
                 }
             }
+            // The box behind the text has no place in the file.
+            "background" if g.get("enabled").is_none_or(|p| p.value.as_bool() || !p.keys.is_empty() || p.has_expression()) => {
+                col.lose(LossCategory::TextLayers, format!("{what}: {} is not written", g.name));
+            }
             _ => {}
         }
     }

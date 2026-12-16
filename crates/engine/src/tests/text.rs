@@ -236,3 +236,297 @@ fn duplicate_copies_selected_text_selector_not_the_layer() {
     assert_eq!(s.active_comp().unwrap().layers.len(), 1);
     assert_eq!(anims(&s).groups().count(), 2, "the animator is copied");
 }
+
+/// Pixels of the frame at the current time that are more than half covered.
+fn covered(s: &Session) -> usize {
+    let cid = s.active_comp_id().unwrap();
+    s.render(cid, s.time(), Default::default()).data.iter().filter(|p| p[3] > 0.5).count()
+}
+
+/// `layer.setTextBackground`: one call puts a box behind the text, off keeps its settings, and
+/// each step is one undo step. It needs no selection when it is given the layer.
+#[test]
+fn text_background_command_shows_hides_and_undoes() {
+    let (mut s, t) = session();
+    s.execute("edit.deselectAll", json!({})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let before = s.render(cid, s.time(), Default::default());
+    let letters = covered(&s);
+    let r = s.execute("layer.setTextBackground", json!({"layer": t})).unwrap();
+    assert_eq!(r["background"], json!(true), "{r}");
+    assert!(r.get("notDrawn").is_none(), "{r}");
+    let uid = r["group"].as_u64().unwrap();
+    let tg = text_group(&s);
+    let ids = matches(&tg);
+    let at = ids.iter().position(|m| m == "background").expect("the text has a Background group");
+    assert_eq!(ids.get(at + 1).map(String::as_str), Some("animators"), "just before the animators: {ids:?}");
+    assert_eq!(tg.sub("background").unwrap().uid, uid);
+    let shown = covered(&s);
+    assert!(shown > letters * 2, "the box covers more than the letters did: {letters} → {shown}");
+    // Off: the picture is the one without a box, and the group stays with its settings.
+    let r = s.execute("layer.setTextBackground", json!({"layer": t, "enabled": false})).unwrap();
+    assert_eq!((r["background"].clone(), r["group"].as_u64()), (json!(false), Some(uid)), "{r}");
+    assert!(s.render(cid, s.time(), Default::default()).data == before.data, "off: the frame from before the box");
+    assert!(text_group(&s).sub("background").is_some());
+    // Toggle turns it on again, with the same group.
+    let r = s.execute("layer.setTextBackground", json!({"layer": t, "toggle": true})).unwrap();
+    assert_eq!((r["background"].clone(), r["group"].as_u64()), (json!(true), Some(uid)), "{r}");
+    assert_eq!(covered(&s), shown);
+    assert_eq!(matches(&text_group(&s)).iter().filter(|m| *m == "background").count(), 1);
+    // Three steps, three undos; redo brings the box back.
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(s.render(cid, s.time(), Default::default()).data == before.data);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(covered(&s), shown);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(text_group(&s).sub("background").is_none(), "the first undo of all takes the group out");
+    assert!(s.render(cid, s.time(), Default::default()).data == before.data);
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(covered(&s), shown);
+    // Where a straight box would be wrong the command says so, and nothing is drawn.
+    s.execute("layer.setTextBackground", json!({"layer": t, "enabled": false})).unwrap();
+    s.execute("layer.enablePerChar3D", json!({"layer": t})).unwrap();
+    let per_char = s.render(cid, s.time(), Default::default());
+    let r = s.execute("layer.setTextBackground", json!({"layer": t})).unwrap();
+    assert_eq!(r["background"], json!(true), "{r}");
+    assert!(r["notDrawn"].as_str().is_some_and(|why| !why.is_empty()), "{r}");
+    assert!(s.render(cid, s.time(), Default::default()).data == per_char.data);
+}
+
+/// A Background with a changed value and keys is in the saved project and reads back equal.
+/// With `EC_SNAPSHOT_DIR` set, the saved project is also written there as
+/// `text-background.ecproj` (to try in another build of the app).
+#[test]
+fn text_background_survives_save_and_load() {
+    let (mut s, t) = session();
+    s.execute("layer.setTextBackground", json!({"layer": t})).unwrap();
+    s.execute("prop.set", json!({"layer": t, "path": "text/background/paddingX", "value": 30})).unwrap();
+    s.execute("prop.addKey", json!({"layer": t, "path": "text/background/opacity", "time": 0, "value": 20})).unwrap();
+    s.execute("prop.addKey", json!({"layer": t, "path": "text/background/opacity", "time": 1, "value": 90})).unwrap();
+    let text = s.project.to_file_json().unwrap();
+    assert!(text.split_whitespace().collect::<String>().contains("\"match\":\"background\""), "the file holds the group");
+    let back = Project::from_json(&text).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let group = |p: &Project| p.comp(cid).unwrap().layer(LayerId(t)).unwrap().props.group("text/background").cloned().expect("a Background group");
+    let (saved, loaded) = (group(&s.project), group(&back));
+    assert_eq!(saved, loaded);
+    assert_eq!(loaded.get("paddingX").unwrap().value, KV::Scalar(30.0));
+    let keys: Vec<f64> = loaded.get("opacity").unwrap().keys.iter().map(|k| k.value.as_f64()).collect();
+    assert_eq!(keys, [20.0, 90.0]);
+    // The loaded project draws the same frame.
+    let again = Session { project: back.into(), ..Default::default() };
+    assert!(again.render(cid, s.time(), Default::default()).data == s.render(cid, s.time(), Default::default()).data);
+    if let Ok(dir) = std::env::var("EC_SNAPSHOT_DIR") {
+        std::fs::write(std::path::Path::new(&dir).join("text-background.ecproj"), &text).unwrap();
+    }
+}
+
+/// Pixels of the frame at comp time `t` (seconds) that are more than half covered.
+fn covered_at(s: &Session, t: f64) -> usize {
+    let cid = s.active_comp_id().unwrap();
+    s.render(cid, effectcraft_time::Tick::from_seconds_f64(t), Default::default()).data.iter().filter(|p| p[3] > 0.5).count()
+}
+
+/// Rule 14: what the command refuses, with nothing changed.
+#[test]
+fn text_background_refuses_wrong_layers_and_params() {
+    let (mut s, t) = session();
+    let solid = s.execute("layer.newSolid", json!({"name": "Solid", "width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
+    let e = s.execute("layer.setTextBackground", json!({"layer": solid})).unwrap_err().to_string();
+    assert!(e.contains("not a text layer"), "{e}");
+    for extra in ["enabled", "toggle"] {
+        let mut p = json!({"layer": t, "remove": true});
+        p[extra] = json!(true);
+        let e = s.execute("layer.setTextBackground", p).unwrap_err().to_string();
+        assert!(e.contains("remove") && e.contains(extra), "{e}");
+    }
+    // Agents and scripts: a parameter the command does not know is refused, not ignored.
+    let e = s.execute_checked("layer.setTextBackground", json!({"layer": t, "padding": 20})).unwrap_err().to_string();
+    assert!(e.contains("unknown parameter") && e.contains("`padding`"), "{e}");
+    let spec = crate::cmd::command_specs().iter().find(|c| c.id == "layer.setTextBackground").unwrap();
+    for k in ["layer", "enabled", "toggle", "remove"] {
+        assert!(crate::cmd::accepted_params(spec.params).is_some_and(|a| a.iter().any(|p| p == k)), "{k} in {}", spec.params);
+    }
+    let comp = s.active_comp().unwrap();
+    assert!(comp.layers.iter().all(|l| l.props.group("text/background").is_none()), "a refused call adds nothing");
+}
+
+/// Rule 13: Remove takes the group out of the layer and of the saved project; undo brings it back.
+#[test]
+fn text_background_remove_takes_it_out_of_the_file() {
+    let (mut s, t) = session();
+    let in_file = |s: &Session| s.project.to_file_json().unwrap().split_whitespace().collect::<String>().contains("\"match\":\"background\"");
+    let letters = covered_at(&s, 0.0);
+    // Remove on a layer that has none: nothing to do, and no undo step.
+    let r = s.execute("layer.setTextBackground", json!({"layer": t, "remove": true})).unwrap();
+    assert_eq!((r["background"].clone(), r["group"].clone()), (json!(false), json!(null)), "{r}");
+    s.execute("layer.setTextBackground", json!({"layer": t})).unwrap();
+    s.execute("prop.set", json!({"layer": t, "path": "text/background/paddingX", "value": 44})).unwrap();
+    let kept = text_group(&s).sub("background").unwrap().clone();
+    assert!(in_file(&s));
+    let r = s.execute("layer.setTextBackground", json!({"layer": t, "remove": true})).unwrap();
+    assert_eq!((r["background"].clone(), r["group"].clone()), (json!(false), json!(null)), "{r}");
+    assert!(text_group(&s).sub("background").is_none());
+    assert!(!in_file(&s), "the saved project no longer holds the group");
+    assert_eq!(covered_at(&s, 0.0), letters);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(text_group(&s).sub("background"), Some(&kept), "undo brings the group back with its values");
+    assert!(covered_at(&s, 0.0) > letters);
+}
+
+/// Rule 12: the numbers take typed values, keys and time like any property; Show and Fit To take
+/// no keys. Rule 8: the box follows Source Text keys over time.
+#[test]
+fn text_background_values_keyframe_through_prop_commands() {
+    let (mut s, t) = session();
+    // (Left in the frame, so a longer text still fits.)
+    s.execute("prop.set", json!({"layer": t, "path": "transform/position", "value": [70, 180, 0]})).unwrap();
+    let letters = covered_at(&s, 0.0);
+    s.execute("layer.setTextBackground", json!({"layer": t})).unwrap();
+    let narrow = covered_at(&s, 0.0);
+    s.execute("prop.set", json!({"layer": t, "path": "text/background/paddingX", "value": 60})).unwrap();
+    let wide = covered_at(&s, 0.0);
+    assert!(wide > narrow + 1000, "more Padding X, a wider box: {narrow} → {wide}");
+    // A typed number stops at the property's range.
+    s.execute("prop.set", json!({"layer": t, "path": "text/background/paddingX", "value": 5000})).unwrap();
+    let stored = s.execute("prop.get", json!({"layer": t, "path": "text/background/paddingX"})).unwrap()["value"].as_f64().unwrap();
+    assert!(stored > 60.0 && stored < 5000.0, "{stored}");
+    s.execute("prop.set", json!({"layer": t, "path": "text/background/paddingX", "value": 60})).unwrap();
+    // Opacity keys 0 → 75 (the default) over a second: no box at first, the same box as before
+    // at the end, and more of it covered half-way through than at the start.
+    s.execute("prop.addKey", json!({"layer": t, "path": "text/background/opacity", "time": 0, "value": 0})).unwrap();
+    s.execute("prop.addKey", json!({"layer": t, "path": "text/background/opacity", "time": 1, "value": 75})).unwrap();
+    assert_eq!(covered_at(&s, 0.0), letters, "Opacity 0 draws nothing");
+    assert_eq!(covered_at(&s, 1.0), wide);
+    let cid = s.active_comp_id().unwrap();
+    let alpha = |t: f64| s.render(cid, effectcraft_time::Tick::from_seconds_f64(t), Default::default()).data.iter().map(|p| f64::from(p[3])).sum::<f64>();
+    assert!(alpha(0.0) < alpha(0.5) && alpha(0.5) < alpha(1.0), "Opacity rises with its keys");
+    // Source Text keys: the box is as long as the text at each time.
+    s.execute("prop.addKey", json!({"layer": t, "path": "text/sourceText", "time": 2, "value": "Hi"})).unwrap();
+    s.execute("prop.addKey", json!({"layer": t, "path": "text/sourceText", "time": 3, "value": "Hello World too"})).unwrap();
+    let (short, long) = (covered_at(&s, 2.5), covered_at(&s, 3.5));
+    assert!(short + 2000 < wide && long > wide + 2000, "the box follows the text over time: {short}, {wide}, {long}");
+    // Show and Fit To are fixed choices.
+    for m in ["enabled", "fit"] {
+        let path = format!("text/background/{m}");
+        let e = s.execute("prop.toggleAnimation", json!({"layer": t, "path": path})).unwrap_err().to_string();
+        assert!(e.contains("can't be animated"), "{m}: {e}");
+        assert!(s.execute("prop.addKey", json!({"layer": t, "path": path, "time": 1})).is_err(), "{m}");
+    }
+    // Fit To is set like any pop-up.
+    s.execute("prop.set", json!({"layer": t, "path": "text/background/fit", "value": 1})).unwrap();
+    assert_eq!(text_group(&s).prop("background/fit").unwrap().value, KV::Enum(1));
+}
+
+/// Rule 11: the box is part of the layer's picture, so it turns with the layer in 3D and stays
+/// around the letters.
+#[test]
+fn text_background_follows_the_layer_in_3d() {
+    let (mut s, t) = session();
+    s.execute("prop.set", json!({"layer": t, "path": "transform/position", "value": [200, 200, 0]})).unwrap();
+    s.execute("layer.setTextBackground", json!({"layer": t})).unwrap();
+    s.execute("prop.set", json!({"layer": t, "path": "text/background/color", "value": [1, 0, 0, 1]})).unwrap();
+    s.execute("prop.set", json!({"layer": t, "path": "text/background/opacity", "value": 100})).unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [t], "switch": "threeD", "value": true})).unwrap();
+    // Bounds [x0, y0, x1, y1] of the red box and of the (white or light) letters in the frame.
+    let bounds = |s: &Session| {
+        let cid = s.active_comp_id().unwrap();
+        let img = s.render(cid, s.time(), Default::default());
+        let mut b: [Option<[i64; 4]>; 2] = [None, None];
+        for y in 0..img.height as i64 {
+            for x in 0..img.width as i64 {
+                let px = img.get(x, y);
+                let which = if px[3] > 0.5 && px[0] > 0.5 && px[1] < 0.3 {
+                    0
+                } else if px[3] > 0.5 && px[1] > 0.5 {
+                    1
+                } else {
+                    continue;
+                };
+                b[which] = Some(b[which].map_or([x, y, x, y], |r| [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)]));
+            }
+        }
+        (b[0].expect("a red box"), b[1].expect("letters"))
+    };
+    let (flat_box, flat_text) = bounds(&s);
+    s.execute("prop.set", json!({"layer": t, "path": "transform/rotationY", "value": 60})).unwrap();
+    let (turned_box, turned_text) = bounds(&s);
+    let width = |b: [i64; 4]| b[2] - b[0];
+    assert!(width(turned_box) * 10 < width(flat_box) * 8, "the box turns with the layer: {flat_box:?} → {turned_box:?}");
+    assert!(width(turned_text) < width(flat_text), "{flat_text:?} → {turned_text:?}");
+    for (b, tx) in [(flat_box, flat_text), (turned_box, turned_text)] {
+        assert!(b[0] < tx[0] && b[1] < tx[1] && b[2] > tx[2] && b[3] > tx[3], "the box is around the letters: {tx:?} in {b:?}");
+    }
+}
+
+/// `text.backgroundRects` gives the boxes where the picture has them: the covered area of a frame
+/// that shows only the box (the letters' fill is off) sits inside the rectangle grown by 2
+/// pixels, and the rectangle shrunk by 2 pixels sits inside the covered area.
+#[test]
+fn text_background_rects_query_matches_the_picture() {
+    let (mut s, t) = session();
+    // Off or missing: no rectangles.
+    let r = s.execute("text.backgroundRects", json!({"layer": t})).unwrap();
+    assert_eq!((r["rects"].as_array().map(Vec::len), r["drawn"].clone()), (Some(0), json!(false)), "{r}");
+    // (Layer space is comp space moved by the position: anchor at 0, scale 100 %. The new text
+    // is centred on its position, so the comp's middle keeps the whole box in the frame.)
+    s.execute("prop.set", json!({"layer": t, "path": "transform/position", "value": [320, 160, 0]})).unwrap();
+    s.execute("layer.setText", json!({"layer": t, "applyFill": false})).unwrap();
+    s.execute("layer.setTextBackground", json!({"layer": t})).unwrap();
+    s.execute("prop.set", json!({"layer": t, "path": "text/background/opacity", "value": 100})).unwrap();
+    s.execute("prop.set", json!({"layer": t, "path": "text/background/radius", "value": 4})).unwrap();
+    let r = s.execute("text.backgroundRects", json!({"layer": t})).unwrap();
+    assert_eq!(r["drawn"], json!(true), "{r}");
+    assert!(r["radius"].as_f64().is_some_and(|k| k > 3.9 && k < 4.1), "{r}");
+    let rects = r["rects"].as_array().unwrap();
+    assert_eq!(rects.len(), 1, "{r}");
+    let q: Vec<f64> = rects[0].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    let q = [q[0] + 320.0, q[1] + 160.0, q[2] + 320.0, q[3] + 160.0];
+    assert!(q[0] > 2.0 && q[2] < 638.0 && q[1] > 2.0 && q[3] < 358.0, "the box is inside the frame: {q:?}");
+    let cid = s.active_comp_id().unwrap();
+    let img = s.render(cid, s.time(), Default::default());
+    let mut b: Option<[f64; 4]> = None;
+    for y in 0..img.height as i64 {
+        for x in 0..img.width as i64 {
+            if img.get(x, y)[3] > 0.5 {
+                let (x, y) = (x as f64, y as f64);
+                b = Some(b.map_or([x, y, x + 1.0, y + 1.0], |r| [r[0].min(x), r[1].min(y), r[2].max(x + 1.0), r[3].max(y + 1.0)]));
+            }
+        }
+    }
+    let b = b.expect("the box is drawn");
+    assert!(b[0] >= q[0] - 2.0 && b[1] >= q[1] - 2.0 && b[2] <= q[2] + 2.0 && b[3] <= q[3] + 2.0, "the picture is inside the query: {b:?} in {q:?}");
+    assert!(q[0] + 2.0 >= b[0] && q[1] + 2.0 >= b[1] && q[2] - 2.0 <= b[2] && q[3] - 2.0 <= b[3], "the query is inside the picture: {q:?} around {b:?}");
+    // The query follows the time: two Source Text keys, two widths.
+    s.execute("prop.addKey", json!({"layer": t, "path": "text/sourceText", "time": 1, "value": "Hi"})).unwrap();
+    s.execute("prop.addKey", json!({"layer": t, "path": "text/sourceText", "time": 2, "value": "Hello there World"})).unwrap();
+    let width = |s: &mut Session, time: f64| {
+        let r = s.execute("text.backgroundRects", json!({"layer": t, "time": time})).unwrap();
+        let q: Vec<f64> = r["rects"][0].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        q[2] - q[0]
+    };
+    assert!(width(&mut s, 1.5) + 100.0 < width(&mut s, 2.5));
+    // A layer that is not a text layer is refused.
+    let solid = s.execute("layer.newSolid", json!({"name": "Solid", "width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
+    let e = s.execute("text.backgroundRects", json!({"layer": solid})).unwrap_err().to_string();
+    assert!(e.contains("not a text layer"), "{e}");
+}
+
+/// Extruded text in the Advanced 3D renderer is drawn from its outlines, not from the layer's
+/// picture: the box is not drawn there, and the command and the query say so.
+#[test]
+fn text_background_reports_extruded_text() {
+    let (mut s, t) = session();
+    s.execute("layer.setTextBackground", json!({"layer": t})).unwrap();
+    s.execute("comp.renderer", json!({"renderer": "advanced3d"})).unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [t], "switch": "threeD", "value": true})).unwrap();
+    // Not extruded yet: drawn.
+    let r = s.execute("text.backgroundRects", json!({"layer": t})).unwrap();
+    assert!(r["drawn"] == json!(true) && r.get("notDrawn").is_none(), "{r}");
+    s.execute("prop.set", json!({"layer": t, "path": "geometryOptions/extrusionDepth", "value": 40})).unwrap();
+    let r = s.execute("text.backgroundRects", json!({"layer": t})).unwrap();
+    assert_eq!(r["drawn"], json!(false), "{r}");
+    assert!(r["notDrawn"].as_str().is_some_and(|w| w.contains("extruded")), "{r}");
+    let r = s.execute("layer.setTextBackground", json!({"layer": t, "enabled": true})).unwrap();
+    assert!(r["notDrawn"].as_str().is_some_and(|w| w.contains("extruded")), "{r}");
+}

@@ -625,6 +625,26 @@ fn precomp_with_time_remap() {
     compare_renders(&p, cid, &q, nc, 2.0 / 255.0);
 }
 
+/// A text layer's Background box has no place in the file: the export says so, and says nothing
+/// for a layer without one.
+#[test]
+fn a_text_background_that_is_not_exported_is_named() {
+    let (mut p, cid) = setup();
+    let c = comp(&p, cid);
+    let mut l = build::layer(&mut p, &c, "Title", LayerSource::Text, (c.width, c.height), None);
+    l.props.prop_mut("text/sourceText").unwrap().value = Value::Text(Box::new(TextDoc { text: "Hi".into(), ..Default::default() }));
+    let mut plain = p.clone();
+    push(&mut plain, cid, l.clone());
+    let mut next = p.next_id;
+    let background = build::text_background(&mut Ids(&mut next));
+    p.next_id = next;
+    l.props.sub_mut("text").unwrap().children.push(Node::Group(background));
+    push(&mut p, cid, l);
+    let named = |p: &Project| export_comp(p, cid, &ExportOptions::default(), &no_read).unwrap().warnings.iter().any(|w| w.contains("Background"));
+    assert!(named(&p), "the box that is left out is named");
+    assert!(!named(&plain), "a layer without a box gets no such note");
+}
+
 #[test]
 fn text_layers_roundtrip_as_text_and_as_shapes() {
     let (mut p, cid) = setup();
