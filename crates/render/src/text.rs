@@ -892,8 +892,10 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
                 j += 1;
             }
             let xs: Vec<f64> = (i..j).map(|gi| origin(gi)[0] + advance(gi) / 2.0).collect();
+            let ends = [origin(i)[0], origin(j - 1)[0] + advance(j - 1)];
             let lb = lay.line_boxes.get(line).copied().unwrap_or([0.0; 4]);
-            let pos = path_text::arc_positions(&xs, [lb[0], lb[0] + lb[2]], align, pm.length(), *fm, *lm, *force);
+            let fit = path_text::PathFit { length: pm.length(), closed: pm.closed, first_margin: *fm, last_margin: *lm, force: *force };
+            let pos = path_text::arc_positions(&xs, [lb[0], lb[0] + lb[2]], ends, align, &fit);
             arc[i..j].copy_from_slice(&pos);
             i = j;
         }

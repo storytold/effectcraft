@@ -371,6 +371,28 @@ fn path_text_follows_a_mask() {
     assert!(first < 40.0 && last > 360.0, "{first} {last}");
 }
 
+#[test]
+fn forced_text_on_a_closed_path_stops_before_the_first_character() {
+    let (mut p, cid, comp) = setup(400, 400);
+    let mut l = text_layer(&mut p, &comp, doc("ABCD", 30.0));
+    let ring: Vec<[f64; 2]> = (0..32)
+        .map(|k| {
+            let a = k as f64 * std::f64::consts::TAU / 32.0;
+            [200.0 + 120.0 * a.sin(), 200.0 - 120.0 * a.cos()]
+        })
+        .collect();
+    mask(&mut p, &mut l, &ring, true);
+    set(&mut l, "text/pathOptions/path", Value::Enum(1));
+    set(&mut l, "text/pathOptions/forceAlignment", Value::Bool(true));
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let g = glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]);
+    assert_eq!(g.len(), 4);
+    let c: Vec<kurbo::Point> = g.iter().map(|x| effectcraft_path::bounds(std::slice::from_ref(&x.0)).unwrap().center()).collect();
+    let neighbour = c[0].distance(c[1]);
+    let closing = c[3].distance(c[0]);
+    assert!(closing > neighbour * 0.5, "the last character ends before the first: closing {closing}, neighbours {neighbour}, {c:?}");
+}
+
 fn alpha_bbox(img: &crate::Image) -> Option<[i64; 4]> {
     let mut b: Option<[i64; 4]> = None;
     for y in 0..img.height as i64 {
