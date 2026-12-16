@@ -838,4 +838,9 @@ fn a_spring_key_overshoots_in_real_time_or_over_its_span() {
     assert!((at(&keys, 0.5) - (10.0 + 100.0 * 0.740_509_445_570_077)).abs() < 1e-6, "{}", at(&keys, 0.5));
     keys[0].spring = Some(Spring { stiffness: 100.0, damping: 10.0, mass: 1.0, span: None });
     assert!(at(&keys, 0.4) > 110.0, "an underdamped spring passes the next key: {}", at(&keys, 0.4));
+    // Constants the curve cannot compute with are not a spring.
+    assert!(!Spring { stiffness: 100.0, damping: 20.0, mass: 1.0, span: Some(1e308) }.is_valid());
+    // A later outgoing ease takes over from the spring.
+    keys[0].out_interp = Interp::Hold;
+    assert_eq!(at(&keys, 0.4), 10.0);
 }

@@ -17,10 +17,13 @@ pub struct Spring {
 }
 
 impl Spring {
-    /// Whether every constant describes a spring (finite and above zero).
+    /// The range every constant lies in, which keeps the curve's arithmetic finite.
+    pub const RANGE: std::ops::RangeInclusive<f64> = 1e-6..=1e9;
+
+    /// Whether every constant describes a spring (within [`Self::RANGE`]).
     pub fn is_valid(&self) -> bool {
-        let positive = |v: f64| v.is_finite() && v > 0.0;
-        positive(self.stiffness) && positive(self.damping) && positive(self.mass) && self.span.is_none_or(positive)
+        let usable = |v: f64| Self::RANGE.contains(&v);
+        usable(self.stiffness) && usable(self.damping) && usable(self.mass) && self.span.is_none_or(usable)
     }
 
     /// Progress from 0 towards 1 after `seconds`.

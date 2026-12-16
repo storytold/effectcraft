@@ -101,7 +101,8 @@ pub struct Keyframe {
     #[serde(default, skip_serializing_if = "is_false")]
     pub muted: bool,
     /// A spring that eases the segment leaving this key, in place of the
-    /// temporal ease on both its ends (a hold out-side still holds).
+    /// temporal ease on both its ends. It applies while the key's outgoing side
+    /// is linear, so any later outgoing ease or hold takes over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spring: Option<Spring>,
 }
@@ -183,6 +184,10 @@ impl Keyframe {
             muted: false,
             spring: None,
         }
+    }
+    /// The spring that eases the segment leaving this key, if one applies.
+    pub fn active_spring(&self) -> Option<Spring> {
+        self.spring.filter(|_| self.out_interp == Interp::Linear)
     }
     pub fn hold(mut self) -> Keyframe {
         self.in_interp = Interp::Hold;
@@ -681,7 +686,7 @@ fn evaluate_orientation_active<K: Borrow<Keyframe>>(keys: &[K], t: Tick) -> Opti
     let arc = effectcraft_geom::orientation_arc_deg((*va).into(), (*vb).into());
     let lin_out = a.out_interp == Interp::Linear;
     let lin_in = b.in_interp != Interp::Bezier;
-    let f = if let Some(spring) = a.spring {
+    let f = if let Some(spring) = a.active_spring() {
         spring.at(x, dur)
     } else if lin_out && lin_in || arc <= 1e-9 {
         x
@@ -729,7 +734,7 @@ fn segment_value_of<K: Borrow<Keyframe>>(keys: &[K], i: usize, t: Tick, spatial:
     let dur = (t1 - t0).max(1e-12);
     let x = ((secs(t) - t0) / dur).clamp(0.0, 1.0);
     // A spring runs along the straight chord, past the far value when it overshoots.
-    if let Some(spring) = a.spring {
+    if let Some(spring) = a.active_spring() {
         return a.value.lerp(&b.value, spring.at(x, dur));
     }
     let lin_out = a.out_interp == Interp::Linear;

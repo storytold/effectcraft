@@ -29,4 +29,8 @@ fn a_spring_key_is_set_read_back_and_cleared_by_command() {
     assert_eq!(read(&mut s, layer, path, 0.5), json!(25.0));
     let bad = s.execute("prop.addKey", json!({"layer": layer, "path": path, "time": 0, "spring": {"stiffness": 0, "damping": 1, "mass": 1}}));
     assert!(bad.is_err());
+    // An outgoing ease set any other way takes over from the spring.
+    s.execute("prop.addKey", json!({"layer": layer, "path": path, "time": 0, "value": 0, "spring": spring})).unwrap();
+    s.execute("keys.setEase", json!({"layer": layer, "path": path, "time": 0, "side": "out", "speed": 0, "influence": 33})).unwrap();
+    assert!((read(&mut s, layer, path, 0.25).as_f64().unwrap() - at).abs() > 1.0);
 }

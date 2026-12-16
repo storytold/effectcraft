@@ -616,6 +616,9 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
             info["value"] = k.value.to_json();
             info["in"] = json!(k.in_interp.label());
             info["out"] = json!(k.out_interp.label());
+            if let Some(spring) = k.active_spring() {
+                info["spring"] = json!(spring);
+            }
             info
         })
         .collect();
@@ -676,7 +679,7 @@ fn add_key(s: &mut Session, p: &Value) -> Result<Value> {
         Some(j) => {
             let spring: Spring = serde_json::from_value(j.clone()).map_err(|e| bad("prop.addKey", format!("bad `spring`: {e}")))?;
             if !spring.is_valid() {
-                return Err(bad("prop.addKey", "`spring` constants must be finite numbers above 0"));
+                return Err(bad("prop.addKey", "`spring` constants must be numbers from 0.000001 to 1000000000"));
             }
             Some(Some(spring))
         }
@@ -699,6 +702,11 @@ fn add_key(s: &mut Session, p: &Value) -> Result<Value> {
         // `set_key` keeps the key's spring; an explicit `spring` (or null) replaces it.
         if let (Some(spring), Some(k)) = (spring, pr.keys.get_mut(i)) {
             k.spring = spring;
+            if spring.is_some() {
+                k.out_interp = Interp::Linear;
+                k.auto_bezier = false;
+                k.continuous = false;
+            }
         }
         Ok(json!(pr.keys.len()))
     })?;
