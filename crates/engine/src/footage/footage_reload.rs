@@ -28,7 +28,7 @@ use std::time::Duration;
 use effectcraft_project::{Footage, FootageKind, ItemId, ItemKind, SourceLayer};
 use serde_json::{Value, json};
 
-use crate::{Services, Session};
+use crate::{Services, Session, sequence};
 
 /// A file's size and modification time (see [`crate::Services::stamp`]).
 pub type Stamp = (u64, u128);
@@ -244,34 +244,56 @@ fn refreshed(s: &Session, f: &Footage, probed: Footage) -> Footage {
 }
 
 /// Reload footage items `ids` from their files (File ▸ Reload Footage): an undo step; items
-/// whose file can't be read are marked missing. Returns how many items were reloaded.
-pub fn reload_items(s: &mut Session, ids: &[ItemId]) -> crate::Result<usize> {
-    Ok(reload(s, ids, true)?.0)
+/// whose file can't be read are marked missing. Returns how many items were reloaded, and the
+/// notes File ▸ Import gives for their files, in item order.
+pub fn reload_items(s: &mut Session, ids: &[ItemId]) -> crate::Result<(usize, Vec<String>)> {
+    let r = reload(s, ids, true)?;
+    Ok((r.reloaded, r.notes))
+}
+
+/// What [`reload`] did.
+struct Reloaded {
+    reloaded: usize,
+    /// The files that couldn't be read (only without `undoable`).
+    failed: BTreeSet<String>,
+    /// What the reload left out of the files (only with `undoable`).
+    notes: Vec<String>,
 }
 
 /// Reload items `ids`. `undoable` makes it an edit; otherwise it records the disk without
 /// modifying the project, and an item whose file can't be read now (another app is still
-/// writing it) is left as it was. Returns the number reloaded and the files that couldn't be read
-/// (only without `undoable`).
-fn reload(s: &mut Session, ids: &[ItemId], undoable: bool) -> crate::Result<(usize, BTreeSet<String>)> {
+/// writing it) is left as it was.
+fn reload(s: &mut Session, ids: &[ItemId], undoable: bool) -> crate::Result<Reloaded> {
     let Some(importer) = s.importer.clone() else {
         return Err(crate::EngineError::Other("media import is not available in this build".into()));
     };
     let mut updates = vec![];
     let mut paths = BTreeSet::new();
     let mut failed = BTreeSet::new();
+    let mut notes = vec![];
     for i in ids {
         if let Some(ItemKind::Footage(f)) = s.project.item(*i).map(|x| &x.kind) {
             // A sequence is probed the way it imports by default, so its run is found again; any
             // other item is its one file, not the run a numbered still sits in (#2074). A path
             // that is not followed is not read.
-            let probed = s
-                .stored_paths
-                .check(f)
-                .map_err(|(p, why)| crate::doc_path::refusal(&p, why))
-                .and_then(|_| if f.kind == FootageKind::Sequence { s.probe_footage(&f.path) } else { importer.probe(&f.path) });
+            let probed = s.stored_paths.check(f).map_err(|(p, why)| crate::doc_path::refusal(&p, why)).and_then(|_| {
+                let src = if f.kind == FootageKind::Sequence {
+                    sequence::source_of(s.services.as_ref(), &f.path, sequence::SequenceOptions::default())
+                } else {
+                    sequence::Source::File(f.path.clone())
+                };
+                Ok((sequence::probe_noting(importer.as_ref(), &src, s.sequence_rate())?, src.name()))
+            });
             let nf = match probed {
-                Ok(p) => refreshed(s, f, p),
+                Ok(((mut p, note), name)) => {
+                    if undoable {
+                        // The item keeps its order and its layer, and the note is about the item.
+                        p.alphabetical |= f.alphabetical;
+                        p.layer.clone_from(&f.layer);
+                        notes.extend(sequence::import_note(s.services.as_ref(), s.prefs.import.report_missing_frames, &name, &p, note));
+                    }
+                    refreshed(s, f, p)
+                }
                 Err(_) if undoable => Footage { missing: true, ..f.clone() },
                 Err(_) => {
                     failed.insert(f.path.clone());
@@ -296,7 +318,7 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool) -> crate::Result<(usi
             None => s.pending_disk_drops.extend(paths),
         }
     }
-    Ok((n, failed))
+    Ok(Reloaded { reloaded: n, failed, notes })
 }
 
 /// Puts reloaded footage into the project: an undoable edit, or (not undoable) a disk change
@@ -375,7 +397,12 @@ pub fn apply_stamps(s: &mut Session, now: Vec<(String, Option<Stamp>)>) -> crate
         return Ok(json!({"files": 0, "reloaded": 0}));
     }
     let ids: Vec<ItemId> = s.project.items.values().filter(|i| matches!(&i.kind, ItemKind::Footage(f) if changed.contains(&f.path))).map(|i| i.id).collect();
-    let (reloaded, failed) = if ids.is_empty() { (0, BTreeSet::new()) } else { reload(s, &ids, false)? };
+    let (reloaded, failed) = if ids.is_empty() {
+        (0, BTreeSet::new())
+    } else {
+        let r = reload(s, &ids, false)?;
+        (r.reloaded, r.failed)
+    };
     // Not readable (still being written, or not a file the importer reads): its new stamp is kept,
     // so it is tried again once it changes again, not on every look.
     for p in &failed {

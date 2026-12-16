@@ -233,6 +233,29 @@ fn replace_footage_and_reload_keep_sequences() {
     assert_eq!(f.duration, FrameRate::from_f64(12.0).tick_of(5));
 }
 
+/// #4839: Replace Footage and Reload Footage report a run's missing frames in the import's words,
+/// when Settings ▸ Import ▸ Report Missing Frames is on.
+#[test]
+fn replace_and_reload_report_missing_frames() {
+    let dir = folder(&["shot_0001.png", "shot_0002.png", "shot_0004.png", "whole_1.png", "whole_2.png"]);
+    let mut s = session();
+    let want = s.execute("file.import", json!({"paths": [at(&dir, "shot_0001.png")], "sequence": true})).unwrap()["warnings"].clone();
+    assert_eq!(want.as_array().unwrap().len(), 1, "{want}");
+    let item = s.execute("file.import", json!({"paths": [at(&dir, "whole_1.png")], "sequence": true})).unwrap()["items"][0].clone();
+    let replace = json!({"item": item, "path": at(&dir, "shot_0001.png")});
+    assert_eq!(s.execute("file.replaceFootage", replace.clone()).unwrap()["warnings"], want);
+    assert_eq!(s.execute("file.reloadFootage", json!({"item": item})).unwrap()["warnings"], want);
+    s.prefs.import.report_missing_frames = false;
+    assert_eq!(s.execute("file.replaceFootage", replace.clone()).unwrap()["warnings"], json!([]));
+    assert_eq!(s.execute("file.reloadFootage", json!({"item": item})).unwrap()["warnings"], json!([]));
+    // In Force Alphabetical Order gaps don't count, on a reload too.
+    s.prefs.import.report_missing_frames = true;
+    let mut alphabetical = replace;
+    alphabetical["alphabetical"] = json!(true);
+    assert_eq!(s.execute("file.replaceFootage", alphabetical).unwrap()["warnings"], json!([]));
+    assert_eq!(s.execute("file.reloadFootage", json!({"item": item})).unwrap()["warnings"], json!([]));
+}
+
 /// #2074: reloading a numbered still probed it as its run, so it took the first file's size.
 #[test]
 fn reloading_a_numbered_still_measures_its_own_file() {

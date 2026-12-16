@@ -63,6 +63,22 @@ fn photocraft_composite_imports_as_footage() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// #4839: reloading the composite repeats its canvas note; reloading one layer of a document
+/// doesn't, as a layer doesn't show the composite.
+#[test]
+fn photocraft_reload_notes_the_canvas_for_the_composite_only() {
+    let path = fixture("reload.pcraft", json!([layer("Art", true, 1.0, "Normal", json!({"kind":"raster","surface":surface("ff0000ff")}))]));
+    let mut s = Session { importer: Some(std::sync::Arc::new(Import)), ..Default::default() };
+    let whole = s.execute("file.import", json!({"paths": [path]})).unwrap();
+    assert_eq!(whole["warnings"].as_array().unwrap().len(), 1, "{whole}");
+    assert_eq!(s.execute("file.reloadFootage", json!({"item": whole["items"][0]})).unwrap()["warnings"], whole["warnings"]);
+    s.execute("file.import", json!({"paths": [path], "importAs": "composition"})).unwrap();
+    let layer = s.project.items.values().find(|i| matches!(&i.kind, ItemKind::Footage(f) if f.layer.is_some())).unwrap().id;
+    let r = s.execute("file.reloadFootage", json!({"item": layer.0})).unwrap();
+    assert_eq!((&r["reloaded"], &r["warnings"]), (&json!(1), &json!([])));
+    std::fs::remove_file(path).unwrap();
+}
+
 #[test]
 fn photocraft_composition_keeps_layer_names_visibility_opacity_and_blend() {
     let layers = json!([
