@@ -518,7 +518,9 @@ fn a_purge_that_leaves_files_shows_one_toast_saying_so() {
     let t = s.time();
     s.render(cid, t, RenderOpts::default());
     s.disk_cache.clone().unwrap().flush();
-    let shard = std::fs::read_dir(std::path::Path::new(&dir).join("v1").join("frames")).unwrap().flatten().next().unwrap().path();
+    let version = std::path::Path::new(&dir).join("v1");
+    let shards = std::fs::read_dir(&version).unwrap().flatten().filter_map(|kind| std::fs::read_dir(kind.path()).ok()).flatten().flatten();
+    let shard = shards.map(|e| e.path()).find(|p| p.is_dir()).unwrap_or_else(|| panic!("no entry shard in {}", version.display()));
     std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o555)).unwrap();
     if std::fs::write(shard.join("probe"), b"").is_ok() {
         return;
