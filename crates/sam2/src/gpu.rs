@@ -1,8 +1,8 @@
 // Original work for EffectCraft (wgpu compute kernels); the maths follows the Hugging Face
 // `transformers` SAM 2 implementation (Apache-2.0, see NOTICE).
-//! An optional GPU path for the heavy parts of SAM 2 (the Hiera backbone, the neck and the memory
-//! attention), as wgpu compute kernels: it runs on AMD, NVIDIA and Intel alike, where candle has
-//! no backend for the first. The CPU path stays the reference: every kernel is tested against it,
+//! An optional GPU path for SAM 2 (the Hiera backbone, the neck, the memory attention, the mask
+//! decoder and the memory encoder), as wgpu compute kernels: it runs on AMD, NVIDIA and Intel alike,
+//! where candle has no backend for the first. The CPU path stays the reference: every kernel is tested against it,
 //! and any GPU failure (no adapter, an out-of-memory error, a lost device) is an `Err` the caller
 //! answers by running the CPU path.
 
@@ -13,7 +13,7 @@ use wgpu::util::DeviceExt;
 
 use crate::{Error, Result};
 
-const SHADER: &str = concat!(include_str!("gpu/kernels.wgsl"), include_str!("gpu/kernels_ops.wgsl"));
+const SHADER: &str = concat!(include_str!("gpu/kernels.wgsl"), include_str!("gpu/kernels_ops.wgsl"), include_str!("gpu/kernels_decoder.wgsl"));
 /// Words in a kernel's parameter block.
 const PARAM_WORDS: usize = 24;
 
@@ -77,6 +77,18 @@ pub struct Gpu {
     turn: Mutex<()>,
     error: Arc<Mutex<Option<String>>>,
     adapter: String,
+}
+
+/// Exclusive access to the shared command encoder. Unsubmitted work is dropped at the end of the job.
+pub struct GpuTurn<'a> {
+    gpu: &'a Gpu,
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for GpuTurn<'_> {
+    fn drop(&mut self) {
+        drop(self.gpu.encoder.lock().unwrap_or_else(PoisonError::into_inner).take());
+    }
 }
 
 fn words(v: &[u32]) -> [u32; PARAM_WORDS] {
@@ -173,8 +185,8 @@ impl Gpu {
 
     /// One GPU pass at a time: a caller holds this while it queues, flushes and reads back a whole job, so
     /// two threads never interleave their dispatches in one command stream.
-    pub fn exclusive(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.turn.lock().unwrap_or_else(PoisonError::into_inner)
+    pub fn exclusive(&self) -> GpuTurn<'_> {
+        GpuTurn { gpu: self, _lock: self.turn.lock().unwrap_or_else(PoisonError::into_inner) }
     }
 
     pub fn adapter_name(&self) -> &str {
@@ -232,15 +244,21 @@ impl Gpu {
         Buf { buffer, len: data.len(), f16: true }
     }
 
-    /// A zeroed buffer of `len` elements.
-    pub fn zeros(&self, len: usize) -> Result<Buf> {
+    /// Size of a storage buffer of `len` floats if it fits the device limits.
+    fn buffer_size(&self, len: usize) -> Result<u64> {
         let bytes = (len.max(1) as u64).checked_mul(4).ok_or_else(|| Error::Budget("GPU buffer size overflows".into()))?;
-        if bytes > self.device.limits().max_buffer_size || bytes > self.device.limits().max_storage_buffer_binding_size {
+        let limits = self.device.limits();
+        if bytes > limits.max_buffer_size || bytes > limits.max_storage_buffer_binding_size {
             return Err(Error::Budget(format!("a {} MB GPU buffer is over this GPU's limit", bytes >> 20)));
         }
+        Ok(bytes)
+    }
+
+    /// A zeroed buffer of `len` elements.
+    pub fn zeros(&self, len: usize) -> Result<Buf> {
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: bytes,
+            size: self.buffer_size(len)?,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -319,6 +337,51 @@ impl Gpu {
         let out = {
             let view = staging.get_mapped_range(..).map_err(|e| Error::Compute(format!("GPU readback: {e}")))?;
             bytemuck::cast_slice::<u8, f32>(&view).to_vec()
+        };
+        staging.unmap();
+        Ok(out)
+    }
+
+    /// Copy several buffers back to the CPU (after submitting everything queued) with one submission and one wait.
+    pub fn download_many(&self, bufs: &[&Buf]) -> Result<Vec<Vec<f32>>> {
+        let sizes: Vec<u64> = bufs.iter().map(|b| b.len as u64 * 4).collect();
+        let total: u64 = sizes.iter().sum();
+        if total == 0 {
+            return Ok(bufs.iter().map(|_| vec![]).collect());
+        }
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: total,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc =
+            self.encoder.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
+        let mut at = 0;
+        for (b, bytes) in bufs.iter().zip(&sizes) {
+            if *bytes > 0 {
+                enc.copy_buffer_to_buffer(&b.buffer, 0, &staging, at, *bytes);
+            }
+            at += bytes;
+        }
+        self.queue.submit([enc.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        staging.map_async(wgpu::MapMode::Read, .., move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        self.take_error()?;
+        rx.recv().map_err(|_| Error::Compute("GPU readback never completed".into()))?.map_err(|e| Error::Compute(format!("GPU readback: {e}")))?;
+        let out = {
+            let view = staging.get_mapped_range(..).map_err(|e| Error::Compute(format!("GPU readback: {e}")))?;
+            let all = bytemuck::cast_slice::<u8, f32>(&view);
+            let mut parts = Vec::with_capacity(bufs.len());
+            let mut start = 0usize;
+            for b in bufs {
+                parts.push(all.get(start..start + b.len).map(<[f32]>::to_vec).ok_or_else(|| Error::Compute("GPU readback is short".into()))?);
+                start += b.len;
+            }
+            parts
         };
         staging.unmap();
         Ok(out)
@@ -472,10 +535,13 @@ impl SplitDispatch {
     }
 }
 
+pub mod decoder;
 pub mod encoder;
 pub mod memattn;
 pub mod memenc;
 mod ops;
+
+pub use ops::{Map, Post, Resize};
 
 /// A linear layer's weight `[out, in]` and bias `[out]` on the GPU.
 pub struct GLinear {
@@ -562,4 +628,4 @@ impl Gpu {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
