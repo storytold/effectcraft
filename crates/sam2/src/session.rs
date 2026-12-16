@@ -85,7 +85,8 @@ pub struct FrameMask {
     pub occluded: bool,
 }
 
-/// Which device runs the encoder, decoder, memory attention and memory encoder.
+/// Which device runs the encoder, the decoder, the memory attention, the mask for the memory, the memory encoder and
+/// the resize to the frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     /// Candle on the CPU: the reference path.
