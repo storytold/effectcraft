@@ -57,8 +57,24 @@ fn matroska_vorbis_plays_without_clicks() {
     }
 }
 
-/// A Matroska file of an FFV1 picture beside the [`vorbis_track`]: FilmCraft's reader has no FFV1
-/// decoder, so only the shared route plays it.
+/// A Matroska file of one 16x16 picture, coded as `codec` with `codec_private`, beside the
+/// [`vorbis_track`].
+fn with_vorbis_matroska(codec: &str, codec_private: Vec<u8>, picture: &[u8]) -> Arc<[u8]> {
+    let mut video = matroska::TrackSpec::new(matroska::TrackKind::Video, codec);
+    video.video_size = Some((16, 16));
+    video.default_duration_ns = Some(40_000_000);
+    video.codec_private = codec_private;
+    let (sound, packets) = vorbis_track();
+    let mut writer = matroska::MkvWriter::new(Cursor::new(Vec::new()), vec![video, sound], matroska::MuxOptions::default()).unwrap();
+    writer.write_frame(0, 0, true, picture, None).unwrap();
+    for (start, packet) in &packets {
+        writer.write_frame(1, *start, true, packet, None).unwrap();
+    }
+    writer.finish().unwrap().into_inner().into()
+}
+
+/// An FFV1 picture beside the [`vorbis_track`]: FilmCraft's reader has no FFV1 decoder, so only the
+/// shared route plays it.
 fn ffv1_with_vorbis_matroska() -> Arc<[u8]> {
     use craft_video::ffv1::{Colorspace, Encoder, EncoderConfig, Frame};
     let frame = Frame {
@@ -70,17 +86,19 @@ fn ffv1_with_vorbis_matroska() -> Arc<[u8]> {
         planes: vec![vec![128; 256], vec![128; 64], vec![128; 64]],
     };
     let encoder = Encoder::new(&frame, EncoderConfig::default()).unwrap();
-    let mut picture = matroska::TrackSpec::new(matroska::TrackKind::Video, "V_FFV1");
-    picture.video_size = Some((16, 16));
-    picture.default_duration_ns = Some(40_000_000);
-    picture.codec_private = encoder.config_record();
-    let (sound, packets) = vorbis_track();
-    let mut writer = matroska::MkvWriter::new(Cursor::new(Vec::new()), vec![picture, sound], matroska::MuxOptions::default()).unwrap();
-    writer.write_frame(0, 0, true, &encoder.encode(&frame).unwrap(), None).unwrap();
-    for (start, packet) in &packets {
-        writer.write_frame(1, *start, true, packet, None).unwrap();
-    }
-    writer.finish().unwrap().into_inner().into()
+    with_vorbis_matroska("V_FFV1", encoder.config_record(), &encoder.encode(&frame).unwrap())
+}
+
+/// An H.264 picture beside the [`vorbis_track`]: both readers show it.
+fn h264_with_vorbis_matroska() -> Arc<[u8]> {
+    use craft_video::h264::{Encoder, EncoderConfig, PacketFormat, YuvFrame};
+    let mut config = EncoderConfig::new(16, 16, 25, 1);
+    config.format = PacketFormat::LengthPrefixed;
+    let mut encoder = Encoder::new(config).unwrap();
+    let picture = YuvFrame { y: &[128; 256], u: &[128; 64], v: &[128; 64], y_stride: 16, uv_stride: 8 };
+    let mut packets = encoder.encode(&picture, 0).unwrap();
+    packets.extend(encoder.flush());
+    with_vorbis_matroska("V_MPEG4/ISO/AVC", encoder.avcc(), &packets[0].data)
 }
 
 #[test]
@@ -89,4 +107,13 @@ fn vorbis_beside_a_picture_only_the_shared_route_plays_keeps_its_picture() {
     let frame = source.video_frame(effectcraft_time::Tick(0), 1.0).unwrap();
     assert_eq!((frame.width(), frame.height()), (16, 16));
     assert_eq!(source.audio(0, FRAMES, RATE).unwrap().len(), 2);
+}
+
+#[test]
+fn a_cancelled_request_opening_vorbis_beside_a_picture_both_readers_show_still_takes_filmcrafts_reader() {
+    let open = || stream::open_bytes("h264.mkv", h264_with_vorbis_matroska()).unwrap();
+    assert!(matches!(open(), stream::MediaSource::Film(_)), "uncancelled");
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let source = craft_media_source::cancel::with_cancel(&cancelled, open);
+    assert!(matches!(source, stream::MediaSource::Film(_)), "the route doesn't depend on the request that opened the file");
 }
