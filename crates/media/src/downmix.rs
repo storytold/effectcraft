@@ -8,9 +8,7 @@
 //! reaches both sides at −6 dB. The whole matrix is then scaled by one fixed gain, the reciprocal
 //! of the largest row sum (ffmpeg's default normalisation), so that full-scale input can never
 //! exceed full scale: 5.1 is scaled by 1/(1 + 0.707 + 0.707). Mono stays duplicated at unity and
-//! stereo is untouched. "Unity" for a channel always means that raw gain of 1 before the scaling:
-//! in a layout whose row sum exceeds 1 the channel ends up below it (AAC configuration 7's
-//! outside front pair, raw 1, plays at about 0.29).
+//! stereo is untouched.
 //!
 //! A decoded channel's gains come from where it plays. WAVE / SMPTE order by channel count is what
 //! FilmCraft's AC-3, PCM, FLAC and Opus readers deliver: 3 = L R C, 4 = quad L R Ls Rs,
@@ -34,11 +32,8 @@ const SL: Pair = [FRAC_1_SQRT_2, 0.0];
 const SR: Pair = [0.0, FRAC_1_SQRT_2];
 const CS: Pair = [0.5, 0.5];
 
-/// AAC channel configuration 7 as FilmCraft decodes it (element order, not reordered): C, Lc Rc,
-/// L R, Ls Rs, LFE (ISO/IEC 14496-3's centre, inner front pair, outside front pair, surround pair,
-/// LFE). Both front pairs have the raw unity gain on their own side (before normalisation), as
-/// swresample folds Lc/Rc into L/R.
-const CONFIG_7: [Pair; 8] = [FC, FL, FR, FL, FR, SL, SR, LFE];
+/// AAC channel configuration 7 as FilmCraft decodes it (element order, not reordered).
+const CONFIG_7: [Pair; 8] = [FC, FL, FR, SL, SR, SL, SR, LFE];
 /// AAC channel configuration 4 (C L R Cs), which FilmCraft reorders to L R C Cs.
 const CONFIG_4: [Pair; 4] = [FL, FR, FC, CS];
 
@@ -214,7 +209,7 @@ mod tests {
             assert_eq!(aac_order(&AudioSpecificConfig::lc(3, n)), Order::Wav, "configuration {n}");
         }
         assert_eq!(speakers(&aac_order(&AudioSpecificConfig::lc(3, 4))), [FL, FR, FC, CS]);
-        assert_eq!(speakers(&aac_order(&AudioSpecificConfig::lc(3, 7))), [FC, FL, FR, FL, FR, SL, SR, LFE]);
+        assert_eq!(speakers(&aac_order(&AudioSpecificConfig::lc(3, 7))), [FC, FL, FR, SL, SR, SL, SR, LFE]);
         assert_eq!(speakers(&order(PCE_FFMPEG_61)), [FL, FR, FC, LFE, CS, SL, SR], "ffmpeg's 6.1 carries the LFE in a side SCE");
         assert_eq!(speakers(&order(PCE_FILMCRAFT_61)), [FC, FL, FR, SL, SR, CS, LFE], "a centre-first PCE by position");
     }
