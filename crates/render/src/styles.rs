@@ -25,7 +25,7 @@ use effectcraft_effects::Buf;
 use effectcraft_effects::util::{Plane, gauss_plane};
 use effectcraft_keyframe::{Gradient, Value};
 use effectcraft_project::styles::{self as st, style_blend_mode};
-use effectcraft_project::{Layer, PropGroup};
+use effectcraft_project::{Layer, PropGroup, Uid};
 use effectcraft_raster::{Image, hash_noise};
 use rayon::prelude::*;
 
@@ -87,6 +87,11 @@ pub fn blending(ctx: &EvalCtx, layer: &Layer) -> Blending {
         knockout: ctx.e(layer, adv, "knockout"),
         interior_group: ctx.b(layer, adv, "blendInteriorAsGroup"),
     }
+}
+
+pub fn global_light_value(ctx: &EvalCtx, layer: &Layer, uid: Uid) -> Option<Value> {
+    let link = st::global_light_link(layer, uid)?;
+    ctx.value(layer, link.switch).as_bool().then(|| ctx.value(layer, link.global))
 }
 
 /// Does the layer need the styled path (any style on, or non-default blending)?

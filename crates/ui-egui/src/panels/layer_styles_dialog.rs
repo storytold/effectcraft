@@ -5,11 +5,13 @@
 //! edits made in the dialog back, OK keeps them (one undo step per control drag).
 
 use crate::i18n::tr;
+use effectcraft_engine::commands::expr_tools::eval_ctx;
 use effectcraft_engine::commands::text_edit::active_editor_snapshot;
 use effectcraft_engine::keyframe::Value as KV;
 use effectcraft_engine::project::build::Ids;
-use effectcraft_engine::project::styles::{BLENDING, GROUP, STYLES, blending_options, global_light_link};
+use effectcraft_engine::project::styles::{BLENDING, GROUP, STYLES, blending_options};
 use effectcraft_engine::project::{Layer, LayerId, ParamUi, Property};
+use effectcraft_engine::render::styles::global_light_value;
 use egui::vec2;
 use serde_json::{Value, json};
 
@@ -132,7 +134,7 @@ fn control(ui: &mut egui::Ui, p: &Property, v: &KV) -> (egui::Response, Option<V
 }
 
 pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
-    let Some(l) = layer(app) else {
+    let (Some(cid), Some(comp), Some(l)) = (app.session.active_comp_id(), app.session.active_comp_arc(), layer(app)) else {
         app.dialog = None;
         return;
     };
@@ -145,6 +147,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let sel = app.dialog_state.layer_style.selected.clone();
     let time = app.session.time();
     let lt = l.layer_time(time);
+    let ectx = eval_ctx(&app.session, cid, &comp, time);
     let mut actions: Vec<(String, Value)> = Vec::new();
     let mut close: Option<bool> = None;
     super::dialogs::modal_fit(ctx, &format!("Layer Style — {}", l.name), vec2(720.0, 520.0), t, |ui, height| {
@@ -243,8 +246,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                                     ui.end_row();
                                     return;
                                 }
-                                let global =
-                                    global_light_link(&l, p.uid).filter(|link| link.switch.value_at(lt).as_bool()).map(|link| link.global.value_at(lt));
+                                let global = global_light_value(&ectx, &l, p.uid);
                                 let edit = ui.add_enabled_ui(global.is_none(), |ui| {
                                     let (r, nv) = control(ui, p, global.as_ref().unwrap_or(&v));
                                     let r = r.labelled_by(lbl.id);

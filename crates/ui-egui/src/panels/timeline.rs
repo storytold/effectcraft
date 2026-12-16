@@ -8,7 +8,6 @@
 
 use effectcraft_engine::color::BlendMode;
 use effectcraft_engine::keyframe::{Interp, Value};
-use effectcraft_engine::project::styles::global_light_link;
 use effectcraft_engine::project::{
     Comp, FootageKind, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, MatteKind, Node, ParamUi, Project, PropGroup, Property,
 };
@@ -4731,7 +4730,7 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
     let cy = rc.cy;
     let uid = &prop.uid;
 
-    let global = global_light_link(layer, *uid).filter(|link| ectx.value(layer, link.switch).as_bool()).map(|link| ectx.value(layer, link.global));
+    let global = effectcraft_engine::render::styles::global_light_value(ectx, layer, *uid);
     let value = global.clone().unwrap_or_else(|| ectx.value(layer, prop));
     let vx = (cw.switches + 4.0).max(name_x + 120.0);
     let ve = ValueEdit::new(ui, &lp, layer, prop, pos2(vx, cy), ectx.time);
