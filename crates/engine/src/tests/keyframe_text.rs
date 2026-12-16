@@ -551,7 +551,71 @@ fn pasted_keyframe_text_reads_after_effects_text() {
     assert_eq!(op.value, effectcraft_keyframe::Value::Scalar(50.0));
 }
 
-/// Text that is not keyframe data is refused, and so is a paste with no layer selected.
+/// A static-only property round-trips its blank-frame row (value set, no key), and its numbered
+/// form is refused without a key or an undo step.
+#[test]
+fn a_static_only_property_takes_a_static_row_but_not_a_numbered_one() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Main", "width": 320, "height": 180, "frameRate": 30, "duration": 5})).unwrap();
+    let l = s.execute("layer.newText", json!({"text": "Hi"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addTextAnimator", json!({"layer": l, "properties": ["tracking"]})).unwrap();
+    let lid = LayerId(l);
+    let mut path = String::new();
+    s.active_comp().unwrap().layer(lid).unwrap().props.walk("", &mut |p, pr| {
+        if pr.static_only && pr.match_id == "trackingType" {
+            path = p.to_string();
+        }
+    });
+    assert!(!path.is_empty(), "a static-only property with a header");
+    s.execute("prop.select", json!({"layer": l, "path": path})).unwrap();
+    s.execute("edit.copy", json!({})).unwrap();
+    let text = s.state.keyframe_text.clone().expect("keyframe text");
+    let r = s.execute_checked("edit.pasteKeyframeText", json!({"text": text})).unwrap();
+    assert_eq!(r["keys"], 1);
+    let undo = s.history.undo.len();
+    assert_eq!(r["unmatched"], json!([]));
+    // The same row with a frame number: refused, so no key and no undo step.
+    let numbered: Vec<String> = text.lines().map(|line| if line.starts_with("\t\t") { format!("\t0{}", &line[1..]) } else { line.to_string() }).collect();
+    let r = s.execute_checked("edit.pasteKeyframeText", json!({"text": numbered.join("\n")})).unwrap();
+    assert_eq!(r["keys"], 0);
+    assert_eq!(s.history.undo.len(), undo, "a refused row changes nothing");
+}
+
+/// A row that omits required components is refused, not zero-filled.
+#[test]
+fn a_short_row_is_refused() {
+    let (mut s, l) = session();
+    s.state.selected_layers = vec![l];
+    let text = "Adobe After Effects 9.0 Keyframe Data\n\n\tUnits Per Second\t24\n\nLayer\n\
+                Transform\tPosition\n\tFrame\tX pixels\tY pixels\tZ pixels\t\n\t24\t100\t\n\nEnd of Keyframe Data\n";
+    let r = s.execute_checked("edit.pasteKeyframeText", json!({"text": text})).unwrap();
+    assert_eq!(r["keys"], 0);
+    assert!(s.active_comp().unwrap().layer(l).unwrap().props.prop("transform/position").unwrap().keys.is_empty());
+}
+
+/// Two keys half a frame apart survive the round trip instead of collapsing onto one frame.
+#[test]
+fn fractional_key_times_survive_the_round_trip() {
+    let (mut a, la) = session();
+    edit_layer(&mut a, la, |l| l.stretch = 50.0);
+    for (n, v) in [(1, 0.0), (2, 100.0)] {
+        let t = frame(&a, n);
+        add_key(&mut a, la, "transform/opacity", t, json!(v));
+    }
+    let uid = uid(&a, la, "transform/opacity");
+    // The times the keys landed on (a stretched layer's write snaps to comp frames).
+    let times: Vec<Tick> = a.active_comp().unwrap().layer(la).unwrap().props.prop("transform/opacity").unwrap().keys.iter().map(|k| k.time).collect();
+    a.state.selected_keys = times.into_iter().map(|time| KeyRef { layer: la, prop: uid, time }).collect();
+    a.execute("keys.copy", json!({})).unwrap();
+    let text = a.state.keyframe_text.clone().unwrap();
+    assert!(text.contains("\t0.5\t") || text.contains("\t1\t"), "{text}");
+    let (mut b, lb) = session();
+    b.state.selected_layers = vec![lb];
+    let r = b.execute_checked("edit.pasteKeyframeText", json!({"text": text})).unwrap();
+    assert_eq!(r["keys"], 2, "{text}");
+    assert_eq!(b.active_comp().unwrap().layer(lb).unwrap().props.prop("transform/opacity").unwrap().keys.len(), 2, "two keys, not one");
+}
+
 #[test]
 fn pasted_text_that_is_not_keyframe_data_is_refused() {
     let (mut s, _) = session();

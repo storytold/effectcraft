@@ -686,24 +686,35 @@ fn paste_keyframe_text(s: &mut Session, p: &Value) -> Result<Value> {
         let fd = proj.comp(cid).map(|c| c.frame_duration()).unwrap_or(Tick(1));
         for lid in &ids {
             let l = super::layer_mut(proj, cid, *lid)?;
-            if l.switches.locked {
-                continue;
-            }
+            let locked = l.switches.locked;
             let targets = crate::interchange::keyframe_text::targets(l);
             for b in &blocks {
                 let Some(t) = targets.iter().find(|t| t.header == b.header) else { continue };
+                // A header a locked layer has is matched (the paste just can't edit it).
                 if !matched.contains(&b.header) {
                     matched.push(b.header.clone());
                 }
+                if locked {
+                    continue;
+                }
                 for (frame, nums) in &b.rows {
+                    // A property that can't be keyframed takes a static row only.
+                    if frame.is_some() && t.static_only {
+                        continue;
+                    }
                     let comp_t = match frame {
-                        // Keyframe text counts whole frames: land on the comp's frame grid.
-                        Some(f) => on_frame(Tick::from_seconds_f64(*f / fps), fd),
+                        // Keyframe text counts whole frames: an integer frame lands on the comp's
+                        // frame grid. A fractional frame (a stretched layer's 0.5) keeps its exact
+                        // time, so two keys never collapse onto one frame.
+                        Some(f) => {
+                            let exact = Tick::from_seconds_f64(*f / fps);
+                            if (f - f.round()).abs() < 1e-3 { on_frame(exact, fd) } else { exact }
+                        }
                         None => now,
                     };
                     let lt = l.layer_time(comp_t);
                     let Some(pr) = l.props.find_mut(t.uid) else { continue };
-                    let v = t.value(pr, nums);
+                    let Some(v) = t.value(pr, nums) else { continue };
                     // A row with a frame animates the property; a static row keeps it static.
                     if frame.is_some() && pr.keys.is_empty() {
                         pr.set_animated(true, lt);

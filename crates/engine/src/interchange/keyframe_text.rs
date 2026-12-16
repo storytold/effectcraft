@@ -414,7 +414,8 @@ pub fn parse(text: &str) -> Option<(Option<f64>, Vec<Block>)> {
                     }
                 }
             }
-            if ok && (frame.is_some() || !nums.is_empty()) {
+            // A row with a frame but no numbers would animate the property with nothing.
+            if ok && !nums.is_empty() {
                 b.rows.push((frame, nums));
             }
             continue;
@@ -436,26 +437,34 @@ pub struct Target {
     /// The header line [`text`] writes for it.
     pub header: String,
     pub uid: Uid,
+    /// Can't be keyframed: a static row sets its value, a numbered row is refused.
+    pub static_only: bool,
+    /// How many value columns the property is written with.
+    labels: usize,
     values: Values,
 }
 
 impl Target {
-    /// The value a pasted row of `nums` gives property `pr`.
-    pub fn value(&self, pr: &Property, nums: &[f64]) -> effectcraft_keyframe::Value {
-        pr.value.with_components(&self.values.unrow(nums))
+    /// The value a pasted row of `nums` gives property `pr`, or `None` when the row is too short.
+    pub fn value(&self, pr: &Property, nums: &[f64]) -> Option<effectcraft_keyframe::Value> {
+        let v = match self.values {
+            // Alpha, red, green, blue: a short row cannot be completed.
+            Values::Argb if nums.len() < 4 => return None,
+            _ => self.values.unrow(nums),
+        };
+        if v.len() < self.labels {
+            return None;
+        }
+        Some(pr.value.with_components(&v))
     }
 }
 
-/// The layer's properties keyframe text can set, with the header each is written under.
+/// The layer's properties keyframe text can name, with the header each is written under.
 pub fn targets(layer: &Layer) -> Vec<Target> {
     let mut out = vec![];
     layer.props.walk("", &mut |_, pr| {
-        // Header-like values (a popup's mode, a mask's mode) can't be keyframed.
-        if pr.static_only {
-            return;
-        }
         if let Some(ch) = channel(layer, pr).filter(|ch| !ch.labels.is_empty()) {
-            out.push(Target { header: ch.header, uid: pr.uid, values: ch.values });
+            out.push(Target { header: ch.header, uid: pr.uid, static_only: pr.static_only, labels: ch.labels.len(), values: ch.values });
         }
     });
     out
