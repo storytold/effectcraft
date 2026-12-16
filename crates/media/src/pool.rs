@@ -122,8 +122,9 @@ struct Entry {
 /// Conformed audio files written by builds before this version are ignored (and written again):
 /// version 1 files of sources longer than about 12:36 at 48 kHz were silent from there on (#172);
 /// version 2 files were written silent where the source failed to decode, and kept the footage
-/// silent from then on (#324).
-const CONFORM_VERSION: u32 = 3;
+/// silent from then on (#324); version 3 files downmixed AAC configuration 7's outside front pair
+/// at the surround gain.
+const CONFORM_VERSION: u32 = 4;
 
 /// Footage longer than this (24 hours) is read from its decoder rather than conformed: its
 /// duration comes from the file's header, and a damaged one claiming days of audio had the
