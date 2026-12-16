@@ -388,6 +388,7 @@ fn main() -> eframe::Result {
     }) {
         return Ok(());
     }
+    effectcraft_gpu::register_shader_runner();
     let Some(args) = prepare_launch() else { return Ok(()) };
     let reporter = crash_report::Shutdown::default();
     let result = run_desktop(&reporter, &args);

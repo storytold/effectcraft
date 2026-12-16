@@ -86,6 +86,8 @@ mod memcap;
 mod ops;
 mod particles;
 mod readback;
+#[cfg(not(target_arch = "wasm32"))]
+mod shader;
 mod upload;
 mod walk;
 mod yuv;
@@ -99,6 +101,8 @@ use effectcraft_project::ItemId;
 use effectcraft_raster::Image;
 use effectcraft_render::{Accelerator, FxStep, Renderer};
 use effectcraft_time::Tick;
+#[cfg(not(target_arch = "wasm32"))]
+pub use shader::register_shader_runner;
 pub use wgpu;
 
 use crate::context::Enc;

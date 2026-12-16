@@ -61,6 +61,7 @@ pub mod plugin;
 pub mod psim;
 pub mod puppet;
 pub mod roto;
+pub mod shader;
 mod sim;
 mod sim2;
 mod sim3;
@@ -273,6 +274,9 @@ pub fn flatten_params(g: &PropGroup, eval: &mut dyn FnMut(&Property) -> Value) -
 pub fn warning(g: &PropGroup, eval: &mut dyn FnMut(&Property) -> Value) -> Option<String> {
     let GroupKind::Effect { effect } = &g.kind else { return None };
     // Only the effects that can warn evaluate their parameters.
+    if effect == shader::ID {
+        return shader::warning(&flatten_params(g, eval));
+    }
     if !ocio::CUSTOM_CONFIG_FX.contains(&effect.as_str()) {
         return None;
     }
@@ -791,6 +795,7 @@ pub fn registry() -> &'static [EffectSpec] {
         v.extend(face_track::specs());
         v.extend(roto::specs());
         v.extend(object_matte::specs());
+        v.extend(shader::specs());
         v.sort_by(|a, b| a.category.cmp(b.category).then(a.name.cmp(b.name)));
         for s in v.iter_mut() {
             if is_gpu_effect(s.id) {
@@ -1236,6 +1241,7 @@ pub const READS_COMP_SCENE: &[&str] = &[
 /// parameters). The renderer's layer cache folds the layer time into the key for these.
 /// The `time_dependence_is_declared` test checks the list against every registered effect.
 pub const TIME_DEPENDENT: &[&str] = &[
+    shader::ID,
     "ec.distort.wavewarp",
     // Paint Beads' beads wobble with time.
     "ec.generate.ccgluegun",
