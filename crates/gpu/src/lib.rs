@@ -105,7 +105,7 @@ use effectcraft_project::ItemId;
 use effectcraft_raster::Image;
 use effectcraft_render::{Accelerator, FxStep, Renderer};
 use effectcraft_time::Tick;
-pub use readback_stats::{ReadbackCount, TransferCount, effect_readbacks, readback_formats, readback_reasons, upload_sources};
+pub use readback_stats::{ChainCaller, ReadbackCount, TransferCount, chain_callers, effect_readbacks, readback_formats, readback_reasons, upload_sources};
 pub use timing::{ComputeTiming, compute_timing};
 pub use wgpu;
 
@@ -137,6 +137,8 @@ impl std::error::Error for FrameError {}
 /// The GPU compositor (cheap to clone; one device shared by all clones).
 #[derive(Clone)]
 pub struct Gpu {
+    chain_caller: ChainCaller,
+    display_probe: Option<(effectcraft_render::AutoKey, usize)>,
     scoped_observations: Arc<diagnostics::ScopedObservations>,
     linear_output: Arc<std::sync::OnceLock<Result<linear_output::LinearOutput, String>>>,
     ctx: Arc<GpuContext>,
@@ -176,12 +178,26 @@ impl Gpu {
 
     pub fn from_context(ctx: GpuContext) -> Gpu {
         Gpu {
+            chain_caller: ChainCaller::Other,
+            display_probe: None,
             ctx: Arc::new(ctx),
             auto: Default::default(),
             declined: Default::default(),
             scoped_observations: Default::default(),
             linear_output: Default::default(),
         }
+    }
+
+    /// Share the device and caches while attributing CPU-bound effect results
+    /// to this render's caller, including work delegated to other threads.
+    pub fn with_chain_caller(&self, chain_caller: ChainCaller) -> Self {
+        Self { chain_caller, display_probe: None, ..self.clone() }
+    }
+
+    /// Observe full-canvas readbacks on this Auto CPU preview alone. Tiny
+    /// compositions retain ordinary calibration even for full-frame effects.
+    pub fn with_display_probe(&self, key: effectcraft_render::AutoKey, pixels: usize) -> Self {
+        Self { chain_caller: ChainCaller::DisplayAutoCpu, display_probe: Some((key, pixels.max(256 * 256))), ..self.clone() }
     }
 
     /// A device of its own without blocking, with deferred readbacks (a browser worker, see
@@ -464,7 +480,18 @@ impl Accelerator for Gpu {
 
     fn effects(&self, chain: &[FxStep], buf: &Buf, levels: Option<f32>) -> Option<Buf> {
         self.ctx.check_health().ok()?;
-        effects::run_chain(&mut Enc::lent(&self.ctx), chain, buf, levels)
+        let out = effects::run_chain(&mut Enc::lent(&self.ctx), chain, buf, levels)?;
+        // Deferred passes can return an input placeholder or a previous result.
+        // Only a completed synchronous chain represents a new readback.
+        if self.ctx.deferred.is_none() {
+            self.chain_caller.record(std::mem::size_of_val(out.img.data.as_slice()));
+            if let Some((key, threshold)) = self.display_probe
+                && out.img.data.len() >= threshold
+            {
+                self.auto.note_display_transfer(key);
+            }
+        }
+        Some(out)
     }
 
     fn raster_3d(&self, scene: &effectcraft_render::three_d::adv::Scene) -> Option<effectcraft_render::three_d::adv::Target> {

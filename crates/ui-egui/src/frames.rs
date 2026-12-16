@@ -40,7 +40,7 @@ use effectcraft_engine::render::disk_cache::{self, DiskCache};
 use effectcraft_engine::render::reads::{ReadFiles, ReadLog};
 use effectcraft_engine::render::{AutoTicket, CancellableFootage, ExprHost, FootageSource, LayerCache, RenderOpts, Renderer};
 use effectcraft_engine::time::Tick;
-use effectcraft_gpu::{DisplayFrame, FrameError, Gpu};
+use effectcraft_gpu::{ChainCaller, DisplayFrame, FrameError, Gpu};
 use rayon::prelude::*;
 
 /// Comp identities (and the project snapshots behind them) the RAM preview keeps frames of.
@@ -2460,7 +2460,7 @@ impl Worker {
         let attempt = |gpu: bool| {
             let files = ReadLog::new();
             let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.render_job(job, gpu, &files))).ok()?;
-            Some((img, files.into_files()))
+            Some(img.map(|img| (img, files.into_files())))
         };
         let img = attempt(true).or_else(|| {
             log::error!("a frame render panicked (frame {})", job.key.frame);
@@ -2470,7 +2470,7 @@ impl Worker {
         if let Some(g) = &job.src.gpu {
             effectcraft_engine::render::Accelerator::frame_end(g);
         }
-        img
+        img.flatten()
     }
 
     /// Sample only between lane renders. Allocator reports list every allocation:
@@ -2542,7 +2542,8 @@ impl Worker {
         r.expr = job.src.expr.as_deref();
         r.cache = Some(&job.src.layer_cache);
         r.reads = Some(&files);
-        r.accel = Some(g as &dyn effectcraft_engine::render::Accelerator);
+        let display = g.with_chain_caller(ChainCaller::DisplayGpu);
+        r.accel = Some(&display);
         r.active_accel()?;
         let f = {
             let limit = self.queue.try_lock().ok()?.render_slots();
@@ -2566,7 +2567,12 @@ impl Worker {
 
     /// Render a frame; `gpu: false` keeps it off the GPU compositor. The source files it reads
     /// are noted in `files` (a GPU attempt that falls back to the CPU notes both renders').
-    fn render_job(&self, job: &Job, gpu: bool, files: &ReadLog) -> Rendered {
+    fn render_job(&self, job: &Job, gpu: bool, files: &ReadLog) -> Option<Rendered> {
+        // A newer viewer request can supersede this one during disk I/O or
+        // a rejected GPU attempt. Do not warm up Auto or start a CPU retry.
+        if job.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         let footage = job.footage();
         let mut r = Renderer::new(&job.src.project, &footage, job.opts);
         r.expr = job.src.expr.as_deref();
@@ -2590,11 +2596,17 @@ impl Worker {
             // the GPU there.
             // Every exit that doesn't record ends the frame unmeasured: the ticket is dropped
             // before a retry (`take`), or on return.
-            let mut ticket = if cfg!(target_arch = "wasm32") { None } else { r.frame_auto(a, job.comp, true).map(|(p, key)| p.ticket(key)) };
-            if ticket.as_ref().is_none_or(AutoTicket::gpu) {
+            let auto = if cfg!(target_arch = "wasm32") { None } else { r.frame_auto(a, job.comp, true) };
+            let mut ticket = auto.map(|(p, key)| p.ticket(key));
+            let try_display = ticket.as_ref().is_none_or(AutoTicket::gpu);
+            if try_display {
                 let t0 = web_time::Instant::now();
-                match self.gpu_attempt(g, || {
-                    let display = Arc::new(g.render_display(&r, job.comp, job.t)?);
+                match self.gpu_attempt(g, job, || {
+                    let tagged = g.with_chain_caller(ChainCaller::DisplayGpu);
+                    let display = Arc::new(g.render_display(&r.with_accel(Some(&tagged)), job.comp, job.t)?);
+                    if job.cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
                     // Even with the disk cache off, keep the pixels in RAM if a single
                     // texture would be evicted immediately under the current GPU budget.
                     let size = [display.width as usize, display.height as usize];
@@ -2610,6 +2622,8 @@ impl Worker {
                     let pixels = egui::ColorImage::from_rgba_premultiplied(size, &bytes);
                     Some(Rendered { img: FrameImage::Cpu(Arc::new(pixels)), display: Some(display) })
                 }) {
+                    // Skip the timing fence and drop the Auto ticket unmeasured.
+                    Ok(_) if job.cancel.load(Ordering::Relaxed) => return None,
                     Ok(Some(rendered)) => {
                         self.gpu_succeeded();
                         if let Some(t) = ticket.take() {
@@ -2624,7 +2638,7 @@ impl Worker {
                             }
                             t.record(t0.elapsed().as_secs_f64() * 1000.0);
                         }
-                        return rendered;
+                        return Some(rendered);
                     }
                     Ok(None) => {
                         if let Some(t) = &mut ticket {
@@ -2641,8 +2655,18 @@ impl Worker {
             let t0 = web_time::Instant::now();
             // CPU compositing in Auto can still run GPU layer effects. Keep those inside the
             // same admission and error scope as a GPU-composited frame (#3028).
-            let img = match self.gpu_attempt(g, || r.comp_frame_cpu(job.comp, job.t)) {
-                Ok(img) => cpu_frame(&img, &job.src.project, &job.opts),
+            let img = match self.gpu_attempt(g, job, || {
+                let tagged = match (try_display, auto, job.src.project.comp(job.comp)) {
+                    (false, Some((_, key)), Some(comp)) => {
+                        let (w, h) = effectcraft_render::frame_size(comp.width, comp.height, job.opts.scale);
+                        g.with_display_probe(key, (w as usize).saturating_mul(h as usize))
+                    }
+                    _ => g.with_chain_caller(ChainCaller::DisplayFallback),
+                };
+                r.with_accel(Some(&tagged)).comp_frame_cpu_cancellable(job.comp, job.t, || job.cancel.load(Ordering::Relaxed))
+            }) {
+                Ok(None) => return None,
+                Ok(Some(img)) => cpu_frame(&img, &job.src.project, &job.opts),
                 Err(e) => {
                     drop(ticket.take());
                     self.gpu_attempt_rejected(g, &e);
@@ -2652,14 +2676,14 @@ impl Worker {
             if let Some(t) = ticket {
                 t.record(t0.elapsed().as_secs_f64() * 1000.0);
             }
-            return img.into();
+            return Some(img.into());
         }
         if let Some(g) = gpu {
             // The GPU composites and the frame is read back.
-            return match r.comp_frame_scoped(job.comp, job.t, |a| self.gpu_attempt(g, || a.comp_frame(&r, job.comp, job.t))) {
+            return match r.comp_frame_scoped(job.comp, job.t, |a| self.gpu_attempt(g, job, || a.comp_frame(&r, job.comp, job.t))) {
                 Ok(img) => {
                     self.gpu_succeeded();
-                    cpu_frame(&img, &job.src.project, &job.opts).into()
+                    Some(cpu_frame(&img, &job.src.project, &job.opts).into())
                 }
                 Err(e) => {
                     self.gpu_attempt_rejected(g, &e);
@@ -2667,14 +2691,18 @@ impl Worker {
                 }
             };
         }
-        cpu_frame(&r.comp_frame(job.comp, job.t), &job.src.project, &job.opts).into()
+        Some(cpu_frame(&r.comp_frame(job.comp, job.t), &job.src.project, &job.opts).into())
     }
     /// Bound all preview GPU attempts, including effects in an Auto CPU composite.
     /// Release the permit before retrying on the CPU. Only smooth playback
     /// with three scheduled lanes may use the additional slot.
-    fn gpu_attempt<T>(&self, gpu: &Gpu, render: impl FnOnce() -> T) -> Result<T, GpuAttemptError> {
+    fn gpu_attempt<T>(&self, gpu: &Gpu, job: &Job, render: impl FnOnce() -> T) -> Result<T, GpuAttemptError> {
         let limit = self.queue.lock().map_or(1, |q| q.render_slots());
         let _slot = GPU_RENDER_SLOTS.for_render(limit).ok_or(GpuAttemptError::Busy)?;
+        // The wait may outlive the request. Never cancel on elapsed time.
+        if job.cancel.load(Ordering::Relaxed) {
+            return Err(GpuAttemptError::Cancelled);
+        }
         gpu.within_memory(render).map_err(GpuAttemptError::Failed)
     }
 
@@ -2688,6 +2716,7 @@ impl Worker {
 
 enum GpuAttemptError {
     Busy,
+    Cancelled,
     Failed(FrameError),
 }
 

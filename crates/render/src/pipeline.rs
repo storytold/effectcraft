@@ -460,13 +460,13 @@ impl<'a> Renderer<'a> {
         let matte = layer.track_matte.is_some_and(|tm| tm.layer != layer.id && ctx.comp.layer(tm.layer).is_some());
         if layer.blend_mode == BlendMode::Normal && !matte && !layer.preserve_transparency {
             if let Some((sub, nctx)) = self.collapse_into(ctx, layer, collapsed, opacity) {
-                sub.draw_comp(&nctx, canvas, blank);
+                sub.draw_comp(&nctx, canvas, blank, || false);
             }
             return Region::Empty;
         }
         let Some((sub, nctx)) = self.collapse_into(ctx, layer, collapsed, 1.0) else { return Region::Empty };
         let mut iso = Image::new(canvas.width, canvas.height);
-        sub.draw_comp(&nctx, &mut iso, true);
+        sub.draw_comp(&nctx, &mut iso, true, || false);
         self.composite_iso(ctx, layer, iso, canvas, opacity);
         Region::Full
     }
@@ -695,6 +695,22 @@ impl<'a> Renderer<'a> {
 
     /// [`Self::comp_frame`] on the CPU compositor only.
     pub fn comp_frame_cpu(&self, comp_id: ItemId, t: Tick) -> Image {
+        self.cpu_canvas(comp_id, t, || false)
+    }
+
+    /// Like [`Self::comp_frame_cpu`], but a superseded preview can stop
+    /// between top-level layers. Nested renders finish so only complete
+    /// layer results enter the cache. Never expose a partial canvas.
+    pub fn comp_frame_cpu_cancellable(&self, comp_id: ItemId, t: Tick, mut cancelled: impl FnMut() -> bool) -> Option<Image> {
+        let mut stopped = false;
+        let image = self.cpu_canvas(comp_id, t, || {
+            stopped |= cancelled();
+            stopped
+        });
+        (!stopped && !cancelled()).then_some(image)
+    }
+
+    fn cpu_canvas(&self, comp_id: ItemId, t: Tick, mut cancelled: impl FnMut() -> bool) -> Image {
         let Some(comp) = self.project.comp(comp_id) else { return Image::new(1, 1) };
         let s = self.opts.scale;
         let (w, h) = frame_size(comp.width, comp.height, s);
@@ -733,7 +749,10 @@ impl<'a> Renderer<'a> {
             return canvas;
         }
         let ctx = self.ctx(comp_id, comp, t);
-        self.draw_comp(&ctx, &mut canvas, true);
+        self.draw_comp(&ctx, &mut canvas, true, &mut cancelled);
+        if cancelled() {
+            return canvas;
+        }
         // The canvas is already quantised after every layer; only re-encoding changes it.
         if let Some(c) = self.pipe.from_blend() {
             color::convert(&mut canvas, &c);
@@ -758,11 +777,11 @@ impl<'a> Renderer<'a> {
 
     /// Draw a comp's layers (bottom to top) into `canvas` (blending space).
     /// `blank`: the canvas is fully transparent (lets the first layer skip re-quantising).
-    fn draw_comp(&self, ctx: &EvalCtx<'a>, canvas: &mut Image, mut blank: bool) {
+    fn draw_comp(&self, ctx: &EvalCtx<'a>, canvas: &mut Image, mut blank: bool, mut cancelled: impl FnMut() -> bool) {
         // Bottom-to-top, with runs of consecutive 3D layers depth-sorted (farthest first).
         let visible = self.visible_layers(ctx);
         let mut i = 0;
-        while i < visible.len() {
+        while i < visible.len() && !cancelled() {
             if visible[i].is_3d() {
                 let mut j = i;
                 while j < visible.len() && visible[j].is_3d() {

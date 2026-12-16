@@ -3699,13 +3699,13 @@ fn gpu_worker_routes_admit_display_readback_and_auto_effects() {
     assert!(admissions() > before, "direct display bypassed GPU admission");
 
     let before = admissions();
-    assert!(worker.render_job(&job, true, &ReadLog::new()).is_gpu());
+    assert!(worker.render_job(&job, true, &ReadLog::new()).unwrap().is_gpu());
     assert!(admissions() > before, "worker display bypassed GPU admission");
 
     job.src.gpu_display = false;
     job.src.layer_cache.clear();
     let before = admissions();
-    assert!(!worker.render_job(&job, true, &ReadLog::new()).is_gpu());
+    assert!(!worker.render_job(&job, true, &ReadLog::new()).unwrap().is_gpu());
     assert!(admissions() > before, "readback bypassed GPU admission");
 
     job.src.gpu_display = true;
@@ -3713,13 +3713,22 @@ fn gpu_worker_routes_admit_display_readback_and_auto_effects() {
     job.opts.backend = Backend::Auto;
     let renderer = Renderer::new(&job.src.project, job.src.footage.as_ref(), job.opts);
     let (pick, key) = renderer.frame_auto(&gpu, comp, true).unwrap();
+    let auto_bytes = || effectcraft_gpu::chain_callers().into_iter().find(|(k, _)| *k == "displayAutoCpu").unwrap().1.bytes;
+    let before = (admissions(), auto_bytes());
+    job.cancel.store(true, Ordering::Relaxed);
+    assert!(worker.render_guarded(&job).is_none());
+    assert_eq!((admissions(), auto_bytes()), before, "a superseded frame must not start a GPU chain");
+    job.cancel.store(false, Ordering::Relaxed);
+    assert!(!worker.render_job(&job, true, &ReadLog::new()).unwrap().is_gpu());
+    assert!(auto_bytes() > before.1, "Auto CPU warm-up must attribute its GPU layer readback");
+    job.src.layer_cache.clear();
     pick.declined(key); // Select CPU compositing while retaining GPU-capable layer effects.
     let before = admissions();
-    assert!(!worker.render_job(&job, true, &ReadLog::new()).is_gpu());
+    assert!(!worker.render_job(&job, true, &ReadLog::new()).unwrap().is_gpu());
     assert!(admissions() > before, "Auto CPU effects bypassed GPU admission");
 
     let before = admissions();
-    assert!(!worker.render_job(&job, false, &ReadLog::new()).is_gpu());
+    assert!(!worker.render_job(&job, false, &ReadLog::new()).unwrap().is_gpu());
     assert_eq!(admissions(), before, "CPU retry must not hold a GPU slot");
     assert_eq!(*GPU_RENDER_SLOTS.busy.lock().unwrap(), 0);
 
@@ -3731,7 +3740,7 @@ fn gpu_worker_routes_admit_display_readback_and_auto_effects() {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let cpu = std::thread::scope(|scope| {
-        scope.spawn(|| pool.install(|| tx.send(!worker.render_job(&job, true, &ReadLog::new()).is_gpu()).unwrap()));
+        scope.spawn(|| pool.install(|| tx.send(!worker.render_job(&job, true, &ReadLog::new()).unwrap().is_gpu()).unwrap()));
         let result = rx.recv_timeout(std::time::Duration::from_secs(2));
         drop((first, second));
         result
@@ -3781,7 +3790,7 @@ fn gpu_worker_routes_admit_display_readback_and_auto_effects() {
     // A retirement found inside the scope releases the permit before the fresh CPU retry.
     gpu.context().device_failure_notifier()("synthetic worker retirement".into());
     let before = admissions();
-    assert!(!worker.render_job(&job, true, &ReadLog::new()).is_gpu());
+    assert!(!worker.render_job(&job, true, &ReadLog::new()).unwrap().is_gpu());
     assert_eq!(admissions(), before + 1, "failed GPU attempt must retry without a second admission");
     assert_eq!(*GPU_RENDER_SLOTS.busy.lock().unwrap(), 0);
     gpu.frame_end();

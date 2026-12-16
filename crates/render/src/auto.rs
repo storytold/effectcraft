@@ -66,6 +66,9 @@ pub struct AutoPick {
 #[derive(Default)]
 struct Entry {
     stats: AutoStats,
+    /// A CPU display attempt pulled at least one full-size effect result
+    /// from the device, even if a later seek superseded it before timing.
+    display_transfer: bool,
     measuring: [Option<web_time::Instant>; 2],
     // Lowered by `record`, `declined` and `abandoned`: every frame asked for ends in one (an
     // [`AutoTicket`] makes sure of it).
@@ -129,17 +132,40 @@ impl AutoPick {
         gpu
     }
 
+    /// A real synchronous readback during CPU preview. This is a scheduling
+    /// hint only. A cancelled frame still contributes no timing sample.
+    pub fn note_display_transfer(&self, key: AutoKey) {
+        if key.display
+            && let Ok(mut m) = self.stats.lock()
+            && let Some(e) = m.get_mut(&key)
+        {
+            e.display_transfer = true;
+        }
+    }
+
     fn pick(e: &mut Entry) -> bool {
         let s = e.stats;
         // Warm up both sides, alternating, CPU first: the first frames asked for are the
         // ones on screen, and the CPU is the side that is never slow to start (no pipelines
         // to build; an integrated GPU took 2 s for the frame at the playhead).
         let gpu_warm = s.declined || s.gpu_frames >= Self::WARMUP;
-        if !gpu_warm && s.gpu_frames < s.cpu_frames {
+        // A superseded CPU frame with a full-canvas download is expensive
+        // even though it has no usable timing. Give the GPU one probe at a
+        // time rather than restarting CPU calibration on every seek.
+        let transferred = e.display_transfer && !s.declined;
+        if !gpu_warm && (s.gpu_frames < s.cpu_frames || (transferred && s.gpu_ms.is_none())) {
             return e.measure(true);
         }
-        // (CPU frames already render side by side, on lanes of their own.)
-        if s.cpu_frames < Self::WARMUP {
+        // Once the display path has a valid sample, avoid overlapping CPU
+        // calibration downloads unless the CPU has shown a benefit.
+        if transferred && s.cpu_frames < Self::WARMUP && e.running[0] > 0 && s.gpu_ms.is_some_and(|g| s.cpu_ms.is_none_or(|c| g < c)) {
+            return gpu_warm || e.measure(true);
+        }
+        // Both sides must have completed a warm-up and a measured frame.
+        // With a clear GPU win, skip the last transfer-heavy CPU sample.
+        // The regular periodic re-probe below can still reverse the choice.
+        let clear_win = transferred && matches!((s.cpu_ms, s.gpu_ms), (Some(c), Some(g)) if g * 2.0 < c);
+        if s.cpu_frames < Self::WARMUP && !clear_win {
             return false;
         }
         let gpu_faster = match (s.gpu_ms, s.cpu_ms) {

@@ -111,6 +111,47 @@ pub(crate) static CPU_CANVAS: Count = Count::new();
 pub(crate) static CPU_STEP: Count = Count::new();
 pub(crate) static EFFECT_CHAIN: Count = Count::new();
 
+/// Caller requesting CPU pixels for a GPU effect chain. Carried by each
+/// accelerator handle, so overlapping renders never share a mutable tag.
+#[derive(Clone, Copy, Default)]
+pub enum ChainCaller {
+    /// Auto selected CPU composition for a display frame.
+    DisplayAutoCpu,
+    /// The display compositor declined this frame, then the CPU handled it.
+    DisplayFallback,
+    /// CPU preparation inside a GPU display render.
+    DisplayGpu,
+    #[default]
+    Other,
+}
+
+static AUTO_CPU: Count = Count::new();
+static FALLBACK: Count = Count::new();
+static DISPLAY_GPU: Count = Count::new();
+static OTHER_CHAIN: Count = Count::new();
+
+impl ChainCaller {
+    pub(crate) fn record(self, bytes: usize) {
+        match self {
+            Self::DisplayAutoCpu => &AUTO_CPU,
+            Self::DisplayFallback => &FALLBACK,
+            Self::DisplayGpu => &DISPLAY_GPU,
+            Self::Other => &OTHER_CHAIN,
+        }
+        .add(bytes);
+    }
+}
+
+/// Partition of synchronous effect chain readbacks by caller.
+pub fn chain_callers() -> [(&'static str, ReadbackCount); 4] {
+    [
+        ("displayAutoCpu", AUTO_CPU.snapshot()),
+        ("displayFallback", FALLBACK.snapshot()),
+        ("displayGpu", DISPLAY_GPU.snapshot()),
+        ("other", OTHER_CHAIN.snapshot()),
+    ]
+}
+
 /// Selected synchronous RGBA32F transfers at renderer boundaries.
 pub fn readback_reasons() -> [(&'static str, ReadbackCount); 4] {
     [("compFrame", FRAME.snapshot()), ("cpuCanvas", CPU_CANVAS.snapshot()), ("cpuEffectStep", CPU_STEP.snapshot()), ("effectChain", EFFECT_CHAIN.snapshot())]

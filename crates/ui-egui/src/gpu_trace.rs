@@ -23,6 +23,7 @@ pub(crate) fn snapshot() -> (Value, Option<Value>) {
         "readbackByFormat": counts(effectcraft_gpu::readback_formats()),
         "readbackByReason": counts(effectcraft_gpu::readback_reasons()),
         "effectChainOutputs": counts(effectcraft_gpu::effect_readbacks()),
+        "effectChainByCaller": counts(effectcraft_gpu::chain_callers()),
         "uploadPaddingBytes": transfers.upload_padding_bytes,
         "readbackPaddingBytes": transfers.readback_padding_bytes,
         "mapWaitNs": transfers.map_wait_ns,
