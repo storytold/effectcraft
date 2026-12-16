@@ -872,7 +872,7 @@ fn purge_caches(s: &mut Session, p: &Value) -> Result<Value> {
     let mut disk_entries = 0;
     if disk && let Some(dc) = &s.disk_cache {
         disk_entries = dc.stats().entries;
-        dc.clear();
+        dc.clear().delete(|_, _| true);
     } else if disk && let Some(h) = &s.storage {
         // The browser's disk cache (Origin Private File System).
         disk_entries = h.clear("diskCache").ok().and_then(|r| r["entries"].as_u64()).unwrap_or(0) as usize;
