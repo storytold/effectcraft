@@ -19,9 +19,8 @@ use effectcraft_engine::geom::{Mat3, vec2 as gv2};
 use effectcraft_engine::keyframe::{Kerning, TextDoc};
 use effectcraft_engine::project::{Layer, LayerId, LayerSource};
 use effectcraft_engine::render::EvalCtx;
-use effectcraft_engine::render::text::{TextPlacement, text_placement};
+use effectcraft_engine::render::text::{TextPlacement, edited_text_placement};
 use effectcraft_engine::text::kurbo::Point;
-use effectcraft_engine::text::layout_doc;
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, vec2};
 use serde_json::json;
 
@@ -726,19 +725,19 @@ fn edited(app: &EffectcraftApp, ectx: &EvalCtx, lid: LayerId) -> Option<Edited> 
         return None;
     }
     let doc = layer_doc(&app.session, lid)?;
-    let lay = layout_doc(&doc);
     let m = super::viewer::l2c(ectx, &layer).0;
     let inv = m.inverse()?;
-    let placed = text_placement(ectx, &layer).filter(|p| p.layout.chars == lay.chars).unwrap_or_else(|| TextPlacement::straight(&doc, lay));
+    let placed = edited_text_placement(ectx, &layer, &doc);
     Some(Edited { layer, doc, placed, m, inv })
 }
 
 /// Type-tool clicks prefer a selected text layer, as viewer dragging does (#230).
 /// Double-clicks retain topmost picking. Both use the same visibility/lock/time/solo filter.
-fn text_layer_at(app: &EffectcraftApp, ectx: &EvalCtx, map: &ViewerMap, s: Pos2, prefer_selected: bool) -> Option<Edited> {
+/// `missed` is a layer the caller already found away from `s`.
+fn text_layer_at(app: &EffectcraftApp, ectx: &EvalCtx, map: &ViewerMap, s: Pos2, prefer_selected: bool, missed: Option<LayerId>) -> Option<Edited> {
     let mut topmost = None;
     for e in super::viewer::selectable_layers(ectx.comp, ectx.time)
-        .filter(|l| matches!(l.source, LayerSource::Text))
+        .filter(|l| matches!(l.source, LayerSource::Text) && Some(l.id) != missed)
         .filter_map(|l| edited(app, ectx, l.id))
         .filter(|e| e.contains(map, s))
     {
@@ -756,8 +755,9 @@ fn text_layer_at(app: &EffectcraftApp, ectx: &EvalCtx, map: &ViewerMap, s: Pos2,
 /// click would place. The system I-beam where that caret stands as laid out; otherwise the app
 /// draws one turned with the text, as on a path.
 pub fn type_tool_cursor(app: &EffectcraftApp, ectx: &EvalCtx, map: &ViewerMap, ctx: &egui::Context, pos: Pos2) -> egui::CursorIcon {
-    let edited_here = app.session.state.text_edit.as_ref().and_then(|s| edited(app, ectx, s.layer)).filter(|e| e.contains(map, pos));
-    let Some(e) = edited_here.or_else(|| text_layer_at(app, ectx, map, pos, true)) else { return egui::CursorIcon::Text };
+    let editing = app.session.state.text_edit.as_ref().map(|s| s.layer);
+    let edited_here = editing.and_then(|l| edited(app, ectx, l)).filter(|e| e.contains(map, pos));
+    let Some(e) = edited_here.or_else(|| text_layer_at(app, ectx, map, pos, true, editing)) else { return egui::CursorIcon::Text };
     let ci = e.hit(map, pos);
     let on_screen = |(t, b): (Point, Point)| e.to_screen(map, (b.x, b.y)) - e.to_screen(map, (t.x, t.y));
     let (drawn, laid) = (on_screen(e.placed.caret(ci)), on_screen(e.placed.layout.caret(ci)));
@@ -831,7 +831,7 @@ fn press_on_edited(app: &mut EffectcraftApp, ui: &egui::Ui, map: &ViewerMap, e: 
 /// A press with the Type tool that missed the edited text: edit the text layer under it, or
 /// start creating a new one.
 fn press_type_tool(app: &mut EffectcraftApp, ectx: &EvalCtx, map: &ViewerMap, pos: Pos2, tool: Tool) -> Drag {
-    if let Some(e) = text_layer_at(app, ectx, map, pos, true) {
+    if let Some(e) = text_layer_at(app, ectx, map, pos, true, None) {
         let ci = e.hit(map, pos);
         exec(app, "text.edit", json!({"layer": e.layer.id.0, "caret": ci}));
         Drag::Select { layer: e.layer.id }
@@ -1041,7 +1041,7 @@ pub fn hook(
                 owns = true;
             }
             _ if !matches!(tool, Tool::Hand | Tool::Zoom) && !tool.is_pen() && !type_tool => {
-                if let Some(e) = text_layer_at(app, ectx, map, p, false) {
+                if let Some(e) = text_layer_at(app, ectx, map, p, false, None) {
                     exec(app, "text.edit", json!({"layer": e.layer.id.0}));
                     ui.memory_mut(|m| m.request_focus(focus_id()));
                     owns = true;
@@ -1463,7 +1463,8 @@ fn draw(app: &mut EffectcraftApp, ui: &mut egui::Ui, painter: &egui::Painter, ma
     let r = e.placed.bounds();
     let quad = [(r[0], r[1]), (r[2], r[1]), (r[2], r[3]), (r[0], r[3])].map(|p| e.to_screen(map, p));
     let rect = Rect::from_points(&quad);
-    app.auto.add("viewer.textEdit", rect, &format!("Editing {}", e.layer.name));
+    let pointing = Rect::from_points(&e.placed.pointing_quad().map(to_s));
+    app.auto.add("viewer.textEdit", pointing, &format!("Editing {}", e.layer.name));
     let cursor_rect = Rect::from_two_pos(sa, sb).expand2(vec2(1.0, 0.0));
     // The viewport IME publisher uses this actual
     // caret geometry and the edited layer's committed `TextDoc` (never the bidi or pre-edit

@@ -629,6 +629,31 @@ fn type_tool_pointer_turns_with_text_on_a_path_only() {
     assert_eq!(hover(&mut h, comp.min + egui::vec2(180.0, 180.0) * (comp.width() / 640.0)), egui::CursorIcon::Text, "straight text");
 }
 
+#[test]
+fn the_published_edit_region_of_text_round_a_loop_is_centred_on_the_text() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let lid =
+        s.execute("layer.newText", json!({"text": "ABCDEFGHIJKL", "size": 30, "position": [0, 0], "justify": "left"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.set", json!({"layer": lid, "path": "transform/anchor", "value": [0, 0]})).unwrap();
+    let ring: Vec<[f64; 2]> =
+        (0..72).map(|i| f64::from(i) * std::f64::consts::TAU / 72.0).map(|a| [320.0 + 130.0 * a.cos(), 180.0 + 130.0 * a.sin()]).collect();
+    s.execute("mask.new", json!({"layer": lid, "vertices": ring, "closed": true})).unwrap();
+    s.execute("prop.set", json!({"layer": lid, "path": "text/pathOptions/path", "value": 1})).unwrap();
+    s.execute("prop.set", json!({"layer": lid, "path": "text/pathOptions/forceAlignment", "value": true})).unwrap();
+    s.execute("text.edit", json!({"layer": lid, "caret": 0})).unwrap();
+    let mut h = harness(EffectcraftApp::new(s));
+    h.state_mut().ui.tool = effectcraft_ui_egui::state::Tool::Type;
+    h.run_steps(3);
+    let centre = rect(&h, "viewer.textEdit").center();
+    let comp = rect(&h, "viewer.comp");
+    let ring_centre = comp.min + egui::vec2(320.0, 180.0) * (comp.width() / 640.0);
+    assert!(centre.distance(ring_centre) > 60.0 * comp.width() / 640.0, "the centre sits on the ring of text, not inside it: {centre:?}");
+    click(&mut h, centre, Modifiers::NONE);
+    assert_eq!(layer_ids(&h).len(), 1, "no new layer");
+    assert_eq!(edited(&h).0, lid, "the click lands on the edited text");
+}
+
 /// Opens a fresh Type-tool edit holding `text` and returns the harness with the new layer id,
 /// so the Deselect All and Duplicate tests start from the same state.
 fn type_tool_edit(a: EffectcraftApp, text: &str) -> (Harness<'static, EffectcraftApp>, u64) {

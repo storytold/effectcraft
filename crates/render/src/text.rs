@@ -681,17 +681,30 @@ fn text_path(ctx: &EvalCtx, layer: &Layer, text: &PropGroup) -> Option<(PathMeas
     Some((pm, perpendicular, ctx.b(layer, po, "forceAlignment"), ctx.f(layer, po, "firstMargin", 0.0), ctx.f(layer, po, "lastMargin", 0.0)))
 }
 
-/// Where the layer's characters are drawn: its unanimated layout, and for every character the map
-/// from that layout (layer space) to where animators and Path Options put it.
-pub fn text_placement(ctx: &EvalCtx, layer: &Layer) -> Option<TextPlacement> {
+/// Where the characters of `doc`, the text being edited on the layer, are drawn. When the layer
+/// draws that text, its placement; when it draws other text (an expression rewrites it), `doc`
+/// laid out where it stands, as character positions in one text say nothing about the other.
+pub fn edited_text_placement(ctx: &EvalCtx, layer: &Layer, doc: &TextDoc) -> TextPlacement {
+    drawn_placement(ctx, layer)
+        .filter(|(drawn, _)| drawn.text == doc.text)
+        .map(|(_, placement)| placement)
+        .unwrap_or_else(|| TextPlacement::straight(doc, layout_doc(doc)))
+}
+
+/// The text the layer draws, and where its characters are drawn: its unanimated layout, and for
+/// every character the map from that layout (layer space) to where animators and Path Options put it.
+fn drawn_placement(ctx: &EvalCtx, layer: &Layer) -> Option<(TextDoc, TextPlacement)> {
     let text = layer.props.sub("text")?;
     let animated = text.sub("animators").is_some_and(|a| a.groups().next().is_some());
     let on_path = text.sub("pathOptions").is_some_and(|po| ctx.e(layer, po, "path") != 0);
     if !animated && !on_path {
         let doc = source_text(ctx, layer)?;
-        return Some(TextPlacement::straight(&doc, layout_doc(&doc)));
+        let placement = TextPlacement::straight(&doc, layout_doc(&doc));
+        return Some((doc, placement));
     }
-    geom_and_placement(ctx, layer, Outlines::Skip).map(|(geom, placed)| TextPlacement::new(&geom.doc, placed))
+    let (geom, placed) = geom_and_placement(ctx, layer, Outlines::Skip)?;
+    let placement = TextPlacement::new(&geom.doc, placed);
+    Some((geom.doc, placement))
 }
 
 /// A paragraph's alignment: 0 left, 1 centre, 2 right (a justified paragraph by its last line).

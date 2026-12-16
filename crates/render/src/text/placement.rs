@@ -157,6 +157,19 @@ impl TextPlacement {
         [r[0] - POINT_TEXT_PAD, r[1] - POINT_TEXT_PAD, r[2] + POINT_TEXT_PAD, r[3] + POINT_TEXT_PAD]
     }
 
+    /// A quad (layer space) whose centre is on the text, to point at it: [`Self::bounds`] for
+    /// straight text, else the drawn cell of the character nearest the middle of the text, as
+    /// text bent round a path can leave the middle of its bounds empty.
+    pub fn pointing_quad(&self) -> [Point; 4] {
+        let middle = self.layout.chars / 2;
+        let cell = if self.straight { None } else { self.placed_cells().min_by_key(|(ci, ..)| ci.abs_diff(middle)) };
+        if let Some((_, m, cell)) = cell {
+            return cell.map(|p| apply(&m, p));
+        }
+        let r = self.bounds();
+        [Point::new(r[0], r[1]), Point::new(r[2], r[1]), Point::new(r[2], r[3]), Point::new(r[0], r[3])]
+    }
+
     fn placed_cells(&self) -> impl Iterator<Item = (usize, Mat3, [Point; 4])> + '_ {
         self.cells.iter().enumerate().filter_map(|(ci, cell)| Some((ci, self.frame_or_neighbour(ci), (*cell)?)))
     }

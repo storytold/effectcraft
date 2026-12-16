@@ -7,6 +7,10 @@ use effectcraft_time::{FrameRate, Tick};
 
 use super::*;
 
+fn text_placement(ctx: &EvalCtx, layer: &Layer) -> Option<TextPlacement> {
+    drawn_placement(ctx, layer).map(|(_, placement)| placement)
+}
+
 fn setup(w: u32, h: u32) -> (Project, ItemId, Comp) {
     let mut p = Project::default();
     let comp = Comp::new(w, h, FrameRate::FPS_30, Tick::from_seconds_f64(4.0));
@@ -863,6 +867,18 @@ fn empty_text_on_a_path_puts_its_caret_on_the_path() {
     let baseline = top.lerp(bottom, f64::from(line.ascent / (line.ascent + line.descent)));
     assert!((baseline.distance(kurbo::Point::new(200.0, 200.0)) - 100.0).abs() < 1e-6, "{baseline:?}");
     assert!(placed.contains(baseline));
+}
+
+#[test]
+fn text_edited_while_the_layer_draws_other_text_is_laid_out_where_it_stands() {
+    let (p, cid) = on_a_circle("AB\rCD");
+    let c = ctx(&p, cid, 0.0);
+    let ly = &p.comp(cid).unwrap().layers[0];
+    assert!(!edited_text_placement(&c, ly, &doc("AB\rCD", 30.0)).is_straight(), "the drawn text runs along the path");
+    let typed = doc("AB CD", 30.0);
+    let edited = edited_text_placement(&c, ly, &typed);
+    assert!(edited.is_straight() && edited.layout.lines == 1, "the same number of characters with another line break is laid out as typed");
+    assert_eq!(edited.caret(4), layout_doc(&typed).caret(4));
 }
 
 #[test]
