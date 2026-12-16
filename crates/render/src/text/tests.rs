@@ -461,6 +461,58 @@ fn trailing_spaces_leave_forced_text_on_a_loop_where_it_was() {
     }
 }
 
+#[test]
+fn trailing_spaces_of_forced_text_on_a_loop_follow_the_tracked_last_character() {
+    let centre = vec2(200.0, 200.0);
+    let ring: Vec<[f64; 2]> = (0..14400)
+        .map(|k| {
+            let a = k as f64 * std::f64::consts::TAU / 14400.0;
+            [centre.x + 120.0 * a.sin(), centre.y - 120.0 * a.cos()]
+        })
+        .collect();
+    for (text, panel, spaces) in [("AA ", 400.0, None), ("AA   ", 400.0, None), ("AA   ", -100.0, None), ("AA   ", 0.0, None), ("AA   ", 400.0, Some(-150.0))] {
+        let (mut p, cid, comp) = setup(400, 400);
+        let mut d = TextDoc { tracking: panel, ..doc(text, 30.0) };
+        if let Some(t) = spaces {
+            d.apply_style(2..text.chars().count(), |s| s.tracking = t);
+        }
+        let mut l = text_layer(&mut p, &comp, d);
+        mask(&mut p, &mut l, &ring, true);
+        set(&mut l, "text/pathOptions/path", Value::Enum(1));
+        set(&mut l, "text/pathOptions/forceAlignment", Value::Bool(true));
+        p.comp_mut(cid).unwrap().layers.push(l);
+        let (_, placed) = text_geom_placed(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]).unwrap();
+        let baseline = placed.layout.glyphs[0].origin.y;
+        let step = panel * 30.0 / 1000.0;
+        let on_path: Vec<(f64, f64)> = placed
+            .frames
+            .iter()
+            .map(|f| {
+                let f = f.expect("every character has a frame");
+                let start = f.apply(vec2(0.0, baseline));
+                let along = f.apply(vec2(1.0, baseline)) - start;
+                let pivot = -((start - centre).dot(along)) / along.dot(along);
+                (along.y.atan2(along.x), pivot)
+            })
+            .collect();
+        let ratios: Vec<f64> = (1..on_path.len() - 1)
+            .map(|i| {
+                let turn = (on_path[i + 1].0 - on_path[i].0 + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+                let tail_tracking = if i == 1 { step } else { 0.0 };
+                turn / (on_path[i + 1].1 - on_path[i].1 + tail_tracking)
+            })
+            .collect();
+        let forward = on_path.windows(2).all(|w| w[1].1 > w[0].1);
+        assert!(forward, "{text:?}, tracking {panel}, spaces' tracking {spaces:?}: every character after the one before it: {on_path:?}");
+        let (lo, hi) = ratios.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), r| (lo.min(*r), hi.max(*r)));
+        let spread = (hi / lo).max(lo / hi);
+        assert!(
+            lo * hi > 0.0 && spread < 1.02,
+            "{text:?}, tracking {panel}, spaces' tracking {spaces:?}: every character, the spaces too, one tracked slot after the last: {ratios:?}"
+        );
+    }
+}
+
 fn alpha_bbox(img: &crate::Image) -> Option<[i64; 4]> {
     let mut b: Option<[i64; 4]> = None;
     for y in 0..img.height as i64 {
@@ -741,6 +793,21 @@ fn empty_text_on_a_path_puts_its_caret_on_the_path() {
     let baseline = top.lerp(bottom, f64::from(line.ascent / (line.ascent + line.descent)));
     assert!((baseline.distance(kurbo::Point::new(200.0, 200.0)) - 100.0).abs() < 1e-6, "{baseline:?}");
     assert!(placed.contains(baseline));
+}
+
+#[test]
+fn carets_among_spaces_on_a_path_stay_on_the_path() {
+    for text in ["AA     ", "AA ", "     "] {
+        let (p, cid) = on_a_circle(text);
+        let placed = text_placement(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]).unwrap();
+        let line = &placed.layout.layout.lines[0];
+        for k in 0..=placed.layout.chars {
+            let (top, bottom) = placed.caret(k);
+            let baseline = top.lerp(bottom, f64::from(line.ascent / (line.ascent + line.descent)));
+            let off = baseline.distance(kurbo::Point::new(200.0, 200.0)) - 100.0;
+            assert!(off.abs() < 1.5, "{text:?}: caret {k} is {off} off the circle");
+        }
+    }
 }
 
 proptest::proptest! {
