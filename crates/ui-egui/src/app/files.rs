@@ -12,6 +12,9 @@ impl EffectcraftApp {
 
     /// Imports can succeed as commands while individual files fail before a job starts.
     pub(crate) fn report_import_errors(&mut self, command: &str, result: &serde_json::Value) {
+        if matches!(command, "file.import" | "file.importMultiple" | "mediaBrowser.import") {
+            crate::panels::project::show_held(self, result);
+        }
         if !matches!(command, "file.import" | "file.importMultiple") {
             return;
         }

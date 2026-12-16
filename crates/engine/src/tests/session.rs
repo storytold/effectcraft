@@ -180,6 +180,61 @@ fn background_imports_report_progress_and_select_what_arrived() {
     assert_eq!(r["items"].as_array().map(Vec::len), Some(1));
 }
 
+/// With `skipImported` a file the project already holds is not imported again: the result names the
+/// item that holds it and that item's folder, at once even when the rest imports in a background job, and the other files
+/// import as usual. Without it the same file imports again.
+#[test]
+fn skip_imported_leaves_out_a_file_the_project_already_holds() {
+    use effectcraft_project::{Footage, FootageKind, ItemId};
+    struct Probe;
+    impl crate::Importer for Probe {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            Ok(Footage { path: path.into(), kind: FootageKind::Still, width: 64, height: 32, has_video: true, ..Default::default() })
+        }
+    }
+    let mut s = Session { importer: Some(std::sync::Arc::new(Probe)), ..Default::default() };
+    let first = s.execute("file.import", json!({"paths": ["/drop/a.png"]})).unwrap();
+    let held = first["items"][0].as_u64().expect("the first import makes an item");
+    let folder = s.project.item(ItemId(held)).and_then(|item| item.parent).map(|f| f.0);
+    let count = |s: &Session| s.project.items.len();
+    let n = count(&s);
+
+    let r = s.execute("file.import", json!({"paths": ["/drop/a.png", "/drop/b.png"], "skipImported": true})).unwrap();
+    assert_eq!(r["items"].as_array().map(Vec::len), Some(1), "only the new file imports: {r}");
+    assert_eq!(count(&s), n + 1);
+    let already = r["alreadyImported"].as_array().unwrap_or_else(|| panic!("the held file is named: {r}"));
+    assert_eq!(already.len(), 1, "{r}");
+    assert_eq!(already[0]["item"].as_u64(), Some(held), "{r}");
+    assert_eq!(already[0]["folder"].as_u64(), folder, "{r}");
+
+    // in the background: the held file is named at once, the new one arrives with the job
+    let r = s.execute("file.import", json!({"paths": ["/drop/a.png", "/drop/c.png"], "background": true, "skipImported": true})).unwrap();
+    assert_eq!(r["alreadyImported"].as_array().map(Vec::len), Some(1), "{r}");
+    s.execute("jobs.wait", json!({})).unwrap();
+    assert_eq!(count(&s), n + 2, "only the new file arrived");
+
+    // every file held already: nothing to read, nothing imports, and that is no error
+    let r = s.execute("file.import", json!({"paths": ["/drop/a.png"], "background": true, "skipImported": true})).unwrap();
+    assert_eq!(r["alreadyImported"].as_array().map(Vec::len), Some(1), "{r}");
+    s.execute("jobs.wait", json!({})).unwrap();
+    assert_eq!(count(&s), n + 2);
+
+    // dropped on the Timeline, a held file still becomes a layer, of the item that holds it
+    s.execute("comp.new", json!({"name": "Main", "width": 320, "height": 180, "frameRate": 30, "duration": 4})).unwrap();
+    let n = count(&s);
+    s.execute("file.import", json!({"paths": ["/drop/a.png"], "addToComp": true, "skipImported": true})).unwrap();
+    assert_eq!(count(&s), n, "no second copy");
+    let comp = s.active_comp().unwrap();
+    assert!(
+        comp.layers.iter().any(|l| matches!(l.source, effectcraft_project::LayerSource::Footage { item } if item.0 == held)),
+        "the held item became a layer"
+    );
+
+    // asked without it, a second copy as before
+    s.execute("file.import", json!({"paths": ["/drop/a.png"]})).unwrap();
+    assert_eq!(count(&s), n + 1);
+}
+
 /// #2573: New Composition From Footage (`file.import {newComp}`) makes one composition of what
 /// the import made, first file on top, at once or when the background job lands; an import that
 /// made nothing makes no comp.

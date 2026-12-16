@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use effectcraft_engine::color::Label;
 use effectcraft_engine::project::{Item, ItemId, ItemKind};
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::icons::{self, Icon};
 use crate::panels::DragPayload;
@@ -447,9 +447,17 @@ pub(crate) fn visible_rows(app: &EffectcraftApp) -> Vec<(ItemId, usize)> {
 /// them, and show and focus the Project panel. Used by Reveal Layer Source in Project and
 /// Reveal Composition in Project, so the item is visible even in a large, filtered project.
 pub(crate) fn reveal(app: &mut EffectcraftApp, ctx: &egui::Context, items: &[ItemId]) {
+    if bring_into_view(app, items) {
+        // Force the panel's selection scroll on its next draw, even when the item was already selected.
+        ctx.data_mut(|d| d.remove_temp::<Option<u64>>(selection_seen_id()));
+    }
+}
+
+/// [`reveal`]'s work, but the scroll: whether any of `items` is in the project.
+fn bring_into_view(app: &mut EffectcraftApp, items: &[ItemId]) -> bool {
     let items: Vec<ItemId> = items.iter().copied().filter(|item| app.session.project.item(*item).is_some()).collect();
     if items.is_empty() {
-        return;
+        return false;
     }
     for item in &items {
         let mut parent = app.session.project.item(*item).and_then(|item| item.parent);
@@ -466,9 +474,65 @@ pub(crate) fn reveal(app: &mut EffectcraftApp, ctx: &egui::Context, items: &[Ite
     app.ui.project_search.clear();
     app.ui.project_status = crate::state::ProjectStatus::All;
     app.session.state.project_selection = items;
-    // Force the panel's selection scroll on its next draw, even when the item was already selected.
-    ctx.data_mut(|d| d.remove_temp::<Option<u64>>(selection_seen_id()));
     app.show_panel(crate::dock::PanelKind::Project);
+    true
+}
+
+/// After an import with `skipImported` (`result`, the import's): the files the project held already were not imported
+/// again. The Project panel opens the folders holding them, selects them and scrolls to them, Back
+/// putting its folders, selection and scroll back, and the status line names them.
+pub(crate) fn show_held(app: &mut EffectcraftApp, result: &Value) {
+    let Some(held) = result.get("alreadyImported").and_then(Value::as_array).filter(|held| !held.is_empty()) else { return };
+    let items: Vec<ItemId> = held.iter().filter_map(|h| h.get("item").and_then(Value::as_u64)).map(ItemId).collect();
+    let back = crate::state::ProjectBack {
+        open_folders: app.ui.project_open_folders.clone(),
+        selection: app.session.state.project_selection.iter().map(|i| i.0).collect(),
+        scroll: app.ui.project_scroll,
+        search: app.ui.project_search.clone(),
+        status: app.ui.project_status,
+    };
+    if !bring_into_view(app, &items) {
+        return;
+    }
+    app.ui.project_back = Some(back);
+    app.ui.project_scroll_to_selection = true;
+    let names: Vec<String> = items.iter().filter_map(|i| app.session.project.item(*i).map(|it| it.name.clone())).collect();
+    app.ui.status = match names.as_slice() {
+        [name] => crate::i18n::tr_args("Already in the project: {}", &[name]),
+        _ => crate::i18n::tr_args("{} files already in the project: {}", &[&names.len().to_string(), &names.join(", ")]),
+    };
+}
+
+/// Back, at the start of the search row `sr`, while an import of files the project held already has shown them
+/// ([`show_held`]); returns the room left for the search field.
+fn back_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, sr: Rect) -> Rect {
+    if app.ui.project_back.is_none() {
+        return sr;
+    }
+    let t = app.tokens;
+    let r = Rect::from_min_size(sr.min, vec2(22.0, 22.0));
+    let tip = "Back";
+    let resp = widgets::icon_button(ui, r, Icon::ChevronLeft, false, &t, egui::Id::unique("project-back"))
+        .on_hover_text(crate::i18n::tr("Back to the folders open before the import"));
+    app.auto.add("project.back", r, tip);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::i18n::tr(tip)));
+    if resp.clicked() {
+        go_back(app, &ui.ctx().clone());
+    }
+    Rect::from_min_max(pos2((r.max.x + 4.0).min(sr.max.x), sr.min.y), sr.max)
+}
+
+/// Back: the Project panel's folders, selection, scroll, search and filter as they were before [`show_held`] changed them.
+fn go_back(app: &mut EffectcraftApp, ctx: &egui::Context) {
+    let Some(back) = app.ui.project_back.take() else { return };
+    app.ui.project_open_folders = back.open_folders;
+    app.session.state.project_selection = back.selection.into_iter().map(ItemId).filter(|i| app.session.project.item(*i).is_some()).collect();
+    app.ui.project_scroll = back.scroll;
+    app.ui.project_search = back.search;
+    app.ui.project_status = back.status;
+    // the selection put back is not a new one to scroll to: the scroll put back stays
+    let seen = app.session.state.project_selection.last().map(|i| i.0);
+    ctx.data_mut(|d| d.insert_temp(selection_seen_id(), seen));
 }
 
 /// The selected item's thumbnail and details (with the comps that use it), or a hint.
@@ -1173,7 +1237,7 @@ fn update_scroll(app: &mut EffectcraftApp, ui: &egui::Ui, ctx: &egui::Context, l
     // A selection made elsewhere (a command, an agent, the viewer) scrolls into view.
     let sel_key = selection_seen_id();
     let sel_now = app.session.state.project_selection.last().map(|i| i.0);
-    if ctx.data(|d| d.get_temp::<Option<u64>>(sel_key)) != Some(sel_now) {
+    if std::mem::take(&mut app.ui.project_scroll_to_selection) || ctx.data(|d| d.get_temp::<Option<u64>>(sel_key)) != Some(sel_now) {
         ctx.data_mut(|d| d.insert_temp(sel_key, sel_now));
         if let Some(row) = sel_now.and_then(|s| rows.iter().position(|(id, _)| id.0 == s)) {
             let top = row as f32 * ROW_H;
@@ -1305,6 +1369,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let filter_w = 88.0_f32.min(sr.width() * 0.45);
     let filter = Rect::from_min_max(pos2(sr.max.x - filter_w, sr.min.y), sr.max);
     let sr = Rect::from_min_max(sr.min, pos2((filter.min.x - 4.0).max(sr.min.x), sr.max.y));
+    let sr = back_button(app, ui, sr);
     let id = egui::Id::unique("project-status");
     let pop = id.with("popup");
     let status = app.ui.project_status;

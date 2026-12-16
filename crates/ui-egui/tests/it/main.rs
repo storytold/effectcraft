@@ -78,6 +78,7 @@ mod ui_presets_folder;
 mod ui_preview_align;
 mod ui_project_delete;
 mod ui_project_duplicate;
+mod ui_project_import_held;
 mod ui_project_keyboard;
 mod ui_project_new_folder;
 mod ui_project_rows;

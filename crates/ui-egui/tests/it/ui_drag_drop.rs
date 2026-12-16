@@ -421,17 +421,17 @@ fn dropped_files_show_import_progress_then_the_items_they_made() {
     assert!(h.state().auto.find(&format!("project.item.{last}")).is_some(), "and in view in the Project panel");
     assert_eq!(h.state().auto.find("toast").map(|e| e.label.as_str()), Some("Imported 3 items"));
 
-    // The same file again over the Project panel: imported again and selected.
+    // The same file again over the Project panel: no second copy; the item holding it is selected
+    // and the status line says so.
+    let first = st.project_selection[0];
     h.event(Event::PointerMoved(rect(&h, "panel.Project").center()));
     h.step();
     h.input_mut().dropped_files.push(Arc::new(Dropped(file("a.png"))));
     h.run_steps(2);
-    step_until(&mut h, |h| items(h) == 4);
+    step_until(&mut h, |h| h.state().session.state.project_selection == [first]);
     h.run_steps(2);
-    let sel = &h.state().session.state.project_selection;
-    assert_eq!(sel.len(), 1);
-    assert_eq!(h.state().session.project.item(sel[0]).unwrap().name, "a.png");
-    assert_eq!(h.state().auto.find("toast").map(|e| e.label.as_str()), Some("Imported 1 item"));
+    assert_eq!(items(&h), 3, "no second copy");
+    assert!(h.state().ui.status.contains("a.png"), "the status line names it: {}", h.state().ui.status);
 }
 
 #[test]
