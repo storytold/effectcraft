@@ -130,9 +130,9 @@ pub(crate) fn record(e: &mut Enc, yp: &YuvPipe, img: &GpuImage, bg: [f32; 3]) ->
         ],
     });
     {
-        let enc = e.record(&[img]);
+        let (enc, timestamp_writes) = e.compute(&[img]);
         {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("yuv420"), timestamp_writes: None });
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("yuv420"), timestamp_writes });
             pass.set_pipeline(&yp.pipe);
             pass.set_bind_group(0, &group, &[]);
             pass.dispatch_workgroups((w / 8).div_ceil(8), (h / 2).div_ceil(8), 1);
@@ -147,7 +147,11 @@ pub(crate) fn record(e: &mut Enc, yp: &YuvPipe, img: &GpuImage, bg: [f32; 3]) ->
 pub(crate) fn convert(e: &mut Enc, yp: &YuvPipe, img: &GpuImage, bg: [f32; 3]) -> Option<Vec<u8>> {
     let stg = record(e, yp, img, bg)?;
     let n = planes_len(img.width, img.height) as usize;
-    e.g.read_buffer_after(&stg, e.last_submission(), n, n, 1).map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 readback: {err}")).ok()
+    let planes =
+        e.g.read_buffer_after(&stg, e.last_submission(), n, n, 1).map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 readback: {err}")).ok()?;
+    e.g.count_image_readback(planes.len());
+    crate::readback_stats::YUV420.add(planes.len());
+    Some(planes)
 }
 
 #[cfg(test)]
@@ -215,7 +219,15 @@ pub(crate) mod tests {
         for (w, h, bg) in [(264u32, 150u32, [0.05, 0.1, 0.2]), (8, 2, [1.0, 1.0, 1.0]), (1928, 6, [0.0, 0.0, 0.0])] {
             let img = noise(w, h, w ^ (h << 16));
             let src = g.ctx.upload_image(&img).expect("upload");
+            let yuv = || crate::readback_formats().into_iter().find_map(|(name, n)| (name == "yuv420").then_some(n)).unwrap();
+            let initial = yuv();
+            let before = g.ctx.transfer_stats();
             let got = super::convert(&mut crate::context::Enc::new(&g.ctx), &yp, &src, bg).expect("readback");
+            let after = g.ctx.transfer_stats();
+            assert_eq!(after.readbacks - before.readbacks, 1, "one packed image");
+            assert_eq!(yuv().count - initial.count, after.readbacks - before.readbacks);
+            assert_eq!(yuv().bytes - initial.bytes, got.len() as u64);
+            assert_eq!(after.readback_bytes - before.readback_bytes, got.len() as u64, "only the YUV planes");
             assert_parity(g, &got, &cpu(&img, bg), 0.00005, &format!("noise {w}x{h}"));
         }
     }
@@ -258,7 +270,9 @@ pub(crate) mod tests {
         let Some(g) = crate::tests::gpu() else { return };
         let yp = super::YuvPipe::new(&g.ctx.device).expect("yuv420 pipe");
         let src = g.ctx.upload_image(&noise(12, 4, 3)).expect("upload");
+        let before = g.ctx.transfer_stats();
         assert!(super::convert(&mut crate::context::Enc::new(&g.ctx), &yp, &src, [0.0; 3]).is_none());
+        assert_eq!(g.ctx.transfer_stats(), before, "declining a size transfers no planes");
     }
 }
 

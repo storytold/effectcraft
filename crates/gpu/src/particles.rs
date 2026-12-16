@@ -252,15 +252,17 @@ pub(crate) fn simulate(g: &GpuContext, req: &SimRequest) -> Option<Vec<SimPartic
         mapped_at_creation: false,
     });
     let mut enc = d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("particles") });
+    let mut timing = crate::timing::Batch::new(g.timing.as_ref());
     {
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("particles"), timestamp_writes: None });
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("particles"), timestamp_writes: timing.writes() });
         pass.set_pipeline(&p.pipe);
         pass.set_bind_group(1, &bg, &[]);
         pass.dispatch_workgroups(n.div_ceil(64), 1, 1);
     }
     enc.copy_buffer_to_buffer(&next, 0, &read, 0, size);
     // The pass and the readback copy: two steps, as `Enc::steps` counts them.
-    g.submit_counted(enc, 2);
+    let extra = timing.resolve(&mut enc);
+    g.submit_counted(enc, 2 + extra);
     #[cfg(test)]
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let (Some(d), Some(k)) = (&deferred, key) {

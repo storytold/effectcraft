@@ -15,22 +15,32 @@ impl EffectcraftApp {
             expr: self.session.expr.clone(),
             layer_cache: self.session.layer_cache.clone(),
             gpu: self.gpu.clone(),
-            gpu_display: self.gpu_display(),
+            gpu_display: self.gpu_display_blocker().is_none(),
             disk: self.session.disk_cache.clone(),
         }
     }
 
-    /// Keep GPU-composited viewer frames on the GPU (drawn from their texture). The browser can't
-    /// read frames back (its thread can't wait for the GPU), so there the viewer shows GPU frames
-    /// directly whenever it draws them plainly (RGB, no exposure, no region of interest); the
-    /// desktop reads them back (see [`frames::RenderSource::gpu_display`]).
-    fn gpu_display(&self) -> bool {
-        let v = &self.session.state.viewer;
-        cfg!(target_arch = "wasm32")
-            && v.channel == effectcraft_engine::viewer::Channel::Rgb
-            && v.exposure == 0.0
-            && self.session.state.region_of_interest.is_none()
-            && self.ui.viewer.extended.is_none()
+    /// On desktop the shared texture route is opt-in. The worker keeps
+    /// a packed copy for the disk writer. HDR needs its half-float frame.
+    pub(crate) fn gpu_display_blocker(&self) -> Option<&'static str> {
+        if self.session.state.region_of_interest.is_some() || self.ui.viewer.extended.is_some() {
+            return Some("region");
+        }
+        if cfg!(target_arch = "wasm32") {
+            let v = &self.session.state.viewer;
+            return (v.channel != effectcraft_engine::viewer::Channel::Rgb || v.exposure != 0.0).then_some("webDisplayPass");
+        }
+        static PREVIEW: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("EFFECTCRAFT_GPU_PREVIEW").as_deref() == Ok("1"));
+        if !*PREVIEW {
+            return Some("disabled");
+        }
+        if self.wgpu.is_none() {
+            return Some("noSharedDevice");
+        }
+        if crate::frames::f16_frames(&self.session.project.settings) {
+            return Some("floatFrame");
+        }
+        None
     }
 
     /// The UI draws its panels and handles input such as dropped files. Until the fonts are
@@ -314,7 +324,7 @@ impl EffectcraftApp {
 
     /// The viewer shows a frame composited on the GPU (drawn from its wgpu texture).
     pub fn viewer_on_gpu(&self) -> bool {
-        matches!((&self.viewer_shown, &self.viewer_native), (Some(s), Some(n)) if s.1 == n.1)
+        matches!((&self.viewer_shown, &self.viewer_native), (Some(s), Some(n)) if s.0 == Some(n.0) && s.1 == n.1)
     }
 
     /// The GPU compositor's adapter, when the viewer has one.

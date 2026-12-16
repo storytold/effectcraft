@@ -6,6 +6,103 @@ use egui::{Align2, Color32, Rect, pos2, vec2};
 use crate::theme::Tokens;
 use crate::{EffectcraftApp, a11y, widgets};
 
+/// Keep a single hover request in flight. A moving pointer replaces an
+/// obsolete request on the next repaint. The cache holds no texture alive.
+#[cfg(not(target_arch = "wasm32"))]
+mod hover {
+    use super::{Color32, EffectcraftApp};
+    use effectcraft_gpu::{DisplayFrame, Gpu};
+    use std::sync::{Arc, Mutex, Weak, mpsc};
+
+    struct Request {
+        gpu: Gpu,
+        frame: Arc<DisplayFrame>,
+        index: usize,
+        ctx: egui::Context,
+    }
+
+    struct Sample {
+        frame: Weak<DisplayFrame>,
+        index: usize,
+        pixel: Option<Color32>,
+    }
+
+    #[derive(Default)]
+    struct Slot {
+        sender: Option<mpsc::SyncSender<Request>>,
+        busy: bool,
+        last: Option<Sample>,
+    }
+
+    fn worker(slot: Weak<Mutex<Slot>>) -> Option<mpsc::SyncSender<Request>> {
+        let (send, receive) = mpsc::sync_channel::<Request>(1);
+        std::thread::Builder::new()
+            .name("viewer-pixel".into())
+            .spawn(move || {
+                loop {
+                    let Request { gpu, frame, index, ctx } = match receive.recv_timeout(std::time::Duration::from_secs(5)) {
+                        Ok(job) => job,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let Some(slot) = slot.upgrade() else { break };
+                            let mut state = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            // The UI can have queued a job between timeout and lock.
+                            if state.busy {
+                                continue;
+                            }
+                            state.sender = None;
+                            break;
+                        }
+                    };
+                    let w = frame.width as usize;
+                    // A device failure must not strand the slot in its busy state.
+                    let pixel =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu.read_display_pixel(&frame, (index % w) as u32, (index / w) as u32)))
+                            .ok()
+                            .flatten()
+                            .map(|[r, g, b, a]| Color32::from_rgba_premultiplied(r, g, b, a));
+                    let Some(slot) = slot.upgrade() else { break };
+                    let mut state = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.busy = false;
+                    state.last = Some(Sample { frame: Arc::downgrade(&frame), index, pixel });
+                    drop(state);
+                    ctx.request_repaint();
+                }
+            })
+            .map_err(|e| log::warn!("GPU hover probe unavailable: {e}"))
+            .ok()?;
+        Some(send)
+    }
+
+    pub(super) fn pixel(app: &EffectcraftApp, ctx: &egui::Context, region: [f64; 4], point: [f64; 2]) -> Option<Color32> {
+        let (id, key, frame) = app.viewer_native.as_ref()?;
+        if app.viewer_shown != Some((Some(*id), *key)) || app.session.active_comp_id().map(|id| id.0) != Some(key.comp) {
+            return None;
+        }
+        let index = super::super::fx_widgets::frame_pixel_index([frame.width as usize, frame.height as usize], region, point)?;
+        let slot = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<Slot>>>(egui::Id::unique("info-gpu-hover")).clone());
+        let mut state = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(sample) = &state.last
+            && sample.index == index
+            && sample.frame.ptr_eq(&Arc::downgrade(frame))
+        {
+            return sample.pixel;
+        }
+        if !state.busy {
+            if state.sender.is_none() {
+                state.sender = worker(Arc::downgrade(&slot));
+            }
+            let job = Request { gpu: app.gpu.clone()?, frame: frame.clone(), index, ctx: ctx.clone() };
+            if state.sender.as_ref()?.try_send(job).is_ok() {
+                state.busy = true;
+            } else {
+                state.sender = None;
+            }
+        }
+        None
+    }
+}
+
 /// The Info panel: the colour and alpha under the pointer (sampled from the shown viewer frame,
 /// read back for GPU frames) with its position and a swatch, then the selected layers, the current
 /// time, the duration/In/Out of a single selected layer, the achieved preview frame rate, the
@@ -33,13 +130,16 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
         _ => None,
     };
+    #[cfg(target_arch = "wasm32")]
     if app.pointer_comp.is_some() && floats.is_none() {
-        // GPU frames: read the shown frame back for sampling.
+        // The browser uses its existing asynchronous frame readback.
         app.viewer_pixels();
     }
     let (rgba, xy) = match (app.pointer_comp, &app.viewer_image) {
         _ if floats.is_some() => (None, floats.map(|(_, xy)| xy)),
         (Some([cx, cy]), Some(img)) => (super::fx_widgets::frame_pixel(img, region(), [cx as f64, cy as f64]), Some((cx, cy))),
+        #[cfg(not(target_arch = "wasm32"))]
+        (Some([cx, cy]), None) if app.viewer_on_gpu() => (hover::pixel(app, ui.ctx(), region(), [cx as f64, cy as f64]), Some((cx, cy))),
         _ => (None, None),
     };
     let row = |p: &egui::Painter, y: f32, k: &str, v: String, col: Color32| {
@@ -57,6 +157,10 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     };
     let (texts, swatch): ([String; 4], Option<[u8; 4]>) = match floats {
         Some((p, _)) => (p.unwrap_or([0.0; 4]).map(|v| format!("{v:.4}")), p.map(|p| p.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8))),
+        // An in-flight probe has no channel values yet. A transparent
+        // black pixel is a valid result and must remain distinguishable.
+        #[cfg(not(target_arch = "wasm32"))]
+        None if xy.is_some() && app.viewer_on_gpu() && rgba.is_none() => (Default::default(), None),
         None => {
             let px = rgba.map(unpre).unwrap_or([0, 0, 0, 0]);
             (px.map(|v| format!("{v}")), rgba.map(|_| px))

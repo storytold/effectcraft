@@ -9,6 +9,9 @@ default-run = "effectcraft"
 [lints]
 workspace = true
 
+[features]
+linked-preview = ["dep:craft-gpu-link", "dep:effectcraft-color", "dep:effectcraft-time", "dep:effectcraft-project", "dep:effectcraft-effects"]
+
 [dependencies]
 craft-nightly = { workspace = true }
 effectcraft-engine = { workspace = true }
@@ -71,6 +74,11 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 fmv-macos-events = "=0.1.0"
 
 [target.'cfg(windows)'.dependencies]
+craft-gpu-link = { workspace = true, optional = true }
+effectcraft-color = { workspace = true, optional = true }
+effectcraft-time = { workspace = true, optional = true }
+effectcraft-project = { workspace = true, optional = true }
+effectcraft-effects = { workspace = true, optional = true }
 craft-update = { workspace = true }
 # SetCurrentProcessExplicitAppUserModelID: the Nightly window's own taskbar identity.
 winsafe = { version = "=0.0.29", default-features = false, features = ["user", "shell"] }

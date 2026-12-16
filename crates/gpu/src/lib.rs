@@ -55,6 +55,7 @@
 
 mod adv3d;
 mod bokeh;
+mod buffer_effects;
 mod classic3d;
 mod command_budget;
 mod context;
@@ -82,23 +83,30 @@ mod fx_transition;
 mod fx_vr;
 mod fx_warp;
 mod inpaint;
+mod linear_output;
 mod memcap;
 mod ops;
 mod particles;
 mod readback;
+mod readback_stats;
+mod static_fx;
+mod timing;
 mod upload;
 mod walk;
 mod yuv;
 
 use std::sync::Arc;
 
-pub use context::{GpuContext, GpuImage, TransferStats};
+pub use buffer_effects::{BufferEffect, BufferEffects};
+pub use context::{GpuContext, GpuImage, TransferStats, transfer_totals};
 pub use diagnostics::{ScopedError, ScopedErrorObserver};
 use effectcraft_effects::Buf;
 use effectcraft_project::ItemId;
 use effectcraft_raster::Image;
 use effectcraft_render::{Accelerator, FxStep, Renderer};
 use effectcraft_time::Tick;
+pub use readback_stats::{ReadbackCount, TransferCount, effect_readbacks, readback_formats, readback_reasons, upload_sources};
+pub use timing::{ComputeTiming, compute_timing};
 pub use wgpu;
 
 use crate::context::Enc;
@@ -130,6 +138,7 @@ impl std::error::Error for FrameError {}
 #[derive(Clone)]
 pub struct Gpu {
     scoped_observations: Arc<diagnostics::ScopedObservations>,
+    linear_output: Arc<std::sync::OnceLock<Result<linear_output::LinearOutput, String>>>,
     ctx: Arc<GpuContext>,
     /// Backend::Auto's per-comp CPU / GPU timings.
     auto: Arc<effectcraft_render::AutoPick>,
@@ -166,7 +175,13 @@ impl Gpu {
     }
 
     pub fn from_context(ctx: GpuContext) -> Gpu {
-        Gpu { ctx: Arc::new(ctx), auto: Default::default(), declined: Default::default(), scoped_observations: Default::default() }
+        Gpu {
+            ctx: Arc::new(ctx),
+            auto: Default::default(),
+            declined: Default::default(),
+            scoped_observations: Default::default(),
+            linear_output: Default::default(),
+        }
     }
 
     /// A device of its own without blocking, with deferred readbacks (a browser worker, see
@@ -245,6 +260,15 @@ impl Gpu {
         Enc::new(&self.ctx).read_texture(&f.texture, f.width, f.height, 4)
     }
 
+    /// Read one display-space RGBA sample, without copying the rest of the frame.
+    pub fn read_display_pixel(&self, f: &DisplayFrame, x: u32, y: u32) -> Option<[u8; 4]> {
+        if x >= f.width || y >= f.height || x >= f.texture.width() || y >= f.texture.height() {
+            return None;
+        }
+        self.ctx.check_health().ok()?;
+        Enc::new(&self.ctx).read_rect(&f.texture, x, y, 1, 1, 4)?.try_into().ok()
+    }
+
     /// [`Gpu::read_display`] without blocking (the browser's main thread): `done` gets the bytes
     /// once the GPU has them.
     pub fn read_display_async(&self, f: &DisplayFrame, done: impl FnOnce(Option<Vec<u8>>) + wgpu::WasmNotSend + 'static) {
@@ -267,7 +291,9 @@ impl Gpu {
         }
         let mut e = Enc::new(&self.ctx);
         let img = walk::render(&mut e, r, comp, t)?;
-        e.download(&img)
+        let out = e.download(&img)?;
+        readback_stats::FRAME.add(std::mem::size_of_val(out.data.as_slice()));
+        Some(out)
     }
 
     /// [`Gpu::render`] with deferred readbacks: the frame's readback is keyed by comp, time and

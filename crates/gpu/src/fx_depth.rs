@@ -298,12 +298,14 @@ fn upload_plane(e: &Enc, p: &CryptoPlane) -> Option<GpuImage> {
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
+    let started = web_time::Instant::now();
     g.queue.write_texture(
         wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
         bytemuck::cast_slice(&p.data),
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(p.width.checked_mul(bpp)?), rows_per_image: Some(p.height) },
         size,
     );
+    g.note_matte_upload(p.bytes(), started.elapsed());
     #[cfg(test)]
     PLANE_UPLOADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((p.output, p.width, p.height, p.bytes()));
     Some(GpuImage::new(texture, p.width, p.height))

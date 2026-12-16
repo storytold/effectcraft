@@ -290,6 +290,7 @@ fn pane_texture(app: &EffectcraftApp, ctx: &egui::Context, pos: usize, img: Fram
         FrameImage::Cpu(c) => {
             let max = crate::frames::max_texture_side(ctx);
             let opts = super::zoom_texture_options(smooth);
+            let started = web_time::Instant::now();
             let tex = match old {
                 Some(PaneTex::Cpu(h)) if h.size() == crate::frames::fitted_size(c.size, max) => {
                     let mut h = h.clone();
@@ -302,6 +303,7 @@ fn pane_texture(app: &EffectcraftApp, ctx: &egui::Context, pos: usize, img: Fram
                     crate::frames::load_fitted(ctx, format!("viewer-aux-{pos}"), (*c).clone(), opts)
                 }
             };
+            crate::display_gpu::note_egui_update(tex.size(), started);
             Some(PaneTex::Cpu(tex))
         }
         FrameImage::Gpu(f) => {

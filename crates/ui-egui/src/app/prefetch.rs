@@ -198,7 +198,12 @@ impl EffectcraftApp {
             ctx.request_repaint();
             return true;
         }
-        let order: Vec<i64> = (0..n).filter_map(|k| p.frame_after(p.first, k)).collect();
+        let mut order: Vec<i64> = (0..n).filter_map(|k| p.frame_after(p.first, k)).collect();
+        // Without disk backing, a completed frame can live exclusively on the GPU.
+        // Wait for the prefix that fits, then play the full requested range normally.
+        if self.session.disk_cache.is_none() {
+            order.truncate(self.frames.gpu_cache_prefix(&series, &order));
+        }
         for f in order {
             if self.frames.is_cached(&FrameKey { frame: f, ..series }) {
                 continue;

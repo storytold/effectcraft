@@ -932,6 +932,7 @@ pub fn inspect(app: &EffectcraftApp, ctx: &egui::Context) -> Value {
         let automation_id = automation.map(|e| e.id.as_str());
         json!({"id": format!("{:016x}", id.value()), "rect": rect, "automationId": automation_id, "registryCandidates": candidates})
     });
+    let (transfers, compute) = crate::gpu_trace::snapshot();
     let mut ui = json!(app.ui);
     // The viewer's Resolution is the active comp's (kept in the project).
     if let Some(v) = ui.get_mut("viewer").and_then(Value::as_object_mut) {
@@ -941,6 +942,9 @@ pub fn inspect(app: &EffectcraftApp, ctx: &egui::Context) -> Value {
         "window": [size.x, size.y],
         "pixelsPerPoint": ctx.pixels_per_point(),
         "fps": app.fps,
+        "viewerTransfers": crate::display_gpu::viewer_transfers(app),
+        "gpuCompute": compute,
+        "gpuTransfers": transfers,
         "ui": ui,
         "playing": app.playback.playing,
         "time": app.session.time().seconds(),

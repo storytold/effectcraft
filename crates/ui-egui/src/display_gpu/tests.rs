@@ -314,6 +314,35 @@ fn rgba8_frames_match_the_cpu_pass() {
     }
 }
 
+/// The display pass must leave the compositor's input unchanged, even after
+/// the viewer switches to a CPU frame of the same size and format.
+#[test]
+fn resident_viewer_pass_matches_upload_and_keeps_cached_pixels() {
+    let _g = DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(d) = device() else { return };
+    let gpu = DisplayGpu::new(&d.device);
+    let rs = render_state(&d);
+    let source = |c| Source::Rgba8(Arc::new(egui::ColorImage::filled([17, 7], c)));
+    let red = source(egui::Color32::from_rgba_premultiplied(98, 63, 21, 120));
+    let frame = Arc::new(effectcraft_gpu::DisplayFrame { texture: gpu.upload(&d.device, &d.queue, &red, 1, None), width: 17, height: 7 });
+    let dc = DisplayColor::from_lut(test_lut(0.9));
+    let pass = DisplayPass::new(Channel::Red, true, -0.5, SRGB, Some(&dc));
+    let (want, _) = bake(&d, &gpu, &red, &pass);
+    let mut slot = super::Bake::default();
+    let before = super::IMAGE_WRITES.bytes.load(super::Relaxed);
+    slot.show_resident(&rs, &gpu, &frame, &pass, true).unwrap();
+    let runs = slot.runs();
+    slot.show_resident(&rs, &gpu, &frame, &pass, false).unwrap();
+    assert_eq!(runs, slot.runs(), "a sampler change does not convert again");
+    assert_eq!(super::IMAGE_WRITES.bytes.load(super::Relaxed), before, "the native pass never uploads pixels");
+    assert_eq!(read(&d, slot.texture().unwrap(), 0).0, want);
+    slot.show(&rs, &gpu, &source(egui::Color32::BLACK), &pass, false).unwrap();
+    assert_ne!(read(&d, slot.texture().unwrap(), 0).0, want);
+    slot.show_resident(&rs, &gpu, &frame, &pass, false).unwrap();
+    assert_eq!(read(&d, slot.texture().unwrap(), 0).0, want, "switching inputs must not overwrite the cached frame");
+    slot.free(Some(&rs));
+}
+
 /// The mips: each texel the rounded mean of the 2 × 2 texels above it, and at the edge of an
 /// odd-sized level above also of its last column / row, so no frame pixel is dropped.
 #[test]

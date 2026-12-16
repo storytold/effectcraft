@@ -225,9 +225,13 @@ fn numerical_effects_remain_resident_on_vulkan() {
         ("ec.transition.ccgridwipe", vec![("completion", n(40.0))]),
         ("ec.stylize.cchextile", vec![("radius", n(9.3))]),
     ] {
+        let outputs = || crate::effect_readbacks().find_map(|(name, n)| (name == id).then_some(n)).unwrap_or_default();
+        let initial = outputs();
         let before = g.ctx.transfer_stats();
         effect_direct(id, &vals, false);
         let after = g.ctx.transfer_stats();
+        assert_eq!(outputs().count - initial.count, after.readbacks - before.readbacks, "{id}: one return per chain");
+        assert_eq!(outputs().bytes - initial.bytes, after.readback_bytes - before.readback_bytes, "{id}: returned pixels");
         // Full- and half-resolution runs each upload once and download once.
         assert_eq!(after.uploads - before.uploads, 2, "{id}: uploads");
         assert_eq!(after.readbacks - before.readbacks, 2, "{id}: readbacks");
@@ -629,6 +633,35 @@ fn motion_blur_accumulates_like_the_cpu() {
         rot.keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.0)), Keyframe::new(Tick::from_seconds_f64(0.5), Value::Scalar(180.0))];
         s.push(l);
         check(&format!("motion blur {depth:?}"), compare_at(&s, opts(), Tick::from_seconds_f64(0.2)), 0.0);
+    }
+}
+
+#[test]
+fn plain_solids_in_linear_blending_stay_on_device() {
+    let Some(base) = gpu() else { return };
+    // Share the test device but isolate transfer counters from concurrent renders.
+    let g = Gpu::from_context(base.ctx.without_kernel("unused_in_solid_test"));
+    for (depth, space) in [(BitDepth::Bpc8, None), (BitDepth::Bpc16, Some(ColorSpace::Rec709)), (BitDepth::Bpc32, None)] {
+        let mut scene = Scene::new(depth);
+        scene.p.settings.blend_linear = true;
+        scene.p.settings.working_space = space;
+        let bg = scene.solid([0.13, 0.39, 0.86], 97, 61);
+        scene.push(bg);
+        let mut card = scene.solid([0.85, 0.61, 0.23], 65, 35);
+        set(&mut card, "transform/opacity", n(55.0));
+        scene.push(card);
+
+        let cpu = Renderer::new(&scene.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(scene.cid, Tick::ZERO);
+        let mut renderer = Renderer::new(&scene.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        renderer.accel = Some(&g);
+        let before = g.ctx.transfer_stats();
+        let image = g.render(&renderer, scene.cid, Tick::ZERO).expect("GPU solid render");
+        let after = g.ctx.transfer_stats();
+        assert_eq!(after.upload_bytes, before.upload_bytes, "plain solids should be filled on the device");
+        assert_eq!(after.readbacks - before.readbacks, 1, "read only the finished frame");
+        let mut d = diff(&cpu, &image, tolerance(depth));
+        d.quantized = depth != BitDepth::Bpc32;
+        check(&format!("linear-blend solids {depth:?}"), Some(d), 0.0);
     }
 }
 
@@ -1192,7 +1225,32 @@ fn backend_selection_and_display_frames() {
     assert!(r3.active_accel().is_none());
     // The display texture holds what the CPU viewer path shows (8-bit premultiplied).
     let f = g.render_display(&r, s.cid, Tick::ZERO).expect("display frame");
+    let before = g.ctx.transfer_stats();
+    let rgba8 = || crate::readback_formats().into_iter().find_map(|(name, n)| (name == "rgba8").then_some(n)).unwrap();
+    let initial = rgba8();
     let bytes = g.read_display(&f).expect("readback");
+    let sync = g.ctx.transfer_stats();
+    assert_eq!(sync.readback_bytes - before.readback_bytes, bytes.len() as u64);
+    let (tx, rx) = std::sync::mpsc::channel();
+    g.read_display_async(&f, move |image| tx.send(image).unwrap());
+    g.wait();
+    let other = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap().expect("async display");
+    assert_eq!(other, bytes);
+    let after = g.ctx.transfer_stats();
+    assert_eq!(after.readbacks - sync.readbacks, 1);
+    assert_eq!(after.buffer_bytes - sync.buffer_bytes, other.len() as u64);
+    assert_eq!(after.readback_padding_bytes - sync.readback_padding_bytes, sync.readback_padding_bytes - before.readback_padding_bytes);
+    assert_eq!(after.readback_bytes - sync.readback_bytes, bytes.len() as u64, "exclude row padding");
+    let (x, y) = (f.width - 1, f.height - 1);
+    let sampled = g.read_display_pixel(&f, x, y).expect("last pixel");
+    assert_eq!(sampled.as_slice(), &bytes[bytes.len() - 4..]);
+    assert!(g.read_display_pixel(&f, f.width, y).is_none());
+    assert!(g.read_display_pixel(&f, x, f.height).is_none());
+    let probe = g.ctx.transfer_stats();
+    assert_eq!(probe.readbacks - after.readbacks, 1);
+    assert_eq!(probe.readback_bytes - after.readback_bytes, 4);
+    assert_eq!(rgba8().count - initial.count, probe.readbacks - before.readbacks);
+    assert_eq!(rgba8().bytes - initial.bytes, probe.readback_bytes - before.readback_bytes);
     let cpu = Renderer::new(&s.p, &Pattern, opts()).comp_frame_cpu(s.cid, Tick::ZERO);
     for (p, q) in cpu.data.iter().zip(bytes.as_chunks::<4>().0.iter()) {
         let a = p[3].clamp(0.0, 1.0);
@@ -2008,6 +2066,46 @@ fn resident_effects_decline_incomplete_coverage() {
     }
 }
 
+/// The next kernel must see its own writes on every tile, even after a
+/// full-texture clear in the same command buffer (D3D12).
+#[test]
+fn consecutive_storage_writes_leave_only_the_last_color() {
+    let Some(g) = gpu() else { return };
+    let mut e = crate::context::Enc::new(&g.ctx);
+    let img = e.scratch(513, 257);
+    for i in 0..16 {
+        e.fill(&img, [i as f32, 0.0, 0.0, 1.0]);
+    }
+    let pixels = e.download(&img).unwrap();
+    assert!(pixels.data.iter().all(|p| *p == [15.0, 0.0, 0.0, 1.0]));
+}
+
+#[test]
+fn adjacent_cpu_effects_cross_the_device_boundary_once_each_way() {
+    use effectcraft_render::FxTarget;
+    let Some(g) = gpu() else { return };
+    let mut e = crate::context::Enc::new(&g.ctx);
+    let src = e.zeros(32, 24);
+    let mut fx = crate::effects::GpuFx::new(&mut e, src, [2.0, 3.0], 0.5, None);
+    let before = g.ctx.transfer_stats();
+    fx.cpu(&mut |mut b| {
+        b.img.data[0] = [0.25, 0.0, 0.0, 0.5];
+        b.offset[0] += 1.0;
+        b
+    });
+    fx.cpu(&mut |mut b| {
+        b.img.data[0][1] = b.img.data[0][0] * 2.0;
+        b
+    });
+    assert_eq!(g.ctx.transfer_stats().uploads, before.uploads, "still on the CPU");
+    let (result, offset, scale) = fx.finish().expect("upload the final result");
+    let after = g.ctx.transfer_stats();
+    assert_eq!(after.readbacks - before.readbacks, 1);
+    assert_eq!(after.uploads - before.uploads, 1);
+    assert_eq!((offset, scale), ([3.0, 3.0], 0.5));
+    assert_eq!(e.download(&result).unwrap().data[0], [0.25, 0.5, 0.0, 0.5]);
+}
+
 #[test]
 fn isolated_effects_decline_cpu_steps_without_download() {
     use effectcraft_render::FxTarget;
@@ -2054,6 +2152,100 @@ fn static_effect_layers_draw_from_the_cache() {
     check("static effect layer vs CPU", compare_at(&s, opts(), t(2)), 0.0);
 }
 
+/// A GPU-resident layer uses its content key, not the current transform or frame.
+/// Cache replacement, purge and a changed effect must all disqualify an old result.
+#[test]
+fn static_effect_cache_reuses_only_current_content() {
+    let Some(base) = gpu() else { return };
+    let make = |enabled: bool| {
+        let mut ctx = base.ctx.without_kernel("unused_in_static_test");
+        ctx.static_fx = enabled.then(crate::static_fx::Cache::default);
+        Gpu::from_context(ctx)
+    };
+    let g = make(true);
+    let reference = make(false);
+    let mut scene = Scene::new(BitDepth::Bpc8);
+    let mut layer = scene.solid([0.6, 0.4, 0.2], 80, 50);
+    scene.effect(&mut layer, "ec.generate.gradientramp", &[("startColor", c(0.1, 0.2, 0.3)), ("endColor", c(0.7, 0.8, 0.9))]);
+    scene.push(layer);
+    let cache = effectcraft_render::LayerCache::new(64 << 20);
+    let fresh = || effectcraft_render::LayerCache::new(64 << 20);
+    let render = |gpu: &Gpu, scene: &Scene, cache: &effectcraft_render::LayerCache, k: u64| {
+        let mut r = Renderer::new(&scene.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        r.accel = Some(gpu);
+        r.cache = Some(cache);
+        gpu.render(&r, scene.cid, Tick::from_seconds_f64(k as f64 / 30.0)).expect("render static effects").data
+    };
+    let first = render(&g, &scene, &cache, 1);
+    let cold = g.ctx.transfer_stats();
+    assert_eq!(cold.upload_bytes, 0, "the solid is generated on device");
+    assert_eq!(cold.readbacks, 1, "only the requested final frame is read");
+    let warm = render(&g, &scene, &cache, 2);
+    assert!(g.ctx.transfer_stats().static_fx_hits > cold.static_fx_hits);
+    assert!(first == warm && first == render(&reference, &scene, &fresh(), 2));
+
+    let misses = || g.ctx.transfer_stats().static_fx_misses;
+    let before = misses();
+    assert!(first == render(&g, &scene, &fresh(), 2));
+    assert!(misses() > before, "another layer cache must miss");
+    cache.clear();
+    let before = misses();
+    assert!(first == render(&g, &scene, &cache, 2));
+    assert!(misses() > before, "purge invalidates device entries too");
+    let before = misses();
+    set(&mut scene.p.comp_mut(scene.cid).unwrap().layers[0], "effects/#1/startColor", c(1.0, 0.0, 0.0));
+    let changed = render(&g, &scene, &cache, 2);
+    assert!(changed != first && changed == render(&reference, &scene, &fresh(), 2));
+    assert!(misses() > before);
+    let hits = g.ctx.transfer_stats().static_fx_hits;
+    set(&mut scene.p.comp_mut(scene.cid).unwrap().layers[0], "transform/opacity", n(35.0));
+    let faded = render(&g, &scene, &cache, 2);
+    assert!(faded != changed && faded == render(&reference, &scene, &fresh(), 2));
+    assert!(g.ctx.transfer_stats().static_fx_hits > hits, "placement is applied after reuse");
+}
+
+#[test]
+fn static_effect_cache_obeys_budget_and_declines_missing_kernels() {
+    let Some(base) = gpu() else { return };
+    let mut scene = Scene::new(BitDepth::Bpc8);
+    let mut layer = scene.solid([0.6, 0.4, 0.2], 192, 120);
+    scene.effect(&mut layer, "ec.generate.gradientramp", &[]);
+    scene.push(layer);
+    let make = |kernel: &'static str| {
+        let mut ctx = base.ctx.without_kernel(kernel);
+        ctx.static_fx = Some(Default::default());
+        ctx.set_upload_budget(64 << 20);
+        Gpu::from_context(ctx)
+    };
+    let render = |gpu: &Gpu, cache: &effectcraft_render::LayerCache| {
+        let mut r = Renderer::new(&scene.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        r.accel = Some(gpu);
+        r.cache = Some(cache);
+        gpu.render(&r, scene.cid, Tick::ZERO).expect("static or fallback render").data
+    };
+    let g = make("unused_in_static_test");
+    let cache = effectcraft_render::LayerCache::new(64 << 20);
+    let first = render(&g, &cache);
+    assert!(first == render(&g, &cache));
+    assert!(g.ctx.transfer_stats().static_fx_hits > 0);
+    g.ctx.set_upload_budget(1 << 20);
+    let before = g.ctx.transfer_stats();
+    for _ in 0..2 {
+        assert!(first == render(&g, &cache));
+    }
+    let now = g.ctx.transfer_stats();
+    assert_eq!(now.static_fx_hits, before.static_fx_hits);
+    assert_eq!(now.static_fx_misses - before.static_fx_misses, 2, "oversize entries must not displace the budget");
+
+    let unavailable = make("pointwise");
+    let cache = effectcraft_render::LayerCache::new(64 << 20);
+    let fallback = render(&unavailable, &cache);
+    assert!(fallback == render(&unavailable, &cache));
+    let stats = unavailable.ctx.transfer_stats();
+    assert!(stats.static_fx_misses > 0);
+    assert_eq!(stats.static_fx_hits, 0, "a declined GPU stack is never published");
+}
+
 /// The layer upload cache drops the textures of freed buffers when it inserts, not only once
 /// it is over budget (an animated layer makes a new buffer every frame).
 #[test]
@@ -2068,6 +2260,45 @@ fn upload_cache_drops_textures_of_freed_buffers() {
     }
     let kept = g.ctx.upload_entries();
     assert!(kept <= before + 1, "the upload cache kept {kept} textures of freed buffers (had {before})");
+}
+
+/// A display frame stays on the device. A CPU consumer gets one final image,
+/// including fractional alpha and the project's quantisation.
+#[test]
+fn hdr_output_stays_resident_until_the_consumer_reads_it() {
+    use effectcraft_project::HdrMode;
+    let Some(g) = gpu() else { return };
+    for mode in [HdrMode::Compand, HdrMode::ToneMap] {
+        for (depth, space, linear) in [
+            (BitDepth::Bpc32, ColorSpace::Srgb, true),
+            (BitDepth::Bpc32, ColorSpace::Rec2020, false),
+            (BitDepth::Bpc16, ColorSpace::DisplayP3, true),
+            (BitDepth::Bpc8, ColorSpace::Srgb, false),
+        ] {
+            let mut s = Scene::new(depth);
+            s.p.settings.working_space = Some(space);
+            s.p.settings.linearize = linear;
+            s.p.settings.hdr = mode;
+            let mut bright = s.solid([1.7, 0.9, 0.45], 33, 25);
+            set(&mut bright, "transform/opacity", Value::Scalar(40.0));
+            s.push(bright);
+            let cpu = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, Tick::ZERO);
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(g);
+            let before = g.ctx.transfer_stats();
+            let display = g.render_display(&r, s.cid, Tick::ZERO).expect("resident display");
+            let shown = g.ctx.transfer_stats();
+            assert_eq!(shown.uploads, before.uploads, "the solid must originate on the device");
+            assert_eq!(shown.readbacks, before.readbacks, "display read back the canvas for {mode:?}");
+            drop(display);
+            let img = g.render(&r, s.cid, Tick::ZERO).expect("GPU frame");
+            let after = g.ctx.transfer_stats();
+            assert_eq!(after.readbacks - shown.readbacks, 1, "only the requested output image");
+            assert_eq!(after.readback_bytes - shown.readback_bytes, (img.data.len() * 16) as u64);
+            let d = diff(&cpu, &img, tolerance(depth));
+            assert_eq!(d.over, 0, "{mode:?} {space:?} {depth:?}: max {} at {:?}", d.max, d.worst);
+        }
+    }
 }
 
 /// `RenderOpts::skip_hdr_step` (float outputs) skips Project Settings ▸ HDR on the GPU as on the

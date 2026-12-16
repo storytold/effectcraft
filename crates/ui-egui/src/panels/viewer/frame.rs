@@ -152,6 +152,8 @@ pub(super) fn show_frame(app: &mut EffectcraftApp, ctx: &egui::Context, key: cra
             // Frames wider or taller than the GPU's texture limit go up averaged down too (#201).
             let max = crate::frames::max_texture_side(ctx);
             let fitted = crate::frames::fit_shared_texture_by(&img, max, minify);
+            let size = fitted.size();
+            let started = web_time::Instant::now();
             match &mut app.viewer_tex {
                 Some((tex, k, m)) if tex.size() == fitted.size() => {
                     tex.set(fitted, opts);
@@ -159,6 +161,7 @@ pub(super) fn show_frame(app: &mut EffectcraftApp, ctx: &egui::Context, key: cra
                 }
                 _ => app.viewer_tex = Some((ctx.load_texture("viewer-frame", fitted, opts), key, minify)),
             }
+            crate::display_gpu::note_egui_update(size, started);
             app.viewer_shown = app.viewer_tex.as_ref().map(|(t, k, _)| (Some(t.id()), *k));
             app.viewer_image = Some(img);
             app.viewer_f16 = None;
@@ -185,10 +188,17 @@ pub(super) fn show_frame(app: &mut EffectcraftApp, ctx: &egui::Context, key: cra
                 None => ren.register_native_texture_with_sampler_options(&rs.device, &view, zoom_sampler(smooth)),
             };
             drop(ren);
+            // The previous CPU texture no longer describes the displayed
+            // frame. Do not revive it if the shared device is retired.
+            app.viewer_tex = None;
+            crate::display_gpu::note_native_frame();
+            // Native textures cover the composition. Clear stale coordinates from
+            // the preceding cropped CPU frame before the Info panel samples it.
+            vt::set_texture_roi(ctx, None);
+            // The disk path already has pixels for samplers and eyedroppers.
+            app.viewer_image = app.frames.display_pixels(&key, &f);
             app.viewer_native = Some((id, key, f));
             app.viewer_shown = Some((Some(id), key));
-            // Pixels are read back on demand (viewer_pixels).
-            app.viewer_image = None;
             app.viewer_f16 = None;
         }
     }

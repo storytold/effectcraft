@@ -5,6 +5,9 @@
 //! Everything goes through `effectcraft_engine::Session::execute` (or `menus::invoke` for
 //! frontend-only commands) so every gesture is also available to agents.
 
+// Checking Send/Sync for the viewer's wgpu resources traverses the backend's
+// nested pipeline and binding types, beyond rustc's default recursion depth.
+#![recursion_limit = "256"]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub(crate) mod a11y;
@@ -36,6 +39,7 @@ mod expression_diagnostics;
 pub mod frames;
 pub mod framework;
 pub mod gpu_failure;
+pub mod gpu_trace;
 pub mod header;
 pub mod i18n;
 pub mod icons;

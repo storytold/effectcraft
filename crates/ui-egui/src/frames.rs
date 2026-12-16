@@ -265,11 +265,32 @@ impl Playhead {
     }
 }
 
+/// The cache keeps exactly the CPU image it can persist. On a shared desktop
+/// device it may also keep the display texture those RGBA8 pixels came from.
+/// This second reference is expendable, never required for a later disk write.
+struct Rendered {
+    img: FrameImage,
+    display: Option<Arc<DisplayFrame>>,
+}
+
+impl From<FrameImage> for Rendered {
+    fn from(img: FrameImage) -> Self {
+        Self { img, display: None }
+    }
+}
+
+impl Rendered {
+    fn is_gpu(&self) -> bool {
+        self.display.is_some() || self.img.is_gpu()
+    }
+}
+
 /// A frame in the RAM preview and the source files it was made of (`None`: unknown, a frame
 /// rendered elsewhere or kept on the GPU), so it can be written to the disk cache later
 /// ([`Frames::persist_missing`]).
 struct Cached {
     img: FrameImage,
+    display: Option<Arc<DisplayFrame>>,
     /// A side pane's frame (a view of a 2- or 4-view layout; see [`Frames::request_pane`]).
     pane: bool,
     /// (the browser's frames are stored by its frame workers, not from here)
@@ -284,6 +305,12 @@ struct Cached {
     used: u64,
     /// What rendering it took, in microseconds (a typical cost when not timed).
     cost_us: u64,
+}
+
+impl Cached {
+    fn for_viewer(&self) -> FrameImage {
+        self.display.as_ref().map_or_else(|| self.img.clone(), |t| FrameImage::Gpu(t.clone()))
+    }
 }
 
 /// A disk cache and its drop generation ([`DiskCache::drop_generation`]) when a render started.
@@ -310,9 +337,14 @@ struct Cache {
     bytes: usize,
     /// Bytes of GPU frames (also counted in `bytes`).
     gpu_bytes: usize,
+    /// Optional copies of RAM frames count only against the GPU budget.
+    display_bytes: usize,
     budget: usize,
     /// Bytes of GPU frames to keep at most ([`GPU_BUDGET`]).
     gpu_budget: usize,
+    /// A GPU-only frame lost to the VRAM limit during this preview. A late render alone
+    /// is never evidence that Cache Before Playback has filled the cache.
+    gpu_evicted: Option<(FrameKey, usize)>,
     gpu_pressure: Option<web_time::Instant>,
     gpu_adjusted: Option<web_time::Instant>,
     /// The playing preview, if any: evictions spare the frames it shows next.
@@ -344,7 +376,7 @@ impl Cache {
     fn insert_frame(
         &mut self,
         k: FrameKey,
-        img: FrameImage,
+        rendered: impl Into<Rendered>,
         files: Option<Arc<ReadFiles>>,
         since: Option<DiskSince>,
         took: Option<std::time::Duration>,
@@ -362,14 +394,21 @@ impl Cache {
                 *landed = Some(k);
             }
         }
+        let Rendered { img, display } = rendered.into();
+        if self.gpu_evicted.is_some_and(|(key, _)| key == k) {
+            self.gpu_evicted = None;
+        }
         let (sz, gpu) = (img.bytes(), img.is_gpu());
+        if display.is_some() {
+            self.display_bytes += sz;
+        }
         let cost_us = took.map_or_else(
             || effectcraft_engine::render::memory::default_cost(sz, effectcraft_engine::render::memory::DEFAULT_PREVIEW_US_PER_MB),
             |t| u64::try_from(t.as_micros()).unwrap_or(u64::MAX).max(1),
         );
         let used = effectcraft_engine::render::memory::tick();
-        if let Some(old) = self.map.insert(k, Cached { img, pane, files, since, used, cost_us }) {
-            self.forget(&old.img);
+        if let Some(old) = self.map.insert(k, Cached { img, display, pane, files, since, used, cost_us }) {
+            self.forget(&old);
         } else {
             self.order.push_back(k);
         }
@@ -415,10 +454,10 @@ impl Cache {
     /// first, then frames of another scale than the one on screen (a zoom or resolution change).
     /// The frames the side panes wait for never go (`None` when only they are left).
     fn victim(&self) -> Option<usize> {
-        self.victim_of(|_| true)
+        self.victim_of(self.playhead, |_| true)
     }
     /// [`Cache::victim`] among the frames `eligible` accepts (in the same order).
-    fn victim_of(&self, eligible: impl Fn(&FrameKey) -> bool) -> Option<usize> {
+    fn victim_of(&self, playhead: Option<Playhead>, eligible: impl Fn(&FrameKey) -> bool) -> Option<usize> {
         if let Some(i) = self.order.iter().position(|k| self.spare_pane_frame(k) && eligible(k)) {
             return Some(i);
         }
@@ -428,7 +467,7 @@ impl Cache {
         {
             return Some(i);
         }
-        let Some(p) = &self.playhead else { return self.order.iter().position(free) };
+        let Some(p) = playhead else { return self.order.iter().position(free) };
         let mut farthest: Option<(i64, usize)> = None;
         for (i, k) in self.order.iter().enumerate().filter(|(_, k)| free(k)) {
             match p.ahead(k) {
@@ -442,18 +481,47 @@ impl Cache {
     /// [`Cache::victim`] among the frames in RAM (a GPU frame's bytes are video memory) nobody
     /// else holds: what the memory accountant may drop to free RAM now.
     fn free_victim(&self) -> Option<usize> {
-        self.victim_of(|k| self.map.get(k).is_some_and(|c| !c.img.is_gpu() && !c.img.held_elsewhere()))
+        self.victim_of(self.playhead, |k| self.map.get(k).is_some_and(|c| !c.img.is_gpu() && !c.img.held_elsewhere()))
     }
-    /// Video memory: drop the oldest GPU frames past their own budget, side panes' frames first
-    /// (never the ones they wait for), then frames of another scale than the one on screen (a
-    /// zoom or resolution change).
+    /// Parallel renders can finish in any order. Keep the textures a playing preview reaches
+    /// next, just as for RAM frames. Release redundant textures before losing a whole frame.
     fn evict_gpu(&mut self) {
+        // Releasing optional textures leaves ordinary RAM eviction, file
+        // checks, pending writes and the preview memory accountant untouched.
+        let room = self.gpu_budget.saturating_sub(self.gpu_bytes.saturating_sub(self.waited_bytes(true)));
+        if self.playhead.is_some() && room > 0 {
+            while self.display_bytes > room {
+                let Some(i) = self.victim_of(self.playhead, |k| self.map.get(k).is_some_and(|c| c.display.is_some())) else { break };
+                let Some(c) = self.map.get_mut(&self.order[i]) else { break };
+                c.display = None;
+                self.display_bytes = self.display_bytes.saturating_sub(c.img.bytes());
+            }
+        }
+        // Stopped, out of room, or only panes are waiting. Their RAM pixels stay pinned.
+        if self.display_bytes > room {
+            for k in &self.order {
+                if let Some(c) = self.map.get_mut(k)
+                    && c.display.take().is_some()
+                {
+                    self.display_bytes = self.display_bytes.saturating_sub(c.img.bytes());
+                    if self.display_bytes <= room {
+                        break;
+                    }
+                }
+            }
+        }
         while self.gpu_bytes.saturating_sub(self.waited_bytes(true)) > self.gpu_budget {
-            let is_gpu = |k: &FrameKey| self.map.get(k).is_some_and(|c| c.img.is_gpu()) && !self.waited_for(k);
-            let pane = self.order.iter().position(|k| is_gpu(k) && self.spare_pane_frame(k));
-            let other_scale = || self.order.iter().position(|k| Some(k.scale) != self.scale && is_gpu(k));
-            let Some(i) = pane.or_else(other_scale).or_else(|| self.order.iter().position(is_gpu)) else { break };
+            // With space for only one picture, always protecting the current frame would
+            // discard its successor on every completion and paced playback could never advance.
+            let playhead = self.playhead.filter(|p| {
+                let current = FrameKey { frame: p.cur, ..p.series };
+                self.map.get(&current).is_none_or(|c| !c.img.is_gpu() || c.img.bytes() <= self.gpu_budget / 2)
+            });
+            let Some(i) = self.victim_of(playhead, |k| self.map.get(k).is_some_and(|c| c.img.is_gpu())) else { break };
             if let Some(old) = self.order.remove(i) {
+                if self.playhead.is_some_and(|p| p.ahead(&old).is_some()) {
+                    self.gpu_evicted = self.map.get(&old).map(|c| (old, c.img.bytes()));
+                }
                 self.remove(&old);
             }
         }
@@ -480,7 +548,11 @@ impl Cache {
     fn gpu_ready(&self) -> bool {
         self.gpu_pressure.is_none_or(|last| last.elapsed() >= GPU_PRESSURE_COOLDOWN)
     }
-    fn forget(&mut self, img: &FrameImage) {
+    fn forget(&mut self, entry: &Cached) {
+        let img = &entry.img;
+        if entry.display.is_some() {
+            self.display_bytes = self.display_bytes.saturating_sub(img.bytes());
+        }
         self.bytes = self.bytes.saturating_sub(img.bytes());
         if img.is_gpu() {
             self.gpu_bytes = self.gpu_bytes.saturating_sub(img.bytes());
@@ -489,7 +561,7 @@ impl Cache {
     /// Removes the entry for `k` and releases its image.
     fn remove(&mut self, k: &FrameKey) {
         if let Some(i) = self.map.remove(k) {
-            self.forget(&i.img);
+            self.forget(&i);
         }
     }
     /// Shown again: last in line for eviction.
@@ -580,11 +652,8 @@ pub struct RenderSource {
     pub layer_cache: Arc<LayerCache>,
     /// GPU compositor on the viewer's device (Mercury GPU Acceleration), if available.
     pub gpu: Option<Gpu>,
-    /// Keep GPU frames on the GPU for the viewer (native egui-wgpu textures). Off on the
-    /// desktop: Show Channel / exposure / region-of-interest drawing read the CPU frame texture,
-    /// so GPU frames are read back (the compositing still runs on the GPU). On in the browser
-    /// while the viewer draws plainly, because there frames can't be read back synchronously
-    /// (`EffectcraftApp::gpu_display`).
+    /// Keep frames as native egui-wgpu textures for eligible previews.
+    /// See EffectcraftApp::gpu_display_blocker for the desktop and browser policies.
     pub gpu_display: bool,
     /// The persistent disk cache, when enabled.
     pub disk: Option<Arc<DiskCache>>,
@@ -923,8 +992,10 @@ impl Frames {
             order: VecDeque::new(),
             bytes: 0,
             gpu_bytes: 0,
+            display_bytes: 0,
             budget: 3 << 30,
             gpu_budget: GPU_BUDGET,
+            gpu_evicted: None,
             gpu_pressure: None,
             gpu_adjusted: None,
             playhead: None,
@@ -1121,6 +1192,11 @@ impl Frames {
             for key in keys {
                 cache.remove(&key);
             }
+            for entry in cache.map.values_mut() {
+                entry.display = None;
+            }
+            cache.display_bytes = 0;
+            cache.gpu_evicted = None;
             let Cache { map, order, .. } = &mut *cache;
             order.retain(|key| map.contains_key(key));
         }
@@ -1182,6 +1258,15 @@ impl Frames {
         Some(img)
     }
 
+    /// Reuse a disk writer's pixels for sampling only if the cache still
+    /// holds this exact texture. A replacement can have the same frame key.
+    pub(crate) fn display_pixels(&self, key: &FrameKey, shown: &Arc<DisplayFrame>) -> Option<Arc<egui::ColorImage>> {
+        let cache = self.cache.lock().ok()?;
+        let entry = cache.map.get(key)?;
+        let FrameImage::Cpu(img) = &entry.img else { return None };
+        Arc::ptr_eq(entry.display.as_ref()?, shown).then(|| img.clone())
+    }
+
     /// Prefer the exact requested frame. While an edit renders, advance to the newest completed
     /// revision of the same comp, time, scale, view and render options instead of freezing on the
     /// image from before the drag. Input may arrive before the viewer draws on every UI frame,
@@ -1191,14 +1276,15 @@ impl Frames {
     /// or view while scrubbing or switching comps. The exact content lookup above also means an
     /// undo can immediately reuse an old cache entry, regardless of its original revision.
     pub fn get_for_viewer(&self, wanted: &FrameKey, shown: Option<&FrameKey>) -> Option<(FrameKey, FrameImage)> {
-        if let Some(img) = self.get(wanted) {
+        let mut c = self.cache.lock().ok()?;
+        if let Some(img) = c.map.get(wanted).map(Cached::for_viewer) {
+            c.touch(wanted);
             return Some((*wanted, img));
         }
         let shown = shown?;
         if shown.comp != wanted.comp || shown.frame != wanted.frame || shown.view != wanted.view || shown.revision >= wanted.revision {
             return None;
         }
-        let mut c = self.cache.lock().ok()?;
         let newest = c
             .map
             .keys()
@@ -1213,7 +1299,7 @@ impl Frames {
             })
             .max_by_key(|k| k.revision)
             .copied()?;
-        let img = c.map.get(&newest).map(|c| c.img.clone())?;
+        let img = c.map.get(&newest).map(Cached::for_viewer)?;
         c.touch(&newest);
         Some((newest, img))
     }
@@ -1323,6 +1409,33 @@ impl Frames {
 
     pub fn is_cached(&self, k: &FrameKey) -> bool {
         self.cache.lock().map(|c| c.map.contains_key(k)).unwrap_or(false)
+    }
+
+    /// Limit preloading only when the requested GPU-only pictures cannot coexist. The
+    /// compositor can mix RAM and GPU frames, even in one series. Count actual textures
+    /// in playback order, excluding expendable copies and unrelated cache contents.
+    pub(crate) fn gpu_cache_prefix(&self, series: &FrameKey, order: &[i64]) -> usize {
+        let Ok(cache) = self.cache.lock() else { return order.len() };
+        let Some((lost, bytes)) = cache.gpu_evicted else { return order.len() };
+        if !lost.same_series(series) || !order.contains(&lost.frame) {
+            return order.len();
+        }
+        let mut room = cache.gpu_budget;
+        for (i, &frame) in order.iter().enumerate() {
+            let key = FrameKey { frame, ..*series };
+            let size = if key == lost {
+                bytes
+            } else if let Some(entry) = cache.map.get(&key).filter(|c| c.img.is_gpu() && !cache.waited_for(&key)) {
+                entry.img.bytes()
+            } else {
+                continue;
+            };
+            // If the budget shrank during rendering, give the worker a chance to
+            // return the first picture in RAM before starting the clock.
+            let Some(left) = room.checked_sub(size) else { return i.max(1) };
+            room = left;
+        }
+        order.len()
     }
 
     pub fn inflight(&self) -> usize {
@@ -1594,7 +1707,9 @@ impl Frames {
             (c.panes, c.landed) = ([None; 4], [None; 4]);
             c.bytes = 0;
             c.gpu_bytes = 0;
+            c.display_bytes = 0;
             c.gpu_budget = GPU_BUDGET;
+            c.gpu_evicted = None;
             c.gpu_pressure = None;
             c.gpu_adjusted = None;
         }
@@ -1610,6 +1725,9 @@ impl Frames {
     /// queued prefetch frames of its series it no longer reaches are dropped (#595).
     pub fn set_playhead(&self, playhead: Option<Playhead>) {
         if let Ok(mut c) = self.cache.lock() {
+            if playhead.is_none() {
+                c.gpu_evicted = None;
+            }
             c.playhead = playhead;
         }
         let Ok(mut q) = self.queue.lock() else { return };
@@ -1975,8 +2093,11 @@ impl Frames {
             // CPU (this thread can't wait for readbacks): frames with effects go to workers
             // that render them on their own GPU. A side pane's frame always goes to the workers:
             // here it would render on the interface thread again.
-            let gpu_here =
-                job.pane.is_none() && job.src.gpu.is_some() && job.src.gpu_display && !(remote.gpu() && comp_has_effects(&job.src.project, job.comp));
+            let gpu_here = job.pane.is_none()
+                && (cfg!(target_arch = "wasm32") || job.src.disk.is_none())
+                && job.src.gpu.is_some()
+                && job.src.gpu_display
+                && !(remote.gpu() && comp_has_effects(&job.src.project, job.comp));
             if gpu_here {
                 let t0 = web_time::Instant::now();
                 // (A frame kept on the GPU is not written to the disk cache: its files are not
@@ -2160,8 +2281,8 @@ impl Worker {
             slot = None;
         }
         // `files`: the source files the frame was made of (see `render::reads`).
-        let (ci, files) = match from_disk {
-            Some(hit) => hit,
+        let (rendered, files) = match from_disk {
+            Some((image, files)) => (Rendered::from(image), files),
             None => match self.render_guarded(&job).filter(|_| !job.cancel.load(Ordering::Relaxed)) {
                 Some(rendered) => rendered,
                 // Called off (frames it read may be missing) or failed: not cached, and not
@@ -2184,7 +2305,8 @@ impl Worker {
         // Publish the shared frame and wake the viewer before optional RGBA conversion
         // and compression. Persistence still runs on this worker, using the same snapshot.
         let since = disk.as_ref().map(|(dc, _, since)| DiskSince::of(dc, *since));
-        self.finish(&job, ci.clone(), Some(files.clone()), since, t0);
+        let ci = rendered.img.clone();
+        self.finish(&job, rendered, Some(files.clone()), since, t0);
         let took_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         // The GPU's part is done; storing it on disk is the CPU's.
         drop(slot);
@@ -2219,7 +2341,7 @@ impl Worker {
 
     /// Store a finished frame (with the source files it was made of, when known) and release its
     /// job.
-    fn finish(&self, job: &Job, img: FrameImage, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>, t0: web_time::Instant) {
+    fn finish(&self, job: &Job, img: impl Into<Rendered>, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>, t0: web_time::Instant) {
         self.finish_key(job.key, job.urgent, job.pane.is_some(), img, files, since, t0);
     }
 
@@ -2231,7 +2353,7 @@ impl Worker {
         key: FrameKey,
         urgent: bool,
         pane: bool,
-        img: FrameImage,
+        img: impl Into<Rendered>,
         files: Option<Arc<ReadFiles>>,
         since: Option<DiskSince>,
         t0: web_time::Instant,
@@ -2239,17 +2361,22 @@ impl Worker {
         if urgent && let Ok(mut l) = self.last.lock() {
             *l = t0.elapsed().as_secs_f64() * 1000.0;
         }
-        let ram = if img.is_gpu() { 0 } else { img.bytes() };
+        let mut rendered = img.into();
+        let ram = if rendered.img.is_gpu() { 0 } else { rendered.img.bytes() };
         {
             // A side pane's job someone else asked for while it rendered lands as theirs. The
             // queue stays locked until the frame is stored: `request_with` holds it from its cache
             // check to its claim, so a request either claims the frame first or finds it stored.
             let q = self.queue.lock().ok();
             let pane = pane && !q.as_ref().is_some_and(|q| q.claimed.contains(&key));
-            if let Ok(mut c) = self.cache.lock()
-                && (!img.is_gpu() || !self.gpu_retired.load(Ordering::Acquire))
-            {
-                c.insert_frame(key, img, files, since, Some(t0.elapsed()), pane);
+            if let Ok(mut c) = self.cache.lock() {
+                let retired = rendered.is_gpu() && self.gpu_retired.load(Ordering::Acquire);
+                if retired {
+                    rendered.display = None;
+                }
+                if !retired || !rendered.img.is_gpu() {
+                    c.insert_frame(key, rendered, files, since, Some(t0.elapsed()), pane);
+                }
             }
         }
         // (with the locks released: the accountant asks every cache for its bytes)
@@ -2279,7 +2406,7 @@ impl Worker {
 
     /// [`Worker::render_job`], again on the CPU if it panicked (the panic hook has logged it);
     /// `None` if that panicked too. With the source files the frame was made of.
-    fn render_guarded(&self, job: &Job) -> Option<(FrameImage, ReadFiles)> {
+    fn render_guarded(&self, job: &Job) -> Option<(Rendered, ReadFiles)> {
         let attempt = |gpu: bool| {
             let files = ReadLog::new();
             let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.render_job(job, gpu, &files))).ok()?;
@@ -2362,7 +2489,7 @@ impl Worker {
 
     /// Render a frame; `gpu: false` keeps it off the GPU compositor. The source files it reads
     /// are noted in `files` (a GPU attempt that falls back to the CPU notes both renders').
-    fn render_job(&self, job: &Job, gpu: bool, files: &ReadLog) -> FrameImage {
+    fn render_job(&self, job: &Job, gpu: bool, files: &ReadLog) -> Rendered {
         let footage = job.footage();
         let mut r = Renderer::new(&job.src.project, &footage, job.opts);
         r.expr = job.src.expr.as_deref();
@@ -2379,6 +2506,8 @@ impl Worker {
         // faster for it (light comps composite faster on the CPU).
         if let (Some(g), Some(a)) = (gpu, r.active_accel())
             && job.src.gpu_display
+            && !job.opts.skip_hdr_step
+            && job.opts.roi.is_none()
         {
             // The browser cannot wait for the GPU to time it (and its CPU path is slow): always
             // the GPU there.
@@ -2387,19 +2516,38 @@ impl Worker {
             let mut ticket = if cfg!(target_arch = "wasm32") { None } else { r.frame_auto(a, job.comp, true).map(|(p, key)| p.ticket(key)) };
             if ticket.as_ref().is_none_or(AutoTicket::gpu) {
                 let t0 = web_time::Instant::now();
-                match gpu_attempt(g, || g.render_display(&r, job.comp, job.t)) {
-                    Ok(Some(f)) => {
+                match gpu_attempt(g, || {
+                    let display = Arc::new(g.render_display(&r, job.comp, job.t)?);
+                    // Even with the disk cache off, keep the pixels in RAM if a single
+                    // texture would be evicted immediately under the current GPU budget.
+                    let size = [display.width as usize, display.height as usize];
+                    let packed = size[0].checked_mul(size[1])?.checked_mul(4)?;
+                    if cfg!(target_arch = "wasm32") || (job.src.disk.is_none() && self.cache.lock().is_ok_and(|c| packed <= c.gpu_budget)) {
+                        return Some(Rendered::from(FrameImage::Gpu(display)));
+                    }
+                    // The disk writer (if enabled) and RAM preview share one packed read.
+                    let bytes = g.read_display(&display)?;
+                    if bytes.len() != packed {
+                        return None;
+                    }
+                    let pixels = egui::ColorImage::from_rgba_premultiplied(size, &bytes);
+                    Some(Rendered { img: FrameImage::Cpu(Arc::new(pixels)), display: Some(display) })
+                }) {
+                    Ok(Some(rendered)) => {
                         self.gpu_succeeded();
                         if let Some(t) = ticket.take() {
-                            // Time the GPU's work, not just its recording.
-                            g.wait();
+                            // The packed read already waited for this frame.
+                            // A GPU-only frame still needs its timing fence.
+                            if rendered.display.is_none() {
+                                g.wait();
+                            }
                             if g.context().check_health().is_err() {
                                 drop(t);
                                 return self.render_job(job, false, files);
                             }
                             t.record(t0.elapsed().as_secs_f64() * 1000.0);
                         }
-                        return FrameImage::Gpu(Arc::new(f));
+                        return rendered;
                     }
                     Ok(None) => {
                         if let Some(t) = &mut ticket {
@@ -2427,14 +2575,14 @@ impl Worker {
             if let Some(t) = ticket {
                 t.record(t0.elapsed().as_secs_f64() * 1000.0);
             }
-            return img;
+            return img.into();
         }
         if let Some(g) = gpu {
             // The GPU composites and the frame is read back.
             return match r.comp_frame_scoped(job.comp, job.t, |a| gpu_attempt(g, || a.comp_frame(&r, job.comp, job.t))) {
                 Ok(img) => {
                     self.gpu_succeeded();
-                    cpu_frame(&img, &job.src.project, &job.opts)
+                    cpu_frame(&img, &job.src.project, &job.opts).into()
                 }
                 Err(e) => {
                     self.gpu_attempt_rejected(g, &e);
@@ -2442,7 +2590,7 @@ impl Worker {
                 }
             };
         }
-        cpu_frame(&r.comp_frame(job.comp, job.t), &job.src.project, &job.opts)
+        cpu_frame(&r.comp_frame(job.comp, job.t), &job.src.project, &job.opts).into()
     }
     /// Busy shared-pool workers retry on the CPU without treating contention as a GPU fault.
     fn gpu_attempt_rejected(&self, gpu: &Gpu, error: &GpuAttemptError) {

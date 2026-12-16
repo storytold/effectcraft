@@ -3282,11 +3282,7 @@ mod frame_files {
     }
 }
 
-/// #3271 review: the memory accountant trims the preview frames held in RAM; GPU frames (video
-/// memory, their own budget) are left alone, even when they are the least recently shown.
-#[test]
-fn the_accountant_trims_only_frames_in_ram() {
-    let Some(gpu) = crate::gpu_test::require_gpu("the_accountant_trims_only_frames_in_ram", Gpu::try_headless()) else { return };
+fn preview_texture(gpu: &Gpu) -> Arc<DisplayFrame> {
     let texture = gpu.device().create_texture(&eframe::wgpu::TextureDescriptor {
         label: None,
         size: eframe::wgpu::Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
@@ -3297,7 +3293,120 @@ fn the_accountant_trims_only_frames_in_ram() {
         usage: eframe::wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
-    let gpu_frame = || FrameImage::Gpu(Arc::new(DisplayFrame { texture: texture.clone(), width: 2, height: 2 }));
+    Arc::new(DisplayFrame { texture, width: 2, height: 2 })
+}
+
+#[test]
+fn cache_before_playback_waits_for_slow_frames_but_never_for_evicted_gpu_capacity() {
+    let Some(gpu) = crate::gpu_test::require_gpu("cache_before_playback_waits_for_slow_frames_but_never_for_evicted_gpu_capacity", Gpu::try_headless()) else {
+        return;
+    };
+    let frames = Frames::default();
+    let at = |frame| key(1, frame, 0);
+    let finish = |frame| frames.cache.lock().unwrap().insert(at(frame), FrameImage::Gpu(preview_texture(&gpu)));
+    let order = [10, 12, 14, 16];
+    let prefix = || frames.gpu_cache_prefix(&at(0), &order);
+    let bytes = img().bytes();
+    frames.cache.lock().unwrap().gpu_budget = 2 * bytes;
+    frames.set_playhead(Some(Playhead { step: 2, ..playhead(10, false) }));
+    finish(14);
+    finish(10);
+    assert_eq!(prefix(), order.len(), "a late frame is no reason to stop waiting");
+    finish(12);
+    assert_eq!(prefix(), 2);
+    assert!(order[..prefix()].iter().all(|&f| frames.is_cached(&at(f))));
+    assert_eq!(frames.gpu_cache_prefix(&key(2, 0, 0), &order), order.len(), "another composition");
+    assert_eq!(frames.gpu_cache_prefix(&at(0), &[10, 12, 16]), 3, "eviction outside the range");
+    frames.cache.lock().unwrap().gpu_budget = 3 * bytes;
+    assert_eq!(prefix(), order.len(), "capacity recovered");
+    frames.cache.lock().unwrap().gpu_budget = 2 * bytes;
+    frames.cache.lock().unwrap().insert_frame(at(14), Rendered { img: img(), display: Some(preview_texture(&gpu)) }, None, None, None, false);
+    assert_eq!(prefix(), order.len(), "a RAM-backed frame can lose its texture without reducing the range");
+    finish(16);
+    assert_eq!(prefix(), 3, "the middle RAM frame remains playable alongside both GPU frames");
+    frames.set_playhead(None);
+    assert_eq!(prefix(), order.len(), "a new preview gets a fresh chance");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cache_before_playback_can_hold_a_gpu_picture_larger_than_the_gpu_budget_without_disk() {
+    use effectcraft_engine::render::Backend;
+    let Some(gpu) = crate::gpu_test::require_gpu("cache_before_playback_can_hold_a_gpu_picture_larger_than_the_gpu_budget_without_disk", Gpu::try_headless())
+    else {
+        return;
+    };
+    let mut session = effectcraft_engine::Session::default();
+    session.execute("comp.new", serde_json::json!({"width": 16, "height": 16, "duration": 1})).unwrap();
+    let comp = session.active_comp_id().unwrap();
+    session.execute("layer.newSolid", serde_json::json!({"color":"#ff0000"})).unwrap();
+    let frames = Frames::default();
+    let src = RenderSource { project: session.project, gpu: Some(gpu.clone()), gpu_display: true, ..idle_source() };
+    let opts = RenderOpts { backend: Backend::Gpu, ..Default::default() };
+    let key = key(1, 0, opts_hash(&opts));
+    let packed = 16 * 16 * 4;
+    frames.cache.lock().unwrap().gpu_budget = packed - 1;
+    let before = gpu.context().transfer_stats();
+    frames.request_urgent(&src, key, comp, Tick::ZERO, opts);
+    wait_for_renders(&frames);
+    let Some((_, FrameImage::Cpu(pixels))) = frames.get_for_viewer(&key, None) else { panic!("oversized frame lost") };
+    assert!(pixels.pixels.iter().all(|p| *p == egui::Color32::RED));
+    assert_eq!(gpu.context().transfer_stats().readback_bytes - before.readback_bytes, packed as u64);
+}
+
+#[test]
+fn gpu_cache_keeps_the_next_texture_when_parallel_frames_finish_out_of_order() {
+    let Some(gpu) = crate::gpu_test::require_gpu("gpu_cache_keeps_the_next_texture_when_parallel_frames_finish_out_of_order", Gpu::try_headless()) else {
+        return;
+    };
+    for paired in [false, true] {
+        let frames = Frames::default();
+        let at = |frame| key(1, frame, 0);
+        let finish = |frame| {
+            let display = preview_texture(&gpu);
+            let rendered = if paired { Rendered { img: img(), display: Some(display) } } else { FrameImage::Gpu(display).into() };
+            frames.cache.lock().unwrap().insert_frame(at(frame), rendered, None, None, None, false);
+        };
+        let viewer = |frame| frames.get_for_viewer(&at(frame), None).map(|(_, image)| image);
+        frames.cache.lock().unwrap().gpu_budget = 2 * img().bytes();
+        frames.set_playhead(Some(playhead(10, false)));
+        // The slow current picture finishes after both prefetched pictures. Keep 11 even
+        // though it finished first, then make room for 12 as soon as the playhead advances.
+        for i in [11, 13, 10] {
+            finish(i);
+        }
+        assert!(matches!(viewer(11), Some(FrameImage::Gpu(_))));
+        assert!(matches!(viewer(10), Some(FrameImage::Gpu(_))));
+        if paired {
+            assert!(matches!(viewer(13), Some(FrameImage::Cpu(_))));
+        } else {
+            assert!(viewer(13).is_none());
+        }
+        frames.set_playhead(Some(playhead(11, false)));
+        finish(12);
+        assert!(matches!(viewer(11), Some(FrameImage::Gpu(_))));
+        assert!(matches!(viewer(12), Some(FrameImage::Gpu(_))));
+        if paired {
+            assert!(matches!(viewer(10), Some(FrameImage::Cpu(_))));
+        } else {
+            assert!(viewer(10).is_none());
+            frames.set_playhead(Some(playhead(12, false)));
+            let mut cache = frames.cache.lock().unwrap();
+            cache.gpu_budget = img().bytes();
+            cache.evict_gpu();
+            drop(cache);
+            finish(13);
+            assert!(matches!(viewer(13), Some(FrameImage::Gpu(_))), "a one-frame cache must let playback advance");
+        }
+    }
+}
+
+/// #3271 review: the memory accountant trims the preview frames held in RAM; GPU frames (video
+/// memory, their own budget) are left alone, even when they are the least recently shown.
+#[test]
+fn the_accountant_trims_only_frames_in_ram() {
+    let Some(gpu) = crate::gpu_test::require_gpu("the_accountant_trims_only_frames_in_ram", Gpu::try_headless()) else { return };
+    let gpu_frame = || FrameImage::Gpu(preview_texture(&gpu));
     let frames = Frames::default();
     {
         let mut c = frames.cache.lock().unwrap();
@@ -3418,6 +3527,67 @@ fn gpu_renders_in_flight_stay_within_the_cap() {
     });
     assert!(peak.load(Ordering::SeqCst) <= 2);
     assert_eq!(*slots.busy.lock().unwrap_or_else(PoisonError::into_inner), 0);
+}
+
+/// A GPU preview and its disk pixels share one packed read. Reclaiming
+/// the optional texture must not prevent a later write when disk space returns.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_disk_preview_keeps_pixels_for_late_persistence() {
+    use effectcraft_engine::render::Backend;
+    let Some(gpu) = crate::gpu_test::require_gpu("gpu_disk_preview_keeps_pixels_for_late_persistence", Gpu::try_headless()) else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let disk = DiskCache::open(dir.path(), 1 << 30).unwrap();
+    disk.set_disk_space(Some((4096 << 30, 1 << 30)));
+    assert!(!disk.accepts_writes());
+    let mut session = effectcraft_engine::Session::default();
+    session.execute("comp.new", serde_json::json!({"width": 31, "height": 13, "duration": 1})).unwrap();
+    let comp = session.active_comp_id().unwrap();
+    session.execute("layer.newSolid", serde_json::json!({"color":"#ff0000"})).unwrap();
+    let frames = Frames::default();
+    let src = RenderSource { project: session.project.clone(), gpu: Some(gpu.clone()), gpu_display: true, disk: Some(disk.clone()), ..idle_source() };
+    let opts = RenderOpts { backend: Backend::Gpu, ..Default::default() };
+    let key = FrameKey {
+        revision: session.revision,
+        content: frames.content_of(&src.project, session.revision, comp),
+        comp: comp.0,
+        frame: 0,
+        scale: 1000,
+        view: 0,
+        opts: opts_hash(&opts),
+    };
+    let before = gpu.context().transfer_stats();
+    frames.request_urgent(&src, key, comp, Tick::ZERO, opts);
+    wait_for_renders(&frames);
+    let Some((_, FrameImage::Gpu(texture))) = frames.get_for_viewer(&key, None) else { panic!("expected a native texture") };
+    let cpu = frames.display_pixels(&key, &texture).expect("paired disk pixels");
+    assert_eq!(cpu.size, [31, 13]);
+    assert!(cpu.pixels.iter().all(|p| *p == egui::Color32::RED));
+    let after = gpu.context().transfer_stats();
+    assert_eq!(after.readbacks - before.readbacks, 1);
+    assert_eq!(after.readback_bytes - before.readback_bytes, cpu.as_raw().len() as u64);
+    {
+        let mut c = frames.cache.lock().unwrap();
+        assert_eq!(c.display_bytes, cpu.as_raw().len());
+        c.gpu_budget = 0;
+        c.evict_gpu();
+        assert_eq!(c.display_bytes, 0);
+    }
+    assert!(frames.display_pixels(&key, &texture).is_none());
+    let Some((_, FrameImage::Cpu(kept))) = frames.get_for_viewer(&key, None) else { panic!("RAM copy survived") };
+    assert!(Arc::ptr_eq(&cpu, &kept));
+    frames.retire_gpu();
+    disk.set_disk_space(None);
+    let dk = frame_disk_key(&frames.content_keys, &src.project, &key, opts_hash(&opts));
+    for _ in 0..1000 {
+        frames.persist_missing(&src, &key, &opts);
+        disk.flush();
+        if disk.contains(disk_cache::Kind::Frame, dk) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(disk.get_frame(dk, None).expect("late write").0.rgba.as_slice(), cpu.as_raw());
 }
 
 /// #3028: exercise the actual worker routes, not only the admission counter. The Auto CPU

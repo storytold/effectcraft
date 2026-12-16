@@ -972,6 +972,21 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// Scale, bounded raster size and working-space pixel of a solid before masks
+    /// and effects. Accelerators can fill a texture without allocating a host image.
+    pub fn solid_source(&self, layer: &Layer) -> Option<(f64, u32, u32, [f32; 4])> {
+        let LayerSource::Solid { item } = &layer.source else { return None };
+        let ItemKind::Solid(sol) = &self.project.item(*item)?.kind else { return None };
+        let (scale, w, h) = solid_size(sol.width, sol.height, self.opts.scale);
+        let pixel = if layer.switches.adjustment {
+            [1.0; 4]
+        } else {
+            let c = self.pipe.authored_in().map_or(sol.color, |conv| conv.apply(sol.color));
+            self.pipe.quantize_px([c[0], c[1], c[2], 1.0])
+        };
+        Some((scale, w, h, pixel))
+    }
+
     /// Source pixels of a layer in layer space (before masks/effects).
     pub(crate) fn source(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Buf> {
         self.source_with(ctx, layer, false)
@@ -982,20 +997,9 @@ impl<'a> Renderer<'a> {
     fn source_with(&self, ctx: &EvalCtx, layer: &Layer, quantized: bool) -> Option<Buf> {
         let s = self.opts.scale;
         match &layer.source {
-            LayerSource::Solid { item } => {
-                let ItemKind::Solid(sol) = &self.project.item(*item)?.kind else { return None };
-                // One colour: a solid larger than MAX_SOLID_PIXELS is made at a lower scale (the
-                // buffer carries it) instead of allocating gigabytes for a uniform plane.
-                let (s, w, h) = solid_size(sol.width, sol.height, s);
-                if layer.switches.adjustment {
-                    return Some(Buf { img: Image::filled(w, h, [1.0; 4]), offset: [0.0; 2], scale: s });
-                }
-                let mut c = sol.color;
-                if let Some(conv) = self.pipe.authored_in() {
-                    c = conv.apply(c);
-                }
-                let px = self.pipe.quantize_px([c[0], c[1], c[2], 1.0]);
-                Some(Buf { img: Image::filled(w, h, px), offset: [0.0; 2], scale: s })
+            LayerSource::Solid { .. } => {
+                let (scale, w, h, px) = self.solid_source(layer)?;
+                Some(Buf { img: Image::filled(w, h, px), offset: [0.0; 2], scale })
             }
             LayerSource::Comp { item } => {
                 if self.project.comp_contains(*item, ctx.comp_id) {
@@ -1637,6 +1641,25 @@ impl<'a> Renderer<'a> {
         Buf { img: canvas, offset: [0.0; 2], scale: s }
     }
 
+    fn processed_layer_key(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u64> {
+        let key = self.cache.and_then(|_| cache::layer_key(ctx, layer, self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer)));
+        self.content_key(ctx, layer, self.clipped_key(ctx, layer, key))
+    }
+
+    /// The processed-layer key for a device-local result and the lifetime
+    /// of its cache. Layers with external dependencies stay on the ordinary
+    /// path, where their source files are tracked and checked on every hit.
+    pub fn resident_effect_key(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(std::sync::Weak<()>, u64)> {
+        if !matches!(layer.source, LayerSource::Solid { .. } | LayerSource::Text)
+            || cache::has_expression(&layer.props)
+            || cache::reads_layers(ctx, layer)
+            || self.raster_clip(ctx, layer).is_some()
+        {
+            return None;
+        }
+        Some((self.cache_to_keep()?.device_scope()?, self.processed_layer_key(ctx, layer)?))
+    }
+
     /// Layer pixels after source → masks → effects (no layer styles).
     pub fn content_buf(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Arc<Buf>> {
         self.content_buf_timed(ctx, layer, None).map(|(b, _, _)| b)
@@ -1649,8 +1672,7 @@ impl<'a> Renderer<'a> {
         layer: &Layer,
         mut timing: Option<&mut LayerTiming>,
     ) -> Option<(Arc<Buf>, Option<u64>, Arc<ReadFiles>)> {
-        let key = self.cache.and_then(|_| cache::layer_key(ctx, layer, self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer)));
-        let key = self.content_key(ctx, layer, self.clipped_key(ctx, layer, key));
+        let key = self.processed_layer_key(ctx, layer);
         if let Some((b, files)) = self.cached(key) {
             if let Some(t) = timing.as_deref_mut() {
                 t.cached = true;

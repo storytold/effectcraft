@@ -22,7 +22,7 @@ use crate::theme::Tokens;
 pub enum PassiveTexture {
     Cpu(egui::TextureHandle),
     Gpu(egui::TextureId, Arc<effectcraft_gpu::DisplayFrame>),
-    /// A half-float frame (32 bpc) through the display pass on egui-wgpu's device.
+    /// A half-float or resident frame through the display pass on egui-wgpu's device.
     Baked(Box<crate::display_gpu::Bake>),
 }
 
@@ -173,8 +173,22 @@ pub(crate) fn set_texture(
         {
             FrameImage::CpuF16(f)
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        FrameImage::Gpu(f) if dc.is_some() && gpu.is_none() => {
+            // If the display shader was rejected, apply the monitor conversion
+            // through the existing CPU fallback, as in the active viewer.
+            let pixels = match app.frames.display_pixels(&key, &f) {
+                Some(pixels) => pixels,
+                None => {
+                    let Some(bytes) = app.gpu.as_ref().and_then(|g| g.read_display(&f)) else { return };
+                    Arc::new(egui::ColorImage::from_rgba_premultiplied([f.width as usize, f.height as usize], &bytes))
+                }
+            };
+            cpu_passive_image(app, FrameImage::Cpu(pixels), dc.as_ref())
+        }
         img => cpu_passive_image(app, img, dc.as_ref()),
     };
+    let started = web_time::Instant::now();
     let tex = match (img, app.passive_tex.remove(&id)) {
         (FrameImage::Cpu(img), Some((_, PassiveTexture::Cpu(mut h))))
             if h.size() == crate::frames::fitted_size(img.size, crate::frames::max_texture_side(ctx)) =>
@@ -199,6 +213,19 @@ pub(crate) fn set_texture(
             bake.show(rs, &gpu, &crate::display_gpu::Source::F16(f.clone()), &pass(f.encoding), smooth);
             PassiveTexture::Baked(bake)
         }
+        (FrameImage::Gpu(f), old) if dc.is_some() && gpu.is_some() => {
+            let Some(gpu) = gpu else { return };
+            let mut bake = match old {
+                Some((_, PassiveTexture::Baked(b))) => b,
+                old => {
+                    free(app, old.map(|(_, t)| t));
+                    Box::default()
+                }
+            };
+            let Some(rs) = &app.wgpu else { return };
+            bake.show_resident(rs, &gpu, &f, &pass(super::viewer_tools::rgba8_encoding(app)), smooth);
+            PassiveTexture::Baked(bake)
+        }
         (FrameImage::Gpu(f), old) => {
             let Some(rs) = &app.wgpu else { return };
             let view = f.texture.create_view(&Default::default());
@@ -214,6 +241,9 @@ pub(crate) fn set_texture(
             PassiveTexture::Gpu(tid, f)
         }
     };
+    if let PassiveTexture::Cpu(handle) = &tex {
+        crate::display_gpu::note_egui_update(handle.size(), started);
+    }
     app.passive_tex.insert(id, (key, tex));
 }
 

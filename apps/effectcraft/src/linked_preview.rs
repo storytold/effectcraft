@@ -1,0 +1,161 @@
+//! One full-frame FilmCraft source with an editable EC point-effect stack.
+//! Evaluate only the saved stack. The caller owns the source and renders on its device.
+//! Source: generated here from scratch with the native EC project and effect builders.
+use craft_gpu_link::{BufferEffect, Result};
+use effectcraft_color::Label;
+use effectcraft_effects::{find, flatten_params};
+use effectcraft_project::{BitDepth, ColorSpace, Comp, GroupKind, ItemId, ItemKind, Layer, LayerSource, Project, PropGroup, Solid, Value, build};
+use effectcraft_time::{FrameRate, Tick};
+use std::io::Read;
+use std::path::Path;
+
+const INVERT: &str = "ec.channel.invert";
+const BRIGHT: &str = "ec.color.brightnesscontrast";
+
+fn base(width: u32, height: u32, rate: FrameRate, duration: Tick) -> (Project, ItemId) {
+    let mut p = Project::default();
+    p.settings.bit_depth = BitDepth::Bpc32;
+    p.settings.working_space = Some(ColorSpace::Srgb);
+    p.settings.linearize = true;
+    let mut comp = Comp::new(width, height, rate, duration);
+    let solid = Solid { color: [0.0; 3], width, height, pixel_aspect: 1.0 };
+    let src = p.add_item("FilmCraft input", Label::Red, None, ItemKind::Solid(solid));
+    let layer = build::layer(&mut p, &comp, "FilmCraft input", LayerSource::Solid { item: src }, (width, height), None);
+    comp.layers.push(layer);
+    let id = p.add_item("Linked effects", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    (p, id)
+}
+fn input(p: &mut Project, id: ItemId) -> Result<&mut Layer> {
+    p.comp_mut(id).and_then(|c| c.layers.first_mut()).ok_or_else(|| "missing FilmCraft input".into())
+}
+fn stack(layer: &mut Layer) -> Result<&mut PropGroup> {
+    layer.props.sub_mut("effects").ok_or_else(|| "missing effect stack".into())
+}
+struct Scene {
+    extent: [u32; 2],
+    layer: Layer,
+}
+impl Scene {
+    fn open(path: &Path) -> Result<Self> {
+        const MAX: u64 = 4 * 1024 * 1024;
+        let file = std::fs::File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err("expected a regular EC project file".into());
+        }
+        let mut s = String::new();
+        file.take(MAX + 1).read_to_string(&mut s)?;
+        if s.len() as u64 > MAX {
+            return Err("EC link project exceeds 4 MiB".into());
+        }
+        Self::parse(&s)
+    }
+
+    fn parse(s: &str) -> Result<Self> {
+        let (mut p, notes) = Project::from_json_repaired(s)?;
+        if !notes.is_empty() {
+            return Err("EC project needed repairs".into());
+        }
+        // Permit edits to the stack only. Reject any other render change instead of
+        // silently ignoring layers, masks, transforms or project colour settings.
+        let (_, comp) = p.comps().next().ok_or("missing linked composition")?;
+        let extent = [comp.width, comp.height];
+        if comp.duration <= Tick::ZERO || comp.frame_rate.num <= 0 || comp.frame_rate.den <= 0 {
+            return Err("invalid linked composition time base".into());
+        }
+        let (expected, id) = base(comp.width, comp.height, comp.frame_rate, comp.duration);
+        let layer = input(&mut p, id)?.clone();
+        stack(input(&mut p, id)?)?.children.clear();
+        if p.items != expected.items || p.settings != expected.settings {
+            return Err("only edits to the FilmCraft input effect stack are supported".into());
+        }
+        let effects = layer.effects().ok_or("missing effects")?;
+        if effects.children.len() > 12 {
+            return Err("at most 12 point effects supported".into());
+        }
+        for node in &effects.children {
+            let group = node.as_group().ok_or("expected an effect group")?;
+            let GroupKind::Effect { effect } = &group.kind else {
+                return Err("expected EC effect".into());
+            };
+            if !matches!(effect.as_str(), INVERT | BRIGHT) || effect != &group.match_id {
+                return Err(format!("unsupported EC effect {effect}").into());
+            }
+            let spec = find(effect).ok_or("unknown effect")?;
+            if group.children.len() != spec.params.len() {
+                return Err("unexpected effect properties".into());
+            }
+            for param in &spec.params {
+                let prop = group.get(param.id).ok_or("missing parameter")?;
+                if prop.has_expression() || prop.keys.windows(2).any(|k| k[0].time >= k[1].time) {
+                    return Err("expressions or unsorted keys unsupported".into());
+                }
+                for v in std::iter::once(&prop.value).chain(prop.keys.iter().map(|k| &k.value)) {
+                    match (param.id, v) {
+                        ("channel", Value::Enum(0)) | ("useLegacy", Value::Bool(_)) | ("brightness" | "contrast" | "blend", Value::Scalar(_)) => {}
+                        _ => return Err(format!("unsupported EC parameter {}", param.id).into()),
+                    }
+                }
+            }
+        }
+        Ok(Self { layer, extent })
+    }
+    pub fn at(&self, t: Tick) -> Result<Vec<BufferEffect>> {
+        if !self.layer.is_active_at(t) {
+            return Err("outside EC input duration".into());
+        }
+        let local = self.layer.layer_time(t);
+        let mut result = Vec::new();
+        for group in self.layer.effects().ok_or("missing effects")?.groups().filter(|g| g.enabled) {
+            let params = flatten_params(group, &mut |prop| prop.value_at(local));
+            result.push(match group.match_id.as_str() {
+                INVERT if params.e("channel") == 0 => BufferEffect::InvertRgb { mix: 1. - params.f("blend") as f32 / 100. },
+                BRIGHT => BufferEffect::BrightnessContrast {
+                    brightness: params.f("brightness") as f32,
+                    contrast: params.f("contrast") as f32,
+                    legacy: params.b("useLegacy"),
+                },
+                _ => return Err("unsupported effect or channel".into()),
+            });
+        }
+        Ok(result)
+    }
+}
+
+pub fn run(path: &Path) -> Result<()> {
+    let mut scene = Scene::open(path)?;
+    let mut revision = 1;
+    let extent = scene.extent;
+    craft_gpu_link::serve(extent, |tick, requested| {
+        if requested != revision {
+            scene = Scene::open(path)?;
+            if scene.extent != extent {
+                return Err("reconnect after resizing the linked composition".into());
+            }
+            revision = requested;
+        }
+        scene.at(Tick(tick))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn placeholder_never_becomes_a_solid_after_an_unsupported_edit() -> Result<()> {
+        let (mut project, id) = base(320, 180, FrameRate::FPS_30, Tick::from_seconds_f64(2.));
+        assert!(Scene::parse(&project.to_json())?.at(Tick::ZERO)?.is_empty());
+        let layer = input(&mut project, id)?;
+        layer.props.prop_mut("transform/opacity").ok_or("missing opacity")?.value = Value::Scalar(40.);
+        layer.name = "Background".into();
+        assert!(Scene::parse(&project.to_json()).is_err());
+        for item in project.items.values_mut() {
+            item.name = "Artwork".into();
+        }
+        // Saved artwork must be rendered by the in-process host. The template
+        // evaluator must never substitute an identity stack for its pixels.
+        assert!(Scene::parse(&project.to_json()).is_err());
+        input(&mut project, id)?.switches.adjustment = true;
+        assert!(Scene::parse(&project.to_json()).is_err());
+        Ok(())
+    }
+}

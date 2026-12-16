@@ -202,8 +202,19 @@ fn store_q(p: vec2<i32>, v: vec4<f32>, levels: f32, inv: f32) {
     }
 }
 
-// Colour conversion on straight colour (render::color::convert).
-// u[0] = (decode curve, has matrix, encode curve); f[0..3] = matrix rows.
+// render::color::compand, applied to each linear channel above the knee.
+fn output_compand(v: f32) -> f32 {
+    let knee = 0.8;
+    if (v <= knee) {
+        return v;
+    }
+    let headroom = 1.0 - knee;
+    return knee + headroom * (1.0 - exp(-(v - knee) / headroom));
+}
+
+// Colour conversion on straight colour (render::color::convert and output_hdr).
+// u[0] = (decode curve, has matrix, encode curve, HDR mode).
+// f[0..3] = matrix rows, f[3].xy = optional levels and reciprocal.
 @compute @workgroup_size(16, 16)
 fn convert(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
@@ -214,7 +225,7 @@ fn convert(@builtin(global_invocation_id) gid: vec3<u32>) {
     let s = textureLoad(src, p, 0);
     let a = s.w;
     if (a <= 0.0) {
-        textureStore(out, p, s);
+        store_q(p, s, P.f[3].x, P.f[3].y);
         return;
     }
     var c = unpremul_rgb(s.xyz, a);
@@ -228,11 +239,21 @@ fn convert(@builtin(global_invocation_id) gid: vec3<u32>) {
         let m2 = P.f[2].xyz;
         c = vec3<f32>(m0.x * c.x + m0.y * c.y + m0.z * c.z, m1.x * c.x + m1.y * c.y + m1.z * c.z, m2.x * c.x + m2.y * c.y + m2.z * c.z);
     }
+    if (P.u[0].w == 1u) {
+        c = vec3<f32>(output_compand(c.x), output_compand(c.y), output_compand(c.z));
+    } else if (P.u[0].w == 2u) {
+        // Extended Reinhard on luminance with linear white at 4.
+        let l = luminance(c);
+        if (l > 0.0) {
+            let mapped = l * (1.0 + l / 16.0) / (1.0 + l);
+            c *= mapped / l;
+        }
+    }
     let ec = P.u[0].z;
     if (ec != 0u) {
         c = vec3<f32>(curve_encode(ec, c.x), curve_encode(ec, c.y), curve_encode(ec, c.z));
     }
-    textureStore(out, p, vec4<f32>(c * a, a));
+    store_q(p, vec4<f32>(c * a, a), P.f[3].x, P.f[3].y);
 }
 
 // Box-filter halving for minification (raster::warp::half).
@@ -639,6 +660,76 @@ fn straight(px: vec4<f32>) -> vec3<f32> {
     return unpremul_rgb(px.xyz, px.w);
 }
 
+// Shared by the texture compositor and the packed-buffer compute pass.
+fn point_brightness_contrast(pixel: vec4<f32>, mode: u32, settings: vec4<f32>) -> vec4<f32> {
+    var px = pixel;
+    let a = pixel.w;
+    if (a > 0.0) {
+        let c = straight(px);
+        let br = settings.x;
+        let k = settings.y;
+        let ct = settings.z;
+        if (mode == 1u) {
+            px = vec4<f32>(max((c + br - 0.5) * k + 0.5, vec3<f32>(0.0)) * a, a);
+        } else if (mode == 2u) {
+            // Brightness & Contrast tone curves (effects crate bc_modern, AE-fitted #681).
+            var o = c;
+            // Negative settings invert the positive curves (reciprocal exponents).
+            var g = max(1.0 + 0.53 * abs(ct), 0.05);
+            if (ct < 0.0) {
+                g = 1.0 / g;
+            }
+            var e = exp2(1.24 * abs(br));
+            if (br < 0.0) {
+                e = 1.0 / e;
+            }
+            for (var i = 0; i < 3; i++) {
+                if (c[i] < 1.0) {
+                    var v = max(c[i], 0.0);
+                    if (br != 0.0) {
+                        v = 1.0 - powz(1.0 - v, e);
+                    }
+                    if (ct != 0.0) {
+                        if (v < 0.5) {
+                            v = 0.5 * powz(2.0 * v, g);
+                        } else {
+                            v = 1.0 - 0.5 * powz(max(2.0 - 2.0 * v, 0.0), g);
+                        }
+                    }
+                    o[i] = v;
+                }
+            }
+            px = vec4<f32>(o * a, a);
+        }
+    }
+    return px;
+}
+
+fn point_invert(pixel: vec4<f32>, ch: u32, blend: f32) -> vec4<f32> {
+    var px = pixel;
+    let a = pixel.w;
+    if (ch == 4u) {
+        let na = 1.0 - a;
+        var k = 0.0;
+        if (a > 0.0) {
+            k = na / a;
+        }
+        let inv = vec4<f32>(px.xyz * k, na);
+        px = px + (inv - px) * blend;
+    } else if (a > 0.0) {
+        let s = straight(px);
+        var o = s;
+        switch ch {
+            case 1u: { o.x = 1.0 - s.x; }
+            case 2u: { o.y = 1.0 - s.y; }
+            case 3u: { o.z = 1.0 - s.z; }
+            default: { o = 1.0 - s; }
+        }
+        px = vec4<f32>((s + (o - s) * blend) * a, a);
+    }
+    return px;
+}
+
 // u[0].x = op:
 //  1 Tint            f[0] = black, f[1] = white, f[2].x = amount
 //  2 Bright/Contrast f[0] = (brightness, k)
@@ -678,44 +769,7 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
         case 2u: {
-            if (a > 0.0) {
-                let c = straight(px);
-                let br = P.f[0].x;
-                let k = P.f[0].y;
-                let ct = P.f[0].z;
-                if (P.u[0].y == 1u) {
-                    px = vec4<f32>(max((c + br - 0.5) * k + 0.5, vec3<f32>(0.0)) * a, a);
-                } else if (P.u[0].y == 2u) {
-                    // Brightness & Contrast tone curves (effects crate bc_modern, AE-fitted #681).
-                    var o = c;
-                    // Negative settings invert the positive curves (reciprocal exponents).
-                    var g = max(1.0 + 0.53 * abs(ct), 0.05);
-                    if (ct < 0.0) {
-                        g = 1.0 / g;
-                    }
-                    var e = exp2(1.24 * abs(br));
-                    if (br < 0.0) {
-                        e = 1.0 / e;
-                    }
-                    for (var i = 0; i < 3; i++) {
-                        if (c[i] < 1.0) {
-                            var v = max(c[i], 0.0);
-                            if (br != 0.0) {
-                                v = 1.0 - powz(1.0 - v, e);
-                            }
-                            if (ct != 0.0) {
-                                if (v < 0.5) {
-                                    v = 0.5 * powz(2.0 * v, g);
-                                } else {
-                                    v = 1.0 - 0.5 * powz(max(2.0 - 2.0 * v, 0.0), g);
-                                }
-                            }
-                            o[i] = v;
-                        }
-                    }
-                    px = vec4<f32>(o * a, a);
-                }
-            }
+            px = point_brightness_contrast(px, P.u[0].y, P.f[0]);
         }
         case 3u: {
             if (a > 0.0) {
@@ -795,27 +849,7 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
         case 6u: {
-            let ch = P.u[0].y;
-            let blend = P.f[0].x;
-            if (ch == 4u) {
-                let na = 1.0 - a;
-                var k = 0.0;
-                if (a > 0.0) {
-                    k = na / a;
-                }
-                let inv = vec4<f32>(px.xyz * k, na);
-                px = px + (inv - px) * blend;
-            } else if (a > 0.0) {
-                let s = straight(px);
-                var o = s;
-                switch ch {
-                    case 1u: { o.x = 1.0 - s.x; }
-                    case 2u: { o.y = 1.0 - s.y; }
-                    case 3u: { o.z = 1.0 - s.z; }
-                    default: { o = 1.0 - s; }
-                }
-                px = vec4<f32>((s + (o - s) * blend) * a, a);
-            }
+            px = point_invert(px, P.u[0].y, P.f[0].x);
         }
         case 7u: {
             let c = P.f[0];
@@ -1077,6 +1111,16 @@ fn bokeh_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ---------------------------------------------------------------- pool
+
+// Source-space mask coverage, including mask opacity and motion blur.
+// Layer opacity is applied later at placement.
+@compute @workgroup_size(16, 16)
+fn masked_fill(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let p = vec2<i32>(gid.xy);
+    if (all(p < out_dims())) {
+        textureStore(out, p, P.f[0] * textureLoad(src, p, 0).r);
+    }
+}
 
 // Set every pixel to f[0] (clearing reused working textures; NaN poison under test).
 @compute @workgroup_size(16, 16)
