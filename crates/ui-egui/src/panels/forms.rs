@@ -999,11 +999,11 @@ fn string_list(
 fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect, String)>, browse: &mut Option<usize>, focused: &mut bool) {
     egui::Grid::new("form-grid").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
         for (i, fl) in f.fields.iter_mut().enumerate() {
-            ui.label(tr(&fl.label));
+            let label = ui.label(tr(&fl.label));
             let r = match &mut fl.kind {
                 FieldKind::Number { value, speed } => {
                     let dec = if *speed < 0.01 { 5 } else { 3 };
-                    let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(value).speed(*speed).max_decimals(dec)));
+                    let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(value).speed(*speed).max_decimals(dec))).labelled_by(label.id);
                     // The first field takes the keyboard when the form opens. (A number edits
                     // as text once focused; the selection is clamped to what it shows.)
                     if !std::mem::replace(focused, true) {
@@ -1053,7 +1053,7 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
                     .inner
                     .rect
                 }
-                FieldKind::Bool(b) => crate::widgets::labelled_checkbox(ui, b, "").rect,
+                FieldKind::Bool(b) => crate::widgets::labelled_checkbox(ui, b, "").labelled_by(label.id).rect,
                 FieldKind::Choice { options, sel } => {
                     let cur = options.get(*sel).map(|o| o.0.clone()).unwrap_or_default();
                     // The column keeps its width: a long choice (a GPU adapter's name) ends in an

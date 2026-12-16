@@ -990,6 +990,16 @@ fn guide_grid_clears_guides_and_refuses_a_layout_that_does_not_fit() {
 }
 
 #[test]
+fn guide_grid_refuses_a_percentage_position_that_is_not_finite() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Tiny", "width": 16, "height": 16, "frameRate": 30, "duration": 1})).unwrap();
+    s.execute("view.addGuide", json!({"position": 4})).unwrap();
+    assert!(s.execute("view.guideGrid", json!({"marginLeft": 1e308, "percent": true})).is_err());
+    assert_eq!(s.active_comp().unwrap().guides.len(), 1, "the refused layout changes nothing");
+    assert_eq!(s.active_comp().unwrap().guides[0].position, 4.0);
+}
+
+#[test]
 fn guide_grid_checks_room_only_on_axes_that_have_columns_or_rows() {
     let mut s = comp_640x360();
     // Columns with crossed margins on the row axis: the columns do not use area_h.

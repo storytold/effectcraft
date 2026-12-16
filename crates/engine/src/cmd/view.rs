@@ -176,6 +176,9 @@ fn guide_grid(s: &mut Session, p: &Value) -> Result<Value> {
             g
         })
         .collect();
+    if guides.iter().any(|g| !g.position.is_finite()) {
+        return Err(bad("view.guideGrid", "the margins are too large for the guide positions"));
+    }
     let added = guides.len();
     let vertical = guides.iter().filter(|g| g.vertical).count();
     let total = s.edit("Guide Grid", None, |proj, _| {
