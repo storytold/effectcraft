@@ -633,7 +633,8 @@ impl PurgeName {
 pub struct Purged {
     folders: Vec<PathBuf>,
     entries: u64,
-    /// Files [`DiskCache::clear`] could not delete where they were (a folder it could not set aside).
+    /// Files [`DiskCache::clear`] could not delete where they were (a folder it could not set
+    /// aside), plus 1 when it could not list the folders an earlier purge left.
     left: u64,
 }
 
@@ -701,10 +702,17 @@ fn files_left(path: &Path) -> u64 {
 }
 
 /// The folders a purge left unfinished in the cache's version folder `dir` (cancelled, or the app
-/// closed while they were deleted): only folders named as [`PurgeName`] names them.
-fn unfinished_purges(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
-    entries.flatten().filter(|e| e.file_name().to_str().and_then(PurgeName::parse).is_some()).map(|e| e.path()).collect()
+/// closed while they were deleted): only folders named as [`PurgeName`] names them. An error when
+/// `dir` or one of its entries can't be listed.
+fn unfinished_purges(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut folders = vec![];
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().to_str().and_then(PurgeName::parse).is_some() {
+            folders.push(entry.path());
+        }
+    }
+    Ok(folders)
 }
 
 /// One sweep of unfinished purges counted in [`Queue::sweeps`] (which [`DiskCache::flush`] waits
@@ -731,7 +739,7 @@ impl Drop for Sweeping {
 
 /// What became of an entry folder in [`DiskCache::set_aside`].
 enum SetAside {
-    Moved,
+    Moved(PathBuf),
     Absent,
     Refused,
 }
@@ -1148,15 +1156,27 @@ impl DiskCache {
         for paths in drained_drops {
             self.end_drop(&paths);
         }
-        let mut left = 0;
+        let (mut folders, mut left) = (vec![], 0);
         for kind in PurgeName::KINDS {
-            if let SetAside::Refused = self.set_aside(kind) {
-                #[cfg(test)]
-                self.at(At::PurgeDeletesInPlace);
-                left += remove_folder(&self.dir.join(kind.dir()));
+            match self.set_aside(kind) {
+                SetAside::Moved(aside) => folders.push(aside),
+                SetAside::Absent => {}
+                SetAside::Refused => {
+                    #[cfg(test)]
+                    self.at(At::PurgeDeletesInPlace);
+                    left += remove_folder(&self.dir.join(kind.dir()));
+                }
             }
         }
-        let folders = unfinished_purges(&self.dir);
+        match unfinished_purges(&self.dir) {
+            Ok(unfinished) => folders.extend(unfinished),
+            Err(e) => {
+                log::warn!("disk cache at {}: an earlier purge's folders could not be listed: {e}", self.folder().display());
+                left += 1;
+            }
+        }
+        folders.sort();
+        folders.dedup();
         q.purges -= 1;
         drop(q);
         cv.notify_all();
@@ -1185,7 +1205,7 @@ impl DiskCache {
                 continue;
             }
             match self.rename(&live, &aside) {
-                Ok(()) => return SetAside::Moved,
+                Ok(()) => return SetAside::Moved(aside),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SetAside::Absent,
                 Err(_) => break,
             }
@@ -1205,10 +1225,14 @@ impl DiskCache {
     /// while they were deleted). Only set-aside folders are deleted: the live entries stay.
     #[cfg(not(target_arch = "wasm32"))]
     fn delete_unfinished_purges(&self) {
-        let folders = unfinished_purges(&self.dir);
-        if folders.is_empty() {
-            return;
-        }
+        let folders = match unfinished_purges(&self.dir) {
+            Ok(folders) if !folders.is_empty() => folders,
+            Ok(_) => return,
+            Err(e) => {
+                log::warn!("disk cache at {}: an unfinished purge could not be looked for: {e}", self.folder().display());
+                return;
+            }
+        };
         let sweeping = Sweeping::start(&self.queue);
         let folder = self.folder().to_path_buf();
         let sweep = move || {
@@ -4221,6 +4245,60 @@ mod tests {
         };
         let (a, b) = (run(first), run(second));
         assert_eq!((a.join().unwrap(), b.join().unwrap()), (Some(0), Some(0)));
+        assert_eq!(files_in(&dc), (vec![], vec![]));
+    }
+
+    /// A purge lists each set-aside folder once: the folders it moved and those an earlier purge
+    /// left unfinished.
+    #[test]
+    fn a_purge_lists_each_folder_once() {
+        let dc = DiskCache::open(tmpdir("purge-once"), 1 << 30).unwrap();
+        put_frames(&dc, 0..2);
+        assert_eq!(dc.clear().delete(|_, _| false), None);
+        put_frames(&dc, 2..3);
+        let purged = dc.clear();
+        let mut folders = purged.folders.clone();
+        folders.sort();
+        folders.dedup();
+        assert_eq!((purged.folders.len(), folders.len()), (4, 4), "two left unfinished, two moved now");
+        assert_eq!(purged.delete(|_, _| true), Some(0));
+        assert_eq!(files_in(&dc), (vec![], vec![]));
+    }
+
+    /// In a cache folder that can be written and searched but not listed, a purge still deletes
+    /// the folders it moved aside, and says that it could not look for an earlier purge's.
+    #[cfg(unix)]
+    #[test]
+    fn a_purge_in_a_folder_it_cannot_list_deletes_what_it_moved_and_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let dc = DiskCache::open(tmpdir("purge-unlisted"), 1 << 30).unwrap();
+        put_frames(&dc, 0..2);
+        assert_eq!(dc.clear().delete(|_, _| false), None);
+        let earlier = files_in(&dc).1;
+        assert_eq!(earlier.len(), 4);
+        put_frames(&dc, 2..5);
+        std::fs::set_permissions(&dc.dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        if std::fs::read_dir(&dc.dir).is_ok() {
+            std::fs::set_permissions(&dc.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let purged = dc.clear();
+        let left = purged.delete(|_, _| true);
+        std::fs::set_permissions(&dc.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (live, mut aside) = files_in(&dc);
+        aside.sort();
+        assert_eq!(left, Some(1), "the folder that could not be listed counts as left");
+        assert!(live.is_empty(), "{live:?}");
+        assert_eq!(
+            aside,
+            {
+                let mut e = earlier;
+                e.sort();
+                e
+            },
+            "only the earlier purge's files are left"
+        );
+        assert_eq!(dc.clear().delete(|_, _| true), Some(0), "the next purge in a listable folder finishes it");
         assert_eq!(files_in(&dc), (vec![], vec![]));
     }
 }
