@@ -883,6 +883,7 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
     let align = align_index(doc.justify);
     let first_baseline = lay.line_boxes.first().map(|b| b[1]).unwrap_or(0.0);
     let mut arc = vec![0.0f64; n];
+    let mut closing_tracking = vec![0.0f64; n];
     if let Some((pm, _, force, fm, lm)) = &on_path {
         let mut i = 0;
         while i < n {
@@ -891,10 +892,13 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
             while j < n && lay.glyphs[j].line_index == line {
                 j += 1;
             }
-            let xs: Vec<f64> = (i..j).map(|gi| origin(gi)[0] + advance(gi) / 2.0).collect();
             let last = j - 1;
-            let panel_tracking = lay.styles.get(lay.glyphs[last].run).map_or(0.0, |st| f64::from(effectcraft_text::text_style(st).tracking_step()));
-            let ends = [origin(i)[0] - xfs[i].track_before, origin(last)[0] + advance(last) + xfs[last].track_after + panel_tracking];
+            if pm.closed && *force {
+                closing_tracking[last] = lay.styles.get(lay.glyphs[last].run).map_or(0.0, |st| f64::from(effectcraft_text::text_style(st).tracking_step()));
+            }
+            let slot = |gi: usize| advance(gi) + closing_tracking[gi];
+            let xs: Vec<f64> = (i..j).map(|gi| origin(gi)[0] + slot(gi) / 2.0).collect();
+            let ends = [origin(i)[0] - xfs[i].track_before, origin(last)[0] + slot(last) + xfs[last].track_after];
             let lb = lay.line_boxes.get(line).copied().unwrap_or([0.0; 4]);
             let fit = path_text::PathFit { length: pm.length(), closed: pm.closed, first_margin: *fm, last_margin: *lm, force: *force };
             let pos = path_text::arc_positions(&xs, [lb[0], lb[0] + lb[2]], ends, align, &fit);
@@ -938,6 +942,7 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
                 _ => (g.path.clone(), g.advance),
             },
         };
+        let adv = adv + closing_tracking[gi];
         if outline.elements().is_empty() {
             continue;
         }
