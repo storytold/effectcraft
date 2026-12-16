@@ -1921,7 +1921,7 @@ impl Frames {
                 if q.requeue.get(&key).is_none_or(|j| urgent || (j.background && want == Want::Prefetch)) {
                     q.seq += 1;
                     let seq = q.seq;
-                    let job = Job { key, src: src.clone(), comp, t, opts, urgent, background: want == Want::Background, seq, cancel: Arc::default() };
+                    let job = Job { key, src: src.clone(), comp, t, opts, urgent, background: want == Want::Background, pane, seq, cancel: Arc::default() };
                     q.requeue.insert(key, job);
                 }
                 drop(inf);
@@ -2737,6 +2737,7 @@ impl Default for Queue {
             requeue: HashMap::new(),
             background_suspended: false,
             running: HashSet::new(),
+            claimed: HashSet::new(),
             urgent_running: 0,
             running_cancels: Vec::new(),
             seq: 0,
