@@ -152,6 +152,8 @@ Commands (CLI, MCP, control channel):
 - `composition.motionPath`, `composition.motionPathSeconds`, `composition.motionPathKeyframes`:
   how much of a position motion path the viewer draws (all, none, N seconds or N keyframes
   around the current time)
+- `composition.moveEntireMotionPath` (off): dragging a layer with the Selection tool moves
+  all its Position keys together. Dragging a visible path key still edits that key.
 - `previews.showInternalWireframes`: outlines of the layers inside a selected collapsed precomp
 - `previews.zoomQuality`: Faster = nearest-neighbour viewer scaling, More Accurate = averaged
   (bilinear, mipmapped) when the frame is shown below 100 %; magnified frames show their pixels as
@@ -185,6 +187,11 @@ Commands (CLI, MCP, control channel):
 - `import.unlabeledAlpha`: alpha of TGA / TIFF / movie footage (Ask opens Interpret Footage;
   Guess takes premultiplied for movies, straight for stills)
 - `import.dragImportAs`: layered files dropped on the window import as footage or a comp
+- `import.systemFileDialog`: File ▸ Import ▸ File… and Multiple Files… open the system's file
+  dialog, and numbered stills ask about the sequence options after the pick; off (the default),
+  they open EffectCraft's import file browser with the options below the file list (desktop)
+- `import.collapseSequences`: the import file browser's Collapse Sequences option, each run of
+  numbered stills listed as one entry with its frame range (off at first, remembered from the browser)
 - `export.defaultOutputFolder`: where relative Render Queue outputs go
 - `export.segmentSequences`, `export.segmentSequenceFiles`: sequences split into numbered
   folders of N files; `export.segmentMovies`, `export.segmentMovieMb`: movies split into

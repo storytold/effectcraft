@@ -668,6 +668,9 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
             // The commands' file dialogs don't block the frame where the platform's backend
             // would (#511, #1275); see [`install_file_dialogs`].
             let file_dialogs = install_file_dialogs(&mut app);
+            // File ▸ Import opens the import file browser, with the sequence options under the
+            // file list (unless Settings ▸ Import ▸ Use System File Dialog for Import).
+            app.hooks.import_browser = true;
             #[cfg(target_os = "macos")]
             {
                 app.hooks.app_action = Some(Box::new(native_menu::app_action));

@@ -124,13 +124,12 @@ fn rotate(e: &mut Enc, ctx: &EffectCtx, img: &GpuImage) -> Option<GpuImage> {
 
 fn converter(e: &mut Enc, ctx: &EffectCtx, img: &GpuImage) -> Option<GpuImage> {
     let pr = ctx.params;
-    let from = (pr.e("sourceProjection"), pr.f("sourceHorizontalFov"));
-    let to = (pr.e("targetProjection"), pr.f("targetHorizontalFov"));
-    if from.0 == to.0 && (!matches!(from.0, 4 | 5) || from.1 == to.1) && pr.f("tilt") == 0.0 && pr.f("pan") == 0.0 && pr.f("roll") == 0.0 {
+    let [from, to] = effectcraft_effects::vr_converter_projections(pr);
+    if from.same_projection(to) && pr.f("tilt") == 0.0 && pr.f("pan") == 0.0 && pr.f("roll") == 0.0 {
         return Some(img.clone());
     }
     let m = rot(ctx, "tilt", "pan", "roll");
-    let (from, to) = ((from.0, from.1 as f32), (to.0, to.1 as f32));
+    let (from, to) = ((from.kind, from.fov as f32), (to.kind, to.fov as f32));
     per_eye(e, img, layout(ctx), |e, img, _| Some(convert(e, img, from, to, &m, img.width, img.height, None)))
 }
 

@@ -177,8 +177,8 @@ See [MCP conventions](mcp.md) for core tools, resources, strict arguments, and r
 | `add_effect {layer, effect, values?, comp?}` | Apply an effect and set its parameters in one call and one undo step (a failing value leaves nothing applied); returns the instance path (`effects/#n`) and its parameter paths. |
 | `render_frame {comp?, time? \| times?, columns?, labels?, max_side?, path?, inline?, transparent?}` | Returns a PNG image of a frame; `transparent: true` keeps the alpha (as an RGB + Alpha render writes it) instead of compositing over the comp background. `times` (1 to 64 comp seconds, not with `time`) returns one contact-sheet PNG instead, the frames tiled row by row in the order given: `columns` sets the grid width (default near-square), `max_side` applies to each cell (default 320; a sheet is at most 7680 pixels on a side), `labels` (default true) draws each cell's time. The metadata gives `comp`, `times`, `columns`, `rows`, `cellWidth`, `cellHeight`, `width` and `height`. `path` writes the sheet in a headless session; bridged, a sheet comes back inline only. |
 | `open_project {path \| demo \| new}` / `save_project {path?}` | Open and save files. |
-| `undo {steps?}` / `redo {steps?}` | History. |
-| `history {goto?}` | The branching undo history (History panel): every state with its index, id, label, branch depth and whether it's current; `goto` (an index or id) jumps to any state, on any branch, without losing the others. |
+| `undo {steps?, expect?}` / `redo {steps?, expect?}` | History. `steps` (default 1) are taken as one engine command (`edit.undo` / `edit.redo` with `steps`), so no edit by the window or another controller can fall between two of them; the answer is `{steps, undoStack}`, `steps` being how many were done (fewer than asked when the history runs out). `expect` is a state id from `history`: the call refuses, changing nothing, when that state is not the current one (see History below). |
+| `history {goto?, expect?}` | The branching undo history (History panel): every state with its index, id, label, branch depth and whether it's current; `goto` (an index or id) jumps to any state, on any branch, without losing the others; `expect` (a state id) makes the jump refuse, changing nothing, unless that state is the current one. |
 | `script_ui {action?, window?, widget?, value?, result?}` | Drive ScriptUI windows that scripts opened: `list` (default) the open windows, `get` a window's control tree, `click` a button / checkbox / radio button, `set` text, a slider or a list item, `close` a window (`result`: what a dialog's `show()` returns, default 2 = Cancel). |
 | `batch {steps: [{command, params}], label?, atomic?}` | Several commands in one call and one undo step (`engine.batch`); `"$N.key"` in a param is step N's result (`"$1.layer"`). A failing step rolls the batch back and names the step. |
 | *(window)* `screenshot {panel?, id?, max_side?, path?}`, `ui_inspect`, `ui_elements {prefix?}`, `ui_click`, `ui_drag`, `ui_key`, `ui_type`, `ui_set`, `control {method, params}` | Look at and operate the live window. |
@@ -189,7 +189,16 @@ See [MCP conventions](mcp.md) for core tools, resources, strict arguments, and r
 | `agent_folders` | The folders this session's file commands may open from (`read_folder`) and save to (`write_folder`), or `unrestricted: true` for the deprecated `--bridge` started without automation roots. In the open window, the window answers from the agent folders it uses. |
 | `render_preview` | Render a PNG without writing a file (`comp`, `time`, `max_side`, `transparent`), or a contact sheet of several times (`times`, `columns`, `labels`, as `render_frame`). |
 
-Layers are referenced by id (from `get_comp`), `"#n"` (1-based index from the top) or name. Comps are
+Layers are referenced by id (from `get_comp`), `"@id"`, `"#n"` (1-based place from the top) or name.
+A bare number is an id when a layer of the comp has it, and otherwise the 1-based place it spells, so an
+id that was kept after its layer was deleted can land on another layer. For an id held across calls send
+`"@id"` instead: it is that id and nothing else, and the call is refused when no layer has it. The same
+`"@uid"` form names an effect (`effect`, `effects`), a mask (`mask`) or a text animator (`animator`) by
+its uid; their bare numbers are read as a uid first, then as a 1-based place. A layer, effect, mask or
+animator whose name is `@` followed by digits is reached by its id or place, not by that name. An
+`"@id"` whose digits are past `u64` names nothing and is refused too; for `liquify.stroke` and
+`liquify.clear`, an explicit `effect` that is not a uid or such an id is refused, and the last Liquify
+effect is the default only when `effect` is omitted. Comps are
 referenced by id or name, and default to the active comp. An id may also be sent as a string (`"98"`):
 an all-digit string that matches no name is taken as the id. Property paths come from `get_layer`, for
 example `transform/position`, `transform/opacity`, `effects/#1/blurriness` or `@57` (by uid). Times
@@ -378,6 +387,14 @@ build real projects through these interfaces; they are worked examples of everyt
   only on those properties (the Timeline passes its revealed ones, as J / K and Ctrl+Alt+A do).
 * **Easing with Keyframe Velocity**: select keys by path, `keys.select {"keys":[{"layer":"Ring","path":"contents/trim/end","time":0}]}`,
   then `keys.velocity {"outSpeed":0,"outInfluence":33.33}`.
+  `keys.delete`, `keys.velocity` and `keys.interpolation` also take the keys themselves, in
+  `keys.select`'s form, and the composition they are in: `keys.delete {"comp":"Intro","keys":[{"layer":"Ring","path":"contents/trim/end","time":0}]}`
+  acts on those keys of that composition (the active one when `comp` is left out) and leaves the
+  active composition and every key selection as they were, except that a deleted key is no longer selected. A key
+  entry gives `time` (snapped to the nearest stored key, read in `timeBase`) or `index` (the 0-based place of the stored key in its
+  property, with no time conversion; both is refused). A key
+  that matches nothing refuses the whole call. `keys.select` only selects in the active composition and refuses a
+  `comp` that names another.
 * **Gradients**: `set_property {"path":"contents/gfill/colors","value":["#0080ff","#ffff00"]}` or
   `{"colors":[[0,"#0080ff"],[1,[1,1,0]]],"opacities":[[0,1],[1,0.5]]}`.
 * **Projects**: `file.import` takes `.ecproj` / `.ecprojx` and After Effects projects (`.aep`, `.aepx`)
@@ -411,7 +428,10 @@ build real projects through these interfaces; they are worked examples of everyt
   `mask.setRoundness {layer, mask, roundness}` (0 = square corners); it only reshapes a rectangular mask.
 * **Renders**: `renderQueue.add {comp, format: h264|prores|webm|png…, channels: rgba,
   proresProfile: 4444, output}` then `renderQueue.render {"wait": true}` (an item whose footage is
-  missing or outside the read roots fails unless `allowMissing: true`, see [mcp.md](mcp.md)). Check a render by
+  missing or outside the read roots fails unless `allowMissing: true`, see [mcp.md](mcp.md)). For an asynchronous
+  render, poll `renderQueue.progress {}` for frame counts, percentage, rate and ETA. A finished
+  job returns its most recent item's outcome in `lastItem`; before the first render this is null.
+  Check a render by
   importing it (`file.import`, `file.newCompFromSelection`) and `render_frame {transparent: true}`
   for its alpha (ProRes 4444 and WebM VP9 alpha both read back as straight alpha).
   OpenEXR sequences (`format: exr`) are scan-line files, linear and premultiplied, and take
@@ -446,6 +466,17 @@ build real projects through these interfaces; they are worked examples of everyt
 * **Essential Graphics**: controls can be addressed by name (`essential.set {"layer":"#1",
   "control":"Title","value":"John Smith"}`); a command that targets an explicit `comp` runs even
   when the active comp would disable it (`essential.exportTemplate {"comp":"Lower Third", …}`).
+  A template instance also has an identity (`instance`, a number) that the engine never gives to
+  another instance in the process: `essential.importTemplate`, `layer.addItem`, `comp.info` (per
+  layer) and `essential.instance` answer it, and `essential.set`, `essential.pushToComp`,
+  `essential.revert` and `essential.instance` accept it in place of `comp` and `layer`. Composition
+  and layer ids are given out again (after an undo, or in another project), so a script that keeps
+  an instance across edits should keep this number. A call whose `instance` names an instance that
+  is gone (a new, opened, reverted or closed project; an undo or history jump that removed it; its
+  layer deleted) is refused with `instance N no longer exists: ...` and changes nothing; a redo or
+  history jump that brings the same instance back makes the number valid again. Identities are not
+  saved: a project that is opened gives its instances new ones. `instance` together with a `layer`
+  that is another layer is refused.
   The CLI also renders an exported template directly:
   `effectcraft-cli render --template lt.ectemplate --values values.json --out 'title_[#####].png'`.
   `values.json` is an object such as `{"Title":"John Smith","Bar Color":"#00c080","Bar Opacity":50}`;
@@ -457,7 +488,21 @@ build real projects through these interfaces; they are worked examples of everyt
   Values must fit in 1 MiB. Invalid JSON, unknown controls and invalid values fail before rendering.
   Template mode cannot be combined with `--project`, `--demo`, `--bridge`, `--queue` or `--comp`.
 * **History**: Levels of Undo defaults to 32 (`prefs.set {"key":"general.undoLevels","value":99}`);
-  `history` lists branches and `history {"goto": id}` jumps between them. A command that changes
+  `history` lists branches and `history {"goto": id}` jumps between them. A state's id (`s` and
+  hexadecimal digits) is never given to another state of the session, not after the history
+  dropped the state (undo levels, Purge ▸ Undo) and not after New or Open Project; a state keeps
+  its id across undo, redo and jumps, and ids do not carry over to a reopened project. When
+  another controller may act on the same session, name the state you expect to leave:
+  `undo {"expect": id}`, `redo {"expect": id}` and `history {"goto": …, "expect": id}` (engine
+  commands `edit.undo`, `edit.redo`, `edit.history`, `edit.history.goto`) refuse with a bad-params
+  error naming both ids, changing nothing, when `id` is not the current state. `steps` checks it
+  once, against the state before the first step, and `undo` / `redo` run all their steps inside
+  that one command (one `engine.execute`, also over the GUI bridge), so the guard covers the whole
+  call: it either takes every step it can or refuses before the first; there is no partial result
+  from a mismatch. Without enough history the steps stop early and the answer's `steps` counts
+  those done. A wrong `expect` is refused even when there is nothing to undo or redo. An edit
+  that folds into the previous step (the same `merge` key, as in a drag) adds no undo step but
+  gives the current state a new id, so an id read before it is stale. A command that changes
   nothing (a value set to what it already is) records no undo step. `get_state` reports `dirty`
   (unsaved changes); it follows undo, so undoing back to the saved state clears it.
 * **Unsaved changes**: commands run through MCP / `engine.execute` never ask to save. In the
@@ -823,7 +868,9 @@ in the Plug-in Library: [publishing-plugins.md](publishing-plugins.md).
 
 * `edit.history.list` lists every undo state as a tree (undoing then editing keeps the undone
   states as a branch); `edit.history.goto {"index": n}` (or `id`, or `steps`) jumps to any of
-  them. MCP: the `history` tool.
+  them. MCP: the `history` tool. A listed id names that state for the whole session; `edit.undo`,
+  `edit.redo`, `edit.history` and `edit.history.goto` take an optional `expect` (the id of the
+  state the caller thinks is current) and refuse, changing nothing, when it is not.
 * `puppet.recordPin {"layer": "#1", "pin": "Puppet Pin 1", "samples": [[t, x, y]…]}` records a
   drag (t = seconds since it began, effect space) into Position keys at the comp frame rate from the
   current time; `puppet.recordOptions {speed, smoothing, useDraftDeformation, showMesh}`.
