@@ -195,8 +195,7 @@ fn viewer_draws_gpu_frames_that_match_the_cpu() {
 #[test]
 fn viewer_draws_text_background_on_the_gpu_as_on_the_cpu() {
     let _device = crate::gpu_test::lock();
-    let Some(probe) = effectcraft_gpu::Gpu::headless() else {
-        eprintln!("no GPU adapter: skipping");
+    let Some(probe) = crate::gpu_test::require_gpu("viewer_draws_text_background_on_the_gpu_as_on_the_cpu", effectcraft_gpu::Gpu::try_headless()) else {
         return;
     };
     let adapter = effectcraft_engine::render::Accelerator::name(&probe);

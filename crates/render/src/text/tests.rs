@@ -1184,3 +1184,33 @@ fn text_background_big_box_lowers_the_raster_scale() {
     assert!(boxed_k < plain_k / 2.0, "the box is counted: {boxed_k} against {plain_k}");
     assert!(boxed_area <= 16.5e6, "and its buffer stays within the limit: {boxed_area} pixels");
 }
+
+/// A Character Value animator that puts a space in for every character leaves no glyph; the
+/// Background, measured from the text, is still drawn, as when an Opacity animator hides every
+/// letter.
+#[test]
+fn text_background_stays_when_every_character_becomes_a_space() {
+    let (mut p, cid, _, mut boxed) = plain_and_boxed(doc("Hi", 60.0), [10.0, 6.0]);
+    animator(&mut p, &mut boxed, &["characterValue"], &["range"]);
+    set(&mut boxed, "text/animators/#1/properties/characterValue", Value::Scalar(f64::from(u32::from(' '))));
+    let c = ctx(&p, cid, 0.0);
+    assert!(glyph_paths(&c, &boxed).iter().all(|(g, _)| g.elements().is_empty()), "no letter is drawn");
+    let r = drawn(background(&c, &boxed)).rects[0];
+    let b = render(&c, &boxed, 1.0);
+    let ink = alpha_bbox(&b.img).expect("the box is drawn");
+    let (w, h) = ((ink[2] - ink[0] + 1) as f64, (ink[3] - ink[1] + 1) as f64);
+    assert!((w - r.width()).abs() <= 2.0 && (h - r.height()).abs() <= 2.0, "the whole box: {w} × {h} for {r:?}");
+}
+
+/// Source Text's Vertical Scale stretches the letters up from the baseline: the box grows with
+/// them and still holds their outlines.
+#[test]
+fn text_background_holds_vertically_scaled_letters() {
+    let base = background_rect(doc("Hi", 40.0), 0.0);
+    let tall_doc = TextDoc { v_scale: 300.0, ..doc("Hi", 40.0) };
+    let tall = background_rect(tall_doc.clone(), 0.0);
+    assert!((tall.height() - 3.0 * base.height()).abs() < 1e-3 && (tall.width() - base.width()).abs() < 1e-6, "{base:?} {tall:?}");
+    let (p, cid, plain, _) = plain_and_boxed(tall_doc, [0.0, 0.0]);
+    let ink = bounds_of(&glyph_paths(&ctx(&p, cid, 0.0), &plain));
+    assert!(tall.y0 < ink.y0 && tall.y1 > ink.y1, "{ink:?} in {tall:?}");
+}

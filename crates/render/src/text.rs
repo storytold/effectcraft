@@ -1351,12 +1351,16 @@ pub fn render_in(ctx: &EvalCtx, layer: &Layer, s: f64, clip: Option<kurbo::Rect>
             bounds = Some(bounds.map_or(b, |a| a.union(b)));
         }
     }
-    // (No glyph, no Background: text that shows no character has none.)
-    let Some(mut b) = bounds else { return empty() };
     let background = match &geom.background {
         BackgroundState::Drawn(bg) if bg.color[3] > 0.0 => Some(bg),
         _ => None,
     };
+    // No glyph and no Background: nothing to draw (text that shows no character has no
+    // Background). A Background without glyphs is still drawn: the box is measured from the
+    // text before a Character Value or Offset animator puts in spaces, as when an Opacity
+    // animator hides every letter.
+    let bounds = bounds.or_else(|| background.and_then(|bg| bg.rects.iter().copied().reduce(|a, r| a.union(r))));
+    let Some(mut b) = bounds else { return empty() };
     if let Some(bg) = background {
         for r in &bg.rects {
             b = grown_by_pixels(b, *r, s);

@@ -640,9 +640,13 @@ fn a_text_background_that_is_not_exported_is_named() {
     p.next_id = next;
     l.props.sub_mut("text").unwrap().children.push(Node::Group(background));
     push(&mut p, cid, l);
-    let named = |p: &Project| export_comp(p, cid, &ExportOptions::default(), &no_read).unwrap().warnings.iter().any(|w| w.contains("Background"));
-    assert!(named(&p), "the box that is left out is named");
-    assert!(!named(&plain), "a layer without a box gets no such note");
+    // As text and as glyph shapes.
+    for text_as_shapes in [false, true] {
+        let opts = ExportOptions { text_as_shapes, ..Default::default() };
+        let named = |p: &Project| export_comp(p, cid, &opts, &no_read).unwrap().warnings.iter().any(|w| w.contains("Background"));
+        assert!(named(&p), "the box that is left out is named (as shapes: {text_as_shapes})");
+        assert!(!named(&plain), "a layer without a box gets no such note (as shapes: {text_as_shapes})");
+    }
 }
 
 #[test]

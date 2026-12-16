@@ -374,18 +374,24 @@ pub fn layout_doc(doc: &TextDoc) -> TextLayout {
 impl TextLayout {
     /// The content box of every line that shows a character, in layer space, top line first: as
     /// wide as the line's laid-out content (leading spaces count, trailing spaces do not) and as
-    /// tall as the line's font height (ascent to descent), so letters with and without
-    /// descenders give the same height. A line that is empty or holds only spaces has none.
+    /// tall as the line's font height (ascent to descent) times the largest Vertical Scale of
+    /// its characters, so letters with and without descenders give the same height and
+    /// stretched letters stay inside. A line that is empty or holds only spaces has none.
     /// The line metrics do not describe vertical text, whose characters are placed one by one.
     pub fn line_content_rects(&self) -> Vec<kurbo::Rect> {
-        let mut shown = vec![false; self.layout.lines.len()];
+        // Per line: the largest Vertical Scale of a character it shows (none: no character).
+        let mut shown: Vec<Option<f64>> = vec![None; self.layout.lines.len()];
         for g in self.glyphs.iter().filter(|g| !g.is_space) {
+            let vs = self.styles.get(g.run).map_or(1.0, |st| st.v_scale / 100.0);
             if let Some(s) = shown.get_mut(g.line_index) {
-                *s = true;
+                *s = Some(s.map_or(vs, |a| a.max(vs)));
             }
         }
-        let rect = |l: &Line| kurbo::Rect::new(l.x as f64, (l.baseline - l.ascent) as f64, (l.x + l.width) as f64, (l.baseline + l.descent) as f64);
-        self.layout.lines.iter().zip(shown).filter(|(_, shown)| *shown).map(|(l, _)| self.to_layer.transform_rect_bbox(rect(l))).collect()
+        let rect = |l: &Line, vs: f64| {
+            let base = l.baseline as f64;
+            kurbo::Rect::new(l.x as f64, base - l.ascent as f64 * vs, (l.x + l.width) as f64, base + l.descent as f64 * vs)
+        };
+        self.layout.lines.iter().zip(shown).filter_map(|(l, vs)| vs.map(|vs| self.to_layer.transform_rect_bbox(rect(l, vs)))).collect()
     }
     /// Character index of byte offset `b`.
     pub fn char_of_byte(&self, b: usize) -> usize {

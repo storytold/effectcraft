@@ -256,7 +256,7 @@ fn background_section(
             widgets::open_popup(ui, pop);
         }
         if let Some(i) = widgets::popup_menu(ui, pop, dr.left_bottom(), &labels, Some(cur)) {
-            actions.push(("prop.set".into(), json!({"layer": layer.id.0, "path": "text/background/fit", "value": i})));
+            actions.push(("prop.set".into(), json!({"layer": layer.id.0, "path": "text/background/fit", "value": i, "selected": true})));
         }
         y += 26.0;
     }
@@ -277,7 +277,7 @@ fn background_section(
         if crate::widgets::color_popup(ui, pop, sw.left_bottom(), &mut rgb) {
             actions.push((
                 "prop.set".into(),
-                json!({"layer": layer.id.0, "path": "text/background/color", "value": [rgb[0], rgb[1], rgb[2], c[3]], "merge": "props-text-background-color"}),
+                json!({"layer": layer.id.0, "path": "text/background/color", "value": [rgb[0], rgb[1], rgb[2], c[3]], "merge": "props-text-background-color", "selected": true}),
             ));
         }
         y += 26.0;

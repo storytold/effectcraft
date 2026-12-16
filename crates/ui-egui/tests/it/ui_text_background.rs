@@ -211,3 +211,42 @@ fn properties_background_color_swatch_sets_the_box_colour() {
         h.render().unwrap().save(format!("{dir}/text-background-red-box.png")).unwrap();
     }
 }
+
+/// With two text layers selected, the Properties panel's Fit To and Color change the Background
+/// of both, as its number rows do.
+#[test]
+fn properties_background_fit_and_color_reach_every_selected_layer() {
+    let (mut s, a) = session();
+    let b = s.execute("layer.newText", json!({"text": "Second", "font": "Inter"})).unwrap()["layer"].as_u64().unwrap();
+    for l in [a, b] {
+        s.execute("layer.setTextBackground", json!({"layer": l})).unwrap();
+    }
+    s.execute("layer.select", json!({"layers": [a, b]})).unwrap();
+    let mut h = harness(s);
+    h.state_mut().show_panel(PanelKind::Properties);
+    h.run_steps(4);
+    let prop = |h: &Harness<'_, EffectcraftApp>, l: u64, path: &str| {
+        h.state().session.active_comp().unwrap().layer(LayerId(l)).unwrap().props.prop(path).unwrap().value.clone()
+    };
+    let at = center(&h, "properties.textBackground.fit");
+    click_at(&mut h, at);
+    let entry = h.get_by_label("Each Line").rect();
+    click_at(&mut h, entry.center());
+    for l in [a, b] {
+        assert_eq!(prop(&h, l, "text/background/fit").as_enum(), 1, "layer {l}: Each Line");
+    }
+    let at = center(&h, "properties.textBackground.color");
+    click_at(&mut h, at);
+    let field = h.get_by_role_and_label(Role::TextInput, "#").rect().center();
+    click_at(&mut h, field);
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::Key { key: Key::A, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND });
+    }
+    h.step();
+    h.input_mut().events.push(Event::Text("#FF0000".into()));
+    h.run_steps(3);
+    for l in [a, b] {
+        let c = prop(&h, l, "text/background/color").as_color();
+        assert!(c[0] > 0.99 && c[1] < 0.01 && c[2] < 0.01, "layer {l}: {c:?}");
+    }
+}

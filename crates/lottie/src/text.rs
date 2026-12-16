@@ -257,10 +257,7 @@ pub(crate) fn export_text(ex: &mut Ex, layer: &Layer, fonts: &mut Vec<Font>) -> 
     if tg.sub("pathOptions").and_then(|p| p.get("path")).is_some_and(|p| p.value.as_enum() > 0) {
         ex.warn(format!("{label}: text on a path is not exported"));
     }
-    // The box behind the text has no place in the file.
-    if tg.sub("background").is_some_and(|g| g.get("enabled").is_none_or(|p| p.value.as_bool() || !p.keys.is_empty() || p.has_expression())) {
-        ex.warn(format!("{label}: Background is not exported"));
-    }
+    warn_background(ex, label, tg);
     TextData {
         documents: Some(TextDocs { keys: Some(docs), ..Default::default() }),
         ranges: Some(animators),
@@ -477,10 +474,18 @@ impl FirstGroup for PropGroup {
     }
 }
 
+/// The box behind the text has no place in the file, as text or as glyph shapes: say so.
+fn warn_background(ex: &mut Ex, label: &str, tg: &PropGroup) {
+    if tg.sub("background").is_some_and(|g| g.get("enabled").is_none_or(|p| p.value.as_bool() || !p.keys.is_empty() || p.has_expression())) {
+        ex.warn(format!("{label}: Background is not exported"));
+    }
+}
+
 /// Text converted to glyph shapes: one group with every glyph outline (at layer time 0's
 /// Source Text), a fill and a stroke, as Lottie shape items.
 pub(crate) fn glyph_shapes(ex: &mut Ex, layer: &Layer) -> Vec<Shape> {
     let Some(tg) = layer.props.sub("text") else { return vec![] };
+    warn_background(ex, &layer.name, tg);
     let Some(st) = tg.get("sourceText") else { return vec![] };
     let Value::Text(doc) = st.value_at(Tick::ZERO) else { return vec![] };
     if st.keys.len() > 1 || tg.sub("animators").is_some_and(|a| !a.children.is_empty()) {
