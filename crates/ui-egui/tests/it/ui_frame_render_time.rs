@@ -27,10 +27,13 @@ fn frame_render_time_follows_the_frame_on_screen_back_to_a_cached_frame() {
     let mut h =
         Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
     settle(&mut h);
+    assert_eq!(h.state().shown_frame(), Some(0));
     let first = render_ms(&h);
     assert!(first.as_f64().is_some_and(|ms| ms > 0.0), "frame 0 shows its render time: {first}");
     go_to(&mut h, 10);
+    assert_eq!(h.state().shown_frame(), Some(10));
     assert!(render_ms(&h).as_f64().is_some(), "frame 10 shows its render time");
     go_to(&mut h, 0);
+    assert_eq!(h.state().shown_frame(), Some(0));
     assert_eq!(render_ms(&h), first, "back on frame 0, from the cache, it shows frame 0's time again");
 }

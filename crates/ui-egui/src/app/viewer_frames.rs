@@ -6,6 +6,12 @@ impl EffectcraftApp {
         self.frames.render_time(shown).map(|t| t.as_secs_f64() * 1000.0)
     }
 
+    /// The frame number on screen in the active viewer.
+    #[doc(hidden)]
+    pub fn shown_frame(&self) -> Option<i64> {
+        self.viewer_shown.as_ref().map(|(_, k)| k.frame)
+    }
+
     /// The size of the viewer frame's texture (CPU frames; fitted to the GPU's texture limit).
     pub fn viewer_texture_size(&self) -> Option<[usize; 2]> {
         self.viewer_tex.as_ref().map(|(t, _, _)| t.size())
