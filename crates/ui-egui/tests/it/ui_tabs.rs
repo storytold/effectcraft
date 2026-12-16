@@ -28,6 +28,28 @@ fn harness() -> (Harness<'static, EffectcraftApp>, u64, u64) {
     (h, pre, main)
 }
 
+/// [`harness`] with the Project panel's column wide enough for the Effect Controls tab beside it, which Default's
+/// column keeps in the » menu.
+fn wide_harness() -> Harness<'static, EffectcraftApp> {
+    fn widen(node: &mut Node<PanelKind>) {
+        if let Node::Split { size, first, second, .. } = node {
+            if let SplitSize::FixedFirst(width) = size
+                && matches!(first.as_ref(), Node::Tabs { panels, .. } if panels.contains(&PanelKind::Project))
+            {
+                *width = 420.0;
+            }
+            widen(first);
+            widen(second);
+        }
+    }
+    let (mut h, _, _) = harness();
+    let mut layout = effectcraft_ui_egui::dock::workspace("Default");
+    widen(layout.root.as_mut().unwrap());
+    h.state_mut().ui.dock = Workspace::new(layout);
+    h.run_steps(3);
+    h
+}
+
 fn rect(h: &Harness<'_, EffectcraftApp>, id: &str) -> egui::Rect {
     let e = h.state().auto.previous.iter().chain(h.state().auto.elements.iter()).find(|e| e.id == id).cloned().unwrap_or_else(|| {
         let have: Vec<&String> = h.state().auto.elements.iter().map(|e| &e.id).filter(|i| i.starts_with("panel.") || i.starts_with("project.")).collect();
@@ -86,7 +108,7 @@ fn project_double_click_opens_a_comp_as_its_own_timeline_tab() {
 
 #[test]
 fn dragged_tabs_land_where_the_insertion_mark_is() {
-    let (mut h, _, _) = harness();
+    let mut h = wide_harness();
     let dock = |h: &Harness<'_, EffectcraftApp>| h.state().ui.dock.clone();
     assert_eq!(group_of(&dock(&h), PanelKind::Timeline), Some(vec![PanelKind::Timeline, PanelKind::RenderQueue]));
     // Reorder within the group: Render Queue dropped on the left half of the Timeline tab goes
@@ -144,7 +166,7 @@ fn double_clicking_a_precomp_bar_opens_its_comp() {
 /// dragging the gap between panels resizes them.
 #[test]
 fn panels_dock_beside_others_and_gutters_resize_them() {
-    let (mut h, _, _) = harness();
+    let mut h = wide_harness();
     let dock = |h: &Harness<'_, EffectcraftApp>| h.state().ui.dock.clone();
     let tab = rect(&h, "panel.tab.EffectControls");
     let tl = rect(&h, "panel.Timeline");
@@ -357,7 +379,7 @@ fn a_double_click_on_a_stacked_panels_bar_toggles_it() {
 /// the frame's panel, and the Preview frame above keeps showing.
 #[test]
 fn a_tab_dropped_on_a_frame_joins_it() {
-    let (mut h, _, _) = harness();
+    let mut h = wide_harness();
     let dock = |h: &Harness<'_, EffectcraftApp>| h.state().ui.dock.clone();
     let fx = rect(&h, "panel.tab.EffectControls");
     let props = rect(&h, "panel.Properties");

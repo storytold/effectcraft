@@ -434,7 +434,8 @@ impl EffectcraftApp {
         // A press in a panel's body, a tab picked, or key focus moving to a group focuses that panel.
         let moved = focused != self.live_dock.focused;
         self.live_dock.focused = focused;
-        if let Some(panel) = pressed.or(picked).or(focused.filter(|_| moved)) {
+        let menu_open = self.text_edit_menu(&ctx, &sources);
+        if let Some(panel) = pressed.or(picked).or(focused.filter(|_| moved && !menu_open)) {
             self.focus_panel(&ctx, panel);
         }
         if let Some(error) = error {
@@ -489,6 +490,42 @@ impl EffectcraftApp {
         drop_menu_of_closed_window(&ctx, &self.native_viewports);
         self.register_dock_hits(&sources);
         panels::panel_menu_popup(self, ui);
+    }
+
+    /// Whether a group's overflow menu is open over a text edit: its button was pressed, and since then neither Escape
+    /// nor a press elsewhere closed it. Its button takes the key focus, which focuses no panel then: the panel picked
+    /// in the menu says whether the edit goes on ([`panels::viewer_text::panel_clicked`]). Escape, or the button
+    /// again, gives the keyboard back to the text.
+    fn text_edit_menu(&mut self, ctx: &egui::Context, sources: &[DockSource<PanelKind>]) -> bool {
+        if self.session.state.text_edit.is_none() {
+            self.live_dock.text_edit_menu = false;
+            return false;
+        }
+        let was_open = self.live_dock.text_edit_menu;
+        let mut viewports: Vec<_> = self.live_dock.windows.iter().map(|(_, viewport)| *viewport).collect();
+        viewports.push(egui::ViewportId::ROOT);
+        // Where this pass's primary press went down, each in its window's own space.
+        let mut press = None;
+        let mut escape = false;
+        for viewport in viewports {
+            ctx.input_for(viewport, |i| {
+                escape |= i.key_pressed(egui::Key::Escape);
+                if i.pointer.primary_pressed() {
+                    press = i.pointer.interact_pos().map(|pos| (viewport, pos));
+                }
+            });
+        }
+        let on_button = press.map(|(viewport, pos)| {
+            sources.iter().any(|source| matches!(source.kind, SourceKind::Overflow(_)) && source.viewport == viewport && source.rect.contains(pos))
+        });
+        self.live_dock.text_edit_menu = match on_button {
+            Some(on_button) => on_button && !was_open,
+            None => was_open && !escape,
+        };
+        if was_open && !self.live_dock.text_edit_menu && on_button != Some(false) {
+            panels::viewer_text::take_keyboard(ctx);
+        }
+        was_open || self.live_dock.text_edit_menu
     }
 
     /// Keys, clipboard events and dropped files that reach a floating panel's own OS window go to
@@ -582,6 +619,8 @@ fn dock_config() -> DockConfig {
         .close_others_item(true)
         .float_on_empty_drop(true)
         .title_bar_docks(false)
+        // A group too narrow for its tabs lists the rest in a menu; no name is cut.
+        .whole_tab_titles(true)
         .wheel_selects_tabs(true)
         .tab_close_buttons(true)
         .native_windows(true)
@@ -609,6 +648,8 @@ pub(crate) struct LiveDock {
     windows: Vec<(PanelKind, egui::ViewportId)>,
     /// The panel whose group held key focus.
     focused: Option<PanelKind>,
+    /// Whether a group's overflow menu is open over a text edit.
+    text_edit_menu: bool,
 }
 
 impl LiveDock {

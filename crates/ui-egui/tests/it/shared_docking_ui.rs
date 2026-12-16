@@ -8,6 +8,7 @@ use effectcraft_ui_egui::{
 };
 use egui::{Event, Modifiers, PointerButton, Rect, pos2, vec2};
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable as _;
 use serde_json::json;
 
 fn invoke(app: &mut EffectcraftApp, id: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
@@ -342,4 +343,61 @@ fn never_placed_panels_open_at_their_default_place() {
     invoke(&mut app, "window.closePanel", json!({"panel": "History"})).unwrap();
     invoke(&mut app, "window.panel", json!({"panel": "History"})).unwrap();
     assert!(app.ui.dock.group_of(PanelKind::History).contains(&PanelKind::Timeline));
+}
+
+/// The widths of the tabs that show of a group of seven panels `width` wide, by panel.
+fn tab_widths(width: f32) -> (Harness<'static, EffectcraftApp>, Vec<(PanelKind, f32)>) {
+    use PanelKind::{Align, Audio, Character, Composition, EffectsPresets, Info, Paragraph, Preview, Timeline};
+    let panels = [Info, Preview, Audio, EffectsPresets, Align, Character, Paragraph];
+    let mut session = Session::default();
+    session.execute("comp.new", json!({"width": 320, "height": 180, "duration": 4})).unwrap();
+    let mut app = EffectcraftApp::new(session);
+    app.ui.start_screen = false;
+    app.ui.dock = dock::docked(dock::hsplit(SplitSize::FixedSecond(width), dock::tabs(&[Composition, Timeline], 0), dock::tabs(&panels, 1)));
+    let mut h =
+        Harness::builder().with_size(vec2(1800.0, 760.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(move |_| app);
+    h.run_steps(4);
+    let shown = |panel: &PanelKind| h.state().auto.find(&format!("panel.tab.{}", panel.id())).map(|tab| (*panel, tab.rect[2]));
+    let widths = panels.iter().filter_map(shown).collect();
+    (h, widths)
+}
+
+/// A group too narrow for its tabs cuts no name: the tabs that do not fit go to a menu after the others.
+#[test]
+fn a_narrow_group_keeps_whole_tab_names_and_lists_the_rest_in_a_menu() {
+    let (_, wide) = tab_widths(1100.0);
+    assert_eq!(wide.len(), 7, "every tab fits in a wide group: {wide:?}");
+    for group in (300..=800).step_by(20) {
+        let (_, shown) = tab_widths(group as f32);
+        assert!(shown.len() > 1, "{group}: {shown:?}");
+        for (panel, width) in &shown {
+            let whole = wide.iter().find(|(p, _)| p == panel).unwrap().1;
+            assert!((width - whole).abs() < 1.0, "{group}: {panel:?}: {width} of {whole}");
+        }
+    }
+
+    let (mut h, narrow) = tab_widths(358.0);
+    assert!(!narrow.iter().any(|(panel, _)| *panel == PanelKind::Paragraph), "{narrow:?}");
+    let more = rect(&h, "panel.overflow.Info").center();
+    for pressed in [true, false] {
+        h.event(Event::PointerMoved(more));
+        h.event(Event::PointerButton { pos: more, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(2);
+    h.get_by_label("Paragraph").click_accesskit();
+    h.run_steps(4);
+    assert!(h.state().ui.dock.is_visible(PanelKind::Paragraph), "a panel picked in the menu is shown");
+    rect(&h, "panel.tab.Paragraph");
+}
+
+/// The empty area a group is dragged by narrows before a tab goes to the menu.
+#[test]
+fn the_drag_area_gives_its_room_to_the_tabs_before_one_is_hidden() {
+    let (_, wide) = tab_widths(1100.0);
+    let (h, narrow) = tab_widths(358.0);
+    let (more, band) = (rect(&h, "panel.overflow.Info"), rect(&h, "panel.drag.Info"));
+    let next = wide[narrow.len()].1;
+    let spare = band.right() - more.right();
+    assert!(spare < next.max(36.0) && band.width() < 36.0, "{spare} pt beside the menu, the area {} wide, next tab {next}", band.width());
 }

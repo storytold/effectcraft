@@ -790,6 +790,11 @@ pub fn panel_clicked(app: &mut EffectcraftApp, ctx: &egui::Context, p: PanelKind
     }
 }
 
+/// Give the keyboard back to the text edit.
+pub fn take_keyboard(ctx: &egui::Context) {
+    ctx.memory_mut(|m| m.request_focus(focus_id()));
+}
+
 /// Typing merge key: consecutive keystrokes fold into one undo step until the caret moves.
 fn typing_key(ui: &egui::Ui, bump: bool) -> String {
     let id = typing_key_id(ui.ctx().viewport_id());

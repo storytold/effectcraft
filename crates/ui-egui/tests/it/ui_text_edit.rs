@@ -268,11 +268,9 @@ fn clicking_another_panel_stops_typing_into_text() {
     }
 }
 
-/// #831: opening a formatting panel's tab behind Effects & Presets in its group (Properties, in
-/// Undocked Panels) keeps the edit and its selected characters: the press on the tab used to
-/// focus the shown panel and end the edit, after which Faux Bold styled the whole layer.
-#[test]
-fn opening_a_formatting_tab_keeps_the_text_selection() {
+/// "Hello world" edited with "Hello" selected, in Undocked Panels: Effects & Presets is shown in a floating window too
+/// narrow for the Properties, Character and Paragraph tabs behind it, which are in the window's » menu.
+fn editing_beside_a_full_group() -> (Harness<'static, EffectcraftApp>, u64) {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
     let lid =
@@ -280,14 +278,109 @@ fn opening_a_formatting_tab_keeps_the_text_selection() {
     let mut h = harness(EffectcraftApp::new(s));
     h.run_steps(3);
     let ctx = h.ctx.clone();
-    // Effects & Presets shown, Properties, Character and Paragraph behind it.
     effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "window.workspace", json!({"name": "Undocked Panels"})).unwrap();
     h.state_mut().session.execute("text.edit", json!({"layer": lid})).unwrap();
     h.state_mut().session.execute("text.setSelection", json!({"anchor": 0, "caret": 5})).unwrap();
     h.run_steps(3);
+    (h, lid)
+}
+
+/// Open the » menu of the Effects & Presets window.
+fn open_more_tabs(h: &mut Harness<'_, EffectcraftApp>) {
+    let more = rect(h, "panel.overflow.EffectsPresets").center();
+    click(h, more, Modifiers::NONE);
+    h.run_steps(2);
+}
+
+/// Click the entry of the open » menu whose name starts with `name`.
+fn pick_tab(h: &mut Harness<'_, EffectcraftApp>, name: &str) {
+    use egui_kittest::kittest::{NodeT as _, Queryable as _};
+    let entry = h
+        .query_all(egui_kittest::kittest::By::new().predicate(|_| true))
+        .find(|node| {
+            let node = node.accesskit_node();
+            node.role() == egui::accesskit::Role::MenuItem && node.label().is_some_and(|label| label.starts_with(name))
+        })
+        .unwrap_or_else(|| panic!("{name} in the » menu"))
+        .rect()
+        .center();
+    click(h, entry, Modifiers::NONE);
+    h.run_steps(2);
+}
+
+/// The keys still reach the text once a formatting panel is picked in the » menu.
+#[test]
+fn typing_goes_on_after_a_formatting_panel_is_picked_in_the_overflow_menu() {
+    let (mut h, lid) = editing_beside_a_full_group();
+    open_more_tabs(&mut h);
+    pick_tab(&mut h, "Properties");
+    type_text(&mut h, "Bye");
+    assert_eq!(edited(&h), (lid, "Bye world".into(), 3, 3));
+}
+
+/// Escape in the » menu leaves the edit as it was, and the keys go on to the text.
+#[test]
+fn escape_in_the_overflow_menu_keeps_the_text_edit() {
+    let (mut h, lid) = editing_beside_a_full_group();
+    open_more_tabs(&mut h);
+    h.input_mut().events.push(Event::PointerMoved(egui::pos2(700.0, 500.0)));
+    h.run_steps(1);
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    h.run_steps(2);
+    assert_eq!(edited(&h), (lid, "Hello world".into(), 0, 5));
+    type_text(&mut h, "Bye");
+    assert_eq!(edited(&h), (lid, "Bye world".into(), 3, 3));
+}
+
+/// The » button pressed again closes its menu and leaves the edit as it was too.
+#[test]
+fn the_overflow_button_pressed_twice_keeps_the_text_edit() {
+    let (mut h, lid) = editing_beside_a_full_group();
+    open_more_tabs(&mut h);
+    open_more_tabs(&mut h);
+    type_text(&mut h, "Bye");
+    assert_eq!(edited(&h), (lid, "Bye world".into(), 3, 3));
+}
+
+/// A menu that was open holds nothing back later: a click on another group's tab ends the edit.
+#[test]
+fn a_tab_clicked_after_the_overflow_menu_closed_ends_the_text_edit() {
+    let (mut h, _) = editing_beside_a_full_group();
+    open_more_tabs(&mut h);
+    open_more_tabs(&mut h);
+    let timeline = rect(&h, "panel.tab.Timeline").center();
+    click(&mut h, timeline, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(h.state().session.state.text_edit.is_none());
+}
+
+/// Any other panel picked in the » menu ends the edit, as a click on its tab does.
+#[test]
+fn another_panel_picked_in_the_overflow_menu_ends_the_text_edit() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let lid = s.execute("layer.newText", json!({"text": "Hello", "size": 80, "position": [60, 200]})).unwrap()["layer"].as_u64().unwrap();
+    let mut h = harness(EffectcraftApp::new(s));
+    h.run_steps(3);
+    h.state_mut().session.execute("text.edit", json!({"layer": lid})).unwrap();
+    h.run_steps(3);
+    // Default: Properties is shown, Audio and Effects & Presets are in its group's » menu.
+    let more = rect(&h, "panel.overflow.Properties").center();
+    click(&mut h, more, Modifiers::NONE);
+    h.run_steps(2);
+    pick_tab(&mut h, "Audio");
+    assert!(h.state().session.state.text_edit.is_none());
+}
+
+/// #831: opening a formatting panel's tab behind Effects & Presets in its group (Properties, in
+/// Undocked Panels) keeps the edit and its selected characters: the press on the tab used to
+/// focus the shown panel and end the edit, after which Faux Bold styled the whole layer.
+#[test]
+fn opening_a_formatting_tab_keeps_the_text_selection() {
+    let (mut h, lid) = editing_beside_a_full_group();
     assert!(h.state().auto.find("properties.text.style").is_none(), "Properties is behind Effects & Presets");
-    let tab = rect(&h, "panel.tab.Properties").center();
-    click(&mut h, tab, Modifiers::NONE);
+    open_more_tabs(&mut h);
+    pick_tab(&mut h, "Properties");
     assert!(h.state().auto.find("properties.text.style").is_some(), "the tab opened Properties");
     assert_eq!(edited(&h), (lid, "Hello world".into(), 0, 5), "the edit and its selection are kept");
     h.state_mut().show_panel(PanelKind::Character);
