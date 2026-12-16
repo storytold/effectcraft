@@ -785,6 +785,22 @@ fn selections_and_hits_land_on_the_drawn_characters() {
 }
 
 #[test]
+fn every_character_of_a_ligature_on_a_path_takes_clicks() {
+    let d = doc("Offline", 30.0);
+    let layout = layout_doc(&d);
+    let turned = Mat3::rotate_deg(30.0);
+    let one_glyph_for_ffl = (0..layout.chars).map(|ci| (!(2..=3).contains(&ci)).then_some(turned)).collect();
+    let placed = TextPlacement::new(&d, Placed { frames: one_glyph_for_ffl, layout: layout.clone(), fallback: Mat3::IDENTITY, on_path: true });
+    for k in 1..=4 {
+        let (top, bottom) = layout.caret(k);
+        let at = turned.apply(vec2((top.x + bottom.x) / 2.0, (top.y + bottom.y) / 2.0));
+        let at = kurbo::Point::new(at.x, at.y);
+        assert_eq!(placed.hit(at), k, "a click on boundary {k} of the ligature");
+        assert!(placed.contains(at));
+    }
+}
+
+#[test]
 fn empty_text_on_a_path_puts_its_caret_on_the_path() {
     let (p, cid) = on_a_circle("");
     let placed = text_placement(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]).unwrap();

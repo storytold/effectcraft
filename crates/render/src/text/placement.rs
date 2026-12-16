@@ -164,7 +164,7 @@ impl TextPlacement {
     }
 
     fn placed_cells(&self) -> impl Iterator<Item = (usize, Mat3, [Point; 4])> + '_ {
-        self.cells.iter().enumerate().filter_map(|(ci, cell)| Some((ci, self.frame(ci)?, (*cell)?)))
+        self.cells.iter().enumerate().filter_map(|(ci, cell)| Some((ci, self.frame_or_neighbour(ci), (*cell)?)))
     }
 
     fn static_bounds(&self) -> [f64; 4] {
