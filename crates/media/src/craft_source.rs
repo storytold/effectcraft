@@ -2414,12 +2414,13 @@ fn drain_audio_window(buf: &mut [Vec<f32>], decoded_pos: &mut i64, channels_coun
 /// The container name of an Ogg file the standalone route opened.
 const STANDALONE_OGG: &str = "ogg";
 
-/// Whether a source this module opened places Vorbis packets at their container times. A Vorbis
-/// packet's length depends on the block size of the packet before it, which [`AudioStarts`]
-/// doesn't read: at rounded container times the packets overlap or leave holes, a click where they
-/// join. The standalone Ogg route decodes the packets in order, so its sound doesn't click.
+/// Whether a source this module opened places the Vorbis packets of the sound it plays, its
+/// primary audio stream, at their container times. A Vorbis packet's length depends on the block
+/// size of the packet before it, which [`AudioStarts`] doesn't read: at rounded container times the
+/// packets overlap or leave holes, a click where they join. The standalone Ogg route decodes the
+/// packets in order, so its sound doesn't click.
 pub(crate) fn places_vorbis_by_container_time(info: &MediaInfo) -> bool {
-    info.container != STANDALONE_OGG && info.audio_streams.iter().any(|a| a.codec == CodecId::Vorbis.name())
+    info.container != STANDALONE_OGG && info.audio().is_some_and(|a| a.codec == CodecId::Vorbis.name())
 }
 
 #[cfg(any(unix, windows))]
