@@ -1167,6 +1167,50 @@ pub fn main(args: &[String]) -> ExitCode {
     }
 }
 
+fn cargo_may_use_runner(dir: &Path, home: Option<PathBuf>, mut keys: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    if keys.any(|key| {
+        let key = key.to_string_lossy().to_ascii_uppercase();
+        key.starts_with("CARGO_TARGET_") && key.ends_with("_RUNNER")
+    }) {
+        return true;
+    }
+    if home.as_ref().is_some_and(|p| p.is_relative()) {
+        return true;
+    }
+    dir.ancestors().map(|d| d.join(".cargo")).chain(home).any(|dir| {
+        ["config", "config.toml"].iter().any(|file| match std::fs::read_to_string(dir.join(file)) {
+            Ok(config) => ["runner", "include", "\\"].iter().any(|key| config.contains(key)),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        })
+    })
+}
+
+fn cargo_targets_and_config_stable(changes: &[Change]) -> bool {
+    for change in changes {
+        for path in change.old.iter().chain([&change.new]) {
+            let path = Path::new(path);
+            if path.ends_with("Cargo.toml") || path.ends_with(".cargo/config") || path.ends_with(".cargo/config.toml") {
+                return false;
+            }
+            if change.status != 'M' && (path.ends_with("src/main.rs") || path.ancestors().any(|p| p.ends_with("src/bin"))) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn independent_binaries(md: &Value) -> bool {
+    let mut names = BTreeSet::new();
+    md["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|p| p["targets"].as_array().into_iter().flatten())
+        .filter(|t| t["kind"][0] == "bin")
+        .all(|bin| bin["required-features"].as_array().is_none_or(Vec::is_empty) && bin["name"].as_str().is_some_and(|name| names.insert(name.to_lowercase())))
+}
+
 #[derive(Default)]
 struct TestRuns {
     workspace: bool,
@@ -1174,7 +1218,7 @@ struct TestRuns {
     not_run: Vec<String>,
 }
 
-fn test_runs(shared: bool, pkgs: &[Package], tests: &[(String, String)]) -> TestRuns {
+fn test_runs(workspace_allowed: bool, pkgs: &[Package], tests: &[(String, String)]) -> TestRuns {
     let mut plan = TestRuns::default();
     let mut targets = Vec::new();
     for (file, test) in tests {
@@ -1190,7 +1234,7 @@ fn test_runs(shared: bool, pkgs: &[Package], tests: &[(String, String)]) -> Test
             plan.not_run.push(format!("{file}: {test}"));
         }
     }
-    if shared && let Some((first, ..)) = targets.first() {
+    if workspace_allowed && let Some((first, ..)) = targets.first() {
         plan.workspace = targets.iter().any(|(pkg, ..)| pkg.name != first.name) && targets.iter().any(|(_, _, sel, _)| sel.starts_with("--test "));
     }
     for (pkg, rel, sel, path) in targets {
@@ -1239,8 +1283,15 @@ fn run(args: &[String]) -> Result<Option<(Verdict, String)>, String> {
     for (f, t) in &p.tests {
         println!("    {f}: {t}");
     }
-    let pkgs = packages(&crate::metadata()?, root);
-    let TestRuns { workspace, runs, mut not_run } = test_runs(a.share_target, &pkgs, &p.tests);
+    let md = crate::metadata()?;
+    let pkgs = packages(&md, root);
+    let tree_parent = root.join("target").join("red-check");
+    let cargo_home = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| std::env::home_dir().map(|p| p.join(".cargo")));
+    let workspace_allowed = a.share_target
+        && cargo_targets_and_config_stable(&changes)
+        && independent_binaries(&md)
+        && !cargo_may_use_runner(&tree_parent, cargo_home, std::env::vars_os().map(|(key, _)| key));
+    let TestRuns { workspace, runs, mut not_run } = test_runs(workspace_allowed, &pkgs, &p.tests);
     for test in &not_run {
         println!("  note: {test} is in no test binary this check runs");
     }
@@ -1283,7 +1334,7 @@ fn run(args: &[String]) -> Result<Option<(Verdict, String)>, String> {
     }
 
     // Inside the checkout's own (ignored) `target/`, so the checkout's Cargo configuration applies.
-    let path = root.join("target").join("red-check").join(&base[..12.min(base.len())]);
+    let path = tree_parent.join(&base[..12.min(base.len())]);
     git(root, &["worktree", "prune"])?;
     if path.exists() {
         if let Err(e) = git(root, &["worktree", "remove", "--force", &path.to_string_lossy()]) {
@@ -1685,6 +1736,87 @@ mod tests {
     fn test_paths_are_files_under_a_tests_directory_or_named_tests() {
         assert!(is_test_path("crates/time/tests/it/main.rs") && is_test_path("crates/engine/src/tests/track.rs") && is_test_path("crates/a/src/tests.rs"));
         assert!(!is_test_path("crates/engine/src/tests_util.rs") && !is_test_path("crates/time/src/lib.rs") && !is_test_path("tests"));
+    }
+
+    #[test]
+    fn runner_settings_cover_both_tree_ancestors_and_cargo_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("checkout/target/red-check");
+        let home = temp.path().join("home");
+        let configured = |keys: &[&str]| cargo_may_use_runner(&parent, Some(home.clone()), keys.iter().map(Into::into));
+        assert!(configured(&["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"]));
+        for (file, config) in [
+            (home.join("config"), "[target.'cfg(unix)']\nrunner=['env','READY=1']"),
+            (temp.path().join(".cargo/config.toml"), r#"include = ["tools.toml"]"#),
+            (parent.join(".cargo/config"), r#"target.host."\x72unner" = "wrapper""#),
+        ] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, config).unwrap();
+            assert!(configured(&[]));
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_runner_wraps_the_initial_run_and_crash_retries() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        std::fs::create_dir(dir.join(".cargo")).unwrap();
+        std::fs::write(dir.join(".cargo/config.toml"), "[target.'cfg(unix)']\nrunner=['env','RED_CHECK_WRAPPED=yes']").unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname='app'\nversion='0.1.0'\n[lib]\npath='lib.rs'").unwrap();
+        std::fs::write(
+            dir.join("lib.rs"),
+            r#"
+            #[test] fn first() { check() }
+            #[test] fn second() { check() }
+            fn check() {
+                assert_eq!(std::env::var("RED_CHECK_WRAPPED").unwrap(), "yes");
+                if std::env::args().count() > 3 {
+                    std::process::exit(7);
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let target = dir.join("target");
+        let workspace = !cargo_may_use_runner(dir, None, std::iter::empty());
+        let build = TestBuild::new(dir, &target, "head", workspace).unwrap();
+        let run = build.run(&("app".into(), "--lib".into()), &["first".into(), "second".into()].into()).unwrap();
+        assert!(!run.success);
+        assert_eq!(run.outcomes, BTreeMap::from([("first".into(), Outcome::Passed), ("second".into(), Outcome::Passed)]));
+    }
+
+    #[test]
+    fn target_and_config_changes_keep_cargo_selection_on_both_trees() {
+        assert!(cargo_targets_and_config_stable(&[change('M', Some("cli/src/main.rs"), "cli/src/main.rs"), change('A', None, "cli/tests/it.rs")]));
+        for file in ["cli/Cargo.toml", ".cargo/config.toml", ".cargo/config", "cli/src/main.rs", "cli/src/bin/tool.rs"] {
+            assert!(!cargo_targets_and_config_stable(&[change('R', Some(file), "moved")]));
+        }
+        assert!(!cargo_targets_and_config_stable(&[change('M', Some("cli/Cargo.toml"), "cli/Cargo.toml")]));
+    }
+
+    #[test]
+    fn workspace_requires_unique_unconditional_apps_even_outside_the_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        std::fs::write(dir.join("Cargo.toml"), "[workspace]\nmembers=['one','two','other']\nresolver='2'").unwrap();
+        let app = |pkg: &str, bin: &str, features: &str| {
+            let root = dir.join(pkg);
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+            let manifest = format!("[package]\nname='{pkg}'\nversion='0.1.0'\n[features]\nextra=[]\n[[bin]]\nname='{bin}'\npath='src/main.rs'\n{features}");
+            std::fs::write(root.join("Cargo.toml"), manifest).unwrap();
+        };
+        let eligible = || independent_binaries(&crate::metadata_at(dir).unwrap());
+        app("one", "tool", "");
+        app("two", "second", "");
+        app("other", "third", "");
+        assert!(eligible());
+        app("other", "tool", "");
+        assert!(!eligible());
+        app("other", "third", "required-features=['extra']");
+        assert!(!eligible());
     }
 
     #[test]
