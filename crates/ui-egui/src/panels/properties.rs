@@ -286,7 +286,6 @@ fn background_section(
         let Some(pr) = group.get(m) else { continue };
         transform_row(app, ui, p, layer, pr, ectx, Rect::from_min_size(pos2(x0, y), vec2(w, ROW_H)), actions);
         y += ROW_H;
-        crate::panels::panel_kit::row_rule(p, egui::Rangef::new(x0, x0 + w), y, t.separator);
     }
     y + 10.0
 }
