@@ -122,26 +122,47 @@ fn has_node(layer: &Layer, uid: Uid) -> bool {
     layer.props.node_chain(uid).is_some()
 }
 
+fn locked(layer: &Layer) -> Option<String> {
+    layer.switches.locked.then(|| format!("“{}” is locked (Layer ▸ Switches ▸ Unlock All Layers)", layer.name))
+}
+
+/// Property rows selected on layers of the active comp, whether or not they still exist.
+pub(crate) fn selected_rows(s: &Session) -> Vec<(LayerId, Uid)> {
+    let Some(comp) = s.active_comp() else { return vec![] };
+    s.state.selected_props.iter().filter(|(l, _)| comp.layer(*l).is_some()).copied().collect()
+}
+
 /// Edit ▸ Clear with property rows selected in the active comp: removes what each selected row
-/// stands for, all in one undo step, and never the layers they belong to. `None` when no row is
-/// selected; an error, changing nothing, when none of the selected rows can be deleted.
+/// on an unlocked layer stands for, all in one undo step, and never the layers they belong to.
+/// `None` when no row is selected; an error, changing nothing, when none of the selected rows can
+/// be deleted.
 pub(crate) fn delete_selected_props(s: &mut Session) -> Result<Option<Value>> {
+    const CMD: &str = "edit.clear";
+    let rows = selected_rows(s);
     let (Some(cid), Some(comp)) = (s.active_comp_id(), s.active_comp()) else { return Ok(None) };
-    let selected: Vec<(LayerId, Uid)> = s.state.selected_props.iter().filter(|(l, _)| comp.layer(*l).is_some()).copied().collect();
-    if selected.is_empty() {
+    if rows.is_empty() {
         return Ok(None);
     }
-    let live: Vec<(LayerId, Uid)> = selected.into_iter().filter(|(l, u)| comp.layer(*l).is_some_and(|l| has_node(l, *u))).collect();
+    let live: Vec<(&Layer, Uid)> = rows.iter().filter_map(|&(l, u)| comp.layer(l).filter(|l| has_node(l, u)).map(|l| (l, u))).collect();
     let Some(&(first_layer, first_uid)) = live.first() else {
-        return Err(bad("edit.clear", "the selected property no longer exists; select the layer to delete it"));
+        return Err(bad(CMD, "the selected property no longer exists; select the layer to delete it"));
     };
-    let deletions: Vec<(LayerId, Uid, Deletion)> = live.iter().filter_map(|&(l, u)| Some((l, u, Deletion::of(comp.layer(l)?, u)?))).collect();
+    let deletable: Vec<(&Layer, Uid, Deletion)> = live.iter().filter_map(|&(l, u)| Some((l, u, Deletion::of(l, u)?))).collect();
+    let deletions: Vec<(LayerId, Uid, Deletion)> = deletable.iter().filter(|(l, ..)| !l.switches.locked).map(|&(l, u, d)| (l.id, u, d)).collect();
     if deletions.is_empty() {
-        let name = comp.layer(first_layer).and_then(|l| l.props.name_path_of(first_uid)).unwrap_or_default();
-        return Err(bad("edit.clear", format!("{name} can't be deleted; select the layer to delete it")));
+        if let Some(message) = deletable.iter().find_map(|(l, ..)| locked(l)) {
+            return Err(bad(CMD, message));
+        }
+        let name = first_layer.props.name_path_of(first_uid).unwrap_or_default();
+        return Err(bad(CMD, format!("{name} can't be deleted; select the layer to delete it")));
     }
-    s.edit("Delete", None, |proj, st| {
-        for (lid, uid, deletion) in &deletions {
+    delete_rows(s, cid, "Delete", &deletions)?;
+    Ok(Some(json!(deletions.len())))
+}
+
+fn delete_rows(s: &mut Session, cid: ItemId, label: &str, rows: &[(LayerId, Uid, Deletion)]) -> Result<()> {
+    s.edit(label, None, |proj, st| {
+        for (lid, uid, deletion) in rows {
             deletion.apply(layer_mut(proj, cid, *lid)?, *uid)?;
         }
         let comp = proj.comp(cid).ok_or(EngineError::NoComp)?;
@@ -150,8 +171,7 @@ pub(crate) fn delete_selected_props(s: &mut Session) -> Result<Option<Value>> {
         st.selected_keys.retain(|k| live(k.layer, k.prop));
         st.selected_vertices.retain(|v| live(v.layer, v.mask));
         Ok(())
-    })?;
-    Ok(Some(json!(deletions.len())))
+    })
 }
 
 /// Shape items (groups, paths, paints and path operations) selected in the Contents of the

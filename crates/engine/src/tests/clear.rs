@@ -176,6 +176,51 @@ fn delete_with_a_stale_property_selected_changes_nothing() {
     assert!(layer_ids(&s).contains(&LayerId(solid)), "the layer stays");
 }
 
+fn lock(s: &mut Session, id: u64) {
+    s.execute("layer.setSwitch", json!({"layers": [id], "switch": "lock", "value": true})).unwrap();
+    assert!(layer(s, id).switches.locked);
+}
+
+#[test]
+fn delete_on_a_locked_layer_row_says_so_and_changes_nothing() {
+    let Rows { mut s, solid, .. } = every_row_kind();
+    lock(&mut s, solid);
+    let rows = [
+        ("Drop Shadow", group_uid(&s, solid, "layerStyles/dropShadow")),
+        ("Layer Styles", group_uid(&s, solid, "layerStyles")),
+        ("Effects", group_uid(&s, solid, "effects")),
+        ("Masks", group_uid(&s, solid, "masks")),
+        ("an effect", child_uids(&s, solid, "effects")[0]),
+        ("a mask", child_uids(&s, solid, "masks")[0]),
+    ];
+    for (what, uid) in rows {
+        select(&mut s, solid, uid);
+        let (before, layers, steps) = (serde_json::to_string(&*s.project).unwrap(), layer_ids(&s), s.history.undo.len());
+        let e = clear(&mut s).unwrap_err().to_string();
+        assert!(e.contains("is locked"), "{what}: {e}");
+        assert_eq!(serde_json::to_string(&*s.project).unwrap(), before, "{what}: nothing changes");
+        assert_eq!((layer_ids(&s), s.history.undo.len()), (layers, steps), "{what}: the layer stays, no undo step");
+    }
+}
+
+#[test]
+fn delete_with_locked_and_unlocked_rows_selected_skips_the_locked_ones() {
+    let Rows { mut s, solid, .. } = every_row_kind();
+    let other = s.execute("layer.newSolid", json!({"width": 50, "height": 50, "color": "#cc3333"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.style.dropShadow", json!({"layers": [other]})).unwrap();
+    lock(&mut s, solid);
+    let locked_shadow = group_uid(&s, solid, "layerStyles/dropShadow");
+    let other_shadow = group_uid(&s, other, "layerStyles/dropShadow");
+    select(&mut s, solid, locked_shadow);
+    s.execute("prop.select", json!({"layer": other, "prop": other_shadow, "selectKeys": false, "add": true})).unwrap();
+    let (before, layers, steps) = (s.project.clone(), layer_ids(&s), s.history.undo.len());
+    assert_eq!(clear(&mut s).unwrap(), json!(1));
+    assert_eq!(layer_ids(&s), layers, "both layers stay");
+    assert!(layer(&s, solid).props.group("layerStyles/dropShadow").is_some(), "the locked layer keeps its Drop Shadow");
+    assert!(layer(&s, other).props.group("layerStyles/dropShadow").is_none(), "the unlocked layer's Drop Shadow goes");
+    assert_one_undoable_step(&mut s, &before, steps, "locked and unlocked");
+}
+
 #[test]
 fn delete_with_an_effect_and_a_mask_selected_removes_both_in_one_step() {
     let Rows { mut s, solid, .. } = every_row_kind();
