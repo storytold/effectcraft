@@ -1174,3 +1174,44 @@ fn a_scrub_while_a_typed_value_is_open_stays_one_undo_step() {
         assert_eq!(undo_steps(&h), before + 2, "{case}: one step for the scrub, one for the typed value");
     }
 }
+
+/// #4894: Enter in a typed Essential Graphics number while another one is being scrubbed leaves
+/// the scrub one undo step.
+#[test]
+fn committing_a_typed_value_during_a_scrub_does_not_split_the_scrub() {
+    let (mut h, _) = harness();
+    let (layer, rotation, scale) = {
+        let s = &mut h.state_mut().session;
+        let l = s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+        let mut add = |path: &str| s.execute("essential.addProperty", json!({"layer": l, "path": path})).unwrap()["controls"][0].as_u64().unwrap();
+        (l, add("transform/rotation"), add("transform/scale"))
+    };
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "window.panel", json!({"panel": "essentialGraphics"})).unwrap();
+    hooked_passes(&mut h, 3);
+    let (before, was) = (undo_steps(&h), value_of(&h, layer, "transform/scale")[0]);
+
+    hooked_type_over(&mut h, &format!("essential.control.{rotation}.value"), "30");
+    let at = center(&h, &format!("essential.control.{scale}.value.0"));
+    let step = |k: f32| at + egui::vec2(12.0 * k, 0.0);
+    hooked_pass(&mut h, vec![Event::PointerMoved(at)]);
+    hooked_pass(&mut h, vec![press_event(at, true)]);
+    for k in 1..=3 {
+        hooked_pass(&mut h, vec![Event::PointerMoved(step(k as f32))]);
+    }
+    assert!(h.ctx.egui_wants_keyboard_input(), "the typed field is still open during the scrub");
+    let halfway = value_of(&h, layer, "transform/scale")[0];
+    hooked_key(&mut h, Key::Enter);
+    for k in 4..=6 {
+        hooked_pass(&mut h, vec![Event::PointerMoved(step(k as f32))]);
+    }
+    hooked_pass(&mut h, vec![press_event(step(6.0), false)]);
+    hooked_passes(&mut h, 3);
+
+    assert!(was < halfway && halfway < value_of(&h, layer, "transform/scale")[0], "the scrub goes on after Enter");
+    assert_eq!(value_of(&h, layer, "transform/rotation")[0], 30.0);
+    assert_eq!(undo_steps(&h), before + 2, "one step for the typed value, one for the scrub");
+    hooked_undo(&mut h);
+    assert_eq!(value_of(&h, layer, "transform/scale")[0], was, "one Undo takes back the whole scrub");
+    assert_eq!(value_of(&h, layer, "transform/rotation")[0], 30.0);
+}

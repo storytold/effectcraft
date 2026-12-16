@@ -44,8 +44,8 @@ pub(crate) fn track(response: &Response) {
 /// Rebase only when the OS acknowledges a successful warp: queued events from before
 /// it must not be interpreted as another monitor-width movement. A coalesced event
 /// may include a little real movement beyond the requested destination.
-/// Returns whether a numeric gesture ended (a scrub released or a typed value committed), so the
-/// app can close its Undo group. `injected`:
+/// Returns whether a numeric gesture ended, so the app can close its Undo group: a scrub was
+/// released, or a typed value was committed while no scrub is running (#4894). `injected`:
 /// this frame carries pointer events from the control channel (an agent's `ui.drag`), whose
 /// gesture must never move the user's real cursor.
 pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -> bool {
@@ -95,7 +95,7 @@ pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -
             }
             *p += state.offset;
         }
-        committed
+        false
     })
 }
 
