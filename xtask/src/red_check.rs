@@ -1689,34 +1689,49 @@ mod tests {
     #[test]
     fn shared_build_reuses_gate_binaries_and_keeps_partial_results() {
         let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path();
-        let target = dir.join("target");
-        let write = |path: &str, src: &str| {
-            let path = dir.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, src).unwrap();
-        };
-        write(".cargo/config.toml", "[build]\nbuild-dir='artifacts'");
-        write("Cargo.toml", "[workspace]\nmembers=['one','two']\nresolver='2'");
-        write("one/Cargo.toml", "[package]\nname='one'\nversion='0.1.0'\nedition='2021'\n[features]\nready=[]");
-        write("two/Cargo.toml", "[package]\nname='two'\nversion='0.1.0'\nedition='2021'\n[dependencies]\none={path='../one',features=['ready']}");
-        write("one/src/lib.rs", "#[test] fn same() { assert!(cfg!(feature=\"ready\")); }");
-        write("one/src/main.rs", "fn main() {} #[test] fn same() { panic!() }");
-        write(
-            "one/tests/it.rs",
-            r#"
+        let dir = temp.path().join("head");
+        let base_dir = temp.path().join("base");
+        let target = temp.path().join("target");
+        let setup = |dir: &Path, app: &str, integration: &str| {
+            let write = |path: &str, src: &str| {
+                let path = dir.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, src).unwrap();
+            };
+            write(".cargo/config.toml", "[build]\nbuild-dir='../artifacts'");
+            write("Cargo.toml", "[workspace]\nmembers=['one','two']\nresolver='2'");
+            write("one/Cargo.toml", "[package]\nname='one'\nversion='0.1.0'\nedition='2021'\n[features]\nready=[]");
+            write("two/Cargo.toml", "[package]\nname='two'\nversion='0.1.0'\nedition='2021'\n[dependencies]\none={path='../one',features=['ready']}");
+            write("one/src/lib.rs", "#[test] fn same() { assert!(cfg!(feature=\"ready\")); }");
+            write("one/src/main.rs", app);
+            write(
+                "one/tests/it.rs",
+                r#"
             #[test] fn same() {
                 assert_eq!(std::env::current_dir().unwrap(), std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
                 assert_eq!(std::env::var("CARGO_PKG_NAME").unwrap(), "one");
+            }
+            #[test] fn app_succeeds() {
+                assert!(std::process::Command::new(env!("CARGO_BIN_EXE_one")).status().unwrap().success());
             }
             #[test] fn same_suffix() { panic!() }
             #[test] fn crash() { std::process::exit(7) }
             #[test] #[ignore] fn slow() {}
         "#,
-        );
-        write("two/tests/it.rs", "#[test] fn same() { panic!() }");
+            );
+            write("two/tests/it.rs", integration);
+        };
+        setup(&dir, "fn main() {} #[test] fn same() { panic!() }", "#[test] fn same() { panic!() }");
         let mut gate = Command::new(env!("CARGO"));
-        gate.current_dir(dir).env("CARGO_TARGET_DIR", &target).args(["test", "--workspace", "--lib", "--bins", "--tests", "--no-run", "--message-format=json"]);
+        gate.current_dir(&dir).env("CARGO_TARGET_DIR", &target).args([
+            "test",
+            "--workspace",
+            "--lib",
+            "--bins",
+            "--tests",
+            "--no-run",
+            "--message-format=json",
+        ]);
         let mut executables = BTreeSet::new();
         let built = cargo_output(&mut gate, |m| {
             if m["profile"]["test"] == true {
@@ -1725,7 +1740,7 @@ mod tests {
         })
         .unwrap();
         assert!(built.built, "{:?}", built.errors);
-        let head = TestBuild::new(dir, &target, "head", true).unwrap();
+        let head = TestBuild::new(&dir, &target, "head", true).unwrap();
         let actual = head.workspace.as_ref().unwrap().binaries.values().map(|b| b.exe.clone()).collect::<BTreeSet<_>>();
         assert_eq!(actual, executables);
         let same = |build: &TestBuild, pkg: &str, sel: &str| build.run(&(pkg.into(), sel.into()), &BTreeSet::from(["same".into()])).unwrap();
@@ -1736,15 +1751,17 @@ mod tests {
         let run = head.run(&("one".into(), "--test it".into()), &names).unwrap();
         assert_eq!(run.crashed, ["crash"]);
         assert_eq!(run.outcomes, BTreeMap::from([("same".into(), Outcome::Passed), ("slow".into(), Outcome::Ignored), ("crash".into(), Outcome::Failed)]));
-        write("two/tests/it.rs", "compile_error!(\"needs the fix\");");
-        let base = TestBuild::new(dir, &target, "base tree", true).unwrap();
+        let app_succeeds =
+            |build: &TestBuild| build.run(&("one".into(), "--test it".into()), &BTreeSet::from(["app_succeeds".into()])).unwrap().outcomes["app_succeeds"];
+        assert_eq!(app_succeeds(&head), Outcome::Passed);
+        setup(&base_dir, "fn main() { std::process::exit(1) }", "compile_error!(\"needs the fix\");");
+        let base = TestBuild::new(&base_dir, &target, "base tree", true).unwrap();
         let broken = same(&base, "two", "--test it");
         assert!(!broken.built && broken.errors.iter().any(|e| e.contains("needs the fix")));
         assert_eq!(same(&base, "one", "--test it").outcomes["same"], Outcome::Passed);
-
-        write("two/tests/it.rs", "#[test] fn same() {}");
-        write("one/src/main.rs", "#[cfg(not(test))] compile_error!(\"app did not build\"); fn main() {}");
-        let missing_app = TestBuild::new(dir, &target, "base tree", true).unwrap();
+        assert_eq!(app_succeeds(&base), Outcome::Failed);
+        setup(&base_dir, "#[cfg(not(test))] compile_error!(\"app did not build\"); fn main() {}", "#[test] fn same() {}");
+        let missing_app = TestBuild::new(&base_dir, &target, "base tree", true).unwrap();
         let blocked = same(&missing_app, "one", "--test it");
         assert!(!blocked.built && blocked.outcomes.is_empty());
         assert!(blocked.errors.iter().any(|e| e.contains("app did not build")));
