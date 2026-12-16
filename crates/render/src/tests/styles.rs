@@ -564,6 +564,38 @@ fn cached_styled_layers_keep_the_stroke_pass_and_its_mode() {
     assert!(cached.passes.iter().zip(&fresh.passes).all(|(a, b)| std::sync::Arc::ptr_eq(&a.0, &b.0)), "served from the cache");
 }
 
+#[test]
+fn a_layer_mode_change_never_serves_a_styled_body_made_for_the_other_mode() {
+    use effectcraft_color::BlendMode::{Multiply, Normal};
+    for modes in [[Normal, Multiply, Normal], [Multiply, Normal, Multiply]] {
+        let (mut p, cid) = scene([1.0; 3], Some([0.5; 3]), |p, c, l| {
+            add(p, c, l, "stroke");
+            set(l, "stroke/size", Value::Scalar(6.0));
+        });
+        let cache = crate::LayerCache::default();
+        for mode in modes {
+            p.comp_mut(cid).unwrap().layers[0].blend_mode = mode;
+            assert_eq!(render_cached(&p, cid, &cache).data, render(&p, cid).data, "{modes:?}, now {mode:?}");
+        }
+    }
+}
+
+#[test]
+fn a_normal_stroke_on_a_rotated_scaled_normal_layer_has_no_seam() {
+    let (green, red, blue) = ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0]);
+    let (p, cid) = scene(green, Some(blue), |p, c, l| {
+        l.props.prop_mut("transform/rotation").unwrap().value = Value::Scalar(10.0);
+        l.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([130.0, 130.0, 100.0]);
+        add(p, c, l, "stroke");
+        set(l, "stroke/size", Value::Scalar(4.0));
+        set(l, "stroke/color", Value::Color(red));
+    });
+    let img = render(&p, cid);
+    let w = img.width as usize;
+    let seam: Vec<_> = img.data.iter().enumerate().filter(|(_, px)| px[1].min(px[2]) > 0.02).map(|(i, _)| (i % w, i / w)).collect();
+    assert!(seam.is_empty(), "the background shows between layer and stroke at {:?}", &seam[..seam.len().min(5)]);
+}
+
 /// A styled layer served from the cache lists the files of the body and passes it was served,
 /// not only its content's (#3184): one made of other files (another worker's, or from disk,
 /// whose list can't vouch for them) passes that on to the buffers made of it (flattened, in the

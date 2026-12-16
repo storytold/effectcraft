@@ -819,7 +819,7 @@ impl<'a> Renderer<'a> {
 
 /// A layer ready to composite (see [`Renderer::styled_layer`]).
 pub struct StyledLayer {
-    /// Exterior style passes (Drop Shadow, Outer Glow, the outside of Stroke) with their blend modes.
+    /// Exterior style passes (Drop Shadow, Outer Glow, the outside of a Stroke that is not Normal on a Normal layer) with their blend modes.
     pub passes: Vec<(Arc<Buf>, BlendMode)>,
     pub body: Arc<Buf>,
     /// Pre-style pixels (knockout shape).

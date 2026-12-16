@@ -336,8 +336,8 @@ switches that don't change pixels (Audio, Lock, Shy, Hide Shy Layers: `Switches:
 `Comp::same_pixels`), so toggling them keeps the cached frames.
 
 **Layer styles** (Layer ▸ Layer Styles; `crates/render/src/styles.rs`) render in layer space and
-may grow the layer's bounds. Drop Shadow, Outer Glow and the part of Stroke outside the layer become
-separate passes composited below the layer with their own blend modes; the interior styles, the part
+may grow the layer's bounds. Drop Shadow, Outer Glow and the part of Stroke outside the layer (unless the Stroke and the layer
+are both Normal) become separate passes composited below the layer with their own blend modes; the interior styles, the part
 of Stroke inside the layer and Bevel and Emboss are baked into the layer body. Interior styles are clipped to the layer: they blend onto its colour inside its
 shape and keep its alpha, so an anti-aliased edge mixes the style and the background only. Layer
 opacity fades the whole stack; Knockout and the R/G/B channel switches apply at composite time. Styled pixels are cached separately from the layer content, so editing a style

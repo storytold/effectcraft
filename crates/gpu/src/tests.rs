@@ -651,8 +651,9 @@ fn colour_management_and_linear_blending() {
 fn layer_styles_collapsed_precomps_and_cpu_fallbacks() {
     for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
         // Layer styles (drop shadow and outside stroke passes + body): a Normal stroke outside a
-        // Multiply layer, and a Screen stroke centred on a Normal layer.
-        for (layer_mode, stroke_mode, position) in [(BlendMode::Multiply, 0, 0), (BlendMode::Normal, 8, 2)] {
+        // Multiply layer, a Screen stroke centred on a Normal layer, and a Normal stroke on a
+        // Normal layer, whose outside stays in the body.
+        for (layer_mode, stroke_mode, position) in [(BlendMode::Multiply, 0, 0), (BlendMode::Normal, 8, 2), (BlendMode::Normal, 0, 0)] {
             let mut s = Scene::new(depth);
             let bg = s.footage(97, 61);
             s.push(bg);

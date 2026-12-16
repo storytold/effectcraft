@@ -4,12 +4,14 @@
 //! processed pixels (the *content*) become:
 //!
 //! * **exterior passes** — Drop Shadow, then Outer Glow, then the part of Stroke outside the
-//!   content — separate buffers composited onto the comp *below* the layer, each with its own
-//!   blend mode (so a Multiply shadow or stroke multiplies the layers underneath, as in AE);
+//!   content unless the Stroke and the layer are both Normal — separate buffers composited onto
+//!   the comp *below* the layer, each with its own blend mode (so a Multiply shadow or stroke
+//!   multiplies the layers underneath, as in AE);
 //! * the **body** — the content scaled by Fill Opacity, then the interior styles in Photoshop's
 //!   stacking order (Gradient Overlay, Color Overlay, Satin, Inner Glow, Inner Shadow), each
 //!   clipped to the content's alpha and blended with its mode, then the part of Stroke inside the
-//!   content and Bevel and Emboss.
+//!   content (and outside it for a Normal Stroke on a Normal layer, so the layer's transform
+//!   resamples stroke and content as one) and Bevel and Emboss.
 //!   With *Blend Interior Styles as Group* the interior styles are faded by Fill Opacity too.
 //!
 //! The compositor applies the layer's opacity to the whole stack, and Advanced Blending's
@@ -111,8 +113,8 @@ pub fn pass_modes(ctx: &EvalCtx, layer: &Layer) -> Vec<BlendMode> {
 }
 
 fn exterior_modes(s: &Styles) -> Vec<BlendMode> {
-    let outside = s.stroke.as_ref().filter(|sk| sk.reaches_outside());
-    [s.drop.as_ref().map(|d| d.mode), s.outer_glow.as_ref().map(|g| g.mode), outside.map(|sk| sk.mode)].into_iter().flatten().collect()
+    let outside = s.stroke_outside().filter(|(_, o)| *o == StrokeOutside::Pass).map(|(sk, _)| sk.mode);
+    [s.drop.as_ref().map(|d| d.mode), s.outer_glow.as_ref().map(|g| g.mode), outside].into_iter().flatten().collect()
 }
 
 // Evaluated styles
@@ -199,10 +201,12 @@ impl Stroke {
             _ => (size, 0.0),
         }
     }
+}
 
-    fn reaches_outside(&self) -> bool {
-        self.radii(1.0).0 > 0.0
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StrokeOutside {
+    InBody,
+    Pass,
 }
 
 #[derive(Default)]
@@ -216,6 +220,15 @@ struct Styles {
     color: Option<Overlay>,
     gradient: Option<GradOverlay>,
     stroke: Option<Stroke>,
+    layer_mode: BlendMode,
+}
+
+impl Styles {
+    fn stroke_outside(&self) -> Option<(&Stroke, StrokeOutside)> {
+        let sk = self.stroke.as_ref().filter(|sk| sk.radii(1.0).0 > 0.0)?;
+        let in_body = sk.mode == BlendMode::Normal && self.layer_mode == BlendMode::Normal;
+        Some((sk, if in_body { StrokeOutside::InBody } else { StrokeOutside::Pass }))
+    }
 }
 
 fn rgb(c: [f32; 4]) -> [f32; 3] {
@@ -230,7 +243,7 @@ fn offset(angle: f64, distance: f64) -> [f64; 2] {
 
 fn evaluate(ctx: &EvalCtx, layer: &Layer, g: &PropGroup) -> Styles {
     let (ga, galt) = global_light(ctx, layer, g);
-    let mut s = Styles::default();
+    let mut s = Styles { layer_mode: layer.blend_mode, ..Styles::default() };
     for sg in g.groups().filter(|x| x.enabled) {
         let f = |m: &str, d: f64| ctx.f(layer, sg, m, d);
         let pct = |m: &str, d: f64| (ctx.f(layer, sg, m, d) / 100.0).clamp(0.0, 1.0);
@@ -679,14 +692,26 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
             });
         }
         // Outside part: covers exactly what the content leaves uncovered.
-        if sk.reaches_outside() {
-            let img = pass_image(w, h, |x, y| {
-                let i = y * w + x;
-                let ring = (grown(sd.data[i], r_out) - alpha.data[i]).max(0.0) * sk.opacity;
-                let open = 1.0 - body.data[i][3];
-                (sk.color, if open > 1e-6 { ring / open } else { 0.0 })
-            });
-            passes.push((Buf { img, offset: buf.offset, scale: buf.scale }, sk.mode));
+        let ring = |i: usize| (grown(sd.data[i], r_out) - alpha.data[i]).max(0.0) * sk.opacity;
+        match styles.stroke_outside().map(|(_, o)| o) {
+            Some(StrokeOutside::InBody) => body.data.par_iter_mut().enumerate().for_each(|(i, p)| {
+                let ring = ring(i);
+                if ring > 0.0 {
+                    let src = [sk.color[0] * ring, sk.color[1] * ring, sk.color[2] * ring, ring];
+                    for c in 0..4 {
+                        p[c] += src[c];
+                    }
+                }
+            }),
+            Some(StrokeOutside::Pass) => {
+                let img = pass_image(w, h, |x, y| {
+                    let i = y * w + x;
+                    let open = 1.0 - body.data[i][3];
+                    (sk.color, if open > 1e-6 { ring(i) / open } else { 0.0 })
+                });
+                passes.push((Buf { img, offset: buf.offset, scale: buf.scale }, sk.mode));
+            }
+            None => {}
         }
     }
     if let Some(bv) = &styles.bevel {
