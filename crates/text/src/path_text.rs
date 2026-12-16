@@ -140,12 +140,15 @@ pub fn arc_positions(xs: &[f64], line: [f64; 2], ends: [f64; 2], align: u8, fit:
     if force {
         let (a, b) = (first_margin, length - last_margin);
         let (x0, x1) = (xs[0], xs[xs.len() - 1]);
-        if (x1 - x0).abs() < 1e-9 {
-            return vec![a; xs.len()];
-        }
-        let edge_span = ends[1] - ends[0];
-        let edges_usable = closed && edge_span.abs() >= 1e-9 && edge_span.signum() == (x1 - x0).signum();
-        let (l0, l1) = if edges_usable { (ends[0], ends[1]) } else { (x0, x1) };
+        let (pivot_span, edge_span) = (x1 - x0, ends[1] - ends[0]);
+        let pivots_meet = pivot_span.abs() < 1e-9;
+        let apart = xs.iter().any(|x| (x - x0).abs() >= 1e-9);
+        let edges_usable = closed && apart && edge_span.abs() >= 1e-9 && (pivots_meet || edge_span.signum() == pivot_span.signum());
+        let (l0, l1) = match (edges_usable, pivots_meet) {
+            (true, _) => (ends[0], ends[1]),
+            (false, false) => (x0, x1),
+            (false, true) => return vec![a; xs.len()],
+        };
         return xs.iter().map(|x| a + (b - a) * (x - l0) / (l1 - l0)).collect();
     }
     match align {
@@ -250,5 +253,6 @@ mod tests {
         let fit = PathFit { length: 100.0, closed: true, first_margin: 0.0, last_margin: 0.0, force: true };
         assert_eq!(arc_positions(&[-2.5, -7.5, -12.5], [0.0, 0.0], [-7.5, -7.5], 0, &fit), vec![0.0, 50.0, 100.0]);
         assert_eq!(arc_positions(&[5.0, 5.0], [0.0, 10.0], [0.0, 10.0], 0, &fit), vec![0.0, 0.0]);
+        assert_eq!(arc_positions(&[5.0, 15.0, 5.0], [0.0, 20.0], [0.0, 20.0], 0, &fit), vec![25.0, 75.0, 25.0]);
     }
 }
