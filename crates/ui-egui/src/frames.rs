@@ -1174,11 +1174,12 @@ impl Frames {
         self.ctx.clone()
     }
 
-    /// The cached frame, which becomes the most recently used.
+    /// The measured render time of a cached frame (`None` when nobody timed it).
     pub fn render_time(&self, k: &FrameKey) -> Option<std::time::Duration> {
         self.cache.lock().ok()?.map.get(k)?.render_us.map(std::time::Duration::from_micros)
     }
 
+    /// The cached frame, which becomes the most recently used.
     pub fn get(&self, k: &FrameKey) -> Option<FrameImage> {
         let mut c = self.cache.lock().ok()?;
         let img = c.map.get(k).map(|c| c.img.clone())?;
