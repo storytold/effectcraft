@@ -77,7 +77,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                     c.layers.insert(0, l);
                     ids.push(id);
                 }
-                st.selected_layers = ids.clone();
+                super::layer::set_layers(st, ids.clone());
                 Ok(ids)
             })?;
             created.extend(ids.iter().map(|i| i.0));
@@ -168,7 +168,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                     for l in stack {
                         insert_above(proj, cid, lid, l, true)?;
                     }
-                    st.selected_layers = vec![ids[0]];
+                    super::layer::set_layers(st, vec![ids[0]]);
                     Ok(ids)
                 })?;
                 skipped.extend(notes);
@@ -185,7 +185,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                         .ok_or_else(|| bad("layer.create", "the text layer has no glyphs"))?;
                     let id = l.id;
                     insert_above(proj, cid, lid, l, true)?;
-                    st.selected_layers = vec![id];
+                    super::layer::set_layers(st, vec![id]);
                     Ok(id)
                 })?;
                 created.push(id.0);
@@ -214,7 +214,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                     l.out_point = src.out_point;
                     let id = l.id;
                     insert_above(proj, cid, lid, l, true)?;
-                    st.selected_layers = vec![id];
+                    super::layer::set_layers(st, vec![id]);
                     Ok(id)
                 })?;
                 created.push(id.0);
@@ -233,7 +233,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                     let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
                     let at = c.layers.iter().position(|x| x.id == lid).ok_or(EngineError::NoComp)?;
                     c.layers[at] = l;
-                    st.selected_layers = vec![id];
+                    super::layer::set_layers(st, vec![id]);
                     Ok(id)
                 })?;
                 created.push(id.0);

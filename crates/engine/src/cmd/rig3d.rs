@@ -353,7 +353,7 @@ fn orbit_null(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        st.selected_layers = vec![nid];
+        super::layer::set_layers(st, vec![nid]);
         Ok(json!({"null": nid.0, "camera": cam_id.0, "position": arr(target)}))
     })?;
     Ok(r)
@@ -559,7 +559,7 @@ fn environment_background(s: &mut Session, p: &Value) -> Result<Value> {
         let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let id = l.id;
         c.layers.push(l);
-        st.selected_layers = vec![id];
+        super::layer::set_layers(st, vec![id]);
         Ok(id)
     })?;
     Ok(json!({"layer": id.0, "light": light_id.0, "source": src_layer.id.0}))

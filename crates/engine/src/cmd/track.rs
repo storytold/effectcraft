@@ -217,7 +217,7 @@ fn create(s: &mut Session, p: &V, cmd: &str) -> Result<V> {
         l.motion_trackers_mut(&mut ids).ok_or_else(|| bad(cmd, "the layer has no Motion Trackers group"))?.children.push(g.into());
         proj.next_id = next;
         state.current_track = Some((lid, uid));
-        state.selected_layers = vec![lid];
+        super::layer::set_layers(state, vec![lid]);
         Ok(uid)
     })?;
     let _ = frontend(s, "window.panel", &json!({"panel": "tracker"}));
@@ -544,13 +544,15 @@ fn reset(s: &mut Session, p: &V) -> Result<V> {
 fn delete(s: &mut Session, p: &V) -> Result<V> {
     let (cid, lid, uid) = current(s, p, "track.delete")?;
     s.edit("Delete Tracker", None, |proj, st| {
-        let l = layer_mut(proj, cid, lid)?;
-        if let Some(mt) = l.props.sub_mut(tracking::MOTION_TRACKERS) {
-            mt.children.retain(|c| c.uid() != uid);
-            if mt.children.is_empty() {
-                l.props.children.retain(|c| c.match_id() != tracking::MOTION_TRACKERS);
+        super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, lid)?, |l| {
+            if let Some(mt) = l.props.sub_mut(tracking::MOTION_TRACKERS) {
+                mt.children.retain(|c| c.uid() != uid);
+                if mt.children.is_empty() {
+                    l.props.children.retain(|c| c.match_id() != tracking::MOTION_TRACKERS);
+                }
             }
-        }
+            Ok(())
+        })?;
         if st.current_track == Some((lid, uid)) {
             st.current_track = None;
         }

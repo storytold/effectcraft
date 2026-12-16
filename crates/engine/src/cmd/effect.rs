@@ -873,11 +873,14 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn remove_all(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
-    s.edit("Remove All Effects", None, |proj, _| {
+    s.edit("Remove All Effects", None, |proj, st| {
         for lid in &ids {
-            if let Some(fx) = layer_mut(proj, cid, *lid)?.props.sub_mut("effects") {
-                fx.children.clear();
-            }
+            super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, *lid)?, |l| {
+                if let Some(fx) = l.props.sub_mut("effects") {
+                    fx.children.clear();
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     })?;

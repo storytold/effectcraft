@@ -10,20 +10,18 @@ pub(super) fn select(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let add = b_p(p, "add").unwrap_or(false);
     let toggle = b_p(p, "toggle").unwrap_or(false);
-    if toggle {
+    if toggle || add {
+        let mut next = s.state.selected_layers.clone();
         for id in ids {
-            if let Some(i) = s.state.selected_layers.iter().position(|l| *l == id) {
-                s.state.selected_layers.remove(i);
-            } else {
-                s.state.selected_layers.push(id);
+            match next.iter().position(|l| *l == id) {
+                Some(i) if toggle => {
+                    next.remove(i);
+                }
+                Some(_) => {}
+                None => next.push(id),
             }
         }
-    } else if add {
-        for id in ids {
-            if !s.state.selected_layers.contains(&id) {
-                s.state.selected_layers.push(id);
-            }
-        }
+        set_layers(&mut s.state, next);
     } else {
         select_only(&mut s.state, ids);
     }
@@ -38,6 +36,18 @@ pub(crate) fn select_only(st: &mut crate::EditorState, ids: Vec<LayerId>) {
     st.selected_keys.clear();
     let keep = st.selected_layers.clone();
     st.selected_vertices.retain(|v| keep.contains(&v.layer));
+}
+
+/// Make `ids` the layer selection. When that selects other layers than before, no property row
+/// stays selected: one left behind would take the next Delete or Cut instead of the layers selected
+/// since. Mask points go with the rows of their layer, and with their layer.
+pub(crate) fn set_layers(st: &mut crate::EditorState, ids: Vec<LayerId>) {
+    let same = ids.len() == st.selected_layers.len() && ids.iter().all(|id| st.selected_layers.contains(id));
+    if !same {
+        let rows = std::mem::take(&mut st.selected_props);
+        st.selected_vertices.retain(|v| ids.contains(&v.layer) && !rows.iter().any(|(l, _)| *l == v.layer));
+    }
+    st.selected_layers = ids;
 }
 
 pub(super) fn select_step(s: &mut Session, p: &Value, dir: i64) -> Result<Value> {
@@ -75,10 +85,12 @@ pub(super) fn select_step(s: &mut Session, p: &Value, dir: i64) -> Result<Value>
             // is; the order Ctrl/Cmd-clicks picked elsewhere in the selection is kept.
             let k = from.and_then(|(_, f)| s.state.selected_layers.iter().position(|l| *l == f));
             let at = k.map_or(0, |k| if dir > 0 { k + 1 } else { k });
-            s.state.selected_layers.insert(at, id);
+            let mut grown = s.state.selected_layers.clone();
+            grown.insert(at, id);
+            set_layers(&mut s.state, grown);
         }
     } else {
-        s.state.selected_layers = vec![id];
+        set_layers(&mut s.state, vec![id]);
     }
     Ok(json!(id.0))
 }

@@ -97,3 +97,19 @@ fn delete_with_the_layer_row_selected_still_removes_the_layer() {
     press_delete(&mut h);
     assert!(layer(&h, id).is_none(), "the layer is deleted");
 }
+
+/// A Cut that copies and then refuses still replaces the system clipboard, so that SVG left there
+/// is not what the next Paste inserts.
+#[test]
+fn a_refused_cut_that_copied_replaces_the_system_clipboard() {
+    let (mut h, id) = harness();
+    let shadow = group(&h, id, "layerStyles/dropShadow").unwrap();
+    let at = row_name(&h, shadow);
+    click(&mut h, at);
+    h.input_mut().events.push(Event::Cut);
+    h.step();
+    assert!(h.state().ui.status.contains("copied"), "status: {:?}", h.state().ui.status);
+    assert!(layer(&h, id).is_some(), "the layer stays");
+    let copied = h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_)));
+    assert!(copied, "the system clipboard is replaced");
+}

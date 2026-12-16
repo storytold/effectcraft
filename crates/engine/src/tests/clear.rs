@@ -192,6 +192,8 @@ fn delete_on_a_locked_layer_row_says_so_and_changes_nothing() {
         ("Masks", group_uid(&s, solid, "masks")),
         ("an effect", child_uids(&s, solid, "effects")[0]),
         ("a mask", child_uids(&s, solid, "masks")[0]),
+        ("Transform", group_uid(&s, solid, "transform")),
+        ("Opacity", layer(&s, solid).props.prop("transform/opacity").unwrap().uid),
     ];
     for (what, uid) in rows {
         select(&mut s, solid, uid);
@@ -323,4 +325,133 @@ fn cut_of_an_effect_on_a_locked_layer_changes_nothing() {
     let e = s.execute("edit.cut", json!({})).unwrap_err().to_string();
     assert!(e.contains("is locked"), "{e}");
     assert_eq!(serde_json::to_string(&*s.project).unwrap(), before);
+}
+
+/// A comp with solid A (two masks) above solid B, nothing selected.
+fn two_solids() -> (Session, u64, u64) {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 200, "height": 100, "duration": 2, "frameRate": 30})).unwrap();
+    let solid = |s: &mut Session| s.execute("layer.newSolid", json!({"width": 100, "height": 60, "color": "#3366cc"})).unwrap()["layer"].as_u64().unwrap();
+    let b = solid(&mut s);
+    let a = solid(&mut s);
+    for shape in ["rect", "ellipse"] {
+        s.execute("layer.addMask", json!({"layer": a, "shape": shape})).unwrap();
+    }
+    s.execute("layer.select", json!({"layers": []})).unwrap();
+    s.history.clear();
+    (s, a, b)
+}
+
+#[test]
+fn delete_and_cut_act_on_the_layers_selected_after_a_property_row() {
+    let changes =
+        [("next", "layer.selectNext"), ("Select All", "edit.selectAll"), ("Duplicate", "edit.duplicate"), ("add", "layer.select"), ("toggle", "layer.select")];
+    for (what, command) in changes {
+        for row in ["the Masks row", "a mask", "Opacity"] {
+            for act in ["edit.clear", "edit.cut"] {
+                let what = format!("{row}, {what}, {act}");
+                let (mut s, a, b) = two_solids();
+                let uid = match row {
+                    "the Masks row" => group_uid(&s, a, "masks"),
+                    "a mask" => child_uids(&s, a, "masks")[0],
+                    _ => layer(&s, a).props.prop("transform/opacity").unwrap().uid,
+                };
+                select(&mut s, a, uid);
+                let params = match what.split(", ").nth(1).unwrap() {
+                    "add" => json!({"layers": [b], "add": true}),
+                    "toggle" => json!({"layers": [b], "toggle": true}),
+                    _ => json!({}),
+                };
+                s.execute(command, params).unwrap();
+                let (selected, layers, masks) = (s.state.selected_layers.clone(), layer_ids(&s), child_uids(&s, a, "masks"));
+                assert!(!selected.is_empty() && s.state.selected_props.is_empty(), "{what}: no row stays selected");
+                s.execute(act, json!({})).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(layer_ids(&s), layers.into_iter().filter(|l| !selected.contains(l)).collect::<Vec<_>>(), "{what}: the selected layers go");
+                if !selected.contains(&LayerId(a)) {
+                    assert_eq!(child_uids(&s, a, "masks"), masks, "{what}: the other layer keeps its masks");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn delete_and_cut_of_a_layer_named_with_layer_ignore_selected_rows() {
+    for row in ["masks", "transform", "transform/opacity", "layerStyles/dropShadow", "a mask"] {
+        for act in ["edit.clear", "edit.cut"] {
+            let (mut s, a, b) = two_solids();
+            s.execute("layer.style.dropShadow", json!({"layers": [a]})).unwrap();
+            let uid = match row {
+                "a mask" => child_uids(&s, a, "masks")[0],
+                "transform/opacity" => layer(&s, a).props.prop(row).unwrap().uid,
+                _ => group_uid(&s, a, row),
+            };
+            select(&mut s, a, uid);
+            let kept = layer(&s, a).clone();
+            s.execute(act, json!({"layer": b})).unwrap_or_else(|e| panic!("{row}, {act}: {e}"));
+            assert_eq!(layer_ids(&s), [LayerId(a)], "{row}, {act}: the named layer goes");
+            assert_eq!(layer(&s, a), &kept, "{row}, {act}: the selected row stays");
+        }
+    }
+}
+
+#[test]
+fn delete_after_a_selected_row_is_removed_by_another_command_removes_the_layer() {
+    type Remove = fn(&mut Session, u64, Uid);
+    let effect = |s: &Session, id| child_uids(s, id, "effects")[0];
+    let mask = |s: &Session, id| child_uids(s, id, "masks")[0];
+    let cases: [(&str, fn(&Session, u64) -> Uid, Remove); 5] = [
+        ("an effect, Remove All effects", effect, |s, l, _| _ = s.execute("effect.removeAll", json!({"layers": [l]})).unwrap()),
+        (
+            "an effect's property, Remove All effects",
+            |s, l| layer(s, l).props.group("effects").unwrap().groups().next().unwrap().children[0].uid(),
+            |s, l, _| _ = s.execute("effect.removeAll", json!({"layers": [l]})).unwrap(),
+        ),
+        ("a mask, mask.remove", mask, |s, l, uid| _ = s.execute("mask.remove", json!({"layer": l, "mask": uid})).unwrap()),
+        (
+            "a Mask Path, mask.removeAll",
+            |s, l| layer(s, l).props.group("masks").unwrap().groups().next().unwrap().get("path").unwrap().uid,
+            |s, l, _| _ = s.execute("mask.removeAll", json!({"layer": l})).unwrap(),
+        ),
+        (
+            "a tracker, track.delete",
+            |s, l| child_uids(s, l, effectcraft_project::tracking::MOTION_TRACKERS)[0],
+            |s, l, uid| _ = s.execute("track.delete", json!({"layer": l, "tracker": uid})).unwrap(),
+        ),
+    ];
+    for (what, row, remove) in cases {
+        for act in ["edit.clear", "edit.cut"] {
+            let Rows { mut s, solid, .. } = every_row_kind();
+            let uid = row(&s, solid);
+            select(&mut s, solid, uid);
+            remove(&mut s, solid, uid);
+            assert!(layer(&s, solid).props.node_chain(uid).is_none(), "{what}: the row's item is gone");
+            s.execute(act, json!({})).unwrap_or_else(|e| panic!("{what}, {act}: {e}"));
+            assert!(!layer_ids(&s).contains(&LayerId(solid)), "{what}, {act}: the layer goes");
+        }
+    }
+}
+
+#[test]
+fn delete_counts_a_row_selected_twice_once() {
+    let Rows { mut s, solid, .. } = every_row_kind();
+    let effect = child_uids(&s, solid, "effects")[0];
+    select(&mut s, solid, effect);
+    s.execute("prop.select", json!({"layer": solid, "prop": effect, "selectKeys": false, "add": true})).unwrap();
+    assert_eq!(clear(&mut s).unwrap(), json!(1));
+}
+
+#[test]
+fn cut_answers_with_the_number_of_effects_or_masks_and_names_shape_items() {
+    let Rows { mut s, solid, shape, .. } = every_row_kind();
+    let cut = |s: &mut Session, id, uid| {
+        select(s, id, uid);
+        s.execute("edit.cut", json!({})).unwrap()
+    };
+    let effect = child_uids(&s, solid, "effects")[0];
+    assert_eq!(cut(&mut s, solid, effect), json!(1));
+    let mask = child_uids(&s, solid, "masks")[0];
+    assert_eq!(cut(&mut s, solid, mask), json!(1));
+    let item = child_uids(&s, shape, "contents")[0];
+    assert_eq!(cut(&mut s, shape, item), json!({"contents": 1}));
 }

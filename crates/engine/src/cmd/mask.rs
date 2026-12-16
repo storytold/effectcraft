@@ -739,14 +739,16 @@ fn remove_masks(s: &mut Session, p: &Value, all: bool) -> Result<Value> {
         return Err(bad("mask.remove", "missing `mask`"));
     }
     s.edit(if all { "Remove All Masks" } else { "Remove Mask" }, None, |proj, st| {
-        let l: &mut Layer = layer_mut(proj, cid, lid)?;
-        let masks = l.props.sub_mut("masks").ok_or_else(|| bad("mask.remove", "this layer has no masks"))?;
-        if all {
-            masks.children.clear();
-        } else if let Some(k) = &key {
-            let uid = find_mask(masks, k).map(|g| g.uid).ok_or_else(|| bad("mask.remove", "no such mask"))?;
-            masks.children.retain(|c| c.uid() != uid);
-        }
+        super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, lid)?, |l: &mut Layer| {
+            let masks = l.props.sub_mut("masks").ok_or_else(|| bad("mask.remove", "this layer has no masks"))?;
+            if all {
+                masks.children.clear();
+            } else if let Some(k) = &key {
+                let uid = find_mask(masks, k).map(|g| g.uid).ok_or_else(|| bad("mask.remove", "no such mask"))?;
+                masks.children.retain(|c| c.uid() != uid);
+            }
+            Ok(())
+        })?;
         st.selected_vertices.retain(|v| v.layer != lid);
         Ok(())
     })?;

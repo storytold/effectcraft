@@ -2,12 +2,14 @@
 //! effect, mask, shape item or text animator (what scripting's `PropertyGroup.name`, `enabled`,
 //! `remove()`, `duplicate()` and `moveTo()` do, and what agents need without a UI selection).
 
+use std::collections::HashSet;
+
 use effectcraft_project::styles;
 use effectcraft_project::{ItemId, Layer, LayerId, LayerSource, Node, PropGroup, Uid};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, b_p, bad, has_layers, layer_mut, layer_p, layers_p, str_p};
-use crate::{EngineError, Result, Session, cmd};
+use crate::{EditorState, EngineError, Result, Session, cmd};
 
 /// Groups that can be renamed, removed, duplicated and reordered: instances in indexed lists.
 fn is_instance(g: &PropGroup) -> bool {
@@ -126,6 +128,20 @@ fn locked(layer: &Layer) -> Option<String> {
     layer.switches.locked.then(|| format!("“{}” is locked (Layer ▸ Switches ▸ Unlock All Layers)", layer.name))
 }
 
+/// Run `remove` on `layer`, and deselect the rows and keyframes of what it took away: a dead row
+/// left selected would make Delete and Cut refuse to act on the layer.
+pub(crate) fn remove_and_deselect<T>(st: &mut EditorState, layer: &mut Layer, remove: impl FnOnce(&mut Layer) -> Result<T>) -> Result<T> {
+    let lid = layer.id;
+    let rows = st.selected_props.iter().filter(|(l, _)| *l == lid).map(|(_, u)| *u);
+    let keys = st.selected_keys.iter().filter(|k| k.layer == lid).map(|k| k.prop);
+    let mut gone: Vec<Uid> = rows.chain(keys).filter(|u| has_node(layer, *u)).collect();
+    let out = remove(layer)?;
+    gone.retain(|u| !has_node(layer, *u));
+    st.selected_props.retain(|(l, u)| *l != lid || !gone.contains(u));
+    st.selected_keys.retain(|k| k.layer != lid || !gone.contains(&k.prop));
+    Ok(out)
+}
+
 /// Property rows selected on layers of the active comp, whether or not they still exist.
 pub(crate) fn selected_rows(s: &Session) -> Vec<(LayerId, Uid)> {
     let Some(comp) = s.active_comp() else { return vec![] };
@@ -138,7 +154,10 @@ pub(crate) fn selected_rows(s: &Session) -> Vec<(LayerId, Uid)> {
 /// be deleted.
 pub(crate) fn delete_selected_props(s: &mut Session) -> Result<Option<Value>> {
     const CMD: &str = "edit.clear";
-    let rows = selected_rows(s);
+    let mut rows = selected_rows(s);
+    // `prop.select` can add a row twice: it still stands for one thing.
+    let mut seen = HashSet::new();
+    rows.retain(|row| seen.insert(*row));
     let (Some(cid), Some(comp)) = (s.active_comp_id(), s.active_comp()) else { return Ok(None) };
     if rows.is_empty() {
         return Ok(None);
@@ -150,7 +169,8 @@ pub(crate) fn delete_selected_props(s: &mut Session) -> Result<Option<Value>> {
     let deletable: Vec<(&Layer, Uid, Deletion)> = live.iter().filter_map(|&(l, u)| Some((l, u, Deletion::of(l, u)?))).collect();
     let deletions: Vec<(LayerId, Uid, Deletion)> = deletable.iter().filter(|(l, ..)| !l.switches.locked).map(|&(l, u, d)| (l.id, u, d)).collect();
     if deletions.is_empty() {
-        if let Some(message) = deletable.iter().find_map(|(l, ..)| locked(l)) {
+        // A row that can never be deleted on a locked layer: selecting the layer wouldn't help.
+        if let Some(message) = live.iter().find_map(|(l, _)| locked(l)) {
             return Err(bad(CMD, message));
         }
         let name = first_layer.props.name_path_of(first_uid).unwrap_or_default();
@@ -290,7 +310,8 @@ pub(crate) fn cut_rows(s: &mut Session, kind: &str, rows: &[(LayerId, Uid)]) -> 
     }
     let rows: Vec<(LayerId, Uid, Deletion)> = rows.iter().map(|&(l, u)| (l, u, Deletion::Node)).collect();
     delete_rows(s, cid, "Cut", &rows)?;
-    Ok(json!({kind: rows.len()}))
+    // Shape items answer with their kind; effects and masks with the plain count.
+    Ok(if kind == "contents" { json!({"contents": rows.len()}) } else { json!(rows.len()) })
 }
 
 /// Edit ▸ Paste with shape items on the clipboard: copies go into each selected shape layer's

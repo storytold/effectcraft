@@ -231,6 +231,10 @@ fn preview(st: &effectcraft_engine::EditorState, comp: &Comp, layers: &[u64], ke
     for l in boxed {
         push(&mut p.layers, l);
     }
+    // Adding a layer to the selection drops the property rows.
+    if add && p.layers.len() > st.selected_layers.len() {
+        p.props.clear();
+    }
     if !keys.is_empty() {
         for k in keys.iter().filter(|k| comp.layer(k.layer).is_some_and(|l| !l.switches.locked)) {
             push(&mut p.keys, *k);
