@@ -929,7 +929,7 @@ fn cargo_output(c: &mut Command, mut artifact: impl FnMut(Value)) -> Result<Run,
             continue;
         };
         match v["reason"].as_str() {
-            Some("compiler-artifact") if v["profile"]["test"] == true && v["executable"].is_string() => artifact(v),
+            Some("compiler-artifact") if v["executable"].is_string() => artifact(v),
             Some("build-finished") => run.built = v["success"].as_bool() == Some(true),
             Some("compiler-message") if v["message"]["level"] == "error" => {
                 run.errors.extend(v["message"]["rendered"].as_str().unwrap_or_default().lines().map(str::to_string));
@@ -974,10 +974,22 @@ impl WorkspaceBuild {
         let mut binaries = BTreeMap::new();
         if !artifacts.is_empty() {
             let md = crate::metadata_at(dir)?;
-            for m in artifacts {
+            let apps: BTreeSet<_> = artifacts
+                .iter()
+                .filter(|m| m["profile"]["test"] == false && m["target"]["kind"][0] == "bin")
+                .filter_map(|m| Some((m["package_id"].as_str()?, m["target"]["name"].as_str()?)))
+                .collect();
+            for m in artifacts.iter().filter(|m| m["profile"]["test"] == true) {
                 let Some(pkg) = md["packages"].as_array().into_iter().flatten().find(|p| p["id"] == m["package_id"]) else { continue };
                 let Some(name) = pkg["name"].as_str() else { continue };
                 let Some(target) = m["target"]["name"].as_str() else { continue };
+                if m["target"]["kind"][0] == "test" && !run.success {
+                    let id = pkg["id"].as_str().ok_or("no package ID")?;
+                    let mut bins = pkg["targets"].as_array().into_iter().flatten().filter(|t| t["kind"][0] == "bin");
+                    if !bins.all(|bin| bin["name"].as_str().is_some_and(|bin| apps.contains(&(id, bin)))) {
+                        continue;
+                    }
+                }
                 let sel = match m["target"]["kind"][0].as_str() {
                     Some("bin") => format!("--bin {target}"),
                     Some("test") => format!("--test {target}"),
@@ -1686,7 +1698,9 @@ mod tests {
         gate.current_dir(dir).env("CARGO_TARGET_DIR", &target).args(["test", "--workspace", "--lib", "--bins", "--tests", "--no-run", "--message-format=json"]);
         let mut executables = BTreeSet::new();
         let built = cargo_output(&mut gate, |m| {
-            executables.insert(PathBuf::from(m["executable"].as_str().unwrap()));
+            if m["profile"]["test"] == true {
+                executables.insert(PathBuf::from(m["executable"].as_str().unwrap()));
+            }
         })
         .unwrap();
         assert!(built.built, "{:?}", built.errors);
@@ -1706,6 +1720,14 @@ mod tests {
         let broken = same(&base, "two", "--test it");
         assert!(!broken.built && broken.errors.iter().any(|e| e.contains("needs the fix")));
         assert_eq!(same(&base, "one", "--test it").outcomes["same"], Outcome::Passed);
+
+        write("two/tests/it.rs", "#[test] fn same() {}");
+        write("one/src/main.rs", "#[cfg(not(test))] compile_error!(\"app did not build\"); fn main() {}");
+        let missing_app = TestBuild::new(dir, &target, "base tree", true).unwrap();
+        let blocked = same(&missing_app, "one", "--test it");
+        assert!(!blocked.built && blocked.outcomes.is_empty());
+        assert!(blocked.errors.iter().any(|e| e.contains("app did not build")));
+        assert_eq!(same(&missing_app, "two", "--test it").outcomes["same"], Outcome::Passed);
     }
 
     #[test]
