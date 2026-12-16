@@ -1,14 +1,17 @@
 //! #4895: Purge asks before it empties the caches, says what is lost, and keeps them on Cancel,
 //! the button focused when it opens, and on Escape. Agents running `edit.purge` are not asked.
 
+use std::sync::{Arc, Mutex};
+
 use effectcraft_engine::Session;
+use effectcraft_engine::storage::StorageHost;
 use effectcraft_render::reads::ReadFiles;
 use effectcraft_ui_egui::{Dialog, EffectcraftApp, menus};
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn harness(name: &str) -> Harness<'static, EffectcraftApp> {
     let dir = std::env::temp_dir().join(format!("effectcraft-purge-confirm-{name}-{}", std::process::id()));
@@ -141,4 +144,99 @@ fn a_menu_purge_after_about_replaced_settings_never_reopens_settings() {
     invoke(&mut h, "disk");
     click(&mut h, "dialog.purge.purge");
     assert_eq!((h.state().dialog, entries(&h)), (None, 0), "Purge closes to no dialog");
+}
+
+fn set_prefs(h: &mut Harness<'_, EffectcraftApp>, values: Value) {
+    h.state_mut().session.execute_checked("prefs.set", json!({"values": values})).unwrap();
+}
+
+fn press_purge_after(h: &mut Harness<'_, EffectcraftApp>, change: impl FnOnce(&mut Harness<'_, EffectcraftApp>)) {
+    key(h, Key::Tab, Modifiers::SHIFT);
+    assert_eq!(focused(h), Some((Role::Button, "Purge".into())));
+    change(h);
+    key(h, Key::Enter, Modifiers::NONE);
+}
+
+/// Another disk cache taking the described one's place while the prompt is open (an agent setting
+/// another folder, even one of the same size, or turning the disk cache off) makes Purge ask again
+/// about the cache now attached, with nothing purged and Cancel focused again. The 3D purge, which
+/// leaves the disk cache alone, still runs.
+#[test]
+fn purge_asks_again_when_another_disk_cache_replaced_the_one_described() {
+    for what in ["all", "memoryAndDisk", "disk"] {
+        let mut h = harness(&format!("swap-{what}"));
+        cache_one_frame(&mut h);
+        let a = h.state().session.disk_cache.clone().unwrap();
+        let b = std::env::temp_dir().join(format!("effectcraft-purge-confirm-swap-{what}-b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&b);
+        invoke(&mut h, what);
+        press_purge_after(&mut h, |h| {
+            set_prefs(h, json!({"disk.diskCacheFolder": b.to_string_lossy()}));
+            cache_one_frame(h);
+        });
+        assert!(!Arc::ptr_eq(&a, h.state().session.disk_cache.as_ref().unwrap()));
+        assert_eq!(h.state().dialog, Some(Dialog::PurgeCaches), "{what}: asks again");
+        assert_eq!((a.stats().entries, entries(&h)), (1, 1), "{what}: neither cache purged");
+        assert_eq!(focused(&h), Some((Role::Button, "Cancel".into())), "{what}: Cancel is focused again");
+        press_purge_after(&mut h, |_| {});
+        assert_eq!((h.state().dialog, a.stats().entries, entries(&h)), (None, 1, 0), "{what}: Purge after asking again empties the new cache only");
+
+        cache_one_frame(&mut h);
+        let b = h.state().session.disk_cache.clone().unwrap();
+        invoke(&mut h, what);
+        press_purge_after(&mut h, |h| set_prefs(h, json!({"disk.diskCacheEnabled": false})));
+        assert_eq!((h.state().dialog, b.stats().entries), (Some(Dialog::PurgeCaches), 1), "{what}: asks again once the disk cache is off");
+        key(&mut h, Key::Escape, Modifiers::NONE);
+        assert_eq!((h.state().dialog, b.stats().entries), (None, 1));
+    }
+
+    let mut h = harness("swap-3d");
+    cache_one_frame(&mut h);
+    let a = h.state().session.disk_cache.clone().unwrap();
+    let b = std::env::temp_dir().join(format!("effectcraft-purge-confirm-swap-3d-b-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&b);
+    invoke(&mut h, "3d");
+    press_purge_after(&mut h, |h| {
+        set_prefs(h, json!({"disk.diskCacheFolder": b.to_string_lossy()}));
+        cache_one_frame(h);
+    });
+    assert_eq!((h.state().dialog, a.stats().entries, entries(&h)), (None, 1, 1), "the 3D purge runs and keeps both disk caches");
+}
+
+struct BrowserStorage {
+    cleared: Mutex<Vec<String>>,
+}
+
+impl StorageHost for BrowserStorage {
+    fn info(&self) -> Value {
+        json!({"diskCache": {"enabled": true, "entries": 1, "bytes": 4}})
+    }
+    fn request_persist(&self) -> Value {
+        json!({"requested": true})
+    }
+    fn clear(&self, what: &str) -> Result<Value, String> {
+        self.cleared.lock().unwrap().push(what.into());
+        Ok(json!({"cleared": what, "entries": 1, "bytes": 4}))
+    }
+}
+
+/// In the web app, Purge asks again when another browser storage took the place of the one whose
+/// disk cache it described, and clears only the one it asked about last.
+#[test]
+fn web_purge_asks_again_when_another_browser_storage_replaced_the_one_described() {
+    let mut h = harness("web");
+    set_prefs(&mut h, json!({"disk.diskCacheEnabled": false}));
+    let first = Arc::new(BrowserStorage { cleared: Mutex::default() });
+    let second = Arc::new(BrowserStorage { cleared: Mutex::default() });
+    h.state_mut().session.storage = Some(first.clone() as Arc<dyn StorageHost>);
+    invoke(&mut h, "disk");
+    assert!(h.query_by_label_contains("Delete the disk cache (4 bytes)").is_some(), "describes the browser's disk cache");
+    let replacement: Arc<dyn StorageHost> = second.clone();
+    press_purge_after(&mut h, |h| h.state_mut().session.storage = Some(replacement));
+    assert_eq!(h.state().dialog, Some(Dialog::PurgeCaches), "asks again");
+    assert!(first.cleared.lock().unwrap().is_empty() && second.cleared.lock().unwrap().is_empty(), "nothing cleared");
+    press_purge_after(&mut h, |_| {});
+    assert_eq!(h.state().dialog, None);
+    assert!(first.cleared.lock().unwrap().is_empty());
+    assert_eq!(*second.cleared.lock().unwrap(), vec!["diskCache".to_string()]);
 }
