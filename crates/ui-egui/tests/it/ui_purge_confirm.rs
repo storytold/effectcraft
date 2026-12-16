@@ -49,12 +49,17 @@ fn key(h: &mut Harness<'_, EffectcraftApp>, key: Key, modifiers: Modifiers) {
 }
 
 fn click(h: &mut Harness<'_, EffectcraftApp>, id: &str) {
+    click_with_hold(h, id, |_| {});
+}
+
+fn click_with_hold(h: &mut Harness<'_, EffectcraftApp>, id: &str, held: impl FnOnce(&mut Harness<'_, EffectcraftApp>)) {
     h.run_steps(2);
     let e = h.state().auto.find(id).unwrap_or_else(|| panic!("no {id}")).clone();
     let p = pos2(e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0);
     h.input_mut().events.push(Event::PointerMoved(p));
     h.input_mut().events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
     h.step();
+    held(h);
     h.input_mut().events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
     h.run_steps(3);
 }
@@ -148,6 +153,25 @@ fn a_menu_purge_after_about_replaced_settings_never_reopens_settings() {
 
 fn set_prefs(h: &mut Harness<'_, EffectcraftApp>, values: Value) {
     h.state_mut().session.execute_checked("prefs.set", json!({"values": values})).unwrap();
+}
+
+#[test]
+fn releasing_a_press_on_the_old_cache_does_not_purge_its_replacement() {
+    let mut h = harness("held");
+    cache_one_frame(&mut h);
+    let old = h.state().session.disk_cache.clone().unwrap();
+    let dir = std::env::temp_dir().join(format!("effectcraft-purge-confirm-held-new-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    invoke(&mut h, "disk");
+    click_with_hold(&mut h, "dialog.purge.purge", |h| {
+        set_prefs(h, json!({"disk.diskCacheFolder": dir.to_string_lossy()}));
+        cache_one_frame(h);
+        h.step();
+    });
+    assert_eq!((h.state().dialog, old.stats().entries, entries(&h)), (Some(Dialog::PurgeCaches), 1, 1));
+    assert_eq!(focused(&h), Some((Role::Button, "Cancel".into())));
+    click(&mut h, "dialog.purge.purge");
+    assert_eq!((h.state().dialog, old.stats().entries, entries(&h)), (None, 1, 0));
 }
 
 fn press_purge_after(h: &mut Harness<'_, EffectcraftApp>, change: impl FnOnce(&mut Harness<'_, EffectcraftApp>)) {

@@ -29,6 +29,7 @@ pub struct Pending {
     disk: DiskCacheId,
     over_settings: bool,
     shown: bool,
+    wait_for_release: bool,
     back_to: Option<egui::Id>,
 }
 
@@ -110,6 +111,8 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         app.dialog_state.purge.disk = disk;
     }
     let bytes = app.dialog_state.purge.command.as_ref().map_or(0, |(_, bytes)| *bytes);
+    let reconfirm = replaced || app.dialog_state.purge.wait_for_release;
+    app.dialog_state.purge.wait_for_release = reconfirm && ctx.input(|i| i.pointer.any_down());
     let opening = !app.dialog_state.purge.shown;
     if opening {
         app.dialog_state.purge.shown = true;
@@ -130,7 +133,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             }
             let r = ui.button(tr("Cancel"));
             app.auto.add("dialog.purge.cancel", r.rect, "Cancel");
-            if opening || replaced {
+            if opening || reconfirm {
                 r.request_focus();
             }
             if r.clicked() {
@@ -142,7 +145,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         answer = Some(false);
     }
     let Some(purge) = answer else { return };
-    if purge && replaced {
+    if purge && reconfirm {
         return;
     }
     close(app, ctx);
