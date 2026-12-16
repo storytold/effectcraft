@@ -122,7 +122,8 @@ prefix, `R`, `G`, `B` (and `A`) of the first part that has all three, else the f
 has a `Y` (its `Y` and `A`) as grey. Renders that keep every pass in named layers (Blender's
 `ViewLayer.Combined`, its compositor's File Output `Image`, Nuke's `beauty.R`) have no main
 picture and show black at the file's size, as After Effects shows them; EXtractoR (and
-Cryptomatte and the 3D Channel effects) read every layer and channel by name.
+Cryptomatte and the 3D Channel effects) read every layer and channel by name. Importing such a
+file or sequence says so (a warning in the app, `warnings` in the `file.import` result).
 
 Footage on its own keeps only the channels of its picture (a single-part file still
 decompresses all of its pixels to read them). Once an effect reads an item's channels

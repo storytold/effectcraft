@@ -58,12 +58,12 @@ fn side_file_reader(model: &Path) -> impl Fn(&str) -> Option<Vec<u8>> + use<> {
 }
 
 thread_local! {
-    /// What the last model probed on this thread left out (see [`probe_noting`]).
+    /// What the last file probed on this thread left out (see [`probe_noting`]).
     static MODEL_WARNING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-/// [`probe`], and what the import left out of the file (a 3D model's textures over the limits),
-/// for the user.
+/// [`probe`], and what the import left out of the file (a 3D model's textures over the limits,
+/// an OpenEXR file's missing main picture), for the user.
 pub fn probe_noting(path: impl AsRef<Path>) -> Result<(Footage, Option<String>)> {
     MODEL_WARNING.with(|w| w.borrow_mut().take());
     let f = probe(path)?;
@@ -359,7 +359,16 @@ fn probe_still_bytes(path: &str, bytes: &[u8], fmt: image::ImageFormat) -> Resul
             // shown black): its picture's size and alpha from the headers alone (#3271), no
             // pixels decoded.
             let size = (fmt == image::ImageFormat::OpenExr).then(|| crate::exr_channels::picture_size(bytes)).flatten();
-            let (w, h, alpha) = size.ok_or_else(|| MediaError::Decode(format!("{path}: {e}")))?;
+            let (w, h, alpha, picture) = size.ok_or_else(|| MediaError::Decode(format!("{path}: {e}")))?;
+            // Named layers only (Blender's `ViewLayer.Combined.R`): it shows black, as After
+            // Effects shows it, which the import says (#4783).
+            if !picture {
+                MODEL_WARNING.with(|m| {
+                    *m.borrow_mut() = Some(format!(
+                        "{path}: no main picture (no R, G, B or Y channels without a layer name), so it shows black; EXtractoR shows its named layers"
+                    ))
+                });
+            }
             // (as every still: no larger than the renderer can hold as floats)
             if u64::from(w) * u64::from(h) > MAX_STILL_PIXELS {
                 return Err(MediaError::Decode(format!("{path}: a {w}×{h} OpenEXR picture is larger than a still may be")));

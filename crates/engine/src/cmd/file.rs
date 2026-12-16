@@ -383,7 +383,7 @@ impl Prober {
         // What the file's own import left out (a model's textures over the limits) is a warning too.
         let (mut f, mut warning) = match src {
             Source::File(_) => importer.probe_noting(path).map_err(fail)?,
-            _ => (crate::sequence::probe(importer.as_ref(), src, self.sequence_rate).map_err(fail)?, None),
+            _ => crate::sequence::probe_noting(importer.as_ref(), src, self.sequence_rate).map_err(fail)?,
         };
         // The composite has already probed successfully. Optional canvas metadata must
         // not prevent Footage import when its read or outline exceeds another limit.
