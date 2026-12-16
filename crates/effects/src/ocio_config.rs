@@ -878,6 +878,27 @@ impl Xf {
         out.dedup();
         out
     }
+
+    /// Whether this is a matrix and offset, in every direction and for every value: only
+    /// matrices (inline or from a file) and ranges that don't clamp. Curves, exponents, CDLs and
+    /// LUTs aren't, and neither is a clamp, wherever its bound.
+    pub fn is_affine(&self) -> bool {
+        self.affine(false)
+    }
+
+    fn affine(&self, inverse: bool) -> bool {
+        match self {
+            Xf::Matrix { .. } => true,
+            Xf::File { xf: Some(f), .. } => matches!(f.as_ref(), FileXform::Matrix { .. }),
+            Xf::Range(r) => {
+                let (_, _, lo, hi) = r.parts(inverse);
+                lo == f64::NEG_INFINITY && hi == f64::INFINITY
+            }
+            Xf::Inverse(x) => x.affine(!inverse),
+            Xf::Group(list) => list.iter().all(|x| x.affine(inverse)),
+            _ => false,
+        }
+    }
 }
 
 /// Where a FileTransform source may be, in the order it is looked for: an absolute path is

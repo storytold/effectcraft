@@ -133,6 +133,14 @@ pub fn resolve_working_space(cfg: &Config) -> Result<(String, ColorSpace), Strin
     if !unsupported.is_empty() {
         return Err(format!("the conversion from `{}` to ACES2065-1 uses transforms EffectCraft can't apply yet: {}", sl.name, unsupported.join(", ")));
     }
+    // A working space differs from ACES2065-1 by a matrix only. Probes can't show that (a
+    // clamp below all of them passes); the conversion's steps can.
+    if !path.is_affine() {
+        return Err(format!(
+            "the conversion from the config's {role_name} space `{}` to ACES2065-1 isn't a matrix (it clamps, or has a curve or a LUT), so it isn't scene-linear",
+            sl.name
+        ));
+    }
     let got: Vec<[f64; 3]> = PROBES.iter().map(|c| path.apply(*c, false)).collect();
     let matches = |ws: ColorSpace| {
         let conv = Conversion::new(ws, true, ColorSpace::Aces2065, true);

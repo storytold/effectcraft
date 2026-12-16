@@ -82,6 +82,9 @@ fn a_data_interchange_or_a_clamping_space_is_not_aces2065() {
                  colorspaces:\n  - !<ColorSpace>\n    name: Studio Archive\n  - !<ColorSpace>\n    name: Studio Working\n    \
                  to_scene_reference: !<RangeTransform> {min_in_value: 0, min_out_value: 0}\n";
     assert!(ocio_project::resolve_working_space(&parse(clamp)).is_err(), "a clamp below zero is not ACES2065-1");
+    // Below every probe colour: no probe sees it, the conversion's steps do.
+    let deep = clamp.replace("min_in_value: 0, min_out_value: 0", "min_in_value: -1, min_out_value: -1");
+    assert!(ocio_project::resolve_working_space(&parse(&deep)).is_err(), "a clamp at -1 is not ACES2065-1 either");
 }
 
 #[test]

@@ -126,7 +126,7 @@ impl Services for FsServices {
     }
     fn read_file_bounded(&self, path: &str, max: u64) -> std::io::Result<Vec<u8>> {
         use std::io::Read;
-        let file = std::fs::File::open(path)?;
+        let file = open_regular_file(path)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{path} is not a file")));
@@ -149,10 +149,19 @@ impl Services for FsServices {
     }
 }
 
+/// Opens `path` only if it is a regular file: opening a FIFO would wait for a writer. The
+/// callers check the opened handle again, in case the path changed in between.
+fn open_regular_file(path: &str) -> std::io::Result<std::fs::File> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{path} is not a file")));
+    }
+    std::fs::File::open(path)
+}
+
 /// A regular file's bytes; with `limit`, a file larger than `limit` bytes is an error.
 fn read_regular_file(path: &str, limit: Option<u64>) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
+    let file = open_regular_file(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{path} is not a file")));
@@ -203,6 +212,26 @@ mod tests {
         std::fs::write(&f, b"data").unwrap();
         assert_eq!(FsServices.read_file(&f.to_string_lossy()).unwrap(), b"data");
         let _ = std::fs::remove_file(f);
+    }
+
+    /// Opening a FIFO waits for a writer: every read refuses one before opening it, at once.
+    /// (A confined session reads through `FsServices` too: OCIO configs and their LUTs.)
+    #[cfg(unix)]
+    #[test]
+    fn fs_services_refuse_a_fifo_without_waiting() {
+        let fifo = std::env::temp_dir().join(format!("ec-services-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_file(&fifo);
+        if !std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
+            return; // No mkfifo here.
+        }
+        let path = fifo.to_string_lossy().into_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send([FsServices.read_file(&path).is_err(), FsServices.read_file_bounded(&path, 1 << 20).is_err()]);
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+        let _ = std::fs::remove_file(&fifo);
+        assert_eq!(got, Ok([true, true]), "both reads refused, without blocking");
     }
 
     /// Templates and dotLottie files are ZIP archives too: only PhotoCraft reads have the
