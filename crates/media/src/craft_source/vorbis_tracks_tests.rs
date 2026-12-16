@@ -133,6 +133,22 @@ fn a_cancelled_request_opening_vorbis_beside_a_picture_both_readers_show_still_t
 }
 
 #[test]
+fn vorbis_beyond_filmcrafts_sound_bounds_keeps_the_shared_route() {
+    // A Vorbis track whose container-declared sample rate is beyond the bound FilmCraft's reader
+    // gives a stream: FilmCraft lists no sound for it and so takes the file silent or on another
+    // sound, while the shared route plays this Vorbis from its identification header.
+    let stricken = || {
+        let (mut sound, packets) = vorbis_track();
+        sound.audio = Some((800_000., 2, None));
+        (sound, packets)
+    };
+    for (name, tracks) in [("h264.mkv", vec![h264_picture(), stricken()]), ("ffv1.mkv", vec![ffv1_picture(), stricken(), alac_track()])] {
+        let source = stream::open_bytes(name, matroska_movie(tracks)).unwrap();
+        assert!(matches!(source, stream::MediaSource::Craft(_)), "{name}: only the shared route plays a Vorbis FilmCraft's reader won't list");
+    }
+}
+
+#[test]
 fn vorbis_after_the_sound_that_plays_keeps_the_shared_route() {
     for (name, picture) in [("ffv1.mkv", ffv1_picture()), ("h264.mkv", h264_picture())] {
         let source = stream::open_bytes(name, matroska_movie(vec![picture, alac_track(), vorbis_track()])).unwrap();

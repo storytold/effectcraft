@@ -94,10 +94,15 @@ fn preferring_film_for_vorbis(craft: craft_media_source::SharedSource, film: imp
     let shows = |f: &filmcraft_media::SharedSource| {
         f.info().video.is_none() || f.video_frame(filmcraft_media::FrameRequest { time: filmcraft_time::Tick::ZERO, scale: 1.0 }).is_ok()
     };
+    // A reader leaves out a sound it refuses: FilmCraft lists no stream for a track whose advertised
+    // dimensions are beyond its bound, where the shared route plays it from its codec header. The
+    // sound this file plays is then not in FilmCraft's list at all, so its reader takes no sound.
+    let shared_sounds = craft.info().audio_streams.len();
+    let same_sound = |f: &filmcraft_media::SharedSource| f.info().audio_streams.len() == shared_sounds;
     let uncancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     craft_media_source::cancel::with_cancel(&uncancelled, || match film() {
-        Some(film) if shows(&film) => MediaSource::Film(film),
-        Some(sound) if sound.info().audio().is_some() => MediaSource::CraftPicture { picture: craft, sound },
+        Some(film) if shows(&film) && same_sound(&film) => MediaSource::Film(film),
+        Some(sound) if same_sound(&sound) && sound.info().audio().is_some() => MediaSource::CraftPicture { picture: craft, sound },
         _ => MediaSource::Craft(craft),
     })
 }
