@@ -444,9 +444,9 @@ fn text_animate_menu_adds_an_animator_with_the_property() {
     h.state_mut().ui.timeline.open_groups.insert(text);
     open_layer(&mut h, l);
     // The Properties panel's Position row has the same accessible name: take the menu's new entry.
-    let shown: Vec<_> = h.query_all_by_label("Position").map(|n| n.rect()).collect();
+    let shown = entry_rects(&h, "Position");
     click(&mut h, &format!("timeline.group.{text}.animate"));
-    let entry = h.query_all_by_label("Position").map(|n| n.rect()).find(|r| !shown.contains(r)).expect("the Animate menu's Position entry");
+    let entry = entry_rects(&h, "Position").into_iter().find(|r| !shown.contains(r)).expect("the Animate menu's Position entry");
     click_at(&mut h, entry.center());
     let animators = |h: &Harness<'_, EffectcraftApp>| {
         h.state().session.active_comp().unwrap().layer(LayerId(l)).unwrap().props.sub("text").unwrap().sub("animators").cloned()
@@ -460,18 +460,26 @@ fn text_animate_menu_adds_an_animator_with_the_property() {
     h.state_mut().ui.timeline.open_groups.insert(anims.uid);
     h.state_mut().ui.timeline.open_groups.insert(a.uid);
     h.run_steps(2);
-    let shown: Vec<_> = h.query_all_by_label("Opacity").map(|n| n.rect()).collect();
+    let shown = entry_rects(&h, "Opacity");
     click(&mut h, &format!("timeline.group.{}.add", a.uid));
-    let property = h.get_by_label("Property").rect();
+    let property = entry_rects(&h, "Property").into_iter().next().expect("the Add menu's Property submenu");
     click_at(&mut h, property.center());
-    let entry = h.query_all_by_label("Opacity").map(|n| n.rect()).find(|r| !shown.contains(r)).expect("the Property submenu's Opacity entry");
+    let entry = entry_rects(&h, "Opacity").into_iter().find(|r| !shown.contains(r)).expect("the Property submenu's Opacity entry");
     click_at(&mut h, entry.center());
     let a = animators(&h).unwrap().groups().next().unwrap().clone();
     assert!(has(&a, "opacity"), "Opacity was added: {:?}", a.sub("properties"));
 }
 
+fn entry_name(label: &str) -> &str {
+    label.trim_end_matches('\u{23f5}').trim()
+}
+
+fn entry_rects(h: &Harness<'_, EffectcraftApp>, name: &str) -> Vec<egui::Rect> {
+    h.query_all_by(|n| n.label().is_some_and(|l| entry_name(&l) == name)).map(|n| n.rect()).collect()
+}
+
 fn focused_label(h: &Harness<'_, EffectcraftApp>) -> String {
-    h.query_by(|n| n.is_focused()).and_then(|n| n.accesskit_node().label()).unwrap_or_default().trim().to_string()
+    h.query_by(|n| n.is_focused()).and_then(|n| n.accesskit_node().label()).map(|l| entry_name(&l).to_string()).unwrap_or_default()
 }
 
 fn press(h: &mut Harness<'_, EffectcraftApp>, key: Key) {
@@ -503,7 +511,7 @@ fn text_animator_menus_group_properties_in_submenus_reached_by_keyboard() {
     h.state_mut().ui.timeline.open_groups.insert(text);
     open_layer(&mut h, l);
     click(&mut h, &format!("timeline.group.{text}.animate"));
-    assert!(h.query_by_label("Fill Color: RGB").is_none(), "no flat colour rows");
+    assert!(h.query_by_label_contains("Fill Color: RGB").is_none(), "no flat colour rows");
     move_focus_to(&mut h, "Fill Color");
     press(&mut h, Key::ArrowRight);
     move_focus_to(&mut h, "RGB");
@@ -519,7 +527,7 @@ fn text_animator_menus_group_properties_in_submenus_reached_by_keyboard() {
     h.state_mut().ui.timeline.open_groups.insert(a.uid);
     h.run_steps(2);
     click(&mut h, &format!("timeline.group.{}.add", a.uid));
-    assert!(h.query_by_label("Property: Stroke Width").is_none(), "no flat property rows");
+    assert!(h.query_by_label_contains("Property: Stroke Width").is_none(), "no flat property rows");
     move_focus_to(&mut h, "Property");
     press(&mut h, Key::ArrowRight);
     move_focus_to(&mut h, "Stroke Width");
