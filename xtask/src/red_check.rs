@@ -840,11 +840,15 @@ struct Package {
     name: String,
     dir: String,
     has_lib: bool,
+    bins: Vec<(String, String)>,
+}
+
+fn lib_kind(k: &Value) -> bool {
+    matches!(k.as_str(), Some("lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"))
 }
 
 /// The workspace packages, deepest directory first.
 fn packages(md: &Value, root: &Path) -> Vec<Package> {
-    let lib_kind = |k: &Value| ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"].iter().any(|l| k == *l);
     let mut v: Vec<Package> = md["packages"]
         .as_array()
         .into_iter()
@@ -853,7 +857,16 @@ fn packages(md: &Value, root: &Path) -> Vec<Package> {
             let dir = Path::new(p["manifest_path"].as_str()?).parent()?;
             let dir = dir.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
             let has_lib = p["targets"].as_array().into_iter().flatten().any(|t| t["kind"].as_array().into_iter().flatten().any(lib_kind));
-            Some(Package { name: p["name"].as_str()?.to_string(), dir, has_lib })
+            let bins = p["targets"]
+                .as_array()?
+                .iter()
+                .filter(|t| t["kind"][0] == "bin")
+                .filter_map(|t| {
+                    let src = Path::new(t["src_path"].as_str()?).strip_prefix(root.join(&dir)).ok()?;
+                    Some((t["name"].as_str()?.to_string(), src.to_string_lossy().replace('\\', "/")))
+                })
+                .collect();
+            Some(Package { name: p["name"].as_str()?.to_string(), dir, has_lib, bins })
         })
         .collect();
     v.sort_by_key(|p| std::cmp::Reverse(p.dir.len()));
@@ -904,11 +917,8 @@ struct Run {
     crashed: Vec<String>,
 }
 
-fn test_once(dir: &Path, target: &Path, pkg: &str, sel: &str, tests: &[&String]) -> Result<Run, String> {
-    let mut c = Command::new(env!("CARGO"));
-    c.current_dir(dir).env("CARGO_TARGET_DIR", target).args(["test", "--message-format=json", "-p", pkg]).args(sel.split(' '));
-    c.args(["--", "--exact"]).args(tests);
-    let out = c.output().map_err(|e| format!("cargo test: {e}"))?;
+fn cargo_output(c: &mut Command, mut artifact: impl FnMut(Value)) -> Result<Run, String> {
+    let out = c.output().map_err(|e| format!("{}: {e}", crate::shown(c)))?;
     let mut run = Run { success: out.status.success(), ..Run::default() };
     let mut test_output = String::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -919,6 +929,7 @@ fn test_once(dir: &Path, target: &Path, pkg: &str, sel: &str, tests: &[&String])
             continue;
         };
         match v["reason"].as_str() {
+            Some("compiler-artifact") if v["profile"]["test"] == true && v["executable"].is_string() => artifact(v),
             Some("build-finished") => run.built = v["success"].as_bool() == Some(true),
             Some("compiler-message") if v["message"]["level"] == "error" => {
                 run.errors.extend(v["message"]["rendered"].as_str().unwrap_or_default().lines().map(str::to_string));
@@ -934,16 +945,109 @@ fn test_once(dir: &Path, target: &Path, pkg: &str, sel: &str, tests: &[&String])
     Ok(run)
 }
 
-/// Runs `tests` (full paths in the binary `sel` of `pkg`) in `dir`. A test with no result from a
-/// binary that built but did not exit cleanly took the process down: each such test runs again on
-/// its own, and one that crashes alone counts as failed.
-fn cargo_test(dir: &Path, target: &Path, pkg: &str, sel: &str, tests: &BTreeSet<String>, which: &str) -> Result<Run, String> {
-    println!("$ ({which}) cargo test -p {pkg} {sel} -- --exact {}", tests.iter().cloned().collect::<Vec<_>>().join(" "));
+struct TestBinary {
+    exe: PathBuf,
+    cwd: PathBuf,
+}
+
+struct WorkspaceBuild {
+    binaries: BTreeMap<(String, String), TestBinary>,
+    errors: Vec<String>,
+}
+
+impl WorkspaceBuild {
+    fn command() -> Command {
+        let mut cmd = Command::new(env!("CARGO"));
+        cmd.args(["build", "--workspace", "--profile", "test", "--tests", "--keep-going", "--message-format=json"]);
+        cmd
+    }
+
+    fn build(dir: &Path, target: &Path, which: &str) -> Result<Self, String> {
+        let mut cmd = Self::command();
+        cmd.current_dir(dir).env("CARGO_TARGET_DIR", target);
+        println!("$ ({which}) {}", crate::shown(&cmd));
+        let mut artifacts = Vec::new();
+        let run = cargo_output(&mut cmd, |m| artifacts.push(m))?;
+        if !run.success && run.errors.is_empty() {
+            return Err(format!("workspace test build on {which} failed without diagnostics"));
+        }
+        let mut binaries = BTreeMap::new();
+        if !artifacts.is_empty() {
+            let md = crate::metadata_at(dir)?;
+            for m in artifacts {
+                let Some(pkg) = md["packages"].as_array().into_iter().flatten().find(|p| p["id"] == m["package_id"]) else { continue };
+                let Some(name) = pkg["name"].as_str() else { continue };
+                let Some(target) = m["target"]["name"].as_str() else { continue };
+                let sel = match m["target"]["kind"][0].as_str() {
+                    Some("bin") => format!("--bin {target}"),
+                    Some("test") => format!("--test {target}"),
+                    _ if lib_kind(&m["target"]["kind"][0]) => "--lib".into(),
+                    _ => continue,
+                };
+                let Some(exe) = m["executable"].as_str() else { continue };
+                let Some(cwd) = m["manifest_path"].as_str().and_then(|p| Path::new(p).parent()) else { continue };
+                let binary = TestBinary { exe: exe.into(), cwd: cwd.into() };
+                if binaries.insert((name.to_string(), sel.clone()), binary).is_some() {
+                    return Err(format!("multiple test executables for {name} {sel}"));
+                }
+            }
+        }
+        Ok(Self { binaries, errors: run.errors })
+    }
+}
+
+struct TestBuild<'a> {
+    dir: &'a Path,
+    target: &'a Path,
+    which: &'a str,
+    workspace: Option<WorkspaceBuild>,
+}
+
+impl<'a> TestBuild<'a> {
+    fn new(dir: &'a Path, target: &'a Path, which: &'a str, workspace: bool) -> Result<Self, String> {
+        let workspace = workspace.then(|| WorkspaceBuild::build(dir, target, which)).transpose()?;
+        Ok(Self { dir, target, which, workspace })
+    }
+
+    fn run(&self, key: &(String, String), tests: &BTreeSet<String>) -> Result<Run, String> {
+        let (pkg, sel) = key;
+        let which = self.which;
+        println!("$ ({which}) {pkg} {sel} --exact {}", tests.iter().cloned().collect::<Vec<_>>().join(" "));
+        let test_once = |names: &[&String]| {
+            if let Some(build) = &self.workspace {
+                let Some(TestBinary { exe, cwd }) = build.binaries.get(key) else {
+                    let mut errors = build.errors.clone();
+                    errors.push(format!("no test executable for {pkg} {sel}"));
+                    return Ok(Run { errors, ..Run::default() });
+                };
+                let out = Command::new(exe)
+                    .current_dir(cwd)
+                    .env("CARGO_TARGET_DIR", self.target)
+                    .env("CARGO_MANIFEST_DIR", cwd)
+                    .env("CARGO_MANIFEST_PATH", cwd.join("Cargo.toml"))
+                    .env("CARGO_PKG_NAME", pkg)
+                    .arg("--exact")
+                    .args(names)
+                    .output()
+                    .map_err(|e| format!("{}: {e}", exe.display()))?;
+                Ok(Run { built: true, success: out.status.success(), outcomes: outcomes(&String::from_utf8_lossy(&out.stdout)), ..Run::default() })
+            } else {
+                let mut cmd = Command::new(env!("CARGO"));
+                cmd.current_dir(self.dir).env("CARGO_TARGET_DIR", self.target).args(["test", "--message-format=json", "-p", pkg]).args(sel.split(' '));
+                cmd.args(["--", "--exact"]).args(names);
+                cargo_output(&mut cmd, |_| {})
+            }
+        };
+        run_exact(tests, test_once)
+    }
+}
+
+fn run_exact(tests: &BTreeSet<String>, test_once: impl Fn(&[&String]) -> Result<Run, String>) -> Result<Run, String> {
     let all: Vec<&String> = tests.iter().collect();
-    let mut run = test_once(dir, target, pkg, sel, &all)?;
+    let mut run = test_once(&all)?;
     if run.built && !run.success {
         for t in all.into_iter().filter(|t| !run.outcomes.contains_key(*t)).collect::<Vec<_>>() {
-            let alone = test_once(dir, target, pkg, sel, &[t])?;
+            let alone = test_once(&[t])?;
             match alone.outcomes.get(t) {
                 Some(o) => {
                     run.outcomes.insert(t.clone(), *o);
@@ -1087,11 +1191,19 @@ fn run(args: &[String]) -> Result<Option<(Verdict, String)>, String> {
     for (f, t) in &p.tests {
         let found = package_of(&pkgs, f).and_then(|pk| {
             let rel = if pk.dir.is_empty() { f.as_str() } else { &f[pk.dir.len() + 1..] };
-            target_of(rel, pk.has_lib).map(|(sel, m)| (pk.name.clone(), sel, if m.is_empty() { t.clone() } else { format!("{m}::{t}") }))
+            let (sel, m) = target_of(rel, pk.has_lib)?;
+            let selectors = if sel == "--bins" {
+                pk.bins.iter().filter(|(_, src)| rel != "src/main.rs" || src == rel).map(|(name, _)| format!("--bin {name}")).collect::<Vec<_>>()
+            } else {
+                vec![sel]
+            };
+            (!selectors.is_empty()).then(|| (pk.name.clone(), selectors, if m.is_empty() { t.clone() } else { format!("{m}::{t}") }))
         });
         match found {
-            Some((pkg, sel, path)) => {
-                runs.entry((pkg, sel)).or_default().insert(path);
+            Some((pkg, selectors, path)) => {
+                for sel in selectors {
+                    runs.entry((pkg.clone(), sel)).or_default().insert(path.clone());
+                }
             }
             None => {
                 println!("  note: {f} is in no test binary this check runs; {t} is not run");
@@ -1100,8 +1212,16 @@ fn run(args: &[String]) -> Result<Option<(Verdict, String)>, String> {
         }
     }
     if a.dry {
+        if a.share_target && !runs.is_empty() {
+            println!("  would build each tree with: {}", crate::shown(&WorkspaceBuild::command()));
+        }
         for ((pkg, sel), tests) in &runs {
-            println!("  would run: cargo test -p {pkg} {sel} -- --exact {}", tests.iter().cloned().collect::<Vec<_>>().join(" "));
+            let names = tests.iter().cloned().collect::<Vec<_>>().join(" ");
+            if a.share_target {
+                println!("  would run: {pkg} {sel} --exact {names}");
+            } else {
+                println!("  would run: cargo test -p {pkg} {sel} -- --exact {names}");
+            }
         }
         return Ok(None);
     }
@@ -1114,9 +1234,10 @@ fn run(args: &[String]) -> Result<Option<(Verdict, String)>, String> {
     // for a test that passes here.
     let target =
         target_dir(std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from), &std::env::current_dir().map_err(|e| format!("current directory: {e}"))?, root);
+    let head_build = TestBuild::new(root, &target, "head", a.share_target)?;
     let mut on_head: BTreeMap<&(String, String), Run> = BTreeMap::new();
     for (key, tests) in &runs {
-        let r = cargo_test(root, &target, &key.0, &key.1, tests, "head")?;
+        let r = head_build.run(key, tests)?;
         if !r.built {
             println!("  {} {}: the tests do not build on HEAD; errors:", key.0, key.1);
             for l in &r.errors {
@@ -1164,11 +1285,12 @@ fn run(args: &[String]) -> Result<Option<(Verdict, String)>, String> {
     // own unless `--share-target` says nothing builds in this one afterwards (a CI job): then it
     // reuses the head's dependency artifacts instead of building every dependency again.
     let base_target = if a.share_target { target.clone() } else { target.join("red-check-base") };
+    let base_build = TestBuild::new(&tree.path, &base_target, "base tree", a.share_target)?;
     let mut results: Vec<(String, Outcome)> = Vec::new();
     let mut built = true;
     for (key, tests) in &runs {
         let (pkg, sel) = key;
-        let r = cargo_test(&tree.path, &base_target, pkg, sel, tests, "base tree")?;
+        let r = base_build.run(key, tests)?;
         if !r.built {
             built = false;
             println!("  {pkg} {sel}: the tests do not build on the base tree; errors:");
@@ -1529,6 +1651,61 @@ mod tests {
     fn test_paths_are_files_under_a_tests_directory_or_named_tests() {
         assert!(is_test_path("crates/time/tests/it/main.rs") && is_test_path("crates/engine/src/tests/track.rs") && is_test_path("crates/a/src/tests.rs"));
         assert!(!is_test_path("crates/engine/src/tests_util.rs") && !is_test_path("crates/time/src/lib.rs") && !is_test_path("tests"));
+    }
+
+    #[test]
+    fn shared_build_reuses_gate_binaries_and_keeps_partial_results() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let target = dir.join("target");
+        let write = |path: &str, src: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, src).unwrap();
+        };
+        write(".cargo/config.toml", "[build]\nbuild-dir='artifacts'");
+        write("Cargo.toml", "[workspace]\nmembers=['one','two']\nresolver='2'");
+        write("one/Cargo.toml", "[package]\nname='one'\nversion='0.1.0'\nedition='2021'\n[features]\nready=[]");
+        write("two/Cargo.toml", "[package]\nname='two'\nversion='0.1.0'\nedition='2021'\n[dependencies]\none={path='../one',features=['ready']}");
+        write("one/src/lib.rs", "#[test] fn same() { assert!(cfg!(feature=\"ready\")); }");
+        write("one/src/main.rs", "fn main() {} #[test] fn same() { panic!() }");
+        write(
+            "one/tests/it.rs",
+            r#"
+            #[test] fn same() {
+                assert_eq!(std::env::current_dir().unwrap(), std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
+                assert_eq!(std::env::var("CARGO_PKG_NAME").unwrap(), "one");
+            }
+            #[test] fn same_suffix() { panic!() }
+            #[test] fn crash() { std::process::exit(7) }
+            #[test] #[ignore] fn slow() {}
+        "#,
+        );
+        write("two/tests/it.rs", "#[test] fn same() { panic!() }");
+        let mut gate = Command::new(env!("CARGO"));
+        gate.current_dir(dir).env("CARGO_TARGET_DIR", &target).args(["test", "--workspace", "--lib", "--bins", "--tests", "--no-run", "--message-format=json"]);
+        let mut executables = BTreeSet::new();
+        let built = cargo_output(&mut gate, |m| {
+            executables.insert(PathBuf::from(m["executable"].as_str().unwrap()));
+        })
+        .unwrap();
+        assert!(built.built, "{:?}", built.errors);
+        let head = TestBuild::new(dir, &target, "head", true).unwrap();
+        let actual = head.workspace.as_ref().unwrap().binaries.values().map(|b| b.exe.clone()).collect::<BTreeSet<_>>();
+        assert_eq!(actual, executables);
+        let same = |build: &TestBuild, pkg: &str, sel: &str| build.run(&(pkg.into(), sel.into()), &BTreeSet::from(["same".into()])).unwrap();
+        assert_eq!(same(&head, "one", "--lib").outcomes["same"], Outcome::Passed);
+        assert_eq!(same(&head, "one", "--bin one").outcomes["same"], Outcome::Failed);
+        assert_eq!(same(&head, "two", "--test it").outcomes["same"], Outcome::Failed);
+        let names = ["same", "slow", "missing", "crash"].map(String::from).into();
+        let run = head.run(&("one".into(), "--test it".into()), &names).unwrap();
+        assert_eq!(run.crashed, ["crash"]);
+        assert_eq!(run.outcomes, BTreeMap::from([("same".into(), Outcome::Passed), ("slow".into(), Outcome::Ignored), ("crash".into(), Outcome::Failed)]));
+        write("two/tests/it.rs", "compile_error!(\"needs the fix\");");
+        let base = TestBuild::new(dir, &target, "base tree", true).unwrap();
+        let broken = same(&base, "two", "--test it");
+        assert!(!broken.built && broken.errors.iter().any(|e| e.contains("needs the fix")));
+        assert_eq!(same(&base, "one", "--test it").outcomes["same"], Outcome::Passed);
     }
 
     #[test]

@@ -184,9 +184,12 @@ exact path, first on `HEAD` and then on that tree, and prints how each did. `HEA
 tree build in separate target directories, the base in `<target>/red-check-base`: Cargo names a
 workspace crate's build by its path in the workspace, which the worktree shares, so in one directory
 the next build of the checkout would take the base tree's as up to date. `--share-target` builds
-the base tree in the same one, reusing the dependencies' builds; use it only where nothing builds
-there afterwards (a CI job). The checkout
-must match `HEAD` (commit or stash first). Test files keep their exact bytes, so binary fixtures
+the base tree in the same one. Use it only where nothing builds there afterwards (a CI job).
+With this flag, red-check uses the gate's workspace feature selection on both trees. It asks Cargo
+for the test executables once per tree and runs the selected tests directly from their package
+directories. If a base target fails to compile, independent targets can still prove the fix.
+Without the flag, red-check builds just the selected packages and targets.
+The checkout must match `HEAD` (commit or stash first). Test files keep their exact bytes, so binary fixtures
 arrive intact. The worktree is removed when the run ends; one an interrupted run left behind is
 pruned and replaced by the next run.
 
