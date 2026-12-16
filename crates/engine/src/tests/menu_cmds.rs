@@ -506,6 +506,69 @@ fn mask_shape_names_what_is_wrong_with_the_box() {
 }
 
 #[test]
+fn mask_shape_keep_moves_a_flat_mask_along_its_long_axis() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let new_mask = |s: &mut Session, v: Value| s.execute("mask.new", json!({"layer": a, "vertices": v, "closed": false})).unwrap()["mask"].as_u64().unwrap();
+    let shape = |s: &mut Session, m: u64, b: [f64; 4], shape: &str| s.execute("layer.mask.shape", json!({"layer": a, "mask": m, "bounds": b, "shape": shape}));
+    let flat_x = new_mask(&mut s, json!([[40, 100], [200, 100]]));
+    shape(&mut s, flat_x, [20.0, 100.0, 260.0, 100.0], "keep").unwrap();
+    assert_eq!(mask_path(&s, a, flat_x).vertices, vec![[20.0, 100.0], [260.0, 100.0]], "a horizontal mask keeps Top equal to Bottom");
+    let flat_y = new_mask(&mut s, json!([[100, 40], [100, 200]]));
+    shape(&mut s, flat_y, [100.0, 10.0, 100.0, 300.0], "keep").unwrap();
+    assert_eq!(mask_path(&s, a, flat_y).vertices, vec![[100.0, 10.0], [100.0, 300.0]], "a vertical mask keeps Left equal to Right");
+    let before = mask_path(&s, a, flat_x);
+    assert!(shape(&mut s, flat_x, [50.0, 100.0, 50.0, 100.0], "keep").unwrap_err().to_string().contains("Right"), "its long axis still needs a length");
+    for kind in ["rect", "ellipse"] {
+        assert!(shape(&mut s, flat_x, [20.0, 100.0, 260.0, 100.0], kind).unwrap_err().to_string().contains("Bottom"), "{kind} needs a height");
+    }
+    assert_eq!(mask_path(&s, a, flat_x), before);
+}
+
+#[test]
+fn mask_shape_refuses_a_locked_layer_or_mask() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let m = s.execute("layer.addMask", json!({})).unwrap()["mask"].as_u64().unwrap();
+    let before = mask_path(&s, a, m);
+    let reshape = |s: &mut Session| s.execute("layer.mask.shape", json!({"layer": a, "mask": m, "bounds": [10, 20, 30, 40], "shape": "keep"}));
+    s.execute("layer.setSwitch", json!({"layers": [a], "switch": "locked", "value": true})).unwrap();
+    assert!(reshape(&mut s).unwrap_err().to_string().contains("locked"), "a locked layer");
+    s.execute("layer.setSwitch", json!({"layers": [a], "switch": "locked", "value": false})).unwrap();
+    s.execute("layer.mask.lock", json!({"layer": a, "mask": m, "value": true})).unwrap();
+    assert!(reshape(&mut s).unwrap_err().to_string().contains("locked"), "a locked mask");
+    assert_eq!(mask_path(&s, a, m), before);
+    s.execute("layer.mask.lock", json!({"layer": a, "mask": m, "value": false})).unwrap();
+    reshape(&mut s).unwrap();
+}
+
+#[test]
+fn mask_shape_takes_bounds_or_rect_through_checked_params() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let m = s.execute("layer.addMask", json!({})).unwrap()["mask"].as_u64().unwrap();
+    s.execute_checked("layer.mask.shape", json!({"layer": a, "mask": m, "rect": [10, 20, 30, 40]})).unwrap();
+    s.execute_checked("layer.mask.shape", json!({"layer": a, "mask": m, "bounds": [10, 20, 30, 40], "shape": "keep"})).unwrap();
+    assert!(s.execute_checked("layer.mask.shape", json!({"layer": a, "mask": m, "box": [10, 20, 30, 40]})).is_err(), "an unknown key is still refused");
+    let b = s.execute_checked("layer.mask.bounds", json!({"layer": a, "mask": m})).unwrap();
+    assert_eq!(b["comp"].as_u64(), s.active_comp_id().map(|c| c.0), "the query names the comp it read");
+}
+
+#[test]
+fn mask_shape_refuses_a_box_beyond_the_range_of_numbers() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let m = s.execute("layer.addMask", json!({})).unwrap()["mask"].as_u64().unwrap();
+    let before = mask_path(&s, a, m);
+    let undo = s.history.undo.len();
+    for shape in ["keep", "rect", "ellipse"] {
+        let e = s.execute("layer.mask.shape", json!({"layer": a, "mask": m, "bounds": [-1e308, -1e308, 1e308, 1e308], "shape": shape}));
+        assert!(e.unwrap_err().to_string().contains("too large"), "{shape}");
+    }
+    assert_eq!((mask_path(&s, a, m), s.history.undo.len()), (before, undo), "nothing changed");
+}
+
+#[test]
 fn layer_markers_lock_and_delete() {
     let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
