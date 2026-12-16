@@ -687,8 +687,7 @@ impl<'a> Renderer<'a> {
         let matte = layer.track_matte.is_some_and(|tm| tm.layer != layer.id && ctx.comp.layer(tm.layer).is_some());
         if matte || layer.preserve_transparency {
             let iso = average_samples(&Image::new(canvas.width, canvas.height), pl.samples, |i, img| {
-                warp_passes(img, st, &pl, i);
-                warp_sample(img, &st.body, &pl.body, i, BlendMode::Normal);
+                warp_stack(img, st, &pl, i, BlendMode::Normal);
             });
             self.composite_iso(ctx, layer, iso, canvas, opacity);
             return;
@@ -704,8 +703,7 @@ impl<'a> Renderer<'a> {
                     }
                 });
             }
-            warp_passes(img, st, &pl, i);
-            warp_sample(img, &st.body, &pl.body, i, layer.blend_mode);
+            warp_stack(img, st, &pl, i, layer.blend_mode);
         });
         let ch = bl.channels;
         canvas.data.par_iter_mut().zip(tmp.data.par_iter()).for_each(|(c, t)| {
@@ -872,18 +870,22 @@ fn warp_sample(target: &mut Image, buf: &Buf, at: &Placement, sample: usize, mod
     composite_warp_changed(target, &buf.img, &at.matrices[sample], &opts, None);
 }
 
-fn warp_passes(target: &mut Image, st: &StyledLayer, pl: &StyledPlacement, sample: usize) {
+fn warp_stack(target: &mut Image, st: &StyledLayer, pl: &StyledPlacement, sample: usize, body_mode: BlendMode) {
+    let mut beside = None;
     for ((buf, blend), at) in st.passes.iter().zip(&pl.passes) {
         match blend.coverage {
             styles::PassCoverage::Own => warp_sample(target, buf, at, sample, blend.mode),
-            styles::PassCoverage::BodyGap => {
-                let mut gap = Image::new(target.width, target.height);
-                warp_sample(&mut gap, buf, at, sample, BlendMode::Normal);
-                let mut body = Image::new(target.width, target.height);
-                warp_sample(&mut body, &st.body, &pl.body, sample, BlendMode::Normal);
-                target.blend_from(&styles::fill_body_gap(gap, &body), blend.mode, 1.0, at.seed);
-            }
+            styles::PassCoverage::BodyGap => beside = Some((buf, at, blend.mode)),
         }
+    }
+    let draw_body = |img: &mut Image| warp_sample(img, &st.body, &pl.body, sample, body_mode);
+    match beside {
+        Some((buf, at, mode)) => {
+            let mut pass = Image::new(target.width, target.height);
+            warp_sample(&mut pass, buf, at, sample, BlendMode::Normal);
+            styles::blend_beside_body(target, pass, mode, at.seed, draw_body);
+        }
+        None => draw_body(target),
     }
 }
 

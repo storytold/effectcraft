@@ -787,6 +787,62 @@ fn a_blended_stroke_and_its_translated_layer_cover_together_on_the_gpu() {
     }
 }
 
+#[test]
+fn a_stroke_and_its_blended_layer_each_blend_with_the_backdrop_on_the_gpu() {
+    let Some(g) = gpu() else { return };
+    let (white, black, grey, red, green) = ([1.0; 3], [0.0; 3], [0.5; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let cases = [
+        ("white Multiply layer, black stroke, white backdrop", BlendMode::Multiply, white, (0, black), Some(white), false, [black, grey, white]),
+        ("white Multiply layer, black stroke, white backdrop, moving", BlendMode::Multiply, white, (0, black), Some(white), true, [black, grey, white]),
+        ("black Screen layer, black Multiply stroke, grey backdrop", BlendMode::Screen, black, (3, black), Some(grey), false, [black, [0.25; 3], grey]),
+        ("green Multiply layer, red Multiply stroke, white backdrop", BlendMode::Multiply, green, (3, red), Some(white), false, [red, [0.5, 0.5, 0.0], green]),
+        ("white Multiply layer, black stroke, no backdrop", BlendMode::Multiply, white, (0, black), None, false, [black, grey, white]),
+    ];
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for (name, layer_mode, body, (stroke_mode, stroke), bg, moving, [ring, seam, inside]) in cases {
+            let mut s = Scene::new(depth);
+            if let Some(bg) = bg {
+                let bg = s.solid(bg, 97, 61);
+                s.push(bg);
+            }
+            let mut l = s.solid(body, 30, 20);
+            let mut next = s.p.next_id;
+            effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "stroke", &s.comp.global_light, true).unwrap();
+            s.p.next_id = next;
+            l.blend_mode = layer_mode;
+            set(&mut l, "layerStyles/stroke/size", Value::Scalar(4.0));
+            set(&mut l, "layerStyles/stroke/blendMode", Value::Enum(stroke_mode));
+            set(&mut l, "layerStyles/stroke/color", Value::Color([stroke[0] as f64, stroke[1] as f64, stroke[2] as f64, 1.0]));
+            if moving {
+                s.p.comp_mut(s.cid).unwrap().enable_motion_blur = true;
+                s.comp.enable_motion_blur = true;
+                l.switches.motion_blur = true;
+                l.props.prop_mut("transform/position").unwrap().keys =
+                    vec![Keyframe::new(Tick::ZERO, v3(48.5, 27.0)), Keyframe::new(FrameRate::FPS_30.tick_of(1), v3(48.5, 33.0))];
+            } else {
+                set(&mut l, "transform/position", v3(48.5, 30.0));
+            }
+            s.push(l);
+            let label = format!("{name} {depth:?}");
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(g);
+            let img = g.render(&r, s.cid, Tick::ZERO).expect("the GPU renders the frame");
+            let expected = |x: i64| match x {
+                30..=32 | 64..=66 => ring,
+                33 | 63 => seam,
+                _ => inside,
+            };
+            let wrong: Vec<_> = (24..34)
+                .flat_map(|y| (30..67).map(move |x| (x, y)))
+                .filter(|&(x, y)| (0..3).any(|c| (img.get(x, y)[c] - expected(x)[c]).abs() > 0.02) || (img.get(x, y)[3] - 1.0).abs() > 0.02)
+                .map(|(x, y)| (x, y, img.get(x, y)))
+                .collect();
+            assert!(wrong.is_empty(), "{label}: off the expected pixels at {:?}", &wrong[..wrong.len().min(4)]);
+            check(&label, compare_at(&s, opts(), Tick::ZERO), 0.0);
+        }
+    }
+}
+
 /// The effect alone on a buffer: GPU kernels vs the CPU effect (32-bit float), including the
 /// buffer geometry (padding, offset).
 pub(crate) struct DirectRender {

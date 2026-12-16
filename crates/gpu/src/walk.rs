@@ -316,12 +316,7 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
     let body = Placed::upload(e, &st.body, pl.body)?;
     if r.track_matte(ctx, layer).is_some() || layer.preserve_transparency {
         let clear = e.zeros(w, h);
-        let iso = average_samples(e, &clear, pl.samples, |e, i, mut img| {
-            for (p, b) in &passes {
-                img = warp_pass(e, img, p, *b, &body, i);
-            }
-            body.warp(e, img, i, BlendMode::Normal)
-        });
+        let iso = average_samples(e, &clear, pl.samples, |e, i, img| warp_stack(e, img, &passes, &body, i, BlendMode::Normal));
         return composite_iso(e, r, ctx, layer, iso, canvas, opacity);
     }
     let content = if bl.knockout > 0 { Some(Placed::upload(e, &st.content, pl.content)?) } else { None };
@@ -331,10 +326,7 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
             let k = c.warp(e, clear, i, BlendMode::Normal);
             img = ops::knockout(e, &img, &k);
         }
-        for (p, b) in &passes {
-            img = warp_pass(e, img, p, *b, &body, i);
-        }
-        body.warp(e, img, i, layer.blend_mode)
+        warp_stack(e, img, &passes, &body, i, layer.blend_mode)
     });
     *canvas = ops::channel_mix(e, canvas, &tmp, bl.channels, opacity);
     Some(())
@@ -630,18 +622,27 @@ impl Placed {
         let opts = ops::WarpOptions { sampling: self.at.sampling, mode, opacity: 1.0, seed: self.at.seed };
         ops::warp_q(e, &target, src, &self.at.matrices[sample], opts, None, None)
     }
+
+    fn warp_change(&self, e: &mut Enc, backdrop: &GpuImage, sample: usize, mode: BlendMode) -> Option<GpuImage> {
+        let src = self.src.as_ref()?;
+        let opts = ops::WarpOptions { sampling: self.at.sampling, mode, opacity: 1.0, seed: self.at.seed };
+        Some(ops::warp_change(e, backdrop, src, &self.at.matrices[sample], opts))
+    }
 }
 
-fn warp_pass(e: &mut Enc, target: GpuImage, pass: &Placed, blend: styles::PassBlend, body: &Placed, sample: usize) -> GpuImage {
-    match blend.coverage {
-        styles::PassCoverage::Own => pass.warp(e, target, sample, blend.mode),
-        styles::PassCoverage::BodyGap => {
-            let clear = e.zeros(target.width, target.height);
-            let gap = pass.warp(e, clear.clone(), sample, BlendMode::Normal);
-            let cover = body.warp(e, clear, sample, BlendMode::Normal);
-            let gap = ops::fill_body_gap(e, &gap, &cover);
-            ops::blend_full(e, &target, &gap, blend.mode, 1.0, pass.at.seed, None)
+fn warp_stack(e: &mut Enc, mut img: GpuImage, passes: &[(Placed, styles::PassBlend)], body: &Placed, sample: usize, body_mode: BlendMode) -> GpuImage {
+    let mut beside = None;
+    for (pass, blend) in passes {
+        match blend.coverage {
+            styles::PassCoverage::Own => img = pass.warp(e, img, sample, blend.mode),
+            styles::PassCoverage::BodyGap => beside = Some((pass, blend.mode)),
         }
+    }
+    let change = beside.and_then(|(pass, mode)| pass.warp_change(e, &img, sample, mode));
+    let drawn = body.warp(e, img, sample, body_mode);
+    match change {
+        Some(change) => ops::add_change(e, &drawn, &change),
+        None => drawn,
     }
 }
 

@@ -629,6 +629,81 @@ fn a_blended_stroke_and_its_layer_cover_together_between_pixels() {
 }
 
 #[test]
+fn a_stroke_and_its_blended_layer_each_blend_with_the_backdrop_between_pixels() {
+    use effectcraft_color::BlendMode::{Multiply, Screen};
+    const WHITE: [f32; 3] = [1.0; 3];
+    const BLACK: [f32; 3] = [0.0; 3];
+    const GREY: [f32; 3] = [0.5; 3];
+    const RED: [f32; 3] = [1.0, 0.0, 0.0];
+    const GREEN: [f32; 3] = [0.0, 1.0, 0.0];
+    struct Case {
+        name: &'static str,
+        layer_mode: effectcraft_color::BlendMode,
+        body: [f32; 3],
+        stroke: (u32, [f32; 3], f64),
+        bg: Option<[f32; 3]>,
+        moving: bool,
+        expect: [[f32; 3]; 3],
+    }
+    let case = |name, layer_mode, body, stroke, bg, expect| Case { name, layer_mode, body, stroke, bg, moving: false, expect };
+    let cases = [
+        case("white Multiply layer, black stroke, white backdrop", Multiply, WHITE, (NORMAL, BLACK, 100.0), Some(WHITE), [BLACK, GREY, WHITE]),
+        case("black Screen layer, white stroke, black backdrop", Screen, BLACK, (NORMAL, WHITE, 100.0), Some(BLACK), [WHITE, GREY, BLACK]),
+        case("white Multiply layer, half-opaque black stroke", Multiply, WHITE, (NORMAL, BLACK, 50.0), Some(WHITE), [GREY, [0.75; 3], WHITE]),
+        case("black Screen layer, black Multiply stroke, grey backdrop", Screen, BLACK, (MULTIPLY, BLACK, 100.0), Some(GREY), [BLACK, [0.25; 3], GREY]),
+        case("green Multiply layer, red stroke, white backdrop", Multiply, GREEN, (NORMAL, RED, 100.0), Some(WHITE), [RED, [0.5, 0.5, 0.0], GREEN]),
+        case("green Multiply layer, red Multiply stroke, white backdrop", Multiply, GREEN, (MULTIPLY, RED, 100.0), Some(WHITE), [RED, [0.5, 0.5, 0.0], GREEN]),
+        case("white Multiply layer, black stroke, no backdrop", Multiply, WHITE, (NORMAL, BLACK, 100.0), None, [BLACK, GREY, WHITE]),
+        Case {
+            moving: true,
+            ..case("white Multiply layer, black stroke, white backdrop, moving", Multiply, WHITE, (NORMAL, BLACK, 100.0), Some(WHITE), [BLACK, GREY, WHITE])
+        },
+    ];
+    for case in cases {
+        let (mode, color, opacity) = case.stroke;
+        let (mut p, cid) = scene(case.body, case.bg, |p, c, l| {
+            l.blend_mode = case.layer_mode;
+            if case.moving {
+                l.switches.motion_blur = true;
+                l.props.prop_mut("transform/position").unwrap().keys = vec![
+                    Keyframe::new(Tick::ZERO, Value::Vec3([100.5, 45.0, 0.0])),
+                    Keyframe::new(FrameRate::FPS_30.tick_of(1), Value::Vec3([100.5, 55.0, 0.0])),
+                ];
+            } else {
+                l.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.5, 50.0, 0.0]);
+            }
+            add(p, c, l, "stroke");
+            set(l, "stroke/size", Value::Scalar(6.0));
+            set(l, "stroke/blendMode", Value::Enum(mode));
+            set(l, "stroke/color", Value::Color([color[0] as f64, color[1] as f64, color[2] as f64, 1.0]));
+            set(l, "stroke/opacity", Value::Scalar(opacity));
+        });
+        if case.moving {
+            let comp = p.comp_mut(cid).unwrap();
+            comp.enable_motion_blur = true;
+            (comp.shutter_angle, comp.shutter_phase) = (360.0, 0.0);
+            (comp.motion_blur_samples, comp.motion_blur_adaptive_limit) = (8, 8);
+        }
+        let img = render(&p, cid);
+        let [ring, seam, inside] = case.expect;
+        let expected = |x: i64| match x {
+            75..=79 | 121..=125 => ring,
+            80 | 120 => seam,
+            _ => inside,
+        };
+        let wrong: Vec<_> = (40..60)
+            .flat_map(|y| (75..126).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let px = img.get(x, y);
+                (0..3).any(|c| !near(px[c], expected(x)[c], 0.02)) || !near(px[3], 1.0, 0.02)
+            })
+            .map(|(x, y)| (x, y, img.get(x, y)))
+            .collect();
+        assert!(wrong.is_empty(), "{}: off the expected pixels at {:?}", case.name, &wrong[..wrong.len().min(4)]);
+    }
+}
+
+#[test]
 fn a_stencil_or_silhouette_layer_covers_its_stroke_ring() {
     use effectcraft_color::BlendMode::{SilhouetteAlpha, SilhouetteLuma, StencilAlpha, StencilLuma};
     for layer_mode in [StencilAlpha, StencilLuma, SilhouetteAlpha, SilhouetteLuma] {

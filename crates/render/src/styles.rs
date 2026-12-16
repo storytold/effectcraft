@@ -64,13 +64,24 @@ impl PassBlend {
     }
 }
 
-pub fn fill_body_gap(mut pass: Image, body: &Image) -> Image {
-    pass.data.par_iter_mut().zip(body.data.par_iter()).for_each(|(p, b)| {
-        let open = 1.0 - b[3].clamp(0.0, 1.0);
-        let k = if open > 1e-6 { 1.0 / open.max(p[3]) } else { 0.0 };
-        p.iter_mut().for_each(|c| *c *= k);
+pub fn blend_beside_body(target: &mut Image, beside: Image, mode: BlendMode, seed: u32, draw_body: impl FnOnce(&mut Image)) {
+    let mut change = beside;
+    let w = target.width.max(1) as usize;
+    change.data.par_chunks_mut(w).zip(target.data.par_chunks(w)).enumerate().for_each(|(y, (row, below))| {
+        for (x, (c, d)) in row.iter_mut().zip(below).enumerate() {
+            if c[3] <= 0.0 {
+                *c = [0.0; 4];
+                continue;
+            }
+            let noise = 1.0 - hash_noise(x as u32, y as u32, seed);
+            let o = blend_pixel(mode, *d, *c, noise);
+            *c = std::array::from_fn(|i| o[i] - d[i]);
+        }
     });
-    pass
+    draw_body(target);
+    target.data.par_iter_mut().zip(change.data.par_iter()).for_each(|(t, c)| {
+        *t = [t[0] + c[0], t[1] + c[1], t[2] + c[2], (t[3] + c[3]).min(1.0)];
+    });
 }
 
 fn visible_under(mut pass: Image, body: &Image) -> Image {
@@ -88,13 +99,18 @@ impl Styled {
             return self.body.clone();
         }
         let mut img = Image::new(self.body.img.width, self.body.img.height);
+        let mut beside = None;
         for (p, blend) in &self.passes {
             match blend.coverage {
                 PassCoverage::Own => img.blend_from(&p.img, blend.mode, 1.0, 0),
-                PassCoverage::BodyGap => img.blend_from(&fill_body_gap(p.img.clone(), &self.body.img), blend.mode, 1.0, 0),
+                PassCoverage::BodyGap => beside = Some((p, blend.mode)),
             }
         }
-        img.blend_from(&self.body.img, BlendMode::Normal, 1.0, 0);
+        let draw_body = |img: &mut Image| img.blend_from(&self.body.img, BlendMode::Normal, 1.0, 0);
+        match beside {
+            Some((p, mode)) => blend_beside_body(&mut img, p.img.clone(), mode, 0, draw_body),
+            None => draw_body(&mut img),
+        }
         Buf { img, offset: self.body.offset, scale: self.body.scale }
     }
 }

@@ -48,11 +48,29 @@ pub fn warp(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpOpt
 /// [`warp`], clamping and quantising the result to `levels` (8/16 bpc: the comp after a layer,
 /// in the same pass).
 pub fn warp_q(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpOptions, accumulate: Option<f32>, levels: Option<f32>) -> GpuImage {
+    warp_into(e, dst, src, m, opts, WarpStore::Blend { accumulate, levels }).unwrap_or_else(|| dst.clone())
+}
+
+pub fn warp_change(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpOptions) -> GpuImage {
+    warp_into(e, dst, src, m, opts, WarpStore::Change).unwrap_or_else(|| e.zeros(dst.width, dst.height))
+}
+
+#[derive(Clone, Copy)]
+enum WarpStore {
+    Blend { accumulate: Option<f32>, levels: Option<f32> },
+    Change,
+}
+
+fn warp_into(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpOptions, store: WarpStore) -> Option<GpuImage> {
+    let (accumulate, levels, change) = match store {
+        WarpStore::Blend { accumulate, levels } => (accumulate, levels, false),
+        WarpStore::Change => (None, None, true),
+    };
     let WarpOptions { sampling, mode, opacity, seed } = opts;
     if src.width == 0 || src.height == 0 || opacity <= 0.0 {
-        return dst.clone();
+        return None;
     }
-    let Some(inv0) = m.inverse() else { return dst.clone() };
+    let inv0 = m.inverse()?;
     // Minification: pick a pre-filtered level so sampling doesn't alias.
     let scale = m.mean_scale();
     let mut img = src.clone();
@@ -71,13 +89,13 @@ pub fn warp_q(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpO
     let bounds = m.map_rect(&Rect::from_size(src.width as f64, src.height as f64)).inflate(1.0).round_out();
     let area = bounds.intersect(&Rect::from_size(dst.width as f64, dst.height as f64));
     if area.is_empty() {
-        return dst.clone();
+        return None;
     }
     let (x0, x1) = (area.x0.max(0.0) as u32, area.x1.min(dst.width as f64) as u32);
     let (y0, y1) = (area.y0.max(0.0) as u32, area.y1.min(dst.height as f64) as u32);
     let mut p = Params::default();
     let clear = matches!(mode, BlendMode::StencilAlpha | BlendMode::StencilLuma);
-    let flags = u32::from(accumulate.is_some()) | if clear && accumulate.is_none() { 2 } else { 0 };
+    let flags = u32::from(accumulate.is_some()) | if clear && accumulate.is_none() { 2 } else { 0 } | if change { 4 } else { 0 };
     p.u[0] = [mode_id(mode), sampling_id(sampling), seed, flags];
     let r = rows(&inv);
     p.f[0] = r[0];
@@ -88,7 +106,7 @@ pub fn warp_q(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpO
     let mut out = e.scratch(dst.width, dst.height);
     e.pixels("warp_blend", &p, &img, Some(dst), &out, None);
     out.levels = levels;
-    out
+    Some(out)
 }
 
 /// `Image::blend_from`: blend `src` (same size) onto `dst`, clamping and quantising the result
@@ -131,9 +149,9 @@ pub fn knockout(e: &mut Enc, canvas: &GpuImage, shape: &GpuImage) -> GpuImage {
     out
 }
 
-pub fn fill_body_gap(e: &mut Enc, pass: &GpuImage, body: &GpuImage) -> GpuImage {
-    let out = e.scratch(pass.width, pass.height);
-    e.pixels("fill_body_gap", &Params::default(), pass, Some(body), &out, None);
+pub fn add_change(e: &mut Enc, img: &GpuImage, change: &GpuImage) -> GpuImage {
+    let out = e.scratch(img.width, img.height);
+    e.pixels("add_change", &Params::default(), img, Some(change), &out, None);
     out
 }
 

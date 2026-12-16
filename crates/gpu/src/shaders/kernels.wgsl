@@ -11,7 +11,8 @@ fn out_dims() -> vec2<i32> {
 
 // Warp `src` by the inverse matrix (output pixel → source pixel) and blend over `aux`
 // (raster::composite_warp / accumulate_warp).
-// u[0] = (mode, sampling, seed, flags: 1 accumulate, 2 clear outside bounds)
+// u[0] = (mode, sampling, seed, flags: 1 accumulate, 2 clear outside bounds, 4 store the change
+// over `aux` with complemented dissolve noise)
 // f[0..3] = inverse rows; f[3] = (opacity, weight); f[4] = bounds (x0, y0, x1, y1)
 @compute @workgroup_size(16, 16)
 fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -26,14 +27,15 @@ fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
     let seed = P.u[0].z;
     let flags = P.u[0].w;
     let b = P.f[4];
-    var d = textureLoad(aux, vec2<i32>(x, y), 0);
+    let base = textureLoad(aux, vec2<i32>(x, y), 0);
+    var d = base;
     let fx = f32(x) + 0.5;
     let fy = f32(y) + 0.5;
     if (fx < b.x || fy < b.y || fx > b.z || fy > b.w) {
         if ((flags & 2u) != 0u) {
             d = vec4<f32>(0.0);
         }
-        store_q(vec2<i32>(x, y), d, P.f[3].z, P.f[3].w);
+        store_warp(vec2<i32>(x, y), base, d);
         return;
     }
     let r0 = P.f[0];
@@ -52,7 +54,7 @@ fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (stencil && (flags & 1u) == 0u) {
             d = blend_pixel(mode, d, vec4<f32>(0.0), 0.5);
         }
-        store_q(vec2<i32>(x, y), d, P.f[3].z, P.f[3].w);
+        store_warp(vec2<i32>(x, y), base, d);
         return;
     }
     var s = sample(src, sampling, px, py);
@@ -60,11 +62,11 @@ fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (s.w > 0.0) {
             d = d + s * P.f[3].y;
         }
-        store_q(vec2<i32>(x, y), d, P.f[3].z, P.f[3].w);
+        store_warp(vec2<i32>(x, y), base, d);
         return;
     }
     if (s.w <= 0.0 && !stencil) {
-        store_q(vec2<i32>(x, y), d, P.f[3].z, P.f[3].w);
+        store_warp(vec2<i32>(x, y), base, d);
         return;
     }
     let op = P.f[3].x;
@@ -74,12 +76,23 @@ fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
     var n = 0.5;
     if (mode == 1u || mode == 2u) {
         n = hash_noise(u32(x), u32(y), seed);
+        if ((flags & 4u) != 0u) {
+            n = 1.0 - n;
+        }
     }
-    store_q(vec2<i32>(x, y), blend_pixel(mode, d, s, n), P.f[3].z, P.f[3].w);
+    store_warp(vec2<i32>(x, y), base, blend_pixel(mode, d, s, n));
 }
 
 // Blend `src` (same size) onto `aux` (Image::blend_from).
 // u[0] = (mode, _, seed); f[0].x = opacity
+fn store_warp(p: vec2<i32>, base: vec4<f32>, v: vec4<f32>) {
+    if ((P.u[0].w & 4u) != 0u) {
+        textureStore(out, p, v - base);
+        return;
+    }
+    store_q(p, v, P.f[3].z, P.f[3].w);
+}
+
 @compute @workgroup_size(16, 16)
 fn blend_full(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
@@ -147,19 +160,14 @@ fn knockout(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(16, 16)
-fn fill_body_gap(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn add_change(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
     let p = vec2<i32>(gid.xy);
     if (p.x >= dims.x || p.y >= dims.y) {
         return;
     }
-    let s = textureLoad(src, p, 0);
-    let open = 1.0 - clamp(textureLoad(aux, p, 0).w, 0.0, 1.0);
-    var k = 0.0;
-    if (open > 1e-6) {
-        k = 1.0 / max(open, s.w);
-    }
-    textureStore(out, p, s * k);
+    let v = textureLoad(src, p, 0) + textureLoad(aux, p, 0);
+    textureStore(out, p, vec4<f32>(v.xyz, min(v.w, 1.0)));
 }
 
 // Styled layer finish: canvas `src` moves toward `aux` by the opacity, per enabled channel.
