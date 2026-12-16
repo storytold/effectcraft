@@ -19,6 +19,7 @@ effectcraft-automation = { workspace = true }
 craft-control = { workspace = true, features = ["agents"] }
 # The `--control` channel's handshake (#2122), the agents channel's.
 craft-automation = { workspace = true }
+effectcraft-gpu = { workspace = true }
 egui = { workspace = true }
 # `links`: links (Help menu, Discord, Settings) open in the system browser.
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "links", "wayland", "x11"] }

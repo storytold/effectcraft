@@ -21,6 +21,7 @@ effectcraft-keyframe = { workspace = true }
 wgpu = { workspace = true }
 bytemuck = { workspace = true }
 log = { workspace = true }
+half = { workspace = true }
 rayon = { workspace = true }
 web-time = { workspace = true }
 

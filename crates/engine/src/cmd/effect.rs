@@ -1,7 +1,8 @@
 //! Effect menu and Effect Controls gestures.
 
+use effectcraft_keyframe::Value as PropValue;
 use effectcraft_project::build::Ids;
-use effectcraft_project::{GroupKind, Layer, LayerId, PropGroup, Uid};
+use effectcraft_project::{GroupKind, Layer, LayerId, ParamUi, PropGroup, Uid, props::Node as PropNode};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
@@ -1300,9 +1301,164 @@ fn channels(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"channels": aux.names(), "layers": layers}))
 }
 
+/// The `effect.setShader` call that a `prop.set` of a Shader effect's Source or Language
+/// stands for, so both are compiled and the uniform properties follow. `None` for any other
+/// property. A new Source says which language it is written in.
+pub(crate) fn shader_program_edit(
+    s: &Session,
+    cid: effectcraft_project::ItemId,
+    lid: effectcraft_project::LayerId,
+    uid: Uid,
+    value: &Value,
+) -> Result<Option<Value>> {
+    use effectcraft_effects::shader::{self, Language};
+    let Some(fx) = s.project.comp(cid).and_then(|c| c.layer(lid)).and_then(|l| l.effects()) else { return Ok(None) };
+    let found = fx.groups().filter(|g| g.match_id == shader::ID).find_map(|g| {
+        let id = ["source", "language"].into_iter().find(|id| g.get(id).is_some_and(|pr| pr.uid == uid))?;
+        Some((g, id))
+    });
+    let Some((g, id)) = found else { return Ok(None) };
+    let held = |id: &str| g.get(id).map(|pr| pr.value.clone());
+    let (source, language) = if id == "source" {
+        let source = value.as_str().ok_or_else(|| bad("prop.set", "Source is text"))?.to_string();
+        let language = if source.contains("mainImage") { Language::MainImage } else { Language::Sksl };
+        (source, language)
+    } else {
+        let Some(PropValue::Str(source)) = held("source") else { return Err(bad("prop.set", "the Shader has no Source")) };
+        let language = match value {
+            Value::String(name) => Language::parse(name),
+            other => other.as_u64().filter(|&i| i < 2).map(|i| Language::from_index(i as u32)),
+        };
+        (source, language.ok_or_else(|| bad("prop.set", "Language is sksl or mainimage"))?)
+    };
+    let language = match language {
+        Language::Sksl => "sksl",
+        Language::MainImage => "mainimage",
+    };
+    Ok(Some(json!({"comp": cid.0, "layer": lid.0, "effect": g.uid, "source": source, "language": language})))
+}
+
+/// `effect.setShader`: give a Shader effect its program. The program must compile; its
+/// `uniform`s become properties (`u_name`), keeping the values and keyframes of those that
+/// stay, and the ones it no longer declares are removed.
+pub(crate) fn set_shader(s: &mut Session, p: &Value) -> Result<Value> {
+    use effectcraft_effects::shader::{self, Language};
+    const CMD: &str = "effect.setShader";
+    let (cid, lid, uid) = find_fx(s, p, CMD)?;
+    let source = str_p(p, "source").ok_or_else(|| bad(CMD, "missing `source`"))?.to_string();
+    let g = s
+        .project
+        .comp(cid)
+        .and_then(|c| c.layer(lid))
+        .and_then(|l| l.effects())
+        .and_then(|fx| fx.groups().find(|g| g.uid == uid))
+        .ok_or_else(|| bad(CMD, "no such effect"))?;
+    if g.match_id != shader::ID {
+        return Err(bad(CMD, "not a Shader effect"));
+    }
+    let language = match str_p(p, "language") {
+        Some(name) => Language::parse(name).ok_or_else(|| bad(CMD, "`language` is sksl or mainimage"))?,
+        None => g.get("language").map_or(Language::Sksl, |pr| Language::from_index(pr.value.as_f64() as u32)),
+    };
+    let program = shader::compile(&source, language).map_err(|why| bad(CMD, why))?;
+    // `inputs`: sampler name (or `input1`..`input4`) → the layer it samples.
+    let mut bindings: Vec<(String, LayerId)> = Vec::new();
+    if let Some(wanted) = p.get("inputs") {
+        let wanted = wanted.as_object().ok_or_else(|| bad(CMD, "`inputs` is {sampler: layer}"))?;
+        let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+        for (key, which) in wanted {
+            let slot = |binding: &shader::Binding| match binding {
+                shader::Binding::Layer(i) | shader::Binding::LayerOrInput(i) => Some(format!("input{}", i + 1)),
+                shader::Binding::Input => None,
+            };
+            let param = program
+                .samplers
+                .iter()
+                .find(|(name, binding)| name == key && slot(binding).is_some())
+                .and_then(|(_, binding)| slot(binding))
+                .or_else(|| program.samplers.iter().filter_map(|(_, binding)| slot(binding)).find(|param| param == key))
+                .ok_or_else(|| bad(CMD, format!("the program has no layer input `{key}`")))?;
+            if bindings.iter().any(|(bound, _)| *bound == param) {
+                return Err(bad(CMD, format!("`inputs` names {param} twice")));
+            }
+            let layer = match which {
+                Value::Number(n) => comp.layers.iter().find(|l| Some(l.id.0) == n.as_u64()),
+                Value::String(name) => comp.layers.iter().find(|l| l.name == *name),
+                _ => None,
+            }
+            .ok_or_else(|| bad(CMD, format!("no layer {which} for `{key}`")))?;
+            bindings.push((param, layer.id));
+        }
+    }
+    let driven = |id: &str| g.get(id).is_some_and(|pr| !pr.keys.is_empty() || pr.expr.is_some());
+    if let Some(id) = ["source", "language"].into_iter().chain(bindings.iter().map(|(param, _)| param.as_str())).find(|id| driven(id)) {
+        return Err(bad(CMD, format!("`{id}` is keyframed or has an expression: remove it first")));
+    }
+    s.edit("Set Shader", None, |proj, _| {
+        let mut next = proj.next_id;
+        let l = layer_mut(proj, cid, lid)?;
+        let g = l
+            .props
+            .sub_mut("effects")
+            .and_then(|fx| fx.children.iter_mut().find(|c| c.uid() == uid))
+            .and_then(|c| c.as_group_mut())
+            .ok_or_else(|| bad(CMD, "no such effect"))?;
+        if let Some(pr) = g.children.iter_mut().filter_map(|c| if let PropNode::Prop(pr) = c { Some(pr) } else { None }).find(|pr| pr.match_id == "source") {
+            pr.value = PropValue::Str(source.clone());
+        }
+        if let Some(pr) = g.children.iter_mut().filter_map(|c| if let PropNode::Prop(pr) = c { Some(pr) } else { None }).find(|pr| pr.match_id == "language") {
+            pr.value = PropValue::Enum(language.index());
+        }
+        let declared: Vec<(String, shader::UniformKind)> = program.uniforms.iter().map(|(n, k)| (format!("{}{n}", shader::UNIFORM_PREFIX), *k)).collect();
+        g.children.retain_mut(|c| {
+            let PropNode::Prop(pr) = c else { return true };
+            !pr.match_id.starts_with(shader::UNIFORM_PREFIX)
+                || declared.iter().any(|(id, kind)| *id == pr.match_id && std::mem::discriminant(&kind.default_value()) == std::mem::discriminant(&pr.value))
+        });
+        for pr in g.children.iter_mut().filter_map(|c| if let PropNode::Prop(pr) = c { Some(pr) } else { None }) {
+            if let Some((_, layer)) = bindings.iter().find(|(param, _)| *param == pr.match_id) {
+                pr.value = PropValue::Layer(Some(layer.0));
+            }
+        }
+        let mut ids = Ids(&mut next);
+        for (id, kind) in &declared {
+            if g.get(id).is_some() {
+                continue;
+            }
+            let name = id.strip_prefix(shader::UNIFORM_PREFIX).unwrap_or(id);
+            let ui = match kind {
+                shader::UniformKind::Float4 => ParamUi::Color,
+                _ => ParamUi::Number,
+            };
+            g.children.push(ids.prop(id, name, kind.default_value()).with_ui(ui).into());
+        }
+        proj.next_id = next;
+        Ok(())
+    })?;
+    Ok(json!({
+        "uniforms": program.uniforms.iter().map(|(n, _)| format!("{}{n}", shader::UNIFORM_PREFIX)).collect::<Vec<_>>(),
+        "inputs": program.samplers.iter().map(|(n, b)| {
+            let input = match b {
+                shader::Binding::Input => None,
+                shader::Binding::Layer(i) | shader::Binding::LayerOrInput(i) => Some(format!("input{}", i + 1)),
+            };
+            json!({"sampler": n, "param": input})
+        }).collect::<Vec<_>>(),
+    }))
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!("effect.apply", "Apply Effect", [], None, "{effect: id|name (e.g. Gaussian Blur), layers?}", has_layers, apply),
+        cmd!(
+            "effect.setShader",
+            "Set Shader Program",
+            [],
+            None,
+            "{layer?, effect?: uid|index|name, source, language?: sksl|mainimage, inputs?: {sampler: layer id|name}} → {uniforms: [property], inputs: [{sampler, param}]}",
+            has_layers,
+            set_shader
+        ),
         crate::query!(
             "layer.channels",
             "Layer Channels",

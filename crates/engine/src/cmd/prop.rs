@@ -564,6 +564,9 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!(out));
     }
     let v = p.get("value").ok_or_else(|| bad("prop.set", "missing `value`"))?.clone();
+    if let Some(program) = super::effect::shader_program_edit(s, cid, lid, uid, &v)? {
+        return super::effect::set_shader(s, &program);
+    }
     let at = snapped_key_time(s, cid, lid, p, "prop.set")?;
     let selected: Vec<Tick> = s.state.selected_keys.iter().filter(|k| k.layer == lid && k.prop == uid).map(|k| k.time).collect();
     let out = with_prop(s, "Change Property", merge_p(p), cid, lid, uid, |pr, lt| {
