@@ -609,6 +609,26 @@ fn type_tool_click_where_text_on_a_path_would_sit_straight_makes_a_new_layer() {
     assert_ne!(edited(&h).0, lid);
 }
 
+#[test]
+fn type_tool_pointer_turns_with_text_on_a_path_only() {
+    let (mut h, _, at) = text_on_a_path();
+    let hover = |h: &mut Harness<'_, EffectcraftApp>, p: Pos2| {
+        h.input_mut().events.push(Event::PointerMoved(p));
+        h.run_steps(2);
+        h.output().platform_output.cursor_icon
+    };
+    assert_eq!(hover(&mut h, at[2]), egui::CursorIcon::None, "the app draws an I-beam turned with the path");
+    let comp = rect(&h, "viewer.comp");
+    assert_eq!(hover(&mut h, comp.min + egui::vec2(560.0, 300.0) * (comp.width() / 640.0)), egui::CursorIcon::Text, "empty canvas");
+    let mut a = app();
+    a.session.execute("layer.newText", json!({"text": "alpha beta", "size": 80, "position": [100, 200], "justify": "left"})).unwrap();
+    a.ui.tool = effectcraft_ui_egui::state::Tool::Type;
+    let mut h = harness(a);
+    h.run_steps(3);
+    let comp = rect(&h, "viewer.comp");
+    assert_eq!(hover(&mut h, comp.min + egui::vec2(180.0, 180.0) * (comp.width() / 640.0)), egui::CursorIcon::Text, "straight text");
+}
+
 /// Opens a fresh Type-tool edit holding `text` and returns the harness with the new layer id,
 /// so the Deselect All and Duplicate tests start from the same state.
 fn type_tool_edit(a: EffectcraftApp, text: &str) -> (Harness<'static, EffectcraftApp>, u64) {

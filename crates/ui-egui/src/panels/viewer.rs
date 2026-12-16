@@ -1075,7 +1075,7 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
         let cursor = match app.ui.tool {
             Tool::Hand => egui::CursorIcon::Grab,
             Tool::Zoom => egui::CursorIcon::ZoomIn,
-            Tool::Type | Tool::TypeVertical => egui::CursorIcon::Text,
+            Tool::Type | Tool::TypeVertical => super::viewer_text::type_tool_cursor(app, ectx, &map, &ctx, hp),
             Tool::Orbit | Tool::OrbitScene | Tool::OrbitTarget => egui::CursorIcon::Alias,
             Tool::PanCamera | Tool::PanTarget => egui::CursorIcon::Move,
             Tool::Dolly | Tool::DollyToCursor | Tool::DollyTarget => egui::CursorIcon::ResizeVertical,

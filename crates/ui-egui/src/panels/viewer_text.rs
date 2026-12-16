@@ -752,6 +752,34 @@ fn text_layer_at(app: &EffectcraftApp, ectx: &EvalCtx, map: &ViewerMap, s: Pos2,
     topmost
 }
 
+/// The Type tool's pointer at `pos`: over text a click would edit, an I-beam along the caret the
+/// click would place. The system I-beam where that caret stands as laid out; otherwise the app
+/// draws one turned with the text, as on a path.
+pub fn type_tool_cursor(app: &EffectcraftApp, ectx: &EvalCtx, map: &ViewerMap, ctx: &egui::Context, pos: Pos2) -> egui::CursorIcon {
+    let edited_here = app.session.state.text_edit.as_ref().and_then(|s| edited(app, ectx, s.layer)).filter(|e| e.contains(map, pos));
+    let Some(e) = edited_here.or_else(|| text_layer_at(app, ectx, map, pos, true)) else { return egui::CursorIcon::Text };
+    let ci = e.hit(map, pos);
+    let on_screen = |(t, b): (Point, Point)| e.to_screen(map, (b.x, b.y)) - e.to_screen(map, (t.x, t.y));
+    let (drawn, laid) = (on_screen(e.placed.caret(ci)), on_screen(e.placed.layout.caret(ci)));
+    let turn = drawn.angle() - laid.angle();
+    if turn.sin().abs() < 2f32.to_radians().sin() && turn.cos() > 0.0 {
+        return egui::CursorIcon::Text;
+    }
+    paint_turned_ibeam(ctx, pos, drawn.normalized());
+    egui::CursorIcon::None
+}
+
+fn paint_turned_ibeam(ctx: &egui::Context, at: Pos2, along: egui::Vec2) {
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("viewer-type-cursor")));
+    let (half, serif) = (along * 9.0, along.rot90() * 3.0);
+    let (a, b) = (at - half, at + half);
+    for (width, colour) in [(3.0, Color32::BLACK), (1.0, Color32::WHITE)] {
+        for [p, q] in [[a, b], [a - serif, a + serif], [b - serif, b + serif]] {
+            painter.line_segment([p, q], Stroke::new(width, colour));
+        }
+    }
+}
+
 /// The panels a text edit stays open across: the viewers, and Character, Paragraph and
 /// Properties, which format the selected characters.
 fn keeps_text_edit(p: PanelKind) -> bool {
