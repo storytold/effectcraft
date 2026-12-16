@@ -6,7 +6,7 @@ impl EffectcraftApp {
     pub fn frame_render_ms(&self) -> Option<f64> {
         let (_, shown) = self.viewer_shown.as_ref()?;
         let (key, took) = self.viewer_shown_render_time.as_ref()?;
-        (key == shown).then(|| took.as_secs_f64() * 1000.0)
+        (key == shown).then_some(took.as_secs_f64() * 1000.0)
     }
 
     /// The frame number on screen in the active viewer.
