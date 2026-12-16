@@ -419,3 +419,106 @@ fn cancel_keeps_an_edit_made_while_mask_shape_was_open() {
     assert_eq!(opacity, effectcraft_engine::keyframe::Value::Scalar(50.0), "nothing was previewed, so nothing is taken back");
     assert_eq!(undo_len(&h), undo + 1, "the edit keeps its undo step");
 }
+
+fn layer_opacity(h: &Harness<'_, EffectcraftApp>) -> effectcraft_engine::keyframe::Value {
+    let l = &h.state().session.active_comp().unwrap().layers[0];
+    l.transform().unwrap().get("opacity").unwrap().value.clone()
+}
+
+fn set_layer_opacity(h: &mut Harness<'_, EffectcraftApp>, value: f64) {
+    let (layer, ..) = mask_ids(h);
+    h.state_mut().session.execute("layer.setTransform", json!({"layers": [layer], "prop": "opacity", "value": value})).unwrap();
+    h.run_steps(3);
+}
+
+fn open_mask_shape(h: &mut Harness<'_, EffectcraftApp>) {
+    let path = open_mask_rows(h);
+    click(h, &format!("timeline.prop.{path}.value"));
+    assert_eq!(h.state().dialog, Some(Dialog::Form));
+}
+
+#[test]
+fn cancel_keeps_an_edit_made_before_the_first_preview() {
+    let mut h = harness(mask_setup);
+    let before = mask_path(&h);
+    let opacity = layer_opacity(&h);
+    open_mask_shape(&mut h);
+    let undo = undo_len(&h);
+    set_layer_opacity(&mut h, 40.0);
+    let right = form_number(&h, "bounds[2]");
+    set_form_number(&mut h, "bounds[2]", right + 40.0);
+    assert_ne!(mask_path(&h), before, "the preview is shown");
+    click(&mut h, "form.cancel");
+    assert_eq!(h.state().dialog, None);
+    assert_eq!(mask_path(&h), before, "the preview is taken back");
+    assert_eq!(layer_opacity(&h), effectcraft_engine::keyframe::Value::Scalar(40.0), "the opacity edit stays");
+    assert_eq!(undo_len(&h), undo + 1, "with its own undo step");
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!((layer_opacity(&h), mask_path(&h)), (opacity, before));
+}
+
+#[test]
+fn cancel_escape_and_preview_off_take_the_preview_back_from_a_layer_edited_meanwhile() {
+    for close in ["cancel", "escape", "preview off"] {
+        let mut h = harness(mask_setup);
+        let before = mask_path(&h);
+        open_mask_shape(&mut h);
+        let undo = undo_len(&h);
+        let right = form_number(&h, "bounds[2]");
+        set_form_number(&mut h, "bounds[2]", right + 40.0);
+        set_layer_opacity(&mut h, 40.0);
+        assert_ne!(mask_path(&h), before, "{close}: the preview is still shown after the other edit");
+        match close {
+            "cancel" => click(&mut h, "form.cancel"),
+            "escape" => escape(&mut h),
+            _ => click(&mut h, "form.preview"),
+        }
+        assert_eq!(mask_path(&h), before, "{close}: the preview is taken back");
+        assert_eq!(layer_opacity(&h), effectcraft_engine::keyframe::Value::Scalar(40.0), "{close}: the opacity edit stays");
+        assert_eq!(undo_len(&h), undo + 1, "{close}: one undo step, for the opacity edit");
+    }
+}
+
+#[test]
+fn ok_after_an_undo_of_the_preview_still_applies_the_draft() {
+    let mut h = harness(mask_setup);
+    let before = mask_path(&h);
+    open_mask_shape(&mut h);
+    let undo = undo_len(&h);
+    let right = form_number(&h, "bounds[2]");
+    set_form_number(&mut h, "bounds[2]", right + 40.0);
+    let wider = mask_path(&h);
+    assert_ne!(wider, before);
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().dialog, Some(Dialog::Form));
+    click(&mut h, "form.ok");
+    assert_eq!(h.state().dialog, None);
+    assert_eq!(mask_path(&h), wider, "OK applies the draft");
+    assert_eq!(undo_len(&h), undo + 1, "as one undo step");
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(mask_path(&h), before);
+}
+
+#[test]
+fn a_refused_box_takes_the_preview_back_and_so_does_preview_off() {
+    let mut h = harness(mask_setup);
+    let before = mask_path(&h);
+    open_mask_shape(&mut h);
+    let undo = undo_len(&h);
+    let (left, right) = (form_number(&h, "bounds[0]"), form_number(&h, "bounds[2]"));
+    set_form_number(&mut h, "bounds[2]", right + 40.0);
+    assert_ne!(mask_path(&h), before);
+    set_form_number(&mut h, "bounds[2]", left - 10.0);
+    assert!(h.state().auto.find("form.error").is_some());
+    assert_eq!(mask_path(&h), before, "the canvas does not keep a box the dialog no longer holds");
+    click(&mut h, "form.preview");
+    assert!(!h.state().dialog_state().live.on);
+    assert_eq!((mask_path(&h), undo_len(&h)), (before.clone(), undo), "Preview off leaves nothing applied");
+    set_form_number(&mut h, "bounds[2]", right + 40.0);
+    assert_eq!(mask_path(&h), before, "nothing is applied with Preview off");
+    click(&mut h, "form.preview");
+    assert_ne!(mask_path(&h), before, "Preview on shows the corrected box");
+    click(&mut h, "form.cancel");
+    assert_eq!((mask_path(&h), undo_len(&h)), (before, undo));
+}

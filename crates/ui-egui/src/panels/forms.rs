@@ -1146,6 +1146,8 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     }
     if previewing && valid {
         super::live_preview::sync(app, &f.command, f.params());
+    } else if previewing {
+        super::live_preview::withdraw(app);
     }
 }
 

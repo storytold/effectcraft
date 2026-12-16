@@ -7,13 +7,14 @@
 //! only what the preview did: a three-way merge of the checkpoint (before the preview), the project
 //! right after the preview (`Applied`) and the project now. Whatever the preview did not touch
 //! stays as it is now; what only the preview touched goes back to the checkpoint; what both touched
-//! keeps the other edit.
+//! keeps the other edit. Layers are merged property by property, so an edit to one property of a
+//! layer the preview also changed does not keep the preview's other properties.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use effectcraft_engine::commands::text_edit::active_editor_snapshot;
-use effectcraft_engine::project::{Comp, Item, ItemId, ItemKind, Layer, LayerId, Project};
+use effectcraft_engine::project::{Comp, Item, ItemId, ItemKind, Layer, Node, Project, PropGroup};
 
 use crate::EffectcraftApp;
 use crate::panels::layer_styles_dialog::{Checkpoint, restore};
@@ -31,6 +32,13 @@ impl std::fmt::Debug for Applied {
     }
 }
 
+impl Applied {
+    /// The project is still what the preview made.
+    pub(crate) fn is_current(&self, app: &EffectcraftApp) -> bool {
+        Arc::ptr_eq(&self.project, &app.session.project)
+    }
+}
+
 /// Note the project as the preview that has just been applied left it.
 pub(crate) fn applied(app: &EffectcraftApp) -> Applied {
     Applied { project: app.session.project.clone(), undo_len: app.session.history.undo.len() }
@@ -38,12 +46,20 @@ pub(crate) fn applied(app: &EffectcraftApp) -> Applied {
 
 /// Put the project back as `checkpoint` has it, minus nothing but the preview: when the project is
 /// still what the preview made (or nothing says what that was) the checkpoint is simply restored.
+/// When the preview is no longer in the project (an Undo took it out) nothing changes.
 pub(crate) fn rollback(app: &mut EffectcraftApp, checkpoint: Checkpoint, applied: Option<&Applied>) {
-    let Some(applied) = applied.filter(|a| !Arc::ptr_eq(&a.project, &app.session.project)) else {
+    let Some(applied) = applied.filter(|a| !a.is_current(app)) else {
         restore(app, checkpoint);
         return;
     };
     let merged = merge(&checkpoint.project, &applied.project, &app.session.project);
+    if merged == *app.session.project {
+        return;
+    }
+    if merged == *checkpoint.project {
+        restore(app, checkpoint);
+        return;
+    }
     // One step for what was done meanwhile, from the project before the dialog: Undo takes it back.
     let label = app.session.history.undo.get(applied.undo_len).map(|(label, _)| label.clone()).unwrap_or_else(|| "Edit".to_string());
     let mut history = checkpoint.history;
@@ -101,30 +117,74 @@ fn item(before: Option<&Item>, after: Option<&Item>, now: Option<&Item>) -> Opti
     })
 }
 
-fn bare(c: &Comp) -> Comp {
-    let mut b = c.clone();
-    b.layers.clear();
-    b
-}
-
-fn layer_of(c: &Comp, id: LayerId) -> Option<&Layer> {
-    c.layers.iter().find(|l| l.id == id)
-}
-
 fn comp(before: &Comp, after: &Comp, now: &Comp) -> Comp {
-    // The comp's own settings, apart from its layers.
-    let mut merged = pick(Some(&bare(before)), Some(&bare(after)), Some(&bare(now)), || Some(bare(now))).unwrap_or_else(|| bare(now));
-    let merge_layer = |id: LayerId| pick(layer_of(before, id), layer_of(after, id), layer_of(now, id), || layer_of(now, id).cloned());
-    // Layers as they stand now, in their order, then the ones the preview removed put back.
-    let mut layers: Vec<Layer> = now.layers.iter().filter_map(|l| merge_layer(l.id)).collect();
-    for (at, l) in before.layers.iter().enumerate() {
-        if layer_of(now, l.id).is_none()
-            && let Some(back) = merge_layer(l.id)
+    let mut merged = own(before, after, now, |c| Comp { layers: Default::default(), ..c.clone() });
+    merged.layers = ordered(&layers(before), &layers(after), &layers(now), |l| l.id, layer).into();
+    merged
+}
+
+fn layer(before: Option<&Layer>, after: Option<&Layer>, now: Option<&Layer>) -> Option<Layer> {
+    pick(before, after, now, || match (before, after, now) {
+        (Some(b), Some(a), Some(n)) => {
+            let mut merged = own(b, a, n, |l| Layer { props: PropGroup { children: vec![], ..l.props.clone() }, ..l.clone() });
+            merged.props.children = children(&b.props, &a.props, &n.props);
+            Some(merged)
+        }
+        _ => now.cloned(),
+    })
+}
+
+fn node(before: Option<&Node>, after: Option<&Node>, now: Option<&Node>) -> Option<Node> {
+    pick(before, after, now, || match (before, after, now) {
+        (Some(Node::Group(b)), Some(Node::Group(a)), Some(Node::Group(n))) => {
+            let mut merged = own(b, a, n, |g| PropGroup { children: vec![], ..g.clone() });
+            merged.children = children(b, a, n);
+            Some(Node::Group(merged))
+        }
+        _ => now.cloned(),
+    })
+}
+
+/// The three-way choice for what a thing holds besides its parts (a comp without its layers, a
+/// layer or group without its properties), keeping the other edit when both changed it.
+fn own<T: PartialEq>(before: &T, after: &T, now: &T, bare: impl Fn(&T) -> T) -> T {
+    let (before, after, now) = (bare(before), bare(after), bare(now));
+    if after != before && now == after { before } else { now }
+}
+
+fn children(before: &PropGroup, after: &PropGroup, now: &PropGroup) -> Vec<Node> {
+    ordered(&nodes(before), &nodes(after), &nodes(now), Node::uid, node)
+}
+
+fn layers(c: &Comp) -> Vec<&Layer> {
+    c.layers.iter().collect()
+}
+
+fn nodes(g: &PropGroup) -> Vec<&Node> {
+    g.children.iter().collect()
+}
+
+/// A list of things with ids (layers, properties), merged one id at a time: in the order they
+/// have now, then the ones the preview removed put back where they were.
+fn ordered<T: Clone, K: PartialEq + Copy>(
+    before: &[&T],
+    after: &[&T],
+    now: &[&T],
+    id: impl Fn(&T) -> K,
+    merge_one: impl Fn(Option<&T>, Option<&T>, Option<&T>) -> Option<T>,
+) -> Vec<T> {
+    fn find<'a, T, K: PartialEq>(list: &[&'a T], k: K, id: &impl Fn(&T) -> K) -> Option<&'a T> {
+        list.iter().copied().find(|x| id(x) == k)
+    }
+    let one = |k: K| merge_one(find(before, k, &id), find(after, k, &id), find(now, k, &id));
+    let mut merged: Vec<T> = now.iter().filter_map(|x| one(id(x))).collect();
+    for (at, x) in before.iter().enumerate() {
+        if find(now, id(x), &id).is_none()
+            && let Some(back) = one(id(x))
         {
-            layers.insert(at.min(layers.len()), back);
+            merged.insert(at.min(merged.len()), back);
         }
     }
-    merged.layers = layers.into();
     merged
 }
 
@@ -134,6 +194,7 @@ mod tests {
     use crate::Dialog;
     use crate::panels::live_preview;
     use effectcraft_engine::Session;
+    use effectcraft_engine::project::LayerId;
     use serde_json::json;
 
     fn app_with_light() -> (EffectcraftApp, u64) {
@@ -200,5 +261,67 @@ mod tests {
         app.session.execute("layer.rename", json!({"layer": light, "name": "Renamed elsewhere"})).unwrap();
         live_preview::cancel(&mut app);
         assert_eq!(name_of(&app, light), "Renamed elsewhere");
+    }
+
+    fn position_of(app: &EffectcraftApp, layer: u64) -> effectcraft_engine::keyframe::Value {
+        let l = app.session.active_comp().unwrap().layer(LayerId(layer)).unwrap();
+        l.transform().unwrap().get("position").unwrap().value.clone()
+    }
+
+    /// The preview and another edit both changed the light, each a different part of it: Cancel
+    /// takes back the preview's part and keeps the other.
+    #[test]
+    fn a_layer_both_edits_changed_keeps_the_other_edit_and_loses_the_preview() {
+        let (mut app, light) = app_with_light();
+        let original = name_of(&app, light);
+        app.dialog = Some(Dialog::LightSettings);
+        live_preview::begin(&mut app, Dialog::LightSettings);
+        live_preview::sync(&mut app, "layer.rename", json!({"layer": light, "name": original}));
+        live_preview::sync(&mut app, "layer.rename", json!({"layer": light, "name": "Previewed"}));
+        app.session.execute("layer.setTransform", json!({"layers": [light], "prop": "position", "value": [12, 34, 56]})).unwrap();
+        let moved = position_of(&app, light);
+        live_preview::cancel(&mut app);
+        assert_eq!(name_of(&app, light), original, "the preview's rename is taken back");
+        assert_eq!(position_of(&app, light), moved, "the other edit stays");
+    }
+
+    /// An Undo took the preview out already: Cancel changes nothing, and Redo still has it.
+    #[test]
+    fn cancelling_a_preview_that_was_undone_changes_nothing() {
+        let (mut app, light) = app_with_light();
+        let original = name_of(&app, light);
+        app.dialog = Some(Dialog::LightSettings);
+        live_preview::begin(&mut app, Dialog::LightSettings);
+        live_preview::sync(&mut app, "layer.rename", json!({"layer": light, "name": original}));
+        live_preview::sync(&mut app, "layer.rename", json!({"layer": light, "name": "Previewed"}));
+        assert!(app.session.undo());
+        let (undo, redo) = (app.session.history.undo.len(), app.session.history.redo.len());
+        live_preview::cancel(&mut app);
+        assert_eq!(name_of(&app, light), original);
+        assert_eq!((app.session.history.undo.len(), app.session.history.redo.len()), (undo, redo));
+    }
+
+    /// The preview is applied again on top of an edit made under it, so a later Cancel restores
+    /// exactly the project before the preview, other edit included.
+    #[test]
+    fn a_sync_after_another_edit_puts_the_preview_back_on_top() {
+        let (mut app, light) = app_with_light();
+        let original = name_of(&app, light);
+        app.dialog = Some(Dialog::LightSettings);
+        live_preview::begin(&mut app, Dialog::LightSettings);
+        let rename = json!({"layer": light, "name": "Previewed"});
+        live_preview::sync(&mut app, "layer.rename", json!({"layer": light, "name": original}));
+        live_preview::sync(&mut app, "layer.rename", rename.clone());
+        let steps = app.session.history.undo.len();
+        app.session.execute("layer.setTransform", json!({"layers": [light], "prop": "position", "value": [12, 34, 56]})).unwrap();
+        let moved = position_of(&app, light);
+        live_preview::sync(&mut app, "layer.rename", rename);
+        assert_eq!((name_of(&app, light), position_of(&app, light)), ("Previewed".to_string(), moved.clone()));
+        assert_eq!(app.session.history.undo.len(), steps + 1);
+        assert!(app.session.undo());
+        assert_eq!((name_of(&app, light), position_of(&app, light)), (original.clone(), moved.clone()), "the preview is the newest step");
+        assert!(app.session.redo());
+        live_preview::cancel(&mut app);
+        assert_eq!((name_of(&app, light), position_of(&app, light)), (original, moved));
     }
 }
