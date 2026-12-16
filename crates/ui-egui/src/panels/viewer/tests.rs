@@ -374,6 +374,7 @@ fn the_pen_picks_the_nearest_point_and_the_topmost_on_a_tie() {
             feather: Vec::new(),
         },
         is_mask: true,
+        locked: false,
         feather: Vec::new(),
     };
     let point =

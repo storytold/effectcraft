@@ -1186,10 +1186,8 @@ fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
     let mods = ui.input(|i| i.modifiers);
     let space_pan = super::space_hand(&ctx);
     if ui.input(|i| i.pointer.primary_pressed()) {
-        ui.data_mut(|d| {
-            d.remove::<pen::PenAction>(pen::action_id());
-            d.remove::<(Pos2, egui::Modifiers)>(pen::press_id());
-        });
+        ui.data_mut(|d| d.remove::<pen::PenAction>(pen::action_id()));
+        pen::disarm(&ctx);
     }
     if app.ui.tool == Tool::Pen
         && !space_pan
@@ -1198,11 +1196,9 @@ fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
         && let Some(pos) = ui.input(|i| i.pointer.press_origin())
     {
         let action = pen_action_at(v, ectx, pos, mods);
-        ui.data_mut(|d| {
-            d.insert_temp(pen::action_id(), action);
-            d.insert_temp(pen::press_id(), (pos, mods));
-        });
+        ui.data_mut(|d| d.insert_temp(pen::action_id(), action));
         pen_press(app, ui, ectx, &map, action, pos, mods);
+        pen::arm(&ctx, &app.session);
     }
     // A pen click (press + release without a drag) ends its tangent gesture on release.
     if ui.input(|i| i.pointer.primary_released())
@@ -1302,6 +1298,16 @@ fn pull_tangents(h: &VertexHit, press: Pos2) -> Option<Gesture> {
     Some(Gesture::Pen { layer: h.layer, mask: h.mask, index: h.index, vertex: h.vertex, inv, press })
 }
 
+fn pen_vertex_drag(app: &mut EffectcraftApp, map: &ViewerMap, h: &VertexHit, press: Pos2, mods: egui::Modifiers) -> Option<Gesture> {
+    let g = begin_vertex_drag(app, map, h, press, mods)?;
+    let comp = app.session.active_comp()?;
+    if app.session.state.selected_vertices.iter().any(|v| ov::on_locked_mask(comp, v)) {
+        app.ui.status = crate::i18n::tr(pen::LOCKED_POINTS).to_string();
+        return None;
+    }
+    Some(g)
+}
+
 fn tangent_drag(h: &VertexHit) -> Option<Gesture> {
     let inv = h.l2c.inverse()?;
     Some(Gesture::Tangent { layer: h.layer, mask: h.mask, index: h.index, out: h.tangent == Some(true), vertex: h.vertex, inv })
@@ -1367,8 +1373,12 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
             Tool::Selection | Tool::PenConvert if (mods.alt || tool == Tool::PenConvert) && vertex_at(press, false).is_some() => {
                 vertex_at(press, false).and_then(|h| pull_tangents(&h, press))
             }
+            Tool::Pen if pen::interrupted(ui.ctx(), &app.session) => {
+                app.ui.status = crate::i18n::tr(pen::INTERRUPTED).to_string();
+                None
+            }
             Tool::Pen => match ui.data(|d| d.get_temp::<pen::PenAction>(pen::action_id())) {
-                Some(pen::PenAction::SelectMoveVertex { hit, .. }) => begin_vertex_drag(app, &map, &hit, press, mods),
+                Some(pen::PenAction::SelectMoveVertex { hit, .. }) => pen_vertex_drag(app, &map, &hit, press, mods),
                 Some(pen::PenAction::ConvertVertex(hit)) => pull_tangents(&hit, press),
                 Some(pen::PenAction::DragTangent { hit, .. }) => tangent_drag(&hit),
                 Some(pen::PenAction::MotionKey { .. } | pen::PenAction::DragMotionTangent) => {
@@ -1577,6 +1587,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
         };
         if let Some(g) = g {
             ui.data_mut(|d| d.insert_temp(gid, g));
+            pen::rearm(ui.ctx(), &app.session);
         }
     }
     v.ft = ft;
@@ -1690,6 +1701,12 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
     let painter = v.painter.clone();
     let gesture: Option<Gesture> = ui.data(|d| d.get_temp(gid));
     if drop_stale_move(app, ui, gid, gesture.as_ref()) {
+        return;
+    }
+    if gesture.is_some() && pen::interrupted(&ctx, &app.session) {
+        ui.data_mut(|d| d.remove::<Gesture>(gid));
+        pen::disarm(&ctx);
+        app.ui.status = crate::i18n::tr(pen::INTERRUPTED).to_string();
         return;
     }
     if let (Some(g), Some(pos)) = (gesture.clone(), resp.interact_pointer_pos()) {
@@ -1906,6 +1923,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 painter.rect_stroke(r, 0.0, Stroke::new(1.0, t.accent), StrokeKind::Middle);
             }
         }
+        pen::rearm(&ctx, &app.session);
     }
     v.gesture = gesture;
 }
@@ -2035,7 +2053,6 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
     let mods = v.mods;
     let text_owns = v.text_owns;
     let ctx = v.ctx.clone();
-    let pen_now = ctx.data(|d| d.get_temp::<(Pos2, egui::Modifiers)>(pen::press_id())).map(|(press, m)| pen_action_at(v, ectx, press, m));
     let ft = std::mem::take(&mut v.ft);
     let handle_hits = std::mem::take(&mut v.handle_hits);
     let vertex_hits = std::mem::take(&mut v.vertex_hits);
@@ -2080,14 +2097,14 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
                 let pressed = ctx.data_mut(|d| {
                     let action = d.get_temp::<pen::PenAction>(pen::action_id());
                     d.remove::<pen::PenAction>(pen::action_id());
-                    d.remove::<(Pos2, egui::Modifiers)>(pen::press_id());
                     action
                 });
-                if let Some(action) = pressed
-                    && pen_now.is_some_and(|now| action.still_applies(&now))
-                {
+                if pen::interrupted(&ctx, &app.session) {
+                    app.ui.status = crate::i18n::tr(pen::INTERRUPTED).to_string();
+                } else if let Some(action) = pressed {
                     pen_click(app, &ctx, &key_hits, action);
                 }
+                pen::disarm(&ctx);
             }
             Tool::MaskFeather => {}
             // On a motion path (After Effects): Add Vertex adds a keyframe where it is clicked,

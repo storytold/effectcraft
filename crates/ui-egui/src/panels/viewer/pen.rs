@@ -1,11 +1,15 @@
 use super::gesture::{pen_id, vertex_grab_radius};
 use super::{EvalCtx, LayerId, Pos2, VertexHit, ViewerMap, gv2, ov};
 use crate::icons::Icon;
+use effectcraft_engine::{KeyRef, Session, VertexRef};
 
 const CLOSE_REACH: f32 = 8.0;
 const RESUME_REACH: f32 = 8.0;
 const MOTION_KEY_REACH: f32 = 6.0;
 const SEGMENT_REACH: f32 = 5.0;
+
+pub(super) const INTERRUPTED: &str = "The project or selection changed during the Pen edit, so the Pen stopped.";
+pub(super) const LOCKED_POINTS: &str = "Some selected points are on a locked mask. Unlock it to move them with the Pen.";
 
 #[derive(Clone, Copy)]
 pub(super) enum PenHit {
@@ -83,15 +87,6 @@ pub(super) fn action(hit: PenHit, drawing: bool, m: PenMod) -> PenAction {
 }
 
 impl PenAction {
-    pub(super) fn still_applies(&self, now: &PenAction) -> bool {
-        match (self, now) {
-            (PenAction::ConvertVertex(a), PenAction::ConvertVertex(b)) | (PenAction::DeleteVertex(a), PenAction::DeleteVertex(b)) => same_point(a, b),
-            (PenAction::ConvertMotionKey(a), PenAction::ConvertMotionKey(b)) | (PenAction::DeleteMotionKey(a), PenAction::DeleteMotionKey(b)) => same_key(a, b),
-            (PenAction::ConvertVertex(_) | PenAction::DeleteVertex(_) | PenAction::ConvertMotionKey(_) | PenAction::DeleteMotionKey(_), _) => false,
-            _ => true,
-        }
-    }
-
     pub(super) fn cursor(&self) -> PenCursor {
         match self {
             PenAction::NewPath | PenAction::Append | PenAction::Close => PenCursor::Glyph(Icon::Pen),
@@ -110,13 +105,45 @@ pub(super) fn action_id() -> egui::Id {
     egui::Id::unique("viewer-pen-action")
 }
 
-pub(super) fn press_id() -> egui::Id {
-    egui::Id::unique("viewer-pen-press")
+#[derive(Clone, PartialEq)]
+pub(super) struct PenGuard {
+    revision: u64,
+    layers: Vec<LayerId>,
+    vertices: Vec<VertexRef>,
+    keys: Vec<KeyRef>,
+}
+
+impl PenGuard {
+    fn of(s: &Session) -> Self {
+        Self { revision: s.revision, layers: s.state.selected_layers.clone(), vertices: s.state.selected_vertices.clone(), keys: s.state.selected_keys.clone() }
+    }
+}
+
+pub(super) fn guard_id() -> egui::Id {
+    egui::Id::unique("viewer-pen-guard")
+}
+
+pub(super) fn arm(ctx: &egui::Context, s: &Session) {
+    ctx.data_mut(|d| d.insert_temp(guard_id(), PenGuard::of(s)));
+}
+
+pub(super) fn rearm(ctx: &egui::Context, s: &Session) {
+    if ctx.data(|d| d.get_temp::<PenGuard>(guard_id())).is_some() {
+        arm(ctx, s);
+    }
+}
+
+pub(super) fn interrupted(ctx: &egui::Context, s: &Session) -> bool {
+    ctx.data(|d| d.get_temp::<PenGuard>(guard_id())).is_some_and(|g| g != PenGuard::of(s))
+}
+
+pub(super) fn disarm(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<PenGuard>(guard_id()));
 }
 
 pub(super) fn current_path(ctx: &egui::Context, ectx: &EvalCtx) -> Option<ov::PathInfo> {
     let (layer, uid) = ctx.data(|d| d.get_temp::<(LayerId, u64)>(pen_id()))?;
-    ov::path_of(ectx, layer, uid).filter(|p| p.m.inverse().is_some())
+    ov::path_of(ectx, layer, uid).filter(|p| !p.locked && p.m.inverse().is_some())
 }
 
 pub(super) struct PenScene<'a> {
@@ -139,7 +166,7 @@ impl PenScene<'_> {
             return PenHit::CloseCurrent(first);
         }
         let reach = vertex_grab_radius(pos, self.handles.iter().map(|h| h.2));
-        let vertex_at = |tangent: bool| self.vertex_hits.iter().rev().filter(|h| h.tangent.is_some() == tangent).find(|h| h.pos.distance(pos) < reach).copied();
+        let vertex_at = |tangent: bool| self.editable_hits().filter(|h| h.tangent.is_some() == tangent).find(|h| h.pos.distance(pos) < reach).copied();
         if let Some(hit) = vertex_at(true) {
             return PenHit::Tangent(hit);
         }
@@ -155,7 +182,7 @@ impl PenScene<'_> {
         if let Some(f) = ov::motion_frame_at(self.motion_frames, self.key_hits, pos) {
             return PenHit::MotionFrame(f);
         }
-        match ov::segment_at(self.paths, &self.map, pos, SEGMENT_REACH) {
+        match ov::segment_at(self.paths.iter().filter(|p| !p.locked), &self.map, pos, SEGMENT_REACH) {
             Some((layer, mask, segment, t)) => PenHit::Segment { layer, mask, segment, t },
             None => PenHit::Empty,
         }
@@ -168,10 +195,12 @@ impl PenScene<'_> {
         (self.map.to_screen([q.x, q.y]).distance(pos) < CLOSE_REACH).then(|| self.point(p.layer, p.uid, 0))
     }
 
+    fn editable_hits(&self) -> impl Iterator<Item = &VertexHit> {
+        self.vertex_hits.iter().rev().filter(|h| !self.paths.iter().any(|p| p.locked && p.layer == h.layer && p.uid == h.mask))
+    }
+
     fn point_at(&self, pos: Pos2, reach: f32) -> Option<(VertexHit, bool)> {
-        self.vertex_hits
-            .iter()
-            .rev()
+        self.editable_hits()
             .filter(|h| h.tangent.is_none())
             .filter_map(|h| {
                 let open_end = ov::is_open_end(self.paths, h.layer, h.mask, h.index);
@@ -185,12 +214,4 @@ impl PenScene<'_> {
     fn point(&self, layer: LayerId, mask: u64, index: usize) -> Option<VertexHit> {
         self.vertex_hits.iter().find(|h| h.tangent.is_none() && h.layer == layer && h.mask == mask && h.index == index).copied()
     }
-}
-
-fn same_point(a: &VertexHit, b: &VertexHit) -> bool {
-    (a.layer, a.mask, a.index) == (b.layer, b.mask, b.index)
-}
-
-fn same_key(a: &ov::KeyHit, b: &ov::KeyHit) -> bool {
-    (a.layer, a.prop, a.time) == (b.layer, b.prop, b.time)
 }

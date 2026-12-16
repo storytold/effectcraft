@@ -65,6 +65,7 @@ pub(crate) struct PathInfo {
     pub m: Mat3,
     pub sp: ShapePath,
     pub is_mask: bool,
+    pub locked: bool,
     /// Mask feather points' radius handles on screen (feather point index, handle position).
     pub feather: Vec<(usize, Pos2)>,
 }
@@ -92,7 +93,7 @@ pub(crate) fn segment(sp: &ShapePath, i: usize) -> Option<[[f64; 2]; 4]> {
 }
 
 /// The path segment under a screen point: (layer, path uid, segment, t).
-pub(crate) fn segment_at(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f32) -> Option<(LayerId, u64, usize, f64)> {
+pub(crate) fn segment_at<'a>(paths: impl IntoIterator<Item = &'a PathInfo>, map: &ViewerMap, pos: Pos2, tol: f32) -> Option<(LayerId, u64, usize, f64)> {
     let mut best: Option<(f32, (LayerId, u64, usize, f64))> = None;
     for p in paths {
         for i in 0..p.sp.vertices.len() {
@@ -123,8 +124,17 @@ pub(crate) fn path_of(ectx: &EvalCtx, layer: LayerId, uid: u64) -> Option<PathIn
     let sp = g.get("path").map(|pr| ectx.value(l, pr)).and_then(|v| v.as_path().cloned())?;
     let (m, _) = super::viewer::l2c(ectx, l);
     let is_mask = matches!(g.kind, GroupKind::Mask { .. });
+    let locked = is_locked_mask(g);
     let m = if is_mask { m } else { m * effectcraft_engine::render::shapes::item_matrix(ectx, l, uid).unwrap_or(Mat3::IDENTITY) };
-    Some(PathInfo { layer, uid, m, sp, is_mask, feather: Vec::new() })
+    Some(PathInfo { layer, uid, m, sp, is_mask, locked, feather: Vec::new() })
+}
+
+pub(crate) fn is_locked_mask(g: &effectcraft_engine::project::PropGroup) -> bool {
+    matches!(g.kind, GroupKind::Mask { locked: true, .. })
+}
+
+pub(crate) fn on_locked_mask(comp: &Comp, v: &VertexRef) -> bool {
+    comp.layer(v.layer).and_then(|l| l.props.find_group(v.mask)).is_some_and(is_locked_mask)
 }
 
 /// The path on screen: `sp` through `m` and the viewer map, flattened, with the closing point
@@ -198,7 +208,7 @@ pub(crate) fn draw_paths(
     paths: &mut Vec<PathInfo>,
 ) {
     let (m, _) = super::viewer::l2c(ectx, l);
-    let mut list: Vec<(u64, String, ShapePath, Mat3, Color32, bool)> = vec![];
+    let mut list: Vec<(u64, String, ShapePath, Mat3, Color32, bool, bool)> = vec![];
     if let Some(masks) = l.masks() {
         for g in masks.groups() {
             let GroupKind::Mask { color, locked, .. } = g.kind else { continue };
@@ -206,15 +216,15 @@ pub(crate) fn draw_paths(
                 continue;
             }
             let Some(sp) = g.get("path").map(|pr| ectx.value(l, pr)).and_then(|v| v.as_path().cloned()) else { continue };
-            list.push((g.uid, g.name.clone(), sp, m, Color32::from_rgb(color[0], color[1], color[2]), true));
+            list.push((g.uid, g.name.clone(), sp, m, Color32::from_rgb(color[0], color[1], color[2]), true, locked));
         }
     }
     for (uid, sp) in effectcraft_engine::viewer::shape_paths(ectx, l) {
         let im = effectcraft_engine::render::shapes::item_matrix(ectx, l, uid).unwrap_or(Mat3::IDENTITY);
         let name = l.props.find_group(uid).map(|g| g.name.clone()).unwrap_or_default();
-        list.push((uid, name, sp, m * im, label_col, false));
+        list.push((uid, name, sp, m * im, label_col, false, false));
     }
-    for (uid, name, sp, pm, mc, is_mask) in list {
+    for (uid, name, sp, pm, mc, is_mask, locked) in list {
         painter.add(egui::Shape::line(flatten(&sp, &pm, map), Stroke::new(1.0, mc)));
         let scr = |p: [f64; 2]| {
             let c = pm.apply(gv2(p[0], p[1]));
@@ -247,7 +257,7 @@ pub(crate) fn draw_paths(
         for (i, h) in &feather {
             app.auto.add(&format!("viewer.mask.{uid}.feather.{i}"), Rect::from_center_size(*h, vec2(8.0, 8.0)), &name);
         }
-        paths.push(PathInfo { layer: l.id, uid, m: pm, sp, is_mask, feather });
+        paths.push(PathInfo { layer: l.id, uid, m: pm, sp, is_mask, locked, feather });
     }
 }
 
@@ -1091,7 +1101,7 @@ mod tests {
     fn info(vertices: Vec<[f64; 2]>, closed: bool) -> PathInfo {
         let n = vertices.len();
         let sp = ShapePath { vertices, in_tangents: vec![[0.0; 2]; n], out_tangents: vec![[0.0; 2]; n], closed, feather: Vec::new() };
-        PathInfo { layer: LayerId(3), uid: 7, m: Mat3::IDENTITY, sp, is_mask: true, feather: Vec::new() }
+        PathInfo { layer: LayerId(3), uid: 7, m: Mat3::IDENTITY, sp, is_mask: true, locked: false, feather: Vec::new() }
     }
 
     fn circle() -> ShapePath {
