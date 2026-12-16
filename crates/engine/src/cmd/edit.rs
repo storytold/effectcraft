@@ -224,12 +224,7 @@ fn delete_selection(s: &mut Session, p: &Value) -> Result<Option<Value>> {
     if !s.state.selected_keys.is_empty() && no_layers {
         return Ok(Some(s.execute("keys.delete", json!({}))?));
     }
-    // (Points selected with their mask, which selecting a mask does: the mask goes, below.)
-    let comp = s.active_comp();
-    let loose = s.state.selected_vertices.iter().any(|v| {
-        !s.state.selected_props.contains(&(v.layer, v.mask)) && comp.and_then(|c| c.layer(v.layer)).is_some_and(|l| l.props.find_group(v.mask).is_some())
-    });
-    if loose && no_layers {
+    if no_layers && loose_vertices_selected(s) {
         return Ok(Some(s.execute("mask.deleteVertices", json!({}))?));
     }
     // Puppet pins selected → delete the pins (not their layer).
@@ -240,6 +235,15 @@ fn delete_selection(s: &mut Session, p: &Value) -> Result<Option<Value>> {
         return Ok(Some(n));
     }
     Ok(None)
+}
+
+/// Mask vertices are selected without their mask. (Selecting a mask selects its points too: then
+/// the mask goes, not the points.)
+fn loose_vertices_selected(s: &Session) -> bool {
+    let comp = s.active_comp();
+    s.state.selected_vertices.iter().any(|v| {
+        !s.state.selected_props.contains(&(v.layer, v.mask)) && comp.and_then(|c| c.layer(v.layer)).is_some_and(|l| l.props.find_group(v.mask).is_some())
+    })
 }
 
 /// Removes layers `ids` from comp `cid` in one undoable step, and clears what referred to them.
@@ -601,9 +605,10 @@ fn cut(s: &mut Session, p: &Value) -> Result<Value> {
         s.execute("keys.copy", json!({}))?;
         return s.execute("keys.delete", json!({}));
     }
+    let cuts_layers = p.get("layers").is_some() || (super::prop_groups::selected_rows(s).is_empty() && !loose_vertices_selected(s));
     match capture(s, p)?.0 {
         Copied::Rows(kind, rows) => super::prop_groups::cut_rows(s, kind, &rows),
-        Copied::Layers(cid, ids) if p.get("layers").is_some() || super::prop_groups::selected_rows(s).is_empty() => delete_layers(s, cid, ids, "edit.cut"),
+        Copied::Layers(cid, ids) if cuts_layers => delete_layers(s, cid, ids, "edit.cut"),
         Copied::Text | Copied::Properties | Copied::Keys | Copied::Layers(..) => {
             Err(super::bad("edit.cut", "copied; only layers, effects, masks and shape items can be cut"))
         }

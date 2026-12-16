@@ -293,6 +293,27 @@ fn cut_with_only_property_rows_that_copy_as_the_layer_keeps_the_layer() {
 }
 
 #[test]
+fn cut_with_only_points_selected_keeps_the_layer_unless_it_is_named() {
+    let Rows { mut s, solid, .. } = every_row_kind();
+    let (mask, pin) = (child_uids(&s, solid, "masks")[0], s.execute("puppet.info", json!({"layer": solid})).unwrap()["meshes"][0]["pins"][0]["pin"].clone());
+    for (points, select, params) in [
+        ("mask vertices", "mask.selectVertices", json!({"vertices": [{"layer": solid, "mask": mask, "index": 2}]})),
+        ("puppet pins", "puppet.selectPins", json!({"layer": solid, "pins": [pin]})),
+    ] {
+        s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+        s.execute(select, params).unwrap();
+        assert!(s.state.selected_layers.contains(&LayerId(solid)), "{points}: their layer is selected too");
+        let (before, layers) = (serde_json::to_string(&*s.project).unwrap(), layer_ids(&s));
+        let cut = s.execute("edit.cut", json!({}));
+        assert_eq!(layer_ids(&s), layers, "{points}: the layer stays");
+        assert!(cut.is_err(), "{points}: they can't be cut");
+        assert_eq!(serde_json::to_string(&*s.project).unwrap(), before, "{points}: nothing changes");
+    }
+    s.execute("edit.cut", json!({"layers": [solid]})).unwrap();
+    assert!(!layer_ids(&s).contains(&LayerId(solid)), "a layer the caller names is cut");
+}
+
+#[test]
 fn cut_of_an_effect_on_a_locked_layer_changes_nothing() {
     let Rows { mut s, solid, .. } = every_row_kind();
     lock(&mut s, solid);
