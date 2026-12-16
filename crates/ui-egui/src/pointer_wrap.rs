@@ -83,7 +83,8 @@ pub(crate) fn track_viewer(_response: &Response, _button: PointerButton) {}
 /// pointer back to the real one.
 /// Returns whether a numeric gesture ended, so the app can close its Undo group. `injected`:
 /// this frame carries pointer events from the control channel (an agent's `ui.drag`), whose
-/// gesture must never move the user's real cursor.
+/// gesture must never move the user's real cursor. It queues its own button-up, so an unfocused
+/// window does not release it either.
 pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -> bool {
     let lost_focus = !raw.focused || raw.events.iter().any(|e| matches!(e, Event::WindowFocused(false)));
     let (primary_down, middle_down, last_pos, modifiers) =
@@ -94,6 +95,7 @@ pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -
         let (button, was_active, closes_undo) = (state.button(), state.numeric.is_some(), state.closes_undo);
         let down = if state.middle { middle_down } else { primary_down };
         if lost_focus
+            && !injected
             && down
             && was_active
             && let Some(pos) = last_pos
@@ -240,7 +242,9 @@ fn finish_frame(ctx: &Context, bounds: Rect, warp: impl FnOnce(Pos2) -> Option<P
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn finish_native(ctx: &Context, frame: &eframe::Frame) {
     let pass = ctx.cumulative_pass_nr();
-    if !ctx.data(|d| d.get_temp::<State>(state_id()).is_some_and(|s| s.numeric.is_some_and(|(_, p)| p == pass))) {
+    // An unfocused window keeps no tracked drag, as in `finish_frame`. Dropped before the returns
+    // below: on Wayland the window's position is unknown, so `finish_frame` is never reached.
+    if !ctx.input(|i| i.focused) || !ctx.data(|d| d.get_temp::<State>(state_id()).is_some_and(|s| s.numeric.is_some_and(|(_, p)| p == pass))) {
         ctx.data_mut(|d| d.remove::<State>(state_id()));
         return;
     }

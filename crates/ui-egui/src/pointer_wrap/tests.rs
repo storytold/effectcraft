@@ -500,6 +500,41 @@ fn viewer_moves_scales_rotations_anchor_drags_and_pans_carry_on_across_the_scree
     }
 }
 
+/// An agent's drag in a window without keyboard focus, on Wayland: the window's position is
+/// unknown there, so `finish_frame` never runs and only `finish_native` can drop the tracked drag.
+#[test]
+fn an_injected_viewer_drag_in_an_unfocused_window_travels_the_whole_distance() {
+    use eframe::App;
+    // The window never has focus, or loses it once the drag is under way.
+    for focused_frames in [0, 6] {
+        let (session, solid) = viewer_session();
+        let mut rig = AppRig::new(session);
+        let (from, to) = (rig.at([300.0, 150.0]), rig.at([450.0, 150.0]));
+        let start = prop(&rig, solid, "transform/position");
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        rig.app.synthetic.extend([Event::PointerMoved(from), button(from, true)]);
+        rig.app.synthetic.extend((1..=12u8).map(|i| Event::PointerMoved(from.lerp(to, f32::from(i) / 12.0))));
+        rig.app.synthetic.push(button(to, false));
+        // One queued pointer event is applied per frame.
+        for n in 0..rig.app.synthetic.len() + 2 {
+            rig.time += 1.0 / 60.0;
+            let focused = n < focused_frames;
+            let mut raw = RawInput { screen_rect: Some(rig.bounds), time: Some(rig.time), focused, ..Default::default() };
+            rig.app.raw_input_hook(&rig.ctx, &mut raw);
+            let mut out = rig.ctx.run_ui(raw, |ui| {
+                rig.app.logic(ui.ctx(), &mut rig.frame);
+                rig.app.ui(ui, &mut rig.frame);
+            });
+            out.textures_delta.clear();
+            if !focused {
+                assert!(rig.ctx.data(|d| d.get_temp::<State>(state_id())).is_none_or(|s| s.numeric.is_none()), "no drag stays tracked");
+            }
+        }
+        let travelled = prop(&rig, solid, "transform/position") - start;
+        assert!((travelled - 150.0).abs() < 1.0, "focused for {focused_frames} frames: the layer travelled {travelled} of 150");
+    }
+}
+
 #[test]
 fn camera_tool_orbit_carries_on_across_the_screen_edge() {
     use crate::state::Tool;
