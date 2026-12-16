@@ -610,7 +610,7 @@ fn edit_masks_inner(
             "{label}: no masks to change (the layer has none, or `mask` matched none): add one with layer.addMask {{layer, shape?: rect|ellipse, rect?: [x,y,w,h]}}"
         )));
     }
-    let t = s.time();
+    let t = s.time_of(cid);
     let sizes: Vec<(LayerId, (f64, f64))> = targets
         .iter()
         .filter_map(|(lid, _)| s.project.comp(cid)?.layer(*lid).map(|l| (*lid, effectcraft_render::source_size(&s.project, l))))
@@ -741,9 +741,28 @@ fn reshaped(c: &str, old: &ShapePath, b: [f64; 4], shape: MaskShape) -> Result<S
     Ok(new)
 }
 
-fn mask_shape_plan(s: &Session, p: &Value) -> Result<(MaskShape, [f64; 4])> {
+struct MaskShapePlan {
+    comp: ItemId,
+    paths: Vec<(LayerId, Uid, Tick, ShapePath)>,
+}
+
+impl MaskShapePlan {
+    fn apply(self, project: &mut effectcraft_project::Project) -> Result<()> {
+        for (layer, uid, time, path) in self.paths {
+            let l = layer_mut(project, self.comp, layer)?;
+            let pr = l.props.find_mut(uid).ok_or_else(|| bad("layer.mask.shape", "the mask has no path"))?;
+            pr.set_value_at(time, KV::Path(path));
+        }
+        Ok(())
+    }
+}
+
+fn mask_shape_plan(s: &Session, p: &Value) -> Result<MaskShapePlan> {
     let c = "layer.mask.shape";
     let (cid, targets) = target_masks(s, p)?;
+    if targets.is_empty() {
+        return Err(bad(c, "no mask: give `layer` and `mask`, or select a layer with a mask"));
+    }
     refuse_locked_masks(s, cid, &targets, c)?;
     let b = mask_shape_box(c, p)?;
     let shape = match str_p(p, "shape") {
@@ -753,13 +772,16 @@ fn mask_shape_plan(s: &Session, p: &Value) -> Result<(MaskShape, [f64; 4])> {
         Some(other) => return Err(bad(c, format!("shape: rect|ellipse|keep, not `{other}`"))),
     };
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    for (lid, uid) in &targets {
-        let Some(l) = comp.layer(*lid) else { continue };
-        let Some(pr) = l.masks().and_then(|m| m.find_group(*uid)).and_then(|g| g.get("path")) else { continue };
-        let KV::Path(old) = pr.value_at(l.layer_time(s.time())) else { continue };
-        reshape_path(c, pr, &old, b, shape)?;
+    let time = s.time_of(cid);
+    let mut paths = Vec::with_capacity(targets.len());
+    for (lid, uid) in targets {
+        let layer = comp.layer(lid).ok_or_else(|| bad(c, "the mask layer is missing"))?;
+        let pr = layer.masks().and_then(|m| m.find_group(uid)).and_then(|g| g.get("path")).ok_or_else(|| bad(c, "the mask has no path"))?;
+        let lt = layer.layer_time(time);
+        let KV::Path(old) = pr.value_at(lt) else { return Err(bad(c, "the mask has no path")) };
+        paths.push((lid, pr.uid, lt, reshape_path(c, pr, &old, b, shape)?));
     }
-    Ok((shape, b))
+    Ok(MaskShapePlan { comp: cid, paths })
 }
 
 fn reshape_path(c: &str, pr: &effectcraft_project::Property, old: &ShapePath, b: [f64; 4], shape: MaskShape) -> Result<ShapePath> {
@@ -778,15 +800,18 @@ pub fn mask_shape_check(s: &Session, p: &Value) -> Result<()> {
     mask_shape_plan(s, p).map(|_| ())
 }
 
+pub fn mask_shape_preview(s: &Session, p: &Value) -> Result<std::sync::Arc<effectcraft_project::Project>> {
+    let plan = mask_shape_plan(s, p)?;
+    let mut project = s.project.clone();
+    plan.apply(std::sync::Arc::make_mut(&mut project))?;
+    Ok(project)
+}
+
 fn mask_shape(s: &mut Session, p: &Value) -> Result<Value> {
-    let (shape, b) = mask_shape_plan(s, p)?;
-    edit_masks(s, p, "Mask Shape", |g, _, lt| {
-        let Some(pr) = g.get_mut("path") else { return Ok(()) };
-        let KV::Path(old) = pr.value_at(lt) else { return Ok(()) };
-        let new = reshape_path("layer.mask.shape", pr, &old, b, shape)?;
-        pr.set_value_at(lt, KV::Path(new));
-        Ok(())
-    })
+    let plan = mask_shape_plan(s, p)?;
+    let n = plan.paths.len();
+    s.edit("Mask Shape", merge_p(p), |project, _| plan.apply(project))?;
+    Ok(json!({"masks": n}))
 }
 
 /// The first mask `layer.mask.shape` would change with `p` (the given one, else the first selected
@@ -797,7 +822,7 @@ pub fn mask_bounds(s: &Session, p: &Value) -> Result<(ItemId, LayerId, Uid, [f64
     let (cid, targets) = target_masks(s, p)?;
     let (lid, uid) = *targets.first().ok_or_else(|| bad(c, "no mask: give `layer` and `mask`, or select a layer with a mask"))?;
     let l = s.project.comp(cid).and_then(|comp| comp.layer(lid)).ok_or(EngineError::NoComp)?;
-    let path = l.masks().and_then(|m| m.find_group(uid)).and_then(|g| g.get("path")).map(|pr| pr.value_at(l.layer_time(s.time())));
+    let path = l.masks().and_then(|m| m.find_group(uid)).and_then(|g| g.get("path")).map(|pr| pr.value_at(l.layer_time(s.time_of(cid))));
     let b = path.as_ref().and_then(KV::as_path).and_then(path_box).ok_or_else(|| bad(c, "the mask has no path"))?;
     Ok((cid, lid, uid, b))
 }

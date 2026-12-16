@@ -493,6 +493,89 @@ fn mask_shape_with_a_mask_changes_only_that_mask() {
 }
 
 #[test]
+fn mask_set_keys_the_target_compositions_playhead() {
+    let mut s = comp_640x360();
+    let cid = s.active_comp_id().unwrap();
+    let a = solid(&mut s, "#ff0000");
+    let m = s.execute("layer.addMask", json!({"layer": a})).unwrap()["mask"].as_u64().unwrap();
+    let opacity = layer(&s, a).masks().unwrap().find_group(m).unwrap().get("opacity").unwrap().uid;
+    s.execute("prop.addKey", json!({"layer": a, "prop": opacity, "time": 0})).unwrap();
+    let target_time = Tick::from_seconds_f64(1.0);
+    s.set_time(target_time);
+    s.execute("comp.new", json!({"name": "Other", "duration": 5})).unwrap();
+    s.set_time(Tick::ZERO);
+    s.execute("layer.mask.set", json!({"comp": cid.0, "layer": a, "mask": m, "field": "opacity", "value": 40})).unwrap();
+    let target = s.project.comp(cid).unwrap().layer(effectcraft_project::LayerId(a)).unwrap();
+    let pr = target.props.find(opacity).unwrap();
+    assert_eq!(pr.value_at(Tick::ZERO).as_f64(), 100.0);
+    assert_eq!(pr.value_at(target_time).as_f64(), 40.0);
+}
+
+#[test]
+fn mask_shape_preview_renders_the_edit_without_changing_the_saved_project() {
+    let mut s = comp_640x360();
+    let cid = s.active_comp_id().unwrap();
+    let a = solid(&mut s, "#ff0000");
+    let mask = s.execute("layer.addMask", json!({"layer": a})).unwrap()["mask"].as_u64().unwrap();
+    let params = json!({"layer": a, "mask": mask, "shape": "keep", "bounds": [0, 0, 40, 40]});
+    let undo = s.history.undo.len();
+    let before = s.project.clone();
+    let draft = crate::commands::mask_shape_preview(&s, &params).unwrap();
+    let render = |p: &effectcraft_project::Project| effectcraft_render::Renderer::new(p, s.footage.as_ref(), Default::default()).comp_frame(cid, Tick::ZERO);
+    assert!(render(&draft).get(320, 180)[3] < 0.1);
+    assert!(render(&s.project).get(320, 180)[3] > 0.9);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.project));
+    assert_eq!(s.history.undo.len(), undo);
+    s.execute("layer.mask.shape", params).unwrap();
+    assert!(s.project.same_content(&draft));
+    assert_eq!(s.history.undo.len(), undo + 1);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(s.project.same_content(&before));
+}
+
+#[test]
+fn mask_shape_refuses_a_missing_mask_before_preview_or_commit() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    s.execute("layer.addMask", json!({})).unwrap();
+    let p = json!({"layer": a, "mask": "Removed mask", "bounds": [0, 0, 50, 50]});
+    let undo = s.history.undo.len();
+    let check = crate::commands::mask_shape_check(&s, &p).unwrap_err();
+    let apply = s.execute("layer.mask.shape", p).unwrap_err();
+    assert_eq!(check.to_string(), apply.to_string());
+    assert_eq!(s.history.undo.len(), undo);
+}
+
+#[test]
+fn mask_shape_uses_the_target_compositions_playhead_for_bounds_validation_and_edits() {
+    let mut s = comp_640x360();
+    let cid = s.active_comp_id().unwrap();
+    let a = solid(&mut s, "#ff0000");
+    let m = s.execute("mask.new", json!({"layer": a, "vertices": [[0, 5], [20, 5], [40, 5], [60, 5]], "closed": true})).unwrap()["mask"].as_u64().unwrap();
+    let path = layer(&s, a).masks().unwrap().find_group(m).unwrap().get("path").unwrap().uid;
+    for time in [0, 1] {
+        s.execute("prop.addKey", json!({"layer": a, "prop": path, "time": time})).unwrap();
+    }
+    let first = mask_path(&s, a, m);
+    s.set_time(Tick::from_seconds_f64(1.0));
+    s.execute("layer.mask.shape", json!({"layer": a, "mask": m, "bounds": [10, 20, 60, 80]})).unwrap();
+    s.execute("comp.new", json!({"name": "Other", "duration": 5})).unwrap();
+    s.set_time(Tick::ZERO);
+    assert_ne!(s.active_comp_id(), Some(cid));
+    let mut p = json!({"comp": cid.0, "layer": a, "mask": m});
+    let b = s.execute("layer.mask.bounds", p.clone()).unwrap();
+    assert_eq!(b["top"].as_f64(), Some(20.0));
+    p["shape"] = json!("keep");
+    p["bounds"] = json!([0, 5, 80, 5]);
+    assert!(crate::commands::mask_shape_check(&s, &p).is_err());
+    p["bounds"] = json!([0, 30, 80, 90]);
+    s.execute("layer.mask.shape", p).unwrap();
+    s.execute("comp.open", json!({"comp": cid.0})).unwrap();
+    assert_eq!(mask_path(&s, a, m), first);
+    assert_eq!(mask_bounds(&mut s, a, m), [0.0, 30.0, 80.0, 90.0]);
+}
+
+#[test]
 fn mask_shape_names_what_is_wrong_with_the_box() {
     let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
