@@ -87,8 +87,8 @@ fn right_clicking_a_guide_removes_it() {
     assert!(h.state().session.active_comp().unwrap().guides.is_empty());
 }
 
-/// The Remove Guide item follows the guide that was right-clicked even if the guide list changes
-/// while the menu is open; the old stored index would remove a different guide.
+/// A guide edit while the menu is open dismisses the stale Remove Guide item instead of removing
+/// a different guide; right-clicking again removes the clicked one.
 #[test]
 fn remove_guide_follows_the_clicked_guide_when_the_list_changes() {
     let mut h = harness();
@@ -97,11 +97,19 @@ fn remove_guide_follows_the_clicked_guide_when_the_list_changes() {
     }
     h.run_steps(3);
     let comp = rect(&h, "viewer.comp");
-    right_click(&mut h, pos2(comp.min.x + comp.width() / 2.0, comp.center().y));
+    let at = || pos2(comp.min.x + comp.width() / 2.0, comp.center().y);
+    right_click(&mut h, at());
     assert!(h.state().auto.find("viewer.context.removeGuide").is_some());
     // Automation removes the left guide while the menu is open.
     h.state_mut().session.execute("view.removeGuide", json!({"index": 0})).unwrap();
+    h.run_steps(2);
+    assert!(h.state().auto.find("viewer.context.removeGuide").is_none(), "the stale item is dismissed");
+    assert_eq!(h.state().session.active_comp().unwrap().guides.len(), 2, "nothing was removed by the stale menu");
+    egui::Popup::close_all(&h.ctx);
     h.run_steps(1);
+    // Right-clicking the clicked guide again removes it.
+    right_click(&mut h, at());
+    assert!(h.state().auto.find("viewer.context.removeGuide").is_some());
     h.get_by_label("Remove Guide").click();
     h.run_steps(3);
     let left: Vec<f64> = h.state().session.active_comp().unwrap().guides.iter().map(|g| g.position).collect();

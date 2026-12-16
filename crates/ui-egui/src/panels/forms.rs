@@ -99,6 +99,10 @@ pub struct Form {
     pub command: String,
     pub base: Value,
     pub fields: Vec<Field>,
+    /// For the Add Guide dialog: the comp's (width, height) and the orientation last shown, so
+    /// switching Orientation moves Position to the centre of the new axis.
+    pub guide_axes: Option<(f64, f64)>,
+    pub guide_orientation: Option<usize>,
 }
 
 impl Form {
@@ -136,7 +140,7 @@ impl Form {
 
 /// Open a form dialog.
 pub fn form(app: &mut EffectcraftApp, title: &str, command: &str, base: Value, fields: Vec<Field>) {
-    app.dialog_state.form = Form { title: title.into(), command: command.into(), base, fields };
+    app.dialog_state.form = Form { title: title.into(), command: command.into(), base, fields, guide_axes: None, guide_orientation: None };
     app.dialog = Some(Dialog::Form);
 }
 
@@ -577,12 +581,12 @@ fn guide_form(id: &str, comp: Option<&effectcraft_engine::project::Comp>, p: &Va
             ],
         ),
         _ => {
-            let (w, _) = comp.map(|c| (c.width, c.height)).unwrap_or((1920, 1080));
+            let (w, h) = comp.map(|c| (f64::from(c.width), f64::from(c.height))).unwrap_or((1920.0, 1080.0));
             (
                 "Add Guide".into(),
                 vec![
                     Field::choice("orientation", "Orientation", &[("Vertical", json!("vertical")), ("Horizontal", json!("horizontal"))], orientation),
-                    Field::num("position", "Position (pixels)", w as f64 / 2.0),
+                    Field::num("position", "Position (pixels)", if orientation == 1 { h / 2.0 } else { w / 2.0 }),
                 ],
             )
         }
@@ -922,7 +926,11 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
         }
         _ => return false,
     };
+    let guide_axes = (id == "view.addGuide").then(|| comp.map(|c| (f64::from(c.width), f64::from(c.height))).unwrap_or((1920.0, 1080.0)));
     form(app, &title, id, base, fields);
+    if let Some(axes) = guide_axes {
+        app.dialog_state.form.guide_axes = Some(axes);
+    }
     true
 }
 
@@ -1113,6 +1121,18 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             }
         });
     });
+    if let Some((w, h)) = f.guide_axes {
+        let sel = f.fields.iter().find_map(|fl| match &fl.kind {
+            FieldKind::Choice { sel, .. } if fl.key == "orientation" => Some(*sel),
+            _ => None,
+        });
+        if let Some(sel) = sel {
+            let changed = f.guide_orientation.replace(sel) != Some(sel);
+            if changed && let Some(FieldKind::Number { value, .. }) = f.fields.iter_mut().find(|fl| fl.key == "position").map(|fl| &mut fl.kind) {
+                *value = if sel == 1 { h / 2.0 } else { w / 2.0 };
+            }
+        }
+    }
     for (id, r, l) in regs {
         app.auto.add(&id, r, &l);
     }
@@ -1271,6 +1291,34 @@ mod tests {
         }
     }
 
+    /// Add Guide starts Horizontal at the comp height's centre, and switching Orientation in the
+    /// dialog moves Position to the centre of the new axis.
+    #[test]
+    fn add_guide_position_follows_orientation() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.execute("comp.new", json!({"name": "Main", "width": 640, "height": 360, "frameRate": 24, "duration": 4})).unwrap();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        let reply = crate::menus::invoke(&mut app, &ctx, "view.addGuide", json!({"orientation": "horizontal"})).unwrap();
+        assert_eq!(reply["dialog"], "view.addGuide");
+        assert_eq!(app.dialog_state.form.params()["position"], json!(180.0), "horizontal default is height / 2");
+        app.dialog = None;
+        let reply = crate::menus::invoke(&mut app, &ctx, "view.addGuide", json!({})).unwrap();
+        assert_eq!(reply["dialog"], "view.addGuide");
+        assert_eq!(app.dialog_state.form.params()["position"], json!(320.0), "vertical default is width / 2");
+        let orientation = app.dialog_state.form.fields.iter_mut().find(|f| f.key == "orientation").map(|f| &mut f.kind);
+        let Some(FieldKind::Choice { sel, .. }) = orientation else { panic!("no orientation choice") };
+        *sel = 1;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.auto.begin_frame();
+            crate::panels::dialogs::show(&mut app, ui.ctx());
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(app.dialog_state.form.params()["position"], json!(180.0), "changing Orientation recentres Position");
+    }
+
     #[test]
     fn photocraft_import_with_a_photoshop_file_keeps_the_note() {
         let has_note = |paths: Value| {
@@ -1311,6 +1359,8 @@ mod tests {
                 Field::num("value[1]", "Y", 20.0),
                 Field::choice("mode", "M", &[("A", json!("a")), ("B", json!("b"))], 1),
             ],
+            guide_axes: None,
+            guide_orientation: None,
         };
         assert_eq!(f.params(), json!({"prop": "position", "value": [10.0, 20.0], "mode": "b"}));
     }
@@ -1331,6 +1381,8 @@ mod tests {
                 command: "file.import".into(),
                 base: json!({"paths": [path, path], "importAs": import_as, "background": background}),
                 fields: vec![],
+                guide_axes: None,
+                guide_orientation: None,
             };
             app.dialog = Some(Dialog::Form);
             let raw = egui::RawInput {
@@ -1360,6 +1412,8 @@ mod tests {
             command: "layer.setTransform".into(),
             base: json!({"prop": "position"}),
             fields: vec![Field::num("value[0]", "X", 960.0), Field::num("value[1]", "Y", 540.0)],
+            guide_axes: None,
+            guide_orientation: None,
         };
         app.dialog = Some(Dialog::Form);
         let frame = |app: &mut EffectcraftApp, events: Vec<egui::Event>| {
