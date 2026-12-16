@@ -820,6 +820,20 @@ fn turned_text_picks_the_character_under_the_pointer_in_any_layout() {
 }
 
 #[test]
+fn every_character_cell_is_its_own_selection_in_any_layout() {
+    let rtl = TextDoc { direction: effectcraft_keyframe::text_doc::Direction::Rtl, ..doc("\u{0645}\u{0631}\u{062D}\u{0628}\u{0627} ab", 30.0) };
+    let wrapped = TextDoc { box_size: Some([90.0, 200.0]), ..doc("one two three four", 30.0) };
+    for d in [doc("ab\rcd\r", 30.0), doc("Offline", 30.0), doc("", 30.0), rtl, wrapped] {
+        let layout = layout_doc(&d);
+        let cells = placement::layout_cells(&layout);
+        assert_eq!(cells.len(), layout.chars);
+        for (ci, cell) in cells.into_iter().enumerate() {
+            assert_eq!(cell, layout.selection_quads(ci, ci + 1).into_iter().next(), "{:?}: character {ci}", d.text);
+        }
+    }
+}
+
+#[test]
 fn placing_text_for_the_pointer_takes_time_in_step_with_its_length() {
     let turned = Mat3::rotate_deg(10.0);
     let cost = |n: usize| {

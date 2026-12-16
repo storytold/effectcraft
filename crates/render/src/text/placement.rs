@@ -195,7 +195,7 @@ fn shared_frames(layout: &TextLayout, frames: &[Option<Mat3>], fallback: Mat3) -
 
 /// Each character's cell in the layout (layer space): its line's height between the carets
 /// either side of it, as [`TextLayout::selection_quads`] gives it, in one pass over the lines.
-fn layout_cells(layout: &TextLayout) -> Vec<Option<[Point; 4]>> {
+pub(super) fn layout_cells(layout: &TextLayout) -> Vec<Option<[Point; 4]>> {
     let mut cells = vec![None; layout.chars];
     let at = |x: f32, y: f32| layout.to_layer * Point::new(f64::from(x), f64::from(y));
     for line in &layout.layout.lines {
