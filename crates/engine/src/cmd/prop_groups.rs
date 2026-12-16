@@ -127,8 +127,14 @@ fn has_node(layer: &Layer, uid: Uid) -> bool {
 /// selected; an error, changing nothing, when none of the selected rows can be deleted.
 pub(crate) fn delete_selected_props(s: &mut Session) -> Result<Option<Value>> {
     let (Some(cid), Some(comp)) = (s.active_comp_id(), s.active_comp()) else { return Ok(None) };
-    let live: Vec<(LayerId, Uid)> = s.state.selected_props.iter().filter(|(l, u)| comp.layer(*l).is_some_and(|l| has_node(l, *u))).copied().collect();
-    let Some(&(first_layer, first_uid)) = live.first() else { return Ok(None) };
+    let selected: Vec<(LayerId, Uid)> = s.state.selected_props.iter().filter(|(l, _)| comp.layer(*l).is_some()).copied().collect();
+    if selected.is_empty() {
+        return Ok(None);
+    }
+    let live: Vec<(LayerId, Uid)> = selected.into_iter().filter(|(l, u)| comp.layer(*l).is_some_and(|l| has_node(l, *u))).collect();
+    let Some(&(first_layer, first_uid)) = live.first() else {
+        return Err(bad("edit.clear", "the selected property no longer exists; select the layer to delete it"));
+    };
     let deletions: Vec<(LayerId, Uid, Deletion)> = live.iter().filter_map(|&(l, u)| Some((l, u, Deletion::of(comp.layer(l)?, u)?))).collect();
     if deletions.is_empty() {
         let name = comp.layer(first_layer).and_then(|l| l.props.name_path_of(first_uid)).unwrap_or_default();

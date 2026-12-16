@@ -161,6 +161,22 @@ fn delete_refuses_rows_that_cannot_be_deleted_and_changes_nothing() {
 }
 
 #[test]
+fn delete_with_a_stale_property_selected_changes_nothing() {
+    let Rows { mut s, solid, .. } = every_row_kind();
+    let mut uids = vec![];
+    every_uid(&layer(&s, solid).props, &mut uids);
+    let missing = uids.iter().max().unwrap() + 1000;
+    select(&mut s, solid, missing);
+    let before = serde_json::to_string(&*s.project).unwrap();
+    let steps = s.history.undo.len();
+    let e = clear(&mut s).unwrap_err().to_string();
+    assert!(e.contains("no longer exists"), "{e}");
+    assert_eq!(serde_json::to_string(&*s.project).unwrap(), before);
+    assert_eq!(s.history.undo.len(), steps);
+    assert!(layer_ids(&s).contains(&LayerId(solid)), "the layer stays");
+}
+
+#[test]
 fn delete_with_an_effect_and_a_mask_selected_removes_both_in_one_step() {
     let Rows { mut s, solid, .. } = every_row_kind();
     let effect = child_uids(&s, solid, "effects")[0];
