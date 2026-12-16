@@ -33,6 +33,8 @@ pub struct RenderOpts {
     /// decodes the frame with [`crate::color::Pipe::output_linear`] (float outputs: OpenEXR)
     /// or applies the step itself. Part of the viewer's frame keys (`opts_hash`).
     pub skip_hdr_step: bool,
+    /// What the render is for; effects see it in [`effectcraft_effects::EffectEnv::purpose`].
+    pub purpose: effectcraft_effects::RenderPurpose,
 }
 
 impl RenderOpts {
@@ -56,6 +58,7 @@ impl Default for RenderOpts {
             draft_shadows: true,
             skip_hdr_step: false,
             proxy: effectcraft_project::render_queue::ProxyUse::CurrentSettings,
+            purpose: effectcraft_effects::RenderPurpose::Viewer,
         }
     }
 }

@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use effectcraft_effects::RenderPurpose;
 use effectcraft_effects::plugin::PluginManifest;
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +87,12 @@ pub struct RenderRequest {
     /// The layer's source range in layer-time seconds, when it has one.
     #[serde(default)]
     pub frame_range: Option<(f64, f64)>,
+    /// What the render is for (`viewer`, `export`, `thumbnail`); `viewer` when absent.
+    #[serde(default)]
+    pub purpose: RenderPurpose,
+    /// Draft quality; `false` when absent.
+    #[serde(default)]
+    pub draft: bool,
 }
 
 /// EffectCraft → helper.
@@ -201,6 +208,33 @@ mod tests {
         assert_eq!(parse_reply(&format!("loading...{line}")).unwrap().unwrap(), r);
         assert!(parse_reply("plug-in chatter").is_none());
         assert!(parse_reply("@ec-helper {nope").unwrap().is_err());
+    }
+
+    #[test]
+    fn render_purpose_and_draft_are_optional_on_the_wire() {
+        let frame = ImageRef { offset: 0, width: 1, height: 1, origin: [0.0; 2], scale: 1.0 };
+        let r = RenderRequest {
+            effect: "fx".into(),
+            instance: 7,
+            time: 1.0,
+            frame,
+            layer_size: [1.0, 1.0],
+            flat: vec![],
+            texts: vec![],
+            key_times: BTreeMap::new(),
+            frame_rate: 30.0,
+            frame_range: None,
+            purpose: RenderPurpose::Export,
+            draft: true,
+        };
+        let line = request_line(&Request::Render(r.clone())).unwrap();
+        assert!(line.contains(r#""purpose":"export""#) && line.contains(r#""draft":true"#), "{line}");
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), Request::Render(r));
+        // A request without them (an older EffectCraft) reads as a viewer render at full quality.
+        let old =
+            r#"{"op":"render","effect":"fx","instance":7,"time":1.0,"frame":{"offset":0,"width":1,"height":1},"layer_size":[1,1],"flat":[],"frame_rate":30}"#;
+        let Request::Render(old) = serde_json::from_str::<Request>(old).unwrap() else { panic!("not a render") };
+        assert_eq!((old.purpose, old.draft), (RenderPurpose::Viewer, false));
     }
 
     #[test]

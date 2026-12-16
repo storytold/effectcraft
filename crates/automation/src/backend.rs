@@ -1,6 +1,7 @@
 //! Where tools run: an in-process session, or the desktop app over its control channel.
 
 use effectcraft_engine::Session;
+use effectcraft_engine::render::RenderPurpose;
 use effectcraft_engine::time::Tick;
 use serde_json::{Value, json};
 
@@ -274,7 +275,7 @@ impl Backend {
             Target::Headless(s) => {
                 let cid = s.resolve_comp(comp).map_err(|_| no_comp(comp))?;
                 let t = Tick::from_seconds_f64(time);
-                let (w, h, rgba) = s.render_rgba8_alpha(cid, t, max_side, transparent)?;
+                let (w, h, rgba) = s.render_rgba8_alpha(cid, t, max_side, transparent, RenderPurpose::Viewer)?;
                 let image = image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| Error::Other("bad image buffer".into()))?;
                 Ok(Pixels { image: fit(image, max_side), comp: json!(cid.0), time: t.seconds() })
             }
@@ -335,7 +336,9 @@ impl Backend {
                 }
                 let cid = s.resolve_comp(comp).map_err(|_| no_comp(comp))?;
                 let t = time.map(Tick::from_seconds_f64).unwrap_or_else(|| s.time());
-                let (w, h, rgba) = s.render_rgba8_alpha(cid, t, max_side, transparent)?;
+                // A frame saved to a file is an export (#4203); without a path it is a preview.
+                let purpose = if path.is_some() { RenderPurpose::Export } else { RenderPurpose::Viewer };
+                let (w, h, rgba) = s.render_rgba8_alpha(cid, t, max_side, transparent, purpose)?;
                 let png = encode_png(w, h, rgba, max_side)?;
                 if let Some(path) = path {
                     s.write_output(path, &png)?;

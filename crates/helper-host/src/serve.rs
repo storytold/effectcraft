@@ -241,4 +241,10 @@ impl PluginHost for Callbacks<'_, '_> {
     fn frame_range(&self) -> Option<(f64, f64)> {
         self.req.frame_range
     }
+    fn purpose(&self) -> effectcraft_effects::RenderPurpose {
+        self.req.purpose
+    }
+    fn draft(&self) -> bool {
+        self.req.draft
+    }
 }

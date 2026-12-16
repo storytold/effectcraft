@@ -37,6 +37,7 @@ fn render_with(s: &Session, project: &Project, comp: ItemId, t: Tick, scale: f64
         nested_switches: s.prefs.general.switches_affect_nested_comps,
         draft_shadows: s.prefs.three_d.realtime_shadows,
         skip_hdr_step,
+        purpose: effectcraft_render::RenderPurpose::Export,
         ..Default::default()
     };
     let mut r = Renderer::new(project, s.footage.as_ref(), opts);

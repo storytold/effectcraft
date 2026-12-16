@@ -558,6 +558,8 @@ impl Helper {
                 .collect(),
             frame_rate: host.frame_rate(),
             frame_range: host.frame_range(),
+            purpose: host.purpose(),
+            draft: host.draft(),
         });
         let result = self.converse(req, frame, &at, host, started);
         // Free this render's images (if the same process is still running).
