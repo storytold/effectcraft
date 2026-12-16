@@ -1120,7 +1120,7 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             _ => 30.0,
         })
         .sum();
-    let h = 120.0 + rows + if previewing { 30.0 } else { 0.0 } + if f.error.is_some() { 24.0 } else { 0.0 };
+    let h = 120.0 + rows + if previewing { 30.0 } else { 0.0 } + if f.check.is_some() { 24.0 } else { 0.0 };
     let mut regs: Vec<(String, egui::Rect, String)> = vec![];
     let mut browse: Option<usize> = None;
     let mut focused = false;
@@ -1135,9 +1135,11 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         if previewing {
             super::live_preview::checkbox(ui, &mut app.auto, &mut preview_on, "form.preview");
         }
-        if let Some(error) = &f.error {
-            let r = ui.colored_label(t.danger, tr(error));
-            regs.push(("form.error".into(), r.rect, error.clone()));
+        if f.check.is_some() {
+            let r = ui.colored_label(t.danger, f.error.as_deref().map(tr).unwrap_or_default());
+            if let Some(error) = &f.error {
+                regs.push(("form.error".into(), r.rect, error.clone()));
+            }
         }
         valid = f.error.is_none()
             && f.fields.iter().all(|field| match &field.kind {

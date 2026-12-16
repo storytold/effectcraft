@@ -523,8 +523,10 @@ fn a_refused_box_or_preview_off_shows_no_outline_and_never_touches_the_project()
     let (left, right) = (form_number(&h, "bounds[0]"), form_number(&h, "bounds[2]"));
     set_form_number(&mut h, "bounds[2]", right + 40.0);
     assert!(outline_drawn(&h));
+    let checkbox = center(&h, "form.preview");
     set_form_number(&mut h, "bounds[2]", left - 10.0);
     assert!(h.state().auto.find("form.error").is_some());
+    assert_eq!(center(&h, "form.preview"), checkbox, "the dialog does not move when the error shows");
     assert!(!outline_drawn(&h), "no outline for a box the dialog refuses");
     click(&mut h, "form.preview");
     set_form_number(&mut h, "bounds[2]", right + 40.0);
