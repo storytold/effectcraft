@@ -128,6 +128,20 @@ never_replaces!(save_animation_preset, "anim.savePreset", "ecpreset", select_opa
 never_replaces!(export_guides, "view.exportGuides", "json", add_guide);
 never_replaces!(export_shortcuts, "shortcuts.export", "json", nothing);
 
+/// An export to a symbolic link replaces the link, as it replaces any file at its path, and the
+/// footage the link pointed to is as it was. Only project saves follow a link (#2873).
+#[cfg(unix)]
+#[test]
+fn an_export_to_a_link_to_footage_replaces_the_link_not_the_footage() {
+    let mut f = reading("export-through-link", "png");
+    let footage = f.read("clip.png");
+    std::os::unix::fs::symlink("clip.png", f.path("alias.png")).unwrap();
+    f.s.execute("comp.saveFrameAs", json!({"path": f.text("alias.png")})).unwrap();
+    assert_eq!(f.read("clip.png"), footage, "the export wrote through the link into the footage");
+    assert!(!std::fs::symlink_metadata(f.path("alias.png")).unwrap().file_type().is_symlink(), "the link is still there");
+    assert_ne!(f.read("alias.png"), SOURCE, "the export wrote its own file");
+}
+
 // ---------------------------------------------------------------- Collect Files
 
 /// A project reading the footage `in/<file>`, with an empty `out/(Footage)` where Collect Files

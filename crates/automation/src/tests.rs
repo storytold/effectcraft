@@ -1444,6 +1444,17 @@ fn automation_roots_confine_file_access() {
         std::os::unix::fs::symlink(&outside, write.join("link")).unwrap();
         denied(&mut s, "save_project", json!({"path": p(&write.join("link"), "escaped.ecproj")}));
         assert!(!outside.join("escaped.ecproj").exists());
+        // A project save follows a link to its file (#2873), so a link inside the write root
+        // to a file outside it is refused as that file would be, and the file is as it was.
+        let free = std::fs::read(outside.join("free.ecproj")).unwrap();
+        std::os::unix::fs::symlink(outside.join("free.ecproj"), write.join("alias.ecproj")).unwrap();
+        denied(&mut s, "save_project", json!({"path": p(&write, "alias.ecproj")}));
+        assert_eq!(std::fs::read(outside.join("free.ecproj")).unwrap(), free, "the save wrote through the link");
+        // A link to a file that doesn't exist yet is refused too: the save would create it outside.
+        std::os::unix::fs::symlink(outside.join("ghost.ecproj"), write.join("ghost.ecproj")).unwrap();
+        denied(&mut s, "save_project", json!({"path": p(&write, "ghost.ecproj")}));
+        assert!(!outside.join("ghost.ecproj").exists(), "the save created the link's target outside the roots");
+        assert!(std::fs::symlink_metadata(write.join("ghost.ecproj")).unwrap().file_type().is_symlink());
     }
     // Scripts can read and write anything: refused.
     denied(&mut s, "run_script", json!({"code": "1 + 1"}));
