@@ -15,7 +15,6 @@ fn harness(name: &str) -> Harness<'static, EffectcraftApp> {
     let _ = std::fs::remove_dir_all(&dir);
     let mut s = Session::default();
     s.execute_checked("prefs.set", json!({"values": {"disk.diskCacheFolder": dir.to_string_lossy(), "disk.diskCacheEnabled": true}})).unwrap();
-    s.execute("comp.new", json!({"name": "Main", "width": 320, "height": 180, "duration": 4})).unwrap();
     let mut h = Harness::builder()
         .with_size(egui::vec2(1600.0, 1000.0))
         .with_context_setup(effectcraft_ui_egui::framework::install_headless)
