@@ -182,9 +182,10 @@ pub(super) fn vertex_grab_radius(pos: Pos2, handles: impl IntoIterator<Item = Po
 
 impl Gesture {
     /// Whether the drag carries on when the pointer reaches the edge of the screen (the pointer
-    /// reappears on the opposite side). True where the result follows the pointer's travel; a
-    /// gesture that ends where the pointer is (a drawn shape, a marquee, a vertex, a pin, the Pen)
-    /// keeps stopping at the edge.
+    /// reappears on the opposite side). True only for the listed gestures: Move, Scale, Rotate,
+    /// Anchor, Pan and Camera. Every other gesture (a drawn shape, a marquee, a vertex, a pin, the
+    /// Pen, the puppet rotate and scale, and overlay drags such as free transform) keeps stopping
+    /// at the edge.
     pub(super) fn follows_a_wrapped_pointer(&self) -> bool {
         matches!(
             self,
