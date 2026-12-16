@@ -275,11 +275,9 @@ impl Playback {
     }
 }
 
-/// An error awaiting its first standalone display.
 pub(crate) struct ViewerTexture {
     pub(crate) handle: egui::TextureHandle,
     pub(crate) key: FrameKey,
-    /// The factor it was averaged down by for the magnification (`panels::viewer::minify_factor`).
     pub(crate) minify: usize,
     pub(crate) render_time: Option<std::time::Duration>,
 }
@@ -290,6 +288,7 @@ impl ViewerTexture {
     }
 }
 
+/// An error awaiting its first standalone display.
 pub(crate) struct ErrorToast {
     message: String,
     shown_at: Option<f64>,
