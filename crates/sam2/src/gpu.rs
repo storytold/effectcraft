@@ -420,7 +420,7 @@ impl Gpu {
 
 /// Workgroups (64 x 64 tiles of C) a matrix product should have to keep a large GPU busy.
 const BUSY_GROUPS: usize = 1024;
-/// The least k one split of a matrix product covers.
+/// The least k every split of a matrix product but the last covers; the last takes what is left and can be shorter.
 const MIN_SPLIT_K: usize = 256;
 
 /// Into how many parts a matrix product splits its k (1: none). A product with few output tiles and a long k, like
