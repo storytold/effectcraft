@@ -128,9 +128,12 @@ pub(super) fn particle_world(ctx: &EffectCtx, b: Buf) -> Buf {
     // Only a drawn texture needs the particles' birth frames.
     let at_birth = tex.is_some() && ctx.params.e("particle/texture/textureTime") == 1;
     let (w, h) = (b.img.width, b.img.height);
-    let draw = |at: &EffectCtx, plan: &PwPlan| match &tex {
+    // Birth frames fetched so far: the shutter samples mostly need the same ones.
+    let mut birth_cache = BirthCache::default();
+    let draw = |at: &EffectCtx, plan: &PwPlan, cache: &mut BirthCache| match &tex {
         Some(t) => {
-            let frames = if at_birth { birth_textures(at, &plan.extra, BIRTH_TEXTURE_BYTES) } else { Vec::new() };
+            let wanted = if at_birth { birth_textures(at, &plan.extra, BIRTH_TEXTURE_BYTES, cache) } else { Vec::new() };
+            let frames = wanted.into_iter().filter_map(|f| cache.frames.get(&f).map(|t| (f, t))).collect();
             splat_textured(w, h, &plan.plan.sprites, &plan.extra, plan.plan.acc, &TexSet { current: t, frames, scatter })
         }
         None => splat(w, h, &plan.plan.sprites, plan.plan.acc),
@@ -148,7 +151,7 @@ pub(super) fn particle_world(ctx: &EffectCtx, b: Buf) -> Buf {
             let env = crate::EffectEnv { comp_time: sample_comp_time, ..ctx.env };
             let sub = EffectCtx { params: ctx.params, time: t, layer_size: ctx.layer_size, seed: ctx.seed, adjustment: ctx.adjustment, env };
             if let Some(plan) = particle_world_build(&sub, &b, at_birth) {
-                let fx = draw(&sub, &plan);
+                let fx = draw(&sub, &plan, &mut birth_cache);
                 acc.data.iter_mut().zip(&fx.data).for_each(|(a, o)| (0..4).for_each(|c| a[c] += o[c]));
                 post.get_or_insert(plan.plan.post);
             }
@@ -161,7 +164,7 @@ pub(super) fn particle_world(ctx: &EffectCtx, b: Buf) -> Buf {
     }
     match particle_world_build(ctx, &b, at_birth) {
         Some(plan) => {
-            let fx = draw(ctx, &plan);
+            let fx = draw(ctx, &plan, &mut birth_cache);
             plan.plan.finish_with(b, fx)
         }
         None => b,
@@ -183,7 +186,7 @@ fn shutter_sample(ctx: &EffectCtx, offset: f64) -> (f64, f64) {
 /// of it with Scatter.
 struct TexSet<'a> {
     current: &'a crate::LayerPixels,
-    frames: Vec<(i64, crate::LayerPixels)>,
+    frames: Vec<(i64, &'a crate::LayerPixels)>,
     /// The share of the texture a square does not show (0 = all of it).
     scatter: f32,
 }
@@ -202,10 +205,22 @@ fn birth_frame(ctx: &EffectCtx, age: f32) -> i64 {
 /// The most distinct birth frames Texture Time ▸ Birth fetches.
 const BIRTH_TEXTURE_FRAMES: usize = 120;
 
-/// The Texture Layer at the birth frames of the particles in `extra` (at most
-/// [`BIRTH_TEXTURE_FRAMES`] distinct frames, newest first, within `budget` bytes; older ones show
-/// the nearest fetched frame).
-fn birth_textures(ctx: &EffectCtx, extra: &[PwExtra], budget: usize) -> Vec<(i64, crate::LayerPixels)> {
+/// Texture frames fetched from the host, by comp frame number, kept across the shutter samples of
+/// one render so a frame two samples need is fetched once.
+#[derive(Default)]
+struct BirthCache {
+    frames: std::collections::HashMap<i64, crate::LayerPixels>,
+    /// Frames the host had no texture for.
+    missing: std::collections::HashSet<i64>,
+    bytes: usize,
+    /// A frame did not fit in the budget: no more are fetched, later samples use the frames kept.
+    full: bool,
+}
+
+/// The comp frames (in `cache`) of the Texture Layer at the birth frames of the particles in
+/// `extra` (at most [`BIRTH_TEXTURE_FRAMES`] distinct frames, newest first; the cache holds at most
+/// `budget` bytes, older births show the nearest frame kept).
+fn birth_textures(ctx: &EffectCtx, extra: &[PwExtra], budget: usize, cache: &mut BirthCache) -> Vec<i64> {
     let (Some(host), Some(id)) = (ctx.env.host, ctx.params.get(PW_TEXTURE_LAYER).and_then(Value::as_layer)) else { return Vec::new() };
     let source = ctx.params.get(&crate::layer_source_id(PW_TEXTURE_LAYER)).map(Value::as_enum).unwrap_or(2);
     // The youngest particles are the most recent simulation births. Composition frame order can
@@ -218,22 +233,33 @@ fn birth_textures(ctx: &EffectCtx, extra: &[PwExtra], budget: usize) -> Vec<(i64
     // The fetched frames stay in memory while the squares draw: past the budget the older
     // births show the nearest frame already fetched (and the current texture if none fit).
     let mut out = Vec::new();
-    let mut bytes = 0usize;
     for f in frames {
+        if cache.frames.contains_key(&f) {
+            out.push(f);
+            continue;
+        }
+        if cache.full || cache.missing.contains(&f) {
+            continue;
+        }
         let time = f as f64 / fps;
         let texture = match source {
             0 => host.layer_source_at(id, time),
             1 => host.layer_masks_at(id, time),
             _ => host.layer_at(id, time, true),
         };
-        let Some(mut t) = texture else { continue };
+        let Some(mut t) = texture else {
+            cache.missing.insert(f);
+            continue;
+        };
         t.buf.cover(t.size);
         let size = std::mem::size_of_val(t.buf.img.data.as_slice());
-        if bytes.saturating_add(size) > budget {
-            break;
+        if cache.bytes.saturating_add(size) > budget {
+            cache.full = true;
+            continue;
         }
-        bytes = bytes.saturating_add(size);
-        out.push((f, t));
+        cache.bytes = cache.bytes.saturating_add(size);
+        cache.frames.insert(f, t);
+        out.push(f);
     }
     out
 }
@@ -288,8 +314,8 @@ fn splat_textured(w: u32, hgt: u32, sprites: &[Sprite], extra: &[PwExtra], acc: 
 }
 
 /// The fetched texture frame nearest to `frame` (frames newest first).
-fn birth_frame_of(frames: &[(i64, crate::LayerPixels)], frame: i64) -> Option<&crate::LayerPixels> {
-    frames.iter().min_by_key(|(f, _)| f.abs_diff(frame)).map(|(_, t)| t)
+fn birth_frame_of<'a>(frames: &[(i64, &'a crate::LayerPixels)], frame: i64) -> Option<&'a crate::LayerPixels> {
+    frames.iter().min_by_key(|(f, _)| f.abs_diff(frame)).map(|(_, t)| *t)
 }
 
 /// Effect Camera ▸ FOV's default (degrees).
@@ -877,7 +903,7 @@ mod tests {
             let effect = ctx(&params, 2.0, env);
             let extra = PwExtra { age: 1.0, birth_frame: birth_frame(&effect, 1.0), ..Default::default() };
             assert_eq!(extra.birth_frame, 60);
-            assert_eq!(birth_textures(&effect, &[extra], BIRTH_TEXTURE_BYTES).len(), 1);
+            assert_eq!(birth_textures(&effect, &[extra], BIRTH_TEXTURE_BYTES, &mut BirthCache::default()).len(), 1);
         }
         assert_eq!(*host.0.lock().unwrap(), [(0, 2.0), (1, 2.0), (2, 2.0)]);
     }
@@ -908,7 +934,7 @@ mod tests {
         let effect = ctx(&params, 200.0, env);
         let ages = 0..=BIRTH_TEXTURE_FRAMES;
         let extra: Vec<_> = ages.clone().rev().map(|n| PwExtra { age: n as f32, birth_frame: birth_frame(&effect, n as f32), ..Default::default() }).collect();
-        let fetched = birth_textures(&effect, &extra, BIRTH_TEXTURE_BYTES);
+        let fetched = birth_textures(&effect, &extra, BIRTH_TEXTURE_BYTES, &mut BirthCache::default());
         assert_eq!(fetched.len(), BIRTH_TEXTURE_FRAMES);
         // The youngest births are kept, the oldest one is the one dropped (the stretch runs
         // comp time backwards, so the oldest has the newest comp frame).
@@ -916,6 +942,40 @@ mod tests {
         let times = host.0.lock().unwrap();
         assert_eq!(times.first(), Some(&time_of(0)));
         assert!(!times.contains(&time_of(BIRTH_TEXTURE_FRAMES)), "the oldest simulation birth is dropped");
+    }
+
+    /// Shutter samples share the fetched birth frames: asking again for the same frames does not
+    /// reach the host again.
+    #[test]
+    fn birth_textures_are_fetched_once_across_samples() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Counting(AtomicUsize);
+        impl crate::EffectHost for Counting {
+            fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
+                None
+            }
+            fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+                None
+            }
+            fn layer_at(&self, _: u64, _: f64, _: bool) -> Option<crate::LayerPixels> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Some(crate::LayerPixels::default())
+            }
+        }
+        let host = Counting(AtomicUsize::new(0));
+        let mut params = Params::default();
+        params.values.insert(PW_TEXTURE_LAYER.into(), Value::Layer(Some(7)));
+        let env = EffectEnv { host: Some(&host), frame_rate: 30.0, ..Default::default() };
+        let effect = ctx(&params, 2.0, env);
+        let extra: Vec<_> = (0..4).map(|n| PwExtra { age: n as f32 * 0.5, birth_frame: birth_frame(&effect, n as f32 * 0.5), ..Default::default() }).collect();
+        let mut cache = BirthCache::default();
+        let first = birth_textures(&effect, &extra, BIRTH_TEXTURE_BYTES, &mut cache);
+        let fetched = host.0.load(Ordering::Relaxed);
+        assert_eq!(first.len(), extra.len());
+        for _ in 0..8 {
+            assert_eq!(birth_textures(&effect, &extra, BIRTH_TEXTURE_BYTES, &mut cache), first);
+        }
+        assert_eq!(host.0.load(Ordering::Relaxed), fetched, "later samples reuse the frames");
     }
 
     /// The memory budget holds back frames, the first one too: the particles then show the
@@ -940,10 +1000,39 @@ mod tests {
         let effect = ctx(&params, 2.0, env);
         let extra: Vec<_> = (0..4).map(|n| PwExtra { age: n as f32 * 0.5, birth_frame: birth_frame(&effect, n as f32 * 0.5), ..Default::default() }).collect();
         let frame_bytes = 32 * 32 * std::mem::size_of::<[f32; 4]>();
-        assert_eq!(birth_textures(&effect, &extra, usize::MAX).len(), extra.len());
+        assert_eq!(birth_textures(&effect, &extra, usize::MAX, &mut BirthCache::default()).len(), extra.len());
         for fit in 0..extra.len() {
-            let held = birth_textures(&effect, &extra, fit * frame_bytes + frame_bytes / 2);
+            let held = birth_textures(&effect, &extra, fit * frame_bytes + frame_bytes / 2, &mut BirthCache::default());
             assert_eq!(held.len(), fit, "a budget for {fit} frames holds {fit}");
         }
+    }
+
+    /// A later shutter sample with a new birth that no longer fits in the budget still shows the
+    /// frames the earlier samples kept.
+    #[test]
+    fn a_full_birth_cache_still_gives_the_kept_frames() {
+        struct Big;
+        impl crate::EffectHost for Big {
+            fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
+                None
+            }
+            fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+                None
+            }
+            fn layer_at(&self, _: u64, _: f64, _: bool) -> Option<crate::LayerPixels> {
+                Some(crate::LayerPixels { buf: Buf { img: Image::new(32, 32), offset: [0.0; 2], scale: 1.0 }, size: [32.0, 32.0] })
+            }
+        }
+        let mut params = Params::default();
+        params.values.insert(PW_TEXTURE_LAYER.into(), Value::Layer(Some(7)));
+        let env = EffectEnv { host: Some(&Big), frame_rate: 30.0, ..Default::default() };
+        let effect = ctx(&params, 2.0, env);
+        let births = |ages: &[f32]| ages.iter().map(|&age| PwExtra { age, birth_frame: birth_frame(&effect, age), ..Default::default() }).collect::<Vec<_>>();
+        let budget = 2 * 32 * 32 * std::mem::size_of::<[f32; 4]>();
+        let mut cache = BirthCache::default();
+        let kept = birth_textures(&effect, &births(&[0.5, 1.0]), budget, &mut cache);
+        assert_eq!(kept.len(), 2);
+        // The next sample has a younger birth: it does not fit, the older two still show.
+        assert_eq!(birth_textures(&effect, &births(&[0.0, 0.5, 1.0]), budget, &mut cache), kept);
     }
 }
