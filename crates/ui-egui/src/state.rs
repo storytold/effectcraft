@@ -782,9 +782,9 @@ pub struct UiState {
     pub project_sort: String,
     #[serde(default)]
     pub project_sort_desc: bool,
-    /// Visible Project panel columns after Name and Label, in order (`type`, `size`, `fps`,
-    /// `duration`, `path`, `comment`); toggled from the column header's context menu, moved by
-    /// dragging their headers.
+    /// Visible Project panel columns after Name and Label, left to right: the keys of
+    /// `panels::project::COLUMNS` in the order the user dragged them to (else that list's order);
+    /// toggled from the column header's context menu, moved by dragging their headers.
     #[serde(default = "default_project_columns")]
     pub project_columns: Vec<String>,
     /// Horizontal scroll of the Project panel's optional columns (Name and Label stay put).

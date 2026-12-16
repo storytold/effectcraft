@@ -66,24 +66,27 @@ const HOT_EDITOR_X_INSET: f32 = 2.0;
 const HOT_EDITOR_MIN_W: f32 = 54.0;
 const HOT_EDITOR_EXTRA_W: f32 = 24.0;
 
-/// The horizontal space of a hot number in the current pass, including its wider typing field.
-pub(crate) fn hot_number_width(ui: &Ui, id: egui::Id, value: f64, decimals: usize, suffix: &str, color: Color32) -> f32 {
+/// The horizontal space of a hot number in the current pass, including its wider typing field
+/// while it is typed into. `typing` forces that (`Some(true)`) or the field at rest (`Some(false)`).
+pub(crate) fn hot_number_width(ui: &Ui, id: egui::Id, value: f64, decimals: usize, suffix: &str, color: Color32, typing: Option<bool>) -> f32 {
     let width = hot_number_text(ui, value, decimals, suffix, color).size().x;
     let pass = ui.ctx().cumulative_pass_nr();
-    let editing = ui.data_mut(|data| {
-        if data.get_temp::<String>(id.with("editing")).is_some() {
-            return true;
-        }
+    let editing = typing.unwrap_or_else(|| {
+        ui.data_mut(|data| {
+            if data.get_temp::<String>(id.with("editing")).is_some() {
+                return true;
+            }
 
-        let order = data.get_temp_mut_or_default::<TabOrder>(tab_order_id(ui));
-        let Some((from, back, at)) = order.pending else { return false };
-        if pass > at.saturating_add(2) {
-            return false;
-        }
+            let order = data.get_temp_mut_or_default::<TabOrder>(tab_order_id(ui));
+            let Some((from, back, at)) = order.pending else { return false };
+            if pass > at.saturating_add(2) {
+                return false;
+            }
 
-        let previous = if order.pass == pass { &order.last } else { &order.current };
-        let next = previous.iter().position(|field| *field == from).and_then(|i| if back { i.checked_sub(1) } else { i.checked_add(1) });
-        next.and_then(|i| previous.get(i)) == Some(&id)
+            let previous = if order.pass == pass { &order.last } else { &order.current };
+            let next = previous.iter().position(|field| *field == from).and_then(|i| if back { i.checked_sub(1) } else { i.checked_add(1) });
+            next.and_then(|i| previous.get(i)) == Some(&id)
+        })
     });
     if editing { (width + HOT_EDITOR_EXTRA_W).max(HOT_EDITOR_MIN_W) - HOT_EDITOR_X_INSET } else { width + HOT_NUMBER_PAD }
 }
@@ -1185,17 +1188,52 @@ pub fn menu_style(style: &mut egui::Style) {
 pub const EDGE_KEY_STEP: f32 = 10.0;
 
 /// A column-resize edge: `full` cut to `clip`, sensing clicks and drags, with the part shown.
-/// `None` while none of it shows, except while it is dragged or has the focus: an edge moved out
-/// of `clip` keeps its drag or its keyboard, so the pointer or the arrow keys can bring it back.
-/// Such an edge's rect is empty (not positive): it takes no clicks and draws nothing outside
-/// `clip`, so callers register and paint it only while `edge.is_positive()`.
-pub fn resize_edge(ui: &Ui, full: Rect, clip: Rect, id: egui::Id) -> Option<(Response, Rect)> {
+/// An edge moved out of `clip` stays registered (a Tab stop, and it keeps a drag), but its rect is
+/// empty (not positive): it takes no clicks and draws nothing outside `clip`, so callers register
+/// and paint it only while `edge.is_positive()`; focused, it is brought back with
+/// [`reveal_resize_edge`].
+pub fn resize_edge(ui: &Ui, full: Rect, clip: Rect, id: egui::Id) -> (Response, Rect) {
     let edge = full.intersect(clip);
-    if edge.is_positive() || ui.ctx().is_being_dragged(id) || ui.memory(|m| m.has_focus(id)) {
-        Some((ui.interact(edge, id, Sense::click_and_drag()), edge))
-    } else {
-        None
+    (ui.interact(edge, id, Sense::click_and_drag()), edge)
+}
+
+/// Scroll offset after the focused edge `resp` (whose whole, uncut rect is `full`) gained the
+/// focus or was moved by a key or a screen reader's request: far enough to put it in `clip`.
+/// A pointer drag is not followed, it keeps the edge under the pointer.
+pub fn reveal_resize_edge(ui: &Ui, resp: &Response, full: Rect, clip: Rect, scroll: f32, overflow: f32) -> f32 {
+    let moved = ui.data_mut(|d| d.remove_temp::<bool>(resp.id.with("reveal-edge"))).unwrap_or(false);
+    if !resp.has_focus() || !(resp.gained_focus() || moved) {
+        return scroll;
     }
+    let delta = if full.min.x < clip.min.x {
+        full.min.x - clip.min.x
+    } else if full.max.x > clip.max.x {
+        full.max.x - clip.max.x
+    } else {
+        0.0
+    };
+    (scroll + delta).clamp(0.0, overflow)
+}
+
+/// Bounds for the accessibility node `id` of a control that is out of `view`: a line down the
+/// nearest edge of `view`, so assistive technology can place it without it taking pointer hits.
+/// Where part of `full` is in `view`, that part.
+pub fn offscreen_bounds(ui: &Ui, id: egui::Id, full: Rect, view: Rect) {
+    let shown = full.intersect(view);
+    let bounds = if shown.is_positive() {
+        shown
+    } else {
+        let x = full.min.x.clamp(view.min.x, view.max.x.max(view.min.x));
+        Rect::from_min_max(pos2(x, view.min.y), pos2(x, view.max.y))
+    };
+    ui.ctx().accesskit_node_builder(id, |node| {
+        node.set_bounds(egui::accesskit::Rect {
+            x0: f64::from(bounds.min.x),
+            y0: f64::from(bounds.min.y),
+            x1: f64::from(bounds.max.x),
+            y1: f64::from(bounds.max.y),
+        })
+    });
 }
 
 /// A [`resize_edge`]'s cues: the resize cursor while hovered or dragged, and its line at `x`
@@ -1215,31 +1253,70 @@ pub fn resize_edge_cue(ui: &Ui, painter: &egui::Painter, resp: &Response, edge: 
 /// column") whose value is the column's `width`, with how the keyboard moves it.
 pub fn resize_edge_info(resp: &Response, name: &str, width: f32) {
     resp.widget_info(|| egui::WidgetInfo::slider(true, f64::from(width), name));
-    crate::a11y::slider(resp, name, width, crate::i18n::tr("Left/Right arrow keys resize"));
+    crate::a11y::slider(resp, name, width, crate::i18n::tr("Left/Right arrow keys resize, Enter resets the width"));
 }
 
-/// How far a [`resize_edge`] moved this pass: the primary button's drag, a screen reader's
-/// increase and decrease requests, plus Left / Right Arrow while it has the focus
+/// Left and Right Arrow presses a focused widget takes for itself. egui moves the focus with the
+/// arrows unless the focused widget's filter locks them, and it stores that filter only once
+/// the widget has had the focus for a pass; an arrow pressed before that already turned into a
+/// focus move, which is cancelled here.
+fn take_horizontal_arrows(ui: &Ui, id: egui::Id) -> (usize, usize) {
+    ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+    let (left, right) = ui.input_mut(|i| {
+        (i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft), i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+    });
+    if left + right > 0 {
+        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
+    (left, right)
+}
+
+/// The width a [`resize_edge`] asks for this pass, given the `width` its column shows: while the
+/// primary button drags it, the width the column had when the drag began plus how far the pointer
+/// moved since (so a drag past the narrowest width and back follows the pointer); otherwise a
+/// screen reader's increase and decrease requests, plus Left / Right Arrow while it has the focus
 /// ([`EDGE_KEY_STEP`] narrower or wider per request or press). A focused edge keeps the arrows
 /// (egui would move the focus with them); Tab and Escape still leave it.
-pub fn resize_edge_delta(ui: &Ui, resp: &Response) -> f32 {
+pub fn resize_edge_width(ui: &Ui, resp: &Response, width: f32) -> Option<f32> {
+    let start_id = resp.id.with("resize-start-width");
+    if resp.drag_started_by(egui::PointerButton::Primary) {
+        ui.data_mut(|d| d.insert_temp(start_id, width));
+    }
+    if resp.dragged_by(egui::PointerButton::Primary)
+        && let Some(start) = ui.data(|d| d.get_temp::<f32>(start_id))
+        && let Some((origin, now)) = ui.input(|i| i.pointer.press_origin().zip(i.pointer.latest_pos()))
+    {
+        let target = start + now.x - origin.x;
+        return (target != width).then_some(target);
+    }
     let requests = ui.input(|i| {
         i.num_accesskit_action_requests(resp.id, egui::accesskit::Action::Increment) as f32
             - i.num_accesskit_action_requests(resp.id, egui::accesskit::Action::Decrement) as f32
     });
-    let dragged = if resp.dragged_by(egui::PointerButton::Primary) { resp.drag_delta().x } else { 0.0 } + requests * EDGE_KEY_STEP;
-    if !resp.has_focus() {
-        return dragged;
+    let keys = if resp.has_focus() {
+        let (left, right) = take_horizontal_arrows(ui, resp.id);
+        right as f32 - left as f32
+    } else {
+        0.0
+    };
+    let steps = requests + keys;
+    if steps == 0.0 {
+        return None;
     }
-    ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
-    let (left, right) = ui.input_mut(|i| {
-        (i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft), i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
-    });
-    dragged + (right as f32 - left as f32) * EDGE_KEY_STEP
+    ui.data_mut(|d| d.insert_temp(resp.id.with("reveal-edge"), true));
+    Some(width + steps * EDGE_KEY_STEP)
 }
 
-/// The column that a focused header moves before, in the order of the shown columns.
-pub fn column_move_by_keys<'a>(ui: &Ui, resp: &Response, shown: &[&'a str], column: &str, t: &Tokens) -> Option<Option<&'a str>> {
+/// Whether a [`resize_edge`] is asked for its default width: a double-click, or Enter while it
+/// has the focus.
+pub fn resize_edge_reset(ui: &Ui, resp: &Response) -> bool {
+    resp.double_clicked() || (resp.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)))
+}
+
+/// The column that a focused header moves before, in the `order` of all the columns of which
+/// `shown` are shown. The column goes right after the shown column that ends up on its left, so a
+/// step back undoes a step even next to hidden columns.
+pub fn column_move_by_keys<'a>(ui: &Ui, resp: &Response, order: &[&'a str], shown: &dyn Fn(&str) -> bool, column: &str, t: &Tokens) -> Option<Option<&'a str>> {
     ui.ctx().accesskit_node_builder(resp.id, |node| node.set_description(crate::i18n::tr("Left/Right arrow keys move the column")));
     if !resp.has_focus() {
         return None;
@@ -1248,18 +1325,19 @@ pub fn column_move_by_keys<'a>(ui: &Ui, resp: &Response, shown: &[&'a str], colu
     if resp.rect.is_positive() {
         ui.painter().rect_stroke(resp.rect, 0.0, Stroke::new(1.0, t.text), StrokeKind::Inside);
     }
-    ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
-    let (left, right) = ui.input_mut(|input| {
-        (input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft), input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
-    });
-    let from = shown.iter().position(|id| *id == column)?;
-    let to = from.saturating_add_signed(right as isize - left as isize).min(shown.len().saturating_sub(1));
+    let (left, right) = take_horizontal_arrows(ui, resp.id);
+    let visible: Vec<&'a str> = order.iter().copied().filter(|id| shown(id)).collect();
+    let from = visible.iter().position(|id| *id == column)?;
+    let to = from.saturating_add_signed(right as isize - left as isize).min(visible.len().saturating_sub(1));
     if to == from {
         return None;
     }
 
     ui.data_mut(|d| d.insert_temp(resp.id.with("reveal-moved-column"), true));
-    Some(shown.get(if to < from { to } else { to + 1 }).copied())
+    // Right after the shown column that ends up on its left: hidden columns that sat beside it
+    // stay on the side they were, so a step back puts it where it was.
+    let after = |id: &str| order.iter().position(|c| *c == id).map(|at| order.get(at + 1).copied());
+    if to < from { to.checked_sub(1).map_or(Some(order.first().copied()), |previous| after(visible[previous])) } else { after(visible[to]) }
 }
 
 /// Scrolled header offset after moving the focused column, sufficient to put it back in view.

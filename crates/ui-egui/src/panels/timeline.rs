@@ -428,6 +428,8 @@ const NAME_W: f32 = 190.0;
 const MIN_NAME_W: f32 = 120.0;
 /// The narrowest an edge drag leaves the other resizable columns.
 const MIN_COL_W: f32 = 40.0;
+/// The widest a resizable column gets (the widths are summed, so none may reach infinity).
+const MAX_COL_W: f32 = 10_000.0;
 /// The room property values get in After Effects' default columns: the Switches and Parent &
 /// Link columns they sit over.
 const VALUE_W: f32 = SW * 8.0 + 6.0 + PARENT_W;
@@ -441,11 +443,11 @@ pub const RESIZABLE: [(&str, f32); 6] =
 pub fn column_width(tl: &crate::state::TimelineState, id: &str) -> Option<f32> {
     let (_, default) = RESIZABLE.iter().find(|c| c.0 == id)?;
     let min = if id == "name" { MIN_NAME_W } else { MIN_COL_W };
-    Some(tl.column_widths.get(id).copied().filter(|w| w.is_finite()).unwrap_or(*default).max(min))
+    Some(tl.column_widths.get(id).copied().filter(|w| w.is_finite()).unwrap_or(*default).clamp(min, MAX_COL_W))
 }
 
-/// Sets a resizable column's width (at least its minimum), or with `None` gives it its default
-/// width again. Returns the width it now has.
+/// Sets a resizable column's width (at least its minimum, at most [`MAX_COL_W`]), or with `None`
+/// gives it its default width again. Returns the width it now has.
 pub fn set_column_width(tl: &mut crate::state::TimelineState, id: &str, width: Option<f32>) -> Result<f32, String> {
     if !RESIZABLE.iter().any(|c| c.0 == id) {
         return Err(format!("column `{id}` can't be resized (one of: {})", RESIZABLE.map(|c| c.0).join(", ")));
@@ -454,7 +456,7 @@ pub fn set_column_width(tl: &mut crate::state::TimelineState, id: &str, width: O
         Some(w) if !w.is_finite() => return Err("the width must be a finite number".into()),
         Some(w) => {
             let min = if id == "name" { MIN_NAME_W } else { MIN_COL_W };
-            tl.column_widths.insert(id.to_string(), w.max(min));
+            tl.column_widths.insert(id.to_string(), w.clamp(min, MAX_COL_W));
         }
         None => {
             tl.column_widths.remove(id);
@@ -510,8 +512,12 @@ struct Vis {
     out: bool,
     duration: bool,
     stretch: bool,
-    /// The name column's width before it fills a wider pane.
+    /// The name column's width: as dragged (`name_set`), else before it fills a wider pane.
     name_w: f32,
+    /// Whether the name column has the width the user gave it, so it does not fill a wider pane.
+    name_set: bool,
+    /// Whether any property, group or expression row is shown: only they need room for values.
+    values: bool,
     comment_w: f32,
     in_w: f32,
     out_w: f32,
@@ -543,6 +549,8 @@ impl Vis {
             duration: v("duration"),
             stretch: v("stretch"),
             name_w: w("name"),
+            name_set: tl.column_widths.get("name").is_some_and(|w| w.is_finite()),
+            values: true,
             comment_w: w("comment"),
             in_w: w("in"),
             out_w: w("out"),
@@ -591,10 +599,14 @@ impl Vis {
     fn fixed(&self) -> f32 {
         COLUMNS.iter().filter(|c| c.0 != "name" && self.shown(c.0)).map(|c| self.width(c.0)).sum()
     }
-    /// The room the outline adds right of the last column for property values ([`VALUE_W`]):
+    /// The room the outline adds right of the last column for property values ([`VALUE_W`]), while
+    /// rows with values are shown:
     /// what the shown columns from where the values start (see [`Cols::value_x`]: the Switches
     /// column when it is shown right of the name column, as in After Effects) leave short of it.
     fn value_reserve(&self) -> f32 {
+        if !self.values {
+            return 0.0;
+        }
         let ids = self.order.map(|i| COLUMNS[i].0);
         let at = |id: &str| ids.iter().position(|c| *c == id).unwrap_or(0);
         let name = at("name");
@@ -674,8 +686,9 @@ impl Cols {
 }
 
 fn cols(x0: f32, width: f32, vis: Vis) -> Cols {
-    // The name column fills the width the other columns and the property values leave.
-    let name_w = (width - vis.fixed() - vis.value_reserve()).max(MIN_NAME_W);
+    // The name column has the width it was given, else it fills the width the other columns and
+    // the property values leave.
+    let name_w = if vis.name_set { vis.name_w } else { (width - vis.fixed() - vis.value_reserve()).max(MIN_NAME_W) };
     let mut at = [x0; 13];
     let mut x = x0;
     for i in vis.order {
@@ -1887,6 +1900,9 @@ struct Tl {
     oscroll: f32,
     /// Right edge of the base outline content, including its value reserve.
     outline_end: f32,
+    /// What the rooms property values need depend on: the outline's width, and where the values
+    /// start and the Parent & Link column sits from the outline's start.
+    value_sig: [f32; 3],
     cw: Cols,
     graph_x0: f32,
     graph_x1: f32,
@@ -1929,7 +1945,8 @@ struct Rw {
     ui_actions: Vec<UiAct>,
     hit_rows: Vec<(Rect, Row)>,
     dim_hits: Vec<(u64, Vec<Rect>)>,
-    value_overflow: f32,
+    /// The room each property row drawn this frame needs right of the outline (0: none).
+    value_rooms: Vec<(u64, f32)>,
 }
 
 /// One visible row: what the per-kind drawing steps need to know about it.
@@ -1974,6 +1991,25 @@ fn value_overflow_id(comp: ItemId) -> egui::Id {
     egui::Id::unique(("tl-value-overflow", comp))
 }
 
+fn value_rows_id(comp: ItemId) -> egui::Id {
+    egui::Id::unique(("tl-value-rows", comp))
+}
+
+/// The room property editors moved past a control need right of the outline, kept for every
+/// property row (also those scrolled out of view) while the columns stay as they were.
+#[derive(Clone, Default, PartialEq)]
+struct ValueRooms {
+    sig: [f32; 3],
+    rooms: std::collections::BTreeMap<u64, f32>,
+}
+
+impl ValueRooms {
+    /// The most room any row needs.
+    fn most(&self) -> f32 {
+        self.rooms.values().copied().fold(0.0, f32::max)
+    }
+}
+
 /// Computes this frame's layout: zoom, scroll and the panel's regions.
 fn layout(app: &mut EffectcraftApp, ui: &egui::Ui, rect: Rect, cid: ItemId, comp: &Arc<Comp>) -> Tl {
     let t = app.tokens;
@@ -1986,13 +2022,16 @@ fn layout(app: &mut EffectcraftApp, ui: &egui::Ui, rect: Rect, cid: ItemId, comp
     let ruler_h = 34.0;
     let colhdr_h = 22.0;
     let footer_h = 24.0;
-    let vis = Vis::of(&app.ui.timeline);
+    let mut vis = Vis::of(&app.ui.timeline);
+    vis.values = ctx.data(|d| d.get_temp::<bool>(value_rows_id(cid))).unwrap_or(true);
     let left_w = vis.natural().clamp(420.0, (rect.width() * 0.72).max(420.0));
     // Columns wider than the pane scroll horizontally (Shift+wheel / trackpad over the outline,
     // or the scroll bar above the footer); the name column keeps its minimum width.
     let natural_w = vis.natural();
     let content_w = natural_w.max(left_w);
-    let value_overflow = ctx.data(|d| d.get_temp::<f32>(value_overflow_id(cid))).unwrap_or_default();
+    let probe = cols(0.0, content_w, vis);
+    let value_sig = [probe.value_x, probe.parent, content_w];
+    let value_overflow = ctx.data(|d| d.get_temp::<ValueRooms>(value_overflow_id(cid))).filter(|r| r.sig == value_sig).map_or(0.0, |r| r.most());
     let overflow = content_w - left_w + value_overflow;
     app.ui.timeline.outline_scroll = app.ui.timeline.outline_scroll.clamp(0.0, overflow);
     let oscroll = app.ui.timeline.outline_scroll;
@@ -2048,6 +2087,7 @@ fn layout(app: &mut EffectcraftApp, ui: &egui::Ui, rect: Rect, cid: ItemId, comp
         overflow,
         oscroll,
         outline_end: outline_start + content_w,
+        value_sig,
         cw,
         graph_x0,
         graph_x1,
@@ -2146,7 +2186,7 @@ fn begin_rows(app: &mut EffectcraftApp, ui: &mut egui::Ui, tl: Tl) -> Rw {
         ui_actions: Vec::new(),
         hit_rows: Vec::new(),
         dim_hits: Vec::new(),
-        value_overflow: 0.0,
+        value_rooms: Vec::new(),
         tl,
     }
 }
@@ -2183,6 +2223,16 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     column_header_icons(app, g);
     column_header_interact(app, ui, g);
     let rows = Arc::new(with_expr_rows(build_rows(app, &comp), &comp, &app.ui.timeline, &g.ctx));
+    // Only property, group and expression rows need room for values; the next frame's outline
+    // keeps it while there are any.
+    let has_values = rows.iter().any(|r| !matches!(r.kind, RowKind::Layer));
+    let had_values = g.ctx.data(|d| d.get_temp::<bool>(value_rows_id(cid)));
+    if had_values != Some(has_values) {
+        g.ctx.data_mut(|d| d.insert_temp(value_rows_id(cid), has_values));
+        if had_values.unwrap_or(true) != has_values {
+            g.ctx.request_repaint();
+        }
+    }
     let total_h: f32 = rows.iter().map(|r| row_height(r, g.rh)).sum();
     g.max_scroll = (total_h - g.rows_rect.height() + g.rh).max(0.0);
     g.rows = rows;
@@ -2208,13 +2258,22 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     marquee::scroll(app, g);
     draw_rows(app, ui, g, &ectx);
     let width_key = value_overflow_id(cid);
-    let measured = g.value_overflow.ceil();
+    let props: std::collections::HashSet<u64> = g.tl.rows.iter().filter_map(|r| if let RowKind::Prop { uid } = r.kind { Some(uid) } else { None }).collect();
     let changed = g.tl.ctx.data_mut(|data| {
-        if data.get_temp::<f32>(width_key).unwrap_or_default() == measured {
-            return false;
+        let old =
+            data.get_temp::<ValueRooms>(width_key).filter(|r| r.sig == g.tl.value_sig).unwrap_or(ValueRooms { sig: g.tl.value_sig, ..Default::default() });
+        let mut rooms = old.clone();
+        for (uid, room) in &g.value_rooms {
+            if *room > 0.0 {
+                rooms.rooms.insert(*uid, room.ceil());
+            } else {
+                rooms.rooms.remove(uid);
+            }
         }
-        data.insert_temp(width_key, measured);
-        true
+        rooms.rooms.retain(|uid, _| props.contains(uid));
+        let changed = rooms.most() != old.most();
+        data.insert_temp(width_key, rooms);
+        changed
     });
     if changed {
         // The extra scroll range must not grow the Name column and push the editors farther right.
@@ -2971,22 +3030,27 @@ fn column_header_interact(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut T
         let full = Rect::from_min_size(pos2(x, ch.min.y), vec2(w, colhdr_h));
         app.auto.add(&format!("timeline.header.{id}"), full, label);
         let header = egui::Id::unique(("tl-colhdr-keyboard", id));
-        let focused = ui.memory(|m| m.has_focus(header));
         let clip = full.intersect(hdr_rect);
-        if !clip.is_positive() && !focused {
-            continue;
-        }
-
-        if focused {
-            let scroll = crate::widgets::reveal_moved_column(ui, header, full, hdr_rect, g.oscroll, g.overflow);
+        // A header out of view stays in the Tab order with an empty pointer target; focused, it
+        // scrolls into view.
+        let response = ui.interact(clip, header, Sense::focusable_noninteractive());
+        if response.has_focus() {
+            let scroll = if response.gained_focus() {
+                crate::widgets::reveal_column(full, hdr_rect, g.oscroll, g.overflow)
+            } else {
+                crate::widgets::reveal_moved_column(ui, header, full, hdr_rect, g.oscroll, g.overflow)
+            };
             if scroll != g.oscroll {
                 app.ui.timeline.outline_scroll = scroll;
                 ui.ctx().request_repaint();
             }
         }
-        let response = ui.interact(clip, header, Sense::focusable_noninteractive());
         crate::a11y::role_name(&response, egui::accesskit::Role::ColumnHeader, tr(label));
-        if let Some(before) = crate::widgets::column_move_by_keys(ui, &response, &shown, id, &g.t) {
+        if !clip.is_positive() {
+            crate::widgets::offscreen_bounds(ui, header, full, hdr_rect);
+        }
+        let order = cw.vis.order.map(|i| COLUMNS[i].0);
+        if let Some(before) = crate::widgets::column_move_by_keys(ui, &response, &order, &|c| cw.vis.shown(c), id, &g.t) {
             actions.push(("timeline.moveColumn".into(), json!({"column": id, "before": before})));
         }
     }
@@ -3000,9 +3064,12 @@ fn column_header_interact(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut T
         }
         // The node first: the hover text becomes its accessible description only on an existing node.
         let resp = ui.interact(r, egui::Id::unique(("tl-colhdr-tip", key)), Sense::hover());
-        crate::a11y::role_name(&resp, egui::accesskit::Role::ColumnHeader, tr(name));
+        // `label` and `#` are a column each: their header node and `timeline.header.label` /
+        // `.num` already name them, so they get no second node.
+        if col != key {
+            crate::a11y::role_name(&resp, egui::accesskit::Role::ColumnHeader, tr(name));
+        }
         let _ = resp.on_hover_text(tr(tip));
-        // `label` and `#` are a column each: `timeline.header.label` / `.num` already name them.
         if col != key {
             app.auto.add(&format!("timeline.header.{col}.{key}"), r, name);
         }
@@ -3060,16 +3127,20 @@ fn column_header_move(ui: &egui::Ui, hresp: &egui::Response, g: &mut Tl, hdr_rec
     let Some(col) = ui.ctx().data(|d| d.get_temp::<&'static str>(drag_id)) else { return };
     if let Some(pt) = ui.input(|i| i.pointer.latest_pos()) {
         let (before, x) = column_drop(cw, pt.x);
+        // Released outside the header, the drag is cancelled.
+        let over = hdr_rect.contains(pt);
         if hresp.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            let hp = g.p.with_clip_rect(hdr_rect);
-            hp.line_segment([pos2(x, hdr_rect.min.y + 1.0), pos2(x, hdr_rect.max.y - 1.0)], Stroke::new(2.0, g.t.accent));
+            ui.ctx().set_cursor_icon(if over { egui::CursorIcon::Grabbing } else { egui::CursorIcon::NotAllowed });
+            if over {
+                let hp = g.p.with_clip_rect(hdr_rect);
+                hp.line_segment([pos2(x, hdr_rect.min.y + 1.0), pos2(x, hdr_rect.max.y - 1.0)], Stroke::new(2.0, g.t.accent));
+            }
         }
         // Dropped where it already is (on itself or the shown column after it): nothing moves,
         // not even past hidden columns.
         let shown: Vec<&str> = cw.vis.order.map(|i| COLUMNS[i].0).into_iter().filter(|id| cw.vis.shown(id)).collect();
         let next = shown.iter().position(|c| *c == col).and_then(|i| shown.get(i + 1)).copied();
-        if hresp.drag_stopped_by(egui::PointerButton::Primary) && before != Some(col) && before != next {
+        if hresp.drag_stopped_by(egui::PointerButton::Primary) && over && before != Some(col) && before != next {
             g.actions.push(("timeline.moveColumn".into(), json!({"column": col, "before": before})));
         }
     }
@@ -3091,17 +3162,27 @@ fn column_drop(cw: &Cols, x: f32) -> (Option<&'static str>, f32) {
     (None, cw.end)
 }
 
-/// The right edges of the resizable column headers: drag one to resize its column
-/// (`timeline.columnWidth`), double-click it for the column's default width; focused, Left /
-/// Right Arrow narrow or widen it.
+/// The right edges of the resizable column headers, left to right as the columns stand: drag one
+/// to resize its column (`timeline.columnWidth`), double-click it (or press Enter, focused) for
+/// the column's default width; focused, Left / Right Arrow narrow or widen it, and the outline
+/// scrolls to keep it in view.
 fn column_header_edges(app: &mut EffectcraftApp, ui: &egui::Ui, g: &mut Tl, ch: Rect, hdr_rect: Rect) {
+    let (oscroll, overflow) = (g.oscroll, g.overflow);
     let cw = &g.cw;
     let actions = &mut g.actions;
     let hp = g.p.with_clip_rect(hdr_rect);
-    for (id, _) in RESIZABLE {
+    for id in cw.vis.order.map(|i| COLUMNS[i].0) {
+        if !RESIZABLE.iter().any(|c| c.0 == id) {
+            continue;
+        }
         let Some((x, w)) = cw.span(id) else { continue };
         let full = Rect::from_center_size(pos2(x + w, ch.center().y), vec2(8.0, ch.height()));
-        let Some((resp, edge)) = crate::widgets::resize_edge(ui, full, hdr_rect, egui::Id::unique(("tl-col-edge", id))) else { continue };
+        let (resp, edge) = crate::widgets::resize_edge(ui, full, hdr_rect, egui::Id::unique(("tl-col-edge", id)));
+        let scroll = crate::widgets::reveal_resize_edge(ui, &resp, full, hdr_rect, oscroll, overflow);
+        if scroll != oscroll {
+            app.ui.timeline.outline_scroll = scroll;
+            ui.ctx().request_repaint();
+        }
         let label = COLUMNS.iter().find(|c| c.0 == id).map_or(id, |c| c.1);
         let label = if id == "name" && app.ui.timeline.source_name { "Source Name" } else { label };
         if edge.is_positive() {
@@ -3115,11 +3196,11 @@ fn column_header_edges(app: &mut EffectcraftApp, ui: &egui::Ui, g: &mut Tl, ch: 
         }
         crate::widgets::context_menu(&resp, |ui| column_menu(app, ui, &mut *actions));
         // From the width shown: a name column filling a wide pane narrows from there.
-        let delta = crate::widgets::resize_edge_delta(ui, &resp);
-        if resp.double_clicked() {
+        let width = crate::widgets::resize_edge_width(ui, &resp, w);
+        if crate::widgets::resize_edge_reset(ui, &resp) {
             actions.push(("timeline.columnWidth".into(), json!({"column": id})));
-        } else if delta != 0.0 {
-            actions.push(("timeline.columnWidth".into(), json!({"column": id, "width": w + delta})));
+        } else if let Some(width) = width {
+            actions.push(("timeline.columnWidth".into(), json!({"column": id, "width": width})));
         }
     }
 }
@@ -3964,14 +4045,15 @@ fn group_switches(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &
         }
         app.auto.add(&format!("timeline.group.{uid}.twirl"), tw, name);
     }
-    if let Some(en) = fx {
+    // A hidden column has no place in the row: its slot can lie over the name.
+    if let Some(en) = fx.as_ref().filter(|_| cw.vis.switches) {
         let fr_ = Rect::from_center_size(pos2(cw.switches + SW * 3.0 + SW / 2.0, cy), vec2(16.0, 16.0));
         if widgets::icon_toggle(ui, fr_, Icon::Fx, *en, &t, egui::Id::unique(("gfx", uid)), Sense::click()).clicked() {
             actions.push(("effect.toggle".into(), json!({"layer": layer.id.0, "effect": uid})));
         }
         app.auto.add(&format!("timeline.group.{uid}.fx"), fr_, name);
     }
-    if let Some(en) = eye {
+    if let Some(en) = eye.as_ref().filter(|_| cw.vis.av) {
         // A layer style's or shape item's eye switch in the A/V column, like AE.
         let er = Rect::from_center_size(pos2(cw.av + 10.0, cy), vec2(15.0, 15.0));
         lp.rect_stroke(er.shrink(1.5), 2.0, Stroke::new(1.0, t.separator), StrokeKind::Inside);
@@ -4633,18 +4715,29 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
     for control in controls.into_iter().flatten() {
         let next_x = control.max.x + PROPERTY_VALUE_GAP;
         if vx < next_x {
-            let width = *width.get_or_insert_with(|| property_value_width(ui, layer, prop, &value, &g.tl.t.for_value(prop.has_expression())));
+            // The width with the typing field: a click that opens it must not move the editor.
+            let width = *width.get_or_insert_with(|| property_value_width(ui, layer, prop, &value, &g.tl.t.for_value(prop.has_expression()), Some(true)));
             if vx + width > control.min.x {
                 vx = next_x;
             }
         }
     }
+    let mut room = 0.0;
     if let Some(width) = width
         && vx > start_x
     {
         let right = vx + width + PROPERTY_VALUE_GAP;
-        g.value_overflow = g.value_overflow.max(right - g.tl.outline_end);
+        room = (right - g.tl.outline_end).max(0.0);
+        // Typed into, an editor moved past a control scrolls the outline until it is in view.
+        let t = g.tl.t.for_value(prop.has_expression());
+        let (now, rest) = (property_value_width(ui, layer, prop, &value, &t, None), property_value_width(ui, layer, prop, &value, &t, Some(false)));
+        let out = vx + now + PROPERTY_VALUE_GAP - (g.tl.graph_x0 - 1.0);
+        if now > rest && out > 0.0 {
+            app.ui.timeline.outline_scroll += out;
+            ui.ctx().request_repaint();
+        }
     }
+    g.value_rooms.push((*uid, room));
 
     let ve = ValueEdit::new(ui, &lp, layer, prop, pos2(vx, cy), ectx.time);
     let dims = value_editor(app, ui, &ve, &value, &mut *actions);
@@ -6303,15 +6396,17 @@ impl<'a> ValueEdit<'a> {
 }
 
 /// The value's footprint includes the larger hot-text field when a number is being typed.
-fn property_value_width(ui: &egui::Ui, layer: &Layer, prop: &Property, value: &Value, t: &Tokens) -> f32 {
+/// `typing` forces the field to be taken as typed into (`Some(true)`) or at rest (`Some(false)`);
+/// `None` follows what the user is doing.
+fn property_value_width(ui: &egui::Ui, layer: &Layer, prop: &Property, value: &Value, t: &Tokens, typing: Option<bool>) -> f32 {
     let scalar = egui::Id::unique(("v", prop.uid, 0));
-    let number = |id, value, decimals, suffix| widgets::hot_number_width(ui, id, value, decimals, suffix, t.hot_text);
+    let number = |id, value, decimals, suffix| widgets::hot_number_width(ui, id, value, decimals, suffix, t.hot_text, typing);
     let text_width = |text| ui.painter().layout_no_wrap(text, Tokens::ui(12.0), t.hot_text).size().x;
     match value {
         Value::Scalar(value) if matches!(prop.ui, ParamUi::Angle) => {
             let (revolutions, degrees) = super::fx_widgets::split_angle(*value);
             let id = scalar.with("rev");
-            let revolutions = widgets::hot_number_width(ui, id, revolutions as f64, 0, "x", t.hot_text);
+            let revolutions = widgets::hot_number_width(ui, id, revolutions as f64, 0, "x", t.hot_text, typing);
             revolutions + if degrees < 0.0 { 0.0 } else { text_width("+".into()) } + number(scalar, degrees, 1, "°") - 4.0
         }
         Value::Scalar(value) => {
