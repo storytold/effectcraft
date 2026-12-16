@@ -243,7 +243,7 @@ fn offset(angle: f64, distance: f64) -> [f64; 2] {
 
 fn evaluate(ctx: &EvalCtx, layer: &Layer, g: &PropGroup) -> Styles {
     let (ga, galt) = global_light(ctx, layer, g);
-    let mut s = Styles { layer_mode: layer.blend_mode, ..Styles::default() };
+    let mut s = Styles::default();
     for sg in g.groups().filter(|x| x.enabled) {
         let f = |m: &str, d: f64| ctx.f(layer, sg, m, d);
         let pct = |m: &str, d: f64| (ctx.f(layer, sg, m, d) / 100.0).clamp(0.0, 1.0);
@@ -345,6 +345,7 @@ fn evaluate(ctx: &EvalCtx, layer: &Layer, g: &PropGroup) -> Styles {
             _ => {}
         }
     }
+    s.layer_mode = layer.blend_mode;
     s
 }
 
