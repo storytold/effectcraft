@@ -116,3 +116,29 @@ fn empty_disk_cache_in_settings_asks_and_returns_to_settings() {
     click(&mut h, "dialog.purge.purge");
     assert_eq!((h.state().dialog, entries(&h)), (Some(Dialog::Settings), 0), "Purge empties it and goes back to Settings");
 }
+
+/// A purge opened from the menu closes to no dialog on every answer, even when Settings was
+/// opened earlier and About took its place.
+#[test]
+fn a_menu_purge_after_about_replaced_settings_never_reopens_settings() {
+    let mut h = harness("about");
+    cache_one_frame(&mut h);
+    let ctx = h.ctx.clone();
+    menus::invoke(h.state_mut(), &ctx, "app.settings", json!({"page": "disk"})).unwrap();
+    h.run_steps(4);
+    menus::invoke(h.state_mut(), &ctx, "app.about", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().dialog, Some(Dialog::About));
+    click(&mut h, "about.close");
+    assert_eq!(h.state().dialog, None);
+
+    invoke(&mut h, "disk");
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    assert_eq!((h.state().dialog, entries(&h)), (None, 1), "Escape closes to no dialog");
+    invoke(&mut h, "disk");
+    click(&mut h, "dialog.purge.cancel");
+    assert_eq!((h.state().dialog, entries(&h)), (None, 1), "Cancel closes to no dialog");
+    invoke(&mut h, "disk");
+    click(&mut h, "dialog.purge.purge");
+    assert_eq!((h.state().dialog, entries(&h)), (None, 0), "Purge closes to no dialog");
+}

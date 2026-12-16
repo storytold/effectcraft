@@ -14,10 +14,12 @@ use crate::theme::Tokens;
 use crate::{Dialog, EffectcraftApp};
 
 /// The purge waiting on the prompt: its params and the disk cache's size when it opened, whether
-/// it has been drawn yet, and where focus goes back to once it is answered.
+/// it opened over Settings, whether it has been drawn yet, and where focus goes back to once it
+/// is answered.
 #[derive(Clone, Debug, Default)]
 pub struct Pending {
     pub command: Option<(Value, u64)>,
+    over_settings: bool,
     shown: bool,
     back_to: Option<egui::Id>,
 }
@@ -34,7 +36,8 @@ pub fn guard(app: &mut EffectcraftApp, id: &str, params: &Value) -> bool {
         return false;
     }
     let bytes = app.session.execute("cache.diskStats", json!({})).ok().and_then(|s| s["bytes"].as_u64()).unwrap_or(0);
-    app.dialog_state.purge = Pending { command: Some((params.clone(), bytes)), ..Default::default() };
+    let over_settings = app.dialog == Some(Dialog::Settings);
+    app.dialog_state.purge = Pending { command: Some((params.clone(), bytes)), over_settings, ..Default::default() };
     app.dialog = Some(Dialog::PurgeCaches);
     true
 }
@@ -97,7 +100,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
 /// with focus where it was.
 pub(crate) fn close(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let pending = std::mem::take(&mut app.dialog_state.purge);
-    super::forms::close_over_settings(app);
+    app.dialog = pending.over_settings.then_some(Dialog::Settings);
     if let Some(id) = pending.back_to {
         ctx.memory_mut(|m| m.request_focus(id));
     }
