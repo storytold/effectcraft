@@ -321,6 +321,34 @@ fn anchor_grouping_line_rotates_around_line_centre() {
     assert!(cy.windows(2).all(|w| w[1] > w[0] + 10.0), "{cy:?}");
 }
 
+#[test]
+fn text_runs_inside_a_closed_path_until_reversed() {
+    let (mut p, cid, comp) = setup(400, 400);
+    let mut l = text_layer(&mut p, &comp, doc("PATH", 30.0));
+    let centre = kurbo::Point::new(200.0, 200.0);
+    let clockwise_ring: Vec<[f64; 2]> = (0..32)
+        .map(|k| {
+            let a = k as f64 * std::f64::consts::TAU / 32.0;
+            [centre.x + 120.0 * a.sin(), centre.y - 120.0 * a.cos()]
+        })
+        .collect();
+    mask(&mut p, &mut l, &clockwise_ring, true);
+    set(&mut l, "text/pathOptions/path", Value::Enum(1));
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let first_two = |p: &Project| {
+        let g = glyph_paths(&ctx(p, cid, 0.0), &p.comp(cid).unwrap().layers[0]);
+        let c: Vec<kurbo::Vec2> = g.iter().take(2).map(|x| effectcraft_path::bounds(std::slice::from_ref(&x.0)).unwrap().center() - centre).collect();
+        (c[0], c[1])
+    };
+    let (a, b) = first_two(&p);
+    assert!(a.hypot() < 120.0, "inside: {a:?}");
+    assert!(a.cross(b) < 0.0, "counter-clockwise: {a:?} then {b:?}");
+    set(&mut p.comp_mut(cid).unwrap().layers[0], "text/pathOptions/reversePath", Value::Bool(true));
+    let (a, b) = first_two(&p);
+    assert!(a.hypot() > 120.0, "outside: {a:?}");
+    assert!(a.cross(b) > 0.0, "clockwise: {a:?} then {b:?}");
+}
+
 fn mask(p: &mut Project, l: &mut Layer, pts: &[[f64; 2]], closed: bool) {
     let mut next = p.next_id;
     let mut ids = Ids(&mut next);

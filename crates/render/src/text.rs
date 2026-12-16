@@ -665,7 +665,7 @@ fn text_path(ctx: &EvalCtx, layer: &Layer, text: &PropGroup) -> Option<(PathMeas
     let mask = layer.masks()?.groups().nth(k - 1)?;
     let Some(Value::Path(sp)) = ctx.group_value(layer, mask, "path") else { return None };
     let bp = effectcraft_path::to_kurbo(&sp);
-    let pm = PathMeasure::new(&bp, ctx.b(layer, po, "reversePath"));
+    let pm = PathMeasure::new(&bp, ctx.b(layer, po, "reversePath") != sp.closed);
     if pm.is_empty() {
         return None;
     }
