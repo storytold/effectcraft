@@ -236,3 +236,35 @@ fn duplicate_copies_selected_text_selector_not_the_layer() {
     assert_eq!(s.active_comp().unwrap().layers.len(), 1);
     assert_eq!(anims(&s).groups().count(), 2, "the animator is copied");
 }
+
+#[test]
+fn a_mask_chosen_as_the_text_path_stops_clipping_the_text() {
+    use effectcraft_project::{GroupKind, MaskMode};
+    let (mut s, t) = session();
+    let ring = json!([[0, -100], [100, 0], [0, 100], [-100, 0]]);
+    s.execute("mask.new", json!({"layer": t, "vertices": ring, "closed": true})).unwrap();
+    s.execute("mask.new", json!({"layer": t, "vertices": ring, "closed": true})).unwrap();
+    let modes = |s: &Session| -> Vec<MaskMode> {
+        let l = s.active_comp().unwrap().layer(LayerId(t)).unwrap();
+        l.masks()
+            .unwrap()
+            .groups()
+            .map(|g| match g.kind {
+                GroupKind::Mask { mode, .. } => mode,
+                _ => panic!("not a mask"),
+            })
+            .collect()
+    };
+    let path = |s: &Session| text_group(s).prop("pathOptions/path").unwrap().value.as_enum();
+    assert_eq!(modes(&s), [MaskMode::Add, MaskMode::Add]);
+
+    s.execute("prop.set", json!({"layer": t, "path": "text/pathOptions/path", "value": 2})).unwrap();
+    assert_eq!(modes(&s), [MaskMode::Add, MaskMode::None], "the chosen mask stops clipping, the other is untouched");
+
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!((path(&s), modes(&s)), (0, vec![MaskMode::Add, MaskMode::Add]), "one undo step restores both");
+    s.execute("edit.redo", json!({})).unwrap();
+
+    s.execute("prop.set", json!({"layer": t, "path": "text/pathOptions/path", "value": 0})).unwrap();
+    assert_eq!(modes(&s), [MaskMode::Add, MaskMode::None], "back to no path leaves the mask as it is");
+}
