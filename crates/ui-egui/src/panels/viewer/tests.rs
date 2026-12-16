@@ -278,3 +278,61 @@ fn every_3d_view_finds_its_japanese_row() {
     }
     crate::i18n::ui::set_current("en");
 }
+
+#[test]
+fn every_pen_edit_shows_a_cursor_unlike_drawing() {
+    use pen::{PenAction, PenCursor, PenHit, PenMod, action};
+    let vertex = VertexHit { layer: LayerId(1), mask: 2, index: 0, pos: Pos2::ZERO, tangent: None, vertex: [0.0; 2], l2c: Mat3::IDENTITY };
+    let key = ov::KeyHit {
+        layer: LayerId(1),
+        prop: 3,
+        time: Tick::from_seconds_f64(1.0),
+        pos: Pos2::ZERO,
+        tangent: None,
+        value: [0.0; 3],
+        p2c: Mat3::IDENTITY,
+        axes: None,
+    };
+    let frame = ov::PathFrame { layer: LayerId(1), prop: 3, time: Tick::from_seconds_f64(0.5), pos: Pos2::ZERO, axes: None };
+    let hits = [
+        PenHit::CloseCurrent,
+        PenHit::Tangent(VertexHit { tangent: Some(true), ..vertex }),
+        PenHit::Vertex { hit: vertex, open_end: false },
+        PenHit::Vertex { hit: vertex, open_end: true },
+        PenHit::MotionTangent,
+        PenHit::MotionKey(key),
+        PenHit::Segment { layer: LayerId(1), mask: 2, segment: 0, t: 0.5 },
+        PenHit::MotionFrame(frame),
+        PenHit::Empty,
+    ];
+    for (i, hit) in hits.into_iter().enumerate() {
+        for drawing in [false, true] {
+            for m in [PenMod::None, PenMod::Alt, PenMod::Command, PenMod::Shift] {
+                let a = action(hit, drawing, m);
+                let case = format!("hit {i}, drawing {drawing}, {m:?}");
+                let draws = matches!(a, PenAction::NewPath | PenAction::Append | PenAction::Close);
+                let moves = matches!(
+                    a,
+                    PenAction::SelectMoveVertex { .. }
+                        | PenAction::DragTangent { one_side: false, .. }
+                        | PenAction::MotionKey { .. }
+                        | PenAction::DragMotionTangent
+                );
+                assert_eq!(a.cursor() == PenCursor::Glyph(crate::icons::Icon::Pen), draws, "{case}: the plain pen exactly when it draws");
+                assert_eq!(a.cursor() == PenCursor::System(egui::CursorIcon::Move), moves, "{case}: the move pointer exactly when it moves");
+                let on_point = matches!(hit, PenHit::Vertex { .. });
+                if drawing && !(on_point && matches!(m, PenMod::Alt | PenMod::Command)) {
+                    assert!(draws, "{case}: while drawing, the press keeps drawing");
+                }
+                if !drawing && on_point {
+                    let expected = match m {
+                        PenMod::Alt => matches!(a, PenAction::ConvertVertex(_)),
+                        PenMod::Command => matches!(a, PenAction::DeleteVertex(_)),
+                        PenMod::None | PenMod::Shift => matches!(a, PenAction::SelectMoveVertex { .. }),
+                    };
+                    assert!(expected, "{case}: a point is edited, not drawn on");
+                }
+            }
+        }
+    }
+}
