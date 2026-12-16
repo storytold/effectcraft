@@ -14,6 +14,7 @@ pub use effectcraft_time::Tick;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
 
 fn select(project: &Project, selected: Option<ItemId>) -> Result<ItemId, String> {
     if let Some(id) = selected {
@@ -126,6 +127,47 @@ pub struct Composition {
     revision: u64,
     scene: Scene,
     gpu: Gpu,
+    cache: Option<Weak<DeviceCache>>,
+}
+
+/// Retain at most one idle GPU context between linked sessions. The host
+/// owns this cache for the lifetime of a device. Active compositions never
+/// borrow one another's context or wait for another render to finish.
+#[derive(Default)]
+pub struct DeviceCache {
+    idle: Mutex<Option<Gpu>>,
+}
+
+impl DeviceCache {
+    /// Reopen the project from disk, reusing compiled pipelines only on the
+    /// exact device and queue. A concurrent open may create a fresh context.
+    pub fn open(
+        self: &Arc<Self>,
+        path: &Path,
+        selected: Option<ItemId>,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<Composition, String> {
+        Composition::load(path, selected, adapter, device, queue, Some(self))
+    }
+}
+
+impl Drop for Composition {
+    fn drop(&mut self) {
+        let Some(cache) = self.cache.as_ref().and_then(Weak::upgrade) else { return };
+        if std::thread::panicking() {
+            return;
+        }
+        // Never preserve project uploads, scratch textures, or particle
+        // checkpoints across sessions, even when both projects use item 1.
+        self.gpu.context().discard_kept();
+        if let Ok(mut idle) = cache.idle.lock()
+            && idle.is_none()
+        {
+            *idle = Some(self.gpu.clone());
+        }
+    }
 }
 
 /// Logical source transfers. The output itself stays in GPU storage.
@@ -139,9 +181,24 @@ impl Composition {
     /// Select the sole root when no item ID is supplied. The initial revision is one.
     /// The caller must pass the adapter that created the device and its matching queue.
     pub fn open(path: &Path, selected: Option<ItemId>, adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self, String> {
+        Self::load(path, selected, adapter, device, queue, None)
+    }
+
+    fn load(
+        path: &Path,
+        selected: Option<ItemId>,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cache: Option<&Arc<DeviceCache>>,
+    ) -> Result<Self, String> {
         let scene = Scene::load(path, selected, &device.limits())?;
-        let gpu = Gpu::new(adapter, device.clone(), queue.clone())?;
-        Ok(Self { path: path.to_owned(), selected, revision: 1, scene, gpu })
+        let idle = cache.and_then(|c| c.idle.lock().ok()?.take());
+        let gpu = match idle {
+            Some(gpu) if gpu.device() == device && &gpu.context().queue == queue => gpu,
+            _ => Gpu::new(adapter, device.clone(), queue.clone())?,
+        };
+        Ok(Self { path: path.to_owned(), selected, revision: 1, scene, gpu, cache: cache.map(Arc::downgrade) })
     }
 
     /// Output dimensions in pixels.
@@ -153,6 +210,16 @@ impl Composition {
     /// buffer on this device. A revision change reloads the project. Reopen after
     /// a resize. Never use the contents as a new frame if this returns an error.
     pub fn render_into(&mut self, t: Tick, revision: u64, out: &wgpu::Buffer) -> Result<Uploads, String> {
+        // An interrupted or failed render must not warm a later session.
+        let cache = self.cache.take();
+        let result = self.render_frame(t, revision, out);
+        if result.is_ok() {
+            self.cache = cache;
+        }
+        result
+    }
+
+    fn render_frame(&mut self, t: Tick, revision: u64, out: &wgpu::Buffer) -> Result<Uploads, String> {
         if revision != self.revision {
             let next = Scene::load(&self.path, self.selected, &self.gpu.device().limits())?;
             if next.id != self.scene.id || next.extent != self.scene.extent {
@@ -202,6 +269,38 @@ mod tests {
 
     fn comp() -> Comp {
         Comp::new(192, 108, FrameRate::FPS_30, Tick::from_seconds_f64(1.))
+    }
+
+    #[test]
+    fn failed_frame_discards_the_context_instead_of_returning_it_to_the_host() -> Result<(), Box<dyn Error>> {
+        let gpu = match Gpu::try_headless() {
+            Ok(gpu) => gpu,
+            Err(error) if std::env::var("EFFECTCRAFT_REQUIRE_GPU").as_deref() == Ok("1") => return Err(error.into()),
+            Err(_) => return Ok(()),
+        };
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("title.ecproj");
+        let mut project = Project::default();
+        project.add_item("Title", Label::Red, None, ItemKind::Comp(comp().into()));
+        std::fs::write(&path, project.to_json())?;
+        let host = Arc::new(DeviceCache::default());
+        let session = |gpu: Gpu| -> Result<Composition, String> {
+            let scene = Scene::load(&path, None, &gpu.device().limits())?;
+            Ok(Composition { path: path.clone(), selected: None, revision: 1, scene, gpu, cache: Some(Arc::downgrade(&host)) })
+        };
+        drop(session(gpu)?);
+        let idle = host.idle.lock().unwrap().take().ok_or("lost idle context")?;
+        let image = idle.device().create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 192 * 108 * 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let mut next = session(idle)?;
+        assert!(next.render_into(Tick(-1), 1, &image).is_err());
+        drop(next);
+        assert!(host.idle.lock().unwrap().is_none());
+        Ok(())
     }
 
     #[test]
