@@ -245,7 +245,7 @@ fn apply_om_template(om: &mut OutputModule, t: &OutputModule) {
 const EXR_COMPRESSIONS: &str = "none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab";
 
 /// The `format` parameter's values.
-const FORMATS: &str = "format: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff";
+const FORMATS: &str = "format: h264|hevc|av1|prores|uncompressed|webm|mkv|png|jpeg|tiff|exr|tga|gif|wav|aiff";
 
 /// `channels` (refusing RGBA where the format has no alpha) and `color`/`alphaMode`.
 fn apply_channels_and_alpha(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<()> {
@@ -454,6 +454,11 @@ fn apply_output(om: &mut OutputModule, templates: &RenderTemplates, roi: Option<
         }
         // The format's extension exactly once (`Comp 2.mov.mov` → `Comp 2.mov`).
         om.output = om.format.with_extension(&om.output);
+    }
+    // Matroska's Opus is mixed at 48 kHz: store the rate actually used, so automation responses
+    // never show a rate this output cannot honour.
+    if om.format == OutputFormat::Mkv {
+        om.audio_sample_rate = 48_000;
     }
     if *om != before {
         // Output To alone doesn't make the module custom.

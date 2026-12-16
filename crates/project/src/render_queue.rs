@@ -541,16 +541,19 @@ pub enum OutputFormat {
     /// AV1 video (+ AAC audio) in MP4 (`av01`). WebM with AV1: [`OutputFormat::WebM`] with
     /// [`WebmVideoCodec::Av1`].
     Av1,
+    /// Matroska (`.mkv`): AV1 video + Opus audio.
+    Mkv,
     /// Uncompressed 8-bit RGB / ARGB (`raw `) in QuickTime (+ PCM audio), for handing to an
     /// external encoder.
     Uncompressed,
 }
 
 impl OutputFormat {
-    pub const ALL: [OutputFormat; 14] = [
+    pub const ALL: [OutputFormat; 15] = [
         OutputFormat::H264,
         OutputFormat::Hevc,
         OutputFormat::Av1,
+        OutputFormat::Mkv,
         OutputFormat::ProRes,
         OutputFormat::Uncompressed,
         OutputFormat::WebM,
@@ -579,6 +582,7 @@ impl OutputFormat {
             OutputFormat::Aiff => "AIFF",
             OutputFormat::Hevc => "HEVC (H.265)",
             OutputFormat::Av1 => "AV1",
+            OutputFormat::Mkv => "MKV (AV1)",
             OutputFormat::Uncompressed => "QuickTime (Uncompressed)",
         }
     }
@@ -596,6 +600,7 @@ impl OutputFormat {
             OutputFormat::Wav => "wav",
             OutputFormat::Aiff => "aif",
             OutputFormat::Hevc | OutputFormat::Av1 => "mp4",
+            OutputFormat::Mkv => "mkv",
         }
     }
     pub fn is_sequence(self) -> bool {
@@ -605,14 +610,36 @@ impl OutputFormat {
         )
     }
     pub fn is_movie(self) -> bool {
-        matches!(self, OutputFormat::H264 | OutputFormat::ProRes | OutputFormat::Uncompressed | OutputFormat::WebM | OutputFormat::Hevc | OutputFormat::Av1)
+        matches!(
+            self,
+            OutputFormat::H264
+                | OutputFormat::ProRes
+                | OutputFormat::Uncompressed
+                | OutputFormat::WebM
+                | OutputFormat::Hevc
+                | OutputFormat::Av1
+                | OutputFormat::Mkv
+        )
+    }
+    /// Formats whose video codec options live in [`OutputModule::codec`] (HEVC, AV1, MKV).
+    pub fn has_codec_options(self) -> bool {
+        matches!(self, OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::Mkv)
     }
     /// Audio-only outputs (no video is rendered).
     pub fn is_audio_only(self) -> bool {
         matches!(self, OutputFormat::Wav | OutputFormat::Aiff)
     }
     pub fn supports_alpha(self) -> bool {
-        !matches!(self, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::JpegSequence | OutputFormat::Wav | OutputFormat::Aiff)
+        !matches!(
+            self,
+            OutputFormat::H264
+                | OutputFormat::Hevc
+                | OutputFormat::Av1
+                | OutputFormat::Mkv
+                | OutputFormat::JpegSequence
+                | OutputFormat::Wav
+                | OutputFormat::Aiff
+        )
     }
     pub fn supports_audio(self) -> bool {
         self.is_movie() || self.is_audio_only()
@@ -631,6 +658,7 @@ impl OutputFormat {
             "h264" | "mp4" | "avc" => OutputFormat::H264,
             "hevc" | "h265" | "hevch265" | "hvc1" | "x265" => OutputFormat::Hevc,
             "av1" | "av01" | "mp4av1" => OutputFormat::Av1,
+            "mkv" | "matroska" | "mkvav1" | "mkv(av1)" => OutputFormat::Mkv,
             "prores" | "mov" | "quicktime" | "quicktimeprores" => OutputFormat::ProRes,
             "uncompressed" | "quicktimeuncompressed" | "rawvideo" => OutputFormat::Uncompressed,
             "png" | "pngsequence" => OutputFormat::PngSequence,
@@ -1311,6 +1339,11 @@ impl OutputModule {
         let (w, h) = self.frame_size(w, h, settings.effective_scale(comp));
         self.format.coded_size(w, h)
     }
+    /// The audio sample rate the output is actually mixed and encoded at: Matroska's audio is
+    /// Opus, which is mixed at 48 kHz whatever rate the module stores.
+    pub fn effective_audio_sample_rate(&self) -> u32 {
+        if self.format == OutputFormat::Mkv { 48_000 } else { self.audio_sample_rate }
+    }
     /// Every setting as `(label, value)` lines (render logs).
     pub fn describe(&self) -> Vec<(&'static str, String)> {
         let mut v = vec![
@@ -1350,7 +1383,7 @@ impl OutputModule {
                 format!(
                     "{:?} · {} Hz · {} · {}",
                     self.audio,
-                    self.audio_sample_rate,
+                    self.effective_audio_sample_rate(),
                     if self.audio_channels == 1 { "Mono" } else { "Stereo" },
                     self.audio_format.label()
                 ),
@@ -1431,7 +1464,7 @@ impl OutputModule {
                 "{} · {ch}",
                 if self.channels == Channels::Rgba && !self.prores_profile.is_4444() { "Apple ProRes 4444" } else { self.prores_profile.label() }
             ),
-            OutputFormat::Hevc | OutputFormat::Av1 => format!("{} · {}", self.format.label(), self.codec_summary()),
+            OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::Mkv => format!("{} · {}", self.format.label(), self.codec_summary()),
             OutputFormat::ExrSequence => format!("{} · {} · {} · {ch}", self.format.label(), self.exr_compression_label(), self.exr_bit_depth.label()),
             OutputFormat::WebM if self.webm_codec == WebmVideoCodec::Av1 => {
                 format!("WebM (AV1 + Opus {} kbps) · {}", self.opus_bitrate_kbps, self.codec_summary())
@@ -2255,5 +2288,17 @@ mod tests {
         assert_eq!(m.exr_compression_label(), "B44A (lossy)");
         let old: OutputModule = serde_json::from_str(r#"{"format":"ExrSequence","channels":"Rgba"}"#).unwrap();
         assert_eq!((old.exr_compression, old.exr_bit_depth), (ExrCompression::Zip, ExrBitDepth::Float));
+    }
+
+    /// Matroska audio is Opus, mixed at 48 kHz: the effective rate and the summary say 48 kHz even
+    /// when an old module stores 96 kHz, and another format keeps its stored rate.
+    #[test]
+    fn mkv_audio_reports_its_48_khz_mix_rate() {
+        let mut m = OutputModule::for_format(OutputFormat::Mkv);
+        m.audio_sample_rate = 96_000;
+        assert_eq!(m.effective_audio_sample_rate(), 48_000);
+        assert!(m.describe().iter().any(|(k, v)| *k == "Audio Output" && v.contains("48000 Hz")), "{:?}", m.describe());
+        m.format = OutputFormat::H264;
+        assert_eq!(m.effective_audio_sample_rate(), 96_000);
     }
 }

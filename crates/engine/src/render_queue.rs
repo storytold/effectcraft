@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use effectcraft_project::render_queue::{
-    OutputFormat, OutputModule, PostRenderAction, RenderQueueItem, RenderStatus, RenderTiming, TemplateVars, expand_template,
+    OutputFormat, OutputModule, PostRenderAction, RateControlMode, RenderQueueItem, RenderStatus, RenderTiming, TemplateVars, expand_template,
 };
 use effectcraft_project::{ItemId, ItemKind, LayerSource, Project};
 use effectcraft_render::{ExprHost, FootageSource};
@@ -355,15 +355,22 @@ pub fn output_bits(format: OutputFormat, depth: effectcraft_project::BitDepth) -
     }
 }
 
-/// The bytes an output writes per frame, estimated from its data rate (H.264 bitrate, Apple's
-/// published ProRes target rates at 1080p29.97 scaled by frame size, typical rates otherwise).
+/// The bytes an output writes per frame, estimated from its data rate (the configured target
+/// bitrate where the encoder encodes to one, Apple's published ProRes target rates at 1080p29.97
+/// scaled by frame size, typical rates otherwise).
 pub fn bytes_per_frame(om: &OutputModule, w: u32, h: u32, fps: f64) -> f64 {
     use effectcraft_project::render_queue::ProResProfile::*;
     let fps = fps.max(1.0);
     let px = (w as f64 * h as f64) / (1920.0 * 1080.0);
     let mbps = |m: f64| m * 1_000_000.0 / 8.0;
     match om.format {
-        OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 => om.bitrate_kbps as f64 * 1000.0 / 8.0 / fps,
+        OutputFormat::H264 => om.bitrate_kbps as f64 * 1000.0 / 8.0 / fps,
+        // HEVC / AV1 (MP4) and MKV (AV1 in Matroska) share the codec rate control the encoders
+        // are configured with: the target bitrate in bitrate mode, a heuristic in constant quality.
+        OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::Mkv => match om.codec.rate_control {
+            RateControlMode::Bitrate => om.bitrate_kbps as f64 * 1000.0 / 8.0 / fps,
+            RateControlMode::Quality => mbps(8.0) * px / fps,
+        },
         OutputFormat::ProRes => {
             let rate = match om.prores_profile {
                 Proxy => 45.0,

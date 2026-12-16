@@ -9,7 +9,8 @@
 //! frames every two seconds, inter frames between them: SimpleBlocks carry the key flag, inter
 //! BlockGroups a ReferenceBlock; the alpha stream's key frames line up with the colour stream's),
 //! Opus from `craft_audio::opus::Encoder` (SILK / hybrid / CELT, 48 kHz, 20 ms packets,
-//! `CodecDelay` = pre-skip). WAV (RIFF, PCM or IEEE float; RF64 past 4 GiB) and AIFF (big-endian
+//! `CodecDelay` = pre-skip; the final packet's silent tail is signalled with
+//! `DiscardPadding`). WAV (RIFF, PCM or IEEE float; RF64 past 4 GiB) and AIFF (big-endian
 //! PCM, 80-bit extended sample rate; AIFF-C `fl32` for float; an error past 4 GiB, which AIFF
 //! cannot hold) follow their published file layouts.
 
@@ -68,6 +69,21 @@ pub(crate) fn el_uint(out: &mut Vec<u8>, id: u32, v: u64) {
     el(out, id, &b[skip..]);
 }
 
+/// A signed-integer element in the shortest two's-complement form that keeps its sign.
+pub(crate) fn el_sint(out: &mut Vec<u8>, id: u32, v: i64) {
+    let bytes = v.to_be_bytes();
+    let mut start = 0;
+    while start < 7 {
+        let sign_bit = (bytes[start + 1] & 0x80) != 0;
+        if (bytes[start] == 0x00 && !sign_bit) || (bytes[start] == 0xFF && sign_bit) {
+            start += 1;
+        } else {
+            break;
+        }
+    }
+    el(out, id, &bytes[start..]);
+}
+
 pub(crate) fn el_float(out: &mut Vec<u8>, id: u32, v: f64) {
     el(out, id, &v.to_be_bytes());
 }
@@ -94,6 +110,9 @@ struct Frame {
     prev_ms: Option<i64>,
     data: Vec<u8>,
     alpha: Option<Vec<u8>>,
+    /// `DiscardPadding` in nanoseconds for a BlockGroup audio packet (its padded tail);
+    /// `None` writes a SimpleBlock.
+    discard_ns: Option<i64>,
 }
 
 fn cluster(frames: &mut [Frame]) -> Vec<u8> {
@@ -104,7 +123,20 @@ fn cluster(frames: &mut [Frame]) -> Vec<u8> {
     for f in frames.iter() {
         let rel = (f.ms - base).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
         match &f.alpha {
-            None => el(&mut body, 0xA3, &block(f.track, rel, if f.key { 0x80 } else { 0x00 }, &f.data)),
+            None => match f.discard_ns {
+                None => el(&mut body, 0xA3, &block(f.track, rel, if f.key { 0x80 } else { 0x00 }, &f.data)),
+                // A SimpleBlock cannot carry DiscardPadding, so the padded final audio
+                // packet goes out as a BlockGroup: Block, then DiscardPadding (RFC 9559
+                // section 5.1.3.5.7).
+                Some(ns) => {
+                    // A Block's flags byte is reserved, so it stays 0x00 even for a key frame:
+                    // only a SimpleBlock carries the key-frame bit (RFC 9559 sections 10.1-10.2).
+                    let mut g = vec![];
+                    el(&mut g, 0xA1, &block(f.track, rel, 0x00, &f.data));
+                    el_sint(&mut g, 0x75A2, ns);
+                    el(&mut body, 0xA0, &g);
+                }
+            },
             Some(a) => {
                 let mut g = vec![];
                 el(&mut g, 0xA1, &block(f.track, rel, 0x00, &f.data));
@@ -174,14 +206,17 @@ pub(crate) fn video_track(codec: &str, private: Option<&[u8]>, rate: FrameRate, 
     v
 }
 
-pub(crate) fn webm_head(duration_ms: f64, video: &[u8], audio: &OpusTrack) -> (Vec<u8>, u64, u64) {
+/// The EBML header, the Segment size placeholder, Info and Tracks, for a Matroska-family file:
+/// `doc_type` is `"webm"` for WebM or `"matroska"` for MKV. Returns the head, the Segment size
+/// offset and the start of the Segment body.
+pub(crate) fn webm_head(doc_type: &str, duration_ms: f64, video: &[u8], audio: &OpusTrack) -> (Vec<u8>, u64, u64) {
     let mut head = vec![];
     let mut eb = vec![];
     el_uint(&mut eb, 0x4286, 1);
     el_uint(&mut eb, 0x42F7, 1);
     el_uint(&mut eb, 0x42F2, 4);
     el_uint(&mut eb, 0x42F3, 8);
-    el_str(&mut eb, 0x4282, "webm");
+    el_str(&mut eb, 0x4282, doc_type);
     el_uint(&mut eb, 0x4287, 4);
     el_uint(&mut eb, 0x4285, 2);
     el(&mut head, EBML, &eb);
@@ -245,7 +280,7 @@ impl OpusTrack {
         Ok(OpusTrack { enc, channels, cursor: start.to_units_floor(OPUS_RATE as i64), pcm: vec![], packets: 0 })
     }
 
-    pub(crate) fn until(&mut self, job: &Cx, until: Tick, finish: bool, mut push: impl FnMut(i64, Vec<u8>)) -> Result<()> {
+    pub(crate) fn until(&mut self, job: &Cx, until: Tick, finish: bool, mut push: impl FnMut(i64, Vec<u8>, Option<i64>)) -> Result<()> {
         let Some(enc) = self.enc.as_mut() else { return Ok(()) };
         let end = until.to_units_floor(OPUS_RATE as i64);
         if end > self.cursor {
@@ -256,17 +291,29 @@ impl OpusTrack {
         }
         let fs = craft_audio::opus::Encoder::FRAME_SIZE * self.channels;
         if finish && !self.pcm.is_empty() {
-            // Pad the last packet (pre-skip + padding cover the encoder delay).
-            let pad = (fs - self.pcm.len() % fs) % fs + fs;
-            self.pcm.extend(std::iter::repeat_n(0.0, pad));
+            // Push the encoder lookahead out at the end: append the pre-skip silence and
+            // encode every complete frame. The start trim (`CodecDelay` = pre-skip) accounts
+            // for that silence; a final partial frame is padded below and its unused tail
+            // is signalled with `DiscardPadding` so players stop at the last source sample.
+            let pre_skip = enc.pre_skip() as usize * self.channels;
+            self.pcm.extend(std::iter::repeat_n(0.0, pre_skip));
         }
         // Packets are read in place and the encoded samples dropped once: draining each packet
         // from the front would shift the rest of the batch's audio every 20 ms.
-        for packet in self.pcm.chunks_exact(fs) {
-            push(self.packets as i64 * 20, enc.encode_float(packet).map_err(opus_error)?);
+        let complete = self.pcm.len() / fs * fs;
+        for packet in self.pcm[..complete].chunks_exact(fs) {
+            push(self.packets as i64 * 20, enc.encode_float(packet).map_err(opus_error)?, None);
             self.packets += 1;
         }
-        self.pcm.drain(..self.pcm.len() / fs * fs);
+        self.pcm.drain(..complete);
+        if finish && !self.pcm.is_empty() {
+            let real = self.pcm.len() / self.channels;
+            let discard_ns = (craft_audio::opus::Encoder::FRAME_SIZE - real) as i64 * 1_000_000_000 / OPUS_RATE as i64;
+            self.pcm.resize(fs, 0.0);
+            push(self.packets as i64 * 20, enc.encode_float(&self.pcm).map_err(opus_error)?, Some(discard_ns));
+            self.packets += 1;
+            self.pcm.clear();
+        }
         Ok(())
     }
 }
@@ -303,12 +350,12 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
     let mut file = job.timed(Stage::Write, || job.create(&path))?;
     let v = video_track("V_VP9", None, rate, w, h, alpha);
-    let (head, size_pos, seg_start) = webm_head(duration_ms, &v, &audio);
+    let (head, size_pos, seg_start) = webm_head("webm", duration_ms, &v, &audio);
     job.timed(Stage::Write, || file.write_all(&head).map_err(io))?;
     let mut seg_len = head.len() as u64 - seg_start;
 
     let mut audio_until = |until: Tick, frames: &mut Vec<Frame>, finish: bool| {
-        audio.until(job, until, finish, |ms, data| frames.push(Frame { ms, track: 2, key: true, prev_ms: None, data, alpha: None }))
+        audio.until(job, until, finish, |ms, data, discard_ns| frames.push(Frame { ms, track: 2, key: true, prev_ms: None, data, alpha: None, discard_ns }))
     };
 
     let batch = batch_size();
@@ -335,7 +382,15 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
                 },
             );
             let k = i + j as u64;
-            frames.push(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a });
+            frames.push(Frame {
+                ms: frame_ms(k),
+                track: 1,
+                key: color.key,
+                prev_ms: (k > 0).then(|| frame_ms(k - 1)),
+                data: color.data,
+                alpha: a,
+                discard_ns: None,
+            });
         }
         drop(pixels);
         job.add_time(Stage::Encode, t);

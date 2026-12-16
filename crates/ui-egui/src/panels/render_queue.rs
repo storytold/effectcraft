@@ -284,13 +284,12 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
                 v.push((mark(o.webm_bitrate, &format!("Target Bitrate ({} kbps)…", o.bitrate_kbps)), json!({"form": "bitrate"})));
                 v.push((mark(o.keyframe_interval > 0, "Key Frame Interval…"), json!({"form": "keyframes"})));
             }
-            v.push(("-".into(), Value::Null));
-            for kbps in [24u32, 32, 64, 96, 128, 192, 256] {
-                v.push((mark(o.opus_bitrate_kbps == kbps, &tr_args("Opus Bitrate: {} kbps", &[&kbps])), json!({"audioBitrate": kbps})));
-            }
-            for (a, k) in [(OpusApplication::Audio, "audio"), (OpusApplication::Voip, "voice")] {
-                v.push((mark(o.opus_application == a, &tr_args("Opus Tuning: {}", &[&(a.label())])), json!({"opusApplication": k})));
-            }
+            opus_menu(o, &mut v);
+        }
+        OutputFormat::Mkv => {
+            // MKV always writes AV1, so there is no video codec selector, only its options.
+            codec_menu(o, &mut v);
+            opus_menu(o, &mut v);
         }
         OutputFormat::JpegSequence => {
             v.push(("-".into(), Value::Null));
@@ -343,8 +342,9 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
             };
             v.push((mark(o.audio == a, label), json!({"audio": l})));
         }
-        for sr in [44_100u32, 48_000, 96_000] {
-            v.push((mark(o.audio_sample_rate == sr, &format!("Sample Rate: {:.1} kHz", sr as f64 / 1000.0)), json!({"sampleRate": sr})));
+        let rates: &[u32] = if o.format == OutputFormat::Mkv { &[48_000] } else { &[44_100, 48_000, 96_000] };
+        for &sr in rates {
+            v.push((mark(o.effective_audio_sample_rate() == sr, &format!("Sample Rate: {:.1} kHz", sr as f64 / 1000.0)), json!({"sampleRate": sr})));
         }
         v.push((mark(o.audio_channels == 1, "Audio Channels: Mono"), json!({"audioChannels": "mono"})));
         v.push((mark(o.audio_channels != 1, "Audio Channels: Stereo"), json!({"audioChannels": "stereo"})));
@@ -418,6 +418,17 @@ fn codec_menu(o: &effectcraft_engine::project::render_queue::OutputModule, v: &m
         v.push((mark(o.keyframe_interval == k, &l), json!({"keyframeInterval": k})));
     }
     v.push((mark(false, "Key Frame Interval…"), json!({"form": "keyframes"})));
+}
+
+/// Opus audio options, shared by the Matroska-family outputs (WebM and MKV).
+fn opus_menu(o: &effectcraft_engine::project::render_queue::OutputModule, v: &mut Vec<(String, Value)>) {
+    v.push(("-".into(), Value::Null));
+    for kbps in [24u32, 32, 64, 96, 128, 192, 256] {
+        v.push((mark(o.opus_bitrate_kbps == kbps, &tr_args("Opus Bitrate: {} kbps", &[&kbps])), json!({"audioBitrate": kbps})));
+    }
+    for (a, k) in [(OpusApplication::Audio, "audio"), (OpusApplication::Voip, "voice")] {
+        v.push((mark(o.opus_application == a, &tr_args("Opus Tuning: {}", &[&(a.label())])), json!({"opusApplication": k})));
+    }
 }
 
 /// Open the form behind a `{"form": …}` menu entry.
