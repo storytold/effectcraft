@@ -2,7 +2,7 @@
 //! Reload, Find in Folder… and Close. Plugging the drive back in brings the files back where they were, without a
 //! button, and the window closes; nothing in the project changes.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use effectcraft_engine::Session;
@@ -20,9 +20,10 @@ impl effectcraft_engine::Importer for Probe {
 }
 
 /// `<root>/Media/plate.png` used by a saved `<root>/p.ecproj`; the media folder is then moved away ("unplugged").
-fn unplugged(name: &str) -> (PathBuf, String) {
-    let root = std::env::temp_dir().join(format!("ec-ui-missing-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+/// The folder goes away when the returned guard drops.
+fn unplugged() -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
     std::fs::create_dir_all(root.join("Media")).unwrap();
     let plate = root.join("Media").join("plate.png");
     std::fs::write(&plate, b"not decoded here").unwrap();
@@ -33,7 +34,7 @@ fn unplugged(name: &str) -> (PathBuf, String) {
     s.execute("file.saveAs", json!({"path": path})).unwrap();
     drop(s);
     std::fs::rename(root.join("Media"), root.join("Away")).unwrap();
-    (root, path)
+    (dir, path)
 }
 
 fn plug_back(root: &Path) {
@@ -54,6 +55,10 @@ fn open(path: &str) -> Harness<'static, EffectcraftApp> {
 
 fn showing(h: &Harness<'_, EffectcraftApp>) -> bool {
     h.state().dialog == Some(Dialog::MissingFootage)
+}
+
+fn checked(h: &Harness<'_, EffectcraftApp>) -> bool {
+    !h.state().session.tasks.iter().any(|t| t.kind == "footageCheck")
 }
 
 /// Steps the window, in real time, until `done` holds or `seconds` pass; whether it held.
@@ -91,7 +96,8 @@ fn missing(h: &Harness<'_, EffectcraftApp>) -> usize {
 
 #[test]
 fn the_window_lists_missing_footage_on_open_and_reload_brings_it_back() {
-    let (root, path) = unplugged("reload");
+    let (dir, path) = unplugged();
+    let root = dir.path();
     let mut h = open(&path);
     assert!(wait_for(&mut h, 10, showing), "the window opened by itself");
     let rows = h.state().auto.query("dialog.missingFootage.item.").len();
@@ -101,31 +107,29 @@ fn the_window_lists_missing_footage_on_open_and_reload_brings_it_back() {
     }
     click(&mut h, "dialog.missingFootage.reload");
     assert!(showing(&h), "nothing is back yet: the window stays");
-    plug_back(&root);
+    plug_back(root);
     click(&mut h, "dialog.missingFootage.reload");
     h.run_steps(2);
     assert!(!showing(&h), "every file is back: the window closed");
     assert_eq!(missing(&h), 0);
     assert!(h.state().ui.status.contains("online"), "the status line says so: {}", h.state().ui.status);
     assert!(!h.state().session.is_dirty(), "the project did not change");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn plugging_the_drive_back_in_closes_the_window_by_itself() {
-    let (root, path) = unplugged("auto");
+    let (dir, path) = unplugged();
     let mut h = open(&path);
     assert!(wait_for(&mut h, 10, showing), "setup: the window opened");
-    plug_back(&root);
+    plug_back(dir.path());
     assert!(wait_for(&mut h, 10, |h| !showing(h)), "the window closed by itself once the file was back");
     assert_eq!(missing(&h), 0);
     assert!(!h.state().session.is_dirty());
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn closed_with_escape_it_stays_closed_and_a_complete_project_opens_none() {
-    let (root, path) = unplugged("close");
+    let (dir, path) = unplugged();
     let mut h = open(&path);
     assert!(wait_for(&mut h, 10, showing), "setup: the window opened");
     h.key_press(Key::Escape);
@@ -134,9 +138,27 @@ fn closed_with_escape_it_stays_closed_and_a_complete_project_opens_none() {
     h.run_steps(20);
     assert!(!showing(&h), "and it does not come back while the file is still missing");
 
-    plug_back(&root);
+    plug_back(dir.path());
     let mut h = open(&path);
-    h.run_steps(30);
+    assert!(wait_for(&mut h, 10, checked), "setup: the footage check finished");
+    h.run_steps(3);
     assert!(!showing(&h), "nothing missing: no window");
-    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A project opened over another one's window gets a window of its own, once its check is done; closed, that one
+/// stays closed.
+#[test]
+fn a_project_opened_over_the_window_gets_its_own_and_closed_it_stays_closed() {
+    let (_first, first) = unplugged();
+    let (_second, second) = unplugged();
+    let mut h = open(&first);
+    assert!(wait_for(&mut h, 10, showing), "setup: the window opened");
+    h.state_mut().session.execute("file.open", json!({"path": second})).unwrap();
+    h.run_steps(2);
+    assert!(wait_for(&mut h, 10, |h| checked(h) && showing(h)), "the second project's window opened after its check");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(!showing(&h), "Escape closed it");
+    h.run_steps(20);
+    assert!(!showing(&h), "and it does not come back while the file is still missing");
 }

@@ -38,11 +38,18 @@ fn rows(app: &EffectcraftApp) -> Vec<(u64, String, String)> {
     rows
 }
 
-/// Once per opened project, when its footage check is done and no other dialog is up: open the window if any footage
-/// is missing.
+/// Once per opened project, when its footage check is done and no other dialog is up (an app dialog, a modal framework
+/// or ScriptUI window, a file dialog waiting for its answer): open the window if any footage is missing. A window
+/// offered for a project another one has replaced closes without a word; the new project gets its own offer.
 pub fn offer(app: &mut EffectcraftApp) {
     let epoch = app.session.script_ui.project_epoch;
-    if app.dialog_state.missing_footage.offered == Some(epoch) || app.dialog.is_some() {
+    if app.dialog_state.missing_footage.offered == Some(epoch) {
+        return;
+    }
+    if app.dialog == Some(Dialog::MissingFootage) {
+        app.dialog = None;
+    }
+    if super::precomp::modal_open(app) || app.file_dialogs.any() {
         return;
     }
     if app.session.tasks.iter().any(|t| t.kind == "footageCheck") {
