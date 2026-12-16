@@ -9,7 +9,8 @@
 //! path to the target becomes the working line, and the line you left becomes a branch.
 //!
 //! States are whole-project snapshots (`Arc<Project>`). Each state has an id ([`HistoryNode::id`])
-//! that no other state of the session ever has, and that it keeps across undo, redo and jumps.
+//! that no other state of the session ever has, and that it keeps across undo, redo, jumps and
+//! helper metadata upgrades.
 //! The id is a number from a session-wide counter, not the snapshot's address: an address is
 //! handed to the next snapshot once the history lets go of the old one, an id never is.
 
@@ -42,6 +43,15 @@ pub struct History {
     /// The ids of the states held, shared by every copy of the history so that a copy kept for
     /// a rollback never hands out an id again.
     pub(crate) ids: Arc<Mutex<StateIds>>,
+    // Only metadata upgrades change a state's allocation without making a new history step.
+    pub(crate) upgraded: HashMap<usize, UpgradedState>,
+}
+
+#[derive(Clone)]
+pub(crate) struct UpgradedState {
+    // Weak references prevent address reuse without retaining the project contents.
+    snapshot: Weak<Project>,
+    original: Weak<Project>,
 }
 
 /// The ids of a session's states: a counter and the id of every snapshot the history holds.
@@ -247,6 +257,35 @@ impl Arena {
 }
 
 impl History {
+    fn identity(&self, project: &Arc<Project>) -> usize {
+        self.upgraded.get(&key(project)).map_or_else(|| key(project), |state| state.original.as_ptr() as usize)
+    }
+
+    /// Whether two project snapshots represent the same history state, including helper upgrades.
+    pub fn same_state(&self, a: &Arc<Project>, b: &Arc<Project>) -> bool {
+        self.identity(a) == self.identity(b)
+    }
+
+    /// Replace the storage of a history state after a helper upgrade, preserving its identity.
+    pub(crate) fn preserve_upgraded_state(&mut self, before: &Arc<Project>, after: &Arc<Project>) {
+        self.upgraded.retain(|_, state| state.snapshot.strong_count() > 0);
+        let original = self.upgraded.get(&key(before)).map_or_else(|| Arc::downgrade(before), |state| state.original.clone());
+        self.upgraded.insert(key(after), UpgradedState { snapshot: Arc::downgrade(after), original });
+        for branch in &mut self.branches {
+            if Arc::ptr_eq(&branch.parent, before) {
+                branch.parent = after.clone();
+            }
+        }
+    }
+
+    /// Restore the history before a script group trimmed its starting step. Keep the equivalent
+    /// snapshots created by helper registrations inside the group.
+    pub fn restore_before_group(&mut self, prior: &Self) {
+        let upgrades = std::mem::take(&mut self.upgraded);
+        *self = prior.clone();
+        self.upgraded.extend(upgrades);
+    }
+
     fn ids(&self) -> MutexGuard<'_, StateIds> {
         self.ids.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -480,6 +519,7 @@ impl Session {
         self.sanitize_after_replacement(edited.as_ref());
         self.bump();
         crate::commands::keep_crypto_probe(self, probe, &cur);
+        self.plugin_instances_stale();
         true
     }
 }
