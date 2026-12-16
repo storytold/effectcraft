@@ -359,6 +359,8 @@ pub(crate) fn view_command(v: effectcraft_render::three_d::View3D) -> &'static s
         Custom1 => "view.3d.custom1",
         Custom2 => "view.3d.custom2",
         Custom3 => "view.3d.custom3",
+        FrontLeft => "view.3d.frontLeft",
+        FrontRight => "view.3d.frontRight",
     }
 }
 

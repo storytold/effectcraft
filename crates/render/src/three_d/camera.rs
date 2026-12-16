@@ -440,10 +440,16 @@ pub enum View3D {
     /// The comp's default camera (50 mm, looking at the comp centre), ignoring camera layers;
     /// orbitable like the custom views.
     Default,
+    /// Perspective view from the front left, 45° to the side, at eye level; orbitable like the
+    /// custom views.
+    FrontLeft,
+    /// Perspective view from the front right, 45° to the side, at eye level; orbitable like the
+    /// custom views.
+    FrontRight,
 }
 
 impl View3D {
-    pub const ALL: [View3D; 11] = [
+    pub const ALL: [View3D; 13] = [
         View3D::ActiveCamera,
         View3D::Default,
         View3D::Front,
@@ -455,6 +461,8 @@ impl View3D {
         View3D::Custom1,
         View3D::Custom2,
         View3D::Custom3,
+        View3D::FrontLeft,
+        View3D::FrontRight,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -469,6 +477,8 @@ impl View3D {
             View3D::Custom2 => "Custom View 2",
             View3D::Custom3 => "Custom View 3",
             View3D::Default => "Default",
+            View3D::FrontLeft => "Front Left 45°",
+            View3D::FrontRight => "Front Right 45°",
         }
     }
     /// Stable id used by commands (`activeCamera`, `front`, `custom1`…).
@@ -485,11 +495,15 @@ impl View3D {
             View3D::Custom2 => "custom2",
             View3D::Custom3 => "custom3",
             View3D::Default => "default",
+            View3D::FrontLeft => "frontLeft",
+            View3D::FrontRight => "frontRight",
         }
     }
     pub fn from_id(s: &str) -> Option<View3D> {
         let k: String = s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
-        View3D::ALL.into_iter().find(|v| v.id().eq_ignore_ascii_case(&k) || v.label().replace(' ', "").eq_ignore_ascii_case(&k))
+        // Labels compare by their letters and digits too (`Front Left 45°` is `frontleft45`).
+        let squash = |t: &str| t.chars().filter(char::is_ascii_alphanumeric).collect::<String>();
+        View3D::ALL.into_iter().find(|v| v.id().eq_ignore_ascii_case(&k) || squash(v.label()).eq_ignore_ascii_case(&k))
     }
 }
 
@@ -533,6 +547,9 @@ pub fn default_view_cam(v: View3D, w: f64, h: f64) -> ViewCam {
         View3D::Custom1 => custom(30.0, -20.0),
         View3D::Custom2 => custom(0.0, -35.0),
         View3D::Custom3 => custom(-30.0, -20.0),
+        // Front Left/Right look at the comp centre from 45° to the side, at eye level.
+        View3D::FrontLeft => custom(45.0, 0.0),
+        View3D::FrontRight => custom(-45.0, 0.0),
         View3D::Default => ViewCam { eye: arr(vec3(w / 2.0, h / 2.0, -zoom)), poi: arr(c), down: [0.0, 1.0, 0.0], zoom, ortho: false },
     }
 }
