@@ -1216,27 +1216,38 @@ fn bench_cmd(args: &Args) -> Result<(), Failure> {
 }
 
 /// The model a bench option asks for: the file named on the command line, where failing to read or
-/// build it is an error saying why (not "not installed"); else the installed file, where a file that
-/// cannot be used just leaves the model out.
+/// build it is an error saying why (not "not installed"); else the installed file, where a missing
+/// file is skipped silently and any other read or load error is noted on stderr, and the run goes on
+/// without the model. The flag is true when an installed file was found but could not be used, so
+/// the caller does not also report the model as "not installed".
 fn bench_weights<T>(
     flag: &str,
     named: Option<&str>,
     installed: Option<std::path::PathBuf>,
     build: impl Fn(&[u8]) -> Result<T, String>,
-) -> Result<Option<T>, Failure> {
+) -> Result<(Option<T>, bool), Failure> {
     match named {
         Some(path) => {
             let bytes = std::fs::read(path).map_err(|e| Failure::Error(format!("{flag} {path}: {e}")))?;
-            build(&bytes).map(Some).map_err(|e| Failure::Error(format!("{flag} {path}: {e}")))
+            build(&bytes).map(|m| (Some(m), false)).map_err(|e| Failure::Error(format!("{flag} {path}: {e}")))
         }
-        None => Ok(installed.and_then(|p| match std::fs::read(&p) {
-            Ok(bytes) => build(&bytes).ok(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                note!("{}: {e}", p.display());
-                None
-            }
-        })),
+        None => Ok(match installed {
+            None => (None, false),
+            Some(p) => match std::fs::read(&p) {
+                Ok(bytes) => match build(&bytes) {
+                    Ok(m) => (Some(m), false),
+                    Err(e) => {
+                        note!("{flag}: installed model {}: {e}", p.display());
+                        (None, true)
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, false),
+                Err(e) => {
+                    note!("{flag}: installed model {}: {e}", p.display());
+                    (None, true)
+                }
+            },
+        }),
     }
 }
 
@@ -1248,21 +1259,22 @@ fn bench_roto(args: &Args) -> Result<(), Failure> {
     let session = effectcraft_host::session();
     // `--mobilesam FILE` uses the weights at FILE (a file that cannot be used is an error);
     // otherwise the installed ones.
-    let mobilesam: Option<std::sync::Arc<dyn MaskModel>> = bench_weights("--mobilesam", args.opt("--mobilesam"), session.model_path(&MOBILE_SAM), |bytes| {
-        match effectcraft_segment::load(MOBILE_SAM.id, bytes)? {
-            Loaded::Mask(m) => Ok(m),
-            _ => Err("not a mask model".to_string()),
-        }
-    })?;
-    if mobilesam.is_none() {
+    let (mobilesam, mobilesam_unusable): (Option<std::sync::Arc<dyn MaskModel>>, bool) =
+        bench_weights("--mobilesam", args.opt("--mobilesam"), session.model_path(&MOBILE_SAM), |bytes| {
+            match effectcraft_segment::load(MOBILE_SAM.id, bytes)? {
+                Loaded::Mask(m) => Ok(m),
+                _ => Err("not a mask model".to_string()),
+            }
+        })?;
+    if mobilesam.is_none() && !mobilesam_unusable {
         note!("bench --roto: MobileSAM is not installed; comparing the classical engine only");
     }
     // `--sam2 FILE` uses the weights at FILE (a file that cannot be used is an error); otherwise
     // the installed ones.
     let installed_sam2 = effectcraft_sam2::mask::SIZES.iter().find_map(|m| session.model_path(m));
-    let sam2: Option<std::sync::Arc<dyn MaskModel>> =
+    let (sam2, sam2_unusable): (Option<std::sync::Arc<dyn MaskModel>>, bool) =
         bench_weights("--sam2", args.opt("--sam2"), installed_sam2, |bytes| effectcraft_sam2::mask::load(bytes).map(|m| m as std::sync::Arc<dyn MaskModel>))?;
-    if sam2.is_none() {
+    if sam2.is_none() && !sam2_unusable {
         note!("bench --roto: no SAM 2.1 size is installed; no SAM 2 column");
     }
     // `--fixes`: count correction rounds before every frame reaches IoU 0.9 (up to 6 rounds, each up to two strokes).
