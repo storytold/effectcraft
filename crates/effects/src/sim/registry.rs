@@ -191,7 +191,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("particle/texture/alignToDirection", "Align To Direction", Value::Bool(false), ParamUi::Checkbox),
                 // Degrees per second and the range of the random starting angle; the defaults
                 // are the spin particles always had (2 radians per second from any angle).
-                p("particle/rotation/speed", "Rotation Speed", num(PW_ROTATION_SPEED), slider(-3600.0, 3600.0, -360.0, 360.0, 1)),
+                p("particle/rotation/speed", "Rotation Speed (°/s)", num(PW_ROTATION_SPEED), slider(-3600.0, 3600.0, -360.0, 360.0, 1)),
                 p("particle/rotation/initial", "Initial Rotation", num(0.0), ParamUi::Angle),
                 p("particle/rotation/initialVariation", "Random Initial Rotation", num(360.0), slider(0.0, 360.0, 0.0, 360.0, 1)),
                 p("particle/rotation/speedVariation", "Random Rotation Speed", num(0.0), pct()),

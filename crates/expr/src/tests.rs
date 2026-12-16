@@ -2140,6 +2140,23 @@ fn old_parameter_names_still_resolve_in_expressions() {
     }
 }
 
+/// Particle Emitter 3D's Rotation Speed keeps its label with the unit: expressions written with it
+/// (the pick whip writes display names) still resolve after a saved instance is brought up to date.
+#[test]
+fn emitter_3d_rotation_speed_keeps_its_label_in_expressions() {
+    let mut f = fx();
+    let spec = effectcraft_effects::find("ec.sim.ccparticleworld").unwrap();
+    let mut g = group_push(&mut f.p, |ids| effectcraft_effects::instantiate(spec, ids, "Particle Emitter 3D", [20.0, 20.0]));
+    // As saved before the upgrade, then opened.
+    g.prop_mut("particle/rotation/speed").unwrap().name = "Rotation Speed (°/s)".into();
+    let mut next = f.p.next_id;
+    effectcraft_effects::migrate::upgrade_instance(spec, &mut g, &mut Ids(&mut next), [20.0, 20.0]);
+    f.p.next_id = next;
+    f.p.comp_mut(f.cid).unwrap().layers[0].props.sub_mut("effects").unwrap().children.push(g.into());
+    let speed = f.num("effect('Particle Emitter 3D')('Particle')('Rotation')('Rotation Speed (°/s)')", 0.0);
+    assert_close!(speed, f.num("effect('Particle Emitter 3D')('Particle')('Rotation')('speed')", 0.0));
+}
+
 #[test]
 fn old_parameter_name_follows_the_parameter_expression() {
     let mut f = old_ball_action();

@@ -133,7 +133,7 @@ fn added_controls_sit_where_after_effects_shows_them() {
                 "Scatter",
                 "Texture Time",
                 "Align To Direction",
-                "Rotation Speed",
+                "Rotation Speed (°/s)",
                 "Initial Rotation",
                 "Rotation Axis",
                 "Birth Size",

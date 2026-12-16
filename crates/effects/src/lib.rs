@@ -1249,6 +1249,9 @@ pub const READS_COMP_SCENE: &[&str] = &[
     "ec.transition.cardwipe",
     "ec.sim.caustics",
     "ec.sim.ccparticleworld",
+    // Light ▸ Using ▸ Comp Lights.
+    "ec.sim.ccdrizzle",
+    "ec.sim.ccmrmercury",
     "ec.distort.ccblobbylize",
     "ec.generate.ccgluegun",
 ];
