@@ -390,7 +390,7 @@ pub(crate) fn panel_menu_area(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
                     let comp = viewers::id_of(panel).and_then(|id| viewers::comp_of(app, id));
                     let mut picked = None;
                     if let Some(comp) = comp {
-                        picked = viewer::comp_entries(ui, &mut app.auto, &scope, comp);
+                        picked = viewer::comp_entries(ui, &mut app.auto, &app.session, &scope, comp);
                         ui.separator();
                     }
                     let params = serde_json::json!({});

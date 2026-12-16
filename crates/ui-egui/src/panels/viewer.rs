@@ -955,7 +955,7 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
             super::timeline::layer_menu(ui, &context_layers, caps, (&mut app.auto, "viewer.layerMenu"), &mut context_actions);
         }
         ui.separator();
-        if let Some(action) = comp_entries(ui, &mut app.auto, "viewer.context", cid) {
+        if let Some(action) = comp_entries(ui, &mut app.auto, &app.session, "viewer.context", cid) {
             context_actions.push(action);
             ui.close();
         }
@@ -1003,26 +1003,28 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
     resp
 }
 
-const COMP_ENTRIES: [(&str, &str, &str); 4] = [
-    ("copyFrame", "comp.copyFrame", "Copy Frame to Clipboard"),
-    ("settings", "comp.settings", "Composition Settings…"),
-    ("essentialGraphics", "comp.openInEssentialGraphics", "Open in Essential Graphics"),
-    ("revealComp", "comp.revealInProject", "Reveal Composition in Project"),
+const COMP_ENTRIES: [(&str, &str, &str, bool); 4] = [
+    ("copyFrame", "comp.copyFrame", "Copy Frame to Clipboard", true),
+    ("settings", "comp.settings", "Composition Settings…", false),
+    ("essentialGraphics", "comp.openInEssentialGraphics", "Open in Essential Graphics", false),
+    ("revealComp", "comp.revealInProject", "Reveal Composition in Project", false),
 ];
 
 pub(crate) fn comp_entries(
     ui: &mut egui::Ui,
     auto: &mut crate::automation::Registry,
+    session: &effectcraft_engine::Session,
     scope: &str,
     comp: effectcraft_engine::project::ItemId,
 ) -> Option<(String, serde_json::Value)> {
     let params = serde_json::json!({"comp": comp.0});
     let mut picked = None;
-    for (key, command, label) in COMP_ENTRIES {
+    for (key, command, label, at_shown_time) in COMP_ENTRIES {
         let response = ui.button(crate::i18n::context_item(command, &params, label));
         auto.add(&format!("{scope}.{key}"), response.rect, label);
         if response.clicked() {
-            picked = Some((command.to_owned(), params.clone()));
+            let params = if at_shown_time { serde_json::json!({"comp": comp.0, "time": session.time_of(comp).seconds()}) } else { params.clone() };
+            picked = Some((command.to_owned(), params));
         }
     }
     picked

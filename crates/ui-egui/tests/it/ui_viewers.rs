@@ -177,3 +177,58 @@ fn the_viewer_header_menu_offers_the_composition_entries() {
     assert!(matches!(h.state().dialog, Some(effectcraft_ui_egui::Dialog::ViewOptions)), "View Options… opens its dialog");
     assert_eq!(h.state().ui.viewer.show_layer_controls, layer_controls, "and leaves Show Layer Controls alone");
 }
+
+fn click_copying_images(h: &mut Harness<'_, EffectcraftApp>, id: &str) -> Vec<egui::ColorImage> {
+    let p = hover(h, id);
+    let mut images = vec![];
+    for pressed in [Some(true), Some(false), None, None, None] {
+        if let Some(pressed) = pressed {
+            button(h, p, pressed);
+        }
+        h.step();
+        images.extend(h.output().platform_output.commands.iter().filter_map(|c| match c {
+            egui::OutputCommand::CopyImage(image) => Some(image.clone()),
+            _ => None,
+        }));
+    }
+    images
+}
+
+#[test]
+fn copy_frame_from_a_viewer_copies_the_frame_at_that_viewers_time() {
+    let mut s = Session::default();
+    let b = s.execute("comp.new", json!({"name": "B", "width": 8, "height": 6, "duration": 10})).unwrap()["comp"].as_u64().unwrap();
+    s.execute("time.set", json!({"time": 3.0})).unwrap();
+    s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap();
+    s.execute("layer.timing", json!({"op": "trimInToTime"})).unwrap();
+    s.execute("time.set", json!({"time": 5.0})).unwrap();
+    let a = new_comp(&mut s, "A");
+    s.execute("time.set", json!({"time": 0.5})).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
+    h.run_steps(3);
+    invoke(&mut h, "view.newViewer", json!({}));
+    h.state_mut()
+        .apply_dock(craft_behavior::dock::Action::move_beside(
+            PanelKind::Viewer(1),
+            PanelKind::Composition,
+            craft_behavior::dock::DockPlacement::Split(craft_behavior::DockSide::End),
+        ))
+        .unwrap();
+    h.state_mut().apply_dock(craft_behavior::dock::Action::activate(PanelKind::Composition)).unwrap();
+    h.run_steps(3);
+    invoke(&mut h, "comp.open", json!({"comp": b}));
+    click(&mut h, "viewers.0");
+    let session = &h.state().session;
+    assert_eq!((session.active_comp_id(), shows(&h, 1)), (Some(ItemId(a)), Some(b)));
+    assert_eq!((session.time().seconds(), session.time_of(ItemId(b)).seconds()), (0.5, 5.0), "the viewers are at different times");
+
+    let menu = format!("panel.menu.{}", PanelKind::Viewer(1).id());
+    click(&mut h, &menu);
+    let images = click_copying_images(&mut h, &format!("{menu}.copyFrame"));
+    let [image] = images.as_slice() else { panic!("one frame copied, got {}", images.len()) };
+    assert_eq!(image.size, [8, 6]);
+    assert!(image.pixels.iter().all(|p| *p == egui::Color32::from_rgb(255, 0, 0)), "B's frame at 5 s, where its solid is, not at A's 0.5 s");
+}
