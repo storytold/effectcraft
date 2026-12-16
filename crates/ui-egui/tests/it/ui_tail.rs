@@ -691,6 +691,26 @@ fn timeline_pick_whip_between_name_and_values_leaves_the_wide_editor_clickable()
     assert_eq!(position[2], -100000001.0, "the relocated field accepts a typed edit");
 }
 
+/// A 3D Position with the default columns keeps its three fields left of the pick whip: only one
+/// component is typed into at a time, so the values do not move for room the typing field never takes.
+#[test]
+fn timeline_3d_position_with_default_columns_stays_before_the_pick_whip() {
+    let mut h = harness(1400.0);
+    let ctx = h.ctx.clone();
+    let layer = &h.state().session.active_comp().unwrap().layers[0];
+    let (lid, position) = (layer.id.0, layer.props.prop("transform/position").unwrap().uid);
+    h.state_mut().session.execute("layer.select", json!({"layers": [lid]})).unwrap();
+    h.state_mut().session.execute("layer.setSwitch", json!({"layer": lid, "switch": "threeD", "value": true})).unwrap();
+    h.state_mut().session.execute("prop.set", json!({"layer": lid, "path": "transform/position", "value": [960.0, 540.0, 0.0]})).unwrap();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.reveal.position", json!({})).unwrap();
+    h.run_steps(4);
+
+    let whip = rect(&h, &format!("timeline.prop.{position}.propertyPickWhip"));
+    let outline = rect(&h, "timeline.header");
+    let values = [0, 1, 2].map(|dimension| rect(&h, &format!("timeline.prop.{position}.value.{dimension}")));
+    assert!(values.iter().all(|field| field.max.x <= whip.min.x && field.max.x <= outline.max.x), "{values:?} must lie left of {whip:?}, inside {outline:?}");
+}
+
 /// #2747, #3685: with the name column moved last, the Switches column hidden or moved last, the
 /// outline keeps room after it for the property values, which then sit inside the outline instead of
 /// under the time graph, clear of the Parent & Link column's property pick whip.

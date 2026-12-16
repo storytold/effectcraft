@@ -6396,7 +6396,8 @@ impl<'a> ValueEdit<'a> {
 }
 
 /// The value's footprint includes the larger hot-text field when a number is being typed.
-/// `typing` forces the field to be taken as typed into (`Some(true)`) or at rest (`Some(false)`);
+/// `typing` forces the field to be taken as typed into (`Some(true)`; for a vector one component
+/// at most) or at rest (`Some(false)`);
 /// `None` follows what the user is doing.
 fn property_value_width(ui: &egui::Ui, layer: &Layer, prop: &Property, value: &Value, t: &Tokens, typing: Option<bool>) -> f32 {
     let scalar = egui::Id::unique(("v", prop.uid, 0));
@@ -6420,12 +6421,16 @@ fn property_value_width(ui: &egui::Ui, layer: &Layer, prop: &Property, value: &V
             let components = value.components();
             let n = shown_vector_dims(layer, prop, components.len());
             let pct = matches!(prop.ui, ParamUi::Percent);
-            let fields: f32 = components
-                .iter()
-                .take(n)
-                .enumerate()
-                .map(|(d, c)| number(egui::Id::unique(("v", prop.uid, d)), *c, 1, if pct && d + 1 == n { "%" } else { "" }))
-                .sum();
+            let field = |d: usize, c: &f64, typing| {
+                let suffix = if pct && d + 1 == n { "%" } else { "" };
+                widgets::hot_number_width(ui, egui::Id::unique(("v", prop.uid, d)), *c, 1, suffix, t.hot_text, typing)
+            };
+            let mut fields: f32 =
+                components.iter().take(n).enumerate().map(|(d, c)| field(d, c, if typing == Some(true) { Some(false) } else { typing })).sum();
+            if typing == Some(true) {
+                // Only one component can be typed into at a time: count the widest growth once.
+                fields += components.iter().take(n).enumerate().map(|(d, c)| field(d, c, Some(true)) - field(d, c, Some(false))).fold(0.0, f32::max);
+            }
             let (linkable, _, _, _) = vector_link(layer, prop);
             fields + n.saturating_sub(1) as f32 * PROPERTY_VECTOR_SEPARATOR_W + if linkable { PROPERTY_VECTOR_LINK_W } else { 0.0 }
         }
