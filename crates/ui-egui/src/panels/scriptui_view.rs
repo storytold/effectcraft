@@ -509,6 +509,14 @@ fn mouse_events(ui: &egui::Ui, origin: egui::Pos2, area: Rect, win: u32, root: &
         && w.enabled
     {
         collect_wheel_events(&WheelCtx { win, origin, pos, held, mods }, w, &events, acts);
+        // The script owns the wheel over a control that listens for it, so the panel's own
+        // scroll area, which reads egui's scroll after this body has run, must not move: take
+        // this frame's scroll (also the smoothed rest of an earlier wheel step). Known edge: egui
+        // spreads a line-unit wheel step over a few frames, so if the pointer leaves the control
+        // within that time, the dock scrolls by the rest of a step the script already received.
+        if w.mouse.iter().any(|m| m == "wheel" || m == "mousewheel") {
+            ctx.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+        }
     }
     ui.data_mut(|d| d.insert_temp(id, st));
 }
@@ -560,63 +568,57 @@ fn collect_wheel_events(cx: &WheelCtx, w: &Widget, events: &[egui::Event], acts:
             ));
         }
     };
-    let mut scroll_delta = egui::Vec2::ZERO;
-    let mut scroll_key: Option<(u8, egui::Modifiers)> = None;
-    let mut zoom_factor: f32 = 1.0;
+    // Consecutive scrolls with the same unit and modifiers add up, and so do consecutive pinches.
+    // Any other event first sends what has added up, so the script gets them in the order they
+    // came: a pinch then a scroll is not the same as a scroll then a pinch.
+    let mut flush = |p: PendingWheel| match p {
+        // egui's delta is how the content moves (positive: right / down); a browser's
+        // deltaX / deltaY is how the view moves, so both axes flip.
+        PendingWheel::Scroll(d, mode, mods) if d != egui::Vec2::ZERO => emit(-d.x, -d.y, mode, mods),
+        // A pinch comes as a wheel with ctrlKey, as browsers send it (#3827).
+        PendingWheel::Pinch(z) if (z - 1.0).abs() > 1e-4 => emit(0.0, -100.0 * z.ln(), 0, egui::Modifiers { ctrl: true, ..cx.mods }),
+        _ => {}
+    };
+    let mut pending: Option<PendingWheel> = None;
     for e in events {
-        match e {
+        let next = match e {
             egui::Event::MouseWheel { unit, delta, modifiers, .. } => {
                 let mode = match unit {
                     egui::MouseWheelUnit::Point => 0,
                     egui::MouseWheelUnit::Line => 1,
                     egui::MouseWheelUnit::Page => 2,
                 };
-                let key = (mode, *modifiers);
-                if let Some((prev_mode, prev_mods)) = scroll_key
-                    && (prev_mode, prev_mods) != key
-                    && scroll_delta != egui::Vec2::ZERO
+                if let Some(PendingWheel::Scroll(d, m, k)) = &mut pending
+                    && (*m, *k) == (mode, *modifiers)
                 {
-                    // egui positive Y is scroll up; Web WheelEvent positive deltaY is scroll down.
-                    emit(-scroll_delta.x, -scroll_delta.y, prev_mode, prev_mods);
-                    scroll_delta = egui::Vec2::ZERO;
+                    *d += *delta;
+                    continue;
                 }
-                scroll_key = Some(key);
-                scroll_delta += *delta;
+                PendingWheel::Scroll(*delta, mode, *modifiers)
             }
             egui::Event::Zoom(z) if z.is_finite() && *z > 0.0 => {
-                zoom_factor *= *z;
+                if let Some(PendingWheel::Pinch(f)) = &mut pending {
+                    *f *= *z;
+                    continue;
+                }
+                PendingWheel::Pinch(*z)
             }
-            _ => {}
+            _ => continue,
+        };
+        if let Some(p) = pending.replace(next) {
+            flush(p);
         }
     }
-    if let Some((mode, mods)) = scroll_key
-        && scroll_delta != egui::Vec2::ZERO
-    {
-        emit(-scroll_delta.x, -scroll_delta.y, mode, mods);
-    }
-    if (zoom_factor - 1.0).abs() > 1e-4 {
-        // Report trackpad pinch zoom as a ctrlKey wheel event, matching browser conventions (#3827).
-        let dy = -zoom_factor.ln() * 100.0;
-        let mut zmods = cx.mods;
-        zmods.ctrl = true;
-        emit(0.0, dy, 0, zmods);
+    if let Some(p) = pending {
+        flush(p);
     }
 }
 
-/// Whether the pointer is currently over an enabled ScriptUI control inside `panel_rect` that
-/// listens for `wheel` or `mousewheel` events. When true, the docked panel's outer scroll area
-/// yields wheel input to the script control instead of scrolling the dock (#3065, #3827).
-fn pointer_wants_wheel(ui: &egui::Ui, origin: egui::Pos2, area: Rect, root: &Widget, active: bool) -> bool {
-    if !active || !wants_mouse(root, 0) {
-        return false;
-    }
-    let Some(p) = ui.input(|i| i.pointer.latest_pos()) else {
-        return false;
-    };
-    if !area.contains(p) || ui.ctx().layer_id_at(p).is_some_and(|l| l != ui.layer_id()) {
-        return false;
-    }
-    hit_test(root, origin, p, 0).is_some_and(|w| w.enabled && w.mouse.iter().any(|m| m == "wheel" || m == "mousewheel"))
+/// Wheel input of one frame that adds up before it goes to the script: a scroll (egui's delta,
+/// deltaMode, modifiers) or a pinch (its zoom factor).
+enum PendingWheel {
+    Scroll(egui::Vec2, u8, egui::Modifiers),
+    Pinch(f32),
 }
 
 /// Checkboxes and radio buttons sit at the left of their (possibly filled) bounds.
@@ -843,10 +845,7 @@ pub fn panel(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, id: u32) {
         acts.push(Act::Resize(id, dock));
     }
     let window = vec2(w.root.bounds[2] as f32, w.root.bounds[3] as f32);
-    let scroll_id = ui.make_persistent_id(("scriptui-panel", id));
-    let scroll_offset = egui::scroll_area::State::load(ui.ctx(), scroll_id).map_or(egui::Vec2::ZERO, |s| s.unclamped_offset());
-    let wheel_taken = pointer_wants_wheel(ui, rect.min - scroll_offset, rect, &w.root, !modal);
-    panel_scroll(ui, ("scriptui-panel", id), rect.size(), window, !wheel_taken, |ui, r| {
+    panel_scroll(ui, ("scriptui-panel", id), rect.size(), window, |ui, r| {
         draw_children(app, ui, r.min, id, &w.root, &mut acts);
         mouse_events(ui, r.min, r.intersect(ui.clip_rect()), id, &w.root, !modal, &mut acts);
     });
@@ -857,26 +856,18 @@ pub fn panel(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, id: u32) {
 
 /// The scroll area a docked ScriptUI panel shows its `window`-sized window in, at most `dock`
 /// big, with the app's scroll style (solid bars, #269). `body` draws the window in the rect it is
-/// given. `allow_wheel` turns off the outer scroll area's wheel handling while the pointer rests
-/// over a ScriptUI control that listens for wheel events (#3065, #3827).
+/// given.
 fn panel_scroll<R>(
     ui: &mut egui::Ui,
     salt: impl std::hash::Hash + std::fmt::Debug,
     dock: egui::Vec2,
     window: egui::Vec2,
-    allow_wheel: bool,
     body: impl FnOnce(&mut egui::Ui, Rect) -> R,
 ) -> egui::scroll_area::ScrollAreaOutput<R> {
-    egui::ScrollArea::both()
-        .scroll_source(egui::scroll_area::ScrollSource { mouse_wheel: allow_wheel, ..Default::default() })
-        .id_salt(salt)
-        .max_width(dock.x)
-        .max_height(dock.y)
-        .scroll_bar_visibility(panel_bars(dock, window))
-        .show(ui, |ui| {
-            let (r, _) = ui.allocate_exact_size(window, Sense::hover());
-            body(ui, r)
-        })
+    egui::ScrollArea::both().id_salt(salt).max_width(dock.x).max_height(dock.y).scroll_bar_visibility(panel_bars(dock, window)).show(ui, |ui| {
+        let (r, _) = ui.allocate_exact_size(window, Sense::hover());
+        body(ui, r)
+    })
 }
 
 /// Whether a docked panel's scroll bars may show: never while its window fits the dock.
@@ -930,7 +921,7 @@ mod tests {
             let input = egui::RawInput { screen_rect: Some(screen), time: Some(f64::from(frame) * 0.1), predicted_dt: 0.1, ..Default::default() };
             let mut out = ctx.run_ui(input, |ui| {
                 let mut panel = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(egui::Pos2::ZERO, dock)));
-                let o = panel_scroll(&mut panel, "panel-test", dock, window, true, |_, _| ());
+                let o = panel_scroll(&mut panel, "panel-test", dock, window, |_, _| ());
                 last = (o.inner_rect, o.content_size);
             });
             // Nothing paints these frames, and egui expects their texture uploads to be consumed.
@@ -1014,8 +1005,9 @@ mod tests {
     }
 
     /// #3065, #3827: wheel and pinch events over a listening control produce `scriptui.mouse`
-    /// actions with Web-convention deltas and per-event modifiers, and prevent the docked panel's
-    /// outer scroll area from scrolling while keeping its viewport and scrollbars intact.
+    /// actions with Web-convention deltas and per-event modifiers, in the order they came (a
+    /// scroll after a pinch arrives after it), and prevent the docked panel's outer scroll area
+    /// from scrolling while keeping its viewport and scrollbars intact.
     #[test]
     fn wheel_listener_receives_deltas_and_prevents_dock_scroll() {
         let mut root = Widget {
@@ -1045,7 +1037,7 @@ mod tests {
         let mut acts = vec![];
         let mut scroll_offset_after = egui::Vec2::ZERO;
         let mut viewport_after = Rect::NOTHING;
-        // Frames 0..3 establish layout & solid bars; final frame sends wheel + ctrl-wheel + pinch zoom.
+        // Frames 0..3 establish layout & solid bars; final frame sends wheel + ctrl-wheel + pinch zoom + wheel.
         for frame in 0..4 {
             let mut events = vec![egui::Event::PointerMoved(pos2(50.0, 50.0))];
             if frame == 3 {
@@ -1064,12 +1056,18 @@ mod tests {
                     source: egui::MouseWheelSource::Trackpad,
                 });
                 events.push(egui::Event::Zoom(1.2));
+                events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -6.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Trackpad,
+                });
             }
             let input = egui::RawInput { screen_rect: Some(screen), events, time: Some(f64::from(frame) * 0.1), predicted_dt: 0.1, ..Default::default() };
             let mut out = ctx.run_ui(input, |ui| {
                 let mut panel = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(egui::Pos2::ZERO, dock)));
-                let taken = pointer_wants_wheel(&panel, egui::Pos2::ZERO, Rect::from_min_size(egui::Pos2::ZERO, dock), &root, true);
-                let o = panel_scroll(&mut panel, "wheel-test", dock, window, !taken, |ui, r| {
+                let o = panel_scroll(&mut panel, "wheel-test", dock, window, |ui, r| {
                     mouse_events(ui, r.min, r.intersect(ui.clip_rect()), 1, &root, true, &mut acts);
                 });
                 scroll_offset_after = o.state.unclamped_offset();
@@ -1087,7 +1085,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(wheels.len(), 3, "expected plain wheel, ctrl-wheel, and pinch-zoom wheel: {wheels:?}");
+        assert_eq!(wheels.len(), 4, "expected plain wheel, ctrl-wheel, pinch-zoom wheel and plain wheel: {wheels:?}");
         assert_eq!(wheels[0]["deltaX"], json!(-3.0));
         assert_eq!(wheels[0]["deltaY"], json!(24.0));
         assert_eq!(wheels[0]["deltaMode"], json!(0));
@@ -1096,5 +1094,7 @@ mod tests {
         assert_eq!(wheels[1]["ctrlKey"], json!(true));
         assert_eq!(wheels[2]["ctrlKey"], json!(true));
         assert!(wheels[2]["deltaY"].as_f64().unwrap_or(0.0) < 0.0, "zoom in should produce negative deltaY");
+        assert_eq!(wheels[3]["ctrlKey"], json!(false), "the scroll after the pinch comes after it");
+        assert!(wheels[3]["deltaY"].as_f64().unwrap_or(0.0) > 0.0);
     }
 }
