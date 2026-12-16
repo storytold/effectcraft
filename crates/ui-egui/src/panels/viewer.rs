@@ -2174,6 +2174,8 @@ fn phase_tail(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
         painter.rect_filled(r, 9.0, Color32::from_black_alpha(140));
         painter.galley(pos2(r.min.x + 8.0, r.center().y - galley.size().y / 2.0), galley, t.text_dim);
         app.auto.add("viewer.rendering", r, &label);
+        // In the accessibility tree too, as a live region: announced once when it appears.
+        crate::a11y::live_status(ui, egui::Id::unique("viewer-rendering-status"), r, &label);
     }
     // The viewer's own controls, which overlays on top leave to it (#2839).
     let roi = app.session.state.region_of_interest.map(|[rx, ry, rw, rh]| {

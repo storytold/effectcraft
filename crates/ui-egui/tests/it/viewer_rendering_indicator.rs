@@ -3,6 +3,7 @@ use effectcraft_engine::Session;
 use effectcraft_ui_egui::{EffectcraftApp, panels::viewer, theme};
 use egui::vec2;
 use egui_kittest::Harness;
+use egui_kittest::kittest::NodeT;
 use serde_json::json;
 
 fn harness() -> Harness<'static, EffectcraftApp> {
@@ -68,4 +69,7 @@ fn a_frame_still_rendering_says_so() {
     h.run_steps(1);
     assert!(h.state().frames.urgent_pending(), "the requested frame is still pending");
     assert!(h.state().auto.find("viewer.rendering").is_some(), "the viewer says a frame is rendering");
+    // And assistive technology hears it: a named node in the accessibility tree.
+    let labels: Vec<String> = h.root().children_recursive().filter_map(|n| n.accesskit_node().label()).collect();
+    assert!(labels.iter().any(|l| l == "Rendering…"), "the status is in the accessibility tree: {labels:?}");
 }
