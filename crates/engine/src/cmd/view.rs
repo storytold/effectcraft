@@ -196,6 +196,25 @@ fn gizmo_mode(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"gizmoMode": v}))
 }
 
+/// The Axes switch in the Selection tool's options (Settings ▸ 3D ▸ Axes): whether the 3D
+/// gizmo's move arrows and the X, Y and Z keys of a layer drag follow the layer's own axes
+/// (`object`) or the world's (`world`). Without a value it takes the other one.
+fn axis_space(s: &mut Session, p: &Value) -> Result<Value> {
+    let cur = s.prefs.three_d.axis_space.clone();
+    let v = match p.get("value") {
+        None | Some(Value::Null) => (if cur == "world" { "object" } else { "world" }).to_string(),
+        Some(Value::String(v)) if v == "object" || v == "world" => v.clone(),
+        // (also a value that is not text, a number say: it is not "no value")
+        Some(v) => return Err(bad("view.axisSpace", format!("unknown axes {v}: use object or world"))),
+    };
+    if v != cur {
+        s.prefs.three_d.axis_space = v.clone();
+        s.prefs_changed();
+        s.save_prefs();
+    }
+    Ok(json!({"axisSpace": v}))
+}
+
 /// A `view.res.*` command setting one [`Resolution`].
 macro_rules! res {
     ($id:literal, $label:literal, [$($m:literal),*], $sc:expr, $r:ident) => {
@@ -262,6 +281,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             gizmo_mode
         ),
+        cmd!("view.axisSpace", "3D Gizmo Axes: Object / World", [], None, "{value?: object|world (the other one without it)}", always, axis_space),
         cmd!("view.setRegionOfInterest", "Region of Interest", [], None, "{rect?: [x, y, w, h] | null}", always, region_of_interest),
     ]
 }

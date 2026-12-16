@@ -225,7 +225,7 @@ pub(super) fn draw_selection(app: &mut EffectcraftApp, painter: &egui::Painter, 
         if !l.is_3d() {
             continue;
         }
-        let g = gizmo3d::gizmo(ectx, l, a, map, gizmo3d::Mode::of(app));
+        let g = gizmo3d::gizmo(ectx, l, a, map, gizmo3d::Mode::of(app), gizmo3d::object_axes(app));
         gizmo3d::draw(painter, &g);
         for arrow in g.arrows.iter().filter(|_| g.grabs_arrows) {
             arrows.push(gizmo3d::arrow_grab(arrow));

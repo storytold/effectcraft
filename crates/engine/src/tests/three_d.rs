@@ -662,6 +662,23 @@ fn the_gizmo_mode_steps_round_move_rotate_scale_and_refuses_unknown_modes() {
     assert_eq!(s.prefs.three_d.gizmo_mode, "move", "a bad value changes nothing");
 }
 
+/// The toolbar's Axes switch (`view.axisSpace`): the layer's own axes by default, without a value
+/// it takes the other one, and an unknown value (or one that is not text) is refused and changes
+/// nothing.
+#[test]
+fn the_axes_switch_toggles_object_and_world_and_refuses_anything_else() {
+    let mut s = Session::default();
+    assert_eq!(s.execute("prefs.get", json!({"key": "threeD.axisSpace"})).unwrap(), json!("object"));
+    assert_eq!(s.execute("view.axisSpace", json!({})).unwrap()["axisSpace"], json!("world"));
+    assert_eq!(s.execute("view.axisSpace", json!({})).unwrap()["axisSpace"], json!("object"));
+    assert_eq!(s.execute("view.axisSpace", json!({"value": "world"})).unwrap()["axisSpace"], json!("world"));
+    for value in [json!("sideways"), json!(1), json!(true)] {
+        let e = s.execute("view.axisSpace", json!({"value": value})).unwrap_err().to_string();
+        assert!(e.contains("object") && e.contains("world"), "{e}");
+        assert_eq!(s.prefs.three_d.axis_space, "world", "`{value}` changes nothing");
+    }
+}
+
 /// A `value` of `view.gizmoMode` that is not text (a number, a flag, a list, an object) is refused
 /// as an unknown mode is and leaves the saved mode alone; only a missing or `null` value steps on.
 #[test]

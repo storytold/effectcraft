@@ -126,6 +126,12 @@ impl Mode {
     }
 }
 
+/// The Axes switch (`view.axisSpace`, Settings ▸ 3D ▸ Axes): the move arrows and the X, Y and Z
+/// keys follow the layer's own axes (`object`, also for anything unknown) or the world's (`world`).
+pub(super) fn object_axes(app: &EffectcraftApp) -> bool {
+    app.session.prefs.three_d.axis_space != "world"
+}
+
 /// A selected 3D layer's gizmo in one pane of the viewer.
 pub(super) struct Gizmo {
     /// The arrows drawn: all but in Rotate, which shows rings in their place (in Scale they are the
@@ -140,14 +146,26 @@ pub(super) struct Gizmo {
 
 /// The gizmo `mode` offers for 3D layer `l` with anchor point `a` (layer pixels) through the
 /// current 3D view (`VIEW_CAM`) and `map`: the active pane's and the side panes' of a view layout
-/// alike.
-pub(super) fn gizmo(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, mode: Mode) -> Gizmo {
+/// alike. `object` (the Axes switch): the move arrows follow the layer's own axes, otherwise the
+/// world's. The scale handles, and the arrows drawn as their axes in Scale, always follow the
+/// layer's own axes. The whole gizmo is sized for the layer's distance ([`size_for_distance`]).
+pub(super) fn gizmo(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, mode: Mode, object: bool) -> Gizmo {
     let free = !l.switches.locked;
-    let mut arrows = axis_arrows(ectx, l, a, map);
-    let mut parts = if free && mode.rings() { rings(ectx, l, a, map) } else { vec![] };
+    let size = size_for_distance(ectx, l, a, map);
+    let mut arrows = axis_arrows(ectx, l, a, map, object || !mode.grabs_arrows(), size);
+    let mut parts = if free && mode.rings() { rings(ectx, l, a, map, size) } else { vec![] };
     if free && mode.scale_handles() {
-        let dirs = axis_dirs(ectx, l, a, map);
-        parts.extend(arrows.iter().filter_map(|g| scale_handle(l.id, g.axis, g.tail, g.tip, dirs.get(g.axis).copied().flatten())));
+        let dirs = axis_dirs(ectx, l, a, map, size);
+        // With world arrows the handles still sit on the layer's own axes; one that lands in an
+        // arrow's grab zone moves out along its axis.
+        let own = if object || !mode.grabs_arrows() { None } else { Some(axis_arrows(ectx, l, a, map, true, size)) };
+        let handles = own.as_ref().unwrap_or(&arrows);
+        parts.extend(
+            handles
+                .iter()
+                .filter_map(|g| scale_handle(l.id, g.axis, g.tail, g.tip, dirs.get(g.axis).copied().flatten()))
+                .map(|p| if own.is_some() { clear_of_arrows(p, &arrows) } else { p }),
+        );
     }
     if free && !mode.draws_arrows() {
         arrows.clear();
@@ -159,6 +177,40 @@ pub(super) fn gizmo(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, mod
 /// the layer freely.
 pub(super) fn arrow_grab(g: &Arrow) -> [Pos2; 2] {
     [g.tail + (g.tip - g.tail) * 0.35, g.tip]
+}
+
+/// The gizmo's size factor for 3D layer `l` with anchor point `a` in `map`'s view: 1 where the
+/// view's camera is near enough that world arrows of 60 points at the layer's size show at least
+/// half that, larger where the layer is so far away that they would show less, so the gizmo stays
+/// that readable. Measured on the world's axes, so a layer's own Scale still sizes its gizmo as
+/// before. A layer far from a view's camera showed only one diagonal stub: its three arrows had
+/// all shrunk under 12 points and each became the same stub.
+pub(super) fn size_for_distance(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap) -> f64 {
+    let zoom = (map.zoom as f64).max(1e-6);
+    let proj = cam_state(ectx).projection(map.comp[0] as f64, map.comp[1] as f64);
+    let wp = ectx.world_matrix(l).apply(Vec3::from(a));
+    let len = ARROW / zoom;
+    let longest = [vec3(len, 0.0, 0.0), vec3(0.0, len, 0.0), vec3(0.0, 0.0, len)]
+        .into_iter()
+        .filter_map(|axis| project_segment(&proj, wp, wp + axis))
+        .map(|[o, e]| ((e[0] - o[0]).powi(2) + (e[1] - o[1]).powi(2)).sqrt() * zoom)
+        .fold(0.0f64, f64::max);
+    let least = ARROW / 2.0;
+    if longest.is_finite() && longest > 1e-6 && longest < least { (least / longest).min(1e4) } else { 1.0 }
+}
+
+/// Scale handle `p` pushed out along its axis until neither it nor its grab zone touches any of
+/// `arrows`, the world's while the handle is on the layer's own axis.
+fn clear_of_arrows(mut p: Part, arrows: &[Arrow]) -> Part {
+    if let PartKind::Scale { at, dir } = &mut p.kind {
+        for _ in 0..40 {
+            if !arrows.iter().any(|g| segment_distance(*at, arrow_grab(g)) < ARROW_GRAB + SCALE_GRAB) {
+                break;
+            }
+            *at += *dir * 2.0;
+        }
+    }
+    p
 }
 
 /// The scale handle of axis `axis` of layer `layer` beyond its arrow from `tail` (on the anchor
@@ -186,12 +238,12 @@ fn scale_handle(layer: LayerId, axis: usize, tail: Pos2, tip: Pos2, along: Optio
 /// Orientation and Rotations and its parents', pointing the other way where its Scale is negative,
 /// as its arrow does. None for an axis under 12 of 60 points on screen (pointing at the camera, or
 /// nearly) and for every axis when the anchor point is behind the camera.
-fn axis_dirs(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap) -> [Option<Vec2>; 3] {
+fn axis_dirs(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, size: f64) -> [Option<Vec2>; 3] {
     let none = [None; 3];
     let (Some(tr), Some(frames)) = (l.transform(), rotation_frames(ectx, l)) else { return none };
     let turned = frames[2] * Mat4::rotate_z(ectx.f(l, tr, "rotation", 0.0));
     let scale = ectx.v3(l, tr, "scale", [100.0; 3]);
-    let r = ARROW / (map.zoom as f64).max(1e-6);
+    let r = ARROW / (map.zoom as f64).max(1e-6) * size;
     let pc = cam_state(ectx).projection(map.comp[0] as f64, map.comp[1] as f64);
     let centre = ectx.world_matrix(l).apply(Vec3::from(a));
     let parent = ectx.parents_matrix(l);
@@ -228,9 +280,9 @@ fn rotation_frames(ectx: &EvalCtx, l: &Layer) -> Option<[Mat4; 3]> {
 /// is left to the anchor point, as the arrows leave theirs. A ring seen edge-on, or so nearly that
 /// it is under 3 points across, is left out (not drawn, not grabbed), as is one whose plane the
 /// view cannot be traced back to. No rings when the anchor point is behind the camera.
-fn rings(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap) -> Vec<Part> {
+fn rings(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap, size: f64) -> Vec<Part> {
     let Some(frames) = rotation_frames(ectx, l) else { return vec![] };
-    let r = RING / (map.zoom as f64).max(1e-6);
+    let r = RING / (map.zoom as f64).max(1e-6) * size;
     let pc = cam_state(ectx).projection(map.comp[0] as f64, map.comp[1] as f64);
     let centre = ectx.world_matrix(l).apply(Vec3::from(a));
     let Some([c, _]) = project_segment(&pc, centre, centre) else { return vec![] };

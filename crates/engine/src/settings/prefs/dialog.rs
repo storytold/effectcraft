@@ -354,6 +354,7 @@ pub fn pages() -> Vec<Page> {
                 s("threeD.extendedViewer", "Extended Viewer", B, true),
                 s("threeD.realtimeShadows", "Realtime Shadows in Draft", B, true),
                 s("threeD.gizmoMode", "3D Gizmo", Kind::Choice(&[("Move", "move"), ("Rotate", "rotate"), ("Scale", "scale"), ("All together", "all")]), true),
+                s("threeD.axisSpace", "Axes", Kind::Choice(&[("Object", "object"), ("World", "world")]), true),
             ],
         },
         Page {

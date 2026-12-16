@@ -123,7 +123,7 @@ struct Grabs {
     vertices: Vec<Pos2>,
     keys: Vec<Pos2>,
     lights: Vec<Rect>,
-    axes: Vec<(LayerId, [Pos2; 2], [f64; 3], [f64; 3])>,
+    axes: Vec<tools::AxisHit>,
     /// The 3D gizmo's rotation rings and scale handles.
     gizmo: Vec<gizmo3d::Part>,
     /// Region-of-interest handles.
@@ -245,7 +245,7 @@ struct Vw<'a> {
     comp: &'a Comp,
     gesture: Option<Gesture>,
     handle_hits: Vec<(LayerId, usize, Pos2, egui::CursorIcon)>,
-    axis_hits: Vec<(LayerId, [Pos2; 2], [f64; 3], [f64; 3])>,
+    axis_hits: Vec<tools::AxisHit>,
     /// The 3D gizmo's rotation rings and scale handles, which a press takes after the arrows.
     gizmo_hits: Vec<gizmo3d::Part>,
     light_handles: Vec<tools::LightHandle>,
@@ -809,10 +809,10 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
                 // over them, as the tool and the Move | Rotate | Scale switch offer them (the side
                 // panes of a view layout draw the same).
                 if l.is_3d() {
-                    let g = gizmo3d::gizmo(ectx, l, a, &map, gizmo3d::Mode::of(app));
+                    let g = gizmo3d::gizmo(ectx, l, a, &map, gizmo3d::Mode::of(app), gizmo3d::object_axes(app));
                     gizmo3d::draw(&painter, &g);
                     for arrow in g.arrows.iter().filter(|_| g.grabs_arrows) {
-                        axis_hits.push((l.id, gizmo3d::arrow_grab(arrow), arrow.drag.0, arrow.drag.1));
+                        axis_hits.push((l.id, gizmo3d::arrow_grab(arrow), arrow.drag.0, arrow.drag.1, arrow.axis));
                         app.auto.add(&format!("viewer.gizmo.{}.{}", l.id.0, arrow.name), Rect::from_center_size(arrow.tip, vec2(12.0, 12.0)), "3D axis");
                     }
                     gizmo_hits.extend(g.parts);
@@ -1598,12 +1598,27 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                 let move_path = app.session.prefs.composition.move_entire_motion_path;
                 // A gizmo arrow is drawn over the box handles, so it is grabbed first: move along
                 // that axis only, without snapping.
-                if let Some((lid, _, ax, ay)) = axis_at(&axis_hits, press) {
+                if let Some((lid, _, ax, ay, axis)) = axis_at(&axis_hits, press) {
                     let p0 = comp.layer(lid).and_then(|l| Some(ectx.v3(l, l.transform()?, "position", [0.0; 3])));
                     p0.map(|p0| {
-                        // Alt duplicates the layer and moves the copy along the axis.
-                        let layers = vec![(lid, p0, ax, ay)];
+                        // The arrow of one selected layer moves every selected layer along that
+                        // axis: the others take the weights of the same axis at their own anchor
+                        // points, as a held X, Y or Z key gives them. One whose arrow the camera's
+                        // near plane clips away has no such axis on screen and stays.
+                        let object = gizmo3d::object_axes(app);
+                        let mut layers = vec![(lid, p0, ax, ay)];
+                        for o in selected_others(app, comp, lid) {
+                            let Some(tr) = o.transform() else { continue };
+                            if let Some((wx, wy)) = axis_key_weights(ectx, o, axis, &map, object) {
+                                layers.push((o.id, ectx.v3(o, tr, "position", [0.0; 3]), wx, wy));
+                            }
+                        }
+                        // A layer whose parent is moved too rides along: moving it as well would
+                        // add the drag twice.
+                        let led = led_by_a_moved_ancestor(comp, &layers);
+                        // Alt duplicates the layers and moves the copies along the axis.
                         let layers = if mods.alt { alt_duplicate(app, ui, layers) } else { layers };
+                        let layers: Vec<MoveLayer> = layers.into_iter().zip(led).filter(|(_, led)| !led).map(|(l, _)| l).collect();
                         let applied_path = move_path.then(|| (vec![[0.0; 3]; layers.len()], Arc::downgrade(&app.session.project)));
                         Gesture::Move { layers, start: cpt, snap_src: None, on_arrow: true, applied_path }
                     })
@@ -1818,7 +1833,7 @@ fn axis_key_move(
     map: &ViewerMap,
 ) -> (Vec<MoveLayer>, Option<[f64; 2]>) {
     match held_axis(app, ui.ctx()) {
-        Some(axis) => (axis_key_layers(ui, ectx, start, layers, axis, map), None),
+        Some(axis) => (axis_key_layers(ui, ectx, start, layers, axis, map, gizmo3d::object_axes(app)), None),
         None => {
             ui.data_mut(|d| d.remove::<AxisWeights>(axis_weights_id()));
             (layers.to_vec(), snap_src)
@@ -1827,12 +1842,13 @@ fn axis_key_move(
 }
 
 /// The layers of the drag that started at `start`, with the weights that keep each on its axis
-/// `axis` ([`axis_key_weights`]). A layer whose arrow for `axis` the camera's near plane clips
-/// away (it is behind the camera) shows no direction to keep to: it keeps its free drag. The
+/// `axis` ([`axis_key_weights`]): its own with `object`, the world's otherwise. A layer whose
+/// arrow for `axis` the camera's near plane clips away (it is behind the camera) shows no
+/// direction to keep to: it keeps its free drag. The
 /// weights are worked out once when the key goes down, so the move stays steady while the layers
 /// travel; the Positions are set from the drag's start, so the layers stay on the axis whatever
 /// the weights.
-fn axis_key_layers(ui: &egui::Ui, ectx: &EvalCtx, start: [f64; 2], layers: &[MoveLayer], axis: usize, map: &ViewerMap) -> Vec<MoveLayer> {
+fn axis_key_layers(ui: &egui::Ui, ectx: &EvalCtx, start: [f64; 2], layers: &[MoveLayer], axis: usize, map: &ViewerMap, object: bool) -> Vec<MoveLayer> {
     let same = |w: &AxisWeights| w.0 == axis && w.1 == start && w.2.len() == layers.len() && w.2.iter().zip(layers).all(|(a, b)| a.0 == b.0 && a.1 == b.1);
     if let Some(w) = ui.data(|d| d.get_temp::<AxisWeights>(axis_weights_id())).filter(same) {
         return w.2;
@@ -1840,7 +1856,7 @@ fn axis_key_layers(ui: &egui::Ui, ectx: &EvalCtx, start: [f64; 2], layers: &[Mov
     let found: Option<Vec<MoveLayer>> = layers
         .iter()
         .map(|&(lid, p0, ax, ay)| {
-            let (ax, ay) = axis_key_weights(ectx, ectx.comp.layer(lid)?, axis, map).unwrap_or((ax, ay));
+            let (ax, ay) = axis_key_weights(ectx, ectx.comp.layer(lid)?, axis, map, object).unwrap_or((ax, ay));
             Some((lid, p0, ax, ay))
         })
         .collect();

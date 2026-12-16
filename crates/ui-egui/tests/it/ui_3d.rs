@@ -627,3 +627,153 @@ fn a_layer_whose_arrow_is_clipped_keeps_its_free_drag_with_that_key() {
     // Its free drag: in the view's plane, so along the world's X and Y and not in depth.
     assert!(q1[0] != q0[0] && q1[1] != q0[1] && q1[2] == q0[2], "the layer behind the camera moved freely: {q0:?} -> {q1:?}");
 }
+
+/// The gizmo harness's solid turned 45° about Z.
+fn turned_gizmo_harness() -> (Harness<'static, EffectcraftApp>, u64) {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/rotation", "value": 45.0})).unwrap();
+    settle(&mut h);
+    (h, solid)
+}
+
+/// The Axes switch in the Selection tool's options: with Object (the default) the X arrow of a
+/// turned layer tilts with it, with World it lies along the world's X.
+#[test]
+fn the_move_arrows_follow_the_axes_switch() {
+    let (mut h, solid) = turned_gizmo_harness();
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let object = centre(&h, &format!("viewer.gizmo.{solid}.x")) - a;
+    assert!(object.x.abs() > 20.0 && (object.y.abs() - object.x.abs()).abs() < 2.0, "Object: the X arrow tilts 45°: {object:?}");
+    click_id(&mut h, "viewer.axisSpace.world");
+    settle(&mut h);
+    assert_eq!(h.state().session.prefs.three_d.axis_space, "world");
+    let world = centre(&h, &format!("viewer.gizmo.{solid}.x")) - a;
+    assert!(world.x.abs() > 20.0 && world.y.abs() < 1.0, "World: the X arrow is level: {world:?}");
+    click_id(&mut h, "viewer.axisSpace.object");
+    settle(&mut h);
+    assert_eq!(h.state().session.prefs.three_d.axis_space, "object");
+}
+
+/// X held during a drag of a turned layer keeps it on the layer's own X with Axes: Object and on
+/// the world's X with Axes: World, as the arrows show.
+#[test]
+fn the_x_key_follows_the_axes_switch_on_a_turned_layer() {
+    let (mut h, solid) = turned_gizmo_harness();
+    let from = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(-50.0, -50.0);
+    let p0 = transform(&mut h, solid, "position");
+    drag_with_keys(&mut h, from, from + egui::vec2(40.0, 25.0), &[(4, egui::Key::X, true)]);
+    let p1 = transform(&mut h, solid, "position");
+    let (dx, dy) = (p1[0] - p0[0], p1[1] - p0[1]);
+    assert!(dx.abs() > 5.0 && (dy.abs() - dx.abs()).abs() < 1e-3 * dx.abs() && p1[2] == p0[2], "Object: along the layer's own X, turned 45°: {p0:?} -> {p1:?}");
+
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    h.state_mut().session.execute("view.axisSpace", json!({"value": "world"})).unwrap();
+    settle(&mut h);
+    drag_with_keys(&mut h, from, from + egui::vec2(40.0, 25.0), &[(4, egui::Key::X, true)]);
+    let p2 = transform(&mut h, solid, "position");
+    assert!((p2[0] - p0[0]).abs() > 5.0 && p2[1..] == p0[1..], "World: along the world's X only: {p0:?} -> {p2:?}");
+}
+
+/// With Axes: World the scale handles stay on the layer's own axes (a scale handle scales its own
+/// axis), clear of the world arrows.
+#[test]
+fn scale_handles_stay_on_the_layer_s_own_axes_with_world_arrows() {
+    let (mut h, solid) = turned_gizmo_harness();
+    h.state_mut().session.execute("view.axisSpace", json!({"value": "world"})).unwrap();
+    h.state_mut().session.execute("view.gizmoMode", json!({"value": "all"})).unwrap();
+    settle(&mut h);
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let at = centre(&h, &format!("viewer.gizmo.{solid}.scale.x"));
+    let d = at - a;
+    assert!(d.length() > 30.0 && (d.y.abs() - d.x.abs()).abs() < 2.0, "the X scale handle sits on the layer's turned X: {d:?}");
+    let s0 = transform(&mut h, solid, "scale");
+    drag(&mut h, at, at + d.normalized() * 30.0);
+    let s1 = transform(&mut h, solid, "scale");
+    assert!(s1[0] > s0[0] + 5.0 && s1[1..] == s0[1..], "only X scaled: {s0:?} -> {s1:?}");
+}
+
+/// A session with 3D solids (80 x 60) at `positions` in a 640 x 360 comp, all selected, seen by the
+/// default camera; returns their ids.
+fn selected_3d_solids(positions: &[[f64; 3]], locked: &[usize]) -> (Harness<'static, EffectcraftApp>, Vec<u64>) {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let mut ids = vec![];
+    for (i, p) in positions.iter().enumerate() {
+        let id = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 80, "height": 60})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": true})).unwrap();
+        s.execute("prop.set", json!({"layer": id, "path": "transform/position", "value": p})).unwrap();
+        if locked.contains(&i) {
+            s.execute("layer.setSwitch", json!({"layer": id, "switch": "lock", "value": true})).unwrap();
+        }
+        ids.push(id);
+    }
+    s.execute("layer.select", json!({"layers": ids})).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
+    settle(&mut h);
+    (h, ids)
+}
+
+/// With several 3D layers selected, the arrow of one moves them all along that axis by the same
+/// amount, as one undo step; a locked layer stays where it is.
+#[test]
+fn a_gizmo_arrow_moves_every_selected_3d_layer_together() {
+    let (mut h, ids) = selected_3d_solids(&[[120.0, 90.0, 0.0], [420.0, 250.0, 0.0], [300.0, 180.0, 0.0]], &[2]);
+    let (a, b, locked) = (ids[0], ids[1], ids[2]);
+    let (a0, b0, l0) = (transform(&mut h, a, "position"), transform(&mut h, b, "position"), transform(&mut h, locked, "position"));
+
+    let x = centre(&h, &format!("viewer.gizmo.{a}.x"));
+    drag(&mut h, x, x + egui::vec2(40.0, 0.0));
+    let (a1, b1) = (transform(&mut h, a, "position"), transform(&mut h, b, "position"));
+    let moved = a1[0] - a0[0];
+    assert!(moved > 10.0, "the grabbed layer moves along x: {a0:?} -> {a1:?}");
+    assert!((b1[0] - b0[0] - moved).abs() < 1e-6, "the other selected layer moves by the same amount: {b0:?} -> {b1:?}");
+    assert_eq!(&b1[1..], &b0[1..], "only x changes");
+    assert_eq!(transform(&mut h, locked, "position"), l0, "a locked layer stays");
+
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!((transform(&mut h, a, "position"), transform(&mut h, b, "position")), (a0, b0), "one undo step puts both back");
+}
+
+/// A layer far from the view's camera showed one diagonal stub: its arrows had all shrunk under 12
+/// points and each became the same stub. The gizmo is sized for its distance now, so its three
+/// arrows stay apart and point their own ways.
+#[test]
+fn a_far_3d_layer_keeps_three_readable_gizmo_arrows() {
+    let (mut h, solid) = gizmo_harness(80, 60);
+    h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/position", "value": [320.0, 180.0, 40000.0]})).unwrap();
+    settle(&mut h);
+    let [x, y, z] = ["x", "y", "z"].map(|n| centre(&h, &format!("viewer.gizmo.{solid}.{n}")));
+    assert!(x.distance(y) > 20.0 && x.distance(z) > 20.0 && y.distance(z) > 20.0, "three separate arrow tips: x {x:?}, y {y:?}, z {z:?}");
+    assert!((x.y - y.y).abs() > 20.0 && (x.x - y.x).abs() > 20.0, "x points sideways and y up or down: x {x:?}, y {y:?}");
+}
+
+/// A selected layer far from the view's camera follows a near layer's arrow along the same axis.
+/// The weights that turn the drag into its movement are sized as its gizmo is: unsized, they were
+/// the short diagonal stub's, so it crept behind the pointer and a drag across the axis moved it.
+#[test]
+fn a_far_selected_3d_layer_follows_another_layer_s_arrow_along_the_axis() {
+    let (mut h, ids) = selected_3d_solids(&[[120.0, 90.0, 0.0], [320.0, 180.0, 40000.0]], &[]);
+    let (near, far) = (ids[0], ids[1]);
+
+    // Across the near layer's X arrow: neither layer moves.
+    let (n0, f0) = (transform(&mut h, near, "position"), transform(&mut h, far, "position"));
+    let x = centre(&h, &format!("viewer.gizmo.{near}.x"));
+    drag(&mut h, x, x + egui::vec2(0.0, 40.0));
+    assert_eq!(transform(&mut h, near, "position"), n0, "a drag across the arrow leaves the grabbed layer");
+    let f1 = transform(&mut h, far, "position");
+    assert!((0..3).all(|i| (f1[i] - f0[i]).abs() < 1e-6), "and the far layer: {f0:?} -> {f1:?}");
+
+    // Along it: the far layer stays under the pointer as the near one does.
+    settle(&mut h);
+    let x = centre(&h, &format!("viewer.gizmo.{near}.x"));
+    let tip = centre(&h, &format!("viewer.gizmo.{far}.x"));
+    drag(&mut h, x, x + egui::vec2(40.0, 0.0));
+    settle(&mut h);
+    let f2 = transform(&mut h, far, "position");
+    assert_eq!(&f2[1..], &f1[1..], "only x changes: {f1:?} -> {f2:?}");
+    let travelled = centre(&h, &format!("viewer.gizmo.{far}.x")).x - tip.x;
+    assert!((travelled - 40.0).abs() < 8.0, "the far layer follows the pointer's 40 points on screen, it moved {travelled}");
+}

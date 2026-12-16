@@ -237,6 +237,7 @@ fn tool_options_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Paint
     // Move | Rotate | Scale: what the gizmo of a selected 3D layer offers, a Selection tool option.
     if app.ui.tool == Tool::Selection && app.session.active_comp().is_some_and(|c| c.has_3d()) {
         x = gizmo_mode_switch(app, ui, x, cy);
+        x = axes_switch(app, ui, x, cy);
     }
     let drawing = app.ui.tool.is_shape() || app.ui.tool == Tool::Pen;
     // Tool Creates Shape / Tool Creates Mask, with a shape layer selected (as in After Effects).
@@ -276,6 +277,35 @@ fn gizmo_mode_switch(app: &mut EffectcraftApp, ui: &mut egui::Ui, mut x: f32, cy
         if resp.clicked()
             && !on
             && let Err(e) = app.session.execute("view.gizmoMode", json!({"value": id}))
+        {
+            app.ui.status = e.to_string();
+        }
+        x = r.max.x + 2.0;
+    }
+    x + 10.0
+}
+
+/// The Object | World switch (`view.axisSpace`, Settings ▸ 3D ▸ Axes): whether the 3D gizmo's
+/// move arrows and the X, Y and Z keys of a layer drag follow the layer's own axes or the world's,
+/// after its name, the current choice highlighted and reported as pressed; returns the x after it.
+fn axes_switch(app: &mut EffectcraftApp, ui: &mut egui::Ui, mut x: f32, cy: f32) -> f32 {
+    let t = app.tokens;
+    let world = app.session.prefs.three_d.axis_space == "world";
+    let group = tr("Axes");
+    // The group's name before its two choices, as the Snapping checkbox has its label.
+    let label = ui.painter().text(pos2(x, cy), Align2::LEFT_CENTER, group, Tokens::ui(12.0), t.text_dim);
+    x = label.max.x + 6.0;
+    for (id, text, tip, on) in [("object", "Object", "Axes: the layer's own", !world), ("world", "World", "Axes: the world's", world)] {
+        let shown = tr(text);
+        let w = ui.painter().layout_no_wrap(shown.to_string(), Tokens::medium(12.0), t.text).size().x + 14.0;
+        let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(w, 20.0));
+        let resp = widgets::text_button(ui, r, shown, on, &t, egui::Id::unique(("hdr-axes", id)));
+        crate::a11y::choice_button(&resp, shown, group, on);
+        let resp = resp.on_hover_text(tr(tip));
+        app.auto.add_response(&format!("viewer.axisSpace.{id}"), &resp, shown);
+        if resp.clicked()
+            && !on
+            && let Err(e) = app.session.execute("view.axisSpace", json!({"value": id}))
         {
             app.ui.status = e.to_string();
         }
