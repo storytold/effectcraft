@@ -556,6 +556,7 @@ mod tests {
                 has_alpha: false,
                 bitrate: None,
                 hdr: None,
+                dolby_vision: None,
             };
             let info = craft_media_source::MediaInfo {
                 name: "clip.mov".into(),
@@ -582,6 +583,8 @@ mod tests {
                 bitrate: None,
                 hdr: None,
                 color_assumed: None,
+                dolby_vision: None,
+                dolby_vision_switches: false,
             };
             let info = filmcraft_media::MediaInfo {
                 name: "clip.mov".into(),
