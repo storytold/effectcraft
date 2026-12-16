@@ -15,6 +15,9 @@ use crate::sidecar;
 /// `payload.data` larger than this is rejected before import and before any project file is written.
 const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
+/// Cause of the change that puts the session back after a failed `link.open`.
+const ROLLBACK_CAUSE: &str = "link.open rollback";
+
 /// Successful `link.open` body. `selection_applied` is not part of the protocol reply.
 #[derive(Debug, Serialize)]
 pub struct OpenedLink {
@@ -171,19 +174,22 @@ impl Checkpoint {
         }
     }
 
-    /// Put the session back. The revision still goes up, so the live link sees the revert.
+    /// Put the session back. The revision still goes up, so the change feed reports the revert.
     fn restore(self, session: &mut Session) {
-        session.project = self.project;
-        session.state = self.state;
-        session.history = self.history;
-        session.events.truncate(self.events);
-        session.warp_pending.truncate(self.warp_pending);
-        session.camera_pending.truncate(self.camera_pending);
-        session.roto_pending.truncate(self.roto_pending);
-        session.bump();
-        if self.clean {
-            session.saved_revision = session.revision;
-        }
+        let hooks = session.hooks.clone();
+        hooks.with_cause(craft_command::Cause::Job(ROLLBACK_CAUSE), || {
+            session.set_project(self.project);
+            session.state = self.state;
+            session.history = self.history;
+            session.events.truncate(self.events);
+            session.warp_pending.truncate(self.warp_pending);
+            session.camera_pending.truncate(self.camera_pending);
+            session.roto_pending.truncate(self.roto_pending);
+            session.bump();
+            if self.clean {
+                session.saved_revision = session.revision;
+            }
+        });
     }
 }
 
@@ -245,7 +251,7 @@ fn finish_open(
     // `Session::edit` can still adjust the project after the import (derived data such as Global
     // Light). Then the part file is not the committed project, and it is written again.
     let part = match staged {
-        Some((written, part)) if written == *session.project => part,
+        Some((written, part)) if written == **session.project => part,
         stale => {
             // The old part file goes first: it has the name the new one takes.
             drop(stale);
@@ -1094,7 +1100,7 @@ mod tests {
         use effectcraft_time::FrameRate;
         let rate = FrameRate::new(24, 1);
         let mut session = effectcraft_host::session();
-        let project = Arc::make_mut(&mut session.project);
+        let project = session.project_mut();
         let solid = project.add_item("Blue", Label::Red, None, ItemKind::Solid(Solid { color: [0.1, 0.2, 0.8], width: 128, height: 72, pixel_aspect: 1.0 }));
         let mut comp = Comp::new(128, 72, rate, rate.tick_of(48));
         let layer = effectcraft_project::build::layer(project, &comp, "Blue", LayerSource::Solid { item: solid }, (128, 72), None);
@@ -1104,7 +1110,8 @@ mod tests {
         std::fs::create_dir_all(dir).unwrap();
         // `link.open` writes this sidecar. The render accepts only a directory that holds it.
         std::fs::write(format!("{dir}/gen.ecproj"), b"{}").unwrap();
-        Arc::make_mut(&mut session.project)
+        session
+            .project_mut()
             .craft_links
             .insert("gen".into(), CraftLinkBinding { link_id: "gen".into(), comp: comp_id, source: source(), result_path: clip.clone(), epoch: 0 });
         crate::result::render_result(&mut session, "gen").unwrap();

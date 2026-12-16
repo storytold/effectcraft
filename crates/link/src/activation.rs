@@ -203,11 +203,12 @@ mod tests {
         let rate = FrameRate::new(24, 1);
         let mut add = |name: &str| {
             let comp = Comp::new(64, 36, rate, rate.tick_of(1));
-            Arc::make_mut(&mut session.project).add_item(name, Label::Sandstone, None, ItemKind::Comp(Arc::new(comp)))
+            session.project_mut().add_item(name, Label::Sandstone, None, ItemKind::Comp(Arc::new(comp)))
         };
         let first = add("First");
         let second = add("Second");
-        Arc::make_mut(&mut session.project)
+        session
+            .project_mut()
             .craft_links
             .insert("L1".into(), CraftLinkBinding { link_id: "L1".into(), comp: second, source: json!({}), result_path: "/tmp/x.mov".into(), epoch: 0 });
         session.open_comp(first);

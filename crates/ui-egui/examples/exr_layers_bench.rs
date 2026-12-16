@@ -107,7 +107,7 @@ fn main() {
     s.configure_disk_cache();
     let item = ItemId(execute(&mut s, "file.import", json!({"paths": [path.to_string_lossy()]}))["items"][0].as_u64().expect("plate"));
     execute(&mut s, "comp.new", json!({"name":"EXR shot", "width":1920, "height":1080, "frameRate":30, "duration":1}));
-    Arc::make_mut(&mut s.project).settings.bit_depth = BitDepth::Bpc32;
+    s.project_mut().settings.bit_depth = BitDepth::Bpc32;
     let mut top = Value::Null;
     for i in 0..40 {
         let layer = execute(&mut s, "layer.addItem", json!({"item": item.0}))["layer"].clone();

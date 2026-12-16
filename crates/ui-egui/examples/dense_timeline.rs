@@ -4,7 +4,6 @@ use effectcraft_engine::Session;
 use effectcraft_time::Tick;
 use effectcraft_ui_egui::{EffectcraftApp, bench::Driver, dock::PanelKind};
 use serde_json::json;
-use std::sync::Arc;
 
 const LAYERS: usize = 400;
 const KEYS: usize = 600;
@@ -19,7 +18,7 @@ fn main() {
     let id = s.active_comp().unwrap().layers.iter().next().unwrap().id.0;
     s.execute("prop.addKey", json!({"layer":id,"path":"transform/opacity","time":0,"value":65})).unwrap();
     let cid = s.active_comp_id().unwrap();
-    let comp = Arc::make_mut(&mut s.project).comp_mut(cid).unwrap();
+    let comp = s.project_mut().comp_mut(cid).unwrap();
     let template = comp.layers.iter().next().unwrap().props.prop("transform/opacity").unwrap().keys[0].clone();
     let mut ids = Vec::new();
     for layer in comp.layers.iter_mut() {

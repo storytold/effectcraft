@@ -47,13 +47,8 @@ mod tests {
     fn bound(epoch: u64) -> (Session, effectcraft_project::ItemId) {
         let mut session = Session::default();
         let rate = FrameRate::new(24, 1);
-        let comp = Arc::make_mut(&mut session.project).add_item(
-            "Shot (nest)",
-            Label::Sandstone,
-            None,
-            ItemKind::Comp(Arc::new(Comp::new(64, 36, rate, rate.tick_of(1)))),
-        );
-        Arc::make_mut(&mut session.project).craft_links.insert(
+        let comp = session.project_mut().add_item("Shot (nest)", Label::Sandstone, None, ItemKind::Comp(Arc::new(Comp::new(64, 36, rate, rate.tick_of(1)))));
+        session.project_mut().craft_links.insert(
             LINK.into(),
             CraftLinkBinding {
                 link_id: LINK.into(),

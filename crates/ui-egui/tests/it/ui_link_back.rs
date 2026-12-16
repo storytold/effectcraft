@@ -97,11 +97,11 @@ fn harness(runtime: &RuntimeDir, result: &str) -> Harness<'static, EffectcraftAp
     s.execute("comp.new", json!({"name": "Linked", "width": 64, "height": 36, "duration": 1})).unwrap();
     s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080", "width": 64, "height": 36})).unwrap();
     let comp = s.active_comp_id().unwrap();
-    Arc::make_mut(&mut s.project).craft_links.insert(
+    s.project_mut().craft_links.insert(
         LINK.into(),
         CraftLinkBinding { link_id: LINK.into(), comp, source: json!({"app": "filmcraft", "doc_id": "0", "item": "1"}), result_path: result.into(), epoch: 0 },
     );
-    effectcraft_link::install_back_command(&mut s, Some(runtime.clone()), Arc::new(effectcraft_link::EguiActivation::new(egui::Context::default())));
+    effectcraft_link::install_back_command(&mut s, Some(runtime.clone()), Arc::new(effectcraft_link::EguiActivation::new(egui::Context::default()))).unwrap();
     let mut h = Harness::builder()
         .with_size(egui::vec2(1600.0, 1000.0))
         .with_context_setup(effectcraft_ui_egui::framework::install_headless)

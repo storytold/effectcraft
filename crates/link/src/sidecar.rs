@@ -199,9 +199,8 @@ mod tests {
     fn session(dir: &Path, comp_name: &str) -> Session {
         let mut session = Session::default();
         let rate = FrameRate::new(24, 1);
-        let comp =
-            Arc::make_mut(&mut session.project).add_item(comp_name, Label::Sandstone, None, ItemKind::Comp(Arc::new(Comp::new(64, 36, rate, rate.tick_of(1)))));
-        Arc::make_mut(&mut session.project).craft_links.insert(
+        let comp = session.project_mut().add_item(comp_name, Label::Sandstone, None, ItemKind::Comp(Arc::new(Comp::new(64, 36, rate, rate.tick_of(1)))));
+        session.project_mut().craft_links.insert(
             LINK.into(),
             CraftLinkBinding {
                 link_id: LINK.into(),
@@ -270,7 +269,7 @@ mod tests {
         let dir = scratch("name");
         let mut session = session(&dir, "Fresh");
         let bad = dir.join("elsewhere.mov").to_string_lossy().into_owned();
-        Arc::make_mut(&mut session.project).craft_links.get_mut(LINK).unwrap().result_path = bad;
+        session.project_mut().craft_links.get_mut(LINK).unwrap().result_path = bad;
         assert_eq!(write_all(&session.project, ticket()).len(), 1);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     }

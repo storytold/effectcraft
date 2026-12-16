@@ -179,7 +179,7 @@ mod tests {
         let mut session = Session::default();
         session.execute("file.openDemoProject", json!({})).unwrap();
         let comp = session.active_comp_id().unwrap();
-        Arc::make_mut(&mut session.project).craft_links.insert(
+        session.project_mut().craft_links.insert(
             LINK.to_string(),
             effectcraft_project::CraftLinkBinding {
                 link_id: LINK.to_string(),
@@ -243,13 +243,9 @@ mod tests {
         let mut session = Session::default();
         let rate = effectcraft_time::FrameRate::new(24, 1);
         let comp = effectcraft_project::Comp::new(4, 3, rate, rate.tick_of(2));
-        let comp = Arc::make_mut(&mut session.project).add_item(
-            "Small",
-            effectcraft_engine::color::Label::Sandstone,
-            None,
-            effectcraft_project::ItemKind::Comp(Arc::new(comp)),
-        );
-        Arc::make_mut(&mut session.project).craft_links.insert(
+        let comp =
+            session.project_mut().add_item("Small", effectcraft_engine::color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(Arc::new(comp)));
+        session.project_mut().craft_links.insert(
             LINK.to_string(),
             effectcraft_project::CraftLinkBinding {
                 link_id: LINK.to_string(),

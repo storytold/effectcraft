@@ -75,7 +75,7 @@ fn unavailable_effect_is_marked_in_timeline_and_effect_controls() {
     let s = &mut h.state_mut().session;
     s.prefs.general.language = "en".into();
     let cid = s.active_comp_id().unwrap();
-    let group = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(LayerId(layer)).unwrap().props.find_group_mut(fx).unwrap();
+    let group = s.project_mut().comp_mut(cid).unwrap().layer_mut(LayerId(layer)).unwrap().props.find_group_mut(fx).unwrap();
     group.name = "Unavailable effect fixture".into();
     group.kind = GroupKind::Effect { effect: "missing.fixture".into() };
     h.run_steps(3);

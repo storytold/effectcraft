@@ -83,6 +83,9 @@ impl std::fmt::Display for RenderError {
 
 impl std::error::Error for RenderError {}
 
+/// Cause of the change that stores a result epoch. The change tracker does not count it as an edit.
+pub const RESULT_CAUSE: &str = "link.result";
+
 /// A render of one link, ready to run on any thread. [`prepare_render`] checks everything that
 /// can be checked up front, [`RenderPlan::encode`] writes the file, and [`RenderPlan::finish`]
 /// records the epoch on the session.
@@ -208,14 +211,15 @@ impl RenderPlan {
         }
     }
 
-    /// Store the epoch on the binding. The epoch never decreases. Only the epoch changes, so the
-    /// tracker does not take it for an edit.
+    /// Store the epoch on the binding. The epoch never decreases. The change is published with
+    /// cause [`RESULT_CAUSE`], so the tracker does not take it for an edit.
     pub fn finish(self, session: &mut Session) -> Result<RenderOutcome, RenderError> {
-        let Some(binding) = Arc::make_mut(&mut session.project).craft_links.get_mut(&self.link_id) else {
+        let Some(binding) = session.project_mut().craft_links.get_mut(&self.link_id) else {
             return Err(RenderError::comp_missing(format!("link `{}` disappeared during render", self.link_id)));
         };
         binding.epoch = binding.epoch.max(self.epoch);
-        session.bump();
+        let hooks = session.hooks.clone();
+        hooks.with_cause(craft_command::Cause::Job(RESULT_CAUSE), || session.bump());
         Ok(RenderOutcome { link_id: self.link_id, epoch: self.epoch, path: self.result_path })
     }
 }
@@ -403,11 +407,11 @@ mod tests {
         let rate = FrameRate::new(24, 1);
         let mut comp = Comp::new(128, 72, rate, rate.tick_of(1));
         comp.background = [0.1, 0.2, 0.8];
-        Arc::make_mut(&mut session.project).add_item("Link Comp", Label::Sandstone, None, ItemKind::Comp(std::sync::Arc::new(comp)))
+        session.project_mut().add_item("Link Comp", Label::Sandstone, None, ItemKind::Comp(std::sync::Arc::new(comp)))
     }
 
     fn bind(session: &mut Session, link_id: &str, comp: ItemId, result_path: &str) {
-        Arc::make_mut(&mut session.project).craft_links.insert(
+        session.project_mut().craft_links.insert(
             link_id.to_string(),
             CraftLinkBinding {
                 link_id: link_id.to_string(),
@@ -618,8 +622,8 @@ mod tests {
         use effectcraft_project::LayerSource;
         let rate = FrameRate::new(24, 1);
         let comp_id = add_comp(session);
-        let item = Arc::make_mut(&mut session.project).add_item("clip", Label::Aqua, None, ItemKind::Footage(footage));
-        let project = Arc::make_mut(&mut session.project);
+        let item = session.project_mut().add_item("clip", Label::Aqua, None, ItemKind::Footage(footage));
+        let project = session.project_mut();
         let template = project.comp(comp_id).unwrap().clone();
         let layer = effectcraft_project::build::layer(project, &template, "clip", LayerSource::Footage { item }, (128, 72), None);
         let mut comp = template;
@@ -739,7 +743,7 @@ mod tests {
             _ => panic!("not a comp"),
         };
         edited.duration = FrameRate::new(24, 1).tick_of(2);
-        Arc::make_mut(&mut session.project).item_mut(comp).unwrap().kind = ItemKind::Comp(Arc::new(edited));
+        session.project_mut().item_mut(comp).unwrap().kind = ItemKind::Comp(Arc::new(edited));
     }
 
     /// An older render that ends after a newer one must not replace the newer result. The older

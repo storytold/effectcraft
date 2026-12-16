@@ -36,10 +36,10 @@ pub use activation::{ActivateRequest, ActivationBackend, EguiActivation, SinkAct
 pub use attach::{AttachError, attach_link};
 pub use back::{BackError, back_enabled, back_to_filmcraft};
 pub use close::close_link;
-pub use command::{BACK_COMMAND, back_installed, install_back_command};
+pub use command::{BACK_COMMAND, back_installed, install_back_command, sync_back_enabled};
 pub use frames::{BoundLink, CompFrames, FrameWorld};
 pub use live::{Closing, Emitter, Live, Waker};
 pub use peer::{FilmCraftPeer, PeerError};
 pub use receive::{LinkOpenError, OpenedLink, open_link};
-pub use result::{RenderError, RenderOutcome, RenderPlan, prepare_render, render_result, spawn_render, unusable_footage};
+pub use result::{RESULT_CAUSE, RenderError, RenderOutcome, RenderPlan, prepare_render, render_result, spawn_render, unusable_footage};
 pub use track::Tracker;

@@ -479,7 +479,7 @@ fn execute_command(app: &mut EffectcraftApp, ctx: &egui::Context, method: &str, 
 
 /// Replies with `command.list`'s result, forwarding `filter` and `enabledOnly`.
 fn engine_commands(app: &mut EffectcraftApp, p: &Value) -> Outcome {
-    match app.session.execute("command.list", json!({"filter": p.get("filter"), "enabledOnly": p.get("enabledOnly")})) {
+    match app.session.execute("command.list", json!({"filter": p.get("filter"), "enabledOnly": p.get("enabledOnly"), "schemas": true})) {
         Ok(v) => ok(v),
         Err(e) => err(e),
     }

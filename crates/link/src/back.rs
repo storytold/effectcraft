@@ -140,7 +140,7 @@ mod tests {
         let rate = FrameRate::new(24, 1);
         let mut comp = Comp::new(128, 72, rate, rate.tick_of(frames));
         comp.background = [0.1, 0.2, 0.8];
-        Arc::make_mut(&mut session.project).add_item("Link Comp", Label::Sandstone, None, ItemKind::Comp(Arc::new(comp)))
+        session.project_mut().add_item("Link Comp", Label::Sandstone, None, ItemKind::Comp(Arc::new(comp)))
     }
 
     fn bind(session: &mut Session, link_id: &str, comp: ItemId, result_path: &str) {
@@ -148,7 +148,7 @@ mod tests {
         if let Some(dir) = std::path::Path::new(result_path).parent().filter(|dir| dir.is_dir()) {
             std::fs::write(dir.join(format!("{link_id}.ecproj")), b"{}").unwrap();
         }
-        Arc::make_mut(&mut session.project).craft_links.insert(
+        session.project_mut().craft_links.insert(
             link_id.to_string(),
             CraftLinkBinding {
                 link_id: link_id.to_string(),

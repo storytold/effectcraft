@@ -116,9 +116,9 @@ fn stereo_rig_builds_eye_comps_and_glasses() {
         assert_eye_comp(&s, src, ItemId(r[key].as_u64().unwrap()), name, x);
     }
     assert_stereo_comp(&s, &r);
-    let json = serde_json::to_string(&*s.project).unwrap();
+    let json = serde_json::to_string(&**s.project).unwrap();
     let back: Project = serde_json::from_str(&json).unwrap();
-    assert_eq!(back, *s.project);
+    assert_eq!(back, **s.project);
     s.execute("edit.undo", json!({})).unwrap();
     assert_eq!(s.project.items.len(), items_before);
     assert_eq!(s.project.comp(src).unwrap().layers.len(), 1);

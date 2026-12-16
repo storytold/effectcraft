@@ -1,29 +1,65 @@
-//! `link.back`: a static engine row ([`effectcraft_engine::commands::BACK_COMMAND`]) that calls the
-//! runner this module installs on the session. The row is enabled while the active comp is bound.
+//! `link.back` as a dynamic command.
+//!
+//! Registry ids for plugin-owned commands start with `plugin.<owner>.`, so owner `craft.link`
+//! gives [`BACK_COMMAND`]. Enablement is `Cached`. [`sync_back_enabled`] writes it from the
+//! session, because the registry never calls into the command to ask.
 
 use std::sync::Arc;
 
+use craft_command::{DynCommand, Enablement, Owner, RegisterError, Visibility};
 use craft_ipc::RuntimeDir;
 use effectcraft_engine::{EngineError, Session};
 use serde_json::Value;
 
 use crate::activation::ActivationBackend;
-use crate::back::back_to_filmcraft;
+use crate::back::{back_enabled, back_to_filmcraft};
 
-/// Command id of Back to FilmCraft.
-pub use effectcraft_engine::commands::BACK_COMMAND;
+/// Owner of the command.
+pub const OWNER: &str = "craft.link";
+/// Registry id of Back to FilmCraft.
+pub const BACK_COMMAND: &str = "plugin.craft.link.back";
 
-/// Make `link.back` runnable in `session`. `runtime` `None` scans the real runtime directory.
-/// A second call replaces the first runner.
-pub fn install_back_command(session: &mut Session, runtime: Option<RuntimeDir>, backend: Arc<dyn ActivationBackend + Send + Sync>) {
-    session.set_link_back(Arc::new(move |session: &mut Session, _params: &Value| -> Result<Value, EngineError> {
+const DISABLED_WHY: &str = "the active composition is not bound to a Craft Link";
+
+/// Register [`BACK_COMMAND`] in `session`. `runtime` `None` scans the real runtime directory.
+///
+/// The command is off until [`sync_back_enabled`] finds a bound comp. A second call returns
+/// [`RegisterError::Duplicate`].
+pub fn install_back_command(
+    session: &mut Session,
+    runtime: Option<RuntimeDir>,
+    backend: Arc<dyn ActivationBackend + Send + Sync>,
+) -> Result<(), RegisterError> {
+    let run = move |session: &mut Session, _params: &Value| -> Result<Value, EngineError> {
         back_to_filmcraft(session, runtime.as_ref(), backend.as_ref()).map_err(|err| EngineError::Other(err.to_string()))
-    }));
+    };
+    session.registry.register(DynCommand {
+        id: Arc::from(BACK_COMMAND),
+        label: Arc::from("Back to FilmCraft"),
+        params: Arc::from("{}"),
+        shortcut: None,
+        menu: Arc::from(Vec::new()),
+        owner: Owner { plugin_id: Arc::from(OWNER), generation: 1 },
+        enablement: Enablement::Cached(Err(DISABLED_WHY.to_string())),
+        visibility: Visibility { menu: false, palette: true, shortcut: false },
+        // It writes a movie and talks to another app. Replaying it from a journal is wrong.
+        journal: false,
+        run: Arc::new(run),
+    })
 }
 
 /// True when [`install_back_command`] ran for this session.
 pub fn back_installed(session: &Session) -> bool {
-    session.link_back.is_some()
+    session.registry.resolve(BACK_COMMAND).is_some()
+}
+
+/// Make the cached enablement match the session. Cheap when nothing changed.
+pub fn sync_back_enabled(session: &Session) {
+    let want = back_enabled(session);
+    if session.is_enabled(BACK_COMMAND) != want {
+        let state = if want { Ok(()) } else { Err(DISABLED_WHY.to_string()) };
+        session.registry.set_enabled(BACK_COMMAND, state);
+    }
 }
 
 #[cfg(test)]
@@ -44,7 +80,7 @@ mod tests {
         let rate = FrameRate::new(24, 1);
         let mut comp = Comp::new(64, 36, rate, rate.tick_of(1));
         comp.background = [0.2, 0.2, 0.7];
-        let id = Arc::make_mut(&mut session.project).add_item("Link Comp", Label::Sandstone, None, ItemKind::Comp(Arc::new(comp)));
+        let id = session.project_mut().add_item("Link Comp", Label::Sandstone, None, ItemKind::Comp(Arc::new(comp)));
         session.open_comp(id);
         (session, id)
     }
@@ -55,7 +91,7 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join(format!("{LINK}.ecproj")), b"{}").unwrap();
         }
-        Arc::make_mut(&mut session.project).craft_links.insert(
+        session.project_mut().craft_links.insert(
             LINK.into(),
             CraftLinkBinding {
                 link_id: LINK.into(),
@@ -68,7 +104,7 @@ mod tests {
     }
 
     fn install(session: &mut Session, runtime: &TempRuntime) {
-        install_back_command(session, Some(runtime.dir.clone()), Arc::new(FakeBackend::default()));
+        install_back_command(session, Some(runtime.dir.clone()), Arc::new(FakeBackend::default())).unwrap();
     }
 
     #[test]
@@ -76,19 +112,30 @@ mod tests {
         let runtime = TempRuntime::new("enable");
         let (mut session, comp) = session_with_comp();
         assert!(!back_installed(&session));
-        assert!(!session.is_enabled(BACK_COMMAND), "enabled before the runner is installed");
         install(&mut session, &runtime);
         assert!(back_installed(&session));
+        sync_back_enabled(&session);
         assert!(!session.is_enabled(BACK_COMMAND), "enabled with no binding");
         let err = session.execute(BACK_COMMAND, json!({})).unwrap_err();
         assert!(matches!(err, EngineError::Disabled(..)), "{err}");
         assert!(err.to_string().contains("not bound"), "{err}");
 
         bind(&mut session, comp, "/tmp/effectcraft-link-cmd/never.mov");
+        sync_back_enabled(&session);
         assert!(session.is_enabled(BACK_COMMAND), "not enabled for a bound active comp");
 
-        Arc::make_mut(&mut session.project).craft_links.clear();
+        session.project_mut().craft_links.clear();
+        sync_back_enabled(&session);
         assert!(!session.is_enabled(BACK_COMMAND), "still enabled after the binding is gone");
+    }
+
+    #[test]
+    fn a_second_install_is_a_duplicate() {
+        let runtime = TempRuntime::new("dup");
+        let (mut session, _) = session_with_comp();
+        install(&mut session, &runtime);
+        let again = install_back_command(&mut session, Some(runtime.dir.clone()), Arc::new(FakeBackend::default()));
+        assert_eq!(again.unwrap_err(), RegisterError::Duplicate);
     }
 
     #[test]
@@ -101,6 +148,7 @@ mod tests {
         let (mut session, comp) = session_with_comp();
         bind(&mut session, comp, &result.to_string_lossy());
         install(&mut session, &runtime);
+        sync_back_enabled(&session);
 
         let done = session.execute(BACK_COMMAND, json!({})).unwrap();
 
@@ -119,6 +167,7 @@ mod tests {
         let (mut session, comp) = session_with_comp();
         bind(&mut session, comp, &result.to_string_lossy());
         install(&mut session, &runtime);
+        sync_back_enabled(&session);
 
         let err = session.execute(BACK_COMMAND, json!({})).unwrap_err();
 

@@ -122,12 +122,12 @@ mod tests {
         let duration = rate.tick_of(1);
         let mut comp = Comp::new(128, 72, rate, duration);
         comp.background = [0.1, 0.2, 0.8];
-        let id = Arc::make_mut(&mut session.project).add_item("Link Comp", Label::Sandstone, None, ItemKind::Comp(Arc::new(comp)));
+        let id = session.project_mut().add_item("Link Comp", Label::Sandstone, None, ItemKind::Comp(Arc::new(comp)));
         (id, duration.0)
     }
 
     fn bind(session: &mut Session, link_id: &str, comp: ItemId, epoch: u64) {
-        Arc::make_mut(&mut session.project).craft_links.insert(
+        session.project_mut().craft_links.insert(
             link_id.to_string(),
             CraftLinkBinding {
                 link_id: link_id.to_string(),

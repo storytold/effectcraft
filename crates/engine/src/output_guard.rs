@@ -1363,7 +1363,7 @@ mod tests {
         let frames: Vec<String> = (0..count).map(|i| dir.join(format!("Clip_{i:04}.exr")).to_string_lossy().into_owned()).collect();
         let mut s = Session::default();
         let footage = Footage { path: frames[0].clone(), sequence: frames.clone(), has_video: true, ..Default::default() };
-        Arc::make_mut(&mut s.project).add_item("plates", crate::color::Label::Aqua, None, ItemKind::Footage(footage));
+        s.project_mut().add_item("plates", crate::color::Label::Aqua, None, ItemKind::Footage(footage));
         (s, frames)
     }
 
@@ -1434,7 +1434,7 @@ mod tests {
         std::fs::write(&source, b"the footage").unwrap();
         let mut s = Session::default();
         let footage = Footage { path: source.to_string_lossy().into_owned(), has_video: true, ..Default::default() };
-        Arc::make_mut(&mut s.project).add_item("plates", crate::color::Label::Aqua, None, ItemKind::Footage(footage));
+        s.project_mut().add_item("plates", crate::color::Label::Aqua, None, ItemKind::Footage(footage));
         let through = alias.join("source.exr").to_string_lossy().into_owned();
         let written = s.write_output(&through, b"a render");
         let refused = s.refuse_export(&through);
@@ -1449,7 +1449,7 @@ mod tests {
         // The other way round: footage imported through the link, an output in its real folder.
         let mut linked = Session::default();
         let footage = Footage { path: through.clone(), has_video: true, ..Default::default() };
-        Arc::make_mut(&mut linked.project).add_item("plates", crate::color::Label::Aqua, None, ItemKind::Footage(footage));
+        linked.project_mut().add_item("plates", crate::color::Label::Aqua, None, ItemKind::Footage(footage));
         let real = linked.refuse_export(&source.to_string_lossy());
         let kept = std::fs::read(&source).unwrap();
         // (the link goes, not what it leads to)
@@ -1483,7 +1483,7 @@ mod tests {
 
         let mut session = Session::default();
         let footage = Footage { path: source.to_string_lossy().into_owned(), has_video: true, ..Default::default() };
-        Arc::make_mut(&mut session.project).add_item("plates", crate::color::Label::Aqua, None, ItemKind::Footage(footage));
+        session.project_mut().add_item("plates", crate::color::Label::Aqua, None, ItemKind::Footage(footage));
 
         let through = through.to_str().unwrap();
         assert!(session.refuse_export(through).is_err());

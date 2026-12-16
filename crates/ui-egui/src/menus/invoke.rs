@@ -228,11 +228,39 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     if id == crate::agents::SETTINGS_COMMAND {
         return agent_settings(app, &params);
     }
-    // An agent's request or input (`Session::command_gate`): a UI id never reaches the engine's
-    // check, so it is checked here; engine ids are checked when they run.
-    if effectcraft_engine::find_command(id).is_none() {
+    // Engine ids are gated inside `Session::execute`, including commands that emit `Event::Frontend`.
+    // This gate is only for ids execute does not resolve, and for a registered id the UI answers
+    // itself without calling execute ([`closes_render_queue`]), which would skip the gate.
+    if app.session.registry.resolve(id).is_none() || closes_render_queue(app, id, &params) {
+        // An agent's request or input (`Session::command_gate`): a UI id never reaches the engine's
+        // check, so it is checked here; engine ids are checked when they run.
         app.session.check_gate(id, &params)?;
+        let gate = app.session.open_ui(id, &params)?;
+        let params = gate.params.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| invoke_body(app, ctx, id, params)));
+        match result {
+            Ok(value) => {
+                let outcome = if value.is_ok() { effectcraft_engine::UiOutcome::Ok } else { effectcraft_engine::UiOutcome::Err };
+                app.session.close_ui(gate, outcome);
+                value
+            }
+            Err(payload) => {
+                app.session.close_ui(gate, effectcraft_engine::UiOutcome::Panicked);
+                std::panic::resume_unwind(payload)
+            }
+        }
+    } else {
+        invoke_body(app, ctx, id, params)
     }
+}
+
+/// Close with the Render Queue focused closes that panel and leaves the composition open. The
+/// panel closes in the UI and `execute` does not run, so [`invoke`] gates the call itself.
+fn closes_render_queue(app: &EffectcraftApp, id: &str, params: &Value) -> bool {
+    id == "file.close" && no_params(params) && app.ui.focused == PanelKind::RenderQueue
+}
+
+fn invoke_body(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: Value) -> Result<Value, String> {
     if matches!(id, "effects.copyPresetsFolderPath" | "mediaBrowser.copySourcePath") {
         return frontend(app, ctx, id, params);
     }
@@ -283,7 +311,7 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     }
     // Close follows panel focus too: with the Render Queue active, Cmd+W closes that panel and
     // leaves the active composition open (it used to close the composition next to it).
-    if id == "file.close" && no_params(&params) && app.ui.focused == PanelKind::RenderQueue {
+    if closes_render_queue(app, id, &params) {
         app.apply_dock(craft_behavior::dock::Action::close(PanelKind::RenderQueue))?;
         // The focus goes to a panel that is still there, so the next Close acts on the composition
         // instead of on the queue that is gone.

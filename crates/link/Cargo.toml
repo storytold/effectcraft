@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 craft-ipc = { workspace = true }
+craft-command = { workspace = true }
 effectcraft-engine = { workspace = true }
 effectcraft-interchange = { workspace = true }
 effectcraft-export = { workspace = true }

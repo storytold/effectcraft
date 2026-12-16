@@ -822,7 +822,7 @@ mod handoff_tests {
         let mut session = reply.session.into_session();
         assert_eq!(session.active_comp().unwrap().layers.len(), 4);
         session.undo();
-        assert_eq!(session.project, before, "partial script edits undo as one group");
+        assert_eq!(*session.project, before, "partial script edits undo as one group");
         session.undo();
         assert_eq!(session.project.comps().count(), 0, "history from before the group survives");
     }
@@ -867,7 +867,7 @@ mod handoff_tests {
                 assert_eq!(session.active_comp().unwrap().layers.len(), 4, "partial script edits survive");
                 session.undo();
             }
-            assert_eq!(session.project, before, "the project and its prior undo history survive");
+            assert_eq!(*session.project, before, "the project and its prior undo history survive");
             session.undo();
             assert_eq!(session.project.comps().count(), 0, "pre-script undo history remains usable");
         }

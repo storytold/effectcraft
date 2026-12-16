@@ -5,8 +5,8 @@
 //! [`CompFrames`] to the server. The UI thread then calls [`tick`] once per frame. A tick does
 //! all of this and nothing blocks:
 //!
-//! 1. Compare the project with the one the last tick saw (pointer and revision). Any change except
-//!    the epoch a result render stores bumps the epoch of every bound link.
+//! 1. Drain the document change feed. Any change except the one a result render stores
+//!    ([`RESULT_CAUSE`]) bumps the epoch of every bound link.
 //! 2. Publish the project, with the epochs, to the frame workers. Only then emit `link.changed`
 //!    for the new epochs: a peer that asks for a frame at once must find the epoch published.
 //! 3. Take in a finished result render: store its epoch, emit `link.result`.
@@ -22,12 +22,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use craft_command::{Cause, ChangeBus};
 use effectcraft_engine::Session;
 use effectcraft_project::Project;
 use serde_json::{Value, json};
 
 use crate::frames::{CompFrames, FrameWorld};
-use crate::result::{RenderError, RenderOutcome, RenderPlan, prepare_render};
+use crate::result::{RESULT_CAUSE, RenderError, RenderOutcome, RenderPlan, prepare_render};
 use crate::sidecar::{self, SidecarError};
 use crate::track::{Stamp, Tracker};
 
@@ -68,8 +69,7 @@ struct Drained {
 
 struct State {
     tracker: Tracker,
-    /// The project and revision the last tick saw. A change is a different pointer or revision.
-    seen: Option<(Arc<Project>, u64)>,
+    sub: Option<(Arc<ChangeBus<Arc<Project>>>, u64)>,
     running: Option<Running>,
     published: Option<(usize, Vec<(String, u64)>)>,
     /// Links this object put in [`EPOCHS`].
@@ -99,25 +99,6 @@ pub struct Live {
 /// Link id to the epoch the tracker holds, for [`epoch_of`].
 static EPOCHS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static LIVE: Mutex<Option<Arc<Live>>> = Mutex::new(None);
-
-/// True when `new` differs from `old` in the epoch of a Craft Link binding and nothing else, which
-/// is all a result render stores.
-fn only_epochs_changed(old: &Project, new: &Project) -> bool {
-    if old.craft_links == new.craft_links || old.craft_links.len() != new.craft_links.len() {
-        return false;
-    }
-    let same_links = old
-        .craft_links
-        .iter()
-        .zip(&new.craft_links)
-        .all(|((ka, a), (kb, b))| ka == kb && a.link_id == b.link_id && a.comp == b.comp && a.source == b.source && a.result_path == b.result_path);
-    if !same_links {
-        return false;
-    }
-    let mut probe = new.clone();
-    probe.craft_links = old.craft_links.clone();
-    old.same_content(&probe)
-}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -214,7 +195,7 @@ impl Live {
             wake,
             state: Mutex::new(State {
                 tracker: Tracker::new(),
-                seen: None,
+                sub: None,
                 running: None,
                 published: None,
                 known: Vec::new(),
@@ -241,7 +222,8 @@ impl Live {
             self.unsubscribe(session, &mut state);
             return None;
         }
-        let drained = self.drain_changes(session, &mut state);
+        self.subscribe(session, &mut state);
+        let drained = self.drain_changes(&mut state);
         let added = state.tracker.sync(bound.iter().map(|(link_id, epoch)| (link_id.as_str(), *epoch)));
         self.forget_unbound(&mut state);
         // A link that was just bound is not edited by the change that bound it, but one bound
@@ -380,8 +362,18 @@ impl Live {
         }
     }
 
+    fn subscribe(&self, session: &Session, state: &mut State) {
+        if state.sub.is_none() {
+            let bus = session.hooks.change_bus::<Arc<Project>>();
+            let id = bus.subscribe();
+            state.sub = Some((bus, id));
+        }
+    }
+
     fn unsubscribe(&self, _session: &Session, state: &mut State) {
-        state.seen = None;
+        if let Some((bus, id)) = state.sub.take() {
+            bus.unsubscribe(id);
+        }
         self.forget_unbound(state);
         state.published = None;
         self.frames.clear();
@@ -400,17 +392,11 @@ impl Live {
         state.known = held;
     }
 
-    /// What changed since the last tick: any change, and whether it is an edit. A stored result
-    /// epoch is a change, because it makes the sidecar older, but it is not an edit.
-    fn drain_changes(&self, session: &Session, state: &mut State) -> Drained {
-        let now = (Arc::clone(&session.project), session.revision);
-        let Some((project, revision)) = state.seen.replace(now) else { return Drained::default() };
-        if Arc::ptr_eq(&project, &session.project) && revision == session.revision {
-            return Drained::default();
-        }
-        // A bump with no write behind it is a change too (footage that came back from disk), so only
-        // the epoch the result render stores is left out.
-        Drained { any: true, edits: !only_epochs_changed(&project, &session.project) }
+    /// What the change feed held: any change, and whether one of them is an edit (not a stored result epoch).
+    fn drain_changes(&self, state: &mut State) -> Drained {
+        let Some((bus, id)) = &state.sub else { return Drained::default() };
+        let changes = bus.drain(*id);
+        Drained { any: !changes.is_empty(), edits: changes.iter().any(|change| change.cause != Cause::Job(RESULT_CAUSE)) }
     }
 
     /// Bump the epochs after an edit. Returns the new epochs for [`Self::announce`], which runs
@@ -563,8 +549,8 @@ mod tests {
         let rate = FrameRate::new(24, 1);
         let mut comp = Comp::new(64, 36, rate, rate.tick_of(2));
         comp.background = [0.2, 0.4, 0.6];
-        let comp = Arc::make_mut(&mut session.project).add_item("Link Comp", Label::Sandstone, None, ItemKind::Comp(Arc::new(comp)));
-        Arc::make_mut(&mut session.project).craft_links.insert(
+        let comp = session.project_mut().add_item("Link Comp", Label::Sandstone, None, ItemKind::Comp(Arc::new(comp)));
+        session.project_mut().craft_links.insert(
             link.to_string(),
             CraftLinkBinding {
                 link_id: link.to_string(),
@@ -616,71 +602,6 @@ mod tests {
         assert_eq!(frame.epoch, 1, "the frame workers see the new epoch");
     }
 
-    /// A real edit goes through `Session::edit`: a new project pointer, a new revision and a
-    /// different comp. The tracker tells it from the other changes by the project itself.
-    #[test]
-    fn a_session_edit_is_detected() {
-        const LINK: &str = "6666-4444-4444-8444-444444444444";
-        let dir = scratch("session-edit");
-        let mut session = session_with_link(LINK, &dir.join(format!("{LINK}.mov")));
-        let (live, events) = live();
-        let now = Instant::now();
-        live.tick(&mut session, now);
-        let comp = session.project.craft_links[LINK].comp;
-        session
-            .edit("Resize", None, |project, _| project.comp_mut(comp).map(|c| c.background = [0.9, 0.1, 0.1]).ok_or(effectcraft_engine::EngineError::NoComp))
-            .unwrap();
-        live.tick(&mut session, now + Duration::from_millis(10));
-        assert_eq!(names(&events), vec!["link.changed"]);
-    }
-
-    /// Opening another project replaces the whole document. The bound comp is gone from it, and the
-    /// tracker still sees the change before it forgets the link.
-    #[test]
-    fn a_loaded_project_is_detected() {
-        const LINK: &str = "7777-4444-4444-8444-444444444444";
-        let dir = scratch("load");
-        let mut session = session_with_link(LINK, &dir.join(format!("{LINK}.mov")));
-        let (live, events) = live();
-        let now = Instant::now();
-        live.tick(&mut session, now);
-        let mut loaded = (*session.project).clone();
-        let comp = loaded.craft_links[LINK].comp;
-        if let Some(c) = loaded.comp_mut(comp) {
-            c.background = [0.0, 0.0, 0.0];
-        }
-        session.replace_project(loaded, None);
-        live.tick(&mut session, now + Duration::from_millis(10));
-        assert_eq!(names(&events), vec!["link.changed"]);
-        assert_eq!(epoch_of(LINK), 1);
-    }
-
-    /// What a result render writes is the epoch of the binding. No tick takes that for an edit, so a
-    /// finished render does not start another one.
-    #[test]
-    fn the_epoch_a_result_stores_is_not_an_edit() {
-        const LINK: &str = "8888-4444-4444-8444-444444444444";
-        let dir = scratch("own-write");
-        let mut session = session_with_link(LINK, &dir.join(format!("{LINK}.mov")));
-        let (live, events) = live();
-        let now = Instant::now();
-        live.tick(&mut session, now);
-        Arc::make_mut(&mut session.project).craft_links.get_mut(LINK).unwrap().epoch = 5;
-        session.bump();
-        live.tick(&mut session, now + Duration::from_millis(10));
-        assert!(names(&events).is_empty(), "{:?}", names(&events));
-        // The same write together with a real change is still an edit.
-        let comp = session.project.craft_links[LINK].comp;
-        let project = Arc::make_mut(&mut session.project);
-        project.craft_links.get_mut(LINK).unwrap().epoch = 6;
-        if let Some(c) = project.comp_mut(comp) {
-            c.background = [0.5, 0.5, 0.5];
-        }
-        session.bump();
-        live.tick(&mut session, now + Duration::from_millis(20));
-        assert_eq!(names(&events), vec!["link.changed"]);
-    }
-
     #[test]
     fn an_edit_to_a_bound_link_counts_when_another_link_binds_in_the_same_tick() {
         const A: &str = "2323-4444-4444-8444-444444444444";
@@ -692,7 +613,7 @@ mod tests {
         live.tick(&mut session, now);
         // An edit to A, and in the same pass a link.open binding B.
         let comp = session.project.craft_links[A].comp;
-        Arc::make_mut(&mut session.project).craft_links.insert(
+        session.project_mut().craft_links.insert(
             B.to_string(),
             CraftLinkBinding {
                 link_id: B.to_string(),
@@ -853,7 +774,7 @@ mod tests {
         let dir = scratch("close-fail");
         let result = dir.join(format!("{LINK}.mov"));
         let mut session = session_with_link(LINK, &result);
-        Arc::make_mut(&mut session.project).craft_links.get_mut(LINK).unwrap().result_path = dir.join("other.mov").to_string_lossy().into_owned();
+        session.project_mut().craft_links.get_mut(LINK).unwrap().result_path = dir.join("other.mov").to_string_lossy().into_owned();
         let (live, _events) = live();
         let t0 = Instant::now();
         live.tick(&mut session, t0);
@@ -921,7 +842,7 @@ mod tests {
         live.tick(&mut session, t0);
         let old = first_pixel(&live, LINK);
         // The comp is empty, so its frame is transparent. A solid over all of it changes the picture.
-        let project = Arc::make_mut(&mut session.project);
+        let project = session.project_mut();
         let solid = project.add_item(
             "Red",
             Label::Red,
@@ -974,7 +895,7 @@ mod tests {
         let mut session = session_with_link(LINK, &dir.join(format!("{LINK}.mov")));
         let (live, _events) = live();
         live.tick(&mut session, Instant::now());
-        Arc::make_mut(&mut session.project).craft_links.clear();
+        session.project_mut().craft_links.clear();
         live.tick(&mut session, Instant::now());
         live.tick(&mut session, Instant::now());
         let spec = FrameSpec { link_id: LINK.into(), format: FrameFormat::Rgba8Premul, scale: 1.0 };

@@ -36,7 +36,7 @@ fn harness_of(dir: &Path, link: &str, seconds: u32) -> Harness<'static, Effectcr
     s.execute("comp.new", json!({"name": "Linked", "width": 64, "height": 36, "duration": seconds})).expect("comp");
     s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080", "width": 64, "height": 36})).expect("solid");
     let comp = s.active_comp_id().expect("active comp");
-    Arc::make_mut(&mut s.project).craft_links.insert(
+    s.project_mut().craft_links.insert(
         link.into(),
         CraftLinkBinding {
             link_id: link.into(),

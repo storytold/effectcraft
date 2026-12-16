@@ -218,7 +218,7 @@ fn clicking_an_expand_arrow_shows_and_collapses_the_next_level() {
 /// Add a layer using `item` to `comp` directly (the commands refuse to nest a comp in itself, but a
 /// project file can).
 fn nest(s: &mut Session, comp: ItemId, item: ItemId, layer: u64) {
-    let p = Arc::make_mut(&mut s.project);
+    let p = s.project_mut();
     let template = p.comps().find_map(|(_, c)| c.layers.first().cloned()).unwrap();
     let c = p.comp_mut(comp).unwrap();
     let mut l = template;

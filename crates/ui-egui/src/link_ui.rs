@@ -34,12 +34,16 @@ mod native {
     use crate::theme::Tokens;
     use crate::widgets;
 
-    /// Give `link.back` its runner once. The command row enables itself from the active comp.
+    /// Register `link.back` once, then keep its enablement in step with the active comp.
     fn sync(app: &mut EffectcraftApp, ctx: &egui::Context) {
         if !effectcraft_link::back_installed(&app.session) {
             let backend = Arc::new(effectcraft_link::EguiActivation::new(ctx.clone()));
-            effectcraft_link::install_back_command(&mut app.session, None, backend);
+            if let Err(err) = effectcraft_link::install_back_command(&mut app.session, None, backend) {
+                app.ui.status = crate::i18n::tr_args("Back to FilmCraft is not available: {}", &[&err]);
+                return;
+            }
         }
+        effectcraft_link::sync_back_enabled(&app.session);
     }
 
     /// `Back to FilmCraft`, drawn like the other text header buttons, left of `rx`.

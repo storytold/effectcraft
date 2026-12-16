@@ -566,9 +566,9 @@ fn protected_regions_keep_speed_under_time_stretch() {
     assert!(near(st(&s, 1.0 + 0.5), 1.0 + 0.5 / 0.5), "{}", st(&s, 1.5));
     // Without protected regions the plain stretch applies.
     s.execute("comp.open", json!({"comp": inner.0})).ok();
-    let mut p = (*s.project).clone();
+    let mut p = (**s.project).clone();
     p.comp_mut(inner).unwrap().markers.clear();
-    s.project = std::sync::Arc::new(p);
+    s.set_project(std::sync::Arc::new(p));
     assert!(near(st(&s, 1.5), 2.0));
 }
 
@@ -669,7 +669,7 @@ fn an_instance_identity_is_refused_after_the_project_is_replaced() {
 #[test]
 fn an_instance_identity_is_refused_after_replacing_with_a_clone_of_the_project() {
     let (mut s, main, layer, ids, old) = with_instance();
-    let clone = (*s.project).clone();
+    let clone = (**s.project).clone();
     assert_eq!(clone.instance_ids.get(main, LayerId(layer)), Some(old), "the clone carries the identity");
     s.replace_project(clone, None);
     assert_gone(&mut s, old, &ids);
