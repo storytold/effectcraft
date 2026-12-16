@@ -6,8 +6,12 @@ use effectcraft_engine::project::Comp;
 use egui::{Id, Pos2, Rect, Stroke, StrokeKind, pos2};
 use serde_json::json;
 
+use effectcraft_engine::KeyRef;
+use effectcraft_engine::project::LayerId;
+
 use super::{Row, RowKind, Rw, TMap, edge_scroll_speed, keys_in_box, row_height};
 use crate::EffectcraftApp;
+use crate::state::SelectionPreview;
 
 #[derive(Clone)]
 struct Marquee {
@@ -48,9 +52,11 @@ fn id() -> Id {
     Id::unique("tl-marquee")
 }
 
-/// Capture on press, before wheel handling, even if the drag threshold is not crossed yet.
-pub(super) fn prepare(app: &EffectcraftApp, ui: &egui::Ui, g: &Rw) {
-    let ctx = &g.tl.ctx;
+/// Capture on press, before wheel handling, even if the drag threshold is not crossed yet. While a
+/// box is dragged the rows show its preview (#2858); a box that ends any way but its release
+/// (Escape, losing the pointer, the comp or rows changing) drops the preview and selects nothing.
+pub(super) fn prepare(app: &mut EffectcraftApp, ui: &egui::Ui, g: &mut Rw) {
+    let ctx = g.tl.ctx.clone();
     let (pressed, down, released, escape, focused) =
         ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released(), i.key_pressed(egui::Key::Escape), i.focused));
     if let Some(mut drag) = ctx.data(|d| d.get_temp::<Marquee>(id())) {
@@ -72,6 +78,13 @@ pub(super) fn prepare(app: &EffectcraftApp, ui: &egui::Ui, g: &Rw) {
                 d.remove::<Marquee>(id());
             }
         });
+    }
+    if ctx.data(|d| d.get_temp::<Marquee>(id())).is_none() {
+        app.ui.timeline.marquee_preview = None;
+    } else if let Some(p) = &app.ui.timeline.marquee_preview {
+        g.selected.clone_from(&p.layers);
+        g.sel_keys.clone_from(&p.keys);
+        g.sel_props.clone_from(&p.props);
     }
     if pressed && ui.is_enabled() && focused && !escape {
         let owner = [&g.outline_empty, &g.empty].into_iter().find(|r| r.is_pointer_button_down_on());
@@ -163,9 +176,10 @@ pub(super) fn targets(
     (layers, keys_in_box(comp, rows, tm, top, rh, selection.keys))
 }
 
-/// Commit an owned primary release; otherwise paint without changing selection.
-pub(super) fn finish(app: &EffectcraftApp, ui: &egui::Ui, g: &mut Rw) {
-    let ctx = &g.tl.ctx;
+/// Preview what the box touches as it is dragged (#2858) and paint it; the release selects it
+/// through the selection commands, so automation and replays see one selection, not each frame's.
+pub(super) fn finish(app: &mut EffectcraftApp, ui: &egui::Ui, g: &mut Rw) {
+    let ctx = g.tl.ctx.clone();
     let Some(drag) = ctx.data(|d| d.get_temp::<Marquee>(id())) else { return };
     let released = ctx.input(|i| i.pointer.primary_released());
     let dropped = released && ctx.drag_stopped_id() == Some(drag.owner);
@@ -174,19 +188,57 @@ pub(super) fn finish(app: &EffectcraftApp, ui: &egui::Ui, g: &mut Rw) {
     }
     let Some(pointer) = ctx.input(|i| i.pointer.latest_pos()) else { return };
     let (paint, selection) = drag.anchor.selection(&View::of(g), app.ui.timeline.scroll_y, pointer);
+    let (layers, keys) = targets(&g.tl.comp, &g.tl.rows, &g.tl.tm, g.tl.rows_rect.min.y - app.ui.timeline.scroll_y, g.tl.rh, paint, &selection);
+    let add = ui.input(|i| i.modifiers.shift || i.modifiers.command);
     if dropped {
         ctx.data_mut(|d| d.remove::<Marquee>(id()));
-        let (layers, keys) = targets(&g.tl.comp, &g.tl.rows, &g.tl.tm, g.tl.rows_rect.min.y - app.ui.timeline.scroll_y, g.tl.rh, paint, &selection);
-        let add = ui.input(|i| i.modifiers.shift || i.modifiers.command);
+        app.ui.timeline.marquee_preview = None;
+        // A box that catches nothing leaves nothing selected (layers included), unless it adds.
         g.tl.actions.push(("layer.select".into(), json!({"layers": layers, "add": add})));
         if !keys.is_empty() {
             let keys: Vec<_> = keys.iter().map(|k| json!({"layer": k.layer.0, "prop": k.prop, "time": k.time.seconds()})).collect();
             g.tl.actions.push(("keys.select".into(), json!({"keys": keys, "add": true, "selectProperties": true})));
         }
     } else {
+        let shown = Some(preview(&app.session.state, &g.tl.comp, &layers, &keys, add));
+        if app.ui.timeline.marquee_preview != shown {
+            app.ui.timeline.marquee_preview = shown;
+            ctx.request_repaint();
+        }
         let clip = if selection.outline { g.tl.rows_rect } else { g.right_clip };
         let painter = g.tl.p.with_clip_rect(clip);
         painter.rect_filled(paint, 0.0, g.tl.t.accent.gamma_multiply(0.12));
         painter.rect_stroke(paint, 0.0, Stroke::new(1.0, g.tl.t.accent), StrokeKind::Inside);
     }
+}
+
+/// The selection the release's commands would leave, for the rows to show while the box moves:
+/// `layer.select` (adding with Shift or Cmd/Ctrl, else replacing the layers and dropping the
+/// properties and keys), then, when the box holds keys, `keys.select` adding the unlocked ones
+/// with their properties and layers.
+fn preview(st: &effectcraft_engine::EditorState, comp: &Comp, layers: &[u64], keys: &[KeyRef], add: bool) -> SelectionPreview {
+    fn push<T: PartialEq>(v: &mut Vec<T>, x: T) {
+        if !v.contains(&x) {
+            v.push(x);
+        }
+    }
+    let boxed = layers.iter().map(|l| LayerId(*l)).filter(|l| comp.layer(*l).is_some());
+    let mut p = if add {
+        SelectionPreview { layers: st.selected_layers.clone(), props: st.selected_props.clone(), keys: st.selected_keys.clone() }
+    } else {
+        SelectionPreview::default()
+    };
+    for l in boxed {
+        push(&mut p.layers, l);
+    }
+    if !keys.is_empty() {
+        for k in keys.iter().filter(|k| comp.layer(k.layer).is_some_and(|l| !l.switches.locked)) {
+            push(&mut p.keys, *k);
+        }
+        for k in p.keys.clone() {
+            push(&mut p.props, (k.layer, k.prop));
+            push(&mut p.layers, k.layer);
+        }
+    }
+    p
 }

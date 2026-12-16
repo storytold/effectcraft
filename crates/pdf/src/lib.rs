@@ -144,7 +144,14 @@ pub fn page_count(bytes: &[u8]) -> usize {
 /// Create PDF-Compatible File. The preview is not read, so a damaged preview does not stop the
 /// import.
 fn carried_pdf(bytes: &[u8]) -> Result<Vec<u8>, Error> {
-    let pdf = craft_doc::rendition(bytes, craft_doc::RenditionKind::Pdf, &carried_limits())
+    // craft-doc can extract a preview from a newer envelope. Import still
+    // requires a supported document version, including for page counts.
+    let limits = carried_limits();
+    let info = craft_doc::info(bytes, &limits).map_err(|e| Error::Read(format!("VectorCraft document: {e}")))?;
+    if !info.supported {
+        return Err(Error::Read(format!("VectorCraft document version {} is newer than this reader supports", info.version)));
+    }
+    let pdf = craft_doc::rendition(bytes, craft_doc::RenditionKind::Pdf, &limits)
         .map_err(|e| Error::Read(format!("VectorCraft document: {e}")))?
         .ok_or(Error::NoCarriedPdf)?;
     if sniff(&pdf.bytes) != Some(Format::Pdf) {
@@ -253,11 +260,11 @@ fn eps_fallback_font(name: &[u8]) -> Option<&'static [u8]> {
 }
 
 fn parse_eps(bytes: &[u8]) -> Result<Doc, Error> {
+    let steps = (bytes.len() as u64).saturating_mul(4).clamp(8_000_000, 256_000_000);
     let limits = craft_ps::read::Limits {
-        // Preserve EffectCraft's established 8,000,000-unit PostScript execution budget.
-        steps: 8_000_000,
+        steps,
         stack_overflow_noop: true,
-        skip_images: true,
+        skip_images: false,
         keep_unpainted: true,
         zero_division_zero: true,
         fallback_font: Some(eps_fallback_font),

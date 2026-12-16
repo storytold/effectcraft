@@ -260,26 +260,6 @@ pub fn blur_levels(radius: &[f32]) -> Option<Vec<f32>> {
     Some((0..n).map(|i| lo + (hi - lo) * i as f32 / (n - 1) as f32).collect())
 }
 
-/// How much level `k` of `levels` contributes at radius `r` (the two levels bracketing `r`
-/// are blended linearly).
-pub fn level_weight(levels: &[f32], k: usize, r: f32) -> f32 {
-    let n = levels.len();
-    if n <= 1 {
-        return 1.0;
-    }
-    let (lo, hi) = (levels[0], levels[n - 1]);
-    let f = ((r - lo) / (hi - lo) * (n - 1) as f32).clamp(0.0, (n - 1) as f32);
-    let kk = (f.floor() as usize).min(n - 2);
-    let t = f - kk as f32;
-    if k == kk {
-        1.0 - t
-    } else if k == kk + 1 {
-        t
-    } else {
-        0.0
-    }
-}
-
 /// Depth-varying blur: `radius` gives each pixel's blur radius. The image is blurred at up to
 /// eight radii spanning the range and each pixel interpolates between the two levels around
 /// its own radius.

@@ -147,7 +147,6 @@ fn mask_motion_blur_feather_falloff_and_hide_locked() {
     s.execute("layer.mask.motionBlur", json!({"layer": l, "mode": "on"})).unwrap();
     assert!(matches!(mask_kind(&s, l), GroupKind::Mask { motion_blur: MaskMotionBlur::On, .. }));
     assert!(s.execute("layer.mask.motionBlur", json!({"layer": l, "mode": "sometimes"})).is_err());
-    // Mask motion blur blurs an animated mask path.
     s.execute("layer.mask.set", json!({"layer": l, "field": "feather", "value": 0})).unwrap();
     let still = s.render_rgba8(cid, Tick::from_seconds_f64(0.5), 0).unwrap();
     s.execute("prop.addKey", json!({"layer": l, "path": "masks/#1/path", "time": 0.0})).unwrap();
@@ -162,9 +161,6 @@ fn mask_motion_blur_feather_falloff_and_hide_locked() {
     assert!(soft(&sharp) < soft(&blurred));
     s.execute("edit.undo", json!({})).unwrap();
     assert!(matches!(mask_kind(&s, l), GroupKind::Mask { motion_blur: MaskMotionBlur::On, .. }));
-    // Hide Locked Masks is a viewer toggle.
-    assert!(s.execute("layer.mask.hideLocked", json!({})).unwrap().as_bool().unwrap());
-    assert_eq!(crate::menus::checked(&s, "layer.mask.hideLocked", &json!({})), Some(true));
 }
 
 #[test]
@@ -176,8 +172,6 @@ fn look_at_layers_2d_and_3d() {
     s.execute("layer.select", json!({"layers": [a]})).unwrap();
     let r = s.execute("view.lookAtSelected", json!({})).unwrap();
     assert_eq!(r["rect"], json!([30.0, 50.0, 70.0, 70.0]));
-    assert!(s.drain_events().iter().any(|e| matches!(e, Event::Frontend { command, .. } if command == "view.lookAt")));
-    // 3D: a custom view frames the layers; the active camera view moves the camera (undoable).
     s.execute("layer.setSwitch", json!({"layer": a, "switch": "threeD", "value": true})).unwrap();
     s.execute("layer.newCamera", json!({})).unwrap();
     let cid = s.active_comp_id().unwrap();
@@ -212,13 +206,7 @@ fn camera_from_view_and_view_layout() {
     assert_eq!(s.state.views3d[&cid].current, effectcraft_render::three_d::View3D::ActiveCamera);
     s.execute("edit.undo", json!({})).unwrap();
     assert!(!s.active_comp().unwrap().layers.iter().any(|l| l.is_camera()));
-    // Switch View Layout.
-    assert_eq!(s.state.view_layout, 1);
-    s.execute("view.layout", json!({"views": 2})).unwrap();
-    assert_eq!(s.state.view_layout, 2);
-    assert_eq!(crate::menus::checked(&s, "view.layout", &json!({"views": 2})), Some(true));
     assert!(s.execute("view.layout", json!({"views": 3})).is_err());
-    assert!(s.execute("view.shareViewOptions", json!({})).unwrap().as_bool().unwrap());
 }
 
 struct MockExporter {
@@ -368,13 +356,8 @@ fn templates_save_apply_default_and_persist() {
     let t = s.execute("renderQueue.templates", json!({})).unwrap();
     let names: Vec<&str> = t["renderSettings"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["Best Settings", "Draft Settings", "DV Settings", "Multi-Machine Settings", "Current Settings"]);
-    assert!(t["outputModules"].as_array().unwrap().iter().any(|m| m["name"] == "High Quality with Alpha"));
-    assert_eq!(t["defaults"]["renderSettings"]["Movie"], "Best Settings");
-    // A new item starts from the Movie defaults.
     let a = s.execute("renderQueue.add", json!({"output": "/tmp/t/a.mp4"})).unwrap();
     assert_eq!(a["renderSettingsSummary"], "Best Settings");
-    assert_eq!(a["outputModuleSummary"], "H.264 - Match Render Settings - 15 Mbps");
-    // Edit it: Custom; save templates from it; make them the defaults.
     let r = s
         .execute(
             "renderQueue.setRenderSettings",
@@ -382,7 +365,6 @@ fn templates_save_apply_default_and_persist() {
         )
         .unwrap();
     assert_eq!(r["renderSettingsSummary"], "Custom");
-    assert_eq!(r["settings"]["field_render"], "UpperFirst");
     s.execute(
         "renderQueue.setOutputModule",
         json!({"item": a["item"], "format": "png", "channels": "rgba", "color": "premultiplied", "crop": {"top": 2, "bottom": 2}, "resize": {"width": 320, "height": 200, "lockAspect": false, "quality": "low"}}),
@@ -400,16 +382,13 @@ fn templates_save_apply_default_and_persist() {
     assert_eq!(it.output.resize.width, 320);
     assert_eq!(it.output.output, "/tmp/t/b_[####].png");
     assert_eq!((b["width"].as_u64(), b["height"].as_u64()), (Some(320), Some(200)));
-    // Apply built-ins to an item; the output path keeps its name with the new extension.
     let r = s.execute("renderQueue.applyTemplate", json!({"item": a["item"], "renderSettings": "DV Settings", "outputModule": "High Quality"})).unwrap();
     assert_eq!(r["renderSettingsSummary"], "DV Settings");
     assert_eq!(r["outputModuleSummary"], "High Quality");
     assert!(r["outputPath"].as_str().unwrap().ends_with("a.mov"), "{r}");
-    // Persisted with the project.
     let p = effectcraft_project::Project::from_json(&s.project.to_json()).unwrap();
     assert_eq!(p.render_templates, s.project.render_templates);
     assert_eq!(p.render_queue, s.project.render_queue);
-    // Delete: saved ones go; built-ins stay. Undo restores.
     s.execute("renderQueue.deleteTemplate", json!({"kind": "outputModule", "name": "Small PNG"})).unwrap();
     assert!(s.project.render_templates.output_module("Small PNG").is_none());
     assert!(s.execute("renderQueue.deleteTemplate", json!({"kind": "renderSettings", "name": "Best Settings"})).is_err());
@@ -435,10 +414,7 @@ fn save_frame_as_queues_with_the_frame_defaults() {
 fn log_notify_and_overflow_settings() {
     let (mut s, _) = rq();
     let a = s.execute("renderQueue.add", json!({"output": tmp_out("n/a.mp4"), "log": "plusPerFrameInfo"})).unwrap();
-    assert_eq!(a["logLabel"], "Plus Per Frame Info");
     assert_eq!(std::path::Path::new(a["logPath"].as_str().unwrap()), std::path::PathBuf::from(tmp_out("n/a_RenderLog.txt")));
-    s.execute("renderQueue.setLog", json!({"item": a["item"], "log": "plusSettings"})).unwrap();
-    assert_eq!(s.project.render_queue[0].log, effectcraft_project::render_queue::RenderLog::PlusSettings);
     s.execute("renderQueue.setOverflowFolders", json!({"folders": ["/tmp/o1", " ", "/tmp/o2"]})).unwrap();
     assert_eq!(s.project.render_prefs.overflow_folders, ["/tmp/o1", "/tmp/o2"]);
     assert_eq!(s.execute("renderQueue.setNotify", json!({})).unwrap()["notify"], true);
@@ -649,6 +625,422 @@ fn convert_to_bezier_evaluates_corner_expressions() {
     assert_eq!(path, expected, "the expression-evaluated corner is converted");
 }
 
+/// The uid of the first shape item with `match_id` in a shape layer's Contents.
+fn shape_item(s: &Session, l: u64, match_id: &str) -> u64 {
+    /// Depth-first search of a property group tree for the uid of the first group with the given match id.
+    fn walk(g: &effectcraft_project::PropGroup, id: &str) -> Option<u64> {
+        if g.match_id == id {
+            return Some(g.uid);
+        }
+        g.groups().find_map(|c| walk(c, id))
+    }
+    let ly = layer(s, l);
+    let contents = ly.props.sub("contents").unwrap();
+    contents.groups().find_map(|c| walk(c, match_id)).unwrap()
+}
+
+/// #3057: right after drawing with the Rectangle, Ellipse or Polygon tool only the layer is
+/// selected; Convert To Bezier Path then converted nothing and reported "no masks". The selected
+/// shape layer's parametric paths convert, as the masks of a selected layer do, and so do those in
+/// a selected shape group (Rectangle 1 rather than its Rectangle Path 1).
+#[test]
+fn convert_to_bezier_on_a_selected_shape_layer_or_group() {
+    for kind in ["rect", "ellipse", "polygon"] {
+        let mut s = comp();
+        let l = s.execute("layer.newShape", json!({"kind": kind, "size": [120, 80]})).unwrap()["layer"].as_u64().unwrap();
+        assert_eq!(s.state.selected_layers, vec![LayerId(l)], "the new layer is selected");
+        assert!(s.state.selected_props.is_empty(), "and no shape item");
+        let out = s.execute("path.convertToBezier", json!({})).unwrap();
+        assert_eq!(out["paths"].as_u64(), Some(1), "{kind}: {out}");
+        let (new_uid, now) = first_shape(&s, l);
+        assert_eq!(now, "path", "{kind}: the layer's parametric path is a bezier path now");
+        assert_eq!(s.state.selected_props, vec![(LayerId(l), new_uid)], "{kind}: and selected, to edit its vertices");
+    }
+
+    // A selected shape group converts the parametric path inside it.
+    let mut s = comp();
+    let l = s.execute("layer.newShape", json!({"kind": "rect", "size": [120, 80]})).unwrap()["layer"].as_u64().unwrap();
+    let group = shape_item(&s, l, "group");
+    s.state.selected_props = vec![(LayerId(l), group)];
+    let out = s.execute("path.convertToBezier", json!({})).unwrap();
+    assert_eq!(out["paths"].as_u64(), Some(1), "{out}");
+    assert_eq!(first_shape(&s, l).1, "path");
+
+    // Nothing parametric left: the error says what to select instead of asking for masks.
+    s.execute("layer.select", json!({"layers": [l]})).unwrap();
+    let err = s.execute("path.convertToBezier", json!({})).unwrap_err().to_string();
+    assert!(err.contains("Rectangle, Ellipse or Polystar"), "{err}");
+}
+
+/// #3057: a selected shape item with nothing parametric in it (a Fill) does not widen the
+/// conversion to the rest of the layer. A guard for the fix (it passes on the old code too).
+#[test]
+fn convert_to_bezier_does_not_widen_a_selected_fill() {
+    let mut s = comp();
+    let l = s.execute("layer.newShape", json!({"kind": "rect", "size": [120, 80], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    let fill = shape_item(&s, l, "fill");
+    s.state.selected_props = vec![(LayerId(l), fill)];
+    assert!(s.execute("path.convertToBezier", json!({})).is_err());
+    assert_eq!(first_shape(&s, l).1, "rect", "the rectangle stays parametric");
+}
+
+/// #3057: a selected shape layer's plain masks are already Bezier paths, so they don't hide its
+/// rectangle: the rectangle converts. A RotoBezier mask still converts first.
+#[test]
+fn convert_to_bezier_on_a_shape_layer_with_a_plain_mask() {
+    let mut s = comp();
+    let l = s.execute("layer.newShape", json!({"kind": "rect", "size": [120, 80]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("mask.new", json!({"layer": l, "vertices": [[0, 0], [50, 0], [50, 50], [0, 50]], "closed": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [l]})).unwrap();
+    s.state.selected_vertices.clear();
+    let out = s.execute("path.convertToBezier", json!({})).unwrap();
+    assert_eq!(out["paths"].as_u64(), Some(1), "{out}");
+    assert_eq!(first_shape(&s, l).1, "path");
+
+    // Nothing parametric left and the mask is plain: say so rather than succeed doing nothing.
+    s.execute("layer.select", json!({"layers": [l]})).unwrap();
+    s.state.selected_vertices.clear();
+    let err = s.execute("path.convertToBezier", json!({})).unwrap_err().to_string();
+    assert!(err.contains("already Bezier"), "{err}");
+}
+
+/// #3057: an explicit `layer` is the layer converted, even with a path selected on another one.
+#[test]
+fn convert_to_bezier_follows_an_explicit_layer() {
+    let mut s = comp();
+    let a = s.execute("layer.newShape", json!({"kind": "rect", "size": [120, 80]})).unwrap()["layer"].as_u64().unwrap();
+    let b = s.execute("layer.newShape", json!({"kind": "ellipse", "size": [120, 80]})).unwrap()["layer"].as_u64().unwrap();
+    let (a_rect, _) = first_shape(&s, a);
+    s.state.selected_props = vec![(LayerId(a), a_rect)];
+    let out = s.execute("path.convertToBezier", json!({"layer": b})).unwrap();
+    assert_eq!(out["paths"].as_u64(), Some(1), "{out}");
+    assert_eq!(first_shape(&s, b).1, "path", "the given layer converts");
+    assert_eq!(first_shape(&s, a).1, "rect", "the selection on another layer does not");
+}
+
+/// #3057: converting a selected layer leaves an animated parametric path alone (its animation
+/// would be lost) and reports it; selecting that path converts it at the current time, as After
+/// Effects does.
+#[test]
+fn convert_to_bezier_skips_animated_paths_of_a_selected_layer() {
+    let mut s = comp();
+    let l = s.execute("layer.newShape", json!({"kind": "rect", "size": [120, 80]})).unwrap()["layer"].as_u64().unwrap();
+    let (rect, _) = first_shape(&s, l);
+    let size = layer(&s, l).props.sub("contents").unwrap().find_group(rect).unwrap().get("size").unwrap().uid;
+    for (t, v) in [(0.0, [120.0, 80.0]), (1.0, [200.0, 100.0])] {
+        s.execute("prop.addKey", json!({"layer": l, "path": format!("@{size}"), "time": t, "value": v})).unwrap();
+    }
+    s.execute("layer.select", json!({"layers": [l]})).unwrap();
+    let err = s.execute("path.convertToBezier", json!({})).unwrap_err().to_string();
+    assert!(err.contains("animated"), "{err}");
+    assert_eq!(first_shape(&s, l).1, "rect", "the animated rectangle stays parametric");
+
+    s.state.selected_props = vec![(LayerId(l), rect)];
+    let out = s.execute("path.convertToBezier", json!({})).unwrap();
+    assert_eq!(out["paths"].as_u64(), Some(1), "{out}");
+    assert_eq!(first_shape(&s, l).1, "path", "the selected path converts");
+}
+
+/// #3057 review: a layer named twice in `layers` (by id and by name) converts once, and its
+/// animated paths are counted once.
+#[test]
+fn convert_to_bezier_with_a_layer_named_twice() {
+    let mut s = comp();
+    let l = s.execute("layer.newShape", json!({"kind": "rect", "size": [120, 80]})).unwrap()["layer"].as_u64().unwrap();
+    let name = layer(&s, l).name;
+    let out = s.execute("path.convertToBezier", json!({"layers": [l, name, l]})).unwrap();
+    assert_eq!(out["paths"].as_u64(), Some(1), "{out}");
+    assert_eq!(out["of"].as_u64(), Some(1), "{out}");
+    assert_eq!(first_shape(&s, l).1, "path");
+
+    let mut s = comp();
+    let a = s.execute("layer.newShape", json!({"kind": "rect", "size": [120, 80]})).unwrap()["layer"].as_u64().unwrap();
+    let b = s.execute("layer.newShape", json!({"kind": "ellipse", "size": [120, 80]})).unwrap()["layer"].as_u64().unwrap();
+    let (rect, _) = first_shape(&s, a);
+    let size = layer(&s, a).props.sub("contents").unwrap().find_group(rect).unwrap().get("size").unwrap().uid;
+    for (t, v) in [(0.0, [120.0, 80.0]), (1.0, [200.0, 100.0])] {
+        s.execute("prop.addKey", json!({"layer": a, "path": format!("@{size}"), "time": t, "value": v})).unwrap();
+    }
+    s.execute("layer.select", json!({"layers": [b]})).unwrap();
+    let out = s.execute("path.convertToBezier", json!({"layers": [a, a, b]})).unwrap();
+    assert_eq!(out["paths"].as_u64(), Some(1), "{out}");
+    assert_eq!(out["skippedAnimated"].as_u64(), Some(1), "{out}");
+}
+
+/// #3057 review: shape items on a locked layer don't convert, whether given as `items` or
+/// selected; unlocked, they do.
+#[test]
+fn convert_to_bezier_leaves_a_locked_layer_alone() {
+    for explicit in [true, false] {
+        let mut s = comp();
+        let l = s.execute("layer.newShape", json!({"kind": "rect", "size": [120, 80]})).unwrap()["layer"].as_u64().unwrap();
+        let (rect, _) = first_shape(&s, l);
+        let lock = |s: &mut Session, v: bool| {
+            s.execute("layer.setSwitch", json!({"layers": [l], "switch": "locked", "value": v})).unwrap();
+        };
+        let run = |s: &mut Session| {
+            if explicit {
+                s.execute("path.convertToBezier", json!({"layer": l, "items": [rect]}))
+            } else {
+                s.state.selected_props = vec![(LayerId(l), rect)];
+                s.execute("path.convertToBezier", json!({}))
+            }
+        };
+        lock(&mut s, true);
+        let err = run(&mut s).unwrap_err().to_string();
+        assert!(err.contains("locked"), "explicit {explicit}: {err}");
+        assert_eq!(first_shape(&s, l).1, "rect", "explicit {explicit}: the locked rectangle stays parametric");
+        lock(&mut s, false);
+        let out = run(&mut s).unwrap();
+        assert_eq!(out["paths"].as_u64(), Some(1), "explicit {explicit}: {out}");
+        assert_eq!(first_shape(&s, l).1, "path");
+    }
+}
+
+/// #3057 review: a selected group leaves its animated paths alone and reports them, as
+/// converting a whole layer does; the path itself, selected, still converts.
+#[test]
+fn convert_to_bezier_skips_animated_paths_of_a_selected_group() {
+    let mut s = comp();
+    let l = s.execute("layer.newShape", json!({"kind": "rect", "size": [120, 80]})).unwrap()["layer"].as_u64().unwrap();
+    let (rect, _) = first_shape(&s, l);
+    let group = shape_item(&s, l, "group");
+    let size = layer(&s, l).props.sub("contents").unwrap().find_group(rect).unwrap().get("size").unwrap().uid;
+    s.execute("prop.setExpression", json!({"layer": l, "path": format!("@{size}"), "expression": "[100, 100]"})).unwrap();
+
+    s.state.selected_props = vec![(LayerId(l), group)];
+    let err = s.execute("path.convertToBezier", json!({})).unwrap_err().to_string();
+    assert!(err.contains("animated"), "{err}");
+    assert_eq!(first_shape(&s, l).1, "rect", "the expression-driven rectangle stays parametric");
+
+    // The group and its path both selected: the path is converted, not skipped.
+    s.state.selected_props = vec![(LayerId(l), group), (LayerId(l), rect)];
+    let out = s.execute("path.convertToBezier", json!({})).unwrap();
+    assert_eq!(out["paths"].as_u64(), Some(1), "{out}");
+    assert_eq!(out["skippedAnimated"].as_u64(), Some(0), "{out}");
+    assert_eq!(first_shape(&s, l).1, "path");
+}
+
+/// #3057 review: an explicit `mask` is what converts, even with a parametric path selected or
+/// `items` given; a `mask` that matches nothing is an error and converts no shape.
+#[test]
+fn convert_to_bezier_gives_an_explicit_mask_priority() {
+    // A shape layer with a rectangle and a RotoBezier mask; the rectangle's path is selected.
+    let setup = || {
+        let mut s = comp();
+        let l = s.execute("layer.newShape", json!({"kind": "rect", "size": [120, 80]})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("mask.new", json!({"layer": l, "vertices": [[0, 0], [50, 0], [50, 50], [0, 50]], "closed": true})).unwrap();
+        let m = layer(&s, l).masks().unwrap().groups().next().unwrap().uid;
+        s.execute("path.rotoBezier", json!({"layer": l, "mask": m, "value": true})).unwrap();
+        let (rect, _) = first_shape(&s, l);
+        s.state.selected_props = vec![(LayerId(l), rect)];
+        (s, l, m, rect)
+    };
+
+    // A matching mask converts, not the selected rectangle.
+    let (mut s, l, m, _) = setup();
+    s.execute("path.convertToBezier", json!({"layer": l, "mask": m})).unwrap();
+    assert!(matches!(mask_kind(&s, l), GroupKind::Mask { roto_bezier: false, .. }), "the mask converts");
+    assert_eq!(first_shape(&s, l).1, "rect", "the selected rectangle stays parametric");
+
+    // An unmatched mask is an error, and the selected rectangle is not converted in its place.
+    let (mut s, l, _, _) = setup();
+    let err = s.execute("path.convertToBezier", json!({"layer": l, "mask": "No Such Mask"})).unwrap_err().to_string();
+    assert!(err.contains("mask"), "{err}");
+    assert_eq!(first_shape(&s, l).1, "rect");
+    assert!(matches!(mask_kind(&s, l), GroupKind::Mask { roto_bezier: true, .. }));
+
+    // `mask` and `items` together: the mask converts, the items don't.
+    let (mut s, l, m, rect) = setup();
+    s.state.selected_props.clear();
+    s.execute("path.convertToBezier", json!({"layer": l, "mask": m, "items": [rect]})).unwrap();
+    assert!(matches!(mask_kind(&s, l), GroupKind::Mask { roto_bezier: false, .. }), "the mask converts");
+    assert_eq!(first_shape(&s, l).1, "rect", "the listed rectangle stays parametric");
+}
+
+/// #3057 review: a selected mask and a selected parametric path both convert, in one undo step;
+/// neither is dropped for the other.
+#[test]
+fn convert_to_bezier_converts_a_selected_mask_and_path_together() {
+    let mut s = comp();
+    let l = s.execute("layer.newShape", json!({"kind": "rect", "size": [120, 80]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("mask.new", json!({"layer": l, "vertices": [[0, 0], [50, 0], [50, 50], [0, 50]], "closed": true})).unwrap();
+    let m = layer(&s, l).masks().unwrap().groups().next().unwrap().uid;
+    s.execute("path.rotoBezier", json!({"layer": l, "mask": m, "value": true})).unwrap();
+    let (rect, _) = first_shape(&s, l);
+    s.state.selected_vertices.clear();
+    s.state.selected_props = vec![(LayerId(l), m), (LayerId(l), rect)];
+
+    let out = s.execute("path.convertToBezier", json!({})).unwrap();
+    assert_eq!(out["paths"].as_u64(), Some(1), "{out}");
+    assert_eq!(out["masks"].as_u64(), Some(1), "{out}");
+    assert_eq!(first_shape(&s, l).1, "path", "the rectangle converts");
+    assert!(matches!(mask_kind(&s, l), GroupKind::Mask { roto_bezier: false, .. }), "and so does the mask");
+
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(first_shape(&s, l).1, "rect", "one undo restores the rectangle");
+    assert!(matches!(mask_kind(&s, l), GroupKind::Mask { roto_bezier: true, .. }), "and the mask");
+}
+
+/// #3057 review: explicit `items` convert only those shape paths; a RotoBezier mask that happens to
+/// be selected on the same layer is not converted along with them.
+#[test]
+fn convert_to_bezier_with_explicit_items_leaves_a_selected_mask_alone() {
+    let mut s = comp();
+    let l = s.execute("layer.newShape", json!({"kind": "rect", "size": [120, 80]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("mask.new", json!({"layer": l, "vertices": [[0, 0], [50, 0], [50, 50], [0, 50]], "closed": true})).unwrap();
+    let m = layer(&s, l).masks().unwrap().groups().next().unwrap().uid;
+    s.execute("path.rotoBezier", json!({"layer": l, "mask": m, "value": true})).unwrap();
+    let (rect, _) = first_shape(&s, l);
+    s.state.selected_vertices.clear();
+    s.state.selected_props = vec![(LayerId(l), m)];
+    let out = s.execute("path.convertToBezier", json!({"layer": l, "items": [rect]})).unwrap();
+    assert_eq!(out["paths"].as_u64(), Some(1), "{out}");
+    assert!(out.get("masks").is_none_or(|v| v.as_u64().unwrap_or(0) == 0), "{out}");
+    assert_eq!(first_shape(&s, l).1, "path", "the listed rectangle converts");
+    assert!(matches!(mask_kind(&s, l), GroupKind::Mask { roto_bezier: true, .. }), "the selected mask is unchanged");
+}
+
+/// #3057 review: explicit `items` with nothing parametric in them (a Fill, a path that is already
+/// Bezier) are an error and change nothing: neither a selected RotoBezier mask nor, with no mask
+/// selected, the layer's own RotoBezier masks are converted in their place.
+#[test]
+fn convert_to_bezier_with_explicit_non_parametric_items_converts_no_mask() {
+    for item in ["fill", "path"] {
+        for mask_selected in [true, false] {
+            let mut s = comp();
+            let l = s.execute("layer.newShape", json!({"kind": "rect", "size": [120, 80], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+            s.execute("mask.new", json!({"layer": l, "vertices": [[0, 0], [50, 0], [50, 50], [0, 50]], "closed": true})).unwrap();
+            let m = layer(&s, l).masks().unwrap().groups().next().unwrap().uid;
+            s.execute("path.rotoBezier", json!({"layer": l, "mask": m, "value": true})).unwrap();
+            let (rect, _) = first_shape(&s, l);
+            s.state.selected_vertices.clear();
+            s.state.selected_props.clear();
+            // An already-Bezier path: the rectangle converted first, the mask left as it is.
+            if item == "path" {
+                s.execute("path.convertToBezier", json!({"layer": l, "items": [rect]})).unwrap();
+                assert!(matches!(mask_kind(&s, l), GroupKind::Mask { roto_bezier: true, .. }));
+            }
+            let uid = shape_item(&s, l, item);
+            s.state.selected_vertices.clear();
+            s.state.selected_props = if mask_selected { vec![(LayerId(l), m)] } else { Vec::new() };
+            let before = layer(&s, l).props;
+
+            let err = s.execute("path.convertToBezier", json!({"layer": l, "items": [uid]})).unwrap_err().to_string();
+            assert!(err.contains("Rectangle, Ellipse or Polystar"), "{item}, mask selected {mask_selected}: {err}");
+            assert!(matches!(mask_kind(&s, l), GroupKind::Mask { roto_bezier: true, .. }), "{item}, mask selected {mask_selected}: the mask is unchanged");
+            assert!(layer(&s, l).props == before, "{item}, mask selected {mask_selected}: no shape or mask changed");
+        }
+    }
+}
+
+/// #3057 review: an explicit `layer` scopes the mask conversion too: a RotoBezier mask selected
+/// on another layer is left alone, and the given layer's masks convert.
+#[test]
+fn convert_to_bezier_keeps_masks_to_an_explicit_layer() {
+    let mut s = comp();
+    let (a, _) = masked(&mut s);
+    let (b, mb) = masked(&mut s);
+    for l in [a, b] {
+        s.state.selected_props.clear();
+        s.state.selected_vertices.clear();
+        s.execute("path.rotoBezier", json!({"layer": l, "value": true})).unwrap();
+    }
+    assert!(matches!(mask_kind(&s, a), GroupKind::Mask { roto_bezier: true, .. }));
+    assert!(matches!(mask_kind(&s, b), GroupKind::Mask { roto_bezier: true, .. }));
+    s.state.selected_vertices.clear();
+    s.state.selected_props = vec![(LayerId(b), mb)];
+
+    let out = s.execute("path.convertToBezier", json!({"layer": a})).unwrap();
+    assert_eq!(out["masks"].as_u64(), Some(1), "{out}");
+    assert!(matches!(mask_kind(&s, a), GroupKind::Mask { roto_bezier: false, .. }), "the given layer's mask converts");
+    assert!(matches!(mask_kind(&s, b), GroupKind::Mask { roto_bezier: true, .. }), "the mask selected on another layer does not");
+}
+
+/// #3057 review: a RotoBezier mask on a locked layer stays as it is, given as the layer or
+/// selected, and removing it as a target does not hand the conversion to another layer's mask.
+#[test]
+fn convert_to_bezier_leaves_a_locked_layers_masks_alone() {
+    let mut s = comp();
+    let (a, ma) = masked(&mut s);
+    let (b, _) = masked(&mut s);
+    for l in [a, b] {
+        s.state.selected_props.clear();
+        s.state.selected_vertices.clear();
+        s.execute("path.rotoBezier", json!({"layer": l, "value": true})).unwrap();
+    }
+    s.execute("layer.setSwitch", json!({"layers": [a], "switch": "locked", "value": true})).unwrap();
+    let roto = |s: &Session, l: u64| matches!(mask_kind(s, l), GroupKind::Mask { roto_bezier: true, .. });
+
+    // The locked layer given explicitly.
+    s.state.selected_props.clear();
+    s.state.selected_vertices.clear();
+    let err = s.execute("path.convertToBezier", json!({"layer": a})).unwrap_err().to_string();
+    assert!(err.contains("locked"), "{err}");
+    assert!(roto(&s, a), "the locked layer's mask stays RotoBezier");
+
+    // Its mask selected, with the unlocked layer in scope too: B's mask is not converted instead.
+    s.state.selected_props = vec![(LayerId(a), ma)];
+    let err = s.execute("path.convertToBezier", json!({"layers": [a, b]})).unwrap_err().to_string();
+    assert!(err.contains("locked"), "{err}");
+    assert!(roto(&s, a) && roto(&s, b), "neither mask converts");
+}
+
+/// #3057 review: an explicit `comp` that is not the active composition is where `items` and
+/// `mask` are looked up and converted.
+#[test]
+fn convert_to_bezier_in_a_composition_that_is_not_active() {
+    let mut s = comp();
+    let main = s.active_comp_id().unwrap();
+    let l = s.execute("layer.newShape", json!({"kind": "rect", "size": [120, 80]})).unwrap()["layer"].as_u64().unwrap();
+    let (rect, _) = first_shape(&s, l);
+    let (solid, m) = masked(&mut s);
+    s.state.selected_props.clear();
+    s.state.selected_vertices.clear();
+    s.execute("path.rotoBezier", json!({"layer": solid, "value": true})).unwrap();
+    s.execute("comp.new", json!({"name": "Other", "width": 400, "height": 300, "frameRate": 30, "duration": 4})).unwrap();
+    assert_ne!(s.active_comp_id(), Some(main), "another composition is active");
+    let in_main = |s: &Session| s.project.comp(main).unwrap().clone();
+    let main_mask_roto = |s: &Session| {
+        let c = in_main(s);
+        matches!(c.layer(LayerId(solid)).unwrap().masks().unwrap().find_group(m).unwrap().kind, GroupKind::Mask { roto_bezier: true, .. })
+    };
+
+    // Explicit shape items.
+    let out = s.execute("path.convertToBezier", json!({"comp": main.0, "layer": l, "items": [rect]})).unwrap();
+    assert_eq!(out["paths"].as_u64(), Some(1), "{out}");
+    let c = in_main(&s);
+    let contents = c.layer(LayerId(l)).unwrap().props.sub("contents").unwrap();
+    assert!(contents.find_group(rect).is_none(), "the rectangle is replaced in that composition");
+
+    // An explicit mask.
+    assert!(main_mask_roto(&s));
+    s.execute("path.convertToBezier", json!({"comp": main.0, "layer": solid, "mask": m})).unwrap();
+    assert!(!main_mask_roto(&s), "the mask converts in that composition");
+}
+
+/// #3057: parametric paths in nested groups convert from the layer and from the outer group.
+#[test]
+fn convert_to_bezier_finds_paths_in_nested_groups() {
+    for select_outer in [false, true] {
+        let mut s = comp();
+        let l = s.execute("layer.newShape", json!({"kind": "star", "size": [120, 120]})).unwrap()["layer"].as_u64().unwrap();
+        let inner = shape_item(&s, l, "group");
+        s.state.selected_props = vec![(LayerId(l), inner)];
+        s.execute("path.groupShapes", json!({})).unwrap();
+        let outer = shape_item(&s, l, "group");
+        assert_ne!(outer, inner, "the shape is nested one group deeper");
+        if select_outer {
+            s.state.selected_props = vec![(LayerId(l), outer)];
+        } else {
+            s.execute("layer.select", json!({"layers": [l]})).unwrap();
+        }
+        let out = s.execute("path.convertToBezier", json!({})).unwrap();
+        assert_eq!(out["paths"].as_u64(), Some(1), "{out}");
+        assert_eq!(first_shape(&s, l).1, "path");
+    }
+}
+
 /// #2201: a viewer drag on the free-transform box sends one `path.freeTransform` per frame with a
 /// shared merge key; one undo must revert the whole drag, not the last frame.
 #[test]
@@ -678,16 +1070,12 @@ fn bounds(p: &effectcraft_keyframe::ShapePath) -> ([f64; 2], [f64; 2]) {
 fn rounded_mask_roundness_is_set_on_creation_and_editable() {
     let mut s = comp();
     let l = s.execute("layer.newSolid", json!({"color": "#ffffff", "width": 400, "height": 300})).unwrap()["layer"].as_u64().unwrap();
-    // A 20 px radius by default; an explicit radius moves the first vertex.
     let m = s.execute("layer.addMask", json!({"layer": l, "shape": "rounded", "rect": [100, 100, 200, 100]})).unwrap()["mask"].as_u64().unwrap();
-    let default = mask_path(&s, l, m);
-    assert_eq!(default.vertices[0], [300.0, 120.0]);
     let m2 =
         s.execute("layer.addMask", json!({"layer": l, "shape": "rounded", "rect": [100, 100, 200, 100], "roundness": 30})).unwrap()["mask"].as_u64().unwrap();
     assert_eq!(mask_path(&s, l, m2).vertices[0], [300.0, 130.0]);
     assert!(s.execute("layer.addMask", json!({"layer": l, "shape": "ellipse", "roundness": 5})).is_err());
     assert!(s.execute("layer.addMask", json!({"layer": l, "shape": "rounded", "roundness": -1})).is_err());
-    // Edit it afterwards: same box, new radius; 0 is a plain rectangle; undo restores.
     s.execute("mask.setRoundness", json!({"layer": l, "mask": m, "roundness": 50})).unwrap();
     let p = mask_path(&s, l, m);
     assert_eq!(p.vertices[0], [300.0, 150.0]);

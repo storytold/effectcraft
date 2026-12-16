@@ -34,6 +34,8 @@ use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
+use crate::persist::js_err;
+
 #[wasm_bindgen(module = "/js/host.js")]
 extern "C" {
     #[wasm_bindgen(js_name = cacheList)]
@@ -71,10 +73,6 @@ struct State {
 
 thread_local! {
     static ST: RefCell<State> = RefCell::new(State { enabled: true, max_bytes: 1 << 30, ..Default::default() });
-}
-
-fn js_err(e: JsValue) -> String {
-    e.as_string().or_else(|| js_sys::Reflect::get(&e, &"message".into()).ok().and_then(|m| m.as_string())).unwrap_or_else(|| format!("{e:?}"))
 }
 
 /// List the cache folder and build the index (in the background).
@@ -116,6 +114,7 @@ pub(crate) fn name_of(kind: Kind, key: u128) -> String {
         Kind::Frame => disk_cache::entry_name(key),
         Kind::Layer => format!("layers/{}", disk_cache::entry_name(key)),
         Kind::Matte => format!("mattes/{}", disk_cache::entry_name(key)),
+        Kind::Plane => format!("planes/{}", disk_cache::entry_name(key)),
     }
 }
 
@@ -125,6 +124,9 @@ fn parse_name(name: &str) -> Option<(Kind, u128)> {
     }
     if let Some(n) = name.strip_prefix("mattes/") {
         return Some((Kind::Matte, disk_cache::parse_entry_name(n)?));
+    }
+    if let Some(n) = name.strip_prefix("planes/") {
+        return Some((Kind::Plane, disk_cache::parse_entry_name(n)?));
     }
     Some((Kind::Frame, disk_cache::parse_entry_name(name)?))
 }
