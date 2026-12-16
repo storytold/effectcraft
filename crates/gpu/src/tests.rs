@@ -650,19 +650,24 @@ fn colour_management_and_linear_blending() {
 #[test]
 fn layer_styles_collapsed_precomps_and_cpu_fallbacks() {
     for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
-        // Layer styles (drop shadow pass + stroke body).
-        let mut s = Scene::new(depth);
-        let bg = s.footage(97, 61);
-        s.push(bg);
-        let mut l = s.solid([0.8, 0.3, 0.2], 40, 30);
-        let mut next = s.p.next_id;
-        effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "dropShadow", &s.comp.global_light, true).unwrap();
-        effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "stroke", &s.comp.global_light, true).unwrap();
-        s.p.next_id = next;
-        l.blend_mode = BlendMode::Multiply;
-        set(&mut l, "transform/rotation", Value::Scalar(10.0));
-        s.push(l);
-        check(&format!("styles {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
+        // Layer styles (drop shadow and outside stroke passes + body): a Normal stroke outside a
+        // Multiply layer, and a Screen stroke centred on a Normal layer.
+        for (layer_mode, stroke_mode, position) in [(BlendMode::Multiply, 0, 0), (BlendMode::Normal, 8, 2)] {
+            let mut s = Scene::new(depth);
+            let bg = s.footage(97, 61);
+            s.push(bg);
+            let mut l = s.solid([0.8, 0.3, 0.2], 40, 30);
+            let mut next = s.p.next_id;
+            effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "dropShadow", &s.comp.global_light, true).unwrap();
+            effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "stroke", &s.comp.global_light, true).unwrap();
+            s.p.next_id = next;
+            l.blend_mode = layer_mode;
+            set(&mut l, "layerStyles/stroke/blendMode", Value::Enum(stroke_mode));
+            set(&mut l, "layerStyles/stroke/position", Value::Enum(position));
+            set(&mut l, "transform/rotation", Value::Scalar(10.0));
+            s.push(l);
+            check(&format!("styles {layer_mode:?} {stroke_mode} {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
+        }
 
         // A collapsed precomp (nested blend modes act on the parent) and an adjustment layer
         // (CPU fallback between GPU steps).

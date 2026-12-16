@@ -3,12 +3,13 @@
 //! Styles run in layer space after masks and effects and before the transform. The layer's
 //! processed pixels (the *content*) become:
 //!
-//! * **exterior passes** — Drop Shadow, then Outer Glow — separate buffers composited onto the
-//!   comp *below* the layer, each with its own blend mode (so a Multiply shadow multiplies the
-//!   layers underneath, as in AE);
+//! * **exterior passes** — Drop Shadow, then Outer Glow, then the part of Stroke outside the
+//!   content — separate buffers composited onto the comp *below* the layer, each with its own
+//!   blend mode (so a Multiply shadow or stroke multiplies the layers underneath, as in AE);
 //! * the **body** — the content scaled by Fill Opacity, then the interior styles in Photoshop's
 //!   stacking order (Gradient Overlay, Color Overlay, Satin, Inner Glow, Inner Shadow), each
-//!   clipped to the content's alpha and blended with its mode, then Stroke and Bevel and Emboss.
+//!   clipped to the content's alpha and blended with its mode, then the part of Stroke inside the
+//!   content and Bevel and Emboss.
 //!   With *Blend Interior Styles as Group* the interior styles are faded by Fill Opacity too.
 //!
 //! The compositor applies the layer's opacity to the whole stack, and Advanced Blending's
@@ -103,10 +104,15 @@ pub fn active(ctx: &EvalCtx, layer: &Layer) -> bool {
     g.groups().any(|s| s.enabled && s.match_id != st::BLENDING) || blending(ctx, layer) != Blending::default()
 }
 
-/// Blend modes of the exterior passes [`render`] produces (Drop Shadow, then Outer Glow).
+/// Blend modes of the exterior passes [`render`] produces.
 pub fn pass_modes(ctx: &EvalCtx, layer: &Layer) -> Vec<BlendMode> {
     let Some(g) = group(layer) else { return vec![] };
-    ["dropShadow", "outerGlow"].iter().filter_map(|id| g.sub(id).filter(|s| s.enabled)).map(|s| style_blend_mode(ctx.e(layer, s, "blendMode"))).collect()
+    exterior_modes(&evaluate(ctx, layer, g))
+}
+
+fn exterior_modes(s: &Styles) -> Vec<BlendMode> {
+    let outside = s.stroke.as_ref().filter(|sk| sk.reaches_outside());
+    [s.drop.as_ref().map(|d| d.mode), s.outer_glow.as_ref().map(|g| g.mode), outside.map(|sk| sk.mode)].into_iter().flatten().collect()
 }
 
 // Evaluated styles
@@ -182,6 +188,21 @@ struct Stroke {
     size: f64,
     opacity: f32,
     position: u32,
+}
+
+impl Stroke {
+    fn radii(&self, s: f64) -> (f32, f32) {
+        let size = (self.size * s) as f32;
+        match self.position {
+            1 => (0.0, size),
+            2 => (size / 2.0, size / 2.0),
+            _ => (size, 0.0),
+        }
+    }
+
+    fn reaches_outside(&self) -> bool {
+        self.radii(1.0).0 > 0.0
+    }
 }
 
 #[derive(Default)]
@@ -646,12 +667,7 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
     }
     if let Some(sk) = &styles.stroke {
         let sd = d.get(&alpha);
-        let size = (sk.size * s) as f32;
-        let (r_out, r_in) = match sk.position {
-            1 => (0.0, size),
-            2 => (size / 2.0, size / 2.0),
-            _ => (size, 0.0),
-        };
+        let (r_out, r_in) = sk.radii(s);
         // Inside part: blended over the body within the content, over the share of each
         // pixel's coverage the ring takes.
         if r_in > 0.0 {
@@ -663,16 +679,14 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
             });
         }
         // Outside part: covers exactly what the content leaves uncovered.
-        if r_out > 0.0 {
-            body.data.par_iter_mut().enumerate().for_each(|(i, p)| {
+        if sk.reaches_outside() {
+            let img = pass_image(w, h, |x, y| {
+                let i = y * w + x;
                 let ring = (grown(sd.data[i], r_out) - alpha.data[i]).max(0.0) * sk.opacity;
-                if ring > 0.0 {
-                    let src = [sk.color[0] * ring, sk.color[1] * ring, sk.color[2] * ring, ring];
-                    for c in 0..4 {
-                        p[c] += src[c];
-                    }
-                }
+                let open = 1.0 - body.data[i][3];
+                (sk.color, if open > 1e-6 { ring / open } else { 0.0 })
             });
+            passes.push((Buf { img, offset: buf.offset, scale: buf.scale }, sk.mode));
         }
     }
     if let Some(bv) = &styles.bevel {

@@ -142,6 +142,40 @@ fn stroke_positions() {
 }
 
 #[test]
+fn stroke_outside_blends_in_its_mode_and_keeps_normal_edges() {
+    let ring = |mode: u32, position: u32| {
+        let (p, cid) = scene([1.0; 3], Some([0.5; 3]), |p, c, l| {
+            add(p, c, l, "stroke");
+            set(l, "stroke/size", Value::Scalar(6.0));
+            set(l, "stroke/position", Value::Enum(position));
+            set(l, "stroke/blendMode", Value::Enum(mode));
+        });
+        render(&p, cid).get(122, 50)
+    };
+    for position in [0, 2] {
+        let (normal, multiply) = (ring(NORMAL, position), ring(MULTIPLY, position));
+        assert!(near(normal[0], 1.0, 0.01) && normal[1] < 0.01, "Normal: {normal:?}");
+        assert!(near(multiply[0], 0.5, 0.01) && multiply[1] < 0.01 && multiply[2] < 0.01, "Multiply over grey: {multiply:?}");
+    }
+
+    let (layer, red, bg) = ([0.2, 0.6, 1.0], [1.0, 0.0, 0.0], [0.25, 0.22, 0.45]);
+    let (p, cid) = scene(layer, Some(bg), |p, c, l| {
+        let mut next = p.next_id;
+        let pts = vec![[0.5, 0.0], [39.5, 0.0], [39.5, 40.0], [0.5, 40.0]];
+        let sp = ShapePath { in_tangents: vec![[0.0; 2]; 4], out_tangents: vec![[0.0; 2]; 4], vertices: pts, closed: true, feather: Vec::new() };
+        let m = build::mask(&mut Ids(&mut next), "Mask 1", sp, MaskMode::Add, [255, 255, 0]);
+        p.next_id = next;
+        l.props.group_mut("masks").unwrap().children.push(m.into());
+        add(p, c, l, "stroke");
+        set(l, "stroke/size", Value::Scalar(4.0));
+    });
+    let px = render(&p, cid).get(119, 50);
+    for ch in 0..3 {
+        assert!(near(px[ch], 0.5 * (layer[ch] + red[ch]), 0.01), "half layer, half stroke: {px:?}");
+    }
+}
+
+#[test]
 fn colour_overlay_blend_modes() {
     let (p, cid) = scene([1.0; 3], None, |p, c, l| {
         add(p, c, l, "colorOverlay");
@@ -506,6 +540,28 @@ fn workers_styling_a_layer_at_once_share_its_buffers() {
         assert!(std::sync::Arc::ptr_eq(&st.body, &first.body), "one body");
         assert!(st.passes.iter().zip(&first.passes).all(|(a, b)| std::sync::Arc::ptr_eq(&a.0, &b.0)), "one set of passes");
     }
+}
+
+#[test]
+fn cached_styled_layers_keep_the_stroke_pass_and_its_mode() {
+    let (p, cid) = scene([1.0; 3], None, |p, c, l| {
+        add(p, c, l, "dropShadow");
+        add(p, c, l, "outerGlow");
+        add(p, c, l, "stroke");
+        set(l, "stroke/blendMode", Value::Enum(MULTIPLY));
+    });
+    let cache = crate::LayerCache::default();
+    let styled = || {
+        let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        r.cache = Some(&cache);
+        let ctx = r.eval_ctx(cid, Tick::ZERO).unwrap();
+        r.styled_layer(&ctx, &p.comp(cid).unwrap().layers[0]).unwrap()
+    };
+    let (fresh, cached) = (styled(), styled());
+    let modes = |st: &crate::StyledLayer| st.passes.iter().map(|(_, m)| *m).collect::<Vec<_>>();
+    assert_eq!(modes(&fresh), [effectcraft_color::BlendMode::Multiply, effectcraft_color::BlendMode::Screen, effectcraft_color::BlendMode::Multiply]);
+    assert_eq!(modes(&cached), modes(&fresh));
+    assert!(cached.passes.iter().zip(&fresh.passes).all(|(a, b)| std::sync::Arc::ptr_eq(&a.0, &b.0)), "served from the cache");
 }
 
 /// A styled layer served from the cache lists the files of the body and passes it was served,
