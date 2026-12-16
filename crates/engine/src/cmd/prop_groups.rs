@@ -281,11 +281,16 @@ pub(crate) fn paste_masks(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"masks": pasted.iter().map(|(_, u)| *u).collect::<Vec<_>>()}))
 }
 
-/// Edit ▸ Cut's removal of the selected shape items (once copied).
-pub(crate) fn cut_contents(s: &mut Session, items: &[(LayerId, Uid)]) -> Result<Value> {
-    let cid = s.active_comp_id().ok_or(EngineError::NoComp)?;
-    remove_groups(s, cid, items, "Cut")?;
-    Ok(json!({"contents": items.len()}))
+/// Edit ▸ Cut's removal of the effects, masks or shape items Copy just captured, in one undo step;
+/// refused, changing nothing, when one of them is on a locked layer.
+pub(crate) fn cut_rows(s: &mut Session, kind: &str, rows: &[(LayerId, Uid)]) -> Result<Value> {
+    let (Some(cid), Some(comp)) = (s.active_comp_id(), s.active_comp()) else { return Err(EngineError::NoComp) };
+    if let Some(message) = rows.iter().find_map(|(l, _)| comp.layer(*l).and_then(locked)) {
+        return Err(bad("edit.cut", message));
+    }
+    let rows: Vec<(LayerId, Uid, Deletion)> = rows.iter().map(|&(l, u)| (l, u, Deletion::Node)).collect();
+    delete_rows(s, cid, "Cut", &rows)?;
+    Ok(json!({kind: rows.len()}))
 }
 
 /// Edit ▸ Paste with shape items on the clipboard: copies go into each selected shape layer's

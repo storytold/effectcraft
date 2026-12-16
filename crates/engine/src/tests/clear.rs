@@ -247,3 +247,59 @@ fn delete_with_only_the_layer_selected_still_removes_the_layer() {
     assert_eq!(layer_ids(&s), before.into_iter().filter(|l| *l != LayerId(text)).collect::<Vec<_>>());
     assert!(layer(&s, solid).props.group("layerStyles/dropShadow").is_some());
 }
+
+fn effect_names(s: &Session, id: u64) -> Vec<String> {
+    let mut names: Vec<String> = layer(s, id).props.group("effects").unwrap().groups().map(|g| g.name.clone()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn cut_removes_only_what_copy_captured_and_paste_restores_it() {
+    let Rows { s, solid, .. } = every_row_kind();
+    let others = [
+        ("a mask", child_uids(&s, solid, "masks")[0]),
+        ("Drop Shadow", group_uid(&s, solid, "layerStyles/dropShadow")),
+        ("Masks", group_uid(&s, solid, "masks")),
+        ("Layer Styles", group_uid(&s, solid, "layerStyles")),
+    ];
+    for (what, other) in others {
+        let mut s = every_row_kind().s;
+        let effect = child_uids(&s, solid, "effects")[0];
+        let (names, masks, styles) = (effect_names(&s, solid), child_uids(&s, solid, "masks"), child_uids(&s, solid, "layerStyles"));
+        select(&mut s, solid, effect);
+        s.execute("prop.select", json!({"layer": solid, "prop": other, "selectKeys": false, "add": true})).unwrap();
+        let layers = layer_ids(&s);
+        s.execute("edit.cut", json!({})).unwrap();
+        assert_eq!(layer_ids(&s), layers, "{what}: the layer stays");
+        assert!(!child_uids(&s, solid, "effects").contains(&effect), "{what}: the effect is cut");
+        assert_eq!(child_uids(&s, solid, "masks"), masks, "{what}: the masks were not copied, so they stay");
+        assert_eq!(child_uids(&s, solid, "layerStyles"), styles, "{what}: the styles were not copied, so they stay");
+        s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+        s.execute("edit.paste", json!({})).unwrap();
+        assert_eq!(effect_names(&s, solid), names, "{what}: Paste brings back what Cut removed");
+    }
+}
+
+#[test]
+fn cut_with_only_property_rows_that_copy_as_the_layer_keeps_the_layer() {
+    let Rows { mut s, solid, .. } = every_row_kind();
+    let shadow = group_uid(&s, solid, "layerStyles/dropShadow");
+    select(&mut s, solid, shadow);
+    let (before, layers) = (serde_json::to_string(&*s.project).unwrap(), layer_ids(&s));
+    assert!(s.execute("edit.cut", json!({})).is_err());
+    assert_eq!(layer_ids(&s), layers, "the layer stays");
+    assert_eq!(serde_json::to_string(&*s.project).unwrap(), before);
+}
+
+#[test]
+fn cut_of_an_effect_on_a_locked_layer_changes_nothing() {
+    let Rows { mut s, solid, .. } = every_row_kind();
+    lock(&mut s, solid);
+    let effect = child_uids(&s, solid, "effects")[0];
+    select(&mut s, solid, effect);
+    let before = serde_json::to_string(&*s.project).unwrap();
+    let e = s.execute("edit.cut", json!({})).unwrap_err().to_string();
+    assert!(e.contains("is locked"), "{e}");
+    assert_eq!(serde_json::to_string(&*s.project).unwrap(), before);
+}

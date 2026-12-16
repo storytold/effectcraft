@@ -2,7 +2,7 @@
 
 use effectcraft_color::Label;
 use effectcraft_keyframe::Value as KV;
-use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, LayerSource, TrackMatte};
+use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, LayerSource, TrackMatte, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
@@ -193,7 +193,11 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(done);
     }
     let (cid, ids) = layers_p(s, p)?;
-    let ids = super::unlocked(s, cid, ids, "edit.clear")?;
+    delete_layers(s, cid, ids, "edit.clear")
+}
+
+fn delete_layers(s: &mut Session, cid: ItemId, ids: Vec<LayerId>, cmd: &str) -> Result<Value> {
+    let ids = super::unlocked(s, cid, ids, cmd)?;
     clear_layers(s, cid, &ids)?;
     // A removed layer may have been the edited one: end that session before another command
     // can reuse it. Undo restores a layer as a new editor, never by reviving the old IME session.
@@ -293,25 +297,40 @@ fn clear_clipboards(s: &mut Session) {
     s.state.clip_is_keys = false;
 }
 
+/// What Edit ▸ Copy put on the clipboard, so that Cut removes exactly that.
+enum Copied {
+    Text,
+    Properties,
+    Keys,
+    Rows(&'static str, Vec<(LayerId, Uid)>),
+    Layers(ItemId, Vec<LayerId>),
+}
+
 /// Edit ▸ Copy: selected properties copy their keyframes and values, selected keyframes go
 /// to the keyframe clipboard, else layers.
 fn copy(s: &mut Session, p: &Value) -> Result<Value> {
+    capture(s, p).map(|(_, copied)| copied)
+}
+
+fn capture(s: &mut Session, p: &Value) -> Result<(Copied, Value)> {
     if s.state.text_edit.is_some() && p.get("layers").is_none() {
-        return super::text_edit::copy(s);
+        return Ok((Copied::Text, super::text_edit::copy(s)?));
     }
     if p.get("layers").is_none()
         && let Some(r) = copy_properties(s)?
     {
-        return Ok(r);
+        return Ok((Copied::Properties, r));
     }
     // Keyframes selected → copy keys (pasted at the CTI).
     if !s.state.selected_keys.is_empty() && p.get("layers").is_none() {
         clear_clipboards(s);
-        return s.execute("keys.copy", json!({}));
+        return Ok((Copied::Keys, s.execute("keys.copy", json!({}))?));
     }
     // Effects selected (Effect Controls / timeline) → copy the effects.
-    if p.get("layers").is_none() && !super::effect::selected_effects(s).is_empty() {
-        return s.execute("effect.copy", json!({}));
+    let effects = super::effect::selected_effects(s);
+    if p.get("layers").is_none() && !effects.is_empty() {
+        let r = s.execute("effect.copy", json!({}))?;
+        return Ok((Copied::Rows("effects", effects), r));
     }
     // Masks selected → copy them (not their layer), for Paste onto other layers (#2091), unless
     // a layer is named explicitly.
@@ -320,7 +339,8 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
         if !masks.is_empty() {
             clear_clipboards(s);
             s.state.mask_clipboard = masks;
-            return Ok(json!({"masks": s.state.mask_clipboard.len()}));
+            let r = json!({"masks": s.state.mask_clipboard.len()});
+            return Ok((Copied::Rows("masks", super::prop_groups::selected_masks(s)), r));
         }
     }
     // Shape items selected in a shape layer's Contents → copy them (not their layer).
@@ -329,7 +349,8 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
         if !items.is_empty() {
             clear_clipboards(s);
             s.state.contents_clipboard = items;
-            return Ok(json!({"contents": s.state.contents_clipboard.len()}));
+            let r = json!({"contents": s.state.contents_clipboard.len()});
+            return Ok((Copied::Rows("contents", super::prop_groups::selected_contents(s)), r));
         }
     }
     let (cid, ids) = layers_p(s, p)?;
@@ -346,7 +367,7 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     }
     clear_clipboards(s);
     s.state.clipboard = layers;
-    Ok(json!(s.state.clipboard.len()))
+    Ok((Copied::Layers(cid, ids), json!(s.state.clipboard.len())))
 }
 
 /// Edit ▸ Copy with properties selected (Position, or the Transform group), as in After
@@ -580,16 +601,13 @@ fn cut(s: &mut Session, p: &Value) -> Result<Value> {
         s.execute("keys.copy", json!({}))?;
         return s.execute("keys.delete", json!({}));
     }
-    // Shape items selected → copied, then removed from their layers (Paste moves them).
-    if p.get("layers").is_none() && super::effect::selected_effects(s).is_empty() {
-        let items = super::prop_groups::selected_contents(s);
-        if !items.is_empty() {
-            copy(s, p)?;
-            return super::prop_groups::cut_contents(s, &items);
+    match capture(s, p)?.0 {
+        Copied::Rows(kind, rows) => super::prop_groups::cut_rows(s, kind, &rows),
+        Copied::Layers(cid, ids) if p.get("layers").is_some() || super::prop_groups::selected_rows(s).is_empty() => delete_layers(s, cid, ids, "edit.cut"),
+        Copied::Text | Copied::Properties | Copied::Keys | Copied::Layers(..) => {
+            Err(super::bad("edit.cut", "copied; only layers, effects, masks and shape items can be cut"))
         }
     }
-    copy(s, p)?;
-    delete(s, p)
 }
 
 fn paste(s: &mut Session, p: &Value) -> Result<Value> {
