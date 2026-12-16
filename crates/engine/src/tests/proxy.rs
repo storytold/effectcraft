@@ -393,6 +393,35 @@ fn use_proxy_skips_targets_without_a_proxy() {
     assert!(s.project.item(plain).unwrap().proxy.is_none());
 }
 
+/// Assigning Rec. 2100 HLG to footage with another profile turns Tone Map HDR to SDR on, through
+/// both commands, as importing HLG footage and the Interpret Footage dialog do. Footage already
+/// HLG keeps its setting, and a given `toneMapHdr` decides.
+#[test]
+fn assigning_hlg_turns_tone_mapping_on_as_import_does() {
+    let mut s = session();
+    let mov = import(&mut s, "/m/lines.mov");
+    s.execute("file.setProxy", json!({"item": mov.0, "path": "/m/lines.mov"})).unwrap();
+    let footage: fn(&Session, ItemId) -> Footage = |s, mov| match &s.project.item(mov).unwrap().kind {
+        ItemKind::Footage(f) => f.clone(),
+        _ => panic!("not footage"),
+    };
+    let proxy: fn(&Session, ItemId) -> Footage = |s, mov| s.project.item(mov).unwrap().proxy.clone().unwrap().footage;
+    for (command, read) in [("file.interpretFootage", footage), ("file.interpretProxy", proxy)] {
+        let mut set = |p: serde_json::Value| {
+            let mut p = p;
+            p["item"] = json!(mov.0);
+            s.execute_checked(command, p).unwrap();
+            read(&s, mov).tone_map_hdr
+        };
+        assert!(!set(json!({"colorProfile": "rec709"})), "{command}: Rec. 709 footage starts with it off");
+        assert!(set(json!({"colorProfile": "rec2100hlg"})), "{command}: moving to HLG left it off");
+        set(json!({"toneMapHdr": false}));
+        assert!(!set(json!({"colorProfile": "rec2100hlg"})), "{command}: HLG assigned again to HLG footage turned it back on");
+        set(json!({"colorProfile": "rec709"}));
+        assert!(!set(json!({"colorProfile": "rec2100hlg", "toneMapHdr": false})), "{command}: the given toneMapHdr did not decide");
+    }
+}
+
 /// Agents and the control channel run commands through `execute_checked`, which refuses keys a
 /// params doc does not list. The Interpret Footage commands list every key they read.
 #[test]

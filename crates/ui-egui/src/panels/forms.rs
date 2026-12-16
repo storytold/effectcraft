@@ -354,7 +354,7 @@ fn interpret_footage_form(s: &effectcraft_engine::Session, proxy: bool, base: &m
     // Color ▸ Tone Map HDR to SDR: it shows while the dialog assigns Rec. 2100 HLG, in its place
     // after Assign Profile, and keeps its value while the selection moves away and back. Footage
     // the dialog newly assigns HLG starts with it on, as importing HLG footage does.
-    let tone_map = if f.color_profile == Some(effectcraft_engine::project::ColorSpace::Rec2100Hlg) { f.tone_map_hdr } else { true };
+    let tone_map = f.tone_map_hdr_with(Some(effectcraft_engine::project::ColorSpace::Rec2100Hlg));
     let at = fields.iter().position(|x| x.key == "colorProfile").map_or(fields.len(), |i| i + 1);
     fields.insert(at, Field::bool("toneMapHdr", "Tone Map HDR to SDR", tone_map).shown_while("colorProfile", json!("rec2100hlg")));
     // Color ▸ Cineon Settings (DPX and Cineon files). The converted points show in the
