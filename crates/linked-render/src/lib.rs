@@ -130,12 +130,13 @@ pub struct Composition {
     cache: Option<Weak<DeviceCache>>,
 }
 
-/// Retain at most one idle GPU context between linked sessions. The host
+/// Retain at most one idle GPU context per configured worker. The host
 /// owns this cache for the lifetime of a device. Active compositions never
 /// borrow one another's context or wait for another render to finish.
 #[derive(Default)]
 pub struct DeviceCache {
-    idle: Mutex<Option<Gpu>>,
+    idle: Mutex<Vec<Gpu>>,
+    split_upload_cache: bool,
 }
 
 /// A fixed extent and a render callback for an embedded desktop host.
@@ -143,6 +144,20 @@ pub struct DeviceCache {
 pub type FrameSource = ([u32; 2], Box<dyn FnMut(i64, u64, &wgpu::Buffer) -> Result<u64, String>>);
 
 impl DeviceCache {
+    /// Share the usual upload allowance between two independent contexts.
+    /// Use a dedicated cache for this policy so returning an idle context
+    /// never halves its allowance twice or changes a standalone renderer.
+    pub fn for_parallel_pair() -> Self {
+        Self { split_upload_cache: true, ..Self::default() }
+    }
+
+    fn configure_new(&self, gpu: &Gpu) {
+        if self.split_upload_cache {
+            let context = gpu.context();
+            context.set_upload_budget(context.upload_budget() / 2);
+        }
+    }
+
     /// Bind one scene to the host GPU. The host can keep this callback on its
     /// render thread across frames. No project data chooses executable code.
     pub fn open_source(
@@ -187,9 +202,9 @@ impl Drop for Composition {
         // checkpoints across sessions, even when both projects use item 1.
         self.gpu.context().discard_kept();
         if let Ok(mut idle) = cache.idle.lock()
-            && idle.is_none()
+            && idle.len() < 1 + usize::from(cache.split_upload_cache)
         {
-            *idle = Some(self.gpu.clone());
+            idle.push(self.gpu.clone());
         }
     }
 }
@@ -217,10 +232,22 @@ impl Composition {
         cache: Option<&Arc<DeviceCache>>,
     ) -> Result<Self, String> {
         let scene = Scene::load(path, selected, &device.limits())?;
-        let idle = cache.and_then(|c| c.idle.lock().ok()?.take());
+        let idle = cache.and_then(|c| {
+            let mut contexts = c.idle.lock().ok()?;
+            // A device replacement invalidates every cached pipeline, even
+            // if only one worker is admitted for the next export.
+            contexts.retain(|g| g.device() == device && &g.context().queue == queue);
+            contexts.pop()
+        });
         let gpu = match idle {
-            Some(gpu) if gpu.device() == device && &gpu.context().queue == queue => gpu,
-            _ => Gpu::new(adapter, device.clone(), queue.clone())?,
+            Some(gpu) => gpu,
+            _ => {
+                let fresh = Gpu::new(adapter, device.clone(), queue.clone())?;
+                if let Some(cache) = cache {
+                    cache.configure_new(&fresh);
+                }
+                fresh
+            }
         };
         Ok(Self { path: path.to_owned(), selected, revision: 1, scene, gpu, cache: cache.map(Arc::downgrade) })
     }
@@ -313,7 +340,7 @@ mod tests {
             Ok(Composition { path: path.clone(), selected: None, revision: 1, scene, gpu, cache: Some(Arc::downgrade(&host)) })
         };
         drop(session(gpu)?);
-        let idle = host.idle.lock().unwrap().take().ok_or("lost idle context")?;
+        let idle = host.idle.lock().unwrap().pop().ok_or("lost idle context")?;
         let image = idle.device().create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 192 * 108 * 16,
@@ -323,7 +350,7 @@ mod tests {
         let mut next = session(idle)?;
         assert!(next.render_into(Tick(-1), 1, &image).is_err());
         drop(next);
-        assert!(host.idle.lock().unwrap().is_none());
+        assert!(host.idle.lock().unwrap().is_empty());
         Ok(())
     }
 
