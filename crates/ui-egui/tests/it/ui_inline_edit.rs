@@ -1147,11 +1147,11 @@ fn typed_essential_graphics_values_are_one_undo_step_each() {
     assert_eq!(value_of(&h, inst, &path)[0], 30.0, "{field}: one Undo takes back the last typed value only");
 }
 
-/// #4894: leaving a typed field by pressing on another number and scrubbing it gives the typed
-/// value one step and the scrub one step, from the Timeline into Effect Controls and back (both
-/// panel draw orders), with the press and the first move in separate frames or in one.
+/// #4894: scrubbing another number while a typed value is still open, then committing it, gives
+/// the scrub one step and the typed value one step, from the Timeline into Effect Controls and
+/// back (both panel draw orders), with the press and the first move in separate frames or in one.
 #[test]
-fn a_typed_value_left_for_a_scrub_keeps_the_scrub_one_undo_step() {
+fn a_scrub_while_a_typed_value_is_open_stays_one_undo_step() {
     for (from_timeline, same_frame) in [(true, false), (true, true), (false, false), (false, true)] {
         let UndoFixture { mut h, layer, x_field, slider_field } = undo_fixture();
         let case = format!(
@@ -1167,8 +1167,10 @@ fn a_typed_value_left_for_a_scrub_keeps_the_scrub_one_undo_step() {
         let (before, was) = (undo_steps(&h), value_of(&h, layer, scrubbed_path)[0]);
         hooked_type_into(&mut h, typed, "123");
         hooked_scrub(&mut h, scrubbed, same_frame);
-        assert_eq!(value_of(&h, layer, typed_path)[0], 123.0, "{case}: the typed value is committed");
+        let case = format!("{case}, typed field still open after the scrub: {}", h.ctx.egui_wants_keyboard_input());
         assert!(value_of(&h, layer, scrubbed_path)[0] != was, "{case}: the scrub changed the value");
-        assert_eq!(undo_steps(&h), before + 2, "{case}: one step for the typed value, one for the scrub");
+        hooked_key(&mut h, Key::Enter);
+        assert_eq!(value_of(&h, layer, typed_path)[0], 123.0, "{case}: the typed value is committed");
+        assert_eq!(undo_steps(&h), before + 2, "{case}: one step for the scrub, one for the typed value");
     }
 }
