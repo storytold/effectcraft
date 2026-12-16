@@ -290,6 +290,29 @@ fn a_cancelled_display_download_triggers_one_probe_without_faking_a_time() {
 }
 
 #[test]
+fn costly_display_probes_back_off_but_resume_when_gpu_slows() {
+    let pick = AutoPick::default();
+    let display = AutoKey::new(ItemId(3), 1.0, true);
+    let ordinary = AutoKey::new(ItemId(4), 1.0, true);
+    let interval = AutoPick::REPROBE as usize + 1;
+    for key in [display, ordinary] {
+        let first = pick.ticket(key);
+        if key == display {
+            pick.note_display_transfer(key);
+        }
+        first.record(50.);
+        measured_frames(&pick, key, 50., 5., interval + 10);
+    }
+    let n = 5 * interval;
+    let downloads = n - measured_frames(&pick, display, 50., 5., n);
+    let ordinary_probes = n - measured_frames(&pick, ordinary, 50., 5., n);
+    assert!(downloads > 0 && downloads < ordinary_probes);
+    let gpu = measured_frames(&pick, display, 50., 200., interval);
+    assert!(gpu < interval, "a slower GPU must release the extended interval");
+    assert!(!pick.ticket(display).gpu());
+}
+
+#[test]
 fn display_downloads_only_shorten_calibration_after_a_clear_gpu_win() {
     let key = AutoKey::new(ItemId(3), 1.0, true);
     for (cpu, gpu, favor_gpu) in [(50., 5., true), (5., 50., false)] {

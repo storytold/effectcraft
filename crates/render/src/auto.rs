@@ -8,8 +8,9 @@
 //! scale and path (readback / viewer display), it keeps an exponentially weighted average of
 //! the CPU and GPU frame times and renders on the faster one. Each side is warmed up first
 //! (its first frame, with layer cache misses and texture uploads, is not counted; the fastest of
-//! the next ones starts the average), and the slower side is re-measured every
-//! [`AutoPick::REPROBE`] frames so the choice follows the comp as it changes.
+//! the next ones starts the average). Normally the slower side is re-measured every
+//! [`AutoPick::REPROBE`] frames. Once both sides have enough samples, a clear GPU
+//! win can space expensive CPU display downloads up to four intervals apart.
 //!
 //! Frames render several at a time (a preview's lanes), and a frame is only measured once it
 //! is done: so at most one GPU warm-up frame, or re-probe frame on either side, runs at once,
@@ -99,7 +100,7 @@ impl AutoPick {
     /// Weight of a new sample in the running average (slower / faster than the average).
     pub const ALPHA: f64 = 0.3;
     pub const ALPHA_DOWN: f64 = 0.5;
-    /// Re-measure the side not chosen after this many frames.
+    /// Base interval for re-measuring the side not chosen, in frames.
     pub const REPROBE: u32 = 48;
     /// The CPU wins only when clearly faster (ties and noise stay on the GPU).
     pub const MARGIN: f64 = 0.85;
@@ -173,7 +174,16 @@ impl AutoPick {
             (g, _) => g.is_some(),
         };
         // Periodically re-measure the slower side (one frame at a time).
-        if s.since_probe >= Self::REPROBE && !e.measuring(!gpu_faster) {
+        // Preserve the first follow-up when calibration skipped a CPU sample.
+        // Re-evaluate the advantage on every frame so a slowdown or a declined
+        // GPU immediately restores the normal interval, even during backoff.
+        let interval = if clear_win && s.cpu_frames >= Self::WARMUP && gpu_warm {
+            let large_gap = matches!((s.cpu_ms, s.gpu_ms), (Some(c), Some(g)) if g * 4.0 < c);
+            Self::REPROBE * if large_gap { 4 } else { 2 }
+        } else {
+            Self::REPROBE
+        };
+        if s.since_probe >= interval && !e.measuring(!gpu_faster) {
             e.stats.since_probe = 0;
             return e.measure(!gpu_faster);
         }
