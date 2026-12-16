@@ -3063,24 +3063,56 @@ fn mxf_picture_color(file: &MxfFile, source: &dyn ByteSource, track_idx: usize) 
     }
 }
 
-/// The colour that the sequence parameter set in an H.264 byte-stream picture states, as the
-/// decoder tags the picture.
+/// The colour that the sequence parameter set of the first picture in an H.264 byte-stream sample
+/// states, as the decoder tags the picture. A sample can carry several: the picture's parameter
+/// set names the one it uses, so another one never decides the colour.
 fn h264_color(packet: &[u8]) -> ColorTags {
     use craft_media::bitstream::{annexb_nals, unescape_rbsp};
-    use craft_video::h264::decode::params::Sps;
+    use craft_video::h264::decode::{
+        Error,
+        params::{Pps, Sps},
+        slice::{NalHeader, SliceHeader},
+    };
 
-    annexb_nals(packet)
-        .into_iter()
-        .filter_map(|nal| nal.split_first())
-        // nal_unit_type 7 (ITU-T H.264 table 7-1)
-        .find(|(header, _)| **header & 0x1f == 7)
-        .and_then(|(_, payload)| Sps::parse(&unescape_rbsp(payload)).ok()?.vui)
-        .map_or(ColorTags::UNSPECIFIED, |v| ColorTags {
-            primaries: v.colour_primaries,
-            transfer: v.transfer_characteristics,
-            matrix: v.matrix_coefficients,
-            full_range: v.full_range,
-        })
+    let mut spss: Vec<Option<Sps>> = (0..32).map(|_| None).collect();
+    let mut ppss: Vec<Option<Pps>> = (0..256).map(|_| None).collect();
+    for nal in annexb_nals(packet) {
+        let Some((header, payload)) = nal.split_first().and_then(|(h, p)| Some((NalHeader::parse(*h).ok()?, p))) else { continue };
+        let rbsp = unescape_rbsp(payload);
+        // nal_unit_type (ITU-T H.264 table 7-1)
+        match header.nal_unit_type {
+            7 => {
+                if let Ok(sps) = Sps::parse(&rbsp)
+                    && let Some(slot) = spss.get_mut(sps.id as usize)
+                {
+                    *slot = Some(sps);
+                }
+            }
+            8 => {
+                if let Ok(pps) = Pps::parse(&rbsp, &spss)
+                    && let Some(slot) = ppss.get_mut(pps.id as usize)
+                {
+                    *slot = Some(pps);
+                }
+            }
+            1 | 5 => {
+                let used = SliceHeader::parse(&rbsp, header, |id| {
+                    let pps = ppss.get(id as usize).and_then(Option::as_ref).ok_or_else(|| Error::MissingParameterSet(format!("PPS {id}")))?;
+                    let sps =
+                        spss.get(pps.sps_id as usize).and_then(Option::as_ref).ok_or_else(|| Error::MissingParameterSet(format!("SPS {}", pps.sps_id)))?;
+                    Ok((pps, sps))
+                });
+                return used.ok().and_then(|(_, _, sps)| sps.vui.as_ref()).map_or(ColorTags::UNSPECIFIED, |v| ColorTags {
+                    primaries: v.colour_primaries,
+                    transfer: v.transfer_characteristics,
+                    matrix: v.matrix_coefficients,
+                    full_range: v.full_range,
+                });
+            }
+            _ => {}
+        }
+    }
+    ColorTags::UNSPECIFIED
 }
 
 fn color_from_mxf(picture: &mxf::PictureInfo) -> Option<ColorInfo> {
@@ -4499,6 +4531,26 @@ mod tests {
             dnx::Encoder::with_config(config).expect("VC-3 encoder").encode(&grey).expect("encode VC-3")
         };
         let h264 = |(primaries, transfer, matrix), full_range| two_h264_frames_tagged(ColorConfig { primaries, transfer, matrix, full_range }).swap_remove(0);
+        // An HLG SPS the picture doesn't use, renumbered 1, ahead of the `picture`'s own SPS 0.
+        let unused_hlg_sps_before = |picture: Vec<u8>| {
+            use craft_media::bitstream::{BitReader, BitWriter, annexb_nals, escape_rbsp, unescape_rbsp};
+            let hlg = h264((9, 18, 9), false);
+            let nal = annexb_nals(&hlg).into_iter().find(|n| n[0] & 0x1f == 7).expect("HLG SPS");
+            let rbsp = unescape_rbsp(&nal[1..]);
+            let mut r = BitReader::new(&rbsp);
+            let mut w = BitWriter::new();
+            // profile_idc, the constraint flags and level_idc, then seq_parameter_set_id
+            w.write_bits(r.read_bits(24).unwrap(), 24);
+            r.read_ue().unwrap();
+            w.write_ue(1);
+            // the rest, up to the stop bit (the last bit set)
+            let stop = rbsp.len() * 8 - 1 - rbsp.last().unwrap().trailing_zeros() as usize;
+            while r.position() < stop {
+                w.write_bit(r.read_bit().unwrap());
+            }
+            w.rbsp_trailing();
+            [&[0, 0, 0, 1, nal[0]][..], &escape_rbsp(&w.finish()), &picture].concat()
+        };
         let avc = PictureCoding::Avc { profile_idc: 100, intra: true };
         for (name, coding, size, packet, descriptor, profile, expected) in [
             ("H.264 that states nothing", avc, (16, 16), h264((2, 2, 2), false), Label::Rec2020Hlg, ColorSpace::Rec2100Hlg, hlg),
@@ -4506,6 +4558,15 @@ mod tests {
             ("H.264 that states HLG", avc, (16, 16), h264((9, 18, 9), false), Label::Rec2020Pq, ColorSpace::Rec2100Hlg, hlg),
             ("full-range H.264", avc, (16, 16), h264((2, 2, 2), true), Label::Rec2020Hlg, ColorSpace::Rec2100Hlg, ColorInfo { range: Range::Full, ..hlg }),
             ("H.264 that states BT.709", avc, (16, 16), h264((1, 1, 1), false), Label::Rec2020Hlg, ColorSpace::Rec709, ColorInfo::REC709),
+            (
+                "H.264 whose picture uses a BT.709 SPS after an HLG one",
+                avc,
+                (16, 16),
+                unused_hlg_sps_before(h264((1, 1, 1), false)),
+                Label::Rec2020Hlg,
+                ColorSpace::Rec709,
+                ColorInfo::REC709,
+            ),
             ("DNxHR", PictureCoding::Vc3 { cid: 1274 }, (256, 128), vc3.clone(), Label::Rec2020Hlg, ColorSpace::Rec2100Hlg, hlg),
             ("DNxHR", PictureCoding::Vc3 { cid: 1274 }, (256, 128), vc3, Label::Rec2020Pq, ColorSpace::Rec2100Pq, pq),
         ] {
