@@ -924,6 +924,68 @@ fn ui_frames(q: &mut Queue, t: web_time::Instant, gap: u64, ms: u64) -> web_time
     t
 }
 
+#[test]
+fn preview_memory_pressure_restricts_new_renders_and_recovers_gradually() {
+    use effectcraft_render::FrameMemory;
+
+    let gib = 1 << 30;
+    let frame = [4096, 4096];
+    let roomy = FrameMemory { budget: 6 * gib, peak: 2 * gib, frame: gib, reserve: gib };
+    let slots = |m| preview_capacity(m, frame, 1 << 30, 1 << 30);
+    let high = slots(Some(roomy));
+    assert!(high > slots(None), "a measured spare frame should be usable");
+    let low = slots(Some(FrameMemory { reserve: 4 * gib, ..roomy }));
+    assert_eq!(low, 1, "leave space for the upload cache");
+    assert_eq!(preview_capacity(Some(roomy), frame, 256 << 20, 1 << 30), low, "one float canvas in RAM");
+    assert_eq!(preview_capacity(Some(roomy), frame, 1 << 30, 64 << 20), low, "one packed preview in VRAM");
+    assert_eq!(preview_capacity(Some(roomy), frame, 0, 0), 1, "one expensive frame must still make progress");
+
+    let mut q = gpu_queue(8, high);
+    q.gpu_limit = high;
+    q.set_gpu_capacity(high);
+    assert_eq!(q.render_slots(), high);
+    q.set_gpu_capacity(low);
+    assert_eq!(q.gpu_lanes, high, "existing renders finish");
+    assert_eq!(q.render_slots(), low);
+    let t = web_time::Instant::now();
+    q.ui_frame(Some(t));
+    let t = ui_frames(&mut q, t, 16, 2000);
+    assert_eq!(q.gpu_limit, low, "a smooth window alone cannot override pressure");
+    q.gpu_lanes = low;
+    q.set_gpu_capacity(high);
+    assert_eq!(q.gpu_limit, low, "sample recovery alone does not start more frames");
+    ui_frames(&mut q, t, 16, 600);
+    assert!(q.gpu_limit > low && q.gpu_limit < high, "restore a single lane at a time");
+}
+
+#[test]
+fn a_higher_preview_resolution_has_to_earn_the_extra_gpu_lane_again() {
+    let mut frames = Frames::default();
+    frames.set_remote(Some(Arc::new(Idle)));
+    let series = key(1, 0, 0);
+    let head = Playhead { series, cur: 0, start: 0, end: 100, step: 1, looping: false };
+    frames.set_playhead(Some(head));
+    let larger = FrameKey { scale: series.scale * 2, ..series };
+    let opts = RenderOpts { backend: effectcraft_render::Backend::Gpu, ..Default::default() };
+    for k in [larger, series] {
+        frames.request(&idle_source(), FrameKey { frame: 2, ..k }, ItemId(1), Tick::ZERO, opts);
+    }
+    frames.set_playhead(Some(Playhead { cur: 1, ..head }));
+    {
+        let mut q = frames.queue.lock().unwrap();
+        q.fake_gpu = true;
+        q.lanes = MEASURED_GPU_RENDERS;
+        q.gpu_limit = MEASURED_GPU_RENDERS;
+        q.gpu_lanes = MAX_GPU_RENDERS;
+        q.set_gpu_capacity(MEASURED_GPU_RENDERS);
+        let i = q.next(true, true).expect("extra lane for measured preview");
+        assert!(q.jobs.swap_remove(i).key.same_series(&series));
+        assert!(q.next(true, true).is_none(), "larger background frame cannot claim that slot");
+    }
+    frames.set_playhead(Some(Playhead { series: larger, ..head }));
+    assert!(frames.queue.lock().unwrap().next(true, true).is_none(), "new resolution starts within the fallback limit");
+}
+
 /// A GPU that keeps up with the window gets every lane, one more each half second the window
 /// stays smooth with every allowed lane compositing.
 #[test]

@@ -58,6 +58,8 @@ pub(crate) struct MemCap {
     warned: AtomicBool,
     /// The most the allocator held in any sample (what frames in flight are sized by, #3335).
     peak: AtomicU64,
+    /// Preview only: an expensive composition must not limit later, cheaper ones forever.
+    preview_peak: AtomicU64,
     #[cfg(test)]
     timeout_ns: AtomicU64,
 }
@@ -104,6 +106,7 @@ impl MemCap {
             floor: AtomicU64::new(0),
             warned: AtomicBool::new(false),
             peak: AtomicU64::new(0),
+            preview_peak: AtomicU64::new(0),
             #[cfg(test)]
             timeout_ns: AtomicU64::new(crate::readback::TIMEOUT.as_nanos() as u64),
         }
@@ -121,6 +124,7 @@ impl MemCap {
             floor: AtomicU64::new(0),
             warned: AtomicBool::new(false),
             peak: AtomicU64::new(0),
+            preview_peak: AtomicU64::new(0),
             timeout_ns: AtomicU64::new(self.timeout_ns.load(Relaxed)),
         }
     }
@@ -137,6 +141,13 @@ impl MemCap {
     /// Remember an allocator sample: the peak only grows.
     pub(crate) fn note(&self, allocated: u64) {
         self.peak.fetch_max(allocated, Relaxed);
+        self.preview_peak.fetch_max(allocated, Relaxed);
+    }
+
+    /// Start a new preview sampling window without resetting export's high-water mark.
+    pub(crate) fn take_preview_peak(&self, now: u64) -> u64 {
+        self.peak.fetch_max(now, Relaxed);
+        self.preview_peak.swap(now, Relaxed).max(now)
     }
 
     /// The most the allocator held in any sample so far.
@@ -536,6 +547,16 @@ fn default_hysteresis(cap: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_recovers_after_a_heavy_frame_without_losing_the_export_peak() {
+        let m = MemCap::from_env(None, wgpu::DeviceType::DiscreteGpu, None);
+        m.note(4 * GIB);
+        assert!(m.take_preview_peak(GIB) > m.cap());
+        m.note(2 * GIB);
+        assert!(m.take_preview_peak(GIB) < m.cap());
+        assert!(m.peak() > m.cap());
+    }
 
     #[test]
     fn defaults_and_cadence() {

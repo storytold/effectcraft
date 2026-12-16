@@ -1252,7 +1252,24 @@ impl GpuContext {
         // at their most; what is gone again after the frame (and at least what the pool keeps
         // for the next) is one frame's share. Frames that had to wait for memory: no room.
         let peak = self.memcap.peak();
-        let frame = if self.memcap.pressed() { budget } else { peak.saturating_sub(now).max(self.pool_retained_bytes() as u64) };
+        self.memory_sample(budget, now, peak, self.memcap.pressed())
+    }
+
+    /// Recent allocator usage for preview scheduling. Sample on a render worker
+    /// between frames. Each call starts a new window for this device, leaving
+    /// the exporter's lifetime peak and memory-pressure history intact.
+    pub fn preview_frame_memory(&self) -> Option<effectcraft_render::FrameMemory> {
+        let budget = self.memcap.cap();
+        if budget == 0 {
+            return None;
+        }
+        let now = self.allocated_bytes();
+        let peak = self.memcap.take_preview_peak(now);
+        self.memory_sample(budget, now, peak, peak >= budget)
+    }
+
+    fn memory_sample(&self, budget: u64, now: u64, peak: u64, pressed: bool) -> Option<effectcraft_render::FrameMemory> {
+        let frame = if pressed { budget } else { peak.saturating_sub(now).max(self.pool_retained_bytes() as u64) };
         // The upload cache may still fill up to its budget.
         let uploads = self.uploads.lock().map(|u| u.bytes).unwrap_or(0);
         let reserve = self.upload_budget().saturating_sub(uploads) as u64;

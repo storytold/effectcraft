@@ -42,13 +42,17 @@ pub(crate) fn note_egui_update(size: [usize; 2], started: web_time::Instant) {
 
 pub(crate) fn viewer_transfers(app: &crate::EffectcraftApp) -> serde_json::Value {
     let mut snapshot = viewer_counts();
+    snapshot["preview"] = app.frames.preview_admission();
     snapshot["nativeBlocker"] = serde_json::json!(app.gpu_display_blocker());
     snapshot["nativeShown"] = serde_json::json!(app.viewer_on_gpu());
     snapshot
 }
 
 pub(crate) fn viewer_counts() -> serde_json::Value {
+    let (active, peak) = crate::frames::gpu_render_counts();
     serde_json::json!({
+        "activeGpuRenders": active,
+        "peakGpuRenders": peak,
         "image": IMAGE_WRITES.snapshot(), "lut": LUT_WRITES.snapshot(),
         "eguiQueued": EGUI_UPDATES.snapshot(),
         "residentPasses": RESIDENT_PASSES.load(Relaxed),
