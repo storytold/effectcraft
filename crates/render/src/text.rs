@@ -757,6 +757,16 @@ fn note_layout_fonts(ctx: &EvalCtx, styles: &[effectcraft_keyframe::CharStyle], 
     }
 }
 
+/// The glyphs of a line (in visual order) without its logically trailing white space, which
+/// bidi puts at the visual right of a left-to-right line and the visual left of a right-to-left
+/// one: the whole line if it is all white space.
+fn line_content(glyphs: &[CharGlyph], line: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let Some(last_char) = line.clone().filter(|&gi| !glyphs[gi].is_space).map(|gi| glyphs[gi].char_index).max() else { return line };
+    let mut content = line.filter(|&gi| glyphs[gi].char_index <= last_char);
+    let first = content.next().unwrap_or_default();
+    first..content.next_back().unwrap_or(first) + 1
+}
+
 /// Lay out and animate a text layer.
 pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
     text_geom_placed(ctx, layer).map(|(geom, _)| geom)
@@ -811,6 +821,9 @@ fn text_geom_placed(ctx: &EvalCtx, layer: &Layer) -> Option<(TextGeom, Placed)> 
     // Tracking (before / after each character) and Line Anchor, per line. Without a Line Anchor
     // a line grows from where its paragraph's alignment pins it (left, centre or right).
     let paras = doc.paras();
+    let on_path = text_path(ctx, layer, text);
+    let forced_loop = on_path.as_ref().is_some_and(|(pm, _, force, ..)| pm.closed && *force);
+    let mut closing_tracking = vec![0.0f64; n];
     let mut shift = vec![0.0f64; n];
     let mut li_start = 0;
     while li_start < n {
@@ -818,6 +831,10 @@ fn text_geom_placed(ctx: &EvalCtx, layer: &Layer) -> Option<(TextGeom, Placed)> 
         let mut li_end = li_start;
         while li_end < n && lay.glyphs[li_end].line_index == line {
             li_end += 1;
+        }
+        if forced_loop {
+            let tail = line_content(&lay.glyphs, li_start..li_end).end - 1;
+            closing_tracking[tail] = lay.styles.get(lay.glyphs[tail].run).map_or(0.0, |st| f64::from(effectcraft_text::text_style(st).tracking_step()));
         }
         let mut pen = 0.0;
         let justify = lay.layout.lines.get(line).and_then(|l| paras.get(l.para)).map_or(doc.justify, |p| p.justify);
@@ -829,7 +846,7 @@ fn text_geom_placed(ctx: &EvalCtx, layer: &Layer) -> Option<(TextGeom, Placed)> 
             // the Character panel's tracking in 1/1000 em.
             pen += x.track_before;
             shift[gi] = pen;
-            pen += x.track_after + vadv[gi];
+            pen += x.track_after + vadv[gi] + closing_tracking[gi];
             if x.line_anchor_k > la_k {
                 la = x.line_anchor;
                 la_k = x.line_anchor_k;
@@ -873,11 +890,9 @@ fn text_geom_placed(ctx: &EvalCtx, layer: &Layer) -> Option<(TextGeom, Placed)> 
     }
 
     // Path Options.
-    let on_path = text_path(ctx, layer, text);
     let align = align_index(doc.justify);
     let first_baseline = lay.line_boxes.first().map(|b| b[1]).unwrap_or(0.0);
     let mut arc = vec![0.0f64; n];
-    let mut closing_tracking = vec![0.0f64; n];
     if let Some((pm, _, force, fm, lm)) = &on_path {
         let mut i = 0;
         while i < n {
@@ -886,16 +901,14 @@ fn text_geom_placed(ctx: &EvalCtx, layer: &Layer) -> Option<(TextGeom, Placed)> 
             while j < n && lay.glyphs[j].line_index == line {
                 j += 1;
             }
-            let last = (i..j).rev().find(|&gi| !lay.glyphs[gi].is_space).unwrap_or(j - 1);
-            if pm.closed && *force {
-                closing_tracking[last] = lay.styles.get(lay.glyphs[last].run).map_or(0.0, |st| f64::from(effectcraft_text::text_style(st).tracking_step()));
-            }
+            let content = line_content(&lay.glyphs, i..j);
+            let (first, last) = (content.start, content.end - 1);
             let slot = |gi: usize| advance(gi) + closing_tracking[gi];
             let xs: Vec<f64> = (i..j).map(|gi| origin(gi)[0] + slot(gi) / 2.0).collect();
-            let ends = [origin(i)[0] - xfs[i].track_before, origin(last)[0] + slot(last) + xfs[last].track_after];
+            let ends = [origin(first)[0] - xfs[first].track_before, origin(last)[0] + slot(last) + xfs[last].track_after];
             let lb = lay.line_boxes.get(line).copied().unwrap_or([0.0; 4]);
             let fit = path_text::PathFit { length: pm.length(), closed: pm.closed, first_margin: *fm, last_margin: *lm, force: *force };
-            let pos = path_text::arc_positions(&xs, [lb[0], lb[0] + lb[2]], ends, align, &fit);
+            let pos = path_text::arc_positions(&xs, first - i..last + 1 - i, [lb[0], lb[0] + lb[2]], ends, align, &fit);
             arc[i..j].copy_from_slice(&pos);
             i = j;
         }
@@ -998,7 +1011,7 @@ fn keep_first_frame(slot: Option<&mut Option<Mat3>>, m: &Mat4, rest: [f64; 2]) {
 fn empty_text_frame(lay: &TextLayout, on_path: Option<&(PathMeasure, bool, bool, f64, f64)>, align: u8) -> Mat3 {
     let (Some((pm, perp, force, fm, lm)), 0, Some(lb)) = (on_path, lay.chars, lay.line_boxes.first()) else { return Mat3::IDENTITY };
     let fit = path_text::PathFit { length: pm.length(), closed: pm.closed, first_margin: *fm, last_margin: *lm, force: *force };
-    let s = path_text::arc_positions(&[lb[0]], [lb[0], lb[0] + lb[2]], [lb[0]; 2], align, &fit)[0];
+    let s = path_text::arc_positions(&[lb[0]], 0..1, [lb[0], lb[0] + lb[2]], [lb[0]; 2], align, &fit)[0];
     let (p, ang) = path_text::place(pm, s, 0.0, *perp);
     Mat3::translate(vec2(p.x, p.y)) * Mat3::rotate_deg(ang) * Mat3::translate(vec2(-lb[0], -lb[1]))
 }
