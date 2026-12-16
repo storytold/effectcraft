@@ -140,3 +140,40 @@ fn a_locked_viewer_keeps_its_comp_when_the_project_panel_opens_another() {
     assert_eq!(h.state().session.active_comp_id(), Some(ItemId(b)));
     assert_eq!((h.state().ui.active_viewer, shows(&h, 0), shows(&h, 1)), (1, Some(a), Some(b)));
 }
+
+#[test]
+fn the_viewer_header_menu_offers_the_composition_entries() {
+    let mut s = Session::default();
+    let b = new_comp(&mut s, "B");
+    let a = new_comp(&mut s, "A");
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
+    h.run_steps(3);
+    invoke(&mut h, "view.newViewer", json!({}));
+    h.state_mut()
+        .apply_dock(craft_behavior::dock::Action::move_beside(
+            PanelKind::Viewer(1),
+            PanelKind::Composition,
+            craft_behavior::dock::DockPlacement::Split(craft_behavior::DockSide::End),
+        ))
+        .unwrap();
+    h.state_mut().apply_dock(craft_behavior::dock::Action::activate(PanelKind::Composition)).unwrap();
+    h.run_steps(3);
+    invoke(&mut h, "comp.open", json!({"comp": b}));
+    click(&mut h, "viewers.0");
+    assert_eq!((h.state().session.active_comp_id(), shows(&h, 1)), (Some(ItemId(a)), Some(b)));
+    h.state_mut().session.state.project_selection.clear();
+
+    let menu = format!("panel.menu.{}", PanelKind::Viewer(1).id());
+    click(&mut h, &menu);
+    click(&mut h, &format!("{menu}.revealComp"));
+    assert_eq!(h.state().session.state.project_selection, [ItemId(b)], "the composition that viewer shows is revealed");
+
+    let layer_controls = h.state().ui.viewer.show_layer_controls;
+    click(&mut h, &menu);
+    click(&mut h, &format!("{menu}.viewOptions"));
+    assert!(matches!(h.state().dialog, Some(effectcraft_ui_egui::Dialog::ViewOptions)), "View Options… opens its dialog");
+    assert_eq!(h.state().ui.viewer.show_layer_controls, layer_controls, "and leaves Show Layer Controls alone");
+}
