@@ -4,6 +4,7 @@ use super::{
     Arc, BlendMode, Buf, Comp, EvalCtx, Image, IndexedParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator, Layer, LayerSource, Mat3,
     MatteKind, ParallelIterator, Quality, Region, Renderer, Sampling, Tick, WarpOpts, cache, color, composite_warp_changed, masks, styles, vec2,
 };
+use rayon::prelude::{ParallelSlice, ParallelSliceMut};
 
 /// Bounded path probes shared by ordinary placement and paired effect-domain travel.
 const SHUTTER_PROBES: usize = 8;
@@ -651,8 +652,7 @@ impl<'a> Renderer<'a> {
                 drawn => narrow(footprint, drawn),
             }
         } else {
-            self.composite_styled(ctx, layer, &st, canvas, opacity);
-            Region::Full
+            self.composite_styled(ctx, layer, &st, canvas, opacity)
         };
         if let (Some(prof), Some(mut timing)) = (self.profile, timing) {
             timing.process_ms = (t1 - t0).as_secs_f64() * 1e3;
@@ -667,7 +667,8 @@ impl<'a> Renderer<'a> {
     /// Composite a styled layer: exterior passes with their own modes, then the body with the
     /// layer's mode; the layer's opacity fades the whole stack. Knockout clears what is below the
     /// layer's content; switched-off R/G/B channels keep the values below.
-    fn composite_styled(&self, ctx: &EvalCtx, layer: &Layer, st: &StyledLayer, canvas: &mut Image, opacity: f32) {
+    /// Returns the canvas region it may have changed.
+    fn composite_styled(&self, ctx: &EvalCtx, layer: &Layer, st: &StyledLayer, canvas: &mut Image, opacity: f32) -> Region {
         let bl = styles::blending(ctx, layer);
         let matte = layer.track_matte.is_some_and(|tm| tm.layer != layer.id && ctx.comp.layer(tm.layer).is_some());
         if matte || layer.preserve_transparency {
@@ -677,7 +678,30 @@ impl<'a> Renderer<'a> {
             }
             self.place(ctx, layer, &st.body, &mut iso, BlendMode::Normal, 1.0);
             self.composite_iso(ctx, layer, iso, canvas, opacity);
-            return;
+            return Region::Full;
+        }
+        // The usual case (every channel on, no knockout): nothing outside the rectangle the
+        // passes and the body paint can change, so only that part is kept aside and faded,
+        // instead of copying and blending the whole canvas for every styled layer.
+        if bl.knockout == 0
+            && bl.channels == [true; 3]
+            && let Some(r) = self.styled_bounds(ctx, layer, st, canvas)
+        {
+            let w = canvas.width as usize;
+            let (x0, x1, y0, y1) = (r.x0 as usize, r.x1 as usize, r.y0 as usize, r.y1 as usize);
+            let before: Vec<_> = (y0..y1).flat_map(|y| canvas.data[y * w + x0..y * w + x1].iter().copied()).collect();
+            for (b, m) in &st.passes {
+                self.place(ctx, layer, b, canvas, *m, 1.0);
+            }
+            self.place(ctx, layer, &st.body, canvas, layer.blend_mode, 1.0);
+            canvas.data.par_chunks_mut(w).skip(y0).zip(before.par_chunks(x1 - x0)).for_each(|(row, old)| {
+                for (t, c) in row[x0..x1].iter_mut().zip(old) {
+                    for i in 0..4 {
+                        t[i] = c[i] + (t[i] - c[i]) * opacity;
+                    }
+                }
+            });
+            return Region::Rect(r);
         }
         let mut tmp = canvas.clone();
         if bl.knockout > 0 {
@@ -701,6 +725,34 @@ impl<'a> Renderer<'a> {
                 c[i] += (v - c[i]) * opacity;
             }
         });
+        Region::Full
+    }
+
+    /// The canvas rectangle a styled layer's passes and body can paint; `None` when that isn't
+    /// a single bounded rectangle (motion blur, a non-affine placement, a stencil mode, an
+    /// empty or off-canvas layer).
+    fn styled_bounds(&self, ctx: &EvalCtx, layer: &Layer, st: &StyledLayer, canvas: &Image) -> Option<color::PxRect> {
+        if layer.blend_mode.is_stencil() || st.passes.iter().any(|(_, m)| m.is_stencil()) {
+            return None;
+        }
+        let mut all: Option<color::PxRect> = None;
+        for buf in st.passes.iter().map(|(b, _)| b).chain([&st.body]) {
+            if self.mb_samples(ctx, layer, buf) > 1 {
+                return None;
+            }
+            let m = self.buf_matrix(ctx, layer, buf);
+            if !m.is_affine() {
+                return None;
+            }
+            let (w, h) = (buf.img.width as f64, buf.img.height as f64);
+            let c = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| m.apply(vec2(x, y)));
+            let (x0, x1) = (c.iter().map(|p| p.x).fold(f64::INFINITY, f64::min), c.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max));
+            let (y0, y1) = (c.iter().map(|p| p.y).fold(f64::INFINITY, f64::min), c.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max));
+            // The warp's own bounds are the mapped rectangle grown by one pixel and rounded out.
+            let r = color::PxRect::covering(x0, y0, x1, y1, 3.0)?.clamp_to(canvas.width, canvas.height);
+            all = Some(all.map_or(r, |a| color::PxRect { x0: a.x0.min(r.x0), y0: a.y0.min(r.y0), x1: a.x1.max(r.x1), y1: a.y1.max(r.y1) }));
+        }
+        all.filter(|r| r.x0 < r.x1 && r.y0 < r.y1)
     }
 
     /// Composite a plain layer; returns the canvas pixels it changed when they are known (then
