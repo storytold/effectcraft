@@ -661,18 +661,112 @@ fn mask_set(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
-fn mask_shape(s: &mut Session, p: &Value) -> Result<Value> {
-    let r = p.get("rect").and_then(Value::as_array).filter(|a| a.len() == 4).map(|a| [0, 1, 2, 3].map(|i| a[i].as_f64().unwrap_or(0.0)));
-    let r = r.ok_or_else(|| bad("layer.mask.shape", "missing `rect` [left, top, width, height] (layer px)"))?;
-    let ellipse = str_p(p, "shape") == Some("ellipse");
-    edit_masks(s, p, "Mask Shape", |g, _, lt| {
-        let (cx, cy) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
-        let path = if ellipse { ShapePath::ellipse([cx, cy], r[2], r[3]) } else { ShapePath::rect([cx, cy], r[2], r[3]) };
-        if let Some(pr) = g.get_mut("path") {
-            pr.set_value_at(lt, KV::Path(path));
+#[derive(Clone, Copy)]
+enum MaskShape {
+    Keep,
+    Rect,
+    Ellipse,
+}
+
+fn mask_shape_box(c: &str, p: &Value) -> Result<[f64; 4]> {
+    let four = |k: &str| p.get(k).and_then(Value::as_array).filter(|a| a.len() == 4).map(|a| [0, 1, 2, 3].map(|i| a[i].as_f64().unwrap_or(f64::NAN)));
+    let b = match (four("bounds"), four("rect")) {
+        (Some(b), None) => b,
+        (None, Some(r)) => [r[0], r[1], r[0] + r[2], r[1] + r[3]],
+        (Some(_), Some(_)) => return Err(bad(c, "give `bounds` or `rect`, not both")),
+        (None, None) => return Err(bad(c, "missing `bounds` [left, top, right, bottom] or `rect` [left, top, width, height] (layer px)")),
+    };
+    if b.iter().any(|v| !v.is_finite()) {
+        return Err(bad(c, "the box needs four numbers"));
+    }
+    if b[2] <= b[0] {
+        return Err(bad(c, "Right must be greater than Left"));
+    }
+    if b[3] <= b[1] {
+        return Err(bad(c, "Bottom must be greater than Top"));
+    }
+    Ok(b)
+}
+
+fn path_box(sp: &ShapePath) -> Option<[f64; 4]> {
+    let r = effectcraft_path::bounds(&[effectcraft_path::to_kurbo(sp)])?;
+    Some([r.x0, r.y0, r.x1, r.y1])
+}
+
+fn fit_path(sp: &ShapePath, from: [f64; 4], to: [f64; 4]) -> ShapePath {
+    let axis = |k: usize| {
+        let (a0, a1, b0, b1) = (from[k], from[k + 2], to[k], to[k + 2]);
+        if a1 > a0 {
+            let scale = (b1 - b0) / (a1 - a0);
+            (scale, b0 - a0 * scale)
+        } else {
+            (1.0, (b0 + b1) / 2.0 - a0)
         }
+    };
+    let (x, y) = (axis(0), axis(1));
+    let mut out = sp.clone();
+    for v in &mut out.vertices {
+        *v = [v[0] * x.0 + x.1, v[1] * y.0 + y.1];
+    }
+    for t in out.in_tangents.iter_mut().chain(out.out_tangents.iter_mut()) {
+        *t = [t[0] * x.0, t[1] * y.0];
+    }
+    out
+}
+
+fn reshaped(c: &str, old: &ShapePath, b: [f64; 4], shape: MaskShape) -> Result<ShapePath> {
+    let (w, h, centre) = (b[2] - b[0], b[3] - b[1], [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0]);
+    let mut new = match shape {
+        MaskShape::Keep => return path_box(old).map(|from| fit_path(old, from, b)).ok_or_else(|| bad(c, "the mask has no shape to keep")),
+        MaskShape::Rect => ShapePath::rect(centre, w, h),
+        MaskShape::Ellipse => ShapePath::ellipse(centre, w, h),
+    };
+    if old.vertices.len() >= 3 {
+        super::mask::align_like(&mut new, old);
+    }
+    if new.vertices.len() == old.vertices.len() {
+        new.feather = old.feather.clone();
+    }
+    Ok(new)
+}
+
+fn mask_shape(s: &mut Session, p: &Value) -> Result<Value> {
+    let c = "layer.mask.shape";
+    let b = mask_shape_box(c, p)?;
+    let shape = match str_p(p, "shape") {
+        None | Some("rect") => MaskShape::Rect,
+        Some("ellipse") => MaskShape::Ellipse,
+        Some("keep") => MaskShape::Keep,
+        Some(other) => return Err(bad(c, format!("shape: rect|ellipse|keep, not `{other}`"))),
+    };
+    edit_masks(s, p, "Mask Shape", |g, _, lt| {
+        let Some(pr) = g.get_mut("path") else { return Ok(()) };
+        let KV::Path(old) = pr.value_at(lt) else { return Ok(()) };
+        let new = reshaped(c, &old, b, shape)?;
+        if new.vertices.len() != old.vertices.len() {
+            super::mask::refuse_count_change(c, pr, &old, "the new shape")?;
+        }
+        pr.set_value_at(lt, KV::Path(new));
         Ok(())
     })
+}
+
+/// The first mask `layer.mask.shape` would change with `p` (the given one, else the first selected
+/// mask, else the first mask of the selected layers) and its path's bounding box at the current
+/// time, [left, top, right, bottom] in layer pixels.
+pub fn mask_bounds(s: &Session, p: &Value) -> Result<(LayerId, Uid, [f64; 4])> {
+    let c = "layer.mask.bounds";
+    let (cid, targets) = target_masks(s, p)?;
+    let (lid, uid) = *targets.first().ok_or_else(|| bad(c, "no mask: give `layer` and `mask`, or select a layer with a mask"))?;
+    let l = s.project.comp(cid).and_then(|comp| comp.layer(lid)).ok_or(EngineError::NoComp)?;
+    let path = l.masks().and_then(|m| m.find_group(uid)).and_then(|g| g.get("path")).map(|pr| pr.value_at(l.layer_time(s.time())));
+    let b = path.as_ref().and_then(KV::as_path).and_then(path_box).ok_or_else(|| bad(c, "the mask has no path"))?;
+    Ok((lid, uid, b))
+}
+
+fn mask_bounds_query(s: &mut Session, p: &Value) -> Result<Value> {
+    let (lid, uid, b) = mask_bounds(s, p)?;
+    Ok(json!({"layer": lid.0, "mask": uid, "left": b[0], "top": b[1], "right": b[2], "bottom": b[3]}))
 }
 
 fn mask_reset(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1177,9 +1271,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "Mask Shape...",
             ["Layer", "Mask"],
             Some("Cmd+Shift+M"),
-            "{layer?, mask?, rect: [x, y, w, h], shape?: rect|ellipse}",
+            "{layer?, mask?, bounds: [left, top, right, bottom] | rect: [x, y, w, h], shape?: rect|ellipse|keep (default rect; keep fits the path into the box)}",
             has_masks,
             mask_shape
+        ),
+        crate::query!(
+            "layer.mask.bounds",
+            "Mask Bounds",
+            "{layer?, mask?} → {layer, mask, left, top, right, bottom}: the mask path's bounding box at the current time (layer px)",
+            mask_bounds_query
         ),
         cmd!("layer.mask.set", "Mask Settings", [], None, "{layer?, mask?, field: feather|opacity|expansion, value}", has_masks, mask_set),
         cmd!("layer.mask.reset", "Reset Mask", ["Layer", "Mask"], None, "{layer?, mask?}", has_masks, mask_reset),

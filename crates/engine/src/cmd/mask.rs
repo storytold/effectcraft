@@ -252,12 +252,7 @@ fn set_roundness(s: &mut Session, p: &Value) -> Result<Value> {
         let bez = effectcraft_path::rect(size, [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0], radius);
         let mut new = effectcraft_path::from_kurbo(&bez).into_iter().next().ok_or_else(|| bad(c, "could not rebuild the path"))?;
         if new.vertices.len() != sp.vertices.len() {
-            if !pr.keys.is_empty() {
-                return Err(bad(c, "the path is keyed: changing between square and rounded corners would change its vertex count"));
-            }
-            if !sp.feather.is_empty() {
-                return Err(bad(c, "the path has feather points: changing between square and rounded corners would change its vertex count"));
-            }
+            refuse_count_change(c, pr, &sp, "changing between square and rounded corners")?;
         }
         align_like(&mut new, &sp);
         new.feather = std::mem::take(&mut sp.feather);
@@ -268,6 +263,18 @@ fn set_roundness(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     Ok(Value::Null)
+}
+
+/// Refuse a new path for `pr` whose vertex count differs from `old`'s when the path is keyed (the
+/// other keys would no longer interpolate to it) or has feather points (they sit on its segments).
+pub(crate) fn refuse_count_change(c: &str, pr: &effectcraft_project::Property, old: &ShapePath, change: &str) -> Result<()> {
+    if !pr.keys.is_empty() {
+        return Err(bad(c, format!("the path is keyed: {change} would change its vertex count")));
+    }
+    if !old.feather.is_empty() {
+        return Err(bad(c, format!("the path has feather points: {change} would change its vertex count")));
+    }
+    Ok(())
 }
 
 /// The bounding box of `sp` when it is a closed plain rectangle (four corner vertices, straight
@@ -308,7 +315,7 @@ fn rect_box(sp: &ShapePath) -> Option<([f64; 2], [f64; 2])> {
 
 /// Turn the rebuilt closed path `new` so it runs the same way round as `old` and starts at the
 /// vertex nearest `old`'s first one, keeping vertex correspondence for keys and feather points.
-fn align_like(new: &mut ShapePath, old: &ShapePath) {
+pub(crate) fn align_like(new: &mut ShapePath, old: &ShapePath) {
     let area = |sp: &ShapePath| {
         let n = sp.vertices.len();
         (0..n)
