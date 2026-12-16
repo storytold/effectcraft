@@ -90,17 +90,8 @@ pub(crate) enum PixelsRef<'a> {
     Nv12(&'a VideoFrame),
     Rgba8(&'a [u8]),
     RgbaF32(&'a [f32]),
-    Yuv8 {
-        planes: [&'a [u8]; 3],
-        chroma: Chroma,
-        alpha: Option<&'a [u8]>,
-    },
-    Yuv16 {
-        planes: [&'a [u16]; 3],
-        chroma: Chroma,
-        bits: u32,
-        alpha: Option<&'a [u16]>,
-    },
+    Yuv8 { planes: [&'a [u8]; 3], chroma: Chroma, alpha: Option<&'a [u8]> },
+    Yuv16 { planes: [&'a [u16]; 3], chroma: Chroma, bits: u32, alpha: Option<&'a [u16]> },
 }
 
 pub(crate) struct FrameView<'a> {
