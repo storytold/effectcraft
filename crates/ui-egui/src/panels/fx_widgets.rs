@@ -12,7 +12,6 @@ use crate::num_math::Step;
 use crate::theme::Tokens;
 use crate::widgets;
 
-// ---------------------------------------------------------------------------------------------
 // Angles
 
 /// Split an angle in degrees into whole revolutions and the remainder, both with the sign of
@@ -138,7 +137,6 @@ pub fn angle_dial(ui: &mut egui::Ui, rect: Rect, value: f64, id: egui::Id, t: &T
     (resp, out)
 }
 
-// ---------------------------------------------------------------------------------------------
 // Buttons
 
 /// The point-parameter crosshair button (click, then click in the Composition viewer).
@@ -189,7 +187,6 @@ pub fn eyedropper_button(ui: &mut egui::Ui, rect: Rect, active: bool, id: egui::
     resp
 }
 
-// ---------------------------------------------------------------------------------------------
 // Viewer mapping
 
 /// A comp-space point (viewer click) in the layer space of a layer whose layer→comp matrix is
@@ -236,9 +233,6 @@ pub fn sample_frame(img: &egui::ColorImage, region: [f64; 4], pt: [f64; 2]) -> O
     let un = |v: u8| ((v as f32 / 255.0) / a).min(1.0);
     Some([un(c.r()), un(c.g()), un(c.b()), a])
 }
-
-// ---------------------------------------------------------------------------------------------
-// Curves
 
 /// Curves channels: the effect's hidden string parameter ids and display names.
 pub const CURVE_CHANNELS: [(&str, &str); 5] = [("rgb", "RGB"), ("red", "Red"), ("green", "Green"), ("blue", "Blue"), ("alpha", "Alpha")];
@@ -523,9 +517,6 @@ fn curve_click(resp: &egui::Response, rect: Rect, pts: &CurvePoints, alt: bool, 
         edit.done = true;
     }
 }
-
-// ---------------------------------------------------------------------------------------------
-// Levels
 
 /// Levels channels (for Levels (Individual Controls)): parameter id prefixes and names.
 pub const LEVELS_CHANNELS: [(&str, &str); 5] = [("rgb", "RGB"), ("red", "Red"), ("green", "Green"), ("blue", "Blue"), ("alpha", "Alpha")];

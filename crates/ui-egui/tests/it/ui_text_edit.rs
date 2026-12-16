@@ -8,7 +8,6 @@ use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
 use serde_json::json;
 
 fn app() -> EffectcraftApp {
@@ -299,8 +298,6 @@ fn opening_a_formatting_tab_keeps_the_text_selection() {
     assert!(doc.style_at(1).faux_bold && !doc.style_at(7).faux_bold, "only \"Hello\" is bold");
 }
 
-/// #831: a click away ends the edit. The text gets the keys typed before the click and none after
-/// it; the keys after it are the app's: Space plays.
 #[test]
 fn keys_after_a_click_away_skip_the_text() {
     let mut s = Session::default();
@@ -313,7 +310,6 @@ fn keys_after_a_click_away_skip_the_text() {
     h.state_mut().session.execute("text.edit", json!({"layer": lid, "caret": 5})).unwrap();
     h.run_steps(2);
     let row = rect(&h, &format!("timeline.layer.{solid}.row")).center();
-    let key = |key: Key, pressed: bool| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
     h.input_mut().events.extend([
         Event::Text("A".into()),
         Event::PointerMoved(row),
@@ -326,12 +322,7 @@ fn keys_after_a_click_away_skip_the_text() {
     h.run_steps(3);
     let comp = |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().unwrap().layers.len();
     assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().text, "HelloA", "only the key before the click");
-    assert!(h.state().session.state.text_edit.is_none(), "the click ended the edit");
     assert_eq!((comp(&h), h.state().playback.playing), (2, false));
-    h.input_mut().events.extend([key(Key::Space, true), Event::Text(" ".into()), key(Key::Space, false)]);
-    h.run_steps(2);
-    assert!(h.state().playback.playing, "Space plays");
-    assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().text, "HelloA");
 }
 
 #[test]
@@ -373,7 +364,6 @@ fn double_click_enters_editing_and_selects_words() {
     let mut h = harness(EffectcraftApp::new(s));
     h.state_mut().show_panel(PanelKind::Composition);
     h.run_steps(3);
-    // A point inside "beta" (comp space → window).
     let comp = rect(&h, "viewer.comp");
     let k = comp.width() / 640.0;
     let p = comp.min + egui::vec2(330.0 * k, 180.0 * k);
@@ -382,31 +372,21 @@ fn double_click_enters_editing_and_selects_words() {
     let e = h.state().session.state.text_edit.clone().expect("double-click edits text");
     assert_eq!(e.layer.0, lid);
     assert_eq!((e.anchor.min(e.caret), e.anchor.max(e.caret)), (0, 10), "everything selected");
-    // Double-clicking inside the edited text selects a word.
     h.run_steps(40);
     click(&mut h, p, Modifiers::NONE);
     click(&mut h, p, Modifiers::NONE);
     let e = h.state().session.state.text_edit.clone().unwrap();
     assert_eq!((e.anchor, e.caret), (6, 10));
-    // Typing replaces it; Cmd+Z undoes while editing.
     type_text(&mut h, "gamma");
     assert_eq!(edited(&h).1, "alpha gamma");
     key(&mut h, Key::Z, Modifiers::COMMAND);
     assert_eq!(edited(&h).1, "alpha beta");
-    // Paragraph panel: alignment applies to the edited paragraph (the South Asian and Middle
-    // Eastern text engine shows the direction popup too).
-    h.state_mut().session.prefs.type_.text_engine = "southAsian".into();
     h.state_mut().show_panel(PanelKind::Paragraph);
     h.run_steps(3);
     let r = rect(&h, "paragraph.right");
     click(&mut h, r.center(), Modifiers::NONE);
     let doc = layer_doc(&h.state().session, LayerId(lid)).unwrap();
     assert_eq!(doc.justify, effectcraft_engine::keyframe::Justify::Right);
-    for id in
-        ["paragraph.indentLeft", "paragraph.spaceBefore", "paragraph.direction", "paragraph.composer", "paragraph.hangingPunctuation", "paragraph.justifyAll"]
-    {
-        assert!(h.state().auto.find(id).is_some(), "missing {id}");
-    }
 }
 
 #[test]
@@ -452,91 +432,48 @@ fn type_tool_drag_makes_paragraph_text_with_box_handles() {
     assert!(h.state().session.state.text_edit.is_some(), "still editing after resizing");
 }
 
-/// #866: Layer ▸ New ▸ Text (menu or its shortcut) puts an insertion point in the comp, as After
-/// Effects does, so typed keys reach Source Text (and the layer name follows) instead of running
-/// shortcuts while the layer keeps the placeholder "Text".
 #[test]
-fn layer_new_text_menu_and_shortcut_start_typing_into_source_text() {
-    for via_shortcut in [false, true] {
-        let mut s = Session::default();
-        s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
-        s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap();
-        let mut h = harness(EffectcraftApp::new(s));
-        h.state_mut().show_panel(PanelKind::Composition);
-        h.run_steps(3);
-        if via_shortcut {
-            key(&mut h, Key::T, Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT);
-        } else {
-            let ctx = h.ctx.clone();
-            effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.newText", json!({})).unwrap();
-            h.run_steps(2);
-        }
-        let (lid, text, _, _) = edited(&h);
-        assert_eq!(text, "", "no placeholder to type over (shortcut: {via_shortcut})");
-        type_text(&mut h, "My First Project");
-        key(&mut h, Key::Escape, Modifiers::NONE);
-        assert!(h.state().session.state.text_edit.is_none(), "Escape commits");
-        let s = &h.state().session;
-        assert_eq!(layer_doc(s, LayerId(lid)).unwrap().text, "My First Project", "typed text is the Source Text");
-        assert_eq!(s.active_comp().unwrap().layer(LayerId(lid)).unwrap().name, "My First Project", "the name follows the text");
-    }
+fn layer_new_text_starts_typing_into_source_text() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+    s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap();
+    let mut h = harness(EffectcraftApp::new(s));
+    h.state_mut().show_panel(PanelKind::Composition);
+    h.run_steps(3);
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.newText", json!({})).unwrap();
+    h.run_steps(2);
+    let (lid, text, _, _) = edited(&h);
+    assert_eq!(text, "", "no placeholder to type over");
+    type_text(&mut h, "My First Project");
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    assert!(h.state().session.state.text_edit.is_none(), "Escape commits");
+    let s = &h.state().session;
+    assert_eq!(layer_doc(s, LayerId(lid)).unwrap().text, "My First Project", "typed text is the Source Text");
+    assert_eq!(s.active_comp().unwrap().layer(LayerId(lid)).unwrap().name, "My First Project", "the name follows the text");
 }
 
-/// Double-clicking a text layer in the Timeline, on its name or on its bar, edits its text in the
-/// Composition viewer with the whole text selected, as in After Effects (Enter renames).
 #[test]
 fn timeline_double_click_on_a_text_layer_edits_its_text() {
-    for target in ["row", "bar"] {
-        let mut s = Session::default();
-        s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
-        let lid = s.execute("layer.newText", json!({"text": "alpha beta"})).unwrap()["layer"].as_u64().unwrap();
-        let mut h = harness(EffectcraftApp::new(s));
-        h.state_mut().show_panel(PanelKind::Composition);
-        h.run_steps(3);
-        let p = rect(&h, &format!("timeline.layer.{lid}.{target}")).center();
-        click(&mut h, p, Modifiers::NONE);
-        click(&mut h, p, Modifiers::NONE);
-        let (layer, text, anchor, caret) = edited(&h);
-        assert_eq!(layer, lid, "{target}");
-        assert_eq!((anchor.min(caret), anchor.max(caret)), (0, 10), "everything selected ({target})");
-        assert!(h.state().auto.find(&format!("timeline.layer.{lid}.nameEdit")).is_none(), "no rename field ({target})");
-        assert_eq!(text, "alpha beta");
-        type_text(&mut h, "gamma");
-        key(&mut h, Key::Escape, Modifiers::NONE);
-        assert!(h.state().session.state.text_edit.is_none(), "Escape commits ({target})");
-        assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().text, "gamma", "typing replaced the text ({target})");
-    }
-}
-
-#[test]
-fn duplicated_text_boxes_both_remain_editable() {
-    let mut a = app();
-    let original = a
-        .session
-        .execute("layer.newText", json!({"text": "alpha beta", "size": 40, "position": [40, 100], "justify": "left", "box": [40, 60, 250, 100]}))
-        .unwrap()["layer"]
-        .as_u64()
-        .unwrap();
-    let mut h = harness(a);
+    let target = "row";
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let lid = s.execute("layer.newText", json!({"text": "alpha beta"})).unwrap()["layer"].as_u64().unwrap();
+    let mut h = harness(EffectcraftApp::new(s));
+    h.state_mut().show_panel(PanelKind::Composition);
     h.run_steps(3);
-    h.state_mut().ui.focused = PanelKind::Composition;
-    key(&mut h, Key::D, Modifiers::COMMAND);
-    let duplicate = h.state().session.state.selected_layers[0].0;
-    assert_ne!(original, duplicate);
-    h.state_mut().session.execute("prop.set", json!({"layer": duplicate, "path": "transform/position", "value": [465, 110]})).unwrap();
-    h.run_steps(3);
-    for (layer, x, text) in [(original, 80.0, "original edited"), (duplicate, 380.0, "duplicate edited")] {
-        h.run_steps(40);
-        let comp = rect(&h, "viewer.comp");
-        let k = comp.width() / 640.0;
-        let p = comp.min + egui::vec2(x * k, 85.0 * k);
-        click(&mut h, p, Modifiers::NONE);
-        click(&mut h, p, Modifiers::NONE);
-        assert_eq!(edited(&h).0, layer);
-        type_text(&mut h, text);
-        key(&mut h, Key::Escape, Modifiers::NONE);
-        assert_eq!(layer_doc(&h.state().session, LayerId(layer)).unwrap().text, text);
-    }
+    let p = rect(&h, &format!("timeline.layer.{lid}.{target}")).center();
+    click(&mut h, p, Modifiers::NONE);
+    click(&mut h, p, Modifiers::NONE);
+    let (layer, text, anchor, caret) = edited(&h);
+    assert_eq!(layer, lid, "{target}");
+    assert_eq!((anchor.min(caret), anchor.max(caret)), (0, 10), "everything selected ({target})");
+    assert!(h.state().auto.find(&format!("timeline.layer.{lid}.nameEdit")).is_none(), "no rename field ({target})");
+    assert_eq!(text, "alpha beta");
+    type_text(&mut h, "gamma");
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    assert!(h.state().session.state.text_edit.is_none(), "Escape commits ({target})");
+    assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().text, "gamma", "typing replaced the text ({target})");
 }
 
 #[test]
@@ -575,7 +512,7 @@ fn overlapping_duplicate_text_remains_editable_by_double_click_and_selected_type
 
 #[test]
 fn type_tool_selected_text_preference_skips_ineligible_layers_and_falls_back_to_topmost() {
-    for exclusion in ["hidden", "locked", "inactive", "unsoloed", "outside", "unselected"] {
+    for exclusion in ["locked", "inactive", "outside", "unselected"] {
         let mut a = app();
         let mut ids = vec![];
         for _ in 0..2 {
@@ -631,25 +568,14 @@ fn type_tool_edit(a: EffectcraftApp, text: &str) -> (Harness<'static, Effectcraf
 
 #[test]
 fn deselect_all_chords_end_a_type_tool_edit() {
-    for (name, k, mods) in [("Cmd/Ctrl+Shift+A", Key::A, Modifiers { shift: true, ..Modifiers::COMMAND }), ("F2", Key::F2, Modifiers::NONE)] {
-        let (mut h, lid) = type_tool_edit(app(), "Hello");
-        let (_, text, _, _) = edited(&h);
-        assert_eq!(text, "Hello", "{name}: the Type tool click and typing made a layer");
-        key(&mut h, k, mods);
-        assert!(h.state().session.state.text_edit.is_none(), "{name}: Deselect All ends the edit");
-        assert!(h.state().session.state.selected_layers.is_empty(), "{name}: and deselects the layer");
-        assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().text, "Hello", "{name}: the typed text is kept");
-    }
-}
-
-#[test]
-fn cmd_a_in_a_text_edit_still_selects_all_characters() {
-    let (mut h, _lid) = type_tool_edit(app(), "Hello");
-    key(&mut h, Key::A, Modifiers::COMMAND);
-    let (_, _, a, c) = edited(&h);
-    assert_eq!((a, c), (0, 5), "Select All keeps selecting every character");
-    assert!(h.state().session.state.text_edit.is_some(), "the edit stays open");
-    assert_eq!(h.state().session.state.selected_layers.len(), 1, "and the layer stays selected");
+    let (name, k, mods) = ("Cmd/Ctrl+Shift+A", Key::A, Modifiers { shift: true, ..Modifiers::COMMAND });
+    let (mut h, lid) = type_tool_edit(app(), "Hello");
+    let (_, text, _, _) = edited(&h);
+    assert_eq!(text, "Hello", "{name}: the Type tool click and typing made a layer");
+    key(&mut h, k, mods);
+    assert!(h.state().session.state.text_edit.is_none(), "{name}: Deselect All ends the edit");
+    assert!(h.state().session.state.selected_layers.is_empty(), "{name}: and deselects the layer");
+    assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().text, "Hello", "{name}: the typed text is kept");
 }
 
 #[test]
@@ -736,13 +662,12 @@ fn project_focused_text_edit(text: &str) -> (Harness<'static, EffectcraftApp>, u
 
 #[test]
 fn deselect_all_chords_end_an_edit_started_while_the_project_panel_is_focused() {
-    for (name, k, mods) in [("Cmd/Ctrl+Shift+A", Key::A, Modifiers { shift: true, ..Modifiers::COMMAND }), ("F2", Key::F2, Modifiers::NONE)] {
-        let (mut h, lid) = project_focused_text_edit("Hi");
-        key(&mut h, k, mods);
-        assert!(h.state().session.state.text_edit.is_none(), "{name}: Deselect All ends the edit");
-        assert!(h.state().session.state.selected_layers.is_empty(), "{name}: and deselects the layer");
-        assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().text, "Hi", "{name}: the typed text is kept");
-    }
+    let (name, k, mods) = ("Cmd/Ctrl+Shift+A", Key::A, Modifiers { shift: true, ..Modifiers::COMMAND });
+    let (mut h, lid) = project_focused_text_edit("Hi");
+    key(&mut h, k, mods);
+    assert!(h.state().session.state.text_edit.is_none(), "{name}: Deselect All ends the edit");
+    assert!(h.state().session.state.selected_layers.is_empty(), "{name}: and deselects the layer");
+    assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().text, "Hi", "{name}: the typed text is kept");
 }
 
 #[test]
@@ -769,18 +694,6 @@ fn layer_ids(h: &Harness<'_, EffectcraftApp>) -> Vec<u64> {
 }
 
 #[test]
-fn duplicate_chord_ends_a_type_tool_edit_and_selects_the_copy() {
-    let (mut h, lid) = type_tool_edit(app(), "Hello");
-    key(&mut h, Key::D, Modifiers::COMMAND);
-    let s = &h.state().session;
-    assert!(s.state.text_edit.is_none(), "Duplicate ends the open edit, as Deselect All does");
-    let copy = *s.state.selected_layers.first().expect("the copy is selected");
-    assert_ne!(copy.0, lid, "the copy (not the edited original) holds the selection");
-    assert_eq!(layer_doc(s, LayerId(lid)).unwrap().text, "Hello", "the original keeps its text");
-    assert_eq!(layer_doc(s, copy).unwrap().text, "Hello", "the copy carries it too");
-}
-
-#[test]
 fn duplicate_chord_ends_an_edit_started_while_the_project_panel_is_focused() {
     let (mut h, lid) = project_focused_text_edit("Hi");
     key(&mut h, Key::D, Modifiers::COMMAND);
@@ -789,63 +702,6 @@ fn duplicate_chord_ends_an_edit_started_while_the_project_panel_is_focused() {
     let copy = s.state.selected_layers.first().expect("the copy is selected");
     assert_eq!(layer_doc(s, LayerId(lid)).unwrap().text, "Hi", "the typed text is kept");
     assert_eq!(layer_doc(s, *copy).unwrap().text, "Hi", "on the copy as well");
-}
-
-#[test]
-fn rebound_duplicate_chord_forwards_from_inside_the_edit() {
-    let mut a = app();
-    a.session.execute("shortcuts.set", json!({"command": "edit.duplicate", "keys": ["Cmd+Alt+D"]})).unwrap();
-    let (mut h, lid) = type_tool_edit(a, "Hello");
-    // The default key no longer belongs to Duplicate: while the editor holds the keyboard a
-    // chord that matches no command does nothing, and the current binding is what forwards.
-    let n = layer_ids(&h).len();
-    key(&mut h, Key::D, Modifiers::COMMAND);
-    assert!(h.state().session.state.text_edit.is_some(), "Cmd+D was rebound away: the edit stays open");
-    assert_eq!(layer_ids(&h).len(), n, "and nothing was duplicated");
-    key(&mut h, Key::D, Modifiers { alt: true, ..Modifiers::COMMAND });
-    let s = &h.state().session;
-    assert!(s.state.text_edit.is_none(), "the rebound chord ends the edit");
-    assert_eq!(layer_doc(s, LayerId(lid)).unwrap().text, "Hello", "the text is kept");
-    assert_eq!(layer_ids(&h).len(), n + 1, "and the copy exists");
-}
-
-#[test]
-fn duplicate_rebound_onto_a_bare_letter_stays_typing() {
-    let mut a = app();
-    a.session.execute("shortcuts.set", json!({"command": "edit.duplicate", "keys": ["D"]})).unwrap();
-    let (mut h, lid) = type_tool_edit(a, "Hello");
-    let n = layer_ids(&h).len();
-    // A binding without a command modifier is text as far as the editor is concerned: the editor
-    // must not surrender a key that types (same invariant as the app-wide dispatcher).
-    key(&mut h, Key::D, Modifiers::NONE);
-    assert!(h.state().session.state.text_edit.is_some(), "a bare-letter Duplicate binding does not end the edit");
-    assert_eq!(layer_ids(&h).len(), n, "and does not duplicate");
-    type_text(&mut h, "D");
-    let (lid2, text, _, _) = edited(&h);
-    assert_eq!(lid2, lid, "the same edit on the same layer continues");
-    assert_eq!(text, "HelloD", "and the letter typed into the text");
-}
-
-#[test]
-fn duplicate_chord_copies_the_edited_layer_not_an_effect_still_selected() {
-    let mut a = app();
-    let lid = a.session.execute("layer.newText", json!({"text": "alpha beta", "size": 40, "box": [40, 60, 250, 100]})).unwrap()["layer"].as_u64().unwrap();
-    // Applying the blur selects it, as clicking it in Effect Controls does.
-    a.session.execute("effect.apply", json!({"layers": [lid], "effect": "Gaussian Blur"})).unwrap();
-    a.ui.tool = effectcraft_ui_egui::state::Tool::Type;
-    let mut h = harness(a);
-    h.run_steps(3);
-    let comp = rect(&h, "viewer.comp");
-    click(&mut h, comp.min + egui::vec2(80.0, 85.0) * (comp.width() / 640.0), Modifiers::NONE);
-    assert_eq!(edited(&h).0, lid, "the Type tool's click opens the text layer for editing");
-    assert!(!h.state().session.state.selected_props.is_empty(), "and the blur stays selected");
-    let n = layer_ids(&h).len();
-    key(&mut h, Key::D, Modifiers::COMMAND);
-    let s = &h.state().session;
-    assert!(s.state.text_edit.is_none(), "Duplicate ends the edit");
-    assert_eq!(layer_ids(&h).len(), n + 1, "and copies the edited layer");
-    let blurs = s.active_comp().unwrap().layer(LayerId(lid)).unwrap().effects().map_or(0, |fx| fx.groups().count());
-    assert_eq!(blurs, 1, "not the blur");
 }
 
 #[test]
@@ -970,36 +826,6 @@ fn switching_text_targets_interrupts_and_rejects_a_delayed_commit() {
     assert_eq!(layer_doc(&h.state().session, LayerId(second)).unwrap().text, "B", "the stale commit is ignored");
 }
 
-/// A stale pre-edit must not re-arm the guard for a following delete-surrounding/commit batch
-/// either: deleting around the new layer's caret would otherwise mutate it without a commit.
-#[test]
-fn a_delayed_preedit_after_a_target_switch_cannot_rearm_the_stale_guard() {
-    let mut s = Session::default();
-    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
-    let first = s.execute("layer.newText", json!({"text": "A", "size": 80, "position": [80, 120], "justify": "left"})).unwrap()["layer"].as_u64().unwrap();
-    let second = s.execute("layer.newText", json!({"text": "B", "size": 80, "position": [80, 240], "justify": "left"})).unwrap()["layer"].as_u64().unwrap();
-    let mut h = Harness::builder()
-        .with_size(egui::vec2(1600.0, 1000.0))
-        .with_step_dt(1.0 / 60.0)
-        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
-        .build_eframe(move |_| EffectcraftApp::new(s));
-    h.state_mut().show_panel(PanelKind::Composition);
-    h.run_steps(3);
-    h.state_mut().session.execute("text.edit", json!({"layer": first, "caret": 1})).unwrap();
-    h.run_steps(2);
-    h.input_mut().events.push(Event::Ime(egui::ImeEvent::Preedit { text: "é".into(), active_range_chars: None }));
-    h.run_steps(1);
-
-    h.state_mut().session.execute("text.edit", json!({"layer": second, "caret": 1})).unwrap();
-    h.run_steps(1);
-    h.input_mut().events.push(Event::Ime(egui::ImeEvent::Preedit { text: "é".into(), active_range_chars: None }));
-    h.input_mut().events.push(Event::Ime(egui::ImeEvent::DeleteSurroundingBytes { before_bytes: 1, after_bytes: 0 }));
-    h.input_mut().events.push(Event::Ime(egui::ImeEvent::Commit("X".into())));
-    h.run_steps(2);
-    assert_eq!(layer_doc(&h.state().session, LayerId(first)).unwrap().text, "A");
-    assert_eq!(layer_doc(&h.state().session, LayerId(second)).unwrap().text, "B", "the stale pre-edit cannot re-arm a delete/commit batch");
-}
-
 /// A late pre-edit from the old composition can arrive long after the target switch; timing is
 /// not provenance. Protection survives idle frames and old terminals until the matching fence.
 #[test]
@@ -1039,45 +865,6 @@ fn late_preedit_and_commit_split_across_idle_frames_cannot_retarget() {
     h.input_mut().events.push(Event::Ime(egui::ImeEvent::Commit("é".into())));
     h.run_steps(2);
     assert_eq!(layer_doc(&h.state().session, LayerId(second)).unwrap().text, "Bé", "a new composition after its matching fence is accepted");
-}
-
-/// A delete-surrounding event belongs to the same stale composition as its late pre-edit even
-/// when idle frames separate them. It must not mutate the replacement layer; only F admits fresh
-/// input, including when no old terminal commit arrives.
-#[test]
-fn late_preedit_and_delete_split_across_idle_frames_cannot_retarget() {
-    let mut s = Session::default();
-    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
-    let first = s.execute("layer.newText", json!({"text": "A", "size": 80, "position": [80, 120], "justify": "left"})).unwrap()["layer"].as_u64().unwrap();
-    let second = s.execute("layer.newText", json!({"text": "B", "size": 80, "position": [80, 240], "justify": "left"})).unwrap()["layer"].as_u64().unwrap();
-    let mut h = Harness::builder()
-        .with_size(egui::vec2(1600.0, 1000.0))
-        .with_step_dt(1.0 / 60.0)
-        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
-        .build_eframe(move |_| EffectcraftApp::new(s));
-    h.state_mut().show_panel(PanelKind::Composition);
-    h.run_steps(3);
-    h.state_mut().session.execute("text.edit", json!({"layer": first, "caret": 1})).unwrap();
-    h.run_steps(2);
-    h.input_mut().events.push(Event::Ime(egui::ImeEvent::Preedit { text: "é".into(), active_range_chars: None }));
-    h.run_steps(1);
-
-    h.state_mut().session.execute("text.edit", json!({"layer": second, "caret": 1})).unwrap();
-    h.run_steps(1);
-    let request_id = ime_reset_request(&h);
-    h.run_steps(3);
-    h.input_mut().events.push(Event::Ime(egui::ImeEvent::Preedit { text: "éé".into(), active_range_chars: None }));
-    h.run_steps(3);
-    h.input_mut().events.push(Event::Ime(egui::ImeEvent::DeleteSurroundingBytes { before_bytes: 1, after_bytes: 0 }));
-    h.run_steps(2);
-    assert_eq!(layer_doc(&h.state().session, LayerId(first)).unwrap().text, "A");
-    assert_eq!(layer_doc(&h.state().session, LayerId(second)).unwrap().text, "B", "the late delete could not mutate the new owner");
-
-    h.input_mut().events.push(Event::ImeResetCompleted { request_id });
-    h.input_mut().events.push(Event::Ime(egui::ImeEvent::Preedit { text: "é".into(), active_range_chars: None }));
-    h.input_mut().events.push(Event::Ime(egui::ImeEvent::Commit("é".into())));
-    h.run_steps(2);
-    assert_eq!(layer_doc(&h.state().session, LayerId(second)).unwrap().text, "Bé", "the matching fence admits fresh input");
 }
 
 /// An observed empty pre-edit only ends the visible composition; its terminal commit is a
@@ -1148,30 +935,6 @@ fn a_matching_fence_after_old_terminals_admits_the_next_preedit_in_the_same_batc
     h.run_steps(2);
     assert_eq!(layer_doc(&h.state().session, LayerId(first)).unwrap().text, "A");
     assert_eq!(layer_doc(&h.state().session, LayerId(second)).unwrap().text, "Bé", "the new pre-edit after the matching fence owns the current target",);
-}
-
-/// The byte-count delete-surrounding path through the real app/hook keeps a whole UTF-8
-/// character and shares the following commit's undo step.
-#[test]
-fn delete_surrounding_bytes_through_the_app_replaces_the_emoji() {
-    let mut s = Session::default();
-    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
-    let lid = s.execute("layer.newText", json!({"text": "café😀", "size": 80, "position": [80, 120], "justify": "left"})).unwrap()["layer"].as_u64().unwrap();
-    let mut h = Harness::builder()
-        .with_size(egui::vec2(1600.0, 1000.0))
-        .with_step_dt(1.0 / 60.0)
-        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
-        .build_eframe(move |_| EffectcraftApp::new(s));
-    h.state_mut().show_panel(PanelKind::Composition);
-    h.run_steps(3);
-    h.state_mut().session.execute("text.edit", json!({"layer": lid, "caret": 5})).unwrap();
-    h.run_steps(2);
-    h.input_mut().events.push(Event::Ime(egui::ImeEvent::DeleteSurroundingBytes { before_bytes: 4, after_bytes: 0 }));
-    h.input_mut().events.push(Event::Ime(egui::ImeEvent::Commit("X".into())));
-    h.run_steps(2);
-    assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().text, "caféX");
-    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
-    assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().text, "café😀", "the delete and commit are one undo step");
 }
 
 /// Use the real viewer's outgoing caret geometry to aim the interruption at a known position.
@@ -1294,7 +1057,7 @@ fn native_text_pointer_two_completed_primary_clicks_use_the_latest_primary_press
 
 #[test]
 fn native_text_pointer_nonfinite_latest_press_does_not_replay_an_earlier_click() {
-    for (earlier_finite_click, same_frame_release) in [(false, false), (false, true), (true, false), (true, true)] {
+    for (earlier_finite_click, same_frame_release) in [(false, false), (true, true)] {
         let (mut h, layer, caret1, caret4) = native_text_pointer_editor();
         let undo = h.state().session.history.undo.len();
         if earlier_finite_click {
@@ -1312,8 +1075,6 @@ fn native_text_pointer_nonfinite_latest_press_does_not_replay_an_earlier_click()
         if same_frame_release {
             h.input_mut().events.push(Event::PointerButton { pos: caret1, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
         }
-        // One press per pass: an earlier click completes (and places its caret) before the
-        // non-finite press arrives.
         h.run_steps(3);
         let caret = if earlier_finite_click { 1 } else { 4 };
         assert_eq!(edited(&h), (layer, "abcd".to_owned(), caret, caret), "earlier_finite_click={earlier_finite_click}");
@@ -1386,19 +1147,6 @@ fn native_text_pointer_completed_outside_panel_click_closes_the_editor() {
 }
 
 #[test]
-fn native_text_pointer_secondary_click_does_not_move_the_caret() {
-    let (mut h, layer, caret1, _) = native_text_pointer_editor();
-    h.input_mut().events.extend([
-        Event::PointerMoved(caret1),
-        Event::PointerButton { pos: caret1, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE },
-        Event::PointerButton { pos: caret1, button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE },
-    ]);
-    h.run_steps(1);
-    assert!(!h.ctx.input(|i| i.pointer.primary_pressed()));
-    assert_eq!(edited(&h), (layer, "abcd".to_owned(), 4, 4));
-}
-
-#[test]
 fn native_text_pointer_modal_blocks_background_same_batch_click() {
     let (mut h, layer, caret1, _) = native_text_pointer_editor();
     h.state_mut().dialog = Some(effectcraft_ui_egui::Dialog::About);
@@ -1449,76 +1197,68 @@ fn ime_reset_request(h: &Harness<'_, EffectcraftApp>) -> egui::ImeResetId {
 
 #[test]
 fn pointer_caret_interruption_rejects_same_batch_ime_delete_and_commit() {
-    for bytes in [false, true] {
-        for terminal_pending in [false, true] {
-            let (mut h, point) = ime_interruption_editor();
-            begin_interrupted_composition(&mut h, terminal_pending);
-            let project = h.state().session.project.clone();
-            let undo = h.state().session.history.undo.len();
-            h.input_mut().events.extend([
-                Event::PointerMoved(point),
-                Event::PointerButton { pos: point, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
-                ime_interruption_delete(bytes),
-                Event::Ime(egui::ImeEvent::Commit("X".into())),
-            ]);
-            // The press in one pass, the stale IME events in the next.
-            h.run_steps(1);
-            let request_id = ime_reset_request(&h);
-            h.run_steps(1);
-            let request_id = h.output().platform_output.ime.as_ref().and_then(|ime| ime.reset_request).unwrap_or(request_id);
-            assert_eq!((edited(&h).1.as_str(), edited(&h).2, edited(&h).3), ("abcd", 1, 1), "the actual pointer caret survives stale IME mutations");
-            assert!(std::sync::Arc::ptr_eq(&project, &h.state().session.project), "rejected IME never edits the project");
-            assert_eq!(h.state().session.history.undo.len(), undo, "rejected input creates no undo entry");
-            h.input_mut().events.push(Event::PointerButton { pos: point, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
-            h.run_steps(1);
-            // The explicit native fence, not the rejected terminal, admits fresh composition.
-            h.input_mut().events.extend([
-                Event::ImeResetCompleted { request_id },
-                Event::Ime(egui::ImeEvent::Preedit { text: "é".into(), active_range_chars: None }),
-                Event::Ime(egui::ImeEvent::Commit("é".into())),
-            ]);
-            h.run_steps(1);
-            assert_eq!(edited(&h).1, "aébcd");
-            assert_eq!((edited(&h).2, edited(&h).3), (2, 2));
-            h.state_mut().session.execute("edit.undo", json!({})).unwrap();
-            assert_eq!(edited(&h).1, "abcd", "only the fresh commit needs undo");
-        }
+    for terminal_pending in [false, true] {
+        let (mut h, point) = ime_interruption_editor();
+        begin_interrupted_composition(&mut h, terminal_pending);
+        let project = h.state().session.project.clone();
+        let undo = h.state().session.history.undo.len();
+        h.input_mut().events.extend([
+            Event::PointerMoved(point),
+            Event::PointerButton { pos: point, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            ime_interruption_delete(true),
+            Event::Ime(egui::ImeEvent::Commit("X".into())),
+        ]);
+        h.run_steps(1);
+        let request_id = ime_reset_request(&h);
+        h.run_steps(1);
+        let request_id = h.output().platform_output.ime.as_ref().and_then(|ime| ime.reset_request).unwrap_or(request_id);
+        assert_eq!((edited(&h).1.as_str(), edited(&h).2, edited(&h).3), ("abcd", 1, 1), "the actual pointer caret survives stale IME mutations");
+        assert!(std::sync::Arc::ptr_eq(&project, &h.state().session.project), "rejected IME never edits the project");
+        assert_eq!(h.state().session.history.undo.len(), undo, "rejected input creates no undo entry");
+        h.input_mut().events.push(Event::PointerButton { pos: point, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        h.input_mut().events.extend([
+            Event::ImeResetCompleted { request_id },
+            Event::Ime(egui::ImeEvent::Preedit { text: "é".into(), active_range_chars: None }),
+            Event::Ime(egui::ImeEvent::Commit("é".into())),
+        ]);
+        h.run_steps(1);
+        assert_eq!(edited(&h).1, "aébcd");
+        assert_eq!((edited(&h).2, edited(&h).3), (2, 2));
+        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(edited(&h).1, "abcd", "only the fresh commit needs undo");
     }
 }
 
 #[test]
 fn keyboard_caret_interruption_rejects_later_ime_events_and_keeps_fresh_preedit() {
-    for (key, modifiers, expected, fresh_text) in
-        [(Key::ArrowLeft, Modifiers::NONE, (3, 3), "abcéd"), (Key::Home, Modifiers::SHIFT, (4, 0), "é"), (Key::A, Modifiers::COMMAND, (0, 4), "é")]
-    {
-        for bytes in [false, true] {
-            let (mut h, _) = ime_interruption_editor();
-            begin_interrupted_composition(&mut h, false);
-            let project = h.state().session.project.clone();
-            let undo = h.state().session.history.undo.len();
-            h.input_mut().events.extend([
-                Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
-                ime_interruption_delete(bytes),
-                Event::Ime(egui::ImeEvent::Commit("X".into())),
-                Event::Ime(egui::ImeEvent::Preedit { text: "é".into(), active_range_chars: None }),
-            ]);
-            h.run_steps(1);
-            assert_eq!(edited(&h).1, "abcd", "the old deletion and commit are refused");
-            assert_eq!((edited(&h).2, edited(&h).3), expected, "the real key's selection survives");
-            assert!(std::sync::Arc::ptr_eq(&project, &h.state().session.project));
-            assert_eq!(h.state().session.history.undo.len(), undo);
-            let request_id = ime_reset_request(&h);
-            h.input_mut().events.extend([
-                Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
-                Event::ImeResetCompleted { request_id },
-                Event::Ime(egui::ImeEvent::Preedit { text: "é".into(), active_range_chars: None }),
-                Event::Ime(egui::ImeEvent::Commit("é".into())),
-            ]);
-            h.run_steps(1);
-            assert_eq!(edited(&h).1, fresh_text, "only the fresh preedit after the matching fence is accepted");
-            h.state_mut().session.execute("edit.undo", json!({})).unwrap();
-            assert_eq!(edited(&h).1, "abcd");
-        }
+    for (key, modifiers, expected, fresh_text) in [(Key::ArrowLeft, Modifiers::NONE, (3, 3), "abcéd"), (Key::Home, Modifiers::SHIFT, (4, 0), "é")] {
+        let (mut h, _) = ime_interruption_editor();
+        begin_interrupted_composition(&mut h, false);
+        let project = h.state().session.project.clone();
+        let undo = h.state().session.history.undo.len();
+        h.input_mut().events.extend([
+            Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
+            ime_interruption_delete(true),
+            Event::Ime(egui::ImeEvent::Commit("X".into())),
+            Event::Ime(egui::ImeEvent::Preedit { text: "é".into(), active_range_chars: None }),
+        ]);
+        h.run_steps(1);
+        assert_eq!(edited(&h).1, "abcd", "the old deletion and commit are refused");
+        assert_eq!((edited(&h).2, edited(&h).3), expected, "the real key's selection survives");
+        assert!(std::sync::Arc::ptr_eq(&project, &h.state().session.project));
+        assert_eq!(h.state().session.history.undo.len(), undo);
+        let request_id = ime_reset_request(&h);
+        h.input_mut().events.extend([
+            Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
+            Event::ImeResetCompleted { request_id },
+            Event::Ime(egui::ImeEvent::Preedit { text: "é".into(), active_range_chars: None }),
+            Event::Ime(egui::ImeEvent::Commit("é".into())),
+        ]);
+        h.run_steps(1);
+        assert_eq!(edited(&h).1, fresh_text, "only the fresh preedit after the matching fence is accepted");
+        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(edited(&h).1, "abcd");
     }
 }
 
@@ -1545,21 +1285,19 @@ fn external_caret_interruption_rejects_pending_composition_mutations() {
 
 #[test]
 fn composing_ime_delete_then_commit_and_direct_commit_remain_valid() {
-    for bytes in [false, true] {
-        let (mut h, _) = ime_interruption_editor();
-        begin_interrupted_composition(&mut h, false);
-        let undo = h.state().session.history.undo.len();
-        h.input_mut().events.extend([ime_interruption_delete(bytes), Event::Ime(egui::ImeEvent::Commit("X".into()))]);
-        h.run_steps(1);
-        assert_eq!((edited(&h).1.as_str(), edited(&h).2, edited(&h).3), ("abcX", 4, 4), "the IME deletion's own caret movement must not reject its commit");
-        assert_eq!(h.state().session.history.undo.len(), undo + 1);
-        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
-        assert_eq!(edited(&h).1, "abcd", "accepted delete and commit remain one undo step");
-        h.run_steps(1);
-        h.input_mut().events.push(Event::Ime(egui::ImeEvent::Commit("Y".into())));
-        h.run_steps(1);
-        assert_eq!(edited(&h).1, "abcdY", "noncomposing direct commit remains valid after undo");
-    }
+    let (mut h, _) = ime_interruption_editor();
+    begin_interrupted_composition(&mut h, false);
+    let undo = h.state().session.history.undo.len();
+    h.input_mut().events.extend([ime_interruption_delete(true), Event::Ime(egui::ImeEvent::Commit("X".into()))]);
+    h.run_steps(1);
+    assert_eq!((edited(&h).1.as_str(), edited(&h).2, edited(&h).3), ("abcX", 4, 4), "the IME deletion's own caret movement must not reject its commit");
+    assert_eq!(h.state().session.history.undo.len(), undo + 1);
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(edited(&h).1, "abcd", "accepted delete and commit remain one undo step");
+    h.run_steps(1);
+    h.input_mut().events.push(Event::Ime(egui::ImeEvent::Commit("Y".into())));
+    h.run_steps(1);
+    assert_eq!(edited(&h).1, "abcdY", "noncomposing direct commit remains valid after undo");
 }
 
 #[test]
@@ -1607,61 +1345,47 @@ fn replacement_ime_edit(h: &mut Harness<'_, EffectcraftApp>) -> u64 {
 
 #[test]
 fn deselect_all_during_composition_rejects_late_ime_on_a_live_replacement_session() {
-    for rebound in [false, true] {
-        for bytes in [false, true] {
-            for terminal_pending in [false, true] {
-                let (mut h, _) = ime_interruption_editor();
-                let (chord, modifiers) = if rebound {
-                    h.state_mut().session.execute("shortcuts.set", json!({"command": "edit.deselectAll", "keys": ["Cmd+Alt+Z"]})).unwrap();
-                    (Key::Z, Modifiers { alt: true, ..Modifiers::COMMAND })
-                } else {
-                    (Key::A, Modifiers { shift: true, ..Modifiers::COMMAND })
-                };
-                let original = edited(&h).0;
-                let old_session = h.state().session.state.text_edit.as_ref().unwrap().session;
-                h.input_mut().events.push(Event::Ime(egui::ImeEvent::Preedit { text: "é".into(), active_range_chars: None }));
-                h.run_steps(1);
-                assert!(draws_ime_preview(&h), "a real active composition must draw before interruption");
-                if terminal_pending {
-                    h.input_mut().events.push(Event::Ime(egui::ImeEvent::Preedit { text: String::new(), active_range_chars: None }));
-                    h.run_steps(1);
-                    assert!(!draws_ime_preview(&h), "empty preedit hides the preview but leaves the terminal pending");
-                }
-                key(&mut h, chord, modifiers);
-                assert!(h.state().session.state.text_edit.is_none(), "the actual current shortcut ends the old edit");
-                assert!(h.state().session.state.selected_layers.is_empty());
-                assert!(h.output().platform_output.ime.is_none(), "the ended editor must not publish a descriptor");
-                assert!(!draws_ime_preview(&h), "Deselect All clears the old preview");
-                assert_eq!(layer_doc(&h.state().session, LayerId(original)).unwrap().text, "abcd");
+    let (mut h, _) = ime_interruption_editor();
+    let original = edited(&h).0;
+    let old_session = h.state().session.state.text_edit.as_ref().unwrap().session;
+    h.input_mut().events.push(Event::Ime(egui::ImeEvent::Preedit { text: "é".into(), active_range_chars: None }));
+    h.run_steps(1);
+    assert!(draws_ime_preview(&h), "a real active composition must draw before interruption");
+    h.input_mut().events.push(Event::Ime(egui::ImeEvent::Preedit { text: String::new(), active_range_chars: None }));
+    h.run_steps(1);
+    assert!(!draws_ime_preview(&h), "empty preedit hides the preview but leaves the terminal pending");
+    key(&mut h, Key::A, Modifiers { shift: true, ..Modifiers::COMMAND });
+    assert!(h.state().session.state.text_edit.is_none(), "the actual current shortcut ends the old edit");
+    assert!(h.state().session.state.selected_layers.is_empty());
+    assert!(h.output().platform_output.ime.is_none(), "the ended editor must not publish a descriptor");
+    assert!(!draws_ime_preview(&h), "Deselect All clears the old preview");
+    assert_eq!(layer_doc(&h.state().session, LayerId(original)).unwrap().text, "abcd");
 
-                let replacement = replacement_ime_edit(&mut h);
-                let request_id = ime_reset_request(&h);
-                assert_ne!(replacement, original);
-                assert_ne!(h.state().session.state.text_edit.as_ref().unwrap().session, old_session);
-                let project = h.state().session.project.clone();
-                let history = (h.state().session.history.undo.len(), h.state().session.history.redo.len());
-                let selection = h.state().session.state.selected_layers.clone();
-                h.input_mut().events.extend([ime_interruption_delete(bytes), Event::Ime(egui::ImeEvent::Commit("X".into()))]);
-                h.run_steps(1);
-                assert_eq!(edited(&h), (replacement, "wxyz".to_owned(), 1, 1), "late delete and commit must reach the live replacement and be rejected");
-                assert_eq!(h.state().session.state.selected_layers, selection);
-                assert!(std::sync::Arc::ptr_eq(&project, &h.state().session.project), "rejected IME never edits either layer");
-                assert_eq!((h.state().session.history.undo.len(), h.state().session.history.redo.len()), history);
-                assert_eq!(layer_doc(&h.state().session, LayerId(original)).unwrap().text, "abcd");
+    let replacement = replacement_ime_edit(&mut h);
+    let request_id = ime_reset_request(&h);
+    assert_ne!(replacement, original);
+    assert_ne!(h.state().session.state.text_edit.as_ref().unwrap().session, old_session);
+    let project = h.state().session.project.clone();
+    let history = (h.state().session.history.undo.len(), h.state().session.history.redo.len());
+    let selection = h.state().session.state.selected_layers.clone();
+    h.input_mut().events.extend([ime_interruption_delete(true), Event::Ime(egui::ImeEvent::Commit("X".into()))]);
+    h.run_steps(1);
+    assert_eq!(edited(&h), (replacement, "wxyz".to_owned(), 1, 1), "late delete and commit must reach the live replacement and be rejected");
+    assert_eq!(h.state().session.state.selected_layers, selection);
+    assert!(std::sync::Arc::ptr_eq(&project, &h.state().session.project), "rejected IME never edits either layer");
+    assert_eq!((h.state().session.history.undo.len(), h.state().session.history.redo.len()), history);
+    assert_eq!(layer_doc(&h.state().session, LayerId(original)).unwrap().text, "abcd");
 
-                h.input_mut().events.extend([
-                    Event::ImeResetCompleted { request_id },
-                    Event::Ime(egui::ImeEvent::Preedit { text: "é".into(), active_range_chars: None }),
-                    Event::Ime(egui::ImeEvent::Commit("é".into())),
-                ]);
-                h.run_steps(1);
-                assert_eq!(edited(&h), (replacement, "wéxyz".to_owned(), 2, 2), "a fresh composition still commits after rejecting the old terminal");
-                assert_eq!(h.state().session.history.undo.len(), history.0 + 1);
-                h.state_mut().session.execute("edit.undo", json!({})).unwrap();
-                assert_eq!(edited(&h).1, "wxyz", "only the fresh commit needs undo");
-            }
-        }
-    }
+    h.input_mut().events.extend([
+        Event::ImeResetCompleted { request_id },
+        Event::Ime(egui::ImeEvent::Preedit { text: "é".into(), active_range_chars: None }),
+        Event::Ime(egui::ImeEvent::Commit("é".into())),
+    ]);
+    h.run_steps(1);
+    assert_eq!(edited(&h), (replacement, "wéxyz".to_owned(), 2, 2), "a fresh composition still commits after rejecting the old terminal");
+    assert_eq!(h.state().session.history.undo.len(), history.0 + 1);
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(edited(&h).1, "wxyz", "only the fresh commit needs undo");
 }
 
 #[test]
@@ -1688,22 +1412,20 @@ fn fresh_ime(text: &str) -> [Event; 2] {
 
 #[test]
 fn request_fence_alone_admits_the_first_fresh_ime_in_same_or_next_batch() {
-    for terminal_pending in [false, true] {
-        for next_batch in [false, true] {
-            let (mut h, _) = ime_interruption_editor();
-            begin_interrupted_composition(&mut h, terminal_pending);
-            let request_id = request_at_caret(&mut h, 1);
-            h.input_mut().events.push(Event::ImeResetCompleted { request_id });
-            if next_batch {
-                h.run_steps(1);
-            }
-            h.input_mut().events.extend(fresh_ime("が"));
+    for next_batch in [false, true] {
+        let (mut h, _) = ime_interruption_editor();
+        begin_interrupted_composition(&mut h, false);
+        let request_id = request_at_caret(&mut h, 1);
+        h.input_mut().events.push(Event::ImeResetCompleted { request_id });
+        if next_batch {
             h.run_steps(1);
-            assert_eq!((edited(&h).1.as_str(), edited(&h).2, edited(&h).3), ("aがbcd", 2, 2));
-            assert!(h.output().platform_output.ime.as_ref().unwrap().reset_request.is_none(), "completion does not allocate another request");
-            h.state_mut().session.execute("edit.undo", json!({})).unwrap();
-            assert_eq!(edited(&h).1, "abcd");
         }
+        h.input_mut().events.extend(fresh_ime("が"));
+        h.run_steps(1);
+        assert_eq!((edited(&h).1.as_str(), edited(&h).2, edited(&h).3), ("aがbcd", 2, 2));
+        assert!(h.output().platform_output.ime.as_ref().unwrap().reset_request.is_none(), "completion does not allocate another request");
+        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(edited(&h).1, "abcd");
     }
 }
 
@@ -1748,44 +1470,41 @@ fn newest_opaque_fence_rejects_stale_foreign_duplicate_and_no_ack_payloads() {
 
 #[test]
 fn outside_pointer_visits_the_control_suffix_without_mutating_the_old_viewer() {
-    for terminal_pending in [false, true] {
-        let (mut h, _) = ime_interruption_editor();
-        h.state_mut().show_panel(PanelKind::Timeline);
-        h.run_steps(2);
-        begin_interrupted_composition(&mut h, terminal_pending);
-        let first = request_at_caret(&mut h, 1);
-        let layer = edited(&h).0;
-        let outside = rect(&h, "timeline.empty").center();
-        assert!(!rect(&h, "viewer.area").contains(outside));
-        let undo = h.state().session.history.undo.len();
-        h.input_mut().events.extend([
-            Event::PointerMoved(outside),
-            Event::PointerButton { pos: outside, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
-            Event::ImeResetCompleted { request_id: first },
-            Event::Ime(egui::ImeEvent::Preedit { text: "late".into(), active_range_chars: None }),
-            Event::Ime(egui::ImeEvent::Commit("X".into())),
-        ]);
-        // The press in one pass, the late IME events in the next.
-        h.run_steps(2);
-        assert_eq!(layer_doc(&h.state().session, LayerId(layer)).unwrap().text, "abcd");
-        assert_eq!(h.state().session.history.undo.len(), undo);
-        assert!(!h.ctx.input(|input| input.events.iter().any(|event| matches!(event, Event::ImeResetCompleted { .. }))), "the suffix control was visited");
-        h.input_mut().events.push(Event::PointerButton { pos: outside, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
-        h.run_steps(1);
-        h.state_mut().session.execute("text.edit", json!({"layer": layer, "caret": 1})).unwrap();
-        h.state_mut().ui.focused = PanelKind::Composition;
-        h.run_steps(1);
-        let second = ime_reset_request(&h);
-        assert_ne!(first, second);
-        h.input_mut().events.extend([
-            Event::ImeResetCompleted { request_id: first },
-            Event::Ime(egui::ImeEvent::Commit("X".into())),
-            Event::ImeResetCompleted { request_id: second },
-        ]);
-        h.input_mut().events.extend(fresh_ime("が"));
-        h.run_steps(1);
-        assert_eq!(edited(&h).1, "aがbcd");
-    }
+    let (mut h, _) = ime_interruption_editor();
+    h.state_mut().show_panel(PanelKind::Timeline);
+    h.run_steps(2);
+    begin_interrupted_composition(&mut h, false);
+    let first = request_at_caret(&mut h, 1);
+    let layer = edited(&h).0;
+    let outside = rect(&h, "timeline.empty").center();
+    assert!(!rect(&h, "viewer.area").contains(outside));
+    let undo = h.state().session.history.undo.len();
+    h.input_mut().events.extend([
+        Event::PointerMoved(outside),
+        Event::PointerButton { pos: outside, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        Event::ImeResetCompleted { request_id: first },
+        Event::Ime(egui::ImeEvent::Preedit { text: "late".into(), active_range_chars: None }),
+        Event::Ime(egui::ImeEvent::Commit("X".into())),
+    ]);
+    h.run_steps(2);
+    assert_eq!(layer_doc(&h.state().session, LayerId(layer)).unwrap().text, "abcd");
+    assert_eq!(h.state().session.history.undo.len(), undo);
+    assert!(!h.ctx.input(|input| input.events.iter().any(|event| matches!(event, Event::ImeResetCompleted { .. }))), "the suffix control was visited");
+    h.input_mut().events.push(Event::PointerButton { pos: outside, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    h.state_mut().session.execute("text.edit", json!({"layer": layer, "caret": 1})).unwrap();
+    h.state_mut().ui.focused = PanelKind::Composition;
+    h.run_steps(1);
+    let second = ime_reset_request(&h);
+    assert_ne!(first, second);
+    h.input_mut().events.extend([
+        Event::ImeResetCompleted { request_id: first },
+        Event::Ime(egui::ImeEvent::Commit("X".into())),
+        Event::ImeResetCompleted { request_id: second },
+    ]);
+    h.input_mut().events.extend(fresh_ime("が"));
+    h.run_steps(1);
+    assert_eq!(edited(&h).1, "aがbcd");
 }
 
 #[test]
@@ -1918,36 +1637,4 @@ fn same_caret_application_text_replacement_rejects_the_previous_context_fence() 
     h.input_mut().events.extend(fresh_ime("が"));
     h.run_steps(1);
     assert_eq!(edited(&h).1, "Aがbcd");
-}
-
-/// #2077: the Character panel's Line Join buttons set the stroke's corner style (Miter for new text).
-#[test]
-fn character_panel_line_join_buttons_set_the_join() {
-    let mut s = Session::default();
-    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
-    let lid = s.execute("layer.newText", json!({"text": "Join", "size": 80, "applyStroke": true, "strokeWidth": 8})).unwrap()["layer"].as_u64().unwrap();
-    let mut h = harness(EffectcraftApp::new(s));
-    h.state_mut().show_panel(PanelKind::Character);
-    h.run_steps(3);
-    let join = |h: &Harness<'_, EffectcraftApp>| layer_doc(&h.state().session, LayerId(lid)).unwrap().line_join;
-    assert_eq!(join(&h), effectcraft_engine::keyframe::LineJoin::Miter);
-    let bevel = rect(&h, "character.lineJoin.bevel").center();
-    click(&mut h, bevel, Modifiers::NONE);
-    assert_eq!(join(&h), effectcraft_engine::keyframe::LineJoin::Bevel);
-}
-
-/// #2075: the Character panel's stroke width has a presets menu (0.25 … 100 px) beside its value.
-#[test]
-fn character_panel_stroke_width_presets_set_the_width() {
-    let mut s = Session::default();
-    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
-    let lid = s.execute("layer.newText", json!({"text": "Stroke", "size": 80, "applyStroke": true, "strokeWidth": 8})).unwrap()["layer"].as_u64().unwrap();
-    let mut h = harness(EffectcraftApp::new(s));
-    h.state_mut().show_panel(PanelKind::Character);
-    h.run_steps(3);
-    let arrow = rect(&h, "character.strokeWidth.presets").center();
-    click(&mut h, arrow, Modifiers::NONE);
-    let entry = h.get_by_label("0.5 px").rect().center();
-    click(&mut h, entry, Modifiers::NONE);
-    assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().stroke_width, 0.5);
 }

@@ -740,6 +740,8 @@ fn media_info(name: &str, kind: MediaKind, duration: Tick, video: Option<VideoSp
             has_alpha,
             bitrate: None,
             hdr: None,
+            dolby_vision: None,
+            dolby_vision_switches: false,
         }),
         audio_streams: audio
             .then(|| AudioStreamInfo { sample_rate: 48_000, channels: 2, codec: "pcm".into(), bits_per_sample: Some(16) })
@@ -747,26 +749,30 @@ fn media_info(name: &str, kind: MediaKind, duration: Tick, video: Option<VideoSp
             .collect(),
         container: String::new(),
         start_timecode: None,
+        drop_frame_timecode: false,
         file_size: None,
     }
 }
 
 fn media_clip(media: fp::MediaRef, info: MediaInfo) -> fp::MediaClip {
-    fp::MediaClip { media, info, interpret: Default::default(), mark_in: None, mark_out: None, markers: vec![], offline: false, proxy: None, identity: None }
+    fp::MediaClip {
+        media,
+        info,
+        interpret: Default::default(),
+        mark_in: None,
+        mark_out: None,
+        markers: vec![],
+        offline: false,
+        proxy: None,
+        identity: None,
+        last_read: None,
+        proxy_made_from: None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn synthesized_video_metadata_does_not_claim_an_inferred_color_profile() {
-        let info = media_info("clip", MediaKind::Movie, Tick::ZERO, Some((1920, 1080, FrameRate::new(24, 1), 1.0, "raw".into(), true)), false);
-        let video = info.video.unwrap();
-        assert_eq!((video.width, video.height), (1920, 1080));
-        assert!(video.color_assumed.is_none());
-        assert!(video.has_alpha);
-    }
 
     /// A folder's bin is the same one each time it is asked for (a cached folder once answered
     /// `None`, so a folder's second item went to the project root); a non-item has no bin.

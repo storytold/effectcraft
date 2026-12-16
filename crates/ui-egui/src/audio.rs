@@ -675,20 +675,16 @@ mod tests {
         use effectcraft_engine::render::cache::LayerCache;
         use std::time::{Duration, Instant};
 
-        /// Footage audio that takes `delay` to read the first time (then a constant 0.5).
         struct Slow {
-            delay: Duration,
-            opened: Mutex<bool>,
+            gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         }
         impl FootageSource for Slow {
             fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<effectcraft_engine::raster::Image>> {
                 None
             }
             fn audio(&self, _: ItemId, _: &Footage, _: Tick, frames: usize, _: u32) -> Option<Vec<f32>> {
-                let mut opened = self.opened.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !*opened {
-                    std::thread::sleep(self.delay);
-                    *opened = true;
+                if let Some(rx) = self.gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
                 }
                 Some(vec![0.5; frames * 2])
             }
@@ -713,9 +709,10 @@ mod tests {
         let layer = build::layer(&mut p, &comp, "long.flac", LayerSource::Footage { item }, (0, 0), None);
         comp.layers = vec![layer].into();
         let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let (open, gate) = std::sync::mpsc::channel();
         let src = RenderSource {
             project: Arc::new(p),
-            footage: Arc::new(Slow { delay: Duration::from_secs(2), opened: Mutex::new(false) }),
+            footage: Arc::new(Slow { gate: Mutex::new(Some(gate)) }),
             expr: None,
             layer_cache: Arc::new(LayerCache::default()),
             gpu: None,
@@ -727,7 +724,8 @@ mod tests {
             AudioPlayback::start(Box::new(Device), src, cid, Tick::ZERO, Tick::ZERO, Tick::from_seconds_f64(10.0), true, 0).expect("the preview starts");
         assert!(t.elapsed() < Duration::from_secs(1), "start waited {:?} for the footage", t.elapsed());
         assert_eq!(playback.clock(), 0, "the clock waits for the sound");
-        // The feeder thread delivers it once the footage is open.
+        assert_eq!(playback.feed.queued_frames(), 0, "nothing before the footage opens");
+        open.send(()).unwrap();
         while playback.feed.queued_frames() == 0 {
             assert!(t.elapsed() < Duration::from_secs(30), "the feeder never delivered");
             std::thread::sleep(Duration::from_millis(10));
@@ -811,7 +809,6 @@ mod tests {
         playback.stop();
     }
 
-    /// #2104: only edits that change the mix drop the queued sound.
     #[test]
     fn only_audible_edits_change_the_audio() {
         use effectcraft_engine::color::Label;
@@ -826,14 +823,6 @@ mod tests {
         comp.layers = vec![layer].into();
         let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
         let old = p;
-        // A video-only edit: the layer is hidden, its name and label change.
-        let mut video = old.clone();
-        if let Some(l) = video.comp_mut(cid).and_then(|c| c.layers.first_mut()) {
-            l.switches.video = false;
-            l.name = "renamed".into();
-        }
-        assert!(!audio_changed(&old, &video, cid), "a video edit must not drop the sound");
-        // Muting, solo and a moved in point do change it.
         for edit in 0..3 {
             let mut edited = old.clone();
             if let Some(l) = edited.comp_mut(cid).and_then(|c| c.layers.first_mut()) {

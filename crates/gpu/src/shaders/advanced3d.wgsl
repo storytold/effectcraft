@@ -287,6 +287,13 @@ fn shadow_factor(m: u32, p: vec3<f32>, ng: vec3<f32>, n_l: f32) -> f32 {
     if (!(reach < 1e30)) {
         reach = 1.0;
     }
+    // A receiver more than `reach + 1` texels outside the map reads only texels outside
+    // it, so it is unshadowed; returning here keeps the jitter lattice finite.
+    let lo = -(reach + 1.0);
+    let hi = f32(size) + reach + 1.0;
+    if (!(u >= lo && u <= hi && v >= lo && v <= hi)) {
+        return 1.0;
+    }
     let n = clamp(i32(ceil(reach)) + 1, 5, PCF_MAX_TAPS);
     let step = reach / f32(n - 1);
     let half = f32(n - 1) * 0.5;
@@ -517,7 +524,9 @@ fn fs(i: VOut, @builtin(front_facing) front: bool) -> FOut {
         let t = sample_tex(tex_n, i.uv);
         let ns = m2.y;
         let tn = vec3<f32>((t.x * 2.0 - 1.0) * ns, (t.y * 2.0 - 1.0) * ns, t.z * 2.0 - 1.0);
-        let tg = norm3(i.tangent.xyz - n * dot(n, i.tangent.xyz));
+        // A back face reverses the whole tangent frame (tangent, bitangent and normal).
+        let t3 = select(-i.tangent.xyz, i.tangent.xyz, front);
+        let tg = norm3(t3 - n * dot(n, t3));
         let sign = select(-i.tangent.w, i.tangent.w, front);
         let bt = cross(n, tg) * sign;
         n = norm3(tg * tn.x + bt * tn.y + n * tn.z);
@@ -559,7 +568,7 @@ fn fs(i: VOut, @builtin(front_facing) front: bool) -> FOut {
         }
         var sh = 1.0;
         if (receives_shadows) {
-            sh = light_shadow(li, kind, l0.xyz, i32(l3.w), l4.x, i.pos, ng, n_l);
+            sh = light_shadow(li, kind, l0.xyz, i32(l3.w), l4.x, i.pos, ng, dot(ng, to_l));
         }
         let b = brdf(rgb, metallic, rough, spec_k, diff_k, n, v, to_l);
         acc = acc + b * l2.xyz * k * sh;
@@ -584,7 +593,7 @@ fn fs(i: VOut, @builtin(front_facing) front: bool) -> FOut {
         let fs = f0 * ab.x + vec3<f32>(ab.y);
         var esh = 1.0;
         if (receives_shadows) {
-            esh = env_shadow(i.pos, ng, n);
+            esh = env_shadow(i.pos, ng, ng);
         }
         acc = acc + (irr * rgb * (vec3<f32>(1.0) - fs) * (1.0 - metallic) * diff_k + spec * fs) * ao * esh;
     }

@@ -332,6 +332,29 @@ pub struct ViewerState {
     /// View ▸ Panel Background Color (`None` = theme default).
     pub pasteboard: Option<[u8; 3]>,
     pub custom_pasteboard: [u8; 3],
+    /// The picture's magnification and pan of each layout position of a 2- or 4-view layout
+    /// while another position is active; the active one's are `zoom` and `pan`.
+    pub pane_frames: [PaneFrame; 4],
+    /// The comp id and layout position whose framing `zoom` and `pan` hold.
+    #[serde(skip)]
+    pub(crate) framed: Option<(u64, usize)>,
+    /// The comp id and layout position the frame on screen was shown for (a pane that became
+    /// active shows its own frame only once that has come).
+    #[serde(skip)]
+    pub(crate) shown_for: Option<(u64, usize)>,
+    /// The key of the frame on screen and the comp region it was rendered for (the region of
+    /// interest or the Extended Viewer's area; None: the whole comp), as the viewer showed it.
+    #[serde(skip)]
+    pub(crate) shown_region: Option<(crate::frames::FrameKey, Option<[f64; 4]>)>,
+}
+
+/// One layout position's picture framing: magnification (None = fit) and pan, as in
+/// [`ViewerState`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaneFrame {
+    pub zoom: Option<f32>,
+    pub pan: [f32; 2],
 }
 
 impl Default for ViewerState {
@@ -360,14 +383,18 @@ impl Default for ViewerState {
             extended: None,
             pasteboard: None,
             custom_pasteboard: [0x80, 0x80, 0x80],
+            pane_frames: Default::default(),
+            framed: None,
+            shown_for: None,
+            shown_region: None,
         }
     }
 }
 
 impl TimelineState {
     /// Whether property `uid`'s chain link (Constrain Proportions) is on. One that starts linked
-    /// (Scale, Mask Feather) records a click in `unlinked`; one that starts unlinked (shape Size,
-    /// Audio Levels) records it in `linked`.
+    /// (Scale, Mask Feather, Audio Levels) records a click in `unlinked`; one that starts unlinked
+    /// (shape Size) records it in `linked`. A uid in neither set has its default link.
     pub fn is_linked(&self, uid: u64, linked_by_default: bool) -> bool {
         if linked_by_default { !self.unlinked.contains(&uid) } else { self.linked.contains(&uid) }
     }
@@ -439,8 +466,9 @@ pub struct TimelineState {
     #[serde(skip)]
     pub before_fit: Option<(f64, f64)>,
     pub scroll_y: f32,
-    /// Left column area width.
-    pub columns_w: f32,
+    /// Preferred width of the Timeline outline. None sizes it to the visible columns.
+    #[serde(default)]
+    pub outline_width: Option<f32>,
     /// Horizontal scroll of the outline columns (pixels) when they are wider than the pane.
     #[serde(default)]
     pub outline_scroll: f32,
@@ -493,12 +521,12 @@ pub struct TimelineState {
     /// the others grow with their text, up to 8 lines.
     #[serde(default)]
     pub expr_lines: BTreeMap<u64, usize>,
-    /// Scale and Mask Feather properties whose chain link (Constrain Proportions, on by default)
-    /// was turned off.
+    /// Scale, Mask Feather and Audio Levels properties whose chain link (Constrain Proportions or
+    /// Link Channels, on by default) was turned off.
     #[serde(default)]
     pub unlinked: BTreeSet<u64>,
-    /// Shape Rectangle and Ellipse Path Size (#2489) and Audio Levels (#2485) properties whose
-    /// chain link (off by default) was turned on.
+    /// Shape Rectangle and Ellipse Path Size (#2489) properties whose chain link (off by default)
+    /// was turned on.
     #[serde(default)]
     pub linked: BTreeSet<u64>,
     /// The project (its epoch) `unlinked` and `linked` belong to.
@@ -515,6 +543,20 @@ pub struct TimelineState {
     /// A pending scroll, applied when the Timeline is next drawn.
     #[serde(skip)]
     pub scroll_to: Option<ScrollTo>,
+    /// What a box being dragged in the Timeline would select (#2858). The rows show it as
+    /// selected while the box moves; the release commits it through the selection commands and
+    /// Escape drops it, so the engine's selection changes only through commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marquee_preview: Option<SelectionPreview>,
+}
+
+/// A selection shown in the Timeline but not yet made: layers, properties and keys, as the
+/// selection commands would leave them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SelectionPreview {
+    pub layers: Vec<effectcraft_engine::project::LayerId>,
+    pub props: Vec<(effectcraft_engine::project::LayerId, u64)>,
+    pub keys: Vec<effectcraft_engine::KeyRef>,
 }
 
 pub fn default_tl_columns() -> BTreeSet<String> {
@@ -535,7 +577,7 @@ impl Default for TimelineState {
             pps: None,
             before_fit: None,
             scroll_y: 0.0,
-            columns_w: 560.0,
+            outline_width: None,
             outline_scroll: 0.0,
             show_modes: false,
             graph_editor: false,
@@ -561,6 +603,7 @@ impl Default for TimelineState {
             columns: default_tl_columns(),
             source_name: false,
             scroll_to: None,
+            marquee_preview: None,
         }
     }
 }
@@ -591,6 +634,10 @@ pub struct TextColorPick {
     pub field: String,
     /// Preserve the edited character range when focus moves from the panel to the viewer.
     pub range: Option<[usize; 2]>,
+    /// Without a range, the selected text layers when the pick was armed: the sample goes to
+    /// them even if the selection changes before the click (#2862). Empty: `layer` alone.
+    #[serde(default)]
+    pub layers: Vec<u64>,
 }
 
 /// Effects & Presets contents-menu options.
@@ -828,6 +875,9 @@ pub struct UiState {
     /// Composition Mini-Flowchart popup position (open when set).
     #[serde(default)]
     pub mini_flowchart: Option<[f32; 2]>,
+    /// The open Mini-Flowchart's keyboard selection and expanded branches.
+    #[serde(default)]
+    pub mini_flow: crate::panels::precomp::MiniFlowState,
     /// Flowchart panel options (layers, effects, solids, direction, root comp).
     #[serde(default)]
     pub flowchart: crate::panels::flowchart::FlowOptions,
@@ -878,7 +928,7 @@ impl Default for UiState {
             fx_levels_channel: BTreeMap::new(),
             effects_recent: Vec::new(),
             effects_view: EffectsView::default(),
-            snapping: true,
+            snapping: false,
             start_screen: false,
             home_learn: false,
             home_templates: false,
@@ -891,6 +941,7 @@ impl Default for UiState {
             layer_pan: [0.0, 0.0],
             anim_tools: AnimToolsState::default(),
             mini_flowchart: None,
+            mini_flow: Default::default(),
             flowchart: Default::default(),
             scopes: Default::default(),
         }

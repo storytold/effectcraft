@@ -40,7 +40,6 @@ filmcraft-time = { workspace = true }
 half = { workspace = true }
 image = { workspace = true, features = ["gif", "webp", "tiff", "bmp", "exr", "tga", "hdr"] }
 rayon = { workspace = true }
-serde_json = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
 
