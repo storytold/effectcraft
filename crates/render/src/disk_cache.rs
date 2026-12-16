@@ -3910,7 +3910,11 @@ mod tests {
         }));
         let purged = dc.clear();
         assert!(purged.is_empty(), "nothing is left to delete later");
-        assert_eq!(files_in(&dc), (vec![], vec![]), "deleted before clear returned");
+        let (live, aside) = files_in(&dc);
+        assert!(
+            aside.is_empty() && live.iter().all(|f| *f == dc.path(Kind::Frame, 7)),
+            "{live:?}: deleted before clear returned, but for the write queued meanwhile"
+        );
         assert_eq!(purged.delete(|_, _| false), Some(0));
         *dc.hook.lock().unwrap() = None;
         assert!(queued.lock().unwrap().take().unwrap().join().unwrap());
