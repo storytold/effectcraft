@@ -183,6 +183,12 @@ fn has(p: &Value, keys: &[&str]) -> bool {
     keys.iter().any(|k| p.get(*k).is_some())
 }
 
+/// Whether `p` gives a setting the command `id` documents, other than the items it works on.
+fn gives_setting(id: &str, p: &Value) -> bool {
+    let keys = effectcraft_engine::find_command(id).and_then(|spec| effectcraft_engine::commands::accepted_params(spec.params)).unwrap_or_default();
+    keys.iter().filter(|k| !matches!(k.as_str(), "items" | "item")).any(|k| p.get(k).is_some())
+}
+
 /// The files of an import's parameters (`paths` or `path`).
 fn import_paths(p: &Value) -> Vec<String> {
     match p.get("paths").or(p.get("path")) {
@@ -760,9 +766,10 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
                 ),
             ],
         ),
-        // Any setting given applies without the dialog (the dialog would send its own value for
-        // it); naming only the footage opens it.
-        "file.interpretFootage" | "file.interpretProxy" if p.as_object().is_none_or(|m| m.keys().all(|k| k == "items" || k == "item")) => {
+        // A setting the command knows applies without the dialog (the dialog would send its own
+        // value for it). Naming only the footage opens it, and so do keys the command doesn't
+        // know, which would otherwise change nothing without a word.
+        "file.interpretFootage" | "file.interpretProxy" if !gives_setting(id, p) => {
             let proxy = id == "file.interpretProxy";
             let Some(form) = interpret_footage_form(s, proxy, &mut base) else { return false };
             form
@@ -1401,30 +1408,37 @@ mod tests {
         assert!(std::fs::read_to_string(&path).unwrap().contains("<xmeml"));
     }
 
+    /// An app whose project holds a selected HLG clip, tone mapped, with an enabled proxy of it.
+    fn app_with_hlg_clip() -> (EffectcraftApp, effectcraft_engine::project::ItemId) {
+        use effectcraft_engine::project::{ColorSpace, Footage, FootageKind, ItemKind, Proxy};
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let footage = Footage {
+            path: "/m/clip.mov".into(),
+            kind: FootageKind::Video,
+            width: 4,
+            height: 4,
+            has_video: true,
+            duration: effectcraft_engine::time::Tick::from_seconds_f64(1.0),
+            color_profile: Some(ColorSpace::Rec2100Hlg),
+            tone_map_hdr: true,
+            ..Default::default()
+        };
+        let project = std::sync::Arc::make_mut(&mut app.session.project);
+        let item = project.add_item("clip.mov", Default::default(), None, ItemKind::Footage(footage.clone()));
+        project.item_mut(item).unwrap().proxy = Some(Box::new(Proxy { footage, enabled: true }));
+        app.session.state.project_selection = vec![item];
+        (app, item)
+    }
+
     /// Interpret Footage parameters given explicitly apply without the dialog, through both
     /// commands, and keep the values given: the dialog would send its own fields' values for
     /// them (Tone Map HDR to SDR on for HLG footage that has it on, Preserve RGB off, the matte
     /// colour, Start Timecode). Naming only the footage opens the dialog.
     #[test]
     fn interpretation_menu_applies_explicit_parameters_without_a_dialog() {
-        use effectcraft_engine::project::{ColorSpace, Footage, FootageKind, ItemKind, Proxy};
+        use effectcraft_engine::project::ItemKind;
         for command in ["file.interpretFootage", "file.interpretProxy"] {
-            let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
-            let footage = Footage {
-                path: "/m/clip.mov".into(),
-                kind: FootageKind::Video,
-                width: 4,
-                height: 4,
-                has_video: true,
-                duration: effectcraft_engine::time::Tick::from_seconds_f64(1.0),
-                color_profile: Some(ColorSpace::Rec2100Hlg),
-                tone_map_hdr: true,
-                ..Default::default()
-            };
-            let project = std::sync::Arc::make_mut(&mut app.session.project);
-            let item = project.add_item("clip.mov", Default::default(), None, ItemKind::Footage(footage.clone()));
-            project.item_mut(item).unwrap().proxy = Some(Box::new(Proxy { footage, enabled: true }));
-            app.session.state.project_selection = vec![item];
+            let (mut app, item) = app_with_hlg_clip();
             let ctx = egui::Context::default();
             for params in [
                 json!({"toneMapHdr": false}),
@@ -1448,6 +1462,21 @@ mod tests {
             assert_eq!((footage.premul_color, footage.start_timecode), ([1.0, 0.0, 0.0], Some(25)), "{command}");
             // Naming only the footage opens the dialog, with either key.
             for params in [json!({"items": [item.0]}), json!({"item": item.0})] {
+                app.dialog = None;
+                crate::menus::invoke(&mut app, &ctx, command, params.clone()).unwrap();
+                assert!(matches!(app.dialog, Some(Dialog::Form)), "{command}: {params}");
+            }
+        }
+    }
+
+    /// An Interpret Footage call that gives no setting either command knows opens the dialog, as
+    /// one naming only the footage does, instead of running the command to change nothing.
+    #[test]
+    fn interpretation_menu_opens_the_dialog_for_settings_it_does_not_know() {
+        for command in ["file.interpretFootage", "file.interpretProxy"] {
+            let (mut app, item) = app_with_hlg_clip();
+            let ctx = egui::Context::default();
+            for params in [json!({"toneMapHDR": false}), json!({"item": item.0, "tonemap": false, "gamma": 2.4})] {
                 app.dialog = None;
                 crate::menus::invoke(&mut app, &ctx, command, params.clone()).unwrap();
                 assert!(matches!(app.dialog, Some(Dialog::Form)), "{command}: {params}");
