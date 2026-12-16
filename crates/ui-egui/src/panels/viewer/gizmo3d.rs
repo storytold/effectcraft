@@ -636,14 +636,14 @@ mod tests {
         let arrow = Arrow { axis: 1, name: "y", color: Color32::GREEN, tail: anchor, tip: anchor + vec2(0.0, 180.0), drag: ([0.0; 3], [0.0; 3]) };
         let handle = |at: Pos2, dir: Vec2| Part { layer: LayerId(1), axis: 0, kind: PartKind::Scale { at, dir } };
         let at = |p: &Part| match p.kind {
-            PartKind::Scale { at, .. } => at,
-            PartKind::Ring { .. } => unreachable!(),
+            PartKind::Scale { at, .. } => Some(at),
+            PartKind::Ring { .. } => None,
         };
         let on_arrow = clear_of_arrows(handle(anchor + vec2(0.0, 72.0), vec2(0.0, 1.0)), std::slice::from_ref(&arrow));
         let moved = at(&on_arrow);
-        assert!(segment_distance(moved, arrow_grab(&arrow)) >= ARROW_GRAB + SCALE_GRAB, "still in the arrow's grab zone at {moved:?}");
+        assert!(moved.is_some_and(|m| segment_distance(m, arrow_grab(&arrow)) >= ARROW_GRAB + SCALE_GRAB), "still in the arrow's grab zone at {moved:?}");
         let clear = anchor + vec2(72.0, 0.0);
-        assert_eq!(at(&clear_of_arrows(handle(clear, vec2(1.0, 0.0)), std::slice::from_ref(&arrow))), clear, "a clear handle stays");
+        assert_eq!(at(&clear_of_arrows(handle(clear, vec2(1.0, 0.0)), std::slice::from_ref(&arrow))), Some(clear), "a clear handle stays");
     }
 
     /// `register` gives no id to a part shaped exactly as an earlier one without trying its
