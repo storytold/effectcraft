@@ -621,7 +621,24 @@ fn fill_stroke_options(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Pa
         paint(app, "strokeWidth", json!(v));
     }
     app.auto.add("header.strokeWidth", r, "Stroke Width");
-    r.max.x + 14.0
+    x = r.max.x + 14.0;
+    // The Rounded Rectangle tool's corner roundness (px): 0 shown is automatic (the tool's
+    // fixed default) until edited. The Rectangle tool stays sharp.
+    if app.ui.tool == Tool::RoundedRect {
+        let g = p.layout_no_wrap("Roundness:".to_string(), Tokens::ui(12.0), t.text_dim);
+        let wr = Rect::from_min_size(pos2(x, cy - g.size().y / 2.0), g.size());
+        p.galley(wr.min, g, t.text_dim);
+        let shown = app.session.state.shape_tool.roundness.unwrap_or(0.0);
+        let (r, v, _) = widgets::hot_number_at(ui, pos2(wr.max.x + 4.0, cy - 9.0), egui::Id::unique("tool-roundness"), shown, 0.2, (0.0, 1000.0), 0, " px", &t);
+        if let Some(v) = v {
+            tool_options(app, json!({"roundness": v}));
+        }
+        ui.interact(r, egui::Id::unique("tool-roundness-tip"), Sense::hover())
+            .on_hover_text(tr("Corner roundness for new rectangles, in pixels (0 = automatic)"));
+        app.auto.add("header.roundness", r, "Roundness");
+        x = r.max.x + 14.0;
+    }
+    x
 }
 
 /// A Fill or Stroke kind: for new shapes, and (as in After Effects) for the selected shape

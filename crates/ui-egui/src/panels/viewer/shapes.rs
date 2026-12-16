@@ -144,6 +144,8 @@ pub(super) struct ShapeDrag {
     /// Comp-space centre and size, what the drag will make.
     centre: [f64; 2],
     size: [f64; 2],
+    /// The Tools bar's corner roundness (px, comp space); `None` is automatic for the kind.
+    roundness: Option<f64>,
     target: ShapeTarget,
     /// The selected layer's name and the index its next mask would take, for the ghost's caption
     /// and colour.
@@ -199,6 +201,8 @@ pub(super) fn shape_drag(app: &EffectcraftApp, tool: Tool, start: [f64; 2], end:
         kind: shape_kind(tool),
         centre: if mods.command { start } else { [start[0].min(end[0]) + w / 2.0, start[1].min(end[1]) + h / 2.0] },
         size: [w, h],
+        // The Tools bar's roundness is the Rounded Rectangle tool's; a Rectangle stays sharp.
+        roundness: (shape_kind(tool) == "rounded").then_some(app.session.state.shape_tool.roundness).flatten(),
         target,
         layer_name: layer.map_or_else(String::new, |l| l.name.clone()),
         mask_index,
@@ -215,7 +219,7 @@ fn paint_rgb(c: [f32; 3], opacity: f64, alpha: f32) -> Color32 {
 /// outlined in its Stroke (or the mask colour, for a mask), captioned with where it goes.
 pub(super) fn draw_shape_ghost(painter: &egui::Painter, map: &ViewerMap, app: &EffectcraftApp, d: &ShapeDrag, t: &Tokens) {
     // The engine's own geometry for the kind, so the ghost is the shape and not a stand-in for it.
-    let Some(sp) = effectcraft_engine::commands::shape_tool::mask_path(d.kind, d.centre, d.size) else { return };
+    let Some(sp) = effectcraft_engine::commands::shape_tool::mask_path_with_roundness(d.kind, d.centre, d.size, d.roundness) else { return };
     let mut pts = ov::flatten(&sp, &Mat3::IDENTITY, map);
     if pts.first() == pts.last() {
         pts.pop();
@@ -285,7 +289,14 @@ pub(super) fn create_shape(app: &mut EffectcraftApp, tool: Tool, a: [f64; 2], b:
             let p0 = inv.apply(gv2(cx - w / 2.0, cy - h / 2.0));
             let p1 = inv.apply(gv2(cx + w / 2.0, cy + h / 2.0));
             let rect = [p0.x.min(p1.x), p0.y.min(p1.y), (p1.x - p0.x).abs(), (p1.y - p0.y).abs()];
-            if let Err(e) = app.session.execute("layer.addMask", json!({"layer": l.id.0, "shape": kind, "rect": rect})) {
+            let mut params = json!({"layer": l.id.0, "shape": kind, "rect": rect});
+            // The drag's roundness is comp-space px; the mask's rect is layer space, so scale it
+            // by the same factor the rect width went through.
+            if let (Some(r), Some(o)) = (d.roundness, params.as_object_mut()) {
+                let scale = if w > 0.0 { rect[2] / w } else { 1.0 };
+                o.insert("roundness".into(), json!(r * scale));
+            }
+            if let Err(e) = app.session.execute("layer.addMask", params) {
                 app.ui.status = e.to_string();
             }
         }
@@ -293,7 +304,13 @@ pub(super) fn create_shape(app: &mut EffectcraftApp, tool: Tool, a: [f64; 2], b:
     }
     // Into the selected shape layer's Contents as a new group (as in After Effects), else a new
     // shape layer; painted with the Tools bar's Fill and Stroke.
-    if let Err(e) = app.session.execute("shape.newShape", json!({"kind": kind, "size": [w, h], "position": [cx, cy]})) {
+    let mut params = json!({"kind": kind, "size": [w, h], "position": [cx, cy]});
+    if let Some(r) = d.roundness
+        && let Some(o) = params.as_object_mut()
+    {
+        o.insert("roundness".into(), json!(r));
+    }
+    if let Err(e) = app.session.execute("shape.newShape", params) {
         app.ui.status = e.to_string();
     }
 }
