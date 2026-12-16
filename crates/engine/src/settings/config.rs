@@ -223,13 +223,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// [`atomic_write`] with an injectable temp-file writer (tests simulate a crash mid-write); it is
 /// given the temporary file, already created. A failed write or rename removes the temporary
 /// file and leaves `path` untouched.
-///
-/// A symlink at `path` is followed: the file it points to is the one replaced, with the temporary
-/// file in that file's folder, and the link stays as it was (#2873). A link to nothing is an
-/// error.
 pub fn atomic_write_with(path: &Path, data: &[u8], write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
-    let target = follow_links(path)?;
-    let path = target.as_path();
     let (mut f, tmp) = create_temp(path)?;
     let written = write(&mut f, data);
     // Closed before the rename (Windows can't rename an open file).
@@ -255,7 +249,10 @@ fn parent_dir(path: &Path) -> std::path::PathBuf {
 /// symlinks that starts there. Renaming over a link would replace the link and leave the file it
 /// points to as it was. A link to nothing is an error: the save would land wherever it points, in
 /// the empty mount point of a drive that isn't plugged in, for one.
-fn follow_links(path: &Path) -> std::io::Result<std::path::PathBuf> {
+///
+/// Only the project save resolves its path (`save_to`): an export writes the path it was given,
+/// so a link there is still replaced, as the protected-file checks expect.
+pub(crate) fn follow_links(path: &Path) -> std::io::Result<std::path::PathBuf> {
     let mut path = path.to_path_buf();
     let mut followed = 0;
     loop {
