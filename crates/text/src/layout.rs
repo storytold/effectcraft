@@ -121,6 +121,11 @@ impl Default for TextStyle {
 }
 
 impl TextStyle {
+    /// The space tracking adds after a character, in pixels.
+    pub fn tracking_step(&self) -> f32 {
+        self.tracking * self.size / 1000.0
+    }
+
     /// The size glyphs are drawn at (superscript / subscript are smaller).
     pub fn glyph_size(&self) -> f32 {
         match self.script {
@@ -593,7 +598,7 @@ fn space_item(glyphs: &mut [ShapedGlyph], style: &TextStyle, text: &str, para_st
             }
         }
     }
-    let tracking = style.tracking * style.size / 1000.0;
+    let tracking = style.tracking_step();
     for k in 0..glyphs.len() {
         if k + 1 == glyphs.len() || glyphs[k + 1].cluster != glyphs[k].cluster {
             glyphs[k].tracking = Some(tracking);

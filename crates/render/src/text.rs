@@ -892,7 +892,9 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
                 j += 1;
             }
             let xs: Vec<f64> = (i..j).map(|gi| origin(gi)[0] + advance(gi) / 2.0).collect();
-            let ends = [origin(i)[0] - xfs[i].track_before, origin(j - 1)[0] + advance(j - 1) + xfs[j - 1].track_after];
+            let last = j - 1;
+            let panel_tracking = lay.styles.get(lay.glyphs[last].run).map_or(0.0, |st| f64::from(effectcraft_text::text_style(st).tracking_step()));
+            let ends = [origin(i)[0] - xfs[i].track_before, origin(last)[0] + advance(last) + xfs[last].track_after + panel_tracking];
             let lb = lay.line_boxes.get(line).copied().unwrap_or([0.0; 4]);
             let fit = path_text::PathFit { length: pm.length(), closed: pm.closed, first_margin: *fm, last_margin: *lm, force: *force };
             let pos = path_text::arc_positions(&xs, [lb[0], lb[0] + lb[2]], ends, align, &fit);
