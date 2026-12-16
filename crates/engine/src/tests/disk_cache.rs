@@ -488,10 +488,12 @@ fn purging_the_disk_cache_deletes_its_files_in_the_background() {
         assert_eq!(r["diskEntries"], json!(entries), "wait {wait}");
         assert_eq!(dc.stats().entries, 0, "wait {wait}: the index is empty at once");
         assert_eq!(r.get("job").is_some(), !wait, "wait {wait}: {r}");
-        if !wait {
+        if wait {
+            assert_eq!(r["left"], json!(0), "wait {wait}: no file is left");
+        } else {
             s.wait_jobs();
             let log = s.job_log.last().unwrap();
-            assert_eq!((log.kind.as_str(), log.status.as_str()), ("diskPurge", "done"));
+            assert_eq!((log.kind.as_str(), log.status.as_str(), &log.result["left"]), ("diskPurge", "done", &json!(0)));
         }
         assert_eq!(entry_files(&dir), 0, "wait {wait}: the files are deleted");
     }

@@ -2118,7 +2118,7 @@ var app = {
   endUndoGroup: function () { __undo("end", ""); },
   beginSuppressDialogs: function () {},
   endSuppressDialogs: function () {},
-  purge: function () { __call("edit.purge", { what: "all" }); },
+  purge: function () { __call("edit.purge", { what: "all", wait: true }); },
   findMenuCommandId: function (name) {
     // Well-known After Effects ids must not shift when EffectCraft registers a command.
     if (String(name) === "Undo") return 16;

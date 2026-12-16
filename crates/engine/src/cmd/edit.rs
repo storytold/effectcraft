@@ -870,19 +870,28 @@ fn purge_caches(s: &mut Session, p: &Value) -> Result<Value> {
         s.footage.purge();
     }
     let mut disk_entries = 0;
-    let mut job = None;
+    let mut report = serde_json::Map::new();
     if disk && let Some(purged) = s.disk_cache.as_ref().map(|dc| dc.clear()) {
         disk_entries = purged.entries() as usize;
-        if !purged.is_empty() {
+        if purged.is_empty() {
+            let r = disk_purge_report(purged.delete(|_, _| true).unwrap_or_default());
+            if let Some(error) = r["errors"][0].as_str() {
+                s.events.push(crate::Event::Toast { message: error.into(), error: true });
+            }
+            report.insert("left".into(), r["left"].clone());
+        } else {
             let r = s.spawn_task("diskPurge", "Emptying the disk cache", b_p(p, "wait").unwrap_or(false), move |ctl| {
                 ctl.message(format!("0 of {} files", purged.entries()));
-                purged.delete(|done, total| {
+                let left = purged.delete(|done, total| {
                     ctl.message(format!("{done} of {total} files"));
                     ctl.progress(done, total)
                 });
-                Ok(Box::new(|_: &mut Session| Ok(json!({"toast": "Emptied the disk cache"}))))
+                Ok(Box::new(move |_: &mut Session| Ok(disk_purge_report(left.unwrap_or_default()))))
             })?;
-            job = r.get("job").cloned();
+            match r.get("job") {
+                Some(job) => report.insert("job".into(), job.clone()),
+                None => report.insert("left".into(), r["left"].clone()),
+            };
         }
     } else if disk && let Some(h) = &s.storage {
         // The browser's disk cache (Origin Private File System).
@@ -898,10 +907,20 @@ fn purge_caches(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.toast(format!("Purged {what} cache"));
     let mut out = json!({"purged": what, "diskEntries": disk_entries});
-    if let Some(job) = job {
-        out["job"] = job;
+    if let Some(o) = out.as_object_mut() {
+        o.extend(report);
     }
     Ok(out)
+}
+
+/// How emptying the disk cache's files went: the toast and `left`, the files that could not be
+/// deleted (also an error, so the toast shows as one).
+fn disk_purge_report(left: u64) -> Value {
+    if left == 0 {
+        return json!({"toast": "Emptied the disk cache", "left": 0});
+    }
+    let message = format!("Emptied the disk cache, but {left} {} could not be deleted", if left == 1 { "file" } else { "files" });
+    json!({"toast": message, "left": left, "errors": [message]})
 }
 
 /// `cache.diskStats`: the disk cache's folder, limit and contents.
