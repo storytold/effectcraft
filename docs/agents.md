@@ -1012,7 +1012,9 @@ Where scripts come from:
 - `journal.export {path?}` returns `{script, steps}` (or writes `path`): the commands since the
   project was last replaced (`file.newProject`, `file.open`, `file.openDemoProject`). Queries and
   saves are not in it; commands a script or `file.runScript` ran are covered by that one step.
-  A successful Revert starts a new replay boundary at the saved file it reopened.
+  A successful Revert starts a new replay boundary at the saved file it reopened. The `expect`
+  of `edit.undo`, `edit.redo`, `edit.history` and `edit.history.goto` is left out: it names a
+  state id of the recording session, which a replay never gives out again.
 - `help.exportRepro {path?}` saves the same for a bug report, by default to `Repros/` in the
   settings folder (macOS `~/Library/Application Support/EffectCraft/Repros`, next to `Logs/`).
   Confined automation must give an explicit path inside a write root; `journal.export {}`
