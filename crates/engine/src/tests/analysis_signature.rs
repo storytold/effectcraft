@@ -494,6 +494,26 @@ fn tone_map_hdr_is_keyed_as_the_conversion_it_makes() {
     }
 }
 
+/// Tone-mapped HLG footage in a precomp, at any depth, gives the precomp other frames than 0.24
+/// rendered: none of 0.24's keys is kept for the precomp layer while the footage converts, and
+/// they are while it doesn't.
+#[test]
+fn a_precomp_of_tone_mapped_footage_keeps_no_legacy_key() {
+    use crate::analysis::frames_key::legacy;
+    use effectcraft_project::LayerSource;
+    let mut s = open(&hlg_0_24());
+    for _ in 0..2 {
+        s.execute_checked("layer.precompose", json!({"layers": [CLIP.0], "mode": "leave"})).unwrap();
+    }
+    let mut p = (*s.project).clone();
+    let signatures = |p: &Project| legacy::signatures(p, COMP, p.comp(COMP).unwrap().layer(CLIP).unwrap());
+    let LayerSource::Comp { item: outer } = p.comp(COMP).unwrap().layer(CLIP).unwrap().source else { panic!("a precomp layer") };
+    assert!(p.comp(outer).unwrap().layers.iter().all(|l| matches!(l.source, LayerSource::Comp { .. })), "the footage two precomps down");
+    assert!(signatures(&p).is_empty(), "{:?}", signatures(&p));
+    clip_footage(&mut p).tone_map_hdr = false;
+    assert!(!signatures(&p).is_empty());
+}
+
 /// Analysed with an SDR output, tone-mapped HLG footage gives the effects other frames when only
 /// the output space changes to Rec. 2100 HLG (the footage converts as scene light then): the
 /// analyses are cleared, and undo brings them back. Another SDR output keeps them, and so does
