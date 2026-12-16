@@ -767,6 +767,12 @@ fn note_layout_fonts(ctx: &EvalCtx, styles: &[effectcraft_keyframe::CharStyle], 
     }
 }
 
+/// The line's last character that is not a space (its last character if all are spaces).
+fn content_tail(glyphs: &[CharGlyph], line: std::ops::Range<usize>) -> usize {
+    let end = line.end - 1;
+    line.rev().find(|&gi| !glyphs[gi].is_space).unwrap_or(end)
+}
+
 /// Lay out and animate a text layer.
 pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
     let doc = source_text(ctx, layer)?;
@@ -817,6 +823,9 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
     // Tracking (before / after each character) and Line Anchor, per line. Without a Line Anchor
     // a line grows from where its paragraph's alignment pins it (left, centre or right).
     let paras = doc.paras();
+    let on_path = text_path(ctx, layer, text);
+    let forced_loop = on_path.as_ref().is_some_and(|(pm, _, force, ..)| pm.closed && *force);
+    let mut closing_tracking = vec![0.0f64; n];
     let mut shift = vec![0.0f64; n];
     let mut li_start = 0;
     while li_start < n {
@@ -824,6 +833,10 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
         let mut li_end = li_start;
         while li_end < n && lay.glyphs[li_end].line_index == line {
             li_end += 1;
+        }
+        if forced_loop {
+            let tail = content_tail(&lay.glyphs, li_start..li_end);
+            closing_tracking[tail] = lay.styles.get(lay.glyphs[tail].run).map_or(0.0, |st| f64::from(effectcraft_text::text_style(st).tracking_step()));
         }
         let mut pen = 0.0;
         let justify = lay.layout.lines.get(line).and_then(|l| paras.get(l.para)).map_or(doc.justify, |p| p.justify);
@@ -835,7 +848,7 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
             // the Character panel's tracking in 1/1000 em.
             pen += x.track_before;
             shift[gi] = pen;
-            pen += x.track_after + vadv[gi];
+            pen += x.track_after + vadv[gi] + closing_tracking[gi];
             if x.line_anchor_k > la_k {
                 la = x.line_anchor;
                 la_k = x.line_anchor_k;
@@ -879,11 +892,9 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
     }
 
     // Path Options.
-    let on_path = text_path(ctx, layer, text);
     let align = align_index(doc.justify);
     let first_baseline = lay.line_boxes.first().map(|b| b[1]).unwrap_or(0.0);
     let mut arc = vec![0.0f64; n];
-    let mut closing_tracking = vec![0.0f64; n];
     if let Some((pm, _, force, fm, lm)) = &on_path {
         let mut i = 0;
         while i < n {
@@ -892,16 +903,13 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
             while j < n && lay.glyphs[j].line_index == line {
                 j += 1;
             }
-            let last = (i..j).rev().find(|&gi| !lay.glyphs[gi].is_space).unwrap_or(j - 1);
-            if pm.closed && *force {
-                closing_tracking[last] = lay.styles.get(lay.glyphs[last].run).map_or(0.0, |st| f64::from(effectcraft_text::text_style(st).tracking_step()));
-            }
+            let last = content_tail(&lay.glyphs, i..j);
             let slot = |gi: usize| advance(gi) + closing_tracking[gi];
             let xs: Vec<f64> = (i..j).map(|gi| origin(gi)[0] + slot(gi) / 2.0).collect();
             let ends = [origin(i)[0] - xfs[i].track_before, origin(last)[0] + slot(last) + xfs[last].track_after];
             let lb = lay.line_boxes.get(line).copied().unwrap_or([0.0; 4]);
             let fit = path_text::PathFit { length: pm.length(), closed: pm.closed, first_margin: *fm, last_margin: *lm, force: *force };
-            let pos = path_text::arc_positions(&xs, [lb[0], lb[0] + lb[2]], ends, align, &fit);
+            let pos = path_text::arc_positions(&xs, last + 1 - i, [lb[0], lb[0] + lb[2]], ends, align, &fit);
             arc[i..j].copy_from_slice(&pos);
             i = j;
         }

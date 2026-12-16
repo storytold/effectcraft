@@ -130,23 +130,27 @@ pub struct PathFit {
 }
 
 /// Arc-length positions for character pivots of one line, given each pivot's x along the
-/// line, the line's [x0, x1] extent, the [left, right] edges of its first and last characters and
-/// alignment (0 = left, 1 = centre, 2 = right).
-pub fn arc_positions(xs: &[f64], line: [f64; 2], ends: [f64; 2], align: u8, fit: &PathFit) -> Vec<f64> {
+/// line, the line's [x0, x1] extent, the [left, right] edges of its visible content and alignment
+/// (0 = left, 1 = centre, 2 = right). On a closed path with Force Alignment only the first
+/// `visible` pivots (the content before trailing white space) are fitted round the loop; the
+/// rest follow them by the same map.
+pub fn arc_positions(xs: &[f64], visible: usize, line: [f64; 2], ends: [f64; 2], align: u8, fit: &PathFit) -> Vec<f64> {
     if xs.is_empty() {
         return vec![];
     }
     let PathFit { length, closed, first_margin, last_margin, force } = *fit;
     if force {
         let (a, b) = (first_margin, length - last_margin);
-        let (x0, x1) = (xs[0], xs[xs.len() - 1]);
+        let fitted = if closed { &xs[..visible.clamp(1, xs.len())] } else { xs };
+        let (x0, x1) = (fitted[0], fitted[fitted.len() - 1]);
         let (pivot_span, edge_span) = (x1 - x0, ends[1] - ends[0]);
         let pivots_meet = pivot_span.abs() < 1e-9;
-        let apart = xs.iter().any(|x| (x - x0).abs() >= 1e-9);
+        let apart = fitted.iter().any(|x| (x - x0).abs() >= 1e-9);
         let edges_usable = closed && apart && edge_span.abs() >= 1e-9 && (pivots_meet || edge_span.signum() == pivot_span.signum());
         let (l0, l1) = match (edges_usable, pivots_meet) {
             (true, _) => (ends[0], ends[1]),
             (false, false) => (x0, x1),
+            (false, true) if closed => return xs.iter().map(|x| a + x - x0).collect(),
             (false, true) => return vec![a; xs.len()],
         };
         return xs.iter().map(|x| a + (b - a) * (x - l0) / (l1 - l0)).collect();
@@ -242,17 +246,26 @@ mod tests {
         assert!(a == 0.0 && (q.y - 80.0).abs() < 1e-9);
         let xs = [0.0, 10.0, 20.0];
         let fit = |first_margin, last_margin, force| PathFit { length: 100.0, closed: false, first_margin, last_margin, force };
-        assert_eq!(arc_positions(&xs, [0.0, 20.0], [-5.0, 25.0], 0, &fit(5.0, 0.0, false)), vec![5.0, 15.0, 25.0]);
-        assert_eq!(arc_positions(&xs, [0.0, 20.0], [-5.0, 25.0], 2, &fit(0.0, 10.0, false)), vec![70.0, 80.0, 90.0]);
-        assert_eq!(arc_positions(&xs, [0.0, 20.0], [-5.0, 25.0], 1, &fit(0.0, 0.0, false)), vec![40.0, 50.0, 60.0]);
-        assert_eq!(arc_positions(&xs, [0.0, 20.0], [-5.0, 25.0], 0, &fit(10.0, 10.0, true)), vec![10.0, 50.0, 90.0]);
+        assert_eq!(arc_positions(&xs, 3, [0.0, 20.0], [-5.0, 25.0], 0, &fit(5.0, 0.0, false)), vec![5.0, 15.0, 25.0]);
+        assert_eq!(arc_positions(&xs, 3, [0.0, 20.0], [-5.0, 25.0], 2, &fit(0.0, 10.0, false)), vec![70.0, 80.0, 90.0]);
+        assert_eq!(arc_positions(&xs, 3, [0.0, 20.0], [-5.0, 25.0], 1, &fit(0.0, 0.0, false)), vec![40.0, 50.0, 60.0]);
+        assert_eq!(arc_positions(&xs, 3, [0.0, 20.0], [-5.0, 25.0], 0, &fit(10.0, 10.0, true)), vec![10.0, 50.0, 90.0]);
     }
 
     #[test]
     fn forced_text_on_a_loop_keeps_distinct_pivots_apart_when_its_edges_collapse() {
         let fit = PathFit { length: 100.0, closed: true, first_margin: 0.0, last_margin: 0.0, force: true };
-        assert_eq!(arc_positions(&[-2.5, -7.5, -12.5], [0.0, 0.0], [-7.5, -7.5], 0, &fit), vec![0.0, 50.0, 100.0]);
-        assert_eq!(arc_positions(&[5.0, 5.0], [0.0, 10.0], [0.0, 10.0], 0, &fit), vec![0.0, 0.0]);
-        assert_eq!(arc_positions(&[5.0, 15.0, 5.0], [0.0, 20.0], [0.0, 20.0], 0, &fit), vec![25.0, 75.0, 25.0]);
+        assert_eq!(arc_positions(&[-2.5, -7.5, -12.5], 3, [0.0, 0.0], [-7.5, -7.5], 0, &fit), vec![0.0, 50.0, 100.0]);
+        assert_eq!(arc_positions(&[5.0, 5.0], 2, [0.0, 10.0], [0.0, 10.0], 0, &fit), vec![0.0, 0.0]);
+        assert_eq!(arc_positions(&[5.0, 15.0, 5.0], 3, [0.0, 20.0], [0.0, 20.0], 0, &fit), vec![25.0, 75.0, 25.0]);
+    }
+
+    #[test]
+    fn trailing_white_space_on_a_loop_follows_the_fitted_content() {
+        let fit = PathFit { length: 100.0, closed: true, first_margin: 0.0, last_margin: 0.0, force: true };
+        assert_eq!(arc_positions(&[5.0, 15.0, 25.0, 35.0], 2, [0.0, 40.0], [0.0, 20.0], 0, &fit), vec![25.0, 75.0, 125.0, 175.0]);
+        assert_eq!(arc_positions(&[5.0, 15.0, 25.0], 1, [0.0, 30.0], [0.0, 10.0], 0, &fit), vec![0.0, 10.0, 20.0]);
+        let open = PathFit { closed: false, ..fit };
+        assert_eq!(arc_positions(&[5.0, 15.0, 25.0], 1, [0.0, 30.0], [0.0, 10.0], 0, &open), vec![0.0, 50.0, 100.0]);
     }
 }

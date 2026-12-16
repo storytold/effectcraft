@@ -422,6 +422,43 @@ fn forced_tracked_text_on_a_closed_path_closes_with_the_same_gap() {
     }
 }
 
+#[test]
+fn trailing_spaces_leave_forced_text_on_a_loop_where_it_was() {
+    let drawn = |text: &str, tracking: f64, space_tracking: Option<f64>| -> Vec<kurbo::Point> {
+        let (mut p, cid, comp) = setup(400, 400);
+        let mut d = TextDoc { tracking, ..doc(text, 30.0) };
+        if let Some(t) = space_tracking {
+            d.apply_style(text.trim_end().chars().count()..text.chars().count(), |s| s.tracking = t);
+        }
+        let mut l = text_layer(&mut p, &comp, d);
+        let ring: Vec<[f64; 2]> = (0..64)
+            .map(|k| {
+                let a = k as f64 * std::f64::consts::TAU / 64.0;
+                [200.0 + 120.0 * a.sin(), 200.0 - 120.0 * a.cos()]
+            })
+            .collect();
+        mask(&mut p, &mut l, &ring, true);
+        set(&mut l, "text/pathOptions/path", Value::Enum(1));
+        set(&mut l, "text/pathOptions/forceAlignment", Value::Bool(true));
+        p.comp_mut(cid).unwrap().layers.push(l);
+        let g = glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]);
+        g.iter().map(|x| effectcraft_path::bounds(std::slice::from_ref(&x.0)).unwrap().center()).collect()
+    };
+    for letters in ["A", "ABCD"] {
+        for tracking in [0.0, 300.0] {
+            let alone = drawn(letters, tracking, None);
+            for spaces in 1..=3 {
+                let text = format!("{letters}{}", " ".repeat(spaces));
+                for space_tracking in [None, Some(-150.0)] {
+                    let with = drawn(&text, tracking, space_tracking);
+                    let moved = alone.len() != with.len() || alone.iter().zip(&with).any(|(a, b)| a.distance(*b) > 1e-6);
+                    assert!(!moved, "{text:?}, tracking {tracking}, spaces' tracking {space_tracking:?}: {alone:?} became {with:?}");
+                }
+            }
+        }
+    }
+}
+
 fn alpha_bbox(img: &crate::Image) -> Option<[i64; 4]> {
     let mut b: Option<[i64; 4]> = None;
     for y in 0..img.height as i64 {
