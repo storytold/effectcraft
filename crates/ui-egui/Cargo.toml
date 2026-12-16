@@ -28,7 +28,7 @@ effectcraft-engine = { workspace = true }
 effectcraft-gpu = { workspace = true }
 egui = { workspace = true }
 egui_extras = { workspace = true }
-eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "clipboard"] }
+eframe = { workspace = true, features = ["default_fonts", "wgpu", "clipboard"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
@@ -52,6 +52,10 @@ sys-locale = { workspace = true }
 # connection file) and the Agents page of Settings.
 craft-automation = { workspace = true, features = ["agents", "ui"] }
 craft-control = { workspace = true, features = ["agents"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# eframe's Android NativeActivity backend cannot use its AccessKit integration.
+eframe = { workspace = true, features = ["accesskit"] }
 
 [features]
 # Tests only, never enable in a product: Settings ▸ General ▸ Language ▸ Match System resolves to

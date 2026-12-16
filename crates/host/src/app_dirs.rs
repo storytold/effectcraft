@@ -111,6 +111,16 @@ pub fn platform_dir(env: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> 
     if cfg!(target_os = "windows") {
         return env("APPDATA").map(|a| PathBuf::from(a).join("EffectCraft"));
     }
+    if cfg!(target_os = "android") {
+        return env("EFFECTCRAFT_CONFIG_DIR")
+            .map(PathBuf::from)
+            .or_else(|| env("ANDROID_PRIVATE").map(|d| PathBuf::from(d).join("files/effectcraft")))
+            .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".effectcraft")))
+            .or_else(|| Some(PathBuf::from("/data/local/tmp/effectcraft")));
+    }
+    if cfg!(target_os = "ios") {
+        return env("EFFECTCRAFT_CONFIG_DIR").map(PathBuf::from).or_else(|| home().map(|h| h.join("Documents/EffectCraft")));
+    }
     env("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| home().map(|h| h.join(".config"))).map(|c| c.join("effectcraft"))
 }
 

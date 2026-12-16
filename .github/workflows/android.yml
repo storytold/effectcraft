@@ -1,0 +1,109 @@
+name: Android
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "apps/effectcraft-mobile/**"
+      - "crates/ui-egui/**"
+      - "crates/host/**"
+      - "crates/engine/**"
+      - ".github/workflows/android.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install Linux deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev libgl1-mesa-dev libasound2-dev unzip zip
+
+      - name: Install Android SDK components
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Install Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26d
+          add-to-path: true
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build APK lib (arm64)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          cargo ndk -t arm64-v8a -o target/android-apk build -p effectcraft-mobile --lib --release
+
+      - name: Package debug APK shell
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euxo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS=$(ls -1 "$SDK_ROOT/build-tools" | sort -V | tail -n1)
+          BT="$SDK_ROOT/build-tools/$BUILD_TOOLS"
+          PLATFORM="$SDK_ROOT/platforms/android-34/android.jar"
+          OUT=target/android-apk/package
+          mkdir -p "$OUT/lib/arm64-v8a"
+          cp target/android-apk/arm64-v8a/libeffectcraft_mobile.so "$OUT/lib/arm64-v8a/"
+          cat > "$OUT/AndroidManifest.xml" <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="ai.storyteller.effectcraft"
+              android:versionCode="1"
+              android:versionName="0.26.0">
+            <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34" />
+            <uses-feature android:glEsVersion="0x00030002" android:required="true" />
+            <application android:label="EffectCraft" android:hasCode="false" android:debuggable="true">
+              <activity android:name="android.app.NativeActivity"
+                  android:label="EffectCraft"
+                  android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|uiMode|density"
+                  android:exported="true">
+                <meta-data android:name="android.app.lib_name" android:value="effectcraft_mobile" />
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN" />
+                  <category android:name="android.intent.category.LAUNCHER" />
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          XML
+          "$BT/aapt2" link -o "$OUT/effectcraft-unsigned.apk" -I "$PLATFORM" --manifest "$OUT/AndroidManifest.xml" -v
+          (cd "$OUT" && zip -u effectcraft-unsigned.apk lib/arm64-v8a/libeffectcraft_mobile.so)
+          "$BT/zipalign" -f 4 "$OUT/effectcraft-unsigned.apk" "$OUT/effectcraft-aligned.apk"
+          if [ -n "${ANDROID_DEBUG_KEYSTORE:-}" ]; then
+            echo "$ANDROID_DEBUG_KEYSTORE" | base64 -d > "$OUT/debug.keystore"
+            "$BT/apksigner" sign --ks "$OUT/debug.keystore" --ks-pass pass:android --out "$OUT/effectcraft.apk" "$OUT/effectcraft-aligned.apk"
+          else
+            keytool -genkeypair -keystore "$OUT/debug.keystore" -storepass android -keypass android -alias androiddebugkey -dname "CN=EffectCraft,O=ArtCraft,C=US" -validity 10000 -keyalg RSA -keysize 2048
+            "$BT/apksigner" sign --ks "$OUT/debug.keystore" --ks-pass pass:android --key-pass pass:android --out "$OUT/effectcraft.apk" "$OUT/effectcraft-aligned.apk"
+          fi
+          "$BT/apksigner" verify "$OUT/effectcraft.apk"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: effectcraft-android-arm64
+          path: target/android-apk/package/effectcraft.apk
