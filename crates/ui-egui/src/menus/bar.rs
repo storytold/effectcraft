@@ -141,9 +141,39 @@ pub(crate) fn menu_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, name: &
     nodes_menu(app, ui, children)
 }
 
+/// The menu of `nodes` a panel's `button` opens, with the menu bar's labels, check marks and
+/// enabled state; returns the chosen command and its params. Opening it puts the keyboard on its
+/// first enabled entry once the menu is drawn, and Escape closes it and gives the keyboard back to
+/// `button`.
+pub(crate) fn button_menu(app: &mut EffectcraftApp, button: &egui::Response, nodes: &[MenuNode]) -> Option<(String, Value)> {
+    let ctx = button.ctx.clone();
+    let popup = egui::Popup::default_response_id(button);
+    let focus_first = popup.with("focus-first");
+    let was_open = egui::Popup::is_id_open(&ctx, popup);
+    if button.clicked() && !was_open {
+        ctx.data_mut(|d| d.insert_temp(focus_first, true));
+    }
+    let mut clicked = None;
+    let mut nav = crate::menu_keys::Nav::default();
+    let shown = egui::Popup::menu(button).style(crate::widgets::menu_style).show(|ui| menu_nodes(app, ui, nodes, &mut clicked, &mut nav, 0));
+    if !egui::Popup::is_id_open(&ctx, popup) {
+        ctx.data_mut(|d| d.remove::<bool>(focus_first));
+        if was_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            button.request_focus();
+        }
+    } else if shown.is_some()
+        && ctx.data(|d| d.get_temp::<bool>(focus_first)).unwrap_or(false)
+        && let Some(first) = nav.first_enabled(0)
+    {
+        ctx.memory_mut(|m| m.request_focus(first));
+        ctx.data_mut(|d| d.remove::<bool>(focus_first));
+    }
+    clicked.map(|(id, params)| (id, if params.is_null() { json!({}) } else { params }))
+}
+
 /// Menu `nodes` in a panel's own menu, with the menu bar's labels, check marks and enabled state;
 /// returns the chosen command and its params.
-pub(crate) fn nodes_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, nodes: &[MenuNode]) -> Option<(String, Value)> {
+fn nodes_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, nodes: &[MenuNode]) -> Option<(String, Value)> {
     let mut clicked = None;
     menu_nodes(app, ui, nodes, &mut clicked, &mut crate::menu_keys::Nav::default(), 0);
     clicked.map(|(id, params)| (id, if params.is_null() { json!({}) } else { params }))

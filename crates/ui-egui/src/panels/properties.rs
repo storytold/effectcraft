@@ -139,8 +139,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         p.text(pos2(br.min.x + 26.0, br.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Add Animator"), Tokens::ui(12.0), t.text);
         app.auto.add("properties.addAnimator", br, "Add Animator");
         let nodes = effectcraft_engine::menus::text_animator_nodes(effectcraft_engine::menus::AnimatorTarget::New { layer: Some(layer.id.0) });
-        let chosen = egui::Popup::menu(&resp).style(crate::widgets::menu_style).show(|ui| crate::menus::nodes_menu(app, ui, &nodes));
-        actions.extend(chosen.and_then(|r| r.inner));
+        actions.extend(crate::menus::button_menu(app, &resp, &nodes));
         // Our own presets (original work, see presets/text_animators.json).
         let pr = Rect::from_min_size(pos2(br.max.x + 8.0, y), vec2(84f32.max(text_w(crate::i18n::tr("Presets")) + 16.0), 24.0));
         let presp = ui.interact(pr, egui::Id::unique("props-text-presets"), Sense::click());

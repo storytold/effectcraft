@@ -6047,8 +6047,7 @@ fn text_anim_popups(
             })
         }));
     }
-    let chosen = egui::Popup::menu(&resp).style(crate::widgets::menu_style).show(|ui| crate::menus::nodes_menu(app, ui, &nodes));
-    actions.extend(chosen.and_then(|r| r.inner));
+    actions.extend(crate::menus::button_menu(app, &resp, &nodes));
 }
 
 /// The command for the Track Matte menu item `i` (`choice`) of a row, setting `layers`' mattes,

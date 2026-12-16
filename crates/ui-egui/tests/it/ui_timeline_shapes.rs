@@ -489,6 +489,12 @@ fn press(h: &mut Harness<'_, EffectcraftApp>, key: Key) {
     h.run_steps(3);
 }
 
+fn focus_label(h: &mut Harness<'_, EffectcraftApp>, label: &str) {
+    h.get_by_label(label).focus();
+    h.run_steps(2);
+    assert_eq!(focused_label(h), label);
+}
+
 fn move_focus_to(h: &mut Harness<'_, EffectcraftApp>, label: &str) {
     for _ in 0..40 {
         if focused_label(h) == label {
@@ -500,8 +506,8 @@ fn move_focus_to(h: &mut Harness<'_, EffectcraftApp>, label: &str) {
 }
 
 /// The Animate and Add menus group the colour properties in submenus, as Animation ▸ Animate Text
-/// does, and work from the keyboard: Enter on the named button opens the menu, Down to an entry,
-/// Right into its submenu, Enter to choose.
+/// does, and work from the keyboard: Enter on the named button opens the menu on its first entry,
+/// Down to an entry, Right into its submenu, Enter to choose, Escape back to the button.
 #[test]
 fn text_animator_menus_group_properties_in_submenus_reached_by_keyboard() {
     let mut s = session();
@@ -511,12 +517,14 @@ fn text_animator_menus_group_properties_in_submenus_reached_by_keyboard() {
     let mut h = harness(s);
     h.state_mut().ui.timeline.open_groups.insert(text);
     open_layer(&mut h, l);
-    h.get_by_label("Animate text").focus();
+    focus_label(&mut h, "Animate text");
     press(&mut h, Key::Enter);
+    assert!(!entry_rects(&h, "Enable Per-character 3D").is_empty(), "Enter opened the menu");
+    assert_eq!(focused_label(&h), "Enable Per-character 3D", "the menu takes the keyboard on its first entry");
     assert!(h.query_by_label_contains("Fill Color: RGB").is_none(), "no flat colour rows");
     move_focus_to(&mut h, "Fill Color");
     press(&mut h, Key::ArrowRight);
-    move_focus_to(&mut h, "RGB");
+    assert_eq!(focused_label(&h), "RGB", "Right opened Fill Color on its first entry");
     press(&mut h, Key::Enter);
     let animators = |h: &Harness<'_, EffectcraftApp>| {
         h.state().session.active_comp().unwrap().layer(LayerId(l)).unwrap().props.sub("text").unwrap().sub("animators").cloned().expect("an Animators group")
@@ -528,16 +536,23 @@ fn text_animator_menus_group_properties_in_submenus_reached_by_keyboard() {
     h.state_mut().ui.timeline.open_groups.insert(anims.uid);
     h.state_mut().ui.timeline.open_groups.insert(a.uid);
     h.run_steps(2);
-    h.get_by_label("Add property or selector").focus();
+    focus_label(&mut h, "Add property or selector");
     press(&mut h, Key::Enter);
     assert!(h.query_by_label_contains("Property: Stroke Width").is_none(), "no flat property rows");
     move_focus_to(&mut h, "Property");
     press(&mut h, Key::ArrowRight);
+    assert_eq!(focused_label(&h), "Anchor Point", "Right opened Property on its first entry");
     move_focus_to(&mut h, "Stroke Width");
     press(&mut h, Key::Enter);
     let a = animators(&h).groups().next().unwrap().clone();
     assert!(has(&a, "strokeWidth"), "Property ▸ Stroke Width was added to the animator: {:?}", a.sub("properties"));
     assert_eq!(animators(&h).groups().count(), 1, "no second animator");
+    focus_label(&mut h, "Animate text");
+    press(&mut h, Key::Enter);
+    assert_eq!(focused_label(&h), "Enable Per-character 3D");
+    press(&mut h, Key::Escape);
+    assert!(entry_rects(&h, "Enable Per-character 3D").is_empty(), "Escape closed the menu");
+    assert_eq!(focused_label(&h), "Animate text", "and gave the keyboard back to its button");
 }
 
 /// Both creation commands must expose editable widgets while preserving Position and the drawing panel's focus.

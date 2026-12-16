@@ -148,6 +148,13 @@ impl Nav {
         }
     }
 
+    /// The first enabled entry of the menu drawn at `depth`, once it is drawn for real (not in its
+    /// measuring pass).
+    pub fn first_enabled(&self, depth: usize) -> Option<Id> {
+        let level = self.levels.get(depth).filter(|l| !l.sizing)?;
+        level.rows.iter().find(|r| r.enabled).map(|r| r.id)
+    }
+
     /// The keyboard highlight: (depth, index) of the focused entry.
     fn focused(&self, focus: Option<Id>) -> Option<(usize, usize)> {
         let f = focus?;
