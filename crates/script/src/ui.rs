@@ -582,7 +582,9 @@ pub(crate) fn poll_render_wait(session: &mut Session) -> Option<J> {
     // Only this completion boundary may apply the render's own import/proxy undo steps.
     session.script_ui.render_host = None;
     session.poll_render();
-    if session.is_rendering() {
+    // A worker can finish after the poll's completion check. Resume only once the poll
+    // has consumed that job and applied its final queue updates and post-render edits.
+    if session.render_job.is_some() {
         session.script_ui.render_host = Some(host);
         return None;
     }

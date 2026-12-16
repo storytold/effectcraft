@@ -554,10 +554,13 @@ mod tests {
                 bitrate: None,
                 hdr: None,
                 color_assumed: None,
+                dolby_vision: None,
+                dolby_vision_switches: Default::default(),
             }),
             audio_streams: Vec::new(),
             container: String::new(),
             start_timecode: None,
+            drop_frame_timecode: false,
             file_size: None,
         };
         let clip = fp::MediaClip {
@@ -570,6 +573,8 @@ mod tests {
             offline: false,
             proxy: None,
             identity: None,
+            last_read: None,
+            proxy_made_from: None,
         };
         let item = doc.add_item("shot", fp::Label::Iris, fp::ItemKind::Media(Box::new(clip)), None);
         let settings = fp::SequenceSettings { width: 320, height: 180, frame_rate: ft::FrameRate { num: 25, den: 1 }, ..Default::default() };
@@ -1050,10 +1055,13 @@ mod tests {
                     bitrate: None,
                     hdr: None,
                     color_assumed: None,
+                    dolby_vision: None,
+                    dolby_vision_switches: Default::default(),
                 }),
                 audio_streams: Vec::new(),
                 container: String::new(),
                 start_timecode: None,
+                drop_frame_timecode: false,
                 file_size: None,
             };
             let media_clip = fp::MediaClip {
@@ -1066,6 +1074,8 @@ mod tests {
                 offline: false,
                 proxy: None,
                 identity: None,
+                last_read: None,
+                proxy_made_from: None,
             };
             let item = doc.add_item(clip.name, fp::Label::Iris, fp::ItemKind::Media(Box::new(media_clip)), None);
             let placed = doc

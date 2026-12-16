@@ -40,10 +40,13 @@ fn otio() -> String {
             bitrate: None,
             hdr: None,
             color_assumed: None,
+            dolby_vision: None,
+            dolby_vision_switches: Default::default(),
         }),
         audio_streams: Vec::new(),
         container: String::new(),
         start_timecode: None,
+        drop_frame_timecode: false,
         file_size: None,
     };
     let clip = fp::MediaClip {
@@ -56,6 +59,8 @@ fn otio() -> String {
         offline: false,
         proxy: None,
         identity: None,
+        last_read: None,
+        proxy_made_from: None,
     };
     let item = doc.add_item("shot", fp::Label::Iris, fp::ItemKind::Media(Box::new(clip)), None);
     let settings = fp::SequenceSettings { width: 320, height: 180, frame_rate: rate, ..Default::default() };

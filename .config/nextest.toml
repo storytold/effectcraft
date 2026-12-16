@@ -2,12 +2,6 @@
 # installs exactly that version, so an older nextest refuses to run (exit 92 REQUIRED_VERSION_NOT_MET).
 nextest-version = "0.9.150"
 
-# The JUnit report (`target/nextest/<profile>/junit.xml`, so `default` here and `ci-retry` below) gives
-# `cargo xtask test-budget` each package's test count and runtime, checked against
-# `.config/test-budget.toml`. Every profile the gate selects needs a `junit` table.
-[profile.default.junit]
-path = "junit.xml"
-
 [test-groups]
 gpu = { max-threads = 1 }
 
@@ -41,8 +35,9 @@ failure-output = "immediate"
 
 # For the pull-request and merge-train gates (`NEXTEST_PROFILE=ci-retry`): a failed
 # test reruns once, and a pass on the rerun is reported as flaky in the JUnit file
-# (target/nextest/ci-retry/junit.xml) so it can be recorded, not hidden. Pushes to main and the
-# nightly keep the default profile, with no retries: main is where a flake shows up.
+# (target/nextest/ci-retry/junit.xml, the only profile that writes one) so it can be recorded,
+# not hidden. Pushes to main and the nightly keep the default profile, with no retries and no
+# JUnit file: main is where a flake shows up.
 [profile.ci-retry]
 retries = 1
 

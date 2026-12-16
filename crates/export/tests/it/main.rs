@@ -9,6 +9,7 @@ mod hevc_av1_roundtrip;
 mod hevc_encoder;
 #[cfg(not(target_arch = "wasm32"))]
 mod mov_audio_sample_positions;
+mod mov_field_order;
 mod movie_bytes;
 mod movie_color;
 mod ms_rounded_footage;

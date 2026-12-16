@@ -125,6 +125,7 @@ impl Default for Project {
             render_templates: Default::default(),
             render_prefs: Default::default(),
             craft_links: BTreeMap::new(),
+            instance_ids: Default::default(),
         }
     }
 }

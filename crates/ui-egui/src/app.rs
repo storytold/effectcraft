@@ -17,7 +17,7 @@ mod playback;
 mod prefetch;
 mod prefs;
 mod screenshot;
-mod viewer_frames;
+pub(crate) mod viewer_frames;
 mod window;
 
 pub use gpu::{GPU_PREPARING, GpuBuild};
@@ -49,6 +49,7 @@ impl EffectcraftApp {
             auto: Default::default(),
             frames: Frames::default(),
             playback: Playback::default(),
+            preview_ui_generation: 0,
             dialog: None,
             hooks: Hooks::default(),
             link_close: Default::default(),

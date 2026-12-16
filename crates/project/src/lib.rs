@@ -93,6 +93,10 @@ pub struct Project {
     /// Craft Link bindings in this document (`link_id` → binding). Empty projects omit the field.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub craft_links: BTreeMap<String, CraftLinkBinding>,
+    /// The identities of the template instances in this state ([`essential::InstanceIds`]). Not
+    /// saved: a project that is opened starts with new ones.
+    #[serde(skip)]
+    pub instance_ids: essential::InstanceIds,
 }
 
 #[cfg(test)]

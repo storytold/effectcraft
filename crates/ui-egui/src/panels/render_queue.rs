@@ -631,7 +631,7 @@ fn current_render_strip(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::P
     let bar = Rect::from_min_max(pos2(x0, render_b.min.y + 4.0), pos2(nb.min.x - 16.0, render_b.max.y - 4.0));
     p.rect_filled(bar, 3.0, t.field_bg);
     p.rect_stroke(bar, 3.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
-    let frac = progress.as_ref().filter(|p| p.total > 0).map(|p| (p.done as f32 / p.total as f32).clamp(0.0, 1.0)).unwrap_or(0.0);
+    let frac = progress.map_or(0.0, effectcraft_engine::render_queue::JobState::frame_fraction);
     if frac > 0.0 {
         let fill = Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar.height()));
         p.rect_filled(fill, 3.0, t.accent);

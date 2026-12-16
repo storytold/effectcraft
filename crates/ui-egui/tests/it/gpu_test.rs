@@ -47,3 +47,18 @@ impl<State> RenderSerial for egui_kittest::Harness<'_, State> {
         self.render().map_err(|error| format!("{error:?}"))
     }
 }
+
+/// `made`, or `None` (the test skips, saying why) when there is no GPU, unless
+/// `EFFECTCRAFT_REQUIRE_GPU=1` (set on CI, as for effectcraft-gpu's tests): then it fails.
+pub(crate) fn require_gpu<G, E: std::fmt::Display>(test: &str, made: Result<G, E>) -> Option<G> {
+    match made {
+        Ok(g) => Some(g),
+        Err(e) if std::env::var("EFFECTCRAFT_REQUIRE_GPU").is_ok_and(|v| v == "1") => {
+            panic!("{test}: EFFECTCRAFT_REQUIRE_GPU=1 but there is no GPU: {e}")
+        }
+        Err(e) => {
+            eprintln!("{test}: no GPU ({e}): skipping");
+            None
+        }
+    }
+}

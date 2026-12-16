@@ -90,7 +90,10 @@ pub use color2::{Curve, auto_correct_settings, color_link_mode, color_link_sampl
 pub use color3::{OffsetCurve, parse_map, tint_offset};
 pub use distort::{transform_grow, transform_matrix_px, transform_shutter};
 pub use distort2::{MAGNIFY_MODES, bezier_grid, mesh_grid, parse_mesh, turbulent_amount_px};
-pub use distort3::{RESHAPE_POINTS, ReshapeSetup, SmearSetup, cc_smear_pad, reshape_setup, smear_setup, warp_inverse_map};
+pub use distort3::{
+    POWER_PIN_SHEET_EPSILON, RESHAPE_POINTS, ReshapeSetup, SmearSetup, cc_smear_pad, power_pin_domain, power_pin_pad, power_pin_partial_padding, reshape_setup,
+    smear_setup, warp_inverse_map,
+};
 pub use distort4::liquify_mesh;
 use effectcraft_keyframe::Value;
 use effectcraft_project::build::Ids;
@@ -107,7 +110,7 @@ pub use stylize2::{strobe_on, strobe_seed};
 pub use blur2::{CAMERA_LENS_MAX_RADIUS, camera_lens_plain, camera_lens_radius, camera_lens_spans, radial_fast_pad};
 pub use generate::{cell_size, four_color_jitter, four_color_softening, gen_mode};
 pub use generate2::pattern_kind as cell_pattern_kind;
-pub use generate2::{BoltSeg, Contour, Ghost, RadioPlan, Wave, flare_ghosts, lightning_segments, radio_plan};
+pub use generate2::{BoltSeg, Contour, Ghost, RadioPlan, Wave, flare_ghosts, flare_style, lightning_segments, radio_plan};
 pub use generate3::{
     Coverage, MarksPlan, PaintPlan, Seg, eyedropper_color, marks_plan, paint_bucket_region, paint_plan, plan_reads_pixels, poly_segs, scribble_style,
 };
@@ -140,7 +143,9 @@ pub use sim2::{
     wave_world_plan,
 };
 pub use utility::{Lut, cineon_gamma, cineon_gamma_scale, load_lut, lut_file, lut_files, lut_params};
-pub use vr::{cpu_only as vr_cpu_only, equi_dir as vr_equi_dir, rotation as vr_rotation};
+pub use vr::{
+    Proj as VrProjection, converter_projections as vr_converter_projections, cpu_only as vr_cpu_only, equi_dir as vr_equi_dir, rotation as vr_rotation,
+};
 
 /// Effect categories in Effects & Presets order.
 pub const CATEGORIES: &[&str] = &[
@@ -578,6 +583,10 @@ pub trait EffectHost: Sync {
     fn params_at(&self, _layer_time: f64) -> Option<Params> {
         None
     }
+    /// Stored keyframe times in layer seconds for a parameter of the current effect.
+    fn param_key_times(&self, _id: &str) -> Vec<f64> {
+        Vec::new()
+    }
     /// Parameter `id` (a [`flatten_params`] id such as `birthRate`) of effect `effect_index` in
     /// the layer's stack (the running effect's [`EffectEnv::effect_index`]) at another **layer
     /// time**: stepped particle systems sample their Birth Rate (#1373) and producer position
@@ -613,6 +622,9 @@ pub struct EffectEnv<'a> {
     pub working_space: Option<effectcraft_color::ColorSpace>,
     /// Working-space pixels are linear light (Linearize Working Space).
     pub working_linear: bool,
+    /// Encode linear color written as RGB by effects that read raw auxiliary planes. None for a
+    /// linear working buffer or an effect invoked without a colour pipeline.
+    pub linear_aux_encoding: Option<effectcraft_color::ColorSpace>,
     /// The project works in 32 bpc float (Levels' "Off for 32 bpc Color" clips only below it).
     pub float_depth: bool,
     /// The composition's shutter (angle and phase in degrees, samples per frame) when both the
@@ -1317,6 +1329,40 @@ pub(crate) fn run_fx(id: &str, vals: &[(&str, Value)], img: Image, time: f64, en
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_parameter_limit_depends_on_manifest_api() {
+        use plugin::{PluginManifest, PluginParam, PluginParamKind};
+
+        let mut manifest = PluginManifest {
+            api: 2,
+            id: "org.example.many_parameters".into(),
+            name: "Many Parameters".into(),
+            category: "Test".into(),
+            version: String::new(),
+            author: String::new(),
+            description: String::new(),
+            params: Vec::new(),
+        };
+        let param = |index| PluginParam {
+            id: format!("control_{index}"),
+            name: format!("Control {index}"),
+            group: String::new(),
+            kind: PluginParamKind::Checkbox { default: false },
+        };
+        manifest.params.extend((0..1029).map(param));
+        assert!(manifest.validate().is_ok());
+        manifest.params.extend((1029..4096).map(param));
+        assert!(manifest.validate().is_ok());
+        manifest.params.push(param(4096));
+        assert!(manifest.validate().unwrap_err().contains("at most 4096"));
+
+        manifest.api = 1;
+        manifest.params.truncate(257);
+        assert!(manifest.validate().unwrap_err().contains("at most 256"));
+        manifest.params.pop();
+        assert!(manifest.validate().is_ok());
+    }
 
     /// #1938: Corner Pin's growth spans the pinned quad, and past the side cap or the pixel
     /// budget it is cut by one factor instead of being dropped.
