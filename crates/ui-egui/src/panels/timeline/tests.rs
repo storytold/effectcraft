@@ -1159,3 +1159,17 @@ fn shape_header_drop_keeps_resolved_same_parent_index_and_suppresses_noop() {
         assert_eq!(moved.props.find_group(nested).unwrap().children.iter().map(Node::uid).collect::<Vec<_>>(), vec![path_uid, stroke_uid, moving]);
     }
 }
+
+#[test]
+fn track_matte_luma_and_invert_toggles() {
+    use effectcraft_project::MatteKind;
+    assert_eq!(super::matte_toggle_luma(MatteKind::Alpha), MatteKind::Luma);
+    assert_eq!(super::matte_toggle_luma(MatteKind::Luma), MatteKind::Alpha);
+    assert_eq!(super::matte_toggle_luma(MatteKind::AlphaInverted), MatteKind::LumaInverted);
+    assert_eq!(super::matte_toggle_luma(MatteKind::LumaInverted), MatteKind::AlphaInverted);
+
+    assert_eq!(super::matte_toggle_invert(MatteKind::Alpha), MatteKind::AlphaInverted);
+    assert_eq!(super::matte_toggle_invert(MatteKind::AlphaInverted), MatteKind::Alpha);
+    assert_eq!(super::matte_toggle_invert(MatteKind::Luma), MatteKind::LumaInverted);
+    assert_eq!(super::matte_toggle_invert(MatteKind::LumaInverted), MatteKind::Luma);
+}
