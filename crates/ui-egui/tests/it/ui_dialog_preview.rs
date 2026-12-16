@@ -336,3 +336,86 @@ fn mask_shape_from_the_layer_menu_edits_the_first_mask_from_its_own_bounds() {
     assert_eq!(h.state().dialog_state().form.base["mask"].as_u64(), Some(mask));
     assert!((form_number(&h, "bounds[0]") - b["left"].as_f64().unwrap()).abs() < 1e-9, "not the layer's box");
 }
+
+#[test]
+fn mask_shape_does_not_open_on_a_locked_layer_or_mask() {
+    let mut h = harness(mask_setup);
+    let (layer, _, mask, path) = mask_ids(&h);
+    let before = mask_path(&h);
+    h.state_mut().session.execute("layer.select", json!({"layers": [layer]})).unwrap();
+    open_mask_rows(&mut h);
+    h.state_mut().session.execute("layer.setSwitch", json!({"layers": [layer], "switch": "locked", "value": true})).unwrap();
+    h.run_steps(3);
+    let ctx = h.ctx.clone();
+    let refused = menus::invoke(h.state_mut(), &ctx, "layer.mask.shape", json!({})).unwrap_err();
+    h.run_steps(3);
+    assert_eq!(h.state().dialog, None, "no dialog for a locked layer");
+    assert!(refused.contains("locked"), "the reason is given: {refused}");
+    h.state_mut().session.execute("layer.setSwitch", json!({"layers": [layer], "switch": "locked", "value": false})).unwrap();
+    h.state_mut().session.execute("layer.mask.lock", json!({"layer": layer, "mask": mask, "value": true})).unwrap();
+    h.run_steps(3);
+    click(&mut h, &format!("timeline.prop.{path}.value"));
+    assert_eq!(h.state().dialog, None, "no dialog for a locked mask");
+    assert!(h.state().ui.status.contains("locked"), "the reason is shown: {}", h.state().ui.status);
+    assert_eq!(mask_path(&h), before);
+}
+
+#[test]
+fn mask_shape_keeps_the_dialog_open_while_the_box_is_refused() {
+    let mut h = harness(mask_setup);
+    let path = open_mask_rows(&mut h);
+    let before = mask_path(&h);
+    let undo = undo_len(&h);
+    click(&mut h, &format!("timeline.prop.{path}.value"));
+    let left = form_number(&h, "bounds[0]");
+    set_form_number(&mut h, "bounds[2]", left - 10.0);
+    click(&mut h, "form.ok");
+    assert_eq!(h.state().dialog, Some(Dialog::Form), "OK does not close the dialog");
+    assert_eq!(form_number(&h, "bounds[2]"), left - 10.0, "the draft is kept");
+    let error = h.state().auto.find("form.error").map(|e| e.label.clone()).unwrap_or_default();
+    assert!(error.contains("Right"), "the dialog says what is wrong: {error:?}");
+    set_form_number(&mut h, "bounds[2]", left + 100.0);
+    assert!(h.state().auto.find("form.error").is_none(), "the error goes once the box is right");
+    click(&mut h, "form.ok");
+    assert_eq!(h.state().dialog, None);
+    assert_ne!(mask_path(&h), before);
+    assert_eq!(undo_len(&h), undo + 1, "one undo step");
+}
+
+#[test]
+fn mask_shape_edits_the_mask_of_a_comp_that_is_not_active() {
+    let mut h = harness(mask_setup);
+    let (layer, _, mask, _) = mask_ids(&h);
+    let comp = h.state().session.active_comp_id().unwrap().0;
+    let before = mask_path(&h);
+    h.state_mut().session.execute("comp.new", json!({"name": "Other", "width": 200, "height": 100, "duration": 2})).unwrap();
+    h.run_steps(3);
+    assert_ne!(h.state().session.active_comp_id().map(|c| c.0), Some(comp));
+    open(&mut h, "layer.mask.shape", json!({"comp": comp, "layer": layer, "mask": mask}));
+    assert_eq!(h.state().dialog_state().form.base["comp"].as_u64(), Some(comp), "the dialog edits the comp it read");
+    let right = form_number(&h, "bounds[2]");
+    set_form_number(&mut h, "bounds[2]", right + 30.0);
+    click(&mut h, "form.ok");
+    assert_eq!(h.state().dialog, None);
+    let l =
+        h.state().session.project.comp(effectcraft_engine::project::ItemId(comp)).unwrap().layer(effectcraft_engine::project::LayerId(layer)).unwrap().clone();
+    let after = l.masks().unwrap().find_group(mask).unwrap().get("path").unwrap().value.as_path().unwrap().clone();
+    assert_ne!(after, before, "the mask in the other comp changed");
+}
+
+#[test]
+fn cancel_keeps_an_edit_made_while_mask_shape_was_open() {
+    let mut h = harness(mask_setup);
+    let path = open_mask_rows(&mut h);
+    let (layer, _, mask, _) = mask_ids(&h);
+    click(&mut h, &format!("timeline.prop.{path}.value"));
+    let undo = undo_len(&h);
+    h.state_mut().session.execute("layer.mask.set", json!({"layer": layer, "mask": mask, "field": "opacity", "value": 50})).unwrap();
+    h.run_steps(3);
+    click(&mut h, "form.cancel");
+    assert_eq!(h.state().dialog, None);
+    let l = &h.state().session.active_comp().unwrap().layers[0];
+    let opacity = l.masks().unwrap().find_group(mask).unwrap().get("opacity").unwrap().value.clone();
+    assert_eq!(opacity, effectcraft_engine::keyframe::Value::Scalar(50.0), "nothing was previewed, so nothing is taken back");
+    assert_eq!(undo_len(&h), undo + 1, "the edit keeps its undo step");
+}

@@ -94,6 +94,9 @@ pub fn sync(app: &mut EffectcraftApp, command: &str, params: Value) {
 
 /// The project as the dialog found it.
 fn put_back(app: &mut EffectcraftApp) {
+    if app.dialog_state.live.applied.is_none() {
+        return;
+    }
     if let Some(cp) = app.dialog_state.live.checkpoint.clone() {
         let at = app.dialog_state.live.applied_at.take();
         // Only what the preview did is taken back: an edit made while the dialog was open stays.

@@ -100,7 +100,11 @@ pub struct Form {
     pub base: Value,
     pub fields: Vec<Field>,
     pub preview: bool,
+    pub check: Option<FormCheck>,
+    pub error: Option<String>,
 }
+
+pub type FormCheck = fn(&effectcraft_engine::Session, &Value) -> effectcraft_engine::Result<()>;
 
 impl Form {
     /// The command parameters: `base` plus every field.
@@ -137,7 +141,7 @@ impl Form {
 
 /// Open a form dialog.
 pub fn form(app: &mut EffectcraftApp, title: &str, command: &str, base: Value, fields: Vec<Field>) {
-    app.dialog_state.form = Form { title: title.into(), command: command.into(), base, fields, preview: false };
+    app.dialog_state.form = Form { title: title.into(), command: command.into(), base, fields, preview: false, check: None, error: None };
     app.dialog = Some(Dialog::Form);
 }
 
@@ -877,7 +881,7 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
 }
 
 fn open_mask_shape(app: &mut EffectcraftApp, p: &Value) -> bool {
-    let Ok((layer, mask, b)) = effectcraft_engine::commands::mask_bounds(&app.session, p) else { return false };
+    let Ok((comp, layer, mask, b)) = effectcraft_engine::commands::mask_shape_target(&app.session, p) else { return false };
     let fields = vec![
         Field::num("bounds[1]", "Top (pixels)", b[1]),
         Field::num("bounds[0]", "Left (pixels)", b[0]),
@@ -885,8 +889,9 @@ fn open_mask_shape(app: &mut EffectcraftApp, p: &Value) -> bool {
         Field::num("bounds[3]", "Bottom (pixels)", b[3]),
         Field::choice("shape", "Shape", &[("Keep Shape", json!("keep")), ("Rectangle", json!("rect")), ("Ellipse", json!("ellipse"))], 0),
     ];
-    form(app, "Mask Shape", "layer.mask.shape", json!({"layer": layer.0, "mask": mask}), fields);
+    form(app, "Mask Shape", "layer.mask.shape", json!({"comp": comp.0, "layer": layer.0, "mask": mask}), fields);
     app.dialog_state.form.preview = true;
+    app.dialog_state.form.check = Some(effectcraft_engine::commands::mask_shape_check);
     super::live_preview::begin(app, Dialog::Form);
     true
 }
@@ -1051,7 +1056,7 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             _ => 30.0,
         })
         .sum();
-    let h = 120.0 + rows + if previewing { 30.0 } else { 0.0 };
+    let h = 120.0 + rows + if previewing { 30.0 } else { 0.0 } + if f.error.is_some() { 24.0 } else { 0.0 };
     let mut regs: Vec<(String, egui::Rect, String)> = vec![];
     let mut browse: Option<usize> = None;
     let mut focused = false;
@@ -1066,10 +1071,15 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         if previewing {
             super::live_preview::checkbox(ui, &mut app.auto, &mut preview_on, "form.preview");
         }
-        valid = f.fields.iter().all(|field| match &field.kind {
-            FieldKind::StringList { items, .. } => !items.is_empty() && items.iter().all(|item| !item.text.is_empty()),
-            _ => true,
-        });
+        if let Some(error) = &f.error {
+            let r = ui.colored_label(t.danger, tr(error));
+            regs.push(("form.error".into(), r.rect, error.clone()));
+        }
+        valid = f.error.is_none()
+            && f.fields.iter().all(|field| match &field.kind {
+                FieldKind::StringList { items, .. } => !items.is_empty() && items.iter().all(|item| !item.text.is_empty()),
+                _ => true,
+            });
         ui.add_space(14.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let b = ui.add_enabled(valid, egui::Button::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
@@ -1110,6 +1120,8 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         }
     }
     let enter = !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+    f.error = f.check.and_then(|check| check(&app.session, &f.params()).err()).map(|e| e.to_string());
+    valid &= f.error.is_none();
     app.dialog_state.form = f.clone();
     if previewing {
         app.dialog_state.live.on = preview_on;
@@ -1257,6 +1269,8 @@ mod tests {
                 Field::choice("mode", "M", &[("A", json!("a")), ("B", json!("b"))], 1),
             ],
             preview: false,
+            check: None,
+            error: None,
         };
         assert_eq!(f.params(), json!({"prop": "position", "value": [10.0, 20.0], "mode": "b"}));
     }
@@ -1278,6 +1292,8 @@ mod tests {
                 base: json!({"paths": [path, path], "importAs": import_as, "background": background}),
                 fields: vec![],
                 preview: false,
+                check: None,
+                error: None,
             };
             app.dialog = Some(Dialog::Form);
             let raw = egui::RawInput {
@@ -1308,6 +1324,8 @@ mod tests {
             base: json!({"prop": "position"}),
             fields: vec![Field::num("value[0]", "X", 960.0), Field::num("value[1]", "Y", 540.0)],
             preview: false,
+            check: None,
+            error: None,
         };
         app.dialog = Some(Dialog::Form);
         let frame = |app: &mut EffectcraftApp, events: Vec<egui::Event>| {
