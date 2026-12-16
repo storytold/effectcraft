@@ -307,7 +307,7 @@ fn shape_group_moves_outward_and_reject_bad_indices_layers_and_locks() {
 }
 
 /// Delete with a text animator, mask or shape group selected removes just those groups, in one
-/// undo step, and keeps their layers (#151). A fixed group selected still deletes the layer.
+/// undo step, and keeps their layers (#151). A fixed group selected is refused and its layer stays.
 #[test]
 fn delete_removes_selected_groups_not_their_layer() {
     let mut s = Session::default();
@@ -345,8 +345,10 @@ fn delete_removes_selected_groups_not_their_layer() {
 
     let tr = s.active_comp().unwrap().layer(LayerId(t)).unwrap().props.sub("transform").unwrap().uid;
     s.execute("prop.select", json!({"layer": t, "prop": tr, "selectKeys": false})).unwrap();
-    delete(&mut s);
-    assert!(s.active_comp().unwrap().layer(LayerId(t)).is_none(), "a fixed group selected: the layer goes");
+    let undo = s.history.undo.len();
+    assert!(s.execute("edit.clear", json!({})).is_err(), "a fixed group can't be deleted");
+    assert!(s.active_comp().unwrap().layer(LayerId(t)).is_some(), "a fixed group selected: the layer stays");
+    assert_eq!(s.history.undo.len(), undo);
 }
 
 /// #1061: a text animator renames like an effect, with undo; an empty name is refused.

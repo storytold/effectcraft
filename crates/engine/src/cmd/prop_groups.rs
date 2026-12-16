@@ -2,7 +2,8 @@
 //! effect, mask, shape item or text animator (what scripting's `PropertyGroup.name`, `enabled`,
 //! `remove()`, `duplicate()` and `moveTo()` do, and what agents need without a UI selection).
 
-use effectcraft_project::{ItemId, LayerId, LayerSource, Node, PropGroup, Uid};
+use effectcraft_project::styles;
+use effectcraft_project::{ItemId, Layer, LayerId, LayerSource, Node, PropGroup, Uid};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, b_p, bad, has_layers, layer_mut, layer_p, layers_p, str_p};
@@ -70,17 +71,81 @@ fn remove_groups(s: &mut Session, cid: ItemId, groups: &[(LayerId, Uid)], label:
     })
 }
 
-/// Edit ▸ Clear with masks, shape items, text animators or trackers selected in the active comp:
-/// removes those groups (not their layers) in one undo step. None when none are selected.
-pub(crate) fn remove_selected(s: &mut Session) -> Result<Option<Value>> {
-    let (Some(cid), Some(c)) = (s.active_comp_id(), s.active_comp()) else { return Ok(None) };
-    let groups: Vec<(LayerId, Uid)> =
-        s.state.selected_props.iter().filter(|(lid, uid)| c.layer(*lid).and_then(|l| l.props.find_group(*uid)).is_some_and(is_instance)).copied().collect();
-    if groups.is_empty() {
-        return Ok(None);
+#[derive(Clone, Copy)]
+enum Deletion {
+    Node,
+    Style,
+    Items,
+}
+
+impl Deletion {
+    fn of(layer: &Layer, uid: Uid) -> Option<Deletion> {
+        let chain = layer.props.node_chain(uid)?;
+        let group = chain.last()?.as_group()?;
+        let parent = chain.iter().rev().nth(1).and_then(|n| n.as_group());
+        let parent_id = parent.map(|p| p.match_id.as_str());
+        if is_instance(group) {
+            return Some(Deletion::Node);
+        }
+        let whole_styles = group.match_id == styles::GROUP && parent.is_none();
+        if whole_styles || (parent_id == Some(styles::GROUP) && group.match_id != styles::BLENDING) {
+            return Some(Deletion::Style);
+        }
+        let list = match group.match_id.as_str() {
+            "masks" | "effects" => parent.is_none(),
+            "animators" => parent_id == Some("text"),
+            "contents" => parent.is_none_or(is_instance),
+            _ => false,
+        };
+        (list && !group.children.is_empty()).then_some(Deletion::Items)
     }
-    remove_groups(s, cid, &groups, "Delete")?;
-    Ok(Some(json!(groups.len())))
+
+    fn apply(self, layer: &mut Layer, uid: Uid) -> Result<()> {
+        match self {
+            Deletion::Node => {
+                if let Some(parent) = layer.props.parent_of_mut(uid) {
+                    parent.children.retain(|n| n.uid() != uid);
+                }
+            }
+            Deletion::Style => super::styles::remove_style(layer, uid)?,
+            Deletion::Items => {
+                if let Some(g) = layer.props.find_group_mut(uid) {
+                    g.children.clear();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn has_node(layer: &Layer, uid: Uid) -> bool {
+    layer.props.node_chain(uid).is_some()
+}
+
+/// Edit ▸ Clear with property rows selected in the active comp: removes what each selected row
+/// stands for, all in one undo step, and never the layers they belong to. `None` when no row is
+/// selected; an error, changing nothing, when none of the selected rows can be deleted.
+pub(crate) fn delete_selected_props(s: &mut Session) -> Result<Option<Value>> {
+    let (Some(cid), Some(comp)) = (s.active_comp_id(), s.active_comp()) else { return Ok(None) };
+    let live: Vec<(LayerId, Uid)> = s.state.selected_props.iter().filter(|(l, u)| comp.layer(*l).is_some_and(|l| has_node(l, *u))).copied().collect();
+    let Some(&(first_layer, first_uid)) = live.first() else { return Ok(None) };
+    let deletions: Vec<(LayerId, Uid, Deletion)> = live.iter().filter_map(|&(l, u)| Some((l, u, Deletion::of(comp.layer(l)?, u)?))).collect();
+    if deletions.is_empty() {
+        let name = comp.layer(first_layer).and_then(|l| l.props.name_path_of(first_uid)).unwrap_or_default();
+        return Err(bad("edit.clear", format!("{name} can't be deleted; select the layer to delete it")));
+    }
+    s.edit("Delete", None, |proj, st| {
+        for (lid, uid, deletion) in &deletions {
+            deletion.apply(layer_mut(proj, cid, *lid)?, *uid)?;
+        }
+        let comp = proj.comp(cid).ok_or(EngineError::NoComp)?;
+        let live = |lid: LayerId, uid: Uid| comp.layer(lid).is_some_and(|l| has_node(l, uid));
+        st.selected_props.retain(|(l, u)| live(*l, *u));
+        st.selected_keys.retain(|k| live(k.layer, k.prop));
+        st.selected_vertices.retain(|v| live(v.layer, v.mask));
+        Ok(())
+    })?;
+    Ok(Some(json!(deletions.len())))
 }
 
 /// Shape items (groups, paths, paints and path operations) selected in the Contents of the

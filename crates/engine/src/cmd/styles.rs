@@ -7,7 +7,7 @@
 
 use effectcraft_project::build::Ids;
 use effectcraft_project::styles::{self as st, GROUP, STYLES};
-use effectcraft_project::{ItemId, LayerId, Uid};
+use effectcraft_project::{ItemId, Layer, LayerId, Uid};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, b_p, bad, f_p, has_comp, has_layers, layer_mut, layer_p, layers_p, str_p, time_p};
@@ -143,25 +143,28 @@ fn find_style(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, LayerId, Uid
 fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid, uid) = find_style(s, p, "layer.style.remove")?;
     s.edit("Remove Layer Style", None, |proj, state| {
-        let l = layer_mut(proj, cid, lid)?;
-        let whole = l.layer_styles().is_some_and(|g| g.uid == uid);
-        if whole {
-            l.props.children.retain(|c| c.match_id() != GROUP);
-        } else if let Some(g) = l.props.sub_mut(GROUP) {
-            if g.sub(st::BLENDING).is_some_and(|b| b.uid == uid) {
-                return Err(bad("layer.style.remove", "Blending Options can't be removed"));
-            }
-            g.children.retain(|c| c.uid() != uid);
-            // The last style gone removes the Layer Styles group, as in AE, unless its Blending
-            // Options were changed (they can be edited with no style since #1389).
-            if g.children.iter().all(|c| c.match_id() == st::BLENDING) && g.sub(st::BLENDING).is_none_or(st::blending_is_default) {
-                l.props.children.retain(|c| c.match_id() != GROUP);
-            }
-        }
+        remove_style(layer_mut(proj, cid, lid)?, uid)?;
         state.selected_props.retain(|(_, u)| *u != uid);
         Ok(())
     })?;
     Ok(Value::Null)
+}
+
+pub(crate) fn remove_style(l: &mut Layer, uid: Uid) -> Result<()> {
+    if l.layer_styles().is_some_and(|g| g.uid == uid) {
+        l.props.children.retain(|c| c.match_id() != GROUP);
+    } else if let Some(g) = l.props.sub_mut(GROUP) {
+        if g.sub(st::BLENDING).is_some_and(|b| b.uid == uid) {
+            return Err(bad("layer.style.remove", "Blending Options can't be removed"));
+        }
+        g.children.retain(|c| c.uid() != uid);
+        // The last style gone removes the Layer Styles group, as in AE, unless its Blending
+        // Options were changed (they can be edited with no style since #1389).
+        if g.children.iter().all(|c| c.match_id() == st::BLENDING) && g.sub(st::BLENDING).is_none_or(st::blending_is_default) {
+            l.props.children.retain(|c| c.match_id() != GROUP);
+        }
+    }
+    Ok(())
 }
 
 /// Eye switch of a style (or of the whole Layer Styles group: `style: "layerStyles"`).

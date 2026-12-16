@@ -12,6 +12,7 @@ mod anim_tools;
 mod aux_footage;
 mod blender;
 mod camera_track;
+mod clear;
 mod codec_options;
 mod color_view;
 mod crypto_pick;

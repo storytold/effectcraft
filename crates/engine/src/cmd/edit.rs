@@ -177,10 +177,13 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `edit.clear`: delegates to `text.delete` while editing text (deleting the selection or
 /// preceding character/word), then handles selected Time Remap (turning remapping off), keyframes, loose mask
-/// vertices, puppet pins, effects, masks/shape items/text animators/trackers, and finally the
-/// selected (or given) unlocked layers. Layer and selected-property-group paths return the number
-/// removed; text, Time Remap, keyframe, loose-vertex, puppet-pin and effect paths return their
-/// delegated command's result.
+/// vertices, puppet pins and selected property rows, and finally the selected (or given) unlocked
+/// layers. Without `layers`, a selected property row never deletes its layer: each row removes
+/// what it stands for (an effect, mask, shape item, animator, selector, tracker or layer style;
+/// the Masks, Effects, Contents and Animators rows empty their lists; the Layer Styles row removes
+/// every style), all in one undo step, and when no selected row can be deleted the command fails
+/// and changes nothing. Layer and property-row paths return the number removed; text, Time
+/// Remap, keyframe, loose-vertex and puppet-pin paths return their delegated command's result.
 ///
 /// Layer removal also unparents surviving children in place, clears track mattes that pointed
 /// at a removed layer and rewrites layer-reference values and keys to `None` in the same undo
@@ -229,12 +232,7 @@ fn delete_selection(s: &mut Session, p: &Value) -> Result<Option<Value>> {
     if no_layers && !super::puppet::selected_pins(s).is_empty() {
         return Ok(Some(s.execute("puppet.removePin", json!({}))?));
     }
-    // Effects selected → remove them.
-    if no_layers && !super::effect::selected_effects(s).is_empty() {
-        return Ok(Some(s.execute("effect.remove", json!({}))?));
-    }
-    // Masks, shape items, text animators or trackers selected → remove them.
-    if no_layers && let Some(n) = super::prop_groups::remove_selected(s)? {
+    if no_layers && let Some(n) = super::prop_groups::delete_selected_props(s)? {
         return Ok(Some(n));
     }
     Ok(None)
