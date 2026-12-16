@@ -8,6 +8,7 @@
 
 use effectcraft_engine::color::BlendMode;
 use effectcraft_engine::keyframe::{Interp, Value};
+use effectcraft_engine::project::styles::global_light_link;
 use effectcraft_engine::project::{
     Comp, FootageKind, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, MatteKind, Node, ParamUi, Project, PropGroup, Property,
 };
@@ -4730,10 +4731,20 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
     let cy = rc.cy;
     let uid = &prop.uid;
 
-    let value = ectx.value(layer, prop);
+    let global = global_light_link(layer, *uid).filter(|link| ectx.value(layer, link.switch).as_bool()).map(|link| ectx.value(layer, link.global));
+    let value = global.clone().unwrap_or_else(|| ectx.value(layer, prop));
     let vx = (cw.switches + 4.0).max(name_x + 120.0);
     let ve = ValueEdit::new(ui, &lp, layer, prop, pos2(vx, cy), ectx.time);
-    let dims = value_editor(app, ui, &ve, &value, &mut *actions);
+    let dims = if global.is_some() {
+        let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()).disabled());
+        let dims = value_editor(app, &mut cell, &ve, &value, &mut *actions);
+        if let Some(r) = ui.ctx().read_response(value_id(*uid, 0)) {
+            r.on_disabled_hover_text(crate::i18n::tr(super::layer_styles_dialog::FOLLOWS_GLOBAL_LIGHT));
+        }
+        dims
+    } else {
+        value_editor(app, ui, &ve, &value, &mut *actions)
+    };
     if !dims.is_empty() {
         dim_hits.push((*uid, dims));
     }
@@ -6410,6 +6421,10 @@ fn effects_submenu(ui: &mut egui::Ui, layers: &[u64], item: &mut dyn FnMut(&mut 
     });
 }
 
+fn value_id(uid: u64, d: usize) -> egui::Id {
+    egui::Id::unique(("v", uid, d))
+}
+
 fn fmt_num(v: f64, d: usize) -> String {
     format!("{v:.d$}")
 }
@@ -6496,7 +6511,7 @@ fn scalar_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
         _ => (-1e9, 1e9, 1, 1.0),
     };
     if matches!(prop.ui, ParamUi::Angle) {
-        let (rr, dr, nv, step) = super::fx_widgets::angle_field_step(ui, pos2(x, y), egui::Id::unique(("v", uid, 0)), *v, 1, &vt);
+        let (rr, dr, nv, step) = super::fx_widgets::angle_field_step(ui, pos2(x, y), value_id(uid, 0), *v, 1, &vt);
         app.auto.add(&format!("timeline.prop.{uid}.value"), dr, &prop.name);
         app.auto.add(&format!("timeline.prop.{uid}.revolutions"), rr, &prop.name);
         if let Some(nv) = nv {
@@ -6510,7 +6525,7 @@ fn scalar_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
         let (r, nv, _, step) = widgets::hot_number_step_at(
             ui,
             pos2(x, y),
-            egui::Id::unique(("v", uid, 0)),
+            value_id(uid, 0),
             *v,
             &widgets::HotSpec { speed, range: (min, max), decimals: dec.max(1), suffix },
             &vt,
@@ -6561,7 +6576,7 @@ fn vector_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
         let (r, nv, _, step) = widgets::hot_number_step_at(
             ui,
             pos2(x, y),
-            egui::Id::unique(("v", uid, d)),
+            value_id(uid, d),
             c[d],
             &widgets::HotSpec { speed: if pct { 0.5 } else { 1.0 }, range, decimals: 1, suffix },
             &vt,

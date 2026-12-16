@@ -253,6 +253,45 @@ fn layer_style_controls_stay_reachable_in_a_small_window() {
     }
 }
 
+#[test]
+fn layer_style_angle_says_when_global_light_sets_it() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let mut h = harness(1400.0);
+    h.state_mut().session.prefs.general.language = "en".into();
+    let lid = open_drop_shadow(&mut h, 100);
+    let set = |h: &mut Harness<'_, EffectcraftApp>, path: &str, value: serde_json::Value| {
+        h.state_mut().session.execute("prop.set", json!({"layer": lid, "path": format!("layerStyles/dropShadow/{path}"), "value": value})).unwrap();
+        h.run_steps(3);
+    };
+    let angle = |h: &Harness<'_, EffectcraftApp>| {
+        let r = rect(h, "dialog.layerStyle.value.dropShadow/angle").expand(1.0);
+        let node = h
+            .query_all_by_role(Role::SpinButton)
+            .find(|n| n.accesskit_node().bounding_box().is_some_and(|b| r.contains(pos2((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0))))
+            .expect("the Angle control");
+        let a = node.accesskit_node();
+        (a.is_disabled(), a.numeric_value(), a.description().unwrap_or_default().to_string())
+    };
+    set(&mut h, "angle", json!(45));
+    let (disabled, value, _) = angle(&h);
+    assert!(!disabled && value == Some(45.0), "a new style's own Angle: {disabled} {value:?}");
+
+    set(&mut h, "useGlobalLight", json!(true));
+    let (disabled, value, why) = angle(&h);
+    assert!(disabled, "Global Light sets the Angle");
+    assert_eq!(value, Some(120.0), "the global angle is shown");
+    assert!(why.contains("Global Light"), "{why}");
+    let at = in_view(&h, "dialog.layerStyle.value.dropShadow/angle");
+    drag(&mut h, at, at + vec2(60.0, 0.0));
+    assert_eq!(style_value(&mut h, lid, "angle"), 45.0, "dragging it changes nothing");
+
+    set(&mut h, "useGlobalLight", json!(false));
+    let (disabled, value, _) = angle(&h);
+    assert!(!disabled && value == Some(45.0), "the own Angle is back: {disabled} {value:?}");
+}
+
 /// #1389: on a layer with no styles, Blending Options shows its controls instead of an empty
 /// page. Opening the dialog adds nothing; the first change creates the Layer Styles group, and
 /// the group and the whole drag are one undo step.
