@@ -8,13 +8,14 @@
 //!
 //! * `uniform float|float2|float3|float4|int name;` becomes a property of the
 //!   effect (`u_name`), so it can be keyframed and driven by expressions.
-//!   `iResolution` (the layer), `iTime` (layer time), `iTimeDelta`, `iFrame`,
-//!   `iMouse` and `iDate` are filled by the renderer.
+//!   `iResolution` (the layer), `iTime` (layer time), `iTimeDelta` and `iFrame`
+//!   are filled by the renderer. `iMouse` and `iDate` compile but are always zero.
 //! * `uniform shader name;` samples a picture with `name.eval(coord)` in layer
 //!   pixels. `uBackdrop` is the effect's input: on an adjustment layer that is
-//!   the composition beneath it. The other samplers take the Input 1 to 4 layers
-//!   in declaration order (`iChannel0` to `iChannel3` take 1 to 4; an unset
-//!   `iChannel0` is the input). A `mainImage` program may use `texture(iChannel0, uv)`.
+//!   the composition beneath it. `iChannel0` to `iChannel3` take the Input 1 to 4
+//!   layers (an unset `iChannel0` is the input), and the other samplers take the
+//!   inputs left over, in declaration order. A `mainImage` program may use
+//!   `texture(iChannel0, uv)`.
 //!   `coord` is in the sampled layer's own pixels; its Input Fit instead places
 //!   that layer on the shader's box (stretched to fill it, or contained).
 //!
@@ -143,6 +144,8 @@ pub struct Program {
     /// The samplers, in binding order: binding 2 + i is a `texture_2d<f32>`
     /// (binding 1 is the sampler they share).
     pub samplers: Vec<(String, Binding)>,
+    /// The binding numbers the program reads: all a pipeline's automatic layout holds.
+    pub used: Vec<u32>,
 }
 
 /// One frame of a program: its uniform block and the sampler images.
@@ -159,6 +162,8 @@ pub struct Draw<'a> {
 pub trait ShaderRunner: Send + Sync {
     /// The `size` picture (premultiplied RGBA f32), or why it could not be drawn.
     fn draw(&self, draw: &Draw<'_>) -> Result<Image, String>;
+    /// Why nothing can be drawn here at all (no usable adapter).
+    fn unavailable(&self) -> Option<String>;
 }
 
 static RUNNER: OnceLock<Arc<dyn ShaderRunner>> = OnceLock::new();
@@ -197,8 +202,10 @@ pub fn warning(params: &Params) -> Option<String> {
     if let Err(why) = compile(source, language) {
         return Some(why);
     }
-    if RUNNER.get().is_none() {
-        return Some("no GPU is available to run shaders: the layer passes through unchanged".into());
+    const NO_GPU: &str = "no GPU is available to run shaders: the layer passes through unchanged";
+    let Some(runner) = RUNNER.get() else { return Some(NO_GPU.into()) };
+    if let Some(why) = runner.unavailable() {
+        return Some(format!("{NO_GPU} ({why})"));
     }
     DRAW_ERRORS.lock().ok().and_then(|e| e.as_ref().and_then(|e| e.get(&(source.to_string(), language)).cloned()))
 }
@@ -292,14 +299,15 @@ fn declarations(source: &str) -> Result<Declared, String> {
             return Err(format!("uniform arrays are not supported: `uniform{statement};`"));
         }
         let ty = word(k + 1).ok_or("a `uniform` declaration has no type")?;
+        let list = statement.trim_start().strip_prefix(ty).unwrap_or_default();
+        if !list.split(',').all(|name| !name.trim().is_empty() && name.trim().chars().all(is_word)) {
+            return Err(format!("`uniform{statement};` is not a type followed by names separated by commas"));
+        }
         let mut n = k + 2;
         let mut names = Vec::new();
         while let Some(&(a, b)) = words.get(n).filter(|&&(a, _)| a < stop) {
             names.push(source.get(a..b).unwrap_or_default().to_string());
             n += 1;
-        }
-        if names.is_empty() {
-            return Err(format!("`uniform{statement};` names nothing"));
         }
         for name in names {
             if ty == "shader" {
@@ -410,18 +418,20 @@ fn glsl_of(source: &str, language: Language) -> Result<(String, Vec<(String, Uni
             }
         }
         Language::Sksl => {
-            let mut next = 0;
+            let channel = |name: &str| (0..INPUTS).find(|i| name == format!("iChannel{i}"));
+            let mut free: Vec<usize> = (0..INPUTS).filter(|i| !samplers.contains(&format!("iChannel{i}"))).collect();
+            free.reverse();
             for name in samplers {
                 if name == "uBackdrop" {
                     bound.push((name, Binding::Input));
                     continue;
                 }
-                if next >= INPUTS {
-                    return Err(format!("at most {INPUTS} samplers beside uBackdrop can be bound"));
-                }
-                let channel = name == "iChannel0";
-                bound.push((name, if channel && next == 0 { Binding::LayerOrInput(0) } else { Binding::Layer(next) }));
-                next += 1;
+                let binding = match channel(&name) {
+                    Some(0) => Binding::LayerOrInput(0),
+                    Some(i) => Binding::Layer(i),
+                    None => Binding::Layer(free.pop().ok_or_else(|| format!("at most {INPUTS} samplers beside uBackdrop can be bound"))?),
+                };
+                bound.push((name, binding));
             }
         }
     }
@@ -479,9 +489,6 @@ fn glsl_of(source: &str, language: Language) -> Result<(String, Vec<(String, Uni
 }
 
 fn translate(source: &str, language: Language) -> Result<Program, String> {
-    if source.len() > MAX_SOURCE {
-        return Err(format!("the program is longer than {MAX_SOURCE} bytes"));
-    }
     let (glsl, uniforms, samplers) = glsl_of(source, language)?;
     let mut frontend = naga::front::glsl::Frontend::default();
     let module = frontend
@@ -490,6 +497,13 @@ fn translate(source: &str, language: Language) -> Result<Program, String> {
     let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
         .validate(&module)
         .map_err(|e| format!("it does not compile: {}", e.emit_to_string(&glsl)))?;
+    let entry = info.get_entry_point(0);
+    let used = module
+        .global_variables
+        .iter()
+        .filter(|(handle, _)| !entry[*handle].is_empty())
+        .filter_map(|(_, var)| var.binding.as_ref().map(|b| b.binding))
+        .collect();
     let wgsl = naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty()).map_err(|e| format!("it does not translate: {e}"))?;
     let mut offsets = HashMap::new();
     let mut uniform_size = 0;
@@ -508,7 +522,7 @@ fn translate(source: &str, language: Language) -> Result<Program, String> {
             }
         }
     }
-    Ok(Program { wgsl, uniform_size, offsets, uniforms, samplers })
+    Ok(Program { wgsl, uniform_size, offsets, uniforms, samplers, used })
 }
 
 type Compiled = Result<Arc<Program>, String>;
@@ -516,6 +530,9 @@ type Compiled = Result<Arc<Program>, String>;
 /// Translate `source`, once per program.
 pub fn compile(source: &str, language: Language) -> Compiled {
     static CACHE: Mutex<Option<HashMap<(String, Language), Compiled>>> = Mutex::new(None);
+    if source.len() > MAX_SOURCE {
+        return Err(format!("the program is longer than {MAX_SOURCE} bytes"));
+    }
     let key = (source.to_string(), language);
     if let Ok(cache) = CACHE.lock()
         && let Some(found) = cache.as_ref().and_then(|c| c.get(&key))
@@ -571,6 +588,10 @@ fn uniform_numbers(value: Option<&Value>, kind: UniformKind) -> [f32; 4] {
 fn render(ctx: &EffectCtx, mut buf: Buf) -> Buf {
     let language = Language::from_index(ctx.params.e("language"));
     let source = ctx.params.s("source");
+    // The untouched effect keeps the pixels around the layer (an earlier effect's shadow).
+    if source == DEFAULT_SOURCE && language == Language::Sksl {
+        return buf;
+    }
     let Ok(program) = compile(source, language) else { return buf };
     let Some(runner) = RUNNER.get() else { return buf };
     if buf.img.width == 0 || buf.img.height == 0 {
@@ -679,7 +700,7 @@ pub(crate) fn specs() -> Vec<EffectSpec> {
     for (id, name) in [("fit1", "Input 1 Fit"), ("fit2", "Input 2 Fit"), ("fit3", "Input 3 Fit"), ("fit4", "Input 4 Fit")] {
         params.push(p(id, name, Value::Enum(0), popup(&FITS)));
     }
-    vec![EffectSpec { id: ID, name: "Shader", category: "Generate", params, render, gpu: false, float: true }]
+    vec![EffectSpec { id: ID, name: "Shader", category: "Generate", params, render, gpu: false, float: false }]
 }
 
 #[cfg(test)]
@@ -708,5 +729,16 @@ mod tests {
         let why = compile("half4 main(float2 p) { return nothing; }", Language::Sksl).unwrap_err();
         assert!(why.contains("nothing"), "{why}");
         assert!(compile("uniform float a[4]; half4 main(float2 p) { return half4(a[0]); }", Language::Sksl).is_err());
+        assert!(compile("uniform float gain bias; half4 main(float2 p) { return half4(gain); }", Language::Sksl).is_err());
+        assert!(compile("uniform float gain, bias; half4 main(float2 p) { return half4(gain + bias); }", Language::Sksl).is_ok());
+    }
+
+    #[test]
+    fn named_channels_keep_their_inputs_and_unread_samplers_stay_out_of_the_layout() {
+        let source = "uniform shader uMask; uniform shader iChannel0; half4 main(float2 p) { return iChannel0.eval(p); }";
+        let program = compile(source, Language::Sksl).unwrap();
+        assert_eq!(program.samplers, vec![("uMask".to_string(), Binding::Layer(1)), ("iChannel0".to_string(), Binding::LayerOrInput(0))]);
+        assert!(!program.used.contains(&2), "{:?}", program.used);
+        assert!(program.used.contains(&3), "{:?}", program.used);
     }
 }

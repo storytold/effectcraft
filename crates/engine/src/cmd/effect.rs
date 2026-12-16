@@ -1301,10 +1301,47 @@ fn channels(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"channels": aux.names(), "layers": layers}))
 }
 
+/// The `effect.setShader` call that a `prop.set` of a Shader effect's Source or Language
+/// stands for, so both are compiled and the uniform properties follow. `None` for any other
+/// property. A new Source says which language it is written in.
+pub(crate) fn shader_program_edit(
+    s: &Session,
+    cid: effectcraft_project::ItemId,
+    lid: effectcraft_project::LayerId,
+    uid: Uid,
+    value: &Value,
+) -> Result<Option<Value>> {
+    use effectcraft_effects::shader::{self, Language};
+    let Some(fx) = s.project.comp(cid).and_then(|c| c.layer(lid)).and_then(|l| l.effects()) else { return Ok(None) };
+    let found = fx.groups().filter(|g| g.match_id == shader::ID).find_map(|g| {
+        let id = ["source", "language"].into_iter().find(|id| g.get(id).is_some_and(|pr| pr.uid == uid))?;
+        Some((g, id))
+    });
+    let Some((g, id)) = found else { return Ok(None) };
+    let held = |id: &str| g.get(id).map(|pr| pr.value.clone());
+    let (source, language) = if id == "source" {
+        let source = value.as_str().ok_or_else(|| bad("prop.set", "Source is text"))?.to_string();
+        let language = if source.contains("mainImage") { Language::MainImage } else { Language::Sksl };
+        (source, language)
+    } else {
+        let Some(PropValue::Str(source)) = held("source") else { return Err(bad("prop.set", "the Shader has no Source")) };
+        let language = match value {
+            Value::String(name) => Language::parse(name),
+            other => other.as_u64().filter(|&i| i < 2).map(|i| Language::from_index(i as u32)),
+        };
+        (source, language.ok_or_else(|| bad("prop.set", "Language is sksl or mainimage"))?)
+    };
+    let language = match language {
+        Language::Sksl => "sksl",
+        Language::MainImage => "mainimage",
+    };
+    Ok(Some(json!({"comp": cid.0, "layer": lid.0, "effect": g.uid, "source": source, "language": language})))
+}
+
 /// `effect.setShader`: give a Shader effect its program. The program must compile; its
 /// `uniform`s become properties (`u_name`), keeping the values and keyframes of those that
 /// stay, and the ones it no longer declares are removed.
-fn set_shader(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn set_shader(s: &mut Session, p: &Value) -> Result<Value> {
     use effectcraft_effects::shader::{self, Language};
     const CMD: &str = "effect.setShader";
     let (cid, lid, uid) = find_fx(s, p, CMD)?;
@@ -1330,16 +1367,20 @@ fn set_shader(s: &mut Session, p: &Value) -> Result<Value> {
         let wanted = wanted.as_object().ok_or_else(|| bad(CMD, "`inputs` is {sampler: layer}"))?;
         let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
         for (key, which) in wanted {
+            let slot = |binding: &shader::Binding| match binding {
+                shader::Binding::Layer(i) | shader::Binding::LayerOrInput(i) => Some(format!("input{}", i + 1)),
+                shader::Binding::Input => None,
+            };
             let param = program
                 .samplers
                 .iter()
-                .find_map(|(name, binding)| match binding {
-                    shader::Binding::Layer(i) | shader::Binding::LayerOrInput(i) if name == key || *key == format!("input{}", i + 1) => {
-                        Some(format!("input{}", i + 1))
-                    }
-                    _ => None,
-                })
+                .find(|(name, binding)| name == key && slot(binding).is_some())
+                .and_then(|(_, binding)| slot(binding))
+                .or_else(|| program.samplers.iter().filter_map(|(_, binding)| slot(binding)).find(|param| param == key))
                 .ok_or_else(|| bad(CMD, format!("the program has no layer input `{key}`")))?;
+            if bindings.iter().any(|(bound, _)| *bound == param) {
+                return Err(bad(CMD, format!("`inputs` names {param} twice")));
+            }
             let layer = match which {
                 Value::Number(n) => comp.layers.iter().find(|l| Some(l.id.0) == n.as_u64()),
                 Value::String(name) => comp.layers.iter().find(|l| l.name == *name),
@@ -1348,6 +1389,10 @@ fn set_shader(s: &mut Session, p: &Value) -> Result<Value> {
             .ok_or_else(|| bad(CMD, format!("no layer {which} for `{key}`")))?;
             bindings.push((param, layer.id));
         }
+    }
+    let driven = |id: &str| g.get(id).is_some_and(|pr| !pr.keys.is_empty() || pr.expr.is_some());
+    if let Some(id) = ["source", "language"].into_iter().chain(bindings.iter().map(|(param, _)| param.as_str())).find(|id| driven(id)) {
+        return Err(bad(CMD, format!("`{id}` is keyframed or has an expression: remove it first")));
     }
     s.edit("Set Shader", None, |proj, _| {
         let mut next = proj.next_id;

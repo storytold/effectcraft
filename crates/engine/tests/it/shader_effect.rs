@@ -35,3 +35,16 @@ fn a_shader_program_adds_keyframable_uniforms_and_refuses_what_does_not_compile(
     assert_eq!(read(&mut s, layer, "effects/#1/u_uAmount", 1.0), json!(0.5));
     assert!(s.execute("prop.get", json!({"layer": layer, "path": "effects/#1/u_uTint"})).is_err());
 }
+
+#[test]
+fn a_program_edited_as_a_property_is_compiled_and_gets_its_uniforms() {
+    let (mut s, layer) = solid();
+    s.execute("effect.apply", json!({"effect": "ec.generate.shader", "layers": [layer]})).unwrap();
+    let path = "effects/#1/source";
+    let program = "uniform float uGain; half4 main(float2 p) { return half4(uGain); }";
+    s.execute("prop.set", json!({"layer": layer, "path": path, "value": program})).unwrap();
+    s.execute("prop.set", json!({"layer": layer, "path": "effects/#1/u_uGain", "value": 0.5})).unwrap();
+    let refused = s.execute("prop.set", json!({"layer": layer, "path": path, "value": "half4 main(float2 p) { return nothing; }"}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(read(&mut s, layer, path, 0.0), json!(program));
+}

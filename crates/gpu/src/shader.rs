@@ -109,6 +109,10 @@ fn upload(ctx: &GpuContext, image: &Image) -> wgpu::Texture {
 }
 
 impl ShaderRunner for Runner {
+    fn unavailable(&self) -> Option<String> {
+        self.context().err()
+    }
+
     fn draw(&self, draw: &Draw<'_>) -> Result<Image, String> {
         let ctx = self.context()?;
         let device = &ctx.device;
@@ -139,22 +143,20 @@ impl ShaderRunner for Runner {
             ..Default::default()
         });
         let views: Vec<_> = draw.images.iter().map(|i| upload(ctx, i).create_view(&Default::default())).collect();
-        // A program that reads neither sampler nor a given texture has no binding for it.
-        let wgsl = &draw.program.wgsl;
-        let declares = |binding: usize| wgsl.contains(&format!("@binding({binding})"));
+        // The automatic layout holds only what the program reads: offer exactly that.
+        let used = |binding: usize| draw.program.used.iter().any(|&b| b as usize == binding);
         let mut entries = vec![];
-        if declares(0) {
+        if used(0) {
             entries.push(wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() });
         }
-        if declares(1) {
+        if used(1) {
             entries.push(wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) });
         }
         for (i, view) in views.iter().enumerate() {
-            if declares(i + 2) {
+            if used(i + 2) {
                 entries.push(wgpu::BindGroupEntry { binding: i as u32 + 2, resource: wgpu::BindingResource::TextureView(view) });
             }
         }
-        // The automatic layout holds only what the entry point reads: offer exactly that.
         let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shader effect"),
             layout: &pipeline.get_bind_group_layout(0),
@@ -198,17 +200,11 @@ impl ShaderRunner for Runner {
         if let Some(error) = memory.or(validation) {
             return Err(format!("the GPU could not draw it: {error}"));
         }
-        let (send, receive) = std::sync::mpsc::channel();
-        readback.map_async(wgpu::MapMode::Read, .., move |r| {
-            let _ = send.send(r);
-        });
-        device
-            .poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(crate::readback::TIMEOUT) })
-            .map_err(|e| format!("the GPU did not finish: {e}"))?;
-        receive.recv().map_err(|_| "the GPU readback was dropped")?.map_err(|e| format!("the GPU readback failed: {e}"))?;
-        let mapped = readback.get_mapped_range(..).map_err(|e| format!("the GPU readback failed: {e}"))?;
+        // Polls under the context's lock: parallel frames share this device.
+        let packed = width as usize * 16;
+        let bytes = ctx.read_buffer(&readback, packed, row, height as usize)?;
         let mut out = Image::new(width, height);
-        for (src, dst) in mapped.chunks_exact(row).zip(out.data.chunks_exact_mut((width as usize).max(1))) {
+        for (src, dst) in bytes.chunks_exact(packed.max(1)).zip(out.data.chunks_exact_mut((width as usize).max(1))) {
             for (texel, px) in src.as_chunks::<16>().0.iter().zip(dst) {
                 for (bytes, v) in texel.as_chunks::<4>().0.iter().zip(px) {
                     let value = f32::from_le_bytes(*bytes);
@@ -216,8 +212,33 @@ impl ShaderRunner for Runner {
                 }
             }
         }
-        drop(mapped);
-        readback.unmap();
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use effectcraft_effects::shader::{Language, compile};
+
+    use super::*;
+
+    #[test]
+    fn a_program_with_an_unread_sampler_draws_every_row() {
+        let runner = Runner::default();
+        if runner.unavailable().is_some() {
+            return;
+        }
+        let source = "uniform shader uMask;\nhalf4 main(float2 p) { return half4(p.x / 5.0, p.y / 3.0, 0.0, 1.0); }";
+        let program = compile(source, Language::Sksl).unwrap();
+        // `ec_frame` opens the block: scale 1, no offset.
+        let mut uniforms = vec![0u8; program.uniform_size];
+        uniforms.splice(0..4, 1.0f32.to_le_bytes());
+        let mask = Image::new(1, 1);
+        // 5 texels a row is narrower than the copy alignment, so the readback is padded.
+        let out = runner.draw(&Draw { program: &program, uniforms, images: vec![&mask], size: (5, 3) }).unwrap();
+        for (at, want) in [(0, [0.1, 1.0 / 6.0]), (7, [0.5, 0.5]), (14, [0.9, 5.0 / 6.0])] {
+            let px = out.data[at];
+            assert!((px[0] - want[0]).abs() < 1e-3 && (px[1] - want[1]).abs() < 1e-3 && px[3] == 1.0, "pixel {at} is {px:?}");
+        }
     }
 }

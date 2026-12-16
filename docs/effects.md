@@ -6,7 +6,7 @@
 EffectCraft ships 309 effects with 3233 parameters in total, grouped into the same categories as the Effects & Presets panel. Every effect is our own implementation, written from public behaviour descriptions and standard image-processing literature. Parameter names, order, popup options, units, defaults and ranges follow the reference application so that projects, expressions and muscle memory carry over.
 
 - **GPU**: 280 effects also run on the GPU compositor with identical results.
-- **32**: 309 effects process 32-bit float (HDR, overbright) pixels without clamping.
+- **32**: 308 effects process 32-bit float (HDR, overbright) pixels without clamping.
 - **Status**: 309 implemented in full, 0 partial (what is missing is listed).
 
 Effects are addressed by id (`ec.<category>.<name>`) or display name in commands, scripts and the control channel, and every parameter by its id (`effects/#1/blurriness`). A parameter that was renamed keeps its old name working in expressions of older projects: `effect("CC Ball Action")("Instability State")` still reads Scatter Motion.
@@ -211,7 +211,7 @@ Effects are addressed by id (`ec.<category>.<name>`) or display name in commands
 | Radial Light Burst | `ec.generate.cclightburst` | 7 | GPU | 32 | Implemented |
 | Radio Waves | `ec.generate.radiowaves` | 33 | GPU | 32 | Implemented |
 | Scribble | `ec.generate.scribble` | 25 | GPU | 32 | Implemented |
-| Shader | `ec.generate.shader` | 10 |  | 32 | Implemented |
+| Shader | `ec.generate.shader` | 10 |  |  | Implemented |
 | Stroke | `ec.generate.stroke` | 11 | GPU | 32 | Implemented |
 | Vegas | `ec.generate.vegas` | 26 | GPU | 32 | Implemented |
 | Woven Threads | `ec.generate.ccthreads` | 8 | GPU | 32 | Implemented |

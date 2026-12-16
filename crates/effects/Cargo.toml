@@ -22,6 +22,7 @@ rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
-naga = { version = "30.0.1", features = ["glsl-in", "wgsl-out"] }
+# `wgsl-in`: naga 30's GLSL front end does not build without it (or `spv-in`).
+naga = { version = "30.0.1", features = ["glsl-in", "wgsl-in", "wgsl-out"] }
 chrono = { workspace = true }
 
