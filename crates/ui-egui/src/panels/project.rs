@@ -510,6 +510,8 @@ fn back_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, sr: Rect) -> Rect {
     // another project's folders and selection are nothing to go back to
     if app.ui.project_back.as_ref().is_some_and(|back| back.epoch != app.session.script_ui.project_epoch) {
         app.ui.project_back = None;
+        // nor is the scroll to the files it showed: this runs before the list's scroll in the same pass
+        app.ui.project_scroll_to_selection = false;
     }
     if app.ui.project_back.is_none() {
         return sr;

@@ -353,14 +353,15 @@ struct PendingImport {
 fn held_footage(s: &Session, src: &Source, page: u32) -> Option<ItemId> {
     let path = src.path();
     let frames = match src {
-        Source::Sequence { files, .. } => Some(files),
+        Source::Sequence { files, alphabetical } => Some((files, *alphabetical)),
         Source::File(_) => None,
     };
     let file = std::fs::canonicalize(path).ok();
     let same = |other: &str| other == path || file.as_ref().is_some_and(|file| std::fs::canonicalize(other).ok().as_ref() == Some(file));
-    // a sequence is the same only with the same frames in the same order: two ranges can start at one file
+    // a sequence is the same only with the same frames in the same order, played the same way (Force Alphabetical
+    // Order plays a gap in the numbers as no gap): two ranges can start at one file
     let same_frames = |f: &effectcraft_project::Footage| match frames {
-        Some(files) => f.kind == FootageKind::Sequence && f.sequence == *files,
+        Some((files, alphabetical)) => f.kind == FootageKind::Sequence && f.sequence == *files && f.alphabetical == alphabetical,
         None => f.kind != FootageKind::Sequence,
     };
     s.project
