@@ -577,6 +577,8 @@ pub struct DiskCache {
     /// Setting a folder aside fails, as on a file system that refuses the rename (tests).
     #[cfg(test)]
     refuse_renames: AtomicBool,
+    #[cfg(test)]
+    refuse_records: AtomicBool,
     /// No thread can be started for an unfinished purge (tests).
     #[cfg(test)]
     refuse_threads: AtomicBool,
@@ -600,7 +602,9 @@ enum At {
 }
 
 /// The name of a folder [`DiskCache::clear`] set aside: `purged-{pid}-{n}-{kind}`, `kind` one of
-/// the entry folders. Only a folder whose whole name parses as one is ever deleted at open.
+/// the entry folders. A folder is the cache's to delete only while its ownership record,
+/// `purged-{pid}-{n}-{kind}.owner` holding the folder's name, sits beside it: `clear` writes the
+/// record before it moves the folder there and removes it after the folder is gone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PurgeName {
     pid: u32,
@@ -612,8 +616,18 @@ impl PurgeName {
     const PREFIX: &'static str = "purged-";
     const KINDS: [Kind; 4] = [Kind::Frame, Kind::Layer, Kind::Matte, Kind::Plane];
 
+    const OWNER: &'static str = ".owner";
+
     fn folder_name(self) -> String {
         format!("{}{}-{}-{}", Self::PREFIX, self.pid, self.n, self.kind.dir())
+    }
+
+    fn owner_name(self) -> String {
+        format!("{}{}", self.folder_name(), Self::OWNER)
+    }
+
+    fn parse_owner(name: &str) -> Option<PurgeName> {
+        name.strip_suffix(Self::OWNER).and_then(Self::parse)
     }
 
     /// The set-aside folder `name` names, `None` for any other name (one this code would not
@@ -660,7 +674,7 @@ impl Purged {
             if !progress(done, total) {
                 return None;
             }
-            left += remove_folder(folder);
+            left += remove_owned_folder(folder);
         }
         progress(total, total);
         Some(left)
@@ -682,6 +696,45 @@ fn remove_folder(path: &Path) -> u64 {
     files_left(path)
 }
 
+fn remove_owned_folder(folder: &Path) -> u64 {
+    match remove_folder(folder) {
+        0 => match std::fs::remove_file(owner_record(folder)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => 1,
+            _ => 0,
+        },
+        left => left,
+    }
+}
+
+fn owner_record(folder: &Path) -> PathBuf {
+    let mut record = folder.as_os_str().to_owned();
+    record.push(PurgeName::OWNER);
+    PathBuf::from(record)
+}
+
+fn write_owner_record(dir: &Path, name: PurgeName) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = dir.join(name.owner_name());
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+    let written = file.write_all(name.folder_name().as_bytes());
+    if written.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+    written
+}
+
+fn owns(path: &Path, name: PurgeName) -> std::io::Result<bool> {
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Ok(false);
+    }
+    let expected = name.folder_name();
+    let mut held = Vec::with_capacity(expected.len() + 1);
+    use std::io::Read;
+    std::fs::File::open(path)?.take(expected.len() as u64 + 1).read_to_end(&mut held)?;
+    Ok(held == expected.as_bytes())
+}
+
 /// The files under `path`, read without following links; at least 1 when `path` is still there
 /// or can't be read.
 fn files_left(path: &Path) -> u64 {
@@ -701,18 +754,27 @@ fn files_left(path: &Path) -> u64 {
     }
 }
 
+struct Unfinished {
+    folders: Vec<PathBuf>,
+    unreadable: u64,
+}
+
 /// The folders a purge left unfinished in the cache's version folder `dir` (cancelled, or the app
-/// closed while they were deleted): only folders named as [`PurgeName`] names them. An error when
+/// closed while they were deleted): only folders whose ownership record names them. An error when
 /// `dir` or one of its entries can't be listed.
-fn unfinished_purges(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut folders = vec![];
+fn unfinished_purges(dir: &Path) -> std::io::Result<Unfinished> {
+    let mut found = Unfinished { folders: vec![], unreadable: 0 };
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
-        if entry.file_name().to_str().and_then(PurgeName::parse).is_some() {
-            folders.push(entry.path());
+        let Some(name) = entry.file_name().to_str().and_then(PurgeName::parse_owner) else { continue };
+        match owns(&entry.path(), name) {
+            Ok(true) => found.folders.push(dir.join(name.folder_name())),
+            Ok(false) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => found.unreadable += 1,
         }
     }
-    Ok(folders)
+    Ok(found)
 }
 
 /// One sweep of unfinished purges counted in [`Queue::sweeps`] (which [`DiskCache::flush`] waits
@@ -921,6 +983,8 @@ impl DiskCache {
             hook: Mutex::new(None),
             #[cfg(test)]
             refuse_renames: AtomicBool::new(false),
+            #[cfg(test)]
+            refuse_records: AtomicBool::new(false),
             #[cfg(test)]
             refuse_threads: AtomicBool::new(false),
         });
@@ -1169,7 +1233,10 @@ impl DiskCache {
             }
         }
         match unfinished_purges(&self.dir) {
-            Ok(unfinished) => folders.extend(unfinished),
+            Ok(unfinished) => {
+                folders.extend(unfinished.folders);
+                left += unfinished.unreadable;
+            }
             Err(e) => {
                 log::warn!("disk cache at {}: an earlier purge's folders could not be listed: {e}", self.folder().display());
                 left += 1;
@@ -1189,7 +1256,7 @@ impl DiskCache {
     }
 
     /// Move `kind`'s entry folder out of the cache (a rename, instant however many files it
-    /// holds) to a name of this process's own.
+    /// holds) to a name of this process's own, whose ownership record is written first.
     fn set_aside(&self, kind: Kind) -> SetAside {
         static PURGES: AtomicU64 = AtomicU64::new(0);
         let live = self.dir.join(kind.dir());
@@ -1204,13 +1271,38 @@ impl DiskCache {
             if std::fs::symlink_metadata(&aside).is_ok() {
                 continue;
             }
-            match self.rename(&live, &aside) {
-                Ok(()) => return SetAside::Moved(aside),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SetAside::Absent,
+            match self.write_owner_record(name) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(_) => break,
+            }
+            match self.rename(&live, &aside) {
+                Ok(()) => {
+                    if std::fs::symlink_metadata(owner_record(&aside)).is_err()
+                        && let Err(e) = self.write_owner_record(name)
+                    {
+                        log::warn!("disk cache at {}: {} has no ownership record: {e}", self.folder().display(), aside.display());
+                    }
+                    return SetAside::Moved(aside);
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(owner_record(&aside));
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        return SetAside::Absent;
+                    }
+                    break;
+                }
             }
         }
         SetAside::Refused
+    }
+
+    fn write_owner_record(&self, name: PurgeName) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.refuse_records.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("records refused (test)"));
+        }
+        write_owner_record(&self.dir, name)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
@@ -1226,8 +1318,15 @@ impl DiskCache {
     #[cfg(not(target_arch = "wasm32"))]
     fn delete_unfinished_purges(&self) {
         let folders = match unfinished_purges(&self.dir) {
-            Ok(folders) if !folders.is_empty() => folders,
-            Ok(_) => return,
+            Ok(unfinished) => {
+                if unfinished.unreadable > 0 {
+                    log::warn!("disk cache at {}: {} purge ownership records could not be read", self.folder().display(), unfinished.unreadable);
+                }
+                if unfinished.folders.is_empty() {
+                    return;
+                }
+                unfinished.folders
+            }
             Err(e) => {
                 log::warn!("disk cache at {}: an unfinished purge could not be looked for: {e}", self.folder().display());
                 return;
@@ -1236,7 +1335,7 @@ impl DiskCache {
         let sweeping = Sweeping::start(&self.queue);
         let folder = self.folder().to_path_buf();
         let sweep = move || {
-            let left: u64 = folders.iter().map(|f| remove_folder(f)).sum();
+            let left: u64 = folders.iter().map(|f| remove_owned_folder(f)).sum();
             if left > 0 {
                 log::warn!("disk cache at {}: {left} files of an unfinished purge could not be deleted", folder.display());
             }
@@ -3824,10 +3923,23 @@ mod tests {
         }
         let (mut live, mut aside) = (vec![], vec![]);
         for e in std::fs::read_dir(&dc.dir).unwrap().flatten() {
+            if e.file_name().to_str().and_then(PurgeName::parse_owner).is_some() {
+                continue;
+            }
             let purged = e.file_name().to_str().and_then(PurgeName::parse).is_some();
             walk(&e.path(), if purged { &mut aside } else { &mut live });
         }
         (live, aside)
+    }
+
+    fn records_in(dc: &DiskCache) -> Vec<String> {
+        let mut records: Vec<String> = std::fs::read_dir(&dc.dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().filter(|n| PurgeName::parse_owner(n).is_some()).map(str::to_owned))
+            .collect();
+        records.sort();
+        records
     }
 
     fn put_frames(dc: &DiskCache, keys: std::ops::Range<u128>) {
@@ -4054,7 +4166,9 @@ mod tests {
         symlink(&outside, shard.join("linked-folder")).unwrap();
         symlink(outside.join("keep.ecc"), shard.join(format!("{:032x}.ecc", 0xabcu128))).unwrap();
         symlink(&outside, dc.dir.join(Kind::Matte.dir())).unwrap();
-        symlink(&outside, dc.dir.join(PurgeName { pid: 0, n: 0, kind: Kind::Frame }.folder_name())).unwrap();
+        let planted = PurgeName { pid: 0, n: 0, kind: Kind::Frame };
+        symlink(&outside, dc.dir.join(planted.folder_name())).unwrap();
+        write_owner_record(&dc.dir, planted).unwrap();
         std::fs::write(dc.dir.join("notes.txt"), b"mine").unwrap();
         assert_eq!(dc.clear().delete(|_, _| true), Some(0));
         drop(dc);
@@ -4115,13 +4229,22 @@ mod tests {
         assert_eq!(purged.delete(|_, _| true), Some(0));
     }
 
-    /// Only folders named exactly as a purge names them are deleted when a cache opens: a
-    /// folder of the user's that merely starts the same way stays, with its contents.
+    /// Only folders a purge set aside are deleted when a cache opens or by a later purge: a
+    /// folder of the user's that merely starts the same way stays, with its contents, and so does
+    /// one named exactly as a purge names them but without the purge's ownership record beside it.
     #[test]
-    fn only_folders_named_as_a_purge_names_them_are_deleted_at_open() {
+    fn only_folders_a_purge_owns_are_deleted_at_open_or_by_a_purge() {
         let dir = tmpdir("purge-names");
         let version = dir.join(VERSION);
+        let leftover = {
+            let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+            put_frames(&dc, 0..2);
+            assert_eq!(dc.clear().delete(|_, _| false), None);
+            records_in(&dc)
+        };
+        assert_eq!(leftover.len(), 2, "a cancelled purge leaves the frames and layers folders");
         let ours = PurgeName { pid: 12, n: 3, kind: Kind::Frame };
+        let forged = PurgeName { pid: 13, n: 3, kind: Kind::Layer };
         for name in PurgeName::KINDS.map(|kind| PurgeName { pid: u32::MAX, n: u64::MAX, kind }).into_iter().chain([ours]) {
             assert_eq!(PurgeName::parse(&name.folder_name()), Some(name));
         }
@@ -4139,17 +4262,32 @@ mod tests {
             "Purged-16-3-frames",
             "purged-4294967296-3-frames",
         ];
-        for name in near_misses.into_iter().chain([ours.folder_name().as_str()]) {
-            assert_eq!(PurgeName::parse(name).is_some(), name == ours.folder_name(), "{name}");
+        for name in near_misses {
+            assert!(PurgeName::parse(name).is_none(), "{name}");
+        }
+        let (ours, forged) = (ours.folder_name(), forged.folder_name());
+        let users: Vec<&str> = near_misses.into_iter().chain([ours.as_str(), forged.as_str()]).collect();
+        for name in &users {
             std::fs::create_dir_all(version.join(name).join("inner")).unwrap();
             std::fs::write(version.join(name).join("inner").join("keep.txt"), b"mine").unwrap();
         }
+        std::fs::write(version.join(format!("{forged}.owner")), b"purged-13-3-frames").unwrap();
+        let keeps = |when: &str| {
+            for name in &users {
+                assert_eq!(std::fs::read(version.join(name).join("inner").join("keep.txt")).unwrap(), b"mine", "{name} {when}");
+            }
+        };
         let dc = DiskCache::open(&dir, 1 << 30).unwrap();
         dc.flush();
-        for name in near_misses {
-            assert_eq!(std::fs::read(version.join(name).join("inner").join("keep.txt")).unwrap(), b"mine", "{name}");
+        keeps("after the cache opened");
+        for record in &leftover {
+            let folder = record.strip_suffix(".owner").unwrap();
+            assert!(!version.join(folder).exists() && !version.join(record).exists(), "the cancelled purge's {folder} is deleted");
         }
-        assert!(!version.join(ours.folder_name()).exists(), "the purge's own folder is deleted");
+        put_frames(&dc, 0..2);
+        assert_eq!(dc.clear().delete(|_, _| true), Some(0));
+        keeps("after a purge");
+        assert_eq!(records_in(&dc), [format!("{forged}.owner")], "only the forged record, which owns nothing, stays");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4158,8 +4296,11 @@ mod tests {
     #[test]
     fn flush_returns_when_no_thread_can_delete_an_unfinished_purge() {
         let dc = DiskCache::open(tmpdir("purge-no-thread"), 1 << 30).unwrap();
-        let aside = dc.dir.join(PurgeName { pid: 1, n: 1, kind: Kind::Frame }.folder_name());
+        let name = PurgeName { pid: 1, n: 1, kind: Kind::Frame };
+        let aside = dc.dir.join(name.folder_name());
         std::fs::create_dir_all(&aside).unwrap();
+        write_owner_record(&dc.dir, name).unwrap();
+        assert_eq!(unfinished_purges(&dc.dir).unwrap().folders, std::slice::from_ref(&aside));
         dc.refuse_threads.store(true, Ordering::Relaxed);
         dc.delete_unfinished_purges();
         let (done, flushed) = std::sync::mpsc::channel();
@@ -4248,8 +4389,63 @@ mod tests {
         assert_eq!(files_in(&dc), (vec![], vec![]));
     }
 
-    /// A purge lists each set-aside folder once: the folders it moved and those an earlier purge
-    /// left unfinished.
+    #[test]
+    fn a_purge_whose_ownership_record_fails_deletes_in_place_before_it_returns() {
+        let dc = DiskCache::open(tmpdir("purge-no-record"), 1 << 30).unwrap();
+        put_frames(&dc, 0..3);
+        dc.refuse_records.store(true, Ordering::Relaxed);
+        let purged = dc.clear();
+        assert!(purged.is_empty(), "nothing is set aside without its record");
+        assert_eq!(files_in(&dc), (vec![], vec![]), "the files are gone when clear returns");
+        assert!(records_in(&dc).is_empty());
+        assert_eq!(purged.delete(|_, _| true), Some(0));
+        dc.refuse_records.store(false, Ordering::Relaxed);
+        put_frames(&dc, 4..5);
+        assert_eq!(dc.get_frame(4, None).map(|f| f.0.rgba), Some(vec![4; 4]), "the cache keeps working");
+    }
+
+    #[test]
+    fn a_record_whose_folder_is_gone_is_removed_by_the_next_purge() {
+        let dc = DiskCache::open(tmpdir("purge-orphan-record"), 1 << 30).unwrap();
+        put_frames(&dc, 0..2);
+        assert_eq!(dc.clear().delete(|_, _| false), None);
+        for record in records_in(&dc) {
+            std::fs::remove_dir_all(dc.dir.join(record.strip_suffix(".owner").unwrap())).unwrap();
+        }
+        assert_eq!(records_in(&dc).len(), 2, "the app closed after deleting the folders, before their records");
+        assert_eq!(dc.clear().delete(|_, _| true), Some(0));
+        assert!(records_in(&dc).is_empty());
+        assert!(std::fs::read_dir(&dc.dir).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_purge_keeps_and_counts_a_folder_whose_record_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("purge-unreadable-record");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        put_frames(&dc, 0..2);
+        assert_eq!(dc.clear().delete(|_, _| false), None);
+        let records = records_in(&dc);
+        let (locked, open) = (dc.dir.join(&records[0]), dc.dir.join(&records[1]));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&locked).is_ok() {
+            return;
+        }
+        drop(dc);
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        dc.flush();
+        let kept = dc.dir.join(records[0].strip_suffix(".owner").unwrap());
+        assert!(kept.exists(), "a folder whose record can't be read stays");
+        assert!(!open.exists() && !dc.dir.join(records[1].strip_suffix(".owner").unwrap()).exists(), "the other is deleted");
+        assert_eq!(dc.clear().delete(|_, _| true), Some(1), "the purge says it could not check one");
+        assert!(kept.exists());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(dc.clear().delete(|_, _| true), Some(0));
+        assert_eq!(files_in(&dc), (vec![], vec![]));
+        assert!(records_in(&dc).is_empty());
+    }
+
     #[test]
     fn a_purge_lists_each_folder_once() {
         let dc = DiskCache::open(tmpdir("purge-once"), 1 << 30).unwrap();
@@ -4263,10 +4459,9 @@ mod tests {
         assert_eq!((purged.folders.len(), folders.len()), (4, 4), "two left unfinished, two moved now");
         assert_eq!(purged.delete(|_, _| true), Some(0));
         assert_eq!(files_in(&dc), (vec![], vec![]));
+        assert!(records_in(&dc).is_empty());
     }
 
-    /// In a cache folder that can be written and searched but not listed, a purge still deletes
-    /// the folders it moved aside, and says that it could not look for an earlier purge's.
     #[cfg(unix)]
     #[test]
     fn a_purge_in_a_folder_it_cannot_list_deletes_what_it_moved_and_says_so() {
