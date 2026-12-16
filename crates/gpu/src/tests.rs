@@ -629,6 +629,28 @@ fn motion_blur_accumulates_like_the_cpu() {
         rot.keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.0)), Keyframe::new(Tick::from_seconds_f64(0.5), Value::Scalar(180.0))];
         s.push(l);
         check(&format!("motion blur {depth:?}"), compare_at(&s, opts(), Tick::from_seconds_f64(0.2)), 0.0);
+
+        for (preserve_transparency, knockout) in [(false, 0), (false, 1), (true, 0)] {
+            let mut s = Scene::new(depth);
+            s.p.comp_mut(s.cid).unwrap().enable_motion_blur = true;
+            s.comp.enable_motion_blur = true;
+            let bg = s.footage(97, 61);
+            s.push(bg);
+            let mut l = s.solid([0.8, 0.3, 0.2], 30, 20);
+            let mut next = s.p.next_id;
+            effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "dropShadow", &s.comp.global_light, true).unwrap();
+            effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "stroke", &s.comp.global_light, true).unwrap();
+            s.p.next_id = next;
+            l.blend_mode = BlendMode::Multiply;
+            l.preserve_transparency = preserve_transparency;
+            l.switches.motion_blur = true;
+            set(&mut l, "layerStyles/blendingOptions/advancedBlending/knockout", Value::Enum(knockout));
+            let pos = l.props.prop_mut("transform/position").unwrap();
+            pos.keys = vec![Keyframe::new(Tick::ZERO, v3(20.0, 25.0)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(80.0, 40.0))];
+            s.push(l);
+            let label = format!("styled motion blur {preserve_transparency} {knockout} {depth:?}");
+            check(&label, compare_at(&s, opts(), Tick::from_seconds_f64(0.2)), 0.0);
+        }
     }
 }
 

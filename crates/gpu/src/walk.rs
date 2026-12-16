@@ -305,26 +305,37 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
         return composite_layer(e, r, ctx, layer, &st.body, canvas, opacity);
     }
     // Layer styles: exterior passes with their own modes, then the body; the layer's opacity
-    // fades the whole stack; knockout and channel switches as on the CPU.
+    // fades the whole stack; knockout, channel switches and motion blur sub-samples as on the CPU.
     let bl = styles::blending(ctx, layer);
     let (w, h) = (canvas.width, canvas.height);
+    let pl = r.styled_placement(ctx, layer, &st);
+    let mut passes = Vec::with_capacity(st.passes.len());
+    for ((b, m), at) in st.passes.iter().zip(pl.passes) {
+        passes.push((Placed::upload(e, b, at)?, *m));
+    }
+    let body = Placed::upload(e, &st.body, pl.body)?;
     if r.track_matte(ctx, layer).is_some() || layer.preserve_transparency {
-        let mut iso = e.zeros(w, h);
-        for (b, m) in &st.passes {
-            iso = place(e, r, ctx, layer, b, &iso, *m, 1.0, None)?;
-        }
-        iso = place(e, r, ctx, layer, &st.body, &iso, BlendMode::Normal, 1.0, None)?;
+        let clear = e.zeros(w, h);
+        let iso = average_samples(e, &clear, pl.samples, |e, i, mut img| {
+            for (p, m) in &passes {
+                img = p.warp(e, img, i, *m);
+            }
+            body.warp(e, img, i, BlendMode::Normal)
+        });
         return composite_iso(e, r, ctx, layer, iso, canvas, opacity);
     }
-    let mut tmp = canvas.clone();
-    if bl.knockout > 0 {
-        let k = place(e, r, ctx, layer, &st.content, &e.zeros(w, h), BlendMode::Normal, 1.0, None)?;
-        tmp = ops::knockout(e, &tmp, &k);
-    }
-    for (b, m) in &st.passes {
-        tmp = place(e, r, ctx, layer, b, &tmp, *m, 1.0, None)?;
-    }
-    tmp = place(e, r, ctx, layer, &st.body, &tmp, layer.blend_mode, 1.0, None)?;
+    let content = if bl.knockout > 0 { Some(Placed::upload(e, &st.content, pl.content)?) } else { None };
+    let tmp = average_samples(e, canvas, pl.samples, |e, i, mut img| {
+        if let Some(c) = &content {
+            let clear = e.zeros(w, h);
+            let k = c.warp(e, clear, i, BlendMode::Normal);
+            img = ops::knockout(e, &img, &k);
+        }
+        for (p, m) in &passes {
+            img = p.warp(e, img, i, *m);
+        }
+        body.warp(e, img, i, layer.blend_mode)
+    });
     *canvas = ops::channel_mix(e, canvas, &tmp, bl.channels, opacity);
     Some(())
 }
@@ -600,6 +611,41 @@ fn track_matte(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, img: Gpu
         }
     };
     Some(ops::matte(e, &img, &mimg, kind))
+}
+
+/// A styled layer's buffer on the GPU (none when empty) and where it lands.
+struct Placed {
+    src: Option<GpuImage>,
+    at: effectcraft_render::Placement,
+}
+
+impl Placed {
+    fn upload(e: &mut Enc, buf: &Arc<Buf>, at: effectcraft_render::Placement) -> Option<Self> {
+        let src = if buf.img.is_empty() { None } else { Some(e.g.upload_buf(buf)?) };
+        Some(Self { src, at })
+    }
+
+    fn warp(&self, e: &mut Enc, target: GpuImage, sample: usize, mode: BlendMode) -> GpuImage {
+        let Some(src) = &self.src else { return target };
+        let opts = ops::WarpOptions { sampling: self.at.sampling, mode, opacity: 1.0, seed: self.at.seed };
+        ops::warp_q(e, &target, src, &self.at.matrices[sample], opts, None, None)
+    }
+}
+
+/// The stack `draw` composites over `backdrop`, averaged over `samples` motion-blur sub-samples
+/// as the CPU's `composite_styled` does.
+fn average_samples(e: &mut Enc, backdrop: &GpuImage, samples: usize, draw: impl Fn(&mut Enc, usize, GpuImage) -> GpuImage) -> GpuImage {
+    if samples <= 1 {
+        return draw(e, 0, backdrop.clone());
+    }
+    let mut acc = e.zeros(backdrop.width, backdrop.height);
+    let k = 1.0 / samples as f32;
+    for i in 0..samples {
+        let sample = draw(e, i, backdrop.clone());
+        let opts = ops::WarpOptions { sampling: effectcraft_raster::Sampling::Nearest, mode: BlendMode::Normal, opacity: 1.0, seed: 0 };
+        acc = ops::warp(e, &acc, &sample, &effectcraft_geom::Mat3::IDENTITY, opts, Some(k));
+    }
+    acc
 }
 
 /// Draw a processed layer buffer onto `target` (transform, motion blur sub-samples), quantising

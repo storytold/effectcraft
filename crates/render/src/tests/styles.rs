@@ -596,6 +596,49 @@ fn a_normal_stroke_on_a_rotated_scaled_normal_layer_has_no_seam() {
     assert!(seam.is_empty(), "the background shows between layer and stroke at {:?}", &seam[..seam.len().min(5)]);
 }
 
+#[test]
+fn a_moving_styled_layer_blurs_as_the_average_of_its_composited_sub_samples() {
+    const SAMPLES: usize = 16;
+    for preserve_transparency in [false, true] {
+        let (mut p, cid) = scene([0.0, 1.0, 0.0], Some([1.0; 3]), |p, c, l| {
+            l.blend_mode = effectcraft_color::BlendMode::Multiply;
+            l.preserve_transparency = preserve_transparency;
+            l.switches.motion_blur = true;
+            l.props.prop_mut("transform/position").unwrap().keys =
+                vec![Keyframe::new(Tick::ZERO, Value::Vec3([90.0, 50.0, 0.0])), Keyframe::new(FrameRate::FPS_30.tick_of(1), Value::Vec3([114.0, 50.0, 0.0]))];
+            add(p, c, l, "stroke");
+            set(l, "stroke/size", Value::Scalar(8.0));
+            set(l, "stroke/color", Value::Color([1.0, 0.0, 0.0, 1.0]));
+        });
+        let comp = p.comp_mut(cid).unwrap();
+        comp.enable_motion_blur = true;
+        (comp.shutter_angle, comp.shutter_phase) = (360.0, 0.0);
+        (comp.motion_blur_samples, comp.motion_blur_adaptive_limit) = (SAMPLES as u32, SAMPLES as u32);
+        let frame = p.comp(cid).unwrap().frame_duration().seconds();
+        let at = |t: Tick, motion_blur: bool| Renderer::new(&p, &NoFootage, RenderOpts { motion_blur, ..Default::default() }).comp_frame(cid, t);
+
+        let blurred = at(Tick::ZERO, true);
+        let mut reference = Image::new(blurred.width, blurred.height);
+        for i in 0..SAMPLES {
+            let still = at(Tick::from_seconds_f64(i as f64 / (SAMPLES - 1) as f64 * frame), false);
+            for (r, s) in reference.data.iter_mut().zip(&still.data) {
+                for c in 0..4 {
+                    r[c] += s[c] / SAMPLES as f32;
+                }
+            }
+        }
+        assert_ne!(blurred.data, at(Tick::ZERO, false).data, "the layer moves within the shutter");
+        let (worst, at_px) = blurred
+            .data
+            .iter()
+            .zip(&reference.data)
+            .enumerate()
+            .map(|(i, (b, r))| ((0..4).map(|c| (b[c] - r[c]).abs()).fold(0.0, f32::max), (i % blurred.width as usize, i / blurred.width as usize)))
+            .fold((0.0, (0, 0)), |a, b| if b.0 > a.0 { b } else { a });
+        assert!(worst < 2e-3, "preserve transparency {preserve_transparency}: {worst} off the per-sample composite at {at_px:?}");
+    }
+}
+
 /// A styled layer served from the cache lists the files of the body and passes it was served,
 /// not only its content's (#3184): one made of other files (another worker's, or from disk,
 /// whose list can't vouch for them) passes that on to the buffers made of it (flattened, in the
