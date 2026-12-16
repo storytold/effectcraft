@@ -59,6 +59,7 @@ mod quick_offset;
 mod render_footage;
 mod render_overwrite;
 mod render_queue_bulk;
+mod render_thread_stack;
 mod replace_source;
 mod rig3d;
 pub(crate) mod roto;

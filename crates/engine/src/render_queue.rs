@@ -22,6 +22,15 @@ use serde_json::{Value, json};
 
 use crate::{Event, Session};
 
+/// Stack size of the render-queue worker. A template render that evaluates expressions looking up
+/// compositions by name needs a little over the 2 MiB default in a debug build, which aborted the process (#4982).
+const RENDER_THREAD_STACK: usize = 8 << 20;
+
+/// The builder for the render-queue worker thread.
+pub(crate) fn render_thread_builder() -> std::thread::Builder {
+    std::thread::Builder::new().name("render-queue".into()).stack_size(RENDER_THREAD_STACK)
+}
+
 /// One export handed to the [`Exporter`].
 pub struct ExportJob<'a> {
     pub project: &'a Project,
@@ -936,8 +945,7 @@ impl Session {
             self.render_job = Some(RenderJob { shared, thread: None, remote: None });
         } else {
             let sh = shared.clone();
-            let thread = std::thread::Builder::new()
-                .name("render-queue".into())
+            let thread = render_thread_builder()
                 .spawn(move || {
                     let pending: Vec<u64> = work.items.iter().filter_map(|modules| modules.first().map(|(item, _)| item.id)).collect();
                     if let Err(error) = crate::guard::guarded("render worker", || {
