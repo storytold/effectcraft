@@ -58,8 +58,8 @@ pub fn specs() -> Vec<CommandSpec> {
             has_comp
         ),
         // Viewer.
-        fe!("view.zoomIn", "Zoom In", ["View"], Some("."), "{}", has_comp),
-        fe!("view.zoomOut", "Zoom Out", ["View"], Some(","), "{}", has_comp),
+        cmd!("view.zoomIn", "Zoom In", ["View"], ["Cmd+=", ".", "Cmd++"], "{}", has_comp, |s, p| frontend(s, "view.zoomIn", p)),
+        cmd!("view.zoomOut", "Zoom Out", ["View"], ["Cmd+-", ","], "{}", has_comp, |s, p| frontend(s, "view.zoomOut", p)),
         fe!("view.rulers", "Show Rulers", ["View"], Some("Cmd+R"), "{value?}", always),
         fe!("view.panelBackground", "Panel Background Color", [], None, "{color?: black|darkGray|mediumGray|lightGray|white|custom|#hex, pick?: true}", always),
         fe!("view.guides", "Show Guides", ["View"], Some("Cmd+;"), "{value?}", always),
