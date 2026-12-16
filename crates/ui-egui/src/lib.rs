@@ -170,6 +170,8 @@ pub enum Dialog {
     GradientEditor,
     /// Delete a user template from Home? (`panels::templates`).
     DeleteTemplate,
+    /// Empty the caches? (`panels::purge_confirm`).
+    PurgeCaches,
 }
 
 /// A non-blocking file dialog's answer for the command that asked (`menus::dialog_answered`).

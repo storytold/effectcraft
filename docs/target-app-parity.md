@@ -922,7 +922,8 @@ re-rendered per sub-sample; nested comp markers on the precomp layer bar.
   frame rate and whether it is real time.
 - **Cache Frames When Idle** renders the work area in the background after a second of quiet.
 - **Edit ▸ Purge**: disk and snapshot purges keep the RAM preview; memory purges also drop
-  decoded footage frames.
+  decoded footage frames. All Cache…, All Memory & Disk Cache…, All Disk Cache…, All 3D Cache…
+  and Settings ▸ Disk ▸ Empty Disk Cache ask first and say what goes (#4895).
 
 Not yet: content-keyed RAM frames (an edit drops every comp's RAM frames; the disk cache keeps
 content keys), audio scrubbing, four snapshot slots.

@@ -1,0 +1,104 @@
+//! Purge asks before it empties the caches: Edit ▸ Purge ▸ All Cache…, All Memory & Disk Cache…,
+//! All Disk Cache… and All 3D Cache…, and Settings' Empty Disk Cache button, say what is lost
+//! (the disk cache's size) and run only when the user answers Purge. Cancel, the button focused
+//! when it opens, and Escape keep the caches. Purge ▸ Memory, Image Cache Memory, Snapshot and
+//! Undo run at once. Agents running `edit.purge` with `engine.execute` are never asked.
+//!
+//! Automation ids: `dialog.purge.purge`, `dialog.purge.cancel`.
+
+use egui::{Color32, vec2};
+use serde_json::{Value, json};
+
+use crate::i18n::{tr, tr_args};
+use crate::theme::Tokens;
+use crate::{Dialog, EffectcraftApp};
+
+/// The purge waiting on the prompt: its params and the disk cache's size when it opened, whether
+/// it has been drawn yet, and where focus goes back to once it is answered.
+#[derive(Clone, Debug, Default)]
+pub struct Pending {
+    pub command: Option<(Value, u64)>,
+    shown: bool,
+    back_to: Option<egui::Id>,
+}
+
+/// The purges that ask: those whose menu entries end in an ellipsis.
+fn asks(what: &str) -> bool {
+    matches!(what, "all" | "memoryAndDisk" | "disk" | "3d")
+}
+
+/// Whether `id` needs the prompt first. When it does, the prompt opens holding the command and
+/// the caller must not run it (it runs once the user answers Purge).
+pub fn guard(app: &mut EffectcraftApp, id: &str, params: &Value) -> bool {
+    if id != "edit.purge" || !asks(params["what"].as_str().unwrap_or("all")) {
+        return false;
+    }
+    let bytes = app.session.execute("cache.diskStats", json!({})).ok().and_then(|s| s["bytes"].as_u64()).unwrap_or(0);
+    app.dialog_state.purge = Pending { command: Some((params.clone(), bytes)), ..Default::default() };
+    app.dialog = Some(Dialog::PurgeCaches);
+    true
+}
+
+/// What the purge of `what` loses, with the disk cache's size.
+fn what_is_lost(what: &str, bytes: u64) -> String {
+    let size = super::settings::human_bytes(bytes);
+    match what {
+        "disk" => tr_args("Delete the disk cache ({})? Its frames render again when they are needed.", &[&size]),
+        "memoryAndDisk" => tr_args("Empty the memory caches and delete the disk cache ({})? Their frames render again when they are needed.", &[&size]),
+        "3d" => tr("Empty the 3D cache? The viewers' cached frames render again when they are needed.").to_string(),
+        _ => tr_args("Empty the memory caches, delete the disk cache ({}) and discard the snapshot? Frames render again when they are needed.", &[&size]),
+    }
+}
+
+pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
+    let Some((params, bytes)) = app.dialog_state.purge.command.clone() else {
+        app.dialog = None;
+        return;
+    };
+    let opening = !app.dialog_state.purge.shown;
+    if opening {
+        app.dialog_state.purge.shown = true;
+        app.dialog_state.purge.back_to = ctx.memory(|m| m.focused());
+    }
+    let mut answer: Option<bool> = None;
+    super::dialogs::modal(ctx, "Purge", vec2(460.0, 160.0), t, |ui| {
+        let text = what_is_lost(params["what"].as_str().unwrap_or("all"), bytes);
+        ui.label(egui::RichText::new(text).color(t.tab_text_active));
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(tr("You can't undo this.")).color(t.text_dim).size(11.0));
+        ui.add_space(18.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let r = ui.add(egui::Button::new(egui::RichText::new(tr("Purge")).color(Color32::WHITE)).fill(t.danger).min_size(vec2(72.0, 0.0)));
+            app.auto.add("dialog.purge.purge", r.rect, "Purge");
+            if r.clicked() {
+                answer = Some(true);
+            }
+            let r = ui.button(tr("Cancel"));
+            app.auto.add("dialog.purge.cancel", r.rect, "Cancel");
+            if opening {
+                r.request_focus();
+            }
+            if r.clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    if answer.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        answer = Some(false);
+    }
+    let Some(purge) = answer else { return };
+    close(app, ctx);
+    if purge {
+        let _ = crate::menus::run_engine(app, ctx, "edit.purge", params);
+    }
+}
+
+/// Close the prompt without purging (Cancel, Escape): back to Settings when it opened from there,
+/// with focus where it was.
+pub(crate) fn close(app: &mut EffectcraftApp, ctx: &egui::Context) {
+    let pending = std::mem::take(&mut app.dialog_state.purge);
+    super::forms::close_over_settings(app);
+    if let Some(id) = pending.back_to {
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+}

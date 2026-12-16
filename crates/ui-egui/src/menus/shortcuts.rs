@@ -341,8 +341,10 @@ fn escape_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
     } else if app.dialog == Some(crate::Dialog::GradientEditor) {
         // Escape is Cancel: the preview rolls back.
         crate::panels::gradient_editor::finish(app, false, ctx);
+    } else if app.dialog == Some(crate::Dialog::PurgeCaches) {
+        crate::panels::purge_confirm::close(app, ctx);
     } else if app.dialog == Some(crate::Dialog::Info) {
-        crate::panels::forms::close_info(app);
+        crate::panels::forms::close_over_settings(app);
     } else {
         if app.dialog == Some(crate::Dialog::Settings)
             && let Some(p) = app.dialog_state.prefs_snapshot.take()
@@ -365,8 +367,12 @@ fn cancel_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
     if crate::panels::shortcut_editor::recording(app) || crate::panels::shortcut_editor::confirming(app) {
         return;
     }
+    if app.dialog == Some(crate::Dialog::PurgeCaches) {
+        crate::panels::purge_confirm::close(app, ctx);
+        return;
+    }
     if app.dialog == Some(crate::Dialog::Info) {
-        crate::panels::forms::close_info(app);
+        crate::panels::forms::close_over_settings(app);
         return;
     }
     if app.dialog == Some(crate::Dialog::GradientEditor) {

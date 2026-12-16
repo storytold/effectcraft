@@ -1115,8 +1115,13 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     }
 }
 
-/// Close the information dialog without abandoning a pending Settings transaction.
-pub(crate) fn close_info(app: &mut EffectcraftApp) {
+/// Whether `dialog` opens over Settings (GPU Information, Purge) and closes back to it.
+pub(crate) fn opens_over_settings(dialog: Option<Dialog>) -> bool {
+    matches!(dialog, Some(Dialog::Info | Dialog::PurgeCaches))
+}
+
+/// Close a dialog that opened over Settings without abandoning a pending Settings transaction.
+pub(crate) fn close_over_settings(app: &mut EffectcraftApp) {
     app.dialog = app.dialog_state.prefs_snapshot.is_some().then_some(Dialog::Settings);
 }
 
@@ -1135,7 +1140,7 @@ pub fn show_info(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         });
     });
     if close {
-        close_info(app);
+        close_over_settings(app);
     }
 }
 
