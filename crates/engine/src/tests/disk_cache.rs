@@ -503,6 +503,26 @@ fn purging_the_disk_cache_deletes_its_files_in_the_background() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn a_combined_purge_reports_memory_before_disk_completion() {
+    crate::tests::roto::hold_roto_cache_test_lock();
+    for what in ["all", "memoryAndDisk"] {
+        let dir = folder(&format!("purge-combined-{what}"));
+        let mut s = session(&dir);
+        s.disk_cache.as_ref().unwrap().put_frame_now(7, 1, 1, &[1; 4], &effectcraft_render::reads::ReadFiles::default());
+        s.drain_events();
+        let r = s.execute_checked("edit.purge", json!({"what": what})).unwrap();
+        assert!(r["job"].is_string());
+        let started = toasts(&mut s);
+        assert!(matches!(&started[..], [(msg, false)] if msg.contains("memory") && !msg.contains("disk")), "{what}: {started:?}");
+        s.wait_jobs();
+        let finished = toasts(&mut s);
+        assert!(matches!(&finished[..], [(msg, false)] if msg.contains("memory") && msg.contains("disk")), "{what}: {finished:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn switching_projects_preserves_the_disk_purge_and_only_its_result() {
     let dir = folder("purge-switch");
     let mut s = session(&dir);

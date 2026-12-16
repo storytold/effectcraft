@@ -868,8 +868,6 @@ fn purge_caches(s: &mut Session, p: &Value) -> Result<Value> {
     if memory {
         s.layer_cache.clear();
         s.footage.purge();
-    }
-    if matches!(what.as_str(), "all" | "image" | "memory" | "memoryAndDisk") {
         effectcraft_effects::roto::purge();
     }
     // The viewers' RAM preview goes with the memory purges (and the 3D one, whose renders it
@@ -879,11 +877,15 @@ fn purge_caches(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if disk && let Some(dc) = &s.disk_cache {
         let purged = dc.clear();
+        if memory {
+            s.toast("Cleared the memory cache");
+        }
         let entries = purged.entries();
         let wait = purged.is_empty() || b_p(p, "wait").unwrap_or(false);
         let report = s.spawn_cache_task("diskPurge", "Emptying the disk cache", wait, move |ctl| {
             ctl.message(format!("Deleting {} files", purged.entries()));
-            purged.delete(|done, total| ctl.progress(done, total)).map(disk_purge_report).ok_or_else(|| crate::render_queue::CANCELLED.to_string())
+            let left = purged.delete(|done, total| ctl.progress(done, total)).ok_or_else(|| crate::render_queue::CANCELLED.to_string())?;
+            Ok(disk_purge_report(left, memory))
         })?;
         return Ok(match report.get("job") {
             Some(job) => json!({"purged": what, "diskEntries": entries, "job": job}),
@@ -897,9 +899,10 @@ fn purge_caches(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// How emptying the disk cache's files went: the toast and `left`, the files that could not be
 /// deleted (also an error, so the toast shows as one).
-fn disk_purge_report(left: u64) -> Value {
+fn disk_purge_report(left: u64, memory_cleared: bool) -> Value {
     if left == 0 {
-        return json!({"toast": "Emptied the disk cache", "left": 0});
+        let toast = if memory_cleared { "Cleared the memory and disk caches" } else { "Emptied the disk cache" };
+        return json!({"toast": toast, "left": 0});
     }
     let message = format!("{left} disk cache {} could not be deleted", if left == 1 { "file" } else { "files" });
     json!({"toast": message, "left": left, "errors": [message]})
