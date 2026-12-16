@@ -843,6 +843,48 @@ fn a_stroke_and_its_blended_layer_each_blend_with_the_backdrop_on_the_gpu() {
     }
 }
 
+#[test]
+fn a_bevel_blends_over_a_blended_outside_stroke_on_the_gpu() {
+    let Some(g) = gpu() else { return };
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for style in [0, 2] {
+            let scene = |stroke_mode: u32| {
+                let mut s = Scene::new(depth);
+                let bg = s.solid([1.0; 3], 97, 61);
+                s.push(bg);
+                let mut l = s.solid([0.0, 1.0, 0.0], 30, 20);
+                let mut next = s.p.next_id;
+                for name in ["stroke", "bevelEmboss"] {
+                    effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), name, &s.comp.global_light, true).unwrap();
+                }
+                s.p.next_id = next;
+                set(&mut l, "transform/position", v3(48.5, 30.0));
+                set(&mut l, "layerStyles/stroke/size", Value::Scalar(4.0));
+                set(&mut l, "layerStyles/stroke/blendMode", Value::Enum(stroke_mode));
+                set(&mut l, "layerStyles/stroke/color", Value::Color([1.0, 0.0, 0.0, 1.0]));
+                set(&mut l, "layerStyles/bevelEmboss/style", Value::Enum(style));
+                set(&mut l, "layerStyles/bevelEmboss/size", Value::Scalar(6.0));
+                set(&mut l, "layerStyles/bevelEmboss/shadowColor", Value::Color([0.2, 0.6, 1.0, 1.0]));
+                set(&mut l, "layerStyles/bevelEmboss/shadowOpacity", Value::Scalar(100.0));
+                set(&mut l, "layerStyles/bevelEmboss/highlightColor", Value::Color([0.9, 0.3, 0.6, 1.0]));
+                set(&mut l, "layerStyles/bevelEmboss/highlightOpacity", Value::Scalar(100.0));
+                s.push(l);
+                s
+            };
+            let on_gpu = |s: &Scene| {
+                let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+                r.accel = Some(g);
+                g.render(&r, s.cid, Tick::ZERO).expect("the GPU renders the frame")
+            };
+            let label = format!("bevel style {style} over a Multiply stroke {depth:?}");
+            let blended = scene(3);
+            let d = diff(&on_gpu(&scene(0)), &on_gpu(&blended), 0.02);
+            assert!(d.over == 0, "{label}: differs from a Normal stroke over white by {} at {:?}", d.max, d.worst);
+            check(&label, compare_at(&blended, opts(), Tick::ZERO), 0.0);
+        }
+    }
+}
+
 /// The effect alone on a buffer: GPU kernels vs the CPU effect (32-bit float), including the
 /// buffer geometry (padding, offset).
 pub(crate) struct DirectRender {

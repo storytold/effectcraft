@@ -84,14 +84,6 @@ pub fn blend_beside_body(target: &mut Image, beside: Image, mode: BlendMode, see
     });
 }
 
-fn visible_under(mut pass: Image, body: &Image) -> Image {
-    pass.data.par_iter_mut().zip(body.data.par_iter()).for_each(|(p, b)| {
-        let open = 1.0 - b[3].clamp(0.0, 1.0);
-        p.iter_mut().for_each(|c| *c *= open);
-    });
-    pass
-}
-
 impl Styled {
     /// Everything composited into one buffer (for 3D layers, track mattes and layer references).
     pub fn flatten(&self) -> Buf {
@@ -568,6 +560,26 @@ fn blend_into(img: &mut Image, mode: BlendMode, seed: u32, f: impl Fn(usize, usi
     });
 }
 
+fn blend_beside_ring(body: &mut Image, ring: Option<&mut Image>, mode: BlendMode, seed: u32, f: impl Fn(usize, usize) -> ([f32; 3], f32) + Sync) {
+    let Some(ring) = ring else { return blend_into(body, mode, seed, f) };
+    let w = body.width.max(1) as usize;
+    body.data.par_chunks_mut(w).zip(ring.data.par_chunks_mut(w)).enumerate().for_each(|(y, (row, ring_row))| {
+        for (x, (b, r)) in row.iter_mut().zip(ring_row).enumerate() {
+            let (c, a) = f(x, y);
+            if a <= 0.0 {
+                continue;
+            }
+            let k = r[3];
+            let over_clear = blend_style(mode, seed, x, y, [0.0; 4], c, a);
+            let over_body = blend_style(mode, seed, x, y, *b, c, a);
+            *b = std::array::from_fn(|i| over_body[i] - k * over_clear[i]);
+            if k > 0.0 {
+                *r = blend_style(mode, seed, x, y, r.map(|v| v / k), c, a).map(|v| v * k);
+            }
+        }
+    });
+}
+
 /// Blend an interior style clipped to the content: `f(x, y)` → (straight colour, opacity) is
 /// blended onto the layer *inside* its shape, whose coverage is `clip`, so the body keeps its
 /// alpha and an anti-aliased edge pixel mixes the style with the layer's colour in the
@@ -735,7 +747,7 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
     if bl.interior_group && bl.fill < 1.0 {
         body.scale_alpha(bl.fill);
     }
-    let mut stroke_gap = None;
+    let mut ring_pass = None;
     if let Some(sk) = &styles.stroke {
         let sd = d.get(&alpha);
         let (r_out, r_in) = sk.radii(s);
@@ -761,22 +773,15 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
                     }
                 }
             }),
-            Some(StrokeOutside::Pass) => {
-                let img = pass_image(w, h, |x, y| {
-                    let i = y * w + x;
-                    let open = 1.0 - body.data[i][3];
-                    (sk.color, if open > 1e-6 { ring(i) / open } else { 0.0 })
-                });
-                stroke_gap = Some((img, sk.mode));
-            }
+            Some(StrokeOutside::Pass) => ring_pass = Some((pass_image(w, h, |x, y| (sk.color, ring(y * w + x))), sk.mode)),
             None => {}
         }
     }
     if let Some(bv) = &styles.bevel {
-        bevel(&mut body, &alpha, &d, bv, s, seed);
+        bevel(&mut body, ring_pass.as_mut().map(|(img, _)| img), &alpha, &d, bv, s, seed);
     }
-    if let Some((img, mode)) = stroke_gap {
-        passes.push((Buf { img: visible_under(img, &body), offset: buf.offset, scale: buf.scale }, PassBlend { mode, coverage: PassCoverage::BodyGap }));
+    if let Some((img, mode)) = ring_pass {
+        passes.push((Buf { img, offset: buf.offset, scale: buf.scale }, PassBlend { mode, coverage: PassCoverage::BodyGap }));
     }
     Styled { passes, body: Buf { img: body, offset: buf.offset, scale: buf.scale } }
 }
@@ -799,7 +804,7 @@ fn gradient_frame(go: &GradOverlay, buf: &Buf, alpha: &Plane, layer_size: [f64; 
 }
 
 /// Bevel and Emboss: a height field from the content edge, lit by a directional light.
-fn bevel(body: &mut Image, alpha: &Plane, d: &Lazy, bv: &Bevel, s: f64, seed: u32) {
+fn bevel(body: &mut Image, mut ring: Option<&mut Image>, alpha: &Plane, d: &Lazy, bv: &Bevel, s: f64, seed: u32) {
     let size = (bv.size * s).max(0.5) as f32;
     let sd = d.get(alpha);
     let w = alpha.w;
@@ -849,11 +854,11 @@ fn bevel(body: &mut Image, alpha: &Plane, d: &Lazy, bv: &Bevel, s: f64, seed: u3
         let shd = ((flat - dot) / flat.max(1e-4)).clamp(0.0, 1.0);
         (hl, shd)
     };
-    blend_into(body, bv.sh.0, seed, |x, y| {
+    blend_beside_ring(body, ring.as_deref_mut(), bv.sh.0, seed, |x, y| {
         let (_, shd) = shade(x, y);
         (bv.sh.1, shd * bv.sh.2 * region(y * w + x))
     });
-    blend_into(body, bv.hl.0, seed, |x, y| {
+    blend_beside_ring(body, ring, bv.hl.0, seed, |x, y| {
         let (hl, _) = shade(x, y);
         (bv.hl.1, hl * bv.hl.2 * region(y * w + x))
     });

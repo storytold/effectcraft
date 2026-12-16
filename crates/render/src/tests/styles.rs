@@ -704,6 +704,43 @@ fn a_stroke_and_its_blended_layer_each_blend_with_the_backdrop_between_pixels() 
 }
 
 #[test]
+fn a_bevel_blends_over_a_blended_outside_stroke_in_its_own_modes() {
+    for style in [0, 2] {
+        let render_with = |stroke_mode: u32, bevel: bool| {
+            let (p, cid) = scene([0.0, 1.0, 0.0], Some([1.0; 3]), |p, c, l| {
+                l.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.5, 50.0, 0.0]);
+                add(p, c, l, "stroke");
+                set(l, "stroke/size", Value::Scalar(6.0));
+                set(l, "stroke/blendMode", Value::Enum(stroke_mode));
+                set(l, "stroke/color", Value::Color([1.0, 0.0, 0.0, 1.0]));
+                if bevel {
+                    add(p, c, l, "bevelEmboss");
+                    set(l, "bevelEmboss/style", Value::Enum(style));
+                    set(l, "bevelEmboss/size", Value::Scalar(8.0));
+                    set(l, "bevelEmboss/shadowColor", Value::Color([0.2, 0.6, 1.0, 1.0]));
+                    set(l, "bevelEmboss/shadowOpacity", Value::Scalar(100.0));
+                    set(l, "bevelEmboss/highlightColor", Value::Color([0.9, 0.3, 0.6, 1.0]));
+                    set(l, "bevelEmboss/highlightOpacity", Value::Scalar(100.0));
+                }
+            });
+            render(&p, cid)
+        };
+        let worst = |a: &Image, b: &Image| {
+            a.data
+                .iter()
+                .zip(&b.data)
+                .enumerate()
+                .map(|(i, (p, q))| ((0..4).map(|c| (p[c] - q[c]).abs()).fold(0.0, f32::max), i % a.width as usize, i / a.width as usize))
+                .fold((0.0, 0, 0), |m, d| if d.0 > m.0 { d } else { m })
+        };
+        let in_body = render_with(NORMAL, true);
+        assert!(worst(&in_body, &render_with(NORMAL, false)).0 > 0.3, "style {style}: the bevel shades the stroke");
+        let (diff, x, y) = worst(&render_with(MULTIPLY, true), &in_body);
+        assert!(diff < 0.02, "style {style}: a Multiply stroke over white differs from a Normal one by {diff} at ({x}, {y})");
+    }
+}
+
+#[test]
 fn a_stencil_or_silhouette_layer_covers_its_stroke_ring() {
     use effectcraft_color::BlendMode::{SilhouetteAlpha, SilhouetteLuma, StencilAlpha, StencilLuma};
     for layer_mode in [StencilAlpha, StencilLuma, SilhouetteAlpha, SilhouetteLuma] {
