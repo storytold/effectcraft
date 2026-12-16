@@ -883,19 +883,14 @@ fn purge_caches(s: &mut Session, p: &Value) -> Result<Value> {
             report.insert("left".into(), r["left"].clone());
         } else {
             let r = s.spawn_task("diskPurge", "Emptying the disk cache", b_p(p, "wait").unwrap_or(false), move |ctl| {
-                ctl.message(format!("0 of {} files", purged.entries()));
-                let left = purged.delete(|done, total| {
-                    ctl.message(format!("{done} of {total} files"));
-                    ctl.progress(done, total)
-                });
+                ctl.message(format!("Deleting {} files", purged.entries()));
+                let left = purged.delete(|done, total| ctl.progress(done, total));
                 Ok(Box::new(move |_: &mut Session| Ok(disk_purge_report(left.unwrap_or_default()))))
             })?;
+            toasted = true;
             match r.get("job") {
                 Some(job) => report.insert("job".into(), job.clone()),
-                None => {
-                    toasted = true;
-                    report.insert("left".into(), r["left"].clone())
-                }
+                None => report.insert("left".into(), r["left"].clone()),
             };
         }
     } else if disk && let Some(h) = &s.storage {

@@ -484,6 +484,7 @@ fn purging_the_disk_cache_deletes_its_files_in_the_background() {
         let entries = dc.stats().entries;
         assert!(entries > 0 && entry_files(&dir) == entries, "wait {wait}: {entries} entries written");
         let params = if wait { json!({"what": "disk", "wait": true}) } else { json!({"what": "disk"}) };
+        s.drain_events();
         let r = s.execute_checked("edit.purge", params).unwrap();
         assert_eq!(r["diskEntries"], json!(entries), "wait {wait}");
         assert_eq!(dc.stats().entries, 0, "wait {wait}: the index is empty at once");
@@ -496,7 +497,12 @@ fn purging_the_disk_cache_deletes_its_files_in_the_background() {
             assert_eq!((log.kind.as_str(), log.status.as_str(), &log.result["left"]), ("diskPurge", "done", &json!(0)));
         }
         assert_eq!(entry_files(&dir), 0, "wait {wait}: the files are deleted");
+        assert_eq!(toasts(&mut s), [("Emptied the disk cache".to_string(), false)], "wait {wait}: one toast, the job's own");
     }
+}
+
+fn toasts(s: &mut Session) -> Vec<(String, bool)> {
+    s.drain_events().into_iter().filter_map(|e| if let crate::Event::Toast { message, error } = e { Some((message, error)) } else { None }).collect()
 }
 
 /// A purge that leaves files says so in one toast, an error, and not also that it purged; the
@@ -519,8 +525,7 @@ fn a_purge_that_leaves_files_shows_one_toast_saying_so() {
     }
     s.drain_events();
     let r = s.execute_checked("edit.purge", json!({"what": "disk", "wait": true}));
-    let toasts: Vec<_> =
-        s.drain_events().into_iter().filter_map(|e| if let crate::Event::Toast { message, error } = e { Some((message, error)) } else { None }).collect();
+    let toasts = toasts(&mut s);
     let _ = std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o755));
     let r = r.unwrap();
     assert!(r["left"].as_u64().is_some_and(|n| n > 0), "{r}");

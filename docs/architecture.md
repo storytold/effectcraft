@@ -312,8 +312,9 @@ the key keep the two kinds apart). LRU eviction keeps the cache under the size l
 Purge empties it at once (the entry folders are renamed aside to `purged-{pid}-{n}-{kind}`, and a
 background job in Window ▸ Progress deletes their files and reports any it could not;
 `edit.purge {wait: true}` and the script `app.purge()` wait for it; a folder that can't be renamed
-is deleted in place before the purge returns; a purge left unfinished is deleted when a cache next
-opens on that folder, and only folders with exactly such a name are), `cache.diskStats` reports
+is deleted in place before the purge returns; a purge left unfinished is deleted by the next purge
+or when a cache next opens on that folder, and only folders with exactly such a name are; each
+folder goes with `std::fs::remove_dir_all`, which never follows a link), `cache.diskStats` reports
 it, and the timeline draws disk-only frames in blue.
 In the browser the frames live in the Origin Private File System: frame workers write them, the
 page keeps the index (`DiskIndex`) and reads hits ([web.md](web.md#disk-cache)).
