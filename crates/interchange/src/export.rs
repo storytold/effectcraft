@@ -764,9 +764,9 @@ fn media_clip(media: fp::MediaRef, info: MediaInfo) -> fp::MediaClip {
         markers: vec![],
         offline: false,
         proxy: None,
-        proxy_made_from: None,
         identity: None,
         last_read: None,
+        proxy_made_from: None,
     }
 }
 

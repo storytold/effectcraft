@@ -62,9 +62,9 @@ fn media(p: &mut fp::Project, name: &str, path: &str, kind: filmcraft_media::Med
         markers: vec![],
         offline: false,
         proxy: None,
-        proxy_made_from: None,
         identity: None,
         last_read: None,
+        proxy_made_from: None,
     };
     p.add_item(name, fp::Label::Iris, fp::ItemKind::Media(Box::new(clip)), bin)
 }

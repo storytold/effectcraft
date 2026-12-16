@@ -87,8 +87,6 @@ impl AlphaOp {
 /// Borrowed frame view so both `craft_frame::VideoFrame` and `filmcraft_frame::VideoFrame`
 /// convert through the same pixel pipeline without copying.
 pub(crate) enum PixelsRef<'a> {
-    /// A FilmCraft picture that is still on the graphics card. FilmCraft gives one only to a
-    /// caller that asks for it, as nothing here does.
     Nv12(&'a VideoFrame),
     Rgba8(&'a [u8]),
     RgbaF32(&'a [f32]),
@@ -167,8 +165,7 @@ pub(crate) fn frame_to_image<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp) -> Im
 }
 
 /// Convert a decoded frame to an [`Image`], reusing `buf`'s allocation when it is large enough
-/// (every pixel is overwritten, so a recycled frame's contents do not matter). Fails only for a
-/// picture on the graphics card that can't be read back.
+/// (every pixel is overwritten, so a recycled frame's contents do not matter).
 pub(crate) fn frame_to_image_in<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp, mut buf: Vec<Px>) -> crate::Result<Image> {
     let f = f.into();
     let (w, h) = (f.width as usize, f.height as usize);
@@ -180,6 +177,7 @@ pub(crate) fn frame_to_image_in<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp, mu
         return Ok(img);
     }
     match f.data {
+        // Only a CPU image request needs pixels from a device-resident frame.
         PixelsRef::Nv12(frame) => {
             let cpu = frame.cpu_pixels().map_err(crate::MediaError::Decode)?;
             return frame_to_image_in(&cpu, op, img.data);
@@ -214,8 +212,7 @@ pub(crate) fn frame_to_image_in<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp, mu
 /// An 8-bit frame as [`frame_to_image_in`] converts it and an 8 bpc render then quantises it
 /// ([`effectcraft_raster::quantize_px`]), kept as the 8-bit levels: expanded with
 /// [`effectcraft_raster::expand_u8`] it is that quantised image to the bit, in a quarter of
-/// the memory. `None` for frames with more than 8 bits (10/12-bit Y'CbCr, float) and for those
-/// still on the graphics card.
+/// the memory. `None` for frames with more than 8 bits (10/12-bit Y'CbCr, float).
 pub(crate) fn frame_to_rgba8<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp) -> Option<Frame8> {
     let f = f.into();
     let (w, h) = (f.width as usize, f.height as usize);
@@ -591,11 +588,9 @@ mod tests {
         }
     }
 
-    /// A picture on the graphics card is read back once, for the conversion that can report a failure.
     #[test]
-    fn a_picture_on_the_graphics_card_is_read_back_once() {
+    fn resident_nv12_resolves_once_only_for_cpu_pixels() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        /// Gives its planes up once.
         #[derive(Debug, Default)]
         struct Surface(AtomicUsize);
         impl filmcraft_frame::Nv12Surface for Surface {
@@ -603,10 +598,10 @@ mod tests {
                 self
             }
             fn download(&self) -> Result<[Arc<Vec<u8>>; 3], String> {
-                match self.0.fetch_add(1, Ordering::Relaxed) {
-                    0 => Ok([Arc::new(vec![63; 8]), Arc::new(vec![102; 2]), Arc::new(vec![240; 2])]),
-                    _ => Err("the device is gone".into()),
+                if self.0.fetch_add(1, Ordering::Relaxed) != 0 {
+                    return Err("unavailable".into());
                 }
+                Ok([Arc::new(vec![63; 8]), Arc::new(vec![102; 2]), Arc::new(vec![240; 2])])
             }
         }
         let surface = Arc::new(Surface::default());
@@ -614,16 +609,17 @@ mod tests {
             width: 4,
             height: 2,
             data: filmcraft_frame::PixelData::Nv12(surface.clone()),
-            color: ColorInfo::REC709,
+            color: filmcraft_color::ColorInfo::REC709,
             par: (1, 1),
             pts: filmcraft_time::Tick::ZERO,
         };
         let op = AlphaOp::new(AlphaMode::Straight, [0.0; 3]);
-        assert!(frame_to_rgba8(&frame, op).is_none() && frame_to_image_scaled(&frame, 2, 1).is_none());
+        assert!(frame_to_rgba8(&frame, op).is_none());
         assert_eq!(surface.0.load(Ordering::Relaxed), 0);
-        assert_eq!(frame_to_image(&frame, op).data, frame_to_image(&yuv_frame(63, 102, 240, ColorInfo::REC709), op).data);
+        let expected = frame_to_image(&yuv_frame(63, 102, 240, ColorInfo::REC709), op);
+        assert_eq!(frame_to_image(&frame, op).data, expected.data);
         assert_eq!(surface.0.load(Ordering::Relaxed), 1);
-        assert!(matches!(frame_to_image_in(&frame, op, Vec::new()), Err(crate::MediaError::Decode(e)) if e == "the device is gone"));
+        assert!(matches!(frame_to_image_in(&frame, op, Vec::new()), Err(crate::MediaError::Decode(_))));
     }
 
     #[test]

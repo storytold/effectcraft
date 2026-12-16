@@ -2393,3 +2393,38 @@ fn a_warm_frame_checks_its_file_at_most_once() {
     let again = pool.aux_for(ItemId(1), &f, Tick::ZERO, &need).unwrap();
     assert_eq!(again.height, 9, "the new file");
 }
+
+/// Run with EFFECTCRAFT_LARGE_EXR=1 and --nocapture to measure ~197 MB of
+/// in-memory EXR input. Keep the same 40-part correctness check small in CI.
+#[test]
+fn forty_parts_reuse_only_the_requested_planes() {
+    let size = if std::env::var("EFFECTCRAFT_LARGE_EXR").as_deref() == Ok("1") { (640, 480) } else { (8, 8) };
+    let channels = [("R", false), ("G", false), ("B", false), ("A", false)];
+    let parts = (0..40).map(|i| part(Some(&format!("pass{i}")), &channels, size, Compression::Uncompressed)).collect();
+    let bytes: Arc<[u8]> = write(parts, size).into();
+    let count = bytes.len();
+    let source = ExrSource::Bytes(bytes);
+    let path = "/preview-forty-parts.exr";
+    let store = PlaneStore::new(32 << 20);
+    let start = std::time::Instant::now();
+    let index = crate::exr_index::get(path, &source).unwrap();
+    let want = Want { all: false, ids: index.ids_named(["pass0.R", "pass0.A", "pass39.R", "pass39.A"]).into_iter().collect() };
+    assert_eq!(want.ids.len(), 4);
+    let get = || store.get(path, &source, &index, &want, Use::Other).unwrap();
+    let first = get();
+    let cold = start.elapsed();
+    let start = std::time::Instant::now();
+    for _ in 0..40 {
+        let warm = get();
+        for id in &want.ids {
+            let plane = warm.plane(*id).unwrap();
+            assert_eq!(plane.len(), size.0 * size.1);
+            assert!(std::ptr::eq(plane, first.plane(*id).unwrap()));
+        }
+    }
+    let elapsed = start.elapsed();
+    let decoded = decodes_of(path);
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0].channels.len(), 4);
+    eprintln!("EXR input {count} bytes, 4/160 channels, {} plane bytes, cold {cold:?}, 40 warm {elapsed:?}", first.bytes());
+}

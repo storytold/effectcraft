@@ -172,3 +172,7 @@ under [`docs/brand/LICENSE-brand.txt`](docs/brand/LICENSE-brand.txt). Forks and 
 ## Audio output
 
 Every desktop build uses [Storytold’s CPAL 0.18.2 fork](https://github.com/storytold/cpal/tree/46a1628163deed5c3304e042897cf061df6e6ab1) (Apache-2.0) for audio output. Only the FreeBSD build also uses the [pulseaudio 0.3.2 client](https://crates.io/crates/pulseaudio/0.3.2) (MIT), which the fork's FreeBSD backend needs. The licences of both are in `NOTICE`.
+
+## JPEG encoding
+
+FilmCraft's still reader, which EffectCraft builds in, encodes JPEG with [jpeg-encoder 0.7.1](https://crates.io/crates/jpeg-encoder/0.7.1) ((MIT OR Apache-2.0) AND IJG), unmodified. Its IJG-derived parts are based in part on the work of the Independent JPEG Group; the licence texts are in `NOTICE`.
