@@ -157,7 +157,7 @@ pub fn specs() -> Vec<EffectSpec> {
     ]
 }
 
-// ---------------------------------------------------------------- frame access
+// frame access
 
 /// Frames of the layer at several layer times, resampled onto one common pixel grid.
 struct Frames {
@@ -268,8 +268,6 @@ fn mean_of(ctx: &EffectCtx, b: Buf, times: &[f64]) -> Buf {
     with_img(fr.grid, img)
 }
 
-// ---------------------------------------------------------------- Echo
-
 /// Echo: the layer at the current time and `numberOfEchoes` earlier (or later) times
 /// `echoTime` apart, each weighted Starting Intensity × Decay^i and combined by the Echo Operator
 /// (Add, Maximum, Minimum, Screen, Composite In Back, Composite In Front, Blend).
@@ -332,8 +330,6 @@ fn echo(ctx: &EffectCtx, b: Buf) -> Buf {
     with_img(fr.grid, out)
 }
 
-// ---------------------------------------------------------------- Posterize Time
-
 /// The layer time Posterize Time holds at `t` for `rate` frames per second.
 pub fn posterized_time(t: f64, rate: f64) -> f64 {
     if rate <= 0.0 {
@@ -355,8 +351,6 @@ fn posterize_time(ctx: &EffectCtx, b: Buf) -> Buf {
         None => b,
     }
 }
-
-// ---------------------------------------------------------------- Time Difference
 
 fn time_difference(ctx: &EffectCtx, b: Buf) -> Buf {
     let Some(host) = ctx.env.host else { return b };
@@ -410,8 +404,6 @@ fn time_difference(ctx: &EffectCtx, b: Buf) -> Buf {
     Buf { img: out, ..cur }
 }
 
-// ---------------------------------------------------------------- Time Displacement
-
 fn time_displacement(ctx: &EffectCtx, b: Buf) -> Buf {
     if ctx.env.host.is_none() {
         return b;
@@ -462,8 +454,6 @@ fn time_displacement(ctx: &EffectCtx, b: Buf) -> Buf {
     });
     with_img(grid, out)
 }
-
-// ---------------------------------------------------------------- Timewarp
 
 /// Source layer time Timewarp shows at layer time `t` when Speed is the same at every time:
 /// Source Frame maps directly, Speed (a rate in %) gives `t × speed / 100`. An animated Speed
@@ -996,7 +986,7 @@ fn matte_image(m: &[f32], like: &Image) -> Image {
     out
 }
 
-// ---------------------------------------------------------------- Temporal Motion Blur / Temporal Blend / Pixel Motion Blur
+// Temporal Motion Blur / Temporal Blend / Pixel Motion Blur
 
 fn force_motion_blur(ctx: &EffectCtx, b: Buf) -> Buf {
     let n = ctx.params.f("motionBlurLevels").round().clamp(2.0, 64.0) as usize;

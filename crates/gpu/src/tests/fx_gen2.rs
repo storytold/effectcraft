@@ -45,6 +45,11 @@ fn closed_form() {
     env_case("ec.generate.lensflare", &[]);
     env_case("ec.generate.lensflare", &[("lensType", e(1)), ("flareCenter", pt(50.0, 30.0)), ("blendWithOriginal", n(30.0))]);
     env_case("ec.generate.lensflare", &[("lensType", e(2)), ("flareBrightness", n(160.0))]);
+    env_case(
+        "ec.generate.lensflare",
+        &[("spikeRotation", n(11.0)), ("spikeLength", n(180.0)), ("spikeColor", c(0.9, 0.5, 0.1)), ("flareColor", c(0.4, 0.8, 1.0))],
+    );
+
     env_case("ec.generate.ccgluegun", &[]);
     env_case("ec.generate.ccgluegun", &[("density", n(12.0)), ("strokeWidth", n(40.0)), ("style", e(1)), ("strength", n(60.0))]);
     let t = |vals: &[(&str, Value)]| env_case_allow("ec.generate.ccthreads", vals, THREAD_TIES);

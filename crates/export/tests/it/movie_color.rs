@@ -88,7 +88,7 @@ fn mp4_tags_describe_the_frames() {
 
             match bitstream_tags(&path, stream) {
                 Some(tags) => assert_eq!(tags, names, "{codec} {name}: the bitstream's colour description"),
-                None => eprintln!("{codec} {name}: ffprobe can't decode it here, bitstream not checked"),
+                None => crate::ffmpeg_skip(&format!("{codec} {name}: ffprobe can't decode it here, bitstream not checked")),
             }
         }
     }

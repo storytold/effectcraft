@@ -140,36 +140,39 @@ fn nudge(app: &mut EffectcraftApp, ctx: &egui::Context, dir: &str) -> Result<Val
     // Screen pixels per comp pixel.
     let zoom = (app.ui.viewer.zoom.unwrap_or_else(|| crate::panels::viewer::last_fit(ctx)) * ctx.pixels_per_point()) as f64;
     let k = if zoom.is_finite() && zoom > 1e-6 { 1.0 / zoom } else { 1.0 };
-    if let Some(layer) = st.selected_vertices.first().map(|v| v.layer) {
-        let d = vertex_delta(app, layer, [x * k, y * k]);
-        return run_engine(app, ctx, "mask.moveVertices", json!({"delta": d}));
+    if let Some(&v) = st.selected_vertices.first() {
+        return match vertex_delta(app, v, [x * k, y * k]) {
+            Some(d) => run_engine(app, ctx, "mask.moveVertices", json!({"delta": d})),
+            None => Ok(Value::Null),
+        };
     }
     run_engine(app, ctx, "layer.nudge", json!({"x": x * k, "y": y * k}))
 }
 
-/// A comp-space step `d` in the layer space of `layer`, where mask points live. Like a drag of
-/// the points in the viewer, every selected point takes the first one's layer space.
-fn vertex_delta(app: &EffectcraftApp, layer: effectcraft_engine::project::LayerId, d: [f64; 2]) -> [f64; 2] {
+/// Like a drag, every selected point takes the first one's local-space delta.
+fn vertex_delta(app: &EffectcraftApp, v: effectcraft_engine::VertexRef, d: [f64; 2]) -> Option<[f64; 2]> {
     use effectcraft_engine::geom::vec2;
+    use effectcraft_engine::render::{EvalCtx, three_d};
+
     let s = &app.session;
-    let (Some(cid), Some(comp)) = (s.active_comp_id(), s.active_comp()) else { return d };
-    let Some(l) = comp.layer(layer) else { return d };
-    let ectx = effectcraft_engine::render::EvalCtx {
-        project: &s.project,
-        comp_id: cid,
-        comp,
-        time: s.time(),
-        expr: s.expr.as_deref(),
-        footage: None,
-        property_overrides: &[],
-        media_overrides: &[],
-        reads: None,
+    let (cid, comp) = (s.active_comp_id()?, s.active_comp()?);
+    let layer = comp.layer(v.layer)?;
+    let ectx = EvalCtx { expr: s.expr.as_deref(), ..EvalCtx::new(&s.project, cid, comp, s.time()) };
+    let mut l2c = match s.view_camera(cid) {
+        Some(cam) if layer.is_3d() => three_d::layer_to_view(&ectx, layer, &cam),
+        _ => ectx.layer_to_comp(layer).0,
     };
-    let (l2c, _) = crate::panels::viewer::l2c(&ectx, l);
-    l2c.inverse().map_or(d, |inv| {
-        let v = inv.apply_vec(vec2(d[0], d[1]));
-        [v.x, v.y]
-    })
+    if l2c.is_affine() {
+        return crate::panels::viewer::path_vertex_delta(&l2c.inverse()?, [0.0; 2], d);
+    }
+    let path_group = layer.props.find_group(v.mask)?;
+    let value = ectx.value(layer, path_group.get("path")?);
+    let point = value.as_path()?.vertices.get(v.index)?;
+    if let Some(item) = effectcraft_engine::render::shapes::item_matrix(&ectx, layer, v.mask) {
+        l2c = l2c * item;
+    }
+    let position = l2c.apply(vec2(point[0], point[1]));
+    crate::panels::viewer::path_vertex_delta(&l2c.inverse()?, [position.x, position.y], d)
 }
 
 pub(super) fn no_params(p: &Value) -> bool {
@@ -198,6 +201,20 @@ fn only_comp(p: &Value) -> Option<effectcraft_engine::project::ItemId> {
     m.get("comp")?.as_u64().map(effectcraft_engine::project::ItemId)
 }
 
+/// `agents.settings`: the agent settings and the link's state, or with params, saves them. Only the
+/// person may change them: an agent's request or input (`Session::command_gate`) is refused.
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_settings(app: &mut EffectcraftApp, params: &Value) -> Result<Value, String> {
+    let changes = params.as_object().is_some_and(|p| !p.is_empty());
+    if changes && app.session.command_gate.is_some() {
+        return Err("Agents can't change the agent settings: only the person can, in Settings › AI Agents.".into());
+    }
+    match app.agents.as_mut() {
+        Some(agents) => agents.command(params),
+        None => Err("This window doesn't take agents (a Nightly session, or one without a settings folder).".into()),
+    }
+}
+
 /// Whether [`invoke`]'s result says the command waits on a dialog (a guard or a form deferred it
 /// until the user answers, `{"dialog": …}`).
 pub fn waits_on_dialog(result: &Value) -> bool {
@@ -207,6 +224,15 @@ pub fn waits_on_dialog(result: &Value) -> bool {
 /// Execute a UI or engine command by id.
 pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: Value) -> Result<Value, String> {
     crate::control::check_script_render(app, id)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == crate::agents::SETTINGS_COMMAND {
+        return agent_settings(app, &params);
+    }
+    // An agent's request or input (`Session::command_gate`): a UI id never reaches the engine's
+    // check, so it is checked here; engine ids are checked when they run.
+    if effectcraft_engine::find_command(id).is_none() {
+        app.session.check_gate(id, &params)?;
+    }
     if matches!(id, "effects.copyPresetsFolderPath" | "mediaBrowser.copySourcePath") {
         return frontend(app, ctx, id, params);
     }
@@ -749,25 +775,6 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
             }
             if crate::panels::dialogs::open_form(app, id, &params) {
                 return Ok(json!({"dialog": id}));
-            }
-            if id == "renderQueue.render" && params.get("wait").is_none() {
-                // The UI renders in the background; the panel shows progress.
-                let mut p = params.clone();
-                if let Some(m) = p.as_object_mut() {
-                    m.insert("wait".into(), json!(false));
-                } else {
-                    p = json!({"wait": false});
-                }
-                app.show_panel(PanelKind::RenderQueue);
-                return app.session.execute(id, p).map_err(|e| e.to_string());
-            }
-            if id == "renderQueue.add" {
-                let r = app.session.execute(id, params).map_err(|e| e.to_string());
-                match &r {
-                    Ok(_) => app.show_panel(PanelKind::RenderQueue),
-                    Err(e) => app.ui.status = e.clone(),
-                }
-                return r;
             }
             // An effect added to a layer (Effect menu, Last Effect, dropped on a layer) brings
             // up Effect Controls on that layer, as in After Effects.

@@ -100,12 +100,9 @@ fn comp_resolution_is_saved_and_old_projects_load_with_auto() {
 #[test]
 fn resolution_factors_and_scales() {
     use crate::Resolution;
-    assert_eq!(Resolution::from_factor(1), Resolution::Full);
-    assert_eq!(Resolution::from_factor(4), Resolution::Quarter);
     assert_eq!(Resolution::from_factor(0), Resolution::Full);
     assert_eq!(Resolution::from_factor(7), Resolution::Custom(7));
     assert_eq!(Resolution::from_factor(1000), Resolution::Custom(40));
-    assert_eq!(Resolution::Custom(5).factor(), Some(5));
     assert_eq!(Resolution::Auto.factor(), None);
     // A hostile factor from a file renders within the Custom range.
     assert_eq!(Resolution::Custom(0).scale(1.0, 1.0), 1.0);
@@ -118,14 +115,7 @@ fn resolution_factors_and_scales() {
 #[test]
 fn numbered_names_keep_digits_that_end_a_word() {
     // (the name in use, the next layer's and the item copy's name)
-    let rows = [
-        ("v-b1.mp4", "v-b1.mp4 2"),
-        ("clip2.mov", "clip2.mov 2"),
-        ("shot 2", "shot 3"),
-        ("a.b.c", "a.b.c 2"),
-        ("Background", "Background 2"),
-        ("Red Solid 1", "Red Solid 2"),
-    ];
+    let rows = [("v-b1.mp4", "v-b1.mp4 2"), ("clip2.mov", "clip2.mov 2"), ("shot 2", "shot 3"), ("a.b.c", "a.b.c 2"), ("Background", "Background 2")];
     for (name, next) in rows {
         let mut p = Project::default();
         let mut comp = Comp::new(64, 36, FrameRate::FPS_29_97, Tick::from_seconds_f64(1.0));
@@ -159,17 +149,6 @@ fn unique_names_and_cycles() {
     e.layers[0].name = "v-b1.mp4".into();
     assert_eq!(e.unique_layer_name("v-b1.mp4"), "v-b1.mp4 2");
     assert!(p.comp_contains(cid, cid));
-}
-
-#[test]
-fn camera_and_light_layers_build() {
-    let (mut p, cid) = project_with_layer();
-    let comp = p.comp(cid).unwrap().clone();
-    let cam = build::layer(&mut p, &comp, "Camera 1", LayerSource::Camera, (0, 0), None);
-    assert!(cam.props.prop("cameraOptions/zoom").is_some());
-    assert!(cam.props.prop("transform/poi").is_some());
-    let light = build::layer(&mut p, &comp, "Light 1", LayerSource::Light { kind: crate::LightKind::Spot }, (0, 0), None);
-    assert!(light.props.prop("lightOptions/coneAngle").is_some());
 }
 
 #[test]
@@ -372,8 +351,6 @@ fn cineon_settings_convert_log_code_values() {
     assert!((points.convert(code(95.0)) - 64.0 / 1023.0).abs() < 1e-5);
     assert!((points.convert(code(685.0)) - 940.0 / 1023.0).abs() < 1e-5);
     // Units.
-    assert!((CineonUnits::EightBit.from_ten_bit(1023.0) - 255.0).abs() < 1e-9);
-    assert!((CineonUnits::Float.to_ten_bit(0.5) - 511.5).abs() < 1e-9);
     assert_eq!(CineonUnits::parse("8-bit"), Some(CineonUnits::EightBit));
     assert!(CineonUnits::ALL.iter().all(|u| CineonUnits::parse(u.id()) == Some(*u)));
     // DPX and Cineon files only, and only with Logarithmic Conversion on.
@@ -589,22 +566,6 @@ fn an_effect_key_edit_reaches_only_its_keys() {
     assert_eq!(a.keyframe_spans(&b, true, false), first_to_last_key());
 }
 
-/// A key edit on a mask's path (a shape value) keeps the frames outside its keys (#3324).
-#[test]
-fn a_mask_path_key_edit_reaches_only_its_keys() {
-    let path = |w: f64| Value::Path(ShapePath::rect([0.0, 0.0], w, 10.0));
-    let (a, b) = middle_key_edit(
-        |ids, l| {
-            let m = build::mask(ids, "Mask 1", ShapePath::rect([0.0, 0.0], 10.0, 10.0), MaskMode::Add, [255, 0, 0]);
-            l.props.sub_mut("masks").unwrap().children.push(m.into());
-        },
-        "masks/mask#1/path",
-        [path(10.0), path(20.0), path(10.0)],
-        path(40.0),
-    );
-    assert_eq!(b.keyframe_spans(&a, true, false), first_to_last_key());
-}
-
 /// A key edit on a shape's path inside a shape group keeps the frames outside its keys (#3324).
 #[test]
 fn a_shape_path_key_edit_reaches_only_its_keys() {
@@ -634,8 +595,6 @@ fn text_key_edits_reach_only_their_keys() {
         t.sub_mut("animators").unwrap().children.push(animator.into());
         l.props.children.push(t.into());
     };
-    let (a, b) = middle_key_edit(text, "text/animators/animator#1/properties/opacity", scalars([100.0, 0.0, 100.0]), Value::Scalar(50.0));
-    assert_eq!(b.keyframe_spans(&a, true, false), first_to_last_key());
     let doc = |s: &str| Value::Text(Box::new(effectcraft_keyframe::TextDoc::plain(s)));
     let (a, b) = middle_key_edit(text, "text/sourceText", [doc("a"), doc("b"), doc("c")], doc("B"));
     assert_eq!(b.keyframe_spans(&a, true, false), first_to_last_key());

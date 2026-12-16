@@ -332,6 +332,29 @@ pub struct ViewerState {
     /// View ▸ Panel Background Color (`None` = theme default).
     pub pasteboard: Option<[u8; 3]>,
     pub custom_pasteboard: [u8; 3],
+    /// The picture's magnification and pan of each layout position of a 2- or 4-view layout
+    /// while another position is active; the active one's are `zoom` and `pan`.
+    pub pane_frames: [PaneFrame; 4],
+    /// The comp id and layout position whose framing `zoom` and `pan` hold.
+    #[serde(skip)]
+    pub(crate) framed: Option<(u64, usize)>,
+    /// The comp id and layout position the frame on screen was shown for (a pane that became
+    /// active shows its own frame only once that has come).
+    #[serde(skip)]
+    pub(crate) shown_for: Option<(u64, usize)>,
+    /// The key of the frame on screen and the comp region it was rendered for (the region of
+    /// interest or the Extended Viewer's area; None: the whole comp), as the viewer showed it.
+    #[serde(skip)]
+    pub(crate) shown_region: Option<(crate::frames::FrameKey, Option<[f64; 4]>)>,
+}
+
+/// One layout position's picture framing: magnification (None = fit) and pan, as in
+/// [`ViewerState`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaneFrame {
+    pub zoom: Option<f32>,
+    pub pan: [f32; 2],
 }
 
 impl Default for ViewerState {
@@ -360,6 +383,10 @@ impl Default for ViewerState {
             extended: None,
             pasteboard: None,
             custom_pasteboard: [0x80, 0x80, 0x80],
+            pane_frames: Default::default(),
+            framed: None,
+            shown_for: None,
+            shown_region: None,
         }
     }
 }
@@ -439,8 +466,9 @@ pub struct TimelineState {
     #[serde(skip)]
     pub before_fit: Option<(f64, f64)>,
     pub scroll_y: f32,
-    /// Left column area width.
-    pub columns_w: f32,
+    /// Preferred width of the Timeline outline. None sizes it to the visible columns.
+    #[serde(default)]
+    pub outline_width: Option<f32>,
     /// Horizontal scroll of the outline columns (pixels) when they are wider than the pane.
     #[serde(default)]
     pub outline_scroll: f32,
@@ -549,7 +577,7 @@ impl Default for TimelineState {
             pps: None,
             before_fit: None,
             scroll_y: 0.0,
-            columns_w: 560.0,
+            outline_width: None,
             outline_scroll: 0.0,
             show_modes: false,
             graph_editor: false,
@@ -900,7 +928,7 @@ impl Default for UiState {
             fx_levels_channel: BTreeMap::new(),
             effects_recent: Vec::new(),
             effects_view: EffectsView::default(),
-            snapping: true,
+            snapping: false,
             start_screen: false,
             home_learn: false,
             home_templates: false,

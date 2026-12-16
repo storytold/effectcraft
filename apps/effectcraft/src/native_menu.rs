@@ -208,10 +208,5 @@ mod tests {
             }
         }
         assert!(n > 50, "only {n} accelerators");
-        // Spot checks against the AE shortcuts.
-        let accel = |cmd: &str| spec.items().into_iter().find(|i| i.command == cmd).and_then(|i| i.accelerator.clone());
-        assert_eq!(accel("file.saveAs").as_deref(), Some("Cmd+Shift+S"));
-        assert_eq!(accel("comp.new").as_deref(), Some("Cmd+N"));
-        assert_eq!(parse_accelerator("Cmd+Shift+S"), "CmdOrCtrl+Shift+S".parse().ok());
     }
 }

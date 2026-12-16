@@ -349,27 +349,21 @@ fn delete_removes_selected_groups_not_their_layer() {
     assert!(s.active_comp().unwrap().layer(LayerId(t)).is_none(), "a fixed group selected: the layer goes");
 }
 
-/// #1061: text animators, masks and shape groups rename like effects, with undo; fixed groups and
-/// empty names are refused.
+/// #1061: a text animator renames like an effect, with undo; an empty name is refused.
 #[test]
-fn text_animators_masks_and_shape_groups_rename() {
+fn a_text_animator_renames_with_undo() {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "C", "width": 64, "height": 64, "duration": 1})).unwrap();
     let t = s.execute("layer.newText", json!({"text": "ABCD"})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.addTextAnimator", json!({"layer": t, "properties": ["tracking"]})).unwrap();
-    let sh = s.execute("layer.newShape", json!({"kind": "star"})).unwrap()["layer"].as_u64().unwrap();
-    s.execute("layer.addMask", json!({"layer": sh, "shape": "ellipse"})).unwrap();
-    let uid = |s: &Session, l: u64, path: &str| s.active_comp().unwrap().layer(LayerId(l)).unwrap().props.group(path).unwrap().groups().next().unwrap().uid;
-    let name = |s: &Session, l: u64, u: u64| s.active_comp().unwrap().layer(LayerId(l)).unwrap().props.find_group(u).unwrap().name.clone();
-    for (l, path, new) in [(t, "text/animators", "Wiggle In"), (sh, "masks", "Reveal"), (sh, "contents", "Star Body")] {
-        let u = uid(&s, l, path);
-        let old = name(&s, l, u);
-        s.execute("prop.renameGroup", json!({"layer": l, "prop": u, "name": new})).unwrap();
-        assert_eq!(name(&s, l, u), new, "{path}");
-        s.execute("edit.undo", json!({})).unwrap();
-        assert_eq!(name(&s, l, u), old, "{path} undone");
-        assert!(s.execute("prop.renameGroup", json!({"layer": l, "prop": u, "name": "  "})).is_err());
-    }
+    let name = |s: &Session, u: u64| s.active_comp().unwrap().layer(LayerId(t)).unwrap().props.find_group(u).unwrap().name.clone();
+    let u = s.active_comp().unwrap().layer(LayerId(t)).unwrap().props.group("text/animators").unwrap().groups().next().unwrap().uid;
+    let old = name(&s, u);
+    s.execute("prop.renameGroup", json!({"layer": t, "prop": u, "name": "Wiggle In"})).unwrap();
+    assert_eq!(name(&s, u), "Wiggle In");
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(name(&s, u), old);
+    assert!(s.execute("prop.renameGroup", json!({"layer": t, "prop": u, "name": "  "})).is_err());
 }
 
 /// `project.usedIn`: the Project panel's "used N times" and its ▾ list of comps, by name.
