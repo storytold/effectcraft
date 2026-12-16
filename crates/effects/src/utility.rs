@@ -409,7 +409,7 @@ static LUTS: Registered<Option<Arc<Lut>>> = Registered::new(MAX_CACHED_LUTS, MAX
 pub fn lut_params(effect: &str) -> &'static [&'static str] {
     match effect {
         "ec.utility.applylut" => &["lut"],
-        "ec.color.lumetri" => &["basicCorrection/inputLutFile", "creative/lookFile"],
+        "ec.color.lumetri" => &["basicCorrection/inputLutFile", "creative/lookFile", "customGrade/customLayer"],
         "ec.color.ociofile" | "ec.color.ociocdl" => &["file"],
         "ec.color.ociocolorspace" | "ec.color.ociodisplay" => &["configFile"],
         _ => &[],

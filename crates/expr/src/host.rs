@@ -289,7 +289,7 @@ fn slot_resp(path: &str, s: &ae_order::AeSlot, index: usize) -> Resp {
 
 fn find_child<'g>(g: &'g PropGroup, key: &Key) -> Option<&'g Node> {
     match key {
-        Key::Index(i) => usize::try_from(*i).ok().filter(|i| *i >= 1).and_then(|i| g.children.get(i - 1)),
+        Key::Index(i) => legacy_indexed_child(g, *i).or_else(|| usize::try_from(*i).ok().filter(|i| *i >= 1).and_then(|i| g.children.get(i - 1))),
         Key::Name(name) => {
             let m = alias(name);
             let c = compact(name);
@@ -305,6 +305,22 @@ fn find_child<'g>(g: &'g PropGroup, key: &Key) -> Option<&'g Node> {
                 .or_else(|| legacy_effect_child(g, &c))
         }
     }
+}
+
+/// The control an effect instance saved with a flat layout (before its controls moved into
+/// twirl-down groups) numbered `i`, wherever it is now (`LEGACY_INDEX_ORDER`).
+fn legacy_indexed_child(g: &PropGroup, i: i64) -> Option<&Node> {
+    let GroupKind::Effect { effect } = &g.kind else { return None };
+    let target = effectcraft_effects::migrate::legacy_index_target(effect, i)?;
+    if !g.get(effectcraft_effects::migrate::LEGACY_INDEX_FLAG)?.value.as_bool() {
+        return None;
+    }
+    let (path, leaf) = target.rsplit_once('/')?;
+    let mut sub = g;
+    for seg in path.split('/') {
+        sub = sub.sub(seg)?;
+    }
+    sub.children.iter().find(|n| n.match_id() == leaf)
 }
 
 /// A parameter of an effect instance addressed by a name it had when the project was saved
@@ -406,9 +422,20 @@ impl<'a> Resolver<'a> {
         }
         let g = if group.is_empty() { &l.props } else { l.props.group(group)? };
         let n = find_child(g, key)?;
-        let index = if group.is_empty() { ae_order::ae_index(l, n.match_id()) } else { None }
-            .unwrap_or_else(|| g.children.iter().position(|c| c.uid() == n.uid()).unwrap_or(0) + 1);
-        let path = if group.is_empty() { format!("@{}", n.uid()) } else { format!("{group}/@{}", n.uid()) };
+        let direct = g.children.iter().position(|c| c.uid() == n.uid());
+        let index = if group.is_empty() { ae_order::ae_index(l, n.match_id()) } else { None }.unwrap_or_else(|| match (direct, key) {
+            (Some(p), _) => p + 1,
+            // A control of an old flat layout, now inside a group: it keeps its old number.
+            (None, Key::Index(i)) => usize::try_from(*i).unwrap_or(1),
+            (None, _) => 1,
+        });
+        // A control that is not a direct child (an old flat layout's) is addressed through its
+        // own groups, so `PropInfo` finds the group it sits in.
+        let path = match direct {
+            _ if group.is_empty() => format!("@{}", n.uid()),
+            Some(_) => format!("{group}/@{}", n.uid()),
+            None => l.props.path_of(n.uid())?,
+        };
         Some(node_resp(path, n, index))
     }
 

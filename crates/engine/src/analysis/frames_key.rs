@@ -87,8 +87,32 @@ pub(crate) fn input_key_of(signature: String, layer: &Layer, uid: Uid) -> String
     let mut t = Text::new();
     t.word(VERSION);
     t.word(&signature);
-    t.inputs_above(layer, uid, true);
+    t.inputs_above(layer, uid, true, None);
     hex(&t.0)
+}
+
+/// The Input Key a `frames/1` key saved before #4368 has for the same input: with the Curl Noise
+/// and Color Grading instances above `uid` as that text wrote them ([`legacy::before_regroup`]).
+/// `None` when no effect above has changed shape since, so the key is [`input_key`].
+/// `layer_size` (layer pixels) places point defaults.
+pub(crate) fn input_key_before_regroup(p: &Project, comp: ItemId, layer: &Layer, uid: Uid, layer_size: [f64; 2]) -> Option<String> {
+    if !regrouped_above(layer, uid, true) {
+        return None;
+    }
+    let mut t = Text::new();
+    t.word(VERSION);
+    t.word(&signature(p, comp, layer));
+    t.inputs_above(layer, uid, true, Some(layer_size));
+    Some(hex(&t.0))
+}
+
+/// Whether an effect above `uid` that the key writes has changed shape since `frames/1` keys
+/// were first saved ([`legacy::changed_since_frames_1`]).
+fn regrouped_above(layer: &Layer, uid: Uid, effects: bool) -> bool {
+    effects
+        && layer.effects().is_some_and(|fx| {
+            fx.groups().take_while(|g| g.uid != uid).any(|g| matches!(&g.kind, GroupKind::Effect { effect } if legacy::changed_since_frames_1(effect)))
+        })
 }
 
 /// The first word of an [`analysis_key`]'s text: a later change to what it writes bumps it.
@@ -99,6 +123,12 @@ const ANALYSIS_VERSION: &str = "analysis/1";
 /// precomp's contents (#3535). The instance's own settings and the effects below it are not part
 /// of it.
 pub(crate) fn analysis_key(p: &Project, comp: ItemId, layer: &Layer, uid: Uid) -> String {
+    analysis_key_as(p, comp, layer, uid, None)
+}
+
+/// [`analysis_key`], with `before_regroup` (the layer size) the effects above as a key saved
+/// before #4368 wrote them (see [`input_key_before_regroup`]).
+fn analysis_key_as(p: &Project, comp: ItemId, layer: &Layer, uid: Uid, before_regroup: Option<[f64; 2]>) -> String {
     let mut t = Text::new();
     t.word(ANALYSIS_VERSION);
     t.word(&signature(p, comp, layer));
@@ -107,7 +137,7 @@ pub(crate) fn analysis_key(p: &Project, comp: ItemId, layer: &Layer, uid: Uid) -
         t.field("effectsSwitch", layer.switches.effects);
     }
     // While it is off the renderer skips the whole effect stack: the effects above draw nothing.
-    t.inputs_above(layer, uid, layer.switches.effects);
+    t.inputs_above(layer, uid, layer.switches.effects, before_regroup);
     t.precomp(p, comp, layer);
     hex(&t.0)
 }
@@ -133,6 +163,13 @@ pub(crate) fn analysis_key_matches(
     let now = analysis_key(after, comp, layer, uid);
     if key(now.clone()) == saved {
         return true;
+    }
+    // Saved before #4368 changed the shape of an effect above.
+    if regrouped_above(layer, uid, layer.switches.effects) {
+        let size = after.comp(comp).map(|c| crate::analysis::roto::layer_size(after, c, layer)).unwrap_or_default();
+        if key(analysis_key_as(after, comp, layer, uid, Some(size))) == saved {
+            return true;
+        }
     }
     let old = before.comp(comp).and_then(|c| c.layer(layer.id)).filter(|l| l.props.find_group(uid).is_some());
     match old {
@@ -394,7 +431,9 @@ impl Text {
     /// made of besides the layer's frames.
     /// `effects`: whether to write the effects (a Roto Brush Input Key always does: frozen mattes
     /// hash the saved key, so it keeps its text).
-    fn inputs_above(&mut self, layer: &Layer, uid: Uid, effects: bool) {
+    /// `before_regroup` (the layer size): write the effects as a key saved before #4368 did
+    /// ([`legacy::before_regroup`]).
+    fn inputs_above(&mut self, layer: &Layer, uid: Uid, effects: bool, before_regroup: Option<[f64; 2]>) {
         if let Some(m) = layer.masks() {
             self.word("masks");
             self.group(m, 0);
@@ -402,7 +441,10 @@ impl Text {
         if let Some(fx) = layer.effects() {
             self.word("effects");
             for g in fx.groups().take_while(|g| effects && g.uid != uid) {
-                self.group(g, 0);
+                match before_regroup.and_then(|size| legacy::before_regroup(g, size)) {
+                    Some(old) => self.group(&old, 0),
+                    None => self.group(g, 0),
+                }
             }
         }
     }
