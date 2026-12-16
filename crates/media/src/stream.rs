@@ -43,12 +43,18 @@ impl DecodedFrame {
 pub(crate) enum MediaSource {
     Craft(craft_media_source::SharedSource),
     Film(filmcraft_media::SharedSource),
+    /// The shared route's picture with FilmCraft's sound of the same file (see
+    /// [`preferring_film_for_vorbis`]).
+    CraftPicture {
+        picture: craft_media_source::SharedSource,
+        sound: filmcraft_media::SharedSource,
+    },
 }
 
 impl MediaSource {
     pub(crate) fn video_frame(&self, time: Tick, scale: f32) -> Result<DecodedFrame> {
         match self {
-            MediaSource::Craft(s) => {
+            MediaSource::Craft(s) | MediaSource::CraftPicture { picture: s, .. } => {
                 s.video_frame(craft_media_source::FrameRequest { time: craft_time::Tick(time.0), scale }).map(DecodedFrame::Craft).map_err(MediaError::from)
             }
             MediaSource::Film(s) => {
@@ -60,36 +66,40 @@ impl MediaSource {
     pub(crate) fn audio(&self, start: i64, frames: usize, rate: u32) -> std::result::Result<Vec<Vec<f32>>, String> {
         match self {
             MediaSource::Craft(s) => s.audio(start, frames, rate).map(|b| b.channels).map_err(|e| e.to_string()),
-            MediaSource::Film(s) => s.audio(start, frames, rate).map(|b| b.channels).map_err(|e| e.to_string()),
+            MediaSource::Film(s) | MediaSource::CraftPicture { sound: s, .. } => s.audio(start, frames, rate).map(|b| b.channels).map_err(|e| e.to_string()),
         }
     }
 
     pub(crate) fn primary_audio(&self) -> Option<(u32, u32, String)> {
         match self {
             MediaSource::Craft(s) => s.info().audio().map(|a| (a.sample_rate, a.channels, a.codec.clone())),
-            MediaSource::Film(s) => s.info().audio().map(|a| (a.sample_rate, a.channels, a.codec.clone())),
+            MediaSource::Film(s) | MediaSource::CraftPicture { sound: s, .. } => s.info().audio().map(|a| (a.sample_rate, a.channels, a.codec.clone())),
         }
     }
 }
 
-/// A source the shared route opened, or FilmCraft's reader of the same file (`film`) when the
-/// shared route would place its Vorbis sound at container times and FilmCraft's reader shows the
-/// file's picture: that reader places the packets back to back. A picture only the shared route
-/// decodes, such as FFV1, keeps the file there.
+/// The source to play a file the shared route opened (`craft`) with. Where the shared route would
+/// place the file's Vorbis sound at container times, FilmCraft's reader of the same file (`film`)
+/// plays the sound instead, placing the packets back to back: the whole file when that reader shows
+/// its picture too, or the sound alone beside the shared route's picture, such as FFV1, which only
+/// the shared route decodes.
 ///
 /// FilmCraft's reader is opened and tried as if the request were not cancelled: the pool keeps the
 /// source it opens for every later request, so a cancelled request opening the file must not keep
 /// it on the shared route.
 fn preferring_film_for_vorbis(craft: craft_media_source::SharedSource, film: impl FnOnce() -> Option<filmcraft_media::SharedSource>) -> MediaSource {
+    if !crate::craft_source::places_vorbis_by_container_time(craft.info()) {
+        return MediaSource::Craft(craft);
+    }
     let shows = |f: &filmcraft_media::SharedSource| {
         f.info().video.is_none() || f.video_frame(filmcraft_media::FrameRequest { time: filmcraft_time::Tick::ZERO, scale: 1.0 }).is_ok()
     };
     let uncancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let try_film = || craft_media_source::cancel::with_cancel(&uncancelled, || film().filter(shows));
-    match crate::craft_source::places_vorbis_by_container_time(craft.info()).then(try_film).flatten() {
-        Some(film) => MediaSource::Film(film),
-        None => MediaSource::Craft(craft),
-    }
+    craft_media_source::cancel::with_cancel(&uncancelled, || match film() {
+        Some(film) if shows(&film) => MediaSource::Film(film),
+        Some(sound) if sound.info().audio().is_some() => MediaSource::CraftPicture { picture: craft, sound },
+        _ => MediaSource::Craft(craft),
+    })
 }
 
 /// Open an in-memory movie/audio source, trying migrated `craft-media-source` routes first.

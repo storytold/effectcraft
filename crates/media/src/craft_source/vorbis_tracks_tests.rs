@@ -45,9 +45,9 @@ fn vorbis_matroska() -> Arc<[u8]> {
     writer.finish().unwrap().into_inner().into()
 }
 
-#[test]
-fn matroska_vorbis_plays_without_clicks() {
-    let channels = stream::open_bytes("tone.mka", vorbis_matroska()).unwrap().audio(0, FRAMES, RATE).unwrap();
+/// That `source` plays [`tone`] in both channels, with no click where its packets join.
+fn assert_plays_the_tone(source: &stream::MediaSource) {
+    let channels = source.audio(0, FRAMES, RATE).unwrap();
     assert_eq!(channels.len(), 2);
     // the codec itself smears the tone's abrupt start and end over the packets there
     let steady = PACKET as usize..FRAMES - 2 * PACKET as usize;
@@ -55,6 +55,11 @@ fn matroska_vorbis_plays_without_clicks() {
         let off = steady.clone().map(|i| (channel[i] - tone(i)).abs()).fold(0.0, f32::max);
         assert!(off < 0.05, "the tone is off by {off} at its worst sample");
     }
+}
+
+#[test]
+fn matroska_vorbis_plays_without_clicks() {
+    assert_plays_the_tone(&stream::open_bytes("tone.mka", vorbis_matroska()).unwrap());
 }
 
 /// A Matroska file of one 16x16 picture, coded as `codec` with `codec_private`, beside the
@@ -102,11 +107,11 @@ fn h264_with_vorbis_matroska() -> Arc<[u8]> {
 }
 
 #[test]
-fn vorbis_beside_a_picture_only_the_shared_route_plays_keeps_its_picture() {
+fn vorbis_beside_a_picture_only_the_shared_route_shows_keeps_its_picture_and_plays_without_clicks() {
     let source = stream::open_bytes("ffv1.mkv", ffv1_with_vorbis_matroska()).unwrap();
     let frame = source.video_frame(effectcraft_time::Tick(0), 1.0).unwrap();
     assert_eq!((frame.width(), frame.height()), (16, 16));
-    assert_eq!(source.audio(0, FRAMES, RATE).unwrap().len(), 2);
+    assert_plays_the_tone(&source);
 }
 
 #[test]

@@ -10,8 +10,9 @@
 //! Video codecs admitted by [`supports_video_codec`] in every container: `H264`, `Hevc`, `Av1`,
 //! `Vp9`, `Vp8`, `ProRes`, `Dnxhd`, `Mpeg2Video` and `Ffv1`. Audio goes through
 //! `craft_audio::TrackDecoder` whenever it accepts the track (including `Pcm`); a track it declines
-//! sends the whole file to `filmcraft-codecs`. A file with `Vorbis` sound goes to `filmcraft-codecs`
-//! when that reader shows its picture ([`places_vorbis_by_container_time`] says why).
+//! sends the whole file to `filmcraft-codecs`. A file's `Vorbis` sound plays through
+//! `filmcraft-codecs`, and its picture too when that reader shows it
+//! ([`places_vorbis_by_container_time`] says why).
 //! - **ISO-BMFF (`MP4`/`MOV`/`M4A`)**: shared, plus strictly admitted video-only `Apv` MP4.
 //!   Fallback: `Mjpeg`, `Mpeg4Video`, other `Apv`, or declined audio.
 //! - **Matroska / WebM (`MKV`/`MKA`/`WebM`)**: shared, with `CodecDelay` + `SeekPreRoll` timing.
