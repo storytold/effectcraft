@@ -158,3 +158,50 @@ fn removing_the_last_style_keeps_changed_blending_options() {
     s.execute("layer.style.remove", json!({"layer": b, "style": "dropShadow"})).unwrap();
     assert!(s.active_comp().unwrap().layer(effectcraft_project::LayerId(b)).unwrap().layer_styles().is_none());
 }
+
+fn link_every_style(doc: &mut serde_json::Value) {
+    match doc {
+        serde_json::Value::Object(m) => {
+            if m.get("match").and_then(|v| v.as_str()) == Some("useGlobalLight") {
+                m.insert("value".into(), json!({"t": "Bool", "v": true}));
+            }
+            m.values_mut().for_each(link_every_style);
+        }
+        serde_json::Value::Array(a) => a.iter_mut().for_each(link_every_style),
+        _ => {}
+    }
+}
+
+#[test]
+fn saved_projects_and_presets_keep_use_global_light() {
+    let (mut s, a, b) = session();
+    s.execute("layer.style.dropShadow", json!({"layers": [a]})).unwrap();
+    for (k, v) in [("size", 0), ("distance", 10), ("opacity", 100)] {
+        s.execute("prop.set", json!({"layer": a, "path": format!("layerStyles/dropShadow/{k}"), "value": v})).unwrap();
+    }
+    let mut doc: serde_json::Value = serde_json::from_str(&s.project.to_file_json().unwrap()).unwrap();
+    link_every_style(&mut doc);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("linked.ecproj");
+    std::fs::write(&path, doc.to_string()).unwrap();
+    let mut t = Session::default();
+    t.execute("file.open", json!({"path": path})).unwrap();
+    let linked = |t: &mut Session| t.execute("prop.get", json!({"layer": a, "path": "layerStyles/dropShadow/useGlobalLight"})).unwrap()["value"].clone();
+    assert_eq!(linked(&mut t), json!(true));
+    t.execute("layer.style.globalLight", json!({"angle": 0})).unwrap();
+    let cid = t.active_comp_id().unwrap();
+    let left_of_layer = |t: &Session| t.render(cid, t.time(), Default::default()).get(75, 50)[3];
+    assert!(left_of_layer(&t) > 0.9, "the saved shadow falls away from Global Light at 0°");
+    t.execute("prop.set", json!({"layer": a, "path": "layerStyles/dropShadow/useGlobalLight", "value": false})).unwrap();
+    assert!(left_of_layer(&t) < 0.1, "unlinked, it follows its own Angle");
+
+    s.execute("layer.style.dropShadow", json!({"layers": [b]})).unwrap();
+    let preset = json!({
+        "effectcraftAnimationPreset": 4,
+        "name": "Linked shadow",
+        "properties": [{"path": "layerStyles/dropShadow/useGlobalLight", "value": {"t": "Bool", "v": true}, "keys": [], "expression": null}],
+    });
+    s.execute("anim.applyPreset", json!({"preset": preset, "layers": [b]})).unwrap();
+    let v = s.execute("prop.get", json!({"layer": b, "path": "layerStyles/dropShadow/useGlobalLight"})).unwrap();
+    assert_eq!(v["value"], json!(true), "{v}");
+}

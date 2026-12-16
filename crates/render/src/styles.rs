@@ -89,14 +89,6 @@ pub fn blending(ctx: &EvalCtx, layer: &Layer) -> Blending {
     }
 }
 
-/// Global light (angle, altitude) in degrees for the layer.
-fn global_light(ctx: &EvalCtx, layer: &Layer, g: &PropGroup) -> (f64, f64) {
-    match g.sub(st::BLENDING) {
-        Some(bo) => (ctx.f(layer, bo, "globalLightAngle", st::DEFAULT_ANGLE), ctx.f(layer, bo, "globalLightAltitude", st::DEFAULT_ALTITUDE)),
-        None => (st::DEFAULT_ANGLE, st::DEFAULT_ALTITUDE),
-    }
-}
-
 /// Does the layer need the styled path (any style on, or non-default blending)?
 pub fn active(ctx: &EvalCtx, layer: &Layer) -> bool {
     let Some(g) = group(layer) else { return false };
@@ -208,14 +200,16 @@ fn offset(angle: f64, distance: f64) -> [f64; 2] {
 }
 
 fn evaluate(ctx: &EvalCtx, layer: &Layer, g: &PropGroup) -> Styles {
-    let (ga, galt) = global_light(ctx, layer, g);
     let mut s = Styles::default();
     for sg in g.groups().filter(|x| x.enabled) {
         let f = |m: &str, d: f64| ctx.f(layer, sg, m, d);
+        let lit = |m: &str, d: f64| match st::global_light_source(&sg.match_id, m).filter(|_| ctx.b(layer, sg, st::USE_GLOBAL_LIGHT)) {
+            Some(global) => g.sub(st::BLENDING).map_or(d, |bo| ctx.f(layer, bo, global, d)),
+            None => f(m, d),
+        };
         let pct = |m: &str, d: f64| (ctx.f(layer, sg, m, d) / 100.0).clamp(0.0, 1.0);
         let mode = |m: &str| style_blend_mode(ctx.e(layer, sg, m));
         let col = |m: &str| rgb(ctx.color(layer, sg, m));
-        let ang = || if ctx.b(layer, sg, "useGlobalLight") { ga } else { f("angle", st::DEFAULT_ANGLE) };
         let grad = || match ctx.group_value(layer, sg, "colors") {
             Some(Value::Gradient(g)) => g,
             _ => Gradient::default(),
@@ -227,7 +221,7 @@ fn evaluate(ctx: &EvalCtx, layer: &Layer, g: &PropGroup) -> Styles {
                     mode: mode("blendMode"),
                     color: col("color"),
                     opacity: pct("opacity", 75.0) as f32,
-                    offset: offset(ang(), f("distance", 5.0).max(0.0)),
+                    offset: offset(lit("angle", st::DEFAULT_ANGLE), f("distance", 5.0).max(0.0)),
                     spread: pct(if inner { "choke" } else { "spread" }, 0.0),
                     size: f("size", 5.0).clamp(0.0, 250.0),
                     noise: pct("noise", 0.0) as f32,
@@ -261,7 +255,6 @@ fn evaluate(ctx: &EvalCtx, layer: &Layer, g: &PropGroup) -> Styles {
                 }
             }
             "bevelEmboss" => {
-                let gl = ctx.b(layer, sg, "useGlobalLight");
                 s.bevel = Some(Bevel {
                     style: ctx.e(layer, sg, "style"),
                     technique: ctx.e(layer, sg, "technique"),
@@ -269,8 +262,8 @@ fn evaluate(ctx: &EvalCtx, layer: &Layer, g: &PropGroup) -> Styles {
                     down: ctx.e(layer, sg, "direction") == 1,
                     size: f("size", 5.0).clamp(0.0, 250.0),
                     soften: f("soften", 0.0).clamp(0.0, 16.0),
-                    angle: if gl { ga } else { f("angle", st::DEFAULT_ANGLE) },
-                    altitude: if gl { galt } else { f("altitude", st::DEFAULT_ALTITUDE) }.clamp(0.0, 90.0),
+                    angle: lit("angle", st::DEFAULT_ANGLE),
+                    altitude: lit("altitude", st::DEFAULT_ALTITUDE).clamp(0.0, 90.0),
                     hl: (mode("highlightMode"), col("highlightColor"), pct("highlightOpacity", 75.0) as f32),
                     sh: (mode("shadowMode"), col("shadowColor"), pct("shadowOpacity", 75.0) as f32),
                 });

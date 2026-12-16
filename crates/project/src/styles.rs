@@ -16,7 +16,7 @@ use effectcraft_keyframe::{Gradient, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::build::Ids;
-use crate::props::{GroupKind, ParamUi, PropGroup, Property};
+use crate::props::{GroupKind, ParamUi, PropGroup, Property, Uid};
 use crate::{Comp, Layer, Project};
 
 /// Match id of the layer's Layer Styles group.
@@ -95,6 +95,32 @@ pub const STROKE_POSITION: &[&str] = &["Outside", "Inside", "Center"];
 /// Default Global Light (Photoshop / After Effects defaults).
 pub const DEFAULT_ANGLE: f64 = 120.0;
 pub const DEFAULT_ALTITUDE: f64 = 30.0;
+
+pub const USE_GLOBAL_LIGHT: &str = "useGlobalLight";
+
+const GLOBAL_LIGHT_LINKS: &[(&str, &str, &str)] = &[
+    ("dropShadow", "angle", "globalLightAngle"),
+    ("innerShadow", "angle", "globalLightAngle"),
+    ("bevelEmboss", "angle", "globalLightAngle"),
+    ("bevelEmboss", "altitude", "globalLightAltitude"),
+];
+
+pub fn global_light_source(style: &str, prop: &str) -> Option<&'static str> {
+    GLOBAL_LIGHT_LINKS.iter().find(|(s, p, _)| *s == style && *p == prop).map(|(_, _, g)| *g)
+}
+
+pub struct GlobalLightLink<'a> {
+    pub switch: &'a Property,
+    pub global: &'a Property,
+}
+
+pub fn global_light_link(layer: &Layer, uid: Uid) -> Option<GlobalLightLink<'_>> {
+    let ls = layer.layer_styles()?;
+    let style = ls.groups().find(|g| g.props().any(|p| p.uid == uid))?;
+    let prop = style.props().find(|p| p.uid == uid)?;
+    let source = global_light_source(&style.match_id, &prop.match_id)?;
+    Some(GlobalLightLink { switch: style.get(USE_GLOBAL_LIGHT)?, global: ls.sub(BLENDING)?.get(source)? })
+}
 
 /// A composition's Global Light, mirrored into every layer's Blending Options.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -193,7 +219,7 @@ pub fn style(ids: &mut Ids, id: &str) -> Option<PropGroup> {
             mode(ids, "blendMode", "Blend Mode", BlendMode::Multiply),
             color(ids, "color", "Color", rgb(0, 0, 0)),
             pct(ids, "opacity", "Opacity", 75.0),
-            check(ids, "useGlobalLight", "Use Global Light", true),
+            check(ids, USE_GLOBAL_LIGHT, "Use Global Light", false),
             angle(ids, "angle", "Angle", DEFAULT_ANGLE),
             ids.prop("distance", "Distance", Value::Scalar(5.0)).with_ui(crate::build::slider(0.0, 30000.0, 0.0, 100.0, 1)),
             pct(ids, "spread", "Spread", 0.0),
@@ -205,7 +231,7 @@ pub fn style(ids: &mut Ids, id: &str) -> Option<PropGroup> {
             mode(ids, "blendMode", "Blend Mode", BlendMode::Multiply),
             color(ids, "color", "Color", rgb(0, 0, 0)),
             pct(ids, "opacity", "Opacity", 75.0),
-            check(ids, "useGlobalLight", "Use Global Light", true),
+            check(ids, USE_GLOBAL_LIGHT, "Use Global Light", false),
             angle(ids, "angle", "Angle", DEFAULT_ANGLE),
             ids.prop("distance", "Distance", Value::Scalar(5.0)).with_ui(crate::build::slider(0.0, 30000.0, 0.0, 100.0, 1)),
             pct(ids, "choke", "Choke", 0.0),
@@ -248,7 +274,7 @@ pub fn style(ids: &mut Ids, id: &str) -> Option<PropGroup> {
             pop(ids, "direction", "Direction", 0, BEVEL_DIRECTION),
             px(ids, "size", "Size", 5.0, 250.0),
             px(ids, "soften", "Soften", 0.0, 16.0),
-            check(ids, "useGlobalLight", "Use Global Light", true),
+            check(ids, USE_GLOBAL_LIGHT, "Use Global Light", false),
             angle(ids, "angle", "Angle", DEFAULT_ANGLE),
             ids.prop("altitude", "Altitude", Value::Scalar(DEFAULT_ALTITUDE)).with_ui(ParamUi::Angle),
             mode(ids, "highlightMode", "Highlight Mode", BlendMode::Screen),
