@@ -17,7 +17,8 @@ use crate::render::{FootageSource, RenderOpts};
 /// even rows red, odd rows blue; 4×4, 10 fps), `flash.mov` (10×10, 10 fps: red, then blue from
 /// the second frame), `matte_black.png` / `matte_white.png` (a
 /// semi-transparent green premultiplied against black / white, read as straight), `half.png`
-/// (white at 25 % alpha), `wide.png` (10×10 white).
+/// (white at 25 % alpha), `wide.png` (10×10 white), `hlg.mov` (4×4, 10 fps: a colour ramp
+/// across, as an HLG recording's signal).
 struct Synthetic;
 
 fn file_px(path: &str, x: u32, y: u32) -> [f32; 4] {
@@ -36,6 +37,10 @@ fn file_px(path: &str, x: u32, y: u32) -> [f32; 4] {
         "matte_black.png" => [0.0, 0.5, 0.0, 0.5],
         "matte_white.png" => [0.5, 1.0, 0.5, 0.5],
         "half.png" => [1.0, 1.0, 1.0, 0.25],
+        "hlg.mov" => {
+            let v = [0.25, 0.5, 0.75, 1.0][x.min(3) as usize];
+            [v, v * 0.6, v * 0.3, 1.0]
+        }
         // A log film scan: code values 95, 685, 400 and 1023 across, as the DPX reader hands
         // them out (code / 1023).
         "scan.dpx" | "plate.dpx" => {
@@ -53,7 +58,7 @@ fn size_of(path: &str) -> (u32, u32) {
     match std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("") {
         "red16.png" => (16, 16),
         "blue8.png" => (8, 8),
-        "lines.mov" | "matte_black.png" | "matte_white.png" | "half.png" | "scan.dpx" | "plate.dpx" => (4, 4),
+        "lines.mov" | "hlg.mov" | "matte_black.png" | "matte_white.png" | "half.png" | "scan.dpx" | "plate.dpx" => (4, 4),
         _ => (10, 10),
     }
 }
@@ -691,4 +696,36 @@ fn cineon_settings_apply_to_footage_panel_thumbnail_and_tracking() {
     let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
     let (img, _) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
     assert!(near(img.get(2, 0)[0], rendered), "tracker source frame: {}", img.get(2, 0)[0]);
+}
+
+/// The Footage panel and the trackers' native-size frames show tone-mapped HLG footage as the
+/// composition reads it, also in a project without a working space.
+#[test]
+fn hlg_tone_map_applies_to_footage_panel_and_native_size_analysis_frames() {
+    let mut s = session();
+    let h = import(&mut s, "/m/hlg.mov");
+    s.execute_checked("file.projectSettings", json!({"workingSpace": "none", "bitDepth": 32})).unwrap();
+    s.execute_checked("file.interpretFootage", json!({"item": h.0, "colorProfile": "rec2100hlg", "toneMapHdr": true})).unwrap();
+    s.execute("comp.new", json!({"name": "C", "width": 4, "height": 4, "frameRate": 10, "duration": 1})).unwrap();
+    let c = s.active_comp_id().unwrap();
+    s.execute("layer.addItem", json!({"item": h.0})).unwrap();
+    let f = match &s.project.item(h).unwrap().kind {
+        ItemKind::Footage(f) => f.clone(),
+        _ => panic!("not footage"),
+    };
+    let comp = s.project.comp(c).unwrap();
+    let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
+    let layer = r.layer_source(&effectcraft_render::EvalCtx::new(&s.project, c, comp, Tick::ZERO), &comp.layers[0]).unwrap();
+    assert!((layer.scale - 1.0).abs() < 1e-9, "the layer source is not at native size: {}", layer.scale);
+    let gap = |a: &Image, b: &Image| {
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        a.data.iter().zip(&b.data).flat_map(|(p, q)| p.iter().zip(q).map(|(x, y)| (x - y).abs())).fold(0.0f32, f32::max)
+    };
+    let decoded = s.footage.frame(h, &f, Tick::ZERO).unwrap();
+    assert!(gap(&decoded, &layer.img) > 0.01, "the composition reads the signal as decoded: nothing to compare");
+    let panel = crate::commands::footage_panel::frame(&s, h, &f, Tick::ZERO).unwrap();
+    assert!(gap(&panel, &layer.img) < 1e-4, "Footage panel: {:?} against {:?}", panel.data, layer.img.data);
+    let (img, offset) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
+    assert_eq!(offset, [0.0; 2]);
+    assert!(gap(&img, &layer.img) < 1e-4, "tracker source frame: {:?} against {:?}", img.data, layer.img.data);
 }

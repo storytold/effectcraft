@@ -97,11 +97,17 @@ impl Pipe {
     /// with Tone Map HDR to SDR converts as [`Pipe::hlg_to_sdr`] says, also without a working
     /// space: to the Working Gamma's curve then.
     pub fn media_in(&self, f: &Footage) -> Option<Conversion> {
-        if let Some((to, linear)) = self.hlg_to_sdr(f) {
-            return Some(Conversion::hlg_to_sdr(to, linear));
+        if let Some(c) = self.tone_map_in(f) {
+            return Some(c);
         }
         let ws = self.space.filter(|_| !f.preserve_rgb)?;
         Conversion::new(f.color_profile.unwrap_or(ColorSpace::Srgb), false, ws, self.linear)
+    }
+
+    /// The conversion [`Pipe::media_in`] makes of HLG footage `f` for SDR, where
+    /// [`Pipe::hlg_to_sdr`] applies.
+    pub fn tone_map_in(&self, f: &Footage) -> Option<Conversion> {
+        self.hlg_to_sdr(f).map(|(to, linear)| Conversion::hlg_to_sdr(to, linear))
     }
 
     /// The space footage `f` is converted to from HLG for SDR, and whether it is linear: the
