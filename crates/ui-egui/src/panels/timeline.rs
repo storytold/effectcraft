@@ -5532,13 +5532,14 @@ fn footer_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw) -> Rect {
     if tresp.clicked() {
         app.ui.timeline.show_modes = !app.ui.timeline.show_modes;
     }
-    let ms = app.frames.last_ms.lock().map(|v| *v).unwrap_or(0.0);
-    let text = crate::i18n::tr_args("Frame Render Time  {}ms", &[&format!("{ms:.0}")]);
-    let galley = p.layout_no_wrap(text.to_string(), Tokens::ui(11.0), t.text_faint);
-    // Only where it clears the zoom controls: the zoom-in button reaches 24 points past the slider.
-    let clear = zoom_track(rect, graph_x0, row).max.x + 24.0 + 8.0;
-    if let Some(x) = render_time_x(graph_x1 - 6.0, galley.size().x, clear) {
-        p.galley(pos2(x, row.center().y - galley.size().y / 2.0), galley, t.text_faint);
+    if let Some(ms) = app.frame_render_ms() {
+        let text = crate::i18n::tr_args("Frame Render Time  {}ms", &[&format!("{ms:.0}")]);
+        let galley = p.layout_no_wrap(text.to_string(), Tokens::ui(11.0), t.text_faint);
+        // Only where it clears the zoom controls: the zoom-in button reaches 24 points past the slider.
+        let clear = zoom_track(rect, graph_x0, row).max.x + 24.0 + 8.0;
+        if let Some(x) = render_time_x(graph_x1 - 6.0, galley.size().x, clear) {
+            p.galley(pos2(x, row.center().y - galley.size().y / 2.0), galley, t.text_faint);
+        }
     }
     row
 }

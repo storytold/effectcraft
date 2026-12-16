@@ -284,6 +284,7 @@ struct Cached {
     used: u64,
     /// What rendering it took, in microseconds (a typical cost when not timed).
     cost_us: u64,
+    render_us: Option<u64>,
 }
 
 /// A disk cache and its drop generation ([`DiskCache::drop_generation`]) when a render started.
@@ -363,12 +364,11 @@ impl Cache {
             }
         }
         let (sz, gpu) = (img.bytes(), img.is_gpu());
-        let cost_us = took.map_or_else(
-            || effectcraft_engine::render::memory::default_cost(sz, effectcraft_engine::render::memory::DEFAULT_PREVIEW_US_PER_MB),
-            |t| u64::try_from(t.as_micros()).unwrap_or(u64::MAX).max(1),
-        );
+        let render_us = took.map(|t| u64::try_from(t.as_micros()).unwrap_or(u64::MAX).max(1));
+        let cost_us =
+            render_us.unwrap_or_else(|| effectcraft_engine::render::memory::default_cost(sz, effectcraft_engine::render::memory::DEFAULT_PREVIEW_US_PER_MB));
         let used = effectcraft_engine::render::memory::tick();
-        if let Some(old) = self.map.insert(k, Cached { img, pane, files, since, used, cost_us }) {
+        if let Some(old) = self.map.insert(k, Cached { img, pane, files, since, used, cost_us, render_us }) {
             self.forget(&old.img);
         } else {
             self.order.push_back(k);
@@ -1175,6 +1175,10 @@ impl Frames {
     }
 
     /// The cached frame, which becomes the most recently used.
+    pub fn render_time(&self, k: &FrameKey) -> Option<std::time::Duration> {
+        self.cache.lock().ok()?.map.get(k)?.render_us.map(std::time::Duration::from_micros)
+    }
+
     pub fn get(&self, k: &FrameKey) -> Option<FrameImage> {
         let mut c = self.cache.lock().ok()?;
         let img = c.map.get(k).map(|c| c.img.clone())?;

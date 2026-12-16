@@ -1048,6 +1048,24 @@ fn frames_are_keyed_by_content_and_series_are_kept_apart() {
 }
 
 #[test]
+fn a_frame_keeps_its_own_render_time() {
+    let f = Frames::default();
+    let (slow, fast, untimed) = (key(1, 0, 0), key(1, 10, 0), key(1, 20, 0));
+    {
+        let mut c = f.cache.lock().unwrap();
+        c.insert_frame(slow, img(), None, None, Some(std::time::Duration::from_millis(40)), false);
+        c.insert_frame(fast, img(), None, None, Some(std::time::Duration::from_millis(5)), false);
+        c.insert_frame(untimed, img(), None, None, None, false);
+    }
+    let (slow_ms, fast_ms) = (f.render_time(&slow).unwrap(), f.render_time(&fast).unwrap());
+    assert!(slow_ms > fast_ms);
+    assert_eq!(f.render_time(&slow), Some(slow_ms), "the time follows the frame, not the last frame stored");
+    assert_eq!(f.render_time(&FrameKey { revision: 9, ..slow }), Some(slow_ms), "a later revision of the same content shows it too");
+    assert_eq!(f.render_time(&untimed), None, "a frame nobody timed has no render time");
+    assert_eq!(f.render_time(&key(2, 0, 0)), None);
+}
+
+#[test]
 fn live_edits_present_the_newest_completed_revision_without_going_backwards() {
     let f = Frames::default();
     let shown = key(1, 0, 0);
