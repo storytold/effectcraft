@@ -6019,11 +6019,9 @@ fn text_anim_popups(
     let text_w = galley.size().x;
     p.galley(pos2(x + 6.0, cy - galley.size().y / 2.0), galley, t.text_dim);
     let br = Rect::from_center_size(pos2(x + 6.0 + text_w + 10.0, cy), vec2(16.0, 16.0));
-    let resp = ui.interact(br, egui::Id::unique(("tl-textanim", uid)), Sense::click()).on_hover_text(tr(if key == "add" {
-        "Add property or selector"
-    } else {
-        "Animate text"
-    }));
+    let name = tr(if key == "add" { "Add property or selector" } else { "Animate text" });
+    let resp = ui.interact(br, egui::Id::unique(("tl-textanim", uid)), Sense::click()).on_hover_text(name);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
     icons::paint(p, br.shrink(3.0), Icon::ChevronRight, if resp.hovered() { t.text } else { t.text_dim });
     app.auto.add(&format!("timeline.group.{uid}.{key}"), br, label);
     let mut nodes = text_animator_nodes(if key == "add" {

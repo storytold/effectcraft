@@ -500,7 +500,8 @@ fn move_focus_to(h: &mut Harness<'_, EffectcraftApp>, label: &str) {
 }
 
 /// The Animate and Add menus group the colour properties in submenus, as Animation ▸ Animate Text
-/// does, and work from the keyboard: Down to an entry, Right into its submenu, Enter to choose.
+/// does, and work from the keyboard: Enter on the named button opens the menu, Down to an entry,
+/// Right into its submenu, Enter to choose.
 #[test]
 fn text_animator_menus_group_properties_in_submenus_reached_by_keyboard() {
     let mut s = session();
@@ -510,7 +511,8 @@ fn text_animator_menus_group_properties_in_submenus_reached_by_keyboard() {
     let mut h = harness(s);
     h.state_mut().ui.timeline.open_groups.insert(text);
     open_layer(&mut h, l);
-    click(&mut h, &format!("timeline.group.{text}.animate"));
+    h.get_by_label("Animate text").focus();
+    press(&mut h, Key::Enter);
     assert!(h.query_by_label_contains("Fill Color: RGB").is_none(), "no flat colour rows");
     move_focus_to(&mut h, "Fill Color");
     press(&mut h, Key::ArrowRight);
@@ -526,7 +528,8 @@ fn text_animator_menus_group_properties_in_submenus_reached_by_keyboard() {
     h.state_mut().ui.timeline.open_groups.insert(anims.uid);
     h.state_mut().ui.timeline.open_groups.insert(a.uid);
     h.run_steps(2);
-    click(&mut h, &format!("timeline.group.{}.add", a.uid));
+    h.get_by_label("Add property or selector").focus();
+    press(&mut h, Key::Enter);
     assert!(h.query_by_label_contains("Property: Stroke Width").is_none(), "no flat property rows");
     move_focus_to(&mut h, "Property");
     press(&mut h, Key::ArrowRight);
