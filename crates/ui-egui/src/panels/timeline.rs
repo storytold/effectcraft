@@ -4153,7 +4153,7 @@ fn group_popups(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &Ro
     text_anim_popups(app, ui, &lp, layer, *uid, pos2(cw.switches, cy), &mut *actions);
     shape_add_popup(app, ui, &lp, layer, *uid, pos2(cw.switches, cy), &mut *actions);
     if *uid == GEOM_BIT | layer.id.0 {
-        let lr = lp.text(pos2(cw.switches + 6.0, cy), Align2::LEFT_CENTER, crate::i18n::tr("Change Renderer…"), Tokens::ui(11.5), t.accent);
+        let lr = lp.text(pos2(cw.switches + 6.0, cy), Align2::LEFT_CENTER, crate::i18n::tr("Change Renderer…"), Tokens::ui(11.5), t.accent_text);
         let resp = ui
             .interact(lr, egui::Id::unique(("tl-change-renderer", layer.id.0)), Sense::click())
             .on_hover_text(crate::i18n::tr("Composition Settings ▸ 3D Renderer"));

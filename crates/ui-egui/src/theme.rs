@@ -61,6 +61,10 @@ pub struct Tokens {
     pub focus: Color32,
     pub accent: Color32,
     pub accent_hover: Color32,
+    /// Text and links in the accent colour (Reset, Change Renderer…, hyperlinks), resting and
+    /// hovered. The accent itself stays for fills, outlines and marks.
+    pub accent_text: Color32,
+    pub accent_text_hover: Color32,
     pub text: Color32,
     pub text_dim: Color32,
     pub text_faint: Color32,
@@ -136,7 +140,7 @@ impl Tokens {
     ///
     /// [`Property::has_expression`]: effectcraft_engine::project::Property::has_expression
     pub fn for_value(self, expression: bool) -> Tokens {
-        if expression { Tokens { hot_text: self.expr_text, accent_hover: self.expr_text, ..self } } else { self }
+        if expression { Tokens { hot_text: self.expr_text, accent_hover: self.expr_text, accent_text_hover: self.expr_text, ..self } } else { self }
     }
 }
 
@@ -152,6 +156,8 @@ impl Tokens {
             focus: Color32::from_rgb(0x2d, 0x8c, 0xeb),
             accent: Color32::from_rgb(0x2d, 0x8c, 0xeb),
             accent_hover: Color32::from_rgb(0x4a, 0xa0, 0xf5),
+            accent_text: Color32::from_rgb(0x2d, 0x8c, 0xeb),
+            accent_text_hover: Color32::from_rgb(0x4a, 0xa0, 0xf5),
             text: Color32::from_rgb(0xc8, 0xc8, 0xc8),
             text_dim: Color32::from_rgb(0x9a, 0x9a, 0x9a),
             text_faint: Color32::from_rgb(0x8c, 0x8c, 0x8c),
@@ -218,6 +224,8 @@ impl Tokens {
                 focus: Color32::from_rgb(0x56, 0xa0, 0xff),
                 accent: Color32::from_rgb(0x2a, 0x63, 0xd4),
                 accent_hover: Color32::from_rgb(0x35, 0x6f, 0xdc),
+                accent_text: Color32::from_rgb(0x56, 0xa0, 0xff),
+                accent_text_hover: Color32::from_rgb(0x56, 0xa0, 0xff),
                 text: Color32::from_rgb(0xe8, 0xe8, 0xe8),
                 text_dim: Color32::from_rgb(0xc6, 0xc6, 0xc6),
                 text_faint: Color32::from_rgb(0xa7, 0xa7, 0xa7),
@@ -639,7 +647,7 @@ pub fn apply_visuals(ctx: &egui::Context, t: &Tokens) {
     v.override_text_color = Some(t.text);
     v.selection.bg_fill = t.accent;
     v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-    v.hyperlink_color = t.accent;
+    v.hyperlink_color = t.accent_text;
     v.window_stroke = Stroke::new(1.0, t.field_border);
     v.window_corner_radius = egui::CornerRadius::same(8);
     v.menu_corner_radius = egui::CornerRadius::same(6);
@@ -922,6 +930,14 @@ mod tests {
         }
         assert!(levels.windows(2).all(|w| w[0] != w[1]), "the three text levels differ");
         assert_ne!(t.app_bg, t.panel_bg, "panel gaps are darker than the panels");
+        // Accent text (links, Reset, Change Renderer…) is readable on the panel and on both row
+        // greys, resting and hovered; white text stays readable on the accent fill.
+        for (name, fg) in [("accent text", t.accent_text), ("hovered accent text", t.accent_text_hover)] {
+            for bg in [t.panel_bg, t.row, t.row_alt] {
+                assert!(contrast_ratio(fg, bg) >= 4.5, "{name} {fg:?} on {bg:?}");
+            }
+        }
+        assert!(contrast_ratio(Color32::WHITE, t.accent) >= 4.5, "white text on the accent fill");
     }
 
     /// The last `n` font names of `family`, in order.

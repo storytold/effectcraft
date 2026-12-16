@@ -237,7 +237,7 @@ fn a_hovered_expression_value_stays_red() {
         let x = rect_of(&h, &format!("{TIMELINE}.{}.value.0", ids.scale.uid)).center();
         hover(&mut h, x);
         let shown = texts(&h, area);
-        assert!(shown.iter().any(|(_, c)| *c == t.accent_hover), "{theme:?} an ordinary hovered value: {shown:?}");
+        assert!(shown.iter().any(|(_, c)| *c == t.accent_text_hover), "{theme:?} an ordinary hovered value: {shown:?}");
         hover(&mut h, pos2(5.0, 5.0));
     }
 }

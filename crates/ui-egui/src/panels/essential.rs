@@ -224,7 +224,7 @@ fn controls(app: &mut EffectcraftApp, ui: &mut egui::Ui, cid: ItemId, list: &[Eg
                         _ => None,
                     };
                     if let Some((text, tip)) = badge {
-                        let r = ui.label(RichText::new(text).color(t.accent).size(10.0)).on_hover_text(&tip);
+                        let r = ui.label(RichText::new(text).color(t.accent_text).size(10.0)).on_hover_text(&tip);
                         app.auto.add(&format!("essential.control.{}.badge", c.id), r.rect, &tip);
                     }
                     let src = essential::source_prop(&app.session.project, cid, c).map(|(l, p)| (l.id.0, l.layer_time(time), p.clone()));
@@ -521,7 +521,7 @@ fn instance(app: &mut EffectcraftApp, ui: &mut egui::Ui, actions: &mut Actions, 
         let Some(p) = pr else { continue };
         let is_over = over.contains(&p.uid);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(if is_over { "●" } else { "○" }).color(if is_over { t.accent } else { t.text_faint })).on_hover_text(if is_over {
+            ui.label(RichText::new(if is_over { "●" } else { "○" }).color(if is_over { t.accent_text } else { t.text_faint })).on_hover_text(if is_over {
                 "Overridden in this instance"
             } else {
                 "Follows the source composition"

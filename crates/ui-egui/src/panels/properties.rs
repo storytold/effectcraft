@@ -106,7 +106,13 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         section_header(app, &p, x0, w, y, "Layer Transform", "properties.transform");
         let rr = Rect::from_min_size(pos2(x0 + w - 40.0, y), vec2(40.0, ROW_H));
         let resp = ui.interact(rr, egui::Id::unique("props-reset"), Sense::click());
-        p.text(rr.right_center(), Align2::RIGHT_CENTER, crate::i18n::tr("Reset"), Tokens::ui(12.0), if resp.hovered() { t.accent_hover } else { t.accent });
+        p.text(
+            rr.right_center(),
+            Align2::RIGHT_CENTER,
+            crate::i18n::tr("Reset"),
+            Tokens::ui(12.0),
+            if resp.hovered() { t.accent_text_hover } else { t.accent_text },
+        );
         app.auto.add("properties.transform.reset", rr, "Reset Transform");
         if resp.clicked() {
             for pr in tr.props() {
@@ -447,7 +453,7 @@ fn text_section(
                 Align2::LEFT_CENTER,
                 crate::i18n::tr("Auto"),
                 Tokens::ui(12.0),
-                if resp.hovered() { t.accent_hover } else { t.hot_text },
+                if resp.hovered() { t.accent_text_hover } else { t.hot_text },
             );
             app.auto.add("properties.text.leading", r, "leading");
             if resp.clicked() {
