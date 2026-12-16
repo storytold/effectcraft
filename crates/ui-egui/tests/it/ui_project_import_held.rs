@@ -81,6 +81,19 @@ fn importing_a_held_file_shows_it_and_back_returns() {
 }
 
 #[test]
+fn back_returns_the_selection_from_before_an_import_that_also_adds_a_file() {
+    let (mut h, main, held, _) = harness();
+    // not in the background: the import selects the file it adds before the held one is shown
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "file.import", json!({"paths": ["/drop/a.png", "/drop/b.png"]})).unwrap();
+    h.run_steps(4);
+    assert_eq!(h.state().session.state.project_selection, [held], "the premise: the held file is shown");
+
+    click(&mut h, "project.back");
+    assert_eq!(h.state().session.state.project_selection, [main], "Back put the selection from before the import back");
+}
+
+#[test]
 fn back_goes_when_another_project_replaces_the_one_it_was_shown_in() {
     let (mut h, ..) = harness();
     let ctx = h.ctx.clone();

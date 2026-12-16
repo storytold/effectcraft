@@ -1104,8 +1104,9 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     if valid && (ok || enter) {
         app.dialog = None;
         let params = f.params();
+        let back = app.held_back_point(&f.command);
         match app.session.execute(&f.command, params) {
-            Ok(r) => app.report_import_errors(&f.command, &r),
+            Ok(r) => app.report_import(&f.command, &r, back),
             Err(e) => app.ui.status = e.to_string(),
         }
         return;
