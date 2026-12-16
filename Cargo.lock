@@ -1624,15 +1624,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "craft-gpu-link"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "craft-hdr"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=96d844229469f2d40ee567162f3179991e3bcd5c#96d844229469f2d40ee567162f3179991e3bcd5c"
@@ -2690,16 +2681,11 @@ dependencies = [
  "cpal",
  "craft-automation",
  "craft-control",
- "craft-gpu-link",
  "craft-nightly",
  "craft-update",
  "effectcraft-automation",
- "effectcraft-color",
- "effectcraft-effects",
  "effectcraft-engine",
  "effectcraft-host",
- "effectcraft-project",
- "effectcraft-time",
  "effectcraft-ui-egui",
  "eframe",
  "egui",
@@ -2992,6 +2978,23 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "effectcraft-linked-render"
+version = "0.26.0"
+dependencies = [
+ "effectcraft-automation",
+ "effectcraft-color",
+ "effectcraft-effects",
+ "effectcraft-engine",
+ "effectcraft-gpu",
+ "effectcraft-media",
+ "effectcraft-project",
+ "effectcraft-render",
+ "effectcraft-time",
+ "tempfile",
+ "wgpu",
 ]
 
 [[package]]

@@ -1,0 +1,246 @@
+//! Native headless rendering on a host-owned device and queue. The caller
+//! chooses a project and composition. No transport or presentation code lives here.
+#![cfg(not(target_arch = "wasm32"))]
+
+mod media;
+pub mod template;
+
+use effectcraft_engine::Session;
+use effectcraft_gpu::Gpu;
+pub use effectcraft_project::ItemId;
+use effectcraft_project::{LayerSource, Project};
+use effectcraft_render::{Accelerator, Backend, RenderOpts};
+pub use effectcraft_time::Tick;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+fn select(project: &Project, selected: Option<ItemId>) -> Result<ItemId, String> {
+    if let Some(id) = selected {
+        return project.comp(id).map(|_| id).ok_or_else(|| "selected item is not a composition".into());
+    }
+    let nested: HashSet<_> = project
+        .comps()
+        .flat_map(|(_, comp)| comp.layers.iter())
+        .filter_map(|layer| match layer.source {
+            LayerSource::Comp { item } => Some(item),
+            _ => None,
+        })
+        .collect();
+    let mut roots = project.comps().map(|(&id, _)| id).filter(|id| !nested.contains(id));
+    let root = roots.next().ok_or("missing root composition")?;
+    if roots.next().is_some() {
+        return Err("multiple root compositions, select one by item ID".into());
+    }
+    Ok(root)
+}
+
+// Bound each reachable canvas and reject cycles and nesting that EC would
+// truncate to a transparent frame. Memoize shared subgraphs by longest path.
+fn check_graph(project: &Project, id: ItemId, depth: usize, limits: &wgpu::Limits, seen: &mut HashMap<ItemId, Option<usize>>) -> Result<usize, String> {
+    const MAX_DEPTH: usize = 16;
+    if depth > MAX_DEPTH {
+        return Err("linked composition nesting exceeds renderer limit".into());
+    }
+    if let Some(&known) = seen.get(&id) {
+        let height = known.ok_or("cyclic linked composition")?;
+        if depth + height > MAX_DEPTH {
+            return Err("linked composition nesting exceeds renderer limit".into());
+        }
+        return Ok(height);
+    }
+    let comp = project.comp(id).ok_or("missing nested composition")?;
+    // Apply the shared device's full-float image ceiling to nested canvases
+    // too. The host independently admits the output slot against free VRAM.
+    let max_pixels = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size) / 16;
+    let pixels = u64::from(comp.width) * u64::from(comp.height);
+    let side = comp.width.max(comp.height);
+    if pixels == 0 || pixels > max_pixels || side > limits.max_texture_dimension_2d || side.div_ceil(16) > limits.max_compute_workgroups_per_dimension {
+        return Err("linked composition exceeds the shared device limits".into());
+    }
+    if comp.pixel_aspect != 1.0 {
+        return Err("linked compositions require square pixels".into());
+    }
+    seen.insert(id, None);
+    let mut height = 0;
+    for layer in comp.layers.iter() {
+        if let LayerSource::Comp { item } = layer.source {
+            height = height.max(1 + check_graph(project, item, depth + 1, limits, seen)?);
+        }
+    }
+    seen.insert(id, Some(height));
+    Ok(height)
+}
+
+struct Scene {
+    id: ItemId,
+    extent: [u32; 2],
+    session: Session,
+}
+
+impl Scene {
+    fn load(path: &Path, selected: Option<ItemId>, limits: &wgpu::Limits) -> Result<Self, String> {
+        const MAX: u64 = 16 * 1024 * 1024;
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+            return Err("expected a regular EC project file".into());
+        }
+        let mut text = String::new();
+        file.take(MAX + 1).read_to_string(&mut text).map_err(|e| e.to_string())?;
+        if text.len() as u64 > MAX {
+            return Err("EC link project exceeds 16 MiB".into());
+        }
+        let (project, repairs) = Project::from_json_repaired(&text).map_err(|e| e.to_string())?;
+        if !repairs.is_empty() {
+            return Err("linked project needs repair".into());
+        }
+        let id = select(&project, selected)?;
+        let mut reachable = HashMap::new();
+        check_graph(&project, id, 0, limits, &mut reachable)?;
+        // A placeholder in the selected graph is not a finished image. A separate
+        // template elsewhere in the bin must not prevent rendering this composition.
+        for item in reachable.keys() {
+            let comp = project.comp(*item).ok_or("missing nested composition")?;
+            if comp.layers.iter().any(|layer| {
+                layer.name == "FilmCraft input"
+                    || matches!(layer.source, LayerSource::Solid { item } if project.item(item).is_some_and(|s| s.name == "FilmCraft input"))
+            }) {
+                return Err("the FilmCraft input template is not a finished composition".into());
+            }
+        }
+        let comp = project.comp(id).ok_or("missing selected composition")?;
+        if comp.duration <= Tick::ZERO || comp.frame_rate.num <= 0 || comp.frame_rate.den <= 0 {
+            return Err("invalid linked composition time base".into());
+        }
+        let extent = [comp.width, comp.height];
+        let session = media::load(project, id, path).map_err(|e| e.to_string())?;
+        Ok(Self { id, extent, session })
+    }
+}
+
+/// A saved composition and its device-local caches. Keep this on the render worker.
+/// Each accepted frame is ordered before subsequent work on the supplied queue.
+pub struct Composition {
+    path: PathBuf,
+    selected: Option<ItemId>,
+    revision: u64,
+    scene: Scene,
+    gpu: Gpu,
+}
+
+/// Logical source transfers. The output itself stays in GPU storage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Uploads {
+    pub rgba_bytes: u64,
+    pub matte_bytes: u64,
+}
+
+impl Composition {
+    /// Select the sole root when no item ID is supplied. The initial revision is one.
+    /// The caller must pass the adapter that created the device and its matching queue.
+    pub fn open(path: &Path, selected: Option<ItemId>, adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self, String> {
+        let scene = Scene::load(path, selected, &device.limits())?;
+        let gpu = Gpu::new(adapter, device.clone(), queue.clone())?;
+        Ok(Self { path: path.to_owned(), selected, revision: 1, scene, gpu })
+    }
+
+    /// Output dimensions in pixels.
+    pub fn extent(&self) -> [u32; 2] {
+        self.scene.extent
+    }
+
+    /// Write one premultiplied linear sRGB RGBA32F frame into an unmapped storage
+    /// buffer on this device. A revision change reloads the project. Reopen after
+    /// a resize. Never use the contents as a new frame if this returns an error.
+    pub fn render_into(&mut self, t: Tick, revision: u64, out: &wgpu::Buffer) -> Result<Uploads, String> {
+        if revision != self.revision {
+            let next = Scene::load(&self.path, self.selected, &self.gpu.device().limits())?;
+            if next.id != self.scene.id || next.extent != self.scene.extent {
+                return Err("reconnect after resizing or changing the selected composition".into());
+            }
+            // Never reuse source or effect uploads under a different saved edit.
+            self.gpu.context().clear_uploads();
+            self.scene = next;
+            self.revision = revision;
+        }
+        let Scene { session, id, extent } = &self.scene;
+        if !session.project.comp(*id).is_some_and(|c| c.covers(t)) {
+            return Err("outside linked composition duration".into());
+        }
+
+        let mut renderer = session.renderer(RenderOpts { backend: Backend::Gpu, ..Default::default() });
+        renderer.accel = Some(&self.gpu);
+        let before = self.gpu.context().transfer_stats();
+        let size = self.gpu.render_finished_into(&renderer, *id, t, out);
+        self.gpu.frame_end();
+        let after = self.gpu.context().transfer_stats();
+        if after.readbacks != before.readbacks
+            || after.buffer_readbacks != before.buffer_readbacks
+            || after.readback_bytes != before.readback_bytes
+            || after.buffer_bytes != before.buffer_bytes
+        {
+            return Err("EffectCraft GPU readback detected during direct rendering".into());
+        }
+        media::check(session).map_err(|e| e.to_string())?;
+        if size != Some((extent[0], extent[1])) {
+            return Err("EffectCraft could not finish this frame on the shared device".into());
+        }
+        // Single-channel coverage is excluded from EC's RGBA upload counter.
+        let rgba = after.upload_bytes.saturating_sub(before.upload_bytes);
+        let planes = after.matte_upload_bytes.saturating_sub(before.matte_upload_bytes);
+        Ok(Uploads { rgba_bytes: rgba, matte_bytes: planes })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use effectcraft_color::Label;
+    use effectcraft_project::{Comp, ItemKind, build};
+    use effectcraft_time::FrameRate;
+    use std::error::Error;
+
+    fn comp() -> Comp {
+        Comp::new(192, 108, FrameRate::FPS_30, Tick::from_seconds_f64(1.))
+    }
+
+    #[test]
+    fn selected_root_ignores_unrelated_templates_but_rejects_nested_placeholders() -> Result<(), Box<dyn Error>> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("two.ecproj");
+        let mut p = Project::default();
+        let mut template = comp();
+        let layer = build::layer(&mut p, &template, "FilmCraft input", LayerSource::Text, (192, 108), None);
+        template.layers.push(layer);
+        let other = p.add_item("Linked effects", Label::Red, None, ItemKind::Comp(template.into()));
+        let root = p.add_item("Title", Label::Red, None, ItemKind::Comp(comp().into()));
+        std::fs::write(&path, p.to_json())?;
+        let limits = wgpu::Limits::default();
+        assert!(Scene::load(&path, None, &limits).is_err());
+        assert_eq!(Scene::load(&path, Some(root), &limits)?.id, root);
+        let nested = build::layer(&mut p, &comp(), "Nested", LayerSource::Comp { item: other }, (192, 108), None);
+        p.comp_mut(root).ok_or("missing root")?.layers.push(nested);
+        std::fs::write(&path, p.to_json())?;
+        assert!(matches!(Scene::load(&path, Some(root), &limits), Err(e) if e.contains("input template")));
+        Ok(())
+    }
+
+    #[test]
+    fn shared_subcomposition_is_valid_but_a_back_edge_is_not() -> Result<(), Box<dyn Error>> {
+        let mut p = Project::default();
+        let child = p.add_item("Nested", Label::Red, None, ItemKind::Comp(comp().into()));
+        let mut root = comp();
+        for name in ["Left", "Right"] {
+            let layer = build::layer(&mut p, &root, name, LayerSource::Comp { item: child }, (192, 108), None);
+            root.layers.push(layer);
+        }
+        let id = p.add_item("Pair", Label::Red, None, ItemKind::Comp(root.into()));
+        let limits = wgpu::Limits::default();
+        assert_eq!(select(&p, None)?, id);
+        check_graph(&p, id, 0, &limits, &mut HashMap::new())?;
+        let back = build::layer(&mut p, &comp(), "Cycle", LayerSource::Comp { item: id }, (192, 108), None);
+        p.comp_mut(child).ok_or("missing child")?.layers.push(back);
+        assert!(matches!(check_graph(&p, id, 0, &limits, &mut HashMap::new()), Err(e) if e.contains("cyclic")));
+        Ok(())
+    }
+}

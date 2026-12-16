@@ -136,16 +136,26 @@ mod tests {
 
     #[test]
     fn masked_solid_uploads_only_coverage_and_preserves_partial_alpha() -> Result<(), String> {
-        use effectcraft_keyframe::ShapePath;
-        use effectcraft_project::{MaskMode, build};
-
         let Some(base) = gpu() else { return Ok(()) };
         let g = Gpu::from_context(base.ctx.without_kernel("unused_in_mask_test"));
-        let mut scene = Scene::new(BitDepth::Bpc32);
+        for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+            check_masked_solid(&g, depth)?;
+        }
+        Ok(())
+    }
+
+    fn check_masked_solid(g: &Gpu, depth: BitDepth) -> Result<(), String> {
+        use effectcraft_keyframe::{Keyframe, ShapePath};
+        use effectcraft_project::{MaskMode, build};
+
+        let mut scene = Scene::new(depth);
         scene.p.settings.working_space = Some(ColorSpace::Srgb);
         scene.p.settings.linearize = true;
         let mut solid = scene.solid([0.72, 0.21, 0.05], 97, 61);
-        let mask = build::mask(&mut build::Ids(&mut scene.p.next_id), "Opening", ShapePath::ellipse([45., 29.], 52., 31.), MaskMode::Subtract, [255, 255, 0]);
+        let next = scene.comp.frame_rate.frame_duration();
+        let mut mask =
+            build::mask(&mut build::Ids(&mut scene.p.next_id), "Opening", ShapePath::ellipse([45., 29.], 52., 31.), MaskMode::Subtract, [255, 255, 0]);
+        mask.prop_mut("opacity").ok_or("missing mask opacity")?.keys = vec![Keyframe::new(next, n(100.)), Keyframe::new(next + next, n(37.))];
         solid.props.sub_mut("masks").ok_or("missing masks")?.children.push(mask.into());
         set(&mut solid, "transform/opacity", n(70.0));
         scene.push(solid);
@@ -153,7 +163,7 @@ mod tests {
         assert!(expected.data.iter().any(|p| p[3] > 0. && p[3] < 1.));
         assert!(expected.data.iter().any(|p| p[3] == 0.));
         let mut r = Renderer::new(&scene.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
-        r.accel = Some(&g);
+        r.accel = Some(g);
         let before = g.ctx.transfer_stats();
         let actual = g.render(&r, scene.cid, Tick::ZERO).ok_or("missing masked frame")?;
         let after = g.ctx.transfer_stats();
@@ -162,9 +172,34 @@ mod tests {
         assert_eq!(expected.data.len(), actual.data.len());
         for (reference, pixel) in expected.data.iter().zip(&actual.data) {
             for c in 0..4 {
-                assert!((pixel[c] - reference[c]).abs() < 1e-4, "{reference:?} became {pixel:?}");
+                assert!((pixel[c] - reference[c]).abs() < 1e-4, "{depth:?} {reference:?} became {pixel:?}");
             }
         }
+
+        // A static layer with a cache should be uploaded once, even when
+        // switching from viewer rendering to finished composition output.
+        let cache = effectcraft_render::LayerCache::new(1 << 20);
+        r.cache = Some(&cache);
+        g.render(&r, scene.cid, Tick::ZERO).ok_or("missing cached viewer frame")?;
+        let warm = g.ctx.transfer_stats();
+        let output = g.device().create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: std::mem::size_of_val(expected.data.as_slice()) as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        assert_eq!(g.render_finished_into(&r, scene.cid, next, &output), Some((expected.width, expected.height)));
+        let finished = g.ctx.transfer_stats();
+        assert_eq!(finished.matte_upload_bytes, warm.matte_upload_bytes);
+        assert_eq!(finished.upload_bytes, warm.upload_bytes);
+        assert_eq!(finished.readbacks, warm.readbacks);
+
+        // Once the mask changes, upload only its coverage to the finished path.
+        assert_eq!(g.render_finished_into(&r, scene.cid, next + next, &output), Some((expected.width, expected.height)));
+        let changed = g.ctx.transfer_stats();
+        assert_eq!(changed.matte_upload_bytes - finished.matte_upload_bytes, 97 * 61 * 4);
+        assert_eq!(changed.upload_bytes, finished.upload_bytes);
+        assert_eq!(changed.readbacks, finished.readbacks);
         Ok(())
     }
 

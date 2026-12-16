@@ -499,17 +499,21 @@ fn draw_picture(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas:
             return None;
         }
         if layer.masks().is_some_and(|m| !m.children.is_empty()) {
-            // Static masked buffers already benefit from the layer cache. Keep
-            // integer depth on the usual path for its post-mask quantization.
-            if r.pipe().levels.is_some() || r.layer_is_static(ctx, layer) || !e.g.has_kernel("masked_fill") {
+            // Static masked buffers already benefit from the layer cache.
+            if r.layer_is_static(ctx, layer) || !e.g.has_kernel("masked_fill") {
                 return None;
             }
             let coverage = r.solid_mask(ctx, layer)?;
             let mask = e.g.upload_coverage(w, h, &coverage)?;
             let mut params = crate::context::Params::default();
             params.f[0] = pixel;
+            // Match Renderer::masked_source: coverage can move the quantized
+            // solid off the project grid. Round again before blend conversion.
+            let levels = r.pipe().levels;
+            params.f[1] = [levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0, 0.0];
             let mut src = e.scratch(w, h);
             e.pixels("masked_fill", &params, &mask, None, &src, None);
+            src.levels = levels;
             if let Some(conversion) = r.pipe().to_blend() {
                 src = ops::convert(e, &src, &conversion);
             }

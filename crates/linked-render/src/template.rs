@@ -1,7 +1,8 @@
 //! One full-frame FilmCraft source with an editable EC point-effect stack.
 //! Evaluate only the saved stack. The caller owns the source and renders on its device.
 //! Source: generated here from scratch with the native EC project and effect builders.
-use craft_gpu_link::{BufferEffect, Result};
+pub use effectcraft_gpu::BufferEffect;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 use effectcraft_color::Label;
 use effectcraft_effects::{find, flatten_params};
 use effectcraft_project::{BitDepth, ColorSpace, Comp, GroupKind, ItemId, ItemKind, Layer, LayerSource, Project, PropGroup, Solid, Value, build};
@@ -31,12 +32,14 @@ fn input(p: &mut Project, id: ItemId) -> Result<&mut Layer> {
 fn stack(layer: &mut Layer) -> Result<&mut PropGroup> {
     layer.props.sub_mut("effects").ok_or_else(|| "missing effect stack".into())
 }
-struct Scene {
+/// Validated input template. Only the two supported point operations are evaluated.
+pub struct Scene {
     extent: [u32; 2],
     layer: Layer,
 }
 impl Scene {
-    fn open(path: &Path) -> Result<Self> {
+    /// Load the saved template without executing scripts or opening media.
+    pub fn open(path: &Path) -> Result<Self> {
         const MAX: u64 = 4 * 1024 * 1024;
         let file = std::fs::File::open(path)?;
         if !file.metadata()?.is_file() {
@@ -99,6 +102,12 @@ impl Scene {
         }
         Ok(Self { layer, extent })
     }
+    /// Canvas size in pixels.
+    pub fn extent(&self) -> [u32; 2] {
+        self.extent
+    }
+
+    /// Evaluate only the settings at the requested composition tick.
     pub fn at(&self, t: Tick) -> Result<Vec<BufferEffect>> {
         if !self.layer.is_active_at(t) {
             return Err("outside EC input duration".into());
@@ -119,22 +128,6 @@ impl Scene {
         }
         Ok(result)
     }
-}
-
-pub fn run(path: &Path) -> Result<()> {
-    let mut scene = Scene::open(path)?;
-    let mut revision = 1;
-    let extent = scene.extent;
-    craft_gpu_link::serve(extent, |tick, requested| {
-        if requested != revision {
-            scene = Scene::open(path)?;
-            if scene.extent != extent {
-                return Err("reconnect after resizing the linked composition".into());
-            }
-            revision = requested;
-        }
-        scene.at(Tick(tick))
-    })
 }
 
 #[cfg(test)]

@@ -1118,7 +1118,7 @@ fn bokeh_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn masked_fill(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = vec2<i32>(gid.xy);
     if (all(p < out_dims())) {
-        textureStore(out, p, P.f[0] * textureLoad(src, p, 0).r);
+        store_q(p, P.f[0] * textureLoad(src, p, 0).r, P.f[1].x, P.f[1].y);
     }
 }
 

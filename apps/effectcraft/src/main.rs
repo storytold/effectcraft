@@ -375,9 +375,6 @@ fn start_helpers_if_opted_in(session: &mut effectcraft_engine::Session) {
     }
 }
 
-#[cfg(all(windows, feature = "linked-preview"))]
-mod linked_preview;
-
 /// Run a normal desktop launch: install logging and the panic hook, parse arguments (`--version` exits before the
 /// session log is attached), scan fonts, honor the launch guard's backend choice and open the eframe window.
 /// Builds the session, loads settings, plugins, the requested project/media and the optional control server, then
@@ -386,16 +383,6 @@ fn main() -> eframe::Result {
     // This program's own crash-reporter helper re-runs it with no profile tokens, so its mode is
     // answered before the launch-profile bootstrap so it never initializes a Nightly profile root.
     let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    #[cfg(all(windows, feature = "linked-preview"))]
-    if let [mode, path] = raw.as_slice()
-        && mode == "--linked-preview-worker"
-    {
-        if let Err(error) = linked_preview::run(path.as_ref()) {
-            eprintln!("Linked preview failed: {error}");
-            std::process::exit(1);
-        }
-        return Ok(());
-    }
     if crash_report::maybe_run(&raw, |description| {
         file_dialogs::message("EffectCraft diagnostic report", description.to_owned());
     }) {

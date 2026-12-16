@@ -79,6 +79,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("host", 4),
     ("ui-egui", 5),
     ("automation", 5),
+    ("linked-render", 6),
     ("effectcraft", 6),
     ("cli", 6),
     ("web", 6),
