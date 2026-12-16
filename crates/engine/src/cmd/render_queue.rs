@@ -832,7 +832,9 @@ fn output_module_change(s: &Session, i: usize, m: usize, p: &Value) -> Result<(O
 fn set_output(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "renderQueue.setOutput";
     let ix = item_indices(s, p, C)?;
-    let version = version_p(p, C)?;
+    // `"keep"`: each item keeps the automatic number it has (the panel's choice for a selection).
+    let keep = p.get("versionNumber").and_then(Value::as_str) == Some("keep");
+    let version = if keep { None } else { version_p(p, C)? };
     let path = str_p(p, "path").or(str_p(p, "output"));
     let folder = str_p(p, "folder").map(str::trim).filter(|f| !f.is_empty());
     if path.is_none() && folder.is_none() && version.is_none() {
@@ -842,6 +844,7 @@ fn set_output(s: &mut Session, p: &Value) -> Result<Value> {
     for i in &ix {
         let m = module_p(s, *i, p, C)?;
         let mut om = module_ref(&s.project.render_queue[*i], m).clone();
+        let automatic = version_of_template(&om.output) == Version::Automatic;
         let out = match (folder, path) {
             (Some(f), _) => Some(in_folder(&om.output, f)),
             (None, Some(path)) => Some(path.to_string()),
@@ -851,6 +854,8 @@ fn set_output(s: &mut Session, p: &Value) -> Result<Value> {
             apply_output(&mut om, &s.project.render_templates, None, &json!({"output": out}), C)?;
         }
         // After the path: a picked `Comp_r3.mp4` with `versionNumber: true` keeps one ending.
+        // An image sequence numbers its own files and keeps none.
+        let version = if keep { (automatic && !om.format.is_sequence()).then_some(Version::Automatic) } else { version };
         if let Some(version) = version {
             apply_version(&mut om, version, C)?;
         }
@@ -1352,7 +1357,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Output To...",
             [],
             None,
-            "{item?|index?|items?: [id, …], module?: n, path?: file path or template like [compName].[fileExtension], folder?: folder (each output keeps its file name), versionNumber?: true|false|1-9999 (version ending on the file name, as in Name_r2; true: each render takes the next free number)}",
+            "{item?|index?|items?: [id, …], module?: n, path?: file path or template like [compName].[fileExtension], folder?: folder (each output keeps its file name), versionNumber?: true|false|1-9999 (version ending on the file name, as in Name_r2; true: each render takes the next free number; \"keep\" with path: each item on the automatic number stays on it)}",
             has_items,
             set_output
         ),

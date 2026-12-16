@@ -15,15 +15,17 @@ pub(crate) enum Out<'a> {
     Mem { path: String, cur: Cursor<Vec<u8>>, sink: &'a Sink },
 }
 
-/// Create `path` (parent directories included) or an in-memory file for `sink`.
-pub(crate) fn create<'a>(sink: Option<&'a Sink>, path: &str) -> Result<Out<'a>> {
+/// Create `path` (parent directories included) or an in-memory file for `sink`. With `new`, a
+/// file that is already there is an error and stays as it is.
+pub(crate) fn create<'a>(sink: Option<&'a Sink>, path: &str, new: bool) -> Result<Out<'a>> {
     match sink {
         Some(sink) => Ok(Out::Mem { path: path.to_string(), cur: Cursor::new(Vec::new()), sink }),
         None => {
             if let Some(dir) = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir).map_err(io)?;
             }
-            Ok(Out::File(BufWriter::new(std::fs::File::create(path).map_err(io)?)))
+            let file = if new { std::fs::File::create_new(path) } else { std::fs::File::create(path) };
+            Ok(Out::File(BufWriter::new(file.map_err(io)?)))
         }
     }
 }

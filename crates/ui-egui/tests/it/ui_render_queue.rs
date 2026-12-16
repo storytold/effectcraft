@@ -271,3 +271,27 @@ fn snapshot_version_number_in_the_output_to_menu() {
     assert_eq!(h.get_by_label("Version Number").accesskit_node().toggled(), Some(Toggled::True));
     save(&mut h, "export-ec-version-number-menu.png");
 }
+
+/// A name template chosen from the Output To menu of one of several selected items goes to all
+/// of them, and each keeps its own version number: the item on the automatic number stays on it
+/// although the menu belongs to an item without one.
+#[test]
+fn a_template_for_several_selected_items_keeps_each_ones_version_number() {
+    let folder = OutputFolder::new("several");
+    let mut s = version_session(&folder, json!({"versionNumber": true}));
+    s.execute("renderQueue.add", json!({})).unwrap();
+    let ids: Vec<u64> = s.project.render_queue.iter().map(|item| item.id).collect();
+    let mut h = version_harness(s, false, |_| {});
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("rq-ui"), (ids.clone(), None::<u64>)));
+    h.run_steps(3);
+    let first = center_of(&h, &format!("renderQueue.item.{}.row", ids[0]));
+    click_with(&mut h, first, Modifiers::NONE);
+    let second = center_of(&h, &format!("renderQueue.item.{}.row", ids[1]));
+    click_with(&mut h, second, Modifiers::COMMAND);
+    let menu = center_of(&h, &format!("renderQueue.item.{}.outputTo", ids[1]));
+    click_at(&mut h, menu);
+    let entry = h.get_by_label("[projectName]_[compName].[fileExtension]").rect().center();
+    click_at(&mut h, entry);
+    let outputs: Vec<String> = h.state().session.project.render_queue.iter().map(|item| item.output.output.clone()).collect();
+    assert_eq!(outputs, ["[projectName]_[compName]_r[versionNumber].[fileExtension]", "[projectName]_[compName].[fileExtension]"]);
+}

@@ -475,6 +475,49 @@ fn cancelled_export_removes_only_files_it_opened() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A job whose file must be new (`JobOptions::new_file`, Version Number) fails instead of
+/// replacing a file that is there when it opens it, also in a storage overflow folder: the file
+/// another render wrote in the meantime keeps its bytes, and the failed job does not remove it.
+#[test]
+fn a_file_that_must_be_new_is_not_replaced() {
+    let guard = tempfile::tempdir().unwrap();
+    let dir = guard.path().to_path_buf();
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    struct Overflow;
+    impl StorageQuota for Overflow {
+        fn has_room(&self, path: &str, _: u64) -> bool {
+            path.contains("overflow")
+        }
+    }
+    for overflow in [false, true] {
+        let output_dir = if overflow { dir.join("overflow") } else { dir.clone() };
+        std::fs::create_dir_all(&output_dir).unwrap();
+        std::fs::write(output_dir.join("clip_r1.mp4"), b"another render").unwrap();
+        let settings = RenderSettings { storage_overflow: overflow, ..custom(0.0, 0.2) };
+        let om = OutputModule::for_format(OutputFormat::H264);
+        let path = dir.join("clip_r1.mp4");
+        let job = |new_file: bool| Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &settings,
+            output: &om,
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { storage: Some(&Overflow), overflow: vec![output_dir.to_string_lossy().into_owned()], new_file, ..Default::default() },
+        };
+        let result = export(&job(true), &mut |_| true);
+        assert!(result.is_err(), "overflow {overflow}: {result:?}");
+        assert_eq!(std::fs::read(output_dir.join("clip_r1.mp4")).unwrap(), b"another render", "overflow {overflow}");
+        // an ordinary job still replaces it
+        export(&job(false), &mut |_| true).unwrap();
+        assert_ne!(std::fs::read(output_dir.join("clip_r1.mp4")).unwrap(), b"another render", "overflow {overflow}");
+    }
+}
+
 /// #4142: an export that fails or panics part way leaves none of the files it opened, as a
 /// cancelled one already did, and keeps the files it did not open.
 #[test]

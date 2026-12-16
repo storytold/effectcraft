@@ -117,6 +117,13 @@ pub trait Exporter: Send + Sync {
     fn supports_skip_existing(&self, _settings: &effectcraft_project::render_queue::RenderSettings) -> bool {
         false
     }
+    /// Whether finished files are written to the file system, where Version Number reads the
+    /// output folder for the next free number. An exporter that hands them on instead (a memory
+    /// sink: the web app's downloads) has no folder: the number then follows the files the queue's
+    /// items last rendered.
+    fn writes_files(&self) -> bool {
+        true
+    }
     /// Render and write one item (blocking). `progress(done, total)` returns `false` to cancel;
     /// a cancelled export removes the files it opened for that output and returns `Err("cancelled")`.
     /// Completed earlier queue items and unrelated files must be preserved.
@@ -336,24 +343,35 @@ pub(crate) fn default_output_base(home: Option<std::path::PathBuf>) -> Option<st
     Some(if movies.is_dir() { movies } else { home })
 }
 
-/// The most names of an output folder that are read to count versions.
-const MAX_LISTED: usize = 20_000;
-
 /// The most steps from the counted version number to a name no file has.
 const MAX_VERSION_STEPS: u32 = 10_000;
 
-/// The names in `folder`, at most [`MAX_LISTED`]: names only, nothing below the folder, no file
-/// is opened and no link is followed. Empty when the folder cannot be read (it does not exist
-/// yet, or this is the web build).
-fn folder_names(folder: &std::path::Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
-    entries.take(MAX_LISTED).filter_map(|entry| entry.ok()?.file_name().into_string().ok()).collect()
+/// [`output_version::next_number`] for `name`.`extension` over every name in `folder`: names
+/// only, nothing below the folder, no file is opened and no link is followed. A folder that is
+/// not there yet holds no version. One that cannot be read, or not to its end, is an error, so the
+/// number never comes from part of the folder.
+fn next_in_folder(folder: &std::path::Path, name: &str, extension: &str) -> Result<u32, String> {
+    let unreadable = |e: std::io::Error| format!("cannot read the output folder {}: {e}", folder.display());
+    let mut next = output_version::next_number([], name, extension);
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(next),
+        Err(e) => return Err(unreadable(e)),
+    };
+    // One name at a time: a large folder is counted whole without keeping its names.
+    for entry in entries {
+        // A name that is not Unicode is no version of one that is.
+        if let Ok(file) = entry.map_err(unreadable)?.file_name().into_string() {
+            next = next.max(output_version::next_number([file.as_str()], name, extension));
+        }
+    }
+    Ok(next)
 }
 
 /// Whether nothing on disk has the name `path`: not a file, a folder or a link (also one that
-/// points nowhere, so the link is not looked through). The web build has no folder to look in.
+/// points nowhere, so the link is not looked through).
 fn is_free(path: &std::path::Path) -> bool {
-    cfg!(target_arch = "wasm32") || std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Bits per channel an output format writes for a project bit depth (named in the file when
@@ -600,8 +618,9 @@ impl Session {
     /// automatic number never lands on a file that is there. Fails with the reason when the
     /// token cannot be used.
     ///
-    /// The folder is read on every call (its names only: no file is opened and no link is
-    /// followed) and nothing is kept, so a render never starts from a stale number.
+    /// The folder, and with Use Storage Overflow the overflow folders, are read on every call
+    /// (their names only: no file is opened and no link is followed) and nothing is kept, so a
+    /// render never starts from a stale number.
     pub(crate) fn versioned_output(&self, item: &RenderQueueItem) -> Result<String, String> {
         let place = || output_version::TOKEN_PLACE.to_string();
         let tpl = item.output.output.trim();
@@ -636,15 +655,46 @@ impl Session {
         if name.is_empty() {
             return Err(place());
         }
-        let names = folder_names(&folder);
-        let mut number = output_version::next_number(names.iter().map(String::as_str), name, extension);
+        // With Use Storage Overflow and a storage hook the exporter can move the file to an
+        // overflow folder (the destinations the duplicate check covers too): a version there is
+        // taken as well.
+        let mut folders = vec![folder.clone()];
+        if item.settings.storage_overflow && self.storage_quota.is_some() {
+            folders.extend(self.project.render_prefs.overflow_folders.iter().map(std::path::PathBuf::from));
+        }
+        // An exporter that writes no files (the web app, whose renders become downloads) has no
+        // folder to read: the files the queue's items last rendered there count instead.
+        let on_disk = !cfg!(target_arch = "wasm32") && self.exporter.as_ref().is_none_or(|exporter| exporter.writes_files());
+        let mut number = if on_disk {
+            let mut number = output_version::next_number([], name, extension);
+            for folder in &folders {
+                number = number.max(next_in_folder(folder, name, extension)?);
+            }
+            number
+        } else {
+            let rendered = self
+                .project
+                .render_queue
+                .iter()
+                .filter_map(|it| it.last_output.as_deref())
+                .map(std::path::Path::new)
+                .filter(|path| path.parent().is_some_and(|parent| folders.iter().any(|folder| folder.as_path() == parent)))
+                .filter_map(|path| path.file_name()?.to_str());
+            output_version::next_number(rendered, name, extension)
+        };
         for _ in 0..MAX_VERSION_STEPS {
-            let candidate = folder.join(format!("{}.{extension}", output_version::with_ending(name, separator, letter, number)));
-            // Anything under the name counts, also a link that points nowhere; a name that cannot
-            // be looked at is not taken as free. The render log of a failed render, which took its
-            // movie away, keeps its version too, so a retry does not write over that log.
-            let candidate = candidate.to_string_lossy().to_string();
-            if is_free(std::path::Path::new(&candidate)) && is_free(std::path::Path::new(&effectcraft_project::render_queue::log_path(&candidate))) {
+            let file = format!("{}.{extension}", output_version::with_ending(name, separator, letter, number));
+            let candidate = folder.join(&file).to_string_lossy().to_string();
+            // Anything under the name counts, in every folder the file can go to, also a link that
+            // points nowhere; a name that cannot be looked at is not taken as free. The render log
+            // of a failed render, which took its movie away, keeps its version too, so a retry
+            // does not write over that log. (The exporter also opens the file only if it is new:
+            // another render can take the name after this check.)
+            let free = || {
+                folders.iter().all(|folder| is_free(&folder.join(&file)))
+                    && is_free(std::path::Path::new(&effectcraft_project::render_queue::log_path(&candidate)))
+            };
+            if !on_disk || free() {
                 return Ok(candidate);
             }
             let Some(next) = number.checked_add(1) else { break };

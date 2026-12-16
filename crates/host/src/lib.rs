@@ -40,6 +40,9 @@ impl Exporter for FileExporter {
         // The exporter's existence check precedes storage-overflow redirection.
         self.sink.is_none() && !cfg!(target_arch = "wasm32") && !settings.storage_overflow
     }
+    fn writes_files(&self) -> bool {
+        self.sink.is_none() && !cfg!(target_arch = "wasm32")
+    }
     fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
         effectcraft_engine::render::passes::block_on(self.export_async(job, progress))
     }
@@ -65,6 +68,9 @@ impl Exporter for FileExporter {
                     label: job.label.clone(),
                     storage: job.storage,
                     overflow: job.project.render_prefs.overflow_folders.clone(),
+                    // Version Number: the engine chose a name no file had; nothing may be
+                    // replaced under it.
+                    new_file: job.item.output.output.contains(effectcraft_project::output_version::VERSION_TOKEN),
                     caches: job.caches.map(|c| effectcraft_export::JobCaches { gpu: &c.gpu, cpu: &c.cpu }),
                     renderer: job.renderer,
                     gpu_frames: job.gpu_frames,

@@ -348,3 +348,76 @@ fn an_added_output_module_keeps_the_version_number_at_the_end() {
         assert!(version(&json!(path)).is_some(), "each file ends in a version number: {path}");
     }
 }
+
+/// With Use Storage Overflow and a storage hook, a full output volume sends the file to an
+/// overflow folder. A version that is there is taken too, so a render the hook moves does not
+/// land on an earlier one that was moved.
+#[test]
+fn a_version_in_a_storage_overflow_folder_is_taken() {
+    let mut f = Fixture::new("version-overflow");
+    f.comp("Comp");
+    super::render_overwrite::with_overflow(&mut f);
+    f.write("overflow/Comp_r1.mp4", EARLIER);
+    let item = f.s.execute("renderQueue.add", json!({"output": AUTOMATIC, "storageOverflow": true})).unwrap();
+    assert_eq!(path_of(&item["outputPath"]), f.path("Comp_r2.mp4"), "{item}");
+    let done = render(&mut f).unwrap();
+    assert_eq!(path_of(&done["items"][0]["last_output"]), f.path("Comp_r2.mp4"), "{done}");
+    assert_eq!(f.read("overflow/Comp_r1.mp4"), EARLIER);
+}
+
+/// An exporter that hands its files on instead of writing them (the web app, whose renders
+/// become downloads): there is no folder to count versions in, so each render of an item takes
+/// a number above the one it took last time, and two renders do not get one name.
+#[test]
+fn renders_that_are_not_files_still_take_new_versions() {
+    use crate::{ExportJob, ExportResult, Exporter};
+    use effectcraft_project::render_queue::OutputFormat;
+    #[derive(Default)]
+    struct Downloads(std::sync::Mutex<Vec<String>>);
+    impl Exporter for Downloads {
+        fn formats(&self) -> Vec<OutputFormat> {
+            OutputFormat::ALL.to_vec()
+        }
+        fn writes_files(&self) -> bool {
+            false
+        }
+        fn export(&self, job: &ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+            self.0.lock().unwrap().push(job.path.to_string());
+            Ok(ExportResult { path: job.path.to_string(), ..Default::default() })
+        }
+    }
+    let mut f = Fixture::new("version-downloads");
+    f.comp("Comp");
+    let downloads = std::sync::Arc::new(Downloads::default());
+    f.s.exporter = Some(downloads.clone());
+    let id = f.s.execute("renderQueue.add", json!({"output": AUTOMATIC})).unwrap()["item"].clone();
+    let first = render(&mut f).unwrap()["items"][0]["last_output"].clone();
+    f.s.execute("renderQueue.setRender", json!({"item": id, "render": true})).unwrap();
+    let second = render(&mut f).unwrap()["items"][0]["last_output"].clone();
+    assert!(version(&first).is_some() && version(&second) > version(&first), "{first} then {second}");
+    assert_eq!(*downloads.0.lock().unwrap(), [first.as_str().unwrap(), second.as_str().unwrap()]);
+}
+
+/// Output To chosen for several selected items at once (`versionNumber: "keep"`, as the panel's
+/// menu sends it): each item keeps its own automatic number or none, whichever row the choice
+/// came from, and an image sequence among them is not a reason to refuse the change.
+#[test]
+fn a_template_for_several_items_keeps_each_ones_version_number() {
+    let mut f = Fixture::new("version-keep");
+    let add = |f: &mut Fixture, comp: &str, params: Value| {
+        f.comp(comp);
+        f.s.execute("renderQueue.add", params).unwrap()["item"].clone()
+    };
+    let automatic = add(&mut f, "A", json!({"output": AUTOMATIC}));
+    let plain = add(&mut f, "B", json!({}));
+    let sequence = add(&mut f, "C", json!({"format": "png"}));
+    let done =
+        f.s.execute("renderQueue.setOutput", json!({"items": [automatic, plain, sequence], "path": "[compName]_out.[fileExtension]", "versionNumber": "keep"}))
+            .unwrap();
+    let outputs: Vec<String> = f.s.project.render_queue.iter().map(|item| item.output.output.clone()).collect();
+    assert_eq!(outputs[0], "[compName]_out_r[versionNumber].[fileExtension]", "{done}");
+    assert!(outputs[1].starts_with("[compName]_out") && !outputs[1].contains(VERSION_TOKEN), "{outputs:?}");
+    assert!(outputs[2].starts_with("[compName]_out") && !outputs[2].contains(VERSION_TOKEN), "{outputs:?}");
+    // `keep` alone changes nothing to keep
+    f.s.execute("renderQueue.setOutput", json!({"item": plain, "versionNumber": "keep"})).unwrap_err();
+}

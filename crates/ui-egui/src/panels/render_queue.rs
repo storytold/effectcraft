@@ -531,14 +531,11 @@ fn output_to_menu(it: &RenderQueueItem) -> (Vec<(String, Value)>, Option<usize>)
 }
 
 /// The `renderQueue.setOutput` parameters for a name template or a file chosen for `it`. The
-/// choice replaces the whole Output To text, so an item on the automatic version number sends
-/// `versionNumber: true` along and stays on it.
+/// choice replaces the whole Output To text, so it sends `versionNumber: "keep"` along: each item
+/// it goes to (all the selected ones, when `it` is one of them) that is on the automatic version
+/// number stays on it, and the others stay off.
 fn chosen_output(it: &RenderQueueItem, path: &str) -> Value {
-    let mut params = json!({"item": it.id, "path": path});
-    if version_of_template(&it.output.output) == Version::Automatic && !it.output.format.is_sequence() {
-        params["versionNumber"] = json!(true);
-    }
-    params
+    json!({"item": it.id, "path": path, "versionNumber": "keep"})
 }
 
 /// The file name the Output To line shows. For an item on the automatic version number the

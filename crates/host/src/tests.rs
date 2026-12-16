@@ -44,6 +44,43 @@ fn refuse_overflow_collision(same_folder: bool) {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Version Number: the engine chooses a name no file has, but another render (another window,
+/// the command line) can write that name before this render opens it. The file it wrote keeps its
+/// bytes: this render fails instead of replacing it.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_version_another_render_writes_first_is_not_replaced() {
+    use std::{path::PathBuf, sync::Arc};
+    /// Stands in for the other render: writes the file when this one asks where it goes, which is
+    /// just before it opens the file.
+    struct OtherRender(PathBuf);
+    impl effectcraft_project::render_queue::StorageQuota for OtherRender {
+        fn has_room(&self, path: &str, _: u64) -> bool {
+            if std::path::Path::new(path) == self.0 && !self.0.exists() {
+                std::fs::write(&self.0, b"another render").unwrap();
+            }
+            true
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("ec-version-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let other = dir.join("Main_r1.mp4");
+    let mut s = effectcraft_engine::Session {
+        exporter: Some(Arc::new(super::FileExporter::default())),
+        storage_quota: Some(Arc::new(OtherRender(other.clone()))),
+        ..Default::default()
+    };
+    s.execute("comp.new", json!({"name": "Main", "width": 16, "height": 16, "frameRate": 10, "duration": 0.2})).unwrap();
+    let template = dir.join("[compName]_r[versionNumber].[fileExtension]");
+    let item = s.execute("renderQueue.add", json!({"output": template, "storageOverflow": true})).unwrap();
+    assert_eq!(item["outputPath"].as_str().map(PathBuf::from), Some(other.clone()), "{item}");
+    let result = s.execute("renderQueue.render", json!({"wait": true}));
+    assert!(std::fs::read(&other).unwrap() == b"another render", "the other render's file was written over: {result:?}");
+    assert!(matches!(s.project.render_queue[0].status, effectcraft_project::render_queue::RenderStatus::Failed(_)), "{result:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn memory_sink_cannot_overwrite_a_previous_output_even_with_skip_existing() {
     use std::sync::{
