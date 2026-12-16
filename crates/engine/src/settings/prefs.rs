@@ -34,9 +34,9 @@ pub use queries::{
 pub use recent::{MAX_RECENT_SCRIPTS, RecentScript};
 pub use sections::{
     Appearance, Audio, AutoSave, CompPreset, CompositionPrefs, Disk, Export, FacePrefs, General, Grids, Import, LabelPref, Memory, Previews, ProjectPrefs,
-    RotoPrefs, Scripting, Startup, ThreeD, TypePrefs, Video,
+    RotoPrefs, Scripting, Startup, ThreeD, TypePrefs, Video, ViewPreset,
 };
-use sections::{Extra, default_labels, lenient_comp_presets};
+use sections::{Extra, default_labels, lenient_comp_presets, lenient_view_presets};
 
 /// Current settings layout version.
 pub const PREFS_VERSION: u32 = 6;
@@ -91,6 +91,13 @@ pub struct Prefs {
     /// Composition Settings presets the user saved, in the order saved.
     #[serde(deserialize_with = "lenient_comp_presets")]
     pub comp_presets: Vec<CompPreset>,
+    /// 3D view presets the user saved, in the order saved.
+    #[serde(deserialize_with = "lenient_view_presets")]
+    pub view_presets: Vec<ViewPreset>,
+    /// The id the next saved view preset gets. Ids only go up, so a deleted preset's id, which a
+    /// view may still name (`preset7`), is never given to another preset. A file without it
+    /// starts after the highest id it holds ([`Prefs::normalize`]).
+    pub view_preset_next_id: u32,
     /// Top-level keys this version doesn't know (kept for newer versions).
     #[serde(flatten)]
     pub extra: Extra,
@@ -129,6 +136,8 @@ impl Default for Prefs {
             preview: crate::preview::PreviewSettings::default(),
             custom_rgb: crate::viewer::CustomRgb::default(),
             comp_presets: vec![],
+            view_presets: vec![],
+            view_preset_next_id: 1,
             extra: Extra::new(),
         }
     }
