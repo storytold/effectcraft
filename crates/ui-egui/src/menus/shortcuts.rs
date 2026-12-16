@@ -546,7 +546,9 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
             if app.ui.focused == PanelKind::RenderQueue {
                 continue;
             }
-            let _ = invoke(app, ctx, "edit.clear", json!({}));
+            if let Err(e) = invoke(app, ctx, "edit.clear", json!({})) {
+                app.ui.status = e;
+            }
             continue;
         }
         // The narrowest active scope wins a chord: an active context, the focused panel, the
