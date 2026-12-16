@@ -90,8 +90,8 @@ fn mkv((hvcc, data): &(Vec<u8>, Vec<u8>), record: &DolbyVisionConfig, tag: Tag, 
 }
 
 /// EffectCraft's own reader keeps a movie with an HDR base layer whose container states the colour.
-/// The rest goes to FilmCraft's, as Vorbis sound sends any movie. Whichever opens it, the import and
-/// the frames get the same colour, and only HLG is tone mapped.
+/// The rest goes to FilmCraft's, as Vorbis sound sends a movie whose picture that reader shows.
+/// Whichever opens it, the import and the frames get the same colour, and only HLG is tone mapped.
 #[test]
 fn a_dolby_vision_movie_gets_one_colour_for_its_import_and_its_frames() {
     let sound = vorbis_track();
@@ -103,11 +103,12 @@ fn a_dolby_vision_movie_gets_one_colour_for_its_import_and_its_frames() {
             ("vorbis.mkv", mkv(picture, &record, tag, Some(&sound)), false),
         ] {
             let what = format!("{name}, compatibility ID {compatibility}, {tag:?}");
-            assert_eq!(super::open_bytes(name, bytes.clone()).is_some(), own, "{what}: EffectCraft's own reader takes it");
-            let footage = crate::probe::probe_bytes(name, bytes.clone()).unwrap();
+            let source = crate::stream::open_bytes(name, bytes.clone()).unwrap();
+            assert_eq!(matches!(source, crate::stream::MediaSource::Craft(_)), own, "{what}: EffectCraft's own reader takes it");
+            let footage = crate::probe::probe_bytes(name, bytes).unwrap();
             assert_eq!((footage.color_profile, footage.has_audio), (Some(profile), name == "vorbis.mkv"), "{what}");
             assert_eq!(footage.tone_map_hdr, profile == ColorSpace::Rec2100Hlg, "{what}: Tone Map HDR to SDR");
-            let frame = crate::stream::open_bytes(name, bytes).unwrap().video_frame(effectcraft_time::Tick::ZERO, 1.0).unwrap();
+            let frame = source.video_frame(effectcraft_time::Tick::ZERO, 1.0).unwrap();
             let frame = FrameView::from(&frame);
             assert_eq!((frame.matrix, frame.range), (matrix, range), "{what}: the frame");
         }

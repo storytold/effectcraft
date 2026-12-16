@@ -56,3 +56,37 @@ fn matroska_vorbis_plays_without_clicks() {
         assert!(off < 0.05, "the tone is off by {off} at its worst sample");
     }
 }
+
+/// A Matroska file of an FFV1 picture beside the [`vorbis_track`]: FilmCraft's reader has no FFV1
+/// decoder, so only the shared route plays it.
+fn ffv1_with_vorbis_matroska() -> Arc<[u8]> {
+    use craft_video::ffv1::{Colorspace, Encoder, EncoderConfig, Frame};
+    let frame = Frame {
+        width: 16,
+        height: 16,
+        colorspace: Colorspace::YCbCr,
+        bit_depth: 8,
+        chroma_shift: (1, 1),
+        planes: vec![vec![128; 256], vec![128; 64], vec![128; 64]],
+    };
+    let encoder = Encoder::new(&frame, EncoderConfig::default()).unwrap();
+    let mut picture = matroska::TrackSpec::new(matroska::TrackKind::Video, "V_FFV1");
+    picture.video_size = Some((16, 16));
+    picture.default_duration_ns = Some(40_000_000);
+    picture.codec_private = encoder.config_record();
+    let (sound, packets) = vorbis_track();
+    let mut writer = matroska::MkvWriter::new(Cursor::new(Vec::new()), vec![picture, sound], matroska::MuxOptions::default()).unwrap();
+    writer.write_frame(0, 0, true, &encoder.encode(&frame).unwrap(), None).unwrap();
+    for (start, packet) in &packets {
+        writer.write_frame(1, *start, true, packet, None).unwrap();
+    }
+    writer.finish().unwrap().into_inner().into()
+}
+
+#[test]
+fn vorbis_beside_a_picture_only_the_shared_route_plays_keeps_its_picture() {
+    let source = stream::open_bytes("ffv1.mkv", ffv1_with_vorbis_matroska()).unwrap();
+    let frame = source.video_frame(effectcraft_time::Tick(0), 1.0).unwrap();
+    assert_eq!((frame.width(), frame.height()), (16, 16));
+    assert_eq!(source.audio(0, FRAMES, RATE).unwrap().len(), 2);
+}

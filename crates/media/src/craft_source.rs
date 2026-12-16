@@ -9,8 +9,9 @@
 //! ## Route Matrix (`crates/media`)
 //! Video codecs admitted by [`supports_video_codec`] in every container: `H264`, `Hevc`, `Av1`,
 //! `Vp9`, `Vp8`, `ProRes`, `Dnxhd`, `Mpeg2Video` and `Ffv1`. Audio goes through
-//! `craft_audio::TrackDecoder` whenever it accepts the track (including `Pcm`); `Vorbis`, or a
-//! track it declines, sends the whole file to `filmcraft-codecs`.
+//! `craft_audio::TrackDecoder` whenever it accepts the track (including `Pcm`); a track it declines
+//! sends the whole file to `filmcraft-codecs`. A file with `Vorbis` sound goes to `filmcraft-codecs`
+//! when that reader shows its picture ([`places_vorbis_by_container_time`] says why).
 //! - **ISO-BMFF (`MP4`/`MOV`/`M4A`)**: shared, plus strictly admitted video-only `Apv` MP4.
 //!   Fallback: `Mjpeg`, `Mpeg4Video`, other `Apv`, declined audio, frames whose sample
 //!   descriptions state different Dolby Vision configurations ([`mixes_dolby_vision`]), or a
@@ -18,8 +19,8 @@
 //!   ([`leaves_color_to_dolby_vision`]).
 //! - **Matroska / WebM (`MKV`/`MKA`/`WebM`)**: shared, with `CodecDelay` + `SeekPreRoll` timing.
 //!   Fallback: `alpha_mode == 1` (`BlockAdditional` alpha), unreadable or compressed frame
-//!   encodings, `V_FFV1` without `CodecPrivate`, `Mjpeg`/`Theora`/`Apv`, `Vorbis`, declined audio,
-//!   or a Dolby Vision colour left out as in MP4.
+//!   encodings, `V_FFV1` without `CodecPrivate`, `Mjpeg`/`Theora`/`Apv`, declined audio, or a
+//!   Dolby Vision colour left out as in MP4.
 //! - **MXF (OP1a/OP-Atom)**: shared, with sound `Pcm` and `Aes3` (D-10) read by
 //!   `MxfFile::read_pcm`. Fallback: compressed sound, video that needs reordering, or other codecs.
 //! - **AVI / MPEG-TS / MPEG-PS**: shared; AVI also accepts complete 24/32-bit `BI_RGB` streams.
@@ -754,12 +755,6 @@ where
     for (idx, sample_count, params, _codec_delay_ns) in candidates {
         if audio_tracks.len() >= MAX_AUDIO_STREAMS {
             break;
-        }
-        // A Vorbis packet's length depends on the block size of the packet before it, which
-        // `AudioStarts` doesn't know. At their rounded container timestamps the packets overlap or
-        // leave holes, a click at most joins; FilmCraft's reader places them back to back.
-        if params.codec == CodecId::Vorbis {
-            return None;
         }
         let n = AUDIO_LOOKAHEAD.min(sample_count);
         let mut lookahead = Vec::with_capacity(n);
@@ -2474,6 +2469,17 @@ fn drain_audio_window(buf: &mut [Vec<f32>], decoded_pos: &mut i64, channels_coun
     out
 }
 
+/// The container name of an Ogg file the standalone route opened.
+const STANDALONE_OGG: &str = "ogg";
+
+/// Whether a source this module opened places Vorbis packets at their container times. A Vorbis
+/// packet's length depends on the block size of the packet before it, which [`AudioStarts`]
+/// doesn't read: at rounded container times the packets overlap or leave holes, a click where they
+/// join. The standalone Ogg route decodes the packets in order, so its sound doesn't click.
+pub(crate) fn places_vorbis_by_container_time(info: &MediaInfo) -> bool {
+    info.container != STANDALONE_OGG && info.audio_streams.iter().any(|a| a.codec == CodecId::Vorbis.name())
+}
+
 #[cfg(any(unix, windows))]
 fn open_standalone_audio(name: &str, head: &[u8], source: SharedBytes) -> Option<Result<SharedSource>> {
     let ext = std::path::Path::new(name).extension().and_then(|e| e.to_str());
@@ -2484,7 +2490,7 @@ fn open_standalone_audio(name: &str, head: &[u8], source: SharedBytes) -> Option
         craft_audio::Container::MpegAudio => "mp3",
         craft_audio::Container::Adts => "aac",
         craft_audio::Container::Ac3 => "ac3",
-        craft_audio::Container::Ogg => "ogg",
+        craft_audio::Container::Ogg => STANDALONE_OGG,
         _ => return None,
     };
 
