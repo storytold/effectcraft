@@ -76,11 +76,17 @@ impl MediaSource {
 /// shared route would place its Vorbis sound at container times and FilmCraft's reader shows the
 /// file's picture: that reader places the packets back to back. A picture only the shared route
 /// decodes, such as FFV1, keeps the file there.
+///
+/// FilmCraft's reader is opened and tried as if the request were not cancelled: the pool keeps the
+/// source it opens for every later request, so a cancelled request opening the file must not keep
+/// it on the shared route.
 fn preferring_film_for_vorbis(craft: craft_media_source::SharedSource, film: impl FnOnce() -> Option<filmcraft_media::SharedSource>) -> MediaSource {
     let shows = |f: &filmcraft_media::SharedSource| {
         f.info().video.is_none() || f.video_frame(filmcraft_media::FrameRequest { time: filmcraft_time::Tick::ZERO, scale: 1.0 }).is_ok()
     };
-    match crate::craft_source::places_vorbis_by_container_time(craft.info()).then(film).flatten().filter(shows) {
+    let uncancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let try_film = || craft_media_source::cancel::with_cancel(&uncancelled, || film().filter(shows));
+    match crate::craft_source::places_vorbis_by_container_time(craft.info()).then(try_film).flatten() {
         Some(film) => MediaSource::Film(film),
         None => MediaSource::Craft(craft),
     }
