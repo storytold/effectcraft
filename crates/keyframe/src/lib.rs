@@ -15,6 +15,7 @@ pub mod value;
 
 use effectcraft_time::{TICKS_PER_SECOND, Tick};
 use serde::{Deserialize, Serialize};
+pub use spring::Spring;
 use std::borrow::Borrow;
 pub use text_doc::{BaselineOption, CharStyle, Composer, Direction, FigureStyle, FigureWidth, Kerning, LineJoin, OpenType, ParaStyle, StyleRun};
 pub use value::{FeatherPoint, Gradient, Justify, ShapePath, TextDoc, Value};
@@ -63,7 +64,7 @@ impl Ease {
 /// linear-in from 3.5 to 0.5 over 2 s gives 3.290 at a quarter and 2.657 at half of the segment).
 pub const LINEAR_SIDE_INFLUENCE: f64 = 1.0 / 6.0;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Keyframe {
     pub time: Tick,
     pub value: Value,
@@ -99,6 +100,55 @@ pub struct Keyframe {
     /// Muted keys stay in the list (and the UI) but evaluation skips them.
     #[serde(default, skip_serializing_if = "is_false")]
     pub muted: bool,
+    /// A spring that eases the segment leaving this key, in place of the
+    /// temporal ease on both its ends (a hold out-side still holds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spring: Option<Spring>,
+}
+
+/// The derived form, with `spring` printed only on a spring key: saved analysis keys from 0.22 to
+/// 0.24 hash this text, and a key without a spring must print as it did then.
+impl std::fmt::Debug for Keyframe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Keyframe {
+            time,
+            value,
+            in_interp,
+            out_interp,
+            in_ease,
+            out_ease,
+            continuous,
+            auto_bezier,
+            spatial_in,
+            spatial_out,
+            spatial_auto,
+            spatial_continuous,
+            roving,
+            label,
+            muted,
+            spring,
+        } = self;
+        let mut d = f.debug_struct("Keyframe");
+        d.field("time", time)
+            .field("value", value)
+            .field("in_interp", in_interp)
+            .field("out_interp", out_interp)
+            .field("in_ease", in_ease)
+            .field("out_ease", out_ease)
+            .field("continuous", continuous)
+            .field("auto_bezier", auto_bezier)
+            .field("spatial_in", spatial_in)
+            .field("spatial_out", spatial_out)
+            .field("spatial_auto", spatial_auto)
+            .field("spatial_continuous", spatial_continuous)
+            .field("roving", roving)
+            .field("label", label)
+            .field("muted", muted);
+        if let Some(spring) = spring {
+            d.field("spring", spring);
+        }
+        d.finish()
+    }
 }
 
 fn is_zero(v: &u8) -> bool {
@@ -131,6 +181,7 @@ impl Keyframe {
             roving: false,
             label: 0,
             muted: false,
+            spring: None,
         }
     }
     pub fn hold(mut self) -> Keyframe {
@@ -630,7 +681,9 @@ fn evaluate_orientation_active<K: Borrow<Keyframe>>(keys: &[K], t: Tick) -> Opti
     let arc = effectcraft_geom::orientation_arc_deg((*va).into(), (*vb).into());
     let lin_out = a.out_interp == Interp::Linear;
     let lin_in = b.in_interp != Interp::Bezier;
-    let f = if lin_out && lin_in || arc <= 1e-9 {
+    let f = if let Some(spring) = a.spring {
+        spring.at(x, dur)
+    } else if lin_out && lin_in || arc <= 1e-9 {
         x
     } else {
         // Auto-Bezier keys take the arc speed between their neighbours.
@@ -675,6 +728,10 @@ fn segment_value_of<K: Borrow<Keyframe>>(keys: &[K], i: usize, t: Tick, spatial:
     let (t0, t1) = (secs(a.time), secs(b.time));
     let dur = (t1 - t0).max(1e-12);
     let x = ((secs(t) - t0) / dur).clamp(0.0, 1.0);
+    // A spring runs along the straight chord, past the far value when it overshoots.
+    if let Some(spring) = a.spring {
+        return a.value.lerp(&b.value, spring.at(x, dur));
+    }
     let lin_out = a.out_interp == Interp::Linear;
     // A Hold in-side only matters for the segment it ends, which the out side above decides:
     // it shapes the incoming segment like a linear side, as in the Graph Editor and Lottie export.
@@ -764,6 +821,7 @@ pub fn set_key(keys: &mut Vec<Keyframe>, key: Keyframe) -> usize {
             k.roving = old.roving;
             k.label = old.label;
             k.muted = old.muted;
+            k.spring = k.spring.or(old.spring);
             keys[i] = k;
             i
         }
@@ -789,9 +847,11 @@ pub fn easy_ease(k: &mut Keyframe, ease_in: bool, ease_out: bool) {
     if ease_out {
         k.out_interp = Interp::Bezier;
         k.out_ease = vec![Ease::EASY; n];
+        k.spring = None;
     }
     k.auto_bezier = false;
 }
 
+mod spring;
 #[cfg(test)]
 mod tests;

@@ -1,6 +1,6 @@
 //! Properties, keyframes and expressions (Animation menu + timeline/Effect Controls gestures).
 
-use effectcraft_keyframe::{Ease, Interp, Keyframe, easy_ease, key_at, set_key};
+use effectcraft_keyframe::{Ease, Interp, Keyframe, Spring, easy_ease, key_at, set_key};
 use effectcraft_project::{GroupKind, ItemId, Layer, LayerId, Property, Uid};
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
@@ -670,6 +670,17 @@ fn add_key(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid, uid) = prop_ref(s, p, "prop.addKey")?;
     let at = snapped_key_time(s, cid, lid, p, "prop.addKey")?;
     let value = p.get("value").cloned();
+    let spring = match p.get("spring") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(j) => {
+            let spring: Spring = serde_json::from_value(j.clone()).map_err(|e| bad("prop.addKey", format!("bad `spring`: {e}")))?;
+            if !spring.is_valid() {
+                return Err(bad("prop.addKey", "`spring` constants must be finite numbers above 0"));
+            }
+            Some(Some(spring))
+        }
+    };
     let count = with_prop(s, "Add Keyframe", None, cid, lid, uid, |pr, lt| {
         if pr.static_only {
             return Err(bad("prop.addKey", "this property can't be animated"));
@@ -684,7 +695,11 @@ fn add_key(s: &mut Session, p: &Value) -> Result<Value> {
         if pr.hold_only {
             k = k.hold();
         }
-        set_key(&mut pr.keys, k);
+        let i = set_key(&mut pr.keys, k);
+        // `set_key` keeps the key's spring; an explicit `spring` (or null) replaces it.
+        if let (Some(spring), Some(k)) = (spring, pr.keys.get_mut(i)) {
+            k.spring = spring;
+        }
         Ok(json!(pr.keys.len()))
     })?;
     if p.get("timeBase").is_none() {
@@ -1359,6 +1374,7 @@ fn interpolation(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(x) = out {
             keys[i].out_interp = x;
+            keys[i].spring = None;
             if x == Interp::Bezier && keys[i].out_ease.is_empty() {
                 keys[i].out_ease = vec![Ease::default(); n];
             }
@@ -1590,7 +1606,15 @@ pub fn specs() -> Vec<CommandSpec> {
             set_selected
         ),
         cmd!("prop.toggleAnimation", "Toggle Stopwatch", [], None, "{layer?, path|prop, value?, merge?, selected?}", has_layers, toggle_anim_selected),
-        cmd!("prop.addKey", "Add Keyframe", [], None, "{layer?, path|prop, time? (layer s by default), timeBase?: layer|comp, value?}", has_layers, add_key),
+        cmd!(
+            "prop.addKey",
+            "Add Keyframe",
+            [],
+            None,
+            "{layer?, path|prop, time? (layer s by default), timeBase?: layer|comp, value?, spring?: {stiffness, damping, mass, span?} | null (eases the segment leaving this key)}",
+            has_layers,
+            add_key
+        ),
         cmd!("prop.toggleKey", "Add or Remove Keyframe at Current Time", [], None, "{layer?, path|prop, selected?}", has_layers, toggle_key_selected),
         cmd!(
             "keys.toggleTransform",
