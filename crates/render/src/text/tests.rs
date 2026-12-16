@@ -801,6 +801,46 @@ fn every_character_of_a_ligature_on_a_path_takes_clicks() {
 }
 
 #[test]
+fn turned_text_picks_the_character_under_the_pointer_in_any_layout() {
+    let turned = Mat3::rotate_deg(30.0);
+    let rtl = TextDoc { direction: effectcraft_keyframe::text_doc::Direction::Rtl, ..doc("\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}", 30.0) };
+    let wrapped = TextDoc { box_size: Some([90.0, 200.0]), ..doc("one two three four", 30.0) };
+    for d in [doc("ab\rcd", 30.0), doc("Offline", 30.0), rtl, wrapped] {
+        let layout = layout_doc(&d);
+        let chars = layout.chars;
+        let placed = TextPlacement::new(&d, Placed { frames: vec![Some(turned); chars], layout: layout.clone(), fallback: turned, on_path: true });
+        for ci in 0..chars {
+            let Some(cell) = layout.selection_quads(ci, ci + 1).into_iter().next().filter(|q| q[0].distance(q[1]) > 1e-6) else { continue };
+            let centre = turned.apply(vec2((cell[0].x + cell[2].x) / 2.0, (cell[0].y + cell[2].y) / 2.0));
+            let centre = kurbo::Point::new(centre.x, centre.y);
+            let hit = placed.hit(centre);
+            assert!(placed.contains(centre) && [ci, ci + 1].contains(&hit), "{:?}: character {ci} picked as {hit}", d.text);
+        }
+    }
+}
+
+#[test]
+fn placing_text_for_the_pointer_takes_time_in_step_with_its_length() {
+    let turned = Mat3::rotate_deg(10.0);
+    let cost = |n: usize| {
+        let d = doc(&"ab ".repeat(n / 3), 30.0);
+        let layout = layout_doc(&d);
+        (0..5)
+            .map(|_| {
+                let placed = Placed { frames: vec![Some(turned); layout.chars], layout: layout.clone(), fallback: turned, on_path: true };
+                let start = std::time::Instant::now();
+                let p = TextPlacement::new(&d, placed);
+                std::hint::black_box((p.hit(kurbo::Point::new(1.0, 1.0)), p.contains(kurbo::Point::new(1.0, 1.0))));
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let (short, long) = (cost(600), cost(4800));
+    assert!(long < short * 24, "eight times the text took {long:?} against {short:?}: the work per character grows with the text");
+}
+
+#[test]
 fn empty_text_on_a_path_puts_its_caret_on_the_path() {
     let (p, cid) = on_a_circle("");
     let placed = text_placement(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]).unwrap();

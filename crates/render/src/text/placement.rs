@@ -17,6 +17,7 @@ pub(super) struct Placed {
 pub struct TextPlacement {
     pub layout: TextLayout,
     frames: Vec<Option<Mat3>>,
+    shared_frames: Vec<Mat3>,
     cells: Vec<Option<[Point; 4]>>,
     fallback: Mat3,
     straight: bool,
@@ -30,9 +31,9 @@ impl TextPlacement {
     pub(super) fn new(doc: &TextDoc, placed: Placed) -> Self {
         let Placed { layout, frames, fallback, on_path } = placed;
         let straight = fallback == Mat3::IDENTITY && frames.iter().flatten().all(|m| *m == Mat3::IDENTITY);
-        let cells = (0..layout.chars).map(|ci| layout.selection_quads(ci, ci + 1).into_iter().next()).collect();
+        let (shared_frames, cells) = if straight { (Vec::new(), Vec::new()) } else { (shared_frames(&layout, &frames, fallback), layout_cells(&layout)) };
         let paragraph = doc.box_size.map(|b| [doc.box_pos[0], doc.box_pos[1], doc.box_pos[0] + b[0], doc.box_pos[1] + b[1]]);
-        Self { layout, frames, cells, fallback, straight, paragraph, on_path }
+        Self { layout, frames, shared_frames, cells, fallback, straight, paragraph, on_path }
     }
 
     /// `layout` drawn where it is laid out: no animator moves it and it is not on a path.
@@ -53,14 +54,7 @@ impl TextPlacement {
     /// The map for character `ci`: its own, else the nearest earlier then later character's on its
     /// line (a ligature's later characters, a line's newline), else the text's start.
     fn frame_or_neighbour(&self, ci: usize) -> Mat3 {
-        let line = self.layout.line_of_char(ci);
-        let on_line = |k: &usize| self.layout.line_of_char(*k) == line;
-        (0..=ci.min(self.frames.len()))
-            .rev()
-            .filter(on_line)
-            .find_map(|k| self.frame(k))
-            .or_else(|| (ci..self.frames.len()).filter(on_line).find_map(|k| self.frame(k)))
-            .unwrap_or(self.fallback)
+        self.shared_frames.get(ci).copied().unwrap_or(self.fallback)
     }
 
     /// The caret at character boundary `ci` as (top, bottom), on the characters either side of it.
@@ -178,6 +172,43 @@ impl TextPlacement {
             ys.fold(f64::NEG_INFINITY, f64::max) + POINT_TEXT_PAD,
         ]
     }
+}
+
+/// Each character's own map, else the nearest earlier then later character's on its line (a
+/// ligature's later characters, a line's newline), else `fallback`: two passes over the text.
+fn shared_frames(layout: &TextLayout, frames: &[Option<Mat3>], fallback: Mat3) -> Vec<Mat3> {
+    let lines: Vec<usize> = (0..layout.chars).map(|ci| layout.line_of_char(ci)).collect();
+    let own = |ci: usize| frames.get(ci).copied().flatten().map(|m| (lines[ci], m));
+    let mut shared: Vec<Option<Mat3>> = vec![None; layout.chars];
+    let mut before = None;
+    for ci in 0..layout.chars {
+        before = own(ci).or(before);
+        shared[ci] = before.filter(|(line, _)| *line == lines[ci]).map(|(_, m)| m);
+    }
+    let mut after = None;
+    for ci in (0..layout.chars).rev() {
+        after = own(ci).or(after);
+        shared[ci] = shared[ci].or(after.filter(|(line, _)| *line == lines[ci]).map(|(_, m)| m));
+    }
+    shared.into_iter().map(|m| m.unwrap_or(fallback)).collect()
+}
+
+/// Each character's cell in the layout (layer space): its line's height between the carets
+/// either side of it, as [`TextLayout::selection_quads`] gives it, in one pass over the lines.
+fn layout_cells(layout: &TextLayout) -> Vec<Option<[Point; 4]>> {
+    let mut cells = vec![None; layout.chars];
+    let at = |x: f32, y: f32| layout.to_layer * Point::new(f64::from(x), f64::from(y));
+    for line in &layout.layout.lines {
+        let (top, bottom) = (line.baseline - line.ascent, line.baseline + line.descent);
+        for pair in line.carets.windows(2) {
+            let ((byte, xa), (_, xb)) = (pair[0], pair[1]);
+            if let Some(cell) = cells.get_mut(layout.char_of_byte(byte)) {
+                let (x0, x1) = (xa.min(xb), xa.max(xb));
+                *cell = Some([at(x0, top), at(x1, top), at(x1, bottom), at(x0, bottom)]);
+            }
+        }
+    }
+    cells
 }
 
 fn apply(m: &Mat3, p: Point) -> Point {

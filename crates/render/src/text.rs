@@ -684,7 +684,14 @@ fn text_path(ctx: &EvalCtx, layer: &Layer, text: &PropGroup) -> Option<(PathMeas
 /// Where the layer's characters are drawn: its unanimated layout, and for every character the map
 /// from that layout (layer space) to where animators and Path Options put it.
 pub fn text_placement(ctx: &EvalCtx, layer: &Layer) -> Option<TextPlacement> {
-    text_geom_placed(ctx, layer).map(|(geom, placed)| TextPlacement::new(&geom.doc, placed))
+    let text = layer.props.sub("text")?;
+    let animated = text.sub("animators").is_some_and(|a| a.groups().next().is_some());
+    let on_path = text.sub("pathOptions").is_some_and(|po| ctx.e(layer, po, "path") != 0);
+    if !animated && !on_path {
+        let doc = source_text(ctx, layer)?;
+        return Some(TextPlacement::straight(&doc, layout_doc(&doc)));
+    }
+    geom_and_placement(ctx, layer, Outlines::Skip).map(|(geom, placed)| TextPlacement::new(&geom.doc, placed))
 }
 
 /// A paragraph's alignment: 0 left, 1 centre, 2 right (a justified paragraph by its last line).
@@ -773,6 +780,17 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
 }
 
 fn text_geom_placed(ctx: &EvalCtx, layer: &Layer) -> Option<(TextGeom, Placed)> {
+    geom_and_placement(ctx, layer, Outlines::Build)
+}
+
+/// Whether [`geom_and_placement`] draws the characters or only places them (for picking).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outlines {
+    Build,
+    Skip,
+}
+
+fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Option<(TextGeom, Placed)> {
     let doc = source_text(ctx, layer)?;
     let text = layer.props.sub("text")?;
     let lay = layout_doc(&doc);
@@ -930,25 +948,7 @@ fn text_geom_placed(ctx: &EvalCtx, layer: &Layer) -> Option<(TextGeom, Placed)> 
         let o = origin(gi);
         let st = lay.styles.get(g.run).unwrap_or(&base);
         let size = st.size;
-        // Outline (substituted characters aligned in the original slot).
-        let (outline, adv) = match subs[gi] {
-            Some(c) => {
-                let (p, a) = substituted_glyph(ctx, st, c);
-                let dx = match x.char_align {
-                    0 => 0.0,
-                    2 => g.advance - a,
-                    _ => (g.advance - a) / 2.0,
-                };
-                (kurbo::Affine::translate((dx, 0.0)) * p, g.advance)
-            }
-            None if g.is_space => (BezPath::new(), advance(gi)),
-            // Variable Font Axes: the outline redrawn at the animated design-space position.
-            None => match x.axis_deltas() {
-                d if !d.is_empty() => (effectcraft_text::variable::char_outline_varied(g, &d).unwrap_or_else(|| g.path.clone()), advance(gi)),
-                _ => (g.path.clone(), g.advance),
-            },
-        };
-        let adv = adv + closing_tracking[gi];
+        let adv = advance(gi) + closing_tracking[gi];
         let pivot = match extents.get(&group_key(g)) {
             Some(e) if grouping != 0 => [(e[0] + e[2]) / 2.0 + galign[0] / 100.0 * (e[2] - e[0]), (e[1] + e[3]) / 2.0 + galign[1] / 100.0 * size],
             _ => [o[0] + adv / 2.0 + galign[0] / 100.0 * adv, o[1] + galign[1] / 100.0 * size],
@@ -974,7 +974,27 @@ fn text_geom_placed(ctx: &EvalCtx, layer: &Layer) -> Option<(TextGeom, Placed)> 
         };
         let rest = [pivot[0] - (o[0] - g.origin.x), pivot[1] - (o[1] - g.origin.y)];
         keep_first_frame(frames.get_mut(g.char_index), &m, rest);
-        if g.is_space || outline.elements().is_empty() {
+        if g.is_space || outlines == Outlines::Skip {
+            continue;
+        }
+        // Outline (substituted characters aligned in the original slot).
+        let outline = match subs[gi] {
+            Some(c) => {
+                let (p, a) = substituted_glyph(ctx, st, c);
+                let dx = match x.char_align {
+                    0 => 0.0,
+                    2 => g.advance - a,
+                    _ => (g.advance - a) / 2.0,
+                };
+                kurbo::Affine::translate((dx, 0.0)) * p
+            }
+            // Variable Font Axes: the outline redrawn at the animated design-space position.
+            None => match x.axis_deltas() {
+                d if !d.is_empty() => effectcraft_text::variable::char_outline_varied(g, &d).unwrap_or_else(|| g.path.clone()),
+                _ => g.path.clone(),
+            },
+        };
+        if outline.elements().is_empty() {
             continue;
         }
         // Outline relative to the pivot.
