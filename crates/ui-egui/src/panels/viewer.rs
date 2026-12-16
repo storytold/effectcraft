@@ -1297,20 +1297,14 @@ fn begin_vertex_drag(app: &mut EffectcraftApp, map: &ViewerMap, h: &VertexHit, p
 }
 
 /// Pull new symmetric tangents out of a path point.
-fn pull_tangents(h: &VertexHit, press: Pos2) -> Gesture {
-    let inv = h.l2c.inverse().unwrap_or(Mat3::IDENTITY);
-    Gesture::Pen { layer: h.layer, mask: h.mask, index: h.index, vertex: h.vertex, inv, press }
+fn pull_tangents(h: &VertexHit, press: Pos2) -> Option<Gesture> {
+    let inv = h.l2c.inverse()?;
+    Some(Gesture::Pen { layer: h.layer, mask: h.mask, index: h.index, vertex: h.vertex, inv, press })
 }
 
-fn tangent_drag(h: &VertexHit) -> Gesture {
-    Gesture::Tangent {
-        layer: h.layer,
-        mask: h.mask,
-        index: h.index,
-        out: h.tangent == Some(true),
-        vertex: h.vertex,
-        inv: h.l2c.inverse().unwrap_or(Mat3::IDENTITY),
-    }
+fn tangent_drag(h: &VertexHit) -> Option<Gesture> {
+    let inv = h.l2c.inverse()?;
+    Some(Gesture::Tangent { layer: h.layer, mask: h.mask, index: h.index, out: h.tangent == Some(true), vertex: h.vertex, inv })
 }
 
 fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
@@ -1371,12 +1365,12 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
             // Alt-drag a vertex with the Selection tool (or drag one with Convert Vertex): pull
             // new tangents out of it.
             Tool::Selection | Tool::PenConvert if (mods.alt || tool == Tool::PenConvert) && vertex_at(press, false).is_some() => {
-                vertex_at(press, false).map(|h| pull_tangents(&h, press))
+                vertex_at(press, false).and_then(|h| pull_tangents(&h, press))
             }
             Tool::Pen => match ui.data(|d| d.get_temp::<pen::PenAction>(pen::action_id())) {
                 Some(pen::PenAction::SelectMoveVertex { hit, .. }) => begin_vertex_drag(app, &map, &hit, press, mods),
-                Some(pen::PenAction::ConvertVertex(hit)) => Some(pull_tangents(&hit, press)),
-                Some(pen::PenAction::DragTangent { hit, .. }) => Some(tangent_drag(&hit)),
+                Some(pen::PenAction::ConvertVertex(hit)) => pull_tangents(&hit, press),
+                Some(pen::PenAction::DragTangent { hit, .. }) => tangent_drag(&hit),
                 Some(pen::PenAction::MotionKey { .. } | pen::PenAction::DragMotionTangent) => {
                     ov::begin_key_drag(app, ectx, &key_hits, press, map.to_comp(press), mods.shift).map(Gesture::Overlay)
                 }
@@ -1491,7 +1485,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     super::tracker::begin_drag(layer, tu, time, &m, hit, map.to_comp(press)).map(|drag| Gesture::Track { layer: tl, tracker: tu, drag })
                 })
             }
-            Tool::Selection if vertex_at(press, true).is_some() => vertex_at(press, true).map(|h| tangent_drag(&h)),
+            Tool::Selection if vertex_at(press, true).is_some() => vertex_at(press, true).and_then(|h| tangent_drag(&h)),
             Tool::Selection if vertex_at(press, false).is_some() => vertex_at(press, false).and_then(|h| begin_vertex_drag(app, &map, &h, press, mods)),
             // Everything starts where the button went down: by the time the pointer has moved
             // far enough to count as a drag it may have left a small handle.
