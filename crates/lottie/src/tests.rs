@@ -508,6 +508,27 @@ fn layers_parenting_timing_mattes_masks_and_blend_modes() {
     compare_renders(&p, cid, &q, nc, 2.0 / 255.0);
 }
 
+/// #4871: keys listed out of time order, or twice at one time, come in sorted with one key per
+/// time, so the curve evaluates between them and the key commands find them in order.
+#[test]
+fn keys_out_of_order_or_at_one_time_are_imported_sorted_and_unique() {
+    let doc = json!({"w": 20, "h": 20, "fr": 30, "ip": 0, "op": 30, "assets": [],
+        "layers": [{"ty": 1, "ind": 1, "sc": "#ff0000", "sw": 20, "sh": 20, "ip": 0, "op": 30, "st": 0,
+            "ks": {"o": {"a": 1, "k": [{"t": 20, "s": [100]}, {"t": 10, "s": [0]}, {"t": 10, "s": [50]}]}}}]});
+    let mut q = Project::default();
+    let imp = import(&mut q, doc.to_string().as_bytes(), "Imported", "", &mut |_| None).unwrap();
+    let l = &q.comp(imp.comp).unwrap().layers[0];
+    let keys = &l.props.prop("transform/opacity").unwrap().keys;
+    assert!(keys.windows(2).all(|w| w[0].time < w[1].time), "{:?}", keys.iter().map(|k| k.time).collect::<Vec<_>>());
+    assert_eq!(keys.len(), 2, "one key per time");
+    // Between the two keys the value lies between their values (the out-of-order list evaluated
+    // to an end value here).
+    let mid = effectcraft_keyframe::evaluate(keys, s(0.5), false).unwrap().as_f64();
+    let (a, b) = (keys[0].value.as_f64(), keys[1].value.as_f64());
+    assert!(mid > a.min(b) && mid < a.max(b), "{mid} between {a} and {b}");
+    assert!(imp.warnings.iter().any(|w| w.contains("same time")), "{:?}", imp.warnings);
+}
+
 #[test]
 fn zero_time_stretch_is_not_imported() {
     let doc = json!({"w": 20, "h": 20, "fr": 30, "ip": 0, "op": 30, "assets": [],

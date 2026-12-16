@@ -118,8 +118,14 @@ pub struct Session {
     pub ime_revision: u64,
     pub saved_revision: u64,
     /// The project as last opened or saved: the project is unmodified while it is this very
-    /// snapshot, so undoing back to the saved state clears the modified mark.
+    /// snapshot, so undoing back to the saved state clears the modified mark. After a plug-in
+    /// upgrade of a saved project it is the upgraded project, which was never written to a file.
     pub saved_project: Arc<Project>,
+    /// Advances whenever [`Session::mark_saved`] or `mark_unsaved` sets the baseline: a save, an
+    /// open or a restore, and a footage check or reload that changes only the disk state of a
+    /// clean project. An in-memory plug-in upgrade keeps the generation because it only adapts the
+    /// existing baseline.
+    pub saved_baseline_generation: u64,
     pub path: Option<String>,
     /// Size + mtime of `path` as last opened/saved by this session. The project watcher uses it
     /// to tell its own writes from an external edit.
@@ -225,6 +231,11 @@ pub struct Session {
     /// External effect helpers (native hosts link `effectcraft-helper-host`):
     /// `effect.helpers.list`, `effect.helpers.scan`, `effect.helpers.load`.
     pub helpers: Option<HelperHooks>,
+    /// How many plug-in effects were registered when the open project's plug-in instances were
+    /// last brought up to date (see [`Session::upgrade_new_plugin_effects`]). `usize::MAX` marks
+    /// the instances stale (after Undo, Redo, a history jump or a rolled-back batch), so the next
+    /// command upgrades them again.
+    pub plugins_seen: usize,
     /// Renders a module without registering it (`library.preview`; set with `plugin_loader`).
     pub plugin_previewer: Option<PluginPreviewer>,
     /// Where effect plug-ins live (hosts set it; else `Plug-ins` next to the settings): the
@@ -374,6 +385,7 @@ impl Default for Session {
         let project = Arc::new(Project::default());
         Session {
             saved_project: project.clone(),
+            saved_baseline_generation: 0,
             project,
             history: History::default(),
             revision: 0,
@@ -426,6 +438,7 @@ impl Default for Session {
             script: None,
             plugin_loader: None,
             helpers: None,
+            plugins_seen: 0,
             plugin_previewer: None,
             plugins_dir: None,
             library: Default::default(),
