@@ -7,7 +7,7 @@
 //! To, Move, Apply Template and Log also take `items` (ids): one change to all of them, one undo
 //! step.
 
-use effectcraft_project::output_version::{MAX_TYPED, NO_SEQUENCES, Version, set_version, split, version_of_template};
+use effectcraft_project::output_version::{MAX_TYPED, NO_SEQUENCES, VERSION_TOKEN, Version, set_version, split, version_of_template};
 use effectcraft_project::render_queue::{
     AlphaMode, AudioFormat, AudioOutput, Channels, ColorDepth, CurrentOrOff, DEFAULT_SEQUENCE_TEMPLATE, DEFAULT_TEMPLATE, EffectsMode, ExrBitDepth,
     ExrCompression, FieldRender, OutputFormat, OutputModule, PostRenderAction, ProResProfile, Pulldown, RESIZE_PRESETS, RenderLog, RenderQuality,
@@ -541,8 +541,14 @@ fn version_p(p: &Value, cmd: &str) -> Result<Option<Version>> {
 /// Version Number: set, replace or take out the version ending of a module's Output To.
 fn apply_version(om: &mut OutputModule, version: Version, cmd: &str) -> Result<()> {
     if om.format.is_sequence() {
-        // (an image sequence has none to take out)
-        return if version == Version::Off { Ok(()) } else { Err(bad(cmd, NO_SEQUENCES)) };
+        if version != Version::Off {
+            return Err(bad(cmd, NO_SEQUENCES));
+        }
+        // A token a sequence was given goes, as on a change to a sequence format.
+        if om.output.contains(VERSION_TOKEN) {
+            om.set_format(om.format);
+        }
+        return Ok(());
     }
     om.output = set_version(&om.output, version);
     Ok(())

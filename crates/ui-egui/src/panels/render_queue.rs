@@ -557,6 +557,9 @@ fn shown_output(app: &EffectcraftApp, ui: &egui::Ui, it: &RenderQueueItem) -> St
         && kept == key
         && (now - at).abs() < 1.0
     {
+        // The kept name can be stale (the output folder is not in the key): ask once more when
+        // it expires, so an idle panel does not keep it.
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(1.0 - (now - at).abs()));
         return shown;
     }
     let shown = resolve();

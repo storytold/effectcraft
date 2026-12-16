@@ -226,6 +226,32 @@ fn bad_version_numbers_and_sequences_are_refused() {
     assert_eq!(f.s.project.render_queue, sequence, "the sequence item is as it was");
 }
 
+/// A sequence item that holds the token (added with it, as in the bad-place test) takes it out
+/// with `versionNumber: false`, as a change to a sequence format does, and then renders.
+#[test]
+fn version_number_off_takes_the_token_out_of_a_sequence() {
+    let mut f = Fixture::new("version-sequence-off");
+    f.comp("Comp");
+    let id = f.s.execute("renderQueue.add", json!({"output": AUTOMATIC, "format": "png"})).unwrap()["item"].clone();
+    assert!(f.s.project.render_queue[0].output.output.contains(VERSION_TOKEN));
+    let item = f.s.execute("renderQueue.setOutput", json!({"item": id, "versionNumber": false})).unwrap();
+    let output = &f.s.project.render_queue[0].output.output;
+    assert!(!output.contains(VERSION_TOKEN), "{item}");
+    assert!(output.contains('#'), "the sequence still numbers its frames: {output}");
+    render(&mut f).unwrap();
+}
+
+/// A failed render takes its movie away but can leave its render log: the next render takes
+/// another version, so the earlier log is not written over.
+#[test]
+fn a_render_log_left_behind_keeps_its_version() {
+    let mut f = Fixture::new("version-log");
+    f.comp("Comp");
+    f.write("Comp_r1_RenderLog.txt", EARLIER);
+    let item = f.s.execute("renderQueue.add", json!({"output": AUTOMATIC})).unwrap();
+    assert_eq!(path_of(&item["outputPath"]), f.path("Comp_r2.mp4"), "{item}");
+}
+
 /// The automatic number is kept in the Output To text the project already stores: it comes back
 /// when the project is opened again, and the saved item has no key an item without it lacks.
 #[test]

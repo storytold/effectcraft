@@ -205,7 +205,8 @@ pub fn token_problem(template: &str) -> Option<&'static str> {
     let name = before.rfind(['/', '\\']).map_or(0, |i| i + 1);
     // a name, then the separator and the letter
     let named = automatic_ending_at(&template[name..before.len() + VERSION_TOKEN.len()]).is_some_and(|at| at > 0);
-    let extension_only = after.is_empty() || after.strip_prefix('.').is_some_and(|extension| !extension.is_empty() && !extension.contains(['.', '/', '\\']));
+    let extension_only = !after.contains(VERSION_TOKEN)
+        && (after.is_empty() || after.strip_prefix('.').is_some_and(|extension| !extension.is_empty() && !extension.contains(['.', '/', '\\'])));
     (!named || !extension_only).then_some(TOKEN_PLACE)
 }
 
@@ -332,6 +333,7 @@ mod tests {
             "[compName]_r[versionNumber]_final.[fileExtension]",
             "[compName]_r[versionNumber].a.[fileExtension]",
             "_r[versionNumber].[fileExtension]",
+            "[compName]_r[versionNumber].[versionNumber]",
         ] {
             assert_eq!(token_problem(bad), Some(TOKEN_PLACE), "{bad}");
         }

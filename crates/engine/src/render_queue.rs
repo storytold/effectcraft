@@ -641,9 +641,11 @@ impl Session {
         for _ in 0..MAX_VERSION_STEPS {
             let candidate = folder.join(format!("{}.{extension}", output_version::with_ending(name, separator, letter, number)));
             // Anything under the name counts, also a link that points nowhere; a name that cannot
-            // be looked at is not taken as free.
-            if is_free(&candidate) {
-                return Ok(candidate.to_string_lossy().to_string());
+            // be looked at is not taken as free. The render log of a failed render, which took its
+            // movie away, keeps its version too, so a retry does not write over that log.
+            let candidate = candidate.to_string_lossy().to_string();
+            if is_free(std::path::Path::new(&candidate)) && is_free(std::path::Path::new(&effectcraft_project::render_queue::log_path(&candidate))) {
+                return Ok(candidate);
             }
             let Some(next) = number.checked_add(1) else { break };
             number = next;
