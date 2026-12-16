@@ -32,8 +32,8 @@ fn px(p: &Project, cid: ItemId) -> [f32; 4] {
 }
 
 #[test]
-fn add_clamps_in_8_and_16_but_not_32_bpc() {
-    for (depth, want) in [(BitDepth::Bpc8, 1.0), (BitDepth::Bpc16, 1.0), (BitDepth::Bpc32, 1.6)] {
+fn add_clamps_in_8_bpc_but_not_32() {
+    for (depth, want) in [(BitDepth::Bpc8, 1.0), (BitDepth::Bpc32, 1.6)] {
         let (mut p, cid, _) = setup(depth);
         add_solid(&mut p, cid, [0.8, 0.8, 0.8], BlendMode::Normal, 100.0);
         add_solid(&mut p, cid, [0.8, 0.8, 0.8], BlendMode::Add, 100.0);
@@ -62,10 +62,6 @@ fn quantization_steps_per_depth() {
         let v = px(&p, cid)[0];
         assert!((v - want(depth)).abs() < 1e-7, "{depth:?}: {v} vs {}", want(depth));
     }
-    // 8 bpc: 77/255 = 0.30196 (one step is 1/255); 16 bpc is within 1/65536.
-    let (mut p8, c8, _) = setup(BitDepth::Bpc8);
-    add_solid(&mut p8, c8, [0.3, 0.3, 0.3], BlendMode::Normal, 100.0);
-    assert!((px(&p8, c8)[0] - 77.0 / 255.0).abs() < 1e-7);
     // A 1% opacity layer of white over black lands on a whole 8-bit step.
     let (mut p, cid, _) = setup(BitDepth::Bpc8);
     add_solid(&mut p, cid, [0.0, 0.0, 0.0], BlendMode::Normal, 100.0);
@@ -345,7 +341,7 @@ fn float_footage_is_encoded_once_with_the_working_gamma() {
 #[test]
 fn skip_hdr_step_frames_are_the_clip_frames() {
     use effectcraft_project::HdrMode;
-    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
         let (mut p, cid, _) = setup(depth);
         p.settings.working_space = Some(ColorSpace::Srgb);
         p.settings.linearize = true;

@@ -32,6 +32,9 @@ struct Snapshot {
     /// earlier format's own `locked` ([`WorkspaceStore::load`]).
     #[serde(default)]
     locked: bool,
+    /// A width set with the Timeline splitter. Missing means automatic sizing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeline_outline_width: Option<f32>,
 }
 
 impl Snapshot {
@@ -44,6 +47,7 @@ impl Snapshot {
             maximized: ui.maximized,
             saved_workspaces: ui.saved_workspaces.clone(),
             locked: ui.dock_locked,
+            timeline_outline_width: ui.timeline.outline_width,
         }
     }
 
@@ -54,6 +58,7 @@ impl Snapshot {
         ui.maximized = self.maximized;
         ui.saved_workspaces = self.saved_workspaces;
         ui.dock_locked = self.locked;
+        ui.timeline.outline_width = self.timeline_outline_width;
         // Reserve restored viewer slots without restoring any project-specific composition
         // links. New Viewer allocates from this map, including after switching named layouts.
         for workspace in std::iter::once(&ui.dock).chain(ui.saved_workspaces.values()) {
@@ -167,6 +172,7 @@ impl WorkspaceStore {
             || self.saved.maximized != ui.maximized
             || self.saved.saved_workspaces != ui.saved_workspaces
             || self.saved.locked != ui.dock_locked
+            || self.saved.timeline_outline_width != ui.timeline.outline_width
     }
 
     pub(crate) fn save(&mut self, config: Option<&dyn ConfigStore>, ui: &UiState) -> Result<bool, String> {

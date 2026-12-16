@@ -3,7 +3,9 @@
 //! Effect instances are ordinary property groups saved with their parameters' display names
 //! and UI hints, so a project written before a parameter was renamed, regrouped, added or had
 //! its popup reordered still carries the old shape. [`upgrade_instance`] (run when a project is
-//! opened) refreshes each instance from its [`EffectSpec`]:
+//! opened, and again for the instances of plug-in effects after commands when a helper or
+//! plug-in registered effects, or Undo, Redo or a history jump restored an older state)
+//! refreshes each instance from its [`EffectSpec`]:
 //!
 //! - parameters whose id changed are found through [`PARAM_ID_ALIASES`] and renamed;
 //! - parameters moved into a twirl-down group (`group/param` ids) are moved there;
@@ -12,13 +14,21 @@
 //!   renamed labels);
 //! - parameters added since are created with their defaults.
 //!
-//! Animation, expressions and values are kept.
+//! Plug-in effects (ids that don't start with `ec.`) also:
+//!
+//! - hide a parameter the plug-in dropped, keeping its value and keys, and show it again when
+//!   the plug-in has it back (a dropped popup loses its option labels, so it stays hidden and the
+//!   plug-in reads its default);
+//! - replace a stored value whose kind differs from the parameter's now (the parameter starts at
+//!   its default).
+//!
+//! Animation, expressions and values are kept otherwise.
 
 use effectcraft_keyframe::Value;
 use effectcraft_project::build::Ids;
 use effectcraft_project::{Node, ParamUi, PropGroup, Property};
 
-use crate::{EffectSpec, ParamSpec, default_value, group_name, layer_source_id};
+use crate::{EffectSpec, ParamSpec, default_value, group_name, layer_source_id, nested_group};
 
 /// Parameter ids renamed since they were first saved: `(effect id, old id, new id)`. The new id
 /// is a spec id (it may include twirl-down group segments, `group/param`).
@@ -134,6 +144,8 @@ pub const EFFECT_NAME_ALIASES: &[(&str, &str)] = &[
 pub fn legacy_default(effect: &str, param: &str) -> Option<Value> {
     Some(match (effect, param) {
         ("ec.color.brightnesscontrast", "useLegacy") => Value::Bool(true),
+        // Immersive Video: VR Plane to Sphere used to render a stereo frame as one sphere.
+        ("ec.vr.planetosphere", "splitEyes") => Value::Bool(false),
         // Distort: earlier Ripples were symmetric, Displacement Map kept the layer bounds and
         // Magnify sampled smoothly.
         ("ec.distort.ripple", "conversion") => Value::Enum(1),
@@ -158,6 +170,8 @@ pub fn legacy_default(effect: &str, param: &str) -> Option<Value> {
         ("ec.noise.turbulent", "evolutionOptions/turbulenceFactor") => Value::Scalar(0.0),
         ("ec.noise.addgrain", "application/blendingMode") => Value::Enum(2),
         ("ec.noise.removegrain", "noiseReductionSettings/mode") => Value::Enum(1),
+        // Match / Remove Grain sampled the frame being rendered (Source Frame −1).
+        ("ec.noise.matchgrain" | "ec.noise.removegrain", "sampling/sourceFrame") => Value::Scalar(-1.0),
         // Audio: the Compressor's release was always manual.
         ("ec.audio.compressor", "autoRelease") => Value::Bool(false),
         // Keying: Advanced Spill Suppressor's Ultra mode had no hue tolerance.
@@ -212,21 +226,6 @@ fn prop_at<'a>(g: &'a mut PropGroup, id: &str) -> Option<&'a mut Property> {
     }
 }
 
-fn group_at<'a>(g: &'a mut PropGroup, ids: &mut Ids, path: &str) -> Option<&'a mut PropGroup> {
-    let (first, rest) = match path.split_once('/') {
-        Some((a, b)) => (a, Some(b)),
-        None => (path, None),
-    };
-    if g.sub(first).is_none() {
-        g.children.push(ids.group(first, group_name(first)).into());
-    }
-    let sub = g.sub_mut(first)?;
-    match rest {
-        Some(r) => group_at(sub, ids, r),
-        None => Some(sub),
-    }
-}
-
 /// Remap one stored popup value from `old` option labels to `new` ones.
 fn remap_enum(v: &mut Value, old: &[String], new: &[String], fx: &str, pid: &str) {
     let Value::Enum(i) = v else { return };
@@ -240,6 +239,12 @@ fn remap_enum(v: &mut Value, old: &[String], new: &[String], fx: &str, pid: &str
 /// Refresh a stored property from its spec: name, UI hints, popup values by label.
 fn refresh(pr: &mut Property, ps: &ParamSpec, spec: &EffectSpec) {
     if USER_EDITED_CATEGORIES.contains(&spec.category) {
+        // A plug-in may declare this category too: its dropped parameter shows again when it
+        // returns (a popup stays hidden, as below), but the user's edits are kept as for the
+        // built-in controls.
+        if !spec.id.starts_with("ec.") && matches!(pr.ui, ParamUi::Hidden) && !matches!(ps.ui, ParamUi::Popup { .. } | ParamUi::Hidden) {
+            pr.ui = ps.ui.clone();
+        }
         return;
     }
     pr.name = ps.name.to_string();
@@ -254,6 +259,11 @@ fn refresh(pr: &mut Property, ps: &ParamSpec, spec: &EffectSpec) {
             }
             pr.ui = ps.ui.clone();
         }
+        // Hiding a retired dropdown discards its option labels. Its saved indices cannot
+        // safely be mapped to the helper's current choices, so keep its value and keys hidden.
+        (ParamUi::Hidden, ParamUi::Popup { .. }) if !spec.id.starts_with("ec.") => {}
+        // Other retired plug-in parameters can show again when the helper has them.
+        (ParamUi::Hidden, ui) if !spec.id.starts_with("ec.") => pr.ui = ui.clone(),
         // A parameter that became internal (superseded by a new one) is hidden.
         (_, ParamUi::Hidden) => pr.ui = ParamUi::Hidden,
         // A path typed as text, or set only by commands, that got a Choose… button (Apply Color
@@ -307,6 +317,12 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
     for ps in &spec.params {
         // Locate the stored property: at its spec path, under an old id, or at top level
         // before it moved into a twirl-down group.
+        // A plug-in parameter whose id is back with another kind (a slider dropped in one
+        // version, a point added under its id in the next): the stale value is replaced by the
+        // new kind's default.
+        if !spec.id.starts_with("ec.") && prop_at(g, ps.id).is_some_and(|pr| std::mem::discriminant(&pr.value) != std::mem::discriminant(&ps.default)) {
+            take_at(g, ps.id);
+        }
         let found = prop_at(g, ps.id).is_some();
         if !found {
             // A parameter renamed within its group keeps its place, so expressions that address
@@ -340,7 +356,7 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
                 Some(i) if i <= sub.children.len() => sub.children.insert(i, pr.into()),
                 _ => sub.children.push(pr.into()),
             };
-            match path.and_then(|path| group_at(g, ids, path)) {
+            match path.and_then(|path| nested_group(g, ids, path)) {
                 Some(sub) => at(sub),
                 None => at(g),
             }
@@ -362,7 +378,7 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
                 src.hold_only = true;
                 src
             });
-            match path.and_then(|path| group_at(g, ids, path)) {
+            match path.and_then(|path| nested_group(g, ids, path)) {
                 Some(sub) => sub.children.push(src.into()),
                 None => g.children.push(src.into()),
             }
@@ -394,6 +410,18 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
     }
     if !USER_EDITED_CATEGORIES.contains(&spec.category) && spec.params.iter().any(|p| p.id.contains('/')) {
         names(g);
+    }
+    // A plug-in (its ids never start with `ec.`) that dropped a parameter: the instance keeps the
+    // saved value and keys, but the control is hidden, as for a parameter that became internal.
+    if !spec.id.starts_with("ec.") {
+        let kept = |id: &str| spec.params.iter().any(|ps| ps.id == id || (matches!(ps.ui, ParamUi::Layer) && layer_source_id(ps.id) == id));
+        for c in &mut g.children {
+            if let Node::Prop(pr) = c
+                && !kept(&pr.match_id)
+            {
+                pr.ui = ParamUi::Hidden;
+            }
+        }
     }
     *g != before
 }
@@ -587,6 +615,226 @@ mod tests {
         for spec in crate::registry() {
             let mut g = instantiate(spec, &mut Ids(&mut next), spec.name, [100.0, 50.0]);
             assert!(!upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]), "{} changed on upgrade", spec.id);
+        }
+    }
+
+    /// VR Plane to Sphere as rendered before it placed the picture on each eye (origin/main
+    /// 9dcb8871): the 32 x 16 test picture of `legacy_stereo_plane_to_sphere_renders_as_before`
+    /// with a stereo Frame Layout, every channel quantised to 8 bits, as hex. Both stereo layouts
+    /// rendered the same (the frame as one sphere).
+    const LEGACY_STEREO_GOLDEN: &str = concat!(
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000004007239b711b1dff78241dff7d2827ff832833ff8a243eff921c47ff5b062c930000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000f0023325f2133ff6a321bff713b25ff",
+        "774035ff7c4348ff82435aff87426aff8e3e7aff98358bffa7239fff0200020300000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000004f2c4dff603f1aff6a4926ff714f3bff775251ff7c5465ff815577ff865489ff",
+        "8c529bff954eafffa245c6ffbc31e1ff0000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000003130aeff",
+        "524922ff615422ff6a5a3aff715d52ff765f68ff7b617bff80618eff85619fff8b61b1ff935fc5ff9e5cd9ffb454e3ff",
+        "521424570000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000038554eff545f1cff626434ff6b674fff716967ff",
+        "766a7cff7b6b8eff7f6c9fff846cb0ff8a6dc1ff916dd3ff9b6de1ffae6ddbffd5694ff7000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000003e721fff56722aff63724aff6b7265ff71737bff76738dff7a749eff7f75aeff8476bdff",
+        "8977cdff9079dcff997ce4ffa982cfffce8f42ff00000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000012f1e49438a22ff",
+        "588245ff647f64ff6b7d7bff717c8eff767c9eff7a7dadff7e7ebcff837fcaff8881d7ff8e85e1ff978ae3ffa594c1ff",
+        "c3ab38ff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000015ae17de47a144ff5a9368ff648c80ff6b8992ff7187a1ff",
+        "7686afff7a86bbff7e87c8ff8289d3ff878cdeff8d90e4ff9598ddffa1a5b1ffb9c32fff000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000015782f854bb77dff5ba490ff659b9eff6c95aaff7192b6ff7591c0ff7991caff7d92d4ff8194dcff",
+        "8697e2ff8b9de3ff92a7d4ff9db89dffa1c725e900000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000050d0baff",
+        "5db9bbff66acbfff6ca5c4ff71a0cbff759ed2ff799ed8ff7c9fdeff80a1e3ff84a6e3ff89adddff8fb9c4ff98cc86ff",
+        "1d2a062c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000001c4e4a5460d3dfff67c3ddff6cbadcff71b4deff",
+        "75b1e1ff78b1e4ff7bb2e4ff7fb5e3ff82badcff86c3ccff8bd0a9ff4f7d398b00000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000034736e7f5cbabcd771d5dfff74d1deff77d0dcff7ad1d6ff7cd4ccff",
+        "71c3a8e34c855e95101d101f000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+    );
+
+    /// A project saved before VR Plane to Sphere placed the picture on each eye (and before its
+    /// field of view, Stereo Disparity and Rotate Projection controls) renders a stereo frame as
+    /// it did then, on the GPU path; a new instance splits the eyes.
+    #[test]
+    fn legacy_stereo_plane_to_sphere_renders_as_before() {
+        use crate::{Buf, EffectCtx, EffectEnv, apply, flatten_params};
+        let spec = find("ec.vr.planetosphere").unwrap();
+        let (w, h) = (32u32, 16u32);
+        let size = [w as f64, h as f64];
+        let mut pic = effectcraft_raster::Image::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let (u, v) = (x as f32 / w as f32, y as f32 / h as f32);
+                pic.set(x, y, [u, v, 0.5 + 0.4 * (u * 9.0 + v * 5.0).sin(), 1.0]);
+            }
+        }
+        let golden: Vec<u8> = (0..LEGACY_STEREO_GOLDEN.len() / 2).map(|i| u8::from_str_radix(&LEGACY_STEREO_GOLDEN[2 * i..2 * i + 2], 16).unwrap()).collect();
+        assert_eq!(golden.len(), (w * h * 4) as usize);
+        let render = |g: &PropGroup| {
+            let params = flatten_params(g, &mut |p| p.value.clone());
+            let ctx = EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment: false, env: EffectEnv::default() };
+            (crate::vr::cpu_only(spec.id, &params), apply(spec, &ctx, Buf { img: pic.clone(), offset: [0.0; 2], scale: 1.0 }).img)
+        };
+        let matches = |img: &effectcraft_raster::Image| {
+            img.data.iter().flat_map(|p| p.iter()).zip(&golden).all(|(c, g)| ((c.clamp(0.0, 1.0) * 255.0).round() - f32::from(*g)).abs() <= 1.0)
+        };
+        for lay in [1u32, 2] {
+            let mut next = 1;
+            let mut g = instantiate(spec, &mut Ids(&mut next), spec.name, size);
+            for (id, v) in [("frameLayout", Value::Enum(lay)), ("scale", Value::Scalar(160.0)), ("feather", Value::Scalar(25.0))]
+                .into_iter()
+                .chain([("tilt", 10.0), ("pan", 20.0), ("roll", 5.0)].map(|(id, a)| (id, Value::Scalar(a))))
+            {
+                prop_at(&mut g, id).unwrap().value = v;
+            }
+            let fresh = g.clone();
+            // As saved then: none of the controls added since.
+            let added = ["horizontalFieldOfView", "verticalFieldOfView", "stereoDisparity", "splitEyes"];
+            g.children.retain(|c| match c {
+                Node::Prop(p) => !added.contains(&p.match_id.as_str()),
+                Node::Group(sub) => sub.match_id != "rotateProjection",
+            });
+            assert!(upgrade_instance(spec, &mut g, &mut Ids(&mut next), size), "layout {lay}: the upgrade adds the new controls");
+            let (cpu, img) = render(&g);
+            assert!(!cpu, "layout {lay}: an old instance stays on the GPU path");
+            assert!(matches(&img), "layout {lay}: the saved project renders differently from before");
+            let (cpu, img) = render(&fresh);
+            assert!(cpu && !matches(&img), "layout {lay}: a new instance places the picture on each eye");
+        }
+    }
+
+    #[test]
+    fn every_legacy_default_is_what_an_old_save_gets() {
+        let mut next = 1;
+        for spec in crate::registry() {
+            for ps in &spec.params {
+                let Some(old) = legacy_default(spec.id, ps.id) else { continue };
+                let mut g = instantiate(spec, &mut Ids(&mut next), spec.name, SIZE);
+                let fresh = take_at(&mut g, ps.id).map(|p| p.value).unwrap_or_else(|| panic!("{} {}", spec.id, ps.id));
+                assert_eq!(std::mem::discriminant(&fresh), std::mem::discriminant(&old), "{} {}", spec.id, ps.id);
+                upgrade_instance(spec, &mut g, &mut Ids(&mut next), SIZE);
+                assert_eq!(prop_at(&mut g, ps.id).map(|p| p.value.clone()), Some(old), "{} {}", spec.id, ps.id);
+            }
+        }
+    }
+
+    /// #4210: an instance of a plug-in effect gets the parameters its plug-in gained, hides the
+    /// ones it dropped (a layer parameter's source companion is not one of them) and shows them
+    /// again when they return; a returning id of another kind starts from its new default.
+    #[test]
+    fn upgrade_of_a_plugin_instance_adds_new_params_hides_dropped_ones_and_replaces_a_changed_kind() {
+        use crate::plugin::{EffectPlugin, PluginFrame, PluginManifest, PluginParams, register_plugin};
+        struct P(PluginManifest);
+        impl EffectPlugin for P {
+            fn manifest(&self) -> &PluginManifest {
+                &self.0
+            }
+            fn render(&self, _: &mut PluginFrame, _: &PluginParams, _: f64) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let params = serde_json::json!([
+            {"id": "gain", "name": "Gain", "type": "slider", "default": 7.0, "min": 0.0, "max": 10.0},
+            {"id": "origin", "name": "Origin", "type": "point", "default": [0.5, 0.5]},
+            {"id": "other", "name": "Other", "type": "layer"},
+            {"id": "mode", "name": "Mode", "type": "popup", "options": ["Blue", "Red"], "default": 1}
+        ]);
+        let m = PluginManifest {
+            api: 2,
+            id: "org.test.effects.migrate-plugin-4210".into(),
+            name: "Migrate".into(),
+            category: "Test Plug-ins".into(),
+            version: "2".into(),
+            author: String::new(),
+            description: String::new(),
+            params: serde_json::from_value(params).unwrap(),
+        };
+        let spec = register_plugin(std::sync::Arc::new(P(m))).unwrap();
+        let mut next = 1;
+        let mut g = instantiate(spec, &mut Ids(&mut next), spec.name, [100.0, 50.0]);
+        // Saved by an older version: no Gain, a retired Retired, and Origin as a number.
+        take_at(&mut g, "gain").unwrap();
+        take_at(&mut g, "origin").unwrap();
+        g.children.push(effectcraft_project::Property::new(900, "retired", "Retired", Value::Scalar(9.0)).with_ui(ParamUi::Number).into());
+        g.children.push(effectcraft_project::Property::new(901, "origin", "Origin", Value::Scalar(3.0)).with_ui(ParamUi::Number).into());
+        // The helper dropped this popup before returning it with a different option list.
+        let mode = prop_at(&mut g, "mode").unwrap();
+        mode.ui = ParamUi::Hidden;
+        mode.value = Value::Enum(3);
+        mode.keys.push(effectcraft_keyframe::Keyframe::new(Default::default(), Value::Enum(0)).hold());
+        // Marks the layer parameter's source companion: only a dropped parameter is hidden.
+        prop_at(&mut g, "otherSource").unwrap().ui = ParamUi::Number;
+        assert!(upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]));
+        assert_eq!(prop_at(&mut g, "gain").unwrap().value, Value::Scalar(7.0));
+        let origin = prop_at(&mut g, "origin").unwrap();
+        assert_eq!((&origin.value, &origin.ui), (&Value::Vec2([50.0, 25.0]), &ParamUi::Point));
+        let retired = prop_at(&mut g, "retired").unwrap();
+        assert_eq!((&retired.value, &retired.ui), (&Value::Scalar(9.0), &ParamUi::Hidden));
+        assert!(prop_at(&mut g, "otherSource").is_some_and(|p| p.ui == ParamUi::Number), "the companion is not hidden as a dropped parameter");
+        let mode = prop_at(&mut g, "mode").unwrap();
+        assert_eq!((&mode.ui, &mode.value, &mode.keys[0].value), (&ParamUi::Hidden, &Value::Enum(3), &Value::Enum(0)));
+        let evaluated = crate::flatten_params(&g, &mut |p| p.value_at(Default::default()));
+        assert!(evaluated.get("mode").is_none(), "the helper must not receive an index whose original labels are unknown");
+        assert!(evaluated.get("otherSource").is_some(), "hidden layer source data still reaches the helper");
+        assert!(!upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]), "a second upgrade changes nothing");
+        // A later version has Retired back: it shows again.
+        let again = EffectSpec {
+            id: spec.id,
+            name: spec.name,
+            category: spec.category,
+            params: vec![ParamSpec { id: "retired", name: "Retired", default: Value::Scalar(1.0), ui: ParamUi::Number }],
+            render: spec.render,
+            gpu: false,
+            float: true,
+        };
+        upgrade_instance(&again, &mut g, &mut Ids(&mut next), [100.0, 50.0]);
+        assert_eq!(prop_at(&mut g, "retired").unwrap().ui, ParamUi::Number);
+    }
+
+    /// #4210: a plug-in in the category of the built-in expression controls shows a parameter
+    /// again when it returns; the built-in ones keep the control as the user left it.
+    #[test]
+    fn a_returning_plugin_parameter_shows_again_in_the_expression_controls_category() {
+        let render = find("ec.blur.gaussian").unwrap().render;
+        let with = |id: &'static str| EffectSpec {
+            id,
+            name: "Controls",
+            category: "Expression Controls",
+            params: vec![
+                ParamSpec { id: "kept", name: "Kept", default: Value::Scalar(1.0), ui: ParamUi::Number },
+                ParamSpec { id: "menu", name: "Menu", default: Value::Enum(0), ui: ParamUi::Popup { options: vec!["A".into(), "B".into()] } },
+            ],
+            render,
+            gpu: false,
+            float: true,
+        };
+        for (id, shown) in [("org.test.expression-controls-4210", ParamUi::Number), ("ec.test.expression-controls", ParamUi::Hidden)] {
+            let spec = with(id);
+            let mut next = 1;
+            let mut g = instantiate(&spec, &mut Ids(&mut next), spec.name, [100.0, 50.0]);
+            prop_at(&mut g, "kept").unwrap().ui = ParamUi::Hidden;
+            // Items the user set with Edit Dropdown.
+            let edited = ParamUi::Popup { options: vec!["X".into(), "Y".into(), "Z".into()] };
+            prop_at(&mut g, "menu").unwrap().ui = edited.clone();
+            upgrade_instance(&spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]);
+            assert_eq!(prop_at(&mut g, "kept").unwrap().ui, shown, "{id}");
+            assert_eq!(prop_at(&mut g, "menu").unwrap().ui, edited, "{id}: the user's dropdown items stay");
         }
     }
 

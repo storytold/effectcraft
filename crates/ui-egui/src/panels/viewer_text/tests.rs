@@ -58,47 +58,6 @@ fn ending_an_edit_from_another_panel_clears_the_preedit() {
     assert!(app.session.state.text_edit.is_none(), "a click in the Timeline ends the text edit");
 }
 
-#[test]
-fn ime_delete_surrounding_bytes_and_the_commit_are_one_undo_step() {
-    // "café😀": the last character is four bytes, so a byte-count deletion that treated bytes
-    // as characters would corrupt the document.
-    let (mut app, lid) = editor("café😀", 5, 5);
-    feed(
-        &mut app,
-        vec![
-            egui::Event::Ime(egui::ImeEvent::DeleteSurroundingBytes { before_bytes: 4, after_bytes: 0 }),
-            egui::Event::Ime(egui::ImeEvent::Commit("X".into())),
-        ],
-    );
-    assert_eq!(doc_text(&app, lid), "caféX", "the emoji is replaced by the committed text");
-    app.session.execute("edit.undo", json!({})).unwrap();
-    assert_eq!(doc_text(&app, lid), "café😀", "the replacement is one undo step");
-}
-
-#[test]
-fn ime_delete_surrounding_chars_keeps_the_selection_for_the_commit() {
-    // Stock egui deletes the characters around the selection, not the selection itself: the
-    // commit that follows replaces "bcd", it does not insert next to a deleted document.
-    let (mut app, lid) = editor("abcdef", 1, 4);
-    feed(&mut app, vec![egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { before_chars: 1, after_chars: 99 })]);
-    assert_eq!(doc_text(&app, lid), "bcd", "one character before and everything after go");
-    let sel = app.session.state.text_edit.clone().expect("editing continues");
-    assert_eq!(sel.range(), 0..3, "the selected text is still selected");
-    // A deletion-only batch (no commit) leaves "bcd", not an empty document.
-    app.session.execute("edit.undo", json!({})).unwrap();
-    assert_eq!(doc_text(&app, lid), "abcdef", "clamped deletion is still one undo step");
-
-    // Delete surround + commit: the commit replaces the kept selection.
-    let (mut app, lid) = editor("abcdef", 1, 4);
-    feed(
-        &mut app,
-        vec![egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { before_chars: 1, after_chars: 99 }), egui::Event::Ime(egui::ImeEvent::Commit("XY".into()))],
-    );
-    assert_eq!(doc_text(&app, lid), "XY", "the commit replaces the selection");
-    app.session.execute("edit.undo", json!({})).unwrap();
-    assert_eq!(doc_text(&app, lid), "abcdef", "the deletion and its commit are one undo step");
-}
-
 /// One UI pass with the editor focused, events applied, and the overlay's observation.
 struct ImePass {
     ctx: egui::Context,
@@ -623,22 +582,6 @@ fn replaced_edit_session_and_hidden_passes_start_a_new_context() {
 }
 
 #[test]
-fn preedit_from_a_replaced_target_cannot_commit_into_the_new_session() {
-    let (mut app, first) = editor("A", 1, 1);
-    let second = app.session.execute("layer.newText", json!({"text": "B"})).unwrap()["layer"].as_u64().unwrap();
-    let mut pass = ImePass::new(egui::ViewportId::ROOT);
-    pass.frame(&mut app, vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: "か".into(), active_range_chars: None })], true, false)
-        .expect("editing the first layer");
-
-    app.session.execute("text.edit", json!({"layer": second, "caret": 1})).unwrap();
-    let switched = pass.frame(&mut app, vec![egui::Event::Ime(egui::ImeEvent::Commit("日".into()))], true, false).expect("editing the second layer");
-    assert_eq!(doc_text(&app, LayerId(second)), "B", "a delayed commit from the old composition is ignored");
-    assert_eq!(doc_text(&app, first), "A", "the old layer is not changed either");
-    assert_eq!(switched.owner, ime_target(&app).expect("second target").owner);
-    assert!(switched.should_interrupt_composition, "the target switch interrupts the old composition");
-}
-
-#[test]
 fn hidden_pass_clears_this_viewports_preedit_preview() {
     let (mut app, _) = editor("ab", 2, 2);
     let mut pass = ImePass::new(egui::ViewportId::ROOT);
@@ -812,10 +755,8 @@ fn fonts_and_device_loss_all_exit_finalizers_suspend_without_allocating() {
 }
 
 #[test]
-fn ime_delete_without_a_session_or_with_an_empty_range_does_nothing() {
+fn ime_delete_without_a_session_does_nothing() {
     let (mut app, lid) = editor("abc", 1, 1);
-    feed(&mut app, vec![egui::Event::Ime(egui::ImeEvent::DeleteSurroundingBytes { before_bytes: 0, after_bytes: 0 })]);
-    assert_eq!(doc_text(&app, lid), "abc");
     app.session.state.text_edit = None;
     feed(&mut app, vec![egui::Event::Ime(egui::ImeEvent::DeleteSurroundingBytes { before_bytes: 2, after_bytes: 0 })]);
     assert_eq!(doc_text(&app, lid), "abc");

@@ -87,6 +87,7 @@ impl AlphaOp {
 /// Borrowed frame view so both `craft_frame::VideoFrame` and `filmcraft_frame::VideoFrame`
 /// convert through the same pixel pipeline without copying.
 pub(crate) enum PixelsRef<'a> {
+    Nv12(&'a VideoFrame),
     Rgba8(&'a [u8]),
     RgbaF32(&'a [f32]),
     Yuv8 { planes: [&'a [u8]; 3], chroma: Chroma, alpha: Option<&'a [u8]> },
@@ -104,6 +105,7 @@ pub(crate) struct FrameView<'a> {
 impl<'a> From<&'a VideoFrame> for FrameView<'a> {
     fn from(f: &'a VideoFrame) -> Self {
         let data = match &f.data {
+            PixelData::Nv12(_) => PixelsRef::Nv12(f),
             PixelData::Rgba8(d) => PixelsRef::Rgba8(d),
             PixelData::RgbaF32(d) => PixelsRef::RgbaF32(d),
             PixelData::Yuv8 { planes, chroma, alpha } => {
@@ -159,12 +161,12 @@ impl<'a> From<&'a crate::stream::DecodedFrame> for FrameView<'a> {
 /// Convert a FilmCraft frame to an [`Image`].
 #[cfg(test)]
 pub(crate) fn frame_to_image<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp) -> Image {
-    frame_to_image_in(f, op, Vec::new())
+    frame_to_image_in(f, op, Vec::new()).expect("CPU pixels")
 }
 
 /// Convert a decoded frame to an [`Image`], reusing `buf`'s allocation when it is large enough
 /// (every pixel is overwritten, so a recycled frame's contents do not matter).
-pub(crate) fn frame_to_image_in<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp, mut buf: Vec<Px>) -> Image {
+pub(crate) fn frame_to_image_in<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp, mut buf: Vec<Px>) -> crate::Result<Image> {
     let f = f.into();
     let (w, h) = (f.width as usize, f.height as usize);
     if buf.len() != w * h {
@@ -172,9 +174,14 @@ pub(crate) fn frame_to_image_in<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp, mu
     }
     let mut img = Image { width: f.width, height: f.height, data: buf };
     if w == 0 || h == 0 {
-        return img;
+        return Ok(img);
     }
     match f.data {
+        // Only a CPU image request needs pixels from a device-resident frame.
+        PixelsRef::Nv12(frame) => {
+            let cpu = frame.cpu_pixels().map_err(crate::MediaError::Decode)?;
+            return frame_to_image_in(&cpu, op, img.data);
+        }
         PixelsRef::Rgba8(d) => convert_rgba8(&mut img.data, d, w, op, |p| p),
         PixelsRef::RgbaF32(d) => {
             // linear premultiplied → encoded premultiplied
@@ -199,7 +206,7 @@ pub(crate) fn frame_to_image_in<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp, mu
             convert_yuv(&mut img.data, YuvSource { size: (w, h), chroma, planes, alpha, amax }, &yuv, op, |p| p);
         }
     }
-    img
+    Ok(img)
 }
 
 /// An 8-bit frame as [`frame_to_image_in`] converts it and an 8 bpc render then quantises it
@@ -216,7 +223,7 @@ pub(crate) fn frame_to_rgba8<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp) -> Op
             PixelsRef::Yuv8 { planes, chroma, alpha } => {
                 convert_yuv(&mut px, YuvSource { size: (w, h), chroma, planes, alpha, amax: 255.0 }, &Yuv::new(f.matrix, f.range, 8), op, quantize_px_u8)
             }
-            PixelsRef::RgbaF32(_) | PixelsRef::Yuv16 { .. } => return None,
+            PixelsRef::Nv12(_) | PixelsRef::RgbaF32(_) | PixelsRef::Yuv16 { .. } => return None,
         }
     }
     Some(Frame8 { width: f.width, height: f.height, rgba: px.into_flattened() })
@@ -277,6 +284,17 @@ pub(crate) fn frame_to_image_scaled<'a>(f: impl Into<FrameView<'a>>, w: u32, h: 
         _ => return None,
     };
     Some(if (half.width, half.height) == (w, h) { half } else { effectcraft_raster::resample(&half, w, h) })
+}
+
+/// [`frame_to_image_scaled`] of an 8-bit frame as its 8-bit levels ([`quantize_px_u8`] of each
+/// pixel, #4782). `None` for deeper frames and those it doesn't scale.
+pub(crate) fn frame_to_rgba8_scaled<'a>(f: impl Into<FrameView<'a>>, w: u32, h: u32) -> Option<Frame8> {
+    let f = f.into();
+    if !matches!(f.data, PixelsRef::Yuv8 { .. }) {
+        return None;
+    }
+    let img = frame_to_image_scaled(f, w, h)?;
+    Some(Frame8 { width: img.width, height: img.height, rgba: img.data.par_iter().flat_map_iter(|p| quantize_px_u8(*p)).collect() })
 }
 
 /// An opaque 4:2:0 frame of even size `w` × `h` converted at half that size (see
@@ -571,6 +589,40 @@ mod tests {
     }
 
     #[test]
+    fn resident_nv12_resolves_once_only_for_cpu_pixels() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Debug, Default)]
+        struct Surface(AtomicUsize);
+        impl filmcraft_frame::Nv12Surface for Surface {
+            fn textures(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn download(&self) -> Result<[Arc<Vec<u8>>; 3], String> {
+                if self.0.fetch_add(1, Ordering::Relaxed) != 0 {
+                    return Err("unavailable".into());
+                }
+                Ok([Arc::new(vec![63; 8]), Arc::new(vec![102; 2]), Arc::new(vec![240; 2])])
+            }
+        }
+        let surface = Arc::new(Surface::default());
+        let frame = filmcraft_frame::VideoFrame {
+            width: 4,
+            height: 2,
+            data: filmcraft_frame::PixelData::Nv12(surface.clone()),
+            color: filmcraft_color::ColorInfo::REC709,
+            par: (1, 1),
+            pts: filmcraft_time::Tick::ZERO,
+        };
+        let op = AlphaOp::new(AlphaMode::Straight, [0.0; 3]);
+        assert!(frame_to_rgba8(&frame, op).is_none());
+        assert_eq!(surface.0.load(Ordering::Relaxed), 0);
+        let expected = frame_to_image(&yuv_frame(63, 102, 240, ColorInfo::REC709), op);
+        assert_eq!(frame_to_image(&frame, op).data, expected.data);
+        assert_eq!(surface.0.load(Ordering::Relaxed), 1);
+        assert!(matches!(frame_to_image_in(&frame, op, Vec::new()), Err(crate::MediaError::Decode(_))));
+    }
+
+    #[test]
     fn limited_range_grey_and_white() {
         let op = AlphaOp::new(AlphaMode::Straight, [0.0; 3]);
         let img = frame_to_image(&yuv_frame(235, 128, 128, ColorInfo::REC709), op);
@@ -677,48 +729,5 @@ mod tests {
         }
         let wide = frame(PixelData::RgbaF32(Arc::new(vec![0.5; w * h * 4])));
         assert!(frame_to_rgba8(&wide, AlphaOp::new(AlphaMode::Straight, [0.0; 3])).is_none());
-    }
-
-    /// `cargo test -p effectcraft-media --lib bench -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn bench_convert_1080p() {
-        let (w, h) = (1920usize, 1080usize);
-        let f = VideoFrame {
-            width: w as u32,
-            height: h as u32,
-            data: PixelData::Yuv8 {
-                planes: [Arc::new((0..w * h).map(|i| (i % 251) as u8).collect()), Arc::new(vec![100; w * h / 4]), Arc::new(vec![150; w * h / 4])],
-                chroma: Chroma::C420,
-                alpha: None,
-            },
-            color: ColorInfo::REC709,
-            par: (1, 1),
-            pts: Tick::ZERO,
-        };
-        let op = AlphaOp::new(AlphaMode::Straight, [0.0; 3]);
-        for _ in 0..3 {
-            let t = std::time::Instant::now();
-            for _ in 0..20 {
-                std::hint::black_box(Image::new(1920, 1080));
-            }
-            eprintln!("alloc {:?}", t.elapsed() / 20);
-            let t = std::time::Instant::now();
-            for _ in 0..20 {
-                std::hint::black_box(frame_to_image(&f, op));
-            }
-            eprintln!("convert {:?}", t.elapsed() / 20);
-            let mut keep = Vec::new();
-            let t = std::time::Instant::now();
-            for _ in 0..20 {
-                keep.push(frame_to_image(&f, op));
-            }
-            eprintln!("convert into fresh memory {:?}", t.elapsed() / 20);
-            let t = std::time::Instant::now();
-            for _ in 0..20 {
-                std::hint::black_box(frame_to_image_scaled(&f, 640, 360));
-            }
-            eprintln!("convert at a third {:?}", t.elapsed() / 20);
-        }
     }
 }

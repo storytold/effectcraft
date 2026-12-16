@@ -35,79 +35,9 @@ use effectcraft_raster::Image;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+pub use effectcraft_project::tracking::{LowConfidence as ConfidenceAction, TrackerOptions as TrackOptions};
 pub use plane::{Channel, Plane};
 pub use solve::{Homography, angle_and_length, unwrap_degrees};
-
-/// What to do when a frame's confidence is below the threshold.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ConfidenceAction {
-    /// Keep the match anyway.
-    Continue,
-    /// Stop the analysis before this frame.
-    Stop,
-    /// Ignore the match and continue the previous motion.
-    Extrapolate,
-    /// Keep the match and re-sample the feature from this frame.
-    #[default]
-    Adapt,
-}
-
-impl ConfidenceAction {
-    pub const ALL: [ConfidenceAction; 4] = [ConfidenceAction::Continue, ConfidenceAction::Stop, ConfidenceAction::Extrapolate, ConfidenceAction::Adapt];
-    pub fn label(self) -> &'static str {
-        match self {
-            ConfidenceAction::Continue => "Continue Tracking",
-            ConfidenceAction::Stop => "Stop Tracking",
-            ConfidenceAction::Extrapolate => "Extrapolate Motion",
-            ConfidenceAction::Adapt => "Adapt Feature",
-        }
-    }
-    pub fn from_name(s: &str) -> Option<ConfidenceAction> {
-        let n = s.to_ascii_lowercase().replace([' ', '_', '-'], "");
-        ConfidenceAction::ALL.into_iter().find(|a| {
-            format!("{a:?}").to_ascii_lowercase() == n
-                || a.label().to_ascii_lowercase().replace(' ', "") == n
-                || a.label().to_ascii_lowercase().replace(' ', "").starts_with(&n)
-        })
-    }
-}
-
-/// Motion Tracker Options that affect matching.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct TrackOptions {
-    pub channel: Channel,
-    /// Pre-process blur radius in pixels (0 = off).
-    pub blur: f64,
-    /// Pre-process edge enhancement.
-    pub enhance: bool,
-    /// Sub-pixel positioning (else whole-pixel matches).
-    pub subpixel: bool,
-    /// Re-sample the feature on every frame.
-    pub adapt_every_frame: bool,
-    /// Confidence threshold in percent for `action`.
-    pub threshold: f64,
-    pub action: ConfidenceAction,
-    /// Also estimate each feature's rotation and scale while matching (follows rotating or
-    /// zooming features without adapting).
-    pub track_shape: bool,
-}
-
-impl Default for TrackOptions {
-    fn default() -> Self {
-        TrackOptions {
-            channel: Channel::Luminance,
-            blur: 0.0,
-            enhance: false,
-            subpixel: true,
-            adapt_every_frame: false,
-            threshold: 80.0,
-            action: ConfidenceAction::Adapt,
-            track_shape: true,
-        }
-    }
-}
 
 /// One track point's regions (layer pixels).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -807,6 +737,21 @@ impl Tracker {
     pub fn is_empty(&self) -> bool {
         self.points.is_empty()
     }
+}
+
+pub(crate) fn json_or_none<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
+    if s.trim().is_empty() {
+        return None;
+    }
+    serde_json::from_str(s).ok()
+}
+
+pub(crate) fn frame_index(frames: usize, start: f64, frame_duration: f64, layer_time: f64) -> Option<usize> {
+    if frames == 0 || frame_duration <= 0.0 {
+        return None;
+    }
+    let i = ((layer_time - start) / frame_duration).round();
+    Some(i.clamp(0.0, (frames - 1) as f64) as usize)
 }
 
 #[cfg(test)]

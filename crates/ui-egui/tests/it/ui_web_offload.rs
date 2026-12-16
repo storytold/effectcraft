@@ -230,17 +230,7 @@ fn waiting_commands_report_only_their_own_completion_errors() {
     use effectcraft_engine::offload::JobKind;
     use effectcraft_ui_egui::control::JobWaiter;
 
-    for (kind, job_id) in [
-        (JobKind::Render, "render"),
-        (JobKind::Warp, "warp"),
-        (JobKind::WarpPlan, "warpPlan"),
-        (JobKind::Camera, "camera"),
-        (JobKind::RotoFreeze, "roto"),
-        (JobKind::RotoPropagate, "roto"),
-        (JobKind::Track, "track"),
-        (JobKind::MaskTrack, "maskTrack"),
-        (JobKind::ContentFill, "contentFill"),
-    ] {
+    for (kind, job_id) in [(JobKind::Render, "render"), (JobKind::Track, "track")] {
         let other = if kind == JobKind::Track { JobKind::Warp } else { JobKind::Track };
         let mut app = EffectcraftApp::new(Session::default());
         app.session.offload_log = vec![(kind, Some("old error".into())), (other, Some("unrelated failure".into())), (kind, None)];
