@@ -444,6 +444,38 @@ fn a_zoom_set_right_after_activating_a_pane_is_that_panes() {
     assert_eq!(h.state().ui.viewer.pane_frames[3].zoom, None, "the bottom-right pane keeps its fit");
 }
 
+/// An agent's `ui.set {viewer: {zoom}}` is a positive magnification or null (fit): zero, a
+/// negative one, a non-number and one beyond f32's range are refused and leave the zoom as it
+/// was (#4989).
+#[test]
+fn a_viewer_zoom_that_is_not_a_positive_number_is_refused() {
+    use effectcraft_ui_egui::control::{self, ControlRequest, Outcome};
+    let (mut h, _) = harness(2);
+    let ctx = h.ctx.clone();
+    let send = |h: &mut Harness<'_, EffectcraftApp>, params: serde_json::Value| {
+        let (req, _rx) = ControlRequest::new("ui.set", params);
+        let now = h.state().now();
+        match control::handle(h.state_mut(), &ctx, &req, now) {
+            Outcome::Done(v) => v,
+            _ => panic!("ui.set: no immediate reply"),
+        }
+    };
+    let ok = send(&mut h, json!({"viewer": {"zoom": 2.0}}));
+    assert_eq!(ok["ok"], true, "{ok}");
+    assert_eq!(h.state().ui.viewer.zoom, Some(2.0));
+    for bad in [json!(0.0), json!(-1.0), json!("2"), json!(true), json!(1e300)] {
+        let v = send(&mut h, json!({"viewer": {"zoom": bad}}));
+        assert_eq!(v["ok"], false, "{bad} is refused: {v}");
+        assert_eq!(h.state().ui.viewer.zoom, Some(2.0), "{bad} leaves the zoom as it was");
+    }
+    let ok = send(&mut h, json!({"viewer": {"zoom": null}}));
+    assert_eq!(ok["ok"], true, "{ok}");
+    assert_eq!(h.state().ui.viewer.zoom, None, "null is fit");
+    let ok = send(&mut h, json!({"viewer": {"zoom": 32.0}}));
+    assert_eq!(ok["ok"], true, "{ok}");
+    assert_eq!(h.state().ui.viewer.zoom, Some(32.0), "After Effects' 3200% is allowed");
+}
+
 /// With View ▸ Show Rulers on, a press in a side pane's ruler strip (where the rulers are once it
 /// is active, to drag guides from) does not activate it.
 #[test]
