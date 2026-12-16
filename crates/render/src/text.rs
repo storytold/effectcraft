@@ -892,7 +892,7 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
             while j < n && lay.glyphs[j].line_index == line {
                 j += 1;
             }
-            let last = j - 1;
+            let last = (i..j).rev().find(|&gi| !lay.glyphs[gi].is_space).unwrap_or(j - 1);
             if pm.closed && *force {
                 closing_tracking[last] = lay.styles.get(lay.glyphs[last].run).map_or(0.0, |st| f64::from(effectcraft_text::text_style(st).tracking_step()));
             }
