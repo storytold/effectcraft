@@ -376,6 +376,40 @@ fn delete_and_cut_act_on_the_layers_selected_after_a_property_row() {
 }
 
 #[test]
+fn delete_and_cut_act_on_the_layer_when_a_selection_command_keeps_the_same_layers() {
+    let changes = [
+        ("next", "layer.selectNext", json!({})),
+        ("previous", "layer.selectPrevious", json!({})),
+        ("next with add", "layer.selectNext", json!({"add": true})),
+        ("Select All", "edit.selectAll", json!({})),
+        ("add of its own layer", "layer.select", json!({"add": true})),
+    ];
+    for (what, command, params) in changes {
+        for row in ["the Masks row", "Opacity"] {
+            for act in ["edit.clear", "edit.cut"] {
+                let what = format!("{row}, {what}, {act}");
+                let (mut s, a, b) = two_solids();
+                s.execute("edit.clear", json!({"layers": [b]})).unwrap();
+                let uid = match row {
+                    "the Masks row" => group_uid(&s, a, "masks"),
+                    _ => layer(&s, a).props.prop("transform/opacity").unwrap().uid,
+                };
+                select(&mut s, a, uid);
+                let mut params = params.clone();
+                if what.contains("own layer") {
+                    params["layers"] = json!([a]);
+                }
+                s.execute(command, params).unwrap();
+                assert_eq!(s.state.selected_layers, [LayerId(a)], "{what}: the layer is selected");
+                assert!(s.state.selected_props.is_empty(), "{what}: no row stays selected");
+                s.execute(act, json!({})).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(layer_ids(&s).is_empty(), "{what}: the layer goes");
+            }
+        }
+    }
+}
+
+#[test]
 fn delete_and_cut_of_a_layer_named_with_layer_ignore_selected_rows() {
     for row in ["masks", "transform", "transform/opacity", "layerStyles/dropShadow", "a mask"] {
         for act in ["edit.clear", "edit.cut"] {

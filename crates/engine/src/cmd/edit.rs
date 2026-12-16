@@ -71,7 +71,7 @@ fn select_all(s: &mut Session, _: &Value) -> Result<Value> {
     // Locked layers (and shy layers while they are hidden) can't be selected.
     if let Some(c) = s.active_comp() {
         let all = c.layers.iter().filter(|l| super::selectable(c, l)).map(|l| l.id).collect();
-        super::layer::set_layers(&mut s.state, all);
+        super::layer::select_layers(&mut s.state, all);
     }
     Ok(json!(s.state.selected_layers.len()))
 }

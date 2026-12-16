@@ -29,7 +29,7 @@ pub(crate) use parent::parent_fixes;
 use parent::set_parent;
 use replace::{has_replace_source, replace_source};
 use select::{select, select_next, select_prev, select_step};
-pub(crate) use select::{select_only, set_layers};
+pub(crate) use select::{select_layers, select_only, set_layers};
 use switches::{blend, rename, set_comment, set_switch, track_matte};
 use timing::{arrange, move_frames, precompose, slip, timing, unprecompose};
 use transform::{has_layer_settings, layer_settings, transform_op};
