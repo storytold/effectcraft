@@ -1182,8 +1182,16 @@ fn refuse_missing_effects(s: &effectcraft_engine::Session, args: &Args) -> Resul
     }
     let list = missing.join(", ");
     if !args.flag("--allow-missing-effects") {
+        // With the variable set, the helpers were already started: the reason an effect is still
+        // missing is in the "effect helpers:" lines above (a helper that failed to start, or a
+        // blocked effect).
+        let hint = if std::env::var_os("EFFECTCRAFT_HELPERS").is_some_and(|v| v == "1") {
+            "EFFECTCRAFT_HELPERS=1 is set, so the helpers were started: if they come from an external effect helper, it did not start or its effect is blocked (see the \"effect helpers:\" lines on stderr)"
+        } else {
+            "If they come from an external effect helper, set EFFECTCRAFT_HELPERS=1 to start the helpers"
+        };
         return Err(Failure::Error(format!(
-            "render: the project uses effects that are not installed, so they would be left out: {list}. If they come from an external effect helper, set EFFECTCRAFT_HELPERS=1 to start the helpers. Effects that an After Effects import could not convert are listed here too. Pass --allow-missing-effects to render without them"
+            "render: the queued render would run effects that are not installed, so it would leave them out: {list}. {hint}. Effects that an After Effects import could not convert are listed here too. Pass --allow-missing-effects to render without them"
         )));
     }
     note!("warning: rendering without effects that are not installed: {list}");

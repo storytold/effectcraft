@@ -1575,3 +1575,91 @@ fn the_queue_follows_each_items_effects_setting_and_skips_nested_layers_that_nev
     }
     assert!(s.queued_missing_effects().is_empty());
 }
+
+/// The render samples only the item's own time span, so an effect on a layer that is active
+/// only outside it never runs and nothing is left out (#4204). A span that reaches the layer
+/// still names it. The nested composition's wrapper is the layer here, active in the second half.
+#[test]
+fn the_queue_names_only_the_effects_on_layers_its_time_span_reaches() {
+    let (mut s, _, outer, _, _, wrapper) = queued_comp_with_missing_effect();
+    {
+        let l = std::sync::Arc::make_mut(&mut s.project).comp_mut(outer).unwrap().layer_mut(LayerId(wrapper)).unwrap();
+        (l.in_point, l.out_point) = (Tick::from_seconds_f64(5.0), Tick::from_seconds_f64(10.0));
+    }
+    let span = |s: &mut Session, start: f64, end: f64| {
+        s.execute("renderQueue.setRenderSettings", json!({"index": 1, "timeSpan": "custom", "start": start, "end": end})).unwrap();
+        s.queued_missing_effects()
+    };
+    assert!(span(&mut s, 0.0, 4.0).is_empty(), "the first half never reaches the layer");
+    assert_eq!(span(&mut s, 0.0, 6.0), ["vendor.helper.gone"]);
+    assert_eq!(span(&mut s, 7.0, 9.0), ["vendor.helper.gone"]);
+    // The work area follows the same rule.
+    s.execute("renderQueue.setRenderSettings", json!({"index": 1, "timeSpan": "workArea"})).unwrap();
+    s.execute("comp.workArea", json!({"comp": outer.0, "start": 0.0, "end": 3.0})).unwrap();
+    assert!(s.queued_missing_effects().is_empty());
+    s.execute("comp.workArea", json!({"comp": outer.0, "start": 4.0, "end": 8.0})).unwrap();
+    assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"]);
+}
+
+/// The render draws only the layers its filter lets through: Video off, Solo (also the item's
+/// Solo Switches), Guide Layers. An effect on a layer that is not drawn never runs, unless a
+/// drawn layer reads that layer as its track matte (#4204).
+#[test]
+fn the_queue_skips_layers_the_render_does_not_draw() {
+    use effectcraft_project::{MatteKind, TrackMatte};
+    let (mut s, _, outer, _, _, wrapper) = queued_comp_with_missing_effect();
+    let edit =
+        |s: &mut Session, f: &dyn Fn(&mut Layer)| f(std::sync::Arc::make_mut(&mut s.project).comp_mut(outer).unwrap().layer_mut(LayerId(wrapper)).unwrap());
+    let setting = |s: &mut Session, params: serde_json::Value| {
+        let mut p = json!({"index": 1});
+        p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+        s.execute("renderQueue.setRenderSettings", p).unwrap();
+    };
+    // Video switch off.
+    edit(&mut s, &|l| l.switches.video = false);
+    assert!(s.queued_missing_effects().is_empty());
+    // A drawn layer takes it as its track matte: the matte is read, so its effects run.
+    let user = s.execute("layer.newSolid", json!({"width": 64, "height": 64})).unwrap()["layer"].as_u64().unwrap();
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(outer).unwrap().layer_mut(LayerId(user)).unwrap().track_matte =
+        Some(TrackMatte { layer: LayerId(wrapper), kind: MatteKind::Alpha });
+    assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"]);
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(outer).unwrap().layer_mut(LayerId(user)).unwrap().track_matte = None;
+    assert!(s.queued_missing_effects().is_empty());
+    edit(&mut s, &|l| l.switches.video = true);
+    assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"]);
+    // Another layer is soloed: the wrapper is not drawn, unless the item turns Solo Switches off.
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(outer).unwrap().layer_mut(LayerId(user)).unwrap().switches.solo = true;
+    assert!(s.queued_missing_effects().is_empty());
+    setting(&mut s, json!({"solo": "allOff"}));
+    assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"]);
+    setting(&mut s, json!({"solo": "current"}));
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(outer).unwrap().layer_mut(LayerId(user)).unwrap().switches.solo = false;
+    assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"]);
+    // A guide layer is left out of a final render unless Guide Layers is Current.
+    edit(&mut s, &|l| l.switches.guide = true);
+    assert!(s.queued_missing_effects().is_empty());
+    setting(&mut s, json!({"guideLayers": "current"}));
+    assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"]);
+}
+
+/// A nested composition that the item's Proxy Use draws as its proxy footage is not drawn
+/// itself, so its effects never run (#4204).
+#[test]
+fn the_queue_skips_a_nested_composition_drawn_through_its_proxy() {
+    use effectcraft_project::render_queue::ProxyUse;
+    let (mut s, inner, _, _, _, _) = queued_comp_with_missing_effect();
+    let footage = effectcraft_project::Footage { has_video: true, ..Default::default() };
+    std::sync::Arc::make_mut(&mut s.project).items.get_mut(&inner).unwrap().proxy = Some(Box::new(effectcraft_project::Proxy { footage, enabled: true }));
+    let proxy_use = |s: &mut Session, value: ProxyUse| {
+        std::sync::Arc::make_mut(&mut s.project).render_queue[0].settings.proxy_use = value;
+        s.queued_missing_effects()
+    };
+    assert_eq!(proxy_use(&mut s, ProxyUse::UseNone), ["vendor.helper.gone"]);
+    assert!(proxy_use(&mut s, ProxyUse::CurrentSettings).is_empty());
+    assert!(proxy_use(&mut s, ProxyUse::UseAll).is_empty());
+    assert!(proxy_use(&mut s, ProxyUse::UseCompOnly).is_empty());
+    // The proxy's own switch off: "current" draws the composition itself, "all" still uses it.
+    std::sync::Arc::make_mut(&mut s.project).items.get_mut(&inner).unwrap().proxy.as_mut().unwrap().enabled = false;
+    assert_eq!(proxy_use(&mut s, ProxyUse::CurrentSettings), ["vendor.helper.gone"]);
+    assert!(proxy_use(&mut s, ProxyUse::UseAll).is_empty());
+}

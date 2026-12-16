@@ -1182,6 +1182,7 @@ fn render_refuses_effects_that_are_not_installed_unless_allowed() {
             .args(["render", "--project", p, "--format", "gif", "--resolution", "quarter", "--out", out.to_str().unwrap()])
             .args(extra)
             .arg("--json")
+            .env_remove("EFFECTCRAFT_HELPERS")
             .output()
             .unwrap()
     };
@@ -1202,6 +1203,36 @@ fn render_refuses_effects_that_are_not_installed_unless_allowed() {
     let error = reply["error"].as_str().unwrap();
     assert!(error.contains("vendor.helper.gone") && error.contains("--allow-missing-effects"), "{error}");
     assert!(!out.exists(), "a refused render writes nothing");
+    // The hint depends on whether the helpers were already asked for.
+    assert!(error.contains("set EFFECTCRAFT_HELPERS=1 to start"), "{error}");
+    let opted_in = bin()
+        .args([
+            "render",
+            "--project",
+            p,
+            "--format",
+            "gif",
+            "--resolution",
+            "quarter",
+            "--out",
+            out.to_str().unwrap(),
+            "--start",
+            "0",
+            "--end",
+            "0.6",
+            "--json",
+        ])
+        .env("EFFECTCRAFT_CONFIG_DIR", root.join("config"))
+        .env("EFFECTCRAFT_HELPERS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(opted_in.status.code(), Some(1));
+    let reply: Value = serde_json::from_slice(&opted_in.stdout).unwrap();
+    let error = reply["error"].as_str().unwrap();
+    assert!(
+        error.contains("vendor.helper.gone") && error.contains("EFFECTCRAFT_HELPERS=1 is set") && !error.contains("set EFFECTCRAFT_HELPERS=1 to start"),
+        "{error}"
+    );
     let allowed = render(&["--start", "0", "--end", "0.6", "--allow-missing-effects"]);
     assert!(allowed.status.success(), "{}", String::from_utf8_lossy(&allowed.stderr));
     assert!(String::from_utf8_lossy(&allowed.stderr).contains("vendor.helper.gone"), "the warning names the effect");
