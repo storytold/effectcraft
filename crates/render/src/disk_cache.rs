@@ -708,16 +708,17 @@ fn owner_record(folder: &Path) -> PathBuf {
     PathBuf::from(record)
 }
 
-fn write_owner_record(dir: &Path, name: PurgeName) -> std::io::Result<()> {
+fn write_owner_record(dir: &Path, name: PurgeName) -> std::io::Result<std::fs::File> {
     use std::io::Write;
     let path = dir.join(name.owner_name());
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
-    let written = file.write_all(name.folder_name().as_bytes());
-    if written.is_err() {
+    let written = file.try_lock().map_err(std::io::Error::from).and_then(|()| file.write_all(name.folder_name().as_bytes()));
+    if let Err(e) = written {
         drop(file);
         let _ = std::fs::remove_file(&path);
+        return Err(e);
     }
-    written
+    Ok(file)
 }
 
 fn owns(path: &Path, name: PurgeName) -> std::io::Result<bool> {
@@ -725,9 +726,18 @@ fn owns(path: &Path, name: PurgeName) -> std::io::Result<bool> {
         return Ok(false);
     }
     let expected = name.folder_name();
+    let record = std::fs::File::open(path)?;
+    if record.metadata()?.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    match record.try_lock_shared() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e),
+    }
     let mut held = Vec::with_capacity(expected.len() + 1);
     use std::io::Read;
-    std::fs::File::open(path)?.take(expected.len() as u64 + 1).read_to_end(&mut held)?;
+    record.take(expected.len() as u64 + 1).read_to_end(&mut held)?;
     Ok(held == expected.as_bytes())
 }
 
@@ -1262,20 +1272,15 @@ impl DiskCache {
             if std::fs::symlink_metadata(&aside).is_ok() {
                 continue;
             }
-            match self.write_owner_record(name) {
-                Ok(()) => {}
+            let record = match self.write_owner_record(name) {
+                Ok(record) => record,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(_) => break,
-            }
-            match self.rename(&live, &aside) {
-                Ok(()) => {
-                    if std::fs::symlink_metadata(owner_record(&aside)).is_err()
-                        && let Err(e) = self.write_owner_record(name)
-                    {
-                        log::warn!("disk cache at {}: {} has no ownership record: {e}", self.folder().display(), aside.display());
-                    }
-                    return SetAside::Moved(aside);
-                }
+            };
+            let moved = self.rename(&live, &aside);
+            drop(record);
+            match moved {
+                Ok(()) => return SetAside::Moved(aside),
                 Err(e) => {
                     let _ = std::fs::remove_file(owner_record(&aside));
                     if e.kind() == std::io::ErrorKind::NotFound {
@@ -1288,7 +1293,7 @@ impl DiskCache {
         SetAside::Refused
     }
 
-    fn write_owner_record(&self, name: PurgeName) -> std::io::Result<()> {
+    fn write_owner_record(&self, name: PurgeName) -> std::io::Result<std::fs::File> {
         #[cfg(test)]
         if self.refuse_records.load(Ordering::Relaxed) {
             return Err(std::io::Error::other("records refused (test)"));
@@ -4390,6 +4395,25 @@ mod tests {
         dc.refuse_records.store(false, Ordering::Relaxed);
         put_frames(&dc, 4..5);
         assert_eq!(dc.get_frame(4, None).map(|f| f.0.rgba), Some(vec![4; 4]), "the cache keeps working");
+    }
+
+    #[test]
+    fn a_recovery_sweep_cannot_remove_an_ownership_record_before_rename() {
+        let dc = DiskCache::open(tmpdir("purge-publishing"), 1 << 30).unwrap();
+        let name = PurgeName { pid: 1, n: 1, kind: Kind::Frame };
+        let record = write_owner_record(&dc.dir, name).unwrap();
+        dc.delete_unfinished_purges();
+        dc.flush();
+        assert!(dc.dir.join(name.owner_name()).exists());
+        let live = dc.dir.join(Kind::Frame.dir());
+        std::fs::create_dir_all(&live).unwrap();
+        let aside = dc.dir.join(name.folder_name());
+        std::fs::rename(live, &aside).unwrap();
+        drop(record);
+        assert_eq!(unfinished_purges(&dc.dir).unwrap().folders, std::slice::from_ref(&aside));
+        assert_eq!(dc.clear().delete(|_, _| true), Some(0));
+        assert!(!aside.exists());
+        assert!(records_in(&dc).is_empty());
     }
 
     #[test]
