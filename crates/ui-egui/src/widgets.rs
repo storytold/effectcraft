@@ -106,7 +106,8 @@ pub fn hot_number_step_at(
         if r.lost_focus() || tab.is_some() {
             // Typed arithmetic reads too (`960/2`), a leading `*`, `/` or `+` applied to the value
             // shown (#3195).
-            if !ui.input(|i| i.key_pressed(egui::Key::Escape))
+            if ui.is_enabled()
+                && !ui.input(|i| i.key_pressed(egui::Key::Escape))
                 && let Some(typed) = crate::num_math::read(buf.trim().trim_end_matches(suffix), true)
             {
                 let v = match typed {
@@ -1650,6 +1651,37 @@ mod tests {
         frame(&ctx, &mut text, &mut id);
         let r = range(&ctx, id).unwrap();
         assert_eq!((r.primary.index.min(r.secondary.index), r.primary.index.max(r.secondary.index)), (ix(0), ix(6)));
+    }
+
+    #[test]
+    fn a_hot_number_disabled_while_typing_drops_the_typed_text() {
+        for enabled_at_commit in [true, false] {
+            let ctx = egui::Context::default();
+            crate::framework::install_headless(&ctx);
+            let t = Tokens::for_kind(Default::default());
+            let id = egui::Id::unique("angle");
+            let editing = id.with("editing");
+            ctx.data_mut(|d| d.insert_temp(editing, "77".to_string()));
+            let frame = |enabled: bool, events: Vec<egui::Event>| {
+                let mut typed = None;
+                let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    let spec = HotSpec { speed: 1.0, range: (-360.0, 360.0), decimals: 1, suffix: "°" };
+                    ui.add_enabled_ui(enabled, |ui| typed = typed.or(hot_number_at(ui, pos2(20.0, 20.0), id, 45.0, &spec, &t).1));
+                });
+                out.textures_delta.clear();
+                typed
+            };
+            for _ in 0..3 {
+                assert_eq!(frame(true, vec![]), None);
+            }
+            assert!(ctx.memory(|m| m.has_focus(id.with("text"))), "the field is being typed in");
+            let mut typed = None;
+            for events in [vec![key(egui::Key::Enter, egui::Modifiers::NONE)], vec![], vec![]] {
+                typed = typed.or(frame(enabled_at_commit, events));
+            }
+            assert_eq!(typed, enabled_at_commit.then_some(77.0), "enabled: {enabled_at_commit}");
+            assert_eq!(ctx.data(|d| d.get_temp::<String>(editing)), None, "enabled: {enabled_at_commit}: the edit ends");
+        }
     }
 
     /// #581: a field's text edit fills it, so its text and hint sit on the field's middle line
