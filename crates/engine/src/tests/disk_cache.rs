@@ -533,7 +533,7 @@ fn project_switch_does_not_join_a_running_cache_cleanup_or_disable_cancel() {
         .spawn_cache_task("diskPurge", "Cache cleanup", false, move |ctl| {
             ready.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
             assert!(ctl.cancelled());
-            Ok(json!({}))
+            Err(crate::render_queue::CANCELLED.to_string())
         })
         .unwrap();
     let id = r["job"].as_str().unwrap();

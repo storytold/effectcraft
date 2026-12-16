@@ -200,7 +200,7 @@ impl Session {
         }
         let r = lock(&t.result).take();
         let panicked = lock(&t.ctl.state).panicked;
-        let cancelled = t.ctl.cancelled();
+        let cancelled = t.scope == TaskScope::Project && t.ctl.cancelled();
         let (status, message, result) = match r {
             Some(Ok(apply)) if !cancelled => match apply(self) {
                 // A task may say how it went (`toast`: "Imported 3 items").
@@ -341,6 +341,9 @@ impl Session {
                 let Some(n) = id.strip_prefix("task:").and_then(|n| n.parse::<u64>().ok()) else { return false };
                 match self.tasks.iter().find(|t| t.id == n) {
                     Some(t) => {
+                        if t.scope == TaskScope::Cache && lock(&t.ctl.state).finished {
+                            return false;
+                        }
                         t.ctl.cancel.store(true, Ordering::Relaxed);
                         true
                     }
@@ -371,5 +374,33 @@ impl Session {
                 let _ = th.join();
             }
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn a_late_cancel_preserves_the_completed_disk_purge_failure() {
+    for already_finished in [false, true] {
+        let mut s = Session::default();
+        let (release, ready) = std::sync::mpsc::channel();
+        let r = s
+            .spawn_cache_task("diskPurge", "Cache cleanup", false, move |_| {
+                ready.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                Ok(json!({"left": 1, "errors": ["undeleted"], "toast": "undeleted"}))
+            })
+            .unwrap();
+        let id = r["job"].as_str().unwrap();
+        if already_finished {
+            release.send(()).unwrap();
+            s.tasks[0].thread.take().unwrap().join().unwrap();
+            assert!(!s.cancel_job(id));
+        } else {
+            assert!(s.cancel_job(id));
+            release.send(()).unwrap();
+        }
+        s.wait_jobs();
+        let job = s.job_log.last().unwrap();
+        assert_eq!(job.status, "failed");
+        assert_eq!(job.result["left"], 1);
     }
 }
