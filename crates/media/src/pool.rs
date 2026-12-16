@@ -1895,7 +1895,7 @@ impl Inner {
                     return Ok(Pixels::Q8(Arc::new(f)));
                 }
                 let buf = lock(&self.cache).lru.take_spare(vf.width() as usize * vf.height() as usize);
-                Ok(f32(turned(frame_to_image_in(&vf, op, buf), turn)))
+                Ok(f32(turned(frame_to_image_in(&vf, op, buf)?, turn)))
             }
         }
     }

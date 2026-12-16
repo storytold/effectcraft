@@ -58,6 +58,8 @@ fn still(p: &mut fp::Project, path: &str) -> fp::ItemId {
             has_alpha: false,
             bitrate: None,
             hdr: None,
+            dolby_vision: None,
+            dolby_vision_switches: false,
         }),
         audio_streams: Vec::new(),
         container: String::new(),
@@ -74,9 +76,9 @@ fn still(p: &mut fp::Project, path: &str) -> fp::ItemId {
         markers: vec![],
         offline: false,
         proxy: None,
-        proxy_made_from: None,
         identity: None,
         last_read: None,
+        proxy_made_from: None,
     };
     let name = path.rsplit('/').next().unwrap().to_string();
     p.add_item(&name, fp::Label::Iris, fp::ItemKind::Media(Box::new(clip)), None)
