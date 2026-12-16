@@ -877,6 +877,7 @@ fn text_geom_placed(ctx: &EvalCtx, layer: &Layer) -> Option<(TextGeom, Placed)> 
     let align = align_index(doc.justify);
     let first_baseline = lay.line_boxes.first().map(|b| b[1]).unwrap_or(0.0);
     let mut arc = vec![0.0f64; n];
+    let mut closing_tracking = vec![0.0f64; n];
     if let Some((pm, _, force, fm, lm)) = &on_path {
         let mut i = 0;
         while i < n {
@@ -885,9 +886,16 @@ fn text_geom_placed(ctx: &EvalCtx, layer: &Layer) -> Option<(TextGeom, Placed)> 
             while j < n && lay.glyphs[j].line_index == line {
                 j += 1;
             }
-            let xs: Vec<f64> = (i..j).map(|gi| origin(gi)[0] + advance(gi) / 2.0).collect();
+            let last = (i..j).rev().find(|&gi| !lay.glyphs[gi].is_space).unwrap_or(j - 1);
+            if pm.closed && *force {
+                closing_tracking[last] = lay.styles.get(lay.glyphs[last].run).map_or(0.0, |st| f64::from(effectcraft_text::text_style(st).tracking_step()));
+            }
+            let slot = |gi: usize| advance(gi) + closing_tracking[gi];
+            let xs: Vec<f64> = (i..j).map(|gi| origin(gi)[0] + slot(gi) / 2.0).collect();
+            let ends = [origin(i)[0] - xfs[i].track_before, origin(last)[0] + slot(last) + xfs[last].track_after];
             let lb = lay.line_boxes.get(line).copied().unwrap_or([0.0; 4]);
-            let pos = path_text::arc_positions(&xs, [lb[0], lb[0] + lb[2]], align, pm.length(), *fm, *lm, *force);
+            let fit = path_text::PathFit { length: pm.length(), closed: pm.closed, first_margin: *fm, last_margin: *lm, force: *force };
+            let pos = path_text::arc_positions(&xs, [lb[0], lb[0] + lb[2]], ends, align, &fit);
             arc[i..j].copy_from_slice(&pos);
             i = j;
         }
@@ -927,6 +935,7 @@ fn text_geom_placed(ctx: &EvalCtx, layer: &Layer) -> Option<(TextGeom, Placed)> 
                 _ => (g.path.clone(), g.advance),
             },
         };
+        let adv = adv + closing_tracking[gi];
         let pivot = match extents.get(&group_key(g)) {
             Some(e) if grouping != 0 => [(e[0] + e[2]) / 2.0 + galign[0] / 100.0 * (e[2] - e[0]), (e[1] + e[3]) / 2.0 + galign[1] / 100.0 * size],
             _ => [o[0] + adv / 2.0 + galign[0] / 100.0 * adv, o[1] + galign[1] / 100.0 * size],
@@ -988,7 +997,8 @@ fn keep_first_frame(slot: Option<&mut Option<Mat3>>, m: &Mat4, rest: [f64; 2]) {
 /// Where empty text's caret goes: on a path, where its first character would be drawn.
 fn empty_text_frame(lay: &TextLayout, on_path: Option<&(PathMeasure, bool, bool, f64, f64)>, align: u8) -> Mat3 {
     let (Some((pm, perp, force, fm, lm)), 0, Some(lb)) = (on_path, lay.chars, lay.line_boxes.first()) else { return Mat3::IDENTITY };
-    let s = path_text::arc_positions(&[lb[0]], [lb[0], lb[0] + lb[2]], align, pm.length(), *fm, *lm, *force)[0];
+    let fit = path_text::PathFit { length: pm.length(), closed: pm.closed, first_margin: *fm, last_margin: *lm, force: *force };
+    let s = path_text::arc_positions(&[lb[0]], [lb[0], lb[0] + lb[2]], [lb[0]; 2], align, &fit)[0];
     let (p, ang) = path_text::place(pm, s, 0.0, *perp);
     Mat3::translate(vec2(p.x, p.y)) * Mat3::rotate_deg(ang) * Mat3::translate(vec2(-lb[0], -lb[1]))
 }
