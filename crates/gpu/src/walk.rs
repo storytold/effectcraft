@@ -317,8 +317,8 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
     if r.track_matte(ctx, layer).is_some() || layer.preserve_transparency {
         let clear = e.zeros(w, h);
         let iso = average_samples(e, &clear, pl.samples, |e, i, mut img| {
-            for (p, m) in &passes {
-                img = p.warp(e, img, i, *m);
+            for (p, b) in &passes {
+                img = warp_pass(e, img, p, *b, &body, i);
             }
             body.warp(e, img, i, BlendMode::Normal)
         });
@@ -331,8 +331,8 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
             let k = c.warp(e, clear, i, BlendMode::Normal);
             img = ops::knockout(e, &img, &k);
         }
-        for (p, m) in &passes {
-            img = p.warp(e, img, i, *m);
+        for (p, b) in &passes {
+            img = warp_pass(e, img, p, *b, &body, i);
         }
         body.warp(e, img, i, layer.blend_mode)
     });
@@ -629,6 +629,19 @@ impl Placed {
         let Some(src) = &self.src else { return target };
         let opts = ops::WarpOptions { sampling: self.at.sampling, mode, opacity: 1.0, seed: self.at.seed };
         ops::warp_q(e, &target, src, &self.at.matrices[sample], opts, None, None)
+    }
+}
+
+fn warp_pass(e: &mut Enc, target: GpuImage, pass: &Placed, blend: styles::PassBlend, body: &Placed, sample: usize) -> GpuImage {
+    match blend.coverage {
+        styles::PassCoverage::Own => pass.warp(e, target, sample, blend.mode),
+        styles::PassCoverage::BodyGap => {
+            let clear = e.zeros(target.width, target.height);
+            let gap = pass.warp(e, clear.clone(), sample, BlendMode::Normal);
+            let cover = body.warp(e, clear, sample, BlendMode::Normal);
+            let gap = ops::fill_body_gap(e, &gap, &cover);
+            ops::blend_full(e, &target, &gap, blend.mode, 1.0, pass.at.seed, None)
+        }
     }
 }
 

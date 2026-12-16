@@ -558,7 +558,7 @@ fn cached_styled_layers_keep_the_stroke_pass_and_its_mode() {
         r.styled_layer(&ctx, &p.comp(cid).unwrap().layers[0]).unwrap()
     };
     let (fresh, cached) = (styled(), styled());
-    let modes = |st: &crate::StyledLayer| st.passes.iter().map(|(_, m)| *m).collect::<Vec<_>>();
+    let modes = |st: &crate::StyledLayer| st.passes.iter().map(|(_, b)| b.mode).collect::<Vec<_>>();
     assert_eq!(modes(&fresh), [effectcraft_color::BlendMode::Multiply, effectcraft_color::BlendMode::Screen, effectcraft_color::BlendMode::Multiply]);
     assert_eq!(modes(&cached), modes(&fresh));
     assert!(cached.passes.iter().zip(&fresh.passes).all(|(a, b)| std::sync::Arc::ptr_eq(&a.0, &b.0)), "served from the cache");
@@ -594,6 +594,38 @@ fn a_normal_stroke_on_a_rotated_scaled_normal_layer_has_no_seam() {
     let w = img.width as usize;
     let seam: Vec<_> = img.data.iter().enumerate().filter(|(_, px)| px[1].min(px[2]) > 0.02).map(|(i, _)| (i % w, i / w)).collect();
     assert!(seam.is_empty(), "the background shows between layer and stroke at {:?}", &seam[..seam.len().min(5)]);
+}
+
+#[test]
+fn a_blended_stroke_and_its_layer_cover_together_between_pixels() {
+    for (position, fill) in [(0, 1.0), (2, 1.0), (0, 0.6)] {
+        let (p, cid) = scene([0.0; 3], Some([1.0; 3]), |p, c, l| {
+            l.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.5, 50.0, 0.0]);
+            add(p, c, l, "stroke");
+            set(l, "stroke/size", Value::Scalar(6.0));
+            set(l, "stroke/position", Value::Enum(position));
+            set(l, "stroke/blendMode", Value::Enum(MULTIPLY));
+            set(l, "stroke/color", Value::Color([0.0, 0.0, 0.0, 1.0]));
+            set(l, "blendingOptions/advancedBlending/fillOpacity", Value::Scalar(fill as f64 * 100.0));
+        });
+        let img = render(&p, cid);
+        let content = |x: i64| {
+            if x == 80 || x == 120 {
+                0.5
+            } else if (81..120).contains(&x) {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        let outer = if position == 0 { 6 } else { 3 };
+        let seam: Vec<_> = (30..70)
+            .flat_map(|y| (81 - outer..120 + outer).map(move |x| (x, y)))
+            .filter(|&(x, y)| !near(img.get(x, y)[0], content(x) * (1.0 - fill), 0.02))
+            .map(|(x, y)| (x, y, img.get(x, y)[0]))
+            .collect();
+        assert!(seam.is_empty(), "position {position}, fill {fill}: the backdrop shows through at {:?}", &seam[..seam.len().min(5)]);
+    }
 }
 
 #[test]

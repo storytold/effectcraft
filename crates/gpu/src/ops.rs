@@ -131,6 +131,12 @@ pub fn knockout(e: &mut Enc, canvas: &GpuImage, shape: &GpuImage) -> GpuImage {
     out
 }
 
+pub fn fill_body_gap(e: &mut Enc, pass: &GpuImage, body: &GpuImage) -> GpuImage {
+    let out = e.scratch(pass.width, pass.height);
+    e.pixels("fill_body_gap", &Params::default(), pass, Some(body), &out, None);
+    out
+}
+
 /// Styled-layer finish: move `canvas` toward `tmp` by `opacity` on the enabled channels.
 pub fn channel_mix(e: &mut Enc, canvas: &GpuImage, tmp: &GpuImage, channels: [bool; 3], opacity: f32) -> GpuImage {
     let mut p = Params::default();

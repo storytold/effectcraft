@@ -146,6 +146,22 @@ fn knockout(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(out, p, textureLoad(src, p, 0) * keep);
 }
 
+@compute @workgroup_size(16, 16)
+fn fill_body_gap(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dims = out_dims();
+    let p = vec2<i32>(gid.xy);
+    if (p.x >= dims.x || p.y >= dims.y) {
+        return;
+    }
+    let s = textureLoad(src, p, 0);
+    let open = 1.0 - clamp(textureLoad(aux, p, 0).w, 0.0, 1.0);
+    var k = 0.0;
+    if (open > 1e-6) {
+        k = 1.0 / max(open, s.w);
+    }
+    textureStore(out, p, s * k);
+}
+
 // Styled layer finish: canvas `src` moves toward `aux` by the opacity, per enabled channel.
 // u[0].xyz = R/G/B switches; f[0].x = opacity.
 @compute @workgroup_size(16, 16)

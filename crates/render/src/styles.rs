@@ -42,8 +42,43 @@ const MAX_PAD: f64 = 2048.0;
 /// A styled layer: exterior passes (bottom first, each with its blend mode) and the body.
 #[derive(Clone, Debug)]
 pub struct Styled {
-    pub passes: Vec<(Buf, BlendMode)>,
+    pub passes: Vec<(Buf, PassBlend)>,
     pub body: Buf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassCoverage {
+    Own,
+    BodyGap,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassBlend {
+    pub mode: BlendMode,
+    pub coverage: PassCoverage,
+}
+
+impl PassBlend {
+    fn own(mode: BlendMode) -> Self {
+        Self { mode, coverage: PassCoverage::Own }
+    }
+}
+
+pub fn fill_body_gap(mut pass: Image, body: &Image) -> Image {
+    pass.data.par_iter_mut().zip(body.data.par_iter()).for_each(|(p, b)| {
+        let open = 1.0 - b[3].clamp(0.0, 1.0);
+        let k = if open > 1e-6 { 1.0 / open.max(p[3]) } else { 0.0 };
+        p.iter_mut().for_each(|c| *c *= k);
+    });
+    pass
+}
+
+fn visible_under(mut pass: Image, body: &Image) -> Image {
+    pass.data.par_iter_mut().zip(body.data.par_iter()).for_each(|(p, b)| {
+        let open = 1.0 - b[3].clamp(0.0, 1.0);
+        p.iter_mut().for_each(|c| *c *= open);
+    });
+    pass
 }
 
 impl Styled {
@@ -53,8 +88,11 @@ impl Styled {
             return self.body.clone();
         }
         let mut img = Image::new(self.body.img.width, self.body.img.height);
-        for (p, m) in &self.passes {
-            img.blend_from(&p.img, *m, 1.0, 0);
+        for (p, blend) in &self.passes {
+            match blend.coverage {
+                PassCoverage::Own => img.blend_from(&p.img, blend.mode, 1.0, 0),
+                PassCoverage::BodyGap => img.blend_from(&fill_body_gap(p.img.clone(), &self.body.img), blend.mode, 1.0, 0),
+            }
         }
         img.blend_from(&self.body.img, BlendMode::Normal, 1.0, 0);
         Buf { img, offset: self.body.offset, scale: self.body.scale }
@@ -108,15 +146,15 @@ pub fn active(ctx: &EvalCtx, layer: &Layer) -> bool {
     g.groups().any(|s| s.enabled && s.match_id != st::BLENDING) || blending(ctx, layer) != Blending::default()
 }
 
-/// Blend modes of the exterior passes [`render`] produces.
-pub fn pass_modes(ctx: &EvalCtx, layer: &Layer) -> Vec<BlendMode> {
+/// How the exterior passes [`render`] produces blend.
+pub fn pass_blends(ctx: &EvalCtx, layer: &Layer) -> Vec<PassBlend> {
     let Some(g) = group(layer) else { return vec![] };
-    exterior_modes(&evaluate(ctx, layer, g))
+    exterior_blends(&evaluate(ctx, layer, g))
 }
 
-fn exterior_modes(s: &Styles) -> Vec<BlendMode> {
-    let outside = s.stroke_outside().filter(|(_, o)| *o == StrokeOutside::Pass).map(|(sk, _)| sk.mode);
-    [s.drop.as_ref().map(|d| d.mode), s.outer_glow.as_ref().map(|g| g.mode), outside].into_iter().flatten().collect()
+fn exterior_blends(s: &Styles) -> Vec<PassBlend> {
+    let outside = s.stroke_outside().filter(|(_, o)| *o == StrokeOutside::Pass).map(|(sk, _)| PassBlend { mode: sk.mode, coverage: PassCoverage::BodyGap });
+    [s.drop.as_ref().map(|d| PassBlend::own(d.mode)), s.outer_glow.as_ref().map(|g| PassBlend::own(g.mode)), outside].into_iter().flatten().collect()
 }
 
 // Evaluated styles
@@ -606,7 +644,7 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
             }
             (ds.color, noisy(a, ds.noise, x, y, seed))
         });
-        passes.push((Buf { img, offset: buf.offset, scale: buf.scale }, ds.mode));
+        passes.push((Buf { img, offset: buf.offset, scale: buf.scale }, PassBlend::own(ds.mode)));
     }
     if let Some(gl) = &styles.outer_glow {
         let v = glow_intensity(&alpha, &d, gl, s, false);
@@ -616,7 +654,7 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
             // The glow sits outside the content (knocked out under it).
             (c, noisy(a * gl.opacity * (1.0 - alpha.data[i]), gl.noise, x, y, seed ^ 0x5a5a))
         });
-        passes.push((Buf { img, offset: buf.offset, scale: buf.scale }, gl.mode));
+        passes.push((Buf { img, offset: buf.offset, scale: buf.scale }, PassBlend::own(gl.mode)));
     }
 
     let mut body = buf.img.clone();
@@ -681,6 +719,7 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
     if bl.interior_group && bl.fill < 1.0 {
         body.scale_alpha(bl.fill);
     }
+    let mut stroke_gap = None;
     if let Some(sk) = &styles.stroke {
         let sd = d.get(&alpha);
         let (r_out, r_in) = sk.radii(s);
@@ -712,13 +751,16 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, content: &Buf, layer_size: [f64; 2])
                     let open = 1.0 - body.data[i][3];
                     (sk.color, if open > 1e-6 { ring(i) / open } else { 0.0 })
                 });
-                passes.push((Buf { img, offset: buf.offset, scale: buf.scale }, sk.mode));
+                stroke_gap = Some((img, sk.mode));
             }
             None => {}
         }
     }
     if let Some(bv) = &styles.bevel {
         bevel(&mut body, &alpha, &d, bv, s, seed);
+    }
+    if let Some((img, mode)) = stroke_gap {
+        passes.push((Buf { img: visible_under(img, &body), offset: buf.offset, scale: buf.scale }, PassBlend { mode, coverage: PassCoverage::BodyGap }));
     }
     Styled { passes, body: Buf { img: body, offset: buf.offset, scale: buf.scale } }
 }

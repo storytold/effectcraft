@@ -337,7 +337,7 @@ switches that don't change pixels (Audio, Lock, Shy, Hide Shy Layers: `Switches:
 
 **Layer styles** (Layer ▸ Layer Styles; `crates/render/src/styles.rs`) render in layer space and
 may grow the layer's bounds. Drop Shadow, Outer Glow and the part of Stroke outside the layer (unless the Stroke and the layer
-are both Normal, or the layer is a stencil or silhouette, whose coverage includes the whole Stroke) become separate passes composited below the layer with their own blend modes; the interior styles, the part
+are both Normal, or the layer is a stencil or silhouette, whose coverage includes the whole Stroke) become separate passes composited below the layer with their own blend modes. The Stroke pass holds the coverage the body leaves open; the compositor divides it by what the transformed body leaves open at each output pixel, so stroke and body still cover together where the transform resamples them apart. The interior styles, the part
 of Stroke inside the layer and Bevel and Emboss are baked into the layer body. Interior styles are clipped to the layer: they blend onto its colour inside its
 shape and keep its alpha, so an anti-aliased edge mixes the style and the background only. Layer
 opacity fades the whole stack; Knockout and the R/G/B channel switches apply at composite time. Styled pixels are cached separately from the layer content, so editing a style

@@ -69,7 +69,7 @@ impl<'a> Renderer<'a> {
         if !styles::active(ctx, layer) {
             return Some(StyledLayer { passes: vec![], body: content.clone(), content, key: ckey, ckey, plain: true, files });
         }
-        let modes = styles::pass_modes(ctx, layer);
+        let modes = styles::pass_blends(ctx, layer);
         let key = ckey.map(|k| cache::styles_key(ctx, layer, k));
         // (a cached body or pass may have been made of other files than the content: another
         // worker's, or one from disk; the styled layer lists the files of every buffer it holds)
@@ -687,9 +687,7 @@ impl<'a> Renderer<'a> {
         let matte = layer.track_matte.is_some_and(|tm| tm.layer != layer.id && ctx.comp.layer(tm.layer).is_some());
         if matte || layer.preserve_transparency {
             let iso = average_samples(&Image::new(canvas.width, canvas.height), pl.samples, |i, img| {
-                for ((b, m), at) in st.passes.iter().zip(&pl.passes) {
-                    warp_sample(img, b, at, i, *m);
-                }
+                warp_passes(img, st, &pl, i);
                 warp_sample(img, &st.body, &pl.body, i, BlendMode::Normal);
             });
             self.composite_iso(ctx, layer, iso, canvas, opacity);
@@ -706,9 +704,7 @@ impl<'a> Renderer<'a> {
                     }
                 });
             }
-            for ((b, m), at) in st.passes.iter().zip(&pl.passes) {
-                warp_sample(img, b, at, i, *m);
-            }
+            warp_passes(img, st, &pl, i);
             warp_sample(img, &st.body, &pl.body, i, layer.blend_mode);
         });
         let ch = bl.channels;
@@ -837,7 +833,7 @@ impl<'a> Renderer<'a> {
 /// A layer ready to composite (see [`Renderer::styled_layer`]).
 pub struct StyledLayer {
     /// Exterior style passes (Drop Shadow, Outer Glow, the outside of a Stroke unless it is Normal on a Normal layer or the layer is a stencil or silhouette) with their blend modes.
-    pub passes: Vec<(Arc<Buf>, BlendMode)>,
+    pub passes: Vec<(Arc<Buf>, styles::PassBlend)>,
     pub body: Arc<Buf>,
     /// Pre-style pixels (knockout shape).
     pub content: Arc<Buf>,
@@ -874,6 +870,21 @@ pub struct StyledPlacement {
 fn warp_sample(target: &mut Image, buf: &Buf, at: &Placement, sample: usize, mode: BlendMode) {
     let opts = WarpOpts { sampling: at.sampling, opacity: 1.0, mode, seed: at.seed, clip: None };
     composite_warp_changed(target, &buf.img, &at.matrices[sample], &opts, None);
+}
+
+fn warp_passes(target: &mut Image, st: &StyledLayer, pl: &StyledPlacement, sample: usize) {
+    for ((buf, blend), at) in st.passes.iter().zip(&pl.passes) {
+        match blend.coverage {
+            styles::PassCoverage::Own => warp_sample(target, buf, at, sample, blend.mode),
+            styles::PassCoverage::BodyGap => {
+                let mut gap = Image::new(target.width, target.height);
+                warp_sample(&mut gap, buf, at, sample, BlendMode::Normal);
+                let mut body = Image::new(target.width, target.height);
+                warp_sample(&mut body, &st.body, &pl.body, sample, BlendMode::Normal);
+                target.blend_from(&styles::fill_body_gap(gap, &body), blend.mode, 1.0, at.seed);
+            }
+        }
+    }
 }
 
 fn average_samples(backdrop: &Image, samples: usize, draw: impl Fn(usize, &mut Image)) -> Image {

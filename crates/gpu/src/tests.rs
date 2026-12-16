@@ -750,6 +750,43 @@ fn stroked_stencil_and_silhouette_layers_match_the_cpu() {
     }
 }
 
+#[test]
+fn a_blended_stroke_and_its_translated_layer_cover_together_on_the_gpu() {
+    let Some(g) = gpu() else { return };
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for (layer_mode, motion_blur) in [(BlendMode::Normal, false), (BlendMode::Multiply, false), (BlendMode::Normal, true)] {
+            let mut s = Scene::new(depth);
+            let bg = s.solid([1.0; 3], 97, 61);
+            s.push(bg);
+            let mut l = s.solid([0.0; 3], 30, 20);
+            let mut next = s.p.next_id;
+            effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "stroke", &s.comp.global_light, true).unwrap();
+            s.p.next_id = next;
+            l.blend_mode = layer_mode;
+            set(&mut l, "layerStyles/stroke/size", Value::Scalar(4.0));
+            set(&mut l, "layerStyles/stroke/blendMode", Value::Enum(3));
+            set(&mut l, "layerStyles/stroke/color", Value::Color([0.0, 0.0, 0.0, 1.0]));
+            if motion_blur {
+                s.p.comp_mut(s.cid).unwrap().enable_motion_blur = true;
+                s.comp.enable_motion_blur = true;
+                l.switches.motion_blur = true;
+                l.props.prop_mut("transform/position").unwrap().keys =
+                    vec![Keyframe::new(Tick::ZERO, v3(48.5, 30.0)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(63.5, 30.0))];
+            } else {
+                set(&mut l, "transform/position", v3(48.5, 30.0));
+            }
+            s.push(l);
+            let label = format!("translated stroke {layer_mode:?} motion blur {motion_blur} {depth:?}");
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(g);
+            let img = g.render(&r, s.cid, Tick::ZERO).expect("the GPU renders the frame");
+            let seam: Vec<_> = (20..40).flat_map(|y| (30..67).map(move |x| (x, y))).filter(|&(x, y)| img.get(x, y)[0] > 0.02).collect();
+            assert!(seam.is_empty(), "{label}: the backdrop shows through at {:?}", &seam[..seam.len().min(5)]);
+            check(&label, compare_at(&s, opts(), Tick::ZERO), 0.0);
+        }
+    }
+}
+
 /// The effect alone on a buffer: GPU kernels vs the CPU effect (32-bit float), including the
 /// buffer geometry (padding, offset).
 pub(crate) struct DirectRender {
