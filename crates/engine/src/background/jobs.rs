@@ -58,8 +58,15 @@ impl TaskCtl {
 
 type Work = Box<dyn FnOnce(&TaskCtl) -> Result<Apply, String> + Send>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskScope {
+    Project,
+    Cache,
+}
+
 /// A generic background task.
 pub struct Task {
+    scope: TaskScope,
     pub id: u64,
     pub kind: &'static str,
     pub label: String,
@@ -124,13 +131,34 @@ impl Session {
         wait: bool,
         work: impl FnOnce(&TaskCtl) -> Result<Apply, String> + Send + 'static,
     ) -> crate::Result<Value> {
+        self.start_task(TaskScope::Project, kind, label.into(), wait, Box::new(work))
+    }
+
+    pub(crate) fn spawn_cache_task(
+        &mut self,
+        kind: &'static str,
+        label: &str,
+        wait: bool,
+        work: impl FnOnce(&TaskCtl) -> Result<Value, String> + Send + 'static,
+    ) -> crate::Result<Value> {
+        self.start_task(
+            TaskScope::Cache,
+            kind,
+            label.into(),
+            wait,
+            Box::new(move |ctl| {
+                let report = work(ctl)?;
+                Ok(Box::new(move |_| Ok(report)))
+            }),
+        )
+    }
+
+    fn start_task(&mut self, scope: TaskScope, kind: &'static str, label: String, wait: bool, work: Work) -> crate::Result<Value> {
         let id = self.next_task_id;
         self.next_task_id += 1;
         let ctl = Arc::new(TaskCtl::default());
         let result: Arc<Mutex<Option<Result<Apply, String>>>> = Arc::new(Mutex::new(None));
-        let label = label.into();
         let wait = wait || cfg!(target_arch = "wasm32");
-        let work: Work = Box::new(work);
         let run = {
             let (ctl, result) = (ctl.clone(), result.clone());
             move || {
@@ -154,7 +182,7 @@ impl Session {
         } else {
             Some(std::thread::Builder::new().name(format!("task-{kind}")).spawn(run).map_err(|e| crate::EngineError::Other(e.to_string()))?)
         };
-        self.tasks.push(Task { id, kind, label, ctl, started: web_time::Instant::now(), result, thread });
+        self.tasks.push(Task { scope, id, kind, label, ctl, started: web_time::Instant::now(), result, thread });
         if wait {
             let rec = self.finish_task(self.tasks.len() - 1);
             return match rec.status.as_str() {
@@ -186,6 +214,8 @@ impl Session {
             Some(Err(e)) => ("failed", e, Value::Null),
             None => ("failed", "the task stopped".into(), Value::Null),
         };
+        let has_errors = result["errors"].as_array().is_some_and(|errors| !errors.is_empty());
+        let status = if t.scope == TaskScope::Cache && has_errors { "failed" } else { status };
         let rec = JobRecord {
             id: format!("task:{}", t.id),
             kind: t.kind.into(),
@@ -201,7 +231,6 @@ impl Session {
             "cancelled" => format!("{} cancelled", t.label),
             _ => format!("{} failed: {message}", t.label),
         };
-        let has_errors = rec.result["errors"].as_array().is_some_and(|errors| !errors.is_empty());
         self.events.push(crate::Event::Toast { message: toast, error: status == "failed" || has_errors });
         self.job_log.push(rec.clone());
         if self.job_log.len() > 50 {
@@ -332,12 +361,12 @@ impl Session {
         h.merge_key = None;
     }
 
-    /// Cancel and drop every task (new/open project).
-    pub(crate) fn drop_tasks(&mut self) {
-        for t in &self.tasks {
+    pub(crate) fn drop_project_tasks(&mut self) {
+        let project_tasks: Vec<_> = self.tasks.extract_if(.., |t| t.scope == TaskScope::Project).collect();
+        for t in &project_tasks {
             t.ctl.cancel.store(true, Ordering::Relaxed);
         }
-        for mut t in std::mem::take(&mut self.tasks) {
+        for mut t in project_tasks {
             if let Some(th) = t.thread.take() {
                 let _ = th.join();
             }

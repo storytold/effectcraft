@@ -2225,3 +2225,29 @@ fn app_purge_returns_once_the_disk_cache_files_are_deleted() {
     assert_eq!(files(&dir), 0, "the files are gone when app.purge() returns");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn app_purge_throws_instead_of_continuing_after_failed_disk_cleanup() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("effectcraft-script-purge-failed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = session();
+    s.execute_checked("prefs.set", json!({"values": {"disk.diskCacheFolder": dir.to_string_lossy(), "disk.diskCacheEnabled": true}})).unwrap();
+    let dc = s.disk_cache.clone().unwrap();
+    dc.put_frame_now(1, 1, 1, &[1; 4], &effectcraft_render::reads::ReadFiles::default());
+    dc.flush();
+    let version = dir.join("v1");
+    std::fs::set_permissions(&version, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let restricted = std::fs::read_dir(&version).is_err();
+    let out = run_code(&mut s, "app.purge(); writeLn('completed');", "purge.jsx");
+    std::fs::set_permissions(&version, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    if restricted {
+        assert!(out.output.is_empty());
+        assert!(out.error.unwrap().message.contains("could not be deleted"));
+        let job = s.job_log.last().unwrap();
+        assert_eq!(job.status, "failed");
+        assert!(job.result["left"].as_u64().is_some_and(|n| n > 0));
+    }
+}

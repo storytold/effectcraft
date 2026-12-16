@@ -243,7 +243,7 @@ impl Session {
         self.stop_roto();
         self.roto_job = None;
         self.roto_pending.clear();
-        self.drop_tasks();
+        self.drop_project_tasks();
         self.script_ui.project_epoch = self.script_ui.project_epoch.wrapping_add(1);
         p.fix_next_id();
         let lost = upgrade_effects(&mut p);
