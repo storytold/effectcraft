@@ -83,6 +83,15 @@ pub(super) fn action(hit: PenHit, drawing: bool, m: PenMod) -> PenAction {
 }
 
 impl PenAction {
+    pub(super) fn still_applies(&self, now: &PenAction) -> bool {
+        match (self, now) {
+            (PenAction::ConvertVertex(a), PenAction::ConvertVertex(b)) | (PenAction::DeleteVertex(a), PenAction::DeleteVertex(b)) => same_point(a, b),
+            (PenAction::ConvertMotionKey(a), PenAction::ConvertMotionKey(b)) | (PenAction::DeleteMotionKey(a), PenAction::DeleteMotionKey(b)) => same_key(a, b),
+            (PenAction::ConvertVertex(_) | PenAction::DeleteVertex(_) | PenAction::ConvertMotionKey(_) | PenAction::DeleteMotionKey(_), _) => false,
+            _ => true,
+        }
+    }
+
     pub(super) fn cursor(&self) -> PenCursor {
         match self {
             PenAction::NewPath | PenAction::Append | PenAction::Close => PenCursor::Glyph(Icon::Pen),
@@ -99,6 +108,10 @@ impl PenAction {
 
 pub(super) fn action_id() -> egui::Id {
     egui::Id::unique("viewer-pen-action")
+}
+
+pub(super) fn press_id() -> egui::Id {
+    egui::Id::unique("viewer-pen-press")
 }
 
 pub(super) fn current_path(ctx: &egui::Context, ectx: &EvalCtx) -> Option<ov::PathInfo> {
@@ -130,9 +143,8 @@ impl PenScene<'_> {
         if let Some(hit) = vertex_at(true) {
             return PenHit::Tangent(hit);
         }
-        let end = self.open_end_at(pos);
-        if let Some(hit) = [vertex_at(false), end].into_iter().flatten().min_by(|a, b| a.pos.distance(pos).total_cmp(&b.pos.distance(pos))) {
-            return PenHit::Vertex { hit, open_end: end.is_some_and(|e| same_point(&e, &hit)) };
+        if let Some((hit, open_end)) = self.point_at(pos, reach) {
+            return PenHit::Vertex { hit, open_end };
         }
         if self.key_hits.iter().any(|h| h.tangent.is_some() && h.pos.distance(pos) < MOTION_KEY_REACH) {
             return PenHit::MotionTangent;
@@ -156,10 +168,18 @@ impl PenScene<'_> {
         (self.map.to_screen([q.x, q.y]).distance(pos) < CLOSE_REACH).then(|| self.point(p.layer, p.uid, 0))
     }
 
-    fn open_end_at(&self, pos: Pos2) -> Option<VertexHit> {
-        let (layer, uid) = ov::open_end_at(self.paths, &self.map, pos, RESUME_REACH)?;
-        let last = self.paths.iter().find(|p| p.layer == layer && p.uid == uid)?.sp.vertices.len().checked_sub(1)?;
-        self.point(layer, uid, last)
+    fn point_at(&self, pos: Pos2, reach: f32) -> Option<(VertexHit, bool)> {
+        self.vertex_hits
+            .iter()
+            .rev()
+            .filter(|h| h.tangent.is_none())
+            .filter_map(|h| {
+                let open_end = ov::is_open_end(self.paths, h.layer, h.mask, h.index);
+                let d = h.pos.distance(pos);
+                (d < if open_end { reach.max(RESUME_REACH) } else { reach }).then_some((d, *h, open_end))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, h, open_end)| (h, open_end))
     }
 
     fn point(&self, layer: LayerId, mask: u64, index: usize) -> Option<VertexHit> {
@@ -169,4 +189,8 @@ impl PenScene<'_> {
 
 fn same_point(a: &VertexHit, b: &VertexHit) -> bool {
     (a.layer, a.mask, a.index) == (b.layer, b.mask, b.index)
+}
+
+fn same_key(a: &ov::KeyHit, b: &ov::KeyHit) -> bool {
+    (a.layer, a.prop, a.time) == (b.layer, b.prop, b.time)
 }

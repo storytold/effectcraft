@@ -2157,6 +2157,45 @@ fn pen_resumes_an_open_path_from_7_points_beyond_its_end() {
 }
 
 #[test]
+fn pen_resumes_the_topmost_of_two_open_paths_that_end_together() {
+    for offset in [3.0, 7.0] {
+        let (mut h, layer, uid) = pen_target("mask", 30.0);
+        let s = &mut h.state_mut().session;
+        let mut open = |vertices: serde_json::Value| {
+            s.execute("mask.new", json!({"layer": layer, "vertices": vertices, "closed": false})).unwrap()["mask"].as_u64().unwrap()
+        };
+        let below = open(json!([[200, 150], [300, 150]]));
+        let top = open(json!([[300, 250], [300, 150]]));
+        h.run_steps(3);
+        let count = |h: &Harness<'_, EffectcraftApp>, m: u64| path_by_uid(h, layer, m).vertices.len();
+        let (end, next) = (screen(&h, [300.0, 150.0]) + egui::vec2(offset, 0.0), screen(&h, [380.0, 200.0]));
+        click(&mut h, end);
+        click(&mut h, next);
+        assert_eq!((count(&h, top), count(&h, below)), (3, 2), "{offset} pt away: the click resumes the path drawn on top");
+        assert_eq!(count(&h, uid), 4);
+    }
+}
+
+#[test]
+fn pen_ctrl_click_does_nothing_when_the_point_changed_before_release() {
+    let (mut h, layer, uid) = pen_target("mask", 300.0);
+    let pressed = rect(&h, &format!("viewer.mask.{uid}.vertex.2")).center();
+    let m = egui::Modifiers::COMMAND;
+    h.input_mut().events.push(Event::ModifiersChanged(m));
+    h.input_mut().events.push(Event::PointerMoved(pressed));
+    h.step();
+    h.input_mut().events.push(Event::PointerButton { pos: pressed, button: egui::PointerButton::Primary, pressed: true, modifiers: m });
+    h.step();
+    h.state_mut().session.execute("mask.deleteVertices", json!({"vertices": [{"layer": layer, "mask": uid, "index": 1}]})).unwrap();
+    h.step();
+    let after_script = path_by_uid(&h, layer, uid);
+    h.input_mut().events.push(Event::PointerButton { pos: pressed, button: egui::PointerButton::Primary, pressed: false, modifiers: m });
+    h.input_mut().events.push(Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.run_steps(2);
+    assert_eq!(path_by_uid(&h, layer, uid), after_script, "the press named a point that has moved in the list: nothing more is deleted");
+}
+
+#[test]
 fn pen_adds_a_motion_key_where_the_motion_path_crosses_a_shape_path() {
     let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 1.0);
     let s = &mut h.state_mut().session;

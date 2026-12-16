@@ -358,3 +358,41 @@ fn alt_on_a_separated_motion_key_moves_it_as_without_alt() {
     assert!(matches!(a, PenAction::MotionKey { add: false, .. }), "separated X and Y have no spatial interpolation to convert");
     assert_eq!(a.cursor(), PenCursor::System(egui::CursorIcon::Move));
 }
+
+#[test]
+fn the_pen_picks_the_nearest_point_and_the_topmost_on_a_tie() {
+    use pen::{PenAction, PenScene};
+    let path = |uid: u64, closed: bool| ov::PathInfo {
+        layer: LayerId(1),
+        uid,
+        m: Mat3::IDENTITY,
+        sp: effectcraft_engine::keyframe::ShapePath {
+            vertices: vec![[0.0; 2]; 2],
+            in_tangents: vec![[0.0; 2]; 2],
+            out_tangents: vec![[0.0; 2]; 2],
+            closed,
+            feather: Vec::new(),
+        },
+        is_mask: true,
+        feather: Vec::new(),
+    };
+    let point =
+        |mask: u64, x: f32| VertexHit { layer: LayerId(1), mask, index: 1, pos: Pos2::new(x, 0.0), tangent: None, vertex: [0.0; 2], l2c: Mat3::IDENTITY };
+    let map = ViewerMap { origin: Pos2::ZERO, zoom: 1.0, comp: [100.0, 100.0], area: Rect::EVERYTHING };
+    let picked = |hits: &[VertexHit], paths: &[ov::PathInfo]| {
+        let scene = PenScene { map, vertex_hits: hits, handles: &[], key_hits: &[], motion_frames: &[], paths, current: None };
+        match scene.action(Pos2::ZERO, egui::Modifiers::NONE) {
+            PenAction::SelectMoveVertex { hit, resume, .. } => Some((hit.mask, resume)),
+            _ => None,
+        }
+    };
+    let (b, a, c) = (1, 2, 3);
+    let paths = [path(b, true), path(a, false), path(c, true)];
+    assert_eq!(picked(&[point(b, 1.0), point(a, 2.0), point(c, 3.0)], &paths), Some((b, false)), "the nearest point, not the open end");
+    let ends = [path(b, false), path(a, false)];
+    for x in [2.0, 7.0] {
+        assert_eq!(picked(&[point(b, x), point(a, x)], &ends), Some((a, true)), "{x} pt: overlapping ends resume the topmost");
+    }
+    assert_eq!(picked(&[point(a, 7.0)], &ends), Some((a, true)), "a lone end 7 pt away resumes");
+    assert_eq!(picked(&[point(c, 7.0)], &paths), None, "a point that is not an open end has the normal reach");
+}

@@ -111,13 +111,9 @@ pub(crate) fn segment_at(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f3
     best.map(|b| b.1)
 }
 
-/// The open path whose last vertex lies within `tol` points of `pos`: the Pen resumes it there.
-pub(crate) fn open_end_at(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f32) -> Option<(LayerId, u64)> {
-    paths.iter().find_map(|p| {
-        let v = p.sp.vertices.last().filter(|_| !p.sp.closed)?;
-        let q = p.m.apply(gv2(v[0], v[1]));
-        (map.to_screen([q.x, q.y]).distance(pos) < tol).then_some((p.layer, p.uid))
-    })
+/// Whether vertex `index` of path `uid` is the last vertex of an open path: the Pen resumes it there.
+pub(crate) fn is_open_end(paths: &[PathInfo], layer: LayerId, uid: u64, index: usize) -> bool {
+    paths.iter().any(|p| p.layer == layer && p.uid == uid && !p.sp.closed && p.sp.vertices.len() == index + 1)
 }
 
 /// A mask or shape path of a layer by group uid, evaluated at the context time.
@@ -1206,11 +1202,11 @@ mod tests {
     /// #912: clicking the last vertex of an open path with the Pen resumes that path.
     #[test]
     fn pen_resumes_an_open_path_at_its_last_vertex() {
-        let map = ViewerMap { origin: Pos2::ZERO, zoom: 1.0, comp: [100.0, 100.0], area: Rect::EVERYTHING };
         let open = info(vec![[10.0, 10.0], [50.0, 10.0], [50.0, 50.0]], false);
-        assert_eq!(open_end_at(std::slice::from_ref(&open), &map, egui::pos2(52.0, 49.0), 8.0), Some((LayerId(3), 7)));
-        assert_eq!(open_end_at(std::slice::from_ref(&open), &map, egui::pos2(10.0, 10.0), 8.0), None, "first vertex");
+        assert!(is_open_end(std::slice::from_ref(&open), LayerId(3), 7, 2));
+        assert!(!is_open_end(std::slice::from_ref(&open), LayerId(3), 7, 0), "first vertex");
+        assert!(!is_open_end(std::slice::from_ref(&open), LayerId(3), 8, 2), "another path");
         let closed = info(vec![[10.0, 10.0], [50.0, 10.0], [50.0, 50.0]], true);
-        assert_eq!(open_end_at(&[closed], &map, egui::pos2(50.0, 50.0), 8.0), None, "closed path");
+        assert!(!is_open_end(&[closed], LayerId(3), 7, 2), "closed path");
     }
 }

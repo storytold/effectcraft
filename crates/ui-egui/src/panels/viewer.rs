@@ -1186,7 +1186,10 @@ fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
     let mods = ui.input(|i| i.modifiers);
     let space_pan = super::space_hand(&ctx);
     if ui.input(|i| i.pointer.primary_pressed()) {
-        ui.data_mut(|d| d.remove::<pen::PenAction>(pen::action_id()));
+        ui.data_mut(|d| {
+            d.remove::<pen::PenAction>(pen::action_id());
+            d.remove::<(Pos2, egui::Modifiers)>(pen::press_id());
+        });
     }
     if app.ui.tool == Tool::Pen
         && !space_pan
@@ -1195,7 +1198,10 @@ fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
         && let Some(pos) = ui.input(|i| i.pointer.press_origin())
     {
         let action = pen_action_at(v, ectx, pos, mods);
-        ui.data_mut(|d| d.insert_temp(pen::action_id(), action));
+        ui.data_mut(|d| {
+            d.insert_temp(pen::action_id(), action);
+            d.insert_temp(pen::press_id(), (pos, mods));
+        });
         pen_press(app, ui, ectx, &map, action, pos, mods);
     }
     // A pen click (press + release without a drag) ends its tangent gesture on release.
@@ -2035,6 +2041,7 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
     let mods = v.mods;
     let text_owns = v.text_owns;
     let ctx = v.ctx.clone();
+    let pen_now = ctx.data(|d| d.get_temp::<(Pos2, egui::Modifiers)>(pen::press_id())).map(|(press, m)| pen_action_at(v, ectx, press, m));
     let ft = std::mem::take(&mut v.ft);
     let handle_hits = std::mem::take(&mut v.handle_hits);
     let vertex_hits = std::mem::take(&mut v.vertex_hits);
@@ -2076,11 +2083,15 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
             }
             Tool::Type | Tool::TypeVertical => {}
             Tool::Pen => {
-                if let Some(action) = ctx.data_mut(|d| {
+                let pressed = ctx.data_mut(|d| {
                     let action = d.get_temp::<pen::PenAction>(pen::action_id());
                     d.remove::<pen::PenAction>(pen::action_id());
+                    d.remove::<(Pos2, egui::Modifiers)>(pen::press_id());
                     action
-                }) {
+                });
+                if let Some(action) = pressed
+                    && pen_now.is_some_and(|now| action.still_applies(&now))
+                {
                     pen_click(app, &ctx, &key_hits, action);
                 }
             }
