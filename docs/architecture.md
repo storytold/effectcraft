@@ -315,7 +315,9 @@ Edit ▸ Purge clears the index and sets the entry folders aside. Window ▸ Pro
 deletion across project changes. The cleanup job returns a report and cannot apply an edit
 to the next project. Cancel stops it between folders. When a rename fails, the cache removes
 that folder in place before allowing writes again. A later purge or reopening the cache
-recovers unfinished folders using their ownership records.
+recovers unfinished folders using their ownership records. Before a rename, the cache
+creates a sibling `.owner` file containing the exact destination name. Recovery skips
+folders that lack a matching record. The record is removed after deletion succeeds.
 
 A failed cleanup records `failed` and a nonzero `left` in the job log. The count includes
 unreadable folders when the exact number of files is unknown. Both `edit.purge {wait: true}`

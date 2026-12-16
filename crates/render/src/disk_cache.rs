@@ -601,10 +601,6 @@ enum At {
     PurgeDeletesInPlace,
 }
 
-/// The name of a folder [`DiskCache::clear`] set aside: `purged-{pid}-{n}-{kind}`, `kind` one of
-/// the entry folders. A folder is the cache's to delete only while its ownership record,
-/// `purged-{pid}-{n}-{kind}.owner` holding the folder's name, sits beside it: `clear` writes the
-/// record before it moves the folder there and removes it after the folder is gone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PurgeName {
     pid: u32,
@@ -759,9 +755,6 @@ struct Unfinished {
     unreadable: u64,
 }
 
-/// The folders a purge left unfinished in the cache's version folder `dir` (cancelled, or the app
-/// closed while they were deleted): only folders whose ownership record names them. An error when
-/// `dir` or one of its entries can't be listed.
 fn unfinished_purges(dir: &Path) -> std::io::Result<Unfinished> {
     let mut found = Unfinished { folders: vec![], unreadable: 0 };
     for entry in std::fs::read_dir(dir)? {
@@ -1255,8 +1248,6 @@ impl DiskCache {
         self.queue.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).purges > 0
     }
 
-    /// Move `kind`'s entry folder out of the cache (a rename, instant however many files it
-    /// holds) to a name of this process's own, whose ownership record is written first.
     fn set_aside(&self, kind: Kind) -> SetAside {
         static PURGES: AtomicU64 = AtomicU64::new(0);
         let live = self.dir.join(kind.dir());
@@ -4229,9 +4220,6 @@ mod tests {
         assert_eq!(purged.delete(|_, _| true), Some(0));
     }
 
-    /// Only folders a purge set aside are deleted when a cache opens or by a later purge: a
-    /// folder of the user's that merely starts the same way stays, with its contents, and so does
-    /// one named exactly as a purge names them but without the purge's ownership record beside it.
     #[test]
     fn only_folders_a_purge_owns_are_deleted_at_open_or_by_a_purge() {
         let dir = tmpdir("purge-names");
