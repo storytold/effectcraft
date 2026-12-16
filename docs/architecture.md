@@ -309,7 +309,10 @@ checksummed) and survive restarts. The design (#3184):
 Frame entries are 8-bit RGBA, or for 32 bpc viewer frames half floats with their bytes shuffled
 into planes before LZ4 (the entry header's format byte tells them apart; the render options in
 the key keep the two kinds apart). LRU eviction keeps the cache under the size limit; Edit ▸
-Purge empties it, `cache.diskStats` reports it, and the timeline draws disk-only frames in blue.
+Purge empties it at once (the entry folders are renamed aside, and a background job in Window ▸
+Progress deletes their files; `edit.purge {wait: true}` waits for it, and a purge left unfinished
+is deleted when the cache next opens), `cache.diskStats` reports it, and the timeline draws
+disk-only frames in blue.
 In the browser the frames live in the Origin Private File System: frame workers write them, the
 page keeps the index (`DiskIndex`) and reads hits ([web.md](web.md#disk-cache)).
 

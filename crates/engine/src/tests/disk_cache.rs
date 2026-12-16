@@ -70,6 +70,7 @@ fn disk_cache_settings_persistence_and_invalidation() {
     let r = s2.execute_checked("edit.purge", json!({"what": "disk"})).unwrap();
     assert!(r["diskEntries"].as_u64().unwrap() > 0);
     assert_eq!(dc2.stats().entries, 0);
+    s2.wait_jobs();
     // Disabling detaches it.
     s2.execute_checked("prefs.set", json!({"key": "disk.diskCacheEnabled", "value": false})).unwrap();
     assert!(s2.disk_cache.is_none());
@@ -453,4 +454,45 @@ fn reload_footage_while_the_disk_cache_is_off_drops_its_entries_when_it_is_on() 
     drop(dc);
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `.ecc` entry files anywhere under the cache folder `dir`.
+fn entry_files(dir: &str) -> usize {
+    fn walk(p: &std::path::Path) -> usize {
+        match std::fs::read_dir(p) {
+            Ok(entries) => entries.flatten().map(|e| walk(&e.path())).sum(),
+            Err(_) => usize::from(p.extension().is_some_and(|x| x == "ecc")),
+        }
+    }
+    walk(std::path::Path::new(dir))
+}
+
+/// #4895: Purge ▸ All Disk Cache empties the index at once and deletes the files in a
+/// background job (Window ▸ Progress), so the interface does not wait for them; `wait: true`
+/// deletes them before it returns.
+#[test]
+fn purging_the_disk_cache_deletes_its_files_in_the_background() {
+    crate::tests::roto::hold_roto_cache_test_lock();
+    for wait in [false, true] {
+        let dir = folder(&format!("purge-job-{wait}"));
+        let mut s = session(&dir);
+        let cid = project(&mut s);
+        let t = s.time();
+        let dc = s.disk_cache.clone().unwrap();
+        s.render(cid, t, RenderOpts::default());
+        dc.flush();
+        let entries = dc.stats().entries;
+        assert!(entries > 0 && entry_files(&dir) == entries, "wait {wait}: {entries} entries written");
+        let params = if wait { json!({"what": "disk", "wait": true}) } else { json!({"what": "disk"}) };
+        let r = s.execute_checked("edit.purge", params).unwrap();
+        assert_eq!(r["diskEntries"], json!(entries), "wait {wait}");
+        assert_eq!(dc.stats().entries, 0, "wait {wait}: the index is empty at once");
+        assert_eq!(r.get("job").is_some(), !wait, "wait {wait}: {r}");
+        if !wait {
+            s.wait_jobs();
+            let log = s.job_log.last().unwrap();
+            assert_eq!((log.kind.as_str(), log.status.as_str()), ("diskPurge", "done"));
+        }
+        assert_eq!(entry_files(&dir), 0, "wait {wait}: the files are deleted");
+    }
 }

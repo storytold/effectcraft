@@ -6,7 +6,7 @@ use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, La
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, has_comp, has_layers, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p};
+use super::{CommandSpec, always, b_p, has_comp, has_layers, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p};
 use crate::{EngineError, KeyRef, LinkClip, Result, Session, cmd};
 
 fn can_undo(s: &Session) -> std::result::Result<(), String> {
@@ -870,9 +870,20 @@ fn purge_caches(s: &mut Session, p: &Value) -> Result<Value> {
         s.footage.purge();
     }
     let mut disk_entries = 0;
-    if disk && let Some(dc) = &s.disk_cache {
-        disk_entries = dc.stats().entries;
-        dc.clear().delete(|_, _| true);
+    let mut job = None;
+    if disk && let Some(purged) = s.disk_cache.as_ref().map(|dc| dc.clear()) {
+        disk_entries = purged.entries() as usize;
+        if !purged.is_empty() {
+            let r = s.spawn_task("diskPurge", "Emptying the disk cache", b_p(p, "wait").unwrap_or(false), move |ctl| {
+                ctl.message(format!("0 of {} files", purged.entries()));
+                purged.delete(|done, total| {
+                    ctl.message(format!("{done} of {total} files"));
+                    ctl.progress(done, total)
+                });
+                Ok(Box::new(|_: &mut Session| Ok(json!({"toast": "Emptied the disk cache"}))))
+            })?;
+            job = r.get("job").cloned();
+        }
     } else if disk && let Some(h) = &s.storage {
         // The browser's disk cache (Origin Private File System).
         disk_entries = h.clear("diskCache").ok().and_then(|r| r["entries"].as_u64()).unwrap_or(0) as usize;
@@ -886,7 +897,11 @@ fn purge_caches(s: &mut Session, p: &Value) -> Result<Value> {
         s.events.push(crate::Event::PurgeCaches);
     }
     s.toast(format!("Purged {what} cache"));
-    Ok(json!({"purged": what, "diskEntries": disk_entries}))
+    let mut out = json!({"purged": what, "diskEntries": disk_entries});
+    if let Some(job) = job {
+        out["job"] = job;
+    }
+    Ok(out)
 }
 
 /// `cache.diskStats`: the disk cache's folder, limit and contents.
@@ -1046,7 +1061,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("edit.label", "Label", ["Edit", "Label"], None, "{label: Red|Yellow|Aqua|…, layers?, keys?, target?: layers}", always, label),
         cmd!("edit.selectLabelGroup", "Select Label Group", ["Edit", "Label"], None, "{}", has_props_or_layers_or_items, select_label_group),
         cmd!("edit.purgeUndo", "Undo", ["Edit", "Purge"], None, "{}", always, purge),
-        cmd!("edit.purge", "Purge", [], None, "{what?: all|memoryAndDisk|memory|disk|3d|image|snapshot}", always, purge_caches),
+        cmd!("edit.purge", "Purge", [], None, "{what?: all|memoryAndDisk|memory|disk|3d|image|snapshot, wait?: bool (until deleted)}", always, purge_caches),
         crate::query!("cache.diskStats", "Disk Cache Statistics", "{}", disk_stats),
         cmd!("edit.editOriginal", "Edit Original...", ["Edit"], Some("Cmd+E"), "{}", has_selected_footage, edit_original),
         crate::query!(
