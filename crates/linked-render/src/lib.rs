@@ -138,7 +138,31 @@ pub struct DeviceCache {
     idle: Mutex<Option<Gpu>>,
 }
 
+/// A fixed extent and a render callback for an embedded desktop host.
+/// A structural type lets the standalone renderer remain transport-independent.
+pub type FrameSource = ([u32; 2], Box<dyn FnMut(i64, u64, &wgpu::Buffer) -> Result<u64, String>>);
+
 impl DeviceCache {
+    /// Bind one scene to the host GPU. The host can keep this callback on its
+    /// render thread across frames. No project data chooses executable code.
+    pub fn open_source(
+        self: &Arc<Self>,
+        path: &Path,
+        selected: Option<ItemId>,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<FrameSource, String> {
+        let mut scene = self.open(path, selected, adapter, device, queue)?;
+        Ok((
+            scene.extent(),
+            Box::new(move |tick, revision, output| {
+                let uploads = scene.render_into(Tick(tick), revision, output)?;
+                Ok(uploads.rgba_bytes.saturating_add(uploads.matte_bytes))
+            }),
+        ))
+    }
+
     /// Reopen the project from disk, reusing compiled pipelines only on the
     /// exact device and queue. A concurrent open may create a fresh context.
     pub fn open(

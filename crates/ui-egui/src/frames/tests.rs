@@ -3571,6 +3571,29 @@ fn preview_frames_ahead_of_the_playhead_outlive_old_footage() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn gpu_render_slots_reserve_active_canvases_across_resolution_changes() {
+    let slots = GpuRenderSlots::new();
+    // A 64 MiB job and a 16 MiB job fit together. A third would exceed
+    // the active budget even though there is a free render permit.
+    for (ram, packed, device) in [(80 << 20, 1 << 30, None), (1 << 30, 20 << 20, None), (1 << 30, 1 << 30, Some(80 << 20))] {
+        let request = |n| RenderRequest::new(3, (n, n), ram, packed, device);
+        let large = slots.try_acquire(request(2048)).unwrap();
+        let small = slots.try_acquire(request(1024)).unwrap();
+        assert!(slots.try_acquire(request(1024)).is_none());
+        drop(large);
+        let other = slots.try_acquire(request(1024)).unwrap();
+        assert!(slots.try_acquire(request(2048)).is_none());
+        drop((small, other));
+        let oversized = slots.try_acquire(request(4096)).expect("large frames make progress alone");
+        let roomy = RenderRequest::new(3, (1024, 1024), 1 << 30, 1 << 30, None);
+        assert!(slots.try_acquire(roomy).is_none(), "a new series cannot ignore work already in flight");
+        drop(oversized);
+        assert!(slots.try_acquire(roomy).is_some());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn gpu_renders_in_flight_stay_within_the_cap() {
     use std::sync::atomic::AtomicUsize;
     let slots = GpuRenderSlots::new();
@@ -3588,7 +3611,7 @@ fn gpu_renders_in_flight_stay_within_the_cap() {
         }
     });
     assert!(peak.load(Ordering::SeqCst) <= 2);
-    assert_eq!(*slots.busy.lock().unwrap_or_else(PoisonError::into_inner), 0);
+    assert!(slots.busy.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
 }
 
 /// A GPU preview and its disk pixels share one packed read. Reclaiming
@@ -3730,7 +3753,7 @@ fn gpu_worker_routes_admit_display_readback_and_auto_effects() {
     let before = admissions();
     assert!(!worker.render_job(&job, false, &ReadLog::new()).unwrap().is_gpu());
     assert_eq!(admissions(), before, "CPU retry must not hold a GPU slot");
-    assert_eq!(*GPU_RENDER_SLOTS.busy.lock().unwrap(), 0);
+    assert!(GPU_RENDER_SLOTS.busy.lock().unwrap().is_empty());
 
     // Saturation in the shared Rayon pool is contention, not a GPU fault. It must finish
     // through the fresh CPU route without admitting GPU effects or retiring the device.
@@ -3792,7 +3815,7 @@ fn gpu_worker_routes_admit_display_readback_and_auto_effects() {
     let before = admissions();
     assert!(!worker.render_job(&job, true, &ReadLog::new()).unwrap().is_gpu());
     assert_eq!(admissions(), before + 1, "failed GPU attempt must retry without a second admission");
-    assert_eq!(*GPU_RENDER_SLOTS.busy.lock().unwrap(), 0);
+    assert!(GPU_RENDER_SLOTS.busy.lock().unwrap().is_empty());
     gpu.frame_end();
 }
 
@@ -3806,13 +3829,13 @@ fn gpu_render_slots_return_after_failure_and_unwind() {
         Err(())
     };
     assert!(failed().is_err());
-    assert_eq!(*slots.busy.lock().unwrap(), 0);
+    assert!(slots.busy.lock().unwrap().is_empty());
     let result = std::panic::catch_unwind(|| {
         let _slot = slots.acquire(2);
         panic!("synthetic render panic");
     });
     assert!(result.is_err());
-    assert_eq!(*slots.busy.lock().unwrap(), 0);
+    assert!(slots.busy.lock().unwrap().is_empty());
 }
 
 /// A Rayon helper must decline a full gate rather than wait for a render that can itself be
@@ -3836,7 +3859,7 @@ fn gpu_render_slots_never_block_rayon_helpers() {
         result
     });
     assert_eq!(declined, Ok(true), "Rayon helpers must not wait on GPU permits");
-    assert_eq!(*slots.busy.lock().unwrap(), 0);
+    assert!(slots.busy.lock().unwrap().is_empty());
 }
 
 /// A lane's drain thread can wait without creating the shared-pool helper dependency cycle,

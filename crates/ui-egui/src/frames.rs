@@ -75,24 +75,68 @@ fn preview_capacity(memory: Option<effectcraft_render::FrameMemory>, size: [usiz
     renders.min(cache).max(1)
 }
 
+/// One full float canvas per active job, including jobs from the viewer pool.
+/// The count limit still covers the rest of the measured working set. Retained
+/// pictures can be evicted and are already in the device sample.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RenderRequest {
+    slots: usize,
+    canvas: u64,
+    capacity: u64,
+}
+
+impl RenderRequest {
+    fn new(slots: usize, size: (u32, u32), ram: usize, packed: usize, device: Option<u64>) -> Self {
+        let canvas = u64::from(size.0).saturating_mul(u64::from(size.1)).saturating_mul(16);
+        // A packed display picture occupies a quarter of its float canvas.
+        let capacity = (ram as u64).min((packed as u64).saturating_mul(4)).min(device.unwrap_or(u64::MAX));
+        Self { slots, canvas, capacity }
+    }
+
+    fn fits(self, active: &[Self]) -> bool {
+        // A single large composition must always be able to make progress.
+        if active.is_empty() || cfg!(target_arch = "wasm32") {
+            return true;
+        }
+        if active.len() >= self.slots {
+            return false;
+        }
+        let mut remaining = self.capacity;
+        let mut used = self.canvas;
+        for other in active {
+            remaining = remaining.min(other.capacity);
+            let Some(sum) = used.checked_add(other.canvas) else { return false };
+            used = sum;
+        }
+        used <= remaining
+    }
+}
+
+#[cfg(test)]
+impl From<usize> for RenderRequest {
+    fn from(slots: usize) -> Self {
+        Self { slots, canvas: 0, capacity: u64::MAX }
+    }
+}
+
 /// Counts the GPU renders in flight; the rest of the frame threads wait their turn.
 struct GpuRenderSlots {
     #[cfg(test)]
     entered: std::sync::atomic::AtomicUsize,
     peak: std::sync::atomic::AtomicUsize,
-    busy: Mutex<usize>,
+    busy: Mutex<Vec<RenderRequest>>,
     freed: Condvar,
 }
 
 /// One GPU render slot, given back on drop.
-struct GpuRenderSlot<'a>(&'a GpuRenderSlots);
+struct GpuRenderSlot<'a>(&'a GpuRenderSlots, RenderRequest);
 
 static GPU_RENDER_SLOTS: GpuRenderSlots = GpuRenderSlots::new();
 
 /// Process-wide preview permits, including the viewer pool. These count
 /// concurrent host render attempts, not hardware execution overlap.
 pub(crate) fn gpu_render_counts() -> (Option<usize>, usize) {
-    let active = GPU_RENDER_SLOTS.busy.try_lock().ok().map(|n| *n);
+    let active = GPU_RENDER_SLOTS.busy.try_lock().ok().map(|jobs| jobs.len());
     (active, GPU_RENDER_SLOTS.peak.load(Ordering::Relaxed))
 }
 
@@ -102,32 +146,29 @@ impl GpuRenderSlots {
             #[cfg(test)]
             entered: std::sync::atomic::AtomicUsize::new(0),
             peak: std::sync::atomic::AtomicUsize::new(0),
-            busy: Mutex::new(0),
+            busy: Mutex::new(Vec::new()),
             freed: Condvar::new(),
         }
     }
 
     /// The UI-thread display path must hand a frame to the remote worker instead of waiting
     /// behind preview lanes. Never block the window to enforce the native memory cap.
-    fn try_acquire(&self, max: usize) -> Option<GpuRenderSlot<'_>> {
+    fn try_acquire(&self, request: RenderRequest) -> Option<GpuRenderSlot<'_>> {
         let mut busy = match self.busy.try_lock() {
             Ok(busy) => busy,
             Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
-        if !cfg!(target_arch = "wasm32") && *busy >= max {
+        if !request.fits(&busy) {
             return None;
         }
-        *busy += 1;
-        self.peak.fetch_max(*busy, Ordering::Relaxed);
-        #[cfg(test)]
-        self.entered.fetch_add(1, Ordering::SeqCst);
-        Some(GpuRenderSlot(self))
+        Some(self.reserve(&mut busy, request))
     }
 
     /// A Rayon helper may be executing a nested frame while an admitted render waits for
     /// its work. Blocking that helper on a permit would deadlock the render (#3028).
-    fn for_render(&self, max: usize) -> Option<GpuRenderSlot<'_>> {
+    fn for_render(&self, request: impl Into<RenderRequest>) -> Option<GpuRenderSlot<'_>> {
+        let request = request.into();
         // Only a lane's drain thread waits: it renders one frame at a time, protected from
         // nested drains, and a lane runs one drain at a time (it is idle again, and can be
         // started anew, only once its drain found no job, so no frame of the lane is still
@@ -136,31 +177,38 @@ impl GpuRenderSlots {
         // an admitted frame waits for it, and waiting keeps the GPU preview's throughput.
         #[cfg(not(target_arch = "wasm32"))]
         if DRAINING_LANE.get() {
-            return Some(self.acquire(max));
+            return Some(self.acquire(request));
         }
-        if rayon::current_thread_index().is_some() { self.try_acquire(max) } else { Some(self.acquire(max)) }
+        if rayon::current_thread_index().is_some() { self.try_acquire(request) } else { Some(self.acquire(request)) }
     }
 
-    /// Wait until fewer than `max` renders are in flight, then take a slot. The browser has no
-    /// threads to wait on: it never blocks.
-    fn acquire(&self, max: usize) -> GpuRenderSlot<'_> {
+    /// Only dedicated drain threads may wait for a slot and its byte reservation.
+    fn acquire(&self, request: impl Into<RenderRequest>) -> GpuRenderSlot<'_> {
+        let request = request.into();
         let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
-        while !cfg!(target_arch = "wasm32") && *busy >= max {
+        while !request.fits(&busy) {
             busy = self.freed.wait(busy).unwrap_or_else(PoisonError::into_inner);
         }
-        *busy += 1;
-        self.peak.fetch_max(*busy, Ordering::Relaxed);
+        self.reserve(&mut busy, request)
+    }
+
+    fn reserve(&self, busy: &mut Vec<RenderRequest>, request: RenderRequest) -> GpuRenderSlot<'_> {
+        busy.push(request);
+        self.peak.fetch_max(busy.len(), Ordering::Relaxed);
         #[cfg(test)]
         self.entered.fetch_add(1, Ordering::SeqCst);
-        GpuRenderSlot(self)
+        GpuRenderSlot(self, request)
     }
 }
 
 impl Drop for GpuRenderSlot<'_> {
     fn drop(&mut self) {
         let mut busy = self.0.busy.lock().unwrap_or_else(PoisonError::into_inner);
-        *busy = busy.saturating_sub(1);
-        self.0.freed.notify_one();
+        if let Some(i) = busy.iter().position(|request| *request == self.1) {
+            busy.swap_remove(i);
+        }
+        // A smaller waiting frame can fit even when a larger one cannot.
+        self.0.freed.notify_all();
     }
 }
 
@@ -1262,11 +1310,14 @@ impl Frames {
     /// permit. Preserve their high-water mark across playback stops.
     pub(crate) fn preview_admission(&self) -> serde_json::Value {
         let Ok(q) = self.queue.try_lock() else { return serde_json::Value::Null };
+        let reserved = GPU_RENDER_SLOTS.busy.try_lock().ok().map(|active| active.iter().fold(0u64, |sum, r| sum.saturating_add(r.canvas)));
         serde_json::json!({
             "capacity": q.gpu_capacity,
             "limit": q.gpu_limit.max(1).min(q.gpu_capacity.unwrap_or(MAX_GPU_RENDERS)).min(q.lanes),
             "activeLanes": q.gpu_lanes,
             "peakLanes": q.gpu_peak_lanes,
+            "activeCanvasBytes": reserved,
+            "deviceCanvasBudgetBytes": q.device_canvas_budget,
         })
     }
 
@@ -2490,6 +2541,12 @@ impl Worker {
             && q.gpu_sampled == Some(now)
         {
             let capacity = preview_capacity(sample, size, ram, vram);
+            // The allocator peak already includes the sampled frame. Charge
+            // active canvases against that one canvas plus spare device bytes.
+            q.device_canvas_budget = sample.map(|m| {
+                let canvas = (size[0] as u64).saturating_mul(size[1] as u64).saturating_mul(16);
+                m.budget.saturating_sub(m.peak).saturating_sub(m.reserve).saturating_add(canvas)
+            });
             let current = q.playhead.is_some_and(|p| p.series.same_series(&key));
             q.set_gpu_capacity(if current { capacity } else { capacity.min(MAX_GPU_RENDERS) });
         }
@@ -2546,8 +2603,9 @@ impl Worker {
         r.accel = Some(&display);
         r.active_accel()?;
         let f = {
-            let limit = self.queue.try_lock().ok()?.render_slots();
-            let _slot = GPU_RENDER_SLOTS.try_acquire(limit)?;
+            let (limit, device) = self.queue.try_lock().ok().map(|q| (q.render_slots(), q.device_canvas_budget))?;
+            let request = self.cache.try_lock().ok().map(|c| job.render_request(limit, device, &c))?;
+            let _slot = GPU_RENDER_SLOTS.try_acquire(request)?;
             g.within_memory(|| g.render_display(&r, job.comp, job.t))
         };
         effectcraft_engine::render::Accelerator::frame_end(g);
@@ -2697,8 +2755,9 @@ impl Worker {
     /// Release the permit before retrying on the CPU. Only smooth playback
     /// with three scheduled lanes may use the additional slot.
     fn gpu_attempt<T>(&self, gpu: &Gpu, job: &Job, render: impl FnOnce() -> T) -> Result<T, GpuAttemptError> {
-        let limit = self.queue.lock().map_or(1, |q| q.render_slots());
-        let _slot = GPU_RENDER_SLOTS.for_render(limit).ok_or(GpuAttemptError::Busy)?;
+        let (limit, device) = self.queue.lock().map_or((1, None), |q| (q.render_slots(), q.device_canvas_budget));
+        let request = self.cache.lock().map(|c| job.render_request(limit, device, &c)).map_err(|_| GpuAttemptError::Busy)?;
+        let _slot = GPU_RENDER_SLOTS.for_render(request).ok_or(GpuAttemptError::Busy)?;
         // The wait may outlive the request. Never cancel on elapsed time.
         if job.cancel.load(Ordering::Relaxed) {
             return Err(GpuAttemptError::Cancelled);
@@ -2747,6 +2806,11 @@ struct Job {
 }
 
 impl Job {
+    fn render_request(&self, slots: usize, device: Option<u64>, cache: &Cache) -> RenderRequest {
+        let size = self.src.project.comp(self.comp).map_or((1, 1), |c| effectcraft_render::frame_size(c.width, c.height, self.opts.scale));
+        RenderRequest::new(slots, size, cache.budget, cache.gpu_budget, device)
+    }
+
     /// The footage this job's render reads, called off with the job.
     fn footage(&self) -> CancellableFootage<'_> {
         CancellableFootage { inner: self.src.footage.as_ref(), cancel: self.cancel.clone() }
@@ -2791,6 +2855,7 @@ struct Queue {
     gpu_limit: usize,
     /// Last worker-side RAM and VRAM estimate, separate from UI backoff.
     gpu_capacity: Option<usize>,
+    device_canvas_budget: Option<u64>,
     gpu_sampled: Option<web_time::Instant>,
     /// The limit that last stalled the window: tried again only after [`GPU_LANE_RETRY`].
     gpu_stalled_at: usize,
