@@ -32,8 +32,8 @@ pub use invoke::{invoke, panel_command_id, reveal, waits_on_dialog};
 #[cfg(test)]
 use shortcuts::modifiers_at_start;
 pub use shortcuts::{
-    Binding, bindings, chord_matches, claim_mini_flowchart_tab, forwardable_during_text_edit, handle_shortcuts, handle_tab_shortcut, hold_mini_flowchart_keys,
-    parse_shortcut, return_held_keys, shortcut_text,
+    Binding, bindings, chord_matches, claim_mini_flowchart_tab, forwardable_during_text_edit, handle_shortcuts, handle_tab_shortcut, handle_waiting_axis_keys,
+    hold_mini_flowchart_keys, parse_shortcut, return_held_keys, shortcut_text,
 };
 
 pub struct UiCommand {

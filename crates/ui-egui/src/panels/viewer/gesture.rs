@@ -13,8 +13,13 @@ pub(super) enum Gesture {
         start: [f64; 2],
         /// The grabbed layer's feature nearest the pointer (comp px at the start): it snaps.
         snap_src: Option<[f64; 2]>,
-        /// Applied comp-space delta and the project snapshot that owns it, when moving the whole path.
-        applied_path: Option<([f64; 2], Weak<Project>)>,
+        /// Started on a gizmo arrow: the drag stays on that arrow's axis, and X, Y and Z are no
+        /// axis keys in it.
+        on_arrow: bool,
+        /// The Position change applied to each layer and the project snapshot that owns it, when
+        /// moving the whole path. (A change and not the pointer's travel: an axis key pressed or let
+        /// go during the drag changes what the same travel moves.)
+        applied_path: Option<(Vec<[f64; 3]>, Weak<Project>)>,
     },
     /// A light source or its Point of Interest dragged in its camera-facing plane.
     Light {
