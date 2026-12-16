@@ -142,6 +142,14 @@ pub(crate) fn entry_enabled(app: &EffectcraftApp, e: &MenuEntry) -> bool {
     if e.command == "window.panel" {
         return true;
     }
+    if matches!(
+        e.command.as_str(),
+        "layer.enablePerChar3D" | "layer.addTextAnimator" | "layer.addTextAnimatorProperty" | "layer.addTextSelector" | "text.animatorFontAxes"
+    ) && let Some(id) = e.params.get("layer").and_then(Value::as_u64)
+    {
+        let layer = app.session.active_comp().and_then(|c| c.layer(effectcraft_engine::project::LayerId(id)));
+        return layer.is_some_and(|l| matches!(l.source, effectcraft_engine::project::LayerSource::Text));
+    }
     app.session.is_enabled(&e.command)
 }
 

@@ -6001,7 +6001,7 @@ fn text_anim_popups(
     actions: &mut Vec<(String, serde_json::Value)>,
 ) {
     let (x, cy) = (at.x, at.y);
-    use effectcraft_engine::project::build::TEXT_ANIMATOR_KINDS;
+    use effectcraft_engine::menus::{AnimatorTarget, MenuEntry, MenuNode, text_animator_nodes};
     if !matches!(layer.source, LayerSource::Text) {
         return;
     }
@@ -6026,60 +6026,31 @@ fn text_anim_popups(
     }));
     icons::paint(p, br.shrink(3.0), Icon::ChevronRight, if resp.hovered() { t.text } else { t.text_dim });
     app.auto.add(&format!("timeline.group.{uid}.{key}"), br, label);
-    let pop = egui::Id::unique(("tl-textanim-pop", uid));
-    if resp.clicked() {
-        widgets::open_popup(ui, pop);
-    }
-    let per_char = layer.props.prop("text/perChar3d").is_some_and(|q| q.value.as_bool());
-    let mut opts: Vec<String> = Vec::new();
-    let mut acts: Vec<(String, serde_json::Value)> = Vec::new();
-    if key == "animate" {
-        opts.push(tr(if per_char { "Disable Per-character 3D" } else { "Enable Per-character 3D" }).to_string());
-        acts.push(("layer.enablePerChar3D".into(), json!({"layer": layer.id.0, "enabled": !per_char})));
-        opts.push("-".into());
-        acts.push((String::new(), json!(null)));
-        for (k, l) in TEXT_ANIMATOR_KINDS {
-            // The engine names these. `command_label` asks the menu for the row Animation ▸ Animate
-            // Text uses and falls back to the panel catalog, which holds the split names the menu
-            // does not list (`Fill Color: RGB` and the other colour rows), so no item is left in
-            // English. A separator is not a label.
-            opts.push(if *k == "-" { "-".into() } else { crate::i18n::command_label("layer.addTextAnimator", l).to_string() });
-            acts.push(if *k == "-" { (String::new(), json!(null)) } else { ("layer.addTextAnimator".into(), json!({"layer": layer.id.0, "property": k})) });
-        }
-        // Variable Font Axes of the layer's font.
-        if let Some(effectcraft_engine::keyframe::Value::Text(doc)) = layer.props.prop("text/sourceText").map(|p| p.value.clone()) {
-            let face = effectcraft_engine::text::resolve(&doc.font, &doc.style).face;
-            let axes = effectcraft_engine::text::variable::font_axes(face);
-            if !axes.is_empty() {
-                opts.push("-".into());
-                acts.push((String::new(), json!(null)));
-            }
-            for a in axes {
-                opts.push(tr_args("Variable Font Axes: {}", &[&a.name]));
-                acts.push(("text.animatorFontAxes".into(), json!({"layer": layer.id.0, "axis": a.tag})));
-            }
-        }
+    let mut nodes = text_animator_nodes(if key == "add" {
+        AnimatorTarget::AddTo { layer: layer.id.0, animator: uid }
     } else {
-        for (kind, l) in [("range", "Selector: Range"), ("wiggly", "Selector: Wiggly"), ("expression", "Selector: Expression")] {
-            opts.push(tr(l).to_string());
-            acts.push(("layer.addTextSelector".into(), json!({"layer": layer.id.0, "animator": uid, "kind": kind})));
-        }
-        opts.push("-".into());
-        acts.push((String::new(), json!(null)));
-        for (k, l) in TEXT_ANIMATOR_KINDS {
-            opts.push(if *k == "-" { "-".into() } else { tr_args("Property: {}", &[&crate::i18n::command_label("layer.addTextAnimator", l)]) });
-            acts.push(if *k == "-" {
-                (String::new(), json!(null))
-            } else {
-                ("layer.addTextAnimatorProperty".into(), json!({"layer": layer.id.0, "animator": uid, "property": k}))
-            });
-        }
-    }
-    if let Some(i) = widgets::popup_menu(ui, pop, br.left_bottom(), &opts, None)
-        && let Some((id, params)) = acts.get(i).filter(|a| !a.0.is_empty())
+        AnimatorTarget::New { layer: Some(layer.id.0) }
+    });
+    if key == "animate"
+        && let Some(effectcraft_engine::keyframe::Value::Text(doc)) = layer.props.prop("text/sourceText").map(|p| p.value.clone())
     {
-        actions.push((id.clone(), params.clone()));
+        let face = effectcraft_engine::text::resolve(&doc.font, &doc.style).face;
+        let axes = effectcraft_engine::text::variable::font_axes(face);
+        if !axes.is_empty() {
+            nodes.push(MenuNode::Separator);
+        }
+        nodes.extend(axes.into_iter().map(|a| {
+            MenuNode::Item(MenuEntry {
+                label: tr_args("Variable Font Axes: {}", &[&a.name]),
+                command: "text.animatorFontAxes".into(),
+                params: json!({"layer": layer.id.0, "axis": a.tag}),
+                shortcut: None,
+                alt_shortcuts: vec![],
+            })
+        }));
     }
+    let chosen = egui::Popup::menu(&resp).style(crate::widgets::menu_style).show(|ui| crate::menus::nodes_menu(app, ui, &nodes));
+    actions.extend(chosen.and_then(|r| r.inner));
 }
 
 /// The command for the Track Matte menu item `i` (`choice`) of a row, setting `layers`' mattes,

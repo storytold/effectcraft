@@ -133,12 +133,19 @@ pub fn menu_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
 /// The entries of top-level menu `name` (the Effect menu is the Effect Controls panel's context
 /// menu); returns the chosen command and its params.
 pub(crate) fn menu_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, name: &str) -> Option<(String, Value)> {
-    let mut clicked = None;
-    if let Some(MenuNode::Submenu { children, .. }) =
+    let Some(MenuNode::Submenu { children, .. }) =
         effectcraft_engine::menus::menu_bar().iter().find(|n| matches!(n, MenuNode::Submenu { label, .. } if label == name))
-    {
-        menu_nodes(app, ui, children, &mut clicked, &mut crate::menu_keys::Nav::default(), 0);
-    }
+    else {
+        return None;
+    };
+    nodes_menu(app, ui, children)
+}
+
+/// Menu `nodes` in a panel's own menu, with the menu bar's labels, check marks and enabled state;
+/// returns the chosen command and its params.
+pub(crate) fn nodes_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, nodes: &[MenuNode]) -> Option<(String, Value)> {
+    let mut clicked = None;
+    menu_nodes(app, ui, nodes, &mut clicked, &mut crate::menu_keys::Nav::default(), 0);
     clicked.map(|(id, params)| (id, if params.is_null() { json!({}) } else { params }))
 }
 
