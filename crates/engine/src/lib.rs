@@ -20,6 +20,7 @@ mod interchange;
 pub mod menus;
 mod output_guard;
 pub mod preview;
+pub mod project_reload;
 pub mod render_queue;
 pub mod replay;
 pub mod scriptui;
@@ -98,6 +99,7 @@ pub use doc_state::{CompSelection, EditorState, KeyClip, KeyMove, KeyRef, LinkCl
 pub use error::{EngineError, Result};
 pub use event::Event;
 pub use fonts::{FontRow, font_features, font_menu, font_preview, font_styles, text_families};
+pub use output_guard::OutputGuard;
 pub use services::{FsServices, Importer, PCRAFT_MAX_INPUT, Services, pcraft_too_large};
 pub use session::upgrade_effects;
 
@@ -116,9 +118,21 @@ pub struct Session {
     pub ime_revision: u64,
     pub saved_revision: u64,
     /// The project as last opened or saved: the project is unmodified while it is this very
-    /// snapshot, so undoing back to the saved state clears the modified mark.
+    /// snapshot, so undoing back to the saved state clears the modified mark. After a plug-in
+    /// upgrade of a saved project it is the upgraded project, which was never written to a file.
     pub saved_project: Arc<Project>,
+    /// Advances whenever [`Session::mark_saved`] or `mark_unsaved` sets the baseline: a save, an
+    /// open or a restore, and a footage check or reload that changes only the disk state of a
+    /// clean project. An in-memory plug-in upgrade keeps the generation because it only adapts the
+    /// existing baseline.
+    pub saved_baseline_generation: u64,
     pub path: Option<String>,
+    /// Size + mtime of `path` as last opened/saved by this session. The project watcher uses it
+    /// to tell its own writes from an external edit.
+    pub project_stamp: Option<(u64, u128)>,
+    /// A save whose post-write check failed: the first observation of this path must be reported
+    /// as an external change, never adopted as the baseline.
+    pub project_stamp_unverified: bool,
     pub state: EditorState,
     pub services: Arc<dyn Services>,
     pub footage: Arc<dyn FootageSource>,
@@ -142,6 +156,8 @@ pub struct Session {
     pub storage_quota: Option<Arc<dyn effectcraft_project::render_queue::StorageQuota>>,
     /// The running (or finished, not yet polled) render.
     pub render_job: Option<render_queue::RenderJob>,
+    /// Latest Render Queue outcome in this open project.
+    pub last_render_item: Option<render_queue::LastRenderItem>,
     /// The running (or finished, not yet polled) track analysis.
     pub track_job: Option<tracking::TrackJob>,
     /// The running (or finished, not yet polled) mask track.
@@ -215,6 +231,11 @@ pub struct Session {
     /// External effect helpers (native hosts link `effectcraft-helper-host`):
     /// `effect.helpers.list`, `effect.helpers.scan`, `effect.helpers.load`.
     pub helpers: Option<HelperHooks>,
+    /// How many plug-in effects were registered when the open project's plug-in instances were
+    /// last brought up to date (see [`Session::upgrade_new_plugin_effects`]). `usize::MAX` marks
+    /// the instances stale (after Undo, Redo, a history jump or a rolled-back batch), so the next
+    /// command upgrades them again.
+    pub plugins_seen: usize,
     /// Renders a module without registering it (`library.preview`; set with `plugin_loader`).
     pub plugin_previewer: Option<PluginPreviewer>,
     /// Where effect plug-ins live (hosts set it; else `Plug-ins` next to the settings): the
@@ -230,6 +251,11 @@ pub struct Session {
     /// The system is in a low-memory episode (the cache budgets stay reduced until it ends, see
     /// [`sysinfo::SysMemory::still_low`] and [`Session::memory_budget`]).
     pub memory_low: bool,
+    /// The most the footage frames (and decoded planes) hold by themselves, below the common
+    /// budget ([`Session::apply_cache_budgets`]); `None`: the whole budget, as in the desktop app.
+    /// Headless sessions (the CLI, its MCP server) set it: their renders read each footage frame
+    /// about once, so frames kept up to the whole budget only cost memory (#4157).
+    pub footage_cap: Option<usize>,
     /// The keyframe drag in progress (`keys.move` with a merge key).
     pub key_move: Option<KeyMove>,
     /// Reads the system's memory in the background for [`Session::memory_tick`].
@@ -282,7 +308,31 @@ pub struct Session {
     /// is, settings that guard what scripts may do can't change (see
     /// [`prefs::Scripting::same_permissions`]).
     pub script_calls: ScriptCalls,
+    /// Output guards built so far ([`Session::output_guard`]; a command checks all the files it
+    /// writes with one, #3328).
+    pub output_guards: std::sync::atomic::AtomicU64,
+    /// Checks each command before it runs while set ([`Session::execute`]): the desktop app sets it
+    /// while it runs an agent's request, so the agent stays inside its agent folders.
+    pub command_gate: Option<CommandGate>,
+    /// Set with the [`Session::command_gate`] while an agent's request or input runs (it stays set
+    /// while the gate is taken for the command itself): a project opened then
+    /// reads its footage through this wrapper (the agent folders), as a headless agent session does
+    /// (#4387). The person's next project reads through [`Session::footage`] as before.
+    pub agent_footage: Option<FootageWrap>,
+    /// The footage source from before an agent's project wrapped it ([`Session::agent_footage`]).
+    pub unconfined_footage: Option<Arc<dyn FootageSource>>,
+    /// Set while `file.revert` reopens the open project from its own file (also the reload after
+    /// it changed on disk): an agent's project keeps the agent's footage limits then.
+    pub reverting: bool,
 }
+
+/// Wraps the session's footage source for a project an agent opened ([`Session::agent_footage`]).
+pub type FootageWrap = Arc<dyn Fn(Arc<dyn FootageSource>) -> Arc<dyn FootageSource> + Send + Sync>;
+
+/// A check run before a command (id, params), with the session to look things up in: `Err` refuses
+/// the command with that reason. While it runs, the session has no gate, so the commands it runs
+/// to look things up aren't checked again.
+pub type CommandGate = Arc<dyn Fn(&mut Session, &str, &Value) -> std::result::Result<(), String> + Send + Sync>;
 
 /// The count behind [`Session::running_for_script`]; only the engine changes it.
 #[derive(Clone, Copy, Debug, Default)]
@@ -335,6 +385,7 @@ impl Default for Session {
         let project = Arc::new(Project::default());
         Session {
             saved_project: project.clone(),
+            saved_baseline_generation: 0,
             project,
             history: History::default(),
             revision: 0,
@@ -342,7 +393,9 @@ impl Default for Session {
             ime_revision: commands::text_edit::next_ime_revision().unwrap_or(u64::MAX),
             saved_revision: 0,
             path: None,
-            state: EditorState { snapping: true, view_layout: 1, ..Default::default() },
+            project_stamp: None,
+            project_stamp_unverified: false,
+            state: EditorState { view_layout: 1, ..Default::default() },
             services: Arc::new(FsServices),
             footage: Arc::new(NoFootage),
             expr: None,
@@ -354,6 +407,7 @@ impl Default for Session {
             exporter: None,
             storage_quota: None,
             render_job: None,
+            last_render_item: None,
             track_job: None,
             mask_job: None,
             warp_job: None,
@@ -384,12 +438,14 @@ impl Default for Session {
             script: None,
             plugin_loader: None,
             helpers: None,
+            plugins_seen: 0,
             plugin_previewer: None,
             plugins_dir: None,
             library: Default::default(),
             script_ui: scriptui::ScriptUi::default(),
             sys_memory: None,
             memory_low: false,
+            footage_cap: None,
             key_move: None,
             memory_watch: Default::default(),
             disk_watch: Default::default(),
@@ -411,6 +467,11 @@ impl Default for Session {
             aux_footage: None,
             aux_needs: None,
             script_calls: ScriptCalls::default(),
+            output_guards: Default::default(),
+            command_gate: None,
+            agent_footage: None,
+            unconfined_footage: None,
+            reverting: false,
         }
     }
 }

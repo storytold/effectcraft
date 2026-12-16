@@ -498,7 +498,17 @@ pub const RENDER_WAIT_MESSAGE: &str = "A script is rendering. Stop the render or
 /// These inspections do not run callbacks or collect unrelated background edits. In
 /// particular, `journal: false` is not a read-only guarantee (`engine.batch`, `jobs.wait`).
 pub fn allowed_during_render(command: &str) -> bool {
-    matches!(command, "renderQueue.stop" | "renderQueue.list" | "editor.state" | "app.capabilities" | "command.list" | "scriptui.list" | "scriptui.get")
+    matches!(
+        command,
+        "renderQueue.stop"
+            | "renderQueue.list"
+            | "renderQueue.progress"
+            | "editor.state"
+            | "app.capabilities"
+            | "command.list"
+            | "scriptui.list"
+            | "scriptui.get"
+    )
 }
 
 /// The open script windows.

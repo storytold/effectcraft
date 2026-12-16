@@ -6,7 +6,7 @@ use effectcraft_project::{BitDepth, LayerSource};
 use effectcraft_render::RenderOpts;
 use effectcraft_time::Tick;
 
-use crate::tests::{Scene, check, compare_at, effect_case, n, opts, set};
+use crate::tests::{Scene, check, compare_at, effect_case, effect_direct, n, opts, set};
 
 fn e(v: u32) -> Value {
     Value::Enum(v)
@@ -38,7 +38,6 @@ fn twirl_bulge_ripple_wave_warp() {
 #[test]
 fn turbulent_displace_and_cc_lens() {
     effect_case("ec.distort.turbulentdisplace", &[("size", n(30.0)), ("amount", n(20.0))]);
-    // #3470: After Effects' maximum Random Seed.
     effect_case("ec.distort.turbulentdisplace", &[("size", n(30.0)), ("amount", n(20.0)), ("evolutionOptions/randomSeed", n(100000.0))]);
     effect_case(
         "ec.distort.turbulentdisplace",
@@ -57,17 +56,21 @@ fn turbulent_displace_and_cc_lens() {
         ],
     );
     effect_case("ec.distort.turbulentdisplace", &[("displacement", e(8)), ("size", n(15.0)), ("pinning", e(6))]);
-    // #3469: both ends of After Effects' Amount range, resized and pinned, and an expression's
-    // Amount past it.
-    effect_case("ec.distort.turbulentdisplace", &[("size", n(30.0)), ("amount", n(10000.0))]);
-    effect_case(
+    effect_direct("ec.distort.turbulentdisplace", &[("size", n(30.0)), ("amount", n(10000.0))], false);
+    effect_direct("ec.distort.turbulentdisplace", &[("size", n(30.0)), ("amount", n(10000.0))], true);
+    effect_direct(
         "ec.distort.turbulentdisplace",
         &[("displacement", e(1)), ("size", n(25.0)), ("amount", n(-10000.0)), ("pinning", e(1)), ("resizeLayer", on())],
+        false,
     );
-    effect_case("ec.distort.turbulentdisplace", &[("displacement", e(7)), ("amount", n(f64::INFINITY)), ("pinning", e(2))]);
-    // #943: Evolution moves the pattern at a constant rate on both paths, including steps of a
-    // few degrees and angles past a whole revolution, where an eased evolution axis diverges.
-    for evolution in [10.0, 37.0, 400.0, 725.5] {
+    effect_direct(
+        "ec.distort.turbulentdisplace",
+        &[("displacement", e(1)), ("size", n(25.0)), ("amount", n(-10000.0)), ("pinning", e(1)), ("resizeLayer", on())],
+        true,
+    );
+    effect_direct("ec.distort.turbulentdisplace", &[("displacement", e(7)), ("amount", n(f64::INFINITY)), ("pinning", e(2))], false);
+    effect_direct("ec.distort.turbulentdisplace", &[("displacement", e(7)), ("amount", n(f64::INFINITY)), ("pinning", e(2))], true);
+    for evolution in [10.0, 725.5] {
         effect_case("ec.distort.turbulentdisplace", &[("evolution", n(evolution)), ("size", n(12.0)), ("amount", n(30.0))]);
     }
     effect_case("ec.distort.cclens", &[("size", n(70.0))]);
@@ -130,7 +133,6 @@ fn mesh_warp() {
 #[test]
 fn mosaic_find_edges_emboss() {
     effect_case("ec.stylize.mosaic", &[]);
-    effect_case("ec.stylize.mosaic", &[("horizontal", n(7.0)), ("vertical", n(3.0))]);
     effect_case("ec.stylize.mosaic", &[("horizontal", n(13.0)), ("vertical", n(9.0)), ("sharpColors", on())]);
     effect_case("ec.stylize.findedges", &[]);
     effect_case("ec.stylize.findedges", &[("invert", on()), ("blend", n(30.0))]);

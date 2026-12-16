@@ -208,6 +208,113 @@ pub fn handle_shortcuts(app: &mut EffectcraftApp, ctx: &egui::Context) {
     handle_shortcuts_impl(app, ctx, false);
 }
 
+/// A plain (unmodified, not repeated) press of `key`.
+fn plain_press(e: &egui::Event, key: egui::Key) -> bool {
+    matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, modifiers, .. } if *k == key && !modifiers.any())
+}
+
+/// Whether a plain Tab pressed now is the Composition Mini-Flowchart's: the Composition, Layer or
+/// Timeline panel is active with a comp open, Tab is bound to it, and no text field, dialog, menu
+/// or widget outside the panel has the keyboard, and the focus wasn't reached with the keyboard
+/// (traversal goes on; Shift+Tab starts it).
+fn tab_is_mini_flowchart(app: &EffectcraftApp, ctx: &egui::Context) -> bool {
+    if crate::panels::precomp::modal_open(app)
+        || app.ui.start_screen
+        || app.session.active_comp_id().is_none()
+        || app.session.state.text_edit.is_some()
+        || !matches!(app.ui.focused, PanelKind::Composition | PanelKind::Viewer(_) | PanelKind::Layer | PanelKind::Timeline)
+        || crate::widgets::any_menu_open(ctx)
+        || crate::panels::shortcut_editor::recording(app)
+        || ctx.text_edit_focused()
+    {
+        return false;
+    }
+    if !bindings(&app.session).into_iter().any(|(m, k, id, _)| k == egui::Key::Tab && !m.any() && id == "comp.miniFlowchart") {
+        return false;
+    }
+    // A widget with keyboard focus inside the active panel gives Tab up; one elsewhere (the
+    // toolbar, a dock tab) keeps it for keyboard traversal.
+    let Some(focus) = ctx.memory(|m| m.focused()) else { return true };
+    if app.tab_traversal {
+        return false;
+    }
+    let body = app
+        .auto
+        .find(&format!("panel.{}", app.ui.focused.id()))
+        .map(|e| egui::Rect::from_min_size(egui::pos2(e.rect[0], e.rect[1]), egui::vec2(e.rect[2], e.rect[3])));
+    ctx.read_response(focus).zip(body).is_some_and(|(r, b)| b.contains_rect(r.rect))
+}
+
+/// Before the frame's input reaches the window runtime and egui (`raw_input_hook`): hold back the
+/// presses the Composition Mini-Flowchart will read, so neither moves the keyboard focus with Tab
+/// or takes the arrows. The runtime takes a plain Tab for the whole window (keyboard traversal), so
+/// Tab never reached the binding (#3772). The frame puts them back first ([`return_held_keys`]).
+pub fn hold_mini_flowchart_keys(app: &mut EffectcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
+    use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Enter, Escape, Space, Tab};
+    // A pointer press ends keyboard traversal: a widget it focuses gives Tab up again.
+    if raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. })) {
+        app.tab_traversal = false;
+    }
+    let tab = |e: &egui::Event| matches!(e, egui::Event::Key { key: Tab, pressed: true, modifiers, .. } if !modifiers.ctrl && !modifiers.alt && !modifiers.command && !modifiers.mac_cmd);
+    // A script render owns the UI (the frame draws only its progress): no keys are held for later.
+    if app.session.script_ui.render_host.is_some() {
+        return;
+    }
+    let keys: &[egui::Key] = if app.ui.mini_flowchart.is_some() && !crate::panels::precomp::modal_open(app) {
+        &[Tab, Escape, Enter, Space, ArrowLeft, ArrowRight, ArrowUp, ArrowDown]
+    } else if raw.events.iter().any(|e| plain_press(e, Tab)) && tab_is_mini_flowchart(app, ctx) {
+        &[Tab]
+    } else {
+        // A Tab or Shift+Tab that moves the keyboard focus from widget to widget.
+        if raw.events.iter().any(tab) {
+            app.tab_traversal = true;
+        }
+        return;
+    };
+    let held = &mut app.held_keys;
+    raw.events.retain(|e| {
+        let hold = keys.iter().any(|k| plain_press(e, *k))
+            || matches!(e, egui::Event::Key { key, pressed: false, modifiers, .. } if keys.contains(key) && !modifiers.any());
+        if hold {
+            held.push(e.clone());
+        }
+        !hold
+    });
+}
+
+/// Put the presses [`hold_mini_flowchart_keys`] held back into this pass's input, first.
+pub fn return_held_keys(app: &mut EffectcraftApp, ctx: &egui::Context) {
+    if !app.held_keys.is_empty() {
+        let held = std::mem::take(&mut app.held_keys);
+        ctx.input_mut(|i| {
+            i.events.splice(0..0, held);
+        });
+    }
+}
+
+/// After Effects: Tab toggles the Composition Mini-Flowchart while the Composition, Layer or
+/// Timeline panel is active ([`tab_is_mini_flowchart`]). Claim the press before egui's own Tab
+/// focus traversal and the shortcuts see it. Returns whether it ran.
+pub fn claim_mini_flowchart_tab(app: &mut EffectcraftApp, ctx: &egui::Context) -> bool {
+    if !ctx.input(|i| i.events.iter().any(|e| plain_press(e, egui::Key::Tab))) || !tab_is_mini_flowchart(app, ctx) {
+        return false;
+    }
+    let had = ctx.memory(|m| m.focused());
+    if let Some(focus) = had {
+        ctx.memory_mut(|m| m.surrender_focus(focus));
+    }
+    ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Tab, modifiers, .. } if !modifiers.any())));
+    if let Err(e) = invoke(app, ctx, "comp.miniFlowchart", json!({})) {
+        app.ui.status = e;
+    }
+    // Closing it gives the keyboard focus back to the widget in the panel that had it.
+    if app.ui.mini_flowchart.is_some() {
+        app.ui.mini_flow.restore = had;
+    }
+    true
+}
+
 /// Tab can acquire widget focus while the current frame is drawn. Dispatch its application
 /// binding only afterward, and only when no widget owned focus before or after layout.
 pub fn handle_tab_shortcut(app: &mut EffectcraftApp, ctx: &egui::Context) {
@@ -229,6 +336,8 @@ fn escape_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
     ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     if app.dialog == Some(crate::Dialog::LayerStyles) {
         crate::panels::layer_styles_dialog::finish(app, false);
+    } else if app.dialog == Some(crate::Dialog::CommandPalette) {
+        crate::panels::dialogs::close_palette(app, ctx);
     } else if app.dialog == Some(crate::Dialog::GradientEditor) {
         // Escape is Cancel: the preview rolls back.
         crate::panels::gradient_editor::finish(app, false, ctx);
@@ -262,6 +371,10 @@ fn cancel_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
     }
     if app.dialog == Some(crate::Dialog::GradientEditor) {
         crate::panels::gradient_editor::finish(app, false, ctx);
+        return;
+    }
+    if app.dialog == Some(crate::Dialog::CommandPalette) {
+        crate::panels::dialogs::close_palette(app, ctx);
         return;
     }
     // Escape in Settings is Cancel: restore the settings from when it opened.
@@ -328,19 +441,17 @@ fn numpad_star_marker(app: &mut EffectcraftApp, ctx: &egui::Context) {
         return;
     }
     let bound = app.session.shortcuts().bindings().into_iter().find(|(k, _)| *k == "Num*").map(|(_, b)| (b.command.clone(), b.params.clone()));
-    // As in After Effects, it marks the selected layers; only with none selected does it add
-    // a composition marker (#976).
-    let bound =
-        bound.map(
-            |(id, params)| {
-                if id == "comp.addMarker" && !app.session.state.selected_layers.is_empty() { ("layer.addMarker".to_owned(), params) } else { (id, params) }
-            },
-        );
-    if let Some((id, params)) = bound
-        && let Err(e) = invoke(app, ctx, &id, if params.is_null() { json!({}) } else { params })
-    {
-        app.ui.status = e;
+    if let Some((id, params)) = bound {
+        let target = marker_shortcut_target(app, &id);
+        if let Err(e) = invoke(app, ctx, target, if params.is_null() { json!({}) } else { params }) {
+            app.ui.status = e;
+        }
     }
+}
+
+/// Marker keys mark selected layers first, or the composition with no layer selection.
+fn marker_shortcut_target<'a>(app: &EffectcraftApp, id: &'a str) -> &'a str {
+    if id == "comp.addMarker" && !app.session.state.selected_layers.is_empty() { "layer.addMarker" } else { id }
 }
 
 /// Panels that handle Enter themselves (rename, apply, open the row).
@@ -360,6 +471,13 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
     // preview.
     if ctx.input(|i| i.pointer.any_down()) || crate::framework::widget_has_keyboard(ctx) {
         ctx.data_mut(|d| d.remove::<bool>(space_tap_id()));
+    }
+    // A script's modal dialog (not `app.dialog`) blocks the app: no workspace shortcut runs behind
+    // it, and its keys stay in egui's input for it. Space ran Play Current Preview behind it while
+    // the Mini-Flowchart's pill had the focus (`widget_has_keyboard` leaves the pill out).
+    if crate::panels::scriptui_view::modal_window_open(app) {
+        ctx.data_mut(|d| d.remove::<bool>(space_tap_id()));
+        return;
     }
     // While a menu or popup list is open, keys go to it, not to the app (Space must not start a
     // preview behind the menu, #279).
@@ -397,7 +515,6 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
                 continue;
             }
         }
-        // Escape closes dialogs.
         if key == egui::Key::Escape && app.dialog.is_some() {
             cancel_dialog(app, ctx);
             continue;
@@ -460,7 +577,8 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
             {
                 ctx.data_mut(|d| d.insert_temp(system_paste_id(), t.clone()));
             }
-            if let Err(e) = invoke(app, ctx, &id, params) {
+            let target = marker_shortcut_target(app, &id);
+            if let Err(e) = invoke(app, ctx, target, params) {
                 app.ui.status = e;
             }
             ctx.data_mut(|d| d.remove_temp::<String>(system_paste_id()));

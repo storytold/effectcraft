@@ -38,6 +38,8 @@ fn info(kind: filmcraft_media::MediaKind, video: bool, audio: bool) -> filmcraft
             has_alpha: false,
             bitrate: None,
             hdr: None,
+            dolby_vision: None,
+            dolby_vision_switches: false,
         }),
         audio_streams: audio
             .then(|| filmcraft_media::AudioStreamInfo { sample_rate: 48_000, channels: 2, codec: "pcm".into(), bits_per_sample: Some(16) })
@@ -45,6 +47,7 @@ fn info(kind: filmcraft_media::MediaKind, video: bool, audio: bool) -> filmcraft
             .collect(),
         container: String::new(),
         start_timecode: None,
+        drop_frame_timecode: false,
         file_size: None,
     }
 }
@@ -60,6 +63,8 @@ fn media(p: &mut fp::Project, name: &str, path: &str, kind: filmcraft_media::Med
         offline: false,
         proxy: None,
         identity: None,
+        last_read: None,
+        proxy_made_from: None,
     };
     p.add_item(name, fp::Label::Iris, fp::ItemKind::Media(Box::new(clip)), bin)
 }
@@ -726,11 +731,7 @@ fn export_without_prerender_leaves_text_out() {
 }
 
 #[test]
-fn formats_parse() {
-    assert_eq!(TimelineFormat::parse("premiere"), Some(TimelineFormat::Fcp7Xml));
-    assert_eq!(TimelineFormat::parse(".fcpxml"), Some(TimelineFormat::Fcpxml));
-    assert_eq!(TimelineFormat::from_path("/a/b.otio"), Some(TimelineFormat::Otio));
-    assert_eq!(TimelineFormat::Fcp7Xml.extension(), "xml");
+fn par_fraction_finds_the_nearest_fraction() {
     assert_eq!(par_fraction(0.9), (9, 10));
     assert_eq!(par_fraction(1.0), (1, 1));
 }

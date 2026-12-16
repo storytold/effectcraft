@@ -37,7 +37,7 @@ fn apply_settings(c: &mut Comp, p: &Value) {
         if dx != 0.0 || dy != 0.0 {
             for l in c.layers.iter_mut_where(|l| l.parent.is_none()) {
                 if let Some(tr) = l.transform_mut() {
-                    super::layer::offset_position(tr, dx, dy);
+                    super::layer::offset_position(tr, [dx, dy, 0.0]);
                 }
             }
         }
@@ -312,7 +312,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("comp.close", "Close Composition", [], None, "{comp?}", has_comp, close),
         cmd!("comp.workArea", "Set Work Area", [], None, "{start?, end?, set?: begin|end (at CTI)}", has_comp, work_area),
         cmd!("comp.setSwitch", "Composition Switch", [], None, "{switch: hideShy|motionBlur|frameBlending|draft3d, value?}", has_comp, comp_switch),
-        cmd!("comp.addMarker", "Add Marker", [], Some("Num*"), "{time?, comment?}", has_comp, add_marker),
+        cmd!("comp.addMarker", "Add Marker", [], ["Cmd+Alt+M", "Num*"], "{time?, comment?}", has_comp, add_marker),
         cmd!("comp.deleteAllMarkers", "Delete All Markers", [], None, "{comp?}", has_comp_markers, delete_all_markers),
     ]
 }

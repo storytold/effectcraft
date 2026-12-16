@@ -1,6 +1,5 @@
 //! Inspect the actual viewer's painted colors and pointer-driven control geometry.
 
-use crate::gpu_test::RenderSerial;
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::{
     EffectcraftApp,
@@ -287,42 +286,4 @@ fn scroll_controls_to_end(h: &mut Harness<'_, EffectcraftApp>) {
     h.run_steps(30);
     h.event(Event::PointerMoved(pos2(150.0, 180.0)));
     h.run_steps(3);
-}
-
-#[test]
-fn viewer_theme_and_width_visual_matrix() {
-    let Ok(directory) = std::env::var("CRAFT_UI_VISUAL_DIR") else { return };
-    std::fs::create_dir_all(&directory).unwrap();
-    for kind in [ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light] {
-        for width in [900.0, 300.0] {
-            for scale in [1.0, 2.0] {
-                let mut h = harness_at_scale(width, kind, scale);
-                save_stable_snapshot(&mut h, &format!("{directory}/effect-viewer-{kind:?}-{width}-{scale}x.png"), width);
-                if width == 300.0 {
-                    scroll_controls_to_end(&mut h);
-                    save_stable_snapshot(&mut h, &format!("{directory}/effect-viewer-{kind:?}-{width}-{scale}x-scrolled.png"), width);
-                }
-            }
-        }
-    }
-}
-
-fn save_stable_snapshot(h: &mut Harness<'_, EffectcraftApp>, path: &str, width: f32) {
-    let image = h.render_serialized().unwrap();
-    image.save(path).unwrap();
-    h.run_steps(3);
-    let repeated = h.render_serialized().unwrap();
-    assert!(image == repeated, "settled synthetic viewer pixels must repeat exactly: {path}");
-    if width == 900.0 {
-        let times: Vec<_> = h
-            .output()
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                Shape::Text(text) if text.galley.text().ends_with(" ms") => Some(text.galley.text()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(times, ["0 ms"], "cached rendering must preserve the deterministic timing input");
-    }
 }

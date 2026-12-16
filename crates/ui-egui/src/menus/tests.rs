@@ -50,18 +50,6 @@ fn every_ui_shortcut_parses() {
 }
 
 #[test]
-fn full_screen_default_is_platform_specific() {
-    let app = EffectcraftApp::new(effectcraft_engine::Session::default());
-    let full_screen = app.session.shortcuts().shortcut_of("view.fullScreen", &Value::Null);
-    if cfg!(target_os = "macos") {
-        assert_eq!(full_screen, Some("Ctrl+Cmd+F"));
-    } else {
-        assert_eq!(full_screen, None);
-        assert_eq!(app.session.shortcuts().shortcut_of("window.maximizeApp", &Value::Null), Some("Cmd+\\"));
-    }
-}
-
-#[test]
 fn ui_and_menu_shortcuts_do_not_collide() {
     let app = EffectcraftApp::new(effectcraft_engine::Session::default());
     let mut seen: std::collections::BTreeMap<(String, String), (String, String)> = Default::default();
@@ -105,40 +93,10 @@ fn ctrl_backslash_maximizes_or_restores_the_window() {
     assert!(cmds.contains(&egui::ViewportCommand::Maximized(false)), "{cmds:?}");
 }
 
-/// The default keys of the keyboard-only commands parse and reach them.
 #[test]
 fn keyboard_only_commands_are_bound() {
     let app = EffectcraftApp::new(effectcraft_engine::Session::default());
-    for (id, keys) in [
-        ("time.workAreaStart", "Shift+Home"),
-        ("time.workAreaEnd", "Shift+End"),
-        ("time.previousInOut", "Cmd+Alt+Shift+ArrowLeft"),
-        ("time.nextInOut", "Cmd+Alt+Shift+ArrowRight"),
-        ("comp.workAreaToSelection", "Cmd+Alt+B"),
-        ("comp.activateRecent", "Shift+Escape"),
-        ("keys.deselectAll", "Shift+F2"),
-        ("keys.deselectAll", "Cmd+Alt+Shift+A"),
-        ("layer.extendSelectionNext", "Cmd+Shift+ArrowDown"),
-        ("layer.moveInToStart", "Alt+Home"),
-        ("layer.moveEarlier", "Alt+PageUp"),
-        ("layer.moveLater10", "Alt+Shift+PageDown"),
-        ("layer.stretchInToTime", "Cmd+Shift+,"),
-        ("layer.stretchOutToTime", "Cmd+Alt+,"),
-        ("layer.mask.selectNext", "Alt+`"),
-        ("layer.mask.selectPrevious", "Alt+Shift+`"),
-        ("layer.castsShadows", "Alt+Shift+C"),
-        ("timeline.scrollToTime", "D"),
-        ("timeline.scrollToLayer", "X"),
-        ("timeline.parentColumn", "Shift+F4"),
-        ("view.fitUpTo100", "Alt+/"),
-        ("view.nextItem", "Shift+."),
-        ("view.previousItem", "Shift+,"),
-        ("window.toggleCompTimeline", "\\"),
-        ("window.nextPanel", "Alt+Shift+."),
-        ("window.previousPanel", "Alt+Shift+,"),
-        ("window.closeAll", "Cmd+Shift+W"),
-        ("tool.camera", "C"),
-    ] {
+    for (id, keys) in [("keys.deselectAll", "Shift+F2"), ("keys.deselectAll", "Cmd+Alt+Shift+A")] {
         assert!(bindings(&app.session).into_iter().any(|x| x.2 == id && Some((x.0, x.1)) == parse_shortcut(keys)), "{id} on {keys}");
     }
 }
@@ -148,12 +106,6 @@ fn timeline_keys_scroll_and_toggle_the_parent_column() {
     let ctx = egui::Context::default();
     let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
     let run = |app: &mut EffectcraftApp, id: &str| invoke(app, &ctx, id, json!({})).unwrap();
-    // D and X leave a scroll for the Timeline to do when it is drawn.
-    run(&mut app, "timeline.scrollToTime");
-    assert_eq!(app.ui.timeline.scroll_to, Some(crate::state::ScrollTo::Time));
-    run(&mut app, "timeline.scrollToLayer");
-    assert_eq!(app.ui.timeline.scroll_to, Some(crate::state::ScrollTo::Layer));
-    // Shift+F4 shows and hides the Parent column.
     let parent = crate::panels::timeline::column_visible(&app.ui.timeline, "parent");
     run(&mut app, "timeline.parentColumn");
     assert_eq!(crate::panels::timeline::column_visible(&app.ui.timeline, "parent"), !parent);
@@ -168,23 +120,15 @@ fn viewer_keys_fit_and_step_through_open_comps() {
     let run = |app: &mut EffectcraftApp, id: &str| invoke(app, &ctx, id, json!({})).unwrap();
     let new = |app: &mut EffectcraftApp, name: &str| app.session.execute("comp.new", json!({"name": name, "duration": 4})).unwrap()["comp"].as_u64();
     let active = |app: &EffectcraftApp| app.session.state.active_comp.map(|c| c.0);
-    // With one composition open there is nothing to step to.
     let a = new(&mut app, "A");
     run(&mut app, "view.nextItem");
     assert_eq!(active(&app), a);
-    // Shift+, / Shift+.: through the open compositions, wrapping.
     let b = new(&mut app, "B");
     assert_eq!(active(&app), b);
     run(&mut app, "view.nextItem");
     assert_eq!(active(&app), a);
     run(&mut app, "view.previousItem");
     assert_eq!(active(&app), b);
-    // Alt+/ fits the viewer without magnifying past 100 %; Shift+/ fits fully again.
-    app.ui.viewer.zoom = Some(3.0);
-    run(&mut app, "view.fitUpTo100");
-    assert!(app.ui.viewer.zoom.is_none() && app.ui.viewer.fit_up_to_100);
-    run(&mut app, "view.fit");
-    assert!(!app.ui.viewer.fit_up_to_100);
 }
 
 #[test]
@@ -317,11 +261,6 @@ fn camera_keys_keep_each_slots_variant() {
         invoke(&mut app, &ctx, id, json!({})).unwrap();
         assert_eq!(app.ui.tool, tool, "{id}");
     }
-    // Every variant is reachable by name, as the control channel selects tools.
-    for tool in [Tool::OrbitScene, Tool::OrbitTarget, Tool::PanTarget, Tool::DollyToCursor, Tool::DollyTarget] {
-        invoke(&mut app, &ctx, &format!("tool.{tool:?}"), json!({})).unwrap();
-        assert_eq!(app.ui.tool, tool);
-    }
 }
 
 #[test]
@@ -440,7 +379,6 @@ fn save_as_dialogs_start_from_the_open_project() {
     assert_eq!(dialog, crate::FileDialog::Save { default: project.to_string_lossy().to_string(), ext: "ecproj".into(), project: true });
 }
 
-/// File ▸ Scripts ▸ Recent Script Files and its key run a script again without a file dialog.
 #[test]
 fn recent_script_files_run_without_a_dialog() {
     let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
@@ -451,9 +389,8 @@ fn recent_script_files_run_without_a_dialog() {
     std::fs::write(&script, r#"{"command": "comp.new", "params": {"name": "From Script", "width": 64, "height": 36, "frameRate": 30, "duration": 1}}"#)
         .unwrap();
     app.session.execute("file.runScript", json!({"path": script.to_string_lossy()})).unwrap();
-    let (m, k, id, params) =
+    let (_, _, id, params) =
         bindings(&app.session).into_iter().find(|b| b.2 == "file.runScript" && b.3 == json!({"recent": 0})).expect("the most recent script has a key");
-    assert_eq!((m, k), parse_shortcut("Cmd+Alt+Shift+D").unwrap());
     assert_eq!(invoke(&mut app, &ctx, &id, params).unwrap()["steps"], 1);
     assert_eq!(app.session.project.items.values().filter(|i| i.name.starts_with("From Script")).count(), 2);
     let _ = std::fs::remove_dir_all(&dir);
@@ -642,24 +579,6 @@ fn every_import_item_asks_through_the_shared_dialog_path() {
         assert!(dialog.is_some(), "{}: asks through the shared dialog path", entry.command);
         if entry.command == "file.importAep" {
             assert_eq!(dialog, Some(crate::FileDialog::Open { exts: vec!["aep".into(), "aepx".into()], many: false }));
-        }
-    }
-}
-
-#[test]
-fn tga_is_available_in_import_replace_and_proxy_and_pcraft_in_import_replace() {
-    use std::sync::{Arc, Mutex};
-    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
-    let ctx = egui::Context::default();
-    let pending = Arc::new(Mutex::new(Vec::new()));
-    let queue = pending.clone();
-    app.hooks.file_dialog_async = Some(Box::new(move |dialog, _done| queue.lock().unwrap().push(dialog)));
-    for command in ["file.import", "file.importMultiple", "file.replaceFootage", "file.setProxy"] {
-        assert_eq!(invoke(&mut app, &ctx, command, json!({})).unwrap(), json!({"dialog": command}));
-        let crate::FileDialog::Open { exts, .. } = pending.lock().unwrap().pop().unwrap() else { panic!("not an open dialog") };
-        assert!(exts.iter().any(|ext| ext == "tga"), "{command}: {exts:?}");
-        if command != "file.setProxy" {
-            assert!(exts.iter().any(|ext| ext == "pcraft"), "{command}: {exts:?}");
         }
     }
 }

@@ -3,18 +3,8 @@
 use effectcraft_project::LayerId;
 use serde_json::json;
 
+use super::setup;
 use crate::{KeyRef, Session};
-
-fn setup() -> (Session, u64, u64) {
-    let mut s = Session::default();
-    s.execute_checked("comp.new", json!({"width": 64, "height": 64, "frameRate": 30, "duration": 4})).unwrap();
-    let layer = s.execute_checked("layer.newSolid", json!({"name": "Box", "color": "#fff"})).unwrap()["layer"].as_u64().unwrap();
-    for t in 0..3 {
-        s.execute_checked("prop.addKey", json!({"layer": layer, "path": "transform/opacity", "time": t, "value": t * 25})).unwrap();
-    }
-    let prop = s.active_comp().unwrap().layer(LayerId(layer)).unwrap().props.prop("transform/opacity").unwrap().uid;
-    (s, layer, prop)
-}
 
 fn keys_of(s: &Session, layer: u64, prop: u64) -> Vec<KeyRef> {
     let keys = &s.active_comp().unwrap().layer(LayerId(layer)).unwrap().props.find(prop).unwrap().keys;

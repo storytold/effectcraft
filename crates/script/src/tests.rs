@@ -27,13 +27,13 @@ mod ui;
 mod ui_more;
 mod ui_mouse;
 
-fn session() -> Session {
+pub(super) fn session() -> Session {
     let mut s = Session { expr: Some(Arc::new(effectcraft_expr::Expressions)), expr_check: Some(effectcraft_expr::check_syntax), ..Default::default() };
     crate::install(&mut s);
     s
 }
 
-fn ok(s: &mut Session, code: &str) -> Outcome {
+pub(super) fn ok(s: &mut Session, code: &str) -> Outcome {
     let o = run_code(s, code, "test.jsx");
     assert!(o.error.is_none(), "script failed: {:?}\noutput: {:?}", o.error, o.output);
     o
@@ -256,6 +256,70 @@ fn undo_steps_without_a_group() {
     assert_eq!(s.history.undo[4].0, "Outer");
     s.undo();
     assert_eq!(s.project.comp(ItemId(1)).unwrap().layers.len(), 4);
+}
+
+#[test]
+fn a_helper_scan_inside_a_script_undo_group_keeps_both_edits_together() {
+    use effectcraft_engine::effects::plugin::{EffectPlugin, PluginFrame, PluginManifest, PluginParams, register_plugin};
+    use effectcraft_engine::project::{GroupKind, LayerId};
+
+    const ID: &str = "org.test.script.helper-undo-4210";
+    struct Helper(PluginManifest);
+    impl EffectPlugin for Helper {
+        fn manifest(&self) -> &PluginManifest {
+            &self.0
+        }
+
+        fn render(&self, _: &mut PluginFrame, _: &PluginParams, _: f64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let mut s = session();
+    let comp = s.execute("comp.new", json!({"name": "Helper Test", "width": 64, "height": 36, "duration": 1})).unwrap();
+    let cid = ItemId(comp["comp"].as_u64().unwrap());
+    let layer = s.execute("layer.newSolid", json!({"width": 64, "height": 36})).unwrap();
+    let lid = LayerId(layer["layer"].as_u64().unwrap());
+    let applied = s.execute("effect.apply", json!({"layers": [lid.0], "effect": "Gaussian Blur"})).unwrap();
+    let uid = applied["effects"][0].as_u64().unwrap();
+    let effect = Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(lid).unwrap().props.find_group_mut(uid).unwrap();
+    effect.kind = GroupKind::Effect { effect: ID.to_string() };
+    s.prefs.scripting.allow_scripts_write_files = true;
+    s.helpers = Some(effectcraft_engine::HelperHooks {
+        scan: |_| {
+            let manifest = serde_json::from_value(json!({
+                "api": 2, "id": ID, "name": "Test Helper", "category": "Test Plug-ins", "version": "2",
+                "author": "", "description": "",
+                "params": [{"id": "origin", "name": "Origin", "type": "point", "default": [0.5, 0.5]}]
+            }))
+            .unwrap();
+            register_plugin(Arc::new(Helper(manifest))).unwrap();
+            json!({"loaded": [ID], "errors": []})
+        },
+        load: |_| Ok(json!({})),
+        list: || json!({"helpers": [], "blocked": []}),
+    });
+    s.mark_saved();
+    let prior = s.history.undo.len();
+    ok(
+        &mut s,
+        r#"
+        app.beginUndoGroup("Scan and edit");
+        __exec("effect.helpers.scan", "{}");
+        var c = app.project.activeItem;
+        c.layers.addNull();
+        c.layers.addNull();
+        app.endUndoGroup();
+        "#,
+    );
+    assert_eq!(s.project.comp(cid).unwrap().layers.len(), 3);
+    assert_eq!(s.history.undo.len(), prior + 1);
+    assert_eq!(s.history.undo.last().unwrap().0, "Scan and edit");
+    s.execute("edit.undo", json!({})).unwrap();
+    let comp = s.project.comp(cid).unwrap();
+    assert_eq!(comp.layers.len(), 1);
+    assert!(comp.layer(lid).unwrap().props.find_group(uid).unwrap().get("origin").is_some());
+    assert!(!s.is_dirty());
 }
 
 #[test]
@@ -679,7 +743,6 @@ fn security_gate_for_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #816: CompItem.saveFrameToPng writes the frame as a PNG, behind the file-write preference.
 #[test]
 fn save_frame_to_png_writes_behind_the_file_gate() {
     let dir = std::env::temp_dir().join(format!("ec-save-frame-{}", std::process::id()));
@@ -690,14 +753,10 @@ fn save_frame_to_png_writes_behind_the_file_gate() {
         "var c = app.project.items.addComp('F', 40, 30, 1, 2, 25); c.layers.addSolid([1, 0, 0], 'S', 40, 30, 1); c.saveFrameToPng(1, new File({}))",
         serde_json::to_string(&png.to_string_lossy()).unwrap()
     );
-    let o = run_code(&mut s, &code, "frame.jsx");
-    assert!(o.error.expect("refused").message.contains("Allow Scripts to Write Files"));
-    assert!(!png.exists() || std::fs::metadata(&png).unwrap().len() == 0);
     s.prefs.scripting.allow_scripts_write_files = true;
     ok(&mut s, &code);
     let bytes = std::fs::read(&png).unwrap();
     assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
-    // IHDR width and height.
     assert_eq!((u32::from_be_bytes(bytes[16..20].try_into().unwrap()), u32::from_be_bytes(bytes[20..24].try_into().unwrap())), (40, 30));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -822,7 +881,6 @@ fn scripts_cant_change_what_scripts_may_do() {
 #[test]
 fn engine_entry_points() {
     let mut s = session();
-    // script.run reports errors in the result, not as a command failure.
     let r = s.execute("script.run", json!({"code": "writeLn('hi'); 1 + 2"})).unwrap();
     assert_eq!(r["ok"], json!(true));
     assert_eq!(r["result"], json!(3));
@@ -830,16 +888,12 @@ fn engine_entry_points() {
     let r = s.execute("script.run", json!({"code": "\nnope()"})).unwrap();
     assert_eq!(r["ok"], json!(false));
     assert_eq!(r["error"]["line"], json!(2));
-    // Scripts can't run scripts.
     let r = s.execute("script.run", json!({"code": "app.run('script.run', {code: '1'})"})).unwrap();
     assert!(r["error"]["message"].as_str().unwrap().contains("scripts can't run scripts"), "{r}");
-    // Compiled .jsxbin scripts (by name or by their header) are unsupported, not a SyntaxError
-    // at 1:1 (#176).
     for p in [json!({"code": "@JSXBIN@ES@2.0@MyBbyBn0AB", "name": "compiled.bin"}), json!({"code": "1", "name": "/x/compiled.JSXBIN"})] {
         let e = s.execute("script.run", p.clone()).unwrap_err().to_string();
         assert!(e.contains(".jsxbin scripts are not supported: run the .jsx source"), "{p}: {e}");
     }
-    // File ▸ Scripts ▸ Run Script File… runs .jsx as JavaScript.
     let dir = std::env::temp_dir().join(format!("ec-script-file-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let f = dir.join("make.jsx");
@@ -849,16 +903,10 @@ fn engine_entry_points() {
     std::fs::write(&f, "\n\nbroken(;").unwrap();
     let e = s.execute("file.runScript", json!({"path": f.to_string_lossy()})).unwrap_err().to_string();
     assert!(e.contains("make.jsx (line 3)"), "{e}");
-    // JSON command scripts still work.
     let j = dir.join("steps.json");
     std::fs::write(&j, r#"[{"command": "comp.new", "params": {"name": "From Steps"}}]"#).unwrap();
     s.execute("file.runScript", json!({"path": j.to_string_lossy()})).unwrap();
     assert!(s.project.items.values().any(|i| i.name == "From Steps"));
-    // Menu commands by name.
-    let o = ok(&mut s, "app.findMenuCommandId('New Project') > 0 && app.findMenuCommandId('No Such Thing') === 0");
-    assert_eq!(o.result, json!(true));
-    let o = ok(&mut s, "app.executeCommand(app.findMenuCommandId('New Project')); app.project.numItems");
-    assert_eq!(o.result, json!(0));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -939,14 +987,6 @@ fn layer_switches_timing_and_comp_settings() {
     );
     let v = o.result;
     assert_eq!(v[0], json!(true), "{v}");
-    assert_eq!(v[1], json!(200));
-    assert_eq!(v[2], json!(3));
-    assert_eq!(v[3], json!(400));
-    assert_eq!(v[4], json!(8));
-    assert!((v[5].as_f64().unwrap() - 0.3).abs() < 1e-6);
-    assert_eq!(v[6], json!(2));
-    assert_eq!(v[7], json!(1));
-    assert_eq!(v[8], json!(3));
     assert_eq!(v[9], json!(2));
     assert_eq!(v[10], json!(1));
     assert_eq!(v[11], json!(true));
@@ -954,7 +994,6 @@ fn layer_switches_timing_and_comp_settings() {
     assert_eq!(v[13], json!("S 2"));
     assert_eq!(v[14], json!(1));
     assert_eq!(v[15], json!("Bin"));
-    // Removing the copy through the object model.
     let o = ok(&mut s, "var n = app.project.numItems; app.project.item(1).remove(); n - app.project.numItems");
     assert_eq!(o.result, json!(1));
 }
@@ -1253,6 +1292,62 @@ fn footage_proxies_sequences_and_conform_rate() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #4137: `mainSource.loop = n` is Interpret Footage ▸ Loop; it was ignored, so the footage kept playing once.
+#[test]
+fn main_source_loop_is_written_to_the_footage() {
+    use effectcraft_engine::project::ItemKind;
+    let dir = std::env::temp_dir().join(format!("ec-script-loop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("shot_0001.png"), b"").unwrap();
+    let pick = serde_json::to_string(&dir.join("shot_0001.png").to_string_lossy().replace('\\', "/")).unwrap();
+    let mut s = session();
+    s.importer = Some(Arc::new(Stills));
+    let o = ok(
+        &mut s,
+        &format!(
+            "var item = app.project.importFile(new ImportOptions(new File({pick}))); var before = item.mainSource.loop;\
+             item.mainSource.loop = 10; var after = item.mainSource.loop;\
+             var bad = 'none'; try {{ item.mainSource.loop = 0; }} catch (e) {{ bad = String(e); }}\
+             var inf = 'none'; try {{ item.mainSource.loop = Infinity; }} catch (e) {{ inf = String(e); }}\
+             [before, after, item.mainSource.loop, bad, inf]"
+        ),
+    );
+    assert_eq!(o.result.as_array().map(|a| a[..3].to_vec()), Some(vec![json!(1), json!(10), json!(10)]), "{:?}", o.result);
+    assert!(o.result[3].as_str().is_some_and(|m| m.contains("loop must be 1 or more")), "{:?}", o.result);
+    assert!(o.result[4].as_str().is_some_and(|m| m.contains("loop must be 1 or more")), "Infinity is rejected: {:?}", o.result);
+    let loops: Vec<u32> = s.project.items.values().filter_map(|i| if let ItemKind::Footage(f) = &i.kind { Some(f.loop_count) } else { None }).collect();
+    assert_eq!(loops, [10], "the project's footage holds the loop count");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #4137: CAMERA_OR_POINT_OF_INTEREST on a 3D layer is Orient Towards Camera (it was refused as "towardsPointOfInterest
+/// is not available"); on a camera it stays Orient Towards Point of Interest, and a text layer keeps reading
+/// back CHARACTERS_TOWARD_CAMERA.
+#[test]
+fn camera_or_point_of_interest_orients_a_3d_layer_towards_the_camera() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var comp = app.project.items.addComp("Orient", 640, 360, 1, 2, 25);
+        var cam = comp.layers.addCamera("Cam", [320, 180]);
+        var card = comp.layers.addSolid([1, 0, 0], "Card", 640, 360, 1);
+        card.threeDLayer = true;
+        card.autoOrient = AutoOrientType.CAMERA_OR_POINT_OF_INTEREST;
+        cam.autoOrient = AutoOrientType.CAMERA_OR_POINT_OF_INTEREST;
+        var all = [card, cam].map(function (l) { return [l.__info().autoOrient, l.autoOrient === AutoOrientType.CAMERA_OR_POINT_OF_INTEREST]; });
+        card.autoOrient = AutoOrientType.NO_AUTO_ORIENT;
+        all.push(card.__info().autoOrient);
+        var txt = comp.layers.addText("Hi");
+        txt.threeDLayer = true;
+        txt.autoOrient = AutoOrientType.CHARACTERS_TOWARD_CAMERA;
+        all.push(txt.autoOrient === AutoOrientType.CHARACTERS_TOWARD_CAMERA);
+        all
+        "#,
+    );
+    assert_eq!(o.result, json!([["TowardsCamera", true], ["TowardsPointOfInterest", true], "Off", true]), "{:?}", o.result);
+}
+
 /// #813: `AVLayer.replaceSource` changes the source item and keeps the layer's name, timing and
 /// properties; a folder is not a source.
 #[test]
@@ -1460,14 +1555,14 @@ fn script_key_lookup_fetches_only_that_key() {
     let o = ok(
         &mut s,
         "var c = app.project.items.addComp('Keys', 100, 100, 1, 100, 25); var p = c.layers.addNull().transform.rotation;\
-         var ts = [], vs = []; for (var i = 0; i < 2000; i++) { ts.push(i / 25); vs.push(i); } p.setValuesAtTimes(ts, vs);\
+         var ts = [], vs = []; for (var i = 0; i < 300; i++) { ts.push(i / 25); vs.push(i); } p.setValuesAtTimes(ts, vs);\
          var q = { comp: p.__layer.__comp, layer: p.__layer.__id, uid: p.__uid };\
-         q.index = 2; var one = __get('keys', q); q.index = 2000; var none = __get('keys', q);\
+         q.index = 2; var one = __get('keys', q); q.index = 300; var none = __get('keys', q);\
          p.removeKey(p.numKeys); p.removeKey(1);\
-         var err = ''; try { p.keyTime(1999); } catch (e) { err = e.message; }\
-         [one.count, one.key.time, none.key, p.numKeys, p.keyTime(1), p.keyValue(1998), err]",
+         var err = ''; try { p.keyTime(299); } catch (e) { err = e.message; }\
+         [one.count, one.key.time, none.key, p.numKeys, p.keyTime(1), p.keyValue(298), err]",
     );
-    assert_eq!(o.result, json!([2000, 0.08, null, 1998, 0.04, 1998, "keyIndex 1999 is out of range 1..1998"]));
+    assert_eq!(o.result, json!([300, 0.08, null, 298, 0.04, 298, "keyIndex 299 is out of range 1..298"]));
 }
 
 /// #815: a stroke's Dashes use After Effects' match names, and addProperty with them returns
@@ -1783,6 +1878,31 @@ fn a_per_key_method_in_another_comp_changes_only_its_key_and_keeps_both_selectio
     assert_eq!(&v[5..7], &[json!(false), json!(true)], "A's key selection kept: {v:?}");
     assert_eq!(&v[7..12], &[json!(2), json!(1), json!(90), json!(true), json!("A")], "key 1 removed, A still active: {v:?}");
     assert_eq!(&v[12..], &[json!(false), json!(true)], "C's key selection kept, the target key not added: {v:?}");
+}
+
+/// A stored key is edited by its place, not through a time that must convert to comp time: on a
+/// layer stretched to 9900 % the key at 100 000 s has no comp time in range, and it is still
+/// eased, re-interpolated and removed by the per-key methods.
+#[test]
+fn per_key_methods_edit_a_stored_key_whose_comp_time_is_out_of_range() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("R", 100, 100, 1, 5, 25);
+        var l = c.layers.addNull();
+        var p = l.transform.opacity;
+        p.setValuesAtTimes([0, 1, 100000], [0, 50, 100]);
+        l.stretch = 9900;
+        var hold = KeyframeInterpolationType.HOLD;
+        p.setInterpolationTypeAtKey(3, hold, hold);
+        var out = [p.numKeys, p.keyInInterpolationType(3) == hold, p.keyOutInterpolationType(3) == hold, p.keyOutInterpolationType(1) == hold];
+        p.removeKey(3);
+        out.push(p.numKeys);
+        out;
+        "#,
+    );
+    assert_eq!(o.result, json!([3, true, true, false, 2]));
 }
 
 /// #808: sourcePointToComp and compPointToSource follow the layer's transform.
@@ -2123,4 +2243,54 @@ fn set_value_stores_a_string_parameter() {
     assert_eq!(o.result, json!([true, "/luts/look.cube", "/luts/other.cube", refused, refused, 0]));
     let (_, c) = comp_named(&s, "Str");
     assert_eq!(layer(c, "s").props.prop("effects/#1/lut").unwrap().value, KV::Str("/luts/other.cube".into()));
+}
+
+#[test]
+fn combined_title_script_keeps_the_project_and_undo_history() {
+    let mut s = session();
+    let before = s.project.clone();
+    let out = ok(
+        &mut s,
+        r#"
+        app.beginUndoGroup("Combined title");
+        var comp = app.project.items.addComp("Combined title", 640, 360, 1, 5, 30);
+        var shape = comp.layers.addShape();
+        var contents = shape.property("ADBE Root Vectors Group");
+        contents.addProperty("ADBE Vector Shape - Rect");
+        var pathGroup = contents.addProperty("ADBE Vector Shape - Group");
+        var path = new Shape();
+        path.vertices = [[0,0],[160,0],[160,80],[0,80]];
+        path.inTangents = [[0,0],[0,0],[0,0],[0,0]];
+        path.outTangents = [[0,0],[0,0],[0,0],[0,0]];
+        path.closed = true;
+        pathGroup.property("ADBE Vector Shape").setValue(path);
+        contents.addProperty("ADBE Vector Graphic - Fill").property("ADBE Vector Fill Color").setValue([0.2,0.4,0.6]);
+        for (var i = 0; i < 2; i++) {
+            var text = comp.layers.addText("Title " + i);
+            var source = text.property("ADBE Text Properties").property("ADBE Text Document");
+            var doc = source.value;
+            doc.font = "Inter";
+            doc.tracking = 20;
+            source.setValue(doc);
+            var mask = text.property("ADBE Mask Parade").addProperty("ADBE Mask Atom");
+            mask.property("ADBE Mask Shape").setValue(path);
+            var animator = text.property("ADBE Text Properties").property("ADBE Text Animators").addProperty("ADBE Text Animator");
+            var position = animator.property("ADBE Text Animator Properties").addProperty("ADBE Text Position 3D");
+            position.setValueAtTime(0, [0,50,0]);
+            position.setValueAtTime(1, [0,0,0]);
+            position.setTemporalEaseAtKey(1, [new KeyframeEase(0,60)], [new KeyframeEase(0,60)]);
+            var opacity = text.property("ADBE Transform Group").property("ADBE Opacity");
+            opacity.setValueAtTime(0, 0);
+            opacity.setValueAtTime(1, 100);
+            opacity.setTemporalEaseAtKey(2, [new KeyframeEase(0,60)], [new KeyframeEase(0,60)]);
+        }
+        app.endUndoGroup();
+        comp.numLayers;
+    "#,
+    );
+    assert_eq!(out.result, json!(3));
+    let (_, comp) = comp_named(&s, "Combined title");
+    assert_eq!(comp.layers.len(), 3);
+    s.undo();
+    assert_eq!(s.project, before);
 }

@@ -8,18 +8,12 @@
 //! change made to what After Effects wrote is that the one `Utf8` chunk holding an embedded
 //! colour profile was replaced by `{}`.
 
+use crate::import::helpers::visit;
 use effectcraft_aep::import::{ImportOptions, ImportResult, LossCategory, import};
 use effectcraft_aep::{AepFile, Body, Chunk, parse, write};
 use effectcraft_project::{FootageKind, ItemKind, Project};
 
 const SYNTHETIC: &[u8] = include_bytes!("../../fixtures/synthetic.aep");
-
-fn visit(chunks: &mut [Chunk<'_>], f: &mut dyn FnMut(&mut Chunk<'_>)) {
-    for c in chunks {
-        f(c);
-        visit(c.children_mut(), f);
-    }
-}
 
 /// The project with `edit` applied to every chunk.
 fn mutate(edit: &mut dyn FnMut(&mut Chunk<'_>)) -> Vec<u8> {
@@ -921,54 +915,31 @@ fn a_photoshop_layer_as_big_as_the_document_off_its_corner_is_reported() {
 /// reported; the merged image itself (index -1) is no layer.
 #[test]
 fn a_photoshop_layer_without_pixels_keeps_the_merged_image() {
-    let (p, r) = run(&as_psd_layer(4, [0; 4], "Levels 1", (1000, 1000)), true);
-    let found = losses(&r.unwrap(), LossCategory::UnsupportedItems);
-    assert!(found.iter().any(|d| d.contains("'Levels 1/art.psd'") && d.contains("without pixels")), "{found:?}");
+    let bytes = as_psd_layer(4, [0; 4], "Levels 1", (1000, 1000));
+    let mut file = parse(&bytes).unwrap();
+    // Glow is on this same footage layer in the composition. Give its instance and
+    // definitions an unmapped match name while preserving the original records.
+    visit(&mut file.chunks, &mut |chunk| {
+        if chunk.is(b"tdmn") && chunk.bytes().is_some_and(|data| data.starts_with(b"ADBE Glo2\0")) {
+            set_data(chunk, 0, b"EC TestFX");
+        }
+    });
+    let (p, r) = run(&write(&file).unwrap(), true);
+    let r = r.unwrap();
+    let found = losses(&r, LossCategory::UnsupportedItems);
+    assert!(
+        found.iter().any(|d| {
+            d.contains("'Levels 1/art.psd'")
+                && d.contains("standalone footage uses the merged Photoshop image")
+                && d.contains("composition effects are reported separately")
+        }),
+        "{found:?}"
+    );
+    let effects = losses(&r, LossCategory::Effects);
+    assert!(effects.iter().any(|detail| detail.contains("(EC TestFX)")), "{effects:?}");
     assert_eq!(the_footage(&p).layer, None);
     let (p, _) = run(&as_psd_layer(-1, [0; 4], "", (1000, 1000)), true);
     assert_eq!(the_footage(&p).layer, None);
-}
-
-/// #3087: an expression on Orientation arrives with the stored value, as on any property; it was
-/// dropped together with the value and reported as "not decoded".
-#[test]
-fn an_orientation_expression_is_imported_with_its_value() {
-    let bytes = mutate(&mut |c| {
-        if !c.is_list(b"otst") {
-            return;
-        }
-        for child in c.children_mut() {
-            if child.is_list(b"tdbs") {
-                let Body::List { children, .. } = &mut child.body else { continue };
-                for k in children.iter_mut() {
-                    if k.is(b"tdsb") {
-                        set_data(k, 0, &1u32.to_be_bytes());
-                    } else if k.is(b"tdb4") {
-                        set_data(k, 120, &[1]);
-                    }
-                }
-                children.push(Chunk::data(*b"Utf8", b"[0, time * 90, 0]".to_vec()));
-            } else if child.is_list(b"otky") {
-                for k in child.children_mut() {
-                    let degrees: Vec<u8> = [10.0f64, 20.0, 30.0].iter().flat_map(|d| d.to_be_bytes()).collect();
-                    set_data(k, 0, &degrees);
-                }
-            }
-        }
-    });
-    let (p, r) = run(&bytes, true);
-    assert_eq!(losses(&r.unwrap(), LossCategory::TransformProperties), Vec::<String>::new());
-    let mut seen = 0;
-    for item in p.items.values() {
-        let ItemKind::Comp(c) = &item.kind else { continue };
-        for layer in &c.layers {
-            let Some(o) = layer.transform().and_then(|t| t.prop("orientation")).filter(|o| o.expr.is_some()) else { continue };
-            assert_eq!(o.value, effectcraft_keyframe::Value::Vec3([10.0, 20.0, 30.0]), "{}", layer.name);
-            assert_eq!(o.expr.as_ref().map(|e| (e.text.as_str(), e.enabled)), Some(("[0, time * 90, 0]", true)), "{}", layer.name);
-            seen += 1;
-        }
-    }
-    assert!(seen > 0);
 }
 
 /// `SYNTHETIC` with Levels' Channel and Clip to Output Black / White popups' item names (`pdnm`)

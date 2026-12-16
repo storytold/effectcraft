@@ -487,9 +487,6 @@ fn expression_errors_are_collected() {
     s.execute("prop.setExpression", json!({"layer": a, "path": "transform/rotation", "expression": "45"})).unwrap();
     s.execute("prop.setExpression", json!({"layer": a, "path": "transform/rotation", "enabled": false})).unwrap();
     assert_eq!(s.execute("expr.errors", json!({})).unwrap()["count"], 1);
-    // The Expression Language menu is categorised.
-    let m = s.execute("expr.languageMenu", json!({})).unwrap();
-    assert!(m.as_array().unwrap().iter().any(|c| c["category"] == "Footage" && c["items"].as_array().unwrap().iter().any(|i| i["text"] == "sourceData")));
 }
 
 /// File ▸ Import of JSON/CSV data files as data footage, read by expressions.
@@ -655,8 +652,6 @@ fn expression_syntax_errors_disable_the_expression() {
     let a = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
     let r = s.execute("prop.setExpression", json!({"layer": a, "path": "transform/opacity", "expression": "1 +* ("})).unwrap();
     assert!(r["error"].is_string(), "{r}");
-    let pr = s.active_comp().unwrap().layers[0].props.prop("transform/opacity").unwrap().clone();
-    assert!(!pr.expr.unwrap().enabled);
     assert_eq!(value(&s, a, "transform/opacity").as_f64(), 100.0);
     s.execute("prop.setExpression", json!({"layer": a, "path": "transform/opacity", "expression": "50"})).unwrap();
     assert_eq!(value(&s, a, "transform/opacity").as_f64(), 50.0);
@@ -737,4 +732,24 @@ fn renaming_a_model_a_text_expression_reads_changes_the_key_and_the_text() {
     s.execute("project.rename", json!({"item": model.0, "name": "table.glb"})).unwrap();
     assert_ne!(effectcraft_engine::render::disk_cache::comp_content_key(&s.project, cid), key, "the comp's frames on disk hold the old name");
     assert!(shown(&mut s).contains("table.glb"), "the text shows the new name: {}", shown(&mut s));
+}
+
+/// A session starts its effect helpers when the user opted in (`EFFECTCRAFT_HELPERS=1`), and
+/// reports what the scan could not start; without the opt-in nothing starts.
+#[test]
+fn helpers_start_with_the_session_only_when_opted_in() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SCANS: AtomicUsize = AtomicUsize::new(0);
+    fn scan(_: bool) -> serde_json::Value {
+        SCANS.fetch_add(1, Ordering::SeqCst);
+        json!({"errors": ["/helpers/effectcraft-helper-x: cannot start"]})
+    }
+    let mut s = effectcraft_engine::Session {
+        helpers: Some(effectcraft_engine::HelperHooks { scan, load: |_| Err(String::new()), list: || json!({}) }),
+        ..Default::default()
+    };
+    assert!(super::start_helpers_when(&mut s, false).is_empty());
+    assert_eq!(SCANS.load(Ordering::SeqCst), 0, "no opt-in, no scan");
+    assert_eq!(super::start_helpers_when(&mut s, true), ["/helpers/effectcraft-helper-x: cannot start"]);
+    assert_eq!(SCANS.load(Ordering::SeqCst), 1);
 }

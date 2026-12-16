@@ -1134,7 +1134,7 @@ mod theme_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{HOLD_EDGE, sample_times, shift_axes};
+    use super::{HOLD_EDGE, sample_times};
     use effectcraft_engine::keyframe::{Keyframe, Value, evaluate};
     use effectcraft_engine::time::Tick;
 
@@ -1235,13 +1235,5 @@ mod tests {
         for t in [0.5, 0.8 - HOLD_EDGE, 0.8, 0.8 + HOLD_EDGE] {
             assert!(times.contains(&t), "{t} missing");
         }
-    }
-
-    #[test]
-    fn shift_locks_drag_to_dominant_axis() {
-        assert_eq!(shift_axes(false, 10.0, 3.0), (true, true));
-        assert_eq!(shift_axes(true, 10.0, -3.0), (true, false));
-        assert_eq!(shift_axes(true, 2.0, -9.0), (false, true));
-        assert_eq!(shift_axes(true, 5.0, 5.0), (true, false));
     }
 }

@@ -131,8 +131,13 @@ pub fn session() -> Session {
 /// as in the desktop app instead of the budget for unknown RAM. The desktop app reads it in the
 /// background every few seconds instead (`Session::memory_tick`); this waits for the reading
 /// (about a second on Windows). A session that can't read it keeps the budget for unknown RAM.
+/// Its footage frames keep at most [`effectcraft_engine::prefs::HEADLESS_MEDIA_CACHE`] (#4157): a
+/// render reads each frame about once, and frames kept up to the whole budget ran a render under
+/// a container's memory limit out of memory.
 pub fn headless_session() -> Session {
     let mut s = session();
+    s.footage_cap = Some(usize::try_from(effectcraft_engine::prefs::HEADLESS_MEDIA_CACHE).unwrap_or(usize::MAX));
+    s.apply_cache_budgets();
     s.take_memory_reading(effectcraft_engine::sysinfo::memory());
     s
 }
@@ -161,6 +166,24 @@ fn helper_hooks() -> Option<effectcraft_engine::HelperHooks> {
 #[cfg(target_arch = "wasm32")]
 fn helper_hooks() -> Option<effectcraft_engine::HelperHooks> {
     None
+}
+
+/// Start the external effect helpers now when the user opted in with `EFFECTCRAFT_HELPERS=1`.
+/// Helpers are native programs, so only an environment variable, which writing to the settings
+/// folder can't set, starts them without a request (`docs/external-helpers.md`). The desktop app
+/// and the CLI share this. Returns what the scan reported as errors.
+pub fn start_helpers_if_opted_in(s: &mut Session) -> Vec<String> {
+    start_helpers_when(s, std::env::var_os("EFFECTCRAFT_HELPERS").is_some_and(|v| v == "1"))
+}
+
+fn start_helpers_when(s: &mut Session, opted_in: bool) -> Vec<String> {
+    if !opted_in || s.helpers.is_none() {
+        return Vec::new();
+    }
+    match s.execute("effect.helpers.scan", serde_json::json!({})) {
+        Ok(r) => r["errors"].as_array().into_iter().flatten().map(|e| e.as_str().unwrap_or("error").to_string()).collect(),
+        Err(e) => vec![e.to_string()],
+    }
 }
 
 /// Stop the external effect helpers (when the app quits).
