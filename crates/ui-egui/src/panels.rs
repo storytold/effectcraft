@@ -35,6 +35,7 @@ pub mod live_preview;
 pub mod markers_ui;
 pub mod media_panels;
 pub mod misc;
+pub mod missing_footage;
 pub mod object_matte_tool;
 pub mod paint_panels;
 pub mod panel_kit;
