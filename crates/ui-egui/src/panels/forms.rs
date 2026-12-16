@@ -99,6 +99,7 @@ pub struct Form {
     pub command: String,
     pub base: Value,
     pub fields: Vec<Field>,
+    pub preview: bool,
 }
 
 impl Form {
@@ -136,7 +137,7 @@ impl Form {
 
 /// Open a form dialog.
 pub fn form(app: &mut EffectcraftApp, title: &str, command: &str, base: Value, fields: Vec<Field>) {
-    app.dialog_state.form = Form { title: title.into(), command: command.into(), base, fields };
+    app.dialog_state.form = Form { title: title.into(), command: command.into(), base, fields, preview: false };
     app.dialog = Some(Dialog::Form);
 }
 
@@ -645,19 +646,7 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
             };
             (title.into(), vec![Field::num("value", label, first.unwrap_or(d))])
         }
-        "layer.mask.shape" if !has(p, &["rect"]) => {
-            let (w, h) = layer.map(|l| effectcraft_engine::render::source_size(&s.project, l)).unwrap_or((100, 100));
-            (
-                "Mask Shape".into(),
-                vec![
-                    Field::num("rect[0]", "Left", 0.0),
-                    Field::num("rect[1]", "Top", 0.0),
-                    Field::num("rect[2]", "Width", w as f64),
-                    Field::num("rect[3]", "Height", h as f64),
-                    Field::choice("shape", "Shape", &[("Rectangle", json!("rect")), ("Ellipse", json!("ellipse"))], 0),
-                ],
-            )
-        }
+        "layer.mask.shape" if !has(p, &["rect", "bounds"]) => return open_mask_shape(app, p),
         "layer.autoOrient" if !has(p, &["mode"]) => {
             let cur = layer.map(|l| l.auto_orient as usize).unwrap_or(0);
             (
@@ -887,6 +876,21 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
     true
 }
 
+fn open_mask_shape(app: &mut EffectcraftApp, p: &Value) -> bool {
+    let Ok((layer, mask, b)) = effectcraft_engine::commands::mask_bounds(&app.session, p) else { return false };
+    let fields = vec![
+        Field::num("bounds[1]", "Top (pixels)", b[1]),
+        Field::num("bounds[0]", "Left (pixels)", b[0]),
+        Field::num("bounds[2]", "Right (pixels)", b[2]),
+        Field::num("bounds[3]", "Bottom (pixels)", b[3]),
+        Field::choice("shape", "Shape", &[("Keep Shape", json!("keep")), ("Rectangle", json!("rect")), ("Ellipse", json!("ellipse"))], 0),
+    ];
+    form(app, "Mask Shape", "layer.mask.shape", json!({"layer": layer.0, "mask": mask}), fields);
+    app.dialog_state.form.preview = true;
+    super::live_preview::begin(app, Dialog::Form);
+    true
+}
+
 /// Edit a list in the form draft. In particular, a comma or newline within a label is ordinary text.
 fn string_list(
     ui: &mut egui::Ui,
@@ -1032,6 +1036,9 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
 
 pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let mut f = app.dialog_state.form.clone();
+    let previewing = f.preview && super::live_preview::active(app);
+    let place = if previewing { super::live_preview::place(app) } else { super::dialogs::Placement::default() };
+    let mut preview_on = app.dialog_state.live.on;
     let (mut ok, mut close) = (false, false);
     let mut valid = true;
     // Rows are 30 px; a note wraps at about 40 characters a line, so OK and Cancel stay in view.
@@ -1044,18 +1051,21 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             _ => 30.0,
         })
         .sum();
-    let h = 120.0 + rows;
+    let h = 120.0 + rows + if previewing { 30.0 } else { 0.0 };
     let mut regs: Vec<(String, egui::Rect, String)> = vec![];
     let mut browse: Option<usize> = None;
     let mut focused = false;
     // Wide enough for a label column and a 240 px popup. Only the fields scroll, and only
     // vertically: OK and Cancel sit under the scroll area, so they are always in view (#978).
-    super::dialogs::modal_fit(ctx, &f.title.clone(), vec2(480.0, h), t, |ui, _| {
+    super::dialogs::modal_fit_placed(ctx, &f.title.clone(), vec2(480.0, h), t, place, |ui, _| {
         let footer = 14.0 + ui.spacing().interact_size.y + 2.0 * ui.spacing().item_spacing.y;
         let max_height = (super::dialogs::modal_space(ctx).y - 84.0 - footer).max(40.0);
         egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
             form_grid(ui, &mut f, &mut regs, &mut browse, &mut focused);
         });
+        if previewing {
+            super::live_preview::checkbox(ui, &mut app.auto, &mut preview_on, "form.preview");
+        }
         valid = f.fields.iter().all(|field| match &field.kind {
             FieldKind::StringList { items, .. } => !items.is_empty() && items.iter().all(|item| !item.text.is_empty()),
             _ => true,
@@ -1101,9 +1111,16 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     }
     let enter = !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
     app.dialog_state.form = f.clone();
+    if previewing {
+        app.dialog_state.live.on = preview_on;
+    }
     if valid && (ok || enter) {
-        app.dialog = None;
         let params = f.params();
+        let kept = f.preview && super::live_preview::keep(app, &f.command, params.clone());
+        app.dialog = None;
+        if kept {
+            return;
+        }
         match app.session.execute(&f.command, params) {
             Ok(r) => app.report_import_errors(&f.command, &r),
             Err(e) => app.ui.status = e.to_string(),
@@ -1111,7 +1128,12 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         return;
     }
     if close {
+        super::live_preview::cancel(app);
         app.dialog = None;
+        return;
+    }
+    if previewing && valid {
+        super::live_preview::sync(app, &f.command, f.params());
     }
 }
 
@@ -1234,6 +1256,7 @@ mod tests {
                 Field::num("value[1]", "Y", 20.0),
                 Field::choice("mode", "M", &[("A", json!("a")), ("B", json!("b"))], 1),
             ],
+            preview: false,
         };
         assert_eq!(f.params(), json!({"prop": "position", "value": [10.0, 20.0], "mode": "b"}));
     }
@@ -1254,6 +1277,7 @@ mod tests {
                 command: "file.import".into(),
                 base: json!({"paths": [path, path], "importAs": import_as, "background": background}),
                 fields: vec![],
+                preview: false,
             };
             app.dialog = Some(Dialog::Form);
             let raw = egui::RawInput {
@@ -1283,6 +1307,7 @@ mod tests {
             command: "layer.setTransform".into(),
             base: json!({"prop": "position"}),
             fields: vec![Field::num("value[0]", "X", 960.0), Field::num("value[1]", "Y", 540.0)],
+            preview: false,
         };
         app.dialog = Some(Dialog::Form);
         let frame = |app: &mut EffectcraftApp, events: Vec<egui::Event>| {

@@ -230,3 +230,109 @@ fn a_previewing_dialog_can_be_dragged_by_its_title() {
     assert_eq!(solid_size(&h, l), [200, 150]);
     assert_eq!(center(&h, "dialog.solid.ok"), moved, "it stays where it was put");
 }
+
+fn mask_setup(s: &mut Session) {
+    s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080", "width": 320, "height": 180})).unwrap();
+    let vertices = [[40.0, 30.0], [150.0, 20.0], [260.0, 70.0], [200.0, 150.0], [60.0, 120.0]];
+    s.execute("mask.new", json!({"layer": "Plate", "vertices": vertices, "outTangents": [[30, -10], [0, 0], [0, 25], [-20, 10], [0, 0]], "closed": true}))
+        .unwrap();
+}
+
+fn mask_ids(h: &Harness<'_, EffectcraftApp>) -> (u64, u64, u64, u64) {
+    let l = &h.state().session.active_comp().unwrap().layers[0];
+    let masks = l.props.sub("masks").unwrap();
+    let mask = masks.groups().next().unwrap();
+    (l.id.0, masks.uid, mask.uid, mask.get("path").unwrap().uid)
+}
+
+fn mask_path(h: &Harness<'_, EffectcraftApp>) -> effectcraft_engine::keyframe::ShapePath {
+    let l = &h.state().session.active_comp().unwrap().layers[0];
+    l.masks().unwrap().groups().next().unwrap().get("path").unwrap().value.as_path().unwrap().clone()
+}
+
+fn form_number(h: &Harness<'_, EffectcraftApp>, key: &str) -> f64 {
+    let f = h.state().dialog_state().form.fields.iter().find(|f| f.key == key).unwrap_or_else(|| panic!("no field {key}"));
+    match f.kind {
+        effectcraft_ui_egui::panels::forms::FieldKind::Number { value, .. } => value,
+        _ => panic!("{key} is not a number"),
+    }
+}
+
+fn set_form_number(h: &mut Harness<'_, EffectcraftApp>, key: &str, v: f64) {
+    let f = h.state_mut().dialog_state_mut().form.fields.iter_mut().find(|f| f.key == key).unwrap();
+    f.kind = effectcraft_ui_egui::panels::forms::FieldKind::Number { value: v, speed: 1.0 };
+    h.run_steps(3);
+}
+
+fn open_mask_rows(h: &mut Harness<'_, EffectcraftApp>) -> u64 {
+    let (layer, masks, mask, path) = mask_ids(h);
+    h.state_mut().ui.timeline.open_layers.insert(layer);
+    h.state_mut().ui.timeline.open_groups.extend([masks, mask]);
+    h.run_steps(3);
+    path
+}
+
+#[test]
+fn a_mask_paths_shape_value_opens_mask_shape_with_its_bounds_and_a_preview() {
+    let mut h = harness(mask_setup);
+    let path = open_mask_rows(&mut h);
+    let (layer, _, mask, _) = mask_ids(&h);
+    let before = mask_path(&h);
+    let undo = undo_len(&h);
+    let b = h.state_mut().session.execute("layer.mask.bounds", json!({"layer": layer, "mask": mask})).unwrap();
+    click(&mut h, &format!("timeline.prop.{path}.value"));
+    assert_eq!(h.state().dialog, Some(Dialog::Form), "Shape… opens a dialog");
+    let form = h.state().dialog_state().form.clone();
+    assert_eq!((form.command.as_str(), form.base["mask"].as_u64()), ("layer.mask.shape", Some(mask)), "for this mask");
+    for (key, side) in [("bounds[0]", "left"), ("bounds[1]", "top"), ("bounds[2]", "right"), ("bounds[3]", "bottom")] {
+        assert!((form_number(&h, key) - b[side].as_f64().unwrap()).abs() < 1e-9, "{side} starts at the mask's own bounds");
+    }
+    assert!(h.state().auto.find("form.preview").is_some(), "a Preview checkbox");
+    let right = form_number(&h, "bounds[2]");
+    set_form_number(&mut h, "bounds[2]", right + 40.0);
+    let wider = mask_path(&h);
+    assert_eq!(wider.vertices.len(), before.vertices.len(), "Keep Shape keeps the points");
+    let max_x = |p: &effectcraft_engine::keyframe::ShapePath| p.vertices.iter().map(|v| v[0]).fold(f64::MIN, f64::max);
+    assert!(max_x(&wider) > max_x(&before) + 20.0, "the canvas shows the wider mask before OK");
+    click(&mut h, "form.cancel");
+    assert_eq!(h.state().dialog, None);
+    assert_eq!(mask_path(&h), before, "Cancel puts it back");
+    assert_eq!(undo_len(&h), undo, "and leaves no undo step");
+    click(&mut h, &format!("timeline.prop.{path}.value"));
+    set_form_number(&mut h, "bounds[2]", right + 40.0);
+    escape(&mut h);
+    assert_eq!((h.state().dialog, mask_path(&h)), (None, before.clone()), "Escape puts it back too");
+    click(&mut h, &format!("timeline.prop.{path}.value"));
+    let bottom = form_number(&h, "bounds[3]");
+    set_form_number(&mut h, "bounds[3]", bottom + 30.0);
+    click(&mut h, "form.ok");
+    assert_eq!(h.state().dialog, None);
+    assert_ne!(mask_path(&h), before);
+    assert_eq!(undo_len(&h), undo + 1, "OK keeps the preview as one undo step");
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(mask_path(&h), before);
+}
+
+#[test]
+fn a_mask_paths_shape_value_opens_mask_shape_from_the_keyboard() {
+    let mut h = harness(mask_setup);
+    open_mask_rows(&mut h);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Shape…").focus();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert_eq!(h.state().dialog, Some(Dialog::Form));
+    assert_eq!(h.state().dialog_state().form.command, "layer.mask.shape");
+}
+
+#[test]
+fn mask_shape_from_the_layer_menu_edits_the_first_mask_from_its_own_bounds() {
+    let mut h = harness(mask_setup);
+    let (layer, _, mask, _) = mask_ids(&h);
+    h.state_mut().session.execute("layer.select", json!({"layers": [layer]})).unwrap();
+    let b = h.state_mut().session.execute("layer.mask.bounds", json!({"layer": layer, "mask": mask})).unwrap();
+    open(&mut h, "layer.mask.shape", json!({}));
+    assert_eq!(h.state().dialog, Some(Dialog::Form));
+    assert_eq!(h.state().dialog_state().form.base["mask"].as_u64(), Some(mask));
+    assert!((form_number(&h, "bounds[0]") - b["left"].as_f64().unwrap()).abs() < 1e-9, "not the layer's box");
+}

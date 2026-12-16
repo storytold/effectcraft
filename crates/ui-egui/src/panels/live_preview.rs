@@ -1,5 +1,5 @@
 //! Preview for the settings dialogs that edit something that already exists (Solid Settings on a
-//! solid layer, Camera Settings, Light Settings, Composition Settings): After Effects' Preview
+//! solid layer, Camera Settings, Light Settings, Composition Settings, Mask Shape): After Effects' Preview
 //! checkbox. Each change of the draft is applied to the project at once, so the canvas shows it
 //! while it is made; OK keeps it and Cancel and Escape take it back.
 //!
@@ -34,7 +34,7 @@ pub struct LivePreview {
     /// The draft's parameters when the dialog opened: nothing is applied while it equals them.
     baseline: Option<Value>,
     /// The command and parameters the preview last applied.
-    applied: Option<(&'static str, Value)>,
+    applied: Option<(String, Value)>,
     /// The project as that command left it, to tell edits made since from the preview's.
     applied_at: Option<Applied>,
 }
@@ -62,7 +62,7 @@ pub fn place(app: &EffectcraftApp) -> Placement {
 
 /// Keep the project in step with the draft: `command` with `params` is what OK would run. The
 /// first call (the draft as it opened) only notes it.
-pub fn sync(app: &mut EffectcraftApp, command: &'static str, params: Value) {
+pub fn sync(app: &mut EffectcraftApp, command: &str, params: Value) {
     if !active(app) {
         return;
     }
@@ -74,7 +74,7 @@ pub fn sync(app: &mut EffectcraftApp, command: &'static str, params: Value) {
     let want = live.on && live.baseline.as_ref() != Some(&params);
     let is_applied = live.applied.is_some();
     if want {
-        if live.applied.as_ref().is_some_and(|(c, p)| *c == command && *p == params) {
+        if live.applied.as_ref().is_some_and(|(c, p)| c == command && *p == params) {
             return;
         }
         if is_applied {
@@ -82,7 +82,7 @@ pub fn sync(app: &mut EffectcraftApp, command: &'static str, params: Value) {
         }
         match app.session.execute(command, params.clone()) {
             Ok(_) => {
-                app.dialog_state.live.applied = Some((command, params));
+                app.dialog_state.live.applied = Some((command.to_string(), params));
                 app.dialog_state.live.applied_at = Some(preview_merge::applied(app));
             }
             Err(e) => app.ui.status = e.to_string(),
@@ -107,7 +107,7 @@ fn put_back(app: &mut EffectcraftApp) {
 /// `params`, the draft as OK found it (an edit made in the same frame as OK is not in the last
 /// preview). Returns whether the project then already has the edit (the caller must not run the
 /// command again); otherwise the caller runs it, as without a preview.
-pub fn keep(app: &mut EffectcraftApp, command: &'static str, params: Value) -> bool {
+pub fn keep(app: &mut EffectcraftApp, command: &str, params: Value) -> bool {
     sync(app, command, params);
     let kept = active(app) && app.dialog_state.live.applied.is_some();
     app.dialog_state.live = LivePreview::default();
