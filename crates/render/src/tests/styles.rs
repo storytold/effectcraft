@@ -597,6 +597,30 @@ fn a_normal_stroke_on_a_rotated_scaled_normal_layer_has_no_seam() {
 }
 
 #[test]
+fn a_stencil_or_silhouette_layer_covers_its_stroke_ring() {
+    use effectcraft_color::BlendMode::{SilhouetteAlpha, SilhouetteLuma, StencilAlpha, StencilLuma};
+    for layer_mode in [StencilAlpha, StencilLuma, SilhouetteAlpha, SilhouetteLuma] {
+        for (stroke_mode, position) in [(NORMAL, 0), (MULTIPLY, 0), (NORMAL, 2), (MULTIPLY, 2)] {
+            let (p, cid) = scene([0.0, 1.0, 0.0], Some([0.5; 3]), |p, c, l| {
+                l.blend_mode = layer_mode;
+                add(p, c, l, "stroke");
+                set(l, "stroke/size", Value::Scalar(6.0));
+                set(l, "stroke/position", Value::Enum(position));
+                set(l, "stroke/blendMode", Value::Enum(stroke_mode));
+                set(l, "stroke/color", Value::Color([1.0; 4]));
+            });
+            let img = render(&p, cid);
+            let (ring, away) = (img.get(122, 50), img.get(150, 50));
+            let silhouette = matches!(layer_mode, SilhouetteAlpha | SilhouetteLuma);
+            let (ring_kept, away_kept) = if silhouette { (0.0, 0.5) } else { (0.5, 0.0) };
+            let case = format!("{layer_mode:?}, stroke mode {stroke_mode}, position {position}");
+            assert!(near(ring[0], ring_kept, 0.01) && near(ring[3], 2.0 * ring_kept, 0.01), "{case}: ring {ring:?}");
+            assert!(near(away[0], away_kept, 0.01) && near(away[3], 2.0 * away_kept, 0.01), "{case}: away {away:?}");
+        }
+    }
+}
+
+#[test]
 fn a_moving_styled_layer_blurs_as_the_average_of_its_composited_sub_samples() {
     const SAMPLES: usize = 16;
     for preserve_transparency in [false, true] {

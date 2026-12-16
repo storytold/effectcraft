@@ -726,6 +726,30 @@ fn layer_styles_collapsed_precomps_and_cpu_fallbacks() {
     }
 }
 
+#[test]
+fn stroked_stencil_and_silhouette_layers_match_the_cpu() {
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for layer_mode in [BlendMode::StencilAlpha, BlendMode::StencilLuma, BlendMode::SilhouetteAlpha, BlendMode::SilhouetteLuma, BlendMode::Multiply] {
+            for stroke_mode in [0, 3] {
+                let mut s = Scene::new(depth);
+                let bg = s.footage(97, 61);
+                s.push(bg);
+                let mut l = s.solid([0.8, 0.3, 0.2], 40, 30);
+                let mut next = s.p.next_id;
+                effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "dropShadow", &s.comp.global_light, true).unwrap();
+                effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "stroke", &s.comp.global_light, true).unwrap();
+                s.p.next_id = next;
+                l.blend_mode = layer_mode;
+                set(&mut l, "layerStyles/stroke/blendMode", Value::Enum(stroke_mode));
+                set(&mut l, "layerStyles/stroke/color", Value::Color([0.9, 0.9, 0.2, 1.0]));
+                set(&mut l, "transform/rotation", Value::Scalar(10.0));
+                s.push(l);
+                check(&format!("stroked {layer_mode:?} {stroke_mode} {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
+            }
+        }
+    }
+}
+
 /// The effect alone on a buffer: GPU kernels vs the CPU effect (32-bit float), including the
 /// buffer geometry (padding, offset).
 pub(crate) struct DirectRender {

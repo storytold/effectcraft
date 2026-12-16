@@ -4,14 +4,16 @@
 //! processed pixels (the *content*) become:
 //!
 //! * **exterior passes** — Drop Shadow, then Outer Glow, then the part of Stroke outside the
-//!   content unless the Stroke and the layer are both Normal — separate buffers composited onto
+//!   content unless the Stroke and the layer are both Normal or the layer is a stencil or
+//!   silhouette — separate buffers composited onto
 //!   the comp *below* the layer, each with its own blend mode (so a Multiply shadow or stroke
 //!   multiplies the layers underneath, as in AE);
 //! * the **body** — the content scaled by Fill Opacity, then the interior styles in Photoshop's
 //!   stacking order (Gradient Overlay, Color Overlay, Satin, Inner Glow, Inner Shadow), each
 //!   clipped to the content's alpha and blended with its mode, then the part of Stroke inside the
 //!   content (and outside it for a Normal Stroke on a Normal layer, so the layer's transform
-//!   resamples stroke and content as one) and Bevel and Emboss.
+//!   resamples stroke and content as one, and for any Stroke on a stencil or silhouette layer,
+//!   whose coverage includes the stroke) and Bevel and Emboss.
 //!   With *Blend Interior Styles as Group* the interior styles are faded by Fill Opacity too.
 //!
 //! The compositor applies the layer's opacity to the whole stack, and Advanced Blending's
@@ -226,7 +228,7 @@ struct Styles {
 impl Styles {
     fn stroke_outside(&self) -> Option<(&Stroke, StrokeOutside)> {
         let sk = self.stroke.as_ref().filter(|sk| sk.radii(1.0).0 > 0.0)?;
-        let in_body = sk.mode == BlendMode::Normal && self.layer_mode == BlendMode::Normal;
+        let in_body = self.layer_mode.is_stencil() || (sk.mode == BlendMode::Normal && self.layer_mode == BlendMode::Normal);
         Some((sk, if in_body { StrokeOutside::InBody } else { StrokeOutside::Pass }))
     }
 }
