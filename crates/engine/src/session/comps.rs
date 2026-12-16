@@ -8,6 +8,10 @@ fn comp_frame_at(comp: &Comp, t: Tick) -> Tick {
     comp.frame_rate.snap_nearest(t.max(Tick::ZERO)).min(last)
 }
 
+fn mask_exists(project: &crate::Project, comp: ItemId, layer: LayerId, mask: crate::Uid) -> bool {
+    project.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| l.masks()).is_some_and(|m| m.groups().any(|g| g.uid == mask))
+}
+
 impl Session {
     /// Keep selections valid after the project was replaced by another state (undo, redo, a
     /// history jump, a rollback): the same layer id can name a different document, so the
@@ -38,15 +42,12 @@ impl Session {
     }
 
     pub fn tracks_mask(&self, target: &std::sync::Arc<crate::MaskTarget>) -> bool {
-        self.mask_target.ptr_eq(&std::sync::Arc::downgrade(target))
+        self.mask_target.ptr_eq(&std::sync::Arc::downgrade(target)) && mask_exists(&self.project, target.comp, target.layer, target.mask)
     }
 
     /// Drop reveals for removed masks before the restored allocator can reuse their IDs.
     pub(crate) fn retain_mask_targets_in(&mut self, project: &crate::Project) {
-        let exists = |comp: ItemId, layer: LayerId, mask| {
-            project.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| l.masks()).is_some_and(|m| m.groups().any(|g| g.uid == mask))
-        };
-        if self.mask_target.upgrade().is_some_and(|t| !exists(t.comp, t.layer, t.mask)) {
+        if self.mask_target.upgrade().is_some_and(|t| !mask_exists(project, t.comp, t.layer, t.mask)) {
             self.mask_target = Default::default();
         }
         self.events.retain(|event| {
@@ -55,7 +56,7 @@ impl Session {
                 return true;
             }
             let id = |k: &str| params.get(k).and_then(Value::as_u64);
-            matches!((id("comp"), id("layer"), id("mask")), (Some(c), Some(l), Some(m)) if exists(ItemId(c), LayerId(l), m))
+            matches!((id("comp"), id("layer"), id("mask")), (Some(c), Some(l), Some(m)) if mask_exists(project, ItemId(c), LayerId(l), m))
         });
     }
 

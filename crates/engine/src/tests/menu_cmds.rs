@@ -493,6 +493,23 @@ fn mask_shape_with_a_mask_changes_only_that_mask() {
 }
 
 #[test]
+fn mask_shape_deleted_target_cannot_fall_back_to_a_positional_match() {
+    let mut s = comp_640x360();
+    let cid = s.active_comp_id().unwrap();
+    let a = solid(&mut s, "#ff0000");
+    let add = |s: &mut Session| s.execute("layer.addMask", json!({"layer": a})).unwrap()["mask"].as_u64().unwrap();
+    let original = add(&mut s);
+    let handle = s.track_mask_target(cid, effectcraft_project::LayerId(a), original);
+    for _ in 0..original {
+        add(&mut s);
+    }
+    s.execute("mask.remove", json!({"layer": a, "mask": original})).unwrap();
+    let by_position = s.execute("layer.mask.bounds", json!({"layer": a, "mask": original})).unwrap();
+    assert_ne!(by_position["mask"], original);
+    assert!(!s.tracks_mask(&handle));
+}
+
+#[test]
 fn mask_shape_target_expires_when_undo_or_a_history_jump_reuses_a_mask_id() {
     let mut s = comp_640x360();
     let cid = s.active_comp_id().unwrap();
