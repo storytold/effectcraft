@@ -190,6 +190,7 @@ pub(super) fn hand_over(app: &mut EffectcraftApp, ctx: &egui::Context, cid: effe
     };
     let Some(tex) = tex else { return };
     app.viewer_shown = None;
+    app.viewer_shown_render_time = None;
     app.viewer_image = None;
     let id = egui::Id::unique(("viewer-aux", old));
     let mut pic: PanePicture = ctx.data(|d| d.get_temp(id)).unwrap_or_default();

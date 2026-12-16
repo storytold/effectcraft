@@ -438,6 +438,9 @@ pub struct EffectcraftApp {
     /// The texture the viewer draws and its frame key (CPU or GPU frame).
     /// (`None` texture: a half-float frame, drawn by the display pass.)
     pub(crate) viewer_shown: Option<(Option<egui::TextureId>, FrameKey)>,
+    /// The measured render time of the frame on screen, taken when it was shown: it stays while
+    /// that frame is on screen, also after the RAM cache drops the frame.
+    pub(crate) viewer_shown_render_time: Option<(FrameKey, std::time::Duration)>,
     /// A Cryptomatte eyedropper probe is being built (one at a time, re-arming included).
     pub(crate) crypto_probe_busy: Arc<std::sync::atomic::AtomicBool>,
     /// Last displayed image (Info panel colour, eyedroppers, histograms). GPU frames and

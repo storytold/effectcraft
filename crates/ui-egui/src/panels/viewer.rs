@@ -443,6 +443,7 @@ fn phase_frame(app: &mut EffectcraftApp, v: &mut Vw<'_>) {
             // The same frame at a later revision (an edit elsewhere, an undo): it shows that one.
             s.revision = k.revision;
         }
+        app.viewer_shown_render_time = app.frames.render_time(&k).map(|took| (k, took));
         // The frame on screen is the active pane's, also when that pane became active on the
         // frame already there (two panes on the same view and magnification). It covers the
         // current region: the region is part of the key's view.
