@@ -1057,12 +1057,36 @@ fn a_frame_keeps_its_own_render_time() {
         c.insert_frame(fast, img(), None, None, Some(std::time::Duration::from_millis(5)), false);
         c.insert_frame(untimed, img(), None, None, None, false);
     }
-    let (slow_ms, fast_ms) = (f.render_time(&slow).unwrap(), f.render_time(&fast).unwrap());
+    let duration = |key: &FrameKey| f.viewer_frame(key, None).and_then(|frame| frame.render_time);
+    let (slow_ms, fast_ms) = (duration(&slow).unwrap(), duration(&fast).unwrap());
     assert!(slow_ms > fast_ms);
-    assert_eq!(f.render_time(&slow), Some(slow_ms), "the time follows the frame, not the last frame stored");
-    assert_eq!(f.render_time(&FrameKey { revision: 9, ..slow }), Some(slow_ms), "a later revision of the same content shows it too");
-    assert_eq!(f.render_time(&untimed), None, "a frame nobody timed has no render time");
-    assert_eq!(f.render_time(&key(2, 0, 0)), None);
+    assert_eq!(duration(&slow), Some(slow_ms), "the time follows the frame, not the last frame stored");
+    assert_eq!(duration(&FrameKey { revision: 9, ..slow }), Some(slow_ms), "a later revision of the same content shows it too");
+    assert_eq!(duration(&untimed), None, "a frame nobody timed has no render time");
+    assert_eq!(duration(&key(2, 0, 0)), None);
+}
+
+#[test]
+fn refilling_the_cache_keeps_the_duration_of_the_image_still_on_screen() {
+    let mut session = effectcraft_engine::Session::default();
+    session.execute("comp.new", serde_json::json!({"width": 64, "height": 36, "duration": 2})).unwrap();
+    session.execute("layer.newSolid", serde_json::json!({"color": "#808080"})).unwrap();
+    let mut app = crate::EffectcraftApp::new(session);
+    app.ui.cache_when_idle = false;
+    let mut h =
+        egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 800.0)).with_context_setup(crate::framework::install_headless).build_eframe(|_| app);
+    h.step();
+    wait_for_renders(&h.state().frames);
+    h.step();
+    let (_, key) = h.state().viewer_shown.unwrap();
+    let original = h.state().frame_render_ms().unwrap();
+    let frames = &h.state().frames;
+    let image = frames.get(&key).unwrap();
+    frames.clear();
+    frames.cache.lock().unwrap().insert_frame(key, image, None, None, None, false);
+    h.step();
+    assert_eq!(h.state().viewer_shown.unwrap().1, key);
+    assert_eq!(h.state().frame_render_ms(), Some(original));
 }
 
 #[test]

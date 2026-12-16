@@ -142,12 +142,13 @@ pub(super) fn rect_of(map: &ViewerMap, r: Option<[f64; 4]>) -> Rect {
 /// (see [`minify_factor`]); GPU frames are drawn straight from their wgpu texture (registered with
 /// egui-wgpu, no readback). Half-float frames (32 bpc) are kept for the display pass, which
 /// `viewer_tools::draw_frame` runs (exposure, HDR step, display colour).
-pub(super) fn show_frame(app: &mut EffectcraftApp, ctx: &egui::Context, key: crate::frames::FrameKey, img: crate::frames::FrameImage, minify: usize) {
+pub(super) fn show_frame(app: &mut EffectcraftApp, ctx: &egui::Context, frame: crate::frames::ViewerFrame, minify: usize) {
     use crate::frames::FrameImage;
     // Settings ▸ Previews ▸ Viewer Zoom Quality.
     let smooth = app.session.prefs.viewer_zoom_smooth();
     let opts = zoom_texture_options(smooth);
-    match img {
+    let key = frame.key;
+    match frame.image {
         FrameImage::Cpu(img) => {
             // Frames wider or taller than the GPU's texture limit go up averaged down too (#201).
             let max = crate::frames::max_texture_side(ctx);
@@ -192,4 +193,5 @@ pub(super) fn show_frame(app: &mut EffectcraftApp, ctx: &egui::Context, key: cra
             app.viewer_f16 = None;
         }
     }
+    app.viewer_shown_render_time = frame.render_time.map(|took| (key, took));
 }

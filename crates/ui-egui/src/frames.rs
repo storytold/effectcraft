@@ -156,6 +156,12 @@ pub enum FrameImage {
     Gpu(Arc<DisplayFrame>),
 }
 
+pub(crate) struct ViewerFrame {
+    pub key: FrameKey,
+    pub image: FrameImage,
+    pub render_time: Option<std::time::Duration>,
+}
+
 impl FrameImage {
     pub fn size(&self) -> [usize; 2] {
         match self {
@@ -1174,11 +1180,6 @@ impl Frames {
         self.ctx.clone()
     }
 
-    /// The measured render time of a cached frame (`None` when nobody timed it).
-    pub fn render_time(&self, k: &FrameKey) -> Option<std::time::Duration> {
-        self.cache.lock().ok()?.map.get(k)?.render_us.map(std::time::Duration::from_micros)
-    }
-
     /// The cached frame, which becomes the most recently used.
     pub fn get(&self, k: &FrameKey) -> Option<FrameImage> {
         let mut c = self.cache.lock().ok()?;
@@ -1196,31 +1197,36 @@ impl Frames {
     /// or view while scrubbing or switching comps. The exact content lookup above also means an
     /// undo can immediately reuse an old cache entry, regardless of its original revision.
     pub fn get_for_viewer(&self, wanted: &FrameKey, shown: Option<&FrameKey>) -> Option<(FrameKey, FrameImage)> {
-        if let Some(img) = self.get(wanted) {
-            return Some((*wanted, img));
-        }
-        let shown = shown?;
-        if shown.comp != wanted.comp || shown.frame != wanted.frame || shown.view != wanted.view || shown.revision >= wanted.revision {
-            return None;
-        }
+        self.viewer_frame(wanted, shown).map(|frame| (frame.key, frame.image))
+    }
+
+    pub(crate) fn viewer_frame(&self, wanted: &FrameKey, shown: Option<&FrameKey>) -> Option<ViewerFrame> {
         let mut c = self.cache.lock().ok()?;
-        let newest = c
-            .map
-            .keys()
-            .filter(|k| {
-                k.revision > shown.revision
-                    && k.revision < wanted.revision
-                    && k.comp == wanted.comp
-                    && k.frame == wanted.frame
-                    && k.scale == wanted.scale
-                    && k.view == wanted.view
-                    && k.opts == wanted.opts
-            })
-            .max_by_key(|k| k.revision)
-            .copied()?;
-        let img = c.map.get(&newest).map(|c| c.img.clone())?;
-        c.touch(&newest);
-        Some((newest, img))
+        let key = if c.map.contains_key(wanted) {
+            *wanted
+        } else {
+            let shown = shown?;
+            if shown.comp != wanted.comp || shown.frame != wanted.frame || shown.view != wanted.view || shown.revision >= wanted.revision {
+                return None;
+            }
+            c.map
+                .keys()
+                .filter(|k| {
+                    k.revision > shown.revision
+                        && k.revision < wanted.revision
+                        && k.comp == wanted.comp
+                        && k.frame == wanted.frame
+                        && k.scale == wanted.scale
+                        && k.view == wanted.view
+                        && k.opts == wanted.opts
+                })
+                .max_by_key(|k| k.revision)
+                .copied()?
+        };
+        let cached = c.map.get(&key)?;
+        let frame = ViewerFrame { key, image: cached.img.clone(), render_time: cached.render_us.map(std::time::Duration::from_micros) };
+        c.touch(&key);
+        Some(frame)
     }
 
     /// The [`comp_content`] identity of `comp` in `project` at `revision` (taken once per
