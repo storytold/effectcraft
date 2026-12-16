@@ -57,6 +57,11 @@ impl EffectcraftApp {
 }
 
 impl EffectcraftApp {
+    /// True while a window close waits for the result render of a link (tests).
+    pub fn link_close_rendering(&self) -> bool {
+        self.link_close.rendering
+    }
+
     /// Input an agent queued that no UI pass has applied yet doesn't apply once agents may no
     /// longer use EffectCraft, or the agent folders changed: only the agent's own events are
     /// dropped (the person's queued input stays), and the agent's replies are answered with why.

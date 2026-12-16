@@ -297,6 +297,8 @@ pub struct Session {
     /// is, settings that guard what scripts may do can't change (see
     /// [`prefs::Scripting::same_permissions`]).
     pub script_calls: ScriptCalls,
+    /// What `link.back` runs. Set by the Craft Link crate; the command is off while it is `None`.
+    pub link_back: Option<commands::BackRunner>,
     /// Output guards built so far ([`Session::output_guard`]; a command checks all the files it
     /// writes with one, #3328).
     pub output_guards: std::sync::atomic::AtomicU64,
@@ -454,6 +456,7 @@ impl Default for Session {
             aux_footage: None,
             aux_needs: None,
             script_calls: ScriptCalls::default(),
+            link_back: None,
             output_guards: Default::default(),
             command_gate: None,
             agent_footage: None,
