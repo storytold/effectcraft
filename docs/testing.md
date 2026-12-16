@@ -185,10 +185,13 @@ tree build in separate target directories, the base in `<target>/red-check-base`
 workspace crate's build by its path in the workspace, which the worktree shares, so in one directory
 the next build of the checkout would take the base tree's as up to date. `--share-target` builds
 the base tree in the same one. Use it only where nothing builds there afterwards (a CI job).
-With this flag, red-check uses the gate's workspace feature selection on both trees. It asks Cargo
-for the test executables once per tree and runs the selected tests directly from their package
-directories. If a base target fails to compile, independent targets can still prove the fix.
-Without the flag, red-check builds just the selected packages and targets.
+When the selected tests span packages and include integration tests, this flag also reuses
+the gate's workspace feature selection on both trees. Cargo reports the test executables once
+per tree. Red-check runs the selected tests directly from their package directories. An integration
+test requires its package's application binaries to have built successfully. An independent target
+can still prove the fix if another target fails to compile.
+Single-package checks, checks without integration tests and runs without the flag build only
+the selected packages and targets. This avoids linking the entire base workspace for small checks.
 The checkout must match `HEAD` (commit or stash first). Test files keep their exact bytes, so binary fixtures
 arrive intact. The worktree is removed when the run ends; one an interrupted run left behind is
 pruned and replaced by the next run.

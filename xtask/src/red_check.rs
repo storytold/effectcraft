@@ -1167,6 +1167,11 @@ pub fn main(args: &[String]) -> ExitCode {
     }
 }
 
+fn use_workspace_build(shared: bool, runs: &BTreeMap<(String, String), BTreeSet<String>>) -> bool {
+    let Some(((first, _), _)) = runs.first_key_value() else { return false };
+    shared && runs.keys().any(|(pkg, _)| pkg != first) && runs.keys().any(|(_, target)| target.starts_with("--test "))
+}
+
 /// Runs in the checkout the command is started from (its `HEAD` is the change to check): the
 /// verdict and its reason. `None` for a dry run.
 fn run(args: &[String]) -> Result<Option<(Verdict, String)>, String> {
@@ -1223,13 +1228,14 @@ fn run(args: &[String]) -> Result<Option<(Verdict, String)>, String> {
             }
         }
     }
+    let workspace = use_workspace_build(a.share_target, &runs);
     if a.dry {
-        if a.share_target && !runs.is_empty() {
+        if workspace {
             println!("  would build each tree with: {}", crate::shown(&WorkspaceBuild::command()));
         }
         for ((pkg, sel), tests) in &runs {
             let names = tests.iter().cloned().collect::<Vec<_>>().join(" ");
-            if a.share_target {
+            if workspace {
                 println!("  would run: {pkg} {sel} --exact {names}");
             } else {
                 println!("  would run: cargo test -p {pkg} {sel} -- --exact {names}");
@@ -1246,7 +1252,7 @@ fn run(args: &[String]) -> Result<Option<(Verdict, String)>, String> {
     // for a test that passes here.
     let target =
         target_dir(std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from), &std::env::current_dir().map_err(|e| format!("current directory: {e}"))?, root);
-    let head_build = TestBuild::new(root, &target, "head", a.share_target)?;
+    let head_build = TestBuild::new(root, &target, "head", workspace)?;
     let mut on_head: BTreeMap<&(String, String), Run> = BTreeMap::new();
     for (key, tests) in &runs {
         let r = head_build.run(key, tests)?;
@@ -1297,7 +1303,7 @@ fn run(args: &[String]) -> Result<Option<(Verdict, String)>, String> {
     // own unless `--share-target` says nothing builds in this one afterwards (a CI job): then it
     // reuses the head's dependency artifacts instead of building every dependency again.
     let base_target = if a.share_target { target.clone() } else { target.join("red-check-base") };
-    let base_build = TestBuild::new(&tree.path, &base_target, "base tree", a.share_target)?;
+    let base_build = TestBuild::new(&tree.path, &base_target, "base tree", workspace)?;
     let mut results: Vec<(String, Outcome)> = Vec::new();
     let mut built = true;
     for (key, tests) in &runs {
@@ -1663,6 +1669,21 @@ mod tests {
     fn test_paths_are_files_under_a_tests_directory_or_named_tests() {
         assert!(is_test_path("crates/time/tests/it/main.rs") && is_test_path("crates/engine/src/tests/track.rs") && is_test_path("crates/a/src/tests.rs"));
         assert!(!is_test_path("crates/engine/src/tests_util.rs") && !is_test_path("crates/time/src/lib.rs") && !is_test_path("tests"));
+    }
+
+    #[test]
+    fn workspace_build_is_for_cross_package_integration_checks_in_ci() {
+        let mut runs = BTreeMap::new();
+        let target = |pkg: &str, sel: &str| ((pkg.to_owned(), sel.to_owned()), BTreeSet::from(["test".into()]));
+        runs.extend([target("a", "--lib")]);
+        assert!(!use_workspace_build(true, &runs));
+        runs.extend([target("b", "--lib")]);
+        assert!(!use_workspace_build(true, &runs));
+        runs.extend([target("b", "--test it")]);
+        assert!(use_workspace_build(true, &runs));
+        assert!(!use_workspace_build(false, &runs));
+        runs.retain(|(pkg, _), _| pkg == "b");
+        assert!(!use_workspace_build(true, &runs));
     }
 
     #[test]
