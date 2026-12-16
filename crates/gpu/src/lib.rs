@@ -256,6 +256,13 @@ impl Gpu {
     /// Render a top-level comp frame and leave it on the GPU as a display texture (no
     /// readback unless a CPU fallback step needs one). `None` = render on the CPU.
     pub fn render_display(&self, r: &Renderer, comp: ItemId, t: Tick) -> Option<DisplayFrame> {
+        self.render_display_with_wait(r, comp, t).map(|(frame, _)| frame)
+    }
+
+    /// Like [`Self::render_display`], with an optional wait for timing this frame.
+    /// The final display submission includes the mip chain. Later submissions on
+    /// the shared queue need not finish for this measurement.
+    pub fn render_display_with_wait<'a>(&'a self, r: &Renderer, comp: ItemId, t: Tick) -> Option<(DisplayFrame, impl FnOnce() + use<'a>)> {
         // The native viewer maps a display texture over the entire composition.
         if r.opts.roi.is_some() {
             return None;
@@ -268,7 +275,11 @@ impl Gpu {
         // Reject failures observed during rendering/submission before publishing the frame.
         // A later device fault still requires the presentation host's lifecycle handling.
         self.ctx.check_health().map_err(|e| log::error!("gpu display: {e}")).ok()?;
-        Some(DisplayFrame { texture, width: img.width, height: img.height })
+        let submission = e.last_submission()?;
+        let wait = move || {
+            let _ = self.ctx.poll_readbacks(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(crate::readback::TIMEOUT) });
+        };
+        Some((DisplayFrame { texture, width: img.width, height: img.height }, wait))
     }
 
     /// Read a display frame back as premultiplied RGBA8 (Info panel sampling, eyedroppers).

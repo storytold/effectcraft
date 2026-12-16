@@ -3745,6 +3745,13 @@ fn gpu_worker_routes_admit_display_readback_and_auto_effects() {
     assert!(!worker.render_job(&job, true, &ReadLog::new()).unwrap().is_gpu());
     assert!(auto_bytes() > before.1, "Auto CPU warm-up must attribute its GPU layer readback");
     job.src.layer_cache.clear();
+    // The following Auto GPU sample must finish its own display submission
+    // and leave a texture for the viewer without packing it into host memory.
+    let waits = AUTO_DISPLAY_WAITS.load(Ordering::Relaxed);
+    let sampled = worker.render_job(&job, true, &ReadLog::new()).unwrap();
+    assert!(matches!(sampled.img, FrameImage::Gpu(_)));
+    assert!(AUTO_DISPLAY_WAITS.load(Ordering::Relaxed) > waits);
+    job.src.layer_cache.clear();
     pick.declined(key); // Select CPU compositing while retaining GPU-capable layer effects.
     let before = admissions();
     assert!(!worker.render_job(&job, true, &ReadLog::new()).unwrap().is_gpu());

@@ -32,7 +32,7 @@
 //! cache keeps them as half-float entries.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use effectcraft_engine::project::{Comp, Heard, ItemId, ItemKind, Node, Project, PropGroup};
@@ -132,6 +132,10 @@ struct GpuRenderSlots {
 struct GpuRenderSlot<'a>(&'a GpuRenderSlots, RenderRequest);
 
 static GPU_RENDER_SLOTS: GpuRenderSlots = GpuRenderSlots::new();
+// Cumulative host waits for native Auto display submissions. Packed reads
+// already synchronize and are tracked by the readback counters.
+static AUTO_DISPLAY_WAITS: AtomicU64 = AtomicU64::new(0);
+static AUTO_DISPLAY_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Process-wide preview permits, including the viewer pool. These count
 /// concurrent host render attempts, not hardware execution overlap.
@@ -1318,6 +1322,8 @@ impl Frames {
             "peakLanes": q.gpu_peak_lanes,
             "activeCanvasBytes": reserved,
             "deviceCanvasBudgetBytes": q.device_canvas_budget,
+            "autoDisplayWaits": AUTO_DISPLAY_WAITS.load(Ordering::Relaxed),
+            "autoDisplayWaitNs": AUTO_DISPLAY_WAIT_NS.load(Ordering::Relaxed),
         })
     }
 
@@ -2661,7 +2667,8 @@ impl Worker {
                 let t0 = web_time::Instant::now();
                 match self.gpu_attempt(g, job, || {
                     let tagged = g.with_chain_caller(ChainCaller::DisplayGpu);
-                    let display = Arc::new(g.render_display(&r.with_accel(Some(&tagged)), job.comp, job.t)?);
+                    let (frame, wait) = g.render_display_with_wait(&r.with_accel(Some(&tagged)), job.comp, job.t)?;
+                    let display = Arc::new(frame);
                     if job.cancel.load(Ordering::Relaxed) {
                         return None;
                     }
@@ -2670,7 +2677,7 @@ impl Worker {
                     let size = [display.width as usize, display.height as usize];
                     let packed = size[0].checked_mul(size[1])?.checked_mul(4)?;
                     if cfg!(target_arch = "wasm32") || (job.src.disk.is_none() && self.cache.lock().is_ok_and(|c| packed <= c.gpu_budget)) {
-                        return Some(Rendered::from(FrameImage::Gpu(display)));
+                        return Some((Rendered::from(FrameImage::Gpu(display)), wait));
                     }
                     // The disk writer (if enabled) and RAM preview share one packed read.
                     let bytes = g.read_display(&display)?;
@@ -2678,17 +2685,20 @@ impl Worker {
                         return None;
                     }
                     let pixels = egui::ColorImage::from_rgba_premultiplied(size, &bytes);
-                    Some(Rendered { img: FrameImage::Cpu(Arc::new(pixels)), display: Some(display) })
+                    Some((Rendered { img: FrameImage::Cpu(Arc::new(pixels)), display: Some(display) }, wait))
                 }) {
                     // Skip the timing fence and drop the Auto ticket unmeasured.
                     Ok(_) if job.cancel.load(Ordering::Relaxed) => return None,
-                    Ok(Some(rendered)) => {
+                    Ok(Some((rendered, wait))) => {
                         self.gpu_succeeded();
                         if let Some(t) = ticket.take() {
                             // The packed read already waited for this frame.
                             // A GPU-only frame still needs its timing fence.
                             if rendered.display.is_none() {
-                                g.wait();
+                                let started = web_time::Instant::now();
+                                wait();
+                                AUTO_DISPLAY_WAIT_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                AUTO_DISPLAY_WAITS.fetch_add(1, Ordering::Relaxed);
                             }
                             if g.context().check_health().is_err() {
                                 drop(t);
