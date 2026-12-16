@@ -660,16 +660,26 @@ fn safe_file_name(name: &str) -> String {
 /// sequence from two folders stays two entries. Both template writers use this, so the manifest
 /// and the staged paths take the same names.
 pub(crate) fn media_entry_names(item: u64, files: &[String]) -> Vec<String> {
+    // `used` holds every name taken, so a file already called `2-take.png` still collides. `next`
+    // remembers the last number handed out per base name, so a long run of same-named frames
+    // from different folders does not probe every earlier number again.
     let mut used = std::collections::HashSet::new();
+    let mut next: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     files
         .iter()
         .map(|file| {
             let base = safe_file_name(&base_name(file));
+            let key = same_file_key(&base);
             let mut name = base.clone();
-            let mut n = 1usize;
-            while !used.insert(same_file_key(&name)) {
-                n += 1;
-                name = format!("{n}-{base}");
+            if !used.insert(key.clone()) {
+                let n = next.entry(key).or_insert(1);
+                loop {
+                    *n += 1;
+                    name = format!("{n}-{base}");
+                    if used.insert(same_file_key(&name)) {
+                        break;
+                    }
+                }
             }
             format!("media/{item}/{name}")
         })
@@ -1324,5 +1334,17 @@ mod tests {
         assert_eq!(file_name_for(""), "Template.ectemplate");
         assert!(!file_name_for("...").starts_with('.'));
         assert!(check_name("../x").is_err());
+    }
+
+    /// A long sequence of same-named frames from different folders keeps every entry, and a file
+    /// that already carries a number in its name still cannot be taken twice.
+    #[test]
+    fn same_named_frames_get_distinct_entries() {
+        let mut files: Vec<String> = (0..300).map(|i| format!("/shots/{i}/take.png")).collect();
+        files.insert(1, "/other/2-take.png".to_string());
+        let names = media_entry_names(7, &files);
+        let keys: std::collections::HashSet<String> = names.iter().map(|n| same_file_key(n)).collect();
+        assert_eq!(keys.len(), files.len(), "{names:?}");
+        assert!(names.iter().all(|n| n.starts_with("media/7/")));
     }
 }
