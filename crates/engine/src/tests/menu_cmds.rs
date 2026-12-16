@@ -493,6 +493,26 @@ fn mask_shape_with_a_mask_changes_only_that_mask() {
 }
 
 #[test]
+fn mask_shape_target_expires_when_undo_or_a_history_jump_reuses_a_mask_id() {
+    let mut s = comp_640x360();
+    let cid = s.active_comp_id().unwrap();
+    let a = solid(&mut s, "#ff0000");
+    let add = |s: &mut Session| s.execute("layer.addMask", json!({"layer": a})).unwrap()["mask"].as_u64().unwrap();
+    let original = add(&mut s);
+    let first = s.history_tree().into_iter().find(|n| n.current).unwrap().id;
+    let handle = s.track_mask_target(cid, effectcraft_project::LayerId(a), original);
+    s.execute("layer.mask.set", json!({"layer": a, "mask": original, "field": "opacity", "value": 40})).unwrap();
+    assert!(s.undo());
+    assert!(s.tracks_mask(&handle));
+    assert!(s.undo());
+    assert_eq!(add(&mut s), original);
+    assert!(!s.tracks_mask(&handle));
+    let second = s.track_mask_target(cid, effectcraft_project::LayerId(a), original);
+    assert!(s.goto_history(&first));
+    assert!(!s.tracks_mask(&second));
+}
+
+#[test]
 fn mask_shape_explicit_layer_takes_priority_over_another_layers_selected_mask() {
     let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");

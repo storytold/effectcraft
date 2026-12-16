@@ -301,7 +301,7 @@ impl Session {
             common = parent;
         }
         if let Some(project) = a.state.get(common) {
-            self.retain_mask_reveals_in(project);
+            self.retain_mask_targets_in(project);
         }
         // Continue past the target: the working line where it runs on, else each branch's own
         // continuation (its first child).

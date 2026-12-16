@@ -111,7 +111,7 @@ pub type FormDraft = fn(&effectcraft_engine::Session, &Value) -> effectcraft_eng
 #[derive(Clone, Debug)]
 pub struct FormPreview {
     pub on: bool,
-    pub epoch: u64,
+    target: std::sync::Arc<effectcraft_engine::MaskTarget>,
     pub draft: FormDraft,
     shown: Option<(DraftBasis, std::sync::Arc<effectcraft_engine::project::Project>)>,
 }
@@ -135,20 +135,21 @@ impl DraftBasis {
 }
 
 impl FormPreview {
-    fn new(s: &effectcraft_engine::Session, draft: FormDraft) -> Self {
-        FormPreview { on: true, epoch: s.script_ui.project_epoch, draft, shown: None }
+    fn new(target: std::sync::Arc<effectcraft_engine::MaskTarget>, draft: FormDraft) -> Self {
+        FormPreview { on: true, target, draft, shown: None }
     }
 
-    fn follow(&mut self, s: &effectcraft_engine::Session, params: &Value, accepted: bool) {
+    fn follow(&mut self, s: &effectcraft_engine::Session, params: &Value, accepted: bool) -> bool {
         if !(self.on && accepted) {
-            self.shown = None;
-            return;
+            return self.shown.take().is_some();
         }
         let basis = DraftBasis::of(s, params);
         if self.shown.as_ref().is_some_and(|(b, _)| b.same(&basis)) {
-            return;
+            return false;
         }
+        let was_visible = self.shown.is_some();
         self.shown = (self.draft)(s, params).ok().map(|p| (basis, p));
+        was_visible || self.shown.is_some()
     }
 }
 
@@ -937,13 +938,16 @@ fn open_mask_shape(app: &mut EffectcraftApp, p: &Value) -> bool {
     ];
     form(app, "Mask Shape", "layer.mask.shape", json!({"comp": comp.0, "layer": layer.0, "mask": mask}), fields);
     app.dialog_state.form.check = Some(effectcraft_engine::commands::mask_shape_check);
-    app.dialog_state.form.preview = Some(FormPreview::new(&app.session, effectcraft_engine::commands::mask_shape_preview));
+    let target = app.session.track_mask_target(comp, layer, mask);
+    app.dialog_state.form.preview = Some(FormPreview::new(target, effectcraft_engine::commands::mask_shape_preview));
     true
 }
 
 pub fn previewed(app: &EffectcraftApp) -> Option<&std::sync::Arc<effectcraft_engine::project::Project>> {
-    let preview = app.dialog_state.form.preview.as_ref().filter(|p| app.dialog == Some(Dialog::Form) && p.epoch == app.session.script_ui.project_epoch)?;
-    preview.shown.as_ref().map(|(_, p)| p)
+    let form = &app.dialog_state.form;
+    let preview = form.preview.as_ref().filter(|p| app.dialog == Some(Dialog::Form) && app.session.tracks_mask(&p.target))?;
+    let (basis, draft) = preview.shown.as_ref()?;
+    basis.same(&DraftBasis::of(&app.session, &form.params())).then_some(draft)
 }
 
 pub fn previewing(app: &EffectcraftApp) -> bool {
@@ -1095,10 +1099,10 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
 
 pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let mut f = app.dialog_state.form.clone();
-    if f.preview.as_ref().is_some_and(|p| p.epoch != app.session.script_ui.project_epoch) {
+    if f.preview.as_ref().is_some_and(|p| !app.session.tracks_mask(&p.target)) {
         app.dialog = None;
         app.dialog_state.form = Form::default();
-        app.ui.status = tr("Another project was opened: the dialog was closed without changes").to_string();
+        app.ui.status = tr("The original mask is no longer available. The dialog was closed without changes.").to_string();
         return;
     }
     let previewing = f.preview.is_some();
@@ -1185,11 +1189,12 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let params = f.params();
     if let Some(p) = f.preview.as_mut() {
         p.on = preview_on;
-        p.follow(&app.session, &params, valid);
+        if p.follow(&app.session, &params, valid) {
+            ctx.request_repaint();
+        }
     }
     app.dialog_state.form = f.clone();
     if valid && (ok || enter) {
-        let params = f.params();
         app.dialog = None;
         match app.session.execute(&f.command, params) {
             Ok(r) => {

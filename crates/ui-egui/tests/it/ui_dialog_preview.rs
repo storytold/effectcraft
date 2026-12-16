@@ -561,3 +561,38 @@ fn opening_another_project_closes_mask_shape_without_changes() {
     assert_eq!(mask_path(&h), before);
     assert_eq!(undo_len(&h), 0, "the new project's history is its own");
 }
+
+#[test]
+fn mask_shape_cannot_edit_a_replacement_that_reuses_the_undone_masks_id() {
+    let mut h = harness(mask_setup);
+    open_mask_shape(&mut h);
+    let (layer, _, mask, _) = mask_ids(&h);
+    set_form_number(&mut h, "bounds[2]", 300.0);
+    assert!(previewed_path(&h).is_some());
+    let s = &mut h.state_mut().session;
+    assert!(s.undo());
+    let replacement = s.execute("mask.new", json!({"layer": layer, "vertices": [[10, 10], [30, 10], [20, 30]], "closed": true})).unwrap();
+    assert_eq!(replacement["mask"], mask);
+    let before = mask_path(&h);
+    assert!(previewed_path(&h).is_none());
+    h.run_steps(2);
+    assert_eq!(h.state().dialog, None);
+    assert_eq!(mask_path(&h), before);
+}
+
+#[test]
+fn an_external_change_invalidates_the_outline_before_the_next_dialog_pass() {
+    let mut h = harness(mask_setup);
+    open_mask_shape(&mut h);
+    set_form_number(&mut h, "bounds[2]", 300.0);
+    let (layer, _, mask, _) = mask_ids(&h);
+    assert_eq!(previewed_path(&h).unwrap().vertices.len(), 5);
+    h.state_mut().session.execute("layer.mask.shape", json!({"layer": layer, "mask": mask, "bounds": [10, 10, 60, 50], "shape": "ellipse"})).unwrap();
+    assert!(previewed_path(&h).is_none());
+    h.step();
+    assert_eq!(previewed_path(&h).unwrap().vertices.len(), 4);
+    h.state_mut().session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(1.0));
+    assert!(previewed_path(&h).is_none());
+    h.run_steps(2);
+    assert!(outline_drawn(&h));
+}
