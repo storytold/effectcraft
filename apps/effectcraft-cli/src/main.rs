@@ -1217,13 +1217,13 @@ fn bench_cmd(args: &Args) -> Result<(), Failure> {
 
 /// The model a bench option asks for: the file named on the command line, where failing to read or
 /// build it is an error saying why (not "not installed"); else the installed file, where a missing
-/// file is skipped silently and any other read or load error is noted on stderr, and the run goes on
-/// without the model. The flag is true when an installed file was found but could not be used, so
+/// file is skipped silently and any other lookup, read or load error is noted on stderr, and the run
+/// goes on without the model. The flag is true when an installed file could not be checked or used, so
 /// the caller does not also report the model as "not installed".
 fn bench_weights<T>(
     flag: &str,
     named: Option<&str>,
-    installed: Option<std::path::PathBuf>,
+    installed: Result<Option<std::path::PathBuf>, (std::path::PathBuf, std::io::Error)>,
     build: impl Fn(&[u8]) -> Result<T, String>,
 ) -> Result<(Option<T>, bool), Failure> {
     match named {
@@ -1232,8 +1232,12 @@ fn bench_weights<T>(
             build(&bytes).map(|m| (Some(m), false)).map_err(|e| Failure::Error(format!("{flag} {path}: {e}")))
         }
         None => Ok(match installed {
-            None => (None, false),
-            Some(p) => match std::fs::read(&p) {
+            Ok(None) => (None, false),
+            Err((p, e)) => {
+                note!("{flag}: installed model {}: {e}", p.display());
+                (None, true)
+            }
+            Ok(Some(p)) => match std::fs::read(&p) {
                 Ok(bytes) => match build(&bytes) {
                     Ok(m) => (Some(m), false),
                     Err(e) => {
@@ -1260,7 +1264,7 @@ fn bench_roto(args: &Args) -> Result<(), Failure> {
     // `--mobilesam FILE` uses the weights at FILE (a file that cannot be used is an error);
     // otherwise the installed ones.
     let (mobilesam, mobilesam_unusable): (Option<std::sync::Arc<dyn MaskModel>>, bool) =
-        bench_weights("--mobilesam", args.opt("--mobilesam"), session.model_path(&MOBILE_SAM), |bytes| {
+        bench_weights("--mobilesam", args.opt("--mobilesam"), session.find_model(&MOBILE_SAM), |bytes| {
             match effectcraft_segment::load(MOBILE_SAM.id, bytes)? {
                 Loaded::Mask(m) => Ok(m),
                 _ => Err("not a mask model".to_string()),
@@ -1271,7 +1275,8 @@ fn bench_roto(args: &Args) -> Result<(), Failure> {
     }
     // `--sam2 FILE` uses the weights at FILE (a file that cannot be used is an error); otherwise
     // the installed ones.
-    let installed_sam2 = effectcraft_sam2::mask::SIZES.iter().find_map(|m| session.model_path(m));
+    // The first size that is installed, or that cannot be checked.
+    let installed_sam2 = effectcraft_sam2::mask::SIZES.iter().find_map(|m| session.find_model(m).transpose()).transpose();
     let (sam2, sam2_unusable): (Option<std::sync::Arc<dyn MaskModel>>, bool) =
         bench_weights("--sam2", args.opt("--sam2"), installed_sam2, |bytes| effectcraft_sam2::mask::load(bytes).map(|m| m as std::sync::Arc<dyn MaskModel>))?;
     if sam2.is_none() && !sam2_unusable {

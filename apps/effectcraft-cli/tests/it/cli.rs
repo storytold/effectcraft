@@ -1090,6 +1090,44 @@ fn bench_roto_reports_why_a_named_model_file_failed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `bench --roto` with an installed model that cannot be looked up or used says why, and does not go
+/// on to call it "not installed".
+#[test]
+fn bench_roto_does_not_call_an_unusable_installed_model_not_installed() {
+    use effectcraft_segment::{MOBILE_SAM, SAM2_TINY};
+
+    let dir = tmp("bench-installed-weights");
+    let _ = std::fs::remove_dir_all(&dir);
+    let config = dir.join("config");
+    std::fs::create_dir_all(config.join("models")).unwrap();
+    // A folder name no system accepts (too long; on Windows also bad characters), so looking a model
+    // up in it fails with something other than "not found", whoever runs the test.
+    let unsearchable = dir.join("?".repeat(300));
+    // `--clip` without `--truth` ends the run right after the models are looked up.
+    let stderr = |config: &std::path::Path| {
+        let out = bin().env("EFFECTCRAFT_CONFIG_DIR", config).args(["bench", "--roto", "--clip", "unused"]).output().unwrap();
+        String::from_utf8_lossy(&out.stderr).to_string()
+    };
+    for (info, flag, absent) in [(MOBILE_SAM, "--mobilesam", "MobileSAM is not installed"), (SAM2_TINY, "--sam2", "no SAM 2.1 size is installed")] {
+        let err = stderr(&config);
+        assert!(err.contains(absent), "a missing model is not installed: {err}");
+
+        let err = stderr(&unsearchable);
+        let path = unsearchable.join("models").join(info.file_name);
+        assert!(err.contains(&format!("{flag}: installed model {}: ", path.display())), "{err}");
+        assert!(!err.contains(absent), "{flag}: {err}");
+
+        // A file of the published size that is not the published weights.
+        let path = config.join("models").join(info.file_name);
+        std::fs::File::create(&path).unwrap().set_len(info.size).unwrap();
+        let err = stderr(&config);
+        assert!(err.contains(&format!("{flag}: installed model {}: ", path.display())), "{err}");
+        assert!(!err.contains(absent), "{flag}: {err}");
+        std::fs::remove_file(&path).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Render uses the same empty/project/demo selection as the other CLI commands.
 #[test]
 fn render_empty_does_not_load_the_demo() {
