@@ -250,6 +250,18 @@ fn mask_path(h: &Harness<'_, EffectcraftApp>) -> effectcraft_engine::keyframe::S
     l.masks().unwrap().groups().next().unwrap().get("path").unwrap().value.as_path().unwrap().clone()
 }
 
+fn previewed_path(h: &Harness<'_, EffectcraftApp>) -> Option<effectcraft_engine::keyframe::ShapePath> {
+    let (_, _, mask, _) = mask_ids(h);
+    let comp = h.state().session.active_comp_id().unwrap();
+    let shown = effectcraft_ui_egui::panels::forms::previewed(h.state())?;
+    let l = &shown.comp(comp).unwrap().layers[0];
+    Some(l.masks().unwrap().find_group(mask).unwrap().get("path").unwrap().value.as_path().unwrap().clone())
+}
+
+fn outline_drawn(h: &Harness<'_, EffectcraftApp>) -> bool {
+    h.state().auto.find("viewer.maskShapePreview").is_some()
+}
+
 fn form_number(h: &Harness<'_, EffectcraftApp>, key: &str) -> f64 {
     let f = h.state().dialog_state().form.fields.iter().find(|f| f.key == key).unwrap_or_else(|| panic!("no field {key}"));
     match f.kind {
@@ -288,20 +300,25 @@ fn a_mask_paths_shape_value_opens_mask_shape_with_its_bounds_and_a_preview() {
         assert!((form_number(&h, key) - b[side].as_f64().unwrap()).abs() < 1e-9, "{side} starts at the mask's own bounds");
     }
     assert!(h.state().auto.find("form.preview").is_some(), "a Preview checkbox");
+    let revision = h.state().session.revision;
     let right = form_number(&h, "bounds[2]");
     set_form_number(&mut h, "bounds[2]", right + 40.0);
-    let wider = mask_path(&h);
+    let wider = previewed_path(&h).expect("the viewer previews the draft");
     assert_eq!(wider.vertices.len(), before.vertices.len(), "Keep Shape keeps the points");
     let max_x = |p: &effectcraft_engine::keyframe::ShapePath| p.vertices.iter().map(|v| v[0]).fold(f64::MIN, f64::max);
-    assert!(max_x(&wider) > max_x(&before) + 20.0, "the canvas shows the wider mask before OK");
+    assert!(max_x(&wider) > max_x(&before) + 20.0, "the outline shows the wider mask before OK");
+    assert!(outline_drawn(&h), "the viewer draws it");
+    assert_eq!((mask_path(&h), h.state().session.revision, undo_len(&h)), (before.clone(), revision, undo), "the project is not touched before OK");
     click(&mut h, "form.cancel");
     assert_eq!(h.state().dialog, None);
-    assert_eq!(mask_path(&h), before, "Cancel puts it back");
+    assert!(!outline_drawn(&h), "Cancel ends the preview");
+    assert_eq!(mask_path(&h), before, "and changes nothing");
     assert_eq!(undo_len(&h), undo, "and leaves no undo step");
     click(&mut h, &format!("timeline.prop.{path}.value"));
     set_form_number(&mut h, "bounds[2]", right + 40.0);
     escape(&mut h);
-    assert_eq!((h.state().dialog, mask_path(&h)), (None, before.clone()), "Escape puts it back too");
+    assert_eq!((h.state().dialog, mask_path(&h)), (None, before.clone()), "Escape changes nothing either");
+    assert!(!outline_drawn(&h));
     click(&mut h, &format!("timeline.prop.{path}.value"));
     let bottom = form_number(&h, "bounds[3]");
     set_form_number(&mut h, "bounds[3]", bottom + 30.0);
@@ -437,88 +454,110 @@ fn open_mask_shape(h: &mut Harness<'_, EffectcraftApp>) {
     assert_eq!(h.state().dialog, Some(Dialog::Form));
 }
 
-#[test]
-fn cancel_keeps_an_edit_made_before_the_first_preview() {
-    let mut h = harness(mask_setup);
-    let before = mask_path(&h);
-    let opacity = layer_opacity(&h);
-    open_mask_shape(&mut h);
-    let undo = undo_len(&h);
-    set_layer_opacity(&mut h, 40.0);
-    let right = form_number(&h, "bounds[2]");
-    set_form_number(&mut h, "bounds[2]", right + 40.0);
-    assert_ne!(mask_path(&h), before, "the preview is shown");
-    click(&mut h, "form.cancel");
-    assert_eq!(h.state().dialog, None);
-    assert_eq!(mask_path(&h), before, "the preview is taken back");
-    assert_eq!(layer_opacity(&h), effectcraft_engine::keyframe::Value::Scalar(40.0), "the opacity edit stays");
-    assert_eq!(undo_len(&h), undo + 1, "with its own undo step");
-    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
-    assert_eq!((layer_opacity(&h), mask_path(&h)), (opacity, before));
+fn mask_box(h: &mut Harness<'_, EffectcraftApp>) -> [f64; 4] {
+    let (layer, _, mask, _) = mask_ids(h);
+    let b = h.state_mut().session.execute("layer.mask.bounds", json!({"layer": layer, "mask": mask})).unwrap();
+    ["left", "top", "right", "bottom"].map(|k| b[k].as_f64().unwrap())
 }
 
 #[test]
-fn cancel_escape_and_preview_off_take_the_preview_back_from_a_layer_edited_meanwhile() {
+fn cancel_escape_and_preview_off_keep_edits_made_before_and_after_the_preview() {
     for close in ["cancel", "escape", "preview off"] {
         let mut h = harness(mask_setup);
         let before = mask_path(&h);
         open_mask_shape(&mut h);
         let undo = undo_len(&h);
+        set_layer_opacity(&mut h, 40.0);
         let right = form_number(&h, "bounds[2]");
         set_form_number(&mut h, "bounds[2]", right + 40.0);
-        set_layer_opacity(&mut h, 40.0);
-        assert_ne!(mask_path(&h), before, "{close}: the preview is still shown after the other edit");
+        assert!(outline_drawn(&h), "{close}: the draft is previewed");
+        set_layer_opacity(&mut h, 30.0);
+        assert!(outline_drawn(&h), "{close}: and stays previewed after another edit");
+        assert_eq!(mask_path(&h), before, "{close}: the project's mask is not touched");
         match close {
             "cancel" => click(&mut h, "form.cancel"),
             "escape" => escape(&mut h),
             _ => click(&mut h, "form.preview"),
         }
-        assert_eq!(mask_path(&h), before, "{close}: the preview is taken back");
-        assert_eq!(layer_opacity(&h), effectcraft_engine::keyframe::Value::Scalar(40.0), "{close}: the opacity edit stays");
-        assert_eq!(undo_len(&h), undo + 1, "{close}: one undo step, for the opacity edit");
+        assert!(!outline_drawn(&h), "{close}: the preview ends");
+        assert_eq!(mask_path(&h), before, "{close}: the mask is as it was");
+        assert_eq!(layer_opacity(&h), effectcraft_engine::keyframe::Value::Scalar(30.0), "{close}: the other edits stay");
+        assert_eq!(undo_len(&h), undo + 2, "{close}: with their own undo steps and none for the preview");
     }
 }
 
 #[test]
-fn ok_after_an_undo_of_the_preview_still_applies_the_draft() {
+fn ok_after_other_edits_and_an_undo_applies_the_draft_to_the_mask_as_it_is_then() {
     let mut h = harness(mask_setup);
     let before = mask_path(&h);
     open_mask_shape(&mut h);
     let undo = undo_len(&h);
-    let right = form_number(&h, "bounds[2]");
-    set_form_number(&mut h, "bounds[2]", right + 40.0);
-    let wider = mask_path(&h);
-    assert_ne!(wider, before);
+    let (layer, _, mask, _) = mask_ids(&h);
+    let draft = [form_number(&h, "bounds[0]"), form_number(&h, "bounds[1]"), form_number(&h, "bounds[2]") + 40.0, form_number(&h, "bounds[3]")];
+    set_form_number(&mut h, "bounds[2]", draft[2]);
+    set_layer_opacity(&mut h, 40.0);
     h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    h.state_mut().session.execute("layer.mask.shape", json!({"layer": layer, "mask": mask, "bounds": [10, 10, 60, 50], "shape": "ellipse"})).unwrap();
     h.run_steps(3);
+    let reshaped = mask_path(&h);
+    assert_ne!(reshaped, before);
     assert_eq!(h.state().dialog, Some(Dialog::Form));
     click(&mut h, "form.ok");
     assert_eq!(h.state().dialog, None);
-    assert_eq!(mask_path(&h), wider, "OK applies the draft");
-    assert_eq!(undo_len(&h), undo + 1, "as one undo step");
+    let got = mask_box(&mut h);
+    for (g, d) in got.iter().zip(draft) {
+        assert!((g - d).abs() < 1e-6, "OK applies the draft box: {got:?} vs {draft:?}");
+    }
+    assert_eq!(mask_path(&h).vertices.len(), reshaped.vertices.len(), "to the mask as it is now");
+    assert_eq!(undo_len(&h), undo + 2, "one step for the other reshape, one for OK");
     h.state_mut().session.execute("edit.undo", json!({})).unwrap();
-    assert_eq!(mask_path(&h), before);
+    assert_eq!(mask_path(&h), reshaped);
 }
 
 #[test]
-fn a_refused_box_takes_the_preview_back_and_so_does_preview_off() {
+fn a_refused_box_or_preview_off_shows_no_outline_and_never_touches_the_project() {
     let mut h = harness(mask_setup);
     let before = mask_path(&h);
     open_mask_shape(&mut h);
-    let undo = undo_len(&h);
+    let (revision, undo) = (h.state().session.revision, undo_len(&h));
     let (left, right) = (form_number(&h, "bounds[0]"), form_number(&h, "bounds[2]"));
     set_form_number(&mut h, "bounds[2]", right + 40.0);
-    assert_ne!(mask_path(&h), before);
+    assert!(outline_drawn(&h));
     set_form_number(&mut h, "bounds[2]", left - 10.0);
     assert!(h.state().auto.find("form.error").is_some());
-    assert_eq!(mask_path(&h), before, "the canvas does not keep a box the dialog no longer holds");
+    assert!(!outline_drawn(&h), "no outline for a box the dialog refuses");
     click(&mut h, "form.preview");
-    assert!(!h.state().dialog_state().live.on);
-    assert_eq!((mask_path(&h), undo_len(&h)), (before.clone(), undo), "Preview off leaves nothing applied");
     set_form_number(&mut h, "bounds[2]", right + 40.0);
-    assert_eq!(mask_path(&h), before, "nothing is applied with Preview off");
+    assert!(!outline_drawn(&h), "no outline with Preview off");
     click(&mut h, "form.preview");
-    assert_ne!(mask_path(&h), before, "Preview on shows the corrected box");
+    assert!(outline_drawn(&h), "Preview on shows the corrected box");
     click(&mut h, "form.cancel");
-    assert_eq!((mask_path(&h), undo_len(&h)), (before, undo));
+    assert_eq!((mask_path(&h), h.state().session.revision, undo_len(&h)), (before, revision, undo));
+}
+
+#[test]
+fn the_outline_shows_with_layer_controls_and_masks_hidden() {
+    let mut h = harness(mask_setup);
+    open_mask_shape(&mut h);
+    h.state_mut().ui.viewer.show_layer_controls = false;
+    h.state_mut().ui.viewer.show_masks = false;
+    let right = form_number(&h, "bounds[2]");
+    set_form_number(&mut h, "bounds[2]", right + 40.0);
+    assert!(outline_drawn(&h));
+}
+
+#[test]
+fn opening_another_project_closes_mask_shape_without_changes() {
+    let mut h = harness(mask_setup);
+    let before = mask_path(&h);
+    open_mask_shape(&mut h);
+    let right = form_number(&h, "bounds[2]");
+    set_form_number(&mut h, "bounds[2]", right + 40.0);
+    let other = (*h.state().session.project).clone();
+    h.state_mut().session.replace_project(other, None);
+    h.run_steps(3);
+    assert_eq!(h.state().dialog, None, "the dialog does not carry over to another project");
+    assert!(!outline_drawn(&h));
+    assert_eq!(mask_path(&h), before);
+    assert_eq!(undo_len(&h), 0, "the new project's history is its own");
 }

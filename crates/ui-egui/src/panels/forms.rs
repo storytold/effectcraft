@@ -99,12 +99,58 @@ pub struct Form {
     pub command: String,
     pub base: Value,
     pub fields: Vec<Field>,
-    pub preview: bool,
+    pub preview: Option<FormPreview>,
     pub check: Option<FormCheck>,
     pub error: Option<String>,
 }
 
 pub type FormCheck = fn(&effectcraft_engine::Session, &Value) -> effectcraft_engine::Result<()>;
+
+pub type FormDraft = fn(&effectcraft_engine::Session, &Value) -> effectcraft_engine::Result<std::sync::Arc<effectcraft_engine::project::Project>>;
+
+#[derive(Clone, Debug)]
+pub struct FormPreview {
+    pub on: bool,
+    pub epoch: u64,
+    pub draft: FormDraft,
+    shown: Option<(DraftBasis, std::sync::Arc<effectcraft_engine::project::Project>)>,
+}
+
+#[derive(Clone, Debug)]
+struct DraftBasis {
+    params: Value,
+    project: std::sync::Arc<effectcraft_engine::project::Project>,
+    time: effectcraft_engine::time::Tick,
+}
+
+impl DraftBasis {
+    fn of(s: &effectcraft_engine::Session, params: &Value) -> Self {
+        let time = params.get("comp").and_then(Value::as_u64).map_or_else(|| s.time(), |c| s.time_of(effectcraft_engine::project::ItemId(c)));
+        DraftBasis { params: params.clone(), project: s.project.clone(), time }
+    }
+
+    fn same(&self, other: &DraftBasis) -> bool {
+        self.params == other.params && self.time == other.time && std::sync::Arc::ptr_eq(&self.project, &other.project)
+    }
+}
+
+impl FormPreview {
+    fn new(s: &effectcraft_engine::Session, draft: FormDraft) -> Self {
+        FormPreview { on: true, epoch: s.script_ui.project_epoch, draft, shown: None }
+    }
+
+    fn follow(&mut self, s: &effectcraft_engine::Session, params: &Value, accepted: bool) {
+        if !(self.on && accepted) {
+            self.shown = None;
+            return;
+        }
+        let basis = DraftBasis::of(s, params);
+        if self.shown.as_ref().is_some_and(|(b, _)| b.same(&basis)) {
+            return;
+        }
+        self.shown = (self.draft)(s, params).ok().map(|p| (basis, p));
+    }
+}
 
 impl Form {
     /// The command parameters: `base` plus every field.
@@ -141,7 +187,7 @@ impl Form {
 
 /// Open a form dialog.
 pub fn form(app: &mut EffectcraftApp, title: &str, command: &str, base: Value, fields: Vec<Field>) {
-    app.dialog_state.form = Form { title: title.into(), command: command.into(), base, fields, preview: false, check: None, error: None };
+    app.dialog_state.form = Form { title: title.into(), command: command.into(), base, fields, preview: None, check: None, error: None };
     app.dialog = Some(Dialog::Form);
 }
 
@@ -890,10 +936,18 @@ fn open_mask_shape(app: &mut EffectcraftApp, p: &Value) -> bool {
         Field::choice("shape", "Shape", &[("Keep Shape", json!("keep")), ("Rectangle", json!("rect")), ("Ellipse", json!("ellipse"))], 0),
     ];
     form(app, "Mask Shape", "layer.mask.shape", json!({"comp": comp.0, "layer": layer.0, "mask": mask}), fields);
-    app.dialog_state.form.preview = true;
     app.dialog_state.form.check = Some(effectcraft_engine::commands::mask_shape_check);
-    super::live_preview::begin(app, Dialog::Form);
+    app.dialog_state.form.preview = Some(FormPreview::new(&app.session, effectcraft_engine::commands::mask_shape_preview));
     true
+}
+
+pub fn previewed(app: &EffectcraftApp) -> Option<&std::sync::Arc<effectcraft_engine::project::Project>> {
+    let preview = app.dialog_state.form.preview.as_ref().filter(|p| app.dialog == Some(Dialog::Form) && p.epoch == app.session.script_ui.project_epoch)?;
+    preview.shown.as_ref().map(|(_, p)| p)
+}
+
+pub fn previewing(app: &EffectcraftApp) -> bool {
+    app.dialog == Some(Dialog::Form) && app.dialog_state.form.preview.is_some()
 }
 
 /// Edit a list in the form draft. In particular, a comma or newline within a label is ordinary text.
@@ -1041,9 +1095,15 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
 
 pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let mut f = app.dialog_state.form.clone();
-    let previewing = f.preview && super::live_preview::active(app);
-    let place = if previewing { super::live_preview::place(app) } else { super::dialogs::Placement::default() };
-    let mut preview_on = app.dialog_state.live.on;
+    if f.preview.as_ref().is_some_and(|p| p.epoch != app.session.script_ui.project_epoch) {
+        app.dialog = None;
+        app.dialog_state.form = Form::default();
+        app.ui.status = tr("Another project was opened: the dialog was closed without changes").to_string();
+        return;
+    }
+    let previewing = f.preview.is_some();
+    let place = if previewing { super::live_preview::PLACE } else { super::dialogs::Placement::default() };
+    let mut preview_on = f.preview.as_ref().is_some_and(|p| p.on);
     let (mut ok, mut close) = (false, false);
     let mut valid = true;
     // Rows are 30 px; a note wraps at about 40 characters a line, so OK and Cancel stay in view.
@@ -1122,32 +1182,31 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let enter = !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
     f.error = f.check.and_then(|check| check(&app.session, &f.params()).err()).map(|e| e.to_string());
     valid &= f.error.is_none();
-    app.dialog_state.form = f.clone();
-    if previewing {
-        app.dialog_state.live.on = preview_on;
+    let params = f.params();
+    if let Some(p) = f.preview.as_mut() {
+        p.on = preview_on;
+        p.follow(&app.session, &params, valid);
     }
+    app.dialog_state.form = f.clone();
     if valid && (ok || enter) {
         let params = f.params();
-        let kept = f.preview && super::live_preview::keep(app, &f.command, params.clone());
         app.dialog = None;
-        if kept {
-            return;
-        }
         match app.session.execute(&f.command, params) {
-            Ok(r) => app.report_import_errors(&f.command, &r),
+            Ok(r) => {
+                app.report_import_errors(&f.command, &r);
+                app.dialog_state.form.preview = None;
+            }
+            Err(e) if f.check.is_some() => {
+                app.dialog = Some(Dialog::Form);
+                app.dialog_state.form.error = Some(e.to_string());
+            }
             Err(e) => app.ui.status = e.to_string(),
         }
         return;
     }
     if close {
-        super::live_preview::cancel(app);
         app.dialog = None;
-        return;
-    }
-    if previewing && valid {
-        super::live_preview::sync(app, &f.command, f.params());
-    } else if previewing {
-        super::live_preview::withdraw(app);
+        app.dialog_state.form.preview = None;
     }
 }
 
@@ -1270,7 +1329,7 @@ mod tests {
                 Field::num("value[1]", "Y", 20.0),
                 Field::choice("mode", "M", &[("A", json!("a")), ("B", json!("b"))], 1),
             ],
-            preview: false,
+            preview: None,
             check: None,
             error: None,
         };
@@ -1293,7 +1352,7 @@ mod tests {
                 command: "file.import".into(),
                 base: json!({"paths": [path, path], "importAs": import_as, "background": background}),
                 fields: vec![],
-                preview: false,
+                preview: None,
                 check: None,
                 error: None,
             };
@@ -1325,7 +1384,7 @@ mod tests {
             command: "layer.setTransform".into(),
             base: json!({"prop": "position"}),
             fields: vec![Field::num("value[0]", "X", 960.0), Field::num("value[1]", "Y", 540.0)],
-            preview: false,
+            preview: None,
             check: None,
             error: None,
         };
