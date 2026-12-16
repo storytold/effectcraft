@@ -3,7 +3,9 @@
 //! Effect instances are ordinary property groups saved with their parameters' display names
 //! and UI hints, so a project written before a parameter was renamed, regrouped, added or had
 //! its popup reordered still carries the old shape. [`upgrade_instance`] (run when a project is
-//! opened) refreshes each instance from its [`EffectSpec`]:
+//! opened, and again for the instances of plug-in effects after commands when a helper or
+//! plug-in registered effects, or Undo, Redo or a history jump restored an older state)
+//! refreshes each instance from its [`EffectSpec`]:
 //!
 //! - parameters whose id changed are found through [`PARAM_ID_ALIASES`] and renamed;
 //! - parameters moved into a twirl-down group (`group/param` ids) are moved there;
@@ -12,7 +14,15 @@
 //!   renamed labels);
 //! - parameters added since are created with their defaults.
 //!
-//! Animation, expressions and values are kept.
+//! Plug-in effects (ids that don't start with `ec.`) also:
+//!
+//! - hide a parameter the plug-in dropped, keeping its value and keys, and show it again when
+//!   the plug-in has it back (a dropped popup loses its option labels, so it stays hidden and the
+//!   plug-in reads its default);
+//! - replace a stored value whose kind differs from the parameter's now (the parameter starts at
+//!   its default).
+//!
+//! Animation, expressions and values are kept otherwise.
 
 use effectcraft_keyframe::Value;
 use effectcraft_project::build::Ids;
@@ -228,9 +238,13 @@ fn remap_enum(v: &mut Value, old: &[String], new: &[String], fx: &str, pid: &str
 
 /// Refresh a stored property from its spec: name, UI hints, popup values by label.
 fn refresh(pr: &mut Property, ps: &ParamSpec, spec: &EffectSpec) {
-    // Only built-in controls: a plug-in may declare this category too, and its dropped parameter
-    // must show again when it returns.
-    if spec.id.starts_with("ec.") && USER_EDITED_CATEGORIES.contains(&spec.category) {
+    if USER_EDITED_CATEGORIES.contains(&spec.category) {
+        // A plug-in may declare this category too: its dropped parameter shows again when it
+        // returns (a popup stays hidden, as below), but the user's edits are kept as for the
+        // built-in controls.
+        if !spec.id.starts_with("ec.") && matches!(pr.ui, ParamUi::Hidden) && !matches!(ps.ui, ParamUi::Popup { .. } | ParamUi::Hidden) {
+            pr.ui = ps.ui.clone();
+        }
         return;
     }
     pr.name = ps.name.to_string();
@@ -764,13 +778,15 @@ mod tests {
         mode.ui = ParamUi::Hidden;
         mode.value = Value::Enum(3);
         mode.keys.push(effectcraft_keyframe::Keyframe::new(Default::default(), Value::Enum(0)).hold());
+        // Marks the layer parameter's source companion: only a dropped parameter is hidden.
+        prop_at(&mut g, "otherSource").unwrap().ui = ParamUi::Number;
         assert!(upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]));
         assert_eq!(prop_at(&mut g, "gain").unwrap().value, Value::Scalar(7.0));
         let origin = prop_at(&mut g, "origin").unwrap();
         assert_eq!((&origin.value, &origin.ui), (&Value::Vec2([50.0, 25.0]), &ParamUi::Point));
         let retired = prop_at(&mut g, "retired").unwrap();
         assert_eq!((&retired.value, &retired.ui), (&Value::Scalar(9.0), &ParamUi::Hidden));
-        assert!(prop_at(&mut g, "otherSource").is_some_and(|p| p.ui == ParamUi::Hidden), "the companion stays");
+        assert!(prop_at(&mut g, "otherSource").is_some_and(|p| p.ui == ParamUi::Number), "the companion is not hidden as a dropped parameter");
         let mode = prop_at(&mut g, "mode").unwrap();
         assert_eq!((&mode.ui, &mode.value, &mode.keys[0].value), (&ParamUi::Hidden, &Value::Enum(3), &Value::Enum(0)));
         let evaluated = crate::flatten_params(&g, &mut |p| p.value_at(Default::default()));
@@ -800,7 +816,10 @@ mod tests {
             id,
             name: "Controls",
             category: "Expression Controls",
-            params: vec![ParamSpec { id: "kept", name: "Kept", default: Value::Scalar(1.0), ui: ParamUi::Number }],
+            params: vec![
+                ParamSpec { id: "kept", name: "Kept", default: Value::Scalar(1.0), ui: ParamUi::Number },
+                ParamSpec { id: "menu", name: "Menu", default: Value::Enum(0), ui: ParamUi::Popup { options: vec!["A".into(), "B".into()] } },
+            ],
             render,
             gpu: false,
             float: true,
@@ -810,8 +829,12 @@ mod tests {
             let mut next = 1;
             let mut g = instantiate(&spec, &mut Ids(&mut next), spec.name, [100.0, 50.0]);
             prop_at(&mut g, "kept").unwrap().ui = ParamUi::Hidden;
+            // Items the user set with Edit Dropdown.
+            let edited = ParamUi::Popup { options: vec!["X".into(), "Y".into(), "Z".into()] };
+            prop_at(&mut g, "menu").unwrap().ui = edited.clone();
             upgrade_instance(&spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]);
             assert_eq!(prop_at(&mut g, "kept").unwrap().ui, shown, "{id}");
+            assert_eq!(prop_at(&mut g, "menu").unwrap().ui, edited, "{id}: the user's dropdown items stay");
         }
     }
 

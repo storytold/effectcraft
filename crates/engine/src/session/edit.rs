@@ -388,12 +388,31 @@ fn is_plugin_effect(g: &effectcraft_project::PropGroup) -> bool {
     matches!(&g.kind, effectcraft_project::GroupKind::Effect { effect } if !effect.starts_with("ec.") && effectcraft_effects::find(effect).is_some())
 }
 
+/// Whether upgrading `g` would change it: it is an instance of a registered plug-in effect that
+/// is not up to date with its plug-in. Works on a copy of the one instance, so a project that needs
+/// no upgrade is not copied.
+fn plugin_instance_outdated(g: &effectcraft_project::PropGroup) -> bool {
+    let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return false };
+    if effect.starts_with("ec.") {
+        return false;
+    }
+    let Some(spec) = effectcraft_effects::find(effect) else { return false };
+    // The size only gives the value of a point that is added, never whether anything is added.
+    let mut next = 0;
+    effectcraft_effects::migrate::upgrade_instance(spec, &mut g.clone(), &mut effectcraft_project::build::Ids(&mut next), [100.0, 100.0])
+}
+
 /// [`upgrade_effects`] for the instances of plug-in effects only (ids that don't start with
 /// `ec.`): parameters their plug-in gained since the project was saved are added with their
 /// defaults, and ones it dropped are hidden ([`effectcraft_effects::migrate::upgrade_instance`]).
 /// Returns the upgraded project, or `None` when nothing changed.
 pub fn upgrade_plugin_effects(project: &Project) -> Option<Project> {
     let p = project;
+    // Nothing to upgrade (the usual case after Undo or Redo): leave the comps shared with the
+    // history instead of copying them.
+    if !p.comps().any(|(_, c)| c.layers.iter().any(|l| l.effects().is_some_and(|fx| fx.groups().any(plugin_instance_outdated)))) {
+        return None;
+    }
     // Effect bounds of the layers that have such an instance: they size the added point defaults.
     let mut bounds = std::collections::HashMap::new();
     for (cid, c) in p.comps() {

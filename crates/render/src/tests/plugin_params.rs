@@ -8,7 +8,7 @@ use effectcraft_project::build::{self, Ids};
 use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, LayerSource, Project, Solid};
 use effectcraft_time::{FrameRate, Tick};
 
-/// Paints every pixel from its three parameters, so a frame shows what the plug-in read.
+/// Paints every pixel from its four parameters, so a frame shows what the plug-in read.
 struct Painter {
     m: PluginManifest,
 }
