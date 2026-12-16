@@ -1167,9 +1167,46 @@ pub fn main(args: &[String]) -> ExitCode {
     }
 }
 
-fn use_workspace_build(shared: bool, runs: &BTreeMap<(String, String), BTreeSet<String>>) -> bool {
-    let Some(((first, _), _)) = runs.first_key_value() else { return false };
-    shared && runs.keys().any(|(pkg, _)| pkg != first) && runs.keys().any(|(_, target)| target.starts_with("--test "))
+#[derive(Default)]
+struct TestRuns {
+    workspace: bool,
+    runs: BTreeMap<(String, String), BTreeSet<String>>,
+    not_run: Vec<String>,
+}
+
+fn test_runs(shared: bool, pkgs: &[Package], tests: &[(String, String)]) -> TestRuns {
+    let mut plan = TestRuns::default();
+    let mut targets = Vec::new();
+    for (file, test) in tests {
+        let found = package_of(pkgs, file).and_then(|pkg| {
+            let rel = if pkg.dir.is_empty() { file.as_str() } else { &file[pkg.dir.len() + 1..] };
+            let (sel, module) = target_of(rel, pkg.has_lib)?;
+            let path = if module.is_empty() { test.clone() } else { format!("{module}::{test}") };
+            Some((pkg, rel, sel, path))
+        });
+        if let Some(target) = found {
+            targets.push(target);
+        } else {
+            plan.not_run.push(format!("{file}: {test}"));
+        }
+    }
+    if shared && let Some((first, ..)) = targets.first() {
+        plan.workspace = targets.iter().any(|(pkg, ..)| pkg.name != first.name) && targets.iter().any(|(_, _, sel, _)| sel.starts_with("--test "));
+    }
+    for (pkg, rel, sel, path) in targets {
+        if plan.workspace && sel == "--bins" {
+            let mut bins = pkg.bins.iter().filter(|(_, src)| rel != "src/main.rs" || src == rel).peekable();
+            if bins.peek().is_none() {
+                plan.not_run.push(format!("{}: {path}", pkg.name));
+            }
+            for (name, _) in bins {
+                plan.runs.entry((pkg.name.clone(), format!("--bin {name}"))).or_default().insert(path.clone());
+            }
+        } else {
+            plan.runs.entry((pkg.name.clone(), sel)).or_default().insert(path);
+        }
+    }
+    plan
 }
 
 /// Runs in the checkout the command is started from (its `HEAD` is the change to check): the
@@ -1203,32 +1240,11 @@ fn run(args: &[String]) -> Result<Option<(Verdict, String)>, String> {
         println!("    {f}: {t}");
     }
     let pkgs = packages(&crate::metadata()?, root);
-    let mut runs: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
-    let mut not_run: Vec<String> = p.unrunnable.iter().map(|(f, t)| format!("{f}: {t}")).collect();
-    for (f, t) in &p.tests {
-        let found = package_of(&pkgs, f).and_then(|pk| {
-            let rel = if pk.dir.is_empty() { f.as_str() } else { &f[pk.dir.len() + 1..] };
-            let (sel, m) = target_of(rel, pk.has_lib)?;
-            let selectors = if sel == "--bins" {
-                pk.bins.iter().filter(|(_, src)| rel != "src/main.rs" || src == rel).map(|(name, _)| format!("--bin {name}")).collect::<Vec<_>>()
-            } else {
-                vec![sel]
-            };
-            (!selectors.is_empty()).then(|| (pk.name.clone(), selectors, if m.is_empty() { t.clone() } else { format!("{m}::{t}") }))
-        });
-        match found {
-            Some((pkg, selectors, path)) => {
-                for sel in selectors {
-                    runs.entry((pkg.clone(), sel)).or_default().insert(path.clone());
-                }
-            }
-            None => {
-                println!("  note: {f} is in no test binary this check runs; {t} is not run");
-                not_run.push(format!("{f}: {t}"));
-            }
-        }
+    let TestRuns { workspace, runs, mut not_run } = test_runs(a.share_target, &pkgs, &p.tests);
+    for test in &not_run {
+        println!("  note: {test} is in no test binary this check runs");
     }
-    let workspace = use_workspace_build(a.share_target, &runs);
+    not_run.extend(p.unrunnable.iter().map(|(f, t)| format!("{f}: {t}")));
     if a.dry {
         if workspace {
             println!("  would build each tree with: {}", crate::shown(&WorkspaceBuild::command()));
@@ -1673,17 +1689,26 @@ mod tests {
 
     #[test]
     fn workspace_build_is_for_cross_package_integration_checks_in_ci() {
-        let mut runs = BTreeMap::new();
-        let target = |pkg: &str, sel: &str| ((pkg.to_owned(), sel.to_owned()), BTreeSet::from(["test".into()]));
-        runs.extend([target("a", "--lib")]);
-        assert!(!use_workspace_build(true, &runs));
-        runs.extend([target("b", "--lib")]);
-        assert!(!use_workspace_build(true, &runs));
-        runs.extend([target("b", "--test it")]);
-        assert!(use_workspace_build(true, &runs));
-        assert!(!use_workspace_build(false, &runs));
-        runs.retain(|(pkg, _), _| pkg == "b");
-        assert!(!use_workspace_build(true, &runs));
+        let pkgs = ["a", "b"].map(|name| Package {
+            name: name.into(),
+            dir: name.into(),
+            has_lib: true,
+            bins: vec![("app".into(), "src/main.rs".into()), ("other".into(), "src/bin/other.rs".into())],
+        });
+        let tests = ["a/src/lib.rs", "b/src/lib.rs", "b/tests/it.rs", "b/src/main.rs"].map(|file| (file.into(), "same".into()));
+        let plan = |shared, files: &[_]| test_runs(shared, &pkgs, files);
+        assert!(!plan(true, &tests[..1]).workspace);
+        assert!(!plan(true, &tests[..2]).workspace);
+        assert!(plan(true, &tests[..3]).workspace);
+        let single = plan(true, &tests[1..]);
+        let isolated = plan(false, &tests);
+        let cross = plan(true, &tests);
+        let has = |plan: &TestRuns, sel: &str| plan.runs.contains_key(&("b".into(), sel.into()));
+        for package in [single, isolated] {
+            assert!(!package.workspace && has(&package, "--bins"));
+        }
+        assert!(cross.workspace && has(&cross, "--bin app"));
+        assert!(!has(&cross, "--bin other"));
     }
 
     #[test]
