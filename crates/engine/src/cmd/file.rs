@@ -347,20 +347,26 @@ struct PendingImport {
     already: Vec<Value>,
 }
 
-/// The footage item that reads `src` already: the same whole file (not one layer or page of it) as a file, or the same
-/// image sequence, the paths compared as given and, where both exist on disk, as the files they name.
-fn held_footage(s: &Session, src: &Source) -> Option<ItemId> {
+/// The footage item that reads `src` already: the same whole file (not one layer of it) at the page `page` (0-based)
+/// as a file, or the same image sequence with the same frames, the paths compared as given and, where both exist on
+/// disk, as the files they name.
+fn held_footage(s: &Session, src: &Source, page: u32) -> Option<ItemId> {
     let path = src.path();
-    let sequence = matches!(src, Source::Sequence { .. });
+    let frames = match src {
+        Source::Sequence { files, .. } => Some(files),
+        Source::File(_) => None,
+    };
     let file = std::fs::canonicalize(path).ok();
     let same = |other: &str| other == path || file.as_ref().is_some_and(|file| std::fs::canonicalize(other).ok().as_ref() == Some(file));
+    // a sequence is the same only with the same frames in the same order: two ranges can start at one file
+    let same_frames = |f: &effectcraft_project::Footage| match frames {
+        Some(files) => f.kind == FootageKind::Sequence && f.sequence == *files,
+        None => f.kind != FootageKind::Sequence,
+    };
     s.project
         .items
         .values()
-        .find(|item| {
-            matches!(&item.kind, ItemKind::Footage(f)
-                if f.layer.is_none() && f.page == 0 && (f.kind == FootageKind::Sequence) == sequence && same(&f.path))
-        })
+        .find(|item| matches!(&item.kind, ItemKind::Footage(f) if f.layer.is_none() && f.page == page && same_frames(f) && same(&f.path)))
         .map(|item| item.id)
 }
 
@@ -599,8 +605,10 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
     // `skipImported`: a file or image sequence the project holds already as footage is not imported again; the item
     // holding it is named
     let mut already = vec![];
-    if b_p(p, "skipImported").unwrap_or(false) {
-        sources.retain(|src| match held_footage(s, src) {
+    // a requested Photoshop layer is never the whole file an item holds, so it is always read
+    let layer = p.get("layer").is_some_and(|l| !l.is_null());
+    if b_p(p, "skipImported").unwrap_or(false) && !layer {
+        sources.retain(|src| match held_footage(s, src, page) {
             Some(item) => {
                 already.push(json!({"path": src.path(), "item": item.0, "folder": s.project.item(item).and_then(|it| it.parent).map(|f| f.0)}));
                 false

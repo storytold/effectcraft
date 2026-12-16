@@ -490,6 +490,7 @@ pub(crate) fn show_held(app: &mut EffectcraftApp, result: &Value) {
         scroll: app.ui.project_scroll,
         search: app.ui.project_search.clone(),
         status: app.ui.project_status,
+        epoch: app.session.script_ui.project_epoch,
     };
     if !bring_into_view(app, &items) {
         return;
@@ -506,6 +507,10 @@ pub(crate) fn show_held(app: &mut EffectcraftApp, result: &Value) {
 /// Back, at the start of the search row `sr`, while an import of files the project held already has shown them
 /// ([`show_held`]); returns the room left for the search field.
 fn back_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, sr: Rect) -> Rect {
+    // another project's folders and selection are nothing to go back to
+    if app.ui.project_back.as_ref().is_some_and(|back| back.epoch != app.session.script_ui.project_epoch) {
+        app.ui.project_back = None;
+    }
     if app.ui.project_back.is_none() {
         return sr;
     }
@@ -524,7 +529,7 @@ fn back_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, sr: Rect) -> Rect {
 
 /// Back: the Project panel's folders, selection, scroll, search and filter as they were before [`show_held`] changed them.
 fn go_back(app: &mut EffectcraftApp, ctx: &egui::Context) {
-    let Some(back) = app.ui.project_back.take() else { return };
+    let Some(back) = app.ui.project_back.take().filter(|back| back.epoch == app.session.script_ui.project_epoch) else { return };
     app.ui.project_open_folders = back.open_folders;
     app.session.state.project_selection = back.selection.into_iter().map(ItemId).filter(|i| app.session.project.item(*i).is_some()).collect();
     app.ui.project_scroll = back.scroll;

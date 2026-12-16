@@ -715,6 +715,8 @@ pub struct ProjectBack {
     pub scroll: f32,
     pub search: String,
     pub status: ProjectStatus,
+    /// The project these are of (`ScriptUi::project_epoch`): a new or opened project drops them.
+    pub epoch: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

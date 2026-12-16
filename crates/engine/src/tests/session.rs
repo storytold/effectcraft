@@ -235,6 +235,45 @@ fn skip_imported_leaves_out_a_file_the_project_already_holds() {
     assert_eq!(count(&s), n + 1);
 }
 
+/// With `skipImported` only the same footage is left out: an image sequence with other frames that starts at the same
+/// file, another page of a PDF and one layer of a Photoshop file still import.
+#[test]
+fn skip_imported_still_imports_other_frames_pages_and_layers_of_a_held_file() {
+    use effectcraft_project::{Footage, FootageKind};
+    struct Probe;
+    impl crate::Importer for Probe {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            Ok(Footage { path: path.into(), kind: FootageKind::Still, width: 64, height: 32, has_video: true, ..Default::default() })
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("ec-test-skip-imported-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let frames: Vec<String> = (1..=3)
+        .map(|n| {
+            let f = dir.join(format!("a_000{n}.png"));
+            std::fs::write(&f, b"").unwrap();
+            f.to_str().unwrap().to_string()
+        })
+        .collect();
+    let mut s = Session { importer: Some(std::sync::Arc::new(Probe)), ..Default::default() };
+    s.execute("file.import", json!({"paths": &frames[..2], "sequence": true})).unwrap();
+    let held = |r: &serde_json::Value| r["alreadyImported"].as_array().map_or(0, Vec::len);
+
+    let r = s.execute("file.import", json!({"paths": &frames[..2], "sequence": true, "skipImported": true})).unwrap();
+    assert_eq!(held(&r), 1, "the premise: the same frames are held: {r}");
+    let r = s.execute("file.import", json!({"paths": &frames, "sequence": true, "skipImported": true})).unwrap();
+    assert_eq!(held(&r), 0, "more frames from the same first file: {r}");
+
+    s.execute("file.import", json!({"paths": ["/drop/doc.pdf", "/drop/art.psd"]})).unwrap();
+    let r = s.execute("file.import", json!({"paths": ["/drop/doc.pdf"], "skipImported": true})).unwrap();
+    assert_eq!(held(&r), 1, "the premise: the first page is held: {r}");
+    let r = s.execute("file.import", json!({"paths": ["/drop/doc.pdf"], "page": 2, "skipImported": true})).unwrap();
+    assert_eq!(held(&r), 0, "another page is read: {r}");
+    let r = s.execute("file.import", json!({"paths": ["/drop/art.psd"], "layer": 0, "skipImported": true})).unwrap();
+    assert_eq!(held(&r), 0, "a layer is read: {r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #2573: New Composition From Footage (`file.import {newComp}`) makes one composition of what
 /// the import made, first file on top, at once or when the background job lands; an import that
 /// made nothing makes no comp.

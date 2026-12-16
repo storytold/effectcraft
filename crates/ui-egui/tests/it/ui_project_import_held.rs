@@ -79,3 +79,17 @@ fn importing_a_held_file_shows_it_and_back_returns() {
     assert_eq!(h.state().ui.project_scroll, scroll, "Back put the scroll back");
     assert!(h.state().auto.find("project.back").is_none(), "Back goes once used");
 }
+
+#[test]
+fn back_goes_when_another_project_replaces_the_one_it_was_shown_in() {
+    let (mut h, ..) = harness();
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "file.import", json!({"paths": ["/drop/a.png"], "drag": true, "background": true})).unwrap();
+    h.run_steps(4);
+    assert!(h.state().auto.find("project.back").is_some(), "the premise: Back shows");
+
+    h.state_mut().session.execute("file.newProject", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().auto.find("project.back").is_none(), "no Back into the project that was replaced");
+    assert!(h.state().ui.project_back.is_none());
+}
