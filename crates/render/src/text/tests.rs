@@ -569,12 +569,10 @@ fn caret_follows_animators_and_path_text() {
     p.comp_mut(cid).unwrap().layers.push(l);
     let c = ctx(&p, cid, 0.0);
     let ly = &p.comp(cid).unwrap().layers[0];
-    let lay = layout_doc(&source_text(&c, ly).unwrap());
-    let maps = caret_maps(&c, ly, lay.chars);
-    assert_eq!(maps.len(), 5);
-    for (ci, m) in maps.iter().enumerate() {
-        let (top, _) = lay.caret(ci);
-        let q = m.apply(vec2(top.x, top.y));
+    let placed = text_placement(&c, ly).unwrap();
+    for ci in 0..=4 {
+        let (top, _) = placed.layout.caret(ci);
+        let (q, _) = placed.caret(ci);
         assert!((q.x - top.x).abs() < 1e-6 && (q.y - top.y - 50.0).abs() < 1e-6, "caret {ci}: {top:?} → {q:?}");
     }
     // On a vertical path (x = 100, running down) the caret turns with the characters and sits
@@ -586,14 +584,111 @@ fn caret_follows_animators_and_path_text() {
     p.comp_mut(cid).unwrap().layers.push(l);
     let c = ctx(&p, cid, 0.0);
     let ly = &p.comp(cid).unwrap().layers[0];
-    let lay = layout_doc(&source_text(&c, ly).unwrap());
-    let maps = caret_maps(&c, ly, lay.chars);
-    let (t, b) = lay.caret(2);
-    let (qt, qb) = (maps[2].apply(vec2(t.x, t.y)), maps[2].apply(vec2(b.x, b.y)));
+    let (qt, qb) = text_placement(&c, ly).unwrap().caret(2);
     assert!((qt.y - qb.y).abs() < 1.0 && (qt.x - qb.x).abs() > 20.0, "caret across the path: {qt:?} {qb:?}");
     assert!(qb.x < 100.5 && qt.x > 100.0, "baseline end on the path, top to its right: {qt:?} {qb:?}");
     let glyph_c = glyph_paths(&c, ly).iter().map(|g| effectcraft_path::bounds(std::slice::from_ref(&g.0)).unwrap().center().y).collect::<Vec<_>>();
     assert!(qt.y > glyph_c[1] && qt.y < glyph_c[2], "between the 2nd and 3rd characters: {} in {glyph_c:?}", qt.y);
+}
+
+fn on_a_circle(text: &str) -> (Project, ItemId) {
+    let (mut p, cid, comp) = setup(400, 400);
+    let mut l = text_layer(&mut p, &comp, doc(text, 30.0));
+    let ring: Vec<[f64; 2]> =
+        (0..90).map(|i| f64::from(i) / 90.0 * std::f64::consts::TAU).map(|a| [200.0 + 100.0 * a.cos(), 200.0 + 100.0 * a.sin()]).collect();
+    mask(&mut p, &mut l, &ring, true);
+    set(&mut l, "text/pathOptions/path", Value::Enum(1));
+    p.comp_mut(cid).unwrap().layers.push(l);
+    (p, cid)
+}
+
+fn in_quad(q: &[kurbo::Point; 4], p: kurbo::Point) -> bool {
+    let s: Vec<f64> = (0..4).map(|i| (q[(i + 1) % 4] - q[i]).cross(p - q[i])).collect();
+    s.iter().all(|v| *v >= 0.0) || s.iter().all(|v| *v <= 0.0)
+}
+
+#[test]
+fn carets_stay_on_a_curved_path_after_spaces() {
+    let (p, cid) = on_a_circle("AB CD");
+    let placed = text_placement(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]).unwrap();
+    let line = &placed.layout.layout.lines[0];
+    let k = f64::from(line.ascent / (line.ascent + line.descent));
+    let centre = kurbo::Point::new(200.0, 200.0);
+    for ci in 0..=5 {
+        let (top, bottom) = placed.caret(ci);
+        let baseline = top.lerp(bottom, k);
+        assert!((baseline.distance(centre) - 100.0).abs() < 1.0, "caret {ci}: baseline {baseline:?} off the circle");
+        let (along, radial) = (bottom - top, baseline - centre);
+        assert!(along.cross(radial).abs() < 0.2 * along.hypot() * radial.hypot(), "caret {ci} across the path: {along:?} vs {radial:?}");
+    }
+}
+
+#[test]
+fn selections_and_hits_land_on_the_drawn_characters() {
+    let (p, cid) = on_a_circle("AB CD");
+    let c = ctx(&p, cid, 0.0);
+    let ly = &p.comp(cid).unwrap().layers[0];
+    let placed = text_placement(&c, ly).unwrap();
+    let geom = text_geom(&c, ly).unwrap();
+    assert_eq!(geom.glyphs.len(), 4);
+    for g in &geom.glyphs {
+        let centre = effectcraft_path::bounds(&[g.path()]).unwrap().center();
+        let ci = g.char_index;
+        assert!(placed.selection_quads(ci, ci + 1).iter().any(|q| in_quad(q, centre)), "character {ci} outside its highlight");
+        assert!([ci, ci + 1].contains(&placed.hit(centre)), "a click on character {ci} put the caret at {}", placed.hit(centre));
+        assert!(placed.contains(centre));
+    }
+    let (top, bottom) = placed.layout.caret(2);
+    assert!(!placed.contains(top.midpoint(bottom)), "where the text would be without its path is not the text");
+}
+
+#[test]
+fn empty_text_on_a_path_puts_its_caret_on_the_path() {
+    let (p, cid) = on_a_circle("");
+    let placed = text_placement(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]).unwrap();
+    let line = &placed.layout.layout.lines[0];
+    let (top, bottom) = placed.caret(0);
+    let baseline = top.lerp(bottom, f64::from(line.ascent / (line.ascent + line.descent)));
+    assert!((baseline.distance(kurbo::Point::new(200.0, 200.0)) - 100.0).abs() < 1e-6, "{baseline:?}");
+    assert!(placed.contains(baseline));
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+    #[test]
+    fn straight_text_edits_exactly_as_laid_out(
+        text in "[a-z fi\nא-ד]{0,24}",
+        size in 8.0f64..120.0,
+        boxed in proptest::prelude::any::<bool>(),
+        vertical in proptest::prelude::any::<bool>(),
+        a in 0usize..28,
+        b in 0usize..28,
+        x in -100.0f64..500.0,
+        y in -200.0f64..500.0,
+    ) {
+        let (mut p, cid, comp) = setup(400, 400);
+        let d = TextDoc { box_size: boxed.then_some([300.0, 400.0]), vertical, ..doc(&text, size) };
+        let l = text_layer(&mut p, &comp, d.clone());
+        p.comp_mut(cid).unwrap().layers.push(l);
+        let placed = text_placement(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]).unwrap();
+        let lay = layout_doc(&d);
+        proptest::prop_assert!(placed.is_straight());
+        for ci in 0..=lay.chars {
+            proptest::prop_assert_eq!(placed.caret(ci), lay.caret(ci));
+        }
+        proptest::prop_assert_eq!(placed.selection_quads(a, b), lay.selection_quads(a, b));
+        let at = kurbo::Point::new(x, y);
+        proptest::prop_assert_eq!(placed.hit(at), lay.hit(at));
+        let region = match d.box_size {
+            Some(s) => [d.box_pos[0], d.box_pos[1], d.box_pos[0] + s[0], d.box_pos[1] + s[1]],
+            None => {
+                let r = lay.to_layer.transform_rect_bbox(kurbo::Rect::new(lay.layout.bounds[0].into(), lay.layout.bounds[1].into(), lay.layout.bounds[2].into(), lay.layout.bounds[3].into()));
+                [r.x0 - 6.0, r.y0 - 6.0, r.x1 + 6.0, r.y1 + 6.0]
+            }
+        };
+        proptest::prop_assert_eq!(placed.contains(at), x >= region[0] && x <= region[2] && y >= region[1] && y <= region[3]);
+        proptest::prop_assert_eq!(placed.bounds(), region);
+    }
 }
 
 /// Glyphs that touch or overlap are drawn as one outline, as After Effects draws a line of text:

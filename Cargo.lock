@@ -3151,6 +3151,7 @@ dependencies = [
  "kurbo",
  "log",
  "lz4_flex",
+ "proptest",
  "rayon",
  "serde",
  "tempfile",

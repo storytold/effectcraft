@@ -1,0 +1,211 @@
+use effectcraft_geom::{Mat3, vec2};
+use effectcraft_keyframe::TextDoc;
+use effectcraft_text::TextLayout;
+use kurbo::Point;
+
+pub(super) struct Placed {
+    pub layout: TextLayout,
+    pub frames: Vec<Option<Mat3>>,
+    pub fallback: Mat3,
+    pub on_path: bool,
+}
+
+/// A text layer's characters where they are drawn: its unanimated [`TextLayout`], and for each
+/// character the map from that layout to where animators and Path Options put it (layer space).
+/// Carets, selections and hits read it, so they land on the drawn characters.
+#[derive(Clone, Debug)]
+pub struct TextPlacement {
+    pub layout: TextLayout,
+    frames: Vec<Option<Mat3>>,
+    cells: Vec<Option<[Point; 4]>>,
+    fallback: Mat3,
+    straight: bool,
+    paragraph: Option<[f64; 4]>,
+    on_path: bool,
+}
+
+const POINT_TEXT_PAD: f64 = 6.0;
+
+impl TextPlacement {
+    pub(super) fn new(doc: &TextDoc, placed: Placed) -> Self {
+        let Placed { layout, frames, fallback, on_path } = placed;
+        let straight = fallback == Mat3::IDENTITY && frames.iter().flatten().all(|m| *m == Mat3::IDENTITY);
+        let cells = (0..layout.chars).map(|ci| layout.selection_quads(ci, ci + 1).into_iter().next()).collect();
+        let paragraph = doc.box_size.map(|b| [doc.box_pos[0], doc.box_pos[1], doc.box_pos[0] + b[0], doc.box_pos[1] + b[1]]);
+        Self { layout, frames, cells, fallback, straight, paragraph, on_path }
+    }
+
+    /// `layout` drawn where it is laid out: no animator moves it and it is not on a path.
+    pub fn straight(doc: &TextDoc, layout: TextLayout) -> Self {
+        let frames = vec![Some(Mat3::IDENTITY); layout.chars];
+        Self::new(doc, Placed { layout, frames, fallback: Mat3::IDENTITY, on_path: false })
+    }
+
+    /// Whether every character is drawn where the layout puts it.
+    pub fn is_straight(&self) -> bool {
+        self.straight
+    }
+
+    fn frame(&self, ci: usize) -> Option<Mat3> {
+        self.frames.get(ci).copied().flatten()
+    }
+
+    /// The map for character `ci`: its own, else the nearest earlier then later character's on its
+    /// line (a ligature's later characters, a line's newline), else the text's start.
+    fn frame_or_neighbour(&self, ci: usize) -> Mat3 {
+        let line = self.layout.line_of_char(ci);
+        let on_line = |k: &usize| self.layout.line_of_char(*k) == line;
+        (0..=ci.min(self.frames.len()))
+            .rev()
+            .filter(on_line)
+            .find_map(|k| self.frame(k))
+            .or_else(|| (ci..self.frames.len()).filter(on_line).find_map(|k| self.frame(k)))
+            .unwrap_or(self.fallback)
+    }
+
+    /// The caret at character boundary `ci` as (top, bottom), on the characters either side of it.
+    pub fn caret(&self, ci: usize) -> (Point, Point) {
+        let (top, bottom) = self.layout.caret(ci);
+        if self.straight {
+            return (top, bottom);
+        }
+        let line = self.layout.line_of_char(ci);
+        let base = top.midpoint(bottom);
+        let touching: Vec<Mat3> = [ci.checked_sub(1), Some(ci)]
+            .into_iter()
+            .flatten()
+            .filter(|&k| k < self.layout.chars && self.layout.line_of_char(k) == line)
+            .filter_map(|k| Some((self.frame(k)?, self.cells.get(k).copied().flatten()?)))
+            .filter(|(_, cell)| edge_distance(cell, base) < 0.5)
+            .map(|(m, _)| m)
+            .collect();
+        let maps = if touching.is_empty() { vec![self.frame_or_neighbour(ci.min(self.layout.chars.saturating_sub(1)))] } else { touching };
+        let mean = |p: Point| {
+            let sum = maps.iter().map(|m| m.apply(vec2(p.x, p.y))).fold(vec2(0.0, 0.0), |a, q| vec2(a.x + q.x, a.y + q.y));
+            Point::new(sum.x / maps.len() as f64, sum.y / maps.len() as f64)
+        };
+        (mean(top), mean(bottom))
+    }
+
+    /// Selection highlight quads (layer space) for characters `a..b`, each turned with its characters.
+    pub fn selection_quads(&self, a: usize, b: usize) -> Vec<[Point; 4]> {
+        if self.straight {
+            return self.layout.selection_quads(a, b);
+        }
+        let (a, b) = (a.min(b), a.max(b).min(self.layout.chars));
+        let mut out = Vec::new();
+        let mut start = a;
+        while start < b {
+            let m = self.frame_or_neighbour(start);
+            let mut end = start + 1;
+            while end < b && self.frame_or_neighbour(end) == m {
+                end += 1;
+            }
+            out.extend(self.layout.selection_quads(start, end).into_iter().map(|q| q.map(|p| apply(&m, p))));
+            start = end;
+        }
+        out
+    }
+
+    /// The character boundary nearest a layer-space point, on the character drawn under it.
+    pub fn hit(&self, p: Point) -> usize {
+        if self.straight {
+            return self.layout.hit(p);
+        }
+        let nearest = self
+            .placed_cells()
+            .filter_map(|(ci, m, cell)| {
+                let q = apply(&m.inverse()?, p);
+                Some((ci, q, cell_distance(&cell, q)))
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2));
+        let Some((ci, q, _)) = nearest else { return self.layout.hit(p) };
+        let along = |k: usize| {
+            let (t, b) = self.layout.caret(k);
+            segment_distance(t, b, q)
+        };
+        let next_on_line = self.layout.line_of_char(ci + 1) == self.layout.line_of_char(ci);
+        if next_on_line && along(ci + 1) < along(ci) { ci + 1 } else { ci }
+    }
+
+    /// Whether a layer-space point is on the text: within `pad` of a drawn character, inside the
+    /// paragraph box unless the text runs along a path, and for straight text inside the laid-out
+    /// lines grown by `pad`, as before animators and paths were followed.
+    pub fn contains(&self, p: Point) -> bool {
+        if let Some(r) = self.paragraph
+            && !self.on_path
+            && inside_rect(r, p)
+        {
+            return true;
+        }
+        if self.straight {
+            return self.paragraph.is_none() && inside_rect(self.static_bounds(), p);
+        }
+        if self.layout.chars == 0 {
+            let (t, b) = self.caret(0);
+            return segment_distance(t, b, p) <= POINT_TEXT_PAD;
+        }
+        self.placed_cells().any(|(_, m, cell)| m.inverse().is_some_and(|inv| cell_distance(&cell, apply(&inv, p)) <= POINT_TEXT_PAD))
+    }
+
+    /// The text's region (layer space) as `[x0, y0, x1, y1]`: the paragraph box or the laid-out
+    /// lines for straight text, else around the drawn characters.
+    pub fn bounds(&self) -> [f64; 4] {
+        if self.straight {
+            return self.paragraph.unwrap_or_else(|| self.static_bounds());
+        }
+        let (t, b) = self.caret(0);
+        let pts = self.placed_cells().flat_map(|(_, m, cell)| cell.map(|p| apply(&m, p))).chain([t, b]);
+        let mut r = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for q in pts {
+            r = [r[0].min(q.x), r[1].min(q.y), r[2].max(q.x), r[3].max(q.y)];
+        }
+        [r[0] - POINT_TEXT_PAD, r[1] - POINT_TEXT_PAD, r[2] + POINT_TEXT_PAD, r[3] + POINT_TEXT_PAD]
+    }
+
+    fn placed_cells(&self) -> impl Iterator<Item = (usize, Mat3, [Point; 4])> + '_ {
+        self.cells.iter().enumerate().filter_map(|(ci, cell)| Some((ci, self.frame(ci)?, (*cell)?)))
+    }
+
+    fn static_bounds(&self) -> [f64; 4] {
+        let b = self.layout.layout.bounds;
+        let corners = [(b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3])].map(|(x, y)| self.layout.to_layer * Point::new(f64::from(x), f64::from(y)));
+        let (xs, ys) = (corners.iter().map(|p| p.x), corners.iter().map(|p| p.y));
+        [
+            xs.clone().fold(f64::INFINITY, f64::min) - POINT_TEXT_PAD,
+            ys.clone().fold(f64::INFINITY, f64::min) - POINT_TEXT_PAD,
+            xs.fold(f64::NEG_INFINITY, f64::max) + POINT_TEXT_PAD,
+            ys.fold(f64::NEG_INFINITY, f64::max) + POINT_TEXT_PAD,
+        ]
+    }
+}
+
+fn apply(m: &Mat3, p: Point) -> Point {
+    let q = m.apply(vec2(p.x, p.y));
+    Point::new(q.x, q.y)
+}
+
+fn inside_rect(r: [f64; 4], p: Point) -> bool {
+    p.x >= r[0] && p.x <= r[2] && p.y >= r[1] && p.y <= r[3]
+}
+
+fn inside(q: &[Point; 4], p: Point) -> bool {
+    let side = |a: Point, b: Point| (b - a).cross(p - a);
+    let s: Vec<f64> = (0..4).map(|i| side(q[i], q[(i + 1) % 4])).collect();
+    s.iter().all(|v| *v >= 0.0) || s.iter().all(|v| *v <= 0.0)
+}
+
+fn segment_distance(a: Point, b: Point, p: Point) -> f64 {
+    let ab = b - a;
+    let len2 = ab.hypot2();
+    let t = if len2 > 0.0 { ((p - a).dot(ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    (a + ab * t).distance(p)
+}
+
+fn edge_distance(q: &[Point; 4], p: Point) -> f64 {
+    (0..4).map(|i| segment_distance(q[i], q[(i + 1) % 4], p)).fold(f64::INFINITY, f64::min)
+}
+
+fn cell_distance(q: &[Point; 4], p: Point) -> f64 {
+    if inside(q, p) { 0.0 } else { edge_distance(q, p) }
+}
