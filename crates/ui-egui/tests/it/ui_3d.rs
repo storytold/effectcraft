@@ -737,6 +737,23 @@ fn a_gizmo_arrow_moves_every_selected_3d_layer_together() {
     assert_eq!((transform(&mut h, a, "position"), transform(&mut h, b, "position")), (a0, b0), "one undo step puts both back");
 }
 
+/// A selected 2D layer stays where it is when a 3D layer's arrow is dragged: an arrow moves the
+/// selected 3D layers only, and a 2D layer has no such axis.
+#[test]
+fn a_gizmo_arrow_leaves_a_selected_2d_layer() {
+    let (mut h, ids) = selected_3d_solids(&[[120.0, 90.0, 0.0], [420.0, 250.0, 0.0]], &[]);
+    let (solid3d, solid2d) = (ids[0], ids[1]);
+    h.state_mut().session.execute("layer.setSwitch", json!({"layer": solid2d, "switch": "threeD", "value": false})).unwrap();
+    settle(&mut h);
+    let (a0, b0) = (transform(&mut h, solid3d, "position"), transform(&mut h, solid2d, "position"));
+
+    let x = centre(&h, &format!("viewer.gizmo.{solid3d}.x"));
+    drag(&mut h, x, x + egui::vec2(40.0, 0.0));
+    let a1 = transform(&mut h, solid3d, "position");
+    assert!(a1[0] - a0[0] > 10.0, "the grabbed 3D layer moves along x: {a0:?} -> {a1:?}");
+    assert_eq!(transform(&mut h, solid2d, "position"), b0, "the selected 2D layer stays");
+}
+
 /// A layer far from the view's camera showed one diagonal stub: its arrows had all shrunk under 12
 /// points and each became the same stub. The gizmo is sized for its distance now, so its three
 /// arrows stay apart and point their own ways.
