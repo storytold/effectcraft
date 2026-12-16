@@ -767,10 +767,14 @@ fn note_layout_fonts(ctx: &EvalCtx, styles: &[effectcraft_keyframe::CharStyle], 
     }
 }
 
-/// The line's last character that is not a space (its last character if all are spaces).
-fn content_tail(glyphs: &[CharGlyph], line: std::ops::Range<usize>) -> usize {
-    let end = line.end - 1;
-    line.rev().find(|&gi| !glyphs[gi].is_space).unwrap_or(end)
+/// The glyphs of a line (in visual order) without its logically trailing white space, which
+/// bidi puts at the visual right of a left-to-right line and the visual left of a right-to-left
+/// one: the whole line if it is all white space.
+fn line_content(glyphs: &[CharGlyph], line: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let Some(last_char) = line.clone().filter(|&gi| !glyphs[gi].is_space).map(|gi| glyphs[gi].char_index).max() else { return line };
+    let mut content = line.filter(|&gi| glyphs[gi].char_index <= last_char);
+    let first = content.next().unwrap_or_default();
+    first..content.next_back().unwrap_or(first) + 1
 }
 
 /// Lay out and animate a text layer.
@@ -835,7 +839,7 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
             li_end += 1;
         }
         if forced_loop {
-            let tail = content_tail(&lay.glyphs, li_start..li_end);
+            let tail = line_content(&lay.glyphs, li_start..li_end).end - 1;
             closing_tracking[tail] = lay.styles.get(lay.glyphs[tail].run).map_or(0.0, |st| f64::from(effectcraft_text::text_style(st).tracking_step()));
         }
         let mut pen = 0.0;
@@ -903,13 +907,14 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
             while j < n && lay.glyphs[j].line_index == line {
                 j += 1;
             }
-            let last = content_tail(&lay.glyphs, i..j);
+            let content = line_content(&lay.glyphs, i..j);
+            let (first, last) = (content.start, content.end - 1);
             let slot = |gi: usize| advance(gi) + closing_tracking[gi];
             let xs: Vec<f64> = (i..j).map(|gi| origin(gi)[0] + slot(gi) / 2.0).collect();
-            let ends = [origin(i)[0] - xfs[i].track_before, origin(last)[0] + slot(last) + xfs[last].track_after];
+            let ends = [origin(first)[0] - xfs[first].track_before, origin(last)[0] + slot(last) + xfs[last].track_after];
             let lb = lay.line_boxes.get(line).copied().unwrap_or([0.0; 4]);
             let fit = path_text::PathFit { length: pm.length(), closed: pm.closed, first_margin: *fm, last_margin: *lm, force: *force };
-            let pos = path_text::arc_positions(&xs, last + 1 - i, [lb[0], lb[0] + lb[2]], ends, align, &fit);
+            let pos = path_text::arc_positions(&xs, first - i..last + 1 - i, [lb[0], lb[0] + lb[2]], ends, align, &fit);
             arc[i..j].copy_from_slice(&pos);
             i = j;
         }

@@ -424,9 +424,10 @@ fn forced_tracked_text_on_a_closed_path_closes_with_the_same_gap() {
 
 #[test]
 fn trailing_spaces_leave_forced_text_on_a_loop_where_it_was() {
-    let drawn = |text: &str, tracking: f64, space_tracking: Option<f64>| -> Vec<kurbo::Point> {
+    use effectcraft_keyframe::text_doc::Direction;
+    let drawn = |text: &str, direction: Direction, tracking: f64, space_tracking: Option<f64>| -> Vec<kurbo::Point> {
         let (mut p, cid, comp) = setup(400, 400);
-        let mut d = TextDoc { tracking, ..doc(text, 30.0) };
+        let mut d = TextDoc { tracking, direction, ..doc(text, 30.0) };
         if let Some(t) = space_tracking {
             d.apply_style(text.trim_end().chars().count()..text.chars().count(), |s| s.tracking = t);
         }
@@ -444,13 +445,14 @@ fn trailing_spaces_leave_forced_text_on_a_loop_where_it_was() {
         let g = glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]);
         g.iter().map(|x| effectcraft_path::bounds(std::slice::from_ref(&x.0)).unwrap().center()).collect()
     };
-    for letters in ["A", "ABCD"] {
+    for (letters, direction) in [("A", Direction::Ltr), ("ABCD", Direction::Ltr), ("\u{05D0}\u{05D1}\u{05D2}", Direction::Rtl)] {
         for tracking in [0.0, 300.0] {
-            let alone = drawn(letters, tracking, None);
+            let alone = drawn(letters, direction, tracking, None);
+            assert_eq!(alone.len(), letters.chars().count(), "{letters:?} draws every letter");
             for spaces in 1..=3 {
                 let text = format!("{letters}{}", " ".repeat(spaces));
                 for space_tracking in [None, Some(-150.0)] {
-                    let with = drawn(&text, tracking, space_tracking);
+                    let with = drawn(&text, direction, tracking, space_tracking);
                     let moved = alone.len() != with.len() || alone.iter().zip(&with).any(|(a, b)| a.distance(*b) > 1e-6);
                     assert!(!moved, "{text:?}, tracking {tracking}, spaces' tracking {space_tracking:?}: {alone:?} became {with:?}");
                 }
