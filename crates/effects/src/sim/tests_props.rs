@@ -922,6 +922,17 @@ fn playground_repeller_chooses_who_pushes() {
     let mut exploder_only = v.to_vec();
     exploder_only.push(("repel/repeller/particlesFrom", Value::Enum(3)));
     assert!(diff(&run("ec.sim.particleplayground", &exploder_only, blank.clone(), 1.0), &still) < 1e-3);
+    // Every particle comes from the cannon, so choosing Cannon repels exactly as the default.
+    let mut cannon_only = v.to_vec();
+    cannon_only.push(("repel/repeller/particlesFrom", Value::Enum(1)));
+    assert!(diff(&run("ec.sim.particleplayground", &cannon_only, blank.clone(), 1.0), &pushed) < 1e-3, "matching particles repel");
+    // Only particles older than half a second repel: the younger ones are pushed by them alone,
+    // which is neither everybody's push nor none.
+    let mut older = v.to_vec();
+    older.push(("repel/repeller/olderYoungerThan", num(0.5)));
+    let some = run("ec.sim.particleplayground", &older, blank.clone(), 1.0);
+    assert!(diff(&some, &still) > 0.5, "the older particles repel");
+    assert!(diff(&some, &pushed) > 0.5, "the younger ones do not");
 }
 
 #[test]

@@ -9,7 +9,7 @@ use crate::{CATEGORIES, registry};
 /// as the public behaviour documentation describes it.
 pub const PARTIAL: &[(&str, &str)] = &[(
     "ec.sim.ccparticleworld",
-    "Rotation Axis X/Y is approximated by narrowing the square sprite as it turns; Texture Time offers only Current and Birth, and Birth keeps at most 120 distinct frames within 512 MiB (older births show the nearest one)",
+    "Rotation Axis X/Y is approximated by narrowing the square sprite as it turns; Texture Time offers only Current and Birth, and Birth keeps at most 120 distinct frames within 512 MiB (older births show the nearest one; a texture frame larger than 512 MiB shows the current texture instead)",
 )];
 
 /// Whether Effect Controls shows parameter (or twirl-down group) `param` (spec id path,
