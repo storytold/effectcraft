@@ -200,10 +200,15 @@ pub(super) fn size_for_distance(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &Vi
 }
 
 /// Scale handle `p` pushed out along its axis until neither it nor its grab zone touches any of
-/// `arrows`, the world's while the handle is on the layer's own axis.
+/// `arrows`, the world's while the handle is on the layer's own axis. Every arrow starts on the
+/// anchor point and the handle only moves away from it, so it is clear at the longest arrow's
+/// reach at the latest, however long a Scale makes that arrow.
 fn clear_of_arrows(mut p: Part, arrows: &[Arrow]) -> Part {
     if let PartKind::Scale { at, dir } = &mut p.kind {
-        for _ in 0..40 {
+        let reach = arrows.iter().map(|g| (g.tip - g.tail).length()).fold(0.0f32, f32::max) + ARROW_GRAB + SCALE_GRAB;
+        // (bounded: a non-finite or absurd length must not hang the viewer)
+        let steps = if reach.is_finite() { (reach / 2.0).ceil().clamp(1.0, 4096.0) as usize + 1 } else { 1 };
+        for _ in 0..steps {
             if !arrows.iter().any(|g| segment_distance(*at, arrow_grab(g)) < ARROW_GRAB + SCALE_GRAB) {
                 break;
             }
@@ -620,6 +625,25 @@ mod tests {
         assert!(matches!(part_at(&parts, pos2(120.0, 103.0)).map(|p| &p.kind), Some(PartKind::Ring { .. })), "the ring");
         assert!(part_at(&parts, pos2(110.0, 100.0)).is_none(), "the anchor point's middle");
         assert!(part_at(&parts, pos2(120.0, 110.0)).is_none(), "out of reach");
+    }
+
+    /// With world arrows a scale handle on the layer's own axis can start inside a long arrow's grab
+    /// zone (a 300% axis makes a 180 point arrow): it moves out past that arrow's tip. One already
+    /// clear stays where it is.
+    #[test]
+    fn a_scale_handle_moves_out_past_a_long_world_arrow() {
+        let anchor = pos2(100.0, 100.0);
+        let arrow = Arrow { axis: 1, name: "y", color: Color32::GREEN, tail: anchor, tip: anchor + vec2(0.0, 180.0), drag: ([0.0; 3], [0.0; 3]) };
+        let handle = |at: Pos2, dir: Vec2| Part { layer: LayerId(1), axis: 0, kind: PartKind::Scale { at, dir } };
+        let at = |p: &Part| match p.kind {
+            PartKind::Scale { at, .. } => at,
+            PartKind::Ring { .. } => unreachable!(),
+        };
+        let on_arrow = clear_of_arrows(handle(anchor + vec2(0.0, 72.0), vec2(0.0, 1.0)), std::slice::from_ref(&arrow));
+        let moved = at(&on_arrow);
+        assert!(segment_distance(moved, arrow_grab(&arrow)) >= ARROW_GRAB + SCALE_GRAB, "still in the arrow's grab zone at {moved:?}");
+        let clear = anchor + vec2(72.0, 0.0);
+        assert_eq!(at(&clear_of_arrows(handle(clear, vec2(1.0, 0.0)), std::slice::from_ref(&arrow))), clear, "a clear handle stays");
     }
 
     /// `register` gives no id to a part shaped exactly as an earlier one without trying its

@@ -1812,9 +1812,10 @@ fn held_axis(app: &EffectcraftApp, ctx: &egui::Context) -> Option<usize> {
     down.iter().zip(since_press).position(|(now, before)| *now && !before)
 }
 
-/// The layers of a drag kept on one axis: the axis, the drag's start (comp px), and per layer its
-/// id, start Position and weights along that axis.
-type AxisWeights = (usize, [f64; 2], Vec<MoveLayer>);
+/// The layers of a drag kept on one axis: the axis, the drag's start (comp px), whether the axes
+/// are the layers' own (Axes: Object), and per layer its id, start Position and weights along that
+/// axis.
+type AxisWeights = (usize, [f64; 2], bool, Vec<MoveLayer>);
 
 fn axis_weights_id() -> egui::Id {
     egui::Id::unique("viewer-axis-weights")
@@ -1849,9 +1850,12 @@ fn axis_key_move(
 /// travel; the Positions are set from the drag's start, so the layers stay on the axis whatever
 /// the weights.
 fn axis_key_layers(ui: &egui::Ui, ectx: &EvalCtx, start: [f64; 2], layers: &[MoveLayer], axis: usize, map: &ViewerMap, object: bool) -> Vec<MoveLayer> {
-    let same = |w: &AxisWeights| w.0 == axis && w.1 == start && w.2.len() == layers.len() && w.2.iter().zip(layers).all(|(a, b)| a.0 == b.0 && a.1 == b.1);
+    // the Axes switch can change while the key is held: the weights follow it
+    let same = |w: &AxisWeights| {
+        w.0 == axis && w.1 == start && w.2 == object && w.3.len() == layers.len() && w.3.iter().zip(layers).all(|(a, b)| a.0 == b.0 && a.1 == b.1)
+    };
     if let Some(w) = ui.data(|d| d.get_temp::<AxisWeights>(axis_weights_id())).filter(same) {
-        return w.2;
+        return w.3;
     }
     let found: Option<Vec<MoveLayer>> = layers
         .iter()
@@ -1863,7 +1867,7 @@ fn axis_key_layers(ui: &egui::Ui, ectx: &EvalCtx, start: [f64; 2], layers: &[Mov
     // A copy made by Alt in this frame isn't in the frame's comp yet: the drag stays free for
     // this frame and tries again in the next.
     let Some(out) = found else { return layers.to_vec() };
-    ui.data_mut(|d| d.insert_temp(axis_weights_id(), (axis, start, out.clone())));
+    ui.data_mut(|d| d.insert_temp(axis_weights_id(), (axis, start, object, out.clone())));
     out
 }
 
