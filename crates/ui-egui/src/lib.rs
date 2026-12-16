@@ -276,6 +276,20 @@ impl Playback {
 }
 
 /// An error awaiting its first standalone display.
+pub(crate) struct ViewerTexture {
+    pub(crate) handle: egui::TextureHandle,
+    pub(crate) key: FrameKey,
+    /// The factor it was averaged down by for the magnification (`panels::viewer::minify_factor`).
+    pub(crate) minify: usize,
+    pub(crate) render_time: Option<std::time::Duration>,
+}
+
+impl ViewerTexture {
+    pub(crate) fn shown_render_time(&self) -> Option<(FrameKey, std::time::Duration)> {
+        self.render_time.map(|took| (self.key, took))
+    }
+}
+
 pub(crate) struct ErrorToast {
     message: String,
     shown_at: Option<f64>,
@@ -428,9 +442,8 @@ pub struct EffectcraftApp {
     pub(crate) toast: Option<(String, f64)>,
     /// Error details survive routine notifications and wait for a foreground status to clear.
     pub(crate) error_toasts: std::collections::VecDeque<ErrorToast>,
-    /// Texture of the last CPU frame shown in the viewer, the key it came from and the factor it
-    /// was averaged down by for the magnification (`panels::viewer::minify_factor`).
-    pub(crate) viewer_tex: Option<(egui::TextureHandle, FrameKey, usize)>,
+    /// Texture of the last CPU frame shown in the viewer.
+    pub(crate) viewer_tex: Option<ViewerTexture>,
     /// The frames the other (passive) Composition viewers show, by viewer id.
     pub(crate) passive_tex: std::collections::HashMap<u32, (FrameKey, panels::viewers::PassiveTexture)>,
     /// The last GPU frame shown: its egui texture id (registered with egui-wgpu), key and texture.

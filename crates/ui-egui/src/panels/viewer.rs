@@ -437,7 +437,7 @@ fn phase_frame(app: &mut EffectcraftApp, v: &mut Vw<'_>) {
         // A CPU frame goes up again when the magnification calls for another factor.
         let minify = minify_factor(app.session.prefs.viewer_zoom_smooth(), scale, (zoom * ppp) as f64);
         // (Half-float frames have no such texture: the display pass makes mips.)
-        let refit = !app.viewer_on_gpu() && app.viewer_tex.as_ref().is_some_and(|(_, _, m)| *m != minify);
+        let refit = !app.viewer_on_gpu() && app.viewer_tex.as_ref().is_some_and(|t| t.minify != minify);
         if stale || refit {
             show_frame(app, &ctx, frame, minify);
         } else if let Some((_, s)) = app.viewer_shown.as_mut() {

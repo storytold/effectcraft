@@ -185,7 +185,7 @@ pub(super) fn hand_over(app: &mut EffectcraftApp, ctx: &egui::Context, cid: effe
     }
     let tex = match (&app.viewer_native, &app.viewer_tex) {
         (Some((id, k, _)), _) if on_screen == Some(*id) && *k == key => app.viewer_native.take().map(|(id, _, f)| PaneTex::Gpu { id, _frame: f }),
-        (_, Some((h, k, _))) if on_screen == Some(h.id()) && *k == key => app.viewer_tex.take().map(|(h, _, _)| PaneTex::Cpu(h)),
+        (_, Some(t)) if on_screen == Some(t.handle.id()) && t.key == key => app.viewer_tex.take().map(|t| PaneTex::Cpu(t.handle)),
         _ => None,
     };
     let Some(tex) = tex else { return };

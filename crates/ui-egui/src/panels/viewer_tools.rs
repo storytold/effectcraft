@@ -566,10 +566,11 @@ pub(crate) fn draw_frame(app: &mut EffectcraftApp, ctx: &egui::Context, painter:
         }
         comp_rect
     } else {
-        let Some((tex, k, minify)) = app.viewer_tex.clone() else { return };
-        if k.comp != cid.0 {
+        let Some(shown) = app.viewer_tex.as_ref() else { return };
+        if shown.key.comp != cid.0 {
             return;
         }
+        let (tex, minify) = (shown.handle.clone(), shown.minify);
         let rect = roi_rect();
         if plain {
             let uv = app.viewer_image.as_ref().map_or(uv, |src| fitted_uv(ctx, src.size, minify));

@@ -1090,6 +1090,34 @@ fn refilling_the_cache_keeps_the_duration_of_the_image_still_on_screen() {
 }
 
 #[test]
+fn retiring_the_gpu_restores_the_kept_cpu_frame_with_its_own_duration() {
+    let mut session = effectcraft_engine::Session::default();
+    session.execute("comp.new", serde_json::json!({"width": 64, "height": 36, "duration": 2})).unwrap();
+    session.execute("layer.newSolid", serde_json::json!({"color": "#808080"})).unwrap();
+    let mut app = crate::EffectcraftApp::new(session);
+    app.ui.cache_when_idle = false;
+    let mut h =
+        egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 800.0)).with_context_setup(crate::framework::install_headless).build_eframe(|_| app);
+    h.step();
+    wait_for_renders(&h.state().frames);
+    h.step();
+    let (_, cpu_key) = h.state().viewer_shown.unwrap();
+    let cpu_ms = h.state().frame_render_ms().unwrap();
+    let gpu_key = FrameKey { frame: cpu_key.frame + 1, ..cpu_key };
+    let gpu_time = std::time::Duration::from_secs(7);
+    let state = h.state_mut();
+    state.viewer_shown = Some((Some(egui::TextureId::User(1)), gpu_key));
+    state.viewer_shown_render_time = Some((gpu_key, gpu_time));
+    assert_eq!(state.frame_render_ms(), Some(7000.0));
+    let bridge = crate::gpu_failure::GpuFailureBridge::new(&h.ctx);
+    h.state_mut().set_gpu_failure_bridge(bridge.clone());
+    bridge.report("uncaptured validation error", false);
+    h.step();
+    assert_eq!(h.state().viewer_shown.map(|(_, key)| key), Some(cpu_key));
+    assert_eq!(h.state().frame_render_ms(), Some(cpu_ms));
+}
+
+#[test]
 fn live_edits_present_the_newest_completed_revision_without_going_backwards() {
     let f = Frames::default();
     let shown = key(1, 0, 0);

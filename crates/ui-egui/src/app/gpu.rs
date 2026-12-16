@@ -1,4 +1,5 @@
 use super::{Arc, EffectcraftApp, RenderSource, gpu_failure, menus, panels};
+use crate::ViewerTexture;
 
 /// The status line while the GPU compositor's worker thread is still building its pipelines
 /// (see [`EffectcraftApp::init_gpu`]).
@@ -95,11 +96,13 @@ impl EffectcraftApp {
         self.window_wgpu = None;
         self.viewer_native = None;
         self.passive_tex.retain(|_, (_, texture)| matches!(texture, panels::viewers::PassiveTexture::Cpu(_)));
-        self.viewer_shown = match &self.viewer_f16 {
+        if self.viewer_f16.is_some() {
             // A half-float frame stays on screen through the CPU pass.
-            Some(_) => self.viewer_shown.map(|(_, key)| (None, key)),
-            None => self.viewer_tex.as_ref().map(|(texture, key, _)| (Some(texture.id()), *key)),
-        };
+            self.viewer_shown = self.viewer_shown.map(|(_, key)| (None, key));
+        } else {
+            self.viewer_shown = self.viewer_tex.as_ref().map(|t| (Some(t.handle.id()), t.key));
+            self.viewer_shown_render_time = self.viewer_tex.as_ref().and_then(ViewerTexture::shown_render_time);
+        }
         self.viewer_image = None;
         // Old completion closures retain only their detached slot, not the replacement.
         self.viewer_readback = Default::default();

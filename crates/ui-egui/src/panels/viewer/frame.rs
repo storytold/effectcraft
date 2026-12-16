@@ -1,4 +1,5 @@
 use super::{Align2, EffectcraftApp, Pos2, Rect, Stroke, StrokeKind, Tokens, View3D, ViewerMap, json, pos2, vec2, vt, widgets};
+use crate::ViewerTexture;
 
 /// Draw the no-composition viewer with New Composition and New Composition From Footage buttons, accepting Project
 /// items dropped on it to create the first composition.
@@ -153,14 +154,15 @@ pub(super) fn show_frame(app: &mut EffectcraftApp, ctx: &egui::Context, frame: c
             // Frames wider or taller than the GPU's texture limit go up averaged down too (#201).
             let max = crate::frames::max_texture_side(ctx);
             let fitted = crate::frames::fit_shared_texture_by(&img, max, minify);
-            match &mut app.viewer_tex {
-                Some((tex, k, m)) if tex.size() == fitted.size() => {
-                    tex.set(fitted, opts);
-                    (*k, *m) = (key, minify);
+            let handle = match app.viewer_tex.take() {
+                Some(ViewerTexture { mut handle, .. }) if handle.size() == fitted.size() => {
+                    handle.set(fitted, opts);
+                    handle
                 }
-                _ => app.viewer_tex = Some((ctx.load_texture("viewer-frame", fitted, opts), key, minify)),
-            }
-            app.viewer_shown = app.viewer_tex.as_ref().map(|(t, k, _)| (Some(t.id()), *k));
+                _ => ctx.load_texture("viewer-frame", fitted, opts),
+            };
+            app.viewer_shown = Some((Some(handle.id()), key));
+            app.viewer_tex = Some(ViewerTexture { handle, key, minify, render_time: frame.render_time });
             app.viewer_image = Some(img);
             app.viewer_f16 = None;
             vt::set_texture_roi(ctx, app.session.state.region_of_interest.or(app.ui.viewer.extended));
