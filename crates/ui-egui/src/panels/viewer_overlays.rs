@@ -316,6 +316,11 @@ pub(crate) struct KeyHit {
 }
 
 impl KeyHit {
+    /// Separated X / Y Position have no spatial interpolation to convert.
+    pub(crate) fn converts(&self) -> bool {
+        self.axes.is_none()
+    }
+
     /// The keys this dot stands for: Position's, or the X and Y Position keys at its time.
     pub(crate) fn key_refs(&self) -> Vec<KeyRef> {
         match self.axes {

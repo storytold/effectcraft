@@ -327,11 +327,10 @@ pub(super) fn delete_vertex(app: &mut EffectcraftApp, h: &VertexHit) {
     let _ = app.session.execute("mask.deleteVertices", json!({"vertices": [{"layer": h.layer.0, "mask": h.mask, "index": h.index}]}));
 }
 
-/// A key showing direction handles becomes Linear, one without, Auto Bezier. Separated X / Y
-/// Position have no spatial interpolation to convert.
+/// A key showing direction handles becomes Linear, one without, Auto Bezier.
 pub(super) fn convert_motion_key(app: &mut EffectcraftApp, key_hits: &[ov::KeyHit], k: &ov::KeyHit) {
     let curved = key_hits.iter().any(|h| h.tangent.is_some() && h.layer == k.layer && h.prop == k.prop && h.time == k.time);
-    if k.axes.is_none() && select_motion_key(app, k) {
+    if k.converts() && select_motion_key(app, k) {
         let spatial = if curved { "linear" } else { "autoBezier" };
         let _ = app.session.execute("keys.interpolation", json!({"spatial": spatial}));
     }

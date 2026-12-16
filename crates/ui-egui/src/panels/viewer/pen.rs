@@ -9,7 +9,7 @@ const SEGMENT_REACH: f32 = 5.0;
 
 #[derive(Clone, Copy)]
 pub(super) enum PenHit {
-    CloseCurrent,
+    CloseCurrent(Option<VertexHit>),
     Tangent(VertexHit),
     Vertex { hit: VertexHit, open_end: bool },
     MotionTangent,
@@ -66,14 +66,14 @@ pub(super) enum PenCursor {
 
 pub(super) fn action(hit: PenHit, drawing: bool, m: PenMod) -> PenAction {
     match (hit, drawing, m) {
-        (PenHit::CloseCurrent, ..) => PenAction::Close,
-        (PenHit::Vertex { hit, .. }, _, PenMod::Alt) => PenAction::ConvertVertex(hit),
-        (PenHit::Vertex { hit, .. }, _, PenMod::Command) => PenAction::DeleteVertex(hit),
+        (PenHit::Vertex { hit, .. } | PenHit::CloseCurrent(Some(hit)), _, PenMod::Alt) => PenAction::ConvertVertex(hit),
+        (PenHit::Vertex { hit, .. } | PenHit::CloseCurrent(Some(hit)), _, PenMod::Command) => PenAction::DeleteVertex(hit),
+        (PenHit::CloseCurrent(_), ..) => PenAction::Close,
         (_, true, _) => PenAction::Append,
         (PenHit::Tangent(hit), false, m) => PenAction::DragTangent { hit, one_side: m == PenMod::Alt },
         (PenHit::Vertex { hit, open_end }, false, m) => PenAction::SelectMoveVertex { hit, toggle: m == PenMod::Shift, resume: open_end && m == PenMod::None },
         (PenHit::MotionTangent, false, _) => PenAction::DragMotionTangent,
-        (PenHit::MotionKey(key), false, PenMod::Alt) => PenAction::ConvertMotionKey(key),
+        (PenHit::MotionKey(key), false, PenMod::Alt) if key.converts() => PenAction::ConvertMotionKey(key),
         (PenHit::MotionKey(key), false, PenMod::Command) => PenAction::DeleteMotionKey(key),
         (PenHit::MotionKey(key), false, m) => PenAction::MotionKey { key, add: m == PenMod::Shift },
         (PenHit::Segment { layer, mask, segment, t }, false, _) => PenAction::InsertVertex { layer, mask, segment, t },
@@ -122,17 +122,17 @@ impl PenScene<'_> {
     }
 
     fn hit(&self, pos: Pos2) -> PenHit {
-        if self.closes_at(pos) {
-            return PenHit::CloseCurrent;
+        if let Some(first) = self.closes_at(pos) {
+            return PenHit::CloseCurrent(first);
         }
         let reach = vertex_grab_radius(pos, self.handles.iter().map(|h| h.2));
         let vertex_at = |tangent: bool| self.vertex_hits.iter().rev().filter(|h| h.tangent.is_some() == tangent).find(|h| h.pos.distance(pos) < reach).copied();
         if let Some(hit) = vertex_at(true) {
             return PenHit::Tangent(hit);
         }
-        if let Some(hit) = vertex_at(false) {
-            let open_end = ov::open_end_at(self.paths, &self.map, pos, RESUME_REACH) == Some((hit.layer, hit.mask));
-            return PenHit::Vertex { hit, open_end };
+        let end = self.open_end_at(pos);
+        if let Some(hit) = [vertex_at(false), end].into_iter().flatten().min_by(|a, b| a.pos.distance(pos).total_cmp(&b.pos.distance(pos))) {
+            return PenHit::Vertex { hit, open_end: end.is_some_and(|e| same_point(&e, &hit)) };
         }
         if self.key_hits.iter().any(|h| h.tangent.is_some() && h.pos.distance(pos) < MOTION_KEY_REACH) {
             return PenHit::MotionTangent;
@@ -140,20 +140,33 @@ impl PenScene<'_> {
         if let Some(key) = ov::motion_key_at(self.key_hits, pos) {
             return PenHit::MotionKey(key);
         }
-        if let Some((layer, mask, segment, t)) = ov::segment_at(self.paths, &self.map, pos, SEGMENT_REACH) {
-            return PenHit::Segment { layer, mask, segment, t };
+        if let Some(f) = ov::motion_frame_at(self.motion_frames, self.key_hits, pos) {
+            return PenHit::MotionFrame(f);
         }
-        match ov::motion_frame_at(self.motion_frames, self.key_hits, pos) {
-            Some(f) => PenHit::MotionFrame(f),
+        match ov::segment_at(self.paths, &self.map, pos, SEGMENT_REACH) {
+            Some((layer, mask, segment, t)) => PenHit::Segment { layer, mask, segment, t },
             None => PenHit::Empty,
         }
     }
 
-    fn closes_at(&self, pos: Pos2) -> bool {
-        let Some(p) = self.current.as_ref().filter(|p| p.sp.vertices.len() >= 2) else { return false };
-        p.sp.vertices.first().is_some_and(|v| {
-            let q = p.m.apply(gv2(v[0], v[1]));
-            self.map.to_screen([q.x, q.y]).distance(pos) < CLOSE_REACH
-        })
+    fn closes_at(&self, pos: Pos2) -> Option<Option<VertexHit>> {
+        let p = self.current.as_ref().filter(|p| p.sp.vertices.len() >= 2)?;
+        let v = p.sp.vertices.first()?;
+        let q = p.m.apply(gv2(v[0], v[1]));
+        (self.map.to_screen([q.x, q.y]).distance(pos) < CLOSE_REACH).then(|| self.point(p.layer, p.uid, 0))
     }
+
+    fn open_end_at(&self, pos: Pos2) -> Option<VertexHit> {
+        let (layer, uid) = ov::open_end_at(self.paths, &self.map, pos, RESUME_REACH)?;
+        let last = self.paths.iter().find(|p| p.layer == layer && p.uid == uid)?.sp.vertices.len().checked_sub(1)?;
+        self.point(layer, uid, last)
+    }
+
+    fn point(&self, layer: LayerId, mask: u64, index: usize) -> Option<VertexHit> {
+        self.vertex_hits.iter().find(|h| h.tangent.is_none() && h.layer == layer && h.mask == mask && h.index == index).copied()
+    }
+}
+
+fn same_point(a: &VertexHit, b: &VertexHit) -> bool {
+    (a.layer, a.mask, a.index) == (b.layer, b.mask, b.index)
 }

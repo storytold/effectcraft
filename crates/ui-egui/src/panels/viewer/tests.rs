@@ -295,7 +295,8 @@ fn every_pen_edit_shows_a_cursor_unlike_drawing() {
     };
     let frame = ov::PathFrame { layer: LayerId(1), prop: 3, time: Tick::from_seconds_f64(0.5), pos: Pos2::ZERO, axes: None };
     let hits = [
-        PenHit::CloseCurrent,
+        PenHit::CloseCurrent(None),
+        PenHit::CloseCurrent(Some(vertex)),
         PenHit::Tangent(VertexHit { tangent: Some(true), ..vertex }),
         PenHit::Vertex { hit: vertex, open_end: false },
         PenHit::Vertex { hit: vertex, open_end: true },
@@ -321,7 +322,8 @@ fn every_pen_edit_shows_a_cursor_unlike_drawing() {
                 assert_eq!(a.cursor() == PenCursor::Glyph(crate::icons::Icon::Pen), draws, "{case}: the plain pen exactly when it draws");
                 assert_eq!(a.cursor() == PenCursor::System(egui::CursorIcon::Move), moves, "{case}: the move pointer exactly when it moves");
                 let on_point = matches!(hit, PenHit::Vertex { .. });
-                if drawing && !(on_point && matches!(m, PenMod::Alt | PenMod::Command)) {
+                let on_any_point = on_point || matches!(hit, PenHit::CloseCurrent(Some(_)));
+                if drawing && !(on_any_point && matches!(m, PenMod::Alt | PenMod::Command)) {
                     assert!(draws, "{case}: while drawing, the press keeps drawing");
                 }
                 if !drawing && on_point {
@@ -335,4 +337,24 @@ fn every_pen_edit_shows_a_cursor_unlike_drawing() {
             }
         }
     }
+}
+
+#[test]
+fn alt_on_a_separated_motion_key_moves_it_as_without_alt() {
+    use pen::{PenAction, PenCursor, PenHit, PenMod, action};
+    let key = ov::KeyHit {
+        layer: LayerId(1),
+        prop: 3,
+        time: Tick::from_seconds_f64(1.0),
+        pos: Pos2::ZERO,
+        tangent: None,
+        value: [0.0; 3],
+        p2c: Mat3::IDENTITY,
+        axes: None,
+    };
+    let separated = ov::KeyHit { axes: Some([(4, true), (5, true)]), ..key };
+    assert!(matches!(action(PenHit::MotionKey(key), false, PenMod::Alt), PenAction::ConvertMotionKey(_)));
+    let a = action(PenHit::MotionKey(separated), false, PenMod::Alt);
+    assert!(matches!(a, PenAction::MotionKey { add: false, .. }), "separated X and Y have no spatial interpolation to convert");
+    assert_eq!(a.cursor(), PenCursor::System(egui::CursorIcon::Move));
 }

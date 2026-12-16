@@ -2113,6 +2113,86 @@ fn pen_edits_motion_path_keys() {
     assert_eq!(drawn_paths(&h), paths, "no mask or path is drawn");
 }
 
+fn drawn_mask(h: &Harness<'_, EffectcraftApp>, layer: u64, existing: u64) -> (u64, effectcraft_engine::keyframe::ShapePath) {
+    let l = h.state().session.active_comp().unwrap().layer(LayerId(layer)).unwrap().clone();
+    let g = l.masks().unwrap().groups().find(|g| g.uid != existing).expect("a drawn mask").clone();
+    (g.uid, g.get("path").unwrap().value.as_path().unwrap().clone())
+}
+
+#[test]
+fn pen_alt_and_ctrl_on_the_first_point_edit_it_while_drawing() {
+    let (mut h, layer, uid) = pen_target("mask", 30.0);
+    let [p0, p1, p2] = [[200.0, 150.0], [300.0, 150.0], [300.0, 250.0]].map(|p| screen(&h, p));
+    for p in [p0, p1, p2] {
+        click(&mut h, p);
+    }
+    click_with(&mut h, p0, egui::Modifiers::ALT);
+    let (_, path) = drawn_mask(&h, layer, uid);
+    assert!(!path.closed && path.vertices.len() == 3, "Alt converts the first point instead of closing: {path:?}");
+    assert!(path.out_tangents[0] != [0.0; 2], "the first point is smooth: {path:?}");
+    click_with(&mut h, p0, egui::Modifiers::COMMAND);
+    let (_, path) = drawn_mask(&h, layer, uid);
+    assert!(!path.closed && path.vertices.len() == 2, "Ctrl/Cmd deletes the first point instead of closing: {path:?}");
+    click(&mut h, p1);
+    assert!(drawn_mask(&h, layer, uid).1.closed, "a plain click on the first point still closes");
+}
+
+#[test]
+fn pen_resumes_an_open_path_from_7_points_beyond_its_end() {
+    let (mut h, layer, uid) = pen_target("mask", 30.0);
+    let [p0, p1, p2] = [[200.0, 150.0], [300.0, 150.0], [300.0, 250.0]].map(|p| screen(&h, p));
+    click(&mut h, p0);
+    click(&mut h, p1);
+    h.state_mut().ui.tool = Tool::Selection;
+    h.run_steps(2);
+    h.state_mut().ui.tool = Tool::Pen;
+    h.run_steps(2);
+    let near = p1 + egui::vec2(7.0, 0.0);
+    assert_eq!(cursor_at(&mut h, near, egui::Modifiers::NONE), egui::CursorIcon::Move, "the end point is under the pen");
+    click(&mut h, near);
+    click(&mut h, p2);
+    let (_, path) = drawn_mask(&h, layer, uid);
+    assert_eq!(path.vertices.len(), 3, "the click resumed the path and the next one added to it: {path:?}");
+    assert_eq!(h.state().session.active_comp().unwrap().layer(LayerId(layer)).unwrap().masks().unwrap().groups().count(), 2, "no new mask");
+}
+
+#[test]
+fn pen_adds_a_motion_key_where_the_motion_path_crosses_a_shape_path() {
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 1.0);
+    let s = &mut h.state_mut().session;
+    let r = s
+        .execute("shape.newPath", json!({"vertices": [[300, 20], [300, 180]], "closed": false, "space": "comp", "stroke": "#ffffff", "strokeWidth": 2}))
+        .unwrap();
+    let (shape, path) = (r["layer"].as_u64().unwrap(), r["path"].as_u64().unwrap());
+    s.execute("layer.select", json!({"layers": [box_id.0, shape]})).unwrap();
+    h.state_mut().ui.tool = Tool::Pen;
+    h.run_steps(3);
+    let before = path_by_uid(&h, shape, path);
+    let keys =
+        |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().unwrap().layer(box_id).unwrap().props.prop("transform/position").unwrap().keys.len();
+    let crossing = screen(&h, [300.0, 100.0]);
+    click_with(&mut h, crossing, egui::Modifiers::NONE);
+    assert_eq!(keys(&h), 3, "the motion path gets a key");
+    assert_eq!(path_by_uid(&h, shape, path), before, "the shape path keeps its points");
+}
+
+#[test]
+fn pen_alt_on_a_separated_motion_key_selects_it() {
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 1.0);
+    h.state_mut().session.execute("prop.separateDimensions", json!({"layer": box_id.0, "value": true})).unwrap();
+    h.state_mut().ui.tool = Tool::Pen;
+    h.run_steps(3);
+    let key = screen(&h, [500.0, 100.0]);
+    assert_eq!(cursor_at(&mut h, key, egui::Modifiers::ALT), egui::CursorIcon::Move, "no Convert glyph: there is nothing to convert");
+    let layer = h.state().session.active_comp().unwrap().layer(box_id).unwrap().clone();
+    let axis = |path: &str| layer.props.prop(path).unwrap().uid;
+    let (x, y) = (axis("transform/positionX"), axis("transform/positionY"));
+    click_with(&mut h, key, egui::Modifiers::ALT);
+    let mut selected: Vec<u64> = h.state().session.state.selected_keys.iter().map(|k| k.prop).collect();
+    selected.sort_unstable();
+    assert_eq!(selected, [x.min(y), x.max(y)], "the press selects the X and Y keys, as the pointer says");
+}
+
 /// A straight two-key motion path shows Bezier handles at both keys, and dragging one pulls the
 /// path into a curve (#290).
 #[test]
