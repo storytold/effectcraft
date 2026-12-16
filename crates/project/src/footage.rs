@@ -351,8 +351,8 @@ impl Footage {
     }
 
     /// Tone Map HDR to SDR applies to the footage: it is on, the footage's profile is Rec. 2100
-    /// HLG and Preserve RGB doesn't pass the file's values through. (It takes effect only where
-    /// the output is SDR: `render::color::Pipe::media_in`.)
+    /// HLG and Preserve RGB doesn't pass the file's values through. (Whether it takes effect
+    /// depends on the project's working and output spaces too: `render::color::Pipe::hlg_to_sdr`.)
     pub fn tone_map_hdr_applies(&self) -> bool {
         self.tone_map_hdr && self.color_profile == Some(ColorSpace::Rec2100Hlg) && !self.preserve_rgb
     }
