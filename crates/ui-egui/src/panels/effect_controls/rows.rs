@@ -23,8 +23,8 @@ fn key_navigator(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
         let resp = ui.interact(cr, egui::Id::unique(("ec-nav", uid, what)), Sense::click());
         let col = if resp.hovered() { t.text } else { t.text_dim };
         match what {
-            "prev" => triangle(p, cr.center(), true, col),
-            "next" => triangle(p, cr.center(), false, col),
+            "prev" => triangle(p, cr.center(), true, col, 8.0),
+            "next" => triangle(p, cr.center(), false, col, 8.0),
             _ => {
                 let kr = Rect::from_center_size(cr.center(), vec2(10.0, 10.0));
                 if on_key {
