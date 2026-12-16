@@ -1091,3 +1091,46 @@ fn a_comp_brought_back_by_undo_or_redo_keeps_its_3d_views() {
     assert_eq!(s.state.views3d.get(&cid), Some(&views), "redoing the comp's creation brings it back with its views");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The viewing setup is remembered for each project file as it changes, without a Save, and comes
+/// back when that file is opened again: the latest setup, not the one the file was saved with. An
+/// untitled project or one at the default views writes nothing.
+#[test]
+fn the_viewing_setup_is_remembered_for_each_project_without_a_save() {
+    use crate::config::{ConfigStore, MemoryConfig};
+    use effectcraft_render::three_d::View3D;
+    let dir = std::env::temp_dir().join(format!("ec-test-viewmem-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.ecproj").to_string_lossy().to_string();
+    let store = std::sync::Arc::new(MemoryConfig::default());
+    let session = |store: &std::sync::Arc<MemoryConfig>| Session { config: Some(store.clone()), ..Default::default() };
+    let mut s = session(&store);
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let solid = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    s.sync_view_setup(0.0, true);
+    assert!(store.read("view-setups.json").is_none(), "an untitled project writes nothing");
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    // After the Save: two views, and the extra view on Left. No Save follows.
+    s.execute("view.layout", json!({"views": 2})).unwrap();
+    s.execute("view.setPaneView", json!({"pane": 1, "view": "left"})).unwrap();
+    s.sync_view_setup(1.0, true);
+    assert!(store.read("view-setups.json").is_some_and(|t| t.contains("a.ecproj")));
+
+    let mut s2 = session(&store);
+    s2.execute("file.open", json!({"path": path})).unwrap();
+    assert_eq!(s2.state.view_layout, 2, "the latest layout, not the saved one");
+    assert_eq!(s2.state.views3d.get(&cid).map(|v| v.pane(0)), Some(View3D::Left));
+    assert!(!s2.is_dirty());
+    // Without the store the file's own setup (4 views) comes back.
+    let mut s3 = Session::default();
+    s3.execute("file.open", json!({"path": path})).unwrap();
+    assert_eq!(s3.state.view_layout, 4);
+    // Unchanged setups are not written again; a project at the defaults is not remembered.
+    let before = store.read("view-setups.json");
+    s2.sync_view_setup(5.0, true);
+    assert_eq!(store.read("view-setups.json"), before);
+    let _ = std::fs::remove_dir_all(dir);
+}

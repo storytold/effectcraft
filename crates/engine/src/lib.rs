@@ -26,6 +26,7 @@ pub mod replay;
 pub mod scriptui;
 mod settings;
 mod system;
+pub mod view_setup;
 pub mod viewer;
 
 use std::sync::Arc;
@@ -211,6 +212,8 @@ pub struct Session {
     pub shortcut_table: std::sync::OnceLock<shortcuts::ShortcutTable>,
     /// Auto-save bookkeeping.
     pub autosave: autosave::AutoSaveState,
+    /// What the viewing setup was last remembered as ([`Session::sync_view_setup`]).
+    pub view_sync: view_setup::Sync,
     /// Host-owned isolation for all auto-saves (e.g. one MCP session). Independent of settings
     /// and project bookkeeping, so opening/saving a project or changing preferences keeps it.
     pub autosave_folder_override: Option<std::path::PathBuf>,
@@ -421,6 +424,7 @@ impl Default for Session {
             ui_commands: vec![],
             shortcut_table: std::sync::OnceLock::new(),
             autosave: autosave::AutoSaveState::default(),
+            view_sync: view_setup::Sync::default(),
             autosave_folder_override: None,
             snapshot: None,
             script: None,

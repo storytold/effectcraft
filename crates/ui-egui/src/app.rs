@@ -184,6 +184,7 @@ impl EffectcraftApp {
 
 impl eframe::App for EffectcraftApp {
     fn on_exit(&mut self) {
+        self.session.sync_view_setup(self.now, true);
         // The frame workers must be off the GPU before `main` returns (see `Frames::shutdown`).
         #[cfg(not(target_arch = "wasm32"))]
         while !self.frames.shutdown(std::time::Duration::from_secs(5)) {
