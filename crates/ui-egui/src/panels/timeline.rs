@@ -147,6 +147,8 @@ fn with_expr_rows(rows: Vec<Row>, comp: &Comp, tl: &crate::state::TimelineState,
     let mut out = Vec::with_capacity(rows.len());
     // Rows come grouped by layer: look each layer up once (a linear search per property row
     // made twirling open many layers of a big comp quadratic).
+    // build_rows emits a subsequence of comp order, including for shy and filtered layers.
+    let mut layers = comp.layers.iter();
     let mut cur: Option<&Layer> = None;
     for r in rows {
         let mut extra = None;
@@ -154,7 +156,7 @@ fn with_expr_rows(rows: Vec<Row>, comp: &Comp, tl: &crate::state::TimelineState,
             && !tl.expr_closed.contains(&uid)
         {
             if cur.is_none_or(|l| l.id != r.layer) {
-                cur = comp.layer(r.layer);
+                cur = layers.find(|l| l.id == r.layer);
             }
             extra = cur.and_then(|l| l.props.find(uid)).and_then(|p| p.expr.as_ref()).map(|e| {
                 let lines = tl.expr_lines.get(&uid).copied().unwrap_or_else(|| {
@@ -1057,6 +1059,83 @@ pub(crate) fn visible_props(app: &EffectcraftApp, comp: &Comp) -> Vec<serde_json
         .collect()
 }
 
+/// One projection per timeline. Weak identity follows copy-on-write edits without pinning
+/// projects or old keyframes. The project matters for audio waveform availability.
+struct RowProjection {
+    project: std::sync::Weak<Project>,
+    comp: std::sync::Weak<Comp>,
+    open_layers: std::collections::BTreeSet<u64>,
+    open_groups: std::collections::BTreeSet<u64>,
+    layer_reveal: std::collections::BTreeMap<u64, Vec<String>>,
+    full_groups: std::collections::BTreeMap<u64, std::collections::BTreeSet<u64>>,
+    expr_closed: std::collections::BTreeSet<u64>,
+    rows: Arc<Vec<Row>>,
+}
+
+fn timeline_rows(app: &EffectcraftApp, comp: &Arc<Comp>, ctx: &egui::Context) -> Arc<Vec<Row>> {
+    let tl = &app.ui.timeline;
+    let id = egui::Id::unique("timeline-row-projection");
+    let project = Arc::downgrade(&app.session.project);
+    let snapshot = Arc::downgrade(comp);
+    let eligible = tl.search.is_empty() && !app.session.state.essential_solo;
+    if eligible
+        && let Some(prev) = ctx.data(|d| d.get_temp::<Arc<RowProjection>>(id))
+        && prev.project.ptr_eq(&project)
+        && prev.comp.ptr_eq(&snapshot)
+        && prev.open_layers == tl.open_layers
+        && prev.open_groups == tl.open_groups
+        && prev.layer_reveal == tl.layer_reveal
+        && prev.full_groups == tl.full_groups
+        && prev.expr_closed == tl.expr_closed
+    {
+        return prev.rows.clone();
+    }
+    let rows = Arc::new(with_expr_rows(build_rows(app, comp), comp, tl, ctx));
+    // Text buffers can resize editors before a project edit. Selection-based reveals and
+    // plug-in availability also change independently of the project.
+    if eligible && !rows.iter().any(|r| matches!(r.kind, RowKind::Expr { .. })) && tl.layer_reveal.values().flatten().all(|kind| reveal_targets(kind).is_some())
+    {
+        let cached = RowProjection {
+            project,
+            comp: snapshot,
+            open_layers: tl.open_layers.clone(),
+            open_groups: tl.open_groups.clone(),
+            layer_reveal: tl.layer_reveal.clone(),
+            full_groups: tl.full_groups.clone(),
+            expr_closed: tl.expr_closed.clone(),
+            rows: rows.clone(),
+        };
+        ctx.data_mut(|d| d.insert_temp(id, Arc::new(cached)));
+    }
+    rows
+}
+
+#[test]
+fn timeline_rows_reuse_and_invalidation() {
+    let mut session = effectcraft_engine::Session::default();
+    session.execute("comp.new", json!({"name":"Timeline","width":320,"height":180,"frameRate":30,"duration":10})).unwrap();
+    session.execute("layer.newSolid", json!({"name":"Solid","color":"#e04020","width":80,"height":80})).unwrap();
+    let mut app = EffectcraftApp::new(session);
+    let ctx = egui::Context::default();
+    let comp = app.session.active_comp_arc().unwrap();
+    let lid = comp.layers[0].id.0;
+    app.ui.timeline.open_layers.clear();
+    let collapsed = timeline_rows(&app, &comp, &ctx);
+    app.ui.timeline.scroll_y = 32.0;
+    assert!(Arc::ptr_eq(&collapsed, &timeline_rows(&app, &comp, &ctx)));
+    app.ui.timeline.open_layers.insert(lid);
+    app.ui.timeline.layer_reveal.insert(lid, vec!["opacity".into()]);
+    let revealed = timeline_rows(&app, &comp, &ctx);
+    assert_eq!(revealed.len(), 2);
+    assert!(Arc::ptr_eq(&revealed, &timeline_rows(&app, &comp, &ctx)));
+    app.ui.timeline.search = "no-such-property".into();
+    assert!(timeline_rows(&app, &comp, &ctx).is_empty());
+    app.ui.timeline.search.clear();
+    app.session.execute("layer.newSolid", json!({"name":"Second","color":"#e04020","width":80,"height":80})).unwrap();
+    let changed = app.session.active_comp_arc().unwrap();
+    assert_eq!(timeline_rows(&app, &changed, &ctx).len(), 3);
+}
+
 /// Project the property tree into Timeline rows; explicit search takes precedence over collapse and shortcut reveals.
 fn build_rows(app: &EffectcraftApp, comp: &Comp) -> Vec<Row> {
     let tl = &app.ui.timeline;
@@ -1845,7 +1924,6 @@ struct KeyHit<'a> {
     ks: bool,
     kresp: egui::Response,
     mods: egui::Modifiers,
-    this_key: serde_json::Value,
 }
 
 /// Resize the outline independently of the timeline's zoom and horizontal scroll.
@@ -2119,7 +2197,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     ruler_scrub(app, ui, g);
     column_header_icons(app, g);
     column_header_interact(app, ui, g);
-    let rows = Arc::new(with_expr_rows(build_rows(app, &comp), &comp, &app.ui.timeline, &g.ctx));
+    let rows = timeline_rows(app, &comp, &g.ctx);
     let total_h: f32 = rows.iter().map(|r| row_height(r, g.rh)).sum();
     g.max_scroll = (total_h - g.rows_rect.height() + g.rh).max(0.0);
     g.rows = rows;
@@ -2246,20 +2324,23 @@ fn draw_rows(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, ectx: &Eva
     // (and so the stripe) of its property's row, the one just above.
     let mut striped = 0usize;
     for row in rows.iter() {
+        if y > rows_rect.max.y {
+            break;
+        }
         let ri = if matches!(row.kind, RowKind::Expr { .. }) {
             striped.saturating_sub(1)
         } else {
             striped += 1;
             striped - 1
         };
-        // Outline widgets never spill into the time graph (narrow timelines).
-        ui.set_clip_rect(g.left_clip);
         let hh = row_height(row, rh);
         let r = Rect::from_min_size(pos2(rect.min.x, y), vec2(rect.width(), hh));
         y += hh;
-        if r.max.y < rows_rect.min.y || r.min.y > rows_rect.max.y {
+        if r.max.y < rows_rect.min.y {
             continue;
         }
+        // Outline widgets never spill into the time graph (narrow timelines).
+        ui.set_clip_rect(g.left_clip);
         g.hit_rows.push((r, row.clone()));
         let Some(layer) = comp.layer(row.layer) else { continue };
         let rc = RowCtx {
@@ -2390,31 +2471,184 @@ fn prop_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx
     prop_value_cell(app, ui, g, rc, ectx, prop, name_x);
     prop_expression_hint(app, ui, g, rc, prop);
     if !g.graph_on {
-        for k in &prop.keys {
-            key_marker(app, ui, g, rc, prop, k);
+        let tm = g.tl.tm;
+        let keys = projected_range(&prop.keys, |k| tm.x(rc.layer.comp_time(k.time).seconds()), g.tl.graph_x0 - 8.0, g.tl.rect.max.x + 8.0);
+        if !keys.is_empty() {
+            let mut batch = KeyBatch::new(&g.gp, prop, keys.len());
+            app.auto.elements.reserve(keys.len().saturating_mul(2));
+            for k in keys {
+                key_marker(app, ui, g, rc, prop, k, &mut batch);
+            }
+            batch.flush(&g.gp);
+        }
+    }
+}
+
+/// Keyframes are sorted in layer time. Search in screen coordinates to keep exact edge
+/// hits (including coincident subframes) and reversed time stretch without inverse rounding.
+fn projected_range<T>(keys: &[T], x: impl Fn(&T) -> f32, left: f32, right: f32) -> &[T] {
+    if keys.is_empty() || left > right {
+        return &[];
+    }
+    let first = x(&keys[0]);
+    let last = x(&keys[keys.len() - 1]);
+    if first.min(last) >= left && first.max(last) <= right {
+        return keys;
+    }
+    if first <= last {
+        &keys[keys.partition_point(|k| x(k) < left)..keys.partition_point(|k| x(k) <= right)]
+    } else {
+        &keys[keys.partition_point(|k| x(k) > right)..keys.partition_point(|k| x(k) >= left)]
+    }
+}
+
+#[test]
+fn projected_range_matches_inclusive_scan() {
+    let ticks = [-11, -7, -6, -2, 0, 1, 2, 4, 5, 6, 9];
+    for direction in [-1, 1] {
+        // Several distinct times round to the same pixel.
+        let x = |k: &i32| (direction * k / 3) as f32;
+        for left in -6..=6 {
+            for right in -6..=6 {
+                let (l, r) = (left as f32, right as f32);
+                let expected: Vec<_> = ticks.iter().copied().filter(|k| (l..=r).contains(&x(k))).collect();
+                assert_eq!(projected_range(&ticks, x, l, r), expected);
+            }
+        }
+        assert!(projected_range(&[], x, 0., 1.).is_empty());
+    }
+}
+
+use effectcraft_engine::keyframe::KeyHalf;
+
+/// Dense rows often repeat one glyph thousands of times. Reuse its exact two
+/// feathered halves while preserving source order, per-key hit tests and ids.
+/// Keep this local to a row: zoom, DPI and theme changes never need invalidation.
+struct KeyBatch {
+    uid: u64,
+    label: String,
+    popup_open: bool,
+    tess: Option<egui::epaint::Tessellator>,
+    style: Option<(KeyHalf, KeyHalf, Color32)>,
+    template: egui::Mesh,
+    mesh: egui::Mesh,
+}
+
+impl KeyBatch {
+    fn new(gp: &egui::Painter, prop: &Property, count: usize) -> Self {
+        let ctx = gp.ctx();
+        let tess = (count >= 32 && gp.opacity() == 1.0 && ctx.layer_transform_to_global(gp.layer_id()).is_none())
+            .then(|| egui::epaint::Tessellator::new(ctx.pixels_per_point(), ctx.tessellation_options(|o| *o), [1, 1], Vec::new()));
+        Self {
+            uid: prop.uid,
+            label: format!("{} key", prop.name),
+            popup_open: egui::Popup::is_any_open(ctx),
+            tess,
+            style: None,
+            template: egui::Mesh::default(),
+            mesh: egui::Mesh::default(),
+        }
+    }
+
+    fn flush(&mut self, gp: &egui::Painter) {
+        if !self.mesh.is_empty() {
+            gp.add(egui::Shape::mesh(std::mem::take(&mut self.mesh)));
+        }
+    }
+
+    fn paint(&mut self, gp: &egui::Painter, center: Pos2, left: KeyHalf, right: KeyHalf, fill: Color32) {
+        let Some(tess) = &mut self.tess else {
+            icons::keyframe(gp, center, KEY_GLYPH_SIZE, left, right, fill);
+            return;
+        };
+        let style = (left, right, fill);
+        if self.style != Some(style) {
+            self.template.clear();
+            // The glyph contains only solid paths. Neither font UVs nor prepared discs are used.
+            for shape in icons::keyframe_shapes(Pos2::ZERO, KEY_GLYPH_SIZE, left, right, fill) {
+                tess.tessellate_shape(shape, &mut self.template);
+            }
+            self.style = Some(style);
+        }
+        append_glyph(&mut self.mesh, &self.template, center);
+        if self.mesh.vertices.len() >= 16384 {
+            self.flush(gp);
+        }
+    }
+}
+
+fn append_glyph(mesh: &mut egui::Mesh, template: &egui::Mesh, center: Pos2) {
+    let base = mesh.vertices.len() as u32;
+    mesh.indices.extend(template.indices.iter().map(|idx| base + *idx));
+    mesh.vertices.extend(template.vertices.iter().copied().map(|mut vertex| {
+        vertex.pos += center.to_vec2();
+        vertex
+    }));
+}
+
+#[test]
+fn dense_key_mesh_matches_unbatched_paths() {
+    let halves = [KeyHalf::Linear, KeyHalf::Hold, KeyHalf::Auto, KeyHalf::Bezier];
+    for scale in [1.0, 1.25, 2.0] {
+        let mut tess = egui::epaint::Tessellator::new(scale, Default::default(), [1, 1], Vec::new());
+        let mut expected = egui::Mesh::default();
+        let mut batch = egui::Mesh::default();
+        for left in halves {
+            for right in halves {
+                let fill = Color32::from_rgba_unmultiplied(121, 175, 216, 145);
+                let mut template = egui::Mesh::default();
+                for s in icons::keyframe_shapes(Pos2::ZERO, KEY_GLYPH_SIZE, left, right, fill) {
+                    tess.tessellate_shape(s, &mut template);
+                }
+                // Overlap glyphs deliberately. Draw order, indices, color and UVs must match.
+                for center in [pos2(591.25, 270.0), pos2(592.75, 270.0)] {
+                    for s in icons::keyframe_shapes(center, KEY_GLYPH_SIZE, left, right, fill) {
+                        tess.tessellate_shape(s, &mut expected);
+                    }
+                    append_glyph(&mut batch, &template, center);
+                }
+            }
+        }
+        assert_eq!(batch.indices, expected.indices);
+        assert_eq!(batch.vertices.len(), expected.vertices.len());
+        for (a, b) in batch.vertices.iter().zip(&expected.vertices) {
+            assert_eq!(a.color, b.color);
+            assert_eq!(a.uv, b.uv);
+            assert!(a.pos.distance(b.pos) < 0.001, "{:?} vs {:?}", a.pos, b.pos);
         }
     }
 }
 
 /// One keyframe marker: its look, selection, menu and drag.
-fn key_marker(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, prop: &Property, k: &effectcraft_engine::keyframe::Keyframe) {
+fn key_marker(
+    app: &mut EffectcraftApp,
+    ui: &mut egui::Ui,
+    g: &mut Rw,
+    rc: &RowCtx<'_>,
+    prop: &Property,
+    k: &effectcraft_engine::keyframe::Keyframe,
+    batch: &mut KeyBatch,
+) {
     let RowKind::Prop { uid } = &rc.row.kind else { return };
     let ct = rc.layer.comp_time(k.time);
     let x = g.tl.tm.x(ct.seconds());
-    if x < g.tl.graph_x0 - 8.0 || x > g.tl.rect.max.x + 8.0 {
-        return;
-    }
     let kref = effectcraft_engine::KeyRef { layer: rc.layer.id, prop: *uid, time: k.time };
     let ks = g.sel_keys.contains(&kref);
-    let kr = key_paint(g, rc, k, x, ks);
-    let kresp = key_hit(app, ui, g, rc, prop, k, kr);
-    let mods = ui.input(|i| i.modifiers);
-    let this_key = json!({"keys": [{"layer": rc.layer.id.0, "prop": uid, "time": k.time.seconds()}], "selectProperties": true});
-    let kh = KeyHit { k, ct, ks, kresp, mods, this_key };
-    key_select(g, &kh);
-    key_double_click(g, rc, prop, &kh);
-    key_context_menu(app, g, rc, prop, &kh);
-    key_drag_begin(app, g, &kh);
+    let kr = key_paint(g, rc, k, x, ks, batch);
+    let kresp = key_hit(app, ui, g, ct, batch, k, kr);
+    let mut kh = KeyHit { k, ct, ks, kresp, mods: egui::Modifiers::default() };
+    if kh.kresp.clicked() || kh.kresp.drag_started() || kh.kresp.double_clicked() {
+        kh.mods = ui.input(|i| i.modifiers);
+        key_select(g, &kh, rc.layer.id.0, *uid);
+        key_double_click(g, rc, prop, &kh);
+    }
+    // egui also treats a touch-and-hold as a secondary click. Keep existing menus alive.
+    if kh.kresp.secondary_clicked() || (batch.popup_open && egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&kh.kresp))) {
+        key_context_menu(app, g, rc, prop, &kh);
+    }
+    if kh.kresp.drag_started() {
+        key_drag_begin(app, g, &kh);
+    }
 }
 
 /// Drop targets: effects and presets on a layer, footage and files into the stack.
@@ -4538,12 +4772,13 @@ fn prop_expression_hint(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw, rc:
 }
 
 /// Key click selection and interpolation shortcuts.
-fn key_select(g: &mut Rw, kh: &KeyHit<'_>) {
-    let KeyHit { k, ks, mods, ref kresp, ref this_key, .. } = *kh;
+fn key_select(g: &mut Rw, kh: &KeyHit<'_>, layer: u64, uid: u64) {
+    let KeyHit { k, ks, mods, ref kresp, .. } = *kh;
+    let this_key = json!({"keys": [{"layer": layer, "prop": uid, "time": k.time.seconds()}], "selectProperties": true});
     let actions = &mut g.tl.actions;
     if kresp.clicked() && mods.command {
         // Ctrl+click: Linear ↔ Auto Bezier; Ctrl+Alt+click: Hold on / off.
-        actions.push(("keys.select".into(), this_key.clone()));
+        actions.push(("keys.select".into(), this_key));
         if mods.alt {
             actions.push(("keys.toggleHold".into(), json!({})));
         } else {
@@ -4552,11 +4787,11 @@ fn key_select(g: &mut Rw, kh: &KeyHit<'_>) {
         }
     } else if kresp.clicked() && mods.shift {
         // Shift+click: in or out of the selection.
-        let mut p = this_key.clone();
+        let mut p = this_key;
         p["toggle"] = json!(true);
         actions.push(("keys.select".into(), p));
     } else if (kresp.clicked() || kresp.drag_started()) && !ks {
-        let mut p = this_key.clone();
+        let mut p = this_key;
         p["add"] = json!(mods.shift);
         actions.push(("keys.select".into(), p));
     }
@@ -4712,9 +4947,9 @@ fn key_glyph_rect(k: &effectcraft_engine::keyframe::Keyframe, center: Pos2) -> R
 }
 
 /// Paints one keyframe marker; returns its hit rect.
-fn key_paint(g: &Rw, rc: &RowCtx<'_>, k: &effectcraft_engine::keyframe::Keyframe, x: f32, ks: bool) -> Rect {
+fn key_paint(g: &Rw, rc: &RowCtx<'_>, k: &effectcraft_engine::keyframe::Keyframe, x: f32, ks: bool, batch: &mut KeyBatch) -> Rect {
     let t = g.tl.t;
-    let gp = g.gp.clone();
+    let gp = &g.gp;
     let cy = rc.cy;
     let icon = k.icon();
     let c = pos2(x, cy);
@@ -4731,9 +4966,10 @@ fn key_paint(g: &Rw, rc: &RowCtx<'_>, k: &effectcraft_engine::keyframe::Keyframe
     let kcol = if k.muted { kcol.gamma_multiply(0.35) } else { kcol };
     if k.roving {
         // Roving keys: a small dot (their time follows their neighbours).
+        batch.flush(gp);
         gp.circle_filled(c, ROVING_KEY_RADIUS, kcol);
     } else {
-        icons::keyframe(&gp, c, KEY_GLYPH_SIZE, icon.left, icon.right, kcol);
+        batch.paint(gp, c, icon.left, icon.right, kcol);
     }
     Rect::from_center_size(c, vec2(12.0, 14.0))
 }
@@ -4743,19 +4979,18 @@ fn key_hit(
     app: &mut EffectcraftApp,
     ui: &mut egui::Ui,
     g: &Rw,
-    rc: &RowCtx<'_>,
-    prop: &Property,
+    ct: Tick,
+    batch: &KeyBatch,
     k: &effectcraft_engine::keyframe::Keyframe,
     kr: Rect,
 ) -> egui::Response {
     let fr = g.tl.fr;
-    let layer = rc.layer;
-    let uid = &prop.uid;
-    let ct = layer.comp_time(k.time);
+    let uid = batch.uid;
     let kresp = ui.interact(kr, egui::Id::unique(("key", uid, k.time.0)), Sense::click_and_drag());
-    app.auto.add(&format!("timeline.key.{uid}.{}", fr.frame_at(ct)), kr, &format!("{} key", prop.name));
+    let label = &batch.label;
+    app.auto.add_fmt(format_args!("timeline.key.{uid}.{}", fr.frame_at(ct)), kr, label);
     // Exact (layer-time ticks): keys a Quick Offset puts on subframes can share a frame.
-    app.auto.add(&format!("timeline.keyAt.{uid}.{}", k.time.0), kr, &format!("{} key", prop.name));
+    app.auto.add_fmt(format_args!("timeline.keyAt.{uid}.{}", k.time.0), kr, label);
     kresp
 }
 
@@ -5181,13 +5416,15 @@ fn keys_in_box(comp: &Comp, rows: &[Row], tm: &TMap, top: f32, rh: f32, br: Rect
         let cy = yy + rh / 2.0;
         yy += row_height(row, rh);
         // No marker reaches a whole glyph from its row's center.
+        if cy > br.max.y + KEY_GLYPH_SIZE {
+            break;
+        }
         if let RowKind::Prop { uid } = row.kind
             && cy >= br.min.y - KEY_GLYPH_SIZE
-            && cy <= br.max.y + KEY_GLYPH_SIZE
             && let Some(l) = comp.layer(row.layer)
             && let Some(pr) = l.props.find(uid)
         {
-            for k in &pr.keys {
+            for k in projected_range(&pr.keys, |k| tm.x(l.comp_time(k.time).seconds()), br.min.x - KEY_GLYPH_SIZE, br.max.x + KEY_GLYPH_SIZE) {
                 let x = tm.x(l.comp_time(k.time).seconds());
                 if key_glyph_rect(k, pos2(x, cy)).intersects(br) {
                     keys.push(effectcraft_engine::KeyRef { layer: l.id, prop: uid, time: k.time });

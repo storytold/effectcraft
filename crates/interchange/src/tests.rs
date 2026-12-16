@@ -38,6 +38,8 @@ fn info(kind: filmcraft_media::MediaKind, video: bool, audio: bool) -> filmcraft
             has_alpha: false,
             bitrate: None,
             hdr: None,
+            dolby_vision: None,
+            dolby_vision_switches: false,
         }),
         audio_streams: audio
             .then(|| filmcraft_media::AudioStreamInfo { sample_rate: 48_000, channels: 2, codec: "pcm".into(), bits_per_sample: Some(16) })
@@ -60,9 +62,9 @@ fn media(p: &mut fp::Project, name: &str, path: &str, kind: filmcraft_media::Med
         markers: vec![],
         offline: false,
         proxy: None,
-        proxy_made_from: None,
         identity: None,
         last_read: None,
+        proxy_made_from: None,
     };
     p.add_item(name, fp::Label::Iris, fp::ItemKind::Media(Box::new(clip)), bin)
 }

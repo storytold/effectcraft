@@ -95,9 +95,9 @@ fn high_depth_rgb_with_no_stated_range_is_full_range_under_a_limited_container()
 }
 
 #[test]
-fn high_depth_rgb_its_decoder_marks_limited_stays_unsupported() -> TestResult {
-    // This adapter does not expand limited-range RGB, and showing it unexpanded would lift black.
+fn limited_range_high_depth_rgb_remains_unsupported() -> TestResult {
     let mut decoded = ten_bit_rgb(900)?;
+    // The shared constructor now defaults untagged RGB to full range.
     decoded.color.full_range = false;
     assert!(matches!(to_craft_frame(decoded, limited_container(), Tick::ZERO), Err(MediaError::Unsupported(_))));
     Ok(())
