@@ -687,30 +687,6 @@ pub fn text_placement(ctx: &EvalCtx, layer: &Layer) -> Option<TextPlacement> {
     text_geom_placed(ctx, layer).map(|(geom, placed)| TextPlacement::new(&geom.doc, placed))
 }
 
-/// For every caret position `0..=chars` of the layer's text, the map from the static layout
-/// (layer space, what [`TextLayout::caret`] returns) to where animators and Path Options put
-/// the characters: the caret follows the character before it (or the first one).
-pub fn caret_maps(ctx: &EvalCtx, layer: &Layer, chars: usize) -> Vec<Mat3> {
-    let Some(geom) = text_geom(ctx, layer) else { return vec![Mat3::IDENTITY; chars + 1] };
-    let mut by_char: Vec<Option<Mat3>> = vec![None; chars + 1];
-    for g in &geom.glyphs {
-        if let Some(slot) = by_char.get_mut(g.char_index) {
-            *slot = Some(g.m2() * Mat3::translate(effectcraft_geom::vec2(-g.rest[0], -g.rest[1])));
-        }
-    }
-    let first = by_char.iter().flatten().next().copied().unwrap_or(Mat3::IDENTITY);
-    let mut out = Vec::with_capacity(chars + 1);
-    let mut last = first;
-    for ci in 0..=chars {
-        // Caret ci sits after character ci − 1.
-        if let Some(Some(m)) = ci.checked_sub(1).map(|p| by_char[p]) {
-            last = m;
-        }
-        out.push(if ci == 0 { by_char[0].unwrap_or(first) } else { last });
-    }
-    out
-}
-
 /// A paragraph's alignment: 0 left, 1 centre, 2 right (a justified paragraph by its last line).
 fn align_index(j: Justify) -> u8 {
     match j {

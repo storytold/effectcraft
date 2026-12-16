@@ -19,8 +19,9 @@ use effectcraft_engine::geom::{Mat3, vec2 as gv2};
 use effectcraft_engine::keyframe::{Kerning, TextDoc};
 use effectcraft_engine::project::{Layer, LayerId, LayerSource};
 use effectcraft_engine::render::EvalCtx;
+use effectcraft_engine::render::text::{TextPlacement, text_placement};
 use effectcraft_engine::text::kurbo::Point;
-use effectcraft_engine::text::{TextLayout, layout_doc};
+use effectcraft_engine::text::layout_doc;
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, vec2};
 use serde_json::json;
 
@@ -685,12 +686,10 @@ pub(crate) fn end_viewport(app: &mut EffectcraftApp, ctx: &egui::Context, viewpo
 struct Edited {
     layer: Layer,
     doc: TextDoc,
-    lay: TextLayout,
+    placed: TextPlacement,
     /// Layer → comp.
     m: Mat3,
     inv: Mat3,
-    /// Per caret position: static layout → animated / on-path character placement.
-    carets: Vec<Mat3>,
 }
 
 impl Edited {
@@ -703,31 +702,13 @@ impl Edited {
         let q = self.inv.apply(gv2(c[0], c[1]));
         (q.x, q.y)
     }
-    /// The text's region in layer space: the box, or the laid-out lines.
-    fn region(&self) -> [f64; 4] {
-        if let Some(b) = self.doc.box_size {
-            return [self.doc.box_pos[0], self.doc.box_pos[1], self.doc.box_pos[0] + b[0], self.doc.box_pos[1] + b[1]];
-        }
-        let b = self.lay.layout.bounds;
-        let corners = [(b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3])].map(|(x, y)| self.lay.to_layer * Point::new(x as f64, y as f64));
-        let xs = corners.iter().map(|p| p.x);
-        let ys = corners.iter().map(|p| p.y);
-        let pad = 6.0;
-        [
-            xs.clone().fold(f64::INFINITY, f64::min) - pad,
-            ys.clone().fold(f64::INFINITY, f64::min) - pad,
-            xs.fold(f64::NEG_INFINITY, f64::max) + pad,
-            ys.fold(f64::NEG_INFINITY, f64::max) + pad,
-        ]
-    }
     fn contains(&self, map: &ViewerMap, s: Pos2) -> bool {
         let (x, y) = self.to_layer(map, s);
-        let r = self.region();
-        x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]
+        self.placed.contains(Point::new(x, y))
     }
     fn hit(&self, map: &ViewerMap, s: Pos2) -> usize {
         let (x, y) = self.to_layer(map, s);
-        self.lay.hit(Point::new(x, y))
+        self.placed.hit(Point::new(x, y))
     }
     /// Box handle positions (layer space): corners and edge midpoints, clockwise from top-left.
     fn handles(&self) -> Vec<(f64, f64)> {
@@ -748,8 +729,8 @@ fn edited(app: &EffectcraftApp, ectx: &EvalCtx, lid: LayerId) -> Option<Edited> 
     let lay = layout_doc(&doc);
     let m = super::viewer::l2c(ectx, &layer).0;
     let inv = m.inverse()?;
-    let carets = effectcraft_engine::render::text::caret_maps(ectx, &layer, lay.chars);
-    Some(Edited { layer, doc, lay, m, inv, carets })
+    let placed = text_placement(ectx, &layer).filter(|p| p.layout.chars == lay.chars).unwrap_or_else(|| TextPlacement::straight(&doc, lay));
+    Some(Edited { layer, doc, placed, m, inv })
 }
 
 /// Type-tool clicks prefer a selected text layer, as viewer dragging does (#230).
@@ -1018,7 +999,7 @@ pub fn hook(
         && let Some(e) = app.session.state.text_edit.clone().and_then(|s| edited(app, ectx, s.layer))
         && e.contains(map, p)
     {
-        let (a, b) = e.lay.line_span(e.hit(map, p));
+        let (a, b) = e.placed.layout.line_span(e.hit(map, p));
         exec(app, "text.setSelection", json!({"anchor": a, "caret": b}));
         owns = true;
     } else if resp.double_clicked()
@@ -1428,20 +1409,13 @@ fn draw(app: &mut EffectcraftApp, ui: &mut egui::Ui, painter: &egui::Painter, ma
     }
     // Selection highlight.
     if !sel.is_empty() {
-        for q in e.lay.selection_quads(sel.start, sel.end) {
+        for q in e.placed.selection_quads(sel.start, sel.end) {
             let pts: Vec<Pos2> = q.iter().map(|p| to_s(*p)).collect();
             painter.add(egui::Shape::convex_polygon(pts, t.accent.gamma_multiply(0.38), Stroke::NONE));
         }
     }
     // Caret (blinking) and IME composition.
-    // The caret follows the animated layout and text on a path.
-    let (a, b) = e.lay.caret(caret);
-    let cm = e.carets.get(caret).copied().unwrap_or(Mat3::IDENTITY);
-    let anim = |p: Point| {
-        let q = cm.apply(gv2(p.x, p.y));
-        Point::new(q.x, q.y)
-    };
-    let (a, b) = (anim(a), anim(b));
+    let (a, b) = e.placed.caret(caret);
     let (sa, sb) = (to_s(a), to_s(b));
     let now = ui.input(|i| i.time);
     let preedit = visible_preedit(ui, app);
@@ -1458,7 +1432,7 @@ fn draw(app: &mut EffectcraftApp, ui: &mut egui::Ui, painter: &egui::Painter, ma
     }
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
     // The text region for automation, and the IME candidate window position.
-    let r = e.region();
+    let r = e.placed.bounds();
     let quad = [(r[0], r[1]), (r[2], r[1]), (r[2], r[3]), (r[0], r[3])].map(|p| e.to_screen(map, p));
     let rect = Rect::from_points(&quad);
     app.auto.add("viewer.textEdit", rect, &format!("Editing {}", e.layer.name));
