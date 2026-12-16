@@ -1,11 +1,11 @@
-use super::{EngineError, LayerId, Result, Session, Value, b_p, comp_id, json, resolve_layer};
+use super::{EngineError, LayerId, Result, Session, Value, b_p, comp_id, json};
+use crate::cmd::resolve_layers_skipping;
 
 pub(super) fn select(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let ids: Vec<LayerId> = match p.get("layers").or(p.get("layer")) {
-        Some(Value::Array(a)) => a.iter().filter_map(|v| resolve_layer(comp, v)).collect(),
-        Some(v) => resolve_layer(comp, v).into_iter().collect(),
+        Some(v) => resolve_layers_skipping(comp, v)?,
         None => vec![],
     };
     let add = b_p(p, "add").unwrap_or(false);
