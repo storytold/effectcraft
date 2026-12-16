@@ -576,6 +576,19 @@ pub trait EffectHost: Sync {
     fn layer_at(&self, _id: u64, _comp_time: f64, _masks_and_effects: bool) -> Option<LayerPixels> {
         None
     }
+    /// The unmasked source at another comp time (unlike the legacy `layer_at(false)` path).
+    fn layer_source_at(&self, _id: u64, _comp_time: f64) -> Option<LayerPixels> {
+        None
+    }
+    /// Map this effect layer's time in seconds to composition time, when the host knows it.
+    fn comp_time_at_layer(&self, _layer_time: f64) -> Option<f64> {
+        None
+    }
+    /// Map a composition time to this effect layer's time in seconds (the inverse of
+    /// [`EffectHost::comp_time_at_layer`]), when the host knows it.
+    fn layer_time_at_comp(&self, _comp_time: f64) -> Option<f64> {
+        None
+    }
     /// Layer `id` with its masks but none of its effects at comp time `comp_time` (seconds):
     /// [`EffectHost::layer_masks`] at another time. `None` when unavailable.
     fn layer_masks_at(&self, _id: u64, _comp_time: f64) -> Option<LayerPixels> {
@@ -1143,6 +1156,14 @@ pub const PARAM_GROUPS: &[(&str, &str)] = &[
     ("particleExploder", "Particle Exploder"),
     ("affects", "Affects"),
     ("options", "Options"),
+    ("repeller", "Repeller"),
+    ("floor", "Floor"),
+    ("texture", "Texture"),
+    ("customColorMap", "Custom Color Map"),
+    ("depthCue", "Depth Cue"),
+    ("lightDirection", "Light Direction"),
+    ("backgroundIllumination", "Background Illumination"),
+    ("backgroundReflection", "Background Reflection"),
     // Keying, Matte, Obsolete (Screen Color Key's groups are in `keylight::GROUPS`).
     ("ultraSettings", "Ultra Settings"),
     ("additionalForeground", "Additional Foreground"),
@@ -1243,6 +1264,9 @@ pub const READS_COMP_SCENE: &[&str] = &[
     "ec.transition.cardwipe",
     "ec.sim.caustics",
     "ec.sim.ccparticleworld",
+    // Light ▸ Using ▸ Comp Lights.
+    "ec.sim.ccdrizzle",
+    "ec.sim.ccmrmercury",
     "ec.distort.ccblobbylize",
     "ec.generate.ccgluegun",
 ];
