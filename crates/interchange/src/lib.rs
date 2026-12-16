@@ -138,18 +138,16 @@ impl TimelineFormat {
         }
     }
 
-    /// `None` for a format EffectCraft does not offer: FilmCraft reads Premiere Pro projects, but
-    /// import only, and EffectCraft's import sends people to Premiere's XML export instead.
-    fn from_fc(f: filmcraft_interchange::Format) -> Option<TimelineFormat> {
-        match f {
-            filmcraft_interchange::Format::Fcp7Xml => Some(TimelineFormat::Fcp7Xml),
-            filmcraft_interchange::Format::Fcpxml => Some(TimelineFormat::Fcpxml),
-            filmcraft_interchange::Format::Otio => Some(TimelineFormat::Otio),
-            filmcraft_interchange::Format::Edl => Some(TimelineFormat::Edl),
-            filmcraft_interchange::Format::Aaf => Some(TimelineFormat::Aaf),
-            filmcraft_interchange::Format::Omf => Some(TimelineFormat::Omf),
-            filmcraft_interchange::Format::Prproj => None,
-        }
+    pub(crate) fn from_fc(f: filmcraft_interchange::Format) -> Option<TimelineFormat> {
+        Some(match f {
+            filmcraft_interchange::Format::Fcp7Xml => TimelineFormat::Fcp7Xml,
+            filmcraft_interchange::Format::Fcpxml => TimelineFormat::Fcpxml,
+            filmcraft_interchange::Format::Otio => TimelineFormat::Otio,
+            filmcraft_interchange::Format::Edl => TimelineFormat::Edl,
+            filmcraft_interchange::Format::Aaf => TimelineFormat::Aaf,
+            filmcraft_interchange::Format::Omf => TimelineFormat::Omf,
+            filmcraft_interchange::Format::Prproj => return None,
+        })
     }
 }
 
