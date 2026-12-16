@@ -498,3 +498,33 @@ fn purging_the_disk_cache_deletes_its_files_in_the_background() {
         assert_eq!(entry_files(&dir), 0, "wait {wait}: the files are deleted");
     }
 }
+
+/// A purge that leaves files says so in one toast, an error, and not also that it purged; the
+/// result keeps `left`.
+#[cfg(unix)]
+#[test]
+fn a_purge_that_leaves_files_shows_one_toast_saying_so() {
+    use std::os::unix::fs::PermissionsExt;
+    crate::tests::roto::hold_roto_cache_test_lock();
+    let dir = folder("purge-left");
+    let mut s = session(&dir);
+    let cid = project(&mut s);
+    let t = s.time();
+    s.render(cid, t, RenderOpts::default());
+    s.disk_cache.clone().unwrap().flush();
+    let shard = std::fs::read_dir(std::path::Path::new(&dir).join("v1").join("frames")).unwrap().flatten().next().unwrap().path();
+    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(shard.join("probe"), b"").is_ok() {
+        return;
+    }
+    s.drain_events();
+    let r = s.execute_checked("edit.purge", json!({"what": "disk", "wait": true}));
+    let toasts: Vec<_> =
+        s.drain_events().into_iter().filter_map(|e| if let crate::Event::Toast { message, error } = e { Some((message, error)) } else { None }).collect();
+    let _ = std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o755));
+    let r = r.unwrap();
+    assert!(r["left"].as_u64().is_some_and(|n| n > 0), "{r}");
+    assert_eq!(toasts.len(), 1, "{toasts:?}");
+    assert!(toasts[0].1 && toasts[0].0.contains("could not be deleted"), "{toasts:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

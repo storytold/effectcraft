@@ -871,12 +871,14 @@ fn purge_caches(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut disk_entries = 0;
     let mut report = serde_json::Map::new();
+    let mut toasted = false;
     if disk && let Some(purged) = s.disk_cache.as_ref().map(|dc| dc.clear()) {
         disk_entries = purged.entries() as usize;
         if purged.is_empty() {
             let r = disk_purge_report(purged.delete(|_, _| true).unwrap_or_default());
             if let Some(error) = r["errors"][0].as_str() {
                 s.events.push(crate::Event::Toast { message: error.into(), error: true });
+                toasted = true;
             }
             report.insert("left".into(), r["left"].clone());
         } else {
@@ -890,7 +892,10 @@ fn purge_caches(s: &mut Session, p: &Value) -> Result<Value> {
             })?;
             match r.get("job") {
                 Some(job) => report.insert("job".into(), job.clone()),
-                None => report.insert("left".into(), r["left"].clone()),
+                None => {
+                    toasted = true;
+                    report.insert("left".into(), r["left"].clone())
+                }
             };
         }
     } else if disk && let Some(h) = &s.storage {
@@ -905,7 +910,9 @@ fn purge_caches(s: &mut Session, p: &Value) -> Result<Value> {
     if memory || what == "3d" {
         s.events.push(crate::Event::PurgeCaches);
     }
-    s.toast(format!("Purged {what} cache"));
+    if !toasted {
+        s.toast(format!("Purged {what} cache"));
+    }
     let mut out = json!({"purged": what, "diskEntries": disk_entries});
     if let Some(o) = out.as_object_mut() {
         o.extend(report);

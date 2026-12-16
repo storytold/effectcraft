@@ -719,6 +719,28 @@ fn unfinished_purges(dir: &Path) -> Vec<PathBuf> {
     entries.flatten().filter(|e| e.file_name().to_str().and_then(PurgeName::parse).is_some()).map(|e| e.path()).collect()
 }
 
+/// One sweep of unfinished purges counted in [`Queue::sweeps`] (which [`DiskCache::flush`] waits
+/// for) until it is dropped, however the sweep ends: done, panicked, or never started.
+#[cfg(not(target_arch = "wasm32"))]
+struct Sweeping(Arc<(Mutex<Queue>, Condvar)>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Sweeping {
+    fn start(queue: &Arc<(Mutex<Queue>, Condvar)>) -> Sweeping {
+        queue.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sweeps += 1;
+        Sweeping(queue.clone())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Sweeping {
+    fn drop(&mut self) {
+        let (m, cv) = &*self.0;
+        m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sweeps -= 1;
+        cv.notify_all();
+    }
+}
+
 /// What became of an entry folder in [`DiskCache::set_aside`].
 enum SetAside {
     Moved(PathBuf),
@@ -1164,8 +1186,10 @@ impl DiskCache {
     fn set_aside(&self, kind: Kind) -> SetAside {
         static PURGES: AtomicU64 = AtomicU64::new(0);
         let live = self.dir.join(kind.dir());
-        if std::fs::symlink_metadata(&live).is_err() {
-            return SetAside::Absent;
+        match std::fs::symlink_metadata(&live) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SetAside::Absent,
+            Err(_) => return SetAside::Refused,
+            Ok(_) => {}
         }
         for _ in 0..4 {
             let name = PurgeName { pid: std::process::id(), n: PURGES.fetch_add(1, Ordering::Relaxed), kind };
@@ -1198,33 +1222,20 @@ impl DiskCache {
         if folders.is_empty() {
             return;
         }
-        let q = self.queue.clone();
-        q.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sweeps += 1;
-        let done = {
-            let q = q.clone();
-            move || {
-                let (m, cv) = &*q;
-                m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sweeps -= 1;
-                cv.notify_all();
-            }
-        };
+        let sweeping = Sweeping::start(&self.queue);
         let folder = self.folder().to_path_buf();
-        let sweep = {
-            let done = done.clone();
-            move || {
-                let mut left = 0;
-                for f in &folders {
-                    remove_tree(f, &mut || true, &mut left);
-                }
-                if left > 0 {
-                    log::warn!("disk cache at {}: {left} files of an unfinished purge could not be deleted", folder.display());
-                }
-                done();
+        let sweep = move || {
+            let mut left = 0;
+            for f in &folders {
+                remove_tree(f, &mut || true, &mut left);
             }
+            if left > 0 {
+                log::warn!("disk cache at {}: {left} files of an unfinished purge could not be deleted", folder.display());
+            }
+            drop(sweeping);
         };
         if let Err(e) = self.spawn_sweep(sweep) {
             log::warn!("disk cache at {}: an unfinished purge stays until the next start: {e}", self.folder().display());
-            done();
         }
     }
 
@@ -4157,6 +4168,26 @@ mod tests {
                 let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755));
             }
         }
+        let _ = std::fs::remove_dir_all(dc.folder());
+    }
+
+    /// An entry folder that can't even be looked at (its parent can't be searched) is not
+    /// reported as purged: it counts as left.
+    #[cfg(unix)]
+    #[test]
+    fn a_purge_counts_an_entry_folder_it_cannot_reach() {
+        use std::os::unix::fs::PermissionsExt;
+        let dc = DiskCache::open(tmpdir("purge-unreachable"), 1 << 30).unwrap();
+        put_frames(&dc, 0..1);
+        std::fs::set_permissions(&dc.dir, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if std::fs::symlink_metadata(dc.dir.join(Kind::Frame.dir())).is_ok() {
+            std::fs::set_permissions(&dc.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let purged = dc.clear();
+        std::fs::set_permissions(&dc.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(purged.delete(|_, _| true), Some(PurgeName::KINDS.len() as u64), "every entry folder is unreachable");
+        assert_eq!(files_in(&dc).0.len(), 2, "the frame and the layer are still there");
         let _ = std::fs::remove_dir_all(dc.folder());
     }
 }
