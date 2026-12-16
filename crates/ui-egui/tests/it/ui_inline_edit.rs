@@ -930,3 +930,98 @@ fn clicking_the_viewer_time_display_opens_go_to_time() {
     h.run_steps(2);
     assert!(h.query_by_label("Go to Time").is_some(), "the dialog is open");
 }
+
+fn hooked_pass(h: &mut Harness<'_, EffectcraftApp>, events: Vec<Event>) {
+    let ctx = h.ctx.clone();
+    let mut raw = egui::RawInput { events, ..Default::default() };
+    eframe::App::raw_input_hook(h.state_mut(), &ctx, &mut raw);
+    h.input_mut().events.extend(raw.events);
+    h.step();
+}
+
+fn hooked_passes(h: &mut Harness<'_, EffectcraftApp>, n: usize) {
+    for _ in 0..n {
+        hooked_pass(h, vec![]);
+    }
+}
+
+fn hooked_press(h: &mut Harness<'_, EffectcraftApp>, at: Pos2, pressed: bool) {
+    hooked_pass(h, vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+}
+
+fn hooked_key(h: &mut Harness<'_, EffectcraftApp>, key: Key) {
+    let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    hooked_pass(h, vec![event(true), event(false)]);
+    hooked_passes(h, 2);
+}
+
+fn hooked_type_into(h: &mut Harness<'_, EffectcraftApp>, id: &str, text: &str) {
+    hooked_passes(h, 5);
+    let at = center(h, id);
+    hooked_pass(h, vec![Event::PointerMoved(at)]);
+    hooked_press(h, at, true);
+    hooked_press(h, at, false);
+    hooked_passes(h, 3);
+    assert!(h.ctx.egui_wants_keyboard_input(), "{id} takes the keyboard");
+    hooked_pass(h, vec![Event::Text(text.into())]);
+}
+
+/// #4894: each typed value is its own undo step, one value after another and one axis after
+/// another, in the Timeline and in Effect Controls. The passes run through `raw_input_hook`, as
+/// the runtime runs them.
+#[test]
+fn typed_values_are_one_undo_step_each() {
+    let (mut h, _) = harness();
+    let (layer, transform) = {
+        let s = &mut h.state_mut().session;
+        let l = s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.select", json!({"layers": [l]})).unwrap();
+        s.execute("effect.apply", json!({"layers": [l], "effect": "Slider Control"})).unwrap();
+        let tr = s.active_comp().unwrap().layer(effectcraft_engine::project::LayerId(l)).unwrap().props.sub("transform").unwrap().uid;
+        (l, tr)
+    };
+    h.state_mut().ui.timeline.open_layers.insert(layer);
+    h.state_mut().ui.timeline.open_groups.insert(transform);
+    h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::EffectControls);
+    hooked_passes(&mut h, 3);
+    let props =
+        |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().unwrap().layer(effectcraft_engine::project::LayerId(layer)).unwrap().props.clone();
+    let value = |h: &Harness<'_, EffectcraftApp>, path: &str| props(h).prop(path).unwrap().value.components();
+    let steps = |h: &Harness<'_, EffectcraftApp>| h.state().session.history.undo.len();
+    let undo = |h: &mut Harness<'_, EffectcraftApp>| {
+        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+        hooked_passes(h, 2);
+    };
+    let (position, slider) = (props(&h).prop("transform/position").unwrap().uid, props(&h).prop("effects/#1/slider").unwrap().uid);
+    let x_field = format!("timeline.prop.{position}.value.0");
+
+    let before = steps(&h);
+    for text in ["100", "150", "200"] {
+        hooked_type_into(&mut h, &x_field, text);
+        hooked_key(&mut h, Key::Enter);
+    }
+    assert_eq!(value(&h, "transform/position")[0], 200.0);
+    assert_eq!(steps(&h), before + 3, "three typed values, three undo steps");
+    undo(&mut h);
+    assert_eq!(value(&h, "transform/position")[0], 150.0, "one Undo takes back the last typed value only");
+
+    let before = steps(&h);
+    for text in ["10", "20"] {
+        hooked_type_into(&mut h, &format!("effectControls.prop.{slider}.value"), text);
+        hooked_key(&mut h, Key::Enter);
+    }
+    assert_eq!(steps(&h), before + 2, "two typed values in Effect Controls, two undo steps");
+    undo(&mut h);
+    assert_eq!(value(&h, "effects/#1/slider"), [10.0]);
+
+    let y = value(&h, "transform/position")[1];
+    let before = steps(&h);
+    hooked_type_into(&mut h, &x_field, "10");
+    hooked_key(&mut h, Key::Tab);
+    hooked_pass(&mut h, vec![Event::Text("20".into())]);
+    hooked_key(&mut h, Key::Enter);
+    assert_eq!(value(&h, "transform/position")[..2], [10.0, 20.0]);
+    assert_eq!(steps(&h), before + 2, "X then Y by Tab, two undo steps");
+    undo(&mut h);
+    assert_eq!(value(&h, "transform/position")[..2], [10.0, y], "one Undo puts Y back and keeps X");
+}

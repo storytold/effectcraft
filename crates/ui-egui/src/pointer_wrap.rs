@@ -18,6 +18,17 @@ fn state_id() -> Id {
     Id::unique("numeric-pointer-wrap")
 }
 
+/// The temp-data id of the flag a typed commit sets until the next [`prepare_input`] takes it.
+fn typed_commit_id() -> Id {
+    Id::unique("numeric-typed-commit")
+}
+
+/// End the numeric gesture after a typed value is committed, as releasing a scrub does, so the
+/// next edit of the same property is its own undo step.
+pub(crate) fn end_typed_gesture(ctx: &Context) {
+    ctx.data_mut(|d| d.insert_temp(typed_commit_id(), true));
+}
+
 /// Opt in only number scrubs, never object, keyframe, panel or scrollbar drags.
 pub(crate) fn track(response: &Response) {
     if response.dragged_by(PointerButton::Primary) {
@@ -33,13 +44,15 @@ pub(crate) fn track(response: &Response) {
 /// Rebase only when the OS acknowledges a successful warp: queued events from before
 /// it must not be interpreted as another monitor-width movement. A coalesced event
 /// may include a little real movement beyond the requested destination.
-/// Returns whether a numeric gesture ended, so the app can close its Undo group. `injected`:
+/// Returns whether a numeric gesture ended (a scrub released or a typed value committed), so the
+/// app can close its Undo group. `injected`:
 /// this frame carries pointer events from the control channel (an agent's `ui.drag`), whose
 /// gesture must never move the user's real cursor.
 pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -> bool {
     let lost_focus = !raw.focused || raw.events.iter().any(|e| matches!(e, Event::WindowFocused(false)));
     let (down, last_pos, modifiers) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos(), i.modifiers));
     ctx.data_mut(|d| {
+        let committed = d.remove_temp::<bool>(typed_commit_id()).unwrap_or(false);
         let state = d.get_temp_mut_or_default::<State>(state_id());
         if lost_focus
             && down
@@ -61,10 +74,10 @@ pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -
                 disabled: touch,
                 ..Default::default()
             };
-            return ended;
+            return ended || committed;
         }
         if state.numeric.is_none() {
-            return false;
+            return committed;
         }
         // Mouse capture can report leaving the client area mid-scrub. Keep the
         // drag's previous coordinate until its next captured movement arrives.
@@ -82,7 +95,7 @@ pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -
             }
             *p += state.offset;
         }
-        false
+        committed
     })
 }
 

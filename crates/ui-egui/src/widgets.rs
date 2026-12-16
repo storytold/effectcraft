@@ -115,6 +115,9 @@ pub fn hot_number_step_at(
                 };
                 out = v.map(|v| v.clamp(range.0, range.1));
             }
+            if out.is_some() {
+                crate::pointer_wrap::end_typed_gesture(ui.ctx());
+            }
             ui.data_mut(|d| d.remove::<String>(editing_id));
             if let Some(back) = tab {
                 r.surrender_focus();
