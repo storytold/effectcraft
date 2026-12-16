@@ -907,6 +907,23 @@ mod script_font_tests {
 mod tests {
     use super::*;
 
+    /// Charcoal is offered as a dark Color Theme, reads back from its settings value, and keeps
+    /// its three text levels apart and readable on its panel grey.
+    #[test]
+    fn charcoal_is_a_dark_theme_with_three_readable_text_levels() {
+        use effectcraft_engine::prefs::DARK_THEMES;
+        assert!(DARK_THEMES.contains(&("Charcoal", "charcoal")));
+        assert_eq!(ThemeKind::from_name("charcoal"), Some(ThemeKind::Charcoal));
+        assert_eq!(ThemeKind::Charcoal.name(), "charcoal");
+        let t = Tokens::for_kind(ThemeKind::Charcoal);
+        let levels = [t.text, t.text_dim, t.text_faint];
+        for level in levels {
+            assert!(contrast_ratio(level, t.panel_bg) >= 4.5, "{level:?} on the panel grey");
+        }
+        assert!(levels.windows(2).all(|w| w[0] != w[1]), "the three text levels differ");
+        assert_ne!(t.app_bg, t.panel_bg, "panel gaps are darker than the panels");
+    }
+
     /// The last `n` font names of `family`, in order.
     fn tail(family: &[String], n: usize) -> Vec<&str> {
         family.iter().rev().take(n).rev().map(String::as_str).collect()
