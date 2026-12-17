@@ -118,7 +118,8 @@ impl Session {
             }
             effectcraft_project::ItemKind::Footage(f) if f.has_video => {
                 let f = f.clone();
-                // Footage as a composition reads and interprets it, before any working-space step.
+                // Footage as a composition reads and interprets it, in display values as the
+                // Footage panel draws it.
                 let pipe = effectcraft_render::color::Pipe::of(&self.project.settings);
                 Some(Box::new(move || {
                     if closed.load(Ordering::SeqCst) {

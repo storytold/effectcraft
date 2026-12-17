@@ -841,3 +841,49 @@ fn footage_views_interpret_footage_as_its_layer_does() {
     views_agree_with_the_layer(&mut s, exr, json!({"linearLight": false}));
     views_agree_with_the_layer(&mut s, exr, json!({"linearLight": true}));
 }
+
+/// In a managed project, the Footage panel and the Project panel thumbnail draw tone-mapped HLG
+/// footage as the composition shows it at native size, in display values whatever the working
+/// space (linear, or wider than the output), while the trackers' native-size frames hold the
+/// layer's working-space picture. Linearize Working Space changes neither view, so the thumbnail
+/// keeps its key; another SDR output space changes both, and the key.
+#[test]
+fn tone_mapped_hlg_views_draw_the_footage_as_the_comp_shows_it() {
+    let mut s = session();
+    let h = import(&mut s, "/m/hlg.mov");
+    s.execute_checked("file.interpretFootage", json!({"item": h.0, "colorProfile": "rec2100hlg", "toneMapHdr": true})).unwrap();
+    s.execute("comp.new", json!({"name": "C", "width": 4, "height": 4, "frameRate": 10, "duration": 1})).unwrap();
+    let c = s.active_comp_id().unwrap();
+    s.execute("layer.addItem", json!({"item": h.0})).unwrap();
+    let gap = |a: &Image, b: &Image| a.data.iter().zip(&b.data).flat_map(|(p, q)| p.iter().zip(q).map(|(x, y)| (x - y).abs())).fold(0.0f32, f32::max);
+    let thumb = |s: &Session| (s.thumbnail_job(h, Tick::ZERO, 64).unwrap())().unwrap().2;
+    for settings in [json!({"workingSpace": "srgb", "linearize": true}), json!({"workingSpace": "rec2020", "linearize": false})] {
+        s.execute_checked("file.projectSettings", json!({"bitDepth": 32, "outputSpace": "srgb"})).unwrap();
+        s.execute_checked("file.projectSettings", settings.clone()).unwrap();
+        let f = match &s.project.item(h).unwrap().kind {
+            ItemKind::Footage(f) => f.clone(),
+            _ => panic!("not footage"),
+        };
+        let shown = s.render(c, Tick::ZERO, RenderOpts::default());
+        let comp = s.project.comp(c).unwrap();
+        let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
+        let layer = r.layer_source(&effectcraft_render::EvalCtx::new(&s.project, c, comp, Tick::ZERO), &comp.layers[0]).unwrap();
+        assert!(gap(&shown, &layer.img) > 0.01, "{settings}: the working space draws as the display does: nothing to compare");
+        let panel = crate::commands::footage_panel::frame(&s, h, &f, Tick::ZERO).unwrap();
+        assert!(gap(&panel, &shown) < 1e-3, "{settings}: Footage panel {:?} against the comp's {:?}", panel.data, shown.data);
+        let want = shown.to_rgba8();
+        let worst = thumb(&s).iter().zip(&want).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+        assert!(worst <= 1, "{settings}: thumbnail {:?} against the comp's {want:?}", thumb(&s));
+        let (img, _) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
+        assert!(gap(&img, &layer.img) < 1e-4, "{settings}: tracker source frame {:?} against the layer's {:?}", img.data, layer.img.data);
+    }
+    s.execute_checked("file.projectSettings", json!({"workingSpace": "srgb", "linearize": false})).unwrap();
+    let (key, before) = (s.thumbnail_key(h, Tick::ZERO, 64).unwrap(), thumb(&s));
+    s.execute_checked("file.projectSettings", json!({"linearize": true})).unwrap();
+    assert_eq!(s.thumbnail_key(h, Tick::ZERO, 64).unwrap(), key, "Linearize Working Space rebuilt the thumbnail");
+    let worst = thumb(&s).iter().zip(&before).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+    assert!(worst <= 1, "Linearize Working Space changed the thumbnail by {worst} of 255");
+    s.execute_checked("file.projectSettings", json!({"outputSpace": "rec709"})).unwrap();
+    assert_ne!(s.thumbnail_key(h, Tick::ZERO, 64).unwrap(), key, "another SDR output space kept the thumbnail");
+    assert_ne!(thumb(&s), before, "the thumbnail ignores the output space the comp is shown in");
+}

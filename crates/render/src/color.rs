@@ -120,6 +120,16 @@ impl Pipe {
         self.hlg_to_sdr(f).map(|(to, linear)| Conversion::hlg_to_sdr(to, linear))
     }
 
+    /// HLG footage `f` converted for SDR as views of the footage alone draw it (the Footage
+    /// panel, the Project panel's thumbnail), where [`Pipe::hlg_to_sdr`] applies: into the
+    /// encoding the top-level comp is shown in ([`Pipe::output_linear_space`], not linear), as
+    /// the comp shows the footage. Views draw their values as display values, as they draw other
+    /// footage's file values, and a working space can be linear or wider than the display.
+    /// Unmanaged, this is [`Pipe::tone_map_in`].
+    pub fn tone_map_view(&self, f: &Footage) -> Option<Conversion> {
+        self.hlg_to_sdr(f).map(|_| Conversion::hlg_to_sdr(self.output_linear_space(), false))
+    }
+
     /// The space footage `f` is converted to from HLG for SDR, and whether it is linear: the
     /// working space, or without one the Working Gamma's encoding. `None` unless
     /// [`Footage::tone_map_hdr_applies`]. Without a working space nothing else counts: nothing

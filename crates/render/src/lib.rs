@@ -52,8 +52,8 @@ pub use footage::{
     CancellableFootage, FloatCurve, FootageSource, LocalizeConfig, LocalizeReport, NoFootage, is_vector_footage, missing_item_problem, vector_fit,
 };
 pub use frames::{
-    adaptive_samples, blend_frames, cineon_frame, content_bounds, extended_region, field_frame, footage_view_frame, footage_view_key, frame_position,
-    frame_size, interpret_pixels, kurbo_path, mix_window, render_frame, roi_inside,
+    adaptive_samples, blend_frames, cineon_frame, content_bounds, extended_region, field_frame, footage_analysis_frame, footage_view_frame, footage_view_key,
+    frame_position, frame_size, interpret_pixels, kurbo_path, mix_window, render_frame, roi_inside,
 };
 #[cfg(test)]
 use fx_host::FxHost;

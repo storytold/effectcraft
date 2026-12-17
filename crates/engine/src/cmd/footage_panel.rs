@@ -57,7 +57,8 @@ pub fn timecode(item: Option<&effectcraft_project::Item>, fr: effectcraft_time::
 }
 
 /// The frame the Footage panel shows: footage `f` at source time `t`, as compositions read and
-/// interpret it before any working-space conversion ([`effectcraft_render::footage_view_frame`]).
+/// interpret it, in its own encoding or, converted for SDR, the one the comp is shown in
+/// ([`effectcraft_render::footage_view_frame`]).
 pub fn frame(s: &Session, item: ItemId, f: &effectcraft_project::Footage, t: Tick) -> Option<std::sync::Arc<effectcraft_raster::Image>> {
     let pipe = effectcraft_render::color::Pipe::of(&s.project.settings);
     s.footage.frame_with(item, f, t, None, pipe.float_curve(f)).map(|img| effectcraft_render::footage_view_frame(img, f, &pipe))
