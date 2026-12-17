@@ -140,6 +140,12 @@ fn px(s: &Session, comp: ItemId, t: f64, opts: RenderOpts, x: i64, y: i64) -> [f
     s.render(comp, Tick::from_seconds_f64(t), opts).get(x, y)
 }
 
+/// The largest channel difference between two frames of one size ([`super::worst_gap`]).
+fn gap(a: &Image, b: &Image) -> f32 {
+    assert_eq!((a.width, a.height), (b.width, b.height));
+    super::worst_gap(a.data.as_flattened(), b.data.as_flattened())
+}
+
 fn red(p: [f32; 4]) -> bool {
     p[0] > 0.99 && p[2] < 0.01 && p[3] > 0.99
 }
@@ -739,10 +745,6 @@ fn hlg_tone_map_applies_to_footage_panel_thumbnail_and_native_size_analysis_fram
     let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
     let layer = r.layer_source(&effectcraft_render::EvalCtx::new(&s.project, c, comp, Tick::ZERO), &comp.layers[0]).unwrap();
     assert!((layer.scale - 1.0).abs() < 1e-9, "the layer source is not at native size: {}", layer.scale);
-    let gap = |a: &Image, b: &Image| {
-        assert_eq!((a.width, a.height), (b.width, b.height));
-        a.data.iter().zip(&b.data).flat_map(|(p, q)| p.iter().zip(q).map(|(x, y)| (x - y).abs())).fold(0.0f32, f32::max)
-    };
     let decoded = s.footage.frame(h, &f, Tick::ZERO).unwrap();
     assert!(gap(&decoded, &layer.img) > 0.01, "the composition reads the signal as decoded: nothing to compare");
     let panel = crate::commands::footage_panel::frame(&s, h, &f, Tick::ZERO).unwrap();
@@ -791,10 +793,6 @@ fn hlg_tone_map_output_space_switch_rebuilds_the_project_panel_thumbnail() {
 /// interpreted otherwise would decode other pixels.
 #[test]
 fn footage_views_interpret_tone_mapped_footage_as_the_layer_does() {
-    let gap = |a: &Image, b: &Image| {
-        assert_eq!((a.width, a.height), (b.width, b.height));
-        a.data.iter().zip(&b.data).flat_map(|(p, q)| p.iter().zip(q).map(|(x, y)| (x - y).abs())).fold(0.0f32, f32::max)
-    };
     let mut s = session();
     s.execute_checked("file.projectSettings", json!({"workingSpace": "none", "bitDepth": 32})).unwrap();
     // A movie and a float file with linear light, and a float file without it at the Working
@@ -898,7 +896,6 @@ fn tone_mapped_hlg_views_draw_the_footage_as_the_comp_shows_it() {
     s.execute("comp.new", json!({"name": "C", "width": 4, "height": 4, "frameRate": 10, "duration": 1})).unwrap();
     let c = s.active_comp_id().unwrap();
     s.execute("layer.addItem", json!({"item": h.0})).unwrap();
-    let gap = |a: &Image, b: &Image| a.data.iter().zip(&b.data).flat_map(|(p, q)| p.iter().zip(q).map(|(x, y)| (x - y).abs())).fold(0.0f32, f32::max);
     let thumb = |s: &Session| (s.thumbnail_job(h, Tick::ZERO, 64).unwrap())().unwrap().2;
     for hdr in ["clip", "compand", "toneMap"] {
         for settings in [json!({"workingSpace": "srgb", "linearize": true}), json!({"workingSpace": "rec2020", "linearize": false})] {

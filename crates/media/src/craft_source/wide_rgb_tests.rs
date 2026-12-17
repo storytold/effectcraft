@@ -180,8 +180,20 @@ fn render_hdr(source: &Decoded, footage: &effectcraft_project::Footage, settings
     effectcraft_render::Renderer::new(&project, source, effectcraft_render::RenderOpts::default()).comp_frame(comp_id, effectcraft_time::Tick::ZERO)
 }
 
+/// The largest channel difference between `a` and `b`. A channel that isn't finite fails the
+/// test: `f32::max` would drop a NaN difference and let it pass.
 fn worst_gap(a: &effectcraft_raster::Image, b: &effectcraft_raster::Image) -> f32 {
-    a.data.iter().zip(&b.data).flat_map(|(p, q)| (0..4).map(move |c| (p[c] - q[c]).abs())).fold(0.0f32, f32::max)
+    a.data
+        .iter()
+        .zip(&b.data)
+        .enumerate()
+        .flat_map(|(i, (p, q))| {
+            (0..4).map(move |c| {
+                assert!(p[c].is_finite() && q[c].is_finite(), "pixel {i} channel {c} isn't finite: {p:?} against {q:?}");
+                (p[c] - q[c]).abs()
+            })
+        })
+        .fold(0.0f32, f32::max)
 }
 
 /// RGB deeper than 8 bits tagged HLG or PQ reaches a project that decodes the footage's
