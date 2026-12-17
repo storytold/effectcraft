@@ -59,8 +59,7 @@ pub fn cineon_frame(img: Arc<Image>, f: &Footage) -> Arc<Image> {
 /// where one applies ([`crate::color::Pipe::tone_map_view`]), so the view shows the footage as
 /// the comp does at its native size. Footage no conversion touches is drawn as read.
 pub fn footage_view_frame(img: Arc<Image>, f: &Footage, pipe: &crate::color::Pipe) -> Arc<Image> {
-    let view = pipe.tone_map_view(f).map(|(to_linear, mode, encode)| move |img: &mut Image| crate::color::output_hdr(img, to_linear, mode, encode));
-    converted_footage_frame(img, f, pipe, view)
+    converted_footage_frame(img, f, pipe, pipe.tone_map_view(f).map(|view| move |img: &mut Image| view.apply(img)))
 }
 
 /// [`footage_view_frame`] as analyses reading footage at its native size take it: the HLG
@@ -85,12 +84,13 @@ fn converted_footage_frame(img: Arc<Image>, f: &Footage, pipe: &crate::color::Pi
 /// What [`footage_view_frame`] of a frame read with [`crate::color::Pipe::footage_view_float`]
 /// takes from the colour pipeline `pipe` for footage `f`, for the keys of cached views: a
 /// pipeline change that leaves it alone leaves the view's pixels alone. That includes the HDR
-/// mode the view's conversion goes through. `None` for footage no conversion touches: its view
-/// takes nothing from the pipeline.
+/// mode the view's conversion goes through and, at 8 and 16 bpc, the depth and the working space
+/// it clamps in (its gamut and encoding). `None` for footage no conversion touches: its view takes nothing from the
+/// pipeline.
 pub fn footage_view_key(
     f: &Footage,
     pipe: &crate::color::Pipe,
-) -> Option<(crate::FloatCurve, Option<effectcraft_color::ColorSpace>, Option<crate::color::HdrStep>)> {
+) -> Option<(crate::FloatCurve, Option<effectcraft_color::ColorSpace>, Option<crate::color::ToneMapView>)> {
     pipe.hlg_to_sdr(f).map(|_| (pipe.footage_view_float(f), f.linear_light_applies().then(|| pipe.linear_footage_space(f)), pipe.tone_map_view(f)))
 }
 
