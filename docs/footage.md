@@ -16,6 +16,17 @@ Agents: `file.import {"paths": ["/shots/plate.mov", "/shots/logo.psd"]}`. `media
 {"path": "/shots", "collapseSequences": true}` lists a folder with each numbered run as one entry
 (`sequence`: its file count, first and last frame, missing frames and files).
 
+## MPEG-2 transport streams in older projects
+
+For a transport stream with regular MPEG-2 picture timing, a new import starts at the first
+picture. Existing edits keep their original timing, including any audio before that picture.
+Reloading or relinking the clip preserves that choice.
+
+**Keep a copy before saving in an older version of EffectCraft.** Versions that predate this
+timing setting discard it when they save. If the audio starts before the first picture, your
+cuts can then land on different pictures and audio samples even when the duration looks the
+same. To recover the original edit, reopen the untouched copy in the version that imported it.
+
 ## Image sequences
 
 VFX plates, 3D renders and hand-drawn animation usually come as numbered stills:
