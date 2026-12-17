@@ -167,8 +167,9 @@ pub(crate) struct Work {
 }
 
 /// The layer's source frame at comp time `t` at 100 % (layer pixels + offset = image pixels).
-/// Footage at its native size is used straight from the footage source (no copy unless the HLG
-/// step converts it, as [`effectcraft_render::footage_analysis_frame`] says).
+/// Footage at its native size is used straight from the footage source (no copy unless its
+/// Cineon Settings or the HLG step convert it, as [`effectcraft_render::footage_analysis_frame`]
+/// says).
 pub(crate) fn source_frame(
     r: &Renderer,
     project: &Project,

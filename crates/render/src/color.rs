@@ -133,8 +133,8 @@ impl Pipe {
     /// How views of the footage alone ([`crate::footage_view_frame`]) read footage `f`: with
     /// [`Pipe::float_curve`] where [`Pipe::hlg_to_sdr`] applies, because that conversion decodes
     /// the footage's Rec. 2100 profile and needs the signal handed over; the plain
-    /// [`crate::FootageSource::frame`] curve elsewhere, so footage no conversion touches keeps
-    /// the pixels its views always had.
+    /// [`crate::FootageSource::frame`] curve elsewhere, so footage no conversion touches is
+    /// viewed as decoded and analysed from the frames its analysis keys stand for.
     pub fn footage_view_float(&self, f: &Footage) -> crate::FloatCurve {
         self.hlg_to_sdr(f).map_or(crate::FloatCurve::Srgb, |_| self.float_curve(f))
     }

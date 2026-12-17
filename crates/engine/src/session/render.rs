@@ -118,8 +118,8 @@ impl Session {
             }
             effectcraft_project::ItemKind::Footage(f) if f.has_video => {
                 let f = f.clone();
-                // Footage as a composition reads it (HLG for SDR, where that applies, with its
-                // interpretation), in display values as the Footage panel draws it.
+                // As the Footage panel draws it: HLG the tone map converts as the comp shows it,
+                // other footage as decoded.
                 let pipe = effectcraft_render::color::Pipe::of(&self.project.settings);
                 Some(Box::new(move || {
                     if closed.load(Ordering::SeqCst) {

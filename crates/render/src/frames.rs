@@ -57,7 +57,7 @@ pub fn cineon_frame(img: Arc<Image>, f: &Footage) -> Arc<Image> {
 /// compositions convert its HLG for SDR, interpreted as the layer interprets before the
 /// conversion and converted into the encoding the comp is shown in
 /// ([`crate::color::Pipe::tone_map_view`]), so the view shows the footage as the comp does at
-/// its native size. Footage no conversion touches is drawn as it always was: the frame as read.
+/// its native size. Footage no conversion touches is drawn as read.
 pub fn footage_view_frame(img: Arc<Image>, f: &Footage, pipe: &crate::color::Pipe) -> Arc<Image> {
     converted_footage_frame(img, f, pipe, pipe.tone_map_view(f))
 }

@@ -91,7 +91,7 @@ impl AlphaOp {
 /// PQ. The sRGB curve it uses by default is the inverse of the Rec. 709 and sRGB pictures'
 /// decode only, and a Rec. 2100 profile would otherwise decode the light a second time. Only a
 /// read asking for [`FloatCurve::Signal`] gets it: elsewhere nothing decodes the profile, and
-/// the picture keeps the float encoding it always had.
+/// the light is encoded as other float footage's is.
 pub(crate) fn signal_curve(transfer: craft_color::Transfer) -> Option<craft_color::Transfer> {
     matches!(transfer, craft_color::Transfer::Hlg | craft_color::Transfer::Pq).then_some(transfer)
 }
