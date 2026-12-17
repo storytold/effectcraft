@@ -357,7 +357,7 @@ fn two_page_pdf() -> Vec<u8> {
 }
 
 #[test]
-fn vector_batch_reports_created_layers_and_unreadable_sources() {
+fn vector_batch_checks_every_source_before_editing() {
     let svg = tmp("batch.svg");
     let pdf = tmp("batch.pdf");
     std::fs::write(&svg, SVG).unwrap();
@@ -372,15 +372,22 @@ fn vector_batch_reports_created_layers_and_unreadable_sources() {
         // A saved edit can refer to a PDF that no longer has a readable page tree.
         std::fs::write(&pdf, b"%PDF-1.5\n%%EOF").unwrap();
         let layers = if bad_first { [bad, good] } else { [good, bad] };
-        let r = s.execute_checked("layer.create", json!({"op": "shapesFromVector", "layers": layers})).unwrap();
+        let params = json!({"op": "shapesFromVector", "layers": layers});
+        let before = s.state.selected_layers.clone();
+        let err = s.execute_checked("layer.create", params.clone()).unwrap_err();
+        assert!(err.to_string().contains("batch.pdf"), "{err}");
+        assert_eq!(s.state.selected_layers, before);
         let comp = s.active_comp().unwrap();
-        assert_eq!(comp.layers.len(), 3);
-        assert_eq!(r["layers"], json!([comp.layers.iter().find(|l| !layers.contains(&l.id.0)).unwrap().id.0]));
-        assert!(!comp.layer(effectcraft_project::LayerId(good)).unwrap().switches.video);
-        assert!(comp.layer(effectcraft_project::LayerId(bad)).unwrap().switches.video);
-        assert_eq!(r["skipped"].as_array().unwrap().len(), 1);
-        assert!(r["skipped"][0].as_str().unwrap().contains("batch.pdf"));
-        assert!(s.execute_checked("layer.create", json!({"op": "shapesFromVector", "layers": [bad]})).is_err());
+        assert_eq!(comp.layers.len(), 2);
+        assert!(comp.layers.iter().all(|layer| layer.switches.video));
+
+        // After repair the caller can safely retry the original selection.
+        std::fs::write(&pdf, layered_pdf()).unwrap();
+        let result = s.execute_checked("layer.create", params).unwrap();
+        let comp = s.active_comp().unwrap();
+        assert_eq!(result["layers"].as_array().unwrap().len(), 2);
+        assert_eq!(comp.layers.len(), 4);
+        assert!(layers.iter().all(|&id| !comp.layer(effectcraft_project::LayerId(id)).unwrap().switches.video));
     }
 }
 

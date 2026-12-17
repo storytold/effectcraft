@@ -56,7 +56,6 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
     // Events already queued belong to earlier invocations (`engine.execute` defers them).
     let queued = app.session.events.len();
     let before = home_mark(app);
-    let vector_conversion = id == "layer.create" && params.get("op").and_then(Value::as_str) == Some("shapesFromVector");
     let mut r = app.session.execute(id, params).map_err(|e| e.to_string());
     if let Err(e) = &r {
         app.ui.status = e.clone();
@@ -65,9 +64,6 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
     }
     if let Ok(result) = &r {
         app.report_import_errors(id, result);
-        if vector_conversion {
-            show_problems(app, result.get("skipped"));
-        }
     }
     // Frontend events below may show the Home screen again (Help ▸ In-App Tutorials).
     leave_home_if_opened(app, before, r.is_ok());
@@ -806,11 +802,7 @@ pub(crate) fn dialog_answered(app: &mut EffectcraftApp, answer: crate::DialogAns
 /// for scripts; the status line is single-line and short-lived, so it lists the first few
 /// problems and counts the rest instead of printing raw JSON.
 pub(crate) fn show_result_errors(app: &mut EffectcraftApp, result: &Value) {
-    show_problems(app, result.get("errors"));
-}
-
-fn show_problems(app: &mut EffectcraftApp, problems: Option<&Value>) {
-    let Some(errors) = problems.and_then(Value::as_array).filter(|e| !e.is_empty()) else { return };
+    let Some(errors) = result.get("errors").and_then(Value::as_array).filter(|e| !e.is_empty()) else { return };
     let parts: Vec<String> = errors
         .iter()
         .map(|e| match (e.get("file").and_then(Value::as_str), e.get("error").and_then(Value::as_str)) {

@@ -880,7 +880,7 @@ fn opening_a_project_leaves_the_home_screen_whatever_its_composition_id() {
 }
 
 #[test]
-fn vector_conversion_shows_skipped_sources_in_the_status_line() {
+fn vector_conversion_reports_a_missing_source_before_editing() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = EffectcraftApp::new(effectcraft_host::session());
     let ctx = egui::Context::default();
@@ -893,10 +893,12 @@ fn vector_conversion_shows_skipped_sources_in_the_status_line() {
         app.session.execute("layer.addItem", json!({"item": item})).unwrap()["layer"].as_u64().unwrap()
     });
     std::fs::remove_file(dir.path().join("missing.svg")).unwrap();
-    let r = invoke(&mut app, &ctx, "layer.create", json!({"op": "shapesFromVector", "layers": layers})).unwrap();
-    assert_eq!(r["layers"].as_array().unwrap().len(), 1);
-    assert!(app.ui.status.contains("missing.svg"), "{}", app.ui.status);
-    assert_eq!(app.ui.status, r["skipped"][0]);
+    let err = invoke(&mut app, &ctx, "layer.create", json!({"op": "shapesFromVector", "layers": layers})).unwrap_err();
+    assert!(err.contains("missing.svg"), "{err}");
+    assert_eq!(app.ui.status, err);
+    let comp = app.session.active_comp().unwrap();
+    assert_eq!(comp.layers.len(), 2);
+    assert!(comp.layers.iter().all(|layer| layer.switches.video));
 }
 
 /// A successful command that reports per-item problems (`errors`) shows a compact, readable
