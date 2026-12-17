@@ -500,6 +500,28 @@ fn viewer_moves_scales_rotations_anchor_drags_and_pans_carry_on_across_the_scree
     }
 }
 
+/// The 3D gizmo's rotation ring and scale handle carry on past the edge, as the 2D rotate and
+/// scale drags do.
+#[test]
+fn a_3d_gizmo_ring_and_scale_handle_carry_on_across_the_screen_edge() {
+    use crate::state::Tool;
+    use serde_json::json;
+    for (name, mode, part, path, trailing_move) in
+        [("ring", "rotate", "ring.z", "transform/rotation", false), ("scale handle", "scale", "scale.x", "transform/scale", true)]
+    {
+        let (mut session, solid) = viewer_session();
+        session.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
+        session.execute("view.gizmoMode", json!({"value": mode})).unwrap();
+        let mut rig = AppRig::new(session);
+        rig.app.ui.tool = Tool::Selection;
+        rig.step(vec![]);
+        let [x, y, w, h] = rig.app.auto.find(&format!("viewer.gizmo.{solid}.{part}")).unwrap_or_else(|| panic!("{name}: the gizmo shows it")).rect;
+        let press = pos2(x + w / 2.0, y + h / 2.0);
+        let target = rig.drag_past_the_edge(press, PointerButton::Primary, move |r: &AppRig| prop(r, solid, path), true, trailing_move);
+        assert!(target.is_some_and(|t| t.x < 16.0), "{name}: the drag wraps at the screen edge");
+    }
+}
+
 /// An agent's drag in a window without keyboard focus, on Wayland: the window's position is
 /// unknown there, so `finish_frame` never runs and only `finish_native` can drop the tracked drag.
 #[test]

@@ -238,13 +238,20 @@ pub(super) fn vertex_grab_radius(pos: Pos2, handles: impl IntoIterator<Item = Po
 impl Gesture {
     /// Whether the drag carries on when the pointer reaches the edge of the screen (the pointer
     /// reappears on the opposite side). True only for the listed gestures: Move, Scale, Rotate,
-    /// Anchor, Pan and Camera. Every other gesture (a drawn shape, a marquee, a vertex, a pin, the
-    /// Pen, the puppet rotate and scale, and overlay drags such as free transform) keeps stopping
-    /// at the edge.
+    /// the 3D gizmo's rings and scale handles (RotateAxis, ScaleAxis), Anchor, Pan and Camera.
+    /// Every other gesture (a drawn shape, a marquee, a vertex, a pin, the Pen, the puppet rotate
+    /// and scale, and overlay drags such as free transform) keeps stopping at the edge.
     pub(super) fn follows_a_wrapped_pointer(&self) -> bool {
         matches!(
             self,
-            Gesture::Move { .. } | Gesture::Scale { .. } | Gesture::Rotate { .. } | Gesture::Anchor { .. } | Gesture::Pan { .. } | Gesture::Camera { .. }
+            Gesture::Move { .. }
+                | Gesture::Scale { .. }
+                | Gesture::Rotate { .. }
+                | Gesture::RotateAxis { .. }
+                | Gesture::ScaleAxis { .. }
+                | Gesture::Anchor { .. }
+                | Gesture::Pan { .. }
+                | Gesture::Camera { .. }
         )
     }
 }
