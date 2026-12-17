@@ -1155,7 +1155,8 @@ impl MediaPool {
     /// while that source is of another file: a source is kept until its path is forgotten, so it can
     /// still be of the file before a change, whose sound would then play for the changed file, even
     /// one the pool refuses. That is no failure of the file's own: it conforms once its path is
-    /// forgotten and opened again.
+    /// forgotten and opened again. For the same reason a conform whose path is forgotten while it
+    /// runs leaves no file.
     #[cfg(not(target_arch = "wasm32"))]
     fn conform(&self, footage: &Footage, file: std::path::PathBuf, stamp: FileStamp, frames: usize, rate: u32) {
         let path: Arc<str> = footage.path.as_str().into();
@@ -1176,24 +1177,37 @@ impl MediaPool {
             pool.inner.hold();
             let tmp = file.with_extension("tmp");
             let written = match file.parent().map(std::fs::create_dir_all) {
-                Some(Ok(())) => Self::write_conformed(opened, &tmp, frames, rate).and_then(|()| std::fs::rename(&tmp, &file)),
+                Some(Ok(())) => Self::write_conformed(opened, &tmp, frames, rate),
                 Some(Err(e)) => Err(e),
                 None => Err(std::io::Error::other("no folder")),
             };
+            // Renamed into place, or its failure kept, only while its slot is still the path's,
+            // checked and renamed under the lock `forget` takes: sound conformed from a source the
+            // path was forgotten of would be read for the file put in its place, which has the same
+            // name at the same size and time.
+            let mut sources = lock(&pool.inner.sources);
+            let kept = sources.findings_of(&path, &slot).map(|findings| {
+                let kept = written.and_then(|()| std::fs::rename(&tmp, &file));
+                if kept.is_err() {
+                    findings.conform_failed.insert(file.clone(), path.clone());
+                }
+                kept
+            });
+            // (no longer being written in the same step, so a read between them neither starts the
+            // conform again nor misses it)
+            if matches!(kept, Some(Ok(()))) {
+                sources.conforming.remove(&file);
+                return;
+            }
+            drop(sources);
             // A failed decode leaves no file: one written silent would keep the footage silent
-            // in every later session (#324).
-            if let Err(e) = &written {
-                let _ = std::fs::remove_file(&tmp);
+            // in every later session (#324). (Being written until the `.tmp` is gone: a conform
+            // started meanwhile would write the same `.tmp`.)
+            let _ = std::fs::remove_file(&tmp);
+            if let Some(Err(e)) = &kept {
                 log::warn!("media: could not write conformed audio {} of {path}: {e}", file.display());
             }
-            // (one step, so a read between them neither starts the conform again nor misses it)
-            let mut sources = lock(&pool.inner.sources);
-            sources.conforming.remove(&file);
-            if written.is_err()
-                && let Some(findings) = sources.findings_of(&path, &slot)
-            {
-                findings.conform_failed.insert(file, path);
-            }
+            lock(&pool.inner.sources).conforming.remove(&file);
         });
         if spawned.is_err() {
             lock(&self.inner.sources).conforming.clear();
@@ -2595,28 +2609,50 @@ mod tests {
     #[test]
     fn a_conform_failing_after_its_path_is_forgotten_keeps_no_failure() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("reloaded.mkv");
+        let conformed = dir.path().join("conformed");
+        // (a file where the folder goes: the conform can't make it)
+        let (pool, footage, file) = conform_outliving_a_forget(dir.path(), || std::fs::write(&conformed, b"in the way").unwrap());
+        std::fs::remove_file(&conformed).unwrap();
+        pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000);
+        conforms_finish(&pool);
+        assert!(file.exists(), "the file conformed once the folder was put right");
+    }
+
+    /// A conform that finishes after its path is forgotten leaves no conformed file, as it keeps no
+    /// failure: File ▸ Reload Footage forgets the path of a movie replaced at the same size and
+    /// modification time, whose conformed file has the same name, so the earlier movie's sound
+    /// would play for it in this session and every later one. The path's next source conforms.
+    #[test]
+    fn a_conform_finishing_after_its_path_is_forgotten_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, footage, file) = conform_outliving_a_forget(dir.path(), || {});
+        assert!(!file.exists(), "the forgotten source's sound was put in place");
+        assert!(!file.with_extension("tmp").exists(), "the forgotten source's sound was left half written");
+        pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000);
+        conforms_finish(&pool);
+        assert!(file.exists(), "the path's next source didn't conform");
+    }
+
+    /// A pool whose conform of a movie with sound (at `dir`/reloaded.mkv, into `dir`/conformed)
+    /// ends after the movie's path is forgotten, as File ▸ Reload Footage forgets it: the conform
+    /// is held once it has its source while `meanwhile` runs and the path is forgotten, then let
+    /// go and waited for. The footage, and its conformed file.
+    fn conform_outliving_a_forget(dir: &std::path::Path, meanwhile: impl FnOnce()) -> (MediaPool, Footage, std::path::PathBuf) {
+        let path = dir.join("reloaded.mkv");
         std::fs::write(&path, movie(8, 4)).unwrap();
         let footage = crate::probe::probe(&path).unwrap();
         let pool = MediaPool::new();
-        let conformed = dir.path().join("conformed");
-        pool.set_conform_folder(Some(conformed.clone()));
+        pool.set_conform_folder(Some(dir.join("conformed")));
         let file = pool.conformed_path(&footage.path, 48_000).unwrap();
-        // The conform waits until it is let go, after the forget.
         let (holding, let_go) = hold_work(&pool);
-        let sound = || pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000);
-        sound();
+        pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000);
         holding.recv_timeout(std::time::Duration::from_secs(10)).expect("a conform started");
-        // (a file where the folder goes: the conform can't make it)
-        std::fs::write(&conformed, b"in the way").unwrap();
+        meanwhile();
         pool.forget(&footage.path);
         lock(&pool.inner.sources).hold = None;
         let_go.send(()).unwrap();
         conforms_finish(&pool);
-        std::fs::remove_file(&conformed).unwrap();
-        sound();
-        conforms_finish(&pool);
-        assert!(file.exists(), "the file conformed once the folder was put right");
+        (pool, footage, file)
     }
 
     /// Holds `pool`'s work on a source once it has the source ([`Sources::hold`]): the receiver
