@@ -6,14 +6,8 @@ use std::collections::HashSet;
 use effectcraft_project::{Footage, FootageKind, ItemId, ItemKind, LayerSource, Project};
 use serde_json::json;
 
+use super::out_dir;
 use crate::Session;
-
-fn out_dir(name: &str) -> std::path::PathBuf {
-    let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out").join(name);
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
 
 /// Every item, layer and property uid of `p` (they share one counter).
 fn all_ids(p: &Project) -> Vec<u64> {

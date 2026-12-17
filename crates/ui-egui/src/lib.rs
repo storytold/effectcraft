@@ -18,6 +18,8 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
     ..craft_update::suite::EFFECTCRAFT
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agents;
 pub mod audio;
 pub mod automation;
 pub mod bench;
@@ -44,6 +46,7 @@ pub mod num_math;
 pub mod panels;
 mod pointer_wrap;
 pub mod prefs_live;
+mod property_display;
 pub mod state;
 pub mod theme;
 pub mod updates_ui;
@@ -167,6 +170,8 @@ pub enum Dialog {
     GradientEditor,
     /// Delete a user template from Home? (`panels::templates`).
     DeleteTemplate,
+    /// File ▸ Import ▸ File… / Multiple Files…: the import file browser (`panels::import_dialog`).
+    ImportFile,
 }
 
 /// A non-blocking file dialog's answer for the command that asked (`menus::dialog_answered`).
@@ -351,6 +356,8 @@ pub struct EffectcraftApp {
     pub auto: automation::Registry,
     pub frames: Frames,
     pub playback: Playback,
+    /// Identifies one preview for UI snapshots; clock corrections do not start a new one.
+    preview_ui_generation: u64,
     pub dialog: Option<Dialog>,
     pub hooks: Hooks,
     pub fps: f32,
@@ -384,7 +391,22 @@ pub struct EffectcraftApp {
     synthetic_in_flight_events: Vec<egui::Event>,
     /// The viewer scale the last UI pass drew at: playback prefetches without a viewer pass.
     last_viewer_scale: Option<f64>,
+    /// Scale Auto measured before applying the CPU preview mode's resolution limit.
+    viewer_base_scale: Option<(effectcraft_engine::project::ItemId, f64)>,
     pub(crate) control_rx: Option<Receiver<ControlRequest>>,
+    /// Agents in the open window through the ArtCraft Launcher's switch ([`agents::Agents`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) agents: Option<agents::Agents>,
+    /// The gate and footage wrapper of the agent whose queued input is still being applied: the
+    /// commands that input runs are the agent's, and stay inside its agent folders.
+    pub(crate) agent_input: Option<std::sync::Arc<control::AgentScope>>,
+    /// How many events at the front of [`Self::synthetic`] the agent of [`Self::agent_input`]
+    /// queued; the person's queued input follows them and never runs under the agent's gate.
+    pub(crate) agent_pending: usize,
+    /// The batch handed to egui ([`Self::synthetic_in_flight`]) is the agent's.
+    pub(crate) agent_in_flight: bool,
+    /// The agent's `AfterInput` replies, answered once its own input was applied (or dropped).
+    pub(crate) agent_waiters: Vec<Sender<serde_json::Value>>,
     pub(crate) deferred: Vec<(ControlRequest, f64)>,
     /// Requests a tick left to the next one when it ran out of [`EffectcraftApp::control_budget`],
     /// in the order they came, with their retry deadline once they ran (#3328).
@@ -417,6 +439,8 @@ pub struct EffectcraftApp {
     pub(crate) passive_tex: std::collections::HashMap<u32, (FrameKey, panels::viewers::PassiveTexture)>,
     /// The last GPU frame shown: its egui texture id (registered with egui-wgpu), key and texture.
     pub(crate) viewer_native: Option<(egui::TextureId, FrameKey, Arc<effectcraft_gpu::DisplayFrame>)>,
+    /// Dedicated binding for the last native frame actually shown by Video Preview.
+    pub(crate) video_native: Option<(egui::TextureId, FrameKey, [usize; 2])>,
     /// The texture the viewer draws and its frame key (CPU or GPU frame).
     /// (`None` texture: a half-float frame, drawn by the display pass.)
     pub(crate) viewer_shown: Option<(Option<egui::TextureId>, FrameKey)>,
@@ -505,6 +529,12 @@ pub struct EffectcraftApp {
     /// Panels drawn last frame, docked and floating: (panel, body rect). `~` maximizes the one
     /// under the pointer; Effect Controls' arrow keys work only while it is on screen.
     pub(crate) dock_rects: Vec<(PanelKind, egui::Rect)>,
+    /// Key presses the Composition Mini-Flowchart held back from the window runtime and egui in
+    /// `raw_input_hook`; the next pass gets them first (`menus::return_held_keys`).
+    pub(crate) held_keys: Vec<egui::Event>,
+    /// Tab or Shift+Tab has been moving the keyboard focus since the last pointer press: Tab stays
+    /// traversal, not the Mini-Flowchart.
+    pub(crate) tab_traversal: bool,
     /// The floating panels' OS windows that drew a panel last frame; one that is gone releases
     /// its IME state.
     pub(crate) native_viewports: Vec<egui::ViewportId>,
@@ -610,5 +640,7 @@ pub(crate) fn note_viewer_scale(app: &mut EffectcraftApp, scale: f64) {
     app.last_viewer_scale = Some(scale);
 }
 
+#[cfg(test)]
+mod gpu_test;
 #[cfg(test)]
 mod lifecycle_tests;

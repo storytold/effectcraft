@@ -913,35 +913,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    #[test]
-    #[ignore = "warm custom-preset cache benchmark"]
-    fn user_preset_cache_benchmark() {
-        let ctx = egui::Context::default();
-        let files = user_presets(&ctx, false, || {
-            (0..1000).map(|i| PresetFile { name: format!("Preset {i:04}"), path: format!("/presets/Preset {i:04}.ecpreset") }).collect()
-        });
-        assert_eq!(files.first().unwrap().name, "Preset 0000");
-        assert_eq!(files.last().unwrap().name, "Preset 0999");
-        let mut before = Vec::new();
-        let mut after = Vec::new();
-        for _ in 0..5 {
-            let start = std::time::Instant::now();
-            for _ in 0..1000 {
-                let (_, shared) = ctx.data(|d| d.get_temp::<(f64, Arc<Vec<PresetFile>>)>(egui::Id::unique("fx-user-presets"))).unwrap();
-                std::hint::black_box((*shared).clone());
-            }
-            before.push(start.elapsed());
-            let start = std::time::Instant::now();
-            for _ in 0..1000 {
-                std::hint::black_box(user_presets(&ctx, false, Vec::new));
-            }
-            after.push(start.elapsed());
-        }
-        assert!(Arc::ptr_eq(&files, &user_presets(&ctx, false, Vec::new)));
-        before.sort();
-        after.sort();
-        println!("1,000 custom presets, median per warm cache lookup: {:?} -> {:?}", before[2] / 1000, after[2] / 1000);
-    }
     /// A Nightly session writes presets inside its profile: never the stable Documents folder and
     /// never an inherited `EC_PRESETS_DIR`, so the two channels cannot overwrite each other.
     #[test]

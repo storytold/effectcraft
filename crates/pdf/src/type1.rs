@@ -7,6 +7,8 @@ use std::collections::HashMap;
 
 use kurbo::BezPath;
 
+use crate::object::hexv;
+
 const EEXEC_R: u16 = 55665;
 const CHARSTRING_R: u16 = 4330;
 
@@ -247,15 +249,6 @@ impl Type1 {
             }
         }
         Some((path, st.width))
-    }
-}
-
-fn hexv(c: u8) -> u8 {
-    match c {
-        b'0'..=b'9' => c - b'0',
-        b'a'..=b'f' => c - b'a' + 10,
-        b'A'..=b'F' => c - b'A' + 10,
-        _ => 0,
     }
 }
 

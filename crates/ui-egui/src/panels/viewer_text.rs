@@ -22,8 +22,9 @@ use effectcraft_engine::render::EvalCtx;
 use effectcraft_engine::text::kurbo::Point;
 use effectcraft_engine::text::{TextLayout, layout_doc};
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, vec2};
-use serde_json::{Value, json};
+use serde_json::json;
 
+use super::panel_kit::exec;
 use super::viewer::ViewerMap;
 use crate::EffectcraftApp;
 use crate::dock::PanelKind;
@@ -1079,7 +1080,6 @@ pub fn hook(
     });
     let pointer = ui.input(|i| i.pointer.interact_pos());
 
-    // ---- press
     if pressed
         && !space_pan
         && resp.hovered()
@@ -1105,7 +1105,7 @@ pub fn hook(
         }
     }
 
-    // ---- drag / release
+    // drag / release
     match drag.clone() {
         Some(Drag::Select { layer }) => {
             owns = true;
@@ -1192,14 +1192,14 @@ pub fn hook(
         ui.data_mut(|dd| dd.insert_temp(drag_id(), d));
     }
 
-    // ---- keyboard
+    // keyboard
     // Pointer handling above may have started or switched a text target: leave the previous
     // composition's identity as a stale guard before this pass's IME events are read.
     sync_ime_target(ui, app);
     sync_ime_selection(ui, app);
     keyboard_focus(app, ui, resp.rect);
 
-    // ---- overlay
+    // overlay
     if let Some(s) = app.session.state.text_edit.clone()
         && let Some(e) = edited(app, ectx, s.layer)
     {

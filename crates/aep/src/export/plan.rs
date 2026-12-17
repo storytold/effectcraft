@@ -275,7 +275,7 @@ pub(crate) fn cut_name(name: &str, max: usize, what: &str, col: &mut Collector) 
 }
 
 /// A number that can be written, or `None`.
-fn sane(v: f64) -> Option<f64> {
+pub(crate) fn sane(v: f64) -> Option<f64> {
     (v.is_finite() && v.abs() <= LIMIT).then_some(v)
 }
 
@@ -284,40 +284,7 @@ pub(crate) fn label_index(l: Label) -> u8 {
 }
 
 fn blend_code(mode: BlendMode) -> Option<u8> {
-    Some(match mode {
-        BlendMode::Normal => 2,
-        BlendMode::Add => 4,
-        BlendMode::Multiply => 5,
-        BlendMode::Screen => 6,
-        BlendMode::Overlay => 7,
-        BlendMode::Difference => 26,
-        // The codes After Effects writes for the other modes (906, 907; the importer's table).
-        BlendMode::SoftLight => 8,
-        BlendMode::HardLight => 9,
-        BlendMode::Darken => 10,
-        BlendMode::Lighten => 11,
-        BlendMode::ClassicDifference => 12,
-        BlendMode::Hue => 13,
-        BlendMode::Saturation => 14,
-        BlendMode::Color => 15,
-        BlendMode::Luminosity => 16,
-        BlendMode::StencilAlpha => 17,
-        BlendMode::StencilLuma => 18,
-        BlendMode::SilhouetteAlpha => 19,
-        BlendMode::SilhouetteLuma => 20,
-        BlendMode::ClassicColorDodge => 23,
-        BlendMode::ClassicColorBurn => 24,
-        BlendMode::Exclusion => 25,
-        BlendMode::ColorDodge => 27,
-        BlendMode::ColorBurn => 28,
-        BlendMode::LinearDodge => 29,
-        BlendMode::LinearBurn => 30,
-        BlendMode::LinearLight => 31,
-        BlendMode::VividLight => 32,
-        BlendMode::PinLight => 33,
-        BlendMode::HardMix => 34,
-        _ => return None,
-    })
+    crate::import::build::BLEND_CODES.iter().find(|(_, m)| *m == mode).map(|(c, _)| *c)
 }
 
 /// Natural, case-insensitive order of names (digit runs compare as numbers), as After Effects
@@ -725,7 +692,7 @@ fn parents_to_cut(links: &[(LayerId, Option<LayerId>)], exported: &HashSet<Layer
 
 /// The loop each layer is on (a number per loop), for the links `layer -> parent`. Each layer is
 /// visited once.
-fn loop_of(links: &HashMap<LayerId, LayerId>) -> HashMap<LayerId, usize> {
+pub(crate) fn loop_of(links: &HashMap<LayerId, LayerId>) -> HashMap<LayerId, usize> {
     // Absent: not seen; `false`: on the chain being walked; `true`: finished.
     let mut done: HashMap<LayerId, bool> = HashMap::with_capacity(links.len());
     let mut on_loop: HashMap<LayerId, usize> = HashMap::new();
@@ -1449,6 +1416,73 @@ fn plan_remap(p: &Property, comp: &Comp, cp: &CompPlan, layer: &str, comp_name: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `ldta` blend codes After Effects saves (906, 907; docs/aep-import.md, Layers), written
+    /// out here so the round trip is checked against a list other than `BLEND_CODES`.
+    const SPEC_BLEND_CODES: [(u8, BlendMode); 30] = [
+        (2, BlendMode::Normal),
+        (4, BlendMode::Add),
+        (5, BlendMode::Multiply),
+        (6, BlendMode::Screen),
+        (7, BlendMode::Overlay),
+        (8, BlendMode::SoftLight),
+        (9, BlendMode::HardLight),
+        (10, BlendMode::Darken),
+        (11, BlendMode::Lighten),
+        (12, BlendMode::ClassicDifference),
+        (13, BlendMode::Hue),
+        (14, BlendMode::Saturation),
+        (15, BlendMode::Color),
+        (16, BlendMode::Luminosity),
+        (17, BlendMode::StencilAlpha),
+        (18, BlendMode::StencilLuma),
+        (19, BlendMode::SilhouetteAlpha),
+        (20, BlendMode::SilhouetteLuma),
+        (23, BlendMode::ClassicColorDodge),
+        (24, BlendMode::ClassicColorBurn),
+        (25, BlendMode::Exclusion),
+        (26, BlendMode::Difference),
+        (27, BlendMode::ColorDodge),
+        (28, BlendMode::ColorBurn),
+        (29, BlendMode::LinearDodge),
+        (30, BlendMode::LinearBurn),
+        (31, BlendMode::LinearLight),
+        (32, BlendMode::VividLight),
+        (33, BlendMode::PinLight),
+        (34, BlendMode::HardMix),
+    ];
+
+    /// The modes without a known code, written as Normal (docs/aep-export.md, `blend_modes`).
+    const CODELESS_BLEND_MODES: [BlendMode; 8] = [
+        BlendMode::Dissolve,
+        BlendMode::DancingDissolve,
+        BlendMode::DarkerColor,
+        BlendMode::LighterColor,
+        BlendMode::Subtract,
+        BlendMode::Divide,
+        BlendMode::AlphaAdd,
+        BlendMode::LuminescentPremul,
+    ];
+
+    #[test]
+    fn every_blend_mode_round_trips_through_its_after_effects_code() {
+        let import = |code: u8| crate::import::build::blend(crate::BlendMode::from_code(code));
+        for mode in BlendMode::ALL {
+            let spec = SPEC_BLEND_CODES.iter().find(|(_, m)| *m == mode).map(|(c, _)| *c);
+            assert_eq!(blend_code(mode), spec, "export {mode:?}");
+            if let Some(code) = spec {
+                assert_eq!(import(code), Some(mode), "import {code}");
+                assert_eq!(import(code).and_then(blend_code).and_then(import), Some(mode), "import, export, import {code}");
+            }
+        }
+        let codeless: Vec<BlendMode> = BlendMode::ALL.into_iter().filter(|m| blend_code(*m).is_none()).collect();
+        assert_eq!(codeless, CODELESS_BLEND_MODES);
+        assert_eq!(SPEC_BLEND_CODES.len() + CODELESS_BLEND_MODES.len(), BlendMode::ALL.len());
+        // Every other code (1, 3, 21, 22, above 34) imports as nothing.
+        for code in (0..=u8::MAX).filter(|c| !SPEC_BLEND_CODES.iter().any(|(s, _)| s == c)) {
+            assert_eq!(import(code), None, "code {code}");
+        }
+    }
 
     /// The comparator as it was written before the keys were cached (the reference).
     fn old_cmp(a: &str, b: &str) -> std::cmp::Ordering {

@@ -285,7 +285,7 @@ fn new_comp_from_selection(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
-// ---------------------------------------------------------------- dependencies
+// dependencies
 
 /// The items a comp's layers use directly: their sources and the media their Essential Properties
 /// swap in.
@@ -509,8 +509,6 @@ fn collect_files(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"project": out, "copied": copied, "errors": errors}))
 }
 
-// ---------------------------------------------------------------- scripts
-
 /// File ▸ Scripts ▸ Run Script File…: `.jsx` / `.js` files run as JavaScript against the After
 /// Effects-style object model ([`Session::script`]); anything else is a command script: a JSON
 /// array or JSON lines of `{"command": id, "params": {…}}` (also accepts the control channel's
@@ -664,8 +662,6 @@ fn script_run(s: &mut Session, p: &Value) -> Result<Value> {
     }
     run_js(s, &code, &name, super::b_p(p, "console").unwrap_or(false))
 }
-
-// ---------------------------------------------------------------- footage
 
 /// Interpret Footage settings parsed from command parameters (every field optional).
 #[derive(Clone, Debug, Default)]

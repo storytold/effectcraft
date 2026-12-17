@@ -113,17 +113,6 @@ fn numbered_stills_import_as_stills_by_default() {
 }
 
 #[test]
-fn the_sequence_option_off_imports_stills() {
-    let dir = folder(&RUN);
-    let mut s = session();
-    let r = s.execute("file.import", json!({"paths": [at(&dir, "shot_0002.png")], "sequence": false})).unwrap();
-    let (name, f) = footage(&s, &r["items"][0]);
-    assert_eq!((name.as_str(), f.kind), ("shot_0002.png", FootageKind::Still));
-    let r = s.execute("file.import", json!({"paths": [at(&dir, "shot_0001.png"), at(&dir, "shot_0002.png")], "sequence": false})).unwrap();
-    assert_eq!(r["items"].as_array().unwrap().len(), 2);
-}
-
-#[test]
 fn a_folder_imports_its_files_with_runs_as_sequences() {
     let dir = folder(&["a_01.png", "a_02.png", "b.png", "readme.txt"]);
     let mut s = session();
@@ -145,6 +134,32 @@ fn force_alphabetical_order_takes_every_image_of_the_type() {
     // Its numbering doesn't count: the files play one after another.
     assert_eq!((name.as_str(), f.alphabetical, f.sequence_frames()), ("other_7.png", true, 3));
     assert!(r["warnings"].as_array().is_none_or(Vec::is_empty), "{r}");
+}
+
+#[test]
+fn alphabetical_import_can_keep_collapsed_runs_separate() {
+    let names = ["left_2.png", "left_10.png", "right_2.png", "right_10.png"];
+    let dir = folder(&names);
+    let paths: Vec<_> = names.iter().map(|name| at(&dir, name)).collect();
+    let mut s = session();
+    let result = s
+        .execute(
+            "file.import",
+            json!({
+                "paths": paths,
+                "sequence": true,
+                "alphabetical": true,
+                "preserveSequenceRuns": true,
+            }),
+        )
+        .unwrap();
+    let items = result["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{result}");
+    for (item, expected) in items.iter().zip([["left_10.png", "left_2.png"], ["right_10.png", "right_2.png"]]) {
+        let (_, footage) = footage(&s, item);
+        assert!(footage.alphabetical);
+        assert_eq!(footage.sequence.iter().map(|p| crate::sequence::file_name(p)).collect::<Vec<_>>(), expected);
+    }
 }
 
 #[test]

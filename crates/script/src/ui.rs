@@ -582,7 +582,9 @@ pub(crate) fn poll_render_wait(session: &mut Session) -> Option<J> {
     // Only this completion boundary may apply the render's own import/proxy undo steps.
     session.script_ui.render_host = None;
     session.poll_render();
-    if session.is_rendering() {
+    // A worker can finish after the poll's completion check. Resume only once the poll
+    // has consumed that job and applied its final queue updates and post-render edits.
+    if session.render_job.is_some() {
         session.script_ui.render_host = Some(host);
         return None;
     }
@@ -806,7 +808,7 @@ mod handoff_tests {
         session.execute("comp.new", json!({"name": "Before", "width": 64, "height": 64})).unwrap();
         let before = session.project.clone();
         let mut active = Active::new(session, "failed script", new_host_id());
-        active.groups.push(("Partial script".into(), before.clone(), active.session.history.clone(), active.session.saved_project.clone()));
+        active.groups.push(("Partial script".into(), before.clone(), active.session.history.clone(), active.session.saved_baseline_generation));
         for _ in 0..4 {
             active.session.execute("layer.newNull", json!({})).unwrap();
         }
@@ -846,7 +848,7 @@ mod handoff_tests {
                         "Partial script".into(),
                         active.session.project.clone(),
                         active.session.history.clone(),
-                        active.session.saved_project.clone(),
+                        active.session.saved_baseline_generation,
                     ));
                     for _ in 0..4 {
                         active.session.execute("layer.newNull", json!({"name": "During script"})).unwrap();

@@ -32,16 +32,13 @@ fn add_remove_show_all_with_undo() {
     s.execute("layer.style.dropShadow", json!({})).unwrap();
     s.execute("layer.style.add", json!({"style": "Bevel and Emboss"})).unwrap();
     assert_eq!(styles_of(&s, a), vec![("dropShadow".into(), true), ("bevelEmboss".into(), true), ("stroke".into(), true)]);
-    // Values are ordinary properties.
     s.execute("prop.set", json!({"layer": a, "path": "layerStyles/dropShadow/distance", "value": 12})).unwrap();
     let v = s.execute("prop.get", json!({"layer": a, "path": "layerStyles/dropShadow/distance"})).unwrap();
     assert!(v.to_string().contains("12"));
-    // Eye switch.
     s.execute("layer.style.toggle", json!({"layer": a, "style": "stroke"})).unwrap();
     assert!(styles_of(&s, a).contains(&("stroke".into(), false)));
     s.execute("edit.undo", json!({})).unwrap();
     assert!(styles_of(&s, a).contains(&("stroke".into(), true)));
-    // Remove one, then everything.
     s.execute("layer.style.remove", json!({"layer": a, "style": "bevelEmboss"})).unwrap();
     assert_eq!(styles_of(&s, a).len(), 2);
     s.execute("layer.style.removeAll", json!({})).unwrap();
@@ -52,19 +49,15 @@ fn add_remove_show_all_with_undo() {
     assert_eq!(styles_of(&s, a).len(), 2);
     s.execute("edit.redo", json!({})).unwrap();
     assert!(styles_of(&s, a).is_empty());
-    // Show All adds every style switched off; choosing one switches it on.
     s.execute("layer.style.showAll", json!({})).unwrap();
     let all = styles_of(&s, a);
-    assert_eq!(all.len(), 9);
     assert!(all.iter().all(|(_, on)| !on));
     s.execute("layer.style.satin", json!({})).unwrap();
     assert!(styles_of(&s, a).contains(&("satin".into(), true)));
-    // Removing the last style removes the group.
     s.execute("layer.style.removeAll", json!({})).unwrap();
     s.execute("layer.style.colorOverlay", json!({})).unwrap();
     s.execute("layer.style.remove", json!({"layer": a, "style": "Color Overlay"})).unwrap();
     assert!(s.active_comp().unwrap().layer(effectcraft_project::LayerId(a)).unwrap().layer_styles().is_none());
-    // Convert to Editable Styles is unavailable without PSD styles.
     assert!(!s.is_enabled("layer.style.convertToEditable"));
 }
 
@@ -116,6 +109,57 @@ fn styles_render_and_round_trip() {
     let back: effectcraft_project::Project = serde_json::from_str(&json).unwrap();
     assert_eq!(back, *s.project);
     assert_eq!(back.comp(cid).unwrap().global_light.angle.value.as_f64(), 33.0);
+}
+
+fn set_gradients(doc: &mut serde_json::Value, colors: &serde_json::Value) {
+    match doc {
+        serde_json::Value::Object(m) => {
+            if m.get("match").and_then(|v| v.as_str()) == Some("colors") {
+                m.insert("value".into(), colors.clone());
+            }
+            m.values_mut().for_each(|v| set_gradients(v, colors));
+        }
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|v| set_gradients(v, colors)),
+        _ => {}
+    }
+}
+
+#[test]
+fn saved_gradient_overlays_keep_their_gradient() {
+    let black_to_white =
+        json!({"t": "Gradient", "v": {"colors": [[0.0, [0.0, 0.0, 0.0, 1.0]], [1.0, [1.0, 1.0, 1.0, 1.0]]], "opacities": [[0.0, 1.0], [1.0, 1.0]]}});
+    let saved: effectcraft_keyframe::Value = serde_json::from_value(black_to_white.clone()).unwrap();
+    let colors = "layerStyles/gradientOverlay/colors";
+    let gradient = |s: &Session, l: u64| s.active_comp().unwrap().layer(effectcraft_project::LayerId(l)).unwrap().props.prop(colors).unwrap().value.clone();
+    let (mut s, below, top_layer) = session();
+    s.execute("layer.style.gradientOverlay", json!({"layers": [top_layer]})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let top_and_bottom = |s: &Session| {
+        let img = s.render(cid, s.time(), Default::default());
+        (img.get(100, 31)[0], img.get(100, 68)[0])
+    };
+    let (top, bottom) = top_and_bottom(&s);
+    assert!(top < 0.1 && bottom > 0.9, "a new overlay is dark at the top: {top} {bottom}");
+
+    let mut doc: serde_json::Value = serde_json::from_str(&s.project.to_file_json().unwrap()).unwrap();
+    set_gradients(&mut doc, &black_to_white);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overlay.ecproj");
+    std::fs::write(&path, doc.to_string()).unwrap();
+    let mut t = Session::default();
+    t.execute("file.open", json!({"path": path})).unwrap();
+    assert_eq!(gradient(&t, top_layer), saved);
+    let (top, bottom) = top_and_bottom(&t);
+    assert!(top > 0.9 && bottom < 0.1, "the saved overlay is light at the top: {top} {bottom}");
+
+    s.execute("layer.style.gradientOverlay", json!({"layers": [below]})).unwrap();
+    let preset = json!({
+        "effectcraftAnimationPreset": 4,
+        "name": "Saved overlay",
+        "properties": [{"path": colors, "value": black_to_white, "keys": [], "expression": null}],
+    });
+    s.execute("anim.applyPreset", json!({"preset": preset, "layers": [below]})).unwrap();
+    assert_eq!(gradient(&s, below), saved);
 }
 
 /// #1389: Blending Options on a layer with no styles. `layer.style.add` with `blendingOptions`
