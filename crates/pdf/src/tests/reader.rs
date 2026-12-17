@@ -74,6 +74,16 @@ fn excessive_inline_nesting_in_required_pages_returns_an_error_instead_of_partia
     assert_eq!(parse(&bytes), Err(Error::NoPages));
 }
 
+#[test]
+fn a_damaged_page_branch_never_renumbers_the_remaining_pages() {
+    // A saved page index must not silently select a different sibling.
+    for kids in ["[6 0 R 3 0 R 3 0 R]", "[3 0 R 6 0 R 3 0 R]"] {
+        let bytes = document_with_kids("", kids, &[(6, 0, "<< /Type /Pages /Parent 2 0 R /Count 1 >>".into())]);
+        assert_eq!(crate::page_count(&bytes), 0);
+        assert_eq!(crate::parse_page(&bytes, 1), Err(Error::NoPages));
+    }
+}
+
 fn object_stream(entries: &[(u32, &str)]) -> String {
     let (mut header, mut body) = (String::new(), String::new());
     for (number, value) in entries {

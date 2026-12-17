@@ -36,9 +36,9 @@ pub fn pages(file: &File) -> Vec<Page> {
     let Some(root) = file.get_dict(cat, "Pages") else { return out };
     /// Collects the pages under `node`, passing on the attributes pages inherit (resources,
     /// MediaBox, CropBox, /Rotate); bounded in depth and page count.
-    fn walk(file: &File, node: &Dict, inherited: (Option<Dict>, Option<Vec<f64>>, Option<Vec<f64>>, i32), out: &mut Vec<Page>, depth: usize) {
+    fn walk(file: &File, node: &Dict, inherited: (Option<Dict>, Option<Vec<f64>>, Option<Vec<f64>>, i32), out: &mut Vec<Page>, depth: usize) -> Option<()> {
         if depth > 32 || out.len() > 10_000 {
-            return;
+            return Some(());
         }
         let res = file.get_dict(node, "Resources").cloned().or(inherited.0);
         let media = file.get(node, "MediaBox").map(|m| file.nums(m)).filter(|v| is_area(v)).or(inherited.1);
@@ -48,13 +48,13 @@ pub fn pages(file: &File) -> Vec<Page> {
             Some(kids) if file.get(node, "Type").and_then(Obj::name) != Some("Page") => {
                 for k in kids {
                     if let Some(d) = file.resolve(k).dict() {
-                        walk(file, d, (res.clone(), media.clone(), crop.clone(), rot), out, depth + 1);
+                        walk(file, d, (res.clone(), media.clone(), crop.clone(), rot), out, depth + 1)?;
                     }
                 }
             }
-            // The reader can omit an unreadable Kids array. A Pages branch
-            // with no children must not turn into a blank page.
-            None if file.get(node, "Type").and_then(Obj::name) == Some("Pages") => {}
+            // The reader can omit an unreadable Kids array. Neither a blank
+            // page nor skipping this branch preserves saved page selections.
+            None if file.get(node, "Type").and_then(Obj::name) == Some("Pages") => return None,
             _ => {
                 let b = crop.or(media).unwrap_or_else(|| vec![0.0, 0.0, 612.0, 792.0]);
                 let bbox = normalized(&b).unwrap_or([0.0, 0.0, 612.0, 792.0]);
@@ -69,8 +69,11 @@ pub fn pages(file: &File) -> Vec<Page> {
                 out.push(Page { dict: node.clone(), resources: res.unwrap_or_default(), bbox, art, rotate: rot.rem_euclid(360) });
             }
         }
+        Some(())
     }
-    walk(file, root, (None, None, None, 0), &mut out, 0);
+    if walk(file, root, (None, None, None, 0), &mut out, 0).is_none() {
+        out.clear();
+    }
     out
 }
 
