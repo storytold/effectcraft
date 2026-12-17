@@ -34,7 +34,8 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     scroll.bar_width = 4.0;
     scroll.bar_inner_margin = 1.0;
     scroll.bar_outer_margin = 1.0;
-    egui::ScrollArea::horizontal().id_salt("tools-bar").horizontal_scroll_bar_label(tr("Tools").to_string()).auto_shrink([false, false]).show(
+    // Reveal focus in one frame. A pending animation can scroll the next focused tool out of view.
+    egui::ScrollArea::horizontal().animated(false).id_salt("tools-bar").horizontal_scroll_bar_label(tr("Tools").to_string()).auto_shrink([false, false]).show(
         &mut child,
         |ui| {
             let p = ui.painter().clone();
@@ -1047,8 +1048,9 @@ mod tests {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
         let bar = Rect::from_min_size(egui::Pos2::ZERO, vec2(748.0, 40.0));
-        for (target, id) in [("hdr-github", "header.github"), ("tool-home", "header.home")] {
-            for frame in 0..24 {
+        // Reverse focus immediately, before an animated reveal would have settled.
+        for (target, id, frames) in [("hdr-github", "header.github", 3), ("tool-home", "header.home", 24)] {
+            for frame in 0..frames {
                 app.auto.begin_frame();
                 let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bar), ..Default::default() }, |ui| {
                     if frame == 1 {
