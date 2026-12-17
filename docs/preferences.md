@@ -197,6 +197,11 @@ Commands (CLI, MCP, control channel):
   folders of N files; `export.segmentMovies`, `export.segmentMovieMb`: movies split into
   numbered files of about N MB (cut at the frame count the output's data rate gives)
 - `export.appendBitsToName`: `Comp 1.png` → `Comp 1_16bpc.png`
+- `export.versionNumber` (off by default): a new Render Queue item whose name the app picks
+  ends in `_r[versionNumber]`, so each render writes the next free version (`Comp 1_r1.mp4`,
+  `Comp 1_r2.mp4`) and never lands on a file that is there. Not for image sequences, and not
+  for a name a command gives. `renderQueue.setOutput {versionNumber: true|false|n}` switches it
+  for one item
 - `audio.previewSampleRate`: the rate previews are mixed at (and the device is opened at, when
   it supports it)
 - `disk.diskCacheEnabled`, `disk.diskCacheMaxGb`, `disk.diskCacheFolder`: the persistent disk
