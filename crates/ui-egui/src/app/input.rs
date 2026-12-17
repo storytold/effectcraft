@@ -61,9 +61,6 @@ impl EffectcraftApp {
                 if matches!(self.synthetic.first(), Some(Event::PointerMoved(_))) =>
             {
                 let mods = craft_keymap::Mods::from_egui(modifiers, craft_keymap::egui::platform(ctx));
-                // Withdrawal is app-wide. A cancelled paste in another viewport
-                // before this press says nothing about the new gesture.
-                let _ = WindowHost::of(ctx).take_injected_withdrawn();
                 self.control_drag = Some(mods);
                 InjectedPointer::down(craft_behavior::PointerButton::Primary, *pos, mods, None)
             }
@@ -71,6 +68,7 @@ impl EffectcraftApp {
             ([Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. }], Some(mods)) => InjectedPointer::up(*pos, mods),
             _ => return false,
         };
+        self.drag_step_applied = false;
         WindowHost::of(ctx).inject_pointer(egui::ViewportId::ROOT, step);
         true
     }
@@ -94,6 +92,18 @@ impl EffectcraftApp {
         ctx.request_repaint();
     }
 
+    /// A button step can first send a positioning move in a separate pass.
+    fn drag_event_delivered(&self, ctx: &egui::Context) -> bool {
+        ctx.input(|input| match self.synthetic_in_flight_events.as_slice() {
+            [egui::Event::PointerMoved(pos)] => input.events.contains(&egui::Event::PointerMoved(*pos)),
+            [egui::Event::PointerButton { pressed, .. }] => input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: down, .. } if down == pressed)),
+            _ => false,
+        })
+    }
+
     /// The host may position the pointer before pressing or clear modifiers after releasing.
     /// Keep this batch in flight (and its gate installed) until those passes finish too.
     pub(super) fn drag_step_pending(&mut self, ctx: &egui::Context) -> bool {
@@ -102,9 +112,22 @@ impl EffectcraftApp {
         }
         let host = craft_ui::runtime::windows::WindowHost::of(ctx);
         let mut ending = matches!(self.synthetic_in_flight_events.as_slice(), [] | [egui::Event::PointerButton { pressed: false, .. }]);
-        // A second withdrawal can cancel the cleanup itself. Requests queued since
-        // the interruption do not belong to the failed gesture.
-        if host.take_injected_withdrawn() && !self.synthetic_in_flight_events.is_empty() {
+        // The withdrawal bit covers every viewport. Observe the root step
+        // itself before settling the host. Remember its position immediately:
+        // a different viewport can delay acknowledgement beyond this pass.
+        if !self.drag_step_applied && host.injected_pass() && self.drag_event_delivered(ctx) {
+            self.drag_step_applied = true;
+            self.remember_synthetic_pointer();
+            // A blur after the up can only interrupt the host's modifier reset.
+            if ending {
+                self.synthetic_in_flight_events.clear();
+            }
+        }
+        // Once the host has settled, a missing step was withdrawn. A blur
+        // can also clear a held root button while another viewport is busy.
+        let blurred = ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(false)));
+        let mut idle = host.injected_idle_at_pass_end();
+        if !self.synthetic_in_flight_events.is_empty() && (blurred || (idle && !self.drag_step_applied)) {
             // Discard only the interrupted source.
             if self.agent_in_flight {
                 self.synthetic.drain(..self.agent_pending);
@@ -118,6 +141,7 @@ impl EffectcraftApp {
                 }
             }
             host.inject_release(egui::ViewportId::ROOT, None, craft_ui::runtime::windows::Released::All);
+            idle = host.injected_idle_at_pass_end();
             // No original step remains while we wait for the cleanup release.
             self.synthetic_in_flight_events.clear();
             ending = true;
@@ -135,13 +159,7 @@ impl EffectcraftApp {
                 self.prepend_cleanup(egui::Event::ModifiersChanged(egui::Modifiers::NONE), false, ctx);
             }
         }
-        // Once the up ran, only host cleanup remains. A blur can withdraw that
-        // modifier reset without interrupting the drag or its queued successors.
-        if ending && !self.synthetic_in_flight_events.is_empty() && ctx.input(|i| i.pointer.primary_released()) {
-            self.synthetic_in_flight_events.clear();
-            self.synthetic_pointer = None;
-        }
-        if !host.injected_idle_at_pass_end() {
+        if !idle {
             ctx.request_repaint();
             self.want_paint = true;
             return true;
@@ -163,17 +181,21 @@ impl EffectcraftApp {
         false
     }
 
+    fn remember_synthetic_pointer(&mut self) {
+        match self.synthetic_in_flight_events.as_slice() {
+            [egui::Event::PointerButton { pos, pressed, .. }] => self.synthetic_pointer = pressed.then_some(*pos),
+            [egui::Event::PointerMoved(pos)] if self.synthetic_pointer.is_some() => self.synthetic_pointer = Some(*pos),
+            _ => {}
+        }
+    }
+
     /// Clear the single-pending-batch guard: a UI pass has applied the injected batch.
     ///
     /// [`EffectcraftApp::draw`] calls this itself; harnesses that feed synthetic input
     /// themselves (the headless kittest tests) call it after each pass they ran.
     pub fn mark_synthetic_applied(&mut self) {
-        if self.agent_in_flight || self.control_drag.is_some() || self.synthetic_pointer.is_some() {
-            match self.synthetic_in_flight_events.as_slice() {
-                [egui::Event::PointerButton { pos, pressed, .. }] => self.synthetic_pointer = pressed.then_some(*pos),
-                [egui::Event::PointerMoved(pos)] if self.synthetic_pointer.is_some() => self.synthetic_pointer = Some(*pos),
-                _ => {}
-            }
+        if self.control_drag.is_none() && (self.agent_in_flight || self.synthetic_pointer.is_some()) {
+            self.remember_synthetic_pointer();
         }
         self.synthetic_in_flight_events.clear();
         self.synthetic_in_flight = false;

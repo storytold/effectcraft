@@ -922,21 +922,87 @@ fn drag_params() -> serde_json::Value {
     json!({"from":{"x":40,"y":40},"to":{"x":240,"y":40},"steps":5})
 }
 
-#[test]
-fn a_cancelled_floating_paste_does_not_interrupt_the_next_drag() {
-    let ctx = headless();
-    let frame = eframe::Frame::_new_kittest();
-    let mut app = app_with_comp();
-    ready(&mut app, &ctx, &frame);
+fn queue_floating_paste(ctx: &egui::Context) -> egui::ViewportId {
     let panel = egui::ViewportId::from_hash_of("panel");
-    craft_ui::runtime::windows::WindowHost::of(&ctx).inject_text(panel, "paste");
+    craft_ui::runtime::windows::WindowHost::of(ctx).inject_text(panel, "paste");
+    panel
+}
+
+fn blur_panel(ctx: &egui::Context, panel: egui::ViewportId) {
     let mut blur = raw(egui::vec2(320.0, 200.0));
     blur.viewport_id = panel;
     blur.viewports.insert(panel, Default::default());
     blur.focused = false;
     blur.events.push(egui::Event::WindowFocused(false));
     ctx.run_ui(blur, |_| {}).textures_delta.clear();
+}
 
+#[test]
+fn a_floating_paste_cancelled_during_a_root_drag_does_not_discard_queued_input() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let drag = send(&mut app, "ui.drag", drag_params());
+    hidden_tick(&mut app, &ctx, &frame);
+    let later = send(&mut app, "ui.move", json!({"x":400,"y":40}));
+    hidden_tick(&mut app, &ctx, &frame);
+    drag_in_progress(&mut app, &ctx, &frame);
+    let size = egui::vec2(800.0, 480.0);
+    let mut input = raw(size);
+    eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+    blur_panel(&ctx, queue_floating_paste(&ctx));
+    ctx.run_ui(input, |ui| app.draw(ui, &frame)).textures_delta.clear();
+    let mut releases = vec![];
+    for _ in 0..24 {
+        pass(&mut app, &ctx, &frame, &mut raw(size));
+        ctx.input(|i| {
+            if i.pointer.primary_released() {
+                releases.push(i.pointer.latest_pos());
+            }
+        });
+        if let Ok(reply) = later.try_recv() {
+            assert_eq!(drag.try_recv().unwrap()["ok"], true);
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(releases, [Some(egui::pos2(240.0, 40.0))]);
+            assert_eq!(ctx.input(|i| i.pointer.latest_pos()), Some(egui::pos2(400.0, 40.0)));
+            return;
+        }
+    }
+    panic!("queued move did not finish");
+}
+
+#[test]
+fn root_blur_repairs_the_move_delivered_while_another_viewport_was_busy() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let drag = send(&mut app, "ui.drag", drag_params());
+    hidden_tick(&mut app, &ctx, &frame);
+    let previous = drag_in_progress(&mut app, &ctx, &frame);
+    let size = egui::vec2(800.0, 480.0);
+    let panel = queue_floating_paste(&ctx);
+    pass(&mut app, &ctx, &frame, &mut raw(size));
+    let delivered = ctx.input(|i| i.pointer.latest_pos().unwrap());
+    assert!(delivered.x > previous.x && app.synthetic_in_flight());
+    blur_panel(&ctx, panel);
+    let mut blur = raw(size);
+    blur.focused = false;
+    blur.events.push(egui::Event::WindowFocused(false));
+    pass(&mut app, &ctx, &frame, &mut blur);
+    assert_eq!(drag.try_recv().unwrap()["ok"], false);
+    pass(&mut app, &ctx, &frame, &mut raw(size));
+    assert!(ctx.input(|i| i.pointer.primary_released() && i.pointer.latest_pos() == Some(delivered)));
+}
+
+#[test]
+fn a_cancelled_floating_paste_does_not_interrupt_the_next_drag() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    blur_panel(&ctx, queue_floating_paste(&ctx));
     let drag = send(&mut app, "ui.drag", drag_params());
     hidden_tick(&mut app, &ctx, &frame);
     for _ in 0..24 {

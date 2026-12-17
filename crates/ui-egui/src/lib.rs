@@ -398,6 +398,8 @@ pub struct EffectcraftApp {
     synthetic_in_flight: bool,
     /// Modifiers held by a control drag from its runtime press through its release.
     control_drag: Option<craft_keymap::Mods>,
+    /// The root pass carried this drag step, even if another viewport is still busy.
+    drag_step_applied: bool,
     /// The events of that batch while egui applies them (never fed to a second pass).
     synthetic_in_flight_events: Vec<egui::Event>,
     /// The viewer scale the last UI pass drew at: playback prefetches without a viewer pass.

@@ -69,6 +69,7 @@ impl EffectcraftApp {
             want_paint: false,
             synthetic_in_flight: false,
             control_drag: None,
+            drag_step_applied: false,
             synthetic_in_flight_events: vec![],
             last_viewer_scale: None,
             viewer_base_scale: None,
