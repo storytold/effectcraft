@@ -22,6 +22,7 @@
 //!     [--allow-missing]  render an item whose footage is missing or unreadable anyway (it fails otherwise, exit 1)
 //!     [--progress]  report progress on stderr when it is not a terminal, up to four lines a second:
 //!     `progress <frames done> <frames total> <seconds elapsed> <seconds left, or - when unknown>`
+//!     [--allow-missing-effects]  render although the project uses effects that are not installed (default: exit 1)
 //! effectcraft-cli render --template T.ectemplate [--values V.json] --out FILE
 //! effectcraft-cli render-frame --template T.ectemplate [--values V.json] [--time S] [--out F.png]
 //! effectcraft-cli render F.ecproj --queue                    render the project's Render Queue
@@ -132,6 +133,9 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            anyway (it fails with exit 1 otherwise)
                                            --progress: progress lines on stderr when it is not a terminal
                                            (progress <frames done> <total> <seconds elapsed> <seconds left|->)
+                                           --allow-missing-effects: render although the project uses effects
+                                           that are not installed (default: exit 1 naming them; EFFECTCRAFT_HELPERS=1
+                                           starts the external effect helpers first)
   render/render-frame --template T.ectemplate [--values V.json]   render one template instance
   bench [--comp C] [--time S] [--scale K] [--n N] [--play N] [--gpu [--adv3d]]   per-layer/effect render timings;
                                            --play N renders N consecutive frames with/without the layer cache;
@@ -245,6 +249,7 @@ const FLAGS: &[&str] = &[
     "--headless",
     "--keep-going",
     "--progress",
+    "--allow-missing-effects",
 ];
 
 struct Args {
@@ -543,6 +548,11 @@ fn wired_session(autosave: bool, gpu: bool) -> Result<effectcraft_engine::Sessio
         s.accel = Some(std::sync::Arc::new(g));
     } else {
         s.accel_note = Some("headless: renders on the CPU unless started with --gpu".into());
+    }
+    // `EFFECTCRAFT_HELPERS=1` starts the effect helpers as it does for the desktop app, so a
+    // project that uses their effects renders them without a scan command first.
+    for e in effectcraft_host::start_helpers_if_opted_in(&mut s) {
+        note!("effect helpers: {e}");
     }
     Ok(s)
 }
@@ -1106,6 +1116,7 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
             r["outputModuleSummary"].as_str().unwrap_or("")
         );
     }
+    refuse_missing_effects(&s, args)?;
     let attempted: std::collections::HashSet<u64> = s.project.render_queue.iter().filter(|i| i.is_queued()).map(|i| i.id).collect();
     s.execute("renderQueue.render", json!({"wait": false, "allowMissing": args.flag("--allow-missing")})).map_err(err)?;
     let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
@@ -1168,6 +1179,30 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     Ok(())
 }
 
+/// A render skips an effect nothing provides without an error: refuse that unless it is asked for.
+fn refuse_missing_effects(s: &effectcraft_engine::Session, args: &Args) -> Result<(), Failure> {
+    let missing = s.queued_missing_effects();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let list = missing.join(", ");
+    if !args.flag("--allow-missing-effects") {
+        // With the variable set, the helpers were already started: the reason an effect is still
+        // missing is in the "effect helpers:" lines above (a helper that failed to start, or a
+        // blocked effect).
+        let hint = if std::env::var_os("EFFECTCRAFT_HELPERS").is_some_and(|v| v == "1") {
+            "EFFECTCRAFT_HELPERS=1 is set, so the helpers were started: if they come from an external effect helper, it did not start or its effect is blocked (see the \"effect helpers:\" lines on stderr)"
+        } else {
+            "If they come from an external effect helper, set EFFECTCRAFT_HELPERS=1 to start the helpers"
+        };
+        return Err(Failure::Error(format!(
+            "render: the queued render would run effects that are not installed, so it would leave them out: {list}. {hint}. Effects that an After Effects import could not convert are listed here too. Pass --allow-missing-effects to render without them"
+        )));
+    }
+    note!("warning: rendering without effects that are not installed: {list}");
+    Ok(())
+}
+
 /// `commands` / `exec --list`: every engine command (id, label, shortcut, params doc; with
 /// `--schemas` also each command's params JSON Schema).
 fn list_commands_cmd(args: &Args, json_out: bool) -> Result<(), Failure> {
@@ -1221,20 +1256,42 @@ fn bench_cmd(args: &Args) -> Result<(), Failure> {
 }
 
 /// The model a bench option asks for: the file named on the command line, where failing to read or
-/// build it is an error saying why (not "not installed"); else the installed file, where a file that
-/// cannot be used just leaves the model out.
+/// build it is an error saying why (not "not installed"); else the installed file, where a missing
+/// file is skipped silently and any other lookup, read or load error is noted on stderr, and the run
+/// goes on without the model. The flag is true when an installed file could not be checked or used, so
+/// the caller does not also report the model as "not installed".
 fn bench_weights<T>(
     flag: &str,
     named: Option<&str>,
-    installed: Option<std::path::PathBuf>,
+    installed: Result<Option<std::path::PathBuf>, (std::path::PathBuf, std::io::Error)>,
     build: impl Fn(&[u8]) -> Result<T, String>,
-) -> Result<Option<T>, Failure> {
+) -> Result<(Option<T>, bool), Failure> {
     match named {
         Some(path) => {
             let bytes = std::fs::read(path).map_err(|e| Failure::Error(format!("{flag} {path}: {e}")))?;
-            build(&bytes).map(Some).map_err(|e| Failure::Error(format!("{flag} {path}: {e}")))
+            build(&bytes).map(|m| (Some(m), false)).map_err(|e| Failure::Error(format!("{flag} {path}: {e}")))
         }
-        None => Ok(installed.and_then(|p| std::fs::read(p).ok()).and_then(|bytes| build(&bytes).ok())),
+        None => Ok(match installed {
+            Ok(None) => (None, false),
+            Err((p, e)) => {
+                note!("{flag}: installed model {}: {e}", p.display());
+                (None, true)
+            }
+            Ok(Some(p)) => match std::fs::read(&p) {
+                Ok(bytes) => match build(&bytes) {
+                    Ok(m) => (Some(m), false),
+                    Err(e) => {
+                        note!("{flag}: installed model {}: {e}", p.display());
+                        (None, true)
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, false),
+                Err(e) => {
+                    note!("{flag}: installed model {}: {e}", p.display());
+                    (None, true)
+                }
+            },
+        }),
     }
 }
 
@@ -1246,21 +1303,23 @@ fn bench_roto(args: &Args) -> Result<(), Failure> {
     let session = effectcraft_host::session();
     // `--mobilesam FILE` uses the weights at FILE (a file that cannot be used is an error);
     // otherwise the installed ones.
-    let mobilesam: Option<std::sync::Arc<dyn MaskModel>> = bench_weights("--mobilesam", args.opt("--mobilesam"), session.model_path(&MOBILE_SAM), |bytes| {
-        match effectcraft_segment::load(MOBILE_SAM.id, bytes)? {
-            Loaded::Mask(m) => Ok(m),
-            _ => Err("not a mask model".to_string()),
-        }
-    })?;
-    if mobilesam.is_none() {
+    let (mobilesam, mobilesam_unusable): (Option<std::sync::Arc<dyn MaskModel>>, bool) =
+        bench_weights("--mobilesam", args.opt("--mobilesam"), session.find_model(&MOBILE_SAM), |bytes| {
+            match effectcraft_segment::load(MOBILE_SAM.id, bytes)? {
+                Loaded::Mask(m) => Ok(m),
+                _ => Err("not a mask model".to_string()),
+            }
+        })?;
+    if mobilesam.is_none() && !mobilesam_unusable {
         note!("bench --roto: MobileSAM is not installed; comparing the classical engine only");
     }
     // `--sam2 FILE` uses the weights at FILE (a file that cannot be used is an error); otherwise
     // the installed ones.
-    let installed_sam2 = effectcraft_sam2::mask::SIZES.iter().find_map(|m| session.model_path(m));
-    let sam2: Option<std::sync::Arc<dyn MaskModel>> =
+    // The first size that is installed, or that cannot be checked.
+    let installed_sam2 = effectcraft_sam2::mask::SIZES.iter().find_map(|m| session.find_model(m).transpose()).transpose();
+    let (sam2, sam2_unusable): (Option<std::sync::Arc<dyn MaskModel>>, bool) =
         bench_weights("--sam2", args.opt("--sam2"), installed_sam2, |bytes| effectcraft_sam2::mask::load(bytes).map(|m| m as std::sync::Arc<dyn MaskModel>))?;
-    if sam2.is_none() {
+    if sam2.is_none() && !sam2_unusable {
         note!("bench --roto: no SAM 2.1 size is installed; no SAM 2 column");
     }
     // `--fixes`: count correction rounds before every frame reaches IoU 0.9 (up to 6 rounds, each up to two strokes).

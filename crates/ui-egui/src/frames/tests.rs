@@ -582,6 +582,55 @@ fn a_newer_viewer_frame_drops_the_ones_still_waiting() {
     assert_eq!(f.inflight(), 3, "dropped frames aren't in flight: the viewer can ask again");
 }
 
+#[test]
+fn native_preview_window_respects_both_eviction_limits() {
+    let frames = Frames::default();
+    frames.set_budget(3 << 30);
+    let plan_bytes = 150 * 1920 * 1080 * 4;
+    assert!(frames.preview_budget(false) > plan_bytes);
+    let native = frames.preview_budget(true);
+    assert!(native < plan_bytes);
+    frames.cache.lock().unwrap().gpu_out_of_memory();
+    assert!(frames.preview_budget(true) < native);
+    frames.set_budget(32 << 20);
+    assert_eq!(frames.preview_budget(true), frames.preview_budget(false));
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn playback_keeps_full_5k_in_ram_when_the_gpu_has_one_slot() {
+    let mut session = effectcraft_engine::Session::default();
+    session.execute("comp.new", serde_json::json!({"width": 5120, "height": 2880, "duration": 1})).unwrap();
+    let mut app = crate::EffectcraftApp::new(session);
+    app.frames.set_budget(1 << 30);
+    app.frames.cache.lock().unwrap().gpu_budget = MIN_GPU_BUDGET;
+    app.playback.playing = true;
+    let comp = app.session.active_comp().unwrap();
+    let native = app.native_window_fits(comp, 1.0);
+    assert!(!native);
+    assert!(app.frames.prefetch_window(native, 5120.0 * 2880.0 * 4.0, true) >= 2);
+    assert!(app.native_window_fits(comp, 0.5));
+    app.playback.playing = false;
+    assert!(app.native_window_fits(comp, 1.0));
+}
+
+#[test]
+fn playback_can_request_the_next_4k_frame_at_the_gpu_budget_floor() {
+    let frames = Frames::default();
+    frames.set_budget(3 << 30);
+    frames.cache.lock().unwrap().gpu_budget = MIN_GPU_BUDGET;
+    let bytes = 3840 * 2160 * 4;
+    let budget = frames.preview_budget(true);
+    assert!(2 * bytes <= budget && (budget as f64 * 0.9) < (2 * bytes) as f64);
+    let native = frames.prefetch_window(true, bytes as f64, true);
+    let cached = [0];
+    let next = (0..native).find(|frame| !cached.contains(frame));
+    assert_eq!(next, Some(1));
+    assert!(native as usize * bytes <= budget);
+    assert!(frames.prefetch_window(true, bytes as f64, false) < native);
+    assert!(frames.prefetch_window(false, bytes as f64, true) > native);
+}
+
 /// One OOM burst halves once; separate episodes back off to a floor and healthy GPU work recovers.
 #[test]
 fn running_out_of_video_memory_halves_the_gpu_frame_budget() {
@@ -3966,6 +4015,22 @@ fn an_effect_found_by_a_short_route_is_not_hidden_by_a_deep_one() {
     nest(&mut s, root, chain);
     nest(&mut s, root, fx);
     assert!(comp_has_effects(&s.project, root));
+}
+
+#[test]
+fn timeline_snapshot_tracks_series_and_eviction() {
+    let frames = Frames::default();
+    let a = key(1, 0, 0);
+    insert(&frames, a);
+    let first = frames.cached_snapshot(&a);
+    assert!(std::sync::Arc::ptr_eq(&first, &frames.cached_snapshot(&key(1, 3, 0))));
+    insert(&frames, key(1, 2, 0));
+    assert_eq!(&*first, &[0]);
+    assert_eq!(&*frames.cached_snapshot(&a), &[0, 2]);
+    assert!(frames.cached_snapshot(&FrameKey { scale: a.scale + 1, ..a }).is_empty());
+    assert_eq!(frames.cached_snapshot(&a).len(), 2);
+    frames.set_budget(16);
+    assert!(frames.cached_snapshot(&a).len() < 2);
 }
 
 /// A side pane's frame, as the worker stores the frame of a `request_pane` job.

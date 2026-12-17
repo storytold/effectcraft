@@ -130,6 +130,12 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
         _ => None,
     };
+    // Keep coordinates live during motion. Resume single-pixel probes
+    // when the native frame settles, without a synchronous frame download.
+    let defer_sample = cfg!(not(target_arch = "wasm32"))
+        && app.pointer_comp.is_some()
+        && app.viewer_on_gpu()
+        && (app.playback.playing || app.ui.viewer.interacting || app.ui.viewer.property_interacting);
     #[cfg(target_arch = "wasm32")]
     if app.pointer_comp.is_some() && floats.is_none() {
         // The browser uses its existing asynchronous frame readback.
@@ -137,6 +143,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     let (rgba, xy) = match (app.pointer_comp, &app.viewer_image) {
         _ if floats.is_some() => (None, floats.map(|(_, xy)| xy)),
+        (Some([cx, cy]), _) if defer_sample => (None, Some((cx, cy))),
         (Some([cx, cy]), Some(img)) => (super::fx_widgets::frame_pixel(img, region(), [cx as f64, cy as f64]), Some((cx, cy))),
         #[cfg(not(target_arch = "wasm32"))]
         (Some([cx, cy]), None) if app.viewer_on_gpu() => (hover::pixel(app, ui.ctx(), region(), [cx as f64, cy as f64]), Some((cx, cy))),
@@ -157,6 +164,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     };
     let (texts, swatch): ([String; 4], Option<[u8; 4]>) = match floats {
         Some((p, _)) => (p.unwrap_or([0.0; 4]).map(|v| format!("{v:.4}")), p.map(|p| p.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8))),
+        None if defer_sample => (std::array::from_fn(|_| "—".to_owned()), None),
         // An in-flight probe has no channel values yet. A transparent
         // black pixel is a valid result and must remain distinguishable.
         #[cfg(not(target_arch = "wasm32"))]

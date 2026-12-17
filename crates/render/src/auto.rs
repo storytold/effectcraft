@@ -169,10 +169,7 @@ impl AutoPick {
         if s.cpu_frames < Self::WARMUP && !clear_win {
             return false;
         }
-        let gpu_faster = match (s.gpu_ms, s.cpu_ms) {
-            (Some(g), Some(c)) => c >= g * Self::MARGIN,
-            (g, _) => g.is_some(),
-        };
+        let gpu_faster = Self::gpu_faster(s);
         // Periodically re-measure the slower side (one frame at a time).
         // Preserve the first follow-up when calibration skipped a CPU sample.
         // Re-evaluate the advantage on every frame so a slowdown or a declined
@@ -189,6 +186,19 @@ impl AutoPick {
         }
         e.stats.since_probe = s.since_probe.saturating_add(1);
         gpu_faster
+    }
+
+    fn gpu_faster(s: AutoStats) -> bool {
+        match (s.gpu_ms, s.cpu_ms) {
+            (Some(g), Some(c)) => c >= g * Self::MARGIN,
+            (g, _) => g.is_some(),
+        }
+    }
+
+    /// Stable preview policy during warm-up and occasional re-probes. Inspecting
+    /// the decision must not reserve a frame or advance the probe counter.
+    pub fn prefers_cpu(&self, key: AutoKey) -> bool {
+        self.stats(key).is_some_and(|s| s.cpu_frames >= Self::WARMUP && (s.declined || s.gpu_frames >= Self::WARMUP) && !Self::gpu_faster(s))
     }
 
     /// A frame for `key` took `ms` on the GPU (`gpu`) or the CPU.

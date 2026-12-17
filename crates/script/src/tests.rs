@@ -259,6 +259,70 @@ fn undo_steps_without_a_group() {
 }
 
 #[test]
+fn a_helper_scan_inside_a_script_undo_group_keeps_both_edits_together() {
+    use effectcraft_engine::effects::plugin::{EffectPlugin, PluginFrame, PluginManifest, PluginParams, register_plugin};
+    use effectcraft_engine::project::{GroupKind, LayerId};
+
+    const ID: &str = "org.test.script.helper-undo-4210";
+    struct Helper(PluginManifest);
+    impl EffectPlugin for Helper {
+        fn manifest(&self) -> &PluginManifest {
+            &self.0
+        }
+
+        fn render(&self, _: &mut PluginFrame, _: &PluginParams, _: f64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let mut s = session();
+    let comp = s.execute("comp.new", json!({"name": "Helper Test", "width": 64, "height": 36, "duration": 1})).unwrap();
+    let cid = ItemId(comp["comp"].as_u64().unwrap());
+    let layer = s.execute("layer.newSolid", json!({"width": 64, "height": 36})).unwrap();
+    let lid = LayerId(layer["layer"].as_u64().unwrap());
+    let applied = s.execute("effect.apply", json!({"layers": [lid.0], "effect": "Gaussian Blur"})).unwrap();
+    let uid = applied["effects"][0].as_u64().unwrap();
+    let effect = Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(lid).unwrap().props.find_group_mut(uid).unwrap();
+    effect.kind = GroupKind::Effect { effect: ID.to_string() };
+    s.prefs.scripting.allow_scripts_write_files = true;
+    s.helpers = Some(effectcraft_engine::HelperHooks {
+        scan: |_| {
+            let manifest = serde_json::from_value(json!({
+                "api": 2, "id": ID, "name": "Test Helper", "category": "Test Plug-ins", "version": "2",
+                "author": "", "description": "",
+                "params": [{"id": "origin", "name": "Origin", "type": "point", "default": [0.5, 0.5]}]
+            }))
+            .unwrap();
+            register_plugin(Arc::new(Helper(manifest))).unwrap();
+            json!({"loaded": [ID], "errors": []})
+        },
+        load: |_| Ok(json!({})),
+        list: || json!({"helpers": [], "blocked": []}),
+    });
+    s.mark_saved();
+    let prior = s.history.undo.len();
+    ok(
+        &mut s,
+        r#"
+        app.beginUndoGroup("Scan and edit");
+        __exec("effect.helpers.scan", "{}");
+        var c = app.project.activeItem;
+        c.layers.addNull();
+        c.layers.addNull();
+        app.endUndoGroup();
+        "#,
+    );
+    assert_eq!(s.project.comp(cid).unwrap().layers.len(), 3);
+    assert_eq!(s.history.undo.len(), prior + 1);
+    assert_eq!(s.history.undo.last().unwrap().0, "Scan and edit");
+    s.execute("edit.undo", json!({})).unwrap();
+    let comp = s.project.comp(cid).unwrap();
+    assert_eq!(comp.layers.len(), 1);
+    assert!(comp.layer(lid).unwrap().props.find_group(uid).unwrap().get("origin").is_some());
+    assert!(!s.is_dirty());
+}
+
+#[test]
 fn errors_report_line_and_column() {
     let mut s = session();
     let o = run_code(&mut s, "var a = 1;\nvar b = 2;\nfoo.bar();\n", "broken.jsx");
@@ -1814,6 +1878,31 @@ fn a_per_key_method_in_another_comp_changes_only_its_key_and_keeps_both_selectio
     assert_eq!(&v[5..7], &[json!(false), json!(true)], "A's key selection kept: {v:?}");
     assert_eq!(&v[7..12], &[json!(2), json!(1), json!(90), json!(true), json!("A")], "key 1 removed, A still active: {v:?}");
     assert_eq!(&v[12..], &[json!(false), json!(true)], "C's key selection kept, the target key not added: {v:?}");
+}
+
+/// A stored key is edited by its place, not through a time that must convert to comp time: on a
+/// layer stretched to 9900 % the key at 100 000 s has no comp time in range, and it is still
+/// eased, re-interpolated and removed by the per-key methods.
+#[test]
+fn per_key_methods_edit_a_stored_key_whose_comp_time_is_out_of_range() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("R", 100, 100, 1, 5, 25);
+        var l = c.layers.addNull();
+        var p = l.transform.opacity;
+        p.setValuesAtTimes([0, 1, 100000], [0, 50, 100]);
+        l.stretch = 9900;
+        var hold = KeyframeInterpolationType.HOLD;
+        p.setInterpolationTypeAtKey(3, hold, hold);
+        var out = [p.numKeys, p.keyInInterpolationType(3) == hold, p.keyOutInterpolationType(3) == hold, p.keyOutInterpolationType(1) == hold];
+        p.removeKey(3);
+        out.push(p.numKeys);
+        out;
+        "#,
+    );
+    assert_eq!(o.result, json!([3, true, true, false, 2]));
 }
 
 /// #808: sourcePointToComp and compPointToSource follow the layer's transform.

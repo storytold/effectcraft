@@ -15,30 +15,80 @@ impl EffectcraftApp {
             expr: self.session.expr.clone(),
             layer_cache: self.session.layer_cache.clone(),
             gpu: self.gpu.clone(),
-            gpu_display: self.gpu_display_blocker().is_none(),
+            gpu_display: self.gpu_display(),
             disk: self.session.disk_cache.clone(),
         }
     }
 
-    /// On desktop the shared texture route is opt-in. The worker keeps
-    /// a packed copy for the disk writer. HDR needs its half-float frame.
+    pub(crate) fn cpu_preview(&self, comp: effectcraft_engine::project::ItemId, scale: f64) -> bool {
+        use effectcraft_engine::render::{Accelerator, AutoKey};
+        let Some(gpu) = &self.gpu else { return true };
+        if !self.session.project.settings.gpu_acceleration {
+            return true;
+        }
+        if self.gpu_display_at(comp, scale) {
+            return false;
+        }
+        // ROI bypasses Auto timing. Native 2D crops can still stay on the GPU,
+        // while a pasteboard outside the composition and 3D views cannot.
+        if let Some([x, y, w, h]) = self.viewer_region(comp) {
+            return cfg!(target_arch = "wasm32")
+                || self
+                    .session
+                    .project
+                    .comp(comp)
+                    .is_none_or(|c| x < 0.0 || y < 0.0 || x + w > f64::from(c.width) || y + h > f64::from(c.height) || c.has_3d());
+        }
+        gpu.auto_pick().is_some_and(|pick| pick.prefers_cpu(AutoKey::new(comp, scale, false)))
+    }
+
+    pub(super) fn gpu_display_at(&self, comp: effectcraft_engine::project::ItemId, scale: f64) -> bool {
+        self.gpu_display() && self.session.project.comp(comp).is_some_and(|c| self.native_window_fits(c, scale))
+    }
+
+    pub(crate) fn native_window_fits(&self, comp: &effectcraft_engine::project::Comp, scale: f64) -> bool {
+        // A silent clock needs a cached successor. Keep the requested resolution
+        // and use RAM-backed frames if two native textures cannot coexist.
+        cfg!(target_arch = "wasm32") || !self.playback.playing || self.frames.preview_budget(true) as f64 >= 2.0 * self.frame_bytes(comp, scale)
+    }
+
+    pub(crate) fn gpu_display(&self) -> bool {
+        self.gpu_display_blocker().is_none()
+    }
+
+    /// The viewer switch selects plain 8 bpc frames. The desktop opt-in also
+    /// allows native frames through the shared display pass. Both paths use
+    /// the same worker and keep float readouts and crops on the regular path.
     pub(crate) fn gpu_display_blocker(&self) -> Option<&'static str> {
         if self.session.state.region_of_interest.is_some() || self.ui.viewer.extended.is_some() {
             return Some("region");
         }
+        let v = &self.session.state.viewer;
+        let display_pass = v.channel != effectcraft_engine::viewer::Channel::Rgb || v.exposure != 0.0;
         if cfg!(target_arch = "wasm32") {
-            let v = &self.session.state.viewer;
-            return (v.channel != effectcraft_engine::viewer::Channel::Rgb || v.exposure != 0.0).then_some("webDisplayPass");
+            return display_pass.then_some("webDisplayPass");
         }
         static PREVIEW: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("EFFECTCRAFT_GPU_PREVIEW").as_deref() == Ok("1"));
-        if !*PREVIEW {
+        if !*PREVIEW && !self.ui.viewer.direct_gpu {
             return Some("disabled");
         }
-        if self.wgpu.is_none() {
+        if !self.session.project.settings.gpu_acceleration {
+            return Some("softwareOnly");
+        }
+        if self.gpu.is_none() || self.wgpu.is_none() {
             return Some("noSharedDevice");
         }
-        if crate::frames::f16_frames(&self.session.project.settings) {
+        let settings = &self.session.project.settings;
+        if crate::frames::f16_frames(settings) {
             return Some("floatFrame");
+        }
+        if !*PREVIEW {
+            if settings.bit_depth.levels() != Some(255.0) {
+                return Some("bitDepth");
+            }
+            if display_pass || effectcraft_engine::viewer::DisplayColor::of(&self.session).is_some() {
+                return Some("displayPass");
+            }
         }
         None
     }
@@ -80,6 +130,7 @@ impl EffectcraftApp {
         self.session.accel_note = Some(format!("GPU preview retired: {}", failure.reason));
         self.session.layer_cache.clear();
         self.gpu = None;
+        crate::prefs_live::release_native_video(self);
         if let Some(rs) = &self.wgpu {
             let mut renderer = rs.renderer.write();
             if let Some((id, _, _)) = &self.viewer_native {
