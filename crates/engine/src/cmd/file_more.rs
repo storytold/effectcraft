@@ -1141,7 +1141,7 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         (crate::sequence::Source::File(path), Some(ItemKind::Footage(old)))
             if old.codec == "MPEG-2" || (old.kind == FootageKind::Video && old.codec.is_empty()) =>
         {
-            importer.probe_with_origin(path, old.ts_picture_origin)
+            importer.probe_with_origin(path, old.mpeg_picture_clock)
         }
         _ => crate::sequence::probe(importer.as_ref(), &src, s.sequence_rate()),
     }

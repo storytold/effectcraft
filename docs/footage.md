@@ -16,16 +16,21 @@ Agents: `file.import {"paths": ["/shots/plate.mov", "/shots/logo.psd"]}`. `media
 {"path": "/shots", "collapseSequences": true}` lists a folder with each numbered run as one entry
 (`sequence`: its file count, first and last frame, missing frames and files).
 
-## MPEG-2 transport streams in older projects
+## MPEG-2 timing in older projects
 
-For a transport stream with regular MPEG-2 picture timing, a new import starts at the first
-picture. Existing edits keep their original timing, including any audio before that picture.
-Reloading or relinking the clip preserves that choice.
+On import, EffectCraft checks for a single progressive MPEG-2 video track with regular
+picture timing. The file can also have one playable audio track. For these files, EffectCraft
+can reconstruct missing timestamps in program streams and start transport streams at the
+first picture. Transport streams with two playable audio tracks keep the earliest stream
+timestamp. Their first picture may come later.
+
+Older projects keep the pictures and sound their edits and saved analyses used, even after
+reloading or relinking. To use the new timing, import the file as a new footage item.
 
 **Keep a copy before saving in an older version of EffectCraft.** Versions that predate this
-timing setting discard it when they save. If the audio starts before the first picture, your
-cuts can then land on different pictures and audio samples even when the duration looks the
-same. To recover the original edit, reopen the untouched copy in the version that imported it.
+timing setting discard it when they save. If timestamps are missing or audio starts before
+the first picture, your cuts can then land on different pictures and audio samples even when
+the duration looks the same. To recover the original edit, reopen the untouched copy in the version that imported it.
 
 ## Image sequences
 

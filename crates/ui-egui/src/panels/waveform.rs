@@ -37,7 +37,7 @@ struct PeakKey {
 
 impl PeakKey {
     fn new(item: ItemId, f: &Footage) -> Self {
-        Self { item, picture_origin: f.ts_picture_origin, duration: f.duration }
+        Self { item, picture_origin: f.mpeg_picture_clock, duration: f.duration }
     }
 
     fn file(self, folder: &Path, path: &str) -> Option<PathBuf> {

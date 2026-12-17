@@ -14,13 +14,13 @@ pub fn peaks_path(folder: &Path, path: &str, bins: u32) -> Option<PathBuf> {
 }
 
 /// Peak summaries follow the same audio clock as the conformed sound.
-pub fn peaks_path_with_origin(folder: &Path, path: &str, bins: u32, ts_picture_origin: bool) -> Option<PathBuf> {
+pub fn peaks_path_with_origin(folder: &Path, path: &str, bins: u32, mpeg_picture_clock: bool) -> Option<PathBuf> {
     use std::hash::{Hash, Hasher};
     let meta = std::fs::metadata(path).ok()?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (path, meta.len(), meta.modified().ok()).hash(&mut h);
-    if ts_picture_origin {
-        "ts-picture-origin".hash(&mut h);
+    if mpeg_picture_clock {
+        "mpeg-picture-clock".hash(&mut h);
     }
     Some(folder.join("Peaks").join(format!("{:016x}_{bins}.ecpk", h.finish())))
 }

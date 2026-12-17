@@ -178,8 +178,8 @@ impl effectcraft_engine::Importer for WebImporter {
     fn probe_noting(&self, path: &str) -> Result<(Footage, Option<String>), String> {
         self.probe_bytes(path, true)
     }
-    fn probe_with_origin(&self, path: &str, ts_picture_origin: bool) -> Result<Footage, String> {
-        self.probe_bytes(path, ts_picture_origin).map(|(footage, _)| footage)
+    fn probe_with_origin(&self, path: &str, mpeg_picture_clock: bool) -> Result<Footage, String> {
+        self.probe_bytes(path, mpeg_picture_clock).map(|(footage, _)| footage)
     }
 
     fn register(&self, path: &str, data: &[u8]) {
@@ -195,12 +195,12 @@ impl effectcraft_engine::Importer for WebImporter {
 }
 
 impl WebImporter {
-    fn probe_bytes(&self, path: &str, ts_picture_origin: bool) -> Result<(Footage, Option<String>), String> {
+    fn probe_bytes(&self, path: &str, mpeg_picture_clock: bool) -> Result<(Footage, Option<String>), String> {
         let bytes = get(path).ok_or_else(|| format!("{path}: not loaded (import it with File ▸ Import or drop it on the page)"))?;
         self.pool.add_bytes(path, bytes.clone());
         // What the file left out (streams nothing can play, textures over the limits) comes back
         // as the import's warning, the same as through a file-based importer.
-        effectcraft_media::probe_bytes_noting_with_origin(path, bytes, ts_picture_origin).map_err(|e| e.to_string())
+        effectcraft_media::probe_bytes_noting_with_origin(path, bytes, mpeg_picture_clock).map_err(|e| e.to_string())
     }
 }
 

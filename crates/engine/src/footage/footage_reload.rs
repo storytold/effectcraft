@@ -266,7 +266,7 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool) -> crate::Result<(usi
             // other item is its one file, not the run a numbered still sits in (#2074). A path
             // that is not followed is not read.
             let probed = s.stored_paths.check(f).map_err(|(p, why)| crate::doc_path::refusal(&p, why)).and_then(|_| {
-                if f.kind == FootageKind::Sequence { s.probe_footage(&f.path) } else { importer.probe_with_origin(&f.path, f.ts_picture_origin) }
+                if f.kind == FootageKind::Sequence { s.probe_footage(&f.path) } else { importer.probe_with_origin(&f.path, f.mpeg_picture_clock) }
             });
             let nf = match probed {
                 Ok(p) => refreshed(s, f, p),

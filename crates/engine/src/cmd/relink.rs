@@ -119,7 +119,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut reason = "source type requires manual replacement".to_string();
                 let mut confidence = "low";
                 if supported {
-                    let probed = probes.entry((path.clone(), old.ts_picture_origin)).or_insert_with(|| importer.probe_with_origin(path, old.ts_picture_origin));
+                    let probed = probes.entry((path.clone(), old.mpeg_picture_clock)).or_insert_with(|| importer.probe_with_origin(path, old.mpeg_picture_clock));
                     match probed {
                         Ok(f) if compatible(old, f) => {
                             if old.kind != FootageKind::Sequence || (!old.sequence.is_empty() && sequence_at(old, path).is_some()) {
@@ -207,7 +207,7 @@ mod tests {
         fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
             self.probe_with_origin(path, true)
         }
-        fn probe_with_origin(&self, path: &str, ts_picture_origin: bool) -> std::result::Result<Footage, String> {
+        fn probe_with_origin(&self, path: &str, mpeg_picture_clock: bool) -> std::result::Result<Footage, String> {
             if std::fs::read(path).map_err(|e| e.to_string())? != b"valid" {
                 return Err("invalid media".into());
             }
@@ -221,8 +221,8 @@ mod tests {
                     has_video: true,
                     codec: "MPEG-2".into(),
                     frame_rate,
-                    duration: frame_rate.tick_of(if ts_picture_origin { 25 } else { 24 }),
-                    ts_picture_origin,
+                    duration: frame_rate.tick_of(if mpeg_picture_clock { 25 } else { 24 }),
+                    mpeg_picture_clock,
                     ..Default::default()
                 });
             }
@@ -276,10 +276,10 @@ mod tests {
 
     fn legacy_ts(dir: &Fixture) -> (Session, ItemId, Footage) {
         let (mut s, id, fresh) = setup(dir, "clip.ts");
-        assert!(fresh.ts_picture_origin);
+        assert!(fresh.mpeg_picture_clock);
         assert_eq!(fresh.duration, fresh.frame_rate.tick_of(25));
         let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
-        f.ts_picture_origin = false;
+        f.mpeg_picture_clock = false;
         f.duration = f.frame_rate.tick_of(24);
         let old = f.clone();
         (s, id, old)
@@ -293,7 +293,7 @@ mod tests {
         s.execute("file.replaceFootage", json!({"items": [id.0], "path": path})).unwrap();
         let replaced = get(&s, id);
         assert_eq!(replaced.path, path);
-        assert!(!replaced.ts_picture_origin);
+        assert!(!replaced.mpeg_picture_clock);
         assert_eq!(replaced.duration, old.duration);
         // A stale duration must be measured again, even for legacy edits.
         let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
@@ -301,7 +301,7 @@ mod tests {
         s.execute("file.reloadFootage", json!({"items": [id.0]})).unwrap();
         let reloaded = get(&s, id);
         assert!(!reloaded.missing);
-        assert!(!reloaded.ts_picture_origin);
+        assert!(!reloaded.mpeg_picture_clock);
         assert_eq!(reloaded.duration, old.duration);
     }
 
@@ -317,7 +317,7 @@ mod tests {
         assert_eq!(get(&s, id), Footage { path: path.clone(), ..old });
         let current = get(&s, ItemId(fresh));
         assert_eq!(current.path, path);
-        assert!(current.ts_picture_origin);
+        assert!(current.mpeg_picture_clock);
         assert_eq!(current.duration, current.frame_rate.tick_of(25));
     }
 

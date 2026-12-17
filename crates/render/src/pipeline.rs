@@ -111,8 +111,8 @@ fn blended_frame_key(f: &Footage, seed: impl std::hash::Hash) -> u64 {
     // Every file of a sequence: the key must tell two projects apart whose items share an id
     // and a first frame (on disk, no project-wide salt does, #3184).
     f.sequence.hash(&mut h);
-    if f.ts_picture_origin {
-        "ts-picture-origin".hash(&mut h);
+    if f.mpeg_picture_clock {
+        "mpeg-picture-clock".hash(&mut h);
     }
     (f.alpha as u8).hash(&mut h);
     if f.alpha == effectcraft_project::AlphaMode::Premultiplied {
@@ -126,10 +126,10 @@ fn blended_frame_key(f: &Footage, seed: impl std::hash::Hash) -> u64 {
 }
 
 #[test]
-fn blended_frames_distinguish_ts_picture_origins() {
+fn blended_frames_distinguish_mpeg_picture_clocks() {
     let mut f = Footage { path: "clip.ts".into(), kind: FootageKind::Video, ..Default::default() };
     let legacy = blended_frame_key(&f, (&f.path, 1));
-    f.ts_picture_origin = true;
+    f.mpeg_picture_clock = true;
     assert_ne!(legacy, blended_frame_key(&f, (&f.path, 1)));
 }
 

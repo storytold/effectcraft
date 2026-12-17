@@ -195,7 +195,7 @@ pub(crate) fn open_reader(
     name: &str,
     head: &[u8],
     reader: &SharedBytes,
-    ts_picture_origin: bool,
+    mpeg_picture_clock: bool,
     fallback_note: &mut Option<MpegOmission>,
 ) -> Option<Result<SharedSource>> {
     let usual_head = &head[..head.len().min(craft_media_source::HEAD_LEN)];
@@ -212,7 +212,7 @@ pub(crate) fn open_reader(
         return open_avi(name, reader.clone());
     }
     if let Some(fmt) = mpegts::sniff(usual_head) {
-        return open_mpeg(name, fmt, reader.clone(), ts_picture_origin, fallback_note);
+        return open_mpeg(name, fmt, reader.clone(), mpeg_picture_clock, fallback_note);
     }
     if craft_media_source::y4m::sniff(usual_head) {
         return open_y4m(name, reader.clone());
@@ -232,7 +232,7 @@ fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Option<Result<SharedSource>> {
 pub(crate) fn open_bytes_with_fallback(
     name: &str,
     bytes: Arc<[u8]>,
-    ts_picture_origin: bool,
+    mpeg_picture_clock: bool,
     fallback_note: &mut Option<MpegOmission>,
 ) -> Option<Result<SharedSource>> {
     if looks_like_isobmff(&bytes) {
@@ -248,7 +248,7 @@ pub(crate) fn open_bytes_with_fallback(
         return open_avi(name, Arc::new(bytes));
     }
     if let Some(fmt) = mpegts::sniff(&bytes) {
-        return open_mpeg(name, fmt, Arc::new(bytes), ts_picture_origin, fallback_note);
+        return open_mpeg(name, fmt, Arc::new(bytes), mpeg_picture_clock, fallback_note);
     }
     if craft_media_source::y4m::sniff(&bytes) {
         return open_y4m(name, Arc::new(bytes));
@@ -1859,7 +1859,7 @@ fn open_mpeg(
     name: &str,
     fmt: mpegts::Format,
     source: SharedBytes,
-    ts_picture_origin: bool,
+    mpeg_picture_clock: bool,
     fallback_note: &mut Option<MpegOmission>,
 ) -> Option<Result<SharedSource>> {
     let mut file = mpegts::open(&*source).ok()?;
@@ -1870,7 +1870,9 @@ fn open_mpeg(
         file.streams.iter().enumerate().filter(|(_, s)| plays(s, mpegts::Kind::Audio)).map(|(idx, s)| (idx, s.units.len(), s.codec_params(), 0)).collect();
 
     // Keep multiple tracks and omission reporting on their existing paths.
-    let clock = if audio_candidates.len() <= 1 && file.streams.len() == 1 + audio_candidates.len() {
+    // Legacy edits and their saved analyses refer to the old indexed pictures.
+    // Do not reinterpret even an unchanged file on reopen or reload.
+    let clock = if mpeg_picture_clock && audio_candidates.len() <= 1 && file.streams.len() == 1 + audio_candidates.len() {
         video_idx.and_then(|idx| mpeg2_picture_clock(&mut file, &*source, idx))
     } else {
         None
@@ -1888,9 +1890,6 @@ fn open_mpeg(
             return None;
         }
     }
-    // Stored edits without the opt-in keep the original TS span and earliest PTS
-    // for both picture lookups and signed audio packet positions.
-    let clock = clock.filter(|_| ts_picture_origin);
     let origin_pts = clock.map_or(origin_pts, |(start, _, _)| start);
 
     if video_idx.is_none() && audio_candidates.is_empty() {

@@ -47,7 +47,7 @@ struct Key {
     frame: i64,
     /// The alpha interpretation (bits 0–1), how float values are encoded (bits 2–3: sRGB, as
     /// stored, a 2.4 power curve) and a placed PDF / Illustrator page's framing (bit 4,
-    /// [`Footage::placed_page`]) and TS picture origin (bit 5): they change the decoded pixels.
+    /// [`Footage::placed_page`]) and MPEG picture clock (bit 5): they change the decoded pixels.
     interp: u8,
     matte: [u32; 3],
     /// A movie frame made at this size for a reduced-resolution render ((0, 0): as decoded).
@@ -1019,7 +1019,7 @@ impl MediaPool {
         self.conformed_path_with_origin(path, rate, false)
     }
 
-    fn conformed_path_with_origin(&self, path: &str, rate: u32, ts_picture_origin: bool) -> Option<std::path::PathBuf> {
+    fn conformed_path_with_origin(&self, path: &str, rate: u32, mpeg_picture_clock: bool) -> Option<std::path::PathBuf> {
         use std::hash::{Hash, Hasher};
         let folder = lock(&self.inner.conform).clone()?;
         let meta = std::fs::metadata(path).ok()?;
@@ -1027,8 +1027,8 @@ impl MediaPool {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (CONFORM_VERSION, path, meta.len(), meta.modified().ok()).hash(&mut h);
         // Preserve pre-upgrade conformed sound for edits using the original origin.
-        if ts_picture_origin {
-            "ts-picture-origin".hash(&mut h);
+        if mpeg_picture_clock {
+            "mpeg-picture-clock".hash(&mut h);
         }
         Some(folder.join(format!("{:016x}_{rate}.ecaf", h.finish())))
     }
@@ -1115,7 +1115,7 @@ impl MediaPool {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(conform) = conform_frames(footage, rate)
-            && let Some(file) = self.conformed_path_with_origin(&footage.path, rate, footage.ts_picture_origin)
+            && let Some(file) = self.conformed_path_with_origin(&footage.path, rate, footage.mpeg_picture_clock)
         {
             let s0 = start.to_units_floor(rate as i64);
             if file.exists() && !lock(&self.inner.conforming).contains(&file) {
@@ -1149,7 +1149,7 @@ impl MediaPool {
     /// [`MediaPool::decode_audio`], failing when the source can't be opened or read.
     fn try_decode_audio(&self, footage: &Footage, start: Tick, frames: usize, rate: u32) -> std::result::Result<Vec<f32>, String> {
         let path: Arc<str> = footage.path.as_str().into();
-        let Opened { src, order, .. } = self.inner.opened(&path, footage.ts_picture_origin).ok_or("the file can't be opened")?;
+        let Opened { src, order, .. } = self.inner.opened(&path, footage.mpeg_picture_clock).ok_or("the file can't be opened")?;
         let s0 = start.to_units_floor(rate as i64);
         let native = src.primary_audio().map_or(rate, |(sr, _, _)| sr);
         // The header's rate scales the samples read: 0xFFFFFFFF Hz made one conform chunk about
@@ -1274,25 +1274,25 @@ impl Inner {
     /// of opening it again: a preview's frame workers, audio feeder, conform and waveform threads
     /// each decoded a long FLAC in full at once (#408).
     /// Each call notes the file as read (see [`crate::reads`]), with its identity as opened.
-    fn opened(&self, path: &Arc<str>, ts_picture_origin: bool) -> Option<Opened> {
+    fn opened(&self, path: &Arc<str>, mpeg_picture_clock: bool) -> Option<Opened> {
         let slot = lock(&self.sources).slot(path);
-        self.opened_in(path, &slot, ts_picture_origin)
+        self.opened_in(path, &slot, mpeg_picture_clock)
     }
 
-    fn opened_in(&self, path: &Arc<str>, slot: &SourceSlot, ts_picture_origin: bool) -> Option<Opened> {
-        let (opened, file) = slot.opened[usize::from(ts_picture_origin)].get_or_init(|| self.open(path, ts_picture_origin));
+    fn opened_in(&self, path: &Arc<str>, slot: &SourceSlot, mpeg_picture_clock: bool) -> Option<Opened> {
+        let (opened, file) = slot.opened[usize::from(mpeg_picture_clock)].get_or_init(|| self.open(path, mpeg_picture_clock));
         reads::note(file.clone());
         opened.clone()
     }
 
     /// Open the movie/audio file at `path` (see [`Inner::opened`]), with its identity as opened.
-    fn open(&self, path: &Arc<str>, ts_picture_origin: bool) -> (Option<Opened>, ReadFile) {
+    fn open(&self, path: &Arc<str>, mpeg_picture_clock: bool) -> (Option<Opened>, ReadFile) {
         self.opened.fetch_add(1, Ordering::Relaxed);
         // Files on disk are read in place (the index, then samples on demand) rather than
         // whole; in-memory files (`add_bytes`) and wasm32 builds open from bytes.
         let in_memory = lock(&self.files).contains_key(&**path);
         let file = std::path::Path::new(&**path);
-        let in_place = if in_memory { None } else { crate::stream::open_source_with_origin(file, ts_picture_origin) };
+        let in_place = if in_memory { None } else { crate::stream::open_source_with_origin(file, mpeg_picture_clock) };
         let in_place = in_place.map(|(src, stamp)| {
             let (header, reader) = (crate::stream::movie_header(file), crate::stream::file_reader(file));
             (src.map(|src| Opened::new(src, header.as_deref(), reader.as_deref())), ReadFile::new(path.clone(), stamp))
@@ -1301,7 +1301,7 @@ impl Inner {
             let (bytes, read) = self.read_file(path);
             let opened = bytes.and_then(|bytes| {
                 let name = std::path::Path::new(&**path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                let src = crate::stream::open_bytes_with_origin(&name, bytes.clone(), ts_picture_origin)?;
+                let src = crate::stream::open_bytes_with_origin(&name, bytes.clone(), mpeg_picture_clock)?;
                 Ok(Opened::new(src, Some(&bytes), Some(&bytes)))
             });
             (opened, read)
@@ -1375,7 +1375,7 @@ impl Inner {
                 FloatCurve::Gamma24 => 2,
             } << 2)
             | (u8::from(footage.placed_page) << 4)
-            | (u8::from(footage.ts_picture_origin) << 5);
+            | (u8::from(footage.mpeg_picture_clock) << 5);
         let matte = if footage.alpha == AlphaMode::Premultiplied { footage.premul_color.map(f32::to_bits) } else { [0; 3] };
         let key = |path: &str, frame| Key { path: path.into(), frame, interp, matte, size: (0, 0), nominal: (0, 0), rows: None, q8: false };
         match footage.kind {
@@ -1874,7 +1874,8 @@ impl Inner {
                 Ok(f32(dynamic_to_image(frame, op)))
             }
             Some(mt) => {
-                let opened = source.map_or_else(|| self.opened(path, footage.ts_picture_origin), |slot| self.opened_in(path, slot, footage.ts_picture_origin));
+                let opened =
+                    source.map_or_else(|| self.opened(path, footage.mpeg_picture_clock), |slot| self.opened_in(path, slot, footage.mpeg_picture_clock));
                 let Opened { src, turn, .. } = opened.ok_or_else(|| MediaError::Io(format!("{path}: cannot open")))?;
                 // A movie shown turned a quarter (a phone held upright): the footage's size and
                 // the render's are the turned picture's, the decoded frame's are the file's.

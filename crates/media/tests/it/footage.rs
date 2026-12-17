@@ -866,6 +866,39 @@ fn mpeg2_picture_clock_preserves_sparse_ps_and_regular_ts() {
 }
 
 #[test]
+fn mpeg2_picture_clock_keeps_the_reader_of_saved_program_stream_analyses() {
+    let name = "clock-silent.mpg";
+    let ramp = "nullsrc=size=160x96:rate=25:duration=1,geq=lum=20+8*N:cb=128:cr=128";
+    let Some(path) = ffmpeg_fixture(name, &["-f", "lavfi", "-i", ramp, "-c:v", "mpeg2video", "-g", "10", "-bf", "0"]) else { return };
+    let bytes: Arc<[u8]> = std::fs::read(&path).unwrap().into();
+    for memory in [false, true] {
+        let (fresh, old) = if memory {
+            (probe_bytes(name, bytes.clone()).unwrap(), effectcraft_media::probe_bytes_noting_with_origin(name, bytes.clone(), false).unwrap().0)
+        } else {
+            (probe(&path).unwrap(), effectcraft_media::probe_with_origin(&path, false).unwrap())
+        };
+        assert_eq!(old.codec, "MPEG-2", "reloading the edit must retain the original reader");
+        assert!(!old.mpeg_picture_clock);
+        assert!(fresh.mpeg_picture_clock);
+        // Keep all metadata identical apart from the clock. Existing stabilization
+        // and tracking data describes the pictures returned by the original index.
+        let legacy = Footage { mpeg_picture_clock: false, ..fresh.clone() };
+        for order in [[&legacy, &fresh], [&fresh, &legacy]] {
+            let pool = MediaPool::new();
+            if memory {
+                pool.add_bytes(name, bytes.clone());
+            }
+            let level = |f: &Footage, n| pool.frame_at(f, t_of(f.frame_rate, n)).unwrap().data[0][0];
+            for f in order {
+                level(f, 1);
+            }
+            assert_eq!(level(&legacy, 0), level(&legacy, 1));
+            assert!(level(&fresh, 0) < level(&fresh, 1));
+        }
+    }
+}
+
+#[test]
 fn mpeg2_picture_clock_keeps_saved_ts_edits_at_the_earliest_pts() {
     use effectcraft_color::Label;
     use effectcraft_project::{ItemKind, Project};
@@ -894,7 +927,7 @@ fn mpeg2_picture_clock_keeps_saved_ts_edits_at_the_earliest_pts() {
         };
         let fresh = load(&saved);
         // The old span (24 intervals + audio lead) was also exactly one second.
-        let legacy = load(&saved.replace(r#","ts_picture_origin":true"#, ""));
+        let legacy = load(&saved.replace(r#","mpeg_picture_clock":true"#, ""));
         assert_eq!(fresh.duration, Tick(TICKS_PER_SECOND));
         assert_eq!(legacy.duration, fresh.duration);
         for order in [[&legacy, &fresh], [&fresh, &legacy]] {

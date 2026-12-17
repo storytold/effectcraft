@@ -165,9 +165,9 @@ pub trait Importer: Send + Sync {
     /// Probe one file and return footage metadata. Image sequences are the engine's
     /// ([`sequence`]): it groups numbered stills and probes their first file here.
     fn probe(&self, path: &str) -> std::result::Result<effectcraft_project::Footage, String>;
-    /// Re-probe an existing edit using its saved MPEG-2 transport stream clock.
-    /// Importers without transport stream support can use the ordinary probe.
-    fn probe_with_origin(&self, path: &str, _ts_picture_origin: bool) -> std::result::Result<effectcraft_project::Footage, String> {
+    /// Re-probe an existing edit using its saved MPEG-2 clock.
+    /// Importers without MPEG support can use the ordinary probe.
+    fn probe_with_origin(&self, path: &str, _mpeg_picture_clock: bool) -> std::result::Result<effectcraft_project::Footage, String> {
         self.probe(path)
     }
     /// [`probe`](Self::probe), and what the import left out of the file (a 3D model's textures
