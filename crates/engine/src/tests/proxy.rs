@@ -767,8 +767,9 @@ fn hlg_tone_map_applies_to_footage_panel_thumbnail_and_native_size_analysis_fram
 }
 
 /// With a working space, moving the output to Rec. 2100 HLG stops the tone map in the composition
-/// and in the Project panel thumbnail alike, and the thumbnail's key changes to rebuild it: the
-/// key follows the HLG-for-SDR step, not the whole pipeline, so a still's thumbnail keeps its key.
+/// and in the Project panel thumbnail alike, and the thumbnail's key changes to rebuild it. The
+/// pipeline enters only the keys of footage the HLG step converts, so a still's thumbnail keeps
+/// its key.
 #[test]
 fn hlg_tone_map_output_space_switch_rebuilds_the_project_panel_thumbnail() {
     let mut s = session();
@@ -910,14 +911,30 @@ fn footage_views_keep_the_pixels_of_footage_no_conversion_touches() {
     }
 }
 
+/// The Footage panel's frame and the Project panel thumbnail of footage `item` at its first frame
+/// match `shown`, the comp's frame of it (the thumbnail within 8-bit rounding).
+fn assert_views_show(s: &Session, item: ItemId, shown: &Image, what: &str) {
+    let f = match &s.project.item(item).unwrap().kind {
+        ItemKind::Footage(f) => f.clone(),
+        _ => panic!("not footage"),
+    };
+    let panel = crate::commands::footage_panel::frame(s, item, &f, Tick::ZERO).unwrap();
+    assert!(gap(&panel, shown) < 1e-3, "{what}: Footage panel {:?} against the comp's {:?}", panel.data, shown.data);
+    let thumb = (s.thumbnail_job(item, Tick::ZERO, 64).unwrap())().unwrap().2;
+    let want = shown.to_rgba8();
+    let worst = thumb.iter().zip(&want).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+    assert!(worst <= 1, "{what}: thumbnail {thumb:?} against the comp's {want:?}");
+}
+
 /// In a managed project, the Footage panel and the Project panel thumbnail draw tone-mapped HLG
 /// footage as the composition shows it at native size, in display values whatever the working
 /// space (linear, or wider than the output) and through the HDR step Project Settings choose
 /// (Compand, Tone Map), at every bit depth: 8 and 16 bpc clip the working-space picture to 0..1
 /// before the output steps, as integer pipelines do, so light above 1.0 and colours outside the
 /// working space's gamut are cut before the HDR step and the conversion to a wider output. The
-/// trackers' native-size frames hold the layer's working-space picture. At 32 bpc Linearize Working Space changes neither view, so the thumbnail
-/// keeps its key; another SDR output space, HDR mode or bit depth changes the key.
+/// trackers' native-size frames hold the layer's working-space picture. At 32 bpc Linearize
+/// Working Space changes neither view. Another SDR output space, HDR mode or bit depth changes
+/// the thumbnail's key.
 #[test]
 fn tone_mapped_hlg_views_draw_the_footage_as_the_comp_shows_it() {
     let mut s = session();
@@ -940,10 +957,6 @@ fn tone_mapped_hlg_views_draw_the_footage_as_the_comp_shows_it() {
                 let what = format!("{hdr}, {settings}, {depth} bpc");
                 s.execute_checked("file.projectSettings", json!({"bitDepth": depth, "hdr": hdr})).unwrap();
                 s.execute_checked("file.projectSettings", settings.clone()).unwrap();
-                let f = match &s.project.item(h).unwrap().kind {
-                    ItemKind::Footage(f) => f.clone(),
-                    _ => panic!("not footage"),
-                };
                 let shown = s.render(c, Tick::ZERO, RenderOpts::default());
                 let comp = s.project.comp(c).unwrap();
                 let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
@@ -972,11 +985,7 @@ fn tone_mapped_hlg_views_draw_the_footage_as_the_comp_shows_it() {
                         "{what}: clipping in the working space draws as clipping after the output steps: nothing to compare"
                     );
                 }
-                let panel = crate::commands::footage_panel::frame(&s, h, &f, Tick::ZERO).unwrap();
-                assert!(gap(&panel, &shown) < 1e-3, "{what}: Footage panel {:?} against the comp's {:?}", panel.data, shown.data);
-                let want = shown.to_rgba8();
-                let worst = thumb(&s).iter().zip(&want).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
-                assert!(worst <= 1, "{what}: thumbnail {:?} against the comp's {want:?}", thumb(&s));
+                assert_views_show(&s, h, &shown, &what);
                 let (img, _) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
                 assert!(gap(&img, &layer.img) < 1e-4, "{what}: tracker source frame {:?} against the layer's {:?}", img.data, layer.img.data);
             }
@@ -994,7 +1003,6 @@ fn tone_mapped_hlg_views_draw_the_footage_as_the_comp_shows_it() {
             .unwrap();
         let (key, before) = (s.thumbnail_key(h, Tick::ZERO, 64).unwrap(), thumb(&s));
         s.execute_checked("file.projectSettings", json!({"linearize": true})).unwrap();
-        assert_eq!(s.thumbnail_key(h, Tick::ZERO, 64).unwrap(), key, "{hdr}: Linearize Working Space rebuilt the thumbnail");
         let worst = thumb(&s).iter().zip(&before).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
         assert!(worst <= 1, "{hdr}: Linearize Working Space changed the thumbnail by {worst} of 255");
         for (other, other_key, _) in &seen {
@@ -1010,4 +1018,36 @@ fn tone_mapped_hlg_views_draw_the_footage_as_the_comp_shows_it() {
     s.execute_checked("file.projectSettings", json!({"outputSpace": "rec709"})).unwrap();
     assert_ne!(s.thumbnail_key(h, Tick::ZERO, 64).unwrap(), key, "another SDR output space kept the thumbnail");
     assert_ne!(thumb(&s), before, "the thumbnail ignores the output space the comp is shown in");
+}
+
+/// The views take the comp's steps that no code of theirs names, because they render the footage
+/// through the compositor. Blend Colors Using 1.0 Gamma at 8 bpc linearises the layer, quantises
+/// it in blend space and encodes it again, which moves dark colours by whole 8-bit steps: with an
+/// sRGB working and output space, and without a working space at Working Gamma 2.4, whose pure 2.4
+/// power curve linearises it. The Footage panel and the Project panel thumbnail show what the comp
+/// shows, and the setting rebuilds the thumbnail.
+#[test]
+fn tone_mapped_hlg_views_take_the_comps_blend_space_round_trip() {
+    let mut s = session();
+    let h = import(&mut s, "/m/hlg.mov");
+    s.execute_checked("file.interpretFootage", json!({"item": h.0, "colorProfile": "rec2100hlg", "toneMapHdr": true})).unwrap();
+    s.execute("comp.new", json!({"name": "C", "width": 4, "height": 4, "frameRate": 10, "duration": 1})).unwrap();
+    let c = s.active_comp_id().unwrap();
+    s.execute("layer.addItem", json!({"item": h.0})).unwrap();
+    for settings in [
+        json!({"bitDepth": 8, "workingSpace": "srgb", "linearize": false, "outputSpace": "srgb", "hdr": "clip"}),
+        json!({"bitDepth": 8, "workingSpace": "none", "workingGamma": 2.4}),
+    ] {
+        s.execute_checked("file.projectSettings", settings.clone()).unwrap();
+        let blending = |s: &mut Session, linear: bool| {
+            s.execute_checked("file.projectSettings", json!({"blendLinear": linear})).unwrap();
+            (s.render(c, Tick::ZERO, RenderOpts::default()), s.thumbnail_key(h, Tick::ZERO, 64).unwrap())
+        };
+        let (plain, plain_key) = blending(&mut s, false);
+        let (shown, key) = blending(&mut s, true);
+        // (more than the thumbnail's 8-bit rounding, so it would show there too)
+        assert!(gap(&shown, &plain) > 1.5 / 255.0, "{settings}: blending in linear light draws as without it: nothing to compare");
+        assert_views_show(&s, h, &shown, &format!("{settings}, blending in linear light"));
+        assert_ne!(key, plain_key, "{settings}: Blend Colors Using 1.0 Gamma kept the thumbnail");
+    }
 }
