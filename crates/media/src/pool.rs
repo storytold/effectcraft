@@ -522,17 +522,17 @@ enum Waited {
 }
 
 /// At most this many movie/audio files are kept open ([`Sources`]): the least recently used one
-/// nobody is using is closed beyond it, with what was found of it (it opens again when asked for,
-/// and finds that again; a project that cycles through more files than this opens them again each
-/// time). Slots never opened go first: vector footage has one only to publish its problems against.
+/// nobody is using is closed beyond it (it opens again when asked for; a project that cycles
+/// through more files than this opens them again each time). What was found of it is kept
+/// ([`Findings`]). Slots never opened go first: vector footage has one only to publish its
+/// problems against.
 /// Still images and image sequences keep no file open (an OpenEXR file is opened for one decode).
 const MAX_OPEN_SOURCES: usize = 256;
 
 /// The opened movie/audio sources by path, with when each was last asked for, and what work on
-/// them found. A path's slot stands for its file as the pool has it, until the path is forgotten or
-/// the slot is closed beyond [`MAX_OPEN_SOURCES`]: work that started on a slot (an open, a decode, a
-/// conform) can end after that, so it publishes what it found only through
-/// [`Sources::findings_of`], which keeps nothing of a slot that is no longer the path's.
+/// them found. A path's slot stands for its file as the pool has it, until the path is forgotten:
+/// work that started on a slot (an open, a decode, a conform) can end after that, so it publishes
+/// what it found only through [`Sources::findings_of`], which keeps nothing of a forgotten slot.
 #[derive(Default)]
 struct Sources {
     map: HashMap<Arc<str>, (SourceSlot, u64)>,
@@ -547,27 +547,77 @@ struct Sources {
     hold: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-/// What work on the sources found, by path ([`Sources::findings`]). Kept as long as the path's slot
-/// is, and let go of with it ([`Sources::forget`]): by a forget, or when the slot is closed beyond
-/// [`MAX_OPEN_SOURCES`]. The file can change with nothing forgetting its path (a replacement of
-/// the same size and modification time, which the footage watcher doesn't see), and the next slot
-/// opens the file there then: what the closed slot found would stand for that file too.
+/// What work on the sources found, by path ([`Sources::findings`]). Kept until the path is
+/// forgotten, past a slot closed beyond [`MAX_OPEN_SOURCES`]: Render Queue refuses footage by what
+/// is kept here, and closing a slot finds nothing new of the file. A new slot's open stands for the
+/// file as it is then ([`Problem::open`]).
 #[derive(Default)]
 struct Findings {
-    /// Movies that failed to open or decode, and vector footage a render budget refused (path to
-    /// a readable reason; see [`FootageSource::problem`]). The first failure of a file is logged,
-    /// later ones are not.
-    problems: HashMap<Arc<str>, String>,
+    /// Movies that failed to open or decode, and vector footage a render budget refused (see
+    /// [`FootageSource::problem`]). The first failure of each kind is logged, later ones are not.
+    problems: HashMap<Arc<str>, Problem>,
     /// Conformed files that failed to write (the source didn't decode) this session, with the
     /// footage path each is of: their audio is read from the decoder instead of trying again on
-    /// every read. One kept past its slot would outlive the source it failed from: a file that
-    /// replaces it at the same size and time has the same conformed name.
+    /// every read. One kept past its path's forget would outlive the source it failed from: a file
+    /// that replaces it at the same size and time has the same conformed name.
     conform_failed: HashMap<std::path::PathBuf, Arc<str>>,
+}
+
+/// What was found wrong with a file (readable reasons), by the work that found it, as each lasts
+/// differently.
+#[derive(Default)]
+struct Problem {
+    /// Why its last open refused it or failed (vector footage: why a render budget refused its last
+    /// rasterising). Replaced by what the next open finds, a success clearing it: the file can be
+    /// replaced with nothing forgetting its path (at the same size and modification time, which the
+    /// footage watcher doesn't see), and an unchanged file is refused again.
+    open: Option<String>,
+    /// Why one of its frames didn't decode. Kept until the path is forgotten: an open that succeeds
+    /// says nothing of that frame.
+    decode: Option<String>,
+}
+
+/// The work that found a [`Problem`].
+#[derive(Clone, Copy)]
+enum Work {
+    /// An open of the file (vector footage: a rasterising, which reads the whole file as an open
+    /// does).
+    Open,
+    /// A frame's decode.
+    Decode,
+}
+
+impl Findings {
+    /// Keeps why `work` on `path` failed. True when that wasn't known yet (to log it once).
+    fn failed(&mut self, path: &Arc<str>, work: Work, reason: String) -> bool {
+        let problem = self.problems.entry(path.clone()).or_default();
+        let kept = match work {
+            Work::Open => &mut problem.open,
+            Work::Decode => &mut problem.decode,
+        };
+        kept.replace(reason).is_none()
+    }
+
+    /// An open of `path` succeeded: what an earlier open found goes, a decode's stays.
+    fn opened(&mut self, path: &str) {
+        if let Some(problem) = self.problems.get_mut(path) {
+            problem.open = None;
+            if problem.decode.is_none() {
+                self.problems.remove(path);
+            }
+        }
+    }
+
+    /// Why the footage at `path` can't be shown: what its last open found first, as that is of the
+    /// file as it is now.
+    fn problem(&self, path: &str) -> Option<String> {
+        self.problems.get(path).and_then(|p| p.open.clone().or_else(|| p.decode.clone()))
+    }
 }
 
 impl Sources {
     /// The slot of `path` (new when there is none), as just used; the least recently used slot
-    /// beyond [`MAX_OPEN_SOURCES`] is dropped, with what was found of its path.
+    /// beyond [`MAX_OPEN_SOURCES`] is dropped, and what was found of its path kept.
     fn slot(&mut self, path: &Arc<str>) -> SourceSlot {
         self.clock = self.clock.wrapping_add(1);
         let clock = self.clock;
@@ -587,17 +637,17 @@ impl Sources {
                 .min_by_key(|(_, (s, used))| (s.opened.get().is_some(), *used))
                 .map(|(p, _)| p.clone())
         {
-            self.forget(&oldest);
+            self.map.remove(&oldest);
         }
         slot
     }
 
     /// The findings that work started on `slot` publishes about `path` to, while `slot` is still
-    /// the path's. `None` once the path was forgotten, its slot closed, or every path let go of
-    /// since that work started: what it found was of the file the slot had, and would otherwise
-    /// stand for the path's next file (a movie put in place of a refused one, as File ▸ Reload
-    /// Footage opens it, would keep the refusal). Checked and written under the lock `forget`
-    /// takes.
+    /// the path's. `None` once the path was forgotten (or every path let go of) since that work
+    /// started: what it found was of the file the forget let go of, and would otherwise stand for
+    /// the path's next file (a movie put in place of a refused one, as File ▸ Reload Footage
+    /// opens it, would keep the refusal). Checked and written under the lock `forget` takes. (A
+    /// slot closed beyond [`MAX_OPEN_SOURCES`] had no work left on it.)
     fn findings_of(&mut self, path: &str, slot: &SourceSlot) -> Option<&mut Findings> {
         let current = self.map.get(path).is_some_and(|(s, _)| Arc::ptr_eq(s, slot));
         current.then_some(&mut self.findings)
@@ -1383,28 +1433,39 @@ impl Inner {
         // Footage can name a file no probe has read (relinked, found where a moved project's files
         // went, or written over since it was imported): it is refused here as the probe refuses it.
         match opened.and_then(|o| crate::probe::check_dolby_vision(&o.src).map(|()| o)) {
-            Ok(s) => (Some(s), read),
+            Ok(s) => {
+                self.note_opened(path, slot);
+                (Some(s), read)
+            }
             Err(e) => {
-                self.note_problem(path, slot, "", &e);
+                self.note_problem(path, slot, Work::Open, "", &e);
                 (None, read)
             }
         }
     }
 
-    /// Remember why the footage at `path` cannot be shown (`codec` is the footage's, when known),
-    /// found by work started on `slot`, and log it the first time. Nothing is kept once the path
+    /// Remember why `work` started on `slot` finds the footage at `path` cannot be shown (`codec`
+    /// is the footage's, when known), and log it the first time. Nothing is kept once the path
     /// was forgotten since ([`Sources::findings_of`]). I/O errors (missing or unreadable file) are
     /// not decoder problems and are left to the missing-footage handling.
-    fn note_problem(&self, path: &Arc<str>, slot: &SourceSlot, codec: &str, e: &MediaError) {
+    fn note_problem(&self, path: &Arc<str>, slot: &SourceSlot, work: Work, codec: &str, e: &MediaError) {
         // A decode called off for a newer frame (#329) says nothing about the file either.
         if matches!(e, MediaError::Io(_) | MediaError::Cancelled) {
             return;
         }
         self.hold();
         let reason = describe_problem(codec, e);
-        let first = lock(&self.sources).findings_of(path, slot).is_some_and(|f| f.problems.insert(path.clone(), reason.clone()).is_none());
+        let first = lock(&self.sources).findings_of(path, slot).is_some_and(|f| f.failed(path, work, reason.clone()));
         if first {
             log::warn!("media: {path}: {reason}");
+        }
+    }
+
+    /// An open of `path` started on `slot` succeeded ([`Findings::opened`]); nothing changes once
+    /// the path was forgotten since ([`Sources::findings_of`]).
+    fn note_opened(&self, path: &Arc<str>, slot: &SourceSlot) {
+        if let Some(findings) = lock(&self.sources).findings_of(path, slot) {
+            findings.opened(path);
         }
     }
 
@@ -1979,7 +2040,7 @@ impl Inner {
                 } else {
                     1.0
                 };
-                let vf = src.video_frame(mt, scale).inspect_err(|e| self.note_problem(path, &slot, &footage.codec, e))?;
+                let vf = src.video_frame(mt, scale).inspect_err(|e| self.note_problem(path, &slot, Work::Decode, &footage.codec, e))?;
                 if w > 0 && (vf.width(), vf.height()) == side((footage.width, footage.height)) {
                     // (8-bit levels of the float frame at that size, to the bit, #4782)
                     if loc.key.q8
@@ -2002,7 +2063,7 @@ impl Inner {
                 }
                 let buf = lock(&self.cache).lru.take_spare(vf.width() as usize * vf.height() as usize);
                 // a frame whose pixels cannot be made is as much a problem with the movie as one that cannot be decoded
-                let img = frame_to_image_in(&vf, op, buf).inspect_err(|e| self.note_problem(path, &slot, &footage.codec, e))?;
+                let img = frame_to_image_in(&vf, op, buf).inspect_err(|e| self.note_problem(path, &slot, Work::Decode, &footage.codec, e))?;
                 Ok(f32(turned(img, turn)))
             }
         }
@@ -2134,7 +2195,7 @@ impl FootageSource for MediaPool {
         if footage.missing || (footage.kind != FootageKind::Video && !effectcraft_render::is_vector_footage(footage)) {
             return None;
         }
-        lock(&self.inner.sources).findings.problems.get(footage.path.as_str()).cloned()
+        lock(&self.inner.sources).findings.problem(&footage.path)
     }
 
     fn vector_frame(&self, _item: ItemId, footage: &Footage, scale: f64) -> Option<Arc<Image>> {
@@ -2148,15 +2209,13 @@ impl FootageSource for MediaPool {
         let bytes = self.inner.read(&footage.path).ok()?;
         match crate::layered::rasterize_vector(&footage.path, &bytes, footage, scale)? {
             Ok(img) => {
-                if let Some(findings) = lock(&self.inner.sources).findings_of(&path, &slot) {
-                    findings.problems.remove(&path);
-                }
+                self.inner.note_opened(&path, &slot);
                 Some(Arc::new(img))
             }
             // Refused by a render budget (a layer scaled too far): no frame, with the reason
             // reported through `problem` rather than showing a partial image as complete.
             Err(e) => {
-                self.inner.note_problem(&path, &slot, "", &e);
+                self.inner.note_problem(&path, &slot, Work::Open, "", &e);
                 None
             }
         }
@@ -3467,31 +3526,68 @@ mod tests {
         assert_eq!(pool.stats().opened, opens, "the refused movie was opened again");
     }
 
-    /// What work on a path's slot found goes with the slot when it is closed beyond
-    /// [`MAX_OPEN_SOURCES`], as when the path is forgotten. A refused movie written over with one
-    /// that shows, with nothing forgetting its path (a watcher that sees the same size and time),
-    /// opens in a new slot once the refused one is closed, and the refusal doesn't stay behind for
-    /// Render Queue to refuse it with.
+    /// A refused movie stays refused when its slot is closed beyond [`MAX_OPEN_SOURCES`]: Render
+    /// Queue refuses footage with a problem, and closing the slot found nothing new of the file.
+    /// Opened again, it is refused again.
     #[test]
-    fn a_refusal_goes_with_its_slot_when_the_slot_is_closed() {
+    fn a_refused_movie_stays_refused_when_its_slot_is_closed() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("replaced.mkv");
-        // (the item it was imported as, from the movie that replaces the refused one)
-        let shown = movie(8, 4);
-        std::fs::write(&path, &shown).unwrap();
-        let footage = crate::probe::probe(&path).unwrap();
-        std::fs::write(&path, movie(5, 0)).unwrap();
-        let pool = MediaPool::new();
+        let (pool, footage, refusal) = found_wrong(dir.path(), &movie(5, 0));
+        close_slot(&pool, &footage);
+        assert_eq!(FootageSource::problem(&pool, &footage), Some(refusal.clone()), "the refusal went with the closed slot");
         assert!(pool.frame(ItemId(1), &footage, Tick::ZERO).is_none(), "profile 5 showed");
-        assert!(FootageSource::problem(&pool, &footage).is_some(), "the refusal wasn't found");
-        std::fs::write(&path, &shown).unwrap();
-        // (as many movies asked for since: a missing file's slot is opened, to nothing)
+        assert_eq!(FootageSource::problem(&pool, &footage), Some(refusal), "the movie opened again wasn't refused");
+    }
+
+    /// A refused movie written over with one that shows, with nothing forgetting its path (a
+    /// watcher that sees the same size and time), opens in a new slot once the refused one is
+    /// closed beyond [`MAX_OPEN_SOURCES`], and that open's success clears the refusal: it doesn't
+    /// stay behind for Render Queue to refuse the movie with.
+    #[test]
+    fn a_movie_opening_in_place_of_a_refused_one_clears_the_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, footage, _) = found_wrong(dir.path(), &movie(5, 0));
+        std::fs::write(&footage.path, movie(8, 4)).unwrap();
+        close_slot(&pool, &footage);
+        assert!(pool.frame(ItemId(1), &footage, Tick::ZERO).is_some(), "the movie in its place doesn't show");
+        assert_eq!(FootageSource::problem(&pool, &footage), None, "the closed slot's refusal was kept");
+    }
+
+    /// A movie whose frame doesn't decode keeps that failure when its slot is closed beyond
+    /// [`MAX_OPEN_SOURCES`] and it opens again: an open that succeeds says nothing of the frame.
+    #[test]
+    fn a_decode_failure_stays_when_the_movie_opens_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let damaged = crate::craft_source::dolby_vision_tests::with_damaged_picture(&movie(8, 4));
+        let (pool, footage, failure) = found_wrong(dir.path(), &damaged);
+        close_slot(&pool, &footage);
+        let opens = pool.stats().opened;
+        assert!(pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000).iter().any(|v| *v != 0.0), "the movie's sound doesn't play");
+        assert!(pool.stats().opened > opens, "the movie wasn't opened again");
+        assert_eq!(FootageSource::problem(&pool, &footage), Some(failure), "the decode failure went when the movie opened again");
+    }
+
+    /// A pool that found something wrong with the movie at `dir`/found.mkv when asked for its
+    /// frame: `bytes`, written over the movie that shows it was probed from. The footage, and what
+    /// was found.
+    fn found_wrong(dir: &std::path::Path, bytes: &[u8]) -> (MediaPool, Footage, String) {
+        let path = dir.join("found.mkv");
+        // (the item it was imported as, from a movie that shows)
+        std::fs::write(&path, movie(8, 4)).unwrap();
+        let footage = crate::probe::probe(&path).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let pool = MediaPool::new();
+        assert!(pool.frame(ItemId(1), &footage, Tick::ZERO).is_none(), "the frame showed");
+        let found = FootageSource::problem(&pool, &footage).expect("nothing was found wrong");
+        (pool, footage, found)
+    }
+
+    /// Closes the slot of `footage` beyond [`MAX_OPEN_SOURCES`], with nothing forgetting its path:
+    /// as many movies are asked for since (a missing file's slot is opened, to nothing).
+    fn close_slot(pool: &MediaPool, footage: &Footage) {
         for i in 0..MAX_OPEN_SOURCES {
             pool.inner.opened(&format!("/clips/{i}.mov").into());
         }
-        assert!(!lock(&pool.inner.sources).map.contains_key(footage.path.as_str()), "the refused movie, least recently used, stayed open");
-        assert_eq!(FootageSource::problem(&pool, &footage), None, "the closed slot's refusal was kept");
-        assert!(pool.frame(ItemId(1), &footage, Tick::ZERO).is_some(), "the movie in its place doesn't show");
-        assert_eq!(FootageSource::problem(&pool, &footage), None);
+        assert!(!lock(&pool.inner.sources).map.contains_key(footage.path.as_str()), "the movie, least recently used, stayed open");
     }
 }

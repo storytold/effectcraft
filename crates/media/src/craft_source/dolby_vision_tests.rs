@@ -72,6 +72,17 @@ pub(crate) fn movie_with_sound(record: &DolbyVisionConfig) -> Arc<[u8]> {
     mkv(&picture(UNSTATED), record, Tag::None, Some(&vorbis_track()))
 }
 
+/// `movie`, one of [`movie_with_sound`]'s, with its picture's slice zeroed past its header, at the
+/// same size: the movie opens, and its frame doesn't decode.
+pub(crate) fn with_damaged_picture(movie: &[u8]) -> Arc<[u8]> {
+    let (_, sample) = picture(UNSTATED);
+    let at = movie.windows(sample.len()).position(|w| w == sample).expect("the movie holds the picture");
+    let mut movie = movie.to_vec();
+    // (past the sample's 4-byte length and its NAL unit's 2-byte header)
+    movie[at + 6..at + sample.len()].fill(0);
+    movie.into()
+}
+
 /// With `sound`, a track and its packets, beside the picture.
 fn mkv((hvcc, data): &(Vec<u8>, Vec<u8>), record: &DolbyVisionConfig, tag: Tag, sound: Option<&(TrackSpec, Vec<(i64, Vec<u8>)>)>) -> Arc<[u8]> {
     let mut video = TrackSpec::new(TrackKind::Video, "V_MPEGH/ISO/HEVC");
