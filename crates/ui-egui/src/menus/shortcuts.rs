@@ -522,8 +522,8 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
         if app.dialog.is_some() {
             continue;
         }
-        if crate::panels::effect_controls::handle_arrow_key(app, ctx, key, mods) {
-            ctx.input_mut(|i| i.consume_key(mods, key));
+        if !mods.any() && crate::panels::effect_controls::handle_arrow_key(app, ctx, key) {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
             continue;
         }
         // Enter in the Project panel renames the selected item (handled by the panel).
@@ -574,6 +574,15 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
             }
         };
         if let Some((id, params)) = chosen {
+            // Effect Controls leaves modified arrows to their bindings. At the end of the
+            // layer stack there is no navigation, so keep the effect row selected.
+            if app.ui.focused == PanelKind::EffectControls
+                && !app.session.state.selected_props.is_empty()
+                && matches!(id.as_str(), "layer.selectNext" | "layer.selectPrevious")
+                && !app.session.has_layer_step_target(id == "layer.selectNext", params.get("add").and_then(Value::as_bool).unwrap_or(false))
+            {
+                continue;
+            }
             if id == "edit.paste"
                 && let Some(t) = &pasted
             {

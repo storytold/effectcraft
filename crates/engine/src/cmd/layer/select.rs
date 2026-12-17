@@ -1,5 +1,6 @@
 use super::{EngineError, LayerId, Result, Session, Value, b_p, comp_id, json};
 use crate::cmd::resolve_layers_skipping;
+use effectcraft_project::Comp;
 
 pub(super) fn select(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
@@ -63,13 +64,9 @@ pub(crate) fn select_layers(st: &mut crate::EditorState, ids: Vec<LayerId>) {
     st.selected_layers = ids;
 }
 
-pub(super) fn select_step(s: &mut Session, p: &Value, dir: i64) -> Result<Value> {
-    let comp = s.active_comp().ok_or(EngineError::NoComp)?;
-    if comp.layers.is_empty() {
-        return Ok(Value::Null);
-    }
-    let add = b_p(p, "add").unwrap_or(false);
-    let mut placed = s.state.selected_layers.iter().filter_map(|id| comp.layers.iter().position(|l| l.id == *id).map(|i| (i, *id)));
+// Return the existing anchor and the next selectable index (not the boundary fallback).
+fn layer_step(comp: &Comp, selected: &[LayerId], add: bool, dir: i64) -> (Option<(usize, LayerId)>, Option<usize>) {
+    let mut placed = selected.iter().filter_map(|id| comp.layers.iter().position(|l| l.id == *id).map(|i| (i, *id)));
     // A plain step goes on from the first selected layer. Extending grows the end it steps from:
     // the lowest selected layer going down, the topmost going up.
     let from = match (add, dir > 0) {
@@ -88,9 +85,28 @@ pub(super) fn select_step(s: &mut Session, p: &Value, dir: i64) -> Result<Value>
     };
     let next = std::iter::successors(Some(start), |i| Some(i + dir))
         .take_while(|i| (0..n).contains(i))
-        .find(|i| crate::cmd::selectable(comp, &comp.layers[*i as usize]));
-    let Some(i) = next.or(cur.map(|i| i as i64)) else { return Ok(Value::Null) };
-    let id = comp.layers[i as usize].id;
+        .find(|i| crate::cmd::selectable(comp, &comp.layers[*i as usize]))
+        .map(|i| i as usize);
+    (from, next)
+}
+
+impl Session {
+    /// Whether stepping the layer selection in this direction reaches a selectable layer.
+    pub fn has_layer_step_target(&self, forward: bool, extend: bool) -> bool {
+        let dir = if forward { 1 } else { -1 };
+        self.active_comp().is_some_and(|c| layer_step(c, &self.state.selected_layers, extend, dir).1.is_some())
+    }
+}
+
+pub(super) fn select_step(s: &mut Session, p: &Value, dir: i64) -> Result<Value> {
+    let comp = s.active_comp().ok_or(EngineError::NoComp)?;
+    if comp.layers.is_empty() {
+        return Ok(Value::Null);
+    }
+    let add = b_p(p, "add").unwrap_or(false);
+    let (from, next) = layer_step(comp, &s.state.selected_layers, add, dir);
+    let Some(i) = next.or(from.map(|(i, _)| i)) else { return Ok(Value::Null) };
+    let id = comp.layers[i].id;
     if add {
         if s.state.selected_layers.contains(&id) {
             let same = s.state.selected_layers.clone();

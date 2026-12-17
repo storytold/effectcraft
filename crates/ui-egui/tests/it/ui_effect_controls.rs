@@ -335,6 +335,20 @@ fn effect_header_down_and_up_leave_the_nudge_and_other_keyboard_owners_alone() {
     assert_eq!(h.state().session.state.selected_props, vec![(lid, second)], "Cmd/Ctrl+Down keeps the effect selection");
 }
 
+#[test]
+fn command_arrows_in_effect_controls_still_select_a_neighboring_layer() {
+    let (mut h, lid, [(effect, _), _, _]) = header_arrow_harness();
+    let other = h.state_mut().session.execute("layer.newSolid", json!({"name": "Above Controls", "color": "#8040b0"})).unwrap()["layer"].as_u64().unwrap();
+    h.state_mut().session.state.selected_layers = vec![lid];
+    h.state_mut().session.state.selected_props = vec![(lid, effect)];
+    h.state_mut().ui.focused = PanelKind::EffectControls;
+
+    header_arrow_key(&mut h, egui::Key::ArrowUp, egui::Modifiers::COMMAND);
+    assert_eq!(h.state().session.state.selected_layers, vec![LayerId(other)]);
+    header_arrow_key(&mut h, egui::Key::ArrowDown, egui::Modifiers::COMMAND);
+    assert_eq!(h.state().session.state.selected_layers, vec![lid]);
+}
+
 /// #3585: locked to a layer that isn't selected, Effect Controls' arrows act on the effects it
 /// shows: Down / Up select among them and Left / Right close and open them.
 #[test]
