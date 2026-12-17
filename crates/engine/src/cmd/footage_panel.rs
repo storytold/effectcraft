@@ -57,8 +57,9 @@ pub fn timecode(item: Option<&effectcraft_project::Item>, fr: effectcraft_time::
 }
 
 /// The frame the Footage panel shows: footage `f` at source time `t` with its Cineon Settings,
-/// in its own encoding or, converted for SDR where the tone map applies, in the one the comp is
-/// shown in ([`effectcraft_render::footage_view_frame`]).
+/// in its own encoding or, converted for SDR where the tone map applies, as the comp shows it: in
+/// the encoding the comp is shown in, through its HDR step
+/// ([`effectcraft_render::footage_view_frame`]).
 pub fn frame(s: &Session, item: ItemId, f: &effectcraft_project::Footage, t: Tick) -> Option<std::sync::Arc<effectcraft_raster::Image>> {
     let pipe = effectcraft_render::color::Pipe::of(&s.project.settings);
     s.footage.frame_with(item, f, t, None, pipe.footage_view_float(f)).map(|img| effectcraft_render::footage_view_frame(img, f, &pipe))

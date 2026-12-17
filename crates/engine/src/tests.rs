@@ -94,6 +94,20 @@ pub(super) fn out_dir(name: &str) -> std::path::PathBuf {
     d
 }
 
+/// The largest difference between matching values of `a` and `b`, which hold as many. A value
+/// that isn't finite fails the test: `f32::max` would drop a NaN difference and let it pass.
+pub(super) fn worst_gap(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "different numbers of values");
+    a.iter()
+        .zip(b)
+        .enumerate()
+        .map(|(i, (x, y))| {
+            assert!(x.is_finite() && y.is_finite(), "value {i} isn't finite: {x} against {y}");
+            (x - y).abs()
+        })
+        .fold(0.0, f32::max)
+}
+
 pub(super) fn open(json: &str) -> Session {
     let mut s = Session::default();
     s.replace_project(Project::from_json(json).unwrap(), None);
