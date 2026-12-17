@@ -898,6 +898,25 @@ fn mpeg2_picture_clock_keeps_the_reader_of_saved_program_stream_analyses() {
     }
 }
 
+fn check_clock_problems(pool: &MediaPool, saved: &Footage, reloaded: &Footage, memory: bool) {
+    assert_eq!(reloaded.path, saved.path);
+    let t = t_of(saved.frame_rate, 5);
+    for legacy_first in [false, true] {
+        if legacy_first {
+            pool.frame_at(reloaded, t).unwrap();
+        }
+        assert!(pool.frame_at(saved, t).is_err());
+        let reason = pool.problem(saved).expect("saved picture clock needs reload");
+        assert!(reason.contains("MPEG picture timing changed"), "{reason}");
+        assert_eq!(pool.problem(reloaded), None, "memory={memory}, legacy_first={legacy_first}");
+        pool.frame_at(reloaded, t).unwrap();
+        assert_eq!(pool.problem(reloaded), None);
+        assert_eq!(pool.problem(saved), Some(reason));
+        pool.forget(&saved.path);
+        assert_eq!(pool.problem(saved), None);
+    }
+}
+
 #[test]
 fn mpeg2_picture_clock_keeps_saved_ts_edits_at_the_earliest_pts() {
     use effectcraft_color::Label;
@@ -939,8 +958,7 @@ fn mpeg2_picture_clock_keeps_saved_ts_edits_at_the_earliest_pts() {
         assert_eq!(reloaded.duration, saved.duration);
         assert_eq!(reloaded.frame_rate, saved.frame_rate);
         assert!(!reloaded.mpeg_picture_clock);
-        assert!(pool.frame_at(&saved, t_of(saved.frame_rate, 5)).is_err());
-        assert!(pool.frame_at(&reloaded, t_of(saved.frame_rate, 5)).is_ok());
+        check_clock_problems(&pool, &saved, &reloaded, memory);
     }
 
     for (probe_result, memory) in [(probe(&path), false), (probe_bytes(name, bytes.clone()), true)] {
