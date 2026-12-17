@@ -1040,7 +1040,10 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     } else if args.flag("--demo") || !args.flag("--empty") {
         s.execute("file.openDemoProject", json!({})).map_err(|e| Failure::Error(e.to_string()))?;
     }
-    let err = |e: effectcraft_engine::EngineError| Failure::Error(e.to_string());
+    let err = |e: effectcraft_engine::EngineError| match e {
+        effectcraft_engine::EngineError::BadParams { cmd, msg } if cmd == "renderQueue.add" => Failure::Error(format!("render: invalid parameters: {msg}")),
+        other => Failure::Error(other.to_string()),
+    };
     if !args.flag("--queue") {
         let Some(out) = args.opt("--out") else { return usage_err("render: --out FILE is required (or --queue)") };
         let out = &from_cwd(out)?;
@@ -1105,10 +1108,7 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
         for k in 0..s.project.render_queue.len() {
             let _ = s.execute("renderQueue.setRender", json!({"index": k + 1, "render": false}));
         }
-        let r = s.execute("renderQueue.add", p).map_err(|e| match e {
-            effectcraft_engine::EngineError::BadParams { msg, .. } => Failure::Error(format!("render: invalid parameters: {msg}")),
-            other => err(other),
-        })?;
+        let r = s.execute("renderQueue.add", p).map_err(err)?;
         note!(
             "{} → {} ({}×{}, {} frames, {})",
             r["compName"].as_str().unwrap_or("?"),
