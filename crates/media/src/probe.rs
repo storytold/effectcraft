@@ -218,7 +218,7 @@ fn turn_footage(f: &mut Footage, turn: Orientation) {
 
 pub(crate) fn footage_from_source(path: &str, src: &crate::stream::MediaSource) -> Footage {
     match src {
-        crate::stream::MediaSource::Craft(s) => footage_from_craft_info(path, s.info()),
+        crate::stream::MediaSource::Craft(s) | crate::stream::MediaSource::CraftPicture { picture: s, .. } => footage_from_craft_info(path, s.info()),
         crate::stream::MediaSource::Film(s) => footage_from_info(path, s.info()),
     }
 }
