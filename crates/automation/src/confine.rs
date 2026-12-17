@@ -458,8 +458,10 @@ impl Confinement {
                             self.check_render_folder(p)?;
                         }
                     }
-                    if let Some(p) = it.get("logPath").and_then(Value::as_str) {
-                        self.check(p, Access::Write)?;
+                    // Every Log setting writes beside the output when a render fails, even with no
+                    // `logPath` shown yet.
+                    if let Some(p) = it.get("outputPath").and_then(Value::as_str) {
+                        self.check(&effectcraft_engine::project::render_queue::log_path(p), Access::Write)?;
                     }
                 }
                 Ok(())
