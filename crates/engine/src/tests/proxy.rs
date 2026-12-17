@@ -698,10 +698,10 @@ fn cineon_settings_apply_to_footage_panel_thumbnail_and_tracking() {
     assert!(near(img.get(2, 0)[0], rendered), "tracker source frame: {}", img.get(2, 0)[0]);
 }
 
-/// The Footage panel and the trackers' native-size frames show tone-mapped HLG footage as the
-/// composition reads it, also in a project without a working space.
+/// The Footage panel, the Project panel thumbnail and the trackers' native-size frames show
+/// tone-mapped HLG footage as the composition reads it, also in a project without a working space.
 #[test]
-fn hlg_tone_map_applies_to_footage_panel_and_native_size_analysis_frames() {
+fn hlg_tone_map_applies_to_footage_panel_thumbnail_and_native_size_analysis_frames() {
     let mut s = session();
     let h = import(&mut s, "/m/hlg.mov");
     s.execute_checked("file.projectSettings", json!({"workingSpace": "none", "bitDepth": 32})).unwrap();
@@ -728,4 +728,36 @@ fn hlg_tone_map_applies_to_footage_panel_and_native_size_analysis_frames() {
     let (img, offset) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
     assert_eq!(offset, [0.0; 2]);
     assert!(gap(&img, &layer.img) < 1e-4, "tracker source frame: {:?} against {:?}", img.data, layer.img.data);
+    let (tw, th, rgba) = (s.thumbnail_job(h, Tick::ZERO, 64).unwrap())().unwrap();
+    assert_eq!((tw, th), (4, 4));
+    for (i, p) in layer.img.data.iter().enumerate() {
+        for ch in 0..4 {
+            // The thumbnail is 8 bits: over-range light (HLG above reference white at 32 bpc)
+            // clips as any 8-bit output clips it.
+            let d = (rgba[i * 4 + ch] as f32 / 255.0 - p[ch].clamp(0.0, 1.0)).abs();
+            assert!(d <= 1.5 / 255.0, "thumbnail pixel {i} channel {ch}: {d} against {:?}", layer.img.data[i]);
+        }
+    }
+}
+
+/// With a working space, moving the output to Rec. 2100 HLG stops the tone map in the composition
+/// and in the Project panel thumbnail alike, and the thumbnail's key changes to rebuild it: the
+/// key follows the HLG-for-SDR step, not the whole pipeline, so a still's thumbnail keeps its key.
+#[test]
+fn hlg_tone_map_output_space_switch_rebuilds_the_project_panel_thumbnail() {
+    let mut s = session();
+    let h = import(&mut s, "/m/hlg.mov");
+    let still = import(&mut s, "/m/red16.png");
+    s.execute_checked("file.projectSettings", json!({"workingSpace": "srgb", "bitDepth": 32})).unwrap();
+    s.execute_checked("file.interpretFootage", json!({"item": h.0, "colorProfile": "rec2100hlg", "toneMapHdr": true})).unwrap();
+    let thumb = |s: &Session| (s.thumbnail_job(h, Tick::ZERO, 64).unwrap())().unwrap().2;
+    let key = s.thumbnail_key(h, Tick::ZERO, 64).unwrap();
+    let still_key = s.thumbnail_key(still, Tick::ZERO, 64).unwrap();
+    let mapped = thumb(&s);
+    s.execute_checked("file.projectSettings", json!({"outputSpace": "rec2100hlg"})).unwrap();
+    assert_ne!(s.thumbnail_key(h, Tick::ZERO, 64).unwrap(), key, "the thumbnail ignores the project's colour pipeline");
+    assert_eq!(s.thumbnail_key(still, Tick::ZERO, 64).unwrap(), still_key, "a thumbnail the HLG step doesn't reach was rebuilt");
+    let raw = thumb(&s);
+    let gap = mapped.iter().zip(&raw).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+    assert!(gap > 10, "the thumbnail kept the conversion after the output went HDR: gap {gap} of 255");
 }
