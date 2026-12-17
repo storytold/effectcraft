@@ -686,10 +686,12 @@ struct Inner {
     /// Conformed files being written right now.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     conforming: Mutex<HashSet<std::path::PathBuf>>,
-    /// Conformed files that failed to write (the source didn't decode) this session: their
-    /// audio is read from the decoder instead of trying again on every read.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    conform_failed: Mutex<HashSet<std::path::PathBuf>>,
+    /// Conformed files that failed to write (the source didn't decode) this session, with the
+    /// footage path each is of: their audio is read from the decoder instead of trying again on
+    /// every read, until the path is forgotten, as the source they failed from is. One kept longer
+    /// would outlive that source: a file that replaces it at the same size and time has the same
+    /// conformed name.
+    conform_failed: Mutex<HashMap<std::path::PathBuf, String>>,
     /// Movies that failed to open or decode (path to a readable reason; see
     /// [`FootageSource::problem`]). The first failure of a file is logged, later ones are not.
     problems: Mutex<HashMap<Arc<str>, String>>,
@@ -941,13 +943,14 @@ impl MediaPool {
     }
 
     /// Forget a file (after it changed on disk or its project closed, or to retry a file that
-    /// failed to open). A decode of any file in flight meanwhile keeps nothing (see
+    /// failed to open or conform). A decode of any file in flight meanwhile keeps nothing (see
     /// [`CacheState::forgets`]).
     pub fn forget(&self, path: &str) {
         lock(&self.inner.sources).map.remove(path);
         lock(&self.inner.models).remove(path);
         lock(&self.inner.gifs).remove(path);
         lock(&self.inner.problems).remove(path);
+        lock(&self.inner.conform_failed).retain(|_, of| of != path);
         let mut c = lock(&self.inner.cache);
         let keys: Vec<Key> = c.lru.map.keys().filter(|k| &*k.path == path).cloned().collect();
         for k in keys {
@@ -1063,7 +1066,7 @@ impl MediaPool {
     /// forgotten and opened again.
     #[cfg(not(target_arch = "wasm32"))]
     fn conform(&self, footage: &Footage, file: std::path::PathBuf, stamp: FileStamp, frames: usize, rate: u32) {
-        if lock(&self.inner.conform_failed).contains(&file) {
+        if lock(&self.inner.conform_failed).contains_key(&file) {
             return;
         }
         // (opened by the asking read, which decodes from the same source next)
@@ -1084,7 +1087,7 @@ impl MediaPool {
             if let Err(e) = written {
                 let _ = std::fs::remove_file(&tmp);
                 log::warn!("media: could not write conformed audio {} of {path}: {e}", file.display());
-                lock(&pool.inner.conform_failed).insert(file.clone());
+                lock(&pool.inner.conform_failed).insert(file.clone(), path);
             }
             lock(&pool.inner.conforming).remove(&file);
         });
@@ -2300,7 +2303,7 @@ mod tests {
         assert!(pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000).iter().all(|v| *v == 0.0));
         conforms_finish(&pool);
         assert!(!file.exists() && !file.with_extension("tmp").exists(), "no conformed file was left");
-        assert!(lock(&pool.inner.conform_failed).contains(&file));
+        assert!(lock(&pool.inner.conform_failed).contains_key(&file));
         // Later reads go to the decoder without trying again.
         pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000);
         assert!(lock(&pool.inner.conforming).is_empty());
@@ -2324,13 +2327,18 @@ mod tests {
         crate::craft_source::dolby_vision_tests::movie_with_sound(&record)
     }
 
+    /// Writes `bytes` to the file at `path`, modified at `modified`.
+    fn write_dated(path: &std::path::Path, bytes: &[u8], modified: std::time::SystemTime) {
+        std::fs::write(path, bytes).unwrap();
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(modified).unwrap();
+    }
+
     /// Saves `bytes` over the file at `path` as apps save: a new file renamed into place, a
     /// moment later.
     fn save_over(path: &std::path::Path, bytes: &[u8]) {
         let saving = path.with_extension("saving");
-        std::fs::write(&saving, bytes).unwrap();
         let later = std::fs::metadata(path).unwrap().modified().unwrap() + std::time::Duration::from_secs(2);
-        std::fs::File::options().write(true).open(&saving).unwrap().set_modified(later).unwrap();
+        write_dated(&saving, bytes, later);
         std::fs::rename(&saving, path).unwrap();
     }
 
@@ -2411,6 +2419,38 @@ mod tests {
         conforms_finish(&pool);
         assert!(file.exists(), "the saved file conformed once its path was forgotten");
         assert!(!started, "a conform started while the earlier file was open");
+    }
+
+    /// A movie that replaces one the pool refuses, at the same size and modification time,
+    /// conforms once its path is forgotten, as File ▸ Reload Footage forgets it: the refused movie's
+    /// conform failure goes with its source. Until then neither is tried again.
+    #[test]
+    fn a_movie_replacing_a_refused_one_conforms_once_forgotten() {
+        let (shown, refused) = (movie(8, 4), movie(5, 0));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replaced.mkv");
+        // (the item it was imported as, from the movie that replaces it)
+        std::fs::write(&path, &shown).unwrap();
+        let footage = crate::probe::probe(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        write_dated(&path, &refused, modified);
+        let pool = MediaPool::new();
+        pool.set_conform_folder(Some(dir.path().join("conformed")));
+        let file = pool.conformed_path(&footage.path, 48_000).unwrap();
+        let sound = || pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000);
+        assert!(sound().iter().all(|v| *v == 0.0), "the refused movie played");
+        let opens = pool.stats().opened;
+        for _ in 0..3 {
+            sound();
+        }
+        conforms_finish(&pool);
+        assert_eq!(pool.stats().opened, opens, "the refused movie was opened again");
+        write_dated(&path, &shown, modified);
+        assert_eq!(pool.conformed_path(&footage.path, 48_000), Some(file.clone()), "the replacement has the refused movie's identity");
+        pool.forget(&footage.path);
+        assert!(sound().iter().any(|v| *v != 0.0), "the replacement plays");
+        conforms_finish(&pool);
+        assert!(file.exists(), "the replacement conformed once its path was forgotten");
     }
 
     // Regression test for #382 (#274): resampling footage audio divided by the requested mix
