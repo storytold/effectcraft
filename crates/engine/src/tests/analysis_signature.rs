@@ -72,6 +72,47 @@ fn saved_analysis_keys_distinguish_mpeg_picture_clocks() {
 }
 
 #[test]
+fn losing_the_mpeg_picture_clock_on_reload_clears_saved_stabilization() {
+    use effectcraft_project::{Footage, ItemKind};
+    use std::sync::Arc;
+
+    struct Indexed(Footage);
+    impl crate::Importer for Indexed {
+        fn probe(&self, _: &str) -> Result<Footage, String> {
+            Ok(self.0.clone())
+        }
+    }
+    for automatic in [false, true] {
+        let mut s = open(ANALYSED_0_24);
+        let id = ItemId(1);
+        let p = Arc::make_mut(&mut s.project);
+        let ItemKind::Footage(f) = &mut p.item_mut(id).unwrap().kind else { panic!("expected footage") };
+        f.path = "clip.ts".into();
+        f.codec = "MPEG-2".into();
+        f.mpeg_picture_clock = true;
+        let indexed = Footage { mpeg_picture_clock: false, ..f.clone() };
+        s.importer = Some(Arc::new(Indexed(indexed.clone())));
+        let layer = p.comp(COMP).unwrap().layer(CLIP).unwrap();
+        let key = crate::analysis::frames_key::analysis_key(p, COMP, layer, WARP);
+        let layer = p.comp_mut(COMP).unwrap().layer_mut(CLIP).unwrap();
+        layer.props.find_group_mut(WARP).unwrap().get_mut(ANALYSIS_KEY).unwrap().value = Value::Str(key);
+        assert!(!saved(&s)[0].0.is_empty());
+        s.mark_saved();
+        if automatic {
+            s.footage_stamps.insert(indexed.path.clone(), (1, 1));
+            let result = crate::footage_reload::apply_stamps(&mut s, vec![(indexed.path.clone(), Some((2, 1)))]).unwrap();
+            assert_eq!(result["reloaded"], 1);
+            assert!(!s.is_dirty());
+        } else {
+            crate::footage_reload::reload_items(&mut s, &[id]).unwrap();
+        }
+        assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if *f == indexed));
+        assert!(saved(&s)[0].0.is_empty());
+        assert!(s.warp_pending.contains(&(COMP, CLIP, WARP)));
+    }
+}
+
+#[test]
 fn analyses_saved_by_0_24_survive_edits_that_keep_their_frames() {
     let mut s = open(ANALYSED_0_24);
     let before = saved(&s);

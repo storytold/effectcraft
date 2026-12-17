@@ -197,6 +197,8 @@ fn refreshed(s: &Session, f: &Footage, probed: Footage) -> Footage {
         }
         return nf;
     }
+    // Even a source with the same duration and frame rate can lose its picture clock.
+    nf.mpeg_picture_clock = probed.mpeg_picture_clock;
     nf.codec = probed.codec;
     nf.has_video = probed.has_video;
     nf.has_audio = probed.has_audio;
@@ -310,7 +312,13 @@ fn apply_reloads(s: &mut Session, updates: Vec<(ItemId, Footage)>, undoable: boo
             Ok(())
         })?;
     } else {
-        let p = Arc::make_mut(&mut s.project);
+        // A watcher reload bypasses Session::edit. Keep the prior frames for
+        // analysis validation only when the MPEG reader changed timelines.
+        let clock_changed = updates
+            .iter()
+            .any(|(i, f)| matches!(s.project.item(*i).map(|it| &it.kind), Some(ItemKind::Footage(old)) if old.mpeg_picture_clock != f.mpeg_picture_clock));
+        let mut next = clock_changed.then(|| (*s.project).clone());
+        let p = next.as_mut().unwrap_or_else(|| Arc::make_mut(&mut s.project));
         let mut changed = false;
         for (i, f) in updates {
             if let Some(it) = p.item_mut(i)
@@ -319,6 +327,10 @@ fn apply_reloads(s: &mut Session, updates: Vec<(ItemId, Footage)>, undoable: boo
                 it.kind = ItemKind::Footage(f);
                 changed = true;
             }
+        }
+        if let Some(mut project) = next {
+            s.sync_frame_analyses(&mut project);
+            s.project = Arc::new(project);
         }
         if changed {
             let dirty = s.is_dirty();

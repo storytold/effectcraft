@@ -25,7 +25,10 @@ first picture. Transport streams with two playable audio tracks keep the earlies
 timestamp. Their first picture may come later.
 
 Older projects keep the pictures and sound their edits and saved analyses used, even after
-reloading or relinking. To use the new timing, import the file as a new footage item.
+reloading or relinking an unchanged file. To use the new timing, import the file as a new
+footage item. If a changed file can no longer use the saved picture timing, reload it before
+playback. Reloading switches to the available timestamps and clears analyses based on the
+old pictures. Check your cuts and run any needed analysis again.
 
 **Keep a copy before saving in an older version of EffectCraft.** Versions that predate this
 timing setting discard it when they save. If timestamps are missing or audio starts before

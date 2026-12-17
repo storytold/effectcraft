@@ -1292,16 +1292,18 @@ impl Inner {
         // whole; in-memory files (`add_bytes`) and wasm32 builds open from bytes.
         let in_memory = lock(&self.files).contains_key(&**path);
         let file = std::path::Path::new(&**path);
-        let in_place = if in_memory { None } else { crate::stream::open_source_with_origin(file, mpeg_picture_clock) };
+        let mut timing = crate::craft_source::MpegClock::new(mpeg_picture_clock);
+        let in_place = if in_memory { None } else { crate::stream::open_source_with_origin(file, &mut timing) };
         let in_place = in_place.map(|(src, stamp)| {
             let (header, reader) = (crate::stream::movie_header(file), crate::stream::file_reader(file));
-            (src.map(|src| Opened::new(src, header.as_deref(), reader.as_deref())), ReadFile::new(path.clone(), stamp))
+            (src.and_then(|src| timing.check_playback().map(|()| Opened::new(src, header.as_deref(), reader.as_deref()))), ReadFile::new(path.clone(), stamp))
         });
         let (opened, read) = in_place.unwrap_or_else(|| {
             let (bytes, read) = self.read_file(path);
             let opened = bytes.and_then(|bytes| {
                 let name = std::path::Path::new(&**path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                let src = crate::stream::open_bytes_with_origin(&name, bytes.clone(), mpeg_picture_clock)?;
+                let src = crate::stream::open_bytes_with_origin(&name, bytes.clone(), &mut timing)?;
+                timing.check_playback()?;
                 Ok(Opened::new(src, Some(&bytes), Some(&bytes)))
             });
             (opened, read)

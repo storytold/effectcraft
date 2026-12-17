@@ -58,6 +58,7 @@ fn compatible(old: &Footage, new: &Footage) -> bool {
         && old.height == new.height
         && old.has_video == new.has_video
         && old.has_audio == new.has_audio
+        && old.mpeg_picture_clock == new.mpeg_picture_clock
         && (old.kind == FootageKind::Audio || (old.width > 0 && old.height > 0))
         && (old.codec.is_empty() || old.codec == new.codec)
         && (!matches!(old.kind, FootageKind::Video | FootageKind::Audio)
@@ -303,6 +304,14 @@ mod tests {
         assert!(!reloaded.missing);
         assert!(!reloaded.mpeg_picture_clock);
         assert_eq!(reloaded.duration, old.duration);
+    }
+
+    #[test]
+    fn relink_rejects_a_different_clock_even_when_the_duration_matches() {
+        let dir = Fixture::new();
+        let (_, _, fresh) = setup(&dir, "clip.ts");
+        let indexed = Footage { mpeg_picture_clock: false, ..fresh.clone() };
+        assert!(!compatible(&fresh, &indexed));
     }
 
     #[test]

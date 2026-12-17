@@ -13,6 +13,7 @@ use std::sync::Arc;
 use effectcraft_render::reads::FileStamp;
 use effectcraft_time::Tick;
 
+use crate::craft_source::MpegClock;
 use crate::{MediaError, Result};
 
 /// A decoded video frame from either `craft-media-source` or `filmcraft-media`.
@@ -142,13 +143,13 @@ impl filmcraft_media::MediaSource for MpegFallback {
 /// Open an in-memory movie/audio source, trying migrated `craft-media-source` routes first.
 #[cfg(test)]
 pub(crate) fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Result<MediaSource> {
-    open_bytes_with_origin(name, bytes, true)
+    open_bytes_with_origin(name, bytes, &mut MpegClock::new(true))
 }
 
-pub(crate) fn open_bytes_with_origin(name: &str, bytes: Arc<[u8]>, mpeg_picture_clock: bool) -> Result<MediaSource> {
+pub(crate) fn open_bytes_with_origin(name: &str, bytes: Arc<[u8]>, timing: &mut MpegClock) -> Result<MediaSource> {
     let film = || filmcraft_codecs::open_bytes(name, bytes.clone());
     let mut note = None;
-    if let Some(res) = crate::craft_source::open_bytes_with_fallback(name, bytes.clone(), mpeg_picture_clock, &mut note) {
+    if let Some(res) = crate::craft_source::open_bytes_with_fallback(name, bytes.clone(), timing, &mut note) {
         return res.map(|craft| preferring_film_for_vorbis(craft, || film().ok())).map_err(MediaError::from);
     }
     film().map_err(MediaError::from).and_then(|source| film_fallback(source, note))
@@ -243,11 +244,11 @@ fn name_of(path: &Path) -> String {
 /// With the file's identity as opened.
 #[cfg(test)]
 pub(crate) fn open_source(path: &Path) -> Option<(Result<MediaSource>, FileStamp)> {
-    open_source_with_origin(path, true)
+    open_source_with_origin(path, &mut MpegClock::new(true))
 }
 
 #[cfg(any(unix, windows))]
-pub(crate) fn open_source_with_origin(path: &Path, mpeg_picture_clock: bool) -> Option<(Result<MediaSource>, FileStamp)> {
+pub(crate) fn open_source_with_origin(path: &Path, timing: &mut MpegClock) -> Option<(Result<MediaSource>, FileStamp)> {
     let reader = Arc::new(FileReader::open(path).ok()?);
     let stamp = reader.stamp;
     let name = name_of(path);
@@ -256,7 +257,7 @@ pub(crate) fn open_source_with_origin(path: &Path, mpeg_picture_clock: bool) -> 
     let mut note = None;
     let film = || filmcraft_media::reader::open_reader(&name, fc_reader.clone(), &filmcraft_codecs::reader_openers(), &filmcraft_codecs::openers());
     if let Ok(head) = craft_media_source::read_range(&*craft_reader, 0, crate::craft_source::NATIVE_SNIFF_HEAD_LEN)
-        && let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader, mpeg_picture_clock, &mut note)
+        && let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader, timing, &mut note)
     {
         return Some((res.map(|craft| preferring_film_for_vorbis(craft, || film().ok())).map_err(MediaError::from), stamp));
     }
@@ -265,7 +266,7 @@ pub(crate) fn open_source_with_origin(path: &Path, mpeg_picture_clock: bool) -> 
 
 /// Without a native file system there is no in-place source: always `None`.
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn open_source_with_origin(_path: &Path, _mpeg_picture_clock: bool) -> Option<(Result<MediaSource>, FileStamp)> {
+pub(crate) fn open_source_with_origin(_path: &Path, _timing: &mut MpegClock) -> Option<(Result<MediaSource>, FileStamp)> {
     None
 }
 
@@ -333,14 +334,14 @@ pub(crate) fn movie_header(_path: &Path) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 pub(crate) fn probe_source(path: &Path) -> Option<Result<MediaSource>> {
-    probe_source_with_origin(path, true)
+    probe_source_with_origin(path, &mut MpegClock::new(true))
 }
 
 /// Probing in place: the opened container when `path` is a movie/audio container a reader opener
 /// handles and nothing probed before containers (stills, layered and vector documents, 3D models)
 /// claims it. `None`: probe the whole file's bytes as before.
 #[cfg(any(unix, windows))]
-pub(crate) fn probe_source_with_origin(path: &Path, mpeg_picture_clock: bool) -> Option<Result<MediaSource>> {
+pub(crate) fn probe_source_with_origin(path: &Path, timing: &mut MpegClock) -> Option<Result<MediaSource>> {
     let ext = crate::ext_of(path);
     if crate::STILL_EXTENSIONS.contains(&ext.as_str()) || crate::MODEL_EXTENSIONS.contains(&ext.as_str()) {
         return None;
@@ -357,14 +358,14 @@ pub(crate) fn probe_source_with_origin(path: &Path, mpeg_picture_clock: bool) ->
     let fc_reader: filmcraft_media::SharedReader = reader;
     let mut note = None;
     let film = || filmcraft_codecs::reader_openers().into_iter().find_map(|open| open(&name, legacy_head, &fc_reader));
-    if let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader, mpeg_picture_clock, &mut note) {
+    if let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader, timing, &mut note) {
         return Some(res.map(|craft| preferring_film_for_vorbis(craft, || film().and_then(|r| r.ok()))).map_err(MediaError::from));
     }
     film().map(|r| r.map_err(MediaError::from).and_then(|source| film_fallback(source, note)))
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn probe_source_with_origin(_path: &Path, _mpeg_picture_clock: bool) -> Option<Result<MediaSource>> {
+pub(crate) fn probe_source_with_origin(_path: &Path, _timing: &mut MpegClock) -> Option<Result<MediaSource>> {
     None
 }
 

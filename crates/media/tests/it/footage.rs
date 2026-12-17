@@ -916,6 +916,33 @@ fn mpeg2_picture_clock_keeps_saved_ts_edits_at_the_earliest_pts() {
     let first = |i: usize| index.streams[i].pts_range().unwrap().0;
     assert_eq!(first(0) - first(1), 3600);
 
+    // One trailing byte disqualifies the picture clock without changing the index,
+    // rate or duration. Playback must not substitute the other clock before reload.
+    let mut padded = bytes.to_vec();
+    padded.push(0);
+    let dir = tempfile::tempdir().unwrap();
+    let changed = dir.path().join(name);
+    std::fs::write(&changed, &padded).unwrap();
+    for memory in [false, true] {
+        let pool = MediaPool::new();
+        let mut saved = probe(&path).unwrap();
+        let reloaded = if memory {
+            let data: Arc<[u8]> = padded.clone().into();
+            pool.add_bytes(name, data.clone());
+            saved.path = name.into();
+            effectcraft_media::probe_bytes_noting_with_origin(name, data, true).unwrap().0
+        } else {
+            saved.path = changed.to_string_lossy().into_owned();
+            effectcraft_media::probe_with_origin(&changed, true).unwrap()
+        };
+        assert!(saved.mpeg_picture_clock);
+        assert_eq!(reloaded.duration, saved.duration);
+        assert_eq!(reloaded.frame_rate, saved.frame_rate);
+        assert!(!reloaded.mpeg_picture_clock);
+        assert!(pool.frame_at(&saved, t_of(saved.frame_rate, 5)).is_err());
+        assert!(pool.frame_at(&reloaded, t_of(saved.frame_rate, 5)).is_ok());
+    }
+
     for (probe_result, memory) in [(probe(&path), false), (probe_bytes(name, bytes.clone()), true)] {
         let mut project = Project::default();
         let id = project.add_item(name, Label::Aqua, None, ItemKind::Footage(probe_result.unwrap()));

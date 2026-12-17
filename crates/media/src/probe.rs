@@ -31,9 +31,10 @@ pub fn probe(path: impl AsRef<Path>) -> Result<Footage> {
 pub fn probe_with_origin(path: impl AsRef<Path>, mpeg_picture_clock: bool) -> Result<Footage> {
     let path = path.as_ref();
     // A movie is read in place (its index), not loaded whole.
-    if let Some(src) = crate::stream::probe_source_with_origin(path, mpeg_picture_clock) {
+    let mut timing = crate::craft_source::MpegClock::new(mpeg_picture_clock);
+    if let Some(src) = crate::stream::probe_source_with_origin(path, &mut timing) {
         let mut f = footage_from_source(&path.to_string_lossy(), &src?);
-        f.mpeg_picture_clock &= mpeg_picture_clock;
+        f.mpeg_picture_clock = timing.applied;
         if ext_of(path) == "wav"
             && let Ok(bytes) = crate::read_regular_file(path)
         {
@@ -164,9 +165,10 @@ fn probe_bytes_with_origin(path: &str, bytes: Arc<[u8]>, mpeg_picture_clock: boo
     let shown = video_shown(&bytes);
     // A WAV's cue points and XMP markers become the footage's markers.
     let markers = crate::wav_markers::read(&bytes);
-    let src = crate::stream::open_bytes_with_origin(&name, bytes, mpeg_picture_clock)?;
+    let mut timing = crate::craft_source::MpegClock::new(mpeg_picture_clock);
+    let src = crate::stream::open_bytes_with_origin(&name, bytes, &mut timing)?;
     let mut f = footage_from_source(path, &src);
-    f.mpeg_picture_clock &= mpeg_picture_clock;
+    f.mpeg_picture_clock = timing.applied;
     f.markers = markers;
     turn_footage(&mut f, turn);
     correct_rate(&mut f, rate);
@@ -272,8 +274,6 @@ pub(crate) fn footage_from_craft_info(path: &str, info: &craft_media_source::Med
         missing: false,
         sequence: Vec::new(),
         color_profile: v.and_then(|v| profile_of_craft(&v.color)),
-        // Includes the 192-byte BDAV/AVCHD variant. The reader checks clock eligibility.
-        mpeg_picture_clock: info.container.starts_with("MPEG-2 TS") && v.is_some_and(|v| v.codec == "MPEG-2"),
         file_timecode: v.and(info.start_timecode),
         ..Default::default()
     }
@@ -323,9 +323,6 @@ pub(crate) fn footage_from_info(path: &str, info: &filmcraft_media::MediaInfo) -
         missing: false,
         sequence: Vec::new(),
         color_profile: v.and_then(|v| profile_of(&v.color)),
-        // Sparse program streams use FilmCraft's reconstructed picture order.
-        // MPEG-1 packs can also contain MPEG-2 video.
-        mpeg_picture_clock: matches!(info.container.as_str(), "MPEG-1 System" | "MPEG-2 PS") && v.is_some_and(|v| v.codec.starts_with("MPEG-2 Video")),
         // counted in video frames, so only with a video stream
         file_timecode: v.and(info.start_timecode),
         ..Default::default()
