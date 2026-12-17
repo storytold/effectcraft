@@ -207,7 +207,7 @@ mod tests {
 
     struct Probe;
     impl crate::Importer for Probe {
-        fn probe_picture_clock(&self, path: &str) -> std::result::Result<Footage, String> {
+        fn probe_picture_clock(&self, path: &str, _: &dyn crate::Services) -> std::result::Result<Footage, String> {
             self.probe(path)
         }
         fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
@@ -325,7 +325,7 @@ mod tests {
     fn recursive_relink_rejects_a_rewritten_picture_clock_candidate() {
         struct Rewrite;
         impl crate::Importer for Rewrite {
-            fn probe_picture_clock(&self, path: &str) -> std::result::Result<Footage, String> {
+            fn probe_picture_clock(&self, path: &str, _: &dyn crate::Services) -> std::result::Result<Footage, String> {
                 self.probe(path)
             }
             fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
@@ -435,7 +435,7 @@ mod tests {
     fn companion_relink_uses_stable_fallback_after_preferred_file_changes() {
         struct Rewrite(String);
         impl crate::Importer for Rewrite {
-            fn probe_picture_clock(&self, path: &str) -> std::result::Result<Footage, String> {
+            fn probe_picture_clock(&self, path: &str, _: &dyn crate::Services) -> std::result::Result<Footage, String> {
                 self.probe(path)
             }
             fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
@@ -475,7 +475,7 @@ mod tests {
             target: String,
         }
         impl crate::Importer for Rewrite {
-            fn probe_picture_clock(&self, path: &str) -> std::result::Result<Footage, String> {
+            fn probe_picture_clock(&self, path: &str, _: &dyn crate::Services) -> std::result::Result<Footage, String> {
                 self.probe(path)
             }
             fn probe(&self, path: &str) -> std::result::Result<Footage, String> {

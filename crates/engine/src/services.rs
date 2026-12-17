@@ -12,6 +12,11 @@ pub fn pcraft_too_large() -> std::io::Error {
 /// Host services (file access) injected by the frontend.
 pub trait Services: Send + Sync {
     fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>>;
+    /// Open a recovery candidate under the host's read policy. The probe
+    /// must use this handle, even if another file takes its place.
+    fn open_picture_file(&self, _path: &str) -> std::io::Result<std::fs::File> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
     /// Content identity for media, independent of its stored path.
     fn file_fingerprint(&self, path: &str) -> std::io::Result<[u8; 32]> {
         Ok(Sha256::digest(self.read_file(path)?).into())
@@ -90,6 +95,21 @@ pub trait Services: Send + Sync {
 pub struct FsServices;
 
 impl Services for FsServices {
+    fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // A named pipe must not wait for a writer before the type check.
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        }
+        let file = options.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        Ok(file)
+    }
     fn file_fingerprint(&self, path: &str) -> std::io::Result<[u8; 32]> {
         use std::io::{Error, ErrorKind, Read};
         if !std::fs::metadata(path)?.is_file() {
@@ -175,7 +195,7 @@ pub trait Importer: Send + Sync {
         self.probe(path)
     }
     /// Check an inferred location using only the named stream, without loading side files.
-    fn probe_picture_clock(&self, _path: &str) -> std::result::Result<effectcraft_project::Footage, String> {
+    fn probe_picture_clock(&self, _path: &str, _services: &dyn Services) -> std::result::Result<effectcraft_project::Footage, String> {
         Err("cannot verify saved MPEG picture timing".into())
     }
     /// [`probe`](Self::probe), and what the import left out of the file (a 3D model's textures
@@ -200,6 +220,7 @@ mod tests {
     fn fs_services_read_only_regular_files() {
         let dir = std::env::temp_dir();
         assert!(FsServices.read_file(&dir.to_string_lossy()).is_err());
+        assert!(FsServices.open_picture_file(&dir.to_string_lossy()).is_err());
         #[cfg(unix)]
         assert!(FsServices.read_file("/dev/zero").is_err());
         let f = dir.join(format!("ec-services-read-{}.txt", std::process::id()));

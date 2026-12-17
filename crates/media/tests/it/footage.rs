@@ -833,8 +833,8 @@ fn mpeg2_picture_clock_preserves_sparse_ps_and_regular_ts() {
         let Some(path) = ffmpeg_fixture(name, &args) else { return };
         let disk = probe(&path).expect("probe file");
         let bytes: Arc<[u8]> = std::fs::read(&path).unwrap().into();
-        let checked_disk = effectcraft_media::probe_picture_clock(&disk.path, None);
-        let checked_memory = effectcraft_media::probe_picture_clock(name, Some(bytes.clone()));
+        let checked_disk = effectcraft_media::probe_picture_clock(&disk.path, std::fs::File::open(&path).unwrap());
+        let checked_memory = effectcraft_media::probe_picture_clock_bytes(name, bytes.clone());
         if tracks == 2 {
             assert_eq!(disk.codec, "MPEG-2", "{name} must stay on the shared reader");
             assert!(checked_disk.is_err() && checked_memory.is_err());
@@ -842,6 +842,10 @@ fn mpeg2_picture_clock_preserves_sparse_ps_and_regular_ts() {
         }
         let memory = probe_bytes(name, bytes.clone()).expect("probe bytes");
         assert_eq!(checked_disk.unwrap(), disk, "{name}");
+        // A path is just the recorded name. A decoder must not need it to exist.
+        let alias = format!("unmapped-{name}");
+        let by_handle = effectcraft_media::probe_picture_clock(&alias, std::fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(by_handle, Footage { path: alias, ..disk.clone() });
         assert_eq!(checked_memory.unwrap(), memory, "{name}");
         for (footage, from_bytes) in [(disk, false), (memory, true)] {
             let pool = MediaPool::new();

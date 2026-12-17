@@ -23,8 +23,10 @@ impl Importer for MediaImporter {
     fn probe_with_origin(&self, path: &str, mpeg_picture_clock: bool) -> Result<Footage, String> {
         effectcraft_media::probe_with_origin(path, mpeg_picture_clock).map_err(|e| e.to_string())
     }
-    fn probe_picture_clock(&self, path: &str) -> Result<Footage, String> {
-        effectcraft_media::probe_picture_clock(path, None).map_err(|e| e.to_string())
+    #[cfg(any(unix, windows))]
+    fn probe_picture_clock(&self, path: &str, services: &dyn effectcraft_engine::Services) -> Result<Footage, String> {
+        let file = services.open_picture_file(path).map_err(|e| e.to_string())?;
+        effectcraft_media::probe_picture_clock(path, file).map_err(|e| e.to_string())
     }
     fn probe_noting(&self, path: &str) -> Result<(Footage, Option<String>), String> {
         effectcraft_media::probe_noting(path).map_err(|e| e.to_string())

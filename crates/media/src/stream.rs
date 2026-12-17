@@ -171,7 +171,10 @@ impl FileReader {
     pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
         #[cfg(test)]
         crate::count_open(path);
-        let file = std::fs::File::open(path)?;
+        Self::from_file(path, std::fs::File::open(path)?)
+    }
+
+    fn from_file(path: &Path, file: std::fs::File) -> std::io::Result<Self> {
         let m = file.metadata()?;
         if !m.is_file() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a file", path.display())));
@@ -346,7 +349,18 @@ pub(crate) fn probe_source_with_origin(path: &Path, timing: &mut MpegClock) -> O
     if crate::STILL_EXTENSIONS.contains(&ext.as_str()) || crate::MODEL_EXTENSIONS.contains(&ext.as_str()) {
         return None;
     }
-    let reader = Arc::new(FileReader::open(path).ok()?);
+    probe_reader(path, FileReader::open(path).ok()?, timing)
+}
+
+/// Probe only the supplied file. The path is a format hint, never reopened.
+#[cfg(any(unix, windows))]
+pub(crate) fn probe_open_file(path: &Path, file: std::fs::File, timing: &mut MpegClock) -> Option<Result<MediaSource>> {
+    probe_reader(path, FileReader::from_file(path, file).ok()?, timing)
+}
+
+#[cfg(any(unix, windows))]
+fn probe_reader(path: &Path, reader: FileReader, timing: &mut MpegClock) -> Option<Result<MediaSource>> {
+    let reader = Arc::new(reader);
     let head = filmcraft_media::reader::read_range(&*reader, 0, crate::craft_source::NATIVE_SNIFF_HEAD_LEN).ok()?;
     let legacy_head = &head[..head.len().min(filmcraft_media::reader::HEAD_LEN)];
     let name = path.to_string_lossy();

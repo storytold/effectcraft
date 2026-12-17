@@ -38,6 +38,9 @@ pub enum Access {
 pub struct Confinement {
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
+    /// Pin the granted directories once. Recovery reads stay relative to them.
+    #[cfg(any(unix, windows))]
+    directories: Arc<Vec<(PathBuf, cap_std::fs::Dir)>>,
 }
 
 /// Commands that run code, act outside the project or open other applications, besides the
@@ -186,7 +189,22 @@ impl Confinement {
         let real = |p: &PathBuf| p.canonicalize().map_err(|e| Error::BadArgs(format!("automation root {}: {e}", p.display())));
         let read = read.iter().map(real).collect::<Result<Vec<_>>>()?;
         let write = write.iter().map(real).collect::<Result<Vec<_>>>()?;
-        Ok(Self { read, write })
+        #[cfg(any(unix, windows))]
+        let directories = read
+            .iter()
+            .chain(&write)
+            .map(|root| {
+                cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())
+                    .map(|dir| (root.clone(), dir))
+                    .map_err(|e| Error::BadArgs(format!("automation root {}: {e}", root.display())))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            read,
+            write,
+            #[cfg(any(unix, windows))]
+            directories: Arc::new(directories),
+        })
     }
 
     /// The read roots (resolved); the write roots may be read too.
@@ -649,6 +667,30 @@ impl ConfinedServices {
 }
 
 impl Services for ConfinedServices {
+    #[cfg(any(unix, windows))]
+    fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+        use std::io::{Error, ErrorKind};
+        let resolved = self.confinement.check(path, Access::Read).map_err(|e| Error::new(ErrorKind::PermissionDenied, e.to_string()))?;
+        let (dir, relative) = self
+            .confinement
+            .directories
+            .iter()
+            .find_map(|(root, dir)| resolved.strip_prefix(root).ok().map(|relative| (dir, relative)))
+            .ok_or(ErrorKind::PermissionDenied)?;
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        }
+        let file = dir.open_with(relative, &options)?.into_std();
+        if !file.metadata()?.is_file() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        Ok(file)
+    }
+
     fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
         self.confinement.check(path, Access::Read).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
         self.inner.read_file(path)
@@ -792,6 +834,44 @@ mod tests {
         "track.property",
         "track.setTarget",
     ];
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn recovery_uses_a_regular_file_in_a_granted_directory() {
+        use std::io::Read;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("shots/clip.ts");
+        std::fs::create_dir(tmp.path().join("shots")).unwrap();
+        std::fs::write(&path, b"original").unwrap();
+        for (read, write) in [(vec![tmp.path().to_owned()], vec![]), (vec![], vec![tmp.path().to_owned()])] {
+            let services = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), Confinement::new(&read, &write).unwrap());
+            let mut file = services.open_picture_file(&path.to_string_lossy()).unwrap();
+            let mut contents = String::new();
+            file.read_to_string(&mut contents).unwrap();
+            assert_eq!(contents, "original");
+            assert!(services.open_picture_file(&tmp.path().join("shots").to_string_lossy()).is_err());
+        }
+        let no_roots = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), Confinement::new(&[], &[]).unwrap());
+        assert!(no_roots.open_picture_file(&path.to_string_lossy()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn picture_recovery_rejects_a_pipe_without_waiting_for_a_writer() {
+        use effectcraft_engine::FsServices;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("clip.ts");
+        assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+        let grant = Confinement::new(&[tmp.path().to_owned()], &[]).unwrap();
+        let confined = ConfinedServices::new(Arc::new(FsServices), grant);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let path = path.to_string_lossy();
+            let refused = FsServices.open_picture_file(&path).is_err() && confined.open_picture_file(&path).is_err();
+            let _ = tx.send(refused);
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("opening a pipe blocked"));
+    }
 
     /// Every engine command with a parameter named like a file is classified, so a new one
     /// can't silently skip confinement (#1243): it reads or writes the files it is given, is

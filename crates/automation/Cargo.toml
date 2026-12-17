@@ -24,6 +24,12 @@ craft-control = { workspace = true, features = ["agents"] }
 # The `--control` token file's "written at" time in messages.
 chrono = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(any(unix, windows))'.dependencies]
+cap-std = { workspace = true }
+
 [dev-dependencies]
 effectcraft-script = { workspace = true }
 effectcraft-host = { workspace = true }

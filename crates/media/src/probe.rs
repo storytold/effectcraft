@@ -29,19 +29,24 @@ pub fn probe(path: impl AsRef<Path>) -> Result<Footage> {
 
 /// Validate a moved picture-clock edit against just its candidate stream.
 /// Inferred locations must never invoke document import or load companion files.
-pub fn probe_picture_clock(path: &str, bytes: Option<Arc<[u8]>>) -> Result<Footage> {
+#[cfg(any(unix, windows))]
+pub fn probe_picture_clock(path: &str, file: std::fs::File) -> Result<Footage> {
     let mut timing = crate::craft_source::MpegClock::new(true);
-    let unsupported = || MediaError::Unsupported("cannot verify saved MPEG picture timing".into());
-    let source = match bytes {
-        Some(bytes) => {
-            let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
-            crate::stream::open_bytes_with_origin(name, bytes, &mut timing)?
-        }
-        None => crate::stream::probe_source_with_origin(Path::new(path), &mut timing).ok_or_else(unsupported)??,
-    };
-    if !timing.applied {
-        return Err(unsupported());
-    }
+    let source = crate::stream::probe_open_file(Path::new(path), file, &mut timing)
+        .ok_or_else(|| MediaError::Unsupported("cannot verify saved MPEG picture timing".into()))??;
+    picture_footage(path, source, timing)
+}
+
+/// Validate a browser-backed edit using the supplied bytes.
+pub fn probe_picture_clock_bytes(path: &str, bytes: Arc<[u8]>) -> Result<Footage> {
+    let mut timing = crate::craft_source::MpegClock::new(true);
+    let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+    let source = crate::stream::open_bytes_with_origin(name, bytes, &mut timing)?;
+    picture_footage(path, source, timing)
+}
+
+fn picture_footage(path: &str, source: crate::stream::MediaSource, timing: crate::craft_source::MpegClock) -> Result<Footage> {
+    timing.check_playback()?;
     let mut footage = footage_from_source(path, &source);
     footage.mpeg_picture_clock = true;
     Ok(footage)

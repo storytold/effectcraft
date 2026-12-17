@@ -58,8 +58,10 @@ pub fn gop_stats() -> GopStats {
 }
 
 pub use pool::{DEFAULT_BUDGET, MediaPool, PoolStats};
+#[cfg(any(unix, windows))]
+pub use probe::probe_picture_clock;
 pub use probe::{
-    DEFAULT_SEQUENCE_RATE, probe, probe_bytes, probe_bytes_noting, probe_bytes_noting_with_origin, probe_model, probe_noting, probe_picture_clock,
+    DEFAULT_SEQUENCE_RATE, probe, probe_bytes, probe_bytes_noting, probe_bytes_noting_with_origin, probe_model, probe_noting, probe_picture_clock_bytes,
     probe_with_origin,
 };
 

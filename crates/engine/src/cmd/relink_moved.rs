@@ -130,7 +130,7 @@ impl Candidate {
         if picture && stamp.is_none() {
             return Err("cannot verify the file version for MPEG picture timing".into());
         }
-        let footage = if picture { importer.probe_picture_clock(path)? } else { importer.probe_with_origin(path, false)? };
+        let footage = if picture { importer.probe_picture_clock(path, services)? } else { importer.probe_with_origin(path, false)? };
         Ok(Self { footage, stamp })
     }
 
