@@ -89,40 +89,46 @@ impl MediaSource {
 }
 
 /// The source to play a file the shared route opened (`opened`) with. Where the shared route would
-/// place the file's Vorbis sound at container times, FilmCraft's reader of the same file (`film`)
-/// plays the sound instead, placing the packets back to back: the whole file when that reader shows
-/// its picture too, or the sound alone beside the shared route's picture, such as FFV1, which only
-/// the shared route decodes. The sound alone keeps the shared route's timeline, so a file whose
-/// timestamps start after zero does not move its sound off its picture.
+/// place the file's Vorbis sound at container times, and knows FilmCraft's reader of the same file
+/// (`film`) plays the same sounds, that reader plays the sound instead, placing the packets back to
+/// back: the whole file when it shows the picture too, or the sound alone beside the shared route's
+/// picture, such as FFV1, which only the shared route decodes. The sound alone keeps the shared
+/// route's timeline, so a file whose timestamps start after zero does not move its sound off its
+/// picture.
 ///
 /// FilmCraft's reader is opened and tried as if the request were not cancelled: the pool keeps the
 /// source it opens for every later request, so a cancelled request opening the file must not keep
 /// it on the shared route.
 fn preferring_film_for_vorbis(opened: crate::craft_source::OpenedSource, film: impl FnOnce() -> Option<filmcraft_media::SharedSource>) -> MediaSource {
-    let crate::craft_source::OpenedSource { source: craft, media_start } = opened;
+    let crate::craft_source::OpenedSource { source: craft, media_start, plays_every_sound } = opened;
     if !crate::craft_source::places_vorbis_by_container_time(craft.info()) {
         return MediaSource::Craft(craft);
     }
     let shows = |f: &filmcraft_media::SharedSource| {
         f.info().video.is_none() || f.video_frame(filmcraft_media::FrameRequest { time: filmcraft_time::Tick::ZERO, scale: 1.0 }).is_ok()
     };
-    // A reader leaves out a sound it refuses: FilmCraft lists no stream for a track whose advertised
-    // dimensions are beyond its bound, where the shared route plays it from its codec header. The
-    // sound this file plays is then not in FilmCraft's list at all, so its reader takes no sound.
+    // FilmCraft lists the file's sounds in the file's order, leaving out one it refuses: a track
+    // whose advertised dimensions are beyond its bound, which the shared route plays from its codec
+    // header. The shared route leaves out others: a track whose frames are stored encrypted or
+    // compressed. Where the shared route plays every sound the file holds, a list of as many holds
+    // the same sounds in the same order; elsewhere two lists of one length can differ, and
+    // FilmCraft's reader would play another sound as the file's, or count its media from a sound
+    // the shared route left out.
     // FilmCraft also resamples by the rate the container declares, where the shared route plays the
     // rate the codec header states: a sound that declares one rate and carries another runs on the
     // wrong clock through FilmCraft.
     let shared_sounds = craft.info().audio_streams.len();
     let shared_rate = craft.info().audio().map(|a| a.sample_rate);
-    let same_sound =
-        |f: &filmcraft_media::SharedSource| f.info().audio_streams.len() == shared_sounds && f.info().audio().map(|a| a.sample_rate) == shared_rate;
+    let same_sound = |f: &filmcraft_media::SharedSource| {
+        plays_every_sound && f.info().audio_streams.len() == shared_sounds && f.info().audio().map(|a| a.sample_rate) == shared_rate
+    };
     let uncancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     craft_media_source::cancel::with_cancel(&uncancelled, || match film() {
         Some(film) if shows(&film) && same_sound(&film) => MediaSource::Film(film),
         Some(sound) if same_sound(&sound) && sound.info().audio().is_some() => {
             // FilmCraft's reader counts its media from the earliest start among the tracks it
             // plays, never before zero: the file's first picture, which it counts even where it
-            // can't decode it, and the sounds it lists, which `same_sound` matched to the shared
+            // can't decode it, and the sounds it lists, which `same_sound` showed are the shared
             // route's. That is the start the shared route measured on its own timeline as it
             // opened the file, so FilmCraft's media zero sits there.
             MediaSource::CraftPicture { picture: craft, sound, sound_origin: media_start }

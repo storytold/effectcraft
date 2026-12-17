@@ -10,9 +10,9 @@
 //! Video codecs admitted by [`supports_video_codec`] in every container: `H264`, `Hevc`, `Av1`,
 //! `Vp9`, `Vp8`, `ProRes`, `Dnxhd`, `Mpeg2Video` and `Ffv1`. Audio goes through
 //! `craft_audio::TrackDecoder` whenever it accepts the track (including `Pcm`); a track it declines
-//! sends the whole file to `filmcraft-codecs`. A file's `Vorbis` sound plays through
-//! `filmcraft-codecs`, and its picture too when that reader shows it
-//! ([`places_vorbis_by_container_time`] says why).
+//! sends the whole file to `filmcraft-codecs`. A Matroska file's `Vorbis` sound plays through
+//! `filmcraft-codecs` when that reader is shown to play the same sounds, and its picture too when
+//! that reader shows it ([`places_vorbis_by_container_time`] says why).
 //! - **ISO-BMFF (`MP4`/`MOV`/`M4A`)**: shared, plus strictly admitted video-only `Apv` MP4.
 //!   Fallback: `Mjpeg`, `Mpeg4Video`, other `Apv`, or declined audio.
 //! - **Matroska / WebM (`MKV`/`MKA`/`WebM`)**: shared, with `CodecDelay` + `SeekPreRoll` timing.
@@ -189,18 +189,24 @@ fn looks_like_matroska(head: &[u8]) -> bool {
 #[cfg(any(unix, windows))]
 pub(crate) const NATIVE_SNIFF_HEAD_LEN: usize = 64 * 1024 + 16;
 
-/// A source the shared route opened, and where its file's media starts on its timeline.
+/// A source the shared route opened, where its file's media starts on its timeline, and whether
+/// it plays all of its file's sounds.
 pub(crate) struct OpenedSource {
     pub(crate) source: SharedSource,
     /// Where the earliest track `source` plays starts ([`CraftMediaSource::media_start`]); routes
     /// other than Matroska report zero.
     pub(crate) media_start: Tick,
+    /// Whether `source` plays every sound its file holds ([`CraftMediaSource::plays_every_sound`]);
+    /// routes other than Matroska don't compare the sounds they play with their file's, so they
+    /// report false.
+    pub(crate) plays_every_sound: bool,
 }
 
 impl OpenedSource {
-    /// What a route that reports no media start opened: its media starts at zero.
-    fn from_zero(opened: Option<Result<SharedSource>>) -> Option<Result<Self>> {
-        opened.map(|r| r.map(|source| Self { source, media_start: Tick::ZERO }))
+    /// What a route that measures nothing of its file's tracks opened: its media starts at zero,
+    /// and it isn't known to play every sound its file holds.
+    fn unmeasured(opened: Option<Result<SharedSource>>) -> Option<Result<Self>> {
+        opened.map(|r| r.map(|source| Self { source, media_start: Tick::ZERO, plays_every_sound: false }))
     }
 }
 
@@ -210,57 +216,57 @@ impl OpenedSource {
 pub(crate) fn open_reader(name: &str, head: &[u8], reader: &SharedBytes) -> Option<Result<OpenedSource>> {
     let usual_head = &head[..head.len().min(craft_media_source::HEAD_LEN)];
     if looks_like_isobmff(usual_head) {
-        return OpenedSource::from_zero(open_isobmff(name, reader.clone()));
+        return OpenedSource::unmeasured(open_isobmff(name, reader.clone()));
     }
     if looks_like_matroska(usual_head) {
         return open_matroska(name, reader.clone());
     }
     if mxf::sniff(head) {
-        return OpenedSource::from_zero(open_mxf(name, reader.clone()));
+        return OpenedSource::unmeasured(open_mxf(name, reader.clone()));
     }
     if avi::sniff(usual_head) {
-        return OpenedSource::from_zero(open_avi(name, reader.clone()));
+        return OpenedSource::unmeasured(open_avi(name, reader.clone()));
     }
     if let Some(fmt) = mpegts::sniff(usual_head) {
-        return OpenedSource::from_zero(open_mpeg(name, fmt, reader.clone()));
+        return OpenedSource::unmeasured(open_mpeg(name, fmt, reader.clone()));
     }
     if craft_media_source::y4m::sniff(usual_head) {
-        return OpenedSource::from_zero(open_y4m(name, reader.clone()));
+        return OpenedSource::unmeasured(open_y4m(name, reader.clone()));
     }
     if let Some(source) = standalone_flac::open_reader(name, usual_head, reader) {
-        return OpenedSource::from_zero(Some(Ok(source)));
+        return OpenedSource::unmeasured(Some(Ok(source)));
     }
-    OpenedSource::from_zero(open_standalone_audio(name, usual_head, reader.clone()))
+    OpenedSource::unmeasured(open_standalone_audio(name, usual_head, reader.clone()))
 }
 
 /// Open an in-memory ISO-BMFF, Matroska/WebM, MXF, AVI, MPEG-TS/PS, or standalone audio source via `craft-media` / `craft-video` / `craft-audio`.
 pub(crate) fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Option<Result<OpenedSource>> {
     if looks_like_isobmff(&bytes) {
-        return OpenedSource::from_zero(open_isobmff(name, Arc::new(bytes)));
+        return OpenedSource::unmeasured(open_isobmff(name, Arc::new(bytes)));
     }
     if looks_like_matroska(&bytes) {
         return open_matroska(name, Arc::new(bytes));
     }
     if mxf::sniff(&bytes) {
-        return OpenedSource::from_zero(open_mxf(name, Arc::new(bytes)));
+        return OpenedSource::unmeasured(open_mxf(name, Arc::new(bytes)));
     }
     if avi::sniff(&bytes) {
-        return OpenedSource::from_zero(open_avi(name, Arc::new(bytes)));
+        return OpenedSource::unmeasured(open_avi(name, Arc::new(bytes)));
     }
     if let Some(fmt) = mpegts::sniff(&bytes) {
-        return OpenedSource::from_zero(open_mpeg(name, fmt, Arc::new(bytes)));
+        return OpenedSource::unmeasured(open_mpeg(name, fmt, Arc::new(bytes)));
     }
     if craft_media_source::y4m::sniff(&bytes) {
-        return OpenedSource::from_zero(open_y4m(name, Arc::new(bytes)));
+        return OpenedSource::unmeasured(open_y4m(name, Arc::new(bytes)));
     }
     if let Some(source) = standalone_flac::open_bytes(name, &bytes) {
-        return OpenedSource::from_zero(Some(Ok(source)));
+        return OpenedSource::unmeasured(Some(Ok(source)));
     }
     #[cfg(any(unix, windows))]
     {
         let head_len = <[u8]>::len(&bytes).min(64);
         let head = bytes[..head_len].to_vec();
-        OpenedSource::from_zero(open_standalone_audio(name, &head, Arc::new(bytes)))
+        OpenedSource::unmeasured(open_standalone_audio(name, &head, Arc::new(bytes)))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -1258,7 +1264,7 @@ fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<OpenedSource>
         audio_tracks,
         apv_cache: None,
     };
-    Some(Ok(OpenedSource { media_start: opened.media_start(), source: Arc::new(opened) }))
+    Some(Ok(OpenedSource { media_start: opened.media_start(), plays_every_sound: opened.plays_every_sound(), source: Arc::new(opened) }))
 }
 
 struct ContainerVideoPart {
@@ -2008,6 +2014,14 @@ impl CraftMediaSource {
         let sounds = self.audio_tracks.iter().filter_map(|entry| first_ns(entry.track_idx)).map(|(track, ns)| ns + indexed_codec_delay_ns(file, track));
         let ns = picture.into_iter().chain(sounds).min().unwrap_or(0).max(0);
         Tick::from_units(i64::try_from(ns).unwrap_or(i64::MAX), 1_000_000_000)
+    }
+
+    /// Whether this source plays every sound its file holds, each audio track with blocks. The
+    /// Matroska route plays the rest of a file without a sound whose frames are stored encrypted
+    /// or compressed, or one past the stream cap; other containers report false.
+    fn plays_every_sound(&self) -> bool {
+        let ContainerFile::Matroska(file) = &self.file else { return false };
+        file.tracks.iter().filter(|t| t.kind == matroska::TrackKind::Audio && !t.samples.is_empty()).count() == self.audio_tracks.len()
     }
 
     fn apv_frame(&self, track: &isobmff::Track, video_idx: usize, cache: &ApvFrameCache, time: Tick) -> Result<Arc<VideoFrame>> {
