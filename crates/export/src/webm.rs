@@ -75,9 +75,10 @@ pub(crate) fn el_float(out: &mut Vec<u8>, id: u32, v: f64) {
 /// Video ▸ `Colour` (RFC 9559): the frames' matrix, range, transfer and primaries as H.273 code
 /// points, with Range 1 (broadcast), the limited range every encoder here writes (#2925). VP9's
 /// own `color_space` only carries the matrix and range, so without this a Rec. 2020, P3, PQ or
-/// HLG render reads as BT.709. Each writer passes the codes of its own conversion, since the VP9
-/// and AV1 paths convert to Y'CbCr separately. Renders have no mastering display or content light
-/// levels, so there is no `MasteringMetadata`, `MaxCLL` or `MaxFALL` to write.
+/// HLG render reads as BT.709. Each writer passes its own codes, since the VP9 and AV1 paths
+/// convert to Y'CbCr separately; both convert with BT.709 today, so both say matrix 1. Renders have
+/// no mastering display or content light levels, so there is no `MasteringMetadata`, `MaxCLL` or
+/// `MaxFALL` to write.
 fn colour(video: &mut Vec<u8>, c: Codes) {
     let mut colour = vec![];
     el_uint(&mut colour, 0x55B1, c.matrix.into()); // MatrixCoefficients

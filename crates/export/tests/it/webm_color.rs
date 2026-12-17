@@ -115,9 +115,10 @@ fn off_red(rgb: [f32; 3]) -> f32 {
     rgb.iter().zip([255.0, 0.0, 0.0]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
 }
 
-/// ffprobe's primaries, transfer, matrix and range for the video stream, or `None` without ffprobe.
+/// ffprobe's primaries, transfer, matrix and range for the video stream, or `None` when ffprobe is
+/// not installed. Any other failure to run it fails the test.
 fn ffprobe_tags(path: &Path) -> Option<Vec<String>> {
-    let out = Command::new("ffprobe")
+    let out = match Command::new("ffprobe")
         .args([
             "-v",
             "error",
@@ -130,7 +131,11 @@ fn ffprobe_tags(path: &Path) -> Option<Vec<String>> {
         ])
         .arg(path)
         .output()
-        .ok()?;
+    {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => panic!("could not run ffprobe: {e}"),
+    };
     assert!(out.status.success(), "ffprobe rejected {}: {}", path.display(), String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let tag = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).unwrap_or("").to_string();
