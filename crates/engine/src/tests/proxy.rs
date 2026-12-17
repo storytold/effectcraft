@@ -20,8 +20,12 @@ use crate::render::{FloatCurve, FootageSource, RenderOpts};
 /// (white at 25 % alpha), `wide.png` (10×10 white), `hlg.mov` (4×4, 10 fps: a colour ramp
 /// across, and a saturated green along the bottom row, as an HLG recording's signal), `ramp.exr`
 /// (4×4: a grey ramp across in linear light, handed over encoded as the read's [`FloatCurve`]
-/// says, as float files are).
-struct Synthetic;
+/// says, as float files are), `clear.mov` (4×4, fully transparent). While `failing` is set, every
+/// frame read fails, as a decoder's can for a moment.
+#[derive(Default)]
+struct Synthetic {
+    failing: std::sync::atomic::AtomicBool,
+}
 
 fn file_px(path: &str, x: u32, y: u32) -> [f32; 4] {
     let name = std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("");
@@ -39,6 +43,7 @@ fn file_px(path: &str, x: u32, y: u32) -> [f32; 4] {
         "matte_black.png" => [0.0, 0.5, 0.0, 0.5],
         "matte_white.png" => [0.5, 1.0, 0.5, 0.5],
         "half.png" => [1.0, 1.0, 1.0, 0.25],
+        "clear.mov" => [0.0; 4],
         "hlg.mov" => {
             let v = [0.25, 0.5, 0.75, 1.0][x.min(3) as usize];
             // BT.2020 green outside sRGB's gamut: negative red and blue there.
@@ -65,24 +70,24 @@ fn size_of(path: &str) -> (u32, u32) {
     match std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("") {
         "red16.png" => (16, 16),
         "blue8.png" => (8, 8),
-        "lines.mov" | "hlg.mov" | "ramp.exr" | "matte_black.png" | "matte_white.png" | "half.png" | "scan.dpx" | "plate.dpx" => (4, 4),
+        "lines.mov" | "hlg.mov" | "clear.mov" | "ramp.exr" | "matte_black.png" | "matte_white.png" | "half.png" | "scan.dpx" | "plate.dpx" => (4, 4),
         _ => (10, 10),
     }
 }
 
 impl FootageSource for Synthetic {
     fn frame(&self, _: ItemId, f: &Footage, t: Tick) -> Option<Arc<Image>> {
-        Synthetic::read(f, t, FloatCurve::Srgb)
+        self.read(f, t, FloatCurve::Srgb)
     }
     fn frame_with(&self, _: ItemId, f: &Footage, t: Tick, _: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
-        Synthetic::read(f, t, float)
+        self.read(f, t, float)
     }
 }
 
 impl Synthetic {
-    fn read(f: &Footage, t: Tick, float: FloatCurve) -> Option<Arc<Image>> {
+    fn read(&self, f: &Footage, t: Tick, float: FloatCurve) -> Option<Arc<Image>> {
         // (as the media layer: no frame of missing footage)
-        if f.missing {
+        if f.missing || self.failing.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
         let (w, h) = size_of(&f.path);
@@ -135,7 +140,12 @@ impl crate::Importer for Probe {
 }
 
 fn session() -> Session {
-    Session { footage: Arc::new(Synthetic), importer: Some(Arc::new(Probe)), ..Default::default() }
+    session_reading(Arc::default())
+}
+
+/// [`session`] with its footage read from `footage`.
+fn session_reading(footage: Arc<Synthetic>) -> Session {
+    Session { footage, importer: Some(Arc::new(Probe)), ..Default::default() }
 }
 
 fn import(s: &mut Session, path: &str) -> ItemId {
@@ -937,6 +947,35 @@ fn missing_tone_mapped_footage_has_no_view() {
     assert!(f.missing && f.tone_map_hdr_applies(), "{f:?}");
     assert!(crate::commands::footage_panel::frame(&s, h, &f, Tick::ZERO).is_none(), "the Footage panel drew missing footage");
     assert!((s.thumbnail_job(h, Tick::ZERO, 64).unwrap())().is_none(), "a thumbnail was drawn of missing footage");
+}
+
+/// A failed read of tone-mapped HLG footage gives the Footage panel and the Project panel
+/// thumbnail no frame, as a failed read of footage drawn as decoded does, so neither keeps one and
+/// the next paint reads again: not the empty frame of a composition whose footage read nothing.
+/// Tone-mapped footage that reads as transparent still has a frame.
+#[test]
+fn a_failed_read_of_tone_mapped_footage_gives_its_views_no_frame() {
+    let src = Arc::new(Synthetic::default());
+    let mut s = session_reading(src.clone());
+    let (hlg, clear, decoded) = (import(&mut s, "/m/hlg.mov"), import(&mut s, "/m/clear.mov"), import(&mut s, "/m/red16.png"));
+    for item in [hlg, clear] {
+        s.execute_checked("file.interpretFootage", json!({"item": item.0, "colorProfile": "rec2100hlg", "toneMapHdr": true})).unwrap();
+    }
+    let panel = |s: &Session, item: ItemId| match &s.project.item(item).unwrap().kind {
+        ItemKind::Footage(f) => crate::commands::footage_panel::frame(s, item, f, Tick::ZERO),
+        _ => panic!("not footage"),
+    };
+    let thumb = |s: &Session, item: ItemId| (s.thumbnail_job(item, Tick::ZERO, 64).unwrap())();
+    src.failing.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(panel(&s, decoded).is_none() && thumb(&s, decoded).is_none(), "footage drawn as decoded has a frame its read didn't give");
+    assert!(panel(&s, hlg).is_none(), "the Footage panel drew a frame of footage whose read failed");
+    assert!(thumb(&s, hlg).is_none(), "a thumbnail was drawn of footage whose read failed");
+    src.failing.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(panel(&s, hlg).is_some_and(|img| img.data.iter().all(|p| p[3] > 0.99)), "the Footage panel has no frame once the footage reads");
+    assert!(thumb(&s, hlg).is_some(), "no thumbnail once the footage reads");
+    let empty = panel(&s, clear).expect("transparent footage has no Footage panel frame");
+    assert!(empty.data.iter().all(|p| p[3] == 0.0), "the transparent footage isn't: {:?}", empty.data);
+    assert!(thumb(&s, clear).is_some(), "transparent footage has no thumbnail");
 }
 
 /// The Footage panel shows tone-mapped HLG footage itself, as it shows other footage: not the proxy
