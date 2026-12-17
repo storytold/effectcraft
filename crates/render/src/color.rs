@@ -80,10 +80,20 @@ impl Pipe {
 
     /// How float footage `f` (OpenEXR, float TIFF; linear light) is decoded: as stored when
     /// Interpret As Linear Light encodes it afterwards (once, with
-    /// [`Pipe::linear_footage_space`]), else with the Working Gamma's curve when unmanaged and
-    /// the sRGB curve otherwise (the working space converts from there).
+    /// [`Pipe::linear_footage_space`]); back into its HLG or PQ signal when the pipeline decodes
+    /// its Rec. 2100 profile (with a working space, or HLG the tone map converts), so the light
+    /// is decoded once, with float footage that has no such signal encoded as below; else with
+    /// the Working Gamma's curve when unmanaged and the sRGB curve otherwise (the working space
+    /// converts from there).
     pub fn float_curve(&self, f: &Footage) -> crate::FloatCurve {
-        if f.linear_light_applies() { crate::FloatCurve::Linear } else { self.float_encoding() }
+        let decodes_signal = f.color_profile.is_some_and(ColorSpace::is_hdr) && ((self.space.is_some() && !f.preserve_rgb) || self.hlg_to_sdr(f).is_some());
+        if f.linear_light_applies() {
+            crate::FloatCurve::Linear
+        } else if decodes_signal {
+            crate::FloatCurve::Signal { gamma24: self.float_encoding() == crate::FloatCurve::Gamma24 }
+        } else {
+            self.float_encoding()
+        }
     }
 
     /// The curve float footage is encoded with when nothing interprets it afterwards: the
@@ -108,6 +118,25 @@ impl Pipe {
     /// [`Pipe::hlg_to_sdr`] applies.
     pub fn tone_map_in(&self, f: &Footage) -> Option<Conversion> {
         self.hlg_to_sdr(f).map(|(to, linear)| Conversion::hlg_to_sdr(to, linear))
+    }
+
+    /// HLG footage `f` converted for SDR as views of the footage alone draw it (the Footage
+    /// panel, the Project panel's thumbnail), where [`Pipe::hlg_to_sdr`] applies: into the
+    /// encoding the top-level comp is shown in ([`Pipe::output_linear_space`], not linear), as
+    /// the comp shows the footage. Views draw their values as display values, as they draw other
+    /// footage's file values, and a working space can be linear or wider than the display.
+    /// Unmanaged, this is [`Pipe::tone_map_in`].
+    pub fn tone_map_view(&self, f: &Footage) -> Option<Conversion> {
+        self.hlg_to_sdr(f).map(|_| Conversion::hlg_to_sdr(self.output_linear_space(), false))
+    }
+
+    /// How views of the footage alone ([`crate::footage_view_frame`]) read footage `f`: with
+    /// [`Pipe::float_curve`] where [`Pipe::hlg_to_sdr`] applies, because that conversion decodes
+    /// the footage's Rec. 2100 profile and needs the signal handed over; the plain
+    /// [`crate::FootageSource::frame`] curve elsewhere, so footage no conversion touches is
+    /// viewed as decoded and analysed from the frames its analysis keys stand for.
+    pub fn footage_view_float(&self, f: &Footage) -> crate::FloatCurve {
+        self.hlg_to_sdr(f).map_or(crate::FloatCurve::Srgb, |_| self.float_curve(f))
     }
 
     /// The space footage `f` is converted to from HLG for SDR, and whether it is linear: the
