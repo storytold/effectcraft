@@ -83,6 +83,7 @@ pub(crate) mod watch_folder;
 #[cfg(test)]
 pub(crate) use app_more::report_text as report_text_for_tests;
 pub(crate) use app_more::view_command;
+pub(crate) use edit::check_expect;
 #[cfg(test)]
 pub(crate) use file::open as open_for_tests;
 #[cfg(test)]
@@ -167,8 +168,8 @@ pub(crate) use enabled::{has_comp, has_keys, has_layers, has_project_selection};
 pub use file_more::interpretation_targets;
 pub use params::match_path_of;
 pub(crate) use params::{
-    b_p, bad, comp_id, f_p, frontend, layer_mut, layer_p, layers_or, layers_p, merge_p, popup_options, resolve_effect_path, resolve_layer, selectable,
-    selected_leaf_props, str_p, time_p, unlocked, visible_p,
+    b_p, bad, comp_id, f_p, frontend, id_ref, layer_mut, layer_p, layers_or, layers_p, merge_p, popup_options, resolve_effect_path, resolve_layer,
+    resolve_layers_skipping, selectable, selected_leaf_props, str_p, time_p, unlocked, visible_p,
 };
 pub use schema::{accepted_params, check_params, params_schema};
 

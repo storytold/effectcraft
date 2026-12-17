@@ -1120,6 +1120,44 @@ fn bench_roto_reports_why_a_named_model_file_failed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `bench --roto` with an installed model that cannot be looked up or used says why, and does not go
+/// on to call it "not installed".
+#[test]
+fn bench_roto_does_not_call_an_unusable_installed_model_not_installed() {
+    use effectcraft_segment::{MOBILE_SAM, SAM2_TINY};
+
+    let dir = tmp("bench-installed-weights");
+    let _ = std::fs::remove_dir_all(&dir);
+    let config = dir.join("config");
+    std::fs::create_dir_all(config.join("models")).unwrap();
+    // A folder name no system accepts (too long; on Windows also bad characters), so looking a model
+    // up in it fails with something other than "not found", whoever runs the test.
+    let unsearchable = dir.join("?".repeat(300));
+    // `--clip` without `--truth` ends the run right after the models are looked up.
+    let stderr = |config: &std::path::Path| {
+        let out = bin().env("EFFECTCRAFT_CONFIG_DIR", config).args(["bench", "--roto", "--clip", "unused"]).output().unwrap();
+        String::from_utf8_lossy(&out.stderr).to_string()
+    };
+    for (info, flag, absent) in [(MOBILE_SAM, "--mobilesam", "MobileSAM is not installed"), (SAM2_TINY, "--sam2", "no SAM 2.1 size is installed")] {
+        let err = stderr(&config);
+        assert!(err.contains(absent), "a missing model is not installed: {err}");
+
+        let err = stderr(&unsearchable);
+        let path = unsearchable.join("models").join(info.file_name);
+        assert!(err.contains(&format!("{flag}: installed model {}: ", path.display())), "{err}");
+        assert!(!err.contains(absent), "{flag}: {err}");
+
+        // A file of the published size that is not the published weights.
+        let path = config.join("models").join(info.file_name);
+        std::fs::File::create(&path).unwrap().set_len(info.size).unwrap();
+        let err = stderr(&config);
+        assert!(err.contains(&format!("{flag}: installed model {}: ", path.display())), "{err}");
+        assert!(!err.contains(absent), "{flag}: {err}");
+        std::fs::remove_file(&path).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Render uses the same empty/project/demo selection as the other CLI commands.
 #[test]
 fn render_empty_does_not_load_the_demo() {
@@ -1171,6 +1209,134 @@ solid.property("ADBE Transform Group").property("ADBE Opacity").addToMotionGraph
     assert!(!output_exists, "--empty must not render the demo into the requested output");
     assert_eq!(code, 1, "{reply}");
     assert_eq!(reply["error"], "command `renderQueue.add` is not available right now: select or open a composition", "{reply}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #4204: a project that uses an effect nothing provides (a helper that is not started, a plug-in
+/// that is gone) renders that effect as nothing. `render` says so and exits 1 instead of
+/// finishing quietly; `--allow-missing-effects` renders anyway and warns on stderr.
+#[test]
+fn render_refuses_effects_that_are_not_installed_unless_allowed() {
+    let root = tmp("render-missing-effect");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let project = root.join("x.ecproj");
+    let p = project.to_str().unwrap();
+    ok_json(&[
+        "run",
+        "comp.new",
+        r#"{"name":"T","width":64,"height":36,"duration":1,"frameRate":30}"#,
+        "layer.newSolid",
+        r#"{"width":64,"height":36}"#,
+        "layer.newSolid",
+        r#"{"width":64,"height":36}"#,
+        "layer.timing",
+        r#"{"in":0.5,"out":0.533333}"#,
+        "effect.apply",
+        r#"{"effect":"Gaussian Blur"}"#,
+        "comp.workArea",
+        r#"{"start":0,"end":0.1}"#,
+        "--empty",
+        "--save-as",
+        p,
+    ]);
+    // The same project as one made with an effect this install does not have.
+    let saved = std::fs::read_to_string(&project).unwrap();
+    assert!(saved.contains("ec.blur.gaussian"), "the saved project names the effect");
+    std::fs::write(&project, saved.replace("ec.blur.gaussian", "vendor.helper.gone")).unwrap();
+    let out = root.join("out.gif");
+    let render = |extra: &[&str]| {
+        bin()
+            .args(["render", "--project", p, "--format", "gif", "--resolution", "quarter", "--out", out.to_str().unwrap()])
+            .args(extra)
+            .arg("--json")
+            .env_remove("EFFECTCRAFT_HELPERS")
+            .output()
+            .unwrap()
+    };
+    for short_span in [&["--work-area"][..], &["--start", "0", "--end", "0.1"][..]] {
+        let rendered = render(short_span);
+        assert!(rendered.status.success(), "{}", String::from_utf8_lossy(&rendered.stderr));
+        assert!(out.exists(), "rendering before the affected layer writes the output");
+        std::fs::remove_file(&out).unwrap();
+    }
+    // At 5 fps the layer lies between the 0.4 s and 0.6 s output frames.
+    let skipped = render(&["--start", "0", "--end", "0.7", "--fps", "5"]);
+    assert!(skipped.status.success(), "{}", String::from_utf8_lossy(&skipped.stderr));
+    assert!(out.exists(), "an unsampled layer does not prevent rendering");
+    std::fs::remove_file(&out).unwrap();
+    let refused = render(&["--start", "0", "--end", "0.6"]);
+    assert_eq!(refused.status.code(), Some(1), "{}", String::from_utf8_lossy(&refused.stdout));
+    let reply: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    let error = reply["error"].as_str().unwrap();
+    assert!(error.contains("vendor.helper.gone") && error.contains("--allow-missing-effects"), "{error}");
+    assert!(!out.exists(), "a refused render writes nothing");
+    // The hint depends on whether the helpers were already asked for.
+    assert!(error.contains("set EFFECTCRAFT_HELPERS=1 to start"), "{error}");
+    let opted_in = bin()
+        .args([
+            "render",
+            "--project",
+            p,
+            "--format",
+            "gif",
+            "--resolution",
+            "quarter",
+            "--out",
+            out.to_str().unwrap(),
+            "--start",
+            "0",
+            "--end",
+            "0.6",
+            "--json",
+        ])
+        .env("EFFECTCRAFT_CONFIG_DIR", root.join("config"))
+        .env("EFFECTCRAFT_HELPERS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(opted_in.status.code(), Some(1));
+    let reply: Value = serde_json::from_slice(&opted_in.stdout).unwrap();
+    let error = reply["error"].as_str().unwrap();
+    assert!(
+        error.contains("vendor.helper.gone") && error.contains("EFFECTCRAFT_HELPERS=1 is set") && !error.contains("set EFFECTCRAFT_HELPERS=1 to start"),
+        "{error}"
+    );
+    let allowed = render(&["--start", "0", "--end", "0.6", "--allow-missing-effects"]);
+    assert!(allowed.status.success(), "{}", String::from_utf8_lossy(&allowed.stderr));
+    assert!(String::from_utf8_lossy(&allowed.stderr).contains("vendor.helper.gone"), "the warning names the effect");
+    assert!(out.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #4204: `EFFECTCRAFT_HELPERS=1` starts the effect helpers in a CLI session as it does at the
+/// desktop app's launch (`docs/external-helpers.md`). A helper that cannot start is reported on
+/// stderr, which shows the scan ran; without the variable nothing starts.
+#[test]
+fn effectcraft_helpers_starts_the_effect_helpers_in_the_cli() {
+    let root = tmp("helpers-env");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    // An explicit helper path is used whatever its name; this file is no program.
+    let broken = root.join("effectcraft-helper-broken");
+    std::fs::write(&broken, "not a program").unwrap();
+    let stderr = |opt_in: Option<&str>| {
+        let mut command = bin();
+        command
+            .args(["info", "--empty"])
+            .env("EFFECTCRAFT_CONFIG_DIR", root.join("config"))
+            .env("EFFECTCRAFT_HELPER_PATH", &broken)
+            .env_remove("EFFECTCRAFT_HELPERS");
+        if let Some(value) = opt_in {
+            command.env("EFFECTCRAFT_HELPERS", value);
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    assert!(!stderr(None).contains("effectcraft-helper-broken"), "no opt-in, no scan");
+    assert!(!stderr(Some("0")).contains("effectcraft-helper-broken"), "only 1 opts in");
+    let scanned = stderr(Some("1"));
+    assert!(scanned.contains("effect helpers:") && scanned.contains("effectcraft-helper-broken"), "{scanned}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
