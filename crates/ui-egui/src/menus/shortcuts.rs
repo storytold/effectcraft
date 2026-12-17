@@ -522,8 +522,8 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
         if app.dialog.is_some() {
             continue;
         }
-        if !mods.any() && crate::panels::effect_controls::handle_arrow_key(app, ctx, key) {
-            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+        if crate::panels::effect_controls::handle_arrow_key(app, ctx, key, mods) {
+            ctx.input_mut(|i| i.consume_key(mods, key));
             continue;
         }
         // Enter in the Project panel renames the selected item (handled by the panel).

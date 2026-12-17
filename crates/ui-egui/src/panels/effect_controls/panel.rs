@@ -12,10 +12,17 @@ use crate::panels::dialogs::{Field, form};
 /// last frame (a maximized frame hides every other frame and every floating window), not behind
 /// Home. Only the effect headers selected on the layer the panel shows (the locked one when it is
 /// locked) count: with none the arrows still nudge.
-pub(crate) fn handle_arrow_key(app: &mut EffectcraftApp, ctx: &egui::Context, key: egui::Key) -> bool {
+///
+/// Cmd/Ctrl+Down / Up (Select Next / Previous Layer) are the one modified arrows it also owns, and
+/// only to leave them alone: with an effect header selected they do nothing here, so the layer
+/// selection command doesn't run and hand the next Delete or Cut to the layer instead of the
+/// selected effects.
+pub(crate) fn handle_arrow_key(app: &mut EffectcraftApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers) -> bool {
     use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
     let panel = PanelKind::EffectControls;
-    if app.ui.focused != panel
+    let layer_step = mods.command && !mods.shift && !mods.alt && matches!(key, ArrowUp | ArrowDown);
+    if (mods.any() && !layer_step)
+        || app.ui.focused != panel
         || app.ui.start_screen
         || app.session.state.text_edit.is_some()
         || !app.ui.dock.is_visible(panel)
@@ -30,6 +37,9 @@ pub(crate) fn handle_arrow_key(app: &mut EffectcraftApp, ctx: &egui::Context, ke
     let selected = &app.session.state.selected_props;
     let picked: Vec<usize> = headers.iter().enumerate().filter(|(_, u)| selected.contains(&(layer_id, **u))).map(|(i, _)| i).collect();
     let (Some(&top), Some(&bottom)) = (picked.first(), picked.last()) else { return false };
+    if layer_step {
+        return true;
+    }
     match key {
         ArrowUp | ArrowDown => {
             // Clamped at the ends, where the key still doesn't nudge the layer.
