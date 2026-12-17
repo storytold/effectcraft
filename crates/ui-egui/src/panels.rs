@@ -364,6 +364,13 @@ pub(crate) fn panel_menu_area(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
                         let _ = crate::menus::invoke(app, &ui.ctx().clone(), "window.panelWindow", serde_json::json!({"panel": panel, "window": !windowed}));
                         close = true;
                     }
+                    // Keeps the comp the Timeline shows; available while another comp's Timeline is open.
+                    let others = app.session.is_enabled("comp.closeOthers");
+                    let item = ui.add_enabled(others, egui::Button::new(tr("Close Other Timeline Panels")));
+                    if item.clicked() {
+                        let _ = crate::menus::invoke(app, &ui.ctx().clone(), "comp.closeOthers", serde_json::json!({}));
+                        close = true;
+                    }
                 }
                 if !floating && ui.button(if app.ui.maximized == Some(panel) { tr("Restore Panel Size") } else { tr("Maximize Panel") }).clicked() {
                     app.toggle_maximize(panel);
