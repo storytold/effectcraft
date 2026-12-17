@@ -806,6 +806,66 @@ fn vector_documents_are_importable() {
 }
 
 #[test]
+fn mpeg2_picture_clock_preserves_sparse_ps_and_regular_ts() {
+    // Synthetic brightness ramp and a single impulse 250 ms into the sound.
+    for (name, fps, offset_ms, tracks) in [
+        ("clock-silent.mpg", 25, 0, 0),
+        ("clock-sound.mpg", 25, 0, 1),
+        ("clock-25.ts", 25, 0, 1),
+        ("clock-24.ts", 24, 0, 1),
+        ("clock-late.ts", 25, 200, 1),
+        ("clock-early.ts", 25, -100, 1),
+        ("clock-multi.ts", 25, 0, 2),
+    ] {
+        let ramp = format!("nullsrc=size=160x96:rate={fps}:duration=1,geq=lum=20+8*N:cb=128:cr=128");
+        let offset = format!("{offset_ms}ms");
+        let mut args = vec!["-f", "lavfi", "-i", &ramp];
+        if tracks > 0 {
+            args.extend(["-itsoffset", &offset, "-f", "lavfi", "-i", "aevalsrc='eq(n,12000)':s=48000:d=1"]);
+        }
+        args.extend(["-map", "0:v", "-c:v", "mpeg2video", "-g", "10", "-bf", "0"]);
+        if tracks > 0 {
+            args.extend(["-map", "1:a", "-c:a", "mp2", "-b:a", "192k"]);
+        }
+        if tracks == 2 {
+            args.extend(["-map", "1:a"]);
+        }
+        let Some(path) = ffmpeg_fixture(name, &args) else { return };
+        let disk = probe(&path).expect("probe file");
+        if tracks == 2 {
+            assert_eq!(disk.codec, "MPEG-2", "{name} must stay on the shared reader");
+            continue;
+        }
+        let bytes: Arc<[u8]> = std::fs::read(path).unwrap().into();
+        let memory = probe_bytes(name, bytes.clone()).expect("probe bytes");
+        for (footage, from_bytes) in [(disk, false), (memory, true)] {
+            let pool = MediaPool::new();
+            if from_bytes {
+                pool.add_bytes(name, bytes.clone());
+            }
+            assert_eq!(footage.frame_rate, FrameRate::new(fps, 1));
+            assert_eq!(footage.duration, Tick(TICKS_PER_SECOND));
+            assert_eq!(footage.has_audio, tracks > 0, "{name}");
+            if tracks > 0 {
+                let samples = pool.audio_samples(&footage, Tick::ZERO, 48_000, 48_000);
+                let (peak, value) = samples.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap();
+                assert!(value.abs() > 0.01, "{name}");
+                if name.ends_with(".ts") {
+                    // Stereo output. Allow rounding between 90 kHz timestamps and 48 kHz samples.
+                    let expected = (250 + offset_ms) * 48;
+                    assert!((peak / 2).abs_diff(expected as usize) <= 2, "{name}: peak at {}, expected {expected}", peak / 2);
+                }
+            }
+            let level = |n| pool.frame_at(&footage, t_of(footage.frame_rate, n)).expect("picture").data[0][0];
+            let last = level(fps - 1);
+            let levels: Vec<_> = (0..fps).map(level).collect();
+            assert!(levels.windows(2).all(|w| w[0] < w[1]), "{name}: {levels:?}");
+            assert_eq!(last, levels[(fps - 1) as usize]);
+        }
+    }
+}
+
+#[test]
 fn mxf_mpeg2_with_pcm_audio() {
     let Some(p) = mpeg2_mxf() else { return };
     let f = probe(&p).expect("probe");

@@ -1607,6 +1607,64 @@ fn open_avi(name: &str, source: SharedBytes) -> Option<Result<SharedSource>> {
     finish_container_source(name, "avi", source, ContainerFile::Avi(Box::new(file)), video, duration.max(delayed_audio_end), audio_candidates)
 }
 
+/// Every available timestamp must agree with the coded cadence and every
+/// temporal reference with decode order before we count whole pictures.
+fn mpeg2_picture_clock<S: ByteSource + ?Sized>(file: &mpegts::File, source: &S, video_idx: usize) -> Option<(i64, FrameRate, Tick)> {
+    use mpegts::{Codec, Format};
+
+    let video = file.streams.get(video_idx)?;
+    // MPEG-1 packs can carry MPEG-2 pictures. Verify the sequence header below.
+    if !matches!(video.codec, Codec::Mpeg1Video | Codec::Mpeg2Video) || !file.warnings.is_empty() || video.skipped_bytes != 0 {
+        return None;
+    }
+    let first = video.units.first()?;
+    let start = first.pts?;
+    if !first.key || video.units.len() < 2 {
+        return None;
+    }
+    let sequence = craft_video::mpeg2::probe(&file.read_unit(source, video_idx, 0).ok()?)?;
+    let (num, den) = sequence.frame_rate?;
+    let period = 90_000 * i64::from(den);
+    let step = period.checked_div(i64::from(num))?;
+    if !sequence.mpeg2 || !sequence.progressive_sequence || step * i64::from(num) != period || step <= 0 {
+        return None;
+    }
+    let mut gop_start = 0;
+    let mut stamps = 0;
+    for (i, unit) in video.units.iter().enumerate() {
+        let picture = unit.picture?;
+        if picture.gop {
+            gop_start = i;
+        }
+        if !matches!(picture.coding_type, 1 | 2)
+            || !picture.progressive_frame
+            || picture.structure != 3
+            || picture.repeat_first_field
+            || picture.broken_link
+            || usize::from(picture.temporal_reference) != i - gop_start
+            || unit.size == 0
+            || unit.size > mpegts::MAX_UNIT_BYTES
+        {
+            return None;
+        }
+        if let Some(pts) = unit.pts {
+            if pts.checked_sub(start)? != i64::try_from(i).ok()?.checked_mul(step)? {
+                return None;
+            }
+            stamps += 1;
+        }
+    }
+    match file.format {
+        Format::Ps { .. } if stamps >= 2 && stamps < video.units.len() => {}
+        Format::Ts { .. } if stamps == video.units.len() && clean_ts_packet_index(file, source) => {}
+        _ => return None,
+    }
+    let count = i64::try_from(video.units.len()).ok()?;
+    start.checked_add(count.checked_mul(step)?)?;
+    let rate = FrameRate::new(i64::from(num), i64::from(den));
+    Some((start, rate, rate.tick_of(count)))
+}
+
 fn estimate_mpeg_frame_rate_pts(pts: impl IntoIterator<Item = i64>) -> FrameRate {
     let mut pts: Vec<i64> = pts.into_iter().take(64).collect();
     pts.sort_unstable();
@@ -1698,6 +1756,19 @@ fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes) -> Option<Res
     let audio_candidates: Vec<(usize, usize, CodecParams, u64)> =
         file.streams.iter().enumerate().filter(|(_, s)| plays(s, mpegts::Kind::Audio)).map(|(idx, s)| (idx, s.units.len(), s.codec_params(), 0)).collect();
 
+    // Keep multiple tracks and omission reporting on their existing paths.
+    let clock = if audio_candidates.len() <= 1 && file.streams.len() == 1 + audio_candidates.len() {
+        video_idx.and_then(|idx| mpeg2_picture_clock(&file, &*source, idx))
+    } else {
+        None
+    };
+    if clock.is_some() && matches!(file.format, mpegts::Format::Ps { .. }) {
+        // FilmCraft reconstructs missing PS timestamps from the picture order.
+        return None;
+    }
+    // Use the same video origin for TS lookups and signed audio packet positions.
+    let origin_pts = clock.map_or(origin_pts, |(start, _, _)| start);
+
     if video_idx.is_none() && audio_candidates.is_empty() {
         // FilmCraft's reader would open such a file as a picture of no size or as silence.
         let unplayed = file.streams.iter().find(|s| unplayed_mpeg_stream(s))?;
@@ -1728,14 +1799,15 @@ fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes) -> Option<Res
             }
             let _ = video_decoder.reset();
         }
-        let frame_rate = estimate_mpeg_frame_rate(&video_stream.units);
+        let frame_rate = clock.map_or_else(|| estimate_mpeg_frame_rate(&video_stream.units), |(_, rate, _)| rate);
         let indexed_span = || video_stream.pts_range().map_or(Tick::ZERO, |(_, hi)| Tick::from_units(hi.saturating_sub(origin_pts), 90_000));
-        let duration =
-            if file.streams.len() == 1 && video_params.codec == CodecId::H264 && video_stream.skipped_bytes == 0 && clean_ts_packet_index(&file, &*source) {
-                regular_ts_picture_end(&video_stream.units, origin_pts, frame_rate).unwrap_or_else(indexed_span)
-            } else {
-                indexed_span()
-            };
+        let duration = if let Some((_, _, end)) = clock {
+            end
+        } else if file.streams.len() == 1 && video_params.codec == CodecId::H264 && video_stream.skipped_bytes == 0 && clean_ts_packet_index(&file, &*source) {
+            regular_ts_picture_end(&video_stream.units, origin_pts, frame_rate).unwrap_or_else(indexed_span)
+        } else {
+            indexed_span()
+        };
         let info = default_video_info(decoded_dims.0, decoded_dims.1, frame_rate, &video_params);
         let state = VideoState::packet(video_decoder);
         (Some(ContainerVideoPart { track_idx: v_idx, info, state }), duration)
