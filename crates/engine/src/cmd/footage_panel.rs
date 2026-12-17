@@ -61,7 +61,7 @@ pub fn timecode(item: Option<&effectcraft_project::Item>, fr: effectcraft_time::
 /// ([`effectcraft_render::FootageView`]).
 pub fn frame(s: &Session, item: ItemId, f: &effectcraft_project::Footage, t: Tick) -> Option<std::sync::Arc<effectcraft_raster::Image>> {
     match effectcraft_render::FootageView::of(&s.project.settings, item, f) {
-        Some(view) => Some(view.frame(s.footage.as_ref(), t, 1.0)),
+        Some(view) => view.frame(s.footage.as_ref(), t, 1.0),
         None => s.footage.frame(item, f, t).map(|img| effectcraft_render::cineon_frame(img, f)),
     }
 }

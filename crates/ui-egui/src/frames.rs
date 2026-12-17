@@ -2493,7 +2493,7 @@ struct Job {
 impl Job {
     /// The footage this job's render reads, called off with the job.
     fn footage(&self) -> CancellableFootage<'_> {
-        CancellableFootage { inner: self.src.footage.as_ref(), cancel: self.cancel.clone() }
+        CancellableFootage { inner: self.src.footage.as_ref(), cancel: self.cancel.clone(), pictured: None }
     }
 }
 
