@@ -366,14 +366,16 @@ fn main() {
         fail_usage("missing subcommand");
     }
     let cmd = args.pos.remove(0);
+    let progress = cmd == "render" && piped_progress(&args);
     match run(&cmd, &args, json_out) {
         Ok(()) if stdout_broken() => std::process::exit(1),
         Ok(()) => {}
-        Err(Failure::Usage(e)) => fail_usage(&e),
+        Err(Failure::Usage(e)) => fail_usage(&diagnostic(e, progress)),
         Err(Failure::Error(e)) => {
             if json_out {
                 say!("{}", json!({"error": e}));
             }
+            let e = diagnostic(e, progress);
             note!("effectcraft-cli {cmd}: {e}");
             std::process::exit(1);
         }
@@ -1021,14 +1023,21 @@ fn from_cwd(path: &str) -> Result<String, Failure> {
     std::path::absolute(path).map(|p| p.to_string_lossy().into_owned()).map_err(|e| Failure::Error(format!("render: cannot resolve --out {path}: {e}")))
 }
 
+fn piped_progress(args: &Args) -> bool {
+    args.flag("--progress") && !std::io::IsTerminal::is_terminal(&std::io::stderr())
+}
+
+// Project names, paths and engine errors can span lines, including before a queue
+// starts. Keep them inside a single diagnostic on the progress stream only.
+fn diagnostic(text: String, progress: bool) -> String {
+    if progress { text.replace(['\r', '\n'], " ") } else { text }
+}
+
 /// `render`: queue `--comp` (or the active comp) with the given settings unless `--queue`, then
 /// render the queue with a progress line on stderr. Fails if any item fails.
 fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     use effectcraft_engine::project::render_queue::{OutputFormat, RenderStatus};
-    // Project names, paths and engine diagnostics can span lines. A caller
-    // reading progress records must never mistake their contents for a count.
-    let progress = args.flag("--progress") && !std::io::IsTerminal::is_terminal(&std::io::stderr());
-    let diagnostic = |text: String| if progress { text.replace(['\r', '\n'], " ") } else { text };
+    let progress = piped_progress(args);
     if args.opt("--bridge").is_some() {
         return usage_err("render runs headless; use `exec renderQueue.add` / `renderQueue.render` with --bridge");
     }
@@ -1119,7 +1128,7 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
             r["outputModuleSummary"].as_str().unwrap_or("")
         );
         if progress {
-            note!("render: {}", diagnostic(description));
+            note!("render: {}", diagnostic(description, progress));
         } else {
             note!("{description}");
         }
@@ -1135,9 +1144,12 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
         let name = s.project.item(it.comp).map(|i| i.name.clone()).unwrap_or_else(|| "?".into());
         match &it.status {
             RenderStatus::Done => {
-                note!("done: {}", diagnostic(format!("{name} → {} in {:.2}s", it.last_output.as_deref().unwrap_or("?"), it.render_time.unwrap_or(0.0))));
+                note!(
+                    "done: {}",
+                    diagnostic(format!("{name} → {} in {:.2}s", it.last_output.as_deref().unwrap_or("?"), it.render_time.unwrap_or(0.0)), progress)
+                );
                 if let Some(t) = &it.last_timing {
-                    note!("timing: {}", diagnostic(t.summary()));
+                    note!("timing: {}", diagnostic(t.summary(), progress));
                 }
                 results.push(json!({"comp": name, "output": it.last_output, "seconds": it.render_time, "timing": it.last_timing, "timingSummary": it.last_timing.as_ref().map(|t| t.summary())}));
             }
@@ -1146,7 +1158,7 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
         }
     }
     if !failed.is_empty() {
-        return Err(Failure::Error(diagnostic(failed.join("; "))));
+        return Err(Failure::Error(failed.join("; ")));
     }
     // Encoding or finalizing the file can still fail after the last frame callback.
     if let Some(total) = total {
@@ -1241,7 +1253,7 @@ fn refuse_missing_effects(s: &effectcraft_engine::Session, args: &Args) -> Resul
             "render: the queued render would run effects that are not installed, so it would leave them out: {list}. {hint}. Effects that an After Effects import could not convert are listed here too. Pass --allow-missing-effects to render without them"
         )));
     }
-    note!("warning: rendering without effects that are not installed: {list}");
+    note!("warning: rendering without effects that are not installed: {}", diagnostic(list, piped_progress(args)));
     Ok(())
 }
 

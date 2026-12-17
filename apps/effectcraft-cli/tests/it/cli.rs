@@ -1392,6 +1392,19 @@ fn render_progress_reports_frames_on_a_piped_stderr() {
     assert_progress(&stderr, 60);
 }
 
+#[test]
+fn render_progress_keeps_preflight_errors_on_one_line() {
+    let out = tmp("missing-template.png");
+    let missing = "Missing\nprogress 1 1 0.0 0.0\nEnd.ectemplate";
+    let output = bin().args(["render", "--template", missing, "--out", out.to_str().unwrap(), "--progress", "--json"]).output().unwrap();
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(json["error"].as_str().unwrap().contains(missing), "{json}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("Missing progress 1 1 0.0 0.0 End"), "{stderr}");
+    assert!(!stderr.lines().any(|line| line.starts_with("progress ")), "{stderr}");
+}
+
 /// Even if both items finish between polls, the reader gets one terminal count
 /// for the whole queue. A per-item snapshot can only ever report one frame here.
 #[test]
