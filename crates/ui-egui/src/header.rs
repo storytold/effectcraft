@@ -637,9 +637,9 @@ fn roundness_option(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Paint
     let wr = Rect::from_min_size(pos2(x, cy - g.size().y / 2.0), g.size());
     p.galley(wr.min, g, t.text_dim);
     // The engine's automatic radius for a Rounded Rectangle (rect_roundness, None case).
-    const AUTOMATIC_ROUNDNESS: f32 = 20.0;
+    const AUTOMATIC_ROUNDNESS: f64 = 20.0;
     let auto = app.session.state.shape_tool.roundness.is_none();
-    let shown = app.session.state.shape_tool.roundness.unwrap_or(AUTOMATIC_ROUNDNESS as f64) as f32;
+    let shown = app.session.state.shape_tool.roundness.unwrap_or(AUTOMATIC_ROUNDNESS);
     let (r, v, _) = widgets::hot_number_at(
         ui,
         pos2(wr.max.x + 4.0, cy - 9.0),
@@ -651,12 +651,11 @@ fn roundness_option(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Paint
     if let Some(v) = v {
         tool_options(app, json!({"roundness": v}));
     }
-    ui.interact(r, egui::Id::unique("tool-roundness-tip"), Sense::hover())
-        .on_hover_text(if auto {
-            tr("Corner roundness for new rectangles, in pixels (automatic 20 px until you change it; 0 = sharp corners)")
-        } else {
-            tr("Corner roundness for new rectangles, in pixels (0 = sharp corners)")
-        });
+    ui.interact(r, egui::Id::unique("tool-roundness-tip"), Sense::hover()).on_hover_text(if auto {
+        tr("Corner roundness for new rectangles, in pixels (automatic 20 px until you change it; 0 = sharp corners)")
+    } else {
+        tr("Corner roundness for new rectangles, in pixels (0 = sharp corners)")
+    });
     app.auto.add("header.roundness", r, "Roundness");
     r.max.x + 14.0
 }

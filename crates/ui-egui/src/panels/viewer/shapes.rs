@@ -294,10 +294,7 @@ pub(super) fn create_shape(app: &mut EffectcraftApp, tool: Tool, a: [f64; 2], b:
             // by the tighter of the two axes' inverse scale (as shape.newShape does), otherwise a
             // non-uniformly scaled layer over-rounds the corners.
             if let (Some(r), Some(o)) = (d.roundness, params.as_object_mut()) {
-                let scale = inv
-                    .apply_vec(gv2(1.0, 0.0))
-                    .length()
-                    .min(inv.apply_vec(gv2(0.0, 1.0)).length());
+                let scale = inv.apply_vec(gv2(1.0, 0.0)).length().min(inv.apply_vec(gv2(0.0, 1.0)).length());
                 o.insert("roundness".into(), json!(r * scale));
             }
             if let Err(e) = app.session.execute("layer.addMask", params) {
