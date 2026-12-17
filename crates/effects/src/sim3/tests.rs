@@ -479,3 +479,25 @@ fn image_key_sees_every_pixel() {
         assert_ne!(image_key(&edited), key, "pixel {i} is part of the key");
     }
 }
+
+/// A saved grid size far outside the slider range must not allocate without bound.
+#[test]
+fn huge_grid_counts_are_clamped() {
+    assert_eq!(grid_axis(1e30), 1000);
+    assert_eq!(grid_axis(f64::INFINITY), 1000);
+    assert_eq!(grid_axis(f64::NAN), 0);
+    assert_eq!(grid_axis(-5.0), 0);
+    assert_eq!(grid_axis(7.4), 7);
+    let img = run(
+        &[
+            ("cannonEnabled", Value::Bool(false)),
+            ("grid/particlesAcross", num(1e30)),
+            ("grid/particlesDown", num(1e30)),
+            ("grid/gridWidth", num(60.0)),
+            ("grid/gridHeight", num(40.0)),
+            ("grid/gridPosition", Value::Vec2([40.0, 30.0])),
+        ],
+        0.0,
+    );
+    assert_eq!((img.width, img.height), (80, 60));
+}
