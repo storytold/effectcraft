@@ -372,6 +372,63 @@ mod tests {
     }
 
     #[test]
+    fn companion_relink_prefers_the_first_compatible_location() {
+        let dir = Fixture::new();
+        let (mut s, id, _) = setup(&dir, "plate.png");
+        let old = dir.file("old/shots/clip.ts", b"valid");
+        let clip = s.execute("file.import", json!({"paths": [old]})).unwrap()["items"][0].as_u64().unwrap();
+        std::fs::remove_file(old).unwrap();
+        let plate = dir.file("new/plate.png", b"valid");
+        let relative = dir.file("new/shots/clip.ts", b"indexed");
+        let sibling = dir.file("new/clip.ts", b"valid");
+        let params = json!({"items": [id.0], "path": plate});
+        let result = s.execute("file.replaceFootage", params.clone()).unwrap();
+        assert_eq!(result["relinked"], json!([clip]));
+        assert_eq!(get(&s, ItemId(clip)).path, sibling);
+        s.execute("edit.undo", json!({})).unwrap();
+        std::fs::write(&relative, b"valid").unwrap();
+        s.execute("file.replaceFootage", params).unwrap();
+        assert_eq!(get(&s, ItemId(clip)).path, relative);
+    }
+
+    #[test]
+    fn companion_relink_rejects_a_rewrite_during_the_main_probe() {
+        struct Rewrite {
+            during: &'static str,
+            target: String,
+        }
+        impl crate::Importer for Rewrite {
+            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+                if path.ends_with(self.during) {
+                    std::fs::write(&self.target, b"indexed").unwrap();
+                }
+                Probe.probe(path)
+            }
+        }
+
+        let dir = Fixture::new();
+        let (mut s, id, _) = setup(&dir, "main.ts");
+        let old = dir.file("old/other.ts", b"valid");
+        let other = s.execute("file.import", json!({"paths": [old]})).unwrap()["items"][0].as_u64().unwrap();
+        std::fs::remove_file(&old).unwrap();
+        let main = dir.file("new/main.ts", b"valid");
+        s.importer = Some(Arc::new(Rewrite { during: "main.ts", target: dir.file("new/other.ts", b"valid") }));
+        let result = s.execute("footage.relink", json!({"item": id.0, "path": main})).unwrap();
+        assert_eq!(result["relinked"], json!([id.0]));
+        assert_eq!(result["stillMissing"], 1);
+        assert_eq!(get(&s, ItemId(other)).path, old);
+
+        // If the selected file changes while checking a companion, abort the whole edit.
+        s.execute("edit.undo", json!({})).unwrap();
+        let original = get(&s, id);
+        dir.file("new/other.ts", b"valid");
+        s.importer = Some(Arc::new(Rewrite { during: "other.ts", target: main.clone() }));
+        assert!(s.execute("footage.relink", json!({"item": id.0, "path": main})).is_err());
+        assert_eq!(get(&s, id), original);
+        assert_eq!(get(&s, ItemId(other)).path, old);
+    }
+
+    #[test]
     fn moved_project_keeps_a_picture_clock_item_missing_until_it_can_play() {
         let dir = Fixture::new();
         let (mut s, id, old) = setup(&dir, "clip.ts");

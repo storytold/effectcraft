@@ -157,6 +157,9 @@ impl Services for WebServices {
     fn exists(&self, path: &str) -> bool {
         get(path).is_some()
     }
+    fn stamp(&self, path: &str) -> Option<(u64, u128)> {
+        STORE.file_stamp(path)
+    }
     fn is_dir(&self, _path: &str) -> bool {
         false
     }

@@ -214,8 +214,10 @@ including files overwritten at the same path and byte size.
   {"item"?}`).
 - **Relinking moved files.** `footage.relink {"item": id, "path": …}` points a missing item at
   its file's new location and keeps its interpretation. It also looks for other missing items
-  in the same relative locations. File ▸ Replace Footage does the same when you locate a missing
-  item. Both operations take one undo step. Use `footage.missing` to see what is still missing.
+  in the same relative locations. If a file is absent or cannot use the saved MPEG-2 picture
+  timing, EffectCraft tries a file with the same name beside the one you located. File ▸ Replace
+  Footage also searches for companions when you locate a missing item. Both operations take
+  one undo step. Use `footage.missing` to see what is still missing.
 - **A project moved with its footage** finds it again on open: the footage check that runs after
   File ▸ Open tries each missing file at the same place under the project's new folder, without
   marking the project modified. When locating moved files, EffectCraft leaves an MPEG-2 item

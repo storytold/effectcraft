@@ -248,6 +248,11 @@ impl Store {
         self.lock().get(&file_key(path)).map(|e| (e.data.clone(), e.version))
     }
 
+    /// Use the table's write version in place of a filesystem modification time.
+    pub fn file_stamp(&self, path: &str) -> Option<(u64, u128)> {
+        self.lock().get(&file_key(path)).map(|e| (e.data.len() as u64, u128::from(e.version)))
+    }
+
     pub fn remove_file(&self, path: &str) -> bool {
         let r = self.lock().remove(&file_key(path));
         self.changed();
@@ -544,14 +549,21 @@ mod tests {
         let s = store();
         s.put_file("/collision.png", Arc::from(&b"red!"[..]), true);
         let (_, a) = s.file_versioned("/collision.png").unwrap();
+        let first = s.file_stamp("/collision.png").unwrap();
         s.put_file("/collision.png", Arc::from(&b"blue"[..]), true);
         let (data, b) = s.file_versioned("/collision.png").unwrap();
         assert_ne!(a, b);
+        let second = s.file_stamp("/collision.png").unwrap();
+        assert_eq!(second.0, data.len() as u64);
+        assert_ne!(first, second, "equal-size replacement must invalidate a pending relink");
         assert_eq!(&data[..], b"blue");
         assert_eq!(s.file_versioned("/collision.png").map(|f| f.1), Some(b), "reading doesn't change it");
         let id = s.file_identity("/collision.png").expect("identity");
         assert_eq!(id, (4, content_hash(b"blue")));
         assert_eq!(s.file_identity("/collision.png"), Some(id), "the hash is kept on the entry");
+        assert_eq!(s.file_stamp("/collision.png"), Some(second));
+        s.remove_file("/collision.png");
+        assert_eq!(s.file_stamp("/collision.png"), None);
     }
 
     /// A write that failed is flushed again with the key's latest state (#215).

@@ -216,7 +216,8 @@ pub(crate) fn moved_with(s: &Session, item: ItemId, old_path: &str, new_path: &s
         if id == item {
             continue;
         }
-        let same_place = moved_footage(&f, |q| remap(q, &old_root, &new_root)).filter(|nf| present(services.as_ref(), &s.stored_paths, nf));
+        let same_place = moved_footage(&f, |q| remap(q, &old_root, &new_root));
+        let relative = same_place.as_ref().map(|nf| nf.path.clone());
         let same_folder = || {
             let dir = new_dir.as_deref()?;
             let dir_parts = parts(dir);
@@ -224,12 +225,17 @@ pub(crate) fn moved_with(s: &Session, item: ItemId, old_path: &str, new_path: &s
             let old_dir: Vec<&str> = parts(&f.path).get(..old_dir_len)?.to_vec();
             moved_footage(&f, |q| remap(q, &old_dir, dir).or_else(|| Some(join(dir, &[file_name(q)])))).filter(|nf| {
                 // Only frames in that one folder (a name match, not a guess deeper down).
-                present(services.as_ref(), &s.stored_paths, nf) && parts(&nf.path).len() == dir_parts.len() + 1
+                Some(&nf.path) != relative.as_ref() && parts(&nf.path).len() == dir_parts.len() + 1
             })
         };
-        if let Some(nf) = same_place.or_else(same_folder)
-            && let Some(candidate) = Candidate::moved(services.as_ref(), s.importer.as_deref(), nf)
-        {
+        // An existing file at the old relative location may use the wrong clock.
+        let check = |nf: Footage| {
+            if !present(services.as_ref(), &s.stored_paths, &nf) {
+                return None;
+            }
+            Candidate::moved(services.as_ref(), s.importer.as_deref(), nf)
+        };
+        if let Some(candidate) = same_place.and_then(check).or_else(|| same_folder().and_then(check)) {
             found.push((id, candidate));
         }
     }
@@ -250,10 +256,14 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // The item itself: its file is `path`; its sequence frames move with it.
     let main =
         moved_footage(&old, |q| if q == old.path { Some(path.clone()) } else { remap(q, &old_root, &new_root) }).ok_or_else(|| bad(CMD, "cannot relink"))?;
-    let mut found = moved_with(s, item, &old.path, &path);
+    // Probe the selected item first so no slow probe follows the final
+    // companion stamp checks. Recheck the selected file after the search.
     let main = Candidate::moved(s.services.as_ref(), s.importer.as_deref(), main)
-        .filter(|c| c.current(s.services.as_ref()))
         .ok_or_else(|| bad(CMD, "cannot verify saved MPEG picture timing; use Replace Footage to change timing"))?;
+    let mut found = moved_with(s, item, &old.path, &path);
+    if !main.current(s.services.as_ref()) {
+        return Err(bad(CMD, "footage changed during relink; try again"));
+    }
     found.insert(0, (item, main.footage));
     apply(s, "Relink Footage", found)
 }
