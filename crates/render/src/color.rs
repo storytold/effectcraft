@@ -36,6 +36,37 @@ use rayon::prelude::*;
 /// pixels are that already), the HDR mode, then the output space's encoding.
 pub type HdrStep = (Option<Conversion>, HdrMode, Conversion);
 
+/// How views of the footage alone draw HLG footage converted for SDR ([`Pipe::tone_map_view`]),
+/// as the top-level comp shows it at the project's bit depth.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ToneMapView {
+    /// 32 bpc: the steps of [`output_hdr`] from the HLG straight to light in the output space's
+    /// primaries. Nothing clamps a float comp's working space, so its encoding, linear or not,
+    /// doesn't change the picture.
+    Float(HdrStep),
+    /// 8 and 16 bpc: converted into the working space as the layer is ([`Pipe::tone_map_in`]),
+    /// clamped and quantised to the depth there as the layer is, then the comp's output steps
+    /// ([`Pipe::encode_output`]). An integer comp clips the working-space picture to 0..1 before
+    /// those steps: light above 1.0 before the HDR step, and colours outside the working space's
+    /// gamut before a wider output space. The view still ends in the output's encoding. The pipe
+    /// holds only what those steps read, so the view's key changes with nothing else.
+    Quantized(Conversion, Pipe),
+}
+
+impl ToneMapView {
+    /// These steps on premultiplied pixels.
+    pub fn apply(&self, img: &mut Image) {
+        match self {
+            ToneMapView::Float((to_linear, mode, encode)) => output_hdr(img, *to_linear, *mode, *encode),
+            ToneMapView::Quantized(to_working, pipe) => {
+                convert(img, to_working);
+                pipe.quantize(img);
+                pipe.encode_output(img);
+            }
+        }
+    }
+}
+
 /// The colour pipeline of a project (see the module docs).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pipe {
@@ -129,15 +160,20 @@ impl Pipe {
     /// encoding the top-level comp is shown in ([`Pipe::output_linear_space`], not linear),
     /// through the comp's HDR step where [`Pipe::output_hdr`] applies, as the comp shows the
     /// footage. Views draw their values as display values, as they draw other footage's file
-    /// values, and a working space can be linear or wider than the display. The steps of
-    /// [`output_hdr`]: the conversion to light in the output's primaries, the HDR mode (`Clip`
-    /// without a step) and the output's curve, so a working space's own encoding, linear or
-    /// not, never reaches the view. Unmanaged, this converts as [`Pipe::tone_map_in`].
-    pub fn tone_map_view(&self, f: &Footage) -> Option<HdrStep> {
-        self.hlg_to_sdr(f)?;
+    /// values, and a working space can be linear or wider than the display. At 32 bpc, the steps
+    /// of [`output_hdr`]: the conversion to light in the output's primaries, the HDR mode (`Clip`
+    /// without a step) and the output's curve, so a working space's own encoding, linear or not,
+    /// never reaches the view; unmanaged, this converts as [`Pipe::tone_map_in`]. At 8 and 16
+    /// bpc, the comp's own steps, which clamp and quantise in the working space and then encode
+    /// for the output ([`ToneMapView::Quantized`]).
+    pub fn tone_map_view(&self, f: &Footage) -> Option<ToneMapView> {
+        let to_working = self.tone_map_in(f)?;
+        if self.levels.is_some() {
+            return Some(ToneMapView::Quantized(to_working, Pipe { linear_blend: false, gamma24: false, ..*self }));
+        }
         let out = self.output_linear_space();
         let mode = self.output_hdr().map_or(HdrMode::Clip, |(_, mode, _)| mode);
-        Some((Some(Conversion::hlg_to_sdr(out, true)), mode, Conversion::delinearize(out)))
+        Some(ToneMapView::Float((Some(Conversion::hlg_to_sdr(out, true)), mode, Conversion::delinearize(out))))
     }
 
     /// How views of the footage alone ([`crate::footage_view_frame`]) read footage `f`: with
@@ -217,6 +253,20 @@ impl Pipe {
         let ws = self.space?;
         (self.hdr != HdrMode::Clip && !self.out.is_hdr())
             .then(|| (Conversion::new(ws, self.linear, self.out, true), self.hdr, Conversion::delinearize(self.out)))
+    }
+
+    /// The top-level comp's last steps on its finished frame (working space, premultiplied):
+    /// to the output space ([`Pipe::output`]) or through the HDR step ([`Pipe::output_hdr`]),
+    /// each clamped and quantised to the bit depth after it.
+    pub fn encode_output(&self, img: &mut Image) {
+        if let Some(c) = self.output() {
+            convert(img, &c);
+            self.quantize(img);
+        }
+        if let Some((lin, mode, enc)) = self.output_hdr() {
+            output_hdr(img, lin, mode, enc);
+            self.quantize(img);
+        }
     }
 
     /// One pixel clamped and quantised to the bit depth.
