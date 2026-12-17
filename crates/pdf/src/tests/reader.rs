@@ -77,10 +77,19 @@ fn excessive_inline_nesting_in_required_pages_returns_an_error_instead_of_partia
 #[test]
 fn a_damaged_page_branch_never_renumbers_the_remaining_pages() {
     // A saved page index must not silently select a different sibling.
-    for kids in ["[6 0 R 3 0 R 3 0 R]", "[3 0 R 6 0 R 3 0 R]"] {
-        let bytes = document_with_kids("", kids, &[(6, 0, "<< /Type /Pages /Parent 2 0 R /Count 1 >>".into())]);
+    let branch = [(6, 0, "<< /Type /Pages /Parent 2 0 R /Count 1 >>".into())];
+    for kids in ["[6 0 R 3 0 R 3 0 R]", "[3 0 R 6 0 R 3 0 R]", "[3 0 R 7 0 R 3 0 R]"] {
+        let bytes = document_with_kids("", kids, &branch);
         assert_eq!(crate::page_count(&bytes), 0);
         assert_eq!(crate::parse_page(&bytes, 1), Err(Error::NoPages));
+    }
+    // A trailing gap cannot renumber earlier pages. Keep their art without adding a blank.
+    for kids in ["[3 0 R 6 0 R]", "[3 0 R 7 0 R]"] {
+        let bytes = document_with_kids("", kids, &branch);
+        assert_eq!(crate::page_count(&bytes), 1);
+        let page = parse(&bytes).unwrap();
+        assert_eq!(page.root, parse(&document("", &[])).unwrap().root);
+        assert_eq!(crate::parse_page(&bytes, 1), Err(Error::PageOutOfRange(1)));
     }
 }
 

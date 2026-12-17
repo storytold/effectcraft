@@ -36,8 +36,16 @@ pub fn pages(file: &File) -> Vec<Page> {
     let Some(root) = file.get_dict(cat, "Pages") else { return out };
     /// Collects the pages under `node`, passing on the attributes pages inherit (resources,
     /// MediaBox, CropBox, /Rotate); bounded in depth and page count.
-    fn walk(file: &File, node: &Dict, inherited: (Option<Dict>, Option<Vec<f64>>, Option<Vec<f64>>, i32), out: &mut Vec<Page>, depth: usize) -> Option<()> {
+    fn walk(
+        file: &File,
+        node: &Dict,
+        inherited: (Option<Dict>, Option<Vec<f64>>, Option<Vec<f64>>, i32),
+        out: &mut Vec<Page>,
+        gap: &mut bool,
+        depth: usize,
+    ) -> Option<()> {
         if depth > 32 || out.len() > 10_000 {
+            *gap = true;
             return Some(());
         }
         let res = file.get_dict(node, "Resources").cloned().or(inherited.0);
@@ -48,13 +56,18 @@ pub fn pages(file: &File) -> Vec<Page> {
             Some(kids) if file.get(node, "Type").and_then(Obj::name) != Some("Page") => {
                 for k in kids {
                     if let Some(d) = file.resolve(k).dict() {
-                        walk(file, d, (res.clone(), media.clone(), crop.clone(), rot), out, depth + 1)?;
+                        walk(file, d, (res.clone(), media.clone(), crop.clone(), rot), out, gap, depth + 1)?;
+                    } else if matches!(k, Obj::Ref(..)) {
+                        // A broken page reference can hide a page. Keep accepting
+                        // stray numeric tokens that never referred to a page.
+                        *gap = true;
                     }
                 }
             }
-            // The reader can omit an unreadable Kids array. Neither a blank
-            // page nor skipping this branch preserves saved page selections.
-            None if file.get(node, "Type").and_then(Obj::name) == Some("Pages") => return None,
+            // Keep real pages before a damaged tail. If another page follows a gap,
+            // its saved index is ambiguous and skipping the gap would select different art.
+            None if file.get(node, "Type").and_then(Obj::name) == Some("Pages") => *gap = true,
+            _ if *gap => return None,
             _ => {
                 let b = crop.or(media).unwrap_or_else(|| vec![0.0, 0.0, 612.0, 792.0]);
                 let bbox = normalized(&b).unwrap_or([0.0, 0.0, 612.0, 792.0]);
@@ -71,7 +84,8 @@ pub fn pages(file: &File) -> Vec<Page> {
         }
         Some(())
     }
-    if walk(file, root, (None, None, None, 0), &mut out, 0).is_none() {
+    let mut gap = false;
+    if walk(file, root, (None, None, None, 0), &mut out, &mut gap, 0).is_none() {
         out.clear();
     }
     out
