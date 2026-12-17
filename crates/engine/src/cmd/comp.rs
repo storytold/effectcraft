@@ -37,7 +37,7 @@ fn apply_settings(c: &mut Comp, p: &Value) {
         if dx != 0.0 || dy != 0.0 {
             for l in c.layers.iter_mut_where(|l| l.parent.is_none()) {
                 if let Some(tr) = l.transform_mut() {
-                    super::layer::offset_position(tr, dx, dy);
+                    super::layer::offset_position(tr, [dx, dy, 0.0]);
                 }
             }
         }

@@ -175,3 +175,101 @@ fn a_null_items_selector_is_an_error_not_the_single_item_fallback() {
         assert_eq!(s.project.render_queue, before, "{cmd} {p} changed nothing");
     }
 }
+
+#[test]
+fn render_progress_reports_live_frames_and_the_last_completed_item() {
+    use crate::render_queue::{ItemUpdate, JobShared, JobState, RenderJob, lock};
+    use std::sync::Arc;
+
+    let mut s = Session::default();
+    let poll = |s: &mut Session| s.execute("renderQueue.progress", json!({})).unwrap();
+    assert_eq!(poll(&mut s), json!({"rendering": false, "lastItem": null}));
+
+    let shared = Arc::new(JobShared::default());
+    *lock(&shared.state) = JobState {
+        current: Some(42),
+        comp_name: Some("Trailer".into()),
+        output: Some("trailer.mp4".into()),
+        done: 25,
+        total: 100,
+        elapsed: 22.0,
+        item_elapsed: 20.0,
+        output_elapsed: 10.0,
+        remaining: Some(30.0),
+        items_total: 1,
+        ..Default::default()
+    };
+    s.render_job = Some(RenderJob::detached(shared.clone()));
+    let live = poll(&mut s);
+    assert_eq!(live["rendering"], true);
+    assert_eq!(live["item"], 42);
+    assert_eq!(live["compName"], "Trailer");
+    assert_eq!(live["output"], "trailer.mp4");
+    assert_eq!((live["framesDone"].as_u64(), live["framesTotal"].as_u64()), (Some(25), Some(100)));
+    assert_eq!((live["percent"].as_f64(), live["fps"].as_f64(), live["remaining"].as_f64()), (Some(25.0), Some(2.5), Some(30.0)));
+    lock(&shared.state).done = 50;
+    assert_eq!(poll(&mut s)["percent"].as_f64(), Some(50.0));
+
+    {
+        let mut progress = lock(&shared.state);
+        progress.done = 0;
+        progress.total = 0;
+        progress.output_elapsed = 0.0;
+        progress.remaining = None;
+    }
+    assert!(poll(&mut s)["fps"].is_null(), "rate is unknown before the next output starts reporting frames");
+
+    lock(&shared.updates).push(ItemUpdate::Finished { id: 42, status: RenderStatus::Failed("disk full".into()), seconds: 17.0, output: None, timing: None });
+    lock(&shared.state).finished = true;
+    let done = poll(&mut s);
+    assert_eq!(done["rendering"], false);
+    assert_eq!(done["lastItem"]["statusLabel"], "Failed");
+    assert_eq!(done["lastItem"]["item"], 42);
+    assert_eq!(done["lastItem"]["renderTime"].as_f64(), Some(17.0));
+
+    s.replace_project(Default::default(), None);
+    assert_eq!(poll(&mut s)["lastItem"], serde_json::Value::Null);
+}
+
+#[test]
+fn progress_reports_a_script_held_workers_result_without_applying_queue_edits() {
+    use crate::offload::{Inbox, RemoteRender, WorkerReply};
+    use crate::render_queue::{ItemUpdate, JobShared, JobState, LastRenderItem, RenderJob};
+    use std::sync::Arc;
+
+    let (mut s, comps) = three_comps();
+    s.execute("renderQueue.add", json!({"comp": comps[0]})).unwrap();
+    let before = s.project.render_queue.clone();
+    let id = before[0].id;
+    let inbox = Arc::new(Inbox::default());
+    let mut job = RenderJob::detached(Arc::new(JobShared::default()));
+    job.remote = Some(RemoteRender { id: 1, inbox: inbox.clone(), ids: vec![id] });
+    s.render_job = Some(job);
+    s.last_render_item = Some(LastRenderItem { id: id + 1, status: RenderStatus::Done, seconds: 1.0 });
+    s.script_ui.render_host = Some(1);
+
+    inbox.push(WorkerReply::Render { state: JobState { current: Some(id), done: 1, total: 2, ..Default::default() } });
+    let poll = |s: &mut Session| s.execute_checked("renderQueue.progress", json!({})).unwrap();
+    let live = poll(&mut s);
+    assert_eq!(live["item"].as_u64(), Some(id));
+    assert_eq!(live["rendering"], true);
+
+    inbox.push(WorkerReply::Item {
+        update: ItemUpdate::Finished { id, status: RenderStatus::Failed("disk full".into()), seconds: 2.0, output: None, timing: None },
+    });
+    inbox.push(WorkerReply::Done);
+
+    for _ in 0..2 {
+        let finished = poll(&mut s);
+        assert_eq!(finished["rendering"], false);
+        assert_eq!(finished["lastItem"]["item"].as_u64(), Some(id));
+        assert_eq!(finished["lastItem"]["statusLabel"], "Failed");
+        assert_eq!(s.project.render_queue, before, "the completion remains pending while the script holds the render");
+    }
+
+    s.script_ui.render_host = None;
+    s.poll_render();
+    assert!(matches!(s.project.render_queue[0].status, RenderStatus::Failed(_)));
+    assert!(s.render_job.is_none());
+    assert_eq!(poll(&mut s)["lastItem"]["item"].as_u64(), Some(id));
+}

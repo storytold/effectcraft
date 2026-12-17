@@ -636,7 +636,7 @@ impl OutputFormat {
             "png" | "pngsequence" => OutputFormat::PngSequence,
             "jpg" | "jpeg" | "jpegsequence" => OutputFormat::JpegSequence,
             "tif" | "tiff" | "tiffsequence" => OutputFormat::TiffSequence,
-            "exr" | "openexr" | "openexrsequence" => OutputFormat::ExrSequence,
+            "exr" | "exrsequence" | "openexr" | "openexrsequence" => OutputFormat::ExrSequence,
             "tga" | "targa" | "targasequence" => OutputFormat::TargaSequence,
             "gif" | "animatedgif" => OutputFormat::Gif,
             "webm" | "vp9" | "webmvp9opus" => OutputFormat::WebM,
@@ -1915,6 +1915,16 @@ mod tests {
         // A numbered default is still a default: it expands to the numbered name.
         let v = TemplateVars { comp_name: "footage", project_name: "P", width: 64, height: 36, frame_rate: 30.0, start_frame: 0, end_frame: 29 };
         assert_eq!(expand_template(&numbered_template(DEFAULT_TEMPLATE, 1), OutputFormat::H264, &v), "footage_1.mp4");
+    }
+
+    /// The Output Module menu sends each format by its enum name (`format!("{f:?}")`), so every
+    /// name must parse back — `ExrSequence` did not, and picking OpenEXR in the menu silently did
+    /// nothing (format, extension and frame-number token all stayed as they were).
+    #[test]
+    fn from_name_parses_every_debug_name() {
+        for f in OutputFormat::ALL {
+            assert_eq!(OutputFormat::from_name(&format!("{f:?}")), Some(f), "{f:?}");
+        }
     }
 
     #[test]

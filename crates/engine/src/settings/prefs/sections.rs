@@ -88,6 +88,7 @@ page!(CompositionPrefs {
     motion_path: String = "keyframes".into(),
     motion_path_seconds: f64 = 15.0,
     motion_path_keyframes: u32 = 15,
+    move_entire_motion_path: bool = false,
     show_rendering_progress: bool = true,
     hardware_accelerate_panels: bool = true,
 });
@@ -95,12 +96,10 @@ page!(CompositionPrefs {
 page!(Previews {
     /// Largest downsampling while playing back: `1/2`, `1/4`, `1/8`.
     adaptive_resolution_limit: String = "1/8".into(),
-    /// A preview at Resolution Auto that renders slower than real time steps down a resolution
-    /// (½, then ¼, no further than the Adaptive Resolution Limit) for the rest of that play. Off
-    /// by default: it never steps back up during a play, so a looping preview kept playing at ¼
-    /// after its first loop, where without it the first loop caches Full and the next ones play
-    /// in real time at Full, as in After Effects.
-    adaptive_playback: bool = false,
+    /// On Auto, step down if playback falls behind. A loop keeps this
+    /// resolution until playback stops. Turn this off to populate the full
+    /// resolution cache on the first loop. Saved preferences take precedence.
+    adaptive_playback: bool = true,
     show_internal_wireframes: bool = false,
     cache_frames_when_idle: bool = true,
     fast_previews: bool = false,
@@ -176,6 +175,13 @@ page!(Import {
     unlabeled_alpha: String = "ask".into(),
     /// Default drag import as: `footage`, `comp`, `compLayerSizes`.
     drag_import_as: String = "footage".into(),
+    /// File ▸ Import ▸ File… and Multiple Files… open the system's file dialog (the sequence
+    /// options then ask after the pick) instead of EffectCraft's import file browser, which has
+    /// them below the file list. The web app always uses the browser's own picker.
+    system_file_dialog: bool = false,
+    /// The import file browser's Collapse Sequences option: each run of numbered stills lists as
+    /// one entry with its frame range.
+    collapse_sequences: bool = false,
 });
 
 page!(Export {

@@ -97,7 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Layers",
             [],
             None,
-            "{layers: [id|name|#n] (kept in this order: the selection is ordered, and add or toggle appends), add?, toggle?}",
+            "{layers: [id|@id|name|#n] (kept in this order: the selection is ordered, and add or toggle appends), add?, toggle?}",
             has_comp,
             select
         ),
@@ -211,7 +211,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_layers,
             add_mask
         ),
-        cmd!("layer.setMask", "Mask Mode", [], None, "{layer?, mask: index|uid|name, mode?, inverted?}", has_layers, mask_props),
+        cmd!("layer.setMask", "Mask Mode", [], None, "{layer?, mask: index|uid|@uid|name, mode?, inverted?}", has_layers, mask_props),
         cmd!(
             "layer.addShapeItem",
             "Add (Shape)",
@@ -235,7 +235,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform",
             ["Layer", "Transform"],
             None,
-            "{layers?, op: reset|center|fit|fitWidth|fitHeight|flipH|flipV}",
+            "{layer?, layers?, op: reset|center|fit|fitWidth|fitHeight|flipH|flipV|offsetPosition, delta? [x,y,z] (offsetPosition translates Position and every key in parent space), merge?}",
             has_layers,
             transform_op
         ),
