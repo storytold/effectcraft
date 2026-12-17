@@ -374,7 +374,8 @@ fn main() {
             if json_out {
                 say!("{}", json!({"error": e}));
             }
-            note!("effectcraft-cli {cmd}: {e}");
+            let detail = e.strip_prefix(&format!("{cmd}: ")).unwrap_or(&e);
+            note!("effectcraft-cli {cmd}: {detail}");
             std::process::exit(1);
         }
     }
@@ -1105,7 +1106,7 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
             let _ = s.execute("renderQueue.setRender", json!({"index": k + 1, "render": false}));
         }
         let r = s.execute("renderQueue.add", p).map_err(|e| match e {
-            effectcraft_engine::EngineError::BadParams { msg, .. } => Failure::Error(format!("render: {msg}")),
+            effectcraft_engine::EngineError::BadParams { msg, .. } => Failure::Error(format!("render: invalid parameters: {msg}")),
             other => err(other),
         })?;
         note!(
