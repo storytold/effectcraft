@@ -554,8 +554,10 @@ struct Findings {
     problems: HashMap<Arc<str>, Problem>,
     /// Conformed files that failed to write (the source didn't decode) this session, with the
     /// footage path each is of: their audio is read from the decoder instead of trying again on
-    /// every read. One kept past its path's forget would outlive the source it failed from: a file
-    /// that replaces it at the same size and time has the same conformed name.
+    /// every read. One kept past its path's forget would outlive the source it failed from, and
+    /// File ▸ Reload Footage wouldn't try the file again: once the conformed audio folder is put
+    /// right, or for a file put in its place at the same size and time, which has the same
+    /// conformed name.
     conform_failed: HashMap<std::path::PathBuf, Arc<str>>,
 }
 
@@ -1164,8 +1166,7 @@ impl MediaPool {
     /// while that source is of another file: a source is kept until its path is forgotten, so it can
     /// still be of the file before a change, whose sound would then play for the changed file, even
     /// one the pool refuses. That is no failure of the file's own: it conforms once its path is
-    /// forgotten and opened again. For the same reason a conform whose path is forgotten while it
-    /// runs leaves no file.
+    /// forgotten and opened again.
     #[cfg(not(target_arch = "wasm32"))]
     fn conform(&self, footage: &Footage, file: std::path::PathBuf, stamp: FileStamp, frames: usize, rate: u32) {
         let path: Arc<str> = footage.path.as_str().into();
@@ -1190,45 +1191,31 @@ impl MediaPool {
                 Some(Err(e)) => Err(e),
                 None => Err(std::io::Error::other("no folder")),
             };
-            // Renamed before taking the lock `forget` takes: the folder can be on a network share,
-            // where a rename can stall, and every footage's frames and problems wait for that lock.
-            let renamed = written.and_then(|()| {
+            // Renamed with no lock held: the folder can be on a network share, where a rename can
+            // stall, and every footage's frames and problems wait for the lock `forget` takes. Put
+            // in place even when the path was forgotten meanwhile, as on main: it is the sound of
+            // the file it is named after.
+            let written = written.and_then(|()| {
                 pool.inner.hold();
                 std::fs::rename(&tmp, &file)
             });
-            // Kept, or its failure kept, only while its slot is still the path's, checked under
-            // that lock: sound conformed from a source the path was forgotten of would be read for
-            // the file put in its place, which has the same name at the same size and time. Until
-            // then the file is still being written, so this pool neither reads it nor conforms it
-            // again, and one of a forgotten source is removed below. Another session reading the
-            // folder meanwhile finds it only for a file of the same path, size and modification
-            // time, which the name is made of: a file every cache takes for the same one.
-            let mut sources = lock(&pool.inner.sources);
-            let current = match sources.findings_of(&path, &slot) {
-                Some(findings) => {
-                    if renamed.is_err() {
-                        findings.conform_failed.insert(file.clone(), path.clone());
-                    }
-                    true
-                }
-                None => false,
-            };
-            // (no longer being written in the same step, so a read between them neither starts the
-            // conform again nor misses it)
-            if current && renamed.is_ok() {
-                sources.conforming.remove(&file);
-                return;
-            }
-            drop(sources);
             // A failed decode leaves no file: one written silent would keep the footage silent
-            // in every later session (#324). Nor does sound from a forgotten source. (Being written
-            // until the `.tmp` or the file is gone: a conform started meanwhile would write the
-            // same names.)
-            let _ = std::fs::remove_file(if renamed.is_ok() { &file } else { &tmp });
-            if current && let Err(e) = &renamed {
+            // in every later session (#324).
+            if let Err(e) = &written {
+                let _ = std::fs::remove_file(&tmp);
                 log::warn!("media: could not write conformed audio {} of {path}: {e}", file.display());
             }
-            lock(&pool.inner.sources).conforming.remove(&file);
+            // Being written until the `.tmp` is gone, as a conform started meanwhile would write the
+            // same `.tmp`; then no longer being written in the same step as its failure is kept, so
+            // a read between them neither starts the conform again nor misses it. The failure is
+            // kept only while the slot is still the path's (`Findings::conform_failed`).
+            let mut sources = lock(&pool.inner.sources);
+            sources.conforming.remove(&file);
+            if written.is_err()
+                && let Some(findings) = sources.findings_of(&path, &slot)
+            {
+                findings.conform_failed.insert(file, path);
+            }
         });
         if spawned.is_err() {
             lock(&self.inner.sources).conforming.clear();
@@ -2637,21 +2624,6 @@ mod tests {
         pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000);
         conforms_finish(&pool);
         assert!(file.exists(), "the file conformed once the folder was put right");
-    }
-
-    /// A conform that finishes after its path is forgotten leaves no conformed file, as it keeps no
-    /// failure: File ▸ Reload Footage forgets the path of a movie replaced at the same size and
-    /// modification time, whose conformed file has the same name, so the earlier movie's sound
-    /// would play for it in this session and every later one. The path's next source conforms.
-    #[test]
-    fn a_conform_finishing_after_its_path_is_forgotten_leaves_no_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let (pool, footage, file) = conform_outliving_a_forget(dir.path(), || {});
-        assert!(!file.exists(), "the forgotten source's sound was put in place");
-        assert!(!file.with_extension("tmp").exists(), "the forgotten source's sound was left half written");
-        pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000);
-        conforms_finish(&pool);
-        assert!(file.exists(), "the path's next source didn't conform");
     }
 
     /// A conform's rename holds up no other footage: the conformed audio folder can be on a network
