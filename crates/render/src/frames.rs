@@ -51,48 +51,45 @@ pub fn cineon_frame(img: Arc<Image>, f: &Footage) -> Arc<Image> {
     Arc::new(out)
 }
 
-/// A decoded (premultiplied) frame of `f`, read as compositions read it
-/// ([`crate::color::Pipe::float_curve`]), as views of the footage alone draw it (the Footage
-/// panel, the Project panel's thumbnail) in a project with colour pipeline `pipe`: interpreted
-/// as the layer interprets it (Cineon Settings, Invert Alpha, Interpret As Linear Light), and
-/// HLG converted for SDR where compositions convert it, into the encoding the comp is shown in
+/// A decoded (premultiplied) frame of `f`, read as [`crate::color::Pipe::footage_view_float`]
+/// says, as views of the footage alone draw it (the Footage panel, the Project panel's
+/// thumbnail) in a project with colour pipeline `pipe`: its Cineon Settings applied, and where
+/// compositions convert its HLG for SDR, interpreted as the layer interprets before the
+/// conversion and converted into the encoding the comp is shown in
 /// ([`crate::color::Pipe::tone_map_view`]), so the view shows the footage as the comp does at
-/// its native size. Frames none of these steps changes are returned unchanged.
+/// its native size. Footage no conversion touches is drawn as it always was: the frame as read.
 pub fn footage_view_frame(img: Arc<Image>, f: &Footage, pipe: &crate::color::Pipe) -> Arc<Image> {
-    interpreted_footage_frame(img, f, pipe, pipe.tone_map_view(f))
+    converted_footage_frame(img, f, pipe, pipe.tone_map_view(f))
 }
 
-/// [`footage_view_frame`] as analyses reading footage at its native size take it: HLG converted
-/// for SDR as compositions convert it, into the working space
+/// [`footage_view_frame`] as analyses reading footage at its native size take it: the HLG
+/// converted for SDR as compositions convert it, into the working space
 /// ([`crate::color::Pipe::tone_map_in`]), so the frame is the layer's picture.
 pub fn footage_analysis_frame(img: Arc<Image>, f: &Footage, pipe: &crate::color::Pipe) -> Arc<Image> {
-    interpreted_footage_frame(img, f, pipe, pipe.tone_map_in(f))
+    converted_footage_frame(img, f, pipe, pipe.tone_map_in(f))
 }
 
-/// A frame of `f` with its Cineon Settings, Invert Alpha and Interpret As Linear Light applied,
-/// then `tone_map`.
-fn interpreted_footage_frame(img: Arc<Image>, f: &Footage, pipe: &crate::color::Pipe, tone_map: Option<effectcraft_color::Conversion>) -> Arc<Image> {
+/// The steps the two views of footage alone share: `img` with its Cineon Settings, and where
+/// the HLG-for-SDR `tone_map` applies, the interpretation applied first and then the conversion:
+/// the layer interprets before it converts, because Interpret As Linear Light encodes the light
+/// in the footage's profile and the conversion decodes it from there.
+fn converted_footage_frame(img: Arc<Image>, f: &Footage, pipe: &crate::color::Pipe, tone_map: Option<effectcraft_color::Conversion>) -> Arc<Image> {
     let img = cineon_frame(img, f);
-    if !interprets_pixels(f) && tone_map.is_none() {
-        return img;
-    }
-    // The layer interprets before it converts: Interpret As Linear Light encodes the light in the
-    // footage's profile, which the HLG conversion then decodes.
+    let Some(c) = tone_map else { return img };
     let mut out = interpret_pixels(&img, f, pipe.linear_footage_space(f));
-    if let Some(c) = tone_map {
-        crate::color::convert(&mut out, &c);
-    }
+    crate::color::convert(&mut out, &c);
     Arc::new(out)
 }
 
-/// What [`footage_view_frame`] of a frame read with [`crate::color::Pipe::float_curve`] takes
-/// from the colour pipeline `pipe` for footage `f`, for the keys of cached views: a pipeline
-/// change that leaves it alone leaves the view's pixels alone.
+/// What [`footage_view_frame`] of a frame read with [`crate::color::Pipe::footage_view_float`]
+/// takes from the colour pipeline `pipe` for footage `f`, for the keys of cached views: a
+/// pipeline change that leaves it alone leaves the view's pixels alone. `None` for footage no
+/// conversion touches: its view takes nothing from the pipeline.
 pub fn footage_view_key(
     f: &Footage,
     pipe: &crate::color::Pipe,
-) -> (crate::FloatCurve, Option<effectcraft_color::ColorSpace>, Option<effectcraft_color::Conversion>) {
-    (pipe.float_curve(f), f.linear_light_applies().then(|| pipe.linear_footage_space(f)), pipe.tone_map_view(f))
+) -> Option<(crate::FloatCurve, Option<effectcraft_color::ColorSpace>, Option<effectcraft_color::Conversion>)> {
+    pipe.hlg_to_sdr(f).map(|_| (pipe.footage_view_float(f), f.linear_light_applies().then(|| pipe.linear_footage_space(f)), pipe.tone_map_view(f)))
 }
 
 /// Whether [`interpret_pixels`] changes the pixels of footage `f`: Invert Alpha or Interpret As

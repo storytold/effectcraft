@@ -130,6 +130,15 @@ impl Pipe {
         self.hlg_to_sdr(f).map(|_| Conversion::hlg_to_sdr(self.output_linear_space(), false))
     }
 
+    /// How views of the footage alone ([`crate::footage_view_frame`]) read footage `f`: with
+    /// [`Pipe::float_curve`] where [`Pipe::hlg_to_sdr`] applies, because that conversion decodes
+    /// the footage's Rec. 2100 profile and needs the signal handed over; the plain
+    /// [`crate::FootageSource::frame`] curve elsewhere, so footage no conversion touches keeps
+    /// the pixels its views always had.
+    pub fn footage_view_float(&self, f: &Footage) -> crate::FloatCurve {
+        self.hlg_to_sdr(f).map_or(crate::FloatCurve::Srgb, |_| self.float_curve(f))
+    }
+
     /// The space footage `f` is converted to from HLG for SDR, and whether it is linear: the
     /// working space, or without one the Working Gamma's encoding. `None` unless
     /// [`Footage::tone_map_hdr_applies`]. Without a working space nothing else counts: nothing

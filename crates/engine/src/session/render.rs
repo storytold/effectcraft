@@ -118,8 +118,8 @@ impl Session {
             }
             effectcraft_project::ItemKind::Footage(f) if f.has_video => {
                 let f = f.clone();
-                // Footage as a composition reads and interprets it, in display values as the
-                // Footage panel draws it.
+                // Footage as a composition reads it (HLG for SDR, where that applies, with its
+                // interpretation), in display values as the Footage panel draws it.
                 let pipe = effectcraft_render::color::Pipe::of(&self.project.settings);
                 Some(Box::new(move || {
                     if closed.load(Ordering::SeqCst) {
@@ -129,7 +129,7 @@ impl Session {
                     // 16384² canvas, gigabytes of pixels to point-sample down to a few dozen.
                     let scale = (max_side.max(1) as f64 / f.width.max(f.height).max(1) as f64).min(1.0);
                     let read = CancellableFootage { inner: footage.as_ref(), cancel: closed.clone() };
-                    let src = read.vector_frame(item, &f, scale).or_else(|| read.frame_with(item, &f, Tick(0), None, pipe.float_curve(&f)));
+                    let src = read.vector_frame(item, &f, scale).or_else(|| read.frame_with(item, &f, Tick(0), None, pipe.footage_view_float(&f)));
                     if closed.load(Ordering::SeqCst) {
                         forget_files(footage.as_ref(), &f);
                         return None;

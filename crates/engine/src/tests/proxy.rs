@@ -784,20 +784,66 @@ fn hlg_tone_map_output_space_switch_rebuilds_the_project_panel_thumbnail() {
     assert!(gap > 10, "the thumbnail kept the conversion after the output went HDR: gap {gap} of 255");
 }
 
-/// The Footage panel, the Project panel thumbnail and the trackers' native-size frames read and
-/// interpret footage as its layer does (float files' curve, Invert Alpha, Interpret As Linear
-/// Light), whether the HLG tone map converts it or not, so the panel's two cases agree with each
-/// other and with the composition. A thumbnail of linear-light footage is rebuilt when the
-/// Working Gamma that encodes it changes.
+/// Where Tone Map HDR to SDR converts HLG footage, the Footage panel, the Project panel
+/// thumbnail and the trackers' native-size frames interpret the footage as its layer does:
+/// Interpret As Linear Light encodes the light in the footage's profile, and the conversion
+/// decodes it from there, so a view that skipped the interpretation would decode other pixels.
 #[test]
-fn footage_views_interpret_footage_as_its_layer_does() {
-    fn gap(a: &Image, b: &Image) -> f32 {
+fn footage_views_interpret_tone_mapped_footage_as_the_layer_does() {
+    let gap = |a: &Image, b: &Image| {
         assert_eq!((a.width, a.height), (b.width, b.height));
         a.data.iter().zip(&b.data).flat_map(|(p, q)| p.iter().zip(q).map(|(x, y)| (x - y).abs())).fold(0.0f32, f32::max)
-    }
-    fn views_agree_with_the_layer(s: &mut Session, item: ItemId, mut interpretation: serde_json::Value) {
-        interpretation["item"] = json!(item.0);
-        s.execute_checked("file.interpretFootage", interpretation.clone()).unwrap();
+    };
+    let mut s = session();
+    let hlg = import(&mut s, "/m/hlg.mov");
+    s.execute_checked("file.projectSettings", json!({"workingSpace": "none", "bitDepth": 32})).unwrap();
+    s.execute_checked("file.interpretFootage", json!({"item": hlg.0, "colorProfile": "rec2100hlg", "linearLight": true, "toneMapHdr": true})).unwrap();
+    s.execute("comp.new", json!({"name": "C", "width": 4, "height": 4, "frameRate": 10, "duration": 1})).unwrap();
+    let c = s.active_comp_id().unwrap();
+    s.execute("layer.addItem", json!({"item": hlg.0})).unwrap();
+    let f = match &s.project.item(hlg).unwrap().kind {
+        ItemKind::Footage(f) => f.clone(),
+        _ => panic!("not footage"),
+    };
+    let comp = s.project.comp(c).unwrap();
+    let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
+    let layer = r.layer_source(&effectcraft_render::EvalCtx::new(&s.project, c, comp, Tick::ZERO), &comp.layers[0]).unwrap();
+    assert!((layer.scale - 1.0).abs() < 1e-9, "the layer source is not at native size: {}", layer.scale);
+    let decoded = s.footage.frame(hlg, &f, Tick::ZERO).unwrap();
+    assert!(gap(&decoded, &layer.img) > 0.01, "the layer reads the footage as decoded: nothing to compare");
+    let panel = crate::commands::footage_panel::frame(&s, hlg, &f, Tick::ZERO).unwrap();
+    assert!(gap(&panel, &layer.img) < 1e-4, "Footage panel {:?} against the layer's {:?}", panel.data, layer.img.data);
+    let (img, offset) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
+    assert_eq!(offset, [0.0; 2]);
+    assert!(gap(&img, &layer.img) < 1e-4, "tracker source frame {:?} against the layer's {:?}", img.data, layer.img.data);
+    let (_, _, rgba) = (s.thumbnail_job(hlg, Tick::ZERO, 64).unwrap())().unwrap();
+    let want = layer.img.to_rgba8();
+    let worst = rgba.iter().zip(&want).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+    assert!(worst <= 1, "thumbnail {rgba:?} against the layer's {want:?}");
+}
+
+/// Footage no HLG conversion touches keeps the pixels its views always had: the decoded frame,
+/// whatever Invert Alpha, Interpret As Linear Light, the Working Gamma, the working space or
+/// the output space say. Those are the values the switch-off gives older projects, and the
+/// frames their unchanged analysis keys stand for.
+#[test]
+fn footage_views_keep_the_pixels_of_footage_no_conversion_touches() {
+    let mut s = session();
+    s.execute_checked("file.projectSettings", json!({"workingSpace": "none", "bitDepth": 32})).unwrap();
+    let cases = [
+        // Alpha to invert on footage no step converts.
+        (import(&mut s, "/m/half.png"), json!({"invertAlpha": true, "linearLight": true})),
+        // A linear-light float file: read with the plain file curve, not the Working Gamma's,
+        // and left unencoded.
+        (import(&mut s, "/m/ramp.exr"), json!({"linearLight": true})),
+        // A linear-light file carrying an HLG recording's signal, its conversion off.
+        (import(&mut s, "/m/plain/hlg.mov"), json!({"linearLight": true})),
+        // HLG footage whose conversion is switched off.
+        (import(&mut s, "/m/hlg.mov"), json!({"colorProfile": "rec2100hlg", "toneMapHdr": false})),
+    ];
+    for (item, mut interp) in cases {
+        interp["item"] = json!(item.0);
+        s.execute_checked("file.interpretFootage", interp).unwrap();
         s.execute("comp.new", json!({"name": "C", "width": 4, "height": 4, "frameRate": 10, "duration": 1})).unwrap();
         let c = s.active_comp_id().unwrap();
         s.execute("layer.addItem", json!({"item": item.0})).unwrap();
@@ -805,41 +851,29 @@ fn footage_views_interpret_footage_as_its_layer_does() {
             ItemKind::Footage(f) => f.clone(),
             _ => panic!("not footage"),
         };
-        let comp = s.project.comp(c).unwrap();
-        let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
-        let layer = r.layer_source(&effectcraft_render::EvalCtx::new(&s.project, c, comp, Tick::ZERO), &comp.layers[0]).unwrap();
-        assert!((layer.scale - 1.0).abs() < 1e-9, "{interpretation}: the layer source is not at native size");
-        let decoded = s.footage.frame(item, &f, Tick::ZERO).unwrap();
-        assert!(gap(&decoded, &layer.img) > 0.01, "{interpretation}: the layer reads the footage as decoded: nothing to compare");
-        let panel = crate::commands::footage_panel::frame(s, item, &f, Tick::ZERO).unwrap();
-        assert!(gap(&panel, &layer.img) < 1e-4, "{interpretation}: Footage panel {:?} against the layer's {:?}", panel.data, layer.img.data);
-        let (img, _) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
-        assert!(gap(&img, &layer.img) < 1e-4, "{interpretation}: tracker source frame {:?} against the layer's {:?}", img.data, layer.img.data);
-        let (_, _, rgba) = (s.thumbnail_job(item, Tick::ZERO, 64).unwrap())().unwrap();
-        let want = layer.img.to_rgba8();
-        let worst = rgba.iter().zip(&want).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
-        assert!(worst <= 1, "{interpretation}: thumbnail {rgba:?} against the layer's {want:?}");
+        let want = s.footage.frame(item, &f, Tick::ZERO).unwrap();
+        let want8 = want.to_rgba8();
+        let check = |s: &Session, what: &str| {
+            let comp = s.project.comp(c).unwrap();
+            let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
+            let panel = crate::commands::footage_panel::frame(s, item, &f, Tick::ZERO).unwrap();
+            assert_eq!(*panel, *want, "{what}: the Footage panel redrew {item:?}");
+            let (img, offset) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
+            assert_eq!(offset, [0.0; 2]);
+            assert_eq!(*img, *want, "{what}: the native-size analysis frame redrew {item:?}");
+            let (_, _, rgba) = (s.thumbnail_job(item, Tick::ZERO, 64).unwrap())().unwrap();
+            assert_eq!(rgba, want8, "{what}: the thumbnail redrew {item:?}");
+        };
+        check(&s, "interpretation");
+        let key = s.thumbnail_key(item, Tick::ZERO, 64).unwrap();
+        // Pipeline settings none of them can reach the view through: the Working Gamma a float
+        // file might be read with, a working space, and an HDR output edge with the switch off.
+        for settings in [json!({"workingGamma": 2.4}), json!({"workingSpace": "srgb"}), json!({"workingSpace": "none", "outputSpace": "rec2100hlg"})] {
+            s.execute_checked("file.projectSettings", settings.clone()).unwrap();
+            assert_eq!(s.thumbnail_key(item, Tick::ZERO, 64).unwrap(), key, "{settings}: rebuilt the thumbnail of {item:?}");
+            check(&s, &settings.to_string());
+        }
     }
-    let mut s = session();
-    let half = import(&mut s, "/m/half.png");
-    let ramp = import(&mut s, "/m/plain/hlg.mov");
-    let hlg = import(&mut s, "/m/hlg.mov");
-    let exr = import(&mut s, "/m/ramp.exr");
-    s.execute_checked("file.projectSettings", json!({"workingSpace": "none", "bitDepth": 32})).unwrap();
-    views_agree_with_the_layer(&mut s, half, json!({"invertAlpha": true, "linearLight": true}));
-    views_agree_with_the_layer(&mut s, ramp, json!({"linearLight": true}));
-    views_agree_with_the_layer(&mut s, hlg, json!({"colorProfile": "rec2100hlg", "linearLight": true, "toneMapHdr": false}));
-    views_agree_with_the_layer(&mut s, hlg, json!({"colorProfile": "rec2100hlg", "linearLight": true, "toneMapHdr": true}));
-    // Interpret As Linear Light encodes footage without a profile with the Working Gamma's curve.
-    let thumb = |s: &Session| (s.thumbnail_job(ramp, Tick::ZERO, 64).unwrap())().unwrap().2;
-    let (key, before) = (s.thumbnail_key(ramp, Tick::ZERO, 64).unwrap(), thumb(&s));
-    s.execute_checked("file.projectSettings", json!({"workingGamma": 2.4})).unwrap();
-    assert_ne!(thumb(&s), before, "the thumbnail ignores the Working Gamma that encodes linear light");
-    assert_ne!(s.thumbnail_key(ramp, Tick::ZERO, 64).unwrap(), key, "the thumbnail changed but kept its key");
-    // With Working Gamma 2.4, float files are handed over with its curve, not sRGB's, and linear
-    // light is encoded with Rec. 709's.
-    views_agree_with_the_layer(&mut s, exr, json!({"linearLight": false}));
-    views_agree_with_the_layer(&mut s, exr, json!({"linearLight": true}));
 }
 
 /// In a managed project, the Footage panel and the Project panel thumbnail draw tone-mapped HLG
