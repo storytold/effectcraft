@@ -441,6 +441,71 @@ fn removing_a_group_with_one_of_its_properties_selected_leaves_no_dead_row() {
 }
 
 #[test]
+fn delete_and_cut_remove_the_layer_after_its_selected_property_went_with_a_group() {
+    type Case = (&'static str, fn(&Rows) -> (u64, Uid), fn(&mut Session, u64));
+    fn first_prop(g: &PropGroup) -> Option<Uid> {
+        g.children.iter().find_map(|c| match c {
+            Node::Prop(p) => Some(p.uid),
+            Node::Group(g) => first_prop(g),
+        })
+    }
+    let mask_path: fn(&Rows) -> (u64, Uid) =
+        |r| (r.solid, layer(&r.s, r.solid).props.group("masks").unwrap().groups().next().unwrap().get("path").unwrap().uid);
+    let cases: [Case; 5] = [
+        ("layer.mask.remove", mask_path, |s, _| _ = s.execute("layer.mask.remove", json!({})).unwrap()),
+        ("layer.mask.removeAll", mask_path, |s, _| _ = s.execute("layer.mask.removeAll", json!({})).unwrap()),
+        (
+            "text.removeAllAnimators",
+            |r| {
+                let animator = layer(&r.s, r.text).props.group("text/animators").unwrap().groups().next().unwrap();
+                (r.text, first_prop(animator).unwrap())
+            },
+            |s, _| _ = s.execute("text.removeAllAnimators", json!({})).unwrap(),
+        ),
+        (
+            "puppet.removePin",
+            |r| {
+                let mut uids = vec![];
+                every_uid(&layer(&r.s, r.solid).props, &mut uids);
+                let props = &layer(&r.s, r.solid).props;
+                let pin = uids.into_iter().filter_map(|u| props.find_group(u)).find_map(|g| effectcraft_effects::puppet::pins(g).next());
+                (r.solid, first_prop(pin.unwrap()).unwrap())
+            },
+            |s, l| {
+                let (_, row) = s.state.selected_props[0];
+                let pin = layer(s, l).props.parent_of(row).unwrap().uid;
+                s.execute("puppet.removePin", json!({"layer": l, "pin": pin})).unwrap();
+            },
+        ),
+        (
+            "track.setType",
+            |r| {
+                let tracker = layer(&r.s, r.solid).props.group(effectcraft_project::tracking::MOTION_TRACKERS).unwrap().groups().next().unwrap();
+                (r.solid, first_prop(tracker.track_points().last().unwrap()).unwrap())
+            },
+            |s, l| _ = s.execute("track.setType", json!({"layer": l, "kind": "raw"})).unwrap(),
+        ),
+    ];
+    for (what, row, remove) in cases {
+        for act in ["edit.clear", "edit.cut"] {
+            let mut r = every_row_kind();
+            if what == "track.setType" {
+                r.s.execute("track.setType", json!({"layer": r.solid, "kind": "perspective"})).unwrap();
+            }
+            let (id, uid) = row(&r);
+            let mut s = r.s;
+            select(&mut s, id, uid);
+            remove(&mut s, id);
+            assert!(layer(&s, id).props.node_chain(uid).is_none(), "{what}: the selected property is gone");
+            assert!(s.state.selected_props.is_empty(), "{what}: the property is deselected");
+            assert_eq!(s.state.selected_layers, [LayerId(id)], "{what}: the layer stays selected");
+            s.execute(act, json!({})).unwrap_or_else(|e| panic!("{what}, {act}: {e}"));
+            assert!(!layer_ids(&s).contains(&LayerId(id)), "{what}, {act}: the layer goes");
+        }
+    }
+}
+
+#[test]
 fn a_box_over_keyframes_only_keeps_the_selected_rows_and_a_box_over_a_layer_drops_them() {
     let (mut s, a, b) = two_solids();
     let uid = group_uid(&s, a, "masks");

@@ -726,9 +726,12 @@ fn remove_masks(s: &mut Session, cid: ItemId, remove: Vec<(LayerId, Uid)>, label
     let n = remove.len();
     s.edit(label, None, |proj, st| {
         for (lid, uid) in &remove {
-            if let Some(m) = layer_mut(proj, cid, *lid)?.props.sub_mut("masks") {
-                m.children.retain(|c| c.uid() != *uid);
-            }
+            super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, *lid)?, |l| {
+                if let Some(m) = l.props.sub_mut("masks") {
+                    m.children.retain(|c| c.uid() != *uid);
+                }
+                Ok(())
+            })?;
         }
         st.selected_props.retain(|(l, u)| !remove.iter().any(|(rl, ru)| rl == l && ru == u));
         Ok(())

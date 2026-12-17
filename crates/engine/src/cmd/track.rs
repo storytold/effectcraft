@@ -264,42 +264,45 @@ fn set_type(s: &mut Session, p: &V) -> Result<V> {
     let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
     let size = layer_size(s, cid, layer);
     let above = layer_above(comp, lid);
-    let n = s.edit("Track Type", None, |proj, _| {
+    let n = s.edit("Track Type", None, |proj, state| {
         let mut next = proj.next_id;
-        let g = tracker_mut(proj, cid, lid, uid)?;
-        let st = g.tracker_settings_mut().ok_or_else(|| bad("track.setType", "not a tracker"))?;
-        if let Some(k) = kind {
-            if k == TrackKind::Stabilize {
-                st.target = Some(lid);
-            } else if st.kind == TrackKind::Stabilize && st.target == Some(lid) {
-                st.target = above;
-            }
-            st.kind = k;
-        }
-        for (k, f) in [("position", &mut st.position), ("rotation", &mut st.rotation), ("scale", &mut st.scale)] {
-            if let Some(v) = b_p(p, k) {
-                *f = v;
-            }
-        }
-        let (kind, n) = (st.kind, st.point_count());
-        // Add or remove Track Points to match the type.
-        let have = g.track_points().count();
-        if have > n {
-            let mut seen = 0;
-            g.children.retain(|c| match c {
-                Node::Group(tp) if tp.match_id == tracking::TRACK_POINT => {
-                    seen += 1;
-                    seen <= n
+        let n = super::prop_groups::remove_and_deselect(state, layer_mut(proj, cid, lid)?, |l| {
+            let g = l.props.find_group_mut(uid).ok_or_else(|| EngineError::Other("tracker gone".into()))?;
+            let st = g.tracker_settings_mut().ok_or_else(|| bad("track.setType", "not a tracker"))?;
+            if let Some(k) = kind {
+                if k == TrackKind::Stabilize {
+                    st.target = Some(lid);
+                } else if st.kind == TrackKind::Stabilize && st.target == Some(lid) {
+                    st.target = above;
                 }
-                _ => true,
-            });
-        } else if have < n {
-            let defaults = tracking::default_points(kind, n, size);
-            let mut ids = Ids(&mut next);
-            for (i, d) in defaults.iter().enumerate().skip(have) {
-                g.children.push(tracking::track_point(&mut ids, &format!("Track Point {}", i + 1), d).into());
+                st.kind = k;
             }
-        }
+            for (k, f) in [("position", &mut st.position), ("rotation", &mut st.rotation), ("scale", &mut st.scale)] {
+                if let Some(v) = b_p(p, k) {
+                    *f = v;
+                }
+            }
+            let (kind, n) = (st.kind, st.point_count());
+            // Add or remove Track Points to match the type.
+            let have = g.track_points().count();
+            if have > n {
+                let mut seen = 0;
+                g.children.retain(|c| match c {
+                    Node::Group(tp) if tp.match_id == tracking::TRACK_POINT => {
+                        seen += 1;
+                        seen <= n
+                    }
+                    _ => true,
+                });
+            } else if have < n {
+                let defaults = tracking::default_points(kind, n, size);
+                let mut ids = Ids(&mut next);
+                for (i, d) in defaults.iter().enumerate().skip(have) {
+                    g.children.push(tracking::track_point(&mut ids, &format!("Track Point {}", i + 1), d).into());
+                }
+            }
+            Ok(n)
+        })?;
         proj.next_id = next;
         Ok(n)
     })?;
