@@ -1148,7 +1148,7 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     let attempted: std::collections::HashSet<u64> = s.project.render_queue.iter().filter(|i| i.is_queued()).map(|i| i.id).collect();
     let started = std::time::Instant::now();
     s.execute("renderQueue.render", json!({"wait": false, "allowMissing": args.flag("--allow-missing")})).map_err(err)?;
-    let total = wait_for_render(&mut s, &attempted, progress);
+    let total = wait_for_render(&mut s, &attempted, progress, started);
     let mut results = vec![];
     let mut failed = vec![];
     for it in s.project.render_queue.iter().filter(|i| attempted.contains(&i.id)) {
@@ -1199,16 +1199,19 @@ fn queue_frames_done(s: &Session, attempted: &std::collections::HashSet<u64>, p:
         .try_fold(done, |done, it| Some(done.saturating_add(output_frames(s, it)?)))
 }
 
+// The worker estimates only its current segment, even for a single output module.
+fn queue_remaining(p: &effectcraft_engine::JobState, total: u64) -> Option<f64> {
+    p.remaining.filter(|_| p.completed_output_frames == 0 && p.total == total)
+}
+
 /// Poll the queue and return the count for a final piped update. The caller
 /// emits that update only after checking all item outcomes.
-fn wait_for_render(s: &mut Session, attempted: &std::collections::HashSet<u64>, lines: bool) -> Option<u64> {
+fn wait_for_render(s: &mut Session, attempted: &std::collections::HashSet<u64>, lines: bool, started: std::time::Instant) -> Option<u64> {
     let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
     // `--progress`: one line per update for a program reading stderr (a terminal gets the live line).
     let mut total = 0u64;
-    let mut single_output = attempted.len() == 1;
     if lines {
         for it in s.project.render_queue.iter().filter(|i| attempted.contains(&i.id)) {
-            single_output &= it.output_modules().count() == 1;
             if let Some(frames) = output_frames(s, it) {
                 total = total.saturating_add(frames);
             }
@@ -1227,9 +1230,9 @@ fn wait_for_render(s: &mut Session, attempted: &std::collections::HashSet<u64>, 
         {
             last_line = std::time::Instant::now();
             last_done = Some(done);
-            let remaining = p.remaining.filter(|_| single_output);
+            let remaining = queue_remaining(&p, total);
             let left = remaining.map_or_else(|| "-".to_string(), |r| format!("{r:.1}"));
-            note!("progress {done} {total} {:.1} {left}", p.elapsed);
+            note!("progress {done} {total} {:.1} {left}", started.elapsed().as_secs_f64());
         }
         if tty && let Some(p) = s.render_progress() {
             let left = p.remaining.map(|r| format!(", ~{r:.1}s left")).unwrap_or_default();
@@ -1896,6 +1899,15 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Args, String> {
         Args::parse(args.iter().map(|a| a.to_string()).collect())
+    }
+
+    #[test]
+    fn queue_eta_only_covers_a_single_unsplit_output() {
+        let mut p = effectcraft_engine::JobState { total: 30, done: 10, remaining: Some(2.0), ..Default::default() };
+        assert_eq!(queue_remaining(&p, 30), Some(2.0));
+        assert_eq!(queue_remaining(&p, 60), None);
+        p.completed_output_frames = 30;
+        assert_eq!(queue_remaining(&p, 60), None);
     }
 
     #[test]
