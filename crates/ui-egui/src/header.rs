@@ -244,6 +244,10 @@ fn tool_options_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Paint
     if (drawing || !shape_layers.is_empty()) && !masking {
         x = fill_stroke_options(app, ui, p, &shape_layers, x, cy);
     }
+    // Corner roundness is geometry, not paint: it stays available while drawing masks.
+    if drawing && app.ui.tool == Tool::RoundedRect {
+        x = roundness_option(app, ui, p, x, cy);
+    }
     if app.ui.tool.puppet_kind().is_some() {
         x = puppet_options(app, ui, p, x, cy);
     }
@@ -622,23 +626,39 @@ fn fill_stroke_options(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Pa
     }
     app.auto.add("header.strokeWidth", r, "Stroke Width");
     x = r.max.x + 14.0;
-    // The Rounded Rectangle tool's corner roundness (px): 0 shown is automatic (the tool's
-    // fixed default) until edited. The Rectangle tool stays sharp.
-    if app.ui.tool == Tool::RoundedRect {
-        let g = p.layout_no_wrap("Roundness:".to_string(), Tokens::ui(12.0), t.text_dim);
-        let wr = Rect::from_min_size(pos2(x, cy - g.size().y / 2.0), g.size());
-        p.galley(wr.min, g, t.text_dim);
-        let shown = app.session.state.shape_tool.roundness.unwrap_or(0.0);
-        let (r, v, _) = widgets::hot_number_at(ui, pos2(wr.max.x + 4.0, cy - 9.0), egui::Id::unique("tool-roundness"), shown, 0.2, (0.0, 1000.0), 0, " px", &t);
-        if let Some(v) = v {
-            tool_options(app, json!({"roundness": v}));
-        }
-        ui.interact(r, egui::Id::unique("tool-roundness-tip"), Sense::hover())
-            .on_hover_text(tr("Corner roundness for new rectangles, in pixels (0 = automatic)"));
-        app.auto.add("header.roundness", r, "Roundness");
-        x = r.max.x + 14.0;
-    }
     x
+}
+
+/// The Rounded Rectangle tool's corner roundness (px). Shown at its effective automatic
+/// radius while unset; an explicit 0 means sharp corners.
+fn roundness_option(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, x: f32, cy: f32) -> f32 {
+    let t = app.tokens;
+    let g = p.layout_no_wrap("Roundness:".to_string(), Tokens::ui(12.0), t.text_dim);
+    let wr = Rect::from_min_size(pos2(x, cy - g.size().y / 2.0), g.size());
+    p.galley(wr.min, g, t.text_dim);
+    // The engine's automatic radius for a Rounded Rectangle (rect_roundness, None case).
+    const AUTOMATIC_ROUNDNESS: f32 = 20.0;
+    let auto = app.session.state.shape_tool.roundness.is_none();
+    let shown = app.session.state.shape_tool.roundness.unwrap_or(AUTOMATIC_ROUNDNESS as f64) as f32;
+    let (r, v, _) = widgets::hot_number_at(
+        ui,
+        pos2(wr.max.x + 4.0, cy - 9.0),
+        egui::Id::unique("tool-roundness"),
+        shown,
+        &widgets::HotSpec { speed: 0.2, range: (0.0, 1000.0), decimals: 0, suffix: " px" },
+        &t,
+    );
+    if let Some(v) = v {
+        tool_options(app, json!({"roundness": v}));
+    }
+    ui.interact(r, egui::Id::unique("tool-roundness-tip"), Sense::hover())
+        .on_hover_text(if auto {
+            tr("Corner roundness for new rectangles, in pixels (automatic 20 px until you change it; 0 = sharp corners)")
+        } else {
+            tr("Corner roundness for new rectangles, in pixels (0 = sharp corners)")
+        });
+    app.auto.add("header.roundness", r, "Roundness");
+    r.max.x + 14.0
 }
 
 /// A Fill or Stroke kind: for new shapes, and (as in After Effects) for the selected shape

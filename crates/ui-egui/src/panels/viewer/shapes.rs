@@ -291,9 +291,13 @@ pub(super) fn create_shape(app: &mut EffectcraftApp, tool: Tool, a: [f64; 2], b:
             let rect = [p0.x.min(p1.x), p0.y.min(p1.y), (p1.x - p0.x).abs(), (p1.y - p0.y).abs()];
             let mut params = json!({"layer": l.id.0, "shape": kind, "rect": rect});
             // The drag's roundness is comp-space px; the mask's rect is layer space, so scale it
-            // by the same factor the rect width went through.
+            // by the tighter of the two axes' inverse scale (as shape.newShape does), otherwise a
+            // non-uniformly scaled layer over-rounds the corners.
             if let (Some(r), Some(o)) = (d.roundness, params.as_object_mut()) {
-                let scale = if w > 0.0 { rect[2] / w } else { 1.0 };
+                let scale = inv
+                    .apply_vec(gv2(1.0, 0.0))
+                    .length()
+                    .min(inv.apply_vec(gv2(0.0, 1.0)).length());
                 o.insert("roundness".into(), json!(r * scale));
             }
             if let Err(e) = app.session.execute("layer.addMask", params) {
