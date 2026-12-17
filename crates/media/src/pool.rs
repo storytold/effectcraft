@@ -291,9 +291,35 @@ const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// request that ran it (#329), before it decodes a copy itself.
 const CANCELLED_RETRIES: u32 = 3;
 
+/// Pages and layers of a vector document can fail independently. A normal
+/// frame may also be a fallback for a failed continuous rasterization.
+#[derive(PartialEq, Eq, Hash)]
+struct VectorSelection {
+    path: Arc<str>,
+    page: u32,
+    placed: bool,
+    layer: Option<(u32, bool)>,
+    size: (u32, u32),
+    continuous: bool,
+}
+
+impl VectorSelection {
+    fn new(f: &Footage, continuous: bool) -> Self {
+        Self {
+            path: f.path.as_str().into(),
+            page: f.page,
+            placed: f.placed_page,
+            layer: f.layer.as_ref().map(|l| (l.index, l.layer_size)),
+            size: (f.width, f.height),
+            continuous,
+        }
+    }
+}
+
 #[derive(Default)]
 struct CacheState {
     lru: Lru,
+    vector_problems: HashMap<VectorSelection, String>,
     /// Pictures being decoded right now, by what is decoded (a still's whole picture, a movie
     /// frame at its size): requests for them wait for that decode instead of decoding again.
     inflight: HashMap<Key, Arc<Flight>>,
@@ -347,8 +373,26 @@ impl CacheState {
         generation < self.stale_before || self.forgotten.get(path).is_some_and(|&at| at > generation)
     }
 
+    fn vector_result<T>(&mut self, f: &Footage, generation: u64, continuous: bool, result: &Result<T>) {
+        if self.stale(&f.path, generation) || matches!(result, Err(MediaError::Cancelled | MediaError::Io(_))) {
+            return;
+        }
+        if result.is_ok() && self.vector_problems.is_empty() {
+            return;
+        }
+        let key = VectorSelection::new(f, continuous);
+        if let Err(e) = result {
+            if self.vector_problems.insert(key, e.to_string()).is_none() && continuous {
+                log::warn!("media: {e}");
+            }
+        } else {
+            self.vector_problems.remove(&key);
+        }
+    }
+
     /// Note that `path` was forgotten.
     fn forgot(&mut self, path: &str) {
+        self.vector_problems.retain(|key, _| &*key.path != path);
         self.generation = self.generation.saturating_add(1);
         if self.forgotten.len() >= MAX_FORGOTTEN {
             self.forgotten.clear();
@@ -932,6 +976,7 @@ impl MediaPool {
     /// Drop every cached frame and decoder.
     pub fn clear(&self) {
         self.clear_frames();
+        lock(&self.inner.cache).vector_problems.clear();
         lock(&self.inner.sources).map.clear();
         lock(&self.inner.problems).clear();
     }
@@ -1572,6 +1617,9 @@ impl Inner {
         let mut owner =
             Owner { inner: self, started: effectcraft_render::memory::tick(), key: source.key.clone(), flight, as_asked, generation, outcome: None };
         let (decoded, files) = self.run_decode(&source, footage);
+        if effectcraft_render::is_vector_footage(footage) {
+            lock(&self.cache).vector_result(footage, generation, false, &decoded);
+        }
         let files = Arc::new(files);
         reads::note_all(&files);
         owner.outcome = Some((decoded.clone(), files.clone()));
@@ -2023,7 +2071,25 @@ impl FootageSource for MediaPool {
     }
 
     fn problem(&self, footage: &Footage) -> Option<String> {
-        if footage.missing || (footage.kind != FootageKind::Video && !effectcraft_render::is_vector_footage(footage)) {
+        if footage.missing {
+            return None;
+        }
+        if effectcraft_render::is_vector_footage(footage) {
+            let cache = lock(&self.inner.cache);
+            if cache.vector_problems.is_empty() {
+                return None;
+            }
+            let mut key = VectorSelection::new(footage, false);
+            return cache
+                .vector_problems
+                .get(&key)
+                .or_else(|| {
+                    key.continuous = true;
+                    cache.vector_problems.get(&key)
+                })
+                .cloned();
+        }
+        if footage.kind != FootageKind::Video {
             return None;
         }
         lock(&self.inner.problems).get(footage.path.as_str()).cloned()
@@ -2033,20 +2099,11 @@ impl FootageSource for MediaPool {
         if footage.missing || !effectcraft_render::is_vector_footage(footage) {
             return None;
         }
+        let generation = lock(&self.inner.cache).generation;
         let bytes = self.inner.read(&footage.path).ok()?;
-        let path: Arc<str> = footage.path.as_str().into();
-        match crate::layered::rasterize_vector(&footage.path, &bytes, footage, scale)? {
-            Ok(img) => {
-                lock(&self.inner.problems).remove(&path);
-                Some(Arc::new(img))
-            }
-            // Refused by a render budget (a layer scaled too far): no frame, with the reason
-            // reported through `problem` rather than showing a partial image as complete.
-            Err(e) => {
-                self.inner.note_problem(&path, "", &e);
-                None
-            }
-        }
+        let result = crate::layered::rasterize_vector(&footage.path, &bytes, footage, scale)?;
+        lock(&self.inner.cache).vector_result(footage, generation, true, &result);
+        result.ok().map(Arc::new)
     }
 
     fn set_aux_footage(&self, paths: &[String]) {
