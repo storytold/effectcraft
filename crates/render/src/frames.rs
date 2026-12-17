@@ -51,26 +51,51 @@ pub fn cineon_frame(img: Arc<Image>, f: &Footage) -> Arc<Image> {
     Arc::new(out)
 }
 
-/// A decoded (premultiplied) frame of `f` as views of the footage alone show it (the Footage
-/// panel, analyses reading it at its native size) in a project with colour pipeline `pipe`: its
-/// Cineon Settings applied, and HLG converted for SDR where compositions convert it
-/// ([`crate::color::Pipe::tone_map_in`]), so the view matches the layer's picture. Frames
-/// either step leaves alone are returned unchanged.
+/// A decoded (premultiplied) frame of `f`, read as compositions read it
+/// ([`crate::color::Pipe::float_curve`]), as views of the footage alone show it (the Footage
+/// panel, the Project panel's thumbnail, analyses reading it at its native size) in a project with
+/// colour pipeline `pipe`: interpreted as the layer interprets it (Cineon Settings, Invert Alpha,
+/// Interpret As Linear Light), and HLG converted for SDR where compositions convert it
+/// ([`crate::color::Pipe::tone_map_in`]), so the view matches the layer's picture. Frames none of
+/// these steps changes are returned unchanged.
 pub fn footage_view_frame(img: Arc<Image>, f: &Footage, pipe: &crate::color::Pipe) -> Arc<Image> {
     let img = cineon_frame(img, f);
-    let Some(c) = pipe.tone_map_in(f) else { return img };
-    let mut out = (*img).clone();
-    crate::color::convert(&mut out, &c);
+    let tone_map = pipe.tone_map_in(f);
+    if !interprets_pixels(f) && tone_map.is_none() {
+        return img;
+    }
+    // The layer interprets before it converts: Interpret As Linear Light encodes the light in the
+    // footage's profile, which the HLG conversion then decodes.
+    let mut out = interpret_pixels(&img, f, pipe.linear_footage_space(f));
+    if let Some(c) = tone_map {
+        crate::color::convert(&mut out, &c);
+    }
     Arc::new(out)
+}
+
+/// What [`footage_view_frame`] of a frame read with [`crate::color::Pipe::float_curve`] takes
+/// from the colour pipeline `pipe` for footage `f`, for the keys of cached views: a pipeline
+/// change that leaves it alone leaves the view's pixels alone.
+pub fn footage_view_key(
+    f: &Footage,
+    pipe: &crate::color::Pipe,
+) -> (crate::FloatCurve, Option<effectcraft_color::ColorSpace>, Option<effectcraft_color::Conversion>) {
+    (pipe.float_curve(f), f.linear_light_applies().then(|| pipe.linear_footage_space(f)), pipe.tone_map_in(f))
+}
+
+/// Whether [`interpret_pixels`] changes the pixels of footage `f`: Invert Alpha or Interpret As
+/// Linear Light applies.
+pub(crate) fn interprets_pixels(f: &Footage) -> bool {
+    f.invert_alpha || f.linear_light_applies()
 }
 
 /// Interpret Footage ▸ Invert Alpha and Interpret As Linear Light on decoded (premultiplied)
 /// pixels; linear light is encoded in `space` ([`color::Pipe::linear_footage_space`]).
 pub fn interpret_pixels(img: &Image, f: &Footage, space: effectcraft_color::ColorSpace) -> Image {
-    let linear = f.linear_light_applies();
-    if !f.invert_alpha && !linear {
+    if !interprets_pixels(f) {
         return img.clone();
     }
+    let linear = f.linear_light_applies();
     let mut out = img.clone();
     for p in out.data.iter_mut() {
         let a = p[3];

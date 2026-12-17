@@ -118,7 +118,7 @@ impl Session {
             }
             effectcraft_project::ItemKind::Footage(f) if f.has_video => {
                 let f = f.clone();
-                // Footage as a composition reads it (HLG for SDR), before any working-space step.
+                // Footage as a composition reads and interprets it, before any working-space step.
                 let pipe = effectcraft_render::color::Pipe::of(&self.project.settings);
                 Some(Box::new(move || {
                     if closed.load(Ordering::SeqCst) {
@@ -128,7 +128,7 @@ impl Session {
                     // 16384² canvas, gigabytes of pixels to point-sample down to a few dozen.
                     let scale = (max_side.max(1) as f64 / f.width.max(f.height).max(1) as f64).min(1.0);
                     let read = CancellableFootage { inner: footage.as_ref(), cancel: closed.clone() };
-                    let src = read.vector_frame(item, &f, scale).or_else(|| read.frame(item, &f, Tick(0)));
+                    let src = read.vector_frame(item, &f, scale).or_else(|| read.frame_with(item, &f, Tick(0), None, pipe.float_curve(&f)));
                     if closed.load(Ordering::SeqCst) {
                         forget_files(footage.as_ref(), &f);
                         return None;
@@ -158,8 +158,9 @@ impl Session {
     /// What a Project panel thumbnail of `item` at `t` (longest side `max_side`) shows depends
     /// on, as a key (#3271): a comp's content as the disk cache keys frames
     /// ([`effectcraft_render::disk_cache::comp_content_key`]), footage's item and settings and
-    /// the HLG-for-SDR step the project's colour pipeline gives it, the time, the size, the
-    /// render switches the thumbnail uses and the footage reloads so far.
+    /// what its view takes from the project's colour pipeline
+    /// ([`effectcraft_render::footage_view_key`]), the time, the size, the render switches the
+    /// thumbnail uses and the footage reloads so far.
     /// An edit that doesn't change the picture (a selection, another comp, a marker) keeps it, so
     /// the thumbnail isn't rendered again. `None` for items without pixels.
     pub fn thumbnail_key(&self, item: ItemId, t: Tick, max_side: u32) -> Option<u128> {
@@ -179,9 +180,10 @@ impl Session {
                 h.write_u64(2);
                 h.write_u64(item.0);
                 h.write(format!("{f:?}").as_bytes());
-                // The HLG-for-SDR step is the only part of the pipeline the thumbnail takes, so a
-                // settings change rebuilds it only when that step starts, stops or changes target.
-                h.write(format!("{:?}", effectcraft_render::color::Pipe::of(&self.project.settings).hlg_to_sdr(f)).as_bytes());
+                // The thumbnail takes only these parts of the pipeline, so a settings change
+                // rebuilds it only when one of them changes.
+                let pipe = effectcraft_render::color::Pipe::of(&self.project.settings);
+                h.write(format!("{:?}", effectcraft_render::footage_view_key(f, &pipe)).as_bytes());
             }
             _ => return None,
         }

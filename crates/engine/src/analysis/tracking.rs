@@ -167,9 +167,9 @@ pub(crate) struct Work {
 }
 
 /// The layer's source frame at comp time `t` at 100 % (layer pixels + offset = image pixels).
-/// Footage at its native size is used straight from the footage source (no copy unless its
-/// Cineon Settings or HLG for SDR convert it, as [`effectcraft_render::footage_view_frame`]
-/// says).
+/// Footage at its native size is used straight from the footage source, read as the layer reads
+/// it (no copy unless its interpretation or HLG for SDR changes it, as
+/// [`effectcraft_render::footage_view_frame`] says).
 pub(crate) fn source_frame(
     r: &Renderer,
     project: &Project,
@@ -183,7 +183,7 @@ pub(crate) fn source_frame(
     if let effectcraft_project::LayerSource::Footage { item } = &layer.source
         && let Some(effectcraft_project::ItemKind::Footage(f)) = project.item(*item).map(|i| &i.kind)
         && f.has_video
-        && let Some(img) = r.footage.frame(*item, f, ctx.source_time(layer))
+        && let Some(img) = r.footage.frame_with(*item, f, ctx.source_time(layer), None, r.pipe().float_curve(f))
         && img.width == f.width
         && img.height == f.height
     {
