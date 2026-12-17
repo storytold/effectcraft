@@ -339,7 +339,7 @@ pub fn pages() -> Vec<Page> {
             title: "Video",
             items: vec![
                 s("video.enableOutput", "Enable Video Preview Output", B, true),
-                s("video.device", "Video Device", Kind::Choice(&[("Floating Window", ""), ("Full Screen", "fullscreen")]), true),
+                s("video.device", "Video Device", Kind::Choice(&[("Floating Window", ""), ("Full Screen", "fullscreen"), ("NDI", "ndi")]), true),
                 s("video.outputDuringPlayback", "Video Output During Playback", B, true),
                 s("video.mirrorOnMonitor", "Mirror on Computer Monitor", B, true),
                 s("video.disableWhenBackground", "Disable Video Output When in Background", B, true),

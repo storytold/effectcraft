@@ -45,6 +45,8 @@ bytemuck = { workspace = true }
 # Floating panels open in OS windows of their own on desktop; the web keeps them in the page.
 craft-ui = { workspace = true }
 craft-update = { workspace = true }
+# NDI output for Video Preview runs through a helper program (child process); native only.
+effectcraft-helper-host = { workspace = true }
 # Waits for the display pass's error scopes (immediately ready on native wgpu).
 pollster = { workspace = true }
 sys-locale = { workspace = true }

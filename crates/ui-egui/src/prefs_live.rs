@@ -229,6 +229,21 @@ pub fn video_preview_active(app: &EffectcraftApp, focused: bool) -> bool {
 /// external display first); Video Output During Playback off holds the last frame while playing.
 fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let focused = ctx.input(|i| i.focused);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // NDI sends the frame to the network instead of opening a window. The helper stays up
+        // while the output is on, even in the background, so receivers keep their source; only
+        // the pictures stop (Disable Video Output When in Background).
+        let v = &app.session.prefs.video;
+        if v.enable_output && v.device == "ndi" {
+            let active = video_preview_active(app, focused);
+            let mut state = app.ndi_preview.take().unwrap_or_default();
+            ndi_step(app, ctx, active, &mut state);
+            app.ndi_preview = Some(state);
+            return;
+        }
+        app.ndi_preview = None;
+    }
     if !video_preview_active(app, focused) {
         return;
     }
@@ -285,4 +300,88 @@ fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
     if closed && let Err(e) = app.set_pref("video.enableOutput", Value::Bool(false)) {
         app.ui.status = e;
     }
+}
+
+/// Video ▸ Video Device ▸ NDI: what the output remembers between frames.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub struct NdiPreview {
+    out: Option<effectcraft_helper_host::ndi::client::NdiOutput>,
+    /// The helper program is missing: said once, not tried again until the output is turned off and on.
+    gave_up: bool,
+    /// The last message that was put in the status bar, so it is said once.
+    reported: Option<String>,
+    /// The frame, composition size and frame rate of the last picture sent.
+    sent: Option<(FrameKey, [u32; 2], [u32; 2])>,
+}
+
+/// The source name receivers list, after the computer's name.
+#[cfg(not(target_arch = "wasm32"))]
+const NDI_SOURCE: &str = "EffectCraft";
+
+/// Send the composition frame to the NDI helper. The picture is always the composition's size,
+/// whatever Resolution the viewer is at; the helper skips pictures it can't keep up with.
+#[cfg(not(target_arch = "wasm32"))]
+fn ndi_step(app: &mut EffectcraftApp, ctx: &egui::Context, active: bool, st: &mut NdiPreview) {
+    use crate::i18n::{tr, tr_args};
+    use effectcraft_helper_host::ndi::{self, client::NdiFrame, client::NdiOutput, client::NdiStatus, frame::straight_rgba};
+
+    if st.out.is_none() && !st.gave_up {
+        match ndi::find_ndi_helper() {
+            Some(program) => st.out = Some(NdiOutput::start(&program)),
+            None => {
+                st.gave_up = true;
+                app.ui.status = tr("NDI output needs the NDI helper in the helpers folder next to EffectCraft").to_string();
+            }
+        }
+    }
+    let Some(out) = st.out.as_ref() else { return };
+    match out.status() {
+        NdiStatus::Failed(why) => {
+            if st.reported.as_deref() != Some(&why) {
+                app.ui.status = tr_args("NDI output stopped: {}", &[&why]);
+                st.reported = Some(why);
+            }
+            return;
+        }
+        NdiStatus::Starting => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
+        NdiStatus::Ready | NdiStatus::Streaming { .. } => {}
+    }
+    let v = &app.session.prefs.video;
+    if !active || (app.playback.playing && !v.output_during_playback) {
+        return;
+    }
+    let Some(key) = app.viewer_shown.as_ref().map(|(_, k)| *k) else { return };
+    let Some(comp_id) = app.session.active_comp_id() else { return };
+    let Some((size, rate)) = app.session.active_comp().map(|c| ([c.width, c.height], [c.frame_rate.num, c.frame_rate.den])) else { return };
+    // Said once for each reason; the output goes on for the next composition.
+    let say = |app: &mut EffectcraftApp, st: &mut NdiPreview, text: String| {
+        if st.reported.as_deref() != Some(&text) {
+            app.ui.status = text.clone();
+            st.reported = Some(text);
+        }
+    };
+    let (Ok(num), Ok(den)) = (u32::try_from(rate[0]), u32::try_from(rate[1])) else {
+        say(app, st, tr("NDI output can't send this composition's frame rate").to_string());
+        return;
+    };
+    let rate = [num, den];
+    if num == 0 || den == 0 || u64::from(size[0]) * u64::from(size[1]) > effectcraft_helper_host::ndi::client::MAX_PIXELS {
+        say(app, st, tr_args("NDI output can't send a {}×{} composition", &[&size[0], &size[1]]));
+        return;
+    }
+    // With a region of interest or Extended Viewer on, the viewer's picture is a part of the
+    // composition or more than it, not the composition: the last picture stays up.
+    if app.viewer_region(comp_id).is_some() {
+        say(app, st, tr("NDI output waits while Region of Interest or Extended Viewer is on").to_string());
+        return;
+    }
+    if st.sent.as_ref().is_some_and(|(k, s, r)| *k == key && *s == size && *r == rate) {
+        return;
+    }
+    let Some(img) = app.viewer_pixels() else { return };
+    st.reported = None;
+    let rgba = straight_rgba(|i| img.pixels[i].to_array(), img.size, [size[0] as usize, size[1] as usize]);
+    out.submit(NdiFrame { name: NDI_SOURCE.into(), width: size[0], height: size[1], rate, rgba });
+    st.sent = Some((key, size, rate));
 }

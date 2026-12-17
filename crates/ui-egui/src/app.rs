@@ -95,6 +95,8 @@ impl EffectcraftApp {
             passive_tex: std::collections::HashMap::new(),
             viewer_native: None,
             viewer_shown: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            ndi_preview: None,
             crypto_probe_busy: Default::default(),
             viewer_image: None,
             viewer_f16: None,

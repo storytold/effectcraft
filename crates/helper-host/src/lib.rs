@@ -28,6 +28,7 @@
 pub mod blocklist;
 pub mod client;
 pub mod frames;
+pub mod ndi;
 pub mod protocol;
 pub mod serve;
 pub mod video;
