@@ -103,7 +103,7 @@ impl Session {
                     if closed.load(Ordering::SeqCst) {
                         return None;
                     }
-                    let src = CancellableFootage { inner: footage.as_ref(), cancel: closed.clone() };
+                    let src = CancellableFootage { inner: footage.as_ref(), cancel: closed.clone(), pictured: None };
                     let mut r = Renderer::new(&project, &src, opts);
                     r.expr = expr.as_deref();
                     r.cache = Some(&cache);
@@ -128,9 +128,9 @@ impl Session {
                     // thumbnail's size: a vector file's declared size can be a 16384² canvas,
                     // gigabytes of pixels to point-sample down to a few dozen.
                     let scale = (max_side.max(1) as f64 / f.width.max(f.height).max(1) as f64).min(1.0);
-                    let read = CancellableFootage { inner: footage.as_ref(), cancel: closed.clone() };
+                    let read = CancellableFootage { inner: footage.as_ref(), cancel: closed.clone(), pictured: None };
                     let src = match &view {
-                        Some(view) => Some(view.frame(&read, Tick(0), scale)),
+                        Some(view) => view.frame(&read, Tick(0), scale),
                         None => {
                             read.vector_frame(item, &f, scale).or_else(|| read.frame(item, &f, Tick(0))).map(|img| effectcraft_render::cineon_frame(img, &f))
                         }

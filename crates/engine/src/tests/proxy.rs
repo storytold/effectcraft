@@ -20,8 +20,14 @@ use crate::render::{FloatCurve, FootageSource, RenderOpts};
 /// (white at 25 % alpha), `wide.png` (10×10 white), `hlg.mov` (4×4, 10 fps: a colour ramp
 /// across, and a saturated green along the bottom row, as an HLG recording's signal), `ramp.exr`
 /// (4×4: a grey ramp across in linear light, handed over encoded as the read's [`FloatCurve`]
-/// says, as float files are).
-struct Synthetic;
+/// says, as float files are), `clear.mov` (4×4, fully transparent), `art.svg` (640×640 vector
+/// footage of one colour, drawn at any scale). While `failing` is set, every frame read fails, as
+/// a decoder's can for a moment. `largest` is the longest side of the pictures it handed out.
+#[derive(Default)]
+struct Synthetic {
+    failing: std::sync::atomic::AtomicBool,
+    largest: std::sync::atomic::AtomicU32,
+}
 
 fn file_px(path: &str, x: u32, y: u32) -> [f32; 4] {
     let name = std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("");
@@ -39,6 +45,8 @@ fn file_px(path: &str, x: u32, y: u32) -> [f32; 4] {
         "matte_black.png" => [0.0, 0.5, 0.0, 0.5],
         "matte_white.png" => [0.5, 1.0, 0.5, 0.5],
         "half.png" => [1.0, 1.0, 1.0, 0.25],
+        "clear.mov" => [0.0; 4],
+        "art.svg" => [0.6, 0.3, 0.15, 1.0],
         "hlg.mov" => {
             let v = [0.25, 0.5, 0.75, 1.0][x.min(3) as usize];
             // BT.2020 green outside sRGB's gamut: negative red and blue there.
@@ -65,32 +73,44 @@ fn size_of(path: &str) -> (u32, u32) {
     match std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("") {
         "red16.png" => (16, 16),
         "blue8.png" => (8, 8),
-        "lines.mov" | "hlg.mov" | "ramp.exr" | "matte_black.png" | "matte_white.png" | "half.png" | "scan.dpx" | "plate.dpx" => (4, 4),
+        "lines.mov" | "hlg.mov" | "clear.mov" | "ramp.exr" | "matte_black.png" | "matte_white.png" | "half.png" | "scan.dpx" | "plate.dpx" => (4, 4),
+        "art.svg" => (640, 640),
         _ => (10, 10),
     }
 }
 
 impl FootageSource for Synthetic {
     fn frame(&self, _: ItemId, f: &Footage, t: Tick) -> Option<Arc<Image>> {
-        Synthetic::read(f, t, FloatCurve::Srgb)
+        self.read(f, t, FloatCurve::Srgb, 1.0)
     }
     fn frame_with(&self, _: ItemId, f: &Footage, t: Tick, _: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
-        Synthetic::read(f, t, float)
+        self.read(f, t, float, 1.0)
+    }
+    fn vector_frame(&self, _: ItemId, f: &Footage, scale: f64) -> Option<Arc<Image>> {
+        effectcraft_render::is_vector_footage(f).then(|| self.read(f, Tick::ZERO, FloatCurve::Srgb, scale)).flatten()
     }
 }
 
 impl Synthetic {
-    fn read(f: &Footage, t: Tick, float: FloatCurve) -> Option<Arc<Image>> {
+    /// The frame of `f` at `t`, at `scale` × its size.
+    fn read(&self, f: &Footage, t: Tick, float: FloatCurve, scale: f64) -> Option<Arc<Image>> {
         // (as the media layer: no frame of missing footage)
-        if f.missing {
+        if f.missing || self.failing.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
+        let img = Synthetic::picture(f, t, float, scale);
+        self.largest.fetch_max(img.width.max(img.height), std::sync::atomic::Ordering::Relaxed);
+        Some(Arc::new(img))
+    }
+
+    fn picture(f: &Footage, t: Tick, float: FloatCurve, scale: f64) -> Image {
         let (w, h) = size_of(&f.path);
+        let (w, h) = (((w as f64 * scale).round() as u32).max(1), ((h as f64 * scale).round() as u32).max(1));
         let mut img = Image::new(w, h);
         // `flash.mov` is red for its first frame and blue from its second (0.1 s) on.
         if f.path.ends_with("flash.mov") {
             let c = if t.seconds() >= 0.1 - 1e-9 { [0.0, 0.0, 1.0, 1.0] } else { [1.0, 0.0, 0.0, 1.0] };
-            return Some(Arc::new(Image::filled(w, h, c)));
+            return Image::filled(w, h, c);
         }
         for y in 0..h {
             for x in 0..w {
@@ -112,7 +132,7 @@ impl Synthetic {
                 img.set(x, y, [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]]);
             }
         }
-        Some(Arc::new(img))
+        img
     }
 }
 
@@ -129,13 +149,19 @@ impl crate::Importer for Probe {
             has_video: true,
             frame_rate: FrameRate::from_f64(10.0),
             duration: Tick::from_seconds_f64(if video { 2.0 } else { 0.0 }),
+            codec: if path.ends_with(".svg") { "SVG".into() } else { String::new() },
             ..Default::default()
         })
     }
 }
 
 fn session() -> Session {
-    Session { footage: Arc::new(Synthetic), importer: Some(Arc::new(Probe)), ..Default::default() }
+    session_reading(Arc::default())
+}
+
+/// [`session`] with its footage read from `footage`.
+fn session_reading(footage: Arc<Synthetic>) -> Session {
+    Session { footage, importer: Some(Arc::new(Probe)), ..Default::default() }
 }
 
 fn import(s: &mut Session, path: &str) -> ItemId {
@@ -937,6 +963,117 @@ fn missing_tone_mapped_footage_has_no_view() {
     assert!(f.missing && f.tone_map_hdr_applies(), "{f:?}");
     assert!(crate::commands::footage_panel::frame(&s, h, &f, Tick::ZERO).is_none(), "the Footage panel drew missing footage");
     assert!((s.thumbnail_job(h, Tick::ZERO, 64).unwrap())().is_none(), "a thumbnail was drawn of missing footage");
+}
+
+/// A failed read of tone-mapped HLG footage gives the Footage panel and the Project panel
+/// thumbnail no frame, as a failed read of footage drawn as decoded does, so neither keeps one and
+/// the next paint reads again: not the empty frame of a composition whose footage read nothing.
+/// Tone-mapped footage that reads as transparent still has a frame.
+#[test]
+fn a_failed_read_of_tone_mapped_footage_gives_its_views_no_frame() {
+    let src = Arc::new(Synthetic::default());
+    let mut s = session_reading(src.clone());
+    let (hlg, clear, decoded) = (import(&mut s, "/m/hlg.mov"), import(&mut s, "/m/clear.mov"), import(&mut s, "/m/red16.png"));
+    for item in [hlg, clear] {
+        s.execute_checked("file.interpretFootage", json!({"item": item.0, "colorProfile": "rec2100hlg", "toneMapHdr": true})).unwrap();
+    }
+    let panel = |s: &Session, item: ItemId| match &s.project.item(item).unwrap().kind {
+        ItemKind::Footage(f) => crate::commands::footage_panel::frame(s, item, f, Tick::ZERO),
+        _ => panic!("not footage"),
+    };
+    let thumb = |s: &Session, item: ItemId| (s.thumbnail_job(item, Tick::ZERO, 64).unwrap())();
+    src.failing.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(panel(&s, decoded).is_none() && thumb(&s, decoded).is_none(), "footage drawn as decoded has a frame its read didn't give");
+    assert!(panel(&s, hlg).is_none(), "the Footage panel drew a frame of footage whose read failed");
+    assert!(thumb(&s, hlg).is_none(), "a thumbnail was drawn of footage whose read failed");
+    src.failing.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(panel(&s, hlg).is_some_and(|img| img.data.iter().all(|p| p[3] > 0.99)), "the Footage panel has no frame once the footage reads");
+    assert!(thumb(&s, hlg).is_some(), "no thumbnail once the footage reads");
+    let empty = panel(&s, clear).expect("transparent footage has no Footage panel frame");
+    assert!(empty.data.iter().all(|p| p[3] == 0.0), "the transparent footage isn't: {:?}", empty.data);
+    assert!(thumb(&s, clear).is_some(), "transparent footage has no thumbnail");
+}
+
+/// The Project panel thumbnail of tone-mapped HLG vector footage is rasterised at the thumbnail's
+/// size, as other vector footage's is, and shows the comp's picture of it: rasterised at its
+/// declared size and reduced afterwards, a 16384² canvas would take gigabytes.
+#[test]
+fn thumbnails_of_tone_mapped_vector_footage_are_rasterised_at_their_size() {
+    let src = Arc::new(Synthetic::default());
+    let mut s = session_reading(src.clone());
+    let art = import(&mut s, "/m/art.svg");
+    s.execute_checked("file.interpretFootage", json!({"item": art.0, "colorProfile": "rec2100hlg", "toneMapHdr": true})).unwrap();
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 640, "frameRate": 10, "duration": 1})).unwrap();
+    let c = s.active_comp_id().unwrap();
+    s.execute("layer.addItem", json!({"item": art.0})).unwrap();
+    let shown = Image::filled(1, 1, s.render(c, Tick::ZERO, RenderOpts::default()).get(320, 320));
+    let decoded = Image::filled(1, 1, file_px("/m/art.svg", 0, 0));
+    assert!(gap(&shown, &decoded) > 0.01, "the comp shows the footage as decoded: nothing to compare");
+    src.largest.store(0, std::sync::atomic::Ordering::Relaxed);
+    let (w, h, rgba) = (s.thumbnail_job(art, Tick::ZERO, 64).unwrap())().unwrap();
+    let largest = src.largest.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(largest <= 2 * 64, "a 64 px thumbnail rasterised a picture {largest} px across");
+    assert_eq!((w, h), (64, 64));
+    let centre = ((32 * w + 32) * 4) as usize;
+    let (got, want) = (&rgba[centre..centre + 4], shown.to_rgba8());
+    assert!(got.iter().zip(&want).all(|(a, b)| a.abs_diff(*b) <= 1), "thumbnail {got:?} against the comp's {want:?}");
+}
+
+/// A layer that continuously rasterises vector footage draws it from the document, without Invert
+/// Alpha or Interpret As Linear Light. Where the tone map converts the footage, the native-size
+/// frames the trackers analyse are that picture, as they are the picture of a layer that draws the
+/// footage from its decoded frames and interprets them: the interpreted decode would give them
+/// another one, with Invert Alpha an empty one. Footage the tone map doesn't convert is analysed
+/// from its decoded frame either way.
+#[test]
+fn continuously_rasterised_tone_mapped_vector_layers_are_analysed_as_they_draw() {
+    let mut s = session();
+    let art = import(&mut s, "/m/art.svg");
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 640, "frameRate": 10, "duration": 1})).unwrap();
+    let c = s.active_comp_id().unwrap();
+    s.execute("layer.addItem", json!({"item": art.0})).unwrap();
+    let layer = s.project.comp(c).unwrap().layers[0].id.0;
+    let rasterise = |s: &mut Session, on: bool| {
+        s.execute("layer.setSwitch", json!({"layers": [layer], "switch": "collapse", "value": on})).unwrap();
+    };
+    // The comp's frame, which the layer fills, and the layer's native-size analysis frame.
+    let frames = |s: &Session| {
+        let comp = s.project.comp(c).unwrap();
+        let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
+        let (analysed, offset) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
+        assert_eq!(offset, [0.0; 2]);
+        (s.render(c, Tick::ZERO, RenderOpts::default()), analysed)
+    };
+    // Unmanaged, nothing converts the comp's frame for an output: it is the layer's picture.
+    s.execute_checked("file.projectSettings", json!({"workingSpace": "none", "bitDepth": 32})).unwrap();
+    for setting in ["invertAlpha", "linearLight"] {
+        let mut interp = json!({"item": art.0, "colorProfile": "rec2100hlg", "toneMapHdr": true, "invertAlpha": false, "linearLight": false});
+        interp[setting] = json!(true);
+        s.execute_checked("file.interpretFootage", interp).unwrap();
+        let mut shown = Vec::new();
+        for on in [true, false] {
+            rasterise(&mut s, on);
+            let (comp, analysed) = frames(&s);
+            let what = format!("{setting}, Continuously Rasterize {on}");
+            assert!(gap(&analysed, &comp) < 1e-4, "{what}: analysed {:?} against the comp's {:?}", analysed.get(320, 320), comp.get(320, 320));
+            shown.push(comp);
+        }
+        assert!(gap(&shown[0], &shown[1]) > 0.01, "{setting}: the layer draws one picture either way: nothing to compare");
+    }
+    // In a project whose working space gives the layer another picture than the decoded frame.
+    s.execute_checked("file.projectSettings", json!({"workingSpace": "srgb"})).unwrap();
+    s.execute_checked("file.interpretFootage", json!({"item": art.0, "toneMapHdr": false, "invertAlpha": true, "linearLight": false})).unwrap();
+    rasterise(&mut s, true);
+    let f = match &s.project.item(art).unwrap().kind {
+        ItemKind::Footage(f) => f.clone(),
+        _ => panic!("not footage"),
+    };
+    assert!(!f.tone_map_hdr_applies(), "{f:?}");
+    let decoded = s.footage.frame(art, &f, Tick::ZERO).unwrap();
+    let (comp, analysed) = frames(&s);
+    assert!(gap(&comp, &decoded) > 0.01, "the comp shows the decoded frame: nothing to compare");
+    let (got, want) = (analysed.get(320, 320), decoded.get(320, 320));
+    assert!(*analysed == *decoded, "the analysis frame of footage the tone map doesn't convert is not its decoded frame: {got:?} against {want:?}");
 }
 
 /// The Footage panel shows tone-mapped HLG footage itself, as it shows other footage: not the proxy

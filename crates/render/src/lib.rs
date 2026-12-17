@@ -50,7 +50,8 @@ mod pipeline;
 
 pub use accel::{Accelerator, Backend, FrameMemory, FxStep, FxTarget};
 pub use footage::{
-    CancellableFootage, FloatCurve, FootageSource, LocalizeConfig, LocalizeReport, NoFootage, is_vector_footage, missing_item_problem, vector_fit,
+    CancellableFootage, FloatCurve, FootageSource, LocalizeConfig, LocalizeReport, NoFootage, continuously_rasterised, is_vector_footage, missing_item_problem,
+    vector_fit,
 };
 pub use footage_view::FootageView;
 pub use frames::{

@@ -169,7 +169,10 @@ pub(crate) struct Work {
 /// The layer's source frame at comp time `t` at 100 % (layer pixels + offset = image pixels).
 /// Footage at its native size is used straight from the footage source (no copy unless its
 /// Cineon Settings or the HLG step convert it, as [`effectcraft_render::footage_analysis_frame`]
-/// says).
+/// says). Footage the HLG step converts is analysed as its layer draws it: from that frame when
+/// the layer draws decoded frames, and from the layer's source when it rasterises the footage
+/// continuously ([`effectcraft_render::continuously_rasterised`]), without the interpretation
+/// that frame gets.
 pub(crate) fn source_frame(
     r: &Renderer,
     project: &Project,
@@ -180,14 +183,16 @@ pub(crate) fn source_frame(
     expr: Option<&dyn ExprHost>,
 ) -> Option<(Arc<Image>, [f64; 2])> {
     let ctx = EvalCtx { project, comp_id: cid, comp, time: t, expr, footage: None, property_overrides: &[], media_overrides: &[], reads: None };
+    let pipe = r.pipe();
     if let effectcraft_project::LayerSource::Footage { item } = &layer.source
         && let Some(effectcraft_project::ItemKind::Footage(f)) = project.item(*item).map(|i| &i.kind)
         && f.has_video
-        && let Some(img) = r.footage.frame_with(*item, f, ctx.source_time(layer), None, r.pipe().analysis_float(f))
+        && (pipe.hlg_to_sdr(f).is_none() || !effectcraft_render::continuously_rasterised(layer, f))
+        && let Some(img) = r.footage.frame_with(*item, f, ctx.source_time(layer), None, pipe.analysis_float(f))
         && img.width == f.width
         && img.height == f.height
     {
-        return Some((effectcraft_render::footage_analysis_frame(img, f, &r.pipe()), [0.0; 2]));
+        return Some((effectcraft_render::footage_analysis_frame(img, f, &pipe), [0.0; 2]));
     }
     let buf = r.layer_source(&ctx, layer)?;
     if (buf.scale - 1.0).abs() > 1e-9 && buf.scale > 0.0 {
