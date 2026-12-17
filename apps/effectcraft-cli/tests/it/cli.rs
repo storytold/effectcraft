@@ -437,6 +437,15 @@ fn render_frame_writes_png() {
 }
 
 #[test]
+fn render_errors_name_the_cli_command_and_keep_the_format_choices() {
+    let out = tmp("bad-format.mp4");
+    let (code, result) = run_json(&["render", "--demo", "--format", "bogus", "--out", out.to_str().unwrap()]);
+    assert_eq!(code, 1);
+    let message = result["error"].as_str().unwrap();
+    assert!(message.starts_with("render: ") && message.contains("h264|hevc") && !message.contains("renderQueue.add"), "{message}");
+}
+
+#[test]
 fn errors_are_json() {
     let (code, v) = run_json(&["exec", "no.such.command", "--empty"]);
     assert_eq!(code, 1);

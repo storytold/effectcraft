@@ -1104,7 +1104,10 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
         for k in 0..s.project.render_queue.len() {
             let _ = s.execute("renderQueue.setRender", json!({"index": k + 1, "render": false}));
         }
-        let r = s.execute("renderQueue.add", p).map_err(err)?;
+        let r = s.execute("renderQueue.add", p).map_err(|e| match e {
+            effectcraft_engine::EngineError::BadParams { msg, .. } => Failure::Error(format!("render: {msg}")),
+            other => err(other),
+        })?;
         note!(
             "{} → {} ({}×{}, {} frames, {})",
             r["compName"].as_str().unwrap_or("?"),
