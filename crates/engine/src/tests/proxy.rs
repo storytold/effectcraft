@@ -20,11 +20,13 @@ use crate::render::{FloatCurve, FootageSource, RenderOpts};
 /// (white at 25 % alpha), `wide.png` (10×10 white), `hlg.mov` (4×4, 10 fps: a colour ramp
 /// across, and a saturated green along the bottom row, as an HLG recording's signal), `ramp.exr`
 /// (4×4: a grey ramp across in linear light, handed over encoded as the read's [`FloatCurve`]
-/// says, as float files are), `clear.mov` (4×4, fully transparent). While `failing` is set, every
-/// frame read fails, as a decoder's can for a moment.
+/// says, as float files are), `clear.mov` (4×4, fully transparent), `art.svg` (640×640 vector
+/// footage of one colour, drawn at any scale). While `failing` is set, every frame read fails, as
+/// a decoder's can for a moment. `largest` is the longest side of the pictures it handed out.
 #[derive(Default)]
 struct Synthetic {
     failing: std::sync::atomic::AtomicBool,
+    largest: std::sync::atomic::AtomicU32,
 }
 
 fn file_px(path: &str, x: u32, y: u32) -> [f32; 4] {
@@ -44,6 +46,7 @@ fn file_px(path: &str, x: u32, y: u32) -> [f32; 4] {
         "matte_white.png" => [0.5, 1.0, 0.5, 0.5],
         "half.png" => [1.0, 1.0, 1.0, 0.25],
         "clear.mov" => [0.0; 4],
+        "art.svg" => [0.6, 0.3, 0.15, 1.0],
         "hlg.mov" => {
             let v = [0.25, 0.5, 0.75, 1.0][x.min(3) as usize];
             // BT.2020 green outside sRGB's gamut: negative red and blue there.
@@ -71,31 +74,43 @@ fn size_of(path: &str) -> (u32, u32) {
         "red16.png" => (16, 16),
         "blue8.png" => (8, 8),
         "lines.mov" | "hlg.mov" | "clear.mov" | "ramp.exr" | "matte_black.png" | "matte_white.png" | "half.png" | "scan.dpx" | "plate.dpx" => (4, 4),
+        "art.svg" => (640, 640),
         _ => (10, 10),
     }
 }
 
 impl FootageSource for Synthetic {
     fn frame(&self, _: ItemId, f: &Footage, t: Tick) -> Option<Arc<Image>> {
-        self.read(f, t, FloatCurve::Srgb)
+        self.read(f, t, FloatCurve::Srgb, 1.0)
     }
     fn frame_with(&self, _: ItemId, f: &Footage, t: Tick, _: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
-        self.read(f, t, float)
+        self.read(f, t, float, 1.0)
+    }
+    fn vector_frame(&self, _: ItemId, f: &Footage, scale: f64) -> Option<Arc<Image>> {
+        effectcraft_render::is_vector_footage(f).then(|| self.read(f, Tick::ZERO, FloatCurve::Srgb, scale)).flatten()
     }
 }
 
 impl Synthetic {
-    fn read(&self, f: &Footage, t: Tick, float: FloatCurve) -> Option<Arc<Image>> {
+    /// The frame of `f` at `t`, at `scale` × its size.
+    fn read(&self, f: &Footage, t: Tick, float: FloatCurve, scale: f64) -> Option<Arc<Image>> {
         // (as the media layer: no frame of missing footage)
         if f.missing || self.failing.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
+        let img = Synthetic::picture(f, t, float, scale);
+        self.largest.fetch_max(img.width.max(img.height), std::sync::atomic::Ordering::Relaxed);
+        Some(Arc::new(img))
+    }
+
+    fn picture(f: &Footage, t: Tick, float: FloatCurve, scale: f64) -> Image {
         let (w, h) = size_of(&f.path);
+        let (w, h) = (((w as f64 * scale).round() as u32).max(1), ((h as f64 * scale).round() as u32).max(1));
         let mut img = Image::new(w, h);
         // `flash.mov` is red for its first frame and blue from its second (0.1 s) on.
         if f.path.ends_with("flash.mov") {
             let c = if t.seconds() >= 0.1 - 1e-9 { [0.0, 0.0, 1.0, 1.0] } else { [1.0, 0.0, 0.0, 1.0] };
-            return Some(Arc::new(Image::filled(w, h, c)));
+            return Image::filled(w, h, c);
         }
         for y in 0..h {
             for x in 0..w {
@@ -117,7 +132,7 @@ impl Synthetic {
                 img.set(x, y, [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]]);
             }
         }
-        Some(Arc::new(img))
+        img
     }
 }
 
@@ -134,6 +149,7 @@ impl crate::Importer for Probe {
             has_video: true,
             frame_rate: FrameRate::from_f64(10.0),
             duration: Tick::from_seconds_f64(if video { 2.0 } else { 0.0 }),
+            codec: if path.ends_with(".svg") { "SVG".into() } else { String::new() },
             ..Default::default()
         })
     }
@@ -976,6 +992,31 @@ fn a_failed_read_of_tone_mapped_footage_gives_its_views_no_frame() {
     let empty = panel(&s, clear).expect("transparent footage has no Footage panel frame");
     assert!(empty.data.iter().all(|p| p[3] == 0.0), "the transparent footage isn't: {:?}", empty.data);
     assert!(thumb(&s, clear).is_some(), "transparent footage has no thumbnail");
+}
+
+/// The Project panel thumbnail of tone-mapped HLG vector footage is rasterised at the thumbnail's
+/// size, as other vector footage's is, and shows the comp's picture of it: rasterised at its
+/// declared size and reduced afterwards, a 16384² canvas would take gigabytes.
+#[test]
+fn thumbnails_of_tone_mapped_vector_footage_are_rasterised_at_their_size() {
+    let src = Arc::new(Synthetic::default());
+    let mut s = session_reading(src.clone());
+    let art = import(&mut s, "/m/art.svg");
+    s.execute_checked("file.interpretFootage", json!({"item": art.0, "colorProfile": "rec2100hlg", "toneMapHdr": true})).unwrap();
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 640, "frameRate": 10, "duration": 1})).unwrap();
+    let c = s.active_comp_id().unwrap();
+    s.execute("layer.addItem", json!({"item": art.0})).unwrap();
+    let shown = Image::filled(1, 1, s.render(c, Tick::ZERO, RenderOpts::default()).get(320, 320));
+    let decoded = Image::filled(1, 1, file_px("/m/art.svg", 0, 0));
+    assert!(gap(&shown, &decoded) > 0.01, "the comp shows the footage as decoded: nothing to compare");
+    src.largest.store(0, std::sync::atomic::Ordering::Relaxed);
+    let (w, h, rgba) = (s.thumbnail_job(art, Tick::ZERO, 64).unwrap())().unwrap();
+    let largest = src.largest.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(largest <= 2 * 64, "a 64 px thumbnail rasterised a picture {largest} px across");
+    assert_eq!((w, h), (64, 64));
+    let centre = ((32 * w + 32) * 4) as usize;
+    let (got, want) = (&rgba[centre..centre + 4], shown.to_rgba8());
+    assert!(got.iter().zip(&want).all(|(a, b)| a.abs_diff(*b) <= 1), "thumbnail {got:?} against the comp's {want:?}");
 }
 
 /// The Footage panel shows tone-mapped HLG footage itself, as it shows other footage: not the proxy
