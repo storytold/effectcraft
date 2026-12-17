@@ -886,9 +886,10 @@ fn footage_views_keep_the_pixels_of_footage_no_conversion_touches() {
 
 /// In a managed project, the Footage panel and the Project panel thumbnail draw tone-mapped HLG
 /// footage as the composition shows it at native size, in display values whatever the working
-/// space (linear, or wider than the output), while the trackers' native-size frames hold the
-/// layer's working-space picture. Linearize Working Space changes neither view, so the thumbnail
-/// keeps its key; another SDR output space changes both, and the key.
+/// space (linear, or wider than the output) and through the HDR step Project Settings choose
+/// (Compand, Tone Map), while the trackers' native-size frames hold the layer's working-space
+/// picture. Linearize Working Space changes neither view, so the thumbnail keeps its key; another
+/// SDR output space or HDR mode changes both, and the key.
 #[test]
 fn tone_mapped_hlg_views_draw_the_footage_as_the_comp_shows_it() {
     let mut s = session();
@@ -899,32 +900,51 @@ fn tone_mapped_hlg_views_draw_the_footage_as_the_comp_shows_it() {
     s.execute("layer.addItem", json!({"item": h.0})).unwrap();
     let gap = |a: &Image, b: &Image| a.data.iter().zip(&b.data).flat_map(|(p, q)| p.iter().zip(q).map(|(x, y)| (x - y).abs())).fold(0.0f32, f32::max);
     let thumb = |s: &Session| (s.thumbnail_job(h, Tick::ZERO, 64).unwrap())().unwrap().2;
-    for settings in [json!({"workingSpace": "srgb", "linearize": true}), json!({"workingSpace": "rec2020", "linearize": false})] {
-        s.execute_checked("file.projectSettings", json!({"bitDepth": 32, "outputSpace": "srgb"})).unwrap();
-        s.execute_checked("file.projectSettings", settings.clone()).unwrap();
-        let f = match &s.project.item(h).unwrap().kind {
-            ItemKind::Footage(f) => f.clone(),
-            _ => panic!("not footage"),
-        };
-        let shown = s.render(c, Tick::ZERO, RenderOpts::default());
-        let comp = s.project.comp(c).unwrap();
-        let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
-        let layer = r.layer_source(&effectcraft_render::EvalCtx::new(&s.project, c, comp, Tick::ZERO), &comp.layers[0]).unwrap();
-        assert!(gap(&shown, &layer.img) > 0.01, "{settings}: the working space draws as the display does: nothing to compare");
-        let panel = crate::commands::footage_panel::frame(&s, h, &f, Tick::ZERO).unwrap();
-        assert!(gap(&panel, &shown) < 1e-3, "{settings}: Footage panel {:?} against the comp's {:?}", panel.data, shown.data);
-        let want = shown.to_rgba8();
-        let worst = thumb(&s).iter().zip(&want).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
-        assert!(worst <= 1, "{settings}: thumbnail {:?} against the comp's {want:?}", thumb(&s));
-        let (img, _) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
-        assert!(gap(&img, &layer.img) < 1e-4, "{settings}: tracker source frame {:?} against the layer's {:?}", img.data, layer.img.data);
+    for hdr in ["clip", "compand", "toneMap"] {
+        for settings in [json!({"workingSpace": "srgb", "linearize": true}), json!({"workingSpace": "rec2020", "linearize": false})] {
+            let what = format!("{hdr}, {settings}");
+            s.execute_checked("file.projectSettings", json!({"bitDepth": 32, "outputSpace": "srgb", "hdr": hdr})).unwrap();
+            s.execute_checked("file.projectSettings", settings.clone()).unwrap();
+            let f = match &s.project.item(h).unwrap().kind {
+                ItemKind::Footage(f) => f.clone(),
+                _ => panic!("not footage"),
+            };
+            let shown = s.render(c, Tick::ZERO, RenderOpts::default());
+            if hdr != "clip" {
+                let unstepped = s.render(c, Tick::ZERO, RenderOpts { skip_hdr_step: true, ..Default::default() });
+                assert!(gap(&shown, &unstepped) > 0.01, "{what}: the HDR step leaves the comp as it is: nothing to compare");
+            }
+            let comp = s.project.comp(c).unwrap();
+            let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
+            let layer = r.layer_source(&effectcraft_render::EvalCtx::new(&s.project, c, comp, Tick::ZERO), &comp.layers[0]).unwrap();
+            assert!(gap(&shown, &layer.img) > 0.01, "{what}: the working space draws as the display does: nothing to compare");
+            let panel = crate::commands::footage_panel::frame(&s, h, &f, Tick::ZERO).unwrap();
+            assert!(gap(&panel, &shown) < 1e-3, "{what}: Footage panel {:?} against the comp's {:?}", panel.data, shown.data);
+            let want = shown.to_rgba8();
+            let worst = thumb(&s).iter().zip(&want).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+            assert!(worst <= 1, "{what}: thumbnail {:?} against the comp's {want:?}", thumb(&s));
+            let (img, _) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
+            assert!(gap(&img, &layer.img) < 1e-4, "{what}: tracker source frame {:?} against the layer's {:?}", img.data, layer.img.data);
+        }
     }
-    s.execute_checked("file.projectSettings", json!({"workingSpace": "srgb", "linearize": false})).unwrap();
+    let mut seen: Vec<(&str, u128, Vec<u8>)> = Vec::new();
+    for hdr in ["clip", "compand", "toneMap"] {
+        s.execute_checked("file.projectSettings", json!({"workingSpace": "srgb", "linearize": false, "outputSpace": "srgb", "hdr": hdr})).unwrap();
+        let (key, before) = (s.thumbnail_key(h, Tick::ZERO, 64).unwrap(), thumb(&s));
+        s.execute_checked("file.projectSettings", json!({"linearize": true})).unwrap();
+        assert_eq!(s.thumbnail_key(h, Tick::ZERO, 64).unwrap(), key, "{hdr}: Linearize Working Space rebuilt the thumbnail");
+        let worst = thumb(&s).iter().zip(&before).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+        assert!(worst <= 1, "{hdr}: Linearize Working Space changed the thumbnail by {worst} of 255");
+        for (other, other_key, _) in &seen {
+            assert_ne!(key, *other_key, "{hdr} kept the thumbnail of {other}");
+        }
+        seen.push((hdr, key, before));
+    }
+    // Compand moves only light above 80%, which in this footage is over range and comes out white
+    // in an 8-bit thumbnail either way (the panel's float frame shows it, above); Tone Map moves
+    // the midtones too.
+    assert_ne!(seen[2].2, seen[0].2, "Tone Map draws the thumbnail as Clip does");
     let (key, before) = (s.thumbnail_key(h, Tick::ZERO, 64).unwrap(), thumb(&s));
-    s.execute_checked("file.projectSettings", json!({"linearize": true})).unwrap();
-    assert_eq!(s.thumbnail_key(h, Tick::ZERO, 64).unwrap(), key, "Linearize Working Space rebuilt the thumbnail");
-    let worst = thumb(&s).iter().zip(&before).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
-    assert!(worst <= 1, "Linearize Working Space changed the thumbnail by {worst} of 255");
     s.execute_checked("file.projectSettings", json!({"outputSpace": "rec709"})).unwrap();
     assert_ne!(s.thumbnail_key(h, Tick::ZERO, 64).unwrap(), key, "another SDR output space kept the thumbnail");
     assert_ne!(thumb(&s), before, "the thumbnail ignores the output space the comp is shown in");
