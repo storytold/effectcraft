@@ -1656,6 +1656,65 @@ mod tests {
         app.session.execute("file.closeProject", serde_json::json!({})).unwrap();
     }
 
+    /// A render that lands after the item's key went back to the thumbnail it replaces leaves
+    /// that thumbnail to be rendered again in the same frame, so the panel doesn't show the
+    /// landed picture under the key it replaced. Converted HLG footage's key follows the Working
+    /// Gamma, and a comp's its current time.
+    #[test]
+    fn a_render_landing_after_the_key_went_back_renders_the_replaced_thumbnail_again() {
+        use effectcraft_engine::project::ColorSpace;
+        let mut s = effectcraft_engine::Session::default();
+        let footage = Footage {
+            path: "/hlg.mov".into(),
+            has_video: true,
+            width: 8,
+            height: 6,
+            color_profile: Some(ColorSpace::Rec2100Hlg),
+            tone_map_hdr: true,
+            ..Default::default()
+        };
+        let hlg = Arc::make_mut(&mut s.project).add_item("hlg.mov", Label::Aqua, None, ItemKind::Footage(footage));
+        let mut app = EffectcraftApp::new(s);
+        let comp = ItemId(app.session.execute("comp.new", json!({"name": "C", "width": 8, "height": 6, "duration": 4})).unwrap()["comp"].as_u64().unwrap());
+        // Each item, with an edit that moves its key away (`true`) and back (`false`).
+        let gamma = |app: &mut EffectcraftApp, away: bool| {
+            app.session.execute("file.projectSettings", json!({"workingGamma": if away { 2.4 } else { 2.2 }})).unwrap();
+        };
+        let time = |app: &mut EffectcraftApp, away: bool| app.session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(if away { 1.0 } else { 0.0 }));
+        let edits: [(ItemId, &str, &dyn Fn(&mut EffectcraftApp, bool)); 2] = [(hlg, "converted HLG", &gamma), (comp, "a comp", &time)];
+        for (item, what, edit) in edits {
+            let ctx = egui::Context::default();
+            let it = app.session.project.item(item).unwrap().clone();
+            let (key, pkey, kkey) =
+                (egui::Id::unique(("proj-thumb", item.0)), egui::Id::unique(("proj-thumb-pending", item.0)), egui::Id::unique(("proj-thumb-key", item.0)));
+            // The key worked out again, as once its throttle has passed.
+            let key_now = |app: &EffectcraftApp| {
+                ctx.data_mut(|d| d.remove::<ThumbKey>(kkey));
+                thumbnail_key(app, &ctx, &it, app.session.state.times.get(&item).copied().unwrap_or_default()).0
+            };
+            edit(&mut app, false);
+            let b = key_now(&app);
+            let tex = ctx.load_texture("b", egui::ColorImage::from_rgba_unmultiplied([1, 1], &[255; 4]), egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(key, Thumb(b, tex)));
+            edit(&mut app, true);
+            let c = key_now(&app);
+            assert_ne!(c, b, "{what}: the edit kept the key");
+            // C's render, which lands once the key is back at B.
+            let landed = Arc::new(Mutex::new(Some(Some((1, 1, vec![0; 4])))));
+            ctx.data_mut(|d| d.insert_temp(pkey, PendingThumb(c, landed)));
+            edit(&mut app, false);
+            assert_eq!(key_now(&app), b, "{what}: the key didn't go back");
+            thumbnail(&app, &ctx, &it);
+            assert_eq!(ctx.data(|d| d.get_temp::<Thumb>(key)).map(|Thumb(k, _)| k), Some(c), "{what}: the landed render isn't kept");
+            assert_eq!(
+                ctx.data(|d| d.get_temp::<PendingThumb>(pkey)).map(|PendingThumb(k, _)| k),
+                Some(b),
+                "{what}: the thumbnail the landed render replaced isn't rendered again"
+            );
+        }
+        app.session.execute("file.closeProject", json!({})).unwrap();
+    }
+
     /// Long names show in full: the Name column fits them (it stopped at 260 points with "…")
     /// up to the panel's width less the Label column and, while optional columns show, room for
     /// them; a width the user dragged wins.
