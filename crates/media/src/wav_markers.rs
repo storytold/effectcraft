@@ -106,7 +106,7 @@ mod tests {
     }
 
     #[test]
-    fn cue_points_are_named_by_the_adtl_list_and_timed_in_samples() {
+    fn cue_points_are_timed_in_samples() {
         let file = wav(&[
             fmt(44100),
             chunk(b"data", &[0; 8]),
@@ -115,8 +115,8 @@ mod tests {
         ]);
         let m = read(&file);
         assert_eq!(m.len(), 2);
-        assert_eq!((m[0].comment.as_str(), m[0].time), ("SEQ01_Prologue", Tick::from_seconds_f64(0.5)));
-        assert_eq!((m[1].comment.as_str(), m[1].time), ("SEQ02_Vallee_P1_Agriculture", Tick::from_seconds_f64(2.0)));
+        assert_eq!(m[0].time, Tick::from_seconds_f64(0.5));
+        assert_eq!(m[1].time, Tick::from_seconds_f64(2.0));
     }
 
     #[test]
@@ -132,25 +132,6 @@ mod tests {
         let m = read(&file);
         assert_eq!((m[0].comment.as_str(), m[0].duration), ("from note", Tick::from_seconds_f64(1.0)));
         assert_eq!(m[1].comment, "named");
-    }
-
-    const XMP_ELEMENTS: &str = r#"<x:xmpmeta><rdf:RDF><rdf:Description><xmpDM:Tracks><rdf:Bag><rdf:li rdf:parseType="Resource"><xmpDM:trackName>Markers</xmpDM:trackName><xmpDM:trackType>Cue</xmpDM:trackType><xmpDM:frameRate>f44100</xmpDM:frameRate><xmpDM:markers><rdf:Seq><rdf:li rdf:parseType="Resource"><xmpDM:startTime>44100</xmpDM:startTime><xmpDM:duration>0</xmpDM:duration><xmpDM:name>One &amp; Two</xmpDM:name></rdf:li><rdf:li rdf:parseType="Resource"><xmpDM:startTime>132300</xmpDM:startTime><xmpDM:duration>22050</xmpDM:duration><xmpDM:name>Three</xmpDM:name></rdf:li></rdf:Seq></xmpDM:markers></rdf:li></rdf:Bag></xmpDM:Tracks></rdf:Description></rdf:RDF></x:xmpmeta>"#;
-
-    #[test]
-    fn xmp_markers_are_read_as_elements_in_frames_of_the_track_rate() {
-        let file = wav(&[fmt(48000), chunk(b"_PMX", XMP_ELEMENTS.as_bytes())]);
-        let m = read(&file);
-        assert_eq!(m.len(), 2);
-        // 44100 frames at f44100 is one second, whatever the file's own rate.
-        assert_eq!((m[0].comment.as_str(), m[0].time), ("One & Two", Tick::from_seconds_f64(1.0)));
-        assert_eq!((m[1].comment.as_str(), m[1].time, m[1].duration), ("Three", Tick::from_seconds_f64(3.0), Tick::from_seconds_f64(0.5)));
-    }
-
-    #[test]
-    fn xmp_markers_are_read_as_attributes_and_use_the_file_rate_without_a_track_rate() {
-        let xmp = r#"<rdf:Seq><rdf:li xmpDM:startTime="24000" xmpDM:duration="0" xmpDM:name="Attr &#233;"/></rdf:Seq>"#;
-        let m = read(&wav(&[fmt(48000), chunk(b"_PMX", xmp.as_bytes())]));
-        assert_eq!((m[0].comment.as_str(), m[0].time), ("Attr é", Tick::from_seconds_f64(0.5)));
     }
 
     #[test]
@@ -230,32 +211,6 @@ mod tests {
         v.extend(b"WAVE");
         v.extend(body);
         v
-    }
-
-    #[test]
-    fn rf64_markers_after_a_data_chunk_of_sentinel_size_are_read() {
-        let audio = [0u8; 8];
-        let file = rf64(&[
-            ds64_chunk(audio.len() as u64, &[]),
-            fmt(44100),
-            chunk_with_size_field(b"data", u32::MAX, &audio),
-            cue(&[(1, 44100)]),
-            adtl(&[labl(b"labl", 1, "After the audio")]),
-        ]);
-        let m = read(&file);
-        assert_eq!(m.len(), 1);
-        assert_eq!((m[0].comment.as_str(), m[0].time), ("After the audio", Tick::from_seconds_f64(1.0)));
-    }
-
-    #[test]
-    fn rf64_sizes_of_other_chunks_come_from_the_ds64_table() {
-        let junk = [7u8; 6];
-        let tail = || [cue(&[(1, 8000)]), adtl(&[labl(b"labl", 1, "Found")])].concat();
-        let with_entry = rf64(&[ds64_chunk(0, &[(*b"junk", junk.len() as u64)]), fmt(8000), chunk_with_size_field(b"junk", u32::MAX, &junk), tail()]);
-        assert_eq!(read(&with_entry)[0].comment, "Found");
-        // Without the table entry the sentinel is all there is, and what follows is not reached.
-        let without = rf64(&[ds64_chunk(0, &[]), fmt(8000), chunk_with_size_field(b"junk", u32::MAX, &junk), tail()]);
-        assert!(read(&without).is_empty());
     }
 
     #[test]

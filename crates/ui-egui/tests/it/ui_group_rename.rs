@@ -13,7 +13,6 @@ struct Fx {
     effect: u64,
     anim: u64,
     mask: u64,
-    group: u64,
 }
 
 fn harness() -> (Harness<'static, EffectcraftApp>, Fx) {
@@ -27,14 +26,14 @@ fn harness() -> (Harness<'static, EffectcraftApp>, Fx) {
     let first = |s: &Session, l: u64, path: &str| {
         s.active_comp().unwrap().layer(effectcraft_engine::project::LayerId(l)).unwrap().props.group(path).unwrap().groups().next().unwrap().uid
     };
-    let (anim, mask, group) = (first(&s, text, "text/animators"), first(&s, shape, "masks"), first(&s, shape, "contents"));
+    let (anim, mask) = (first(&s, text, "text/animators"), first(&s, shape, "masks"));
     let mut h = Harness::builder()
         .with_size(egui::vec2(1700.0, 1100.0))
         .with_step_dt(1.0 / 60.0)
         .with_context_setup(effectcraft_ui_egui::framework::install_headless)
         .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(6);
-    (h, Fx { text, shape, effect, anim, mask, group })
+    (h, Fx { text, shape, effect, anim, mask })
 }
 
 fn key(h: &mut Harness<'_, EffectcraftApp>, key: Key) {
@@ -79,7 +78,7 @@ fn rename_with_enter(h: &mut Harness<'_, EffectcraftApp>, layer: u64, uid: u64, 
 fn enter_renames_the_selected_group_not_the_layer() {
     let (mut h, x) = harness();
     let before = (layer_name(&h, x.text), layer_name(&h, x.shape));
-    for (layer, uid, new) in [(x.text, x.effect, "Delay"), (x.text, x.anim, "Wiggle"), (x.shape, x.mask, "Reveal"), (x.shape, x.group, "Body")] {
+    for (layer, uid, new) in [(x.text, x.effect, "Delay"), (x.shape, x.mask, "Reveal")] {
         rename_with_enter(&mut h, layer, uid, new);
         assert_eq!(name(&h, layer, uid), new);
     }

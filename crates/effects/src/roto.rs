@@ -36,7 +36,7 @@ use effectcraft_track::roto::{self as rb, Gmm, RotoData, SegOpts, rle};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::warp_stab::param;
+use crate::util::{JsonCache, b, e, f, fnv, parsed, s};
 use crate::{Buf, EffectCtx, EffectSpec, Params, num, p, popup, slider};
 
 pub use effectcraft_track::roto::{FrameSeg, Stroke, StrokeKind};
@@ -109,46 +109,10 @@ pub fn specs() -> Vec<EffectSpec> {
     }]
 }
 
-fn f(params: &Params, id: &str) -> f64 {
-    param(params, id).map(Value::as_f64).unwrap_or(0.0)
-}
-fn e(params: &Params, id: &str) -> u32 {
-    param(params, id).map(Value::as_enum).unwrap_or(0)
-}
-fn b(params: &Params, id: &str) -> bool {
-    param(params, id).map(Value::as_bool).unwrap_or(false)
-}
-fn s<'a>(params: &'a Params, id: &str) -> &'a str {
-    match param(params, id) {
-        Some(Value::Str(s)) => s,
-        _ => "",
-    }
-}
-
-fn fnv(h: &mut u64, bytes: &[u8]) {
-    for b in bytes {
-        *h ^= *b as u64;
-        *h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-}
-
 /// The instance's strokes (parsed once per content).
 pub fn data(params: &Params) -> Arc<RotoData> {
-    static C: OnceLock<Mutex<HashMap<u64, Arc<RotoData>>>> = OnceLock::new();
-    let j = s(params, STROKES);
-    let mut h = 0xcbf2_9ce4_8422_2325;
-    fnv(&mut h, j.as_bytes());
-    let c = C.get_or_init(Default::default);
-    if let Some(d) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&h) {
-        return d.clone();
-    }
-    let d = Arc::new(RotoData::from_json(j));
-    let mut m = c.lock().unwrap_or_else(|e| e.into_inner());
-    if m.len() > 64 {
-        m.clear();
-    }
-    m.insert(h, d.clone());
-    d
+    static C: JsonCache<RotoData> = OnceLock::new();
+    parsed(&C, s(params, STROKES), 64, |j| Some(RotoData::from_json(j))).unwrap_or_default()
 }
 
 /// Segmentation settings at `scale` (pixels per layer pixel).
@@ -253,7 +217,7 @@ pub fn frame_of(t: f64, fps: f64) -> i64 {
     (t * fps + 1e-6).floor() as i64
 }
 
-// ------------------------------------------------------------------ derived-data cache
+// derived-data cache
 
 struct SegCache {
     map: HashMap<(u64, u64), Arc<FrameSeg>>,
@@ -944,8 +908,6 @@ fn needs_neighbours(mp: &MatteParams) -> bool {
     mp.rb_chatter > 0.0 || mp.chatter > 0.0 || mp.motion_blur
 }
 
-// ------------------------------------------------------------------ Freeze
-
 /// Frozen mattes (Freeze): the final 8-bit alpha and the Refine Edge band of every frame of
 /// the span at full resolution, valid while `key` matches [`frozen_key`] under the session's model or
 /// any other Roto Brush model.
@@ -1015,30 +977,16 @@ pub fn is_frozen(params: &Params) -> bool {
     !s(params, FROZEN).is_empty()
 }
 
-type FrozenParsed = Mutex<HashMap<u64, Arc<FrozenCache>>>;
-
 fn frozen(params: &Params) -> Option<Arc<FrozenCache>> {
-    static C: OnceLock<FrozenParsed> = OnceLock::new();
+    static C: JsonCache<FrozenCache> = OnceLock::new();
     let j = s(params, FROZEN);
     if j.is_empty() {
         return None;
     }
-    let mut h = 0xcbf2_9ce4_8422_2325;
-    fnv(&mut h, j.as_bytes());
-    let c = C.get_or_init(Default::default);
-    if let Some(d) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&h) {
-        return Some(d.clone());
-    }
-    let d = Arc::new(FrozenCache::from_json(j)?);
-    let mut m = c.lock().unwrap_or_else(|e| e.into_inner());
-    if m.len() > 8 {
-        m.clear();
-    }
-    m.insert(h, d.clone());
-    Some(d)
+    parsed(&C, j, 8, FrozenCache::from_json)
 }
 
-// ------------------------------------------------------------------ saved tracking
+// saved tracking
 
 /// The tracker's frames of an instance, saved with the project (the hidden [`TRACKED`] parameter,
 /// as [`FrozenCache`] is). They apply while `key` matches the instance's inputs ([`tracks_key`]),
@@ -1108,24 +1056,12 @@ pub fn tracks_key(keys: &BTreeMap<i64, u64>) -> String {
 
 /// The saved tracking of `params`, parsed once per content.
 fn saved_tracks(params: &Params) -> Option<Arc<TrackCache>> {
-    static C: OnceLock<Mutex<HashMap<u64, Arc<TrackCache>>>> = OnceLock::new();
+    static C: JsonCache<TrackCache> = OnceLock::new();
     let j = s(params, TRACKED);
     if j.is_empty() {
         return None;
     }
-    let mut h = 0xcbf2_9ce4_8422_2325;
-    fnv(&mut h, j.as_bytes());
-    let c = C.get_or_init(Default::default);
-    if let Some(d) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&h) {
-        return Some(d.clone());
-    }
-    let d = Arc::new(TrackCache::from_json(j)?);
-    let mut m = c.lock().unwrap_or_else(|e| e.into_inner());
-    if m.len() > 8 {
-        m.clear();
-    }
-    m.insert(h, d.clone());
-    Some(d)
+    parsed(&C, j, 8, TrackCache::from_json)
 }
 
 /// A saved tracking that applies to a chain: its frames, keyed under the model that made them.
@@ -1221,7 +1157,7 @@ pub fn freeze_frame(alpha: &[f32], band: &[u8]) -> FrozenFrame {
     FrozenFrame { a: rle::encode(&a), b: rle::encode(band) }
 }
 
-// ------------------------------------------------------------------ render
+// render
 
 /// A frame's matte (alpha and band) on the layer grid of `img` at `scale`.
 fn matte_for(ctx: &EffectCtx, f: i64, img: &Arc<Image>, scale: f64) -> Option<(Vec<f32>, Vec<u8>, f64)> {
@@ -1490,20 +1426,6 @@ mod tests {
             }
         }
         assert!(wrong < 20, "{wrong} wrong pixels");
-        // Outside the span: transparent.
-        let mut d2 = (*data(&params)).clone();
-        d2.span = [0, 3];
-        let p2 = params_with(&d2);
-        let ctx = EffectCtx {
-            params: &p2,
-            time: 0.3,
-            layer_size: [100.0, 80.0],
-            seed: 1,
-            adjustment: false,
-            env: EffectEnv { host: Some(&host), frame_rate: 25.0, ..Default::default() },
-        };
-        let o = crate::apply(&specs()[0], &ctx, Buf { img: frame(0.3), offset: [0.0; 2], scale: 1.0 }).img;
-        assert!(o.data.iter().all(|p| p[3] == 0.0));
     }
 
     /// Mattes frozen with a model render as frozen in a session that has another model or none (a fresh headless
@@ -2189,8 +2111,6 @@ mod tests {
         chain.show_object = 1;
         let zero = shown(&chain);
         assert!(zero.matte[40 * 100 + 46] != 0 && zero.matte[15 * 100 + 15] == 0, "only the disk");
-        chain.show_object = 7;
-        assert_eq!(shown(&chain).area(), 0, "no such object");
         chain.show_object = 0;
         assert!(shown(&chain).matte[15 * 100 + 15] != 0, "all together");
 

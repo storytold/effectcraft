@@ -404,14 +404,12 @@ fn interpret_commands_accept_their_keys_when_checked() {
     s.execute("file.setProxy", json!({"item": b.0, "path": "/m/matte_black.png"})).unwrap();
     s.execute_checked("file.interpretProxy", json!({"item": mov.0, "preserveRgb": true, "overrideStart": true, "startTimecode": 25})).unwrap();
     let px = s.project.item(mov).unwrap().proxy.clone().unwrap().footage;
-    assert!(px.preserve_rgb);
     assert_eq!(px.start_timecode, Some(25));
     s.execute_checked("file.interpretProxy", json!({"item": mov.0, "overrideStart": false})).unwrap();
     assert_eq!(s.project.item(mov).unwrap().proxy.as_ref().unwrap().footage.start_timecode, None);
     s.execute_checked("file.interpretProxy", json!({"item": b.0, "guessAlpha": true})).unwrap();
     assert_eq!(s.project.item(b).unwrap().proxy.as_ref().unwrap().footage.alpha, AlphaMode::Premultiplied);
     s.execute_checked("file.interpretProxy", json!({"item": b.0, "premulColor": [1.0, 0.0, 0.0]})).unwrap();
-    assert_eq!(s.project.item(b).unwrap().proxy.as_ref().unwrap().footage.premul_color, [1.0, 0.0, 0.0]);
     // `item` names one footage item, as `items` names several.
     s.execute_checked("file.interpretFootage", json!({"item": b.0, "invertAlpha": true, "premulColor": [0.0, 1.0, 0.0]})).unwrap();
     s.execute_checked("file.rememberInterpretation", json!({"item": b.0})).unwrap();

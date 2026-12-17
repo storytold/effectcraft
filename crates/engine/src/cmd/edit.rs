@@ -6,7 +6,7 @@ use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, La
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, has_comp, has_layers, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p};
+use super::{CommandSpec, always, has_comp, has_layers, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p};
 use crate::{EngineError, KeyRef, LinkClip, Result, Session, cmd};
 
 fn can_undo(s: &Session) -> std::result::Result<(), String> {
@@ -49,15 +49,53 @@ fn has_selected_footage(s: &Session) -> std::result::Result<(), String> {
     if original_path(s).is_some() { Ok(()) } else { Err("select a footage item or layer".into()) }
 }
 
-fn undo(s: &mut Session, _: &Value) -> Result<Value> {
-    let label = s.history.undo.last().map(|u| u.0.clone());
-    s.undo();
-    Ok(json!({"undone": label}))
+/// The `expect` check of `edit.undo`, `edit.redo`, `edit.history` and `edit.history.goto`: when the
+/// params name a state id (as `edit.history.list` writes it), that state must be the current one,
+/// else the command refuses before it changes anything.
+pub(crate) fn check_expect(s: &Session, p: &Value, cmd: &str) -> Result<()> {
+    let Some(expected) = p.get("expect").filter(|v| !v.is_null()) else { return Ok(()) };
+    let Some(expected) = expected.as_str() else {
+        return Err(super::bad(cmd, "`expect` is a state id as `edit.history.list` writes it, for example \"s1f\""));
+    };
+    let current = s.current_state_id();
+    if expected != current {
+        return Err(super::bad(cmd, format!("expected state `{expected}` but the current state is `{current}`; nothing was changed")));
+    }
+    Ok(())
 }
-fn redo(s: &mut Session, _: &Value) -> Result<Value> {
+
+/// The `steps` of `edit.undo` and `edit.redo`: a whole number of at least 1, default 1.
+fn steps_param(p: &Value, cmd: &str) -> Result<u64> {
+    match p.get("steps").filter(|v| !v.is_null()) {
+        None => Ok(1),
+        Some(v) => v.as_u64().filter(|n| *n >= 1).ok_or_else(|| super::bad(cmd, "`steps` is a whole number of at least 1")),
+    }
+}
+
+/// `edit.undo`: takes back `steps` edits (default 1) as one command, so no other controller's edit
+/// can come between two of them. `expect` is checked once, before the first; a wrong one refuses
+/// the whole call. The steps stop early when the history runs out: `steps` in the answer is how
+/// many were taken back, `undone` the label of the first.
+fn undo(s: &mut Session, p: &Value) -> Result<Value> {
+    check_expect(s, p, "edit.undo")?;
+    let steps = steps_param(p, "edit.undo")?;
+    let label = s.history.undo.last().map(|u| u.0.clone());
+    let mut done = 0u64;
+    while done < steps && s.undo() {
+        done += 1;
+    }
+    Ok(json!({"undone": label.filter(|_| done > 0), "steps": done}))
+}
+/// `edit.redo`: [`undo`]'s counterpart, `redone` the label of the first step put back.
+fn redo(s: &mut Session, p: &Value) -> Result<Value> {
+    check_expect(s, p, "edit.redo")?;
+    let steps = steps_param(p, "edit.redo")?;
     let label = s.history.redo.last().map(|u| u.0.clone());
-    s.redo();
-    Ok(json!({"redone": label}))
+    let mut done = 0u64;
+    while done < steps && s.redo() {
+        done += 1;
+    }
+    Ok(json!({"redone": label.filter(|_| done > 0), "steps": done}))
 }
 
 fn select_all(s: &mut Session, _: &Value) -> Result<Value> {
@@ -286,6 +324,7 @@ fn clear_clipboards(s: &mut Session) {
     s.state.clipboard.clear();
     s.state.key_clipboard.clear();
     s.state.effect_clipboard.clear();
+    s.state.effect_clipboard_cleared_layer_references = 0;
     s.state.contents_clipboard.clear();
     s.state.mask_clipboard.clear();
     s.state.link_clipboard = None;
@@ -336,7 +375,15 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     s.state.clip_is_keys = false;
     let comp = s.project.comp(cid).ok_or(crate::EngineError::NoComp)?;
-    let layers: Vec<Layer> = comp.layers.iter().filter(|l| ids.contains(&l.id)).cloned().collect();
+    // In selection order, not stack order: After Effects pastes the first layer selected on top.
+    let mut layers: Vec<Layer> = vec![];
+    for id in &ids {
+        if !layers.iter().any(|l| l.id == *id)
+            && let Some(l) = comp.layer(*id)
+        {
+            layers.push(l.clone());
+        }
+    }
     clear_clipboards(s);
     s.state.clipboard = layers;
     Ok(json!(s.state.clipboard.len()))
@@ -619,7 +666,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let new = s.edit("Paste", None, |proj, st| {
         let mut next = proj.next_id;
         let comp = proj.comp_mut(cid).ok_or(crate::EngineError::NoComp)?;
-        let at = st.selected_layers.first().and_then(|id| comp.layers.iter().position(|l| l.id == *id)).unwrap_or(0);
+        // Above the topmost selected layer (the top of the stack without one), in copy order, as
+        // After Effects pastes: with layer 2 selected, three pasted layers become 2, 3 and 4.
+        let at = comp.layers.iter().position(|l| st.selected_layers.contains(&l.id)).unwrap_or(0);
         let mut created = vec![];
         let mut map = vec![];
         for (k, mut l) in clip.into_iter().enumerate() {
@@ -731,8 +780,10 @@ fn label(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Edit ▸ Paste Reversed Keyframes: the copied keys mirrored in time over their whole span (the
-/// last key first, incoming and outgoing eases swapped), pasted like Edit ▸ Paste
-/// (`keys.paste`: at the current time, into the selected or the same properties).
+/// last key first, incoming and outgoing eases swapped), pasted like Edit ▸ Paste (`keys.paste`:
+/// at the current time, into the selected or the same properties). The ease speeds change sign in
+/// `keys.paste`, by the kind of each property the keys land in (a source that no longer exists
+/// does not matter).
 fn paste_reversed(s: &mut Session, p: &Value) -> Result<Value> {
     let original = s.state.key_clipboard.clone();
     let span = original.iter().flat_map(|c| c.keys.iter().map(|k| k.time)).max().unwrap_or(Tick::ZERO);
@@ -746,12 +797,11 @@ fn paste_reversed(s: &mut Session, p: &Value) -> Result<Value> {
                 .map(|k| {
                     let mut k = k.clone();
                     k.time = span - k.time;
-                    std::mem::swap(&mut k.in_interp, &mut k.out_interp);
-                    std::mem::swap(&mut k.in_ease, &mut k.out_ease);
-                    std::mem::swap(&mut k.spatial_in, &mut k.spatial_out);
+                    effectcraft_keyframe::swap_key_sides(&mut k);
                     k
                 })
                 .collect(),
+            mirrored: true,
             ..c.clone()
         })
         .collect();
@@ -920,10 +970,7 @@ fn original_path(s: &Session) -> Option<String> {
 /// following links) whose name, and the name it links to, have a media extension the footage
 /// importer takes. Anything else (a folder or app bundle, a script, a shortcut) is refused.
 pub(crate) fn openable_original(path: &str) -> std::result::Result<(), String> {
-    let media = |p: &std::path::Path| {
-        let ext = p.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase).unwrap_or_default();
-        crate::media_browser::kind_of(&p.to_string_lossy()).is_some_and(|k| k != "project") || matches!(ext.as_str(), "pdf" | "ai" | "eps")
-    };
+    let media = |p: &std::path::Path| crate::media_browser::kind_of(&p.to_string_lossy()).is_some_and(|k| k != "project");
     let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
     let real = std::fs::canonicalize(path).map_err(|e| format!("cannot open “{name}”: {e}"))?;
     if !real.is_file() {
@@ -953,10 +1000,42 @@ fn purge(s: &mut Session, _: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!("edit.undo", "Undo", ["Edit"], Some("Cmd+Z"), "{}", can_undo, undo),
-        cmd!("edit.redo", "Redo", ["Edit"], Some("Cmd+Shift+Z"), "{}", can_redo, redo),
-        cmd!("edit.cut", "Cut", ["Edit"], Some("Cmd+X"), "{layers?} (keyframes, effects or shape items when they are selected)", layers_or_keys, cut),
-        cmd!("edit.copy", "Copy", ["Edit"], Some("Cmd+C"), "{layers?} (keyframes, effects or shape items when they are selected)", layers_or_keys, copy),
+        cmd!(
+            "edit.undo",
+            "Undo",
+            ["Edit"],
+            Some("Cmd+Z"),
+            "{steps?: how many (default 1; stops early when the history runs out, the answer counts them), expect?: state id (from edit.history.list; refused, changing nothing, when it is not the current state)}",
+            can_undo,
+            undo
+        ),
+        cmd!(
+            "edit.redo",
+            "Redo",
+            ["Edit"],
+            Some("Cmd+Shift+Z"),
+            "{steps?: how many (default 1; stops early when nothing is left to redo, the answer counts them), expect?: state id (from edit.history.list; refused, changing nothing, when it is not the current state)}",
+            can_redo,
+            redo
+        ),
+        cmd!(
+            "edit.cut",
+            "Cut",
+            ["Edit"],
+            Some("Cmd+X"),
+            "{layers?} (layers in selection order; keyframes, effects or shape items when they are selected)",
+            layers_or_keys,
+            cut
+        ),
+        cmd!(
+            "edit.copy",
+            "Copy",
+            ["Edit"],
+            Some("Cmd+C"),
+            "{layers?} (layers in selection order; keyframes, effects or shape items when they are selected)",
+            layers_or_keys,
+            copy
+        ),
         cmd!(
             "edit.copyWithPropertyLinks",
             "Copy with Property Links",
@@ -981,7 +1060,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste",
             ["Edit"],
             Some("Cmd+V"),
-            "{} (layers, keyframes at the CTI, effects, shape items into the selected shape layers, or property links / expressions)",
+            "{} (layers above the topmost selected layer, in copy order; keyframes at the CTI, effects, shape items into the selected shape layers, or property links / expressions)",
             has_clip,
             paste
         ),
@@ -1017,11 +1096,11 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("edit.liftWorkArea", "Lift Work Area", ["Edit"], None, "{layers?}", has_comp, lift),
         cmd!("edit.extractWorkArea", "Extract Work Area", ["Edit"], None, "{layers?}", has_comp, extract),
         cmd!("edit.selectAll", "Select All", ["Edit"], Some("Cmd+A"), "{}", has_comp, select_all),
-        cmd!("edit.deselectAll", "Deselect All", ["Edit"], ["Cmd+Shift+A", "F2"], "{}", always_ok, deselect_all),
-        cmd!("edit.label", "Label", ["Edit", "Label"], None, "{label: Red|Yellow|Aqua|…, layers?, keys?, target?: layers}", always_ok, label),
+        cmd!("edit.deselectAll", "Deselect All", ["Edit"], ["Cmd+Shift+A", "F2"], "{}", always, deselect_all),
+        cmd!("edit.label", "Label", ["Edit", "Label"], None, "{label: Red|Yellow|Aqua|…, layers?, keys?, target?: layers}", always, label),
         cmd!("edit.selectLabelGroup", "Select Label Group", ["Edit", "Label"], None, "{}", has_props_or_layers_or_items, select_label_group),
-        cmd!("edit.purgeUndo", "Undo", ["Edit", "Purge"], None, "{}", always_ok, purge),
-        cmd!("edit.purge", "Purge", [], None, "{what?: all|memoryAndDisk|memory|disk|3d|image|snapshot}", always_ok, purge_caches),
+        cmd!("edit.purgeUndo", "Undo", ["Edit", "Purge"], None, "{}", always, purge),
+        cmd!("edit.purge", "Purge", [], None, "{what?: all|memoryAndDisk|memory|disk|3d|image|snapshot}", always, purge_caches),
         crate::query!("cache.diskStats", "Disk Cache Statistics", "{}", disk_stats),
         cmd!("edit.editOriginal", "Edit Original...", ["Edit"], Some("Cmd+E"), "{}", has_selected_footage, edit_original),
         crate::query!(
@@ -1035,14 +1114,14 @@ pub fn specs() -> Vec<CommandSpec> {
             "Go to History State",
             [],
             None,
-            "{index? (from edit.history.list) | id? | steps? (negative = back along the line)}",
-            always_ok,
+            "{index? (from edit.history.list) | id? | steps? (negative = back along the line), expect?: state id (refused when it is not the current state)}",
+            always,
             history_goto
         ),
     ]
 }
 
-// ---------------------------------------------------------------- History panel
+// History panel
 
 /// `edit.history.list`: every state of the (branching) undo history.
 fn history_list(s: &mut Session, _: &Value) -> Result<Value> {
@@ -1052,9 +1131,11 @@ fn history_list(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 /// `edit.history.goto`: jump to a state by `index` (from `edit.history.list`), `id`, or
-/// `steps` along the working line (negative = back, like Undo).
+/// `steps` along the working line (negative = back, like Undo). With `expect`, the jump is made
+/// only while that state is the current one.
 fn history_goto(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "edit.history.goto";
+    check_expect(s, p, c)?;
     if let Some(n) = p.get("steps").and_then(Value::as_i64) {
         for _ in 0..n.unsigned_abs() {
             let moved = if n < 0 { s.undo() } else { s.redo() };
@@ -1087,10 +1168,6 @@ fn layers_or_text_edit(s: &Session) -> std::result::Result<(), String> {
     if s.state.text_edit.is_some() { super::has_comp(s) } else { has_layers(s) }
 }
 
-fn always_ok(_: &Session) -> std::result::Result<(), String> {
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1102,26 +1179,21 @@ mod tests {
         d
     }
 
-    /// Edit Original opens the footage as a well-formed `file://` URL, whatever its name contains.
+    /// PDF, Illustrator and EPS footage opens in its own app, whatever the extension's case; a
+    /// project file or a folder with such a name does not.
     #[test]
-    fn edit_original_opens_an_encoded_file_url() {
-        let clip = tmp("edit-original-url").join("take #1.mov");
-        std::fs::write(&clip, b"").unwrap();
-        let clip = clip.to_string_lossy().into_owned();
-        let url = super::super::layer_menu::file_url(&clip);
-        assert!(url.ends_with("/take%20%231.mov"), "{url}");
-        let mut s = crate::Session::default();
-        let id = s
-            .edit("add", None, |p, _| {
-                let f = effectcraft_project::Footage { path: clip.clone(), ..Default::default() };
-                Ok(p.add_item("take", effectcraft_color::Label::Lavender, None, effectcraft_project::ItemKind::Footage(f)))
-            })
-            .unwrap();
-        s.state.project_selection = vec![id];
-        s.drain_events();
-        let r = s.execute("edit.editOriginal", json!({})).unwrap();
-        assert_eq!(r["url"], url.as_str());
-        assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::OpenUrl(u) if *u == url)));
+    fn edit_original_opens_vector_documents() {
+        let d = tmp("edit-original-vectors");
+        let files = ["page.pdf", "Logo.AI", "mark.Eps", "plate.epsf", "Preview.EPSI", "comp.ecproj"];
+        for f in files {
+            std::fs::write(d.join(f), b"").unwrap();
+        }
+        std::fs::create_dir_all(d.join("folder.epsf")).unwrap();
+        let ok = |f: &str| super::openable_original(&d.join(f).to_string_lossy()).is_ok();
+        for f in &files[..5] {
+            assert!(ok(f), "{f}");
+        }
+        assert!(!ok("comp.ecproj") && !ok("folder.epsf") && !ok("missing.epsi"));
     }
 
     /// Only regular media files reach the system opener.

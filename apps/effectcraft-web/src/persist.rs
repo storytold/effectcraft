@@ -80,7 +80,10 @@ pub async fn load(prefer: &str) -> Result<usize, String> {
             let Some(key) = get("key").as_string() else { continue };
             let data: js_sys::Uint8Array = match get("data").dyn_into() {
                 Ok(d) => d,
-                Err(_) => continue,
+                Err(e) => {
+                    log::warn!("stored entry {key}: data is not a byte array: {e:?}");
+                    continue;
+                }
             };
             m.load(&key, data.to_vec().into(), get("modified").as_f64().unwrap_or(0.0));
         }
@@ -209,7 +212,10 @@ pub fn snapshot(s: &Session, now: f64, min_secs: f64) {
 pub fn restore(s: &mut Session) -> bool {
     let c = config();
     let (Some(json), Some(meta)) = (c.read(SNAPSHOT), c.read(SNAPSHOT_META)) else { return false };
-    let meta: SnapshotMeta = serde_json::from_str(&meta).unwrap_or_default();
+    let (meta, problem) = SnapshotMeta::parse(&meta);
+    if let Some(problem) = problem {
+        log::warn!("restoring the last session: {problem}");
+    }
     let p = match Project::from_json(&json) {
         Ok(p) => p,
         Err(e) => {

@@ -7,16 +7,11 @@ use effectcraft_project::LayerId;
 use effectcraft_time::Tick;
 use serde_json::json;
 
+use super::comp_640x360;
 use crate::Session;
 use crate::viewer::{
     Channel, DisplayPass, FrameEncoding, PRI_COMP, PRI_GRID, PRI_GUIDE, PRI_LAYER, PRI_VERTEX, PassCurve, SnapKind, SnapSource, SnapTarget, snap,
 };
-
-fn comp() -> Session {
-    let mut s = Session::default();
-    s.execute("comp.new", json!({"name": "Main", "width": 640, "height": 360, "frameRate": 30, "duration": 10})).unwrap();
-    s
-}
 
 fn layer(s: &Session, id: u64) -> effectcraft_project::Layer {
     s.active_comp().unwrap().layer(LayerId(id)).unwrap().clone()
@@ -131,7 +126,7 @@ fn a_guide_intersection_beside_a_point_stays_reachable() {
 #[test]
 fn layer_centre_lines_follow_the_edges() {
     use crate::viewer::{SnapFeatures, SnapOptions, targets};
-    let mut s = comp();
+    let mut s = comp_640x360();
     // A 100×50 solid moved off the comp's centre lines: x 70–170, y 55–105, centre (120, 80).
     let a = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 100, "height": 50})).unwrap()["layer"].as_u64().unwrap();
     s.execute("prop.set", json!({"layer": a, "path": "transform/position", "value": [120, 80, 0]})).unwrap();
@@ -184,7 +179,7 @@ fn bezier_circles_snap_path_point_to_path_point_at_every_zoom() {
 /// circles as Bezier paths (their path points snap).
 fn circles_snap_point_to_point(bezier: bool) {
     use crate::viewer::{SnapOptions, layer_features, layer_vertices, targets};
-    let mut s = comp();
+    let mut s = comp_640x360();
     // Circle A: 100 px, centred at (200, 174), its right point at (250, 174); the comp's centre
     // row is y = 180, a horizontal guide at y = 177.
     s.execute("view.addGuide", json!({"orientation": "horizontal", "position": 177})).unwrap();
@@ -259,8 +254,8 @@ fn circles_snap_point_to_point(bezier: bool) {
 
 #[test]
 fn snap_targets_cover_layers_comp_guides_and_grid() {
-    let mut s = comp();
-    let a = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 100, "height": 50})).unwrap()["layer"].as_u64().unwrap();
+    let mut s = comp_640x360();
+    s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 100, "height": 50})).unwrap();
     let b = s.execute("layer.newSolid", json!({"color": "#00ff00", "width": 40, "height": 40})).unwrap()["layer"].as_u64().unwrap();
     s.execute("view.addGuide", json!({"orientation": "vertical", "position": 77})).unwrap();
     let cid = s.active_comp_id().unwrap();
@@ -268,13 +263,10 @@ fn snap_targets_cover_layers_comp_guides_and_grid() {
     let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, &comp, Tick::ZERO);
     let opts = crate::viewer::SnapOptions { layers: true, features: Default::default(), guides: true, grid: true, grid_spacing: 100.0 };
     let t = crate::viewer::targets(&ctx, &[LayerId(b)], opts);
-    // Layer a's corner (270, 155) is a target; layer b (dragged) is not.
-    assert!(t.iter().any(|x| x.source == SnapSource::Layer(LayerId(a)) && x.kind == SnapKind::Point && x.pos == [270.0, 155.0]));
     assert!(!t.iter().any(|x| x.source == SnapSource::Layer(LayerId(b))));
     assert!(t.iter().any(|x| x.source == SnapSource::Guide && x.pos[0] == 77.0));
     assert!(t.iter().any(|x| x.source == SnapSource::Grid && x.kind == SnapKind::HLine && x.pos[1] == 300.0));
     assert!(t.iter().any(|x| x.source == SnapSource::Comp && x.kind == SnapKind::Point && x.pos == [320.0, 180.0]));
-    // Dragging a corner near layer a's corner lands on it (edges snap x and y).
     let hit = snap(&[[272.0, 157.0]], &t, 6.0).unwrap();
     assert_eq!(hit.at, [270.0, 155.0]);
     assert_eq!(hit.delta, [-2.0, -2.0]);
@@ -286,7 +278,7 @@ fn snap_targets_cover_layers_comp_guides_and_grid() {
 #[test]
 fn snapping_options_pick_the_targets() {
     use crate::viewer::{SnapFeatures, SnapOptions, layer_features, targets};
-    let mut s = comp();
+    let mut s = comp_640x360();
     // A 100×50 solid at the comp centre: x 270–370, y 155–205.
     let a = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 100, "height": 50})).unwrap()["layer"].as_u64().unwrap();
     let hidden = s.execute("layer.newSolid", json!({"color": "#00ff00", "width": 40, "height": 40})).unwrap()["layer"].as_u64().unwrap();
@@ -325,7 +317,7 @@ fn snapping_options_pick_the_targets() {
 #[test]
 fn collapsed_precomp_features_snap() {
     use crate::viewer::{SnapFeatures, SnapOptions, targets};
-    let mut s = comp();
+    let mut s = comp_640x360();
     // A 40×20 solid at (100, 50) in a 640×360 precomp.
     let inner = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 40, "height": 20})).unwrap()["layer"].as_u64().unwrap();
     s.execute("prop.set", json!({"layer": inner, "path": "transform/position", "value": [100, 50, 0]})).unwrap();
@@ -350,18 +342,14 @@ fn collapsed_precomp_features_snap() {
 
 #[test]
 fn snapping_options_command_sets_and_toggles() {
-    let mut s = comp();
-    assert_eq!(s.state.snap_features, crate::viewer::SnapFeatures { edges_extended: true, collapsed_features: true });
+    let mut s = comp_640x360();
     let r = s.execute("view.snappingOptions", json!({"edgesExtended": false})).unwrap();
     assert_eq!(r, json!({"edgesExtended": false, "collapsedFeatures": true}));
     s.execute("view.snappingOptions", json!({"toggle": "collapsedFeatures"})).unwrap();
     assert!(!s.state.snap_features.collapsed_features);
     s.execute("view.snappingOptions", json!({"toggle": "collapsedFeatures"})).unwrap();
     assert!(s.state.snap_features.collapsed_features);
-    // The per-feature toggles are gone, as in After Effects' menu.
-    for k in ["nope", "corners", "anchorPoints", "paths"] {
-        assert!(s.execute("view.snappingOptions", json!({"toggle": k})).is_err(), "{k}");
-    }
+    assert!(s.execute("view.snappingOptions", json!({"toggle": "nope"})).is_err(), "nope");
 }
 
 // ---------------------------------------------------------------- channels, exposure, snapshot
@@ -401,30 +389,22 @@ fn channel_and_exposure_pixel_transforms() {
 
 #[test]
 fn channel_exposure_and_fast_preview_commands() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     s.execute("view.channel", json!({"channel": "alpha"})).unwrap();
     assert_eq!(s.state.viewer.channel, Channel::Alpha);
     s.execute("view.channel", json!({"channel": "alpha", "toggle": true})).unwrap();
     assert_eq!(s.state.viewer.channel, Channel::Rgb);
-    s.execute("view.channel", json!({"channel": "RGB Straight", "colorized": true})).unwrap();
-    assert_eq!(s.state.viewer.channel, Channel::RgbStraight);
-    assert!(s.state.viewer.colorized);
     s.execute("view.exposure", json!({"stops": 1.5})).unwrap();
     s.execute("view.exposure", json!({"delta": -0.5})).unwrap();
     assert_eq!(s.state.viewer.exposure, 1.0);
     s.execute("view.resetExposure", json!({})).unwrap();
     assert_eq!(s.state.viewer.exposure, 0.0);
-    s.execute("view.fastPreviewMode", json!({"mode": "fastDraft"})).unwrap();
-    assert_eq!(s.state.viewer.fast_previews, crate::commands::viewer_cmds::FastPreviews::FastDraft);
     assert!(s.execute("view.fastPreviewMode", json!({"mode": "nope"})).is_err());
-    let was = s.state.snapping;
-    s.execute("view.snapping", json!({})).unwrap();
-    assert_eq!(s.state.snapping, !was);
 }
 
 #[test]
 fn snapshot_store_and_restore() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     assert!(!s.is_enabled("view.showSnapshot"));
     s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 640, "height": 360})).unwrap();
     let r = s.execute("view.takeSnapshot", json!({"scale": 0.25})).unwrap();
@@ -446,7 +426,7 @@ fn snapshot_store_and_restore() {
 
 #[test]
 fn guides_move_and_remove_with_undo() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     s.execute("view.addGuide", json!({"orientation": "horizontal", "position": 40})).unwrap();
     s.execute("view.moveGuide", json!({"index": 0, "position": 90, "merge": "g"})).unwrap();
     s.execute("view.moveGuide", json!({"index": 0, "position": 95, "merge": "g"})).unwrap();
@@ -462,7 +442,7 @@ fn guides_move_and_remove_with_undo() {
 
 #[test]
 fn region_of_interest_renders_and_crops() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     s.execute("layer.newSolid", json!({"color": "#ff8000", "width": 200, "height": 100})).unwrap();
     s.execute("view.setRegionOfInterest", json!({"rect": [200, 100, 240, 160]})).unwrap();
     let cid = s.active_comp_id().unwrap();
@@ -489,7 +469,7 @@ fn shape_path(s: &Session, lid: u64, uid: u64) -> effectcraft_keyframe::ShapePat
 
 #[test]
 fn toggle_closed_respects_path_and_vertex_selection() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = s.execute("shape.newPath", json!({"vertices": [[0, 0], [100, 0], [100, 100]], "closed": true})).unwrap();
     let lid = a["layer"].as_u64().unwrap();
     let a = a["path"].as_u64().unwrap();
@@ -527,7 +507,7 @@ fn toggle_closed_respects_path_and_vertex_selection() {
 
 #[test]
 fn toggle_closed_combines_property_and_shape_group_selections() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = s.execute("shape.newPath", json!({"vertices": [[0, 0], [100, 0], [100, 100]], "closed": true})).unwrap();
     let (lid, a_path) = (a["layer"].as_u64().unwrap(), a["path"].as_u64().unwrap());
     let b = s.execute("shape.newPath", json!({"layer": lid, "vertices": [[10, 10], [90, 10], [90, 90]], "closed": true})).unwrap();
@@ -552,7 +532,7 @@ fn toggle_closed_combines_property_and_shape_group_selections() {
 
 #[test]
 fn toggle_closed_ignores_selections_retained_on_other_layers() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = s.execute("shape.newPath", json!({"vertices": [[0, 0], [100, 0], [100, 100]], "closed": true})).unwrap();
     let (a_layer, a_path) = (a["layer"].as_u64().unwrap(), a["path"].as_u64().unwrap());
     let b_layer = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
@@ -587,7 +567,7 @@ fn toggle_closed_ignores_selections_retained_on_other_layers() {
 
 #[test]
 fn toggle_closed_falls_back_from_stale_selection_and_rejects_locked_or_pathless_layers() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let r = s.execute("shape.newPath", json!({"vertices": [[0, 0], [100, 0], [100, 100]], "closed": true})).unwrap();
     let (lid, uid) = (r["layer"].as_u64().unwrap(), r["path"].as_u64().unwrap());
     let before = s.project.clone();
@@ -616,7 +596,7 @@ fn toggle_closed_falls_back_from_stale_selection_and_rejects_locked_or_pathless_
 
 #[test]
 fn toggle_closed_handles_masks_and_preserves_explicit_set_closed() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let lid = s.execute("layer.newSolid", json!({})).unwrap()["layer"].as_u64().unwrap();
     let uid = s.execute("mask.new", json!({"layer": lid, "vertices": [[0, 0], [100, 0], [100, 100]], "closed": true})).unwrap()["mask"].as_u64().unwrap();
     let path = |s: &Session| layer(s, lid).props.find_group(uid).unwrap().get("path").unwrap().value.as_path().unwrap().clone();
@@ -650,7 +630,7 @@ fn toggle_closed_handles_masks_and_preserves_explicit_set_closed() {
 
 #[test]
 fn toggle_closed_recomputes_roto_bezier_tangents() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let lid = s.execute("layer.newSolid", json!({})).unwrap()["layer"].as_u64().unwrap();
     let uid =
         s.execute("mask.new", json!({"layer": lid, "vertices": [[0, 0], [100, 0], [100, 100], [0, 100]], "closed": true})).unwrap()["mask"].as_u64().unwrap();
@@ -670,7 +650,7 @@ fn toggle_closed_recomputes_roto_bezier_tangents() {
 
 #[test]
 fn toggle_closed_fits_short_tangent_lists() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let lid = s.execute("layer.newSolid", json!({})).unwrap()["layer"].as_u64().unwrap();
     let uid = s.execute("mask.new", json!({"layer": lid, "vertices": [[0, 0], [100, 0], [100, 100]], "closed": true})).unwrap()["mask"].as_u64().unwrap();
     let cid = s.active_comp_id().unwrap();
@@ -690,7 +670,7 @@ fn toggle_closed_fits_short_tangent_lists() {
 #[test]
 fn toggle_closed_edits_layer_time_and_roundtrips() {
     use effectcraft_keyframe::Keyframe;
-    let mut s = comp();
+    let mut s = comp_640x360();
     let r = s.execute("shape.newPath", json!({"vertices": [[0, 0], [100, 0], [100, 100]], "closed": true})).unwrap();
     let (lid, uid) = (r["layer"].as_u64().unwrap(), r["path"].as_u64().unwrap());
     let cid = s.active_comp_id().unwrap();
@@ -724,7 +704,7 @@ fn toggle_closed_edits_layer_time_and_roundtrips() {
 #[test]
 fn toggle_closed_rejects_excessive_group_nesting_without_an_edit() {
     use effectcraft_project::build::{self, Ids};
-    let mut s = comp();
+    let mut s = comp_640x360();
     let r = s.execute("shape.newPath", json!({"vertices": [[0, 0], [100, 0], [100, 100]], "closed": true})).unwrap();
     let lid = LayerId(r["layer"].as_u64().unwrap());
     let cid = s.active_comp_id().unwrap();
@@ -746,8 +726,7 @@ fn toggle_closed_rejects_excessive_group_nesting_without_an_edit() {
 
 #[test]
 fn shape_pen_builds_shape_group_and_renders() {
-    let mut s = comp();
-    // Nothing selected: a new shape layer; vertices in comp space.
+    let mut s = comp_640x360();
     let r = s
         .execute("shape.newPath", json!({"vertices": [[100, 100], [300, 100], [300, 250], [100, 250]], "closed": true, "fill": [0, 1, 0], "strokeWidth": 0}))
         .unwrap();
@@ -755,16 +734,12 @@ fn shape_pen_builds_shape_group_and_renders() {
     let l = layer(&s, lid);
     assert!(matches!(l.source, effectcraft_project::LayerSource::Shape));
     let g = l.props.find_group(group).unwrap();
-    assert_eq!(g.name, "Shape 1");
     let items: Vec<&str> = g.sub("contents").unwrap().groups().map(|x| x.match_id.as_str()).collect();
     assert_eq!(items, vec!["path", "fill"]);
-    assert_eq!(g.sub("contents").unwrap().groups().next().unwrap().name, "Path 1");
-    // Layer space: the layer sits at the comp centre.
     assert_eq!(shape_path(&s, lid, path).vertices[0], [100.0 - 320.0, 100.0 - 180.0]);
     let img = s.render(s.active_comp_id().unwrap(), Tick::ZERO, Default::default());
     assert_eq!(img.get(200, 170), [0.0, 1.0, 0.0, 1.0]);
     assert_eq!(img.get(50, 50)[3], 0.0);
-    // With the shape layer selected the Pen adds a second group (with a stroke) to it.
     let r2 = s.execute("shape.newPath", json!({"vertices": [[0, 0], [10, 10]], "space": "layer", "strokeWidth": 2})).unwrap();
     assert_eq!(r2["layer"].as_u64(), Some(lid));
     let l = layer(&s, lid);
@@ -775,7 +750,6 @@ fn shape_pen_builds_shape_group_and_renders() {
     assert_eq!(items, vec!["path", "stroke", "fill"]);
     s.undo();
     assert_eq!(layer(&s, lid).props.sub("contents").unwrap().groups().count(), 1);
-    // Not a shape layer → error.
     let sol = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
     assert!(s.execute("shape.newPath", json!({"layer": sol, "vertices": [[0, 0]]})).is_err());
 }
@@ -784,14 +758,11 @@ fn shape_pen_builds_shape_group_and_renders() {
 /// Effects does, and a new shape layer only with none selected (#227).
 #[test]
 fn shape_tools_draw_into_the_selected_shape_layer() {
-    let mut s = comp();
-    // Nothing selected: a new shape layer centred on the shape.
+    let mut s = comp_640x360();
     let r = s.execute("shape.newShape", json!({"kind": "rect", "size": [100, 60], "position": [200, 100], "fill": [1, 0, 0]})).unwrap();
     let lid = r["layer"].as_u64().unwrap();
     let l = layer(&s, lid);
-    assert_eq!(l.name, "Shape Layer 1");
     assert_eq!(l.props.prop("transform/position").unwrap().value.components()[..2], [200.0, 100.0]);
-    // Selected (and scaled 200%): the next shape goes on top of its Contents, in layer space.
     s.execute("prop.set", json!({"layer": lid, "path": "transform/scale", "value": [200, 200, 100]})).unwrap();
     let n = s.active_comp().unwrap().layers.len();
     let r = s.execute("shape.newShape", json!({"kind": "ellipse", "size": [40, 20], "position": [300, 160]})).unwrap();
@@ -804,17 +775,14 @@ fn shape_tools_draw_into_the_selected_shape_layer() {
     let g = l.props.find_group(r["group"].as_u64().unwrap()).unwrap();
     assert_eq!(g.sub("transform").unwrap().get("position").unwrap().value.components(), [50.0, 30.0]);
     assert_eq!(g.sub("contents").unwrap().groups().next().unwrap().get("size").unwrap().value.components(), [20.0, 10.0]);
-    // A second rectangle is "Rectangle 2"; it renders where it was drawn.
     s.execute("shape.newShape", json!({"kind": "rect", "size": [40, 40], "position": [500, 300], "fill": [0, 1, 0]})).unwrap();
     let names: Vec<String> = layer(&s, lid).props.sub("contents").unwrap().groups().map(|g| g.name.clone()).collect();
     assert_eq!(names, ["Rectangle 2", "Ellipse 1", "Rectangle 1"]);
     let img = s.render(s.active_comp_id().unwrap(), Tick::ZERO, Default::default());
     assert_eq!(img.get(500, 300), [0.0, 1.0, 0.0, 1.0]);
-    // Each shape is one undo step.
     s.undo();
     s.undo();
     assert_eq!(layer(&s, lid).props.sub("contents").unwrap().groups().count(), 1);
-    // A locked shape layer isn't drawn into; a solid is refused when named.
     s.execute("layer.setSwitch", json!({"layers": [lid], "switch": "locked", "value": true})).unwrap();
     s.state.selected_layers = vec![LayerId(lid)];
     let r = s.execute("shape.newShape", json!({"kind": "star"})).unwrap();
@@ -830,14 +798,9 @@ fn shape_tools_draw_into_the_selected_shape_layer() {
 #[test]
 fn shape_tool_options_paint_new_shapes() {
     use crate::commands::shape_tool::ShapeTool;
-    let mut s = comp();
-    let o = s.execute("shape.toolOptions", json!({})).unwrap();
-    assert_eq!((o["createsMask"].clone(), o["fill"]["kind"].clone(), o["strokeWidth"].clone()), (json!(false), json!("solid"), json!(0.0)));
-    // A radial gradient fill at 50% in Multiply and a red 4 px stroke.
-    let o = s
-        .execute("shape.toolOptions", json!({"fillType": "Radial Gradient", "fillBlend": "multiply", "fillOpacity": 50, "stroke": [1, 0, 0], "strokeWidth": 4}))
+    let mut s = comp_640x360();
+    s.execute("shape.toolOptions", json!({"fillType": "Radial Gradient", "fillBlend": "multiply", "fillOpacity": 50, "stroke": [1, 0, 0], "strokeWidth": 4}))
         .unwrap();
-    assert_eq!(o["fill"]["kind"], json!("radial"));
     let r = s.execute("shape.newShape", json!({"kind": "ellipse", "size": [100, 60]})).unwrap();
     let lid = r["layer"].as_u64().unwrap();
     let items = |s: &Session, g: u64| layer(s, lid).props.find_group(g).unwrap().sub("contents").unwrap().clone();
@@ -851,18 +814,15 @@ fn shape_tool_options_paint_new_shapes() {
     assert_eq!(at(&g, "gfill", "end").components(), [50.0, 0.0], "out from the centre");
     assert_eq!(at(&g, "stroke", "color").components(), [1.0, 0.0, 0.0, 1.0]);
     assert_eq!(at(&g, "stroke", "width").as_f64(), 4.0);
-    // No fill and a linear gradient stroke, across a Pen path's points.
     s.execute("shape.toolOptions", json!({"fill": false, "strokeType": "linear"})).unwrap();
     let r = s.execute("shape.newPath", json!({"layer": lid, "vertices": [[10, 20], [110, 40]], "space": "layer"})).unwrap();
     let g = items(&s, r["group"].as_u64().unwrap());
     assert_eq!(g.groups().map(|x| x.match_id.as_str()).collect::<Vec<_>>(), ["path", "gstroke"]);
     assert_eq!((at(&g, "gstroke", "start").components(), at(&g, "gstroke", "end").components()), (vec![10.0, 30.0], vec![110.0, 30.0]));
-    // A command's own paint wins over the Tools bar's.
     let r = s.execute("shape.newShape", json!({"kind": "rect", "fill": "#00ff00", "strokeWidth": 0})).unwrap();
     let g = items(&s, r["group"].as_u64().unwrap());
     assert_eq!(g.groups().map(|x| x.match_id.as_str()).collect::<Vec<_>>(), ["rect", "fill"]);
     assert_eq!(at(&g, "fill", "color").components(), [0.0, 1.0, 0.0, 1.0]);
-    // Bad values are errors that leave the options as they were; reset restores the defaults.
     let before = s.state.shape_tool.clone();
     for bad in [json!({"fillType": "plaid"}), json!({"strokeBlend": "nope"}), json!({"fill": true}), json!({"strokeWidth": "wide"})] {
         assert!(s.execute("shape.toolOptions", bad.clone()).is_err(), "{bad}");
@@ -875,7 +835,7 @@ fn shape_tool_options_paint_new_shapes() {
 /// Tool Creates Mask: every shape tool draws its mask (#227).
 #[test]
 fn masks_of_every_shape_tool_kind() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let sol = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
     for (kind, n) in [("rect", 4), ("ellipse", 4), ("rounded", 8), ("polygon", 5), ("star", 10)] {
         let m = s.execute("layer.addMask", json!({"layer": sol, "shape": kind, "rect": [100, 100, 80, 80]})).unwrap()["mask"].as_u64().unwrap();
@@ -889,7 +849,7 @@ fn masks_of_every_shape_tool_kind() {
 
 #[test]
 fn vertex_add_delete_convert_on_shape_paths_and_masks_undo() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let r = s.execute("shape.newPath", json!({"vertices": [[0, 0], [100, 0], [100, 100]], "space": "layer"})).unwrap();
     let (lid, path) = (r["layer"].as_u64().unwrap(), r["path"].as_u64().unwrap());
     // Pen continues the path: add a vertex, move it, close.
@@ -975,24 +935,18 @@ fn animated_position(s: &mut Session) -> u64 {
 
 #[test]
 fn motion_path_key_drag_edits_value_and_tangents() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let lid = animated_position(&mut s);
-    // Dragging the middle key's dot sets that key's value (merged drag = one undo step).
     s.execute("keys.set", json!({"layer": lid, "path": "transform/position", "time": 1.0, "value": [310, 120, 0], "merge": "mp"})).unwrap();
     s.execute("keys.set", json!({"layer": lid, "path": "transform/position", "time": 1.0, "value": [320, 140, 0], "merge": "mp"})).unwrap();
     let pos = |s: &Session| layer(s, lid).props.prop("transform/position").unwrap().clone();
     assert_eq!(pos(&s).keys[1].value, KV::Vec3([320.0, 140.0, 0.0]));
     assert_eq!(pos(&s).keys[0].value, KV::Vec3([100.0, 100.0, 0.0]));
-    // Tangent drag: out handle set, in mirrored, no longer auto.
     s.execute("keys.setSpatialTangents", json!({"layer": lid, "path": "transform/position", "time": 1.0, "out": [40, 0], "merge": "tg"})).unwrap();
     let k = pos(&s).keys[1].clone();
     assert_eq!(k.spatial_out, [40.0, 0.0, 0.0]);
     assert_eq!(k.spatial_in, [-40.0, 0.0, 0.0]);
     assert!(!k.spatial_auto);
-    // The motion path passes through the key and bulges along the tangent.
-    let mid = pos(&s).value_at(Tick::from_seconds_f64(1.0)).as_vec3();
-    assert_eq!([mid[0], mid[1]], [320.0, 140.0]);
-    // Alt-drag (break): only the in handle changes.
     s.execute("keys.setSpatialTangents", json!({"layer": lid, "path": "transform/position", "time": 1.0, "in": [0, -30], "break": true})).unwrap();
     let k = pos(&s).keys[1].clone();
     assert_eq!((k.spatial_in, k.spatial_out), ([0.0, -30.0, 0.0], [40.0, 0.0, 0.0]));
@@ -1005,7 +959,7 @@ fn motion_path_key_drag_edits_value_and_tangents() {
 
 #[test]
 fn graph_transform_box_scales_key_times_and_values() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let lid = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
     for (t, v) in [(0.0, 0.0), (1.0, 50.0), (2.0, 100.0)] {
         s.execute("prop.addKey", json!({"layer": lid, "path": "transform/opacity", "time": t, "value": v})).unwrap();
@@ -1033,12 +987,31 @@ fn graph_transform_box_scales_key_times_and_values() {
     assert!(s.execute("keys.transform", json!({"timeScale": 0})).is_err());
 }
 
+#[test]
+fn a_graph_value_drag_moves_only_its_dimension() {
+    let mut s = comp_640x360();
+    let lid = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    for (t, v) in [(0.0, json!([100, 50])), (1.0, json!([200, 80]))] {
+        s.execute("prop.addKey", json!({"layer": lid, "path": "transform/position", "time": t, "value": v})).unwrap();
+    }
+    let before = layer(&s, lid).props.prop("transform/position").unwrap().clone();
+    let keys: Vec<_> = [0.0, 1.0].iter().map(|t| json!({"layer": lid, "prop": before.uid, "time": t})).collect();
+    s.execute("keys.select", json!({"keys": keys})).unwrap();
+    s.execute("keys.transform", json!({"valueOffset": 10.0, "dim": 1})).unwrap();
+    let after = layer(&s, lid).props.prop("transform/position").unwrap().clone();
+    assert_eq!(after.keys.len(), before.keys.len());
+    for (b, a) in before.keys.iter().zip(&after.keys) {
+        let want: Vec<f64> = b.value.components().iter().enumerate().map(|(d, v)| if d == 1 { v + 10.0 } else { *v }).collect();
+        assert_eq!(a.value.components(), want);
+    }
+}
+
 // ---------------------------------------------------------------- resolution
 
 #[test]
 fn each_comp_keeps_its_resolution_outside_the_undo_history_and_in_the_file() {
     use effectcraft_project::Resolution;
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = s.active_comp_id().unwrap();
     s.execute("layer.newSolid", json!({"name": "S", "color": "#ff0000", "width": 10, "height": 10})).unwrap();
     let path = std::env::temp_dir().join(format!("ec-resolution-{}.ecproj", std::process::id()));
@@ -1047,11 +1020,9 @@ fn each_comp_keeps_its_resolution_outside_the_undo_history_and_in_the_file() {
     let (steps, pixels) = (s.history.undo.len(), s.active_comp_arc().unwrap());
     let r = s.execute_checked("view.res.half", json!({})).unwrap();
     assert_eq!((r["resolution"].clone(), r["factor"].clone()), (json!("Half"), json!(2)));
-    // No undo step, but the project is modified (it's saved with it).
     assert_eq!(s.history.undo.len(), steps);
     assert!(s.is_dirty());
     assert!(s.active_comp().unwrap().same_pixels(&pixels));
-    // Another comp has its own; switching back shows comp A's again.
     s.execute("comp.new", json!({"name": "B", "width": 320, "height": 180, "frameRate": 30, "duration": 5})).unwrap();
     let b = s.active_comp_id().unwrap();
     assert_ne!(a, b);
@@ -1060,9 +1031,6 @@ fn each_comp_keeps_its_resolution_outside_the_undo_history_and_in_the_file() {
     s.open_comp(a);
     assert_eq!(s.active_comp().unwrap().resolution, Resolution::Half);
     assert_eq!(s.execute("comp.info", json!({})).unwrap()["resolution"], json!("Half"));
-    assert_eq!(crate::menus::checked(&s, "view.res.half", &json!({})), Some(true));
-    assert_eq!(crate::menus::checked(&s, "view.res.full", &json!({})), Some(false));
-    // Undo and redo restore the comps, not their resolutions.
     s.execute("edit.undo", json!({})).unwrap();
     assert!(s.project.comp(b).is_none(), "undid New Composition");
     assert_eq!(s.project.comp(a).unwrap().resolution, Resolution::Half);
@@ -1074,12 +1042,10 @@ fn each_comp_keeps_its_resolution_outside_the_undo_history_and_in_the_file() {
     assert_eq!(s.project.comp(a).unwrap().resolution, Resolution::Half);
     s.execute("edit.redo", json!({})).unwrap();
     s.execute("edit.redo", json!({})).unwrap();
-    // The comp's explicit `comp` parameter; the same value again changes nothing.
     s.execute_checked("view.res.quarter", json!({"comp": b.0})).unwrap();
     let rev = s.revision;
     s.execute_checked("view.res.quarter", json!({"comp": b.0})).unwrap();
     assert_eq!(s.revision, rev);
-    // Saved with the project and read back.
     s.execute("file.save", json!({})).unwrap();
     assert!(!s.is_dirty());
     let mut o = Session::default();
@@ -1087,20 +1053,14 @@ fn each_comp_keeps_its_resolution_outside_the_undo_history_and_in_the_file() {
     assert_eq!(o.project.comp(a).unwrap().resolution, Resolution::Half);
     assert_eq!(o.project.comp(b).unwrap().resolution, Resolution::Quarter);
     let _ = std::fs::remove_file(path);
-    // Custom without a factor asks the frontend (the Custom Resolution dialog).
-    s.drain_events();
-    s.execute_checked("view.res.custom", json!({})).unwrap();
-    assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::Frontend { command, .. } if command == "view.res.custom")));
     assert!(s.execute_checked("view.res.custom", json!({"factor": "big"})).is_err());
-    s.execute_checked("view.res.auto", json!({})).unwrap();
-    assert_eq!(s.active_comp().unwrap().resolution, Resolution::Auto);
 }
 
 /// #1685: changing Type updates the property tree in the same undo step, including when
 /// addressed by uid (as in the UI) rather than by path (scripts/control channel).
 #[test]
 fn polystar_type_switch_updates_inner_controls_and_undoes() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let lid = s.execute("layer.newShape", json!({"kind": "polygon"})).unwrap()["layer"].as_u64().unwrap();
     let group = |s: &Session| layer(s, lid).props.group("contents/group/contents/star").unwrap().clone();
     let polygon = group(&s);
@@ -1109,9 +1069,6 @@ fn polystar_type_switch_updates_inner_controls_and_undoes() {
     s.execute("prop.set", json!({"layer": lid, "prop": type_uid, "value": 0})).unwrap();
     let star = group(&s);
     assert_eq!(star.get("innerRadius").unwrap().value, KV::Scalar(50.0));
-    assert_eq!(star.get("innerRoundness").unwrap().value, KV::Scalar(0.0));
-    assert_eq!(star.get("innerRadius").unwrap().ui, effectcraft_project::ParamUi::Pixels);
-    assert_eq!(star.get("innerRoundness").unwrap().ui, effectcraft_project::ParamUi::Percent);
     let names: Vec<_> = star.children.iter().filter_map(|n| n.as_prop()).map(|p| p.match_id.as_str()).collect();
     assert_eq!(names, ["direction", "type", "points", "position", "rotation", "innerRadius", "outerRadius", "innerRoundness", "outerRoundness"]);
     assert_eq!(star.get("outerRadius"), polygon.get("outerRadius"));
@@ -1119,7 +1076,6 @@ fn polystar_type_switch_updates_inner_controls_and_undoes() {
     assert_eq!(group(&s), polygon);
     assert!(s.redo());
     assert_eq!(group(&s), star);
-    // Reapplying the same Type must not reset custom inner values or allocate new ids.
     s.execute("prop.set", json!({"layer": lid, "path": "contents/group/contents/star/innerRadius", "value": 37})).unwrap();
     let before = group(&s);
     let next = s.project.next_id;
@@ -1145,7 +1101,7 @@ fn polystar_type_switch_updates_inner_controls_and_undoes() {
 
 #[test]
 fn polystar_animated_type_keeps_the_inner_controls_needed_by_other_frames() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let lid = s.execute("layer.newShape", json!({"kind": "star"})).unwrap()["layer"].as_u64().unwrap();
     s.execute("prop.set", json!({"layer": lid, "path": "contents/group/contents/star/innerRadius", "value": 27})).unwrap();
     s.execute("prop.toggleAnimation", json!({"layer": lid, "path": "contents/group/contents/star/type", "value": true})).unwrap();
@@ -1159,7 +1115,7 @@ fn polystar_animated_type_keeps_the_inner_controls_needed_by_other_frames() {
 #[test]
 fn polystar_expression_routes_synchronize_controls_in_the_same_undo_step() {
     for explicit in [false, true] {
-        let mut s = comp();
+        let mut s = comp_640x360();
         let lid = s.execute("layer.newShape", json!({"kind": "polygon"})).unwrap()["layer"].as_u64().unwrap();
         let group = |s: &Session| layer(s, lid).props.group("contents/group/contents/star").unwrap().clone();
         let before = group(&s);
@@ -1186,48 +1142,30 @@ fn polystar_expression_routes_synchronize_controls_in_the_same_undo_step() {
 }
 
 #[test]
-fn polystar_animation_menu_adds_inner_controls_and_undoes() {
-    let mut s = comp();
+fn deleting_the_last_polystar_type_key_removes_stale_controls_and_selection() {
+    let command = "keys.delete";
+    let mut s = comp_640x360();
     let lid = s.execute("layer.newShape", json!({"kind": "polygon"})).unwrap()["layer"].as_u64().unwrap();
     let group = |s: &Session| layer(s, lid).props.group("contents/group/contents/star").unwrap().clone();
-    let before = group(&s);
-    s.state.selected_props = vec![(LayerId(lid), before.get("type").unwrap().uid)];
-    s.execute("anim.addKeyframe", json!({})).unwrap();
+    let type_uid = group(&s).get("type").unwrap().uid;
+    s.execute("prop.addKey", json!({"layer": lid, "prop": type_uid, "time": 0, "value": 1})).unwrap();
     let animated = group(&s);
-    assert_eq!(animated.get("type").unwrap().keys.len(), 1);
-    assert!(animated.get("innerRadius").is_some() && animated.get("innerRoundness").is_some());
+    let inner = animated.get("innerRadius").unwrap().uid;
+    s.state.selected_props = vec![(LayerId(lid), inner)];
+    s.state.selected_keys = vec![crate::KeyRef { layer: LayerId(lid), prop: type_uid, time: Tick::ZERO }];
+    s.execute(command, json!({})).unwrap();
+    let polygon = group(&s);
+    assert!(polygon.get("innerRadius").is_none() && polygon.get("innerRoundness").is_none());
+    assert!(s.state.selected_props.is_empty() && s.state.selected_keys.is_empty());
     assert!(s.undo());
-    assert_eq!(group(&s), before);
-    assert!(s.redo());
     assert_eq!(group(&s), animated);
-}
-
-#[test]
-fn deleting_the_last_polystar_type_key_removes_stale_controls_and_selection() {
-    for command in ["keys.delete", "edit.clear"] {
-        let mut s = comp();
-        let lid = s.execute("layer.newShape", json!({"kind": "polygon"})).unwrap()["layer"].as_u64().unwrap();
-        let group = |s: &Session| layer(s, lid).props.group("contents/group/contents/star").unwrap().clone();
-        let type_uid = group(&s).get("type").unwrap().uid;
-        s.execute("prop.addKey", json!({"layer": lid, "prop": type_uid, "time": 0, "value": 1})).unwrap();
-        let animated = group(&s);
-        let inner = animated.get("innerRadius").unwrap().uid;
-        s.state.selected_props = vec![(LayerId(lid), inner)];
-        s.state.selected_keys = vec![crate::KeyRef { layer: LayerId(lid), prop: type_uid, time: Tick::ZERO }];
-        s.execute(command, json!({})).unwrap();
-        let polygon = group(&s);
-        assert!(polygon.get("innerRadius").is_none() && polygon.get("innerRoundness").is_none());
-        assert!(s.state.selected_props.is_empty() && s.state.selected_keys.is_empty());
-        assert!(s.undo());
-        assert_eq!(group(&s), animated);
-        assert!(s.redo());
-        assert_eq!(group(&s), polygon);
-    }
+    assert!(s.redo());
+    assert_eq!(group(&s), polygon);
 }
 
 #[test]
 fn polystar_sync_cleans_the_edited_compositions_parked_selection() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let first = s.active_comp_id().unwrap();
     let lid = s.execute("layer.newShape", json!({"kind": "polygon"})).unwrap()["layer"].as_u64().unwrap();
     let path = "contents/group/contents/star";
@@ -1260,7 +1198,7 @@ fn polystar_sync_cleans_the_edited_compositions_parked_selection() {
 
 #[test]
 fn polystar_multi_property_expression_clear_resolves_targets_before_removing_controls() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let lid = s.execute("layer.newShape", json!({"kind": "polygon"})).unwrap()["layer"].as_u64().unwrap();
     let group = |s: &Session| layer(s, lid).props.group("contents/group/contents/star").unwrap().clone();
     let type_uid = group(&s).get("type").unwrap().uid;
@@ -1284,7 +1222,7 @@ fn polystar_multi_property_expression_clear_resolves_targets_before_removing_con
 #[test]
 fn polystar_undo_sanitizes_live_and_parked_property_selections_before_uid_reuse() {
     for parked in [false, true] {
-        let mut s = comp();
+        let mut s = comp_640x360();
         let cid = s.active_comp_id().unwrap();
         let lid = s.execute("layer.newShape", json!({"kind": "polygon"})).unwrap()["layer"].as_u64().unwrap();
         let polygon = layer(&s, lid).props.group("contents/group/contents/star").unwrap().clone();

@@ -1,5 +1,6 @@
 #[cfg(test)]
 use super::counters;
+use super::descriptor::desc_err;
 use super::limits::{Budget, DECODE_BUDGET, Error, Result, decode_pixels, finite_sample, release_bytes, too_large};
 use super::model::{ColorMode, Layer, Pixels, Rect};
 use super::{Psd, Reader};
@@ -35,7 +36,7 @@ impl Psd {
         let size = rowb.checked_mul(h).ok_or_else(|| too_large(w, h))?;
         let mut stream = self.open_planes(comp, r, 1, 1, (w, h), budget)?;
         Ok(match &mut stream {
-            PlaneStream::Raw { .. } => Cow::Borrowed(stream.next_raw_plane(size).map_err(compression_err)?),
+            PlaneStream::Raw { .. } => Cow::Borrowed(stream.next_raw_plane(size).map_err(desc_err)?),
             PlaneStream::Rle { .. } => Cow::Owned(Self::unpack_plane(&mut stream, 0, rowb, h, budget)?),
             PlaneStream::Zip { data } => {
                 // Single-channel recovery: zero-pad short ZIP streams before un-predicting.
@@ -64,7 +65,7 @@ impl Psd {
             zip_limit,
             |bytes| budget.charge(bytes as u64).map_err(|e| craft_psd::PsdError::Unsupported(e.to_string())),
         )
-        .map_err(compression_err)
+        .map_err(desc_err)
     }
 
     /// The raw bytes (`row_bytes(w)` × `h`, ZIP prediction undone) of plane `c`: raw and RLE
@@ -83,7 +84,7 @@ impl Psd {
         let rowb = self.row_bytes(w);
         let size = rowb.checked_mul(h).ok_or_else(|| too_large(w, h))?;
         Ok(match planes {
-            PlaneStream::Raw { .. } => Cow::Borrowed(planes.next_raw_plane(size).map_err(compression_err)?),
+            PlaneStream::Raw { .. } => Cow::Borrowed(planes.next_raw_plane(size).map_err(desc_err)?),
             PlaneStream::Rle { .. } => Cow::Owned(Self::unpack_plane(planes, c, rowb, h, budget)?),
             PlaneStream::Zip { data } => Cow::Borrowed(self.zip_plane(comp, data, c, w, h, budget)?),
         })
@@ -453,14 +454,6 @@ impl Psd {
             }
         }
         Ok(())
-    }
-}
-
-fn compression_err(e: craft_psd::PsdError) -> Error {
-    match e {
-        craft_psd::PsdError::UnexpectedEof { .. } => Error::Truncated,
-        craft_psd::PsdError::Unsupported(s) => Error::Unsupported(s),
-        other => Error::Invalid(other.to_string()),
     }
 }
 
