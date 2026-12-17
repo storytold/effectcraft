@@ -85,6 +85,43 @@ pub fn accumulate_warp(dst: &mut Image, src: &Image, m: &Mat3, sampling: Samplin
     });
 }
 
+/// `dst += src` spread along the move `step` (output pixel → output pixel: where a point goes
+/// from one motion-blur sample to the next), for samples that land over a pixel apart. Each
+/// pixel takes the mean of `src` over the way it moves between two samples, a box of that length
+/// centred on it (the trapezoid rule over taps at most a pixel apart, at most `max_taps` + 1 of
+/// them), so the samples leave no gaps between them. Where a pixel moves a pixel or less, `src`
+/// is added as it is.
+pub fn accumulate_smear(dst: &mut Image, src: &Image, step: &Mat3, max_taps: usize) {
+    let w = src.width.max(1) as usize;
+    dst.data.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, d) in row.iter_mut().enumerate() {
+            let (cx, cy) = (x as f64 + 0.5, y as f64 + 0.5);
+            let to = step.apply(vec2(cx, cy));
+            let (gx, gy) = (to.x - cx, to.y - cy);
+            let length = gx.hypot(gy);
+            let v = if length > 1.0 && length.is_finite() {
+                // a move of a whole number of pixels takes that many pieces, whatever the rounding
+                let pieces = ((length - 1e-3).ceil() as usize).clamp(1, max_taps.max(1));
+                let mut sum = [0.0f32; 4];
+                for j in 0..=pieces {
+                    let k = j as f64 / pieces as f64 - 0.5;
+                    let weight = if j == 0 || j == pieces { 0.5 } else { 1.0 };
+                    let s = src.sample_bilinear_clamped(cx + gx * k, cy + gy * k);
+                    for c in 0..4 {
+                        sum[c] += s[c] * weight;
+                    }
+                }
+                sum.map(|v| v / pieces as f32)
+            } else {
+                src.data[y * w + x]
+            };
+            for c in 0..4 {
+                d[c] += v[c];
+            }
+        }
+    });
+}
+
 /// The straightforward per-pixel implementation (reference for the fast path's tests).
 pub fn composite_warp_reference(dst: &mut Image, src: &Image, m: &Mat3, opts: &WarpOpts) {
     composite_warp_impl(dst, src, m, opts, false, None, None);

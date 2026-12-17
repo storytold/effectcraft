@@ -633,6 +633,38 @@ fn motion_blur_accumulates_like_the_cpu() {
 }
 
 #[test]
+fn a_move_past_the_sample_limit_is_one_smear_like_the_cpu() {
+    let Some(g) = gpu() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    // a one-pixel white column on pixel 480 at frame 1 of a 1920 x 8 comp at 24 fps, moving
+    // 764 px a frame: the 180° shutter spans 382 px, two pixels for each of 192 samples
+    let mut s = Scene::new(BitDepth::Bpc32);
+    let comp = s.p.comp_mut(s.cid).unwrap();
+    (comp.width, comp.height, comp.frame_rate) = (1920, 8, FrameRate::FPS_24);
+    (comp.enable_motion_blur, comp.motion_blur_adaptive_limit) = (true, 192);
+    s.comp = comp.clone();
+    let mut l = s.solid([1.0, 1.0, 1.0], 1, 8);
+    l.switches.motion_blur = true;
+    let frame = |n: f64| Tick::from_seconds_f64(n / 24.0);
+    let pos = l.props.prop_mut("transform/position").unwrap();
+    pos.keys = vec![Keyframe::new(frame(0.0), v3(480.5 - 764.0, 4.0)), Keyframe::new(frame(2.0), v3(480.5 + 764.0, 4.0))];
+    s.push(l);
+    let cpu = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, frame(1.0));
+    let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+    r.accel = Some(g);
+    let img = g.render(&r, s.cid, frame(1.0)).expect("the GPU renders the frame");
+    let alpha: Vec<f32> = (0..1920).map(|x| img.get(x, 4)[3]).collect();
+    let lit: Vec<usize> = (0..alpha.len()).filter(|&x| alpha[x] > 1e-4).collect();
+    let (first, last) = (lit[0], lit[lit.len() - 1]);
+    assert!(last - first > 300, "the streak is {} px long", last - first + 1);
+    let dark = (first..=last).filter(|&x| alpha[x] <= 1e-4).count();
+    assert_eq!(dark, 0, "{dark} dark pixels inside the streak {first}..={last}");
+    check("past the sample limit", Some(diff(&cpu, &img, tolerance(BitDepth::Bpc32))), 0.0);
+}
+
+#[test]
 fn colour_management_and_linear_blending() {
     for (ws, linearize, blend_linear) in
         [(None, false, true), (Some(ColorSpace::Rec2020), false, false), (Some(ColorSpace::Srgb), true, false), (Some(ColorSpace::Rec709), false, true)]

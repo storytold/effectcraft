@@ -91,6 +91,20 @@ pub fn warp_q(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpO
     out
 }
 
+/// [`effectcraft_raster::accumulate_smear`]: `dst` plus `src` (same size) spread along the move
+/// `step`, in at most `max_taps` pieces a pixel.
+pub fn smear(e: &mut Enc, dst: &GpuImage, src: &GpuImage, step: &Mat3, max_taps: usize) -> GpuImage {
+    let mut p = Params::default();
+    let r = rows(step);
+    p.f[0] = r[0];
+    p.f[1] = r[1];
+    p.f[2] = r[2];
+    p.f[3] = [max_taps.max(1) as f32, 0.0, 0.0, 0.0];
+    let out = e.scratch(dst.width, dst.height);
+    e.pixels("smear", &p, src, Some(dst), &out, None);
+    out
+}
+
 /// `Image::blend_from`: blend `src` (same size) onto `dst`, clamping and quantising the result
 /// to `levels` when set (see [`warp_q`]).
 pub fn blend_full(e: &mut Enc, dst: &GpuImage, src: &GpuImage, mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) -> GpuImage {

@@ -641,10 +641,21 @@ fn place_src(
     if let [m] = pl.matrices.as_slice() {
         return Some(ops::warp_q(e, target, &src, m, ops::WarpOptions { sampling: pl.sampling, mode, opacity, seed: pl.seed }, None, levels));
     }
+    // The CPU's batches (`Renderer::place`): one that lands over a pixel apart sums on its own and
+    // is spread along the move into the rest.
     let mut acc = e.zeros(target.width, target.height);
     let k = 1.0 / pl.matrices.len() as f32;
-    for m in &pl.matrices {
-        acc = ops::warp(e, &acc, &src, m, ops::WarpOptions { sampling: pl.sampling, mode: BlendMode::Normal, opacity: 1.0, seed: 0 }, Some(k));
+    let opts = || ops::WarpOptions { sampling: pl.sampling, mode: BlendMode::Normal, opacity: 1.0, seed: 0 };
+    for (b, ms) in pl.matrices.chunks(effectcraft_render::SMEAR_BATCH).enumerate() {
+        let step = pl.smear.get(b).copied().flatten();
+        let mut sum = if step.is_some() { e.zeros(target.width, target.height) } else { acc.clone() };
+        for m in ms {
+            sum = ops::warp(e, &sum, &src, m, opts(), Some(k));
+        }
+        acc = match step {
+            Some(step) => ops::smear(e, &acc, &sum, &step, effectcraft_render::MAX_SMEAR_TAPS),
+            None => sum,
+        };
     }
     Some(ops::blend_full(e, target, &acc, mode, opacity, pl.seed, levels))
 }

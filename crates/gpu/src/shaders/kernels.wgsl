@@ -80,6 +80,43 @@ fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // Blend `src` (same size) onto `aux` (Image::blend_from).
 // u[0] = (mode, _, seed); f[0].x = opacity
+// raster::accumulate_smear: `aux` plus `src` spread along the move `step` (output pixel → output
+// pixel), a box of its length centred on each pixel (trapezoid rule, taps at most a pixel apart).
+// f[0..3] = step rows; f[3].x = the most pieces
+@compute @workgroup_size(16, 16)
+fn smear(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dims = out_dims();
+    let p = vec2<i32>(gid.xy);
+    if (p.x >= dims.x || p.y >= dims.y) {
+        return;
+    }
+    let c = vec2<f32>(p) + vec2<f32>(0.5);
+    let h = vec3<f32>(c, 1.0);
+    let q = vec3<f32>(dot(P.f[0].xyz, h), dot(P.f[1].xyz, h), dot(P.f[2].xyz, h));
+    var to = q.xy;
+    if (q.z != 1.0 && q.z != 0.0) {
+        to = q.xy / q.z;
+    }
+    let g = to - c;
+    let len = length(g);
+    var v = textureLoad(src, p, 0);
+    if (len > 1.0 && len < 3.0e38) {
+        // a move of a whole number of pixels takes that many pieces, whatever the rounding
+        let pieces = u32(clamp(ceil(len - 1.0e-3), 1.0, P.f[3].x));
+        var sum = vec4<f32>(0.0);
+        for (var j = 0u; j <= pieces; j++) {
+            var w = 1.0;
+            if (j == 0u || j == pieces) {
+                w = 0.5;
+            }
+            let at = c + g * (f32(j) / f32(pieces) - 0.5);
+            sum += sample_bilinear_clamped(src, at.x, at.y) * w;
+        }
+        v = sum / f32(pieces);
+    }
+    textureStore(out, p, textureLoad(aux, p, 0) + v);
+}
+
 @compute @workgroup_size(16, 16)
 fn blend_full(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
