@@ -854,6 +854,57 @@ fn a_viewer_request_takes_a_background_frame_out_of_the_background() {
     assert!(!cancel.load(Ordering::Relaxed), "playback does not call off the frame the viewer asked for");
 }
 
+/// #4185: the viewer asks for the frame under the sound while playback prefetches it; a running
+/// prefetch render stays prefetch, so the next viewer frame of the comp does not call it off.
+#[test]
+fn a_viewer_request_does_not_make_a_running_prefetch_frame_urgent() {
+    let mut f = Frames::default();
+    f.set_remote(Some(Arc::new(Idle)));
+    let src = idle_source();
+    let a = ItemId(1);
+    f.focus_comp(Some(a));
+    let (shown, next) = (FrameKey { comp: 1, ..key(1, 5, 0) }, FrameKey { comp: 1, ..key(1, 6, 0) });
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut q = f.queue.lock().unwrap();
+        q.running.insert(shown);
+        q.running_cancels.push(RunningCancel { key: shown, cancel: cancel.clone(), urgent: false, background: false, remote: false });
+    }
+    f.inflight.lock().unwrap().insert(shown);
+    f.request_urgent(&src, shown, a, Tick::ZERO, RenderOpts::default());
+    f.request_urgent(&src, next, a, Tick::ZERO, RenderOpts::default());
+    assert!(!cancel.load(Ordering::Relaxed), "the look-ahead render finishes into the cache");
+}
+
+/// #4185: the viewer frame of the tab left behind stays queued through the switch, but the new
+/// comp's first viewer frame drops it instead of demoting it to inactive prefetch.
+#[test]
+fn a_comp_switch_drops_the_old_comps_queued_viewer_frame() {
+    let mut f = Frames::default();
+    f.set_remote(Some(Arc::new(Idle)));
+    let src = idle_source();
+    let (a, b) = (ItemId(1), ItemId(2));
+    f.focus_comp(Some(a));
+    let old = FrameKey { comp: a.0, ..key(1, 3, 0) };
+    f.request_urgent(&src, old, a, Tick::ZERO, RenderOpts::default());
+    f.focus_comp(Some(b));
+    assert!(f.queue.lock().unwrap().jobs.iter().any(|j| j.key == old), "a tab switch keeps the queued viewer frame");
+    let new = FrameKey { comp: b.0, ..key(1, 1, 0) };
+    f.request_urgent(&src, new, b, Tick::ZERO, RenderOpts::default());
+    let q = f.queue.lock().unwrap();
+    assert!(q.jobs.iter().all(|j| j.key != old), "the old comp's frame is dropped");
+    drop(q);
+    assert_eq!(f.inflight(), 1, "and forgotten in flight");
+    // Off, it stays queued as prefetch.
+    f.set_only_cache_active_comp(false);
+    let other = FrameKey { comp: a.0, ..key(1, 4, 0) };
+    f.request_urgent(&src, other, a, Tick::ZERO, RenderOpts::default());
+    f.request_urgent(&src, new, b, Tick::ZERO, RenderOpts::default());
+    let q = f.queue.lock().unwrap();
+    let j = q.jobs.iter().find(|j| j.key == other).expect("kept as prefetch");
+    assert!(!j.urgent);
+}
+
 /// A remote renderer that holds the jobs it is given, so a test can finish them.
 #[derive(Default)]
 struct Holding {

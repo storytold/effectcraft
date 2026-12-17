@@ -1871,10 +1871,15 @@ impl Frames {
             // would hold the workers the frame under it needs); frames already rendering finish
             // into the cache. During edits the viewer advances through compatible completed
             // revisions; scrubbing holds its last frame until the requested time is in (#284).
-            // Other comps' viewer frames become prefetch.
+            // Other comps' viewer frames become prefetch (queued ones are dropped with
+            // Only Cache Active Composition on).
+            // With only the active comp caching, the active comp's viewer frame drops another
+            // comp's viewer frame still queued (the tab the viewer left): it would only render
+            // later as inactive prefetch.
             let suspended = q.background_suspended;
+            let only_active = q.only_cache_active_comp && q.active_comp == Some(key.comp);
             q.jobs.retain(|j| {
-                let superseded = j.key != key && ((j.urgent && j.key.comp == key.comp) || suspended);
+                let superseded = j.key != key && ((j.urgent && (j.key.comp == key.comp || only_active)) || suspended);
                 if superseded {
                     inf.remove(&j.key);
                 }
@@ -1893,11 +1898,14 @@ impl Frames {
             // of the same frame (a live edit) finishes, as the viewer shows it meanwhile.
             for r in &mut q.running_cancels {
                 if r.key == key {
-                    // Already rendering: keep it from being called off as background work. A
-                    // record already called off (its comp was inactive) is not reused: the
-                    // request queues a replacement once it finishes (see below). A remote
-                    // render can't be called off: its result is the frame.
-                    if r.remote || !r.cancel.load(Ordering::Relaxed) {
+                    // Already rendering as background work: keep it from being called off as
+                    // such. Prefetch stays prefetch: the viewer asks for the frame under the
+                    // sound during playback, and an urgent record would be called off when the
+                    // shown frame moves on, throwing the look-ahead render away. A record
+                    // already called off (its comp was inactive) is not reused: the request
+                    // queues a replacement once it finishes (see below). A remote render can't
+                    // be called off: its result is the frame.
+                    if r.background && (r.remote || !r.cancel.load(Ordering::Relaxed)) {
                         r.urgent = true;
                         r.background = false;
                     }

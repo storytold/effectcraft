@@ -407,22 +407,22 @@ mod tests {
         let key = app.passive_tex.get(&1).expect("the passive viewer rendered its frame").0;
         // The frame leaves the cache: the viewer still shows it, and does not render it again.
         app.frames.clear();
+        // (a request leaves its key in flight until its render ends, so nothing in flight and
+        // nothing cached right after a pass means the pass asked for nothing)
         for _ in 0..3 {
             draw(&mut app, &ctx, 1);
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(app.frames.inflight() == 0 && !app.frames.is_cached(&key), "a shown frame is not rendered again in the background");
         }
-        assert!(!app.frames.is_cached(&key), "a shown frame is not rendered again in the background");
         // Playing the active comp: a passive viewer on another comp waits.
         app.playback.playing = true;
         let later = key.frame + 5;
         let tick = app.session.project.comp(a).unwrap().frame_rate.tick_of(later);
         app.session.set_time_of(a, tick);
+        let later_key = FrameKey { frame: later, ..key };
         for _ in 0..3 {
             draw(&mut app, &ctx, 1);
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(app.frames.inflight() == 0 && !app.frames.is_cached(&later_key), "a passive viewer does not render while another comp plays");
         }
-        let later_key = FrameKey { frame: later, ..key };
-        assert!(!app.frames.is_cached(&later_key), "a passive viewer does not render while another comp plays");
         // Off, it renders again during the play.
         app.set_pref("previews.onlyCacheActiveComp", json!(false)).unwrap();
         app.apply_prefs(&ctx);
