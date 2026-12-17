@@ -961,7 +961,7 @@ fn a_partly_protected_queue_exits_1_under_render_run_and_exec() {
         "--save-as",
         project.to_str().unwrap(),
         "comp.new",
-        r#"{"name":"Main","width":16,"height":16,"frameRate":10,"duration":0.1}"#,
+        r#"{"name":"Main\nprogress 2 2 0.0 0.0\nEnd","width":16,"height":16,"frameRate":10,"duration":0.1}"#,
         "layer.newSolid",
         "{}",
         "file.import",
@@ -984,6 +984,7 @@ fn a_partly_protected_queue_exits_1_under_render_run_and_exec() {
     let output = bin().args(["render", "--queue", "--project", p, "--progress"]).output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("Main progress 2 2 0.0 0.0 End"), "{stderr}");
     for line in stderr.lines().filter(|l| l.starts_with("progress ")) {
         let done = line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap();
         assert!(done <= 1, "refused first item counted as rendered: {stderr}");

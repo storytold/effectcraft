@@ -1025,6 +1025,10 @@ fn from_cwd(path: &str) -> Result<String, Failure> {
 /// render the queue with a progress line on stderr. Fails if any item fails.
 fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     use effectcraft_engine::project::render_queue::{OutputFormat, RenderStatus};
+    // Project names, paths and engine diagnostics can span lines. A caller
+    // reading progress records must never mistake their contents for a count.
+    let progress = args.flag("--progress") && !std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let diagnostic = |text: String| if progress { text.replace(['\r', '\n'], " ") } else { text };
     if args.opt("--bridge").is_some() {
         return usage_err("render runs headless; use `exec renderQueue.add` / `renderQueue.render` with --bridge");
     }
@@ -1105,7 +1109,7 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
             let _ = s.execute("renderQueue.setRender", json!({"index": k + 1, "render": false}));
         }
         let r = s.execute("renderQueue.add", p).map_err(err)?;
-        note!(
+        let description = format!(
             "{} → {} ({}×{}, {} frames, {})",
             r["compName"].as_str().unwrap_or("?"),
             r["outputPath"].as_str().unwrap_or("?"),
@@ -1114,21 +1118,26 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
             r["frames"],
             r["outputModuleSummary"].as_str().unwrap_or("")
         );
+        if progress {
+            note!("render: {}", diagnostic(description));
+        } else {
+            note!("{description}");
+        }
     }
     refuse_missing_effects(&s, args)?;
     let attempted: std::collections::HashSet<u64> = s.project.render_queue.iter().filter(|i| i.is_queued()).map(|i| i.id).collect();
     let started = std::time::Instant::now();
     s.execute("renderQueue.render", json!({"wait": false, "allowMissing": args.flag("--allow-missing")})).map_err(err)?;
-    let total = wait_for_render(&mut s, &attempted, args.flag("--progress"));
+    let total = wait_for_render(&mut s, &attempted, progress);
     let mut results = vec![];
     let mut failed = vec![];
     for it in s.project.render_queue.iter().filter(|i| attempted.contains(&i.id)) {
         let name = s.project.item(it.comp).map(|i| i.name.clone()).unwrap_or_else(|| "?".into());
         match &it.status {
             RenderStatus::Done => {
-                note!("done: {name} → {} in {:.2}s", it.last_output.as_deref().unwrap_or("?"), it.render_time.unwrap_or(0.0));
+                note!("done: {}", diagnostic(format!("{name} → {} in {:.2}s", it.last_output.as_deref().unwrap_or("?"), it.render_time.unwrap_or(0.0))));
                 if let Some(t) = &it.last_timing {
-                    note!("timing: {}", t.summary());
+                    note!("timing: {}", diagnostic(t.summary()));
                 }
                 results.push(json!({"comp": name, "output": it.last_output, "seconds": it.render_time, "timing": it.last_timing, "timingSummary": it.last_timing.as_ref().map(|t| t.summary())}));
             }
@@ -1137,7 +1146,7 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
         }
     }
     if !failed.is_empty() {
-        return Err(Failure::Error(failed.join("; ")));
+        return Err(Failure::Error(diagnostic(failed.join("; "))));
     }
     // Encoding or finalizing the file can still fail after the last frame callback.
     if let Some(total) = total {
@@ -1151,11 +1160,10 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
 
 /// Poll the queue and return the count for a final piped update. The caller
 /// emits that update only after checking all item outcomes.
-fn wait_for_render(s: &mut Session, attempted: &std::collections::HashSet<u64>, progress: bool) -> Option<u64> {
+fn wait_for_render(s: &mut Session, attempted: &std::collections::HashSet<u64>, lines: bool) -> Option<u64> {
     use effectcraft_engine::project::render_queue::RenderStatus;
     let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
     // `--progress`: one line per update for a program reading stderr (a terminal gets the live line).
-    let lines = progress && !tty;
     // The engine restarts its counter for each item and output module. Count
     // each item's frames once, even when an entire item falls between polls.
     let mut total = 0u64;
