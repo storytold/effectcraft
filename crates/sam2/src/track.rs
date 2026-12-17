@@ -199,7 +199,6 @@ impl Sam2Mask {
             if cancel() {
                 return Err(Error::Cancelled);
             }
-            preparing(prompts + i, 2 * prompts);
             let (w, h) = sizes.borrow().get(&idx).copied().ok_or_else(|| Error::Compute("frame size unknown".into()))?;
             // A prompt that is only a mask (probability per pixel of the frame) prompts with the mask.
             if let (true, true, Some(m)) = (p.points.is_empty(), p.bbox.is_none(), p.mask.as_ref()) {
@@ -208,18 +207,17 @@ impl Sam2Mask {
                 }
                 let binary: Vec<u8> = m.iter().map(|v| u8::from(*v >= 0.5)).collect();
                 tracker.prompt_mask(idx, object_id(oi), &mask_to_model(&binary, w, h)?)?;
-                let e = first_of.entry(oi).or_insert(idx);
-                *e = (*e).min(idx);
-                continue;
+            } else {
+                let (sx, sy) = (INPUT_SIZE as f32 / w as f32, INPUT_SIZE as f32 / h as f32);
+                let prompt = Prompt {
+                    points: p.points.iter().map(|(c, fg)| ([c[0] * sx, c[1] * sy], *fg)).collect(),
+                    bbox: p.bbox.map(|b| [b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy]),
+                };
+                tracker.prompt(idx, object_id(oi), &prompt)?;
             }
-            let (sx, sy) = (INPUT_SIZE as f32 / w as f32, INPUT_SIZE as f32 / h as f32);
-            let prompt = Prompt {
-                points: p.points.iter().map(|(c, fg)| ([c[0] * sx, c[1] * sy], *fg)).collect(),
-                bbox: p.bbox.map(|b| [b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy]),
-            };
-            tracker.prompt(idx, object_id(oi), &prompt)?;
             let e = first_of.entry(oi).or_insert(idx);
             *e = (*e).min(idx);
+            preparing(prompts + i + 1, 2 * prompts);
         }
         let mut starts: Vec<(ObjectId, usize)> = first_of.into_iter().map(|(oi, idx)| (object_id(oi), idx)).collect();
         starts.sort_by_key(|(id, _)| id.0);
@@ -291,6 +289,38 @@ mod tests {
 
     fn point_prompt() -> effectcraft_segment::Prompt {
         effectcraft_segment::Prompt { points: vec![([1.0, 1.0], true)], bbox: None, mask: None }
+    }
+
+    /// What a run on two prompted frames tells the host, in order: `Ok` how far the prompts are, `Err` a frame that is
+    /// finished. The run is cancelled once `stop(done, total)`.
+    fn reports(model: &Sam2Mask, stop: impl Fn(usize, usize) -> bool) -> (Vec<std::result::Result<(usize, usize), i64>>, bool) {
+        let req = TrackRequest { first: 0, count: 2, objects: vec![vec![(0, point_prompt()), (1, point_prompt())]] };
+        let (seen, stopped) = (RefCell::new(vec![]), std::cell::Cell::new(false));
+        let mut preparing = |done, total| {
+            seen.borrow_mut().push(Ok((done, total)));
+            stopped.set(stopped.get() || stop(done, total));
+        };
+        let r = model.track_reporting(&req, &mut |_| Some(clip_frame(8, 6)), &|| stopped.get(), &mut preparing, &mut |_, f, _| seen.borrow_mut().push(Err(f)));
+        (seen.into_inner(), r.is_ok())
+    }
+
+    /// The host shows the preparation as a percentage: it is complete before the first frame is finished, and only when
+    /// every prompt has been taken, so not when the run is cancelled on the way.
+    #[test]
+    fn preparing_is_complete_once_every_prompt_is_taken_and_not_before() {
+        let weights = crate::weights::Weights::from_map_unchecked(crate::session::tests::tiny_weights());
+        let model = Sam2Mask::new(Arc::new(crate::session::VideoModel::load_with(&weights, crate::session::Backend::Cpu).unwrap()));
+        let complete = |seen: &[std::result::Result<(usize, usize), i64>]| seen.iter().position(|e| matches!(e, Ok((done, total)) if done == total));
+
+        let (seen, ok) = reports(&model, |_, _| false);
+        let first_frame = seen.iter().position(|e| e.is_err()).expect("a frame is finished");
+        assert!(ok && complete(&seen).is_some_and(|c| c + 1 == first_frame), "complete right before the first frame: {seen:?}");
+        let steps: Vec<usize> = seen.iter().filter_map(|e| e.ok().map(|(done, _)| done)).collect();
+        assert!(steps.windows(2).all(|w| w[0] < w[1]), "every report is a step on: {seen:?}");
+
+        // cancelled when the first of the two prompts has been taken
+        let (seen, ok) = reports(&model, |done, total| done > total / 2);
+        assert!(!ok && complete(&seen).is_none() && seen.iter().all(|e| e.is_ok()), "cancelled: {seen:?}");
     }
 
     /// Several objects prompted on the same frames: prompts come out frame by frame (so the
