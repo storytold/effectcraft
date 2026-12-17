@@ -164,6 +164,13 @@ A single object's results need no pending buffer.
 | Memory attention (rotary) | 2.6e-5 |
 | 7-frame clip, forwards and backwards (9 frame results) | logits 0.0038, IoU 1.0000 |
 
+A tracked frame attends to every prompted (stroked) frame, as the reference does, and to the 6 frames tracked just before
+it, so each stroked frame makes every tracked frame a little slower. The attention's scores take 64 MiB per frame of that bank.
+When they are over the GPU's largest buffer, the frame's 4096 queries go in slices that fit it, each submitted on its own; a
+query's attention does not depend on the others, so the result is the same up to rounding. If the GPU has no memory left
+for the slice, smaller ones are tried. The bank's own keys and values take 12 MiB per frame in three buffers and have to fit: when they do not,
+that frame's attention runs on the CPU, and the GPU is tried again on the next one.
+
 SAM 2 is prompted with at most three foreground and three background points per frame: it was trained on a handful
 of clicks, and measured confidence collapses with many (0.99 with 1–7 points, 0.25 with 16, 0.00 with 32).
 

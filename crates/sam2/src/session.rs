@@ -921,7 +921,7 @@ impl<'a> VideoTracker<'a> {
             let obj = self.objects.get(&s.id).ok_or_else(|| GpuStepError::Host(Error::Input("unknown object".into())))?;
             let (frames, pointers) = self.bank_parts(obj, s.frame, s.reverse).map_err(GpuStepError::Host)?;
             let pointer_rows = pointers.as_ref().map(|(tokens, _)| tokens.dim(0)).transpose().map_err(|e| GpuStepError::Host(e.into()))?.unwrap_or(0);
-            g.attention.check_score_size(frames.len() * GRID * GRID + pointer_rows)?;
+            g.attention.check_bank_size(frames.len() * GRID * GRID + pointer_rows)?;
             let pointers = match pointers {
                 Some((t, pe)) => {
                     let key = (&t + &pe).map_err(|e| GpuStepError::Host(e.into()))?;

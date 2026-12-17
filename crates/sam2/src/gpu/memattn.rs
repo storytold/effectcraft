@@ -2,7 +2,9 @@
 // implementation (Apache-2.0, see NOTICE).
 //! Memory attention on the GPU: four layers of self-attention over the current frame and cross-attention to
 //! the memory bank, with axial rotary position encoding. The attention is one head of 256 channels; the
-//! score matrix against a full memory bank is 4096 x 28736 floats, which stays on the GPU.
+//! score matrix against a full memory bank is 4096 x 28736 floats, which stays on the GPU. Every prompted frame is in the
+//! bank, so it can be many times that: the queries then go in slices whose scores fit one buffer (each query's
+//! attention is its own, so slicing changes nothing but rounding).
 
 use std::sync::Arc;
 
@@ -16,9 +18,17 @@ use crate::{Error, Result};
 const DIM: usize = 256;
 const LAYERS: usize = 4;
 
-fn score_len(memory_rows: usize) -> Result<usize> {
-    let queries = GRID * GRID;
-    queries.checked_mul(queries.max(memory_rows)).ok_or_else(|| Error::Budget("GPU attention score count overflows".into()))
+/// Rows of a matrix product one workgroup computes: a slice is a multiple of it where it can be.
+const TILE: usize = 64;
+
+/// How many of `queries` queries go at a time when the scores of one against `keys` keys are a row of a buffer of
+/// `len` floats: all of them if they fit; `None` when not even one does.
+fn slice_rows(queries: usize, keys: usize, len: usize) -> Option<usize> {
+    match (len / keys.max(1)).min(queries) {
+        0 => None,
+        rows if rows == queries || rows < TILE => Some(rows),
+        rows => Some(rows - rows % TILE),
+    }
 }
 
 struct GAttn {
@@ -44,6 +54,8 @@ pub struct GpuMemoryAttention {
     final_ln: GNorm,
     cos: Buf,
     sin: Buf,
+    /// Most scores (floats) kept in one buffer: what this GPU allows.
+    pub(super) max_scores: usize,
 }
 
 fn attn(g: &Gpu, w: &Weights, prefix: &str, kv: usize) -> Result<GAttn> {
@@ -56,9 +68,10 @@ fn attn(g: &Gpu, w: &Weights, prefix: &str, kv: usize) -> Result<GAttn> {
 }
 
 impl GpuMemoryAttention {
-    /// Reject a bank that cannot fit the score matrix before preparing or uploading its buffers.
-    pub(crate) fn check_score_size(&self, memory_rows: usize) -> Result<()> {
-        self.gpu.buffer_size(score_len(memory_rows)?).map(|_| ())
+    /// Reject a bank whose keys do not fit a buffer before preparing or uploading its buffers.
+    pub(crate) fn check_bank_size(&self, memory_rows: usize) -> Result<()> {
+        let len = memory_rows.checked_mul(DIM).ok_or_else(|| Error::Budget("GPU memory bank size overflows".into()))?;
+        self.gpu.buffer_size(len).map(|_| ())
     }
 
     pub fn load(gpu: Arc<Gpu>, w: &Weights) -> Result<GpuMemoryAttention> {
@@ -82,6 +95,7 @@ impl GpuMemoryAttention {
             final_ln: GNorm::load(&gpu, w, "memory_attention.layer_norm", DIM)?,
             cos: gpu.upload(&flat(cos)?),
             sin: gpu.upload(&flat(sin)?),
+            max_scores: gpu.max_len(),
             layers,
             gpu,
         })
@@ -99,38 +113,63 @@ impl GpuMemoryAttention {
         Ok(out)
     }
 
-    /// `softmax(q . k^T / 16) . v` for `[nq, 256]` queries and `[nk, 256]` keys and values, through `scores`
-    /// (at least `nq * nk` elements); returns `[nq, 256]`.
+    /// The score buffer against `m` memory rows (and the frame's own tokens): every query's scores when they fit this
+    /// GPU's largest buffer, else those of a slice of the queries, and a smaller slice when the GPU is short of memory.
+    pub(super) fn scores(&self, m: usize) -> Result<Buf> {
+        let queries = GRID * GRID;
+        let keys = m.max(queries);
+        let mut rows = slice_rows(queries, keys, self.max_scores)
+            .ok_or_else(|| Error::Budget(format!("one query's scores against {keys} keys are over this GPU's limit")))?;
+        loop {
+            match self.gpu.zeros_if_memory(rows * keys) {
+                Err(Error::Budget(_)) if rows > TILE => rows = (rows / 2 / TILE).max(1) * TILE,
+                r => return r,
+            }
+        }
+    }
+
+    /// `softmax(q . k^T / 16) . v` for `[nq, 256]` queries and `[nk, 256]` keys and values, through `scores`; returns
+    /// `[nq, 256]`. As many queries at a time as have their `nk` scores in that buffer. When that is not all of them, each
+    /// slice is submitted and waited for on its own: the whole would keep the GPU busy long enough for a display driver to
+    /// take it for hung.
     fn attention(&self, q: &Buf, k: &Buf, v: &Buf, nq: usize, nk: usize, scores: &Buf) -> Result<Buf> {
         let g = &self.gpu;
-        g.matmul(&Matmul {
-            m: nq,
-            n: nk,
-            k: DIM,
-            batch: 1,
-            a: (q, Strides::row_major(DIM)),
-            b: (k, Strides { offset: 0, batch: 0, row: 1, col: DIM }),
-            bias: None,
-            c: (scores, Strides::row_major(nk)),
-            residual: None,
-            alpha: (DIM as f32).powf(-0.5),
-            act: Act::None,
-        })?;
-        g.softmax(scores, nq, nk)?;
+        let rows = slice_rows(nq, nk, scores.len).ok_or_else(|| Error::Budget(format!("the score buffer does not hold one query's {nk} scores")))?;
         let out = g.zeros(nq * DIM)?;
-        g.matmul(&Matmul {
-            m: nq,
-            n: DIM,
-            k: nk,
-            batch: 1,
-            a: (scores, Strides::row_major(nk)),
-            b: (v, Strides::row_major(DIM)),
-            bias: None,
-            c: (&out, Strides::row_major(DIM)),
-            residual: None,
-            alpha: 1.0,
-            act: Act::None,
-        })?;
+        for first in (0..nq).step_by(rows) {
+            let m = rows.min(nq - first);
+            let slice = Strides { offset: first * DIM, ..Strides::row_major(DIM) };
+            g.matmul(&Matmul {
+                m,
+                n: nk,
+                k: DIM,
+                batch: 1,
+                a: (q, slice),
+                b: (k, Strides { offset: 0, batch: 0, row: 1, col: DIM }),
+                bias: None,
+                c: (scores, Strides::row_major(nk)),
+                residual: None,
+                alpha: (DIM as f32).powf(-0.5),
+                act: Act::None,
+            })?;
+            g.softmax(scores, m, nk)?;
+            g.matmul(&Matmul {
+                m,
+                n: DIM,
+                k: nk,
+                batch: 1,
+                a: (scores, Strides::row_major(nk)),
+                b: (v, Strides::row_major(DIM)),
+                bias: None,
+                c: (&out, slice),
+                residual: None,
+                alpha: 1.0,
+                act: Act::None,
+            })?;
+            if rows < nq {
+                g.flush()?;
+            }
+        }
         Ok(out)
     }
 
@@ -150,7 +189,7 @@ impl GpuMemoryAttention {
         if rotated % n != 0 {
             return Err(Error::Input(format!("memory length {rotated} is not a multiple of {n}")));
         }
-        self.check_score_size(m)?;
+        self.check_bank_size(m)?;
         let _turn = g.exclusive();
         let flat = |t: &Tensor| -> Result<Vec<f32>> { Ok(t.contiguous()?.flatten_all()?.to_vec1::<f32>()?) };
         let x = g.upload(&flat(&(current + (current_pos * 0.1)?)?)?);
@@ -183,7 +222,7 @@ impl GpuMemoryAttention {
         }
         let x = g.zeros(n * DIM)?;
         g.ew((current, 0), Some((current_pos, 0, n * DIM)), (&x, 0), n * DIM, Post::None)?;
-        let (mem, keys_in) = (g.zeros(m * 64)?, g.zeros(m * 64)?);
+        let (mem, keys_in) = (g.zeros_if_memory(m * 64)?, g.zeros_if_memory(m * 64)?);
         for (i, f) in bank.iter().enumerate() {
             g.ew((f.features, 0), None, (&mem, i * n * 64), n * 64, Post::None)?;
             g.ew((f.features, 0), Some((f.pos, 0, n * 64)), (&keys_in, i * n * 64), n * 64, Post::None)?;
@@ -197,20 +236,23 @@ impl GpuMemoryAttention {
     }
 
     /// The four layers and the final norm on `x` (the frame plus a tenth of its position encoding), against `m`
-    /// memory rows of which the first `rotated` get the rotary encoding. Queued only.
+    /// memory rows of which the first `rotated` get the rotary encoding. Queued only, except that a bank too big for
+    /// one slice (see [`GpuMemoryAttention::attention`]) submits as it goes.
     fn layers(&self, mut x: Buf, mem: &Buf, keys_in: &Buf, m: usize, rotated: usize) -> Result<Buf> {
         let g = &self.gpu;
         let n = GRID * GRID;
-        let scores = g.zeros(score_len(m)?)?;
+        // The buffers that grow with the bank are shared by the layers, and the scores take what is left.
+        let (bank_k, k, v) = (g.zeros_if_memory(m * DIM)?, g.zeros_if_memory(m * DIM)?, g.zeros_if_memory(m * DIM)?);
+        let scores = self.scores(m)?;
         for l in &self.layers {
             // self-attention over the frame
             let q_in = self.norm(&x, n, &l.ln1)?;
-            let (q, k, v) = (g.zeros(n * DIM)?, g.zeros(n * DIM)?, g.zeros(n * DIM)?);
+            let (q, own_k, own_v) = (g.zeros(n * DIM)?, g.zeros(n * DIM)?, g.zeros(n * DIM)?);
             g.linear(&q_in, n, &l.self_attn.q, &q, Act::None, None)?;
-            g.linear(&q_in, n, &l.self_attn.k, &k, Act::None, None)?;
-            g.linear(&q_in, n, &l.self_attn.v, &v, Act::None, None)?;
-            let (q, k) = (self.rope(&q, n, n)?, self.rope(&k, n, n)?);
-            let a = self.attention(&q, &k, &v, n, n, &scores)?;
+            g.linear(&q_in, n, &l.self_attn.k, &own_k, Act::None, None)?;
+            g.linear(&q_in, n, &l.self_attn.v, &own_v, Act::None, None)?;
+            let (q, own_k) = (self.rope(&q, n, n)?, self.rope(&own_k, n, n)?);
+            let a = self.attention(&q, &own_k, &own_v, n, n, &scores)?;
             let x1 = g.zeros(n * DIM)?;
             g.linear(&a, n, &l.self_attn.o, &x1, Act::None, Some(&x))?;
             // cross-attention to the memory bank
@@ -218,10 +260,9 @@ impl GpuMemoryAttention {
             let q = g.zeros(n * DIM)?;
             g.linear(&q_in, n, &l.cross.q, &q, Act::None, None)?;
             let q = self.rope(&q, n, n)?;
-            let (k, v) = (g.zeros(m * DIM)?, g.zeros(m * DIM)?);
-            g.linear(keys_in, m, &l.cross.k, &k, Act::None, None)?;
+            g.linear(keys_in, m, &l.cross.k, &bank_k, Act::None, None)?;
             g.linear(mem, m, &l.cross.v, &v, Act::None, None)?;
-            let k = self.rope(&k, m, rotated)?;
+            g.rope(&bank_k, &self.cos, &self.sin, &k, m, DIM, n, rotated)?;
             let a = self.attention(&q, &k, &v, n, m, &scores)?;
             let x2 = g.zeros(n * DIM)?;
             g.linear(&a, n, &l.cross.o, &x2, Act::None, Some(&x1))?;
@@ -249,12 +290,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_unrepresentable_score_count_returns_a_budget_error() {
-        let queries = GRID * GRID;
-        // On 32-bit Windows the first overflowing bank has 1,048,576 memory rows.
-        // Check the same representability boundary on each target without building a bank.
-        let last = usize::MAX / queries;
-        assert_eq!(score_len(last), Ok(queries * last));
-        assert!(matches!(score_len(last + 1), Err(Error::Budget(_))));
+    fn a_slice_is_every_query_when_they_fit_and_never_more_than_fits() {
+        let (queries, keys) = (GRID * GRID, 4104);
+        let all = queries * keys;
+        assert_eq!(slice_rows(queries, keys, all), Some(queries), "exactly enough room: one slice");
+        let short = slice_rows(queries, keys, all - 1).unwrap();
+        assert!(short < queries && 2 * short >= queries, "one row too many: two slices, not {short} rows at a time");
+        for len in [keys, 2 * keys - 1, 63 * keys, 65 * keys, 1000 * keys + 7, all - 1] {
+            let rows = slice_rows(queries, keys, len).unwrap();
+            assert!(rows >= 1 && rows * keys <= len, "{rows} rows of {keys} do not fit {len}");
+            assert!(rows < TILE || rows.is_multiple_of(TILE), "{rows} rows leave a workgroup's tile part empty in every slice");
+        }
+        assert_eq!(slice_rows(queries, keys, keys - 1), None, "no room for one query");
+        // a bank whose whole score count does not fit an index is sliced as well
+        let huge = usize::MAX / queries + 1;
+        assert!(slice_rows(queries, huge, usize::MAX).is_some_and(|rows| rows < queries && rows.checked_mul(huge).is_some()));
     }
 }

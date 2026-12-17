@@ -764,6 +764,38 @@ fn memory_attention_with_the_bank_assembled_on_the_gpu_matches_the_uploaded_bank
     assert_close(&run_and_read(&g, &got), &values(&want), 1e-5, "memory attention, bank on the GPU");
 }
 
+/// A bank whose scores do not fit one buffer is attended to in slices of the queries, and gives what it gives in one go.
+/// The limit is set small here, so this runs on any GPU.
+#[test]
+fn memory_attention_in_slices_matches_it_in_one_go() {
+    use candle_core::{Device, Tensor};
+    let Some(g) = gpu() else { return };
+    let (n, pointers) = (4096, 8);
+    let rows = n + pointers;
+    if !attention_scores_fit(&g, rows) {
+        return;
+    }
+    let w = random_weights(|w| crate::memattn::MemoryAttention::load(w).map(|_| ()));
+    let mut att = memattn::GpuMemoryAttention::load(g.1.clone(), &w).unwrap();
+    let t = |rows: usize, cols: usize, seed: u32| Tensor::from_vec(noise(rows * cols, seed), (rows, cols), &Device::Cpu).unwrap();
+    let (cur, cur_pos, memory, memory_pos) = (t(n, 256, 110), t(n, 256, 111), t(rows, 64, 112), t(rows, 64, 113));
+    let run = |att: &memattn::GpuMemoryAttention| att.forward(&cur, &cur_pos, &memory, &memory_pos, pointers);
+    assert_eq!(att.scores(rows).unwrap().len, n * rows, "this bank fits in one slice");
+    let whole = values(&run(&att).unwrap());
+    // one score too few for every query (an uneven last slice), an uneven last slice after several, and slices of fewer rows
+    // than a workgroup's tile
+    for (limit, what) in [(n * rows - 1, "one query over"), (1000 * rows, "several slices"), (40 * rows, "small slices")] {
+        att.max_scores = limit;
+        assert!(att.scores(rows).unwrap().len <= limit, "{what}: the score buffer is over the limit");
+        assert_close(&values(&run(&att).unwrap()), &whole, 2e-5, what);
+    }
+    // not even one query's scores fit: an error the caller answers on the CPU for this call, and the GPU goes on working
+    att.max_scores = rows - 1;
+    assert!(matches!(run(&att), Err(Error::Budget(_))));
+    att.max_scores = n * rows;
+    assert_close(&values(&run(&att).unwrap()), &whole, 0.0, "after a bank that did not fit");
+}
+
 /// The whole mask decoder on the GPU against the CPU one, on random weights at a 16 x 16 grid: three prompt tokens,
 /// with the no-mask embedding and three masks, and with a dense mask prompt and the single-mask choice.
 #[test]
