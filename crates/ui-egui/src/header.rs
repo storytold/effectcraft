@@ -55,7 +55,10 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 .extract_if(first.., |element| {
                     let [x, y, w, h] = element.rect;
                     let r = Rect::from_min_size(pos2(x, y), vec2(w, h));
-                    if !bar.y_range().contains(r.center().y) {
+                    if r.top() < bar.top()
+                        || r.bottom() > bar.bottom()
+                        || element.response_id.and_then(|id| ui.ctx().read_response(id)).is_some_and(|r| r.layer_id != ui.layer_id())
+                    {
                         return false;
                     }
                     let visible = r.intersect(clip);
@@ -67,7 +70,8 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             if let Some(id) = ui.ctx().memory(|m| m.focused())
                 && let Some(response) = ui.ctx().read_response(id)
                 && response.gained_focus()
-                && bar.y_range().contains(response.rect.center().y)
+                && response.layer_id == ui.layer_id()
+                && Rect::from_min_max(start, pos2(end + 10.0, bar.bottom())).contains_rect(response.rect)
             {
                 ui.scroll_to_rect(response.rect, None);
             }
@@ -397,7 +401,7 @@ fn appearance_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, rx: f32, cy: f
 /// The appearance button's context menu: settings and the favorite themes.
 fn appearance_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
     let settings = ui.button(tr("Appearance Settings…"));
-    app.auto.add("header.appearanceSettings", settings.rect, "Appearance Settings…");
+    app.auto.add_response("header.appearanceSettings", &settings, "Appearance Settings…");
     if settings.clicked() {
         crate::panels::settings::open(app, "appearance");
         ui.close();
@@ -410,7 +414,7 @@ fn appearance_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
         }
         for (label, id) in group {
             let r = ui.selectable_label(app.ui.theme.name() == *id, tr(label));
-            app.auto.add(&format!("header.favoriteTheme.{id}"), r.rect, label);
+            app.auto.add_response(&format!("header.favoriteTheme.{id}"), &r, label);
             if r.clicked() {
                 if let Some(kind) = crate::theme::ThemeKind::from_name(id) {
                     app.set_theme(ui.ctx(), kind);
@@ -999,9 +1003,10 @@ mod tests {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
         let bar = Rect::from_min_size(egui::Pos2::ZERO, vec2(748.0, 40.0));
+        let screen = Rect::from_min_size(bar.min, vec2(bar.width(), 480.0));
         let draw = |app: &mut EffectcraftApp, events| {
             app.auto.begin_frame();
-            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bar), events, ..Default::default() }, |ui| show(app, ui, bar));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| show(app, ui, bar));
             output.textures_delta.clear();
         };
         draw(&mut app, vec![]);
@@ -1038,6 +1043,18 @@ mod tests {
         draw(&mut app, vec![click(true)]);
         draw(&mut app, vec![click(false)]);
         assert_ne!(app.session.prefs.appearance.appearance_mode, before);
+
+        // A context menu can straddle the bar's lower edge. Report its full row for ui.inspect.
+        let secondary = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+        draw(&mut app, vec![secondary(true)]);
+        draw(&mut app, vec![secondary(false)]);
+        for _ in 0..3 {
+            draw(&mut app, vec![]);
+        }
+        let row = app.auto.find("header.appearanceSettings").unwrap();
+        let rect = ctx.read_response(row.response_id.unwrap()).unwrap().rect;
+        assert!(rect.top() < bar.bottom() && rect.bottom() > bar.bottom(), "{rect:?}");
+        assert_eq!(row.rect, [rect.left(), rect.top(), rect.width(), rect.height()]);
     }
 
     #[test]
@@ -1062,6 +1079,34 @@ mod tests {
             }
             let [x, _, width, _] = app.auto.find(id).unwrap_or_else(|| panic!("focus did not reveal {id}")).rect;
             assert!(x >= 80.0 && width >= 25.0 && x + width <= bar.right(), "{id} at {x} with width {width}");
+        }
+    }
+
+    #[test]
+    fn focus_in_a_floating_panel_does_not_scroll_the_toolbar() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.integrated_titlebar = true;
+        app.ui.show_menu_bar = false;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        let bar = Rect::from_min_size(egui::Pos2::ZERO, vec2(748.0, 40.0));
+        for frame in 0..6 {
+            app.auto.begin_frame();
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bar), ..Default::default() }, |ui| {
+                let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("floating-panel"));
+                let panel = ui.new_child(egui::UiBuilder::new().layer_id(layer));
+                let widget = panel.interact(Rect::from_min_size(pos2(8.0, 8.0), vec2(24.0, 24.0)), egui::Id::unique("floating-control"), Sense::click());
+                if frame == 1 {
+                    ui.memory_mut(|m| m.request_focus(egui::Id::unique("hdr-github")));
+                } else if frame == 3 {
+                    widget.request_focus();
+                }
+                show(&mut app, ui, bar);
+            });
+            output.textures_delta.clear();
+            if frame >= 2 {
+                assert!(app.auto.find("header.github").is_some(), "toolbar jumped on frame {frame}");
+            }
         }
     }
 
