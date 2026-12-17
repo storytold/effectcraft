@@ -138,8 +138,13 @@ const MAX_OBJECTS: usize = 32;
 /// checking each prompt frame and recording its size in `source`. Frame order keeps the tracker's
 /// two-frame feature cache useful: all objects prompted on a frame are encoded together, so each
 /// prompt frame is encoded once however many objects there are. Objects do not influence each
-/// other, so the order of prompts across objects does not change any result.
-fn gather_prompts<'r>(req: &'r TrackRequest, source: &Source<'_>) -> Result<Vec<(usize, usize, &'r effectcraft_segment::Prompt)>> {
+/// other, so the order of prompts across objects does not change any result. `checked` gets the number of prompts
+/// checked so far: reading their frames can take as long as prompting on them.
+fn gather_prompts<'r>(
+    req: &'r TrackRequest,
+    source: &Source<'_>,
+    checked: &mut dyn FnMut(usize),
+) -> Result<Vec<(usize, usize, &'r effectcraft_segment::Prompt)>> {
     // Prompt coordinates are in the frame's pixels and the model works at 1024 x 1024, so the
     // prompted frames' sizes are needed first.
     let mut prompt_frames = vec![];
@@ -157,6 +162,7 @@ fn gather_prompts<'r>(req: &'r TrackRequest, source: &Source<'_>) -> Result<Vec<
                 source.held.borrow_mut().keep(idx, &f);
             }
             prompt_frames.push((oi, idx, p));
+            checked(prompt_frames.len());
         }
     }
     // stable: prompts of one object on one frame keep their order
@@ -165,7 +171,14 @@ fn gather_prompts<'r>(req: &'r TrackRequest, source: &Source<'_>) -> Result<Vec<
 }
 
 impl Sam2Mask {
-    fn run_track(&self, req: &TrackRequest, frames: Frames<'_>, cancel: &dyn Fn() -> bool, out: &mut dyn FnMut(usize, i64, TrackedFrame)) -> Result<()> {
+    fn run_track(
+        &self,
+        req: &TrackRequest,
+        frames: Frames<'_>,
+        cancel: &dyn Fn() -> bool,
+        preparing: &mut dyn FnMut(usize, usize),
+        out: &mut dyn FnMut(usize, i64, TrackedFrame),
+    ) -> Result<()> {
         if req.count == 0 || req.count > MAX_CLIP {
             return Err(Error::Input(format!("a tracking request needs 1 to {MAX_CLIP} frames, got {}", req.count)));
         }
@@ -175,15 +188,18 @@ impl Sam2Mask {
         }
         let sizes = Rc::new(RefCell::new(HashMap::new()));
         let source = Source { first: req.first, count: req.count, fetch: RefCell::new(frames), sizes: sizes.clone(), held: RefCell::default() };
-        let prompt_frames = gather_prompts(req, &source)?;
+        // every prompt is gone through twice: its frame checked, then the model prompted
+        let prompts: usize = req.objects.iter().map(Vec::len).sum();
+        let prompt_frames = gather_prompts(req, &source, &mut |n| preparing(n, 2 * prompts))?;
         let mut tracker = VideoTracker::new(self.video_model().clone(), Box::new(source))?;
         let object_id = |oi: usize| ObjectId(oi as u32 + 1);
         // each object's first prompted frame: its pass starts there, forwards and backwards
         let mut first_of: HashMap<usize, usize> = HashMap::new();
-        for (oi, idx, p) in prompt_frames {
+        for (i, (oi, idx, p)) in prompt_frames.into_iter().enumerate() {
             if cancel() {
                 return Err(Error::Cancelled);
             }
+            preparing(prompts + i, 2 * prompts);
             let (w, h) = sizes.borrow().get(&idx).copied().ok_or_else(|| Error::Compute("frame size unknown".into()))?;
             // A prompt that is only a mask (probability per pixel of the frame) prompts with the mask.
             if let (true, true, Some(m)) = (p.points.is_empty(), p.bbox.is_none(), p.mask.as_ref()) {
@@ -238,8 +254,19 @@ impl ObjectTracker for Sam2Mask {
         cancel: &dyn Fn() -> bool,
         out: &mut dyn FnMut(usize, i64, TrackedFrame),
     ) -> effectcraft_segment::Result<()> {
+        self.track_reporting(req, frames, cancel, &mut |_, _| {}, out)
+    }
+
+    fn track_reporting(
+        &self,
+        req: &TrackRequest,
+        frames: &mut dyn FnMut(i64) -> Option<Arc<ClipFrame>>,
+        cancel: &dyn Fn() -> bool,
+        preparing: &mut dyn FnMut(usize, usize),
+        out: &mut dyn FnMut(usize, i64, TrackedFrame),
+    ) -> effectcraft_segment::Result<()> {
         self.touch();
-        let r = self.run_track(req, frames, cancel, out).map_err(|e| e.to_string());
+        let r = self.run_track(req, frames, cancel, preparing, out).map_err(|e| e.to_string());
         self.touch();
         r
     }
@@ -279,7 +306,7 @@ mod tests {
             Some(clip_frame(4, 3))
         };
         let source = Source { first: req.first, count: req.count, fetch: RefCell::new(&mut fetch), sizes: Default::default(), held: RefCell::default() };
-        let order: Vec<(usize, usize)> = gather_prompts(&req, &source).unwrap().into_iter().map(|(oi, idx, _)| (idx, oi)).collect();
+        let order: Vec<(usize, usize)> = gather_prompts(&req, &source, &mut |_| {}).unwrap().into_iter().map(|(oi, idx, _)| (idx, oi)).collect();
         let expected: Vec<(usize, usize)> = [0usize, 3, 6].iter().flat_map(|f| (0..4).map(move |o| (*f, o))).collect();
         assert_eq!(order, expected);
         assert_eq!(*fetched.borrow(), vec![10, 13, 16], "one size-check fetch per distinct prompt frame");
@@ -374,7 +401,7 @@ mod tests {
         let req = TrackRequest { first: 0, count: 3, objects: vec![vec![(2, a.clone()), (1, point_prompt()), (2, b.clone())]] };
         let mut fetch = |_| Some(clip_frame(2, 2));
         let source = Source { first: 0, count: 3, fetch: RefCell::new(&mut fetch), sizes: Default::default(), held: RefCell::default() };
-        let got = gather_prompts(&req, &source).unwrap();
+        let got = gather_prompts(&req, &source, &mut |_| {}).unwrap();
         assert_eq!(got.iter().map(|(_, i, _)| *i).collect::<Vec<_>>(), vec![1, 2, 2]);
         assert_eq!(got[1].2.points, a.points);
         assert_eq!(got[2].2.points, b.points);
