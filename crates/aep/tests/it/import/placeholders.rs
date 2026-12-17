@@ -132,9 +132,8 @@ fn a_fully_addressable_pseudo_effect_is_not_a_loss() {
     let mut removed = false;
     edit(&mut file.chunks, false, &mut |chunk, _| {
         let Body::List { children, .. } = &mut chunk.body else { return };
-        let Some(at) = children.iter().position(|child| {
-            child.is(b"tdmn") && child.bytes().is_some_and(|name| name.starts_with(b"ADBE Easy Levels2-0008\0"))
-        }) else {
+        let Some(at) = children.iter().position(|child| child.is(b"tdmn") && child.bytes().is_some_and(|name| name.starts_with(b"ADBE Easy Levels2-0008\0")))
+        else {
             return;
         };
         let Some(Body::List { children: record, .. }) = children.get_mut(at + 1).map(|child| &mut child.body) else { return };
