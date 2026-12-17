@@ -309,7 +309,6 @@ pub(crate) fn result_refused(p: &Project, comp: ItemId, layer: LayerId, uid: Uid
     p.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| changed_during_job(l, uid, started))
 }
 
-/// The name a Roto Brush or Object Matte job's messages start with.
 /// How a Freeze that drops its result because the `what` changed while it ran reports it, run
 /// here or in a job worker: as news, not as a failure, since the edit that changed it is what
 /// made the result obsolete.
