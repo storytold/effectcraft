@@ -1019,6 +1019,63 @@ fn thumbnails_of_tone_mapped_vector_footage_are_rasterised_at_their_size() {
     assert!(got.iter().zip(&want).all(|(a, b)| a.abs_diff(*b) <= 1), "thumbnail {got:?} against the comp's {want:?}");
 }
 
+/// A layer that continuously rasterises vector footage draws it from the document, without Invert
+/// Alpha or Interpret As Linear Light. Where the tone map converts the footage, the native-size
+/// frames the trackers analyse are that picture, as they are the picture of a layer that draws the
+/// footage from its decoded frames and interprets them: the interpreted decode would give them
+/// another one, with Invert Alpha an empty one. Footage the tone map doesn't convert is analysed
+/// from its decoded frame either way.
+#[test]
+fn continuously_rasterised_tone_mapped_vector_layers_are_analysed_as_they_draw() {
+    let mut s = session();
+    let art = import(&mut s, "/m/art.svg");
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 640, "frameRate": 10, "duration": 1})).unwrap();
+    let c = s.active_comp_id().unwrap();
+    s.execute("layer.addItem", json!({"item": art.0})).unwrap();
+    let layer = s.project.comp(c).unwrap().layers[0].id.0;
+    let rasterise = |s: &mut Session, on: bool| {
+        s.execute("layer.setSwitch", json!({"layers": [layer], "switch": "collapse", "value": on})).unwrap();
+    };
+    // The comp's frame, which the layer fills, and the layer's native-size analysis frame.
+    let frames = |s: &Session| {
+        let comp = s.project.comp(c).unwrap();
+        let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
+        let (analysed, offset) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
+        assert_eq!(offset, [0.0; 2]);
+        (s.render(c, Tick::ZERO, RenderOpts::default()), analysed)
+    };
+    // Unmanaged, nothing converts the comp's frame for an output: it is the layer's picture.
+    s.execute_checked("file.projectSettings", json!({"workingSpace": "none", "bitDepth": 32})).unwrap();
+    for setting in ["invertAlpha", "linearLight"] {
+        let mut interp = json!({"item": art.0, "colorProfile": "rec2100hlg", "toneMapHdr": true, "invertAlpha": false, "linearLight": false});
+        interp[setting] = json!(true);
+        s.execute_checked("file.interpretFootage", interp).unwrap();
+        let mut shown = Vec::new();
+        for on in [true, false] {
+            rasterise(&mut s, on);
+            let (comp, analysed) = frames(&s);
+            let what = format!("{setting}, Continuously Rasterize {on}");
+            assert!(gap(&analysed, &comp) < 1e-4, "{what}: analysed {:?} against the comp's {:?}", analysed.get(320, 320), comp.get(320, 320));
+            shown.push(comp);
+        }
+        assert!(gap(&shown[0], &shown[1]) > 0.01, "{setting}: the layer draws one picture either way: nothing to compare");
+    }
+    // In a project whose working space gives the layer another picture than the decoded frame.
+    s.execute_checked("file.projectSettings", json!({"workingSpace": "srgb"})).unwrap();
+    s.execute_checked("file.interpretFootage", json!({"item": art.0, "toneMapHdr": false, "invertAlpha": true, "linearLight": false})).unwrap();
+    rasterise(&mut s, true);
+    let f = match &s.project.item(art).unwrap().kind {
+        ItemKind::Footage(f) => f.clone(),
+        _ => panic!("not footage"),
+    };
+    assert!(!f.tone_map_hdr_applies(), "{f:?}");
+    let decoded = s.footage.frame(art, &f, Tick::ZERO).unwrap();
+    let (comp, analysed) = frames(&s);
+    assert!(gap(&comp, &decoded) > 0.01, "the comp shows the decoded frame: nothing to compare");
+    let (got, want) = (analysed.get(320, 320), decoded.get(320, 320));
+    assert!(*analysed == *decoded, "the analysis frame of footage the tone map doesn't convert is not its decoded frame: {got:?} against {want:?}");
+}
+
 /// The Footage panel shows tone-mapped HLG footage itself, as it shows other footage: not the proxy
 /// the comp uses in its place, and a still at any of the panel's times, past the one frame long
 /// comp it is drawn through.

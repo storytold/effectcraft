@@ -1,4 +1,4 @@
-use super::{Arc, AtomicBool, Footage, Image, ItemId, ItemKind, Ordering, Tick};
+use super::{Arc, AtomicBool, Footage, Image, ItemId, ItemKind, Layer, Ordering, Tick};
 use crate::reads::ReadLog;
 
 /// How a [`FootageSource`] hands over float footage (OpenEXR, float TIFF), whose values are
@@ -336,6 +336,14 @@ impl FootageSource for CancellableFootage<'_> {
 /// placed page of an After Effects project (its codec is not stored there).
 pub fn is_vector_footage(f: &Footage) -> bool {
     matches!(f.codec.as_str(), "SVG" | "PDF" | "AI" | "EPS" | "VectorCraft") || f.placed_page
+}
+
+/// `layer` draws its footage `f` continuously rasterised (the Continuously Rasterize switch on
+/// vector footage): from the document at the layer's on-screen scale where the source rasterises
+/// it ([`FootageSource::vector_frame`]), not from decoded frames, so without the interpretation
+/// those get (Invert Alpha, Interpret As Linear Light).
+pub fn continuously_rasterised(layer: &Layer, f: &Footage) -> bool {
+    layer.switches.collapse && is_vector_footage(f)
 }
 
 /// How vector footage `f` is drawn at `scale` × its size: the image size, and the x and y scale
