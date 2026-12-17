@@ -81,6 +81,10 @@ impl FootageSource for Synthetic {
 
 impl Synthetic {
     fn read(f: &Footage, t: Tick, float: FloatCurve) -> Option<Arc<Image>> {
+        // (as the media layer: no frame of missing footage)
+        if f.missing {
+            return None;
+        }
         let (w, h) = size_of(&f.path);
         let mut img = Image::new(w, h);
         // `flash.mov` is red for its first frame and blue from its second (0.1 s) on.
@@ -909,6 +913,57 @@ fn footage_views_keep_the_pixels_of_footage_no_conversion_touches() {
             check(&s, &settings.to_string());
         }
     }
+}
+
+/// Missing footage has no frame to show, converted for SDR or not: the Footage panel and the
+/// Project panel thumbnail give none for missing tone-mapped HLG, as for other missing footage,
+/// rather than the empty frame of a composition whose footage reads nothing.
+#[test]
+fn missing_tone_mapped_footage_has_no_view() {
+    let mut s = session();
+    let h = import(&mut s, "/m/hlg.mov");
+    s.execute_checked("file.interpretFootage", json!({"item": h.0, "colorProfile": "rec2100hlg", "toneMapHdr": true})).unwrap();
+    s.edit("offline", None, |p, _| {
+        if let Some(ItemKind::Footage(f)) = p.item_mut(h).map(|i| &mut i.kind) {
+            f.missing = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let f = match &s.project.item(h).unwrap().kind {
+        ItemKind::Footage(f) => f.clone(),
+        _ => panic!("not footage"),
+    };
+    assert!(f.missing && f.tone_map_hdr_applies(), "{f:?}");
+    assert!(crate::commands::footage_panel::frame(&s, h, &f, Tick::ZERO).is_none(), "the Footage panel drew missing footage");
+    assert!((s.thumbnail_job(h, Tick::ZERO, 64).unwrap())().is_none(), "a thumbnail was drawn of missing footage");
+}
+
+/// The Footage panel shows tone-mapped HLG footage itself, as it shows other footage: not the proxy
+/// the comp uses in its place, and a still at any of the panel's times, past the one frame long
+/// comp it is drawn through.
+#[test]
+fn tone_mapped_views_show_the_footage_itself_at_any_time() {
+    let mut s = session();
+    let footage = |s: &Session, item: ItemId| match &s.project.item(item).unwrap().kind {
+        ItemKind::Footage(f) => f.clone(),
+        _ => panic!("not footage"),
+    };
+    let h = import(&mut s, "/m/hlg.mov");
+    s.execute_checked("file.interpretFootage", json!({"item": h.0, "colorProfile": "rec2100hlg", "toneMapHdr": true})).unwrap();
+    s.execute("comp.new", json!({"name": "C", "width": 4, "height": 4, "frameRate": 10, "duration": 1})).unwrap();
+    let c = s.active_comp_id().unwrap();
+    s.execute("layer.addItem", json!({"item": h.0})).unwrap();
+    let panel = |s: &Session, item: ItemId, t: f64| crate::commands::footage_panel::frame(s, item, &footage(s, item), Tick::from_seconds_f64(t)).unwrap();
+    let (own, shown) = (panel(&s, h, 0.0), s.render(c, Tick::ZERO, RenderOpts::default()));
+    s.execute("file.setProxy", json!({"item": h.0, "path": "/m/red16.png"})).unwrap();
+    assert!(gap(&s.render(c, Tick::ZERO, RenderOpts::default()), &shown) > 0.01, "the comp draws the proxy as the footage: nothing to compare");
+    assert_eq!(*panel(&s, h, 0.0), *own, "the Footage panel drew the proxy");
+    let still = import(&mut s, "/m/wide.png");
+    s.execute_checked("file.interpretFootage", json!({"item": still.0, "colorProfile": "rec2100hlg", "toneMapHdr": true})).unwrap();
+    let first = panel(&s, still, 0.0);
+    assert!(first.data.iter().all(|p| p[3] > 0.99), "the still's first frame is not drawn: {:?}", first.data);
+    assert_eq!(*panel(&s, still, 5.0), *first, "the still is gone 5 s in");
 }
 
 /// The Footage panel's frame and the Project panel thumbnail of footage `item` at its first frame
