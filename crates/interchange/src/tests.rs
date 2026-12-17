@@ -625,6 +625,13 @@ fn omf_counts_only_written_sound_tracks_and_clips() {
     let nest = effectcraft_project::build::layer(&mut p, &outer, "Main", LayerSource::Comp { item: cid }, (W, H), None);
     outer.layers.push(nest);
     let outer_id = comp_item(&mut p, "Outer", outer);
+    let title = layer(p.comp(cid).unwrap(), "Title").id;
+    for prerender in [PrerenderMode::Unsupported, PrerenderMode::All] {
+        let omf = ExportOptions { format: TimelineFormat::Omf, prerender, ..Default::default() };
+        assert!(plan_prerender(&p, cid, &omf).is_empty());
+        assert!(plan_prerender(&p, outer_id, &omf).is_empty());
+        assert_eq!(prerender_reason(&p, cid, title, &omf), None);
+    }
     let nested = export(&p, outer_id, &opts, &HashMap::new()).unwrap();
     assert_eq!((nested.sequences, nested.video_tracks, nested.audio_tracks, nested.clips), (1, 0, 1, 0));
     assert!(nested.warnings.iter().any(|w| w.contains("left as a gap")));
