@@ -522,16 +522,17 @@ enum Waited {
 }
 
 /// At most this many movie/audio files are kept open ([`Sources`]): the least recently used one
-/// nobody is using is closed beyond it (it opens again when asked for; a project that cycles
-/// through more files than this opens them again each time). Slots never opened go first: vector
-/// footage has one only to publish its problems against.
+/// nobody is using is closed beyond it, with what was found of it (it opens again when asked for,
+/// and finds that again; a project that cycles through more files than this opens them again each
+/// time). Slots never opened go first: vector footage has one only to publish its problems against.
 /// Still images and image sequences keep no file open (an OpenEXR file is opened for one decode).
 const MAX_OPEN_SOURCES: usize = 256;
 
 /// The opened movie/audio sources by path, with when each was last asked for, and what work on
-/// them found. A path's slot stands for its file as the pool has it, until the path is forgotten:
-/// work that started on a slot (an open, a decode, a conform) can end after that, so it publishes
-/// what it found only through [`Sources::findings_of`], which keeps nothing of a forgotten slot.
+/// them found. A path's slot stands for its file as the pool has it, until the path is forgotten or
+/// the slot is closed beyond [`MAX_OPEN_SOURCES`]: work that started on a slot (an open, a decode, a
+/// conform) can end after that, so it publishes what it found only through
+/// [`Sources::findings_of`], which keeps nothing of a slot that is no longer the path's.
 #[derive(Default)]
 struct Sources {
     map: HashMap<Arc<str>, (SourceSlot, u64)>,
@@ -546,8 +547,11 @@ struct Sources {
     hold: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-/// What work on the sources found, by path ([`Sources::findings`]). Kept until the path is
-/// forgotten, as the source it was found of is.
+/// What work on the sources found, by path ([`Sources::findings`]). Kept as long as the path's slot
+/// is, and let go of with it ([`Sources::forget`]): by a forget, or when the slot is closed beyond
+/// [`MAX_OPEN_SOURCES`]. The file can change with nothing forgetting its path (a replacement of
+/// the same size and modification time, which the footage watcher doesn't see), and the next slot
+/// opens the file there then: what the closed slot found would stand for that file too.
 #[derive(Default)]
 struct Findings {
     /// Movies that failed to open or decode, and vector footage a render budget refused (path to
@@ -556,14 +560,14 @@ struct Findings {
     problems: HashMap<Arc<str>, String>,
     /// Conformed files that failed to write (the source didn't decode) this session, with the
     /// footage path each is of: their audio is read from the decoder instead of trying again on
-    /// every read. One kept past its path's forget would outlive the source it failed from: a file
-    /// that replaces it at the same size and time has the same conformed name.
+    /// every read. One kept past its slot would outlive the source it failed from: a file that
+    /// replaces it at the same size and time has the same conformed name.
     conform_failed: HashMap<std::path::PathBuf, Arc<str>>,
 }
 
 impl Sources {
     /// The slot of `path` (new when there is none), as just used; the least recently used slot
-    /// beyond [`MAX_OPEN_SOURCES`] is dropped.
+    /// beyond [`MAX_OPEN_SOURCES`] is dropped, with what was found of its path.
     fn slot(&mut self, path: &Arc<str>) -> SourceSlot {
         self.clock = self.clock.wrapping_add(1);
         let clock = self.clock;
@@ -583,16 +587,17 @@ impl Sources {
                 .min_by_key(|(_, (s, used))| (s.opened.get().is_some(), *used))
                 .map(|(p, _)| p.clone())
         {
-            self.map.remove(&oldest);
+            self.forget(&oldest);
         }
         slot
     }
 
     /// The findings that work started on `slot` publishes about `path` to, while `slot` is still
-    /// the path's. `None` once the path was forgotten (or every path let go of) since that work
-    /// started: what it found was of the file the forget let go of, and would otherwise stand for
-    /// the path's next file (a movie put in place of a refused one, as File ▸ Reload Footage
-    /// opens it, would keep the refusal). Checked and written under the lock `forget` takes.
+    /// the path's. `None` once the path was forgotten, its slot closed, or every path let go of
+    /// since that work started: what it found was of the file the slot had, and would otherwise
+    /// stand for the path's next file (a movie put in place of a refused one, as File ▸ Reload
+    /// Footage opens it, would keep the refusal). Checked and written under the lock `forget`
+    /// takes.
     fn findings_of(&mut self, path: &str, slot: &SourceSlot) -> Option<&mut Findings> {
         let current = self.map.get(path).is_some_and(|(s, _)| Arc::ptr_eq(s, slot));
         current.then_some(&mut self.findings)
@@ -3460,5 +3465,33 @@ mod tests {
         let opens = pool.stats().opened;
         pool.inner.opened(&refused);
         assert_eq!(pool.stats().opened, opens, "the refused movie was opened again");
+    }
+
+    /// What work on a path's slot found goes with the slot when it is closed beyond
+    /// [`MAX_OPEN_SOURCES`], as when the path is forgotten. A refused movie written over with one
+    /// that shows, with nothing forgetting its path (a watcher that sees the same size and time),
+    /// opens in a new slot once the refused one is closed, and the refusal doesn't stay behind for
+    /// Render Queue to refuse it with.
+    #[test]
+    fn a_refusal_goes_with_its_slot_when_the_slot_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replaced.mkv");
+        // (the item it was imported as, from the movie that replaces the refused one)
+        let shown = movie(8, 4);
+        std::fs::write(&path, &shown).unwrap();
+        let footage = crate::probe::probe(&path).unwrap();
+        std::fs::write(&path, movie(5, 0)).unwrap();
+        let pool = MediaPool::new();
+        assert!(pool.frame(ItemId(1), &footage, Tick::ZERO).is_none(), "profile 5 showed");
+        assert!(FootageSource::problem(&pool, &footage).is_some(), "the refusal wasn't found");
+        std::fs::write(&path, &shown).unwrap();
+        // (as many movies asked for since: a missing file's slot is opened, to nothing)
+        for i in 0..MAX_OPEN_SOURCES {
+            pool.inner.opened(&format!("/clips/{i}.mov").into());
+        }
+        assert!(!lock(&pool.inner.sources).map.contains_key(footage.path.as_str()), "the refused movie, least recently used, stayed open");
+        assert_eq!(FootageSource::problem(&pool, &footage), None, "the closed slot's refusal was kept");
+        assert!(pool.frame(ItemId(1), &footage, Tick::ZERO).is_some(), "the movie in its place doesn't show");
+        assert_eq!(FootageSource::problem(&pool, &footage), None);
     }
 }
