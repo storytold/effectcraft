@@ -1236,9 +1236,11 @@ fn replace_with_solid(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn reload(s: &mut Session, p: &Value) -> Result<Value> {
     let items = items_p(s, p);
-    let (n, warnings) = crate::footage_reload::reload_items(s, &items)?;
-    s.toast_notes(&warnings);
-    Ok(json!({"reloaded": n, "warnings": warnings}))
+    let r = crate::footage_reload::reload_items(s, &items)?;
+    let errors: Vec<String> = r.failed.iter().map(|(path, e)| format!("{path}: {e}")).collect();
+    s.toast_notes(&errors);
+    s.toast_notes(&r.notes);
+    Ok(json!({"reloaded": r.reloaded, "errors": errors, "warnings": r.notes}))
 }
 
 fn reveal_in_finder(s: &mut Session, p: &Value) -> Result<Value> {

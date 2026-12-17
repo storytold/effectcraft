@@ -79,6 +79,26 @@ fn photocraft_reload_notes_the_canvas_for_the_composite_only() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// #4839: a composite saved without a codec (an older project) still gets its canvas note when it
+/// is relinked.
+#[test]
+fn relinking_a_photocraft_composite_without_a_codec_notes_the_canvas() {
+    let path = fixture("no-codec.pcraft", json!([]));
+    let mut s = Session { importer: Some(std::sync::Arc::new(Import)), ..Default::default() };
+    let whole = s.execute("file.import", json!({"paths": [path]})).unwrap();
+    assert_eq!(whole["warnings"].as_array().unwrap().len(), 1, "{whole}");
+    let ItemKind::Footage(f) = &mut std::sync::Arc::make_mut(&mut s.project).item_mut(ItemId(whole["items"][0].as_u64().unwrap())).unwrap().kind else {
+        panic!("not footage")
+    };
+    f.codec.clear();
+    let found = std::path::Path::new(&path).with_file_name("no-codec-found");
+    std::fs::create_dir_all(&found).unwrap();
+    std::fs::rename(&path, found.join("no-codec.pcraft")).unwrap();
+    let r = s.execute("file.relinkFootage", json!({"folder": found, "wait": true})).unwrap();
+    assert_eq!((&r["relinked"], &r["warnings"]), (&json!(1), &whole["warnings"]), "{r}");
+    std::fs::remove_dir_all(found).unwrap();
+}
+
 #[test]
 fn photocraft_composition_keeps_layer_names_visibility_opacity_and_blend() {
     let layers = json!([

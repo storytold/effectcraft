@@ -128,7 +128,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                             if old.kind != FootageKind::Sequence || (!old.sequence.is_empty() && sequence_at(old, path).is_some()) {
                                 confidence = "high";
                                 reason = "exact filename and compatible source metadata".into();
-                                accepted.push((path.clone(), note.clone()));
+                                accepted.push((path.clone(), f.codec.clone(), note.clone()));
                             } else {
                                 reason = "sequence is incomplete".into();
                             }
@@ -143,7 +143,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 candidates.push(json!({"path": path, "confidence": confidence, "reason": reason}));
             }
             let status = if !supported { "unsupported" } else if candidates.is_empty() { "notFound" } else if candidates.len() > 1 { "ambiguous" } else if accepted.len() == 1 { "matched" } else { "incompatible" };
-            if status == "matched" && let Some((path, note)) = accepted.pop() {
+            if status == "matched" && let Some((path, codec, note)) = accepted.pop() {
                 let mut new = old.clone();
                 if old.kind == FootageKind::Sequence {
                     new.sequence = sequence_at(old, &path).ok_or_else(|| "sequence changed during search; run the search again".to_string())?;
@@ -154,7 +154,9 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                     FootageKind::Sequence => Source::Sequence { files: new.sequence.clone(), alphabetical: new.alphabetical },
                     _ => Source::File(new.path.clone()),
                 };
-                warnings.extend(import_note(services.as_ref(), report_missing_frames, &src.name(), &new, note));
+                // An item saved without a codec stays so, but the note depends on the file's.
+                let found = Footage { codec, ..new.clone() };
+                warnings.extend(import_note(services.as_ref(), report_missing_frames, &src.name(), &found, note));
                 updates.push((*id, old.clone(), new));
             }
             rows.push(json!({"item": id.0, "original": old.path, "status": status, "candidates": candidates}));
