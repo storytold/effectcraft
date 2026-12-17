@@ -119,6 +119,14 @@ fn cmd_equal_and_minus_zoom_the_focused_panel() {
     assert!(zoomed_out < zoomed_in, "{zoomed_out} < {zoomed_in}");
     key(&mut h, Key::Plus, Modifiers::COMMAND);
     assert!(h.state().ui.layer_zoom.unwrap() > zoomed_out, "Cmd++ (the plus key itself) zooms in too");
+    // On a US keyboard "+" is Shift+=, and the event may report either Equals or Plus with
+    // Shift held: both must zoom (mods_match compares Shift exactly).
+    let before_shift = h.state().ui.layer_zoom.unwrap();
+    key(&mut h, Key::Equals, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert!(h.state().ui.layer_zoom.unwrap() > before_shift, "Cmd+Shift+= zooms in");
+    let before_shift_plus = h.state().ui.layer_zoom.unwrap();
+    key(&mut h, Key::Plus, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert!(h.state().ui.layer_zoom.unwrap() > before_shift_plus, "Cmd+Shift++ (reported Plus) zooms in");
     assert!((h.ctx.zoom_factor() - 1.0).abs() < 0.01, "egui's own UI zoom stays out of it: {}", h.ctx.zoom_factor());
     assert_eq!(h.state().ui.viewer.zoom, None, "the Composition viewer keeps Fit while the Layer panel has focus");
 }

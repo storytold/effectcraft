@@ -694,7 +694,10 @@ fn frontend_commands_are_bindable_with_panel_scope() {
     // View ▸ Zoom In / Out carry Cmd/Ctrl+=/- (and Cmd/Ctrl++ for the plus key), after
     // After Effects, besides the plain `.` / `,` keys (#570).
     let s2 = Session::default();
-    assert_eq!(s2.shortcuts().keys["view.zoomIn"], vec!["Cmd+=".to_string(), ".".into(), "Cmd++".into()]);
+    assert_eq!(
+        s2.shortcuts().keys["view.zoomIn"],
+        vec!["Cmd+=".to_string(), ".".into(), "Cmd++".into(), "Cmd+Shift+=".into()]
+    );
     assert_eq!(s2.shortcuts().keys["view.zoomOut"], vec!["Cmd+-".to_string(), ",".into()]);
     assert_eq!(b.scope, "Timeline");
     assert_eq!(s.shortcuts().shortcut_of("tool.hand", &json!(null)), Some("H"));

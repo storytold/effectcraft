@@ -58,7 +58,9 @@ pub fn specs() -> Vec<CommandSpec> {
             has_comp
         ),
         // Viewer.
-        cmd!("view.zoomIn", "Zoom In", ["View"], ["Cmd+=", ".", "Cmd++"], "{}", has_comp, |s, p| frontend(s, "view.zoomIn", p)),
+        // "Cmd+Shift+=" is what Cmd/Ctrl+"+" is on a US keyboard (Shift is required for '+'),
+        // and mods_match compares Shift exactly, so the plain bindings alone miss it.
+        cmd!("view.zoomIn", "Zoom In", ["View"], ["Cmd+=", ".", "Cmd++", "Cmd+Shift+="], "{}", has_comp, |s, p| frontend(s, "view.zoomIn", p)),
         cmd!("view.zoomOut", "Zoom Out", ["View"], ["Cmd+-", ","], "{}", has_comp, |s, p| frontend(s, "view.zoomOut", p)),
         fe!("view.rulers", "Show Rulers", ["View"], Some("Cmd+R"), "{value?}", always),
         fe!("view.panelBackground", "Panel Background Color", [], None, "{color?: black|darkGray|mediumGray|lightGray|white|custom|#hex, pick?: true}", always),
