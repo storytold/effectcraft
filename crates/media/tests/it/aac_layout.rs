@@ -310,6 +310,100 @@ fn mpeg_aac_mixes_by_the_stream_played() {
     }
 }
 
+/// Generate the same LATM tone with an unsupported picture, an additional Opus track,
+/// or a playable H.264 picture. The fallback reader must keep the real streams (#4960).
+#[test]
+fn latm_fallback_keeps_playable_streams_and_warns_only_about_omissions() {
+    use craft_video::h264::{Encoder, EncoderConfig, YuvFrame};
+    use effectcraft_media::{probe_bytes_noting, probe_noting};
+    use effectcraft_project::FootageKind;
+
+    let (_, raw) = encode(&[L, R], false);
+    let mut config = EncoderConfig::new(16, 16, 25, 1);
+    config.intra_only = true;
+    config.threads = 1;
+    let mut encoder = Encoder::new(config).unwrap();
+    let uv = [128; 8 * 8];
+    let mut pictures = Vec::new();
+    for i in 0..50 {
+        let y = [if i % 2 == 0 { 48 } else { 192 }; 16 * 16];
+        pictures.extend(encoder.encode(&YuvFrame { y: &y, u: &uv, v: &uv, y_stride: 16, uv_stride: 8 }, i * 3600).unwrap());
+    }
+    pictures.extend(encoder.flush());
+
+    for (name, h264, opus, bad_latm) in [
+        ("part2-latm.ts", false, false, false),
+        ("both-latm.ts", false, true, false),
+        ("opus-latm.ts", true, true, false),
+        ("h264-latm.ts", true, false, false),
+        ("bad-latm-first.ts", true, true, true),
+        ("bad-latm-last.ts", true, true, true),
+    ] {
+        let mut ts = Ts::default();
+        let mut streams = vec![(if h264 { 0x1B } else { 0x10 }, 0x101)];
+        if opus {
+            streams.push((0x06, 0x102));
+        }
+        streams.push((0x11, 0x103));
+        if name == "bad-latm-first.ts" {
+            streams.swap(1, 2);
+        }
+        ts.psi(&streams);
+        for (i, unit) in raw.iter().enumerate() {
+            if let Some(frame) = pictures.get(i) {
+                // MPEG-4 Part 2 visual object sequence and picture.
+                let part2 = [0, 0, 1, 0xB0, 1, 0, 0, 1, 0xB6, 0x10, 0x60];
+                let mut picture = pes(frame.pts, if h264 { &frame.data } else { &part2 });
+                picture[3] = 0xE0;
+                ts.pes(0x101, &picture);
+            }
+            if opus {
+                // One 20 ms Opus packet with its transport control header.
+                let mut sound = pes(1800 * i as i64, &[0x7F, 0xE0, 3, 0xF8, 0xFF, 0xFE]);
+                sound[3] = 0xBD;
+                ts.pes(0x102, &sound);
+            }
+            let mut frame = loas(2, unit);
+            if bad_latm {
+                // audioMuxVersion = 1 with audioMuxVersionA = 1 is unsupported.
+                frame[3] |= 0x60;
+            }
+            ts.pes(0x103, &pes(1920 * i as i64, &frame));
+        }
+        let path = write(name, &ts.out);
+        let memory = format!("/mem/{name}");
+        let bytes: Arc<[u8]> = ts.out.into();
+        let pool = MediaPool::new();
+        pool.add_bytes(&memory, bytes.clone());
+        for (footage, warning) in [probe_noting(&path).unwrap(), probe_bytes_noting(&memory, bytes).unwrap()] {
+            assert_eq!(footage.has_audio, !bad_latm, "{name}");
+            assert_eq!(footage.has_video, h264);
+            assert_eq!(footage.kind, if h264 { FootageKind::Video } else { FootageKind::Audio });
+            assert!(footage.duration > Tick::from_seconds_f64(1.5));
+            if !bad_latm {
+                check(name, &[L, R], &mix(&pool, &footage));
+            }
+            if h264 {
+                assert_eq!((footage.width, footage.height), (16, 16));
+                let first = pool.frame_at(&footage, Tick::ZERO).unwrap();
+                let second = pool.frame_at(&footage, Tick::from_units(1, 25)).unwrap();
+                assert!(first.data[0] < second.data[0]);
+            } else {
+                assert!(footage.codec.contains("AAC"));
+            }
+            if h264 && !opus {
+                assert_eq!(warning, None);
+            } else {
+                let warning = warning.expect("partial import must warn");
+                assert!(warning.contains(name), "{warning}");
+                assert_eq!(warning.contains("MPEG-4 Part 2"), !h264, "{warning}");
+                assert_eq!(warning.contains("Opus"), opus, "{warning}");
+                assert!(!warning.contains("AAC") && !warning.contains("H.264"), "{warning}");
+            }
+        }
+    }
+}
+
 /// A LOAS frame of `payload` with its StreamMuxConfig: AAC LC, 48 kHz, channel configuration
 /// `config`.
 fn loas(config: u32, payload: &[u8]) -> Vec<u8> {
@@ -414,7 +508,10 @@ impl Ts {
         self.section(0, &[0x00, 0xB0, 13, 0, 1, 0xC1, 0, 0, 0, 1, 0xE1, 0x00]);
         let mut pmt = vec![0x02, 0xB0, 0, 0, 1, 0xC1, 0, 0, 0xE1, 0x01, 0xF0, 0];
         for &(kind, pid) in streams {
-            pmt.extend([kind, 0xE0 | (pid >> 8) as u8, pid as u8, 0xF0, 0]);
+            // Private PES in these fixtures carries stereo Opus (registration and audio descriptors).
+            let descriptors: &[u8] = if kind == 0x06 { b"\x05\x04Opus\x7F\x02\x80\x02" } else { &[] };
+            pmt.extend([kind, 0xE0 | (pid >> 8) as u8, pid as u8, 0xF0, descriptors.len() as u8]);
+            pmt.extend_from_slice(descriptors);
         }
         pmt[2] = (pmt.len() + 1) as u8;
         self.section(0x100, &pmt);
