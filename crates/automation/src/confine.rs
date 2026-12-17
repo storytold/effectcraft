@@ -1027,6 +1027,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn an_errors_only_render_log_linked_out_of_the_write_roots_is_refused_without_log_path() {
+        let base = std::env::temp_dir().join(format!("ec-confine-log-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (write, outside) = (base.join("out"), base.join("elsewhere"));
+        for d in [&write.join("sub"), &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let c = Confinement::new(&[], std::slice::from_ref(&write)).unwrap();
+        // The output is a link to another folder inside the root, so scanning the output's real
+        // folder for links does not see the log's name beside the output.
+        std::fs::write(write.join("sub/shot.mp4"), b"x").unwrap();
+        std::os::unix::fs::symlink(write.join("sub/shot.mp4"), write.join("shot.mp4")).unwrap();
+        let output = write.join("shot.mp4").to_string_lossy().into_owned();
+        let log = effectcraft_engine::project::render_queue::log_path(&output);
+        let item = serde_json::json!({"outputPath": output, "logLabel": "Errors Only"});
+        let queue = serde_json::json!({"items": [item]});
+        assert!(c.check_lookup(&Lookup::RenderOutputs, &queue).is_ok());
+        std::fs::write(outside.join("victim"), b"x").unwrap();
+        std::os::unix::fs::symlink(outside.join("victim"), &log).unwrap();
+        let with_log = serde_json::json!({"items": [{"outputPath": output, "logLabel": "Errors Only", "logPath": log}]});
+        assert!(c.check_lookup(&Lookup::RenderOutputs, &with_log).is_err(), "refused when the item names its log");
+        // An Errors Only item that has not failed reports no `logPath`, but a failed render would
+        // still write its log there.
+        assert!(c.check_lookup(&Lookup::RenderOutputs, &queue).is_err(), "refused when the item names no log");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn numbered_render_folders_with_links_out_of_the_write_roots_are_refused() {
         let base = std::env::temp_dir().join(format!("ec-confine-seq-dir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
