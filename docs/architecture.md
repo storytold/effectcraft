@@ -504,8 +504,10 @@ Interpret Footage, else sRGB) and the top-level comp is converted to the sRGB di
 HLG footage with Interpret Footage ▸ Tone Map HDR to SDR (on for HLG imports) is converted as an
 SDR display shows it (`Conversion::hlg_to_sdr`: craft-libs' BT.2100 OOTF for 100 cd/m²,
 `craft_color_transform::hlg::Ootf`, HLG 100% at SDR white; the GPU kernel takes its weights and
-exponent). Without a working space it always is, into the Working Gamma's encoding: nothing
-converts to the output space then, so an HDR output space doesn't stop it. With one it is
+exponent), unless Interpret Footage ▸ Preserve RGB is on too: that passes the file's values
+through unconverted and wins (`Footage::tone_map_hdr_applies`). Without Preserve RGB and without
+a working space it always is, into the Working Gamma's encoding: nothing converts to the output
+space then, so an HDR output space doesn't stop it. With one it is
 converted into the working space while the working and output spaces are both SDR; an HDR
 working or output space (Rec. 2100 PQ or HLG) keeps the BT.2408 scene-light mapping
 (`Pipe::hlg_to_sdr`). Linearize

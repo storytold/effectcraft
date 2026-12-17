@@ -72,9 +72,11 @@ impl FootageView {
     /// footage's size) on the CPU, from `footage`. `None` when no picture of the footage was read,
     /// as for footage drawn as decoded, so callers keep nothing and read it again.
     pub fn frame(&self, footage: &dyn FootageSource, t: Tick, scale: f64) -> Option<Arc<Image>> {
-        // (a still's comp is one frame long, and the Footage panel's time can run past it)
-        let end = self.project.comp(self.comp).map_or(Tick::ZERO, |c| c.duration - c.frame_duration());
-        let t = t.clamp(Tick::ZERO, end.max(Tick::ZERO));
+        // Held to the comp's last frame, where its layer still draws: a still's comp is one frame
+        // long and the Footage panel's time can run past it, and a movie whose duration ends off
+        // the frame grid has a final partial frame, which views of footage drawn as decoded show.
+        let end = self.project.comp(self.comp).map_or(Tick::ZERO, Comp::last_frame_time);
+        let t = t.clamp(Tick::ZERO, end);
         // A failed read leaves the footage's layer out, so the comp's frame alone would be the
         // empty frame of transparent footage: the compositor's own reads say whether it read.
         // (never called off here: a caller that calls its reads off gives a source that does)
