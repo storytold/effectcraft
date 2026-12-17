@@ -198,7 +198,7 @@ fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, it: &Item) -> Option<egu
     let (rev, current) = thumbnail_key(app, ctx, it, t);
     let cached: Option<Thumb> = ctx.data(|d| d.get_temp(key));
     let mut tex = cached.as_ref().map(|Thumb(_, t)| t.clone());
-    let have = cached.as_ref().map(|Thumb(r, _)| *r);
+    let mut have = cached.as_ref().map(|Thumb(r, _)| *r);
     // A finished render: upload it.
     let pending: Option<PendingThumb> = ctx.data(|d| d.get_temp(pkey));
     if let Some(PendingThumb(prev, slot)) = &pending {
@@ -212,9 +212,9 @@ fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, it: &Item) -> Option<egu
                     d.remove::<PendingThumb>(pkey);
                 });
                 tex = Some(t);
-                if *prev == rev {
-                    return tex;
-                }
+                // The check below is of what shows now, this render: the key may have gone back
+                // to the thumbnail it replaced, which must then be rendered again.
+                have = Some(*prev);
             }
             Some(None) => {
                 ctx.data_mut(|d| d.remove::<PendingThumb>(pkey));
