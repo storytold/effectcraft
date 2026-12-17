@@ -212,6 +212,10 @@ pub fn missing_item_problem(item: &effectcraft_project::Item) -> Option<String> 
 pub struct CancellableFootage<'a> {
     pub inner: &'a dyn FootageSource,
     pub cancel: Arc<AtomicBool>,
+    /// Set once a read of a frame's picture comes back with one (`None`: not noted). A read that
+    /// fails leaves its layer out of the render, so the rendered frame can't tell it from footage
+    /// that reads as transparent.
+    pub pictured: Option<&'a AtomicBool>,
 }
 
 impl CancellableFootage<'_> {
@@ -223,14 +227,25 @@ impl CancellableFootage<'_> {
         self.inner.cancellable(&self.cancel, &mut || out = f.take().and_then(|f| f()));
         out
     }
+
+    /// [`Self::read`] of a frame's picture, noted in [`Self::pictured`] when it gives one.
+    fn picture<P>(&self, f: impl FnOnce() -> Option<P>) -> Option<P> {
+        let out = self.read(f);
+        if out.is_some()
+            && let Some(pictured) = self.pictured
+        {
+            pictured.store(true, Ordering::Relaxed);
+        }
+        out
+    }
 }
 
 impl FootageSource for CancellableFootage<'_> {
     fn frame(&self, item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<Image>> {
-        self.read(|| self.inner.frame(item, footage, t))
+        self.picture(|| self.inner.frame(item, footage, t))
     }
     fn frame_at_size(&self, item: ItemId, footage: &Footage, t: Tick, width: u32, height: u32) -> Option<Arc<Image>> {
-        self.read(|| self.inner.frame_at_size(item, footage, t, width, height))
+        self.picture(|| self.inner.frame_at_size(item, footage, t, width, height))
     }
     fn audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Option<Vec<f32>> {
         self.inner.audio(item, footage, t, frames, rate)
@@ -285,7 +300,7 @@ impl FootageSource for CancellableFootage<'_> {
         self.inner.cache_budget()
     }
     fn vector_frame(&self, item: ItemId, footage: &Footage, scale: f64) -> Option<Arc<Image>> {
-        self.read(|| self.inner.vector_frame(item, footage, scale))
+        self.picture(|| self.inner.vector_frame(item, footage, scale))
     }
     fn cancellable(&self, cancel: &Arc<AtomicBool>, f: &mut dyn FnMut()) {
         self.inner.cancellable(cancel, f)
@@ -300,17 +315,20 @@ impl FootageSource for CancellableFootage<'_> {
     fn problem(&self, footage: &Footage) -> Option<String> {
         self.inner.problem(footage)
     }
+    fn item_problem(&self, item: &effectcraft_project::Item) -> Option<String> {
+        self.inner.item_problem(item)
+    }
     fn frame_with(&self, item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
-        self.read(|| self.inner.frame_with(item, footage, t, size, float))
+        self.picture(|| self.inner.frame_with(item, footage, t, size, float))
     }
     fn frame_rows(&self, item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve, rows: (i64, i64)) -> Option<Arc<Image>> {
-        self.read(|| self.inner.frame_rows(item, footage, t, size, float, rows))
+        self.picture(|| self.inner.frame_rows(item, footage, t, size, float, rows))
     }
     fn reads_rows(&self, footage: &Footage, t: Tick) -> bool {
         self.inner.reads_rows(footage, t)
     }
     fn frame8(&self, item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<crate::disk_cache::Frame8>> {
-        self.read(|| self.inner.frame8(item, footage, t, size, float))
+        self.picture(|| self.inner.frame8(item, footage, t, size, float))
     }
 }
 

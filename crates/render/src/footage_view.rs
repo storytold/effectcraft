@@ -6,14 +6,16 @@
 //! ([`crate::cineon_frame`]).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use effectcraft_project::{Comp, Footage, FootageKind, Item, ItemId, ItemKind, LayerSource, Project, ProjectSettings, build};
 use effectcraft_time::Tick;
 
-use crate::{FootageSource, Image, RenderOpts, Renderer, color, disk_cache};
+use crate::{CancellableFootage, FootageSource, Image, RenderOpts, Renderer, color, disk_cache, is_vector_footage};
 
 /// Footage as the one layer of a composition of its size, pixel aspect, frame rate and duration,
-/// in a project of its own with the project's settings.
+/// in a project of its own with the project's settings. Vector footage is continuously
+/// rasterised there.
 pub struct FootageView {
     project: Project,
     comp: ItemId,
@@ -50,7 +52,11 @@ impl FootageView {
         let comp = Comp { pixel_aspect: f.pixel_aspect, ..Comp::new(f.width, f.height, f.frame_rate, duration) };
         let id = project.add_item("", Default::default(), None, ItemKind::Comp(comp.into()));
         let comp = project.comp(id)?.clone();
-        let layer = build::layer(&mut project, &comp, "", LayerSource::Footage { item }, (f.width, f.height), None);
+        let mut layer = build::layer(&mut project, &comp, "", LayerSource::Footage { item }, (f.width, f.height), None);
+        // Vector footage is drawn at the view's scale, as Continuously Rasterize draws it and as
+        // views draw other vector footage: its declared size can be a 16384² canvas, gigabytes of
+        // pixels to rasterise for a thumbnail.
+        layer.switches.collapse = is_vector_footage(f);
         project.comp_mut(id)?.layers.push(layer);
         Some(FootageView { project, comp: id })
     }
@@ -63,11 +69,18 @@ impl FootageView {
     }
 
     /// The view at source time `t` (premultiplied): the composition rendered at `scale` (1 = the
-    /// footage's size) on the CPU, from `footage`.
-    pub fn frame(&self, footage: &dyn FootageSource, t: Tick, scale: f64) -> Arc<Image> {
+    /// footage's size) on the CPU, from `footage`. `None` when no picture of the footage was read,
+    /// as for footage drawn as decoded, so callers keep nothing and read it again.
+    pub fn frame(&self, footage: &dyn FootageSource, t: Tick, scale: f64) -> Option<Arc<Image>> {
         // (a still's comp is one frame long, and the Footage panel's time can run past it)
         let end = self.project.comp(self.comp).map_or(Tick::ZERO, |c| c.duration - c.frame_duration());
         let t = t.clamp(Tick::ZERO, end.max(Tick::ZERO));
-        Arc::new(Renderer::new(&self.project, footage, RenderOpts { scale, ..RenderOpts::default() }).comp_frame(self.comp, t))
+        // A failed read leaves the footage's layer out, so the comp's frame alone would be the
+        // empty frame of transparent footage: the compositor's own reads say whether it read.
+        // (never called off here: a caller that calls its reads off gives a source that does)
+        let pictured = AtomicBool::new(false);
+        let read = CancellableFootage { inner: footage, cancel: Arc::default(), pictured: Some(&pictured) };
+        let img = Renderer::new(&self.project, &read, RenderOpts { scale, ..RenderOpts::default() }).comp_frame(self.comp, t);
+        pictured.load(Ordering::Relaxed).then(|| Arc::new(img))
     }
 }
