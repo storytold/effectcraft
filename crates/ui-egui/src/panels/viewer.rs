@@ -93,6 +93,8 @@ struct Grabs {
     keys: Vec<Pos2>,
     lights: Vec<Rect>,
     axes: Vec<(LayerId, [Pos2; 2], [f64; 3], [f64; 3])>,
+    /// The 3D gizmo's rotation rings and scale handles.
+    gizmo: Vec<gizmo3d::Part>,
     /// Region-of-interest handles.
     roi: Vec<Pos2>,
     /// Visible, unlocked guides on screen: (x or y, vertical).
@@ -105,9 +107,9 @@ fn grabs_id() -> egui::Id {
 }
 
 /// Whether a Selection-tool press at `pos` grabs one of the viewer's own controls (a layer's
-/// bounding-box handle or gizmo arrow, a mask vertex or tangent, a motion-path key, a guide, a
-/// region-of-interest handle) instead of the layer under it, with the reach the viewer gives
-/// them. An overlay that takes presses on a layer leaves these to the viewer.
+/// bounding-box handle, a 3D gizmo arrow, ring or scale handle, a mask vertex or tangent, a
+/// motion-path key, a guide, a region-of-interest handle) instead of the layer under it, with the
+/// reach the viewer gives them. An overlay that takes presses on a layer leaves these to the viewer.
 pub(crate) fn grabs_at(ctx: &egui::Context, pos: Pos2) -> bool {
     ctx.data(|d| {
         let Some(g) = d.get_temp::<Grabs>(grabs_id()) else { return false };
@@ -117,6 +119,7 @@ pub(crate) fn grabs_at(ctx: &egui::Context, pos: Pos2) -> bool {
             || g.keys.iter().any(|k| k.distance(pos) < 6.0)
             || g.lights.iter().any(|r| r.contains(pos))
             || axis_at(&g.axes, pos).is_some()
+            || gizmo3d::part_at(&g.gizmo, pos).is_some()
             || g.roi.iter().any(|h| h.distance(pos) < 6.0)
             || g.guides.iter().any(|&(at, vertical)| (if vertical { pos.x } else { pos.y } - at).abs() < 4.0)
     })
@@ -212,6 +215,8 @@ struct Vw<'a> {
     gesture: Option<Gesture>,
     handle_hits: Vec<(LayerId, usize, Pos2, egui::CursorIcon)>,
     axis_hits: Vec<(LayerId, [Pos2; 2], [f64; 3], [f64; 3])>,
+    /// The 3D gizmo's rotation rings and scale handles, which a press takes after the arrows.
+    gizmo_hits: Vec<gizmo3d::Part>,
     light_handles: Vec<tools::LightHandle>,
     vertex_hits: Vec<VertexHit>,
     vertex_marks: Vec<ov::VertexMark>,
@@ -275,6 +280,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         gesture: None,
         handle_hits: vec![],
         axis_hits: vec![],
+        gizmo_hits: vec![],
         light_handles: vec![],
         vertex_hits: vec![],
         vertex_marks: vec![],
@@ -647,6 +653,7 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
     let painter = v.painter.clone();
     let mut handle_hits = std::mem::take(&mut v.handle_hits);
     let mut axis_hits = std::mem::take(&mut v.axis_hits);
+    let mut gizmo_hits = std::mem::take(&mut v.gizmo_hits);
     let mut vertex_hits = std::mem::take(&mut v.vertex_hits);
     let mut vertex_marks = std::mem::take(&mut v.vertex_marks);
     let mut key_hits = std::mem::take(&mut v.key_hits);
@@ -768,22 +775,26 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
                 painter.line_segment([s - vec2(9.0, 0.0), s + vec2(9.0, 0.0)], Stroke::new(1.0, Color32::WHITE));
                 painter.line_segment([s - vec2(0.0, 9.0), s + vec2(0.0, 9.0)], Stroke::new(1.0, Color32::WHITE));
                 app.auto.add(&format!("viewer.anchor.{}", l.id.0), Rect::from_center_size(s, vec2(12.0, 12.0)), "anchor point");
-                // 3D axis gizmo (the side panes of a view layout draw the same arrows).
+                // 3D axis gizmo: the arrows, the rotation rings under them and the scale handles
+                // over them, as the tool and the Move | Rotate | Scale switch offer them (the side
+                // panes of a view layout draw the same).
                 if l.is_3d() {
-                    for g in axis_arrows(ectx, l, a, &map) {
-                        painter.arrow(g.tail, g.tip - g.tail, Stroke::new(2.0, g.color));
-                        if !l.switches.locked {
-                            // The inner part stays on the anchor point, which drags the layer freely.
-                            axis_hits.push((l.id, [g.tail + (g.tip - g.tail) * 0.35, g.tip], g.drag.0, g.drag.1));
-                            app.auto.add(&format!("viewer.gizmo.{}.{}", l.id.0, g.name), Rect::from_center_size(g.tip, vec2(12.0, 12.0)), "3D axis");
-                        }
+                    let g = gizmo3d::gizmo(ectx, l, a, &map, gizmo3d::Mode::of(app));
+                    gizmo3d::draw(&painter, &g);
+                    for arrow in g.arrows.iter().filter(|_| g.grabs_arrows) {
+                        axis_hits.push((l.id, gizmo3d::arrow_grab(arrow), arrow.drag.0, arrow.drag.1));
+                        app.auto.add(&format!("viewer.gizmo.{}.{}", l.id.0, arrow.name), Rect::from_center_size(arrow.tip, vec2(12.0, 12.0)), "3D axis");
                     }
+                    gizmo_hits.extend(g.parts);
                 }
             }
         }
+        let arrows: Vec<[Pos2; 2]> = axis_hits.iter().map(|h| h.1).collect();
+        gizmo3d::register(app, "viewer.gizmo", &gizmo_hits, &arrows, map.area);
     }
     v.handle_hits = handle_hits;
     v.axis_hits = axis_hits;
+    v.gizmo_hits = gizmo_hits;
     v.vertex_hits = vertex_hits;
     v.vertex_marks = vertex_marks;
     v.key_hits = key_hits;
@@ -1133,6 +1144,7 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
     let painter = v.painter.clone();
     let handle_hits = std::mem::take(&mut v.handle_hits);
     let axis_hits = std::mem::take(&mut v.axis_hits);
+    let gizmo_hits = std::mem::take(&mut v.gizmo_hits);
     let vertex_hits = std::mem::take(&mut v.vertex_hits);
     let key_hits = std::mem::take(&mut v.key_hits);
     let motion_frames = std::mem::take(&mut v.motion_frames);
@@ -1195,6 +1207,8 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
                     egui::CursorIcon::PointingHand
                 } else if axis_at(&axis_hits, hp).is_some() || tools::light_handle_at(&v.light_handles, hp).is_some() {
                     egui::CursorIcon::Move
+                } else if let Some(part) = gizmo3d::part_at(&gizmo_hits, hp) {
+                    gizmo3d::cursor(part)
                 } else if let Some((.., cursor)) = handle_hits.iter().find(|(_, _, h, _)| h.distance(hp) < HANDLE) {
                     *cursor
                 } else {
@@ -1232,6 +1246,7 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
     }
     v.handle_hits = handle_hits;
     v.axis_hits = axis_hits;
+    v.gizmo_hits = gizmo_hits;
     v.vertex_hits = vertex_hits;
     v.key_hits = key_hits;
     v.motion_frames = motion_frames;
@@ -1309,11 +1324,17 @@ fn drag_merge_key(ui: &egui::Ui) -> String {
 /// entries re-pointed at the copies. If the duplicate fails the originals are dragged as they were.
 fn alt_duplicate(app: &mut EffectcraftApp, ui: &egui::Ui, layers: Vec<MoveLayer>) -> Vec<MoveLayer> {
     let ids: Vec<u64> = layers.iter().map(|l| l.0.0).collect();
+    let Some(copies) = alt_copies(app, ui, &ids) else { return layers };
+    layers.into_iter().zip(copies).map(|((_, p0, ax, ay), copy)| (LayerId(copy), p0, ax, ay)).collect()
+}
+
+/// Duplicate layers `ids` for an Alt-drag (`edit.duplicate`, selecting the copies) in the drag's
+/// undo step and return the copies, in order; `None` when the duplicate fails.
+fn alt_copies(app: &mut EffectcraftApp, ui: &egui::Ui, ids: &[u64]) -> Option<Vec<u64>> {
     // A key left over from the previous drag would fold this copy into that drag's undo step.
     app.session.history.merge_key = None;
     let made = app.session.execute("edit.duplicate", json!({"layers": ids, "merge": drag_merge_key(ui)}));
-    let Ok(copies) = made.map(|v| serde_json::from_value::<Vec<u64>>(v).unwrap_or_default()) else { return layers };
-    layers.into_iter().zip(copies).map(|((_, p0, ax, ay), copy)| (LayerId(copy), p0, ax, ay)).collect()
+    made.ok().map(|v| serde_json::from_value::<Vec<u64>>(v).unwrap_or_default())
 }
 
 /// For each layer of a Move, whether one of its ancestors is in the Move as well: it follows that
@@ -1358,6 +1379,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
     let ft = std::mem::take(&mut v.ft);
     let handle_hits = std::mem::take(&mut v.handle_hits);
     let axis_hits = std::mem::take(&mut v.axis_hits);
+    let gizmo_hits = std::mem::take(&mut v.gizmo_hits);
     let vertex_hits = std::mem::take(&mut v.vertex_hits);
     let key_hits = std::mem::take(&mut v.key_hits);
     let paths = std::mem::take(&mut v.paths);
@@ -1383,6 +1405,8 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
         let cpt = map.to_comp(pos);
         let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
         let tool = if space_pan { Tool::Hand } else { app.ui.tool };
+        // (the Rotation tool's ring under the press, looked up once)
+        let ring = (tool == Tool::Rotate).then(|| gizmo3d::part_at(&gizmo_hits, press)).flatten();
         let light_handle = tools::light_handle_at(&v.light_handles, press);
         let g = match tool {
             Tool::Hand => Some(Gesture::Pan { start_pan: app.ui.viewer.pan }),
@@ -1409,6 +1433,8 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                 })
             }
             Tool::MaskFeather => ov::begin_feather(app, ectx, &paths, &map, press).map(Gesture::Overlay),
+            // A selected 3D layer's rotation ring turns that axis' Rotation.
+            Tool::Rotate if ring.is_some() => ring.and_then(|part| gizmo3d::begin(app, ui, ectx, &map, part, press, mods.alt)),
             // The layer under the press is the one that turns.
             Tool::Rotate => pick(app, ectx, map.to_comp(press), mods.shift).map(|l| {
                 let layer = comp.layer(l).cloned();
@@ -1551,6 +1577,9 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                         let applied_path = move_path.then(|| ([0.0; 2], Arc::downgrade(&app.session.project)));
                         Gesture::Move { layers, start: cpt, snap_src: None, applied_path }
                     })
+                } else if let Some(part) = gizmo3d::part_at(&gizmo_hits, press) {
+                    // Then its scale handles and rotation rings, also over the box handles.
+                    gizmo3d::begin(app, ui, ectx, &map, part, press, mods.alt)
                 } else if let Some((lid, hi, ..)) = handle_hits.iter().find(|(_, _, h, _)| h.distance(press) < HANDLE + 2.0).cloned() {
                     let layer = comp.layer(lid).cloned();
                     layer.and_then(|layer| {
@@ -1630,6 +1659,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
     v.ft = ft;
     v.handle_hits = handle_hits;
     v.axis_hits = axis_hits;
+    v.gizmo_hits = gizmo_hits;
     v.vertex_hits = vertex_hits;
     v.key_hits = key_hits;
     v.paths = paths;
@@ -1822,6 +1852,8 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                     let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/rotation", "value": v, "merge": merge}));
                 }
             }
+            ring @ Gesture::RotateAxis { .. } => gizmo3d::turn(app, ui, gid, ring, cpt, mods.shift, &merge),
+            handle @ Gesture::ScaleAxis { .. } => gizmo3d::scale(app, handle, pos, mods.shift, &merge),
             Gesture::Anchor { layer, start_anchor, start_pos, start, inv, l2p, own, anchor_only } => {
                 // Pan Behind snaps the anchor point (to its own layer's box, other layers' features,
                 // guides and the grid); Shift keeps the move to one axis.
@@ -2333,6 +2365,7 @@ fn phase_tail(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
         keys: v.key_hits.iter().map(|h| h.pos).collect(),
         lights: v.light_handles.iter().map(|h| h.rect).collect(),
         axes: v.axis_hits.clone(),
+        gizmo: v.gizmo_hits.clone(),
         roi: roi.unwrap_or_default(),
         guides,
     };
@@ -2386,6 +2419,7 @@ pub(crate) use crate::widgets::hex_rgb;
 mod frame;
 mod geometry;
 mod gesture;
+mod gizmo3d;
 mod multiview;
 #[doc(hidden)]
 pub use view::shown_frame_key;
@@ -2396,16 +2430,16 @@ mod view;
 use frame::{empty_state, rect_of, show_frame};
 pub(crate) use frame::{extended_region, minify_factor, snap_to_pixels, styled_line, zoom_sampler, zoom_texture_options};
 use geometry::{
-    HandleDrag, anchor_in_comp, cam_state, drag_axis, drag_ratio, handle_axes, handle_cursor, handle_point, one_axis, quad_intersects_box, rotate_value,
-    rotation_sign, selected_others, snap_handle, turn_delta,
+    HandleDrag, anchor_in_comp, cam_state, drag_axis, drag_ratio, handle_axes, handle_cursor, handle_point, one_axis, project_segment, quad_intersects_box,
+    resize_cursor, rotate_value, rotation_sign, selected_others, snap_handle, turn_delta,
 };
 #[cfg(test)]
-use geometry::{box_corners, project_clipped, project_segment};
+use geometry::{box_corners, project_clipped};
 pub(crate) use geometry::{from_effect_space, fx2c, l2c, layer_outline, layer_quad, path_vertex_delta};
 use gesture::{Gesture, HANDLE, ROTO_HINT, pen_id, roi_drag, roi_handles, vertex_grab_radius};
 pub(crate) use shapes::{click_pick, layer_at, layer_at_including_locked, layer_hit, layers_at, pick, selectable_layers};
 use shapes::{create_shape, draw_shape_ghost, shape_drag};
-use tools::{add_motion_key, axis_arrows, axis_at, drag_axes, draw_rigs, pen_cursor, pen_cursor_icon, pen_press, select_motion_key};
+use tools::{add_motion_key, axis_at, drag_axes, draw_rigs, pen_cursor, pen_cursor_icon, pen_press, select_motion_key};
 #[cfg(test)]
 use tools::{axis_drag, constrain_45};
 pub(crate) use view::checker;

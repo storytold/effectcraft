@@ -307,6 +307,33 @@ fn with_rulers_on_the_arrow_aimed_at_in_a_side_pane_is_grabbed() {
     assert!((p1[1] - p0[1]).abs() < 1e-9 && (p1[2] - p0[2]).abs() < 1e-9, "only X changed: {p0:?} -> {p1:?}");
 }
 
+/// A side pane shows the gizmo the Move | Rotate | Scale switch offers, so the press that activates
+/// the pane takes the ring or the scale handle aimed at.
+#[test]
+fn a_ring_and_a_scale_handle_aimed_at_in_a_side_pane_are_grabbed() {
+    let (mut h, solid) = harness(4);
+    h.state_mut().session.execute("view.gizmoMode", json!({"value": "rotate"})).unwrap();
+    settle(&mut h);
+    assert!(h.state().auto.find(&format!("viewer.pane.1.gizmo.{solid}.x")).is_none(), "Rotate shows rings in place of the arrows");
+    // Pane 1 is the Front view: the Z ring faces it.
+    let ring = centre(&h, &format!("viewer.pane.1.gizmo.{solid}.ring.z"));
+    let anchor = centre(&h, &format!("viewer.pane.1.anchor.{solid}"));
+    drag(&mut h, ring, anchor + (ring - anchor).rot90(), PointerButton::Primary);
+    assert_eq!(views(&h).active(), 1, "the Front pane became active");
+    let out = h.state_mut().session.execute("prop.get", json!({"layer": solid, "path": "transform/rotation"})).unwrap();
+    assert!((out["value"].as_f64().unwrap().abs() - 90.0).abs() < 3.0, "the ring turned Z Rotation a quarter turn: {out}");
+
+    h.state_mut().session.execute("view.gizmoMode", json!({"value": "scale"})).unwrap();
+    settle(&mut h);
+    let handle = centre(&h, &format!("viewer.pane.0.gizmo.{solid}.scale.x"));
+    let anchor = centre(&h, &format!("viewer.pane.0.anchor.{solid}"));
+    let before = pos3(&mut h, solid, "scale");
+    drag(&mut h, handle, handle + (handle - anchor).normalized() * 36.0, PointerButton::Primary);
+    assert_eq!(views(&h).active(), 0, "the Top pane became active");
+    let after = pos3(&mut h, solid, "scale");
+    assert!(after[0] > before[0] + 10.0 && after[1..] == before[1..], "only X Scale grew: {before:?} -> {after:?}");
+}
+
 /// A selected layer outside a side pane's picture registers no controls there: their rectangles
 /// would lie over the neighbouring pane, where a press is that pane's.
 #[test]
