@@ -998,6 +998,25 @@ fn a_confined_session_keeps_its_checkpoints_inside_its_write_root() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// CodeRabbit on #4704: an `EffectCraft Auto-Save` link in the write root that leads outside it is
+/// refused, so a confined session writes no checkpoint through it.
+#[cfg(unix)]
+#[test]
+fn a_confined_autosave_folder_linked_outside_the_write_root_is_refused() {
+    let dir = autosave_test_dir("confined-link");
+    let (settings, write_root, outside) = (dir.join("settings"), dir.join("write-root"), dir.join("outside"));
+    for d in [&settings, &write_root, &outside] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::os::unix::fs::symlink(&outside, write_root.join(effectcraft_engine::autosave::AUTOSAVE_FOLDER)).unwrap();
+    let mut backend = Backend::headless(Session::default());
+    backend.confine(crate::confine::Confinement::new(&[], std::slice::from_ref(&write_root)).unwrap());
+    let refused = McpServer::new(backend).with_autosave(&settings);
+    assert!(refused.is_err(), "the auto-save folder leads outside the write root");
+    assert!(std::fs::read_dir(&outside).unwrap().next().is_none(), "nothing is written outside the write root");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn autosave_non_utf8_path_returns_an_error_instead_of_panicking() {

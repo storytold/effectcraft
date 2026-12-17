@@ -37,11 +37,24 @@ impl McpServer {
     /// confined to a write root keeps its checkpoints inside it instead, whatever the Auto-Save
     /// preferences say, so it writes nothing outside its roots (#4364).
     pub fn with_autosave(mut self, root: &Path) -> crate::Result<Self> {
-        let write_root = self.backend.confinement().and_then(|c| c.write_roots().first().cloned());
+        // A confined session's checkpoints go under its first write root, and only there: the
+        // auto-save folder may be a link that leads outside the roots, which the check resolves.
+        let confined_base = match self.backend.confinement() {
+            Some(c) => match c.write_roots().first() {
+                Some(write_root) => {
+                    let base = crate::autosave::confined_base_folder(write_root);
+                    let path = base.to_str().ok_or_else(|| crate::Error::Other(format!("MCP auto-save: {} is not UTF-8", base.display())))?;
+                    c.check(path, crate::confine::Access::Write)?;
+                    Some(base)
+                }
+                None => None,
+            },
+            None => None,
+        };
         let s = self.backend.session().ok_or_else(|| crate::Error::BadArgs("--autosave is for headless MCP; the bridged app owns its auto-saves".into()))?;
         s.autosave.background = false;
-        let base = match write_root {
-            Some(write_root) => crate::autosave::confined_base_folder(&write_root),
+        let base = match confined_base {
+            Some(base) => base,
             None => crate::autosave::base_folder(root, &s.prefs),
         };
         let autosave = AutoSave::in_folder(&base).map_err(|e| crate::Error::Other(format!("MCP auto-save: {e}")))?;
