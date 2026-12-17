@@ -410,6 +410,50 @@ fn delete_and_cut_act_on_the_layer_when_a_selection_command_keeps_the_same_layer
 }
 
 #[test]
+fn removing_a_group_with_one_of_its_properties_selected_leaves_no_dead_row() {
+    for removal in ["effect.remove", "layer.style.remove", "layer.style.removeAll", "prop.removeGroup"] {
+        for act in ["edit.clear", "edit.cut"] {
+            let (mut s, a, _) = two_solids();
+            let (group, inner) = if removal.starts_with("layer.style") {
+                s.execute("layer.style.dropShadow", json!({"layers": [a]})).unwrap();
+                let g = layer(&s, a).layer_styles().unwrap().groups().find(|g| g.match_id != "blendingOptions").unwrap().clone();
+                (g.uid, g.groups().next().map(|x| x.uid).or_else(|| g.children.first().map(Node::uid)).unwrap())
+            } else {
+                s.execute("effect.apply", json!({"layers": [a], "effect": "Gaussian Blur"})).unwrap();
+                let g = layer(&s, a).effects().unwrap().groups().next().unwrap().clone();
+                (g.uid, g.children.iter().find(|c| matches!(c, Node::Prop(_))).map(Node::uid).unwrap())
+            };
+            let params = match removal {
+                "effect.remove" => json!({"layer": a, "effect": group}),
+                "layer.style.remove" => json!({"layer": a, "style": group}),
+                "layer.style.removeAll" => json!({"layers": [a]}),
+                _ => json!({"layer": a, "prop": group}),
+            };
+            select(&mut s, a, inner);
+            s.execute(removal, params).unwrap_or_else(|e| panic!("{removal}: {e}"));
+            assert!(s.state.selected_props.is_empty(), "{removal}, {act}: the property of the removed group is deselected");
+            assert_eq!(s.state.selected_layers, [LayerId(a)], "{removal}, {act}: the layer stays selected");
+            s.execute(act, json!({})).unwrap_or_else(|e| panic!("{removal}, {act}: {e}"));
+            assert_eq!(layer_ids(&s).len(), 1, "{removal}, {act}: only the other layer is left");
+            assert!(!layer_ids(&s).contains(&LayerId(a)), "{removal}, {act}: the layer goes");
+        }
+    }
+}
+
+#[test]
+fn a_box_over_keyframes_only_keeps_the_selected_rows_and_a_box_over_a_layer_drops_them() {
+    let (mut s, a, b) = two_solids();
+    let uid = group_uid(&s, a, "masks");
+    select(&mut s, a, uid);
+    s.execute("layer.select", json!({"layers": [], "add": true})).unwrap();
+    assert_eq!(s.state.selected_props, [(LayerId(a), uid)], "no layer added: the row stays");
+    s.execute("layer.select", json!({"layers": [], "toggle": true})).unwrap();
+    assert_eq!(s.state.selected_props, [(LayerId(a), uid)], "no layer toggled: the row stays");
+    s.execute("layer.select", json!({"layers": [b], "add": true})).unwrap();
+    assert!(s.state.selected_props.is_empty(), "a layer added: the row goes");
+}
+
+#[test]
 fn delete_and_cut_of_a_layer_named_with_layer_ignore_selected_rows() {
     for row in ["masks", "transform", "transform/opacity", "layerStyles/dropShadow", "a mask"] {
         for act in ["edit.clear", "edit.cut"] {

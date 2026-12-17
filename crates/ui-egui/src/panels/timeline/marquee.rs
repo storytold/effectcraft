@@ -222,17 +222,18 @@ fn preview(st: &effectcraft_engine::EditorState, comp: &Comp, layers: &[u64], ke
             v.push(x);
         }
     }
-    let boxed = layers.iter().map(|l| LayerId(*l)).filter(|l| comp.layer(*l).is_some());
+    let boxed: Vec<LayerId> = layers.iter().map(|l| LayerId(*l)).filter(|l| comp.layer(*l).is_some()).collect();
     let mut p = if add {
         SelectionPreview { layers: st.selected_layers.clone(), props: st.selected_props.clone(), keys: st.selected_keys.clone() }
     } else {
         SelectionPreview::default()
     };
-    for l in boxed {
-        push(&mut p.layers, l);
+    for l in &boxed {
+        push(&mut p.layers, *l);
     }
-    // Adding a layer to the selection drops the property rows.
-    if add && p.layers.len() > st.selected_layers.len() {
+    // Adding layers to the selection (even ones already selected) drops the property rows; a box
+    // over keyframes only adds none and keeps them.
+    if add && !boxed.is_empty() {
         p.props.clear();
     }
     if !keys.is_empty() {

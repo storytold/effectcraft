@@ -64,9 +64,12 @@ fn remove_groups(s: &mut Session, cid: ItemId, groups: &[(LayerId, Uid)], label:
     s.edit(label, None, |proj, st| {
         for (lid, uid) in groups {
             // A group inside one removed before it went with it.
-            if let Some(parent) = layer_mut(proj, cid, *lid)?.props.parent_of_mut(*uid) {
-                parent.children.retain(|n| n.uid() != *uid);
-            }
+            remove_and_deselect(st, layer_mut(proj, cid, *lid)?, |l| {
+                if let Some(parent) = l.props.parent_of_mut(*uid) {
+                    parent.children.retain(|n| n.uid() != *uid);
+                }
+                Ok(())
+            })?;
         }
         st.selected_props.retain(|(_, u)| !groups.iter().any(|(_, g)| g == u));
         Ok(())

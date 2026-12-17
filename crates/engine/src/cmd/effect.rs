@@ -867,11 +867,12 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let label = if fx.len() == 1 { "Remove Effect" } else { "Remove Effects" };
     s.edit(label, None, |proj, st| {
         for (lid, uid) in &fx {
-            let l = layer_mut(proj, cid, *lid)?;
-            if let Some(fx) = l.props.sub_mut("effects") {
-                fx.children.retain(|c| c.uid() != *uid);
-            }
-            st.selected_props.retain(|(_, u)| u != uid);
+            super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, *lid)?, |l| {
+                if let Some(fx) = l.props.sub_mut("effects") {
+                    fx.children.retain(|c| c.uid() != *uid);
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     })?;

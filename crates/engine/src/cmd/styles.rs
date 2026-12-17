@@ -107,10 +107,11 @@ fn remove_all(s: &mut Session, p: &Value) -> Result<Value> {
         let mut n = 0;
         for lid in &ids {
             let l = layer_mut(proj, cid, *lid)?;
-            if let Some(g) = l.layer_styles() {
-                let gone: Vec<Uid> = std::iter::once(g.uid).chain(g.groups().map(|x| x.uid)).collect();
-                l.props.children.retain(|c| c.match_id() != GROUP);
-                state.selected_props.retain(|(_, u)| !gone.contains(u));
+            if l.layer_styles().is_some() {
+                super::prop_groups::remove_and_deselect(state, l, |l| {
+                    l.props.children.retain(|c| c.match_id() != GROUP);
+                    Ok(())
+                })?;
                 n += 1;
             }
         }
@@ -142,11 +143,7 @@ fn find_style(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, LayerId, Uid
 
 fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid, uid) = find_style(s, p, "layer.style.remove")?;
-    s.edit("Remove Layer Style", None, |proj, state| {
-        remove_style(layer_mut(proj, cid, lid)?, uid)?;
-        state.selected_props.retain(|(_, u)| *u != uid);
-        Ok(())
-    })?;
+    s.edit("Remove Layer Style", None, |proj, state| super::prop_groups::remove_and_deselect(state, layer_mut(proj, cid, lid)?, |l| remove_style(l, uid)))?;
     Ok(Value::Null)
 }
 

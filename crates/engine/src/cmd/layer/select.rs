@@ -10,7 +10,10 @@ pub(super) fn select(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let add = b_p(p, "add").unwrap_or(false);
     let toggle = b_p(p, "toggle").unwrap_or(false);
-    if toggle || add {
+    if (toggle || add) && ids.is_empty() {
+        // Nothing named to add or toggle (a box released over keyframes only): the selection,
+        // property rows included, stays as it is.
+    } else if toggle || add {
         let mut next = s.state.selected_layers.clone();
         for id in ids {
             match next.iter().position(|l| *l == id) {
