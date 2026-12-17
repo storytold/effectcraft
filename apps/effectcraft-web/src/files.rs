@@ -14,6 +14,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 use crate::store::Store;
+use crate::zip::zip_store;
 
 /// The page's store (each worker has its own, unpersisted).
 pub static STORE: LazyLock<Arc<Store>> = LazyLock::new(|| {
@@ -208,61 +209,18 @@ pub fn flush_downloads() {
     out.dedup_by(|a, b| a.0 == b.0);
     let r = match out.len() {
         0 => return,
-        1 => download(&out[0].0, &out[0].1),
+        1 => download(&out[0].0, &out[0].1).map_err(|e| format!("{e:?}")),
         n => {
             let first = &out[0].0;
             let stem = first.rsplit_once('.').map_or(first.as_str(), |(s, _)| s).trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
             let stem = if stem.is_empty() { "render" } else { stem };
             log::info!("render: {n} files → {stem}.zip");
-            download(&format!("{stem}.zip"), &zip_store(&out))
+            zip_store(&out).and_then(|zip| download(&format!("{stem}.zip"), &zip).map_err(|e| format!("{e:?}")))
         }
     };
     if let Err(e) = r {
-        log::warn!("download failed: {e:?}");
+        log::warn!("download failed: {e}");
     }
-}
-
-/// A `.zip` with the files stored uncompressed (PKWARE APPNOTE 6.3: local headers, central
-/// directory, end record; no data descriptors, no ZIP64).
-pub fn zip_store(entries: &[(String, Arc<[u8]>)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut central = Vec::new();
-    for (name, data) in entries {
-        let (crc, n, off) = (crc32fast::hash(data), data.len() as u32, out.len() as u32);
-        let common = |v: &mut Vec<u8>| {
-            v.extend_from_slice(&20u16.to_le_bytes()); // version needed
-            v.extend_from_slice(&0x0800u16.to_le_bytes()); // flags: UTF-8 names
-            v.extend_from_slice(&0u16.to_le_bytes()); // stored
-            v.extend_from_slice(&0u16.to_le_bytes()); // time
-            v.extend_from_slice(&0x21u16.to_le_bytes()); // date: 1980-01-01
-            v.extend_from_slice(&crc.to_le_bytes());
-            v.extend_from_slice(&n.to_le_bytes());
-            v.extend_from_slice(&n.to_le_bytes());
-            v.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            v.extend_from_slice(&0u16.to_le_bytes()); // extra
-        };
-        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        common(&mut out);
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(data);
-        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
-        common(&mut central);
-        central.extend_from_slice(&[0; 6]); // comment len, disk, internal attrs
-        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
-        central.extend_from_slice(&off.to_le_bytes());
-        central.extend_from_slice(name.as_bytes());
-    }
-    let (cd_off, cd_len, count) = (out.len() as u32, central.len() as u32, entries.len() as u16);
-    out.extend_from_slice(&central);
-    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    out.extend_from_slice(&[0; 4]); // disk numbers
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&cd_len.to_le_bytes());
-    out.extend_from_slice(&cd_off.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out
 }
 
 /// Show the browser's file picker; `then` gets the picked files' table paths once they are read.
