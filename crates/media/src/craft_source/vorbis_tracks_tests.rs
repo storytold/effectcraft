@@ -187,3 +187,20 @@ fn sound_of_a_file_that_starts_its_clock_late_sits_at_its_source_times() {
     }
 }
 
+/// A Matroska file can declare one sample rate in its container while the Vorbis identification
+/// header it carries says another. The shared route plays the header's rate; FilmCraft's reader
+/// resamples at the declared rate, so its sound runs on the wrong clock. Such a sound stays where
+/// its rate plays.
+#[test]
+fn vorbis_on_a_declared_rate_other_than_its_header_keeps_the_shared_route() {
+    let mismatched = || {
+        let (mut sound, packets) = vorbis_track();
+        sound.audio = Some((96_000., 2, None));
+        (sound, packets)
+    };
+    for (name, tracks) in [("h264.mkv", vec![h264_picture(), mismatched()]), ("ffv1.mkv", vec![ffv1_picture(), mismatched()])] {
+        let source = stream::open_bytes(name, matroska_movie(tracks)).unwrap();
+        assert!(matches!(source, stream::MediaSource::Craft(_)), "{name}: FilmCraft resamples at the declared rate, which is not the rate this sound plays at");
+        assert_eq!(source.primary_audio().map(|(rate, _, _)| rate), Some(RATE), "the shared route plays the rate the header states");
+    }
+}
