@@ -119,16 +119,19 @@ fn a_page_tree_cutoff_preserves_only_the_known_prefix() {
 }
 
 #[test]
-fn a_recovered_untyped_branch_is_a_gap_not_a_blank_page() {
+fn an_untyped_branch_with_unreadable_kids_never_becomes_a_blank_page() {
     let deep = format!("{}0{}", "[".repeat(80), "]".repeat(80));
-    for entry in [format!("/Count 2 /Kids {deep}"), format!("/K#69ds % children\n {deep}")] {
+    for entry in ["/Count 2 /Kids 99 0 R", "/Kids 5 7 R", "/Kids 5", &format!("/Count 2 /Kids {deep}"), &format!("/K#69ds % children\n {deep}")] {
         let branch = [(6, 0, format!("<< /Parent 2 0 R {entry} >>"))];
         let before = document_with_kids("", "[6 0 R 3 0 R]", &branch);
-        assert_eq!(crate::page_count(&before), 0);
+        assert_eq!(crate::page_count(&before), 0, "{entry}");
         assert_eq!(parse(&before), Err(Error::NoPages));
-        let after = document_with_kids("", "[3 0 R 6 0 R]", &branch);
-        assert_eq!(crate::page_count(&after), 1);
-        assert_eq!(parse(&after).unwrap().root, parse(&document("", &[])).unwrap().root);
+        for kids in ["[3 0 R 6 0 R]", "[3 0 R 6 0 R 3 0 R]"] {
+            let after = document_with_kids("", kids, &branch);
+            assert_eq!(crate::page_count(&after), 1, "{entry}");
+            assert_eq!(parse(&after).unwrap().root, parse(&document("", &[])).unwrap().root);
+            assert_eq!(crate::parse_page(&after, 1), Err(Error::PageOutOfRange(1)));
+        }
     }
 }
 

@@ -58,7 +58,10 @@ pub fn pages(file: &File) -> Vec<Page> {
                     }
                 }
             }
-            None if kind == Some("Pages") || (kind.is_none() && matches!(node.get("Kids"), Some(Obj::OmittedKids))) => return None,
+            None if kind == Some("Pages") => return None,
+            // A missing reference resolves to null too. Inspect the original
+            // entry so only an absent or explicit null Kids can mean a leaf.
+            None if kind.is_none() && !matches!(node.get("Kids"), None | Some(Obj::Null)) => return None,
             _ => {
                 let b = crop.or(media).unwrap_or_else(|| vec![0.0, 0.0, 612.0, 792.0]);
                 let bbox = normalized(&b).unwrap_or([0.0, 0.0, 612.0, 792.0]);
