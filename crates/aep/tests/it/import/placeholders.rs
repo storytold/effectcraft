@@ -3,11 +3,11 @@
 //! them keep working; it renders nothing and is still reported. Each effect is built into
 //! `synthetic.aep` (`fx_inject`) in place of its Glow, on the 8 x 8 sequence layer.
 
-use crate::import::fx_inject::{Default, Fx, bytes_with, import_bytes, losses, other, popup, run, slider, v};
-use effectcraft_aep::import::LossCategory;
+use crate::import::fx_inject::{Default, Fx, bytes_with, bytes_with_effect, import_bytes, losses, other, popup, run, slider, sspc_named, v};
+use effectcraft_aep::import::{ImportOptions, LossCategory, import};
 use effectcraft_aep::{Body, Chunk, ParamKind as K, parse, write};
 use effectcraft_keyframe::Value;
-use effectcraft_project::{GroupKind, ParamUi, PropGroup};
+use effectcraft_project::{GroupKind, ParamUi, Project, PropGroup};
 
 /// A third-party effect with one parameter of each kept kind, inside a twirl-down group.
 fn third_party(values: Vec<(usize, f64)>, keys: Vec<(usize, Vec<(i32, f64)>)>) -> Fx {
@@ -117,9 +117,27 @@ fn a_pseudo_effect_is_kept_with_its_parameter_names() {
 /// A pseudo effect whose controls all stay addressable is no loss, so a normal import keeps it.
 #[test]
 fn a_fully_addressable_pseudo_effect_is_not_a_loss() {
-    let fx = Fx { match_name: "Pseudo/0.25", name: "Settings", defs: vec![], values: vec![], data: vec![], keys: vec![] };
-    let (_, r) = placeholder_of(&fx);
-    assert!(losses(&r, LossCategory::Effects, "Pseudo/0.25").is_empty(), "{:?}", r.report.losses);
+    let fx = Fx {
+        match_name: "Pseudo/0.25",
+        name: "Settings",
+        defs: vec![slider(K::FloatSlider, "Speed", 1.0, (0.0, 100.0))],
+        values: vec![(1, 4.0)],
+        data: vec![],
+        keys: vec![],
+    };
+    let bytes = bytes_with_effect(fx.match_name, |template| sspc_named(&fx, template, |index| format!("Control-{index:04}")));
+    let mut project = Project::default();
+    let r = import(&mut project, &bytes, &ImportOptions::new(&|_| false)).expect("ordinary import accepts the flat pseudo effect");
+    assert!(r.report.losses.is_empty(), "{:?}", r.report.losses);
+    let value = project
+        .comps()
+        .flat_map(|(_, comp)| comp.layers.iter())
+        .filter_map(|layer| layer.props.sub("effects"))
+        .flat_map(|effects| effects.children.iter().filter_map(|child| child.as_group()))
+        .find(|group| matches!(&group.kind, GroupKind::Effect { effect } if effect == fx.match_name))
+        .and_then(|group| group.prop("Control-0001"))
+        .map(|control| control.value.clone());
+    assert_eq!(value, Some(Value::Scalar(4.0)));
 }
 
 /// A pseudo effect with a twirl-down group is a control-reference loss: the flat placeholder

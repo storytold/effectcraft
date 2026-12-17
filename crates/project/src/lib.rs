@@ -71,6 +71,10 @@ pub struct Project {
     /// Render Queue preferences (Notify, storage overflow folders).
     #[serde(default, skip_serializing_if = "render_queue::RenderQueuePrefs::is_default")]
     pub render_prefs: render_queue::RenderQueuePrefs,
+    /// The identities of the template instances in this state ([`essential::InstanceIds`]). Not
+    /// saved: a project that is opened starts with new ones.
+    #[serde(skip)]
+    pub instance_ids: essential::InstanceIds,
 }
 
 #[cfg(test)]

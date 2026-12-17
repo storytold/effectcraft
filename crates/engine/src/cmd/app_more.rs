@@ -37,6 +37,7 @@ fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -
     let saved_history = s.history.clone();
     let saved = std::mem::take(&mut s.history.undo);
     let before = s.project.clone();
+    let before_id = s.history.current_id;
     let before_state = s.state.clone();
     let event_mark = s.events.len();
     let r = f(s);
@@ -47,6 +48,8 @@ fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -
     match r {
         Ok(()) => {
             if changed {
+                // The state before the group keeps the id it had as the current one.
+                s.history.register(&before, before_id);
                 s.history.undo.push((label.to_string(), before));
                 let levels = s.prefs.general.undo_levels.max(1) as usize;
                 if s.history.undo.len() > levels {
@@ -87,6 +90,8 @@ fn id_of(v: &Value, key: &str) -> Result<u64> {
 /// Edit ▸ History: `{steps: n}` undoes the last n steps (the entry n−1 of the list), `{redo: n}`
 /// redoes n; without either, lists the steps (newest first).
 fn history(s: &mut Session, p: &Value) -> Result<Value> {
+    // Checked once, against the state before the first step.
+    super::edit::check_expect(s, p, "edit.history")?;
     if let Some(n) = p.get("steps").and_then(Value::as_u64) {
         if n as usize > s.history.undo.len() {
             return Err(bad("edit.history", format!("only {} undo steps", s.history.undo.len())));
@@ -436,6 +441,17 @@ pub fn system_report(s: &Session) -> Value {
     let gpu = s.accel.as_ref().map(|a| a.name());
     // (the budget in force: from the reading the session applied, not this fresh one)
     let budget = s.memory_budget();
+    // What the caches hold, by kind, and the process's own memory, read together (#4771: a high
+    // reading tells how much of it the caches hold). The holders count only RAM (the preview
+    // frames leave out those on the GPU), so `notInCachesBytes` is the resident memory the caches
+    // do not count: the binary and libraries, the UI and project state, GPU driver mappings and
+    // the allocator's retained pages. It reads 0 when the caches' bytes exceed the resident
+    // memory (the caches' figures are their own, not a reading of resident pages).
+    let holdings = effectcraft_render::memory::Accountant::global().holdings();
+    let in_use = holdings.iter().map(|(_, b)| *b as u64).fold(0, u64::saturating_add);
+    let holders: Vec<Value> = holdings.iter().map(|(name, bytes)| json!({"holder": name, "bytes": bytes})).collect();
+    let process = crate::sysinfo::process_memory()
+        .map(|resident| json!({"residentBytes": resident, "virtualBytes": process_virtual_memory(), "notInCachesBytes": resident.saturating_sub(in_use)}));
     let mut issues = vec![];
     if gpu.is_none() {
         issues.push(match &s.accel_note {
@@ -459,13 +475,36 @@ pub fn system_report(s: &Session) -> Value {
         "gpu": gpu,
         "gpuNote": if gpu.is_none() { s.accel_note.clone() } else { None },
         "windowGraphics": s.window_adapter,
-        "caches": {"budget": gb(budget.bytes as u64), "inUse": gb(effectcraft_render::memory::Accountant::global().total() as u64), "reduced": budget.reduced},
+        "caches": {"budget": gb(budget.bytes as u64), "inUse": gb(in_use), "reduced": budget.reduced, "inUseBytes": in_use, "holders": holders},
+        "process": process,
         "import": IMPORT_FORMATS,
         "export": export,
         "logging": crate::logging::is_enabled(),
         "recentWarnings": crate::logging::recent().into_iter().rev().take(20).collect::<Vec<_>>(),
         "issues": issues,
     })
+}
+
+/// What `process_virtual_memory()` measures, as the report text names it: the address space the
+/// process has reserved (Linux and macOS: the virtual size), or on Windows the commit charge (the
+/// pagefile usage), which is not reserved address space.
+#[cfg(windows)]
+const VIRTUAL_MEMORY_LABEL: &str = "commit charge";
+#[cfg(not(windows))]
+const VIRTUAL_MEMORY_LABEL: &str = "address space reserved";
+
+/// The process's virtual memory in bytes (see `VIRTUAL_MEMORY_LABEL` for what it counts): not
+/// memory in use, and often far above the resident memory with GPU drivers; `None` where it can't
+/// be read (the browser).
+fn process_virtual_memory() -> Option<u64> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        memory_stats::memory_stats().and_then(|m| u64::try_from(m.virtual_mem).ok())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
 }
 
 /// The report as text (the dialog and `--` CLI output).
@@ -494,6 +533,22 @@ pub fn report_text(r: &Value) -> String {
     }
     let c = &r["caches"];
     t.push_str(&format!("Cache memory: {} in use of {}\n", c["inUse"].as_str().unwrap_or("?"), c["budget"].as_str().unwrap_or("?")));
+    let gb = |b: &Value| b.as_u64().map_or_else(|| "?".to_string(), |b| format!("{:.2} GB", b as f64 / (1u64 << 30) as f64));
+    let holders = c["holders"].as_array().map(|a| a.iter().map(|h| format!("{} {}", h["holder"].as_str().unwrap_or("?"), gb(&h["bytes"]))).collect::<Vec<_>>());
+    if let Some(holders) = holders.filter(|h| !h.is_empty()) {
+        t.push_str(&format!("Cache memory by kind: {}\n", holders.join(", ")));
+    }
+    let p = &r["process"];
+    if p.is_null() {
+        t.push_str("Process memory: unknown\n");
+    } else {
+        let virt = if p["virtualBytes"].is_null() { String::new() } else { format!(", {} {VIRTUAL_MEMORY_LABEL}", gb(&p["virtualBytes"])) };
+        t.push_str(&format!(
+            "Process memory: {} resident{virt}, {} of the resident memory is not counted by the caches\n",
+            gb(&p["residentBytes"]),
+            gb(&p["notInCachesBytes"])
+        ));
+    }
     t.push_str(&format!("Import: {}\nExport: {}\n", list("import"), list("export")));
     let issues = list("issues");
     t.push_str(&if issues.is_empty() { "No compatibility issues found.".to_string() } else { format!("Issues: {issues}") });
@@ -680,7 +735,15 @@ fn extract_cubemap(s: &mut Session, p: &Value) -> Result<Value> {
 /// logging and the system report, VR environment/cubemap creation and System Information.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!("edit.history", "History", [], None, "{steps?: n (undo n steps), redo?: n}", has_history, history),
+        cmd!(
+            "edit.history",
+            "History",
+            [],
+            None,
+            "{steps?: n (undo n steps), redo?: n, expect?: state id (refused when it is not the current state)}",
+            has_history,
+            history
+        ),
         cmd!("file.importRecent", "Import Recent Footage", [], None, "{index? | path?}", has_recent_footage, import_recent),
         cmd!("file.clearRecentFootage", "Clear Recent Footage", ["File", "Import Recent Footage"], None, "{}", has_recent_footage, clear_recent_footage),
         cmd!(

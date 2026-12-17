@@ -37,7 +37,8 @@ const EXT_ENTRIES: &[&str] = &["classic3d"];
 
 /// What every kernel module starts with: the shared helpers and bindings, and `kernels.wgsl`
 /// (the compositor's kernels, which declare `out` and helpers the effect files use).
-const BASE_WGSL: [&str; 2] = [include_str!("shaders/common.wgsl"), include_str!("shaders/kernels.wgsl")];
+pub(crate) const HDR_DIVISION_WGSL: &str = include_str!("shaders/hdr_division.wgsl");
+const BASE_WGSL: [&str; 3] = [HDR_DIVISION_WGSL, include_str!("shaders/common.wgsl"), include_str!("shaders/kernels.wgsl")];
 
 /// The family whose module also gets the adapter's median implementation
 /// ([`crate::fx_noise::MedianKernel::source`]), chosen when the context is created.
@@ -50,6 +51,7 @@ const MEDIAN_FAMILY: &str = "fx_noise";
 /// kernel kept Chrome's GPU process busy past its watchdog (#1590). Family 0 is the base module.
 const FAMILIES: &[(&str, &[&str], &[&str])] = &[
     ("kernels", &[], EFFECT_ENTRIES),
+    ("fx_gaussian", &[include_str!("shaders/fx_gaussian.wgsl")], &["gaussian_sampled"]),
     ("fx_color", &[include_str!("shaders/fx_lut.wgsl"), include_str!("shaders/fx_color.wgsl")], crate::fx_color::KERNELS),
     ("fx_distort", &[include_str!("shaders/fx_distort.wgsl")], crate::fx_distort::KERNELS),
     ("fx_generate", &[include_str!("shaders/fx_generate.wgsl")], crate::fx_generate::KERNELS),
@@ -1801,15 +1803,20 @@ impl GpuContext {
         Some(g)
     }
 
-    /// Upload a decoded footage picture once while the footage source keeps it: every layer
-    /// and effect input showing the same frame shares the texture (`Renderer::footage_picture`).
-    pub(crate) fn upload_picture(&self, img: &Arc<Image>) -> Option<GpuImage> {
-        if let Some(t) = self.pictures.lock().ok().and_then(|mut p| p.get(img)) {
+    /// Share a footage texture for the decoded picture and its conversion. Convert only on a
+    /// miss, with the CPU layer's pixel math. The upload retains no converted CPU pixels.
+    pub(crate) fn upload_picture(&self, img: &Arc<Image>, conversion: Option<effectcraft_color::Conversion>) -> Option<GpuImage> {
+        if let Some(t) = self.pictures.lock().ok().and_then(|mut p| p.get(img, conversion)) {
             return Some(t);
         }
-        let tex = self.upload_image(img)?;
+        let converted = conversion.map(|c| {
+            let mut converted = img.as_ref().clone();
+            effectcraft_render::color::convert(&mut converted, &c);
+            converted
+        });
+        let tex = self.upload_image(converted.as_ref().unwrap_or(img))?;
         if let Ok(mut p) = self.pictures.lock() {
-            p.insert(img, tex.clone(), crate::upload::PICTURE_BUDGET.min(self.upload_budget() / 4));
+            p.insert(img, conversion, tex.clone(), crate::upload::PICTURE_BUDGET.min(self.upload_budget() / 4));
         }
         Some(tex)
     }
@@ -1946,6 +1953,9 @@ pub(crate) struct Enc<'g> {
     pending: usize,
     /// A dispatch named a kernel the device doesn't have (see [`Enc::take_missing`]).
     missing: bool,
+    /// A speculative effect must decline instead of downloading pixels that a
+    /// fallback may need to download again.
+    resident_only: bool,
     /// This `Enc`'s id in the texture pool (textures it may reuse at once).
     owner: u64,
     /// `owner` is lent ([`Enc::lent`]) and outlives this `Enc`.
@@ -1981,7 +1991,7 @@ impl<'g> Enc<'g> {
 
     pub fn new(g: &'g GpuContext) -> Enc<'g> {
         let owner = g.pool.lock().map(|mut p| p.register()).unwrap_or(0);
-        Enc { g, enc: None, last_submit: None, pending: 0, missing: false, owner, lent: false }
+        Enc { g, enc: None, last_submit: None, pending: 0, missing: false, resident_only: false, owner, lent: false }
     }
 
     /// An `Enc` for self-contained work (an effect chain): once it is dropped, its working
@@ -1993,7 +2003,7 @@ impl<'g> Enc<'g> {
     /// effect's intermediates stayed allocated until the frame ended.
     pub(crate) fn lent(g: &'g GpuContext) -> Enc<'g> {
         let owner = g.pool.lock().map(|mut p| p.lend()).unwrap_or(0);
-        Enc { g, enc: None, last_submit: None, pending: 0, missing: false, owner, lent: true }
+        Enc { g, enc: None, last_submit: None, pending: 0, missing: false, resident_only: false, owner, lent: true }
     }
 
     /// `img` is used by this `Enc`: if another `Enc` made it, that one must not reuse it at once
@@ -2260,6 +2270,9 @@ impl<'g> Enc<'g> {
 
     /// Read an image back to the CPU (submits and waits). `None` where readback is impossible.
     pub fn download(&mut self, img: &GpuImage) -> Option<Image> {
+        if self.resident_only {
+            return None;
+        }
         self.uses(img);
         let layout = crate::readback::Layout::new(img.width, img.height, 16, self.g.device.limits().max_buffer_size)
             .map_err(|e| log::error!("gpu image readback: {e}"))
@@ -2271,6 +2284,13 @@ impl<'g> Enc<'g> {
             return None;
         }
         Some(Image { width: img.width, height: img.height, data })
+    }
+
+    pub fn without_downloads<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = std::mem::replace(&mut self.resident_only, true);
+        let result = f(self);
+        self.resident_only = previous;
+        result
     }
 
     /// Tightly packed texel bytes of a texture (`bpp` bytes per pixel).
