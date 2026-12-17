@@ -44,12 +44,16 @@ pub trait Services: Send + Sync {
     fn exists(&self, path: &str) -> bool {
         std::path::Path::new(path).exists()
     }
-    /// A file's size and modification time (nanoseconds since 1970), to notice that it changed
+    /// A file's size and modification time (signed Unix nanoseconds stored as u128), to notice that it changed
     /// on disk (Settings ▸ Import ▸ Reload Footage Changed on Disk); `None` when it can't be read.
     fn stamp(&self, path: &str) -> Option<(u64, u128)> {
         let meta = std::fs::metadata(path).ok()?;
-        let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-        Some((meta.len(), modified.as_nanos()))
+        // Preserve positive Unix times for callers that extract whole seconds.
+        let modified = match meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH) {
+            Ok(after) => after.as_nanos(),
+            Err(before) => before.duration().as_nanos().wrapping_neg(),
+        };
+        Some((meta.len(), modified))
     }
     /// Keep a file the app made for itself (footage extracted from a template): like
     /// [`Services::write_file`], creating its folder, but never offered as a download (web: it
@@ -169,6 +173,10 @@ pub trait Importer: Send + Sync {
     /// Importers without MPEG support can use the ordinary probe.
     fn probe_with_origin(&self, path: &str, _mpeg_picture_clock: bool) -> std::result::Result<effectcraft_project::Footage, String> {
         self.probe(path)
+    }
+    /// Check an inferred location using only the named stream, without loading side files.
+    fn probe_picture_clock(&self, _path: &str) -> std::result::Result<effectcraft_project::Footage, String> {
+        Err("cannot verify saved MPEG picture timing".into())
     }
     /// [`probe`](Self::probe), and what the import left out of the file (a 3D model's textures
     /// over the limits), which the import shows the user.

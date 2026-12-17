@@ -24,7 +24,7 @@ enum Found {
     Missing(bool),
     Probed(Box<Footage>),
     /// Found again under the project's new folder (the project was moved with its footage).
-    Moved(Box<crate::commands::relink_moved::Candidate>),
+    Moved(crate::commands::relink_moved::Locations),
 }
 
 /// Start the check (all footage, or `items`). `wait` runs it to completion first (always on
@@ -65,7 +65,7 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
                 && let Some(dir) = &project_dir
                 && let Some(nf) = crate::commands::relink_moved::find_moved(services.as_ref(), importer.as_deref(), dir, f)
             {
-                found.push((j, Found::Moved(Box::new(nf))));
+                found.push((j, Found::Moved(nf)));
                 continue;
             }
             // Saved without metadata (a hand-written or converted project): probe it now.
@@ -108,28 +108,28 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>) -> V
     let (mut missing, mut probed, mut moved, mut changed) = (0, 0, 0, false);
     for (source, f) in found {
         let Some(cur) = source.current(std::sync::Arc::make_mut(&mut s.project)) else { continue };
-        let f = match f {
-            Found::Moved(candidate) if !candidate.current(s.services.as_ref()) => Found::Missing(true),
-            other => other,
-        };
-        match f {
-            Found::Missing(m) => {
-                missing += usize::from(m);
-                if cur.missing != m {
-                    cur.missing = m;
-                    changed = true;
-                }
-            }
+        let unavailable = match f {
+            Found::Missing(m) => m,
             Found::Probed(nf) => {
                 probed += 1;
                 *cur = *nf;
                 changed = true;
+                continue;
             }
-            Found::Moved(nf) => {
-                moved += 1;
-                *cur = nf.footage;
-                changed = true;
+            Found::Moved(locations) => {
+                if let Some(nf) = locations.current(s.services.as_ref()) {
+                    moved += 1;
+                    *cur = nf;
+                    changed = true;
+                    continue;
+                }
+                true
             }
+        };
+        missing += usize::from(unavailable);
+        if cur.missing != unavailable {
+            cur.missing = unavailable;
+            changed = true;
         }
     }
     if changed {
@@ -279,8 +279,8 @@ mod tests {
         let observed = super::super::availability::prepare(&s.project, std::slice::from_ref(&source), &[true]).unwrap();
         assert!(observed.apply(&mut s));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if f.missing));
-        let candidate = crate::commands::relink_moved::Candidate::moved(s.services.as_ref(), None, recovered).unwrap();
-        let result = apply(&mut s, vec![(source, Found::Moved(Box::new(candidate)))]);
+        let locations = crate::commands::relink_moved::Locations::check(s.services.as_ref(), None, [recovered]).unwrap();
+        let result = apply(&mut s, vec![(source, Found::Moved(locations))]);
         assert_eq!(result, json!({"checked": 1, "missing": 0, "probed": 0, "relinked": 1}));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if !f.missing && f.path == "/new/project/plate.png"));
         assert!(!s.is_dirty());

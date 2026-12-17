@@ -185,6 +185,13 @@ impl effectcraft_engine::Importer for WebImporter {
         self.probe_bytes(path, mpeg_picture_clock).map(|(footage, _)| footage)
     }
 
+    fn probe_picture_clock(&self, path: &str) -> Result<Footage, String> {
+        let bytes = get(path).ok_or_else(|| format!("{path}: not loaded"))?;
+        let footage = effectcraft_media::probe_picture_clock(path, Some(bytes.clone())).map_err(|e| e.to_string())?;
+        self.pool.add_bytes(path, bytes);
+        Ok(footage)
+    }
+
     fn register(&self, path: &str, data: &[u8]) {
         self.pool.add_bytes(path, get(path).unwrap_or_else(|| data.into()));
     }

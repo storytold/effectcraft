@@ -207,6 +207,9 @@ mod tests {
 
     struct Probe;
     impl crate::Importer for Probe {
+        fn probe_picture_clock(&self, path: &str) -> std::result::Result<Footage, String> {
+            self.probe(path)
+        }
         fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
             self.probe_with_origin(path, true)
         }
@@ -322,6 +325,9 @@ mod tests {
     fn recursive_relink_rejects_a_rewritten_picture_clock_candidate() {
         struct Rewrite;
         impl crate::Importer for Rewrite {
+            fn probe_picture_clock(&self, path: &str) -> std::result::Result<Footage, String> {
+                self.probe(path)
+            }
             fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
                 let result = Probe.probe(path)?;
                 // The probe read the original bytes, but the path now holds an
@@ -392,12 +398,86 @@ mod tests {
     }
 
     #[test]
+    fn relink_requires_a_stream_probe_for_picture_clock_edits() {
+        struct Ordinary;
+        impl crate::Importer for Ordinary {
+            fn probe(&self, _: &str) -> std::result::Result<Footage, String> {
+                panic!("picture-clock recovery must not invoke general import")
+            }
+        }
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "clip.ts");
+        let path = dir.file("new/clip.ts", b"valid");
+        s.importer = Some(Arc::new(Ordinary));
+        assert!(s.execute("footage.relink", json!({"item": id.0, "path": path})).is_err());
+        assert_eq!(get(&s, id), old);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relink_verifies_pre_epoch_media_without_aliasing_newer_files() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let dir = Fixture::new();
+        let (mut s, id, _) = setup(&dir, "clip.ts");
+        let path = dir.file("new/clip.ts", b"valid");
+        let file = std::fs::File::open(&path).unwrap();
+        let offset = Duration::from_secs(10);
+        file.set_modified(UNIX_EPOCH - offset).unwrap();
+        let before = s.services.stamp(&path).expect("pre-epoch version");
+        s.execute("footage.relink", json!({"item": id.0, "path": path})).unwrap();
+        assert_eq!(get(&s, id).path, path);
+        file.set_modified(UNIX_EPOCH + offset).unwrap();
+        assert_ne!(s.services.stamp(&path).unwrap(), before);
+        assert_eq!(s.services.stamp(&path), Some((5, offset.as_nanos())));
+    }
+
+    #[test]
+    fn companion_relink_uses_stable_fallback_after_preferred_file_changes() {
+        struct Rewrite(String);
+        impl crate::Importer for Rewrite {
+            fn probe_picture_clock(&self, path: &str) -> std::result::Result<Footage, String> {
+                self.probe(path)
+            }
+            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+                let result = Probe.probe(path)?;
+                if path == self.0 {
+                    std::fs::write(path, b"indexed").unwrap();
+                }
+                Ok(result)
+            }
+        }
+        for command in ["footage.relink", "file.replaceFootage", "footage.check"] {
+            let dir = Fixture::new();
+            let (mut s, id, _) = setup(&dir, "plate.png");
+            let old = dir.file("old/shots/clip.ts", b"valid");
+            let clip = s.execute("file.import", json!({"paths": [old]})).unwrap()["items"][0].as_u64().unwrap();
+            std::fs::remove_file(old).unwrap();
+            let plate = dir.file("new/plate.png", b"valid");
+            let relative = dir.file("new/shots/clip.ts", b"valid");
+            let sibling = dir.file("new/clip.ts", b"valid");
+            s.path = Some(dir.0.join("new/test.ecproj").to_string_lossy().into_owned());
+            s.importer = Some(Arc::new(Rewrite(relative.clone())));
+            let params = match command {
+                "footage.relink" => json!({"item": id.0, "path": plate}),
+                "file.replaceFootage" => json!({"items": [id.0], "path": plate}),
+                _ => json!({"wait": true}),
+            };
+            s.execute(command, params).unwrap();
+            assert_eq!(std::fs::read(relative).unwrap(), b"indexed");
+            assert_eq!(get(&s, ItemId(clip)).path, sibling, "{command}");
+        }
+    }
+
+    #[test]
     fn companion_relink_rejects_a_rewrite_during_the_main_probe() {
         struct Rewrite {
             during: &'static str,
             target: String,
         }
         impl crate::Importer for Rewrite {
+            fn probe_picture_clock(&self, path: &str) -> std::result::Result<Footage, String> {
+                self.probe(path)
+            }
             fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
                 if path.ends_with(self.during) {
                     std::fs::write(&self.target, b"indexed").unwrap();

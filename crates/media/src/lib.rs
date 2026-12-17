@@ -58,7 +58,10 @@ pub fn gop_stats() -> GopStats {
 }
 
 pub use pool::{DEFAULT_BUDGET, MediaPool, PoolStats};
-pub use probe::{DEFAULT_SEQUENCE_RATE, probe, probe_bytes, probe_bytes_noting, probe_bytes_noting_with_origin, probe_model, probe_noting, probe_with_origin};
+pub use probe::{
+    DEFAULT_SEQUENCE_RATE, probe, probe_bytes, probe_bytes_noting, probe_bytes_noting_with_origin, probe_model, probe_noting, probe_picture_clock,
+    probe_with_origin,
+};
 
 /// Errors from probing or decoding footage.
 #[derive(Clone, Debug, thiserror::Error)]

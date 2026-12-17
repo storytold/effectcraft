@@ -832,12 +832,17 @@ fn mpeg2_picture_clock_preserves_sparse_ps_and_regular_ts() {
         }
         let Some(path) = ffmpeg_fixture(name, &args) else { return };
         let disk = probe(&path).expect("probe file");
+        let bytes: Arc<[u8]> = std::fs::read(&path).unwrap().into();
+        let checked_disk = effectcraft_media::probe_picture_clock(&disk.path, None);
+        let checked_memory = effectcraft_media::probe_picture_clock(name, Some(bytes.clone()));
         if tracks == 2 {
             assert_eq!(disk.codec, "MPEG-2", "{name} must stay on the shared reader");
+            assert!(checked_disk.is_err() && checked_memory.is_err());
             continue;
         }
-        let bytes: Arc<[u8]> = std::fs::read(path).unwrap().into();
         let memory = probe_bytes(name, bytes.clone()).expect("probe bytes");
+        assert_eq!(checked_disk.unwrap(), disk, "{name}");
+        assert_eq!(checked_memory.unwrap(), memory, "{name}");
         for (footage, from_bytes) in [(disk, false), (memory, true)] {
             let pool = MediaPool::new();
             if from_bytes {

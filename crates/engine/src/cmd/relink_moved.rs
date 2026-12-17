@@ -130,7 +130,7 @@ impl Candidate {
         if picture && stamp.is_none() {
             return Err("cannot verify the file version for MPEG picture timing".into());
         }
-        let footage = importer.probe_with_origin(path, picture)?;
+        let footage = if picture { importer.probe_picture_clock(path)? } else { importer.probe_with_origin(path, false)? };
         Ok(Self { footage, stamp })
     }
 
@@ -154,14 +154,38 @@ impl Candidate {
     }
 }
 
+/// Keep compatible alternatives in preference order until the edit is applied.
+/// Only a versioned candidate can go stale, so other media still stop at the first hit.
+pub(crate) struct Locations(Vec<Candidate>);
+
+impl Locations {
+    pub(crate) fn check(services: &dyn Services, importer: Option<&dyn crate::Importer>, paths: impl IntoIterator<Item = Footage>) -> Option<Self> {
+        let mut locations = Vec::new();
+        for footage in paths {
+            if let Some(candidate) = Candidate::moved(services, importer, footage) {
+                let stable = candidate.stamp.is_none();
+                locations.push(candidate);
+                if stable {
+                    break;
+                }
+            }
+        }
+        (!locations.is_empty()).then_some(Self(locations))
+    }
+
+    pub(crate) fn current(self, services: &dyn Services) -> Option<Footage> {
+        self.0.into_iter().find(|c| c.current(services)).map(|c| c.footage)
+    }
+}
+
 /// A missing item found again under a moved project's folder ([`moved_candidates`]), with its
 /// sequence frames moved alongside.
-pub(crate) fn find_moved(services: &dyn Services, importer: Option<&dyn crate::Importer>, project_dir: &str, f: &Footage) -> Option<Candidate> {
-    moved_candidates(project_dir, &f.path).into_iter().filter(|c| services.exists(c)).find_map(|hit| {
+pub(crate) fn find_moved(services: &dyn Services, importer: Option<&dyn crate::Importer>, project_dir: &str, f: &Footage) -> Option<Locations> {
+    let paths = moved_candidates(project_dir, &f.path).into_iter().filter(|c| services.exists(c)).filter_map(|hit| {
         let (old_root, new_root) = moved_root(&f.path, &hit)?;
-        let moved = moved_footage(f, |q| if q == f.path { Some(hit.clone()) } else { remap(q, &old_root, &new_root) })?;
-        Candidate::moved(services, importer, moved)
-    })
+        moved_footage(f, |q| if q == f.path { Some(hit.clone()) } else { remap(q, &old_root, &new_root) })
+    });
+    Locations::check(services, importer, paths)
 }
 
 /// The folder a project file is in, with the path's own separator and its leading `/` or UNC `\\`.
@@ -228,18 +252,12 @@ pub(crate) fn moved_with(s: &Session, item: ItemId, old_path: &str, new_path: &s
                 Some(&nf.path) != relative.as_ref() && parts(&nf.path).len() == dir_parts.len() + 1
             })
         };
-        // An existing file at the old relative location may use the wrong clock.
-        let check = |nf: Footage| {
-            if !present(services.as_ref(), &s.stored_paths, &nf) {
-                return None;
-            }
-            Candidate::moved(services.as_ref(), s.importer.as_deref(), nf)
-        };
-        if let Some(candidate) = same_place.and_then(check).or_else(|| same_folder().and_then(check)) {
-            found.push((id, candidate));
+        let paths = same_place.into_iter().chain(std::iter::once_with(same_folder).flatten()).filter(|nf| present(services.as_ref(), &s.stored_paths, nf));
+        if let Some(locations) = Locations::check(services.as_ref(), s.importer.as_deref(), paths) {
+            found.push((id, locations));
         }
     }
-    found.into_iter().filter(|(_, c)| c.current(services.as_ref())).map(|(id, c)| (id, c.footage)).collect()
+    found.into_iter().filter_map(|(id, locations)| locations.current(services.as_ref()).map(|nf| (id, nf))).collect()
 }
 
 /// `footage.relink {item, path}`

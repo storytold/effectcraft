@@ -27,6 +27,26 @@ pub fn probe(path: impl AsRef<Path>) -> Result<Footage> {
     probe_with_origin(path, true)
 }
 
+/// Validate a moved picture-clock edit against just its candidate stream.
+/// Inferred locations must never invoke document import or load companion files.
+pub fn probe_picture_clock(path: &str, bytes: Option<Arc<[u8]>>) -> Result<Footage> {
+    let mut timing = crate::craft_source::MpegClock::new(true);
+    let unsupported = || MediaError::Unsupported("cannot verify saved MPEG picture timing".into());
+    let source = match bytes {
+        Some(bytes) => {
+            let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+            crate::stream::open_bytes_with_origin(name, bytes, &mut timing)?
+        }
+        None => crate::stream::probe_source_with_origin(Path::new(path), &mut timing).ok_or_else(unsupported)??,
+    };
+    if !timing.applied {
+        return Err(unsupported());
+    }
+    let mut footage = footage_from_source(path, &source);
+    footage.mpeg_picture_clock = true;
+    Ok(footage)
+}
+
 /// Probe a file with the MPEG clock used to play the existing edit.
 pub fn probe_with_origin(path: impl AsRef<Path>, mpeg_picture_clock: bool) -> Result<Footage> {
     let path = path.as_ref();
