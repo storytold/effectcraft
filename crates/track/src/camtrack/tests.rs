@@ -306,9 +306,10 @@ fn blob_texture(x: f64, y: f64) -> f64 {
     acc
 }
 
-/// Follow a grainy picture sliding by a known sub-pixel amount per frame and return the mean
-/// track length (frames) and the RMS error of the tracked positions (layer pixels).
-fn follow_grainy_slide(detailed: bool) -> (f64, f64) {
+/// Follow a grainy picture sliding by a known sub-pixel amount per frame and return the number
+/// of observations after the first point of their track, the mean track length (frames) and the
+/// RMS error of the tracked positions (layer pixels).
+fn follow_grainy_slide(detailed: bool) -> (usize, f64, f64) {
     let (w, h, n) = (960u32, 540u32, 24usize);
     let shift = |k: usize| [1.3 * k as f64, 0.55 * k as f64];
     let mut an = TrackAnalyzer::new([w as f64, h as f64], AnalyzeOpts { detailed });
@@ -327,9 +328,10 @@ fn follow_grainy_slide(detailed: bool) -> (f64, f64) {
         an.push(&crate::Frame { img: &img, offset: [0.0, 0.0] });
     }
     let tr = an.finish(0.0, 1.0 / 30.0);
-    let (mut frames, mut err, mut obs) = (0usize, 0.0, 0usize);
+    let (mut frames, mut err, mut obs, mut followed) = (0usize, 0.0, 0usize, 0usize);
     for t in &tr.tracks {
         frames += t.pts.len();
+        followed += t.pts.len().saturating_sub(1);
         let p0 = t.pts[0];
         let s0 = shift(t.start as usize);
         for (i, p) in t.pts.iter().enumerate() {
@@ -340,13 +342,16 @@ fn follow_grainy_slide(detailed: bool) -> (f64, f64) {
             obs += 1;
         }
     }
-    (frames as f64 / tr.tracks.len().max(1) as f64, (err / obs.max(1) as f64).sqrt())
+    (followed, frames as f64 / tr.tracks.len().max(1) as f64, (err / obs.max(1) as f64).sqrt())
 }
 
 #[test]
 fn detailed_analysis_follows_grainy_footage_at_least_as_well() {
-    let (len_n, err_n) = follow_grainy_slide(false);
-    let (len_d, err_d) = follow_grainy_slide(true);
+    let (followed_n, len_n, err_n) = follow_grainy_slide(false);
+    let (followed_d, len_d, err_d) = follow_grainy_slide(true);
+    // Without observations past a track's first point both metrics are trivially zero.
+    assert!(followed_n > 0, "the normal analysis followed no feature past its first frame");
+    assert!(followed_d > 0, "Detailed Analysis followed no feature past its first frame");
     assert!(len_d >= 0.8 * len_n, "Detailed tracks last {len_d:.1} frames on average, against {len_n:.1} without");
     assert!(err_d <= 1.25 * err_n, "Detailed tracks are off by {err_d:.3} px RMS, against {err_n:.3} px without");
 }
