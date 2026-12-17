@@ -111,6 +111,9 @@ fn blended_frame_key(f: &Footage, seed: impl std::hash::Hash) -> u64 {
     // Every file of a sequence: the key must tell two projects apart whose items share an id
     // and a first frame (on disk, no project-wide salt does, #3184).
     f.sequence.hash(&mut h);
+    if f.ts_picture_origin {
+        "ts-picture-origin".hash(&mut h);
+    }
     (f.alpha as u8).hash(&mut h);
     if f.alpha == effectcraft_project::AlphaMode::Premultiplied {
         f.premul_color.map(f32::to_bits).hash(&mut h);
@@ -120,6 +123,14 @@ fn blended_frame_key(f: &Footage, seed: impl std::hash::Hash) -> u64 {
         [c.converted_black, c.converted_white, c.black, c.white, c.gamma, c.rolloff].map(f32::to_bits).hash(&mut h);
     }
     h.finish()
+}
+
+#[test]
+fn blended_frames_distinguish_ts_picture_origins() {
+    let mut f = Footage { path: "clip.ts".into(), kind: FootageKind::Video, ..Default::default() };
+    let legacy = blended_frame_key(&f, (&f.path, 1));
+    f.ts_picture_origin = true;
+    assert_ne!(legacy, blended_frame_key(&f, (&f.path, 1)));
 }
 
 /// The property and media overrides of a collapsed precomp layer. `None` when its Essential

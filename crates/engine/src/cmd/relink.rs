@@ -97,8 +97,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
     s.spawn_task("relink", "Relinking missing footage", wait, move |ctl| {
         let index = files(&folder, ctl)?;
-        // Each candidate file is probed once, however many missing items share its name.
-        let mut probes: HashMap<String, std::result::Result<Footage, String>> = HashMap::new();
+        // Each candidate file is probed once per saved clock, however many missing items share its name.
+        let mut probes: HashMap<(String, bool), std::result::Result<Footage, String>> = HashMap::new();
         let mut rows = vec![];
         let mut updates = vec![];
         for (n, (id, old)) in missing.iter().enumerate() {
@@ -119,7 +119,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut reason = "source type requires manual replacement".to_string();
                 let mut confidence = "low";
                 if supported {
-                    let probed = probes.entry(path.clone()).or_insert_with(|| importer.probe(path));
+                    let probed = probes.entry((path.clone(), old.ts_picture_origin)).or_insert_with(|| importer.probe_with_origin(path, old.ts_picture_origin));
                     match probed {
                         Ok(f) if compatible(old, f) => {
                             if old.kind != FootageKind::Sequence || (!old.sequence.is_empty() && sequence_at(old, path).is_some()) {
@@ -205,8 +205,26 @@ mod tests {
     struct Probe;
     impl crate::Importer for Probe {
         fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+            self.probe_with_origin(path, true)
+        }
+        fn probe_with_origin(&self, path: &str, ts_picture_origin: bool) -> std::result::Result<Footage, String> {
             if std::fs::read(path).map_err(|e| e.to_string())? != b"valid" {
                 return Err("invalid media".into());
+            }
+            if path.ends_with(".ts") {
+                let frame_rate = crate::time::FrameRate::from_f64(25.0);
+                return Ok(Footage {
+                    path: path.into(),
+                    kind: FootageKind::Video,
+                    width: 64,
+                    height: 32,
+                    has_video: true,
+                    codec: "MPEG-2".into(),
+                    frame_rate,
+                    duration: frame_rate.tick_of(if ts_picture_origin { 25 } else { 24 }),
+                    ts_picture_origin,
+                    ..Default::default()
+                });
             }
             Ok(Footage { path: path.into(), width: 64, height: 32, has_video: true, codec: "PNG".into(), ..Default::default() })
         }
@@ -254,6 +272,53 @@ mod tests {
     fn get(s: &Session, id: ItemId) -> Footage {
         let ItemKind::Footage(f) = &s.project.item(id).unwrap().kind else { panic!("footage") };
         f.clone()
+    }
+
+    fn legacy_ts(dir: &Fixture) -> (Session, ItemId, Footage) {
+        let (mut s, id, fresh) = setup(dir, "clip.ts");
+        assert!(fresh.ts_picture_origin);
+        assert_eq!(fresh.duration, fresh.frame_rate.tick_of(25));
+        let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
+        f.ts_picture_origin = false;
+        f.duration = f.frame_rate.tick_of(24);
+        let old = f.clone();
+        (s, id, old)
+    }
+
+    #[test]
+    fn reload_and_replace_keep_the_saved_ts_clock() {
+        let dir = Fixture::new();
+        let (mut s, id, old) = legacy_ts(&dir);
+        let path = dir.file("new/renamed.ts", b"valid");
+        s.execute("file.replaceFootage", json!({"items": [id.0], "path": path})).unwrap();
+        let replaced = get(&s, id);
+        assert_eq!(replaced.path, path);
+        assert!(!replaced.ts_picture_origin);
+        assert_eq!(replaced.duration, old.duration);
+        // A stale duration must be measured again, even for legacy edits.
+        let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
+        f.duration = f.frame_rate.tick_of(20);
+        s.execute("file.reloadFootage", json!({"items": [id.0]})).unwrap();
+        let reloaded = get(&s, id);
+        assert!(!reloaded.missing);
+        assert!(!reloaded.ts_picture_origin);
+        assert_eq!(reloaded.duration, old.duration);
+    }
+
+    #[test]
+    fn recursive_relink_probes_one_ts_candidate_on_both_saved_clocks() {
+        let dir = Fixture::new();
+        let (mut s, id, old) = legacy_ts(&dir);
+        let other = dir.file("other/clip.ts", b"valid");
+        let fresh = s.execute("file.import", json!({"paths": [other]})).unwrap()["items"][0].as_u64().unwrap();
+        std::fs::remove_file(other).unwrap();
+        let path = dir.file("new/clip.ts", b"valid");
+        assert_eq!(search(&mut s, &dir, false)["relinked"], 2);
+        assert_eq!(get(&s, id), Footage { path: path.clone(), ..old });
+        let current = get(&s, ItemId(fresh));
+        assert_eq!(current.path, path);
+        assert!(current.ts_picture_origin);
+        assert_eq!(current.duration, current.frame_rate.tick_of(25));
     }
 
     #[test]

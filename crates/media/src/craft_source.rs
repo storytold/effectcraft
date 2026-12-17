@@ -1663,19 +1663,37 @@ fn open_avi(name: &str, source: SharedBytes) -> Option<Result<SharedSource>> {
     finish_container_source(name, "avi", source, ContainerFile::Avi(Box::new(file)), video, duration.max(delayed_audio_end), audio_candidates)
 }
 
-/// The index flags sequence headers but does not retain their rates. Read only
-/// the prefix (at most 140 bytes of sequence header including both quantisation
-/// matrices, then 10 bytes of sequence extension), even for all-I footage.
+/// The index flags sequence headers but does not retain their rates.
 fn mpeg2_sequence_rate<S: ByteSource + ?Sized>(file: &mut mpegts::File, source: &S, video_idx: usize, i: usize) -> Option<FrameRate> {
-    let unit = file.streams.get_mut(video_idx)?.units.get_mut(i)?;
-    let size = unit.size;
-    // read_unit uses the indexed size as its read limit. Restore it even on error.
-    unit.size = size.min(150);
-    let prefix = file.read_unit(source, video_idx, i);
-    file.streams[video_idx].units[i].size = size;
-    let sequence = craft_video::mpeg2::probe(&prefix.ok()?)?;
-    let (num, den) = sequence.frame_rate?;
-    (sequence.mpeg2 && sequence.progressive_sequence).then(|| FrameRate::new(i64::from(num), i64::from(den)))
+    let size = file.streams.get(video_idx)?.units.get(i)?.size;
+    mpeg2_rate_from_prefix(size, |limit| {
+        // read_unit uses the indexed size as its read limit. Restore it even on error.
+        file.streams[video_idx].units[i].size = limit;
+        let prefix = file.read_unit(source, video_idx, i);
+        file.streams[video_idx].units[i].size = size;
+        prefix.ok()
+    })
+}
+
+fn mpeg2_rate_from_prefix(size: u32, mut read: impl FnMut(u32) -> Option<Vec<u8>>) -> Option<FrameRate> {
+    // A header with both quantisation matrices takes 140 bytes, followed by
+    // the 10-byte extension. H.262 permits zero stuffing between them.
+    let bound = size.min(mpegts::MAX_UNIT_BYTES);
+    let mut limit = bound.min(150);
+    loop {
+        let prefix = read(limit)?;
+        let sequence = craft_video::mpeg2::probe(&prefix)?;
+        if sequence.mpeg2 {
+            let (num, den) = sequence.frame_rate?;
+            return sequence.progressive_sequence.then(|| FrameRate::new(i64::from(num), i64::from(den)));
+        }
+        // Grow only while a stuffed extension could still straddle the end.
+        // Its first two bytes are zero, even if just one byte is missing.
+        if limit == bound || prefix.len() != limit as usize || prefix[140..prefix.len() - 8].iter().any(|&b| b != 0) {
+            return None;
+        }
+        limit = bound.min(limit.saturating_mul(2));
+    }
 }
 
 /// Every available timestamp must agree with the coded cadence and every
@@ -3342,6 +3360,29 @@ mod vorbis_tracks_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mpeg2_rate_reads_past_sequence_stuffing_without_reading_the_picture() {
+        for padding in [0, 1, 17, 1024] {
+            // 160x96 at 25 fps, with both 64-entry matrices present.
+            let mut unit = vec![0, 0, 1, 0xb3, 0x0a, 0, 0x60, 0x13, 0xff, 0xff, 0xe0, 0x1a];
+            unit.extend([0x20; 63]);
+            unit.push(0x21);
+            unit.extend([0x10; 64]);
+            assert_eq!(unit.len(), 140);
+            unit.resize(140 + padding, 0);
+            unit.extend([0, 0, 1, 0xb5, 0x14, 0x8a, 0, 1, 0, 0]);
+            unit.resize(4096, 0);
+            let mut reads = vec![];
+            let rate = mpeg2_rate_from_prefix(unit.len() as u32, |limit| {
+                reads.push(limit);
+                Some(unit[..limit as usize].to_vec())
+            });
+            assert_eq!(rate, Some(FrameRate::new(25, 1)), "padding {padding}, reads {reads:?}");
+            assert_eq!(reads[0], 150);
+            assert!(*reads.last().unwrap() < 4096);
+        }
+    }
 
     /// A decoder's "unsupported" stays unsupported; anything else is a decode failure.
     #[test]

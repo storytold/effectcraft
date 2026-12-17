@@ -140,6 +140,7 @@ impl filmcraft_media::MediaSource for MpegFallback {
 }
 
 /// Open an in-memory movie/audio source, trying migrated `craft-media-source` routes first.
+#[cfg(test)]
 pub(crate) fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Result<MediaSource> {
     open_bytes_with_origin(name, bytes, true)
 }
@@ -330,11 +331,16 @@ pub(crate) fn movie_header(_path: &Path) -> Option<Vec<u8>> {
     None
 }
 
+#[cfg(test)]
+pub(crate) fn probe_source(path: &Path) -> Option<Result<MediaSource>> {
+    probe_source_with_origin(path, true)
+}
+
 /// Probing in place: the opened container when `path` is a movie/audio container a reader opener
 /// handles and nothing probed before containers (stills, layered and vector documents, 3D models)
 /// claims it. `None`: probe the whole file's bytes as before.
 #[cfg(any(unix, windows))]
-pub(crate) fn probe_source(path: &Path) -> Option<Result<MediaSource>> {
+pub(crate) fn probe_source_with_origin(path: &Path, ts_picture_origin: bool) -> Option<Result<MediaSource>> {
     let ext = crate::ext_of(path);
     if crate::STILL_EXTENSIONS.contains(&ext.as_str()) || crate::MODEL_EXTENSIONS.contains(&ext.as_str()) {
         return None;
@@ -351,14 +357,14 @@ pub(crate) fn probe_source(path: &Path) -> Option<Result<MediaSource>> {
     let fc_reader: filmcraft_media::SharedReader = reader;
     let mut note = None;
     let film = || filmcraft_codecs::reader_openers().into_iter().find_map(|open| open(&name, legacy_head, &fc_reader));
-    if let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader, true, &mut note) {
+    if let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader, ts_picture_origin, &mut note) {
         return Some(res.map(|craft| preferring_film_for_vorbis(craft, || film().and_then(|r| r.ok()))).map_err(MediaError::from));
     }
     film().map(|r| r.map_err(MediaError::from).and_then(|source| film_fallback(source, note)))
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn probe_source(_path: &Path) -> Option<Result<MediaSource>> {
+pub(crate) fn probe_source_with_origin(_path: &Path, _ts_picture_origin: bool) -> Option<Result<MediaSource>> {
     None
 }
 

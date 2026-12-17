@@ -24,10 +24,16 @@ pub const DEFAULT_SEQUENCE_RATE: FrameRate = FrameRate::FPS_30;
 /// Probe one file. Image sequences are made by the engine, which groups numbered stills
 /// (`effectcraft_engine::sequence`) and probes their first frame here.
 pub fn probe(path: impl AsRef<Path>) -> Result<Footage> {
+    probe_with_origin(path, true)
+}
+
+/// Probe a file with the transport stream clock used to play the existing edit.
+pub fn probe_with_origin(path: impl AsRef<Path>, ts_picture_origin: bool) -> Result<Footage> {
     let path = path.as_ref();
     // A movie is read in place (its index), not loaded whole.
-    if let Some(src) = crate::stream::probe_source(path) {
+    if let Some(src) = crate::stream::probe_source_with_origin(path, ts_picture_origin) {
         let mut f = footage_from_source(&path.to_string_lossy(), &src?);
+        f.ts_picture_origin &= ts_picture_origin;
         if ext_of(path) == "wav"
             && let Ok(bytes) = crate::read_regular_file(path)
         {
@@ -44,7 +50,7 @@ pub fn probe(path: impl AsRef<Path>) -> Result<Footage> {
     if crate::MODEL_EXTENSIONS.contains(&ext_of(path).as_str()) {
         return probe_model(&path.to_string_lossy(), &bytes, &side_file_reader(path));
     }
-    probe_bytes(&path.to_string_lossy(), bytes.into())
+    probe_bytes_with_origin(&path.to_string_lossy(), bytes.into(), ts_picture_origin)
 }
 
 /// Reads the files a model file names (buffers, textures, MTL files). Like the pool, it follows only
@@ -123,6 +129,10 @@ pub fn probe_model(path: &str, bytes: &[u8], resolve: &dyn Fn(&str) -> Option<Ve
 
 /// Probe in-memory file contents; `path` names the footage (and is stored as `Footage::path`).
 pub fn probe_bytes(path: &str, bytes: Arc<[u8]>) -> Result<Footage> {
+    probe_bytes_with_origin(path, bytes, true)
+}
+
+fn probe_bytes_with_origin(path: &str, bytes: Arc<[u8]>, ts_picture_origin: bool) -> Result<Footage> {
     // DPX / Cineon film scans (our own reader; `image` has none).
     if let Some(f) = crate::dpx::probe(path, &bytes)? {
         return Ok(f);
@@ -154,8 +164,9 @@ pub fn probe_bytes(path: &str, bytes: Arc<[u8]>) -> Result<Footage> {
     let shown = video_shown(&bytes);
     // A WAV's cue points and XMP markers become the footage's markers.
     let markers = crate::wav_markers::read(&bytes);
-    let src = crate::stream::open_bytes(&name, bytes)?;
+    let src = crate::stream::open_bytes_with_origin(&name, bytes, ts_picture_origin)?;
     let mut f = footage_from_source(path, &src);
+    f.ts_picture_origin &= ts_picture_origin;
     f.markers = markers;
     turn_footage(&mut f, turn);
     correct_rate(&mut f, rate);
@@ -166,7 +177,12 @@ pub fn probe_bytes(path: &str, bytes: Arc<[u8]>) -> Result<Footage> {
 /// [`probe_bytes`], and what the import left out of the file (see [`probe_noting`]): for the
 /// importers that probe bytes, as the browser's does.
 pub fn probe_bytes_noting(path: &str, bytes: Arc<[u8]>) -> Result<(Footage, Option<String>)> {
-    collect_left_out(|| probe_bytes(path, bytes))
+    probe_bytes_noting_with_origin(path, bytes, true)
+}
+
+/// Like [`probe_bytes_noting`] with the transport stream clock of an existing edit.
+pub fn probe_bytes_noting_with_origin(path: &str, bytes: Arc<[u8]>, ts_picture_origin: bool) -> Result<(Footage, Option<String>)> {
+    collect_left_out(|| probe_bytes_with_origin(path, bytes, ts_picture_origin))
 }
 
 /// A movie lasts as long as its video edit list shows (#2592): the reader reports the media

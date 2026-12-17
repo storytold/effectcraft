@@ -1035,10 +1035,15 @@ impl MediaPool {
 
     /// Samples from a conformed file: `Some` when it exists and covers the request.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    fn read_conformed(file: &std::path::Path, s0: usize, frames: usize) -> Option<Vec<f32>> {
+    fn read_conformed(file: &std::path::Path, s0: usize, frames: usize, conform: usize) -> Option<Vec<f32>> {
         use std::io::{Read, Seek, SeekFrom};
         let mut f = std::fs::File::open(file).ok()?;
-        let len = f.metadata().ok()?.len() as usize / 8;
+        let len = usize::try_from(f.metadata().ok()?.len() / 8).ok()?;
+        // A different reader can expose a longer span for unchanged bytes (sparse MPEG-PS).
+        // Only pad beyond EOF when the conform covers the footage's full duration.
+        if len < conform {
+            return None;
+        }
         let mut out = vec![0.0f32; frames * 2];
         if s0 >= len {
             return Some(out);
@@ -1118,14 +1123,13 @@ impl MediaPool {
                 if skip >= frames {
                     return vec![0.0; frames * 2];
                 }
-                if let Some(v) = Self::read_conformed(&file, s0.max(0) as usize, frames - skip) {
+                if let Some(v) = Self::read_conformed(&file, s0.max(0) as usize, frames - skip, conform) {
                     let mut out = vec![0.0; skip * 2];
                     out.extend(v);
                     return out;
                 }
-            } else {
-                self.conform(footage, file, conform, rate);
             }
+            self.conform(footage, file, conform, rate);
         }
         self.decode_audio(footage, start, frames, rate)
     }
@@ -2201,6 +2205,16 @@ mod tests {
         assert_eq!(pool.stats().frames, 0, "the forgotten file's frame came back");
         pool.frame_at(&f, Tick::ZERO).unwrap();
         assert_eq!(pool.stats().frames, 1);
+    }
+
+    #[test]
+    fn a_short_conform_cannot_silence_a_newly_exposed_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("short.ecaf");
+        std::fs::write(&file, 0.5_f32.to_le_bytes().repeat(2)).unwrap();
+        assert_eq!(MediaPool::read_conformed(&file, 0, 2, 1).unwrap(), [0.5, 0.5, 0.0, 0.0]);
+        assert!(MediaPool::read_conformed(&file, 0, 2, 2).is_none());
+        assert!(MediaPool::read_conformed(&file, 1, 1, 2).is_none());
     }
 
     /// Conforming a long file's audio reads every chunk at its own time: the sample index times

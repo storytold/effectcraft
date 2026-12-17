@@ -176,12 +176,12 @@ impl effectcraft_engine::Importer for WebImporter {
         self.probe_noting(path).map(|(footage, _)| footage)
     }
     fn probe_noting(&self, path: &str) -> Result<(Footage, Option<String>), String> {
-        let bytes = get(path).ok_or_else(|| format!("{path}: not loaded (import it with File ▸ Import or drop it on the page)"))?;
-        self.pool.add_bytes(path, bytes.clone());
-        // What the file left out (streams nothing can play, textures over the limits) comes back
-        // as the import's warning, the same as through a file-based importer.
-        effectcraft_media::probe_bytes_noting(path, bytes).map_err(|e| e.to_string())
+        self.probe_bytes(path, true)
     }
+    fn probe_with_origin(&self, path: &str, ts_picture_origin: bool) -> Result<Footage, String> {
+        self.probe_bytes(path, ts_picture_origin).map(|(footage, _)| footage)
+    }
+
     fn register(&self, path: &str, data: &[u8]) {
         self.pool.add_bytes(path, get(path).unwrap_or_else(|| data.into()));
     }
@@ -191,6 +191,16 @@ impl effectcraft_engine::Importer for WebImporter {
                 self.pool.add_bytes(p, bytes);
             }
         }
+    }
+}
+
+impl WebImporter {
+    fn probe_bytes(&self, path: &str, ts_picture_origin: bool) -> Result<(Footage, Option<String>), String> {
+        let bytes = get(path).ok_or_else(|| format!("{path}: not loaded (import it with File ▸ Import or drop it on the page)"))?;
+        self.pool.add_bytes(path, bytes.clone());
+        // What the file left out (streams nothing can play, textures over the limits) comes back
+        // as the import's warning, the same as through a file-based importer.
+        effectcraft_media::probe_bytes_noting_with_origin(path, bytes, ts_picture_origin).map_err(|e| e.to_string())
     }
 }
 

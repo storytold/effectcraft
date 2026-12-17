@@ -24,10 +24,12 @@ pub struct Summary {
     pub peaks: Vec<[f32; 4]>,
 }
 
-/// Summaries by footage item (`None` while computing).
+type Summaries = HashMap<(ItemId, bool), Option<Arc<Summary>>>;
+
+/// Summaries by footage item and picture origin (`None` while computing).
 #[derive(Default)]
 pub struct Cache {
-    map: Arc<Mutex<HashMap<u64, Option<Arc<Summary>>>>>,
+    map: Arc<Mutex<Summaries>>,
 }
 
 /// The footage item whose audio a layer plays, when it has audio.
@@ -75,12 +77,13 @@ fn column_bins<'a>(layer: &Layer, s: &'a Summary, ta: f64, tb: f64, mirror: bool
 
 /// The summary for `item`, starting its computation on first request.
 pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Option<Arc<Summary>> {
+    let ItemKind::Footage(f) = &app.session.project.item(item)?.kind else { return None };
+    let key = (item, f.ts_picture_origin);
     let mut m = app.waveforms.map.lock().ok()?;
-    if let Some(s) = m.get(&item.0) {
+    if let Some(s) = m.get(&key) {
         return s.clone();
     }
-    let ItemKind::Footage(f) = &app.session.project.item(item)?.kind else { return None };
-    m.insert(item.0, None);
+    m.insert(key, None);
     let (f, footage, map, ctx) = (f.clone(), app.session.footage.clone(), app.waveforms.map.clone(), ctx.clone());
     // Settings ▸ Disk ▸ Database and Cache Folder: summaries are kept on disk between sessions.
     let cache = app.session.media_cache_folder();
@@ -88,7 +91,7 @@ pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Optio
         .name("ec-waveform".into())
         .spawn(move || {
             use effectcraft_engine::media_cache;
-            let file = cache.filter(|_| !f.missing).and_then(|d| media_cache::peaks_path(&d, &f.path, BINS_PER_SEC));
+            let file = cache.filter(|_| !f.missing).and_then(|d| media_cache::peaks_path_with_origin(&d, &f.path, BINS_PER_SEC, f.ts_picture_origin));
             let peaks = match file.as_deref().and_then(media_cache::load_peaks) {
                 Some(p) => p,
                 None => {
@@ -102,7 +105,7 @@ pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Optio
                 }
             };
             if let Ok(mut m) = map.lock() {
-                m.insert(item.0, Some(Arc::new(Summary { bins_per_sec: BINS_PER_SEC, peaks })));
+                m.insert(key, Some(Arc::new(Summary { bins_per_sec: BINS_PER_SEC, peaks })));
             }
             ctx.request_repaint();
         })

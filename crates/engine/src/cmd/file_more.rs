@@ -1120,7 +1120,8 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     let importer = s.importer.clone().ok_or_else(|| EngineError::Other("media import is not available in this build".into()))?;
     // Replacing a still keeps it a still; replacing a sequence keeps bringing the new file's run.
     // `sequence`/`alphabetical` override that (#2073).
-    let previous = match s.project.item(item).map(|it| &it.kind) {
+    let existing = s.project.item(item).map(|it| &it.kind);
+    let previous = match existing {
         Some(ItemKind::Footage(f)) if f.kind == FootageKind::Sequence => (true, true, f.alphabetical),
         _ => (false, false, false),
     };
@@ -1135,7 +1136,16 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let src = crate::sequence::source_of(s.services.as_ref(), &path, opts);
-    let mut f = crate::sequence::probe(importer.as_ref(), &src, s.sequence_rate()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    // Replace also locates moved media. Existing MPEG-2 edits address the source on their saved clock.
+    let mut f = match (&src, existing) {
+        (crate::sequence::Source::File(path), Some(ItemKind::Footage(old)))
+            if old.codec == "MPEG-2" || (old.kind == FootageKind::Video && old.codec.is_empty()) =>
+        {
+            importer.probe_with_origin(path, old.ts_picture_origin)
+        }
+        _ => crate::sequence::probe(importer.as_ref(), &src, s.sequence_rate()),
+    }
+    .map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     // A single-file source comes back as a still; an inherited sequence kind keeps it a
     // one-frame sequence, so a later default replacement still brings numbered runs (#2073).
     if inherited && previous.0 && matches!(src, crate::sequence::Source::File(_)) && f.kind == FootageKind::Still {
@@ -1149,7 +1159,7 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     let name = src.name();
     // Replacing a missing file relinks the other missing files that moved with it (as After Effects
     // does when you locate one).
-    let moved = match s.project.item(item).map(|it| &it.kind) {
+    let moved = match existing {
         Some(ItemKind::Footage(previous)) if previous.missing || !s.stored_paths.exists(s.services.as_ref(), &previous.path) => {
             super::relink_moved::moved_with(s, item, &previous.path, &path)
         }
