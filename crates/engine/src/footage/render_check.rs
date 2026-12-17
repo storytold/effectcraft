@@ -30,29 +30,21 @@ struct Read {
 }
 
 /// The file the renderer reads, or `None` for an item with no external file.
-fn read_from<'a>(session: &Session, queued: &RenderQueueItem, item: &'a Item, collapse: bool) -> Option<(Read, &'a Footage)> {
+fn read_from<'a>(queued: &RenderQueueItem, item: &'a Item, collapse: bool) -> Option<(Read, &'a Footage)> {
     let proxy = item
         .proxy
         .as_deref()
         .filter(|px| px.footage.has_video && queued.settings.proxy_use.uses(matches!(item.kind, ItemKind::Comp(_)), px.enabled))
         .map(|px| (true, &px.footage));
-    // The renderer tries continuous rasterization on the original before
-    // considering the ordinary picture (which can be a proxy).
-    if collapse
-        && let ItemKind::Footage(f) = &item.kind
-        && f.has_video
-        && effectcraft_render::is_vector_footage(f)
-        && !f.path.is_empty()
-        && (proxy.is_none() || (!f.missing && session.stored_paths.exists(session.services.as_ref(), &f.path)))
-    {
-        return Some((Read { id: item.id, proxy: false, continuous: true }, f));
-    }
+    // A continuous draw can fail at any frame's scale. Keep checking the
+    // selected proxy as the required fallback, even if the original exists.
     let (proxy, f) = match (proxy, &item.kind) {
         (Some(found), _) => found,
         (None, ItemKind::Footage(f)) => (false, f),
         (None, _) => return None,
     };
-    (f.kind != FootageKind::Data && !f.path.is_empty()).then_some((Read { id: item.id, proxy, continuous: false }, f))
+    let continuous = !proxy && collapse && f.has_video && effectcraft_render::is_vector_footage(f);
+    (f.kind != FootageKind::Data && !f.path.is_empty()).then_some((Read { id: item.id, proxy, continuous }, f))
 }
 
 fn missing_text(path: &str, proxy: bool) -> String {
@@ -145,7 +137,7 @@ impl Session {
             let Some(item) = self.project.item(id).filter(|_| seen.insert((id, replaced.clone(), collapse))) else { continue };
             // The composition being rendered is drawn from its layers, whatever its proxy.
             if id != queued.comp
-                && let Some((key, f)) = read_from(self, queued, item, collapse)
+                && let Some((key, f)) = read_from(queued, item, collapse)
             {
                 read.push((key, f));
                 if key.proxy {

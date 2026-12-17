@@ -57,28 +57,63 @@ fn vector_preflight_checks_each_layer_rasterization_mode() {
     assert!(failed_reason(&f, 2).contains("art.svg"));
 }
 
-#[test]
-fn continuous_vector_preflight_uses_a_proxy_when_the_original_is_missing() {
-    let mut f = Fixture::new("continuous-proxy");
+fn continuous_with_proxy(name: &str) -> (Fixture, ItemId, Footage) {
+    let mut f = Fixture::new(name);
     let clip = f.footage("art.svg");
+    f.write("art.svg", br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100"/></svg>"#);
+    let art = effectcraft_media::probe(f.path("art.svg")).unwrap();
     queue(&mut f, "Main", clip, "main.mp4");
-    let proxy = Footage { path: f.text("proxy.png"), kind: FootageKind::Still, has_video: true, ..Default::default() };
+    let proxy = Footage { path: f.text("proxy.svg"), ..art.clone() };
     let project = Arc::make_mut(&mut f.s.project);
     let comp = project.render_queue[0].comp;
     project.comp_mut(comp).unwrap().layers[0].switches.collapse = true;
     let item = project.item_mut(clip).unwrap();
-    let ItemKind::Footage(original) = &mut item.kind else { panic!("footage") };
-    original.kind = FootageKind::Still;
-    original.codec = "SVG".into();
+    item.kind = ItemKind::Footage(art.clone());
     item.proxy = Some(Box::new(effectcraft_project::Proxy { footage: proxy, enabled: true }));
     let queued = project.render_queue[0].id;
     f.s.execute("renderQueue.setRenderSettings", json!({"item": queued, "proxyUse": "all"})).unwrap();
-    // Continuous drawing tries the original even with an enabled proxy.
+    (f, clip, art)
+}
+
+#[test]
+fn continuous_vector_preflight_checks_the_selected_fallback_before_the_first_draw() {
+    let (mut f, _, _) = continuous_with_proxy("continuous-missing-proxy");
+    f.write("art.svg", b"unreadable vector");
+    f.s.footage = Arc::new(effectcraft_media::MediaPool::new());
+    f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap_err();
+    assert!(failed_reason(&f, 0).contains("proxy.svg"));
+    assert!(f.exported().is_empty());
+}
+
+#[test]
+fn continuous_vector_preflight_ignores_an_unselected_missing_proxy() {
+    use effectcraft_render::FootageSource;
+    let (mut f, clip, art) = continuous_with_proxy("continuous-unused-proxy");
+    let pool = Arc::new(effectcraft_media::MediaPool::new());
+    assert!(pool.vector_frame(clip, &art, 1.0).is_some());
+    f.s.footage = pool;
+    let queued = f.s.project.render_queue[0].id;
+    f.s.execute("renderQueue.setRenderSettings", json!({"item": queued, "proxyUse": "none"})).unwrap();
+    f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
+    assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Done);
+}
+
+#[test]
+fn continuous_vector_preflight_uses_the_proxy_after_a_failed_draw_or_missing_original() {
+    use effectcraft_render::FootageSource;
+    let (mut f, clip, art) = continuous_with_proxy("continuous-readable-proxy");
+    f.write("proxy.svg", &f.read("art.svg"));
+    let pool = Arc::new(effectcraft_media::MediaPool::new());
+    let proxy = &f.s.project.item(clip).unwrap().proxy.as_ref().unwrap().footage;
+    assert!(pool.frame_at(proxy, effectcraft_time::Tick::ZERO).is_ok());
+    assert!(pool.vector_frame(clip, &art, 1000.0).is_none());
+    assert!(pool.render_problem(&art, true).is_some());
+    f.s.footage = pool;
     f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
     assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Done);
     std::fs::remove_file(f.path("main.mp4")).unwrap();
     std::fs::remove_file(f.path("art.svg")).unwrap();
-    f.write("proxy.png", b"PROXY");
+    let queued = f.s.project.render_queue[0].id;
     f.s.execute("renderQueue.setRender", json!({"item": queued, "render": true})).unwrap();
     f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
     assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Done);
