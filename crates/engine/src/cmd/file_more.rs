@@ -972,6 +972,8 @@ impl Interpretation {
             f.fields = x;
         }
         if let Some(c) = self.profile {
+            // (`toneMapHdr`, when given, decides below)
+            f.tone_map_hdr = f.tone_map_hdr_with(c);
             f.color_profile = c;
         }
         if let Some(v) = self.linear {
@@ -1351,7 +1353,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Main...",
             ["File", "Interpret Footage"],
             Some("Cmd+Alt+G"),
-            "{items?|item?, frameRate?: fps|\"file\", alpha?: straight|premultiplied|ignore|guess, guessAlpha?, matteColor?|premulColor?, invertAlpha?, loop?, pixelAspect?, fields?: off|upper|lower, colorProfile?: srgb|rec709|rec2020|p3|acescg|aces2065|rec2100pq|rec2100hlg|auto, linearLight?, preserveRgb? (the file's values unconverted), toneMapHdr? (Tone Map HDR to SDR: Rec. 2100 HLG footage shown as on an SDR display when the output is SDR; on for HLG imports), overrideStart?: bool (false: Use Source File Timecode), startTimecode?: timecode|frame (Override Start), logConversion? (Cineon Settings of DPX and Cineon files), cineonUnits?: 10bit|8bit|float, convertedBlack?, convertedWhite?, pointUnits?: 10bit|8bit|float (the units of convertedBlack and convertedWhite; default cineonUnits, else the footage's Units), tenBitBlack?, tenBitWhite? (0..1023), currentGamma? (0.1..10), highlightRolloff? (0..100)}",
+            "{items?|item?, frameRate?: fps|\"file\", alpha?: straight|premultiplied|ignore|guess, guessAlpha?, matteColor?|premulColor?, invertAlpha?, loop?, pixelAspect?, fields?: off|upper|lower, colorProfile?: srgb|rec709|rec2020|p3|acescg|aces2065|rec2100pq|rec2100hlg|auto, linearLight?, preserveRgb? (the file's values unconverted), toneMapHdr? (Tone Map HDR to SDR: Rec. 2100 HLG footage shown as on an SDR display, unless the working space or, with one, the output space is HDR; on for HLG imports, and when colorProfile moves other footage to rec2100hlg), overrideStart?: bool (false: Use Source File Timecode), startTimecode?: timecode|frame (Override Start), logConversion? (Cineon Settings of DPX and Cineon files), cineonUnits?: 10bit|8bit|float, convertedBlack?, convertedWhite?, pointUnits?: 10bit|8bit|float (the units of convertedBlack and convertedWhite; default cineonUnits, else the footage's Units), tenBitBlack?, tenBitWhite? (0..1023), currentGamma? (0.1..10), highlightRolloff? (0..100)}",
             has_footage_selection,
             interpret
         ),

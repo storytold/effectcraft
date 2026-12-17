@@ -716,6 +716,37 @@ fn an_offloaded_freeze_is_refused_when_a_legacy_key_is_rewritten() {
     assert!(toasts(&mut s).iter().any(|(m, _)| m.contains("the input changed while freezing")), "the job did not say why it refused its result");
 }
 
+/// A Freeze refused because its input changed reports it the same way from a job worker as when
+/// it runs here: the same message, as news rather than an error, and the worker's job ends
+/// without a failure.
+#[test]
+fn an_offloaded_freeze_refusal_reports_as_a_local_one_does() {
+    let refusals = |s: &mut Session| toasts(s).into_iter().filter(|(m, _)| m.contains("changed while freezing")).collect::<Vec<_>>();
+    let (mut s, clip, _uid) = painted(center, "disk-local-refusal.mov");
+    s.execute("roto.span", json!({"layer": clip.0, "end": 3})).unwrap();
+    as_hlg(&mut s, clip);
+    let gate = Gate::install(&mut s);
+    s.execute_checked("roto.freeze", json!({"layer": clip.0})).unwrap();
+    gate.wait_running();
+    tone_map_off(&mut s, clip);
+    gate.release();
+    finish_job(&mut s);
+    let local = refusals(&mut s);
+    assert!(!local.is_empty(), "the local job did not say why it dropped its result");
+
+    let (mut s, clip, _uid, off) = offloaded_freeze("disk-offload-refusal.mov");
+    as_hlg(&mut s, clip);
+    s.execute_checked("roto.freeze", json!({"layer": clip.0})).unwrap();
+    tone_map_off(&mut s, clip);
+    off.run(s.footage.clone());
+    assert!(s.poll_offload(), "the reply was handled");
+    let said = toasts(&mut s);
+    let offloaded: Vec<_> = said.iter().filter(|(m, _)| m.contains("changed while freezing")).cloned().collect();
+    assert_eq!(offloaded, local, "the worker reported the refusal otherwise: {said:?}");
+    assert!(!said.iter().any(|(_, error)| *error), "the worker's job reported a failure: {said:?}");
+    assert_eq!(s.offload_log.last(), Some(&(crate::offload::JobKind::RotoFreeze, None)), "the worker's job was logged as failed");
+}
+
 /// Object Matte: one click on the disk on frame 0 isolates it there and on the frames it is
 /// followed to; the Input Key follows the layer's frames; bad prompts are refused.
 #[test]

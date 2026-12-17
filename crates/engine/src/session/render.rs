@@ -118,6 +118,8 @@ impl Session {
             }
             effectcraft_project::ItemKind::Footage(f) if f.has_video => {
                 let f = f.clone();
+                // Footage as a composition reads it (HLG for SDR), before any working-space step.
+                let pipe = effectcraft_render::color::Pipe::of(&self.project.settings);
                 Some(Box::new(move || {
                     if closed.load(Ordering::SeqCst) {
                         return None;
@@ -131,7 +133,7 @@ impl Session {
                         forget_files(footage.as_ref(), &f);
                         return None;
                     }
-                    let img = effectcraft_render::cineon_frame(src?, &f);
+                    let img = effectcraft_render::footage_view_frame(src?, &f, &pipe);
                     // Point-sample down to at most `max_side` on the long side (a drawn size one
                     // pixel over it, from rounding, is shrunk by that pixel, not halved).
                     let (long, max) = (u64::from(img.width.max(img.height)), u64::from(max_side.max(1)));
@@ -155,8 +157,9 @@ impl Session {
 
     /// What a Project panel thumbnail of `item` at `t` (longest side `max_side`) shows depends
     /// on, as a key (#3271): a comp's content as the disk cache keys frames
-    /// ([`effectcraft_render::disk_cache::comp_content_key`]), footage's item and settings, the
-    /// time, the size, the render switches the thumbnail uses and the footage reloads so far.
+    /// ([`effectcraft_render::disk_cache::comp_content_key`]), footage's item and settings and
+    /// the HLG-for-SDR step the project's colour pipeline gives it, the time, the size, the
+    /// render switches the thumbnail uses and the footage reloads so far.
     /// An edit that doesn't change the picture (a selection, another comp, a marker) keeps it, so
     /// the thumbnail isn't rendered again. `None` for items without pixels.
     pub fn thumbnail_key(&self, item: ItemId, t: Tick, max_side: u32) -> Option<u128> {
@@ -176,6 +179,9 @@ impl Session {
                 h.write_u64(2);
                 h.write_u64(item.0);
                 h.write(format!("{f:?}").as_bytes());
+                // The HLG-for-SDR step is the only part of the pipeline the thumbnail takes, so a
+                // settings change rebuilds it only when that step starts, stops or changes target.
+                h.write(format!("{:?}", effectcraft_render::color::Pipe::of(&self.project.settings).hlg_to_sdr(f)).as_bytes());
             }
             _ => return None,
         }

@@ -11,9 +11,11 @@
 //!   HLG footage for SDR (below).
 //! * **HLG footage for SDR** (Interpret Footage ▸ Tone Map HDR to SDR, on for HLG imports):
 //!   Rec. 2100 HLG footage is converted as an SDR display shows it, with HLG 100% at SDR white
-//!   ([`Conversion::hlg_to_sdr`]), whenever the output is SDR: into the working space, or
-//!   without one into the Working Gamma's encoding (its values would otherwise be used as if
-//!   they were sRGB). HDR output spaces keep the scene-light conversion.
+//!   ([`Conversion::hlg_to_sdr`]). Without a working space it always is, into the Working
+//!   Gamma's encoding (its values would otherwise be used as if they were sRGB): nothing
+//!   converts to the output space then, so that has no effect. With one it is converted into
+//!   the working space while the working and output spaces are SDR; an HDR one (Rec. 2100 PQ
+//!   or HLG) keeps the scene-light conversion.
 //! * **Linearize Working Space**: the working space is linear light, so sources (footage and
 //!   the colours of solids, text and shapes, which are authored in the working space's encoding)
 //!   are linearised before masks and effects, and everything runs in linear.
@@ -92,21 +94,28 @@ impl Pipe {
 
     /// Footage `f` from its colour profile (`None` = sRGB) → working space; nothing for
     /// Preserve RGB, whose values enter the working space as the file stores them. HLG footage
-    /// with Tone Map HDR to SDR converts for the SDR output ([`Pipe::hlg_to_sdr`]), also
-    /// without a working space: to the Working Gamma's curve then.
+    /// with Tone Map HDR to SDR converts as [`Pipe::hlg_to_sdr`] says, also without a working
+    /// space: to the Working Gamma's curve then.
     pub fn media_in(&self, f: &Footage) -> Option<Conversion> {
-        if let Some((to, linear)) = self.hlg_to_sdr(f) {
-            return Some(Conversion::hlg_to_sdr(to, linear));
+        if let Some(c) = self.tone_map_in(f) {
+            return Some(c);
         }
         let ws = self.space.filter(|_| !f.preserve_rgb)?;
         Conversion::new(f.color_profile.unwrap_or(ColorSpace::Srgb), false, ws, self.linear)
     }
 
+    /// The conversion [`Pipe::media_in`] makes of HLG footage `f` for SDR, where
+    /// [`Pipe::hlg_to_sdr`] applies.
+    pub fn tone_map_in(&self, f: &Footage) -> Option<Conversion> {
+        self.hlg_to_sdr(f).map(|(to, linear)| Conversion::hlg_to_sdr(to, linear))
+    }
+
     /// The space footage `f` is converted to from HLG for SDR, and whether it is linear: the
     /// working space, or without one the Working Gamma's encoding. `None` unless
-    /// [`Footage::tone_map_hdr_applies`] and the output is SDR, as it always is without a
-    /// working space, and so is the working space: HDR output spaces (Rec. 2100 PQ / HLG) take
-    /// HLG as scene light, the BT.2408 reference white at 1.0.
+    /// [`Footage::tone_map_hdr_applies`]. Without a working space nothing else counts: nothing
+    /// converts to the output space then ([`Pipe::output`]). With one, also `None` when the
+    /// working or output space is HDR (Rec. 2100 PQ / HLG), which takes HLG as scene light, the
+    /// BT.2408 reference white at 1.0.
     pub fn hlg_to_sdr(&self, f: &Footage) -> Option<(ColorSpace, bool)> {
         if !f.tone_map_hdr_applies() {
             return None;

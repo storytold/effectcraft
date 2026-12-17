@@ -361,9 +361,10 @@ impl Text {
         self.field("linearLight", linear_light);
         self.field("preserveRgb", preserve_rgb);
         // Tone Map HDR to SDR, as the conversion it makes and only while it makes one: whether
-        // it does depends on the project's working and output spaces too, so changing either
-        // alone changes the frames. Footage it makes none for (the switch off, another profile,
-        // an HDR output) keeps the key it had before the switch existed.
+        // it does depends on the project's working space too, and with one on the output space,
+        // so changing either alone can change the frames. Footage it makes none for (the switch
+        // off, another profile, Preserve RGB, an HDR working space, or an HDR output with a
+        // working space) keeps the key it had before the switch existed.
         if let Some(target) = pipe.hlg_to_sdr(f) {
             self.opt("toneMapHdr", Some(&target), |t, (to, linear)| {
                 t.word(to.id());

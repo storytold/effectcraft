@@ -360,7 +360,8 @@ impl Conversion {
     /// whose BT.2020 luminance isn't above 0 is black, where the curves mirror negative values.
     /// This is how Apple's players and SDR exports render HLG video (phone HDR recordings), to
     /// within a few 8-bit codes. [`Conversion::new`] instead maps the BT.2408 reference white
-    /// (HLG 75%) to 1.0, for HDR work, and clips everything above it in an SDR space. `to` is
+    /// (HLG 75%) to 1.0, for HDR work: in an SDR space everything above it comes out over
+    /// range and stays so at 32 bpc; 8 and 16 bpc projects clip it when they quantise. `to` is
     /// meant to be an SDR space.
     pub fn hlg_to_sdr(to: ColorSpace, to_linear: bool) -> Conversion {
         let from = ColorSpace::Rec2100Hlg;

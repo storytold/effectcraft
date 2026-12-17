@@ -51,6 +51,19 @@ pub fn cineon_frame(img: Arc<Image>, f: &Footage) -> Arc<Image> {
     Arc::new(out)
 }
 
+/// A decoded (premultiplied) frame of `f` as views of the footage alone show it (the Footage
+/// panel, analyses reading it at its native size) in a project with colour pipeline `pipe`: its
+/// Cineon Settings applied, and HLG converted for SDR where compositions convert it
+/// ([`crate::color::Pipe::tone_map_in`]), so the view matches the layer's picture. Frames
+/// either step leaves alone are returned unchanged.
+pub fn footage_view_frame(img: Arc<Image>, f: &Footage, pipe: &crate::color::Pipe) -> Arc<Image> {
+    let img = cineon_frame(img, f);
+    let Some(c) = pipe.tone_map_in(f) else { return img };
+    let mut out = (*img).clone();
+    crate::color::convert(&mut out, &c);
+    Arc::new(out)
+}
+
 /// Interpret Footage ▸ Invert Alpha and Interpret As Linear Light on decoded (premultiplied)
 /// pixels; linear light is encoded in `space` ([`color::Pipe::linear_footage_space`]).
 pub fn interpret_pixels(img: &Image, f: &Footage, space: effectcraft_color::ColorSpace) -> Image {

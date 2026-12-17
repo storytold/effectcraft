@@ -17,7 +17,8 @@ use crate::render::{FootageSource, RenderOpts};
 /// even rows red, odd rows blue; 4×4, 10 fps), `flash.mov` (10×10, 10 fps: red, then blue from
 /// the second frame), `matte_black.png` / `matte_white.png` (a
 /// semi-transparent green premultiplied against black / white, read as straight), `half.png`
-/// (white at 25 % alpha), `wide.png` (10×10 white).
+/// (white at 25 % alpha), `wide.png` (10×10 white), `hlg.mov` (4×4, 10 fps: a colour ramp
+/// across, as an HLG recording's signal).
 struct Synthetic;
 
 fn file_px(path: &str, x: u32, y: u32) -> [f32; 4] {
@@ -36,6 +37,10 @@ fn file_px(path: &str, x: u32, y: u32) -> [f32; 4] {
         "matte_black.png" => [0.0, 0.5, 0.0, 0.5],
         "matte_white.png" => [0.5, 1.0, 0.5, 0.5],
         "half.png" => [1.0, 1.0, 1.0, 0.25],
+        "hlg.mov" => {
+            let v = [0.25, 0.5, 0.75, 1.0][x.min(3) as usize];
+            [v, v * 0.6, v * 0.3, 1.0]
+        }
         // A log film scan: code values 95, 685, 400 and 1023 across, as the DPX reader hands
         // them out (code / 1023).
         "scan.dpx" | "plate.dpx" => {
@@ -53,7 +58,7 @@ fn size_of(path: &str) -> (u32, u32) {
     match std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("") {
         "red16.png" => (16, 16),
         "blue8.png" => (8, 8),
-        "lines.mov" | "matte_black.png" | "matte_white.png" | "half.png" | "scan.dpx" | "plate.dpx" => (4, 4),
+        "lines.mov" | "hlg.mov" | "matte_black.png" | "matte_white.png" | "half.png" | "scan.dpx" | "plate.dpx" => (4, 4),
         _ => (10, 10),
     }
 }
@@ -393,6 +398,35 @@ fn use_proxy_skips_targets_without_a_proxy() {
     assert!(s.project.item(plain).unwrap().proxy.is_none());
 }
 
+/// Assigning Rec. 2100 HLG to footage with another profile turns Tone Map HDR to SDR on, through
+/// both commands, as importing HLG footage and the Interpret Footage dialog do. Footage already
+/// HLG keeps its setting, and a given `toneMapHdr` decides.
+#[test]
+fn assigning_hlg_turns_tone_mapping_on_as_import_does() {
+    let mut s = session();
+    let mov = import(&mut s, "/m/lines.mov");
+    s.execute("file.setProxy", json!({"item": mov.0, "path": "/m/lines.mov"})).unwrap();
+    let footage: fn(&Session, ItemId) -> Footage = |s, mov| match &s.project.item(mov).unwrap().kind {
+        ItemKind::Footage(f) => f.clone(),
+        _ => panic!("not footage"),
+    };
+    let proxy: fn(&Session, ItemId) -> Footage = |s, mov| s.project.item(mov).unwrap().proxy.clone().unwrap().footage;
+    for (command, read) in [("file.interpretFootage", footage), ("file.interpretProxy", proxy)] {
+        let mut set = |p: serde_json::Value| {
+            let mut p = p;
+            p["item"] = json!(mov.0);
+            s.execute_checked(command, p).unwrap();
+            read(&s, mov).tone_map_hdr
+        };
+        assert!(!set(json!({"colorProfile": "rec709"})), "{command}: Rec. 709 footage starts with it off");
+        assert!(set(json!({"colorProfile": "rec2100hlg"})), "{command}: moving to HLG left it off");
+        set(json!({"toneMapHdr": false}));
+        assert!(!set(json!({"colorProfile": "rec2100hlg"})), "{command}: HLG assigned again to HLG footage turned it back on");
+        set(json!({"colorProfile": "rec709"}));
+        assert!(!set(json!({"colorProfile": "rec2100hlg", "toneMapHdr": false})), "{command}: the given toneMapHdr did not decide");
+    }
+}
+
 /// Agents and the control channel run commands through `execute_checked`, which refuses keys a
 /// params doc does not list. The Interpret Footage commands list every key they read.
 #[test]
@@ -662,4 +696,68 @@ fn cineon_settings_apply_to_footage_panel_thumbnail_and_tracking() {
     let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
     let (img, _) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
     assert!(near(img.get(2, 0)[0], rendered), "tracker source frame: {}", img.get(2, 0)[0]);
+}
+
+/// The Footage panel, the Project panel thumbnail and the trackers' native-size frames show
+/// tone-mapped HLG footage as the composition reads it, also in a project without a working space.
+#[test]
+fn hlg_tone_map_applies_to_footage_panel_thumbnail_and_native_size_analysis_frames() {
+    let mut s = session();
+    let h = import(&mut s, "/m/hlg.mov");
+    s.execute_checked("file.projectSettings", json!({"workingSpace": "none", "bitDepth": 32})).unwrap();
+    s.execute_checked("file.interpretFootage", json!({"item": h.0, "colorProfile": "rec2100hlg", "toneMapHdr": true})).unwrap();
+    s.execute("comp.new", json!({"name": "C", "width": 4, "height": 4, "frameRate": 10, "duration": 1})).unwrap();
+    let c = s.active_comp_id().unwrap();
+    s.execute("layer.addItem", json!({"item": h.0})).unwrap();
+    let f = match &s.project.item(h).unwrap().kind {
+        ItemKind::Footage(f) => f.clone(),
+        _ => panic!("not footage"),
+    };
+    let comp = s.project.comp(c).unwrap();
+    let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
+    let layer = r.layer_source(&effectcraft_render::EvalCtx::new(&s.project, c, comp, Tick::ZERO), &comp.layers[0]).unwrap();
+    assert!((layer.scale - 1.0).abs() < 1e-9, "the layer source is not at native size: {}", layer.scale);
+    let gap = |a: &Image, b: &Image| {
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        a.data.iter().zip(&b.data).flat_map(|(p, q)| p.iter().zip(q).map(|(x, y)| (x - y).abs())).fold(0.0f32, f32::max)
+    };
+    let decoded = s.footage.frame(h, &f, Tick::ZERO).unwrap();
+    assert!(gap(&decoded, &layer.img) > 0.01, "the composition reads the signal as decoded: nothing to compare");
+    let panel = crate::commands::footage_panel::frame(&s, h, &f, Tick::ZERO).unwrap();
+    assert!(gap(&panel, &layer.img) < 1e-4, "Footage panel: {:?} against {:?}", panel.data, layer.img.data);
+    let (img, offset) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
+    assert_eq!(offset, [0.0; 2]);
+    assert!(gap(&img, &layer.img) < 1e-4, "tracker source frame: {:?} against {:?}", img.data, layer.img.data);
+    let (tw, th, rgba) = (s.thumbnail_job(h, Tick::ZERO, 64).unwrap())().unwrap();
+    assert_eq!((tw, th), (4, 4));
+    for (i, p) in layer.img.data.iter().enumerate() {
+        for ch in 0..4 {
+            // The thumbnail is 8 bits: over-range light (HLG above reference white at 32 bpc)
+            // clips as any 8-bit output clips it.
+            let d = (rgba[i * 4 + ch] as f32 / 255.0 - p[ch].clamp(0.0, 1.0)).abs();
+            assert!(d <= 1.5 / 255.0, "thumbnail pixel {i} channel {ch}: {d} against {:?}", layer.img.data[i]);
+        }
+    }
+}
+
+/// With a working space, moving the output to Rec. 2100 HLG stops the tone map in the composition
+/// and in the Project panel thumbnail alike, and the thumbnail's key changes to rebuild it: the
+/// key follows the HLG-for-SDR step, not the whole pipeline, so a still's thumbnail keeps its key.
+#[test]
+fn hlg_tone_map_output_space_switch_rebuilds_the_project_panel_thumbnail() {
+    let mut s = session();
+    let h = import(&mut s, "/m/hlg.mov");
+    let still = import(&mut s, "/m/red16.png");
+    s.execute_checked("file.projectSettings", json!({"workingSpace": "srgb", "bitDepth": 32})).unwrap();
+    s.execute_checked("file.interpretFootage", json!({"item": h.0, "colorProfile": "rec2100hlg", "toneMapHdr": true})).unwrap();
+    let thumb = |s: &Session| (s.thumbnail_job(h, Tick::ZERO, 64).unwrap())().unwrap().2;
+    let key = s.thumbnail_key(h, Tick::ZERO, 64).unwrap();
+    let still_key = s.thumbnail_key(still, Tick::ZERO, 64).unwrap();
+    let mapped = thumb(&s);
+    s.execute_checked("file.projectSettings", json!({"outputSpace": "rec2100hlg"})).unwrap();
+    assert_ne!(s.thumbnail_key(h, Tick::ZERO, 64).unwrap(), key, "the thumbnail ignores the project's colour pipeline");
+    assert_eq!(s.thumbnail_key(still, Tick::ZERO, 64).unwrap(), still_key, "a thumbnail the HLG step doesn't reach was rebuilt");
+    let raw = thumb(&s);
+    let gap = mapped.iter().zip(&raw).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+    assert!(gap > 10, "the thumbnail kept the conversion after the output went HDR: gap {gap} of 255");
 }

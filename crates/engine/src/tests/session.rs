@@ -684,7 +684,7 @@ fn execute_checked_rejects_unknown_params() {
     // Aliases and always-accepted keys.
     s.execute_checked("layer.select", json!({"layer": "#1", "comp": s.active_comp_id().unwrap().0})).unwrap();
     s.execute_checked("time.set", json!({"frame": 3})).unwrap();
-    assert!(s.execute_checked("edit.undo", json!({"steps": 2})).is_err());
+    assert!(s.execute_checked("edit.undo", json!({"count": 2})).is_err());
     // Non-object params are not validated; the unchecked path stays lenient.
     s.execute("layer.select", json!({"layers": ["#1"], "index": 2})).unwrap();
 }
