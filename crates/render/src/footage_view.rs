@@ -11,10 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use effectcraft_project::{Comp, Footage, FootageKind, Item, ItemId, ItemKind, LayerSource, Project, ProjectSettings, build};
 use effectcraft_time::Tick;
 
-use crate::{CancellableFootage, FootageSource, Image, RenderOpts, Renderer, color, disk_cache};
+use crate::{CancellableFootage, FootageSource, Image, RenderOpts, Renderer, color, disk_cache, is_vector_footage};
 
 /// Footage as the one layer of a composition of its size, pixel aspect, frame rate and duration,
-/// in a project of its own with the project's settings.
+/// in a project of its own with the project's settings. Vector footage is continuously
+/// rasterised there.
 pub struct FootageView {
     project: Project,
     comp: ItemId,
@@ -51,7 +52,11 @@ impl FootageView {
         let comp = Comp { pixel_aspect: f.pixel_aspect, ..Comp::new(f.width, f.height, f.frame_rate, duration) };
         let id = project.add_item("", Default::default(), None, ItemKind::Comp(comp.into()));
         let comp = project.comp(id)?.clone();
-        let layer = build::layer(&mut project, &comp, "", LayerSource::Footage { item }, (f.width, f.height), None);
+        let mut layer = build::layer(&mut project, &comp, "", LayerSource::Footage { item }, (f.width, f.height), None);
+        // Vector footage is drawn at the view's scale, as Continuously Rasterize draws it and as
+        // views draw other vector footage: its declared size can be a 16384² canvas, gigabytes of
+        // pixels to rasterise for a thumbnail.
+        layer.switches.collapse = is_vector_footage(f);
         project.comp_mut(id)?.layers.push(layer);
         Some(FootageView { project, comp: id })
     }
