@@ -111,3 +111,78 @@ fn full_range_wide_rgb_crops_rotates_and_premultiplies() -> TestResult {
     assert_samples(pixels, &[0.0, 0.0, 0.0, 0.0, half, half * half, half / 1023.0, half]);
     Ok(())
 }
+
+/// RGB deeper than 8 bits tagged HLG or PQ reaches the compositor as the signal it carries, as
+/// the same signal in 8-bit RGB does, whatever float encoding the project asks for: the
+/// footage's Rec. 2100 profile then decodes it once, and the two render alike.
+#[test]
+fn hlg_and_pq_wide_rgb_reach_the_compositor_as_8_bit_rgb_does() -> TestResult {
+    use crate::convert::{AlphaOp, frame_to_image};
+    use effectcraft_color::{ColorSpace, Label};
+    use effectcraft_project::{AlphaMode, BitDepth, Comp, Footage, FootageKind, ItemId, ItemKind, LayerSource, Project, build};
+    use effectcraft_raster::Image;
+    use effectcraft_render::{FloatCurve, FootageSource, RenderOpts, Renderer};
+    use effectcraft_time::FrameRate;
+
+    const WIDTH: u32 = 16;
+    // The 12-bit code 273·k and the 8-bit code 17·k are the same level, k/15.
+    let frame = |curve: Transfer, depth: u8| -> std::result::Result<VideoFrame, Box<dyn std::error::Error>> {
+        let step = ((1u32 << depth) - 1) / 15;
+        let plane = |level: fn(u32) -> u32| {
+            let codes = (0..WIDTH).map(|k| level(k) * step);
+            let samples = if depth == 8 { Samples::U8(codes.map(|c| c as u8).collect()) } else { Samples::U16(codes.map(|c| c as u16).collect()) };
+            Plane::packed(WIDTH, 1, depth, samples)
+        };
+        let planes = vec![plane(|k| k)?, plane(|k| 15 - k)?, plane(|k| k * 7 % 16)?];
+        let decoded = DecodedVideoFrame::new(WIDTH, 1, ColorFamily::Rgb, Subsampling::S444, planes, None)?;
+        let color = ColorInfo { primaries: Primaries::Bt2020, transfer: curve, matrix: Matrix::Bt2020Ncl, range: Range::Full };
+        let presentation = FramePresentation { container_color: Some(color), par: (1, 1), rotation: 0, aperture: None };
+        Ok(to_craft_frame(decoded, presentation, Tick::ZERO)?)
+    };
+    let worst = |a: &Image, b: &Image| a.data.iter().zip(&b.data).flat_map(|(p, q)| (0..4).map(move |c| (p[c] - q[c]).abs())).fold(0.0f32, f32::max);
+
+    struct Decoded(VideoFrame);
+    impl FootageSource for Decoded {
+        fn frame(&self, item: ItemId, f: &Footage, t: effectcraft_time::Tick) -> Option<Arc<Image>> {
+            self.frame_with(item, f, t, None, FloatCurve::Srgb)
+        }
+        fn frame_with(&self, _: ItemId, f: &Footage, _: effectcraft_time::Tick, _: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
+            Some(Arc::new(frame_to_image(&self.0, AlphaOp::of(f, float))))
+        }
+    }
+    let render = |source: &Decoded, footage: &Footage, working_space: Option<ColorSpace>| {
+        let mut project = Project::default();
+        (project.settings.working_space, project.settings.bit_depth) = (working_space, BitDepth::Bpc32);
+        let mut comp = Comp::new(WIDTH, 1, FrameRate::FPS_30, effectcraft_time::Tick::from_seconds_f64(1.0));
+        let item = project.add_item("rgb.mkv", Label::Aqua, None, ItemKind::Footage(footage.clone()));
+        let layer = build::layer(&mut project, &comp, "rgb.mkv", LayerSource::Footage { item }, (WIDTH, 1), Some(comp.duration));
+        comp.layers.push(layer);
+        let comp_id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        Renderer::new(&project, source, RenderOpts::default()).comp_frame(comp_id, effectcraft_time::Tick::ZERO)
+    };
+
+    for (curve, profile) in [(Transfer::Hlg, ColorSpace::Rec2100Hlg), (Transfer::Pq, ColorSpace::Rec2100Pq)] {
+        let (wide, narrow) = (Decoded(frame(curve, 12)?), Decoded(frame(curve, 8)?));
+        let footage = Footage {
+            kind: FootageKind::Video,
+            width: WIDTH,
+            height: 1,
+            duration: effectcraft_time::Tick::from_seconds_f64(1.0),
+            has_video: true,
+            alpha: AlphaMode::Ignore,
+            color_profile: Some(profile),
+            tone_map_hdr: profile == ColorSpace::Rec2100Hlg,
+            ..Default::default()
+        };
+        for float in [FloatCurve::Srgb, FloatCurve::Gamma24, FloatCurve::Linear] {
+            let op = AlphaOp::of(&footage, float);
+            let gap = worst(&frame_to_image(&wide.0, op), &frame_to_image(&narrow.0, op));
+            assert!(gap < 1e-4, "{curve:?} handed over under {float:?}: {gap}");
+        }
+        for working_space in [None, Some(ColorSpace::Srgb)] {
+            let gap = worst(&render(&wide, &footage, working_space), &render(&narrow, &footage, working_space));
+            assert!(gap < 1e-3, "{curve:?} rendered with {working_space:?}: {gap}");
+        }
+    }
+    Ok(())
+}

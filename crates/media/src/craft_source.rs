@@ -2758,7 +2758,11 @@ fn to_craft_frame(vf: DecodedVideoFrame, presentation: FramePresentation, pts: T
                 let a = (f32::from(a) / f32::from(alpha_max)).min(1.0);
                 rgba.extend_from_slice(&[linear(r) * a, linear(g) * a, linear(b) * a, a]);
             }
-            color.transfer = Transfer::Linear;
+            // HLG and PQ keep their tag, so the conversion to the compositor encodes the light
+            // back into the signal that the footage's Rec. 2100 profile decodes.
+            if crate::convert::signal_curve(color.transfer).is_none() {
+                color.transfer = Transfer::Linear;
+            }
             PixelData::RgbaF32(Arc::new(rgba))
         }
         ColorFamily::YCbCr => {
@@ -4579,6 +4583,40 @@ mod tests {
             assert_eq!(source.info().video.as_ref().expect("video").color, expected, "{name} under {descriptor:?}");
             let decoded = source.video_frame(FrameRequest { time: Tick::ZERO, scale: 1.0 }).expect("decode frame");
             assert_eq!(decoded.color, expected, "{name} under {descriptor:?}");
+        }
+    }
+
+    /// DNxHR 444 RGB that its MXF descriptor labels HLG or PQ reaches the compositor as the
+    /// signal it codes, which the footage's Rec. 2100 profile then decodes once.
+    #[test]
+    fn mxf_dnxhr_444_rgb_reaches_the_compositor_as_its_signal() {
+        use craft_video::dnx;
+        use effectcraft_project::ColorSpace;
+        use effectcraft_render::FloatCurve;
+        use mxf::write::{ColorSpace as Label, PictureCoding};
+
+        let (width, height) = (256, 128);
+        let config = dnx::EncoderConfig::new(dnx::Profile::R444, width, height);
+        let depth = config.bit_depth;
+        let mut picture = dnx::Frame::new(width, height, config.chroma(), depth, false);
+        // A flat colour: the planes hold G, B and R.
+        let max = (1u16 << depth) - 1;
+        let [r, g, b] = [0.88, 0.31, 0.62].map(|level: f32| (level * f32::from(max)).round() as u16);
+        picture.rgb = true;
+        (picture.y, picture.cb, picture.cr) = (vec![g; picture.y.len()], vec![b; picture.cb.len()], vec![r; picture.cr.len()]);
+        let packet = dnx::Encoder::with_config(config).expect("DNxHR 444 encoder").encode(&picture).expect("encode DNxHR 444");
+        for (label, profile) in [(Label::Rec2020Hlg, ColorSpace::Rec2100Hlg), (Label::Rec2020Pq, ColorSpace::Rec2100Pq)] {
+            let bytes = mxf_color_fixture(PictureCoding::Vc3 { cid: dnx::Profile::R444.cid() }, (width, height), label, &[&packet]);
+            let footage = crate::probe::probe_bytes("rgb.mxf", bytes.clone()).expect("public probe");
+            assert_eq!(footage.color_profile, Some(profile), "{label:?}");
+            let source = open_bytes("rgb.mxf", bytes).expect("recognized MXF").expect("shared MXF");
+            let decoded = source.video_frame(FrameRequest { time: Tick::ZERO, scale: 1.0 }).expect("decode frame");
+            let image = crate::convert::frame_to_image(&*decoded, crate::convert::AlphaOp::of(&footage, FloatCurve::Srgb));
+            let got = image.data[image.data.len() / 2];
+            for (channel, code) in [r, g, b].into_iter().enumerate() {
+                let want = f32::from(code) / f32::from(max);
+                assert!((got[channel] - want).abs() < 2.0 / f32::from(max), "{label:?} channel {channel}: {got:?}, want {want}");
+            }
         }
     }
 

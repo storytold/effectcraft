@@ -86,7 +86,18 @@ fn catalog(language: &str) -> Option<&'static Index> {
         "sv" => (&SV, SWEDISH),
         _ => return None,
     };
-    Some(index.get_or_init(|| rows.iter().copied().collect()))
+    Some(index.get_or_init(|| {
+        let mut translations: Index = rows.iter().copied().collect();
+        if matches!(language, "zh-hans" | "zh-hant") {
+            // The text animator menu already names these same transform properties.
+            for &(command, source, translated) in super::menu_catalog(language).unwrap_or_default() {
+                if command == "layer.addTextAnimator" && matches!(source, "Position" | "Scale" | "Rotation" | "Opacity") {
+                    translations.entry(source).or_insert(translated);
+                }
+            }
+        }
+        translations
+    }))
 }
 
 /// The panel strings `language` has no row for, for the missing-strings report: every English
@@ -10519,6 +10530,7 @@ mod tests {
         ("panels/fx_editors.rs", include_str!("../panels/fx_editors.rs")),
         ("panels/graph.rs", include_str!("../panels/graph.rs")),
         ("panels/home.rs", include_str!("../panels/home.rs")),
+        ("panels/import_dialog.rs", include_str!("../panels/import_dialog.rs")),
         ("panels/info.rs", include_str!("../panels/info.rs")),
         ("panels/key_dialogs.rs", include_str!("../panels/key_dialogs.rs")),
         ("panels/layer_panel.rs", include_str!("../panels/layer_panel.rs")),

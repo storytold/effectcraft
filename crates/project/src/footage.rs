@@ -248,8 +248,9 @@ pub struct Footage {
     /// as Apple's players render phone HDR recordings), with or without a working space
     /// ([`Footage::tone_map_hdr_applies`]). Off, a working space takes it with the BT.2408
     /// reference white at 1.0, and without one its values enter as stored. Import turns it on
-    /// for HLG footage; footage saved without it reads as off, so older projects keep their
-    /// pixels.
+    /// for HLG footage, and so does assigning HLG to footage with another profile
+    /// ([`Footage::tone_map_hdr_with`]); footage saved without it reads as off, so older
+    /// projects keep their pixels.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tone_map_hdr: bool,
     /// Interpret Footage ▸ Cineon Settings (DPX and Cineon files only; [`Footage::cineon_applies`]).
@@ -358,10 +359,18 @@ impl Footage {
     }
 
     /// Tone Map HDR to SDR applies to the footage: it is on, the footage's profile is Rec. 2100
-    /// HLG and Preserve RGB doesn't pass the file's values through. (It takes effect only where
-    /// the output is SDR: `render::color::Pipe::media_in`.)
+    /// HLG and Preserve RGB doesn't pass the file's values through. (Whether it takes effect
+    /// depends on the project's working and output spaces too: `render::color::Pipe::hlg_to_sdr`.)
     pub fn tone_map_hdr_applies(&self) -> bool {
         self.tone_map_hdr && self.color_profile == Some(ColorSpace::Rec2100Hlg) && !self.preserve_rgb
+    }
+
+    /// Tone Map HDR to SDR once the footage takes the colour profile `profile`: on when that
+    /// moves it to Rec. 2100 HLG from another profile, as HLG video (phone HDR recordings)
+    /// imports with it on; otherwise as it is. Import, Interpret Footage and its dialog all
+    /// follow this, so assigning HLG renders the same however it is done.
+    pub fn tone_map_hdr_with(&self, profile: Option<ColorSpace>) -> bool {
+        if profile == Some(ColorSpace::Rec2100Hlg) && self.color_profile != profile { true } else { self.tone_map_hdr }
     }
 
     /// How long the footage plays: its duration times Interpret Footage ▸ Loop.
