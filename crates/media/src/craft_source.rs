@@ -1005,15 +1005,20 @@ fn open_isobmff(name: &str, source: SharedBytes) -> Option<Result<SharedSource>>
     open_isobmff_with_workers(name, source, worker_cap()).map(|result| result.map(|source| source as SharedSource))
 }
 
-/// Whether `track`'s frames use more than one sample description and those it lists don't all state
-/// the same Dolby Vision configuration. FilmCraft's reader says whether that changes how the frames
-/// show (`VideoStreamInfo::dolby_vision_switches`, which the shared stream information lacks), so
-/// it gets such a movie: the question has one answer, for EffectCraft and FilmCraft alike.
+/// Whether `track`'s frames use more than one sample description and those they name don't all
+/// state the same Dolby Vision configuration. FilmCraft's reader says whether that changes how the
+/// frames show (`VideoStreamInfo::dolby_vision_switches`, which the shared stream information
+/// lacks), so it gets such a movie: the question has one answer, for EffectCraft and FilmCraft
+/// alike. A description no frame names says nothing of how they show, so it sends no movie away
+/// from the reader that decodes it.
 fn mixes_dolby_vision(track: &isobmff::Track) -> bool {
+    let configuration = |e: Option<&isobmff::SampleEntry>| e.and_then(|e| e.video.as_ref()?.dolby_vision.as_ref()).map(isobmff::DolbyVisionConfig::summary);
+    // (a frame whose index names no description is read from the first, as `decoded_entry` reads
+    // the first frame's: leaving it out would hide a change behind it)
+    let named = |s: &isobmff::Sample| s.description_index.checked_sub(1).and_then(|i| track.entries.get(i as usize)).or(track.entries.first());
     track.has_mixed_descriptions() && {
-        let configuration = |e: &isobmff::SampleEntry| e.video.as_ref().and_then(|v| v.dolby_vision.as_ref()).map(isobmff::DolbyVisionConfig::summary);
-        let mut configurations = track.entries.iter().map(configuration);
-        configurations.next().is_some_and(|first| configurations.any(|c| c != first))
+        let decoded = configuration(track.decoded_entry());
+        track.samples.iter().any(|s| configuration(named(s)) != decoded)
     }
 }
 

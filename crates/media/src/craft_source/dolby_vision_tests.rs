@@ -153,3 +153,27 @@ fn an_sdr_base_layer_stays_with_effectcrafts_own_reader() {
         assert_eq!(source.info().video.as_ref().unwrap().color, craft_color::ColorInfo::REC709, "{name}");
     }
 }
+
+/// Only the sample descriptions a track's frames name say how its frames show. A description no
+/// frame names doesn't send the movie to FilmCraft's reader, whatever Dolby Vision it states, so a
+/// codec only EffectCraft's own reader decodes (FFV1) isn't sent where it shows nothing. A frame
+/// that names it does, and so does one that names no description: it is read from the first.
+#[test]
+fn only_the_descriptions_the_frames_name_can_mix_dolby_vision() {
+    let record = DolbyVisionConfig::new(8, 4, true, false, true, 4).unwrap();
+    let mut track = isobmff::open(mp4(&picture(UNSTATED), &record, Tag::Pq).as_ref()).unwrap().tracks.remove(0);
+    let mut plain = track.entries[0].clone();
+    plain.video.as_mut().unwrap().dolby_vision = None;
+    let mut profile_5 = plain.clone();
+    profile_5.video.as_mut().unwrap().dolby_vision = DolbyVisionConfig::new(5, 4, true, false, true, 0).ok();
+    let frame = track.samples[0];
+    let naming = |names: [u32; 4]| names.map(|description_index| isobmff::Sample { description_index, ..frame }).to_vec();
+    track.entries = vec![plain.clone(), plain.clone(), profile_5.clone()];
+    track.samples = naming([1, 1, 2, 2]);
+    assert!(!super::mixes_dolby_vision(&track), "profile 5 that no frame names");
+    track.samples = naming([1, 1, 2, 3]);
+    assert!(super::mixes_dolby_vision(&track), "profile 5 that the last frame names");
+    track.entries = vec![profile_5, plain.clone(), plain];
+    track.samples = naming([2, 2, 0, 0]);
+    assert!(super::mixes_dolby_vision(&track), "frames naming no description, read from the first, profile 5");
+}
