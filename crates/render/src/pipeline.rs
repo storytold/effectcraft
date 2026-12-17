@@ -740,8 +740,18 @@ impl<'a> Renderer<'a> {
             self.pipe.quantize(&mut canvas);
         }
         // The top-level comp leaves the working space for the (sRGB) display / output.
-        if self.depth == 0 {
-            self.output_pipe().encode_output(&mut canvas);
+        let out = self.output_pipe();
+        if self.depth == 0
+            && let Some(c) = out.output()
+        {
+            color::convert(&mut canvas, &c);
+            self.pipe.quantize(&mut canvas);
+        }
+        if self.depth == 0
+            && let Some((lin, mode, enc)) = out.output_hdr()
+        {
+            color::output_hdr(&mut canvas, lin, mode, enc);
+            self.pipe.quantize(&mut canvas);
         }
         canvas
     }
@@ -1344,7 +1354,7 @@ impl<'a> Renderer<'a> {
             return Some(Arc::new(interpret_pixels(&field_frame(&img, parity), f, self.pipe.linear_footage_space(f))));
         }
         // Interpretation is per pixel but not linear: it runs on the frame before resampling.
-        let per_pixel = super::frames::interprets_pixels(f);
+        let per_pixel = f.invert_alpha || f.linear_light_applies();
         let size = size.filter(|_| !(per_pixel || f.cineon_applies()));
         let img = match rows {
             // (no frame blending, no fields: see `footage_rows`)

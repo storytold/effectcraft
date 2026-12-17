@@ -27,6 +27,7 @@ use effectcraft_project::{
     LayerSource, LightKind, Marker, MaskMode, MaskMotionBlur, Node, PrimitiveKind, Project, PropGroup, Property, Solid, SourceLayer, Switches, TrackMatte, Uid,
     essential, styles::GlobalLight,
 };
+use effectcraft_render::FloatCurve;
 use effectcraft_render::color::Pipe;
 use effectcraft_time::{FrameRate, Tick};
 
@@ -364,11 +365,24 @@ impl Text {
         // it does depends on the project's working space too, and with one on the output space,
         // so changing either alone can change the frames. Footage it makes none for (the switch
         // off, another profile, Preserve RGB, an HDR working space, or an HDR output with a
-        // working space) keeps the key it had before the switch existed.
+        // working space) keeps the key it had before the switch existed. The curve the footage is
+        // read with goes in too: float footage with no HLG signal is encoded with it before the
+        // conversion, so two pipelines that convert into the same space can still give other
+        // frames.
         if let Some(target) = pipe.hlg_to_sdr(f) {
             self.opt("toneMapHdr", Some(&target), |t, (to, linear)| {
                 t.word(to.id());
                 t.field("linear", linear);
+                t.field(
+                    "read",
+                    match pipe.float_curve(f) {
+                        FloatCurve::Srgb => "srgb",
+                        FloatCurve::Gamma24 => "gamma24",
+                        FloatCurve::Linear => "linear",
+                        FloatCurve::Signal { gamma24: false } => "signal",
+                        FloatCurve::Signal { gamma24: true } => "signal24",
+                    },
+                );
             });
         }
         self.cineon(cineon);

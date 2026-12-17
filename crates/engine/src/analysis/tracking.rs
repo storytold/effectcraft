@@ -183,7 +183,7 @@ pub(crate) fn source_frame(
     if let effectcraft_project::LayerSource::Footage { item } = &layer.source
         && let Some(effectcraft_project::ItemKind::Footage(f)) = project.item(*item).map(|i| &i.kind)
         && f.has_video
-        && let Some(img) = r.footage.frame_with(*item, f, ctx.source_time(layer), None, r.pipe().footage_view_float(f))
+        && let Some(img) = r.footage.frame_with(*item, f, ctx.source_time(layer), None, r.pipe().analysis_float(f))
         && img.width == f.width
         && img.height == f.height
     {
