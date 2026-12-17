@@ -178,6 +178,11 @@ impl JobWords {
         message.strip_prefix(self.name).and_then(|m| m.strip_prefix(": ")).unwrap_or(message)
     }
 
+    /// What a Freeze that drops its result because the `what` changed while it ran says.
+    pub(crate) fn refused(self, what: &str) -> String {
+        format!("{}: the {what} changed while freezing", self.name)
+    }
+
     /// The refusal to start another job while this one runs.
     pub(crate) fn already_running(self) -> String {
         format!("{} is already running", self.job)
@@ -298,10 +303,18 @@ fn changed_during_job(layer: &Layer, uid: Uid, started: &Started) -> Option<&'st
     (str_of(g, INPUT_KEY) != started.key).then_some("input")
 }
 
-/// [`changed_during_job`] for a worker's result. `None` too when the layer or the effect is gone,
-/// which writing the result reports.
+/// [`changed_during_job`] for a finished job's result. `None` too when the layer or the effect is
+/// gone, which writing the result reports.
 pub(crate) fn result_refused(p: &Project, comp: ItemId, layer: LayerId, uid: Uid, started: &Started) -> Option<&'static str> {
     p.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| changed_during_job(l, uid, started))
+}
+
+/// The name a Roto Brush or Object Matte job's messages start with.
+/// How a Freeze that drops its result because the `what` changed while it ran reports it, run
+/// here or in a job worker: as news, not as a failure, since the edit that changed it is what
+/// made the result obsolete.
+pub(crate) fn freeze_refused(object_matte: bool, what: &str) -> Event {
+    Event::Toast { message: JobWords::of(object_matte).refused(what), error: false }
 }
 
 fn saved_input_matches(p: &Project, comp: ItemId, layer: &Layer, uid: Uid, saved: &str) -> bool {
@@ -1046,17 +1059,13 @@ impl Session {
             }
             RotoTask::Freeze => {
                 let Some(fc) = lock(&job.shared.out.frozen).take() else { return true };
-                let (cid, lid, uid, started) = (job.comp, job.layer, job.effect, job.started.clone());
+                let (cid, lid, uid) = (job.comp, job.layer, job.effect);
+                if let Some(what) = result_refused(&self.project, cid, lid, uid, &job.started) {
+                    self.events.push(freeze_refused(job.object_matte, what));
+                    return true;
+                }
                 let r = self.edit("Freeze", None, |p, _| {
                     let gone = format!("the {name} effect was removed");
-                    let l = p
-                        .comp(cid)
-                        .and_then(|c| c.layer(lid))
-                        .filter(|l| l.props.find_group(uid).is_some())
-                        .ok_or_else(|| crate::EngineError::Other(gone.clone()))?;
-                    if let Some(what) = changed_during_job(l, uid, &started) {
-                        return Err(crate::EngineError::Other(format!("the {what} changed while freezing")));
-                    }
                     let g = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_group_mut(uid)).ok_or(crate::EngineError::Other(gone))?;
                     set_str(g, FROZEN, fc.to_json());
                     Ok(())

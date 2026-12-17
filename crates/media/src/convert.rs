@@ -84,12 +84,22 @@ impl AlphaOp {
     }
 }
 
+/// The curve that turns a linear-light RGB picture tagged `transfer` back into the signal the
+/// footage's colour profile decodes, when the float encoding of [`AlphaOp`] would not: HLG and
+/// PQ. The sRGB curve it uses by default is the inverse of the Rec. 709 and sRGB pictures'
+/// decode only, and a Rec. 2100 profile would otherwise decode the light a second time.
+pub(crate) fn signal_curve(transfer: craft_color::Transfer) -> Option<craft_color::Transfer> {
+    matches!(transfer, craft_color::Transfer::Hlg | craft_color::Transfer::Pq).then_some(transfer)
+}
+
 /// Borrowed frame view so both `craft_frame::VideoFrame` and `filmcraft_frame::VideoFrame`
-/// convert through the same pixel pipeline without copying.
+/// convert through the same pixel pipeline without copying. `RgbaF32` is linear light,
+/// premultiplied; its `curve` is the file's own when that hands the compositor the signal
+/// ([`signal_curve`]), else the footage's float encoding applies.
 pub(crate) enum PixelsRef<'a> {
     Nv12(&'a VideoFrame),
     Rgba8(&'a [u8]),
-    RgbaF32(&'a [f32]),
+    RgbaF32 { pixels: &'a [f32], curve: Option<craft_color::Transfer> },
     Yuv8 { planes: [&'a [u8]; 3], chroma: Chroma, alpha: Option<&'a [u8]> },
     Yuv16 { planes: [&'a [u16]; 3], chroma: Chroma, bits: u32, alpha: Option<&'a [u16]> },
 }
@@ -107,7 +117,7 @@ impl<'a> From<&'a VideoFrame> for FrameView<'a> {
         let data = match &f.data {
             PixelData::Nv12(_) => PixelsRef::Nv12(f),
             PixelData::Rgba8(d) => PixelsRef::Rgba8(d),
-            PixelData::RgbaF32(d) => PixelsRef::RgbaF32(d),
+            PixelData::RgbaF32(d) => PixelsRef::RgbaF32 { pixels: d, curve: None },
             PixelData::Yuv8 { planes, chroma, alpha } => {
                 PixelsRef::Yuv8 { planes: [&planes[0], &planes[1], &planes[2]], chroma: *chroma, alpha: alpha.as_deref().map(|a| &a[..]) }
             }
@@ -128,7 +138,7 @@ impl<'a> From<&'a craft_frame::VideoFrame> for FrameView<'a> {
         };
         let data = match &f.data {
             craft_frame::PixelData::Rgba8(d) => PixelsRef::Rgba8(d),
-            craft_frame::PixelData::RgbaF32(d) => PixelsRef::RgbaF32(d),
+            craft_frame::PixelData::RgbaF32(d) => PixelsRef::RgbaF32 { pixels: d, curve: signal_curve(f.color.transfer) },
             craft_frame::PixelData::Yuv8 { planes, chroma: c, alpha } => {
                 PixelsRef::Yuv8 { planes: [&planes[0], &planes[1], &planes[2]], chroma: chroma(*c), alpha: alpha.as_deref().map(|a| &a[..]) }
             }
@@ -183,14 +193,15 @@ pub(crate) fn frame_to_image_in<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp, mu
             return frame_to_image_in(&cpu, op, img.data);
         }
         PixelsRef::Rgba8(d) => convert_rgba8(&mut img.data, d, w, op, |p| p),
-        PixelsRef::RgbaF32(d) => {
+        PixelsRef::RgbaF32 { pixels: d, curve } => {
             // linear premultiplied → encoded premultiplied
+            let encode = |v: f32| curve.map_or_else(|| op.float(v), |t| craft_color::from_linear(v, t));
             img.data.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
                 let src = &d[y * w * 4..(y + 1) * w * 4];
                 for (o, s) in row.iter_mut().zip(src.as_chunks::<4>().0.iter()) {
                     let a = s[3];
                     let inv = if a > 0.0 { 1.0 / a } else { 0.0 };
-                    let c = [op.float(s[0] * inv) * a, op.float(s[1] * inv) * a, op.float(s[2] * inv) * a];
+                    let c = [encode(s[0] * inv) * a, encode(s[1] * inv) * a, encode(s[2] * inv) * a];
                     *o = if op.mode == AlphaMode::Ignore { [c[0], c[1], c[2], 1.0] } else { [c[0], c[1], c[2], a] };
                 }
             });
@@ -223,7 +234,7 @@ pub(crate) fn frame_to_rgba8<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp) -> Op
             PixelsRef::Yuv8 { planes, chroma, alpha } => {
                 convert_yuv(&mut px, YuvSource { size: (w, h), chroma, planes, alpha, amax: 255.0 }, &Yuv::new(f.matrix, f.range, 8), op, quantize_px_u8)
             }
-            PixelsRef::Nv12(_) | PixelsRef::RgbaF32(_) | PixelsRef::Yuv16 { .. } => return None,
+            PixelsRef::Nv12(_) | PixelsRef::RgbaF32 { .. } | PixelsRef::Yuv16 { .. } => return None,
         }
     }
     Some(Frame8 { width: f.width, height: f.height, rgba: px.into_flattened() })

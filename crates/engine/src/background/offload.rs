@@ -852,9 +852,7 @@ impl Session {
                 .and_then(|j| j.roto_started.as_ref())
                 .and_then(|started| crate::roto::result_refused(&self.project, comp, layer, uid, started));
             if let Some(what) = refused {
-                if let Some(job) = self.offloaded.iter_mut().find(|j| j.id == id) {
-                    job.progress.error = Some(format!("the {what} changed while freezing"));
-                }
+                self.events.push(crate::roto::freeze_refused(crate::roto::is_object_matte(&group), what));
                 continue;
             }
             let r = self.edit(kind.label(), None, |p, _| {

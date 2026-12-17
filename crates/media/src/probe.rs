@@ -264,10 +264,10 @@ pub(crate) fn footage_from_craft_info(path: &str, info: &craft_media_source::Med
 }
 
 /// Interpret Footage ▸ Tone Map HDR to SDR as footage with the colour profile `profile` imports:
-/// on for Rec. 2100 HLG video (phone HDR recordings), which SDR projects then show as an SDR
-/// display does.
+/// what new footage gets as it takes that profile, on for Rec. 2100 HLG video (phone HDR
+/// recordings), which SDR projects then show as an SDR display does.
 fn tone_map_hdr_on_import(profile: Option<effectcraft_project::ColorSpace>) -> bool {
-    profile == Some(effectcraft_project::ColorSpace::Rec2100Hlg)
+    Footage::default().tone_map_hdr_with(profile)
 }
 
 pub(crate) fn profile_of_craft(c: &craft_color::ColorInfo) -> Option<effectcraft_project::ColorSpace> {

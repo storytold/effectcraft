@@ -12,7 +12,9 @@ the way it does in After Effects, and every step is a command an agent can run t
   they also become layers there.
 - **The Media Browser** (Window ▸ Media Browser) browses folders and imports what you pick.
 
-Agents: `file.import {"paths": ["/shots/plate.mov", "/shots/logo.psd"]}`.
+Agents: `file.import {"paths": ["/shots/plate.mov", "/shots/logo.psd"]}`. `mediaBrowser.list
+{"path": "/shots", "collapseSequences": true}` lists a folder with each numbered run as one entry
+(`sequence`: its file count, first and last frame, missing frames and files).
 
 ## Image sequences
 
@@ -21,13 +23,20 @@ VFX plates, 3D renders and hand-drawn animation usually come as numbered stills:
 plays like a movie. Its name shows the range, for example `shot_[0001-0250].png`, and its type in
 the Project panel is *Image Sequence*.
 
-**File ▸ Import ▸ File…:** pick any one numbered file of the run. The *Import Image Sequence*
-dialog shows the run it found (and any missing frames) with these options:
+**File ▸ Import ▸ File…:** the desktop app's import file browser lists the folder with the
+sequence options under the file list. Tick **Collapse sequences** to see each numbered run as one
+entry with its frame range and number of files, for example `shot_[0001-0250].png`; pick one or
+several and each imports as its own sequence. With **Collapse sequences** off, pick any one
+numbered file of the run and turn on the file-type sequence option, such as **PNG Sequence**.
+The options below the list show the run it found (and any missing frames). **Import Folder**
+imports the picked folder, or the one shown. **System Dialog…** opens the system's file dialog
+for this import; Settings ▸ Import ▸ Use System File Dialog for Import does so every time, and
+the *Import Image Sequence* dialog then asks after the pick. The options:
 
 | Option | What it does |
 |---|---|
 | **PNG Sequence** (EXR, TIFF, JPG… after the file type) | On: the whole run imports as one sequence. Off (the default, as in After Effects): the picked files import as stills. |
-| **Force alphabetical order** | Imports every image of that type in the folder in name order, whatever the numbering, and plays the files one after another (gaps in the numbering don't count). Use it for files that aren't numbered consistently. |
+| **Force alphabetical order** | Plays frames in name order without gaps. Selected collapsed runs stay separate. With **Collapse sequences** off, select one image to bring in every image of that type in the folder. |
 | **Frame rate (fps)** | The sequence's frame rate. The default comes from Settings ▸ Import ▸ Sequence Footage (30 fps). |
 
 Other ways in:
@@ -96,7 +105,7 @@ used, and layers that ran to the end of the footage keep doing so.
 | **Start Timecode** | *Use Source File Timecode* (0:00:00:00), or *Override Start*: the timecode the footage's first frame shows in the Footage panel. It relabels source time only; the frames stay the same. For a 1001–1250 render at 24 fps, Override Start 0:00:41:17 (frame 1001) makes source time count from the render's own frame numbers. |
 | Fields, pixel aspect, loop | As in After Effects. |
 | **Assign Profile**, **Interpret As Linear Light** | The colour profile the file's values are in (the working space converts from it), and whether they are linear light. |
-| **Tone Map HDR to SDR** (Rec. 2100 HLG footage) | HLG video, as phones record HDR, is shown as an SDR display shows it: the BT.2100 OOTF for a 100 cd/m² display, with HLG 100% at SDR white and BT.2020 converted to the project's primaries, which matches how Apple's players and SDR exports render iPhone recordings. It applies whenever the output is SDR, with or without a working space; Rec. 2100 PQ and HLG output spaces keep HLG as scene light. Importing HLG footage turns it on. Off, HLG footage reads as before: its values as they are without a working space, and with one the BT.2408 reference white (75% HLG) at working-space white, which suits broadcast HLG and EffectCraft's own HLG renders. Footage saved before this setting existed reads with it off and keeps its look. Warp Stabilizer, 3D Camera Tracker and Roto Brush analyses of the footage are cleared when the conversion changes, also when only the output space changes between SDR and HDR. |
+| **Tone Map HDR to SDR** (Rec. 2100 HLG footage) | HLG video, as phones record HDR, is shown as an SDR display shows it: the BT.2100 OOTF for a 100 cd/m² display, with HLG 100% at SDR white and BT.2020 converted to the project's primaries, which matches how Apple's players and SDR exports render iPhone recordings. Without a working space it always applies, into the Working Gamma's encoding: nothing converts to the output space then, so the output space has no effect. With a working space it applies while the working and output spaces are SDR; a Rec. 2100 PQ or HLG working or output space keeps HLG as scene light. Importing HLG footage turns it on, and so does assigning Rec. 2100 HLG to footage with another profile, in the dialog or with `file.interpretFootage` unless the call gives `toneMapHdr`. Off, HLG footage reads as before: its values as they are without a working space, and with one the BT.2408 reference white (75% HLG) at working-space white, which suits broadcast HLG and EffectCraft's own HLG renders. Footage saved before this setting existed reads with it off and keeps its look. Warp Stabilizer, 3D Camera Tracker and Roto Brush analyses of the footage are cleared when the conversion changes, also when, with a working space, only the output space changes between SDR and HDR. |
 | **Preserve RGB** | The file's values enter the composition unconverted: no colour profile, linear light, HDR tone mapping or working-space conversion, and float files (OpenEXR, float TIFF) keep their linear values instead of being sRGB-encoded. Use it to convert chosen layers yourself with an OCIO effect, or to read data passes (depth, mist, normals) as numbers. |
 | **Cineon Settings** (DPX and Cineon files) | With *Logarithmic Conversion* on, the file's log code values are converted to the *Current Gamma* (1.7 by default; 1 gives linear light): the *10 Bit Black Point* (95) becomes the *Converted Black Point* (0), and with *Highlight Rolloff* at 0 the *10 Bit White Point* (685) becomes the *Converted White Point* (1023). *Highlight Rolloff* (20) bends the top 20% of the converted range into a curve, as the Cineon Converter effect does: the white point then converts to a level below the Converted White Point, and brighter code values stay below it. At 0, a 32 bpc project keeps over-range values. *Units* shows the converted points as 10-bit, 8-bit or float values. With Logarithmic Conversion off (the default), the code values are shown as stored. |
 
