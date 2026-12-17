@@ -51,62 +51,28 @@ pub fn cineon_frame(img: Arc<Image>, f: &Footage) -> Arc<Image> {
     Arc::new(out)
 }
 
-/// A decoded (premultiplied) frame of `f`, read as [`crate::color::Pipe::footage_view_float`]
-/// says, as views of the footage alone draw it (the Footage panel, the Project panel's
-/// thumbnail) in a project with colour pipeline `pipe`: its Cineon Settings applied, and where
-/// compositions convert its HLG for SDR, interpreted as the layer interprets before the
-/// conversion and converted into the encoding the comp is shown in, through the comp's HDR step
-/// where one applies ([`crate::color::Pipe::tone_map_view`]), so the view shows the footage as
-/// the comp does at its native size. Footage no conversion touches is drawn as read.
-pub fn footage_view_frame(img: Arc<Image>, f: &Footage, pipe: &crate::color::Pipe) -> Arc<Image> {
-    converted_footage_frame(img, f, pipe, pipe.tone_map_view(f).map(|view| move |img: &mut Image| view.apply(img)))
-}
-
-/// [`footage_view_frame`] as analyses reading footage at its native size take it: the HLG
-/// converted for SDR as compositions convert it, into the working space
-/// ([`crate::color::Pipe::tone_map_in`]), so the frame is the layer's picture.
+/// A decoded (premultiplied) frame of `f`, read as [`crate::color::Pipe::analysis_float`] says,
+/// as analyses reading footage at its native size take it in a project with colour pipeline
+/// `pipe`: its Cineon Settings applied, and where compositions convert its HLG for SDR,
+/// interpreted as the layer interprets before the conversion and converted into the working
+/// space ([`crate::color::Pipe::tone_map_in`]), so the frame is the layer's picture. The layer
+/// interprets before it converts, because Interpret As Linear Light encodes the light in the
+/// footage's profile and the conversion decodes it from there.
 pub fn footage_analysis_frame(img: Arc<Image>, f: &Footage, pipe: &crate::color::Pipe) -> Arc<Image> {
-    converted_footage_frame(img, f, pipe, pipe.tone_map_in(f).map(|c| move |img: &mut Image| crate::color::convert(img, &c)))
-}
-
-/// The steps the two views of footage alone share: `img` with its Cineon Settings, and where
-/// the HLG-for-SDR `tone_map` applies, the interpretation applied first and then the conversion:
-/// the layer interprets before it converts, because Interpret As Linear Light encodes the light
-/// in the footage's profile and the conversion decodes it from there.
-fn converted_footage_frame(img: Arc<Image>, f: &Footage, pipe: &crate::color::Pipe, tone_map: Option<impl FnOnce(&mut Image)>) -> Arc<Image> {
     let img = cineon_frame(img, f);
-    let Some(convert) = tone_map else { return img };
+    let Some(c) = pipe.tone_map_in(f) else { return img };
     let mut out = interpret_pixels(&img, f, pipe.linear_footage_space(f));
-    convert(&mut out);
+    crate::color::convert(&mut out, &c);
     Arc::new(out)
-}
-
-/// What [`footage_view_frame`] of a frame read with [`crate::color::Pipe::footage_view_float`]
-/// takes from the colour pipeline `pipe` for footage `f`, for the keys of cached views: a
-/// pipeline change that leaves it alone leaves the view's pixels alone. That includes the HDR
-/// mode the view's conversion goes through and, at 8 and 16 bpc, the depth and the working space
-/// it clamps in (its gamut and encoding). `None` for footage no conversion touches: its view takes nothing from the
-/// pipeline.
-pub fn footage_view_key(
-    f: &Footage,
-    pipe: &crate::color::Pipe,
-) -> Option<(crate::FloatCurve, Option<effectcraft_color::ColorSpace>, Option<crate::color::ToneMapView>)> {
-    pipe.hlg_to_sdr(f).map(|_| (pipe.footage_view_float(f), f.linear_light_applies().then(|| pipe.linear_footage_space(f)), pipe.tone_map_view(f)))
-}
-
-/// Whether [`interpret_pixels`] changes the pixels of footage `f`: Invert Alpha or Interpret As
-/// Linear Light applies.
-pub(crate) fn interprets_pixels(f: &Footage) -> bool {
-    f.invert_alpha || f.linear_light_applies()
 }
 
 /// Interpret Footage ▸ Invert Alpha and Interpret As Linear Light on decoded (premultiplied)
 /// pixels; linear light is encoded in `space` ([`color::Pipe::linear_footage_space`]).
 pub fn interpret_pixels(img: &Image, f: &Footage, space: effectcraft_color::ColorSpace) -> Image {
-    if !interprets_pixels(f) {
+    let linear = f.linear_light_applies();
+    if !f.invert_alpha && !linear {
         return img.clone();
     }
-    let linear = f.linear_light_applies();
     let mut out = img.clone();
     for p in out.data.iter_mut() {
         let a = p[3];

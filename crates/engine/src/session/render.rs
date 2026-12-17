@@ -118,23 +118,28 @@ impl Session {
             }
             effectcraft_project::ItemKind::Footage(f) if f.has_video => {
                 let f = f.clone();
-                // As the Footage panel draws it: HLG the tone map converts as the comp shows it,
-                // other footage as decoded.
-                let pipe = effectcraft_render::color::Pipe::of(&self.project.settings);
+                // As the Footage panel draws it.
+                let view = effectcraft_render::FootageView::of(&self.project.settings, item, &f);
                 Some(Box::new(move || {
                     if closed.load(Ordering::SeqCst) {
                         return None;
                     }
-                    // Vector footage is drawn at the thumbnail's size: its declared size can be a
-                    // 16384² canvas, gigabytes of pixels to point-sample down to a few dozen.
+                    // Vector footage, and footage rendered as a comp shows it, are drawn at the
+                    // thumbnail's size: a vector file's declared size can be a 16384² canvas,
+                    // gigabytes of pixels to point-sample down to a few dozen.
                     let scale = (max_side.max(1) as f64 / f.width.max(f.height).max(1) as f64).min(1.0);
                     let read = CancellableFootage { inner: footage.as_ref(), cancel: closed.clone() };
-                    let src = read.vector_frame(item, &f, scale).or_else(|| read.frame_with(item, &f, Tick(0), None, pipe.footage_view_float(&f)));
+                    let src = match &view {
+                        Some(view) => Some(view.frame(&read, Tick(0), scale)),
+                        None => {
+                            read.vector_frame(item, &f, scale).or_else(|| read.frame(item, &f, Tick(0))).map(|img| effectcraft_render::cineon_frame(img, &f))
+                        }
+                    };
                     if closed.load(Ordering::SeqCst) {
                         forget_files(footage.as_ref(), &f);
                         return None;
                     }
-                    let img = effectcraft_render::footage_view_frame(src?, &f, &pipe);
+                    let img = src?;
                     // Point-sample down to at most `max_side` on the long side (a drawn size one
                     // pixel over it, from rounding, is shrunk by that pixel, not halved).
                     let (long, max) = (u64::from(img.width.max(img.height)), u64::from(max_side.max(1)));
@@ -158,9 +163,9 @@ impl Session {
 
     /// What a Project panel thumbnail of `item` at `t` (longest side `max_side`) shows depends
     /// on, as a key (#3271): a comp's content as the disk cache keys frames
-    /// ([`effectcraft_render::disk_cache::comp_content_key`]), footage's item and settings and
-    /// what its view takes from the project's colour pipeline
-    /// ([`effectcraft_render::footage_view_key`]), the time, the size, the render switches the
+    /// ([`effectcraft_render::disk_cache::comp_content_key`]), footage's item and settings (and
+    /// for footage drawn as a comp shows it, that comp's content:
+    /// [`effectcraft_render::FootageView::key`]), the time, the size, the render switches the
     /// thumbnail uses and the footage reloads so far.
     /// An edit that doesn't change the picture (a selection, another comp, a marker) keeps it, so
     /// the thumbnail isn't rendered again. `None` for items without pixels.
@@ -181,10 +186,9 @@ impl Session {
                 h.write_u64(2);
                 h.write_u64(item.0);
                 h.write(format!("{f:?}").as_bytes());
-                // The thumbnail takes only these parts of the pipeline, so a settings change
-                // rebuilds it only when one of them changes.
-                let pipe = effectcraft_render::color::Pipe::of(&self.project.settings);
-                h.write(format!("{:?}", effectcraft_render::footage_view_key(f, &pipe)).as_bytes());
+                if let Some(view) = effectcraft_render::FootageView::of(&self.project.settings, item, f) {
+                    h.write(&view.key().to_le_bytes());
+                }
             }
             _ => return None,
         }
