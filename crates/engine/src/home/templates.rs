@@ -492,13 +492,17 @@ pub fn decode_thumb(text: &str) -> Option<Vec<u8>> {
     (0..t.len()).step_by(2).map(|i| u8::from_str_radix(t.get(i..i + 2)?, 16).ok()).collect()
 }
 
-/// A frame of comp `cid` for a thumbnail or poster: the one at `t`, or when that shows nothing but
-/// the comp's background colour (a template whose content animates in, saved with the playhead at
-/// 0) the first of the middle, the first quarter, the last quarter and the last frame of the comp
-/// that shows something.
+/// A frame of comp `cid` for a thumbnail or poster: the one at `t`. Only for the automatic opening
+/// frame (no poster time chosen and `t` at 0: a template whose content animates in, saved with the
+/// playhead at 0), when that shows nothing but the comp's background colour, it is the first of
+/// the middle, the first quarter, the last quarter and the last frame of the comp that shows
+/// something. A chosen poster time is shown as it is, plain or not.
 fn poster_frame(s: &Session, cid: ItemId, t: Tick, max_side: u32) -> Result<(u32, u32, Vec<u8>)> {
     let first = s.render_rgba8(cid, t, max_side)?;
     let Some(comp) = s.project.comp(cid) else { return Ok(first) };
+    if comp.poster_time != Tick::ZERO || t != Tick::ZERO {
+        return Ok(first);
+    }
     let bg = comp.background.map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as i16);
     let empty = |f: &(u32, u32, Vec<u8>)| f.2.as_chunks::<4>().0.iter().all(|px| (0..3).all(|c| (px[c] as i16 - bg[c]).abs() <= 1));
     if !empty(&first) {
@@ -1099,9 +1103,50 @@ mod tests {
         s.execute("prop.addKey", json!({"layer": id.0, "path": "transform/opacity", "time": 1.0, "value": 100.0})).unwrap();
         s.set_time(Tick::ZERO);
         let r = s.execute("templates.saveAs", json!({"name": "Fade"})).unwrap();
-        let th = decode_thumb(&thumbnail(&s, r["id"].as_str().unwrap()).unwrap()).unwrap();
+        let (th, poster, _) = saved_images(&s, r["id"].as_str().unwrap());
         let bright = th.as_chunks::<3>().0.iter().filter(|c| c[0] > 200).count();
         assert!(bright > THUMB_W * THUMB_H / 2, "the thumbnail is the empty first frame: {bright} bright pixels");
+        let bright = poster.pixels().filter(|p| p[0] > 200).count();
+        assert!(bright > poster.pixels().len() / 2, "the poster is the empty first frame: {bright} bright pixels");
+    }
+
+    /// A poster time chosen on purpose is the template's poster even when that frame is plain:
+    /// only the automatic opening frame looks for another one. Here the solid is fully visible
+    /// at 0 and 2 s and fades out to nothing exactly at the chosen 1 s.
+    #[test]
+    fn a_chosen_plain_poster_time_is_kept() {
+        let mut s = Session { config: Some(Arc::new(MemoryConfig::default())), ..Default::default() };
+        let cid = comp(&mut s, "Gap", 320, 180, 2.0, "#000000").unwrap();
+        let id = solid(&mut s, "White", "#ffffff").unwrap();
+        for (time, value) in [(0.0, 100.0), (1.0, 0.0), (2.0, 100.0)] {
+            s.execute("prop.addKey", json!({"layer": id.0, "path": "transform/opacity", "time": time, "value": value})).unwrap();
+        }
+        let chosen = Tick::from_seconds_f64(1.0);
+        s.set_time(chosen);
+        s.execute("comp.setPosterTime", json!({})).unwrap();
+        // The neighbouring frames the automatic fallback looks at do show the solid.
+        let (_, _, quarter) = s.render_rgba8(cid, Tick::from_seconds_f64(0.5), 320).unwrap();
+        assert!(quarter.as_chunks::<4>().0.iter().any(|p| p[0] > 64), "the first quarter shows nothing");
+        let r = s.execute("templates.saveAs", json!({"name": "Gap"})).unwrap();
+        let (th, poster, proj) = saved_images(&s, r["id"].as_str().unwrap());
+        assert_eq!(proj.comp(main_comp(&proj).unwrap()).unwrap().poster_time, chosen);
+        let lit = th.as_chunks::<3>().0.iter().filter(|c| c[0] > 64).count();
+        assert_eq!(lit, 0, "the thumbnail is not the chosen plain frame");
+        let lit = poster.pixels().filter(|p| p[0] > 64).count();
+        assert_eq!(lit, 0, "the poster is not the chosen plain frame");
+        // A thumbnail rendered from the saved project (no `thumb.txt`) keeps it too.
+        let th = decode_thumb(&render_thumb(&proj).unwrap()).unwrap();
+        let lit = th.as_chunks::<3>().0.iter().filter(|c| c[0] > 64).count();
+        assert_eq!(lit, 0, "the rendered thumbnail is not the chosen plain frame");
+    }
+
+    /// A saved user template's thumbnail (RGB), its `poster.png` and its project.
+    fn saved_images(s: &Session, id: &str) -> (Vec<u8>, image::RgbaImage, Project) {
+        let th = decode_thumb(&thumbnail(s, id).unwrap()).unwrap();
+        let bytes = read_user(s, id.strip_prefix("user/").unwrap()).unwrap();
+        let (_, proj, entries) = read_template(&bytes).unwrap();
+        let png = &entries.iter().find(|(k, _)| k == "poster.png").expect("no poster.png").1;
+        (th, image::load_from_memory(png).unwrap().to_rgba8(), proj)
     }
 
     /// After a frame-rate change the duration can be off the frame grid: a 0.1 s comp at 25 fps
@@ -1117,9 +1162,11 @@ mod tests {
         c.layer_mut(id).unwrap().in_point = Tick::from_seconds_f64(0.078);
         s.set_time(Tick::ZERO);
         let r = s.execute("templates.saveAs", json!({"name": "Late"})).unwrap();
-        let th = decode_thumb(&thumbnail(&s, r["id"].as_str().unwrap()).unwrap()).unwrap();
+        let (th, poster, _) = saved_images(&s, r["id"].as_str().unwrap());
         let bright = th.as_chunks::<3>().0.iter().filter(|c| c[0] > 200).count();
         assert!(bright > THUMB_W * THUMB_H / 2, "the thumbnail is the empty first frame: {bright} bright pixels");
+        let bright = poster.pixels().filter(|p| p[0] > 200).count();
+        assert!(bright > poster.pixels().len() / 2, "the poster is the empty first frame: {bright} bright pixels");
     }
 
     fn user_roundtrip(mut s: Session) {
