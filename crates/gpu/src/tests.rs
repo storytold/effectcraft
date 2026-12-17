@@ -1248,6 +1248,11 @@ fn hlg_to_sdr_conversion_reads_non_finite_channels_as_the_cpu_does() {
         let mut e = crate::context::Enc::new(&g.ctx);
         let out = crate::ops::convert(&mut e, &input, &c);
         let got = e.download(&out).expect("download");
+        // `diff` counts a NaN on both sides as no difference, so a NaN both conversions leave
+        // would pass it: every channel must be finite first.
+        for (side, img) in [("CPU", &cpu), ("GPU", &got)] {
+            assert!(img.data.iter().flatten().all(|v| v.is_finite()), "{to:?} linear {linear}: the {side} left a channel that isn't finite: {:?}", img.data);
+        }
         let d = diff(&cpu, &got, 1e-4);
         assert_eq!(d.over, 0, "{to:?} linear {linear}: max {:.6}, worst {:?}", d.max, d.worst);
     }
