@@ -523,8 +523,8 @@ enum Waited {
 
 /// At most this many movie/audio files are kept open ([`Sources`]): the least recently used one
 /// nobody is using is closed beyond it (it opens again when asked for; a project that cycles
-/// through more files than this opens them again each time). Slots with no file open go first:
-/// vector footage has one only to publish its problems against.
+/// through more files than this opens them again each time). Slots never opened go first: vector
+/// footage has one only to publish its problems against.
 /// Still images and image sequences keep no file open (an OpenEXR file is opened for one decode).
 const MAX_OPEN_SOURCES: usize = 256;
 
@@ -573,13 +573,14 @@ impl Sources {
             e.0.clone()
         };
         // (only a slot nobody is using or opening: an open in progress isn't started twice; one
-        // with no file open first, as closing it frees nothing and it costs nothing to make again)
+        // never opened first, as closing it frees nothing and it costs nothing to make again. A
+        // movie that failed to open would be opened and refused again when next asked for.)
         if self.map.len() > MAX_OPEN_SOURCES
             && let Some(oldest) = self
                 .map
                 .iter()
                 .filter(|(_, (s, _))| Arc::strong_count(s) == 1)
-                .min_by_key(|(_, (s, used))| (matches!(s.opened.get(), Some((Some(_), _))), *used))
+                .min_by_key(|(_, (s, used))| (s.opened.get().is_some(), *used))
                 .map(|(p, _)| p.clone())
         {
             self.map.remove(&oldest);
@@ -3438,19 +3439,26 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &s.slot(&path(0))), "a kept slot is the same slot");
     }
 
-    /// Slots with no file open (vector footage's, there to publish its problems against) go before
-    /// an open movie beyond [`MAX_OPEN_SOURCES`]: a project's vector files don't close its movies.
+    /// Slots never opened (vector footage's, there to publish its problems against) go before a
+    /// movie's beyond [`MAX_OPEN_SOURCES`], open or refused: a project's vector files neither close
+    /// its movies nor have a refused one opened again.
     #[test]
-    fn slots_with_no_file_open_go_before_open_movies() {
+    fn slots_never_opened_go_before_movies() {
         let pool = MediaPool::new();
-        let clip: Arc<str> = "/clip.mkv".into();
+        let (clip, refused): (Arc<str>, Arc<str>) = ("/clip.mkv".into(), "/refused.mkv".into());
         pool.add_bytes(&clip, movie(8, 4));
+        pool.add_bytes(&refused, movie(5, 0));
         assert!(pool.inner.opened(&clip).0.is_some(), "the movie opens");
+        assert!(pool.inner.opened(&refused).0.is_none(), "the refused movie doesn't open");
         let mut s = lock(&pool.inner.sources);
         for i in 0..MAX_OPEN_SOURCES + 40 {
             s.slot(&format!("/art/{i}.svg").into());
         }
         assert_eq!(s.map.len(), MAX_OPEN_SOURCES);
         assert!(s.map.contains_key(&clip), "the open movie, least recently used, stayed open");
+        drop(s);
+        let opens = pool.stats().opened;
+        pool.inner.opened(&refused);
+        assert_eq!(pool.stats().opened, opens, "the refused movie was opened again");
     }
 }
