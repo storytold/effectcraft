@@ -35,6 +35,10 @@ const NO_OBJECT: f32 = -1024.0;
 const MEMORY_FRAMES: usize = 7;
 /// Object pointers kept per query.
 const MAX_POINTERS: usize = 16;
+/// Conditioning (prompted) frames a frame attends to: the closest ones. The attention's time and score buffer grow with
+/// every frame in the bank, and a clip corrected on many frames has many. The reference has the same selection with no
+/// limit by default. With [`MEMORY_FRAMES`] this keeps the score buffer under 1 GiB.
+const MAX_CONDITIONING: usize = 8;
 /// Largest clip the session accepts.
 const MAX_FRAMES: usize = 1_000_000;
 const GRID: usize = 64;
@@ -619,6 +623,17 @@ struct ObjectState {
     non_cond: BTreeMap<usize, FrameOut>,
 }
 
+/// The `max` conditioning frames to attend to from `frame`, in frame order (the reference's
+/// `_select_closest_cond_frames`): the closest before it and the closest at or after it, then the closest of the rest.
+fn closest_conditioning<T>(cond: &BTreeMap<usize, T>, frame: usize, max: usize) -> Vec<usize> {
+    let sides = [cond.range(..frame).next_back(), cond.range(frame..).next()].map(|s| s.map(|(t, _)| *t));
+    let mut chosen: Vec<usize> = cond.keys().copied().collect();
+    chosen.sort_by_key(|t| (!sides.contains(&Some(*t)), t.abs_diff(frame)));
+    chosen.truncate(max);
+    chosen.sort_unstable();
+    chosen
+}
+
 /// One step of [`VideoTracker::step`].
 struct Step<'p> {
     id: ObjectId,
@@ -802,31 +817,32 @@ impl<'a> VideoTracker<'a> {
     /// What [`VideoTracker::memory_bank`] is made of: the memory frames with how many frames away they are (0: a
     /// conditioning frame), and the pointers.
     fn bank_parts<'o>(&self, obj: &'o ObjectState, frame: usize, reverse: bool) -> Result<BankParts<'o>> {
-        let mut frames = vec![];
-        for out in obj.cond.values() {
-            frames.push((out, 0));
-        }
+        let chosen = closest_conditioning(&obj.cond, frame, MAX_CONDITIONING);
+        let cond = || chosen.iter().filter_map(|t| obj.cond.get(t).map(|out| (*t, out)));
+        // A prompted frame that was not chosen still counts as a recent frame.
+        let recent = |t: usize| obj.non_cond.get(&t).or_else(|| obj.cond.get(&t).filter(|_| !chosen.contains(&t)));
+        let mut frames: Vec<(&FrameOut, usize)> = cond().map(|(_, out)| (out, 0)).collect();
         for off in (1..MEMORY_FRAMES).rev() {
             let prev = if reverse { frame.checked_add(off) } else { frame.checked_sub(off) };
-            if let Some(out) = prev.and_then(|p| obj.non_cond.get(&p)) {
+            if let Some(out) = prev.and_then(recent) {
                 frames.push((out, off));
             }
         }
-        // Object pointers: conditioning frames on the already-tracked side, then recent frames.
+        // Object pointers: the chosen conditioning frames on the already-tracked side, then recent frames.
         let n_frames = self.frames.num_frames();
         let max_ptrs = n_frames.min(MAX_POINTERS);
         let (mut offsets, mut pointers): (Vec<f32>, Vec<Tensor>) = (vec![], vec![]);
         let sign = if reverse { -1.0f32 } else { 1.0 };
-        for (t, out) in &obj.cond {
-            if if reverse { *t >= frame } else { *t <= frame } {
-                offsets.push((frame as f32 - *t as f32) * sign);
+        for (t, out) in cond() {
+            if if reverse { t >= frame } else { t <= frame } {
+                offsets.push((frame as f32 - t as f32) * sign);
                 pointers.push(out.pointer.clone());
             }
         }
         for off in 1..max_ptrs {
             let r = if reverse { frame.checked_add(off) } else { frame.checked_sub(off) };
             let Some(r) = r.filter(|r| *r < n_frames) else { break };
-            if let Some(out) = obj.non_cond.get(&r) {
+            if let Some(out) = recent(r) {
                 offsets.push(off as f32);
                 pointers.push(out.pointer.clone());
             }
@@ -1414,6 +1430,58 @@ mod tests {
             assert!(clips[0].0.iter().filter(|m| matches!(m.object, ObjectId(1) | ObjectId(2))).all(|m| m.occluded == (score < 0.0)), "{what}");
             compare_clips(&clips, what);
         }
+    }
+
+    /// The memory bank of `frame` for an object prompted on the `cond` frames and tracked on the `tracked` ones: the
+    /// clip frame and distance of each memory frame, and the number of object pointers.
+    fn bank_of(t: &VideoTracker<'_>, cond: &[usize], tracked: &[usize], frame: usize, reverse: bool) -> (Vec<(usize, usize)>, usize) {
+        let cpu = &candle_core::Device::Cpu;
+        // the kept result says which clip frame it is
+        let out = |f: usize| FrameOut {
+            memory: Memory { features: Tensor::zeros((1, 64), DType::F32, cpu).unwrap(), pos: t.model.memory_encoder.position().clone() },
+            gpu_memory: None,
+            pointer: Tensor::zeros((1, 256), DType::F32, cpu).unwrap(),
+            result: Some(FrameMask { frame: f, object: ObjectId(1), logits: vec![], iou: 0.0, object_score: 0.0, occluded: false }),
+        };
+        let keep = |frames: &[usize]| frames.iter().map(|f| (*f, out(*f))).collect();
+        let obj = ObjectState { cond: keep(cond), non_cond: keep(tracked) };
+        let (frames, pointers) = t.bank_parts(&obj, frame, reverse).unwrap();
+        let frames = frames.iter().map(|(o, off)| (o.result.as_ref().unwrap().frame, *off)).collect();
+        (frames, pointers.map_or(0, |(tokens, _)| tokens.dim(0).unwrap() / 4))
+    }
+
+    /// A clip corrected on many frames: what a tracked frame attends to stops growing with the corrections (with all of
+    /// them the score buffer outgrew the GPU and every frame ran on the CPU), and keeps the prompts around the frame.
+    #[test]
+    fn the_memory_bank_does_not_grow_with_the_number_of_prompted_frames() {
+        let model = VideoModel::load_with(&Weights::from_map_unchecked(tiny_weights()), Backend::Cpu).unwrap();
+        let t = VideoTracker::new(Arc::new(model), Box::new(NoFrames(1000))).unwrap();
+        let conditioning = |bank: &[(usize, usize)]| bank.iter().filter(|(_, off)| *off == 0).map(|(f, _)| *f).collect::<Vec<_>>();
+        for reverse in [false, true] {
+            let sizes = [40, 200].map(|n| {
+                let cond: Vec<usize> = (0..n).map(|i| i * 5).collect();
+                let tracked: Vec<usize> = (0..n * 5).filter(|f| f % 5 != 0).collect();
+                let (bank, pointers) = bank_of(&t, &cond, &tracked, 102, reverse);
+                let chosen = conditioning(&bank);
+                assert!(chosen.contains(&100) && chosen.contains(&105), "the prompts on both sides: {chosen:?}");
+                (bank.len(), pointers)
+            });
+            assert_eq!(sizes[0], sizes[1], "reverse {reverse}: memory frames and pointers of 40 and 200 prompts");
+        }
+        // the only prompt on one side is kept although many on the other side are closer
+        let lopsided: Vec<usize> = (0..30).chain([500]).collect();
+        let (bank, _) = bank_of(&t, &lopsided, &[], 40, false);
+        assert!(conditioning(&bank).contains(&500) && conditioning(&bank).contains(&29), "{bank:?}");
+        // a few prompts are all attended to, however far away
+        let few = [0, 300, 600, 999];
+        assert_eq!(conditioning(&bank_of(&t, &few, &[], 10, false).0), few);
+        // prompted on every frame, the frames just before are still seen, each once
+        let every: Vec<usize> = (0..200).collect();
+        let (bank, _) = bank_of(&t, &every, &[], 100, false);
+        let mut seen: Vec<usize> = bank.iter().map(|(f, _)| *f).collect();
+        seen.sort_unstable();
+        assert!((100 - (MEMORY_FRAMES - 1)..100).all(|f| seen.contains(&f)), "{bank:?}");
+        assert!(seen.windows(2).all(|w| w[0] != w[1]), "a frame is in the bank twice: {bank:?}");
     }
 
     fn order(starts: &[(u32, usize)], frames: usize, reverse: bool) -> Vec<(u32, usize)> {

@@ -164,6 +164,14 @@ A single object's results need no pending buffer.
 | Memory attention (rotary) | 2.6e-5 |
 | 7-frame clip, forwards and backwards (9 frame results) | logits 0.0038, IoU 1.0000 |
 
+A tracked frame attends to the 8 prompted (stroked) frames closest to it, always with the nearest on each side, and to the 6
+frames tracked just before it. The reference attends to every prompted frame unless a limit is set. Without one, each
+prompted frame makes every tracked frame slower, and from about 64 frames in the bank the attention's score buffer
+(64 MiB per frame) is over a 4 GiB GPU limit and the attention runs on the CPU. On a synthetic 369-frame clip prompted on 74
+frames (Tiny, RTX 4070, Vulkan) a tracked frame went from 22.6 s to 0.33 s. With 25 and 16 prompted frames, which fit the
+GPU either way, the mean and worst IoU with the limit were no lower than without it; a limit of 4 lost part of the object on
+one frame of the 74-prompt clip.
+
 SAM 2 is prompted with at most three foreground and three background points per frame: it was trained on a handful
 of clicks, and measured confidence collapses with many (0.99 with 1–7 points, 0.25 with 16, 0.00 with 32).
 
