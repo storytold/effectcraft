@@ -168,6 +168,11 @@ pub trait FootageSource: Send + Sync {
     fn problem(&self, _footage: &Footage) -> Option<String> {
         None
     }
+    /// A failure relevant to this layer's draw. An ordinary frame can be a
+    /// fallback for failed continuous rasterization, so the two can disagree.
+    fn render_problem(&self, footage: &Footage, _continuous: bool) -> Option<String> {
+        self.problem(footage)
+    }
     /// Missing files and [`Self::problem`] of what `item` shows: its proxy's while Use Proxy shows the proxy
     /// instead (the reason then says it is the proxy's), else the footage item's own. A
     /// composition has one only through its proxy.
@@ -294,6 +299,9 @@ impl FootageSource for CancellableFootage<'_> {
     }
     fn problem(&self, footage: &Footage) -> Option<String> {
         self.inner.problem(footage)
+    }
+    fn render_problem(&self, footage: &Footage, continuous: bool) -> Option<String> {
+        self.inner.render_problem(footage, continuous)
     }
     fn frame_with(&self, item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
         self.read(|| self.inner.frame_with(item, footage, t, size, float))

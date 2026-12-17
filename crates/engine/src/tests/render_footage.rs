@@ -30,6 +30,61 @@ fn items(r: &Value) -> Vec<Value> {
 }
 
 #[test]
+fn vector_preflight_checks_each_layer_rasterization_mode() {
+    use effectcraft_render::FootageSource;
+    let mut f = Fixture::new("vector-modes");
+    let item = f.footage("art.svg");
+    f.write("art.svg", br#"<svg xmlns="http://www.w3.org/2000/svg" width="30000" height="30000"/>"#);
+    let art = effectcraft_media::probe(f.path("art.svg")).unwrap();
+    Arc::make_mut(&mut f.s.project).item_mut(item).unwrap().kind = ItemKind::Footage(art.clone());
+    let pool = Arc::new(effectcraft_media::MediaPool::new());
+    assert!(pool.frame_at(&art, effectcraft_time::Tick::ZERO).is_err());
+    assert!(pool.vector_frame(item, &art, 0.01).is_some());
+    f.s.footage = pool;
+    queue(&mut f, "Continuous", item, "continuous.mp4");
+    queue(&mut f, "Normal", item, "normal.mp4");
+    queue(&mut f, "Both", item, "both.mp4");
+    f.s.execute("layer.addItem", json!({"comp": "Both", "item": item.0})).unwrap();
+    for index in [0, 2] {
+        let comp = f.s.project.render_queue[index].comp;
+        let layer = Arc::make_mut(&mut f.s.project).comp_mut(comp).unwrap().layers.last_mut().unwrap();
+        layer.switches.collapse = true;
+        layer.props.prop_mut("transform/scale").unwrap().value = effectcraft_keyframe::Value::Vec3([1.0, 1.0, 100.0]);
+    }
+    f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
+    assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Done);
+    assert!(failed_reason(&f, 1).contains("art.svg"));
+    assert!(failed_reason(&f, 2).contains("art.svg"));
+}
+
+#[test]
+fn continuous_vector_preflight_uses_a_proxy_when_the_original_is_missing() {
+    let mut f = Fixture::new("continuous-proxy");
+    let clip = f.footage("art.svg");
+    queue(&mut f, "Main", clip, "main.mp4");
+    let proxy = Footage { path: f.text("proxy.png"), kind: FootageKind::Still, has_video: true, ..Default::default() };
+    let project = Arc::make_mut(&mut f.s.project);
+    let comp = project.render_queue[0].comp;
+    project.comp_mut(comp).unwrap().layers[0].switches.collapse = true;
+    let item = project.item_mut(clip).unwrap();
+    let ItemKind::Footage(original) = &mut item.kind else { panic!("footage") };
+    original.kind = FootageKind::Still;
+    original.codec = "SVG".into();
+    item.proxy = Some(Box::new(effectcraft_project::Proxy { footage: proxy, enabled: true }));
+    let queued = project.render_queue[0].id;
+    f.s.execute("renderQueue.setRenderSettings", json!({"item": queued, "proxyUse": "all"})).unwrap();
+    // Continuous drawing tries the original even with an enabled proxy.
+    f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
+    assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Done);
+    std::fs::remove_file(f.path("main.mp4")).unwrap();
+    std::fs::remove_file(f.path("art.svg")).unwrap();
+    f.write("proxy.png", b"PROXY");
+    f.s.execute("renderQueue.setRender", json!({"item": queued, "render": true})).unwrap();
+    f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
+    assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Done);
+}
+
+#[test]
 fn an_item_using_footage_whose_file_is_gone_fails_with_the_file_named() {
     let mut f = Fixture::new("footage-gone");
     let clip = f.footage("clip.mov");

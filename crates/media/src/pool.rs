@@ -1536,6 +1536,13 @@ impl Inner {
         };
         let mut c = lock(&self.cache);
         let generation = c.generation;
+        // One source decode can serve different nominal sizes. Keep the
+        // outcome for the requesting selection even when another worker owns it.
+        let record = |result: &Result<Pixels>| {
+            if effectcraft_render::is_vector_footage(footage) {
+                lock(&self.cache).vector_result(footage, generation, false, result);
+            }
+        };
         // sequential playback of a movie: read the next frame ahead
         if playback && movie {
             self.prefetch_next(&mut c, &loc, footage, t, size, float);
@@ -1577,7 +1584,11 @@ impl Inner {
             // Another request (or the read-ahead) is decoding this picture: wait for it.
             drop(c);
             self.misses.fetch_add(1, Ordering::Relaxed);
-            match self.wait(&flight) {
+            let waited = self.wait(&flight);
+            if let Waited::Got((result, _)) = &waited {
+                record(result);
+            }
+            match waited {
                 // (kept also when it is the picture decoded: a still's whole picture decoded for
                 // another size is not in the frame cache)
                 Waited::Got((Ok(whole), files)) => {
@@ -1595,6 +1606,7 @@ impl Inner {
                 // decode a copy.
                 Waited::Got((Err(MediaError::Cancelled), _)) | Waited::No => {
                     let (img, files) = self.run_decode(&source, footage);
+                    record(&img);
                     reads::note_all(&files);
                     return Ok(shape(img?));
                 }
@@ -1617,9 +1629,7 @@ impl Inner {
         let mut owner =
             Owner { inner: self, started: effectcraft_render::memory::tick(), key: source.key.clone(), flight, as_asked, generation, outcome: None };
         let (decoded, files) = self.run_decode(&source, footage);
-        if effectcraft_render::is_vector_footage(footage) {
-            lock(&self.cache).vector_result(footage, generation, false, &decoded);
-        }
+        record(&decoded);
         let files = Arc::new(files);
         reads::note_all(&files);
         owner.outcome = Some((decoded.clone(), files.clone()));
@@ -2093,6 +2103,13 @@ impl FootageSource for MediaPool {
             return None;
         }
         lock(&self.inner.problems).get(footage.path.as_str()).cloned()
+    }
+
+    fn render_problem(&self, footage: &Footage, continuous: bool) -> Option<String> {
+        if !effectcraft_render::is_vector_footage(footage) || footage.missing {
+            return self.problem(footage);
+        }
+        lock(&self.inner.cache).vector_problems.get(&VectorSelection::new(footage, continuous)).cloned()
     }
 
     fn vector_frame(&self, _item: ItemId, footage: &Footage, scale: f64) -> Option<Arc<Image>> {
@@ -2836,6 +2853,34 @@ mod tests {
         pool.forget("/plate.exr");
         at((2, 1));
         assert_eq!(pool.stats().decodes, 2);
+    }
+
+    #[test]
+    fn shared_and_duplicate_decodes_report_each_vector_selection() {
+        use effectcraft_render::FootageSource;
+        let pool = MediaPool::new();
+        let f =
+            Footage { path: "/page.pdf".into(), kind: FootageKind::Still, codec: "PDF".into(), width: 20, height: 10, has_video: true, ..Default::default() };
+        let other = Footage { width: 40, height: 20, ..f.clone() };
+        gate(&pool, 1, || Some(Err(MediaError::Decode("unreadable page".into()))));
+        let mut jobs = requests(&pool, &f, &[None]);
+        jobs.extend(requests(&pool, &other, &[None]));
+        let results = on_workers(jobs);
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|(_, result)| result.is_err()));
+        assert_eq!(pool.stats().decodes, 1);
+        for selection in [&f, &other] {
+            assert!(pool.problem(selection).is_some_and(|why| why.contains("unreadable page")));
+        }
+
+        pool.forget(&f.path);
+        gate(&pool, 0, || Some(Err(MediaError::Decode("copy failed".into()))));
+        let flight = current_flight(&pool);
+        lock(&pool.inner.cache).inflight.insert(Inner::locate(&f, Tick::ZERO, FloatCurve::Srgb).key, flight);
+        let _decoding = Decoding::new();
+        assert!(pool.frame_at(&other, Tick::ZERO).is_err());
+        assert!(pool.problem(&other).is_some_and(|why| why.contains("copy failed")));
+        assert_eq!(pool.problem(&f), None);
     }
 
     /// #3269: when the decode others wait for fails, or panics, every waiting request gets an

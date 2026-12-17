@@ -204,6 +204,8 @@ mod tests {
         assert!(pool.vector_frame(id, &footage, 1000.0).is_none());
         assert!(pool.frame_at(&footage, effectcraft_time::Tick::ZERO).is_ok());
         assert!(pool.problem(&footage).is_some(), "ordinary fallback does not retry the failed rasterization");
+        assert_eq!(pool.render_problem(&footage, false), None);
+        assert_eq!(pool.render_problem(&footage, true), pool.problem(&footage));
         assert!(pool.vector_frame(id, &footage, 1.0).is_some());
         assert_eq!(pool.problem(&footage), None);
     }
