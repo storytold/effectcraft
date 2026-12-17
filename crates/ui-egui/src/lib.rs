@@ -172,6 +172,8 @@ pub enum Dialog {
     DeleteTemplate,
     /// File ▸ Import ▸ File… / Multiple Files…: the import file browser (`panels::import_dialog`).
     ImportFile,
+    /// Edit Workspaces: reorder workspaces, pick bar vs. overflow, rename/delete (`panels::edit_workspaces`).
+    EditWorkspaces,
 }
 
 /// A non-blocking file dialog's answer for the command that asked (`menus::dialog_answered`).

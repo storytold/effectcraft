@@ -107,6 +107,8 @@ pub(super) fn migrate(value: serde_json::Value, ui: &UiState) -> Result<Snapshot
         focused: old.focused,
         maximized: old.maximized,
         saved_workspaces: named(old.saved_workspaces, old.saved_floating)?,
+        workspace_order: Vec::new(),
+        workspace_bar_count: None,
         locked: false,
         timeline_outline_width: None,
     })
