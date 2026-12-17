@@ -255,6 +255,14 @@ page!(ThreeD {
     show_reference_axes: bool = true,
     extended_viewer: bool = false,
     realtime_shadows: bool = true,
+    /// What the 3D gizmo of a selected layer offers with the Selection tool: `move` (the axis
+    /// arrows), `rotate` (the rotation rings), `scale` (the scale handles) or `all` (the three
+    /// together). The Rotation tool offers the rings whatever it says.
+    gizmo_mode: String = "move".into(),
+    /// The axes the 3D gizmo's move arrows and the X, Y and Z keys of a layer drag follow: the
+    /// layer's own (`object`) or the world's (`world`). Scale handles and rotation rings always
+    /// follow the layer's own.
+    axis_space: String = "object".into(),
 });
 
 page!(

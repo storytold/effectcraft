@@ -647,6 +647,54 @@ fn layout_panes_choose_their_view() {
     assert_eq!((old.current, old.pane(0), old.pane(1), old.pane(2)), (View3D::Front, View3D::Top, View3D::Front, View3D::Right));
 }
 
+/// The toolbar's Move | Rotate | Scale switch (`view.gizmoMode`): without a value it steps round
+/// the three, coming back to Move from the preferences' fourth choice, All together; an unknown
+/// mode is refused and changes nothing.
+#[test]
+fn the_gizmo_mode_steps_round_move_rotate_scale_and_refuses_unknown_modes() {
+    let mut s = Session::default();
+    let next = |s: &mut Session| s.execute("view.gizmoMode", json!({})).unwrap()["gizmoMode"].clone();
+    assert_eq!([next(&mut s), next(&mut s), next(&mut s), next(&mut s)], [json!("rotate"), json!("scale"), json!("move"), json!("rotate")]);
+    assert_eq!(s.execute("view.gizmoMode", json!({"value": "all"})).unwrap()["gizmoMode"], json!("all"));
+    assert_eq!(next(&mut s), json!("move"), "from All together the round starts again");
+    let e = s.execute("view.gizmoMode", json!({"value": "shear"})).unwrap_err().to_string();
+    assert!(e.contains("move") && e.contains("rotate") && e.contains("scale"), "{e}");
+    assert_eq!(s.prefs.three_d.gizmo_mode, "move", "a bad value changes nothing");
+}
+
+/// The toolbar's Axes switch (`view.axisSpace`): the layer's own axes by default, without a value
+/// it takes the other one, and an unknown value (or one that is not text) is refused and changes
+/// nothing.
+#[test]
+fn the_axes_switch_toggles_object_and_world_and_refuses_anything_else() {
+    let mut s = Session::default();
+    assert_eq!(s.execute("prefs.get", json!({"key": "threeD.axisSpace"})).unwrap(), json!("object"));
+    assert_eq!(s.execute("view.axisSpace", json!({})).unwrap()["axisSpace"], json!("world"));
+    assert_eq!(s.execute("view.axisSpace", json!({})).unwrap()["axisSpace"], json!("object"));
+    assert_eq!(s.execute("view.axisSpace", json!({"value": "world"})).unwrap()["axisSpace"], json!("world"));
+    for value in [json!("sideways"), json!(1), json!(true)] {
+        let e = s.execute("view.axisSpace", json!({"value": value})).unwrap_err().to_string();
+        assert!(e.contains("object") && e.contains("world"), "{e}");
+        assert_eq!(s.prefs.three_d.axis_space, "world", "`{value}` changes nothing");
+    }
+}
+
+/// A `value` of `view.gizmoMode` that is not text (a number, a flag, a list, an object) is refused
+/// as an unknown mode is and leaves the saved mode alone; only a missing or `null` value steps on.
+#[test]
+fn a_gizmo_mode_value_that_is_not_text_is_refused_and_changes_nothing() {
+    let mut s = Session::default();
+    let before = s.prefs.three_d.gizmo_mode.clone();
+    for value in [json!(42), json!(true), json!(["rotate"]), json!({"mode": "rotate"})] {
+        let r = s.execute("view.gizmoMode", json!({"value": value}));
+        assert!(r.is_err(), "`{value}` was taken: {r:?}");
+        assert_eq!(s.prefs.three_d.gizmo_mode, before, "`{value}` changed the mode");
+    }
+    let stepped = s.execute("view.gizmoMode", json!({"value": null})).unwrap();
+    assert_eq!(stepped["gizmoMode"], json!(s.prefs.three_d.gizmo_mode), "null is no value");
+    assert_ne!(s.prefs.three_d.gizmo_mode, before, "null is no value: the next mode");
+}
+
 fn views_of(s: &Session) -> effectcraft_render::three_d::Views3D {
     s.state.views3d.get(&s.active_comp_id().unwrap()).cloned().unwrap_or_default()
 }

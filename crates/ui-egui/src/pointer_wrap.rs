@@ -1,5 +1,5 @@
 //! Continuous scrubbing across native monitor edges: number fields and the Composition viewer's
-//! move, scale, rotate, anchor, pan and camera drags.
+//! move, scale, rotate, 3D gizmo ring and scale handle, anchor, pan and camera drags.
 
 use egui::{Context, Event, Id, PointerButton, Pos2, RawInput, Response, Vec2};
 #[cfg(any(not(target_arch = "wasm32"), test))]

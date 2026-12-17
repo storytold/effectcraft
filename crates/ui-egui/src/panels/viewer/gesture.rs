@@ -13,8 +13,13 @@ pub(super) enum Gesture {
         start: [f64; 2],
         /// The grabbed layer's feature nearest the pointer (comp px at the start): it snaps.
         snap_src: Option<[f64; 2]>,
-        /// Applied comp-space delta and the project snapshot that owns it, when moving the whole path.
-        applied_path: Option<([f64; 2], Weak<Project>)>,
+        /// Started on a gizmo arrow: the drag stays on that arrow's axis, and X, Y and Z are no
+        /// axis keys in it.
+        on_arrow: bool,
+        /// The Position change applied to each layer and the project snapshot that owns it, when
+        /// moving the whole path. (A change and not the pointer's travel: an axis key pressed or let
+        /// go during the drag changes what the same travel moves.)
+        applied_path: Option<(Vec<[f64; 3]>, Weak<Project>)>,
     },
     /// A light source or its Point of Interest dragged in its camera-facing plane.
     Light {
@@ -67,6 +72,41 @@ pub(super) enum Gesture {
         /// The other selected layers, their rotations and turn direction relative to this layer
         /// (−1 when one parent is flipped): they turn by the same angle on screen.
         others: Vec<(LayerId, f64, f64)>,
+    },
+    /// A rotation ring of the 3D gizmo (`gizmo3d`): turns X Rotation (`axis` 0), Y Rotation (1)
+    /// or Rotation (2, Z) of `layer` by the angle the pointer goes round the anchor point in the
+    /// ring's own plane.
+    RotateAxis {
+        layer: LayerId,
+        axis: usize,
+        /// The anchor point where it shows, in comp pixels, as for [`Gesture::Rotate`].
+        pivot: [f64; 2],
+        /// The pointer on the last frame, in comp pixels, and its angle round the anchor point in
+        /// the ring's plane (not a number where no point of the plane in front of the camera
+        /// shows there).
+        last: [f64; 2],
+        last_angle: f64,
+        turned: f64,
+        /// The Rotation as the drag began.
+        start: f64,
+        /// The ring's plane seen from the view (`gizmo3d::PartKind::Ring`): takes a comp pixel to
+        /// the point of the plane it shows.
+        plane: [[f64; 3]; 3],
+        /// Within this many comp pixels of the pivot the turn waits (the ring's middle): a step
+        /// of the pointer into or across it adds nothing.
+        free: f64,
+    },
+    /// A scale handle of the 3D gizmo: scales axis `axis` (Shift: all three) by 1 + the pointer's
+    /// travel along `dir` (its unit direction on screen) / 72 points, never by less than 0.01 (a
+    /// hundredth of its Scale as the drag began); an axis at 0 grows from 0 instead.
+    ScaleAxis {
+        layer: LayerId,
+        axis: usize,
+        start_scale: [f64; 3],
+        dir: [f32; 2],
+        /// Where the button went down (screen points): the travel is counted from here, so the
+        /// frame of the release, which has the pointer's place but no total drag, counts too.
+        press: Pos2,
     },
     Anchor {
         layer: LayerId,
@@ -198,13 +238,20 @@ pub(super) fn vertex_grab_radius(pos: Pos2, handles: impl IntoIterator<Item = Po
 impl Gesture {
     /// Whether the drag carries on when the pointer reaches the edge of the screen (the pointer
     /// reappears on the opposite side). True only for the listed gestures: Move, Scale, Rotate,
-    /// Anchor, Pan and Camera. Every other gesture (a drawn shape, a marquee, a vertex, a pin, the
-    /// Pen, the puppet rotate and scale, and overlay drags such as free transform) keeps stopping
-    /// at the edge.
+    /// the 3D gizmo's rings and scale handles (RotateAxis, ScaleAxis), Anchor, Pan and Camera.
+    /// Every other gesture (a drawn shape, a marquee, a vertex, a pin, the Pen, the puppet rotate
+    /// and scale, and overlay drags such as free transform) keeps stopping at the edge.
     pub(super) fn follows_a_wrapped_pointer(&self) -> bool {
         matches!(
             self,
-            Gesture::Move { .. } | Gesture::Scale { .. } | Gesture::Rotate { .. } | Gesture::Anchor { .. } | Gesture::Pan { .. } | Gesture::Camera { .. }
+            Gesture::Move { .. }
+                | Gesture::Scale { .. }
+                | Gesture::Rotate { .. }
+                | Gesture::RotateAxis { .. }
+                | Gesture::ScaleAxis { .. }
+                | Gesture::Anchor { .. }
+                | Gesture::Pan { .. }
+                | Gesture::Camera { .. }
         )
     }
 }
