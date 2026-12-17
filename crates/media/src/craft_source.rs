@@ -1422,8 +1422,7 @@ fn open_parsed_mxf(name: &str, source: SharedBytes, file: mxf::MxfFile) -> Optio
             Ok(d) => d,
             Err(e) => return Some(Err(MediaError::Decode(e.to_string()))),
         };
-        let (color, container_color) =
-            mxf_picture_color(&file, &*source, v_idx).map_or((ColorInfo::REC709, None), |(probe, descriptor)| (probe, Some(descriptor)));
+        let (color, container_color) = mxf_picture_color(&file, &*source, v_idx).unwrap_or((ColorInfo::REC709, None));
         let v_info = VideoStreamInfo {
             width,
             height,
@@ -2972,13 +2971,16 @@ fn resolve_color(vui: ColorTags, container: Option<ColorInfo>) -> ColorInfo {
 }
 
 /// Resolve the clip's initial probe colour from the first presented picture, without changing
-/// decoder state or a project's saved interpretation. Later frames still resolve their own decoder
-/// fields against the descriptor; this is not a variable-profile clip probe.
-fn mxf_picture_color(file: &MxfFile, source: &dyn ByteSource, track_idx: usize) -> Option<(ColorInfo, ColorInfo)> {
+/// decoder state or a project's saved interpretation, with the descriptor's colour (`None` when
+/// its labels state none). What the picture's header states wins and the descriptor fills in the
+/// rest, so a header counts without the descriptor's labels too: the decoder tags the frames with
+/// it either way. Later frames still resolve their own decoder fields against the descriptor;
+/// this is not a variable-profile clip probe.
+fn mxf_picture_color(file: &MxfFile, source: &dyn ByteSource, track_idx: usize) -> Option<(ColorInfo, Option<ColorInfo>)> {
     use effectcraft_project::ColorSpace;
 
     let track = file.tracks.get(track_idx)?;
-    let descriptor = color_from_mxf(track.picture.as_ref()?)?;
+    let descriptor = color_from_mxf(track.picture.as_ref()?);
     let first_packet = || {
         let (start, len) = mxf_picture_window(track);
         if len == 0 {
@@ -2998,7 +3000,7 @@ fn mxf_picture_color(file: &MxfFile, source: &dyn ByteSource, track_idx: usize) 
         mxf::Codec::Vc3 => ColorTags::UNSPECIFIED,
         _ => return None,
     };
-    let color = resolve_color(tags, Some(descriptor));
+    let color = resolve_color(tags, descriptor);
     // Only opt in when the managed compositor can represent the resolved primaries/transfer.
     // The general profile mapper also approximates some other pairs for existing routes.
     match crate::probe::profile_of_craft(&color) {
@@ -4523,6 +4525,26 @@ mod tests {
             let decoded = source.video_frame(FrameRequest { time: Tick::ZERO, scale: 1.0 }).expect("decode frame");
             assert_eq!(decoded.color, expected, "{name} under {descriptor:?}");
         }
+        // A descriptor whose labels state no colour: the picture's header alone decides, and a
+        // header that states nothing opens as Rec. 709.
+        let prores = PictureCoding::ProRes { profile: 4 };
+        for (name, coding, size, packet, profile, expected) in [
+            ("H.264 that states HLG", avc, (16, 16), h264((9, 18, 9), false), ColorSpace::Rec2100Hlg, hlg),
+            ("H.264 that states nothing", avc, (16, 16), h264((2, 2, 2), false), ColorSpace::Rec709, ColorInfo::REC709),
+            ("ProRes that states HLG", prores, (16, 12), mxf_prores_color_packet((9, 18, 9)), ColorSpace::Rec2100Hlg, hlg),
+        ] {
+            let bytes = mxf_color_fixture(coding, size, Label::Rec709, &[&packet]);
+            let mut file = mxf::open(bytes.as_ref()).expect("demux fixture");
+            let picture = file.tracks[0].picture.as_mut().expect("picture descriptor");
+            (picture.color_primaries, picture.transfer_characteristic, picture.coding_equations) = (None, None, None);
+            let source = open_parsed_mxf("color.mxf", Arc::new(bytes), file).expect("shared MXF").expect("open parsed");
+            let footage = crate::probe::footage_from_craft_info("color.mxf", source.info());
+            assert_eq!(footage.color_profile, Some(profile), "{name} without colour labels");
+            assert_eq!(footage.tone_map_hdr, profile == ColorSpace::Rec2100Hlg, "{name} without colour labels");
+            assert_eq!(source.info().video.as_ref().expect("video").color, expected, "{name} without colour labels");
+            let decoded = source.video_frame(FrameRequest { time: Tick::ZERO, scale: 1.0 }).expect("decode frame");
+            assert_eq!(decoded.color, expected, "{name} without colour labels");
+        }
     }
 
     /// DNxHR 444 RGB that its MXF descriptor labels HLG or PQ reaches a managed project as the
@@ -4629,6 +4651,7 @@ mod tests {
         let mut reads = Reads { bytes: &bytes, log: Mutex::new(Vec::new()), fail: false };
         let (probe, descriptor) = mxf_picture_color(&file, &reads, 0).expect("first presented ProRes header");
         assert_eq!(probe, ColorInfo::REC709);
+        let descriptor = descriptor.expect("the descriptor's colour labels");
         assert_eq!(descriptor.transfer, Transfer::Pq);
         assert_eq!(std::mem::take(reads.log.get_mut().unwrap()), [(sample.offset, sample.size as usize)]);
 
@@ -4642,7 +4665,7 @@ mod tests {
 
         file.tracks[0].samples[1] = sample;
         file.tracks[0].codec = mxf::Codec::Vc3;
-        assert_eq!(mxf_picture_color(&file, &reads, 0), Some((descriptor, descriptor)), "the descriptor alone names VC-3");
+        assert_eq!(mxf_picture_color(&file, &reads, 0), Some((descriptor, Some(descriptor))), "the descriptor alone names VC-3");
         file.tracks[0].codec = mxf::Codec::Mpeg2;
         assert_eq!(mxf_picture_color(&file, &reads, 0), None);
         assert!(reads.log.get_mut().unwrap().is_empty());
