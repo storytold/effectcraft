@@ -126,6 +126,33 @@ fn a_fully_addressable_pseudo_effect_is_not_a_loss() {
         keys: vec![],
     };
     let bytes = bytes_with_effect(fx.match_name, |template| sspc_named(&fx, template, |index| format!("Control-{index:04}")));
+    // The shared seed also has an unrelated Levels expression. Remove only that expression
+    // from this synthetic fixture so ordinary import tests the pseudo effect on its own.
+    let mut file = parse(&bytes).unwrap();
+    let mut removed = false;
+    edit(&mut file.chunks, false, &mut |chunk, _| {
+        let Body::List { children, .. } = &mut chunk.body else { return };
+        let Some(at) = children.iter().position(|child| {
+            child.is(b"tdmn") && child.bytes().is_some_and(|name| name.starts_with(b"ADBE Easy Levels2-0008\0"))
+        }) else {
+            return;
+        };
+        let Some(Body::List { children: record, .. }) = children.get_mut(at + 1).map(|child| &mut child.body) else { return };
+        let count = record.len();
+        record.retain(|child| !child.is(b"Utf8"));
+        if record.len() != count {
+            for child in record.iter_mut().filter(|child| child.is(b"tdb4")) {
+                if let Body::Data(data) = &mut child.body
+                    && let Some(enabled) = data.to_mut().get_mut(120)
+                {
+                    *enabled = 0;
+                }
+            }
+            removed = true;
+        }
+    });
+    assert!(removed, "the seed had an unrelated Levels expression");
+    let bytes = write(&file).unwrap();
     let mut project = Project::default();
     let r = import(&mut project, &bytes, &ImportOptions::new(&|_| false)).expect("ordinary import accepts the flat pseudo effect");
     assert!(r.report.losses.is_empty(), "{:?}", r.report.losses);
