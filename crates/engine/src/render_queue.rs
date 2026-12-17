@@ -146,7 +146,11 @@ pub struct JobState {
     pub comp_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
-    /// Frames done / total of the current item.
+    /// Frames in successful outputs and segments before the current one, within this item.
+    /// Only the in-process CLI needs this offset. Keep the control protocol unchanged.
+    #[serde(skip)]
+    pub completed_output_frames: u64,
+    /// Frames done / total of the current output segment.
     pub done: u64,
     pub total: u64,
     /// Seconds since the job started / since the current item started.
@@ -449,6 +453,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             s.current = Some(item.id);
             s.comp_name = w.project.item(item.comp).map(|i| i.name.clone());
             s.output = Some(output.clone());
+            s.completed_output_frames = 0;
             s.done = 0;
             s.total = 0;
             s.items_done = k;
@@ -462,6 +467,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         // first module's file is the item's output.
         let mut r: Result<ExportResult, String> = Err("no output module".into());
         let renderer = Mutex::new(None);
+        let mut completed_output_frames = 0u64;
         for (mi, (mitem, path)) in modules.iter().enumerate() {
             let output_start = web_time::Instant::now();
             let name = w.project.item(mitem.comp).map(|i| i.name.clone()).unwrap_or_default();
@@ -470,6 +476,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 {
                     let mut s = lock(&shared.state);
                     s.output = Some(path.clone());
+                    s.completed_output_frames = completed_output_frames;
                     s.done = 0;
                     s.total = 0;
                     s.elapsed = t0.elapsed().as_secs_f64();
@@ -513,8 +520,14 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             // (the item's timing and output are those of the first output module's export; the
             // others, and the later segments of a split output, are not part of it)
             match rr {
-                Ok(res) if mi == 0 => r = Ok(res),
-                Ok(_) => {}
+                Ok(res) => {
+                    // Publish the offset together with the next counter reset, even if
+                    // no progress callback was observed for this segment.
+                    completed_output_frames = completed_output_frames.saturating_add(res.frames);
+                    if mi == 0 {
+                        r = Ok(res);
+                    }
+                }
                 Err(e) => {
                     r = Err(e);
                     break;
