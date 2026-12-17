@@ -2570,6 +2570,19 @@ mod tests {
             assert!(pipe.hlg_to_sdr(&hlg).is_some(), "the tone map converts at {gamma}");
             assert_eq!(px(&hlg, pipe.float_curve(&hlg)), px(&off, pipe.float_curve(&off)), "Working Gamma {gamma}");
         }
+        // With a working space the pipeline asks float footage assigned a Rec. 2100 profile for
+        // its signal, which a float file doesn't carry: it is read with the sRGB curve, as it was
+        // before the request existed, so its pixels, and what its analysis keys stand for, stay.
+        let managed = effectcraft_render::color::Pipe::of(&effectcraft_project::ProjectSettings {
+            working_space: Some(effectcraft_color::ColorSpace::Srgb),
+            ..Default::default()
+        });
+        let pq = Footage { color_profile: Some(effectcraft_color::ColorSpace::Rec2100Pq), tone_map_hdr: false, ..f.clone() };
+        for footage in [&hlg, &off, &pq] {
+            let float = managed.float_curve(footage);
+            assert!(matches!(float, FloatCurve::Signal { .. }), "{:?}: {float:?}", footage.color_profile);
+            assert_eq!(px(footage, float), srgb, "{:?}, tone map {}, in a managed project", footage.color_profile, footage.tone_map_hdr);
+        }
     }
 
     /// A model's material library is read beside it; one named by a path to another computer is
