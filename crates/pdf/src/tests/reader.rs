@@ -3,9 +3,13 @@
 use crate::{Error, parse};
 
 fn document(extra: &str, tail: &[(u32, u16, String)]) -> Vec<u8> {
+    document_with_catalog(&format!("/Pages 2 0 R {extra}"), tail)
+}
+
+fn document_with_catalog(entries: &str, tail: &[(u32, u16, String)]) -> Vec<u8> {
     let content = "/GS gs 1 0 0 rg 0 0 20 10 re f";
     let mut objects = vec![
-        (1, 0, format!("<< /Type /Catalog /Pages 2 0 R {extra} >>")),
+        (1, 0, format!("<< /Type /Catalog {entries} >>")),
         (2, 0, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
         (3, 0, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 10] /Resources << /ExtGState << /GS << /ca 5 7 R >> >> >> /Contents 4 0 R >>".into()),
         (4, 0, format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len())),
@@ -46,11 +50,20 @@ fn a_long_cyclic_reference_graph_does_not_expand_recursively() {
 }
 
 #[test]
-fn excessive_inline_nesting_returns_an_error_instead_of_partial_art() {
+fn excessive_inline_nesting_omits_the_entire_optional_value_without_changing_the_art() {
     let extra = format!("/Extra {}0{}", "[".repeat(80), "]".repeat(80));
     let bytes = document(&extra, &[]);
-    // The shared parser rejects the catalog before the adapter's depth limit runs.
-    // Its Invalid result follows the existing NoPages mapping, with no partial document.
+    // The shared parser now recovers the enclosing dictionary without a truncated value.
+    let file = crate::object::File::parse(&bytes).unwrap();
+    assert!(!file.catalog().unwrap().contains_key("Extra"));
+    assert_eq!(crate::page_count(&bytes), 1);
+    assert_eq!(parse(&bytes).unwrap(), parse(&document("", &[])).unwrap());
+}
+
+#[test]
+fn excessive_inline_nesting_in_required_pages_returns_an_error_instead_of_partial_art() {
+    let pages = format!("/Pages << /Type /Pages /Kids [3 0 R {}0{}] /Count 2 >>", "[".repeat(80), "]".repeat(80));
+    let bytes = document_with_catalog(&pages, &[]);
     assert_eq!(crate::page_count(&bytes), 0);
     assert_eq!(parse(&bytes), Err(Error::NoPages));
 }
