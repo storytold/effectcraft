@@ -22,7 +22,7 @@ use effectcraft_engine::render::EvalCtx;
 use effectcraft_engine::text::kurbo::Point;
 use effectcraft_engine::text::{TextLayout, layout_doc};
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, vec2};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::panel_kit::exec;
 use super::viewer::ViewerMap;
@@ -903,16 +903,6 @@ pub(super) fn context_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, layers: 
     if r.clicked() {
         actions.push(("timeline.reveal.sourceText".into(), json!({"layers": ids})));
         ui.close();
-    }
-}
-
-fn exec(app: &mut EffectcraftApp, id: &str, p: Value) -> Option<Value> {
-    match app.session.execute(id, p) {
-        Ok(v) => Some(v),
-        Err(e) => {
-            app.ui.status = e.to_string();
-            None
-        }
     }
 }
 
