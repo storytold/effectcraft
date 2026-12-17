@@ -189,63 +189,78 @@ fn looks_like_matroska(head: &[u8]) -> bool {
 #[cfg(any(unix, windows))]
 pub(crate) const NATIVE_SNIFF_HEAD_LEN: usize = 64 * 1024 + 16;
 
+/// A source the shared route opened, and where its file's media starts on its timeline.
+pub(crate) struct OpenedSource {
+    pub(crate) source: SharedSource,
+    /// Where the earliest track `source` plays starts ([`CraftMediaSource::media_start`]); routes
+    /// other than Matroska report zero.
+    pub(crate) media_start: Tick,
+}
+
+impl OpenedSource {
+    /// What a route that reports no media start opened: its media starts at zero.
+    fn from_zero(opened: Option<Result<SharedSource>>) -> Option<Result<Self>> {
+        opened.map(|r| r.map(|source| Self { source, media_start: Tick::ZERO }))
+    }
+}
+
 /// Open an in-place ISO-BMFF, Matroska/WebM, MXF, AVI, MPEG-TS/PS, or standalone audio source via `craft-media` / `craft-video` / `craft-audio`.
 /// Returns `None` when the container/codec/audio combination should fall back to `filmcraft-codecs`.
 #[cfg(any(unix, windows))]
-pub(crate) fn open_reader(name: &str, head: &[u8], reader: &SharedBytes) -> Option<Result<SharedSource>> {
+pub(crate) fn open_reader(name: &str, head: &[u8], reader: &SharedBytes) -> Option<Result<OpenedSource>> {
     let usual_head = &head[..head.len().min(craft_media_source::HEAD_LEN)];
     if looks_like_isobmff(usual_head) {
-        return open_isobmff(name, reader.clone());
+        return OpenedSource::from_zero(open_isobmff(name, reader.clone()));
     }
     if looks_like_matroska(usual_head) {
         return open_matroska(name, reader.clone());
     }
     if mxf::sniff(head) {
-        return open_mxf(name, reader.clone());
+        return OpenedSource::from_zero(open_mxf(name, reader.clone()));
     }
     if avi::sniff(usual_head) {
-        return open_avi(name, reader.clone());
+        return OpenedSource::from_zero(open_avi(name, reader.clone()));
     }
     if let Some(fmt) = mpegts::sniff(usual_head) {
-        return open_mpeg(name, fmt, reader.clone());
+        return OpenedSource::from_zero(open_mpeg(name, fmt, reader.clone()));
     }
     if craft_media_source::y4m::sniff(usual_head) {
-        return open_y4m(name, reader.clone());
+        return OpenedSource::from_zero(open_y4m(name, reader.clone()));
     }
     if let Some(source) = standalone_flac::open_reader(name, usual_head, reader) {
-        return Some(Ok(source));
+        return OpenedSource::from_zero(Some(Ok(source)));
     }
-    open_standalone_audio(name, usual_head, reader.clone())
+    OpenedSource::from_zero(open_standalone_audio(name, usual_head, reader.clone()))
 }
 
 /// Open an in-memory ISO-BMFF, Matroska/WebM, MXF, AVI, MPEG-TS/PS, or standalone audio source via `craft-media` / `craft-video` / `craft-audio`.
-pub(crate) fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Option<Result<SharedSource>> {
+pub(crate) fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Option<Result<OpenedSource>> {
     if looks_like_isobmff(&bytes) {
-        return open_isobmff(name, Arc::new(bytes));
+        return OpenedSource::from_zero(open_isobmff(name, Arc::new(bytes)));
     }
     if looks_like_matroska(&bytes) {
         return open_matroska(name, Arc::new(bytes));
     }
     if mxf::sniff(&bytes) {
-        return open_mxf(name, Arc::new(bytes));
+        return OpenedSource::from_zero(open_mxf(name, Arc::new(bytes)));
     }
     if avi::sniff(&bytes) {
-        return open_avi(name, Arc::new(bytes));
+        return OpenedSource::from_zero(open_avi(name, Arc::new(bytes)));
     }
     if let Some(fmt) = mpegts::sniff(&bytes) {
-        return open_mpeg(name, fmt, Arc::new(bytes));
+        return OpenedSource::from_zero(open_mpeg(name, fmt, Arc::new(bytes)));
     }
     if craft_media_source::y4m::sniff(&bytes) {
-        return open_y4m(name, Arc::new(bytes));
+        return OpenedSource::from_zero(open_y4m(name, Arc::new(bytes)));
     }
     if let Some(source) = standalone_flac::open_bytes(name, &bytes) {
-        return Some(Ok(source));
+        return OpenedSource::from_zero(Some(Ok(source)));
     }
     #[cfg(any(unix, windows))]
     {
         let head_len = <[u8]>::len(&bytes).min(64);
         let head = bytes[..head_len].to_vec();
-        open_standalone_audio(name, &head, Arc::new(bytes))
+        OpenedSource::from_zero(open_standalone_audio(name, &head, Arc::new(bytes)))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -663,9 +678,8 @@ fn compute_audio_starts(container: &ContainerFile, track_idx: usize, codec: Code
             let Some(track) = f.tracks.get(track_idx) else { return AudioStarts::complete(Vec::new()) };
             // Indexed PTS already subtracts CodecDelay rounded to the container clock.
             // Translate between that clock and the warm path's whole-frame delay.
-            let tick_ns = i128::from(f.info.timestamp_scale.max(1));
             let delay_ns = i128::from(track.codec_delay_ns);
-            let indexed_delay_ns = ((delay_ns + tick_ns / 2) / tick_ns) * tick_ns;
+            let indexed_delay_ns = indexed_codec_delay_ns(f, track);
             let delay_frames = audio_frames_from_ns(delay_ns, native_rate);
             let stamp_for = |pts: i64| -> i64 {
                 let ns = i128::from(track.ticks_to_ns(pts)) + indexed_delay_ns;
@@ -727,6 +741,13 @@ fn compute_audio_starts(container: &ContainerFile, track_idx: usize, codec: Code
         }
         ContainerFile::Mxf(_) => AudioStarts::complete(Vec::new()),
     }
+}
+
+/// A Matroska track's `CodecDelay` as the demuxer takes it off every timestamp of the track:
+/// rounded to the container's clock.
+fn indexed_codec_delay_ns(file: &MkvFile, track: &matroska::Track) -> i128 {
+    let tick_ns = i128::from(file.info.timestamp_scale.max(1));
+    ((i128::from(track.codec_delay_ns) + tick_ns / 2) / tick_ns) * tick_ns
 }
 
 fn audio_frames_from_ns(ns: i128, rate: u32) -> i128 {
@@ -1127,7 +1148,7 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
     })))
 }
 
-fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<SharedSource>> {
+fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<OpenedSource>> {
     let file = matroska::open(source.clone()).ok()?;
     let video_idx = file.tracks.iter().position(|t| t.kind == matroska::TrackKind::Video && !t.samples.is_empty() && t.timebase.0 > 0 && t.timebase.1 > 0);
     let audio_candidates: Vec<(usize, usize, CodecParams, u64)> = file
@@ -1227,7 +1248,7 @@ fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<SharedSource>
         file_size: Some(source.len()),
     };
 
-    Some(Ok(Arc::new(CraftMediaSource {
+    let opened = CraftMediaSource {
         info,
         source,
         file: container,
@@ -1236,7 +1257,8 @@ fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<SharedSource>
         video: video_state,
         audio_tracks,
         apv_cache: None,
-    })))
+    };
+    Some(Ok(OpenedSource { media_start: opened.media_start(), source: Arc::new(opened) }))
 }
 
 struct ContainerVideoPart {
@@ -1971,6 +1993,23 @@ impl ApvFrameCache {
 }
 
 impl CraftMediaSource {
+    /// Where the earliest track this source plays starts on its timeline, never before zero. The
+    /// Matroska route keeps the file's own timestamps, which start well after zero in a cut that
+    /// kept its source's; other containers report zero. A picture starts where it first shows. A
+    /// sound starts at its first packet's own timestamp: `CodecDelay` only trims the decoder's
+    /// priming from that packet, so it doesn't move where the track starts.
+    fn media_start(&self) -> Tick {
+        let ContainerFile::Matroska(file) = &self.file else { return Tick::ZERO };
+        let first_ns = |idx: usize| {
+            let track = file.tracks.get(idx)?;
+            track.samples.iter().map(|s| s.pts).min().map(|pts| (track, i128::from(track.ticks_to_ns(pts))))
+        };
+        let picture = self.video_track_idx.and_then(first_ns).map(|(_, ns)| ns);
+        let sounds = self.audio_tracks.iter().filter_map(|entry| first_ns(entry.track_idx)).map(|(track, ns)| ns + indexed_codec_delay_ns(file, track));
+        let ns = picture.into_iter().chain(sounds).min().unwrap_or(0).max(0);
+        Tick::from_units(i64::try_from(ns).unwrap_or(i64::MAX), 1_000_000_000)
+    }
+
     fn apv_frame(&self, track: &isobmff::Track, video_idx: usize, cache: &ApvFrameCache, time: Tick) -> Result<Arc<VideoFrame>> {
         // The admitted fine timebase uses Film's nearest-unit lookup, not the floor used
         // by other shared routes. Track selection timing is distinct from the frame's pts.
@@ -3162,6 +3201,11 @@ mod vorbis_tracks_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shared route's source alone: these tests don't need where its file's media starts.
+    fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Option<Result<SharedSource>> {
+        super::open_bytes(name, bytes).map(|opened| opened.map(|o| o.source))
+    }
 
     /// A decoder's "unsupported" stays unsupported; anything else is a decode failure.
     #[test]

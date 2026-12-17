@@ -47,26 +47,40 @@ fn matroska_movie(tracks: Vec<(matroska::TrackSpec, Vec<(i64, Vec<u8>)>)>) -> Ar
     writer.finish().unwrap().into_inner().into()
 }
 
+/// `file` with no `Info/Duration`, as a writer that never learns the file's length leaves it.
+/// craft-libs' writer always states one, so the element becomes padding of the same length and
+/// every offset in the file stays true.
+fn without_stated_duration(file: Arc<[u8]>) -> Arc<[u8]> {
+    let mut bytes = file.to_vec();
+    // Duration is its ID 0x4489, a one-byte size of 8 and the float; Void, its ID 0xEC and a
+    // one-byte size of 9, is as long
+    let at = bytes.windows(3).position(|w| w == [0x44, 0x89, 0x88]).unwrap();
+    bytes.splice(at..at + 11, [0xEC, 0x89].into_iter().chain([0; 9]));
+    assert_eq!(matroska::open(&bytes).unwrap().info.duration, None, "the file still states its duration");
+    bytes.into()
+}
+
 /// A Matroska file of the [`vorbis_track`] alone.
 fn vorbis_matroska() -> Arc<[u8]> {
     matroska_movie(vec![vorbis_track()])
 }
 
-/// That `source` plays [`tone`] in both channels, with no click where its packets join.
-fn assert_plays_the_tone(source: &stream::MediaSource) {
-    let channels = source.audio(0, FRAMES, RATE).unwrap();
+/// That `source` (`what`) plays [`tone`] in both channels from sample `from`, with no click where
+/// its packets join.
+fn assert_plays_the_tone(source: &stream::MediaSource, from: i64, what: &str) {
+    let channels = source.audio(from, FRAMES, RATE).unwrap();
     assert_eq!(channels.len(), 2);
     // the codec itself smears the tone's abrupt start and end over the packets there
     let steady = PACKET as usize..FRAMES - 2 * PACKET as usize;
     for channel in channels {
         let off = steady.clone().map(|i| (channel[i] - tone(i)).abs()).fold(0.0, f32::max);
-        assert!(off < 0.05, "the tone is off by {off} at its worst sample");
+        assert!(off < 0.05, "{what}: the tone is off by {off} at its worst sample");
     }
 }
 
 #[test]
 fn matroska_vorbis_plays_without_clicks() {
-    assert_plays_the_tone(&stream::open_bytes("tone.mka", vorbis_matroska()).unwrap());
+    assert_plays_the_tone(&stream::open_bytes("tone.mka", vorbis_matroska()).unwrap(), 0, "tone.mka");
 }
 
 /// A Matroska video track of one 16x16 picture, coded as `codec` with `codec_private`, and that
@@ -120,7 +134,7 @@ fn vorbis_beside_a_picture_only_the_shared_route_shows_keeps_its_picture_and_pla
     let source = stream::open_bytes("ffv1.mkv", matroska_movie(vec![ffv1_picture(), vorbis_track()])).unwrap();
     let frame = source.video_frame(effectcraft_time::Tick(0), 1.0).unwrap();
     assert_eq!((frame.width(), frame.height()), (16, 16));
-    assert_plays_the_tone(&source);
+    assert_plays_the_tone(&source, 0, "ffv1.mkv");
 }
 
 #[test]
@@ -158,32 +172,31 @@ fn vorbis_after_the_sound_that_plays_keeps_the_shared_route() {
 
 /// A split file's sound sits on the shared route's timeline even when the file's first timestamps
 /// are well after zero, as in a cut from a longer recording that kept its timestamps: nothing is
-/// heard before the file starts, and the tone plays where its picture shows.
+/// heard before the sound starts in the file, and from there the tone plays. That holds whichever
+/// track starts or ends first, and whether the file states its duration or leaves each reader to
+/// measure it to a track's end.
 #[test]
 fn sound_of_a_file_that_starts_its_clock_late_sits_at_its_source_times() {
     const LATE_NS: i64 = 5_000_000_000;
-    let (picture, mut pictures) = ffv1_picture();
-    pictures[0].0 = LATE_NS + 1_000_000_000;
-    let (sound, packets) = vorbis_track();
     let late = |ns: i64| ns * i64::from(RATE) / 1_000_000_000;
-    let source = stream::open_bytes(
-        "late.mkv",
-        matroska_movie(vec![(picture, pictures), (sound, packets.into_iter().map(|(ns, packet)| (LATE_NS + ns, packet)).collect())]),
-    )
-    .unwrap();
+    for (case, picture_ns, stated) in [
+        ("a stated duration, the picture after the sound and outlasting it", LATE_NS + 1_000_000_000, true),
+        ("no stated duration, the sound outlasting the picture", LATE_NS, false),
+        ("no stated duration, the picture before the sound", LATE_NS - 1_000_000_000, false),
+    ] {
+        let (picture, mut pictures) = ffv1_picture();
+        pictures[0].0 = picture_ns;
+        let (sound, packets) = vorbis_track();
+        let movie = matroska_movie(vec![(picture, pictures), (sound, packets.into_iter().map(|(ns, packet)| (LATE_NS + ns, packet)).collect())]);
+        let source = stream::open_bytes("late.mkv", if stated { movie } else { without_stated_duration(movie) }).unwrap();
 
-    source.video_frame(effectcraft_time::Tick::from_units(7, 1), 1.0).expect("the picture shows at its time in the file");
+        source.video_frame(effectcraft_time::Tick::from_units(picture_ns, 1_000_000_000), 1.0).expect("the picture shows at its time in the file");
 
-    // Before the file's clock starts there is nothing to hear.
-    for channel in source.audio(0, late(LATE_NS) as usize - 3 * RATE as usize, RATE).unwrap() {
-        assert!(channel.iter().all(|&v| v == 0.0), "the sound plays before the file's first timestamp");
-    }
-    // The tone plays where the file places it, within its tenth of a second there.
-    let window = source.audio(late(LATE_NS) - RATE as i64 / 10, FRAMES + RATE as usize / 5, RATE).unwrap();
-    assert_eq!(window.len(), 2);
-    for channel in window {
-        let peak = channel.iter().fold(0.0f32, |loudest, &v| loudest.max(v.abs()));
-        assert!(peak > 0.1, "no tone at the picture's time");
+        // Before the sound's place in the file there is nothing to hear; from there the tone plays.
+        for channel in source.audio(0, late(LATE_NS) as usize, RATE).unwrap() {
+            assert!(channel.iter().all(|&v| v == 0.0), "{case}: the sound plays before its place in the file");
+        }
+        assert_plays_the_tone(&source, late(LATE_NS), case);
     }
 }
 
