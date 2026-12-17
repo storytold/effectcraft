@@ -74,6 +74,9 @@ pub struct DialogState {
     /// Deleting Project items in use: the deletion waiting on the prompt.
     pub delete_items: super::delete_items::Pending,
     pub aep_losses: super::aep_losses::Pending,
+    /// `file.import` parameters of a drop's imports that wait for the open dialog to close
+    /// (`prefs_live::resume_dropped_imports`).
+    pub dropped_imports: Vec<Value>,
     /// Un-precompose with reasons: the unpack waiting on the prompt.
     pub unprecompose: super::unprecompose::Pending,
     /// The Gradient Editor's draft and the property it edits.
