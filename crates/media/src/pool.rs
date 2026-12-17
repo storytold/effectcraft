@@ -683,15 +683,8 @@ struct Inner {
     /// Settings ▸ Disk ▸ Conformed Audio Folder: decoded audio tracks written once per file and
     /// rate, read back instead of decoding again (`None` = off).
     conform: Mutex<Option<std::path::PathBuf>>,
-    /// Conformed files being written right now.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    conforming: Mutex<HashSet<std::path::PathBuf>>,
-    /// Conformed files that failed to write (the source didn't decode) this session, with the
-    /// footage path each is of: their audio is read from the decoder instead of trying again on
-    /// every read, until the path is forgotten, as the source they failed from is. One kept longer
-    /// would outlive that source: a file that replaces it at the same size and time has the same
-    /// conformed name.
-    conform_failed: Mutex<HashMap<std::path::PathBuf, String>>,
+    /// Conformed files being written and those that failed.
+    conforms: Mutex<Conforms>,
     /// Movies that failed to open or decode (path to a readable reason; see
     /// [`FootageSource::problem`]). The first failure of a file is logged, later ones are not.
     problems: Mutex<HashMap<Arc<str>, String>>,
@@ -703,6 +696,55 @@ struct Inner {
 /// [`Inner::gate`].
 #[cfg(test)]
 type Gate = Arc<dyn Fn() -> Option<Result<Image>> + Send + Sync>;
+
+/// [`Inner::conforms`]: the writes and the failures share one lock, so a write's end and
+/// [`MediaPool::forget`] see each other whole, and a forget can't fall between a write failing
+/// and its failure being kept.
+#[derive(Default)]
+struct Conforms {
+    /// Conformed files being written right now, with the footage path each is of until that path
+    /// is forgotten (`None`): a write failing after the forget failed on the file the forget let
+    /// go of, so its failure isn't kept, as one kept before the forget goes with it.
+    writing: HashMap<std::path::PathBuf, Option<String>>,
+    /// Conformed files that failed to write (the source didn't decode) this session, with the
+    /// footage path each is of: their audio is read from the decoder instead of trying again on
+    /// every read, until the path is forgotten, as the source they failed from is. One kept longer
+    /// would outlive that source: a file that replaces it at the same size and time has the same
+    /// conformed name.
+    failed: HashMap<std::path::PathBuf, String>,
+    /// Runs in each conform thread before it writes (tests).
+    #[cfg(test)]
+    hold: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl Conforms {
+    /// Note `file` as being written, of footage `path`: `false` when it already is.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start(&mut self, file: &std::path::Path, path: &str) -> bool {
+        let fresh = !self.writing.contains_key(file);
+        if fresh {
+            self.writing.insert(file.to_path_buf(), Some(path.to_owned()));
+        }
+        fresh
+    }
+
+    /// `file`'s write ended, `failed` or not. A failure is kept unless its path was forgotten
+    /// while it was written.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ended(&mut self, file: std::path::PathBuf, failed: bool) {
+        if let Some(Some(path)) = self.writing.remove(&file)
+            && failed
+        {
+            self.failed.insert(file, path);
+        }
+    }
+
+    /// Let go of `path`'s failures, and of those its writes in flight would keep.
+    fn forget(&mut self, path: &str) {
+        self.failed.retain(|_, of| of != path);
+        self.writing.values_mut().filter(|of| of.as_deref() == Some(path)).for_each(|of| *of = None);
+    }
+}
 
 /// Footage whose channels effects read ([`Inner::aux_footage`]), by [`Footage::path`].
 #[derive(Default)]
@@ -857,8 +899,7 @@ impl MediaPool {
                 gate: Mutex::default(),
                 opened: AtomicU64::new(0),
                 conform: Mutex::default(),
-                conforming: Mutex::default(),
-                conform_failed: Mutex::default(),
+                conforms: Mutex::default(),
                 problems: Mutex::default(),
                 aux_footage: Mutex::default(),
             }),
@@ -950,7 +991,7 @@ impl MediaPool {
         lock(&self.inner.models).remove(path);
         lock(&self.inner.gifs).remove(path);
         lock(&self.inner.problems).remove(path);
-        lock(&self.inner.conform_failed).retain(|_, of| of != path);
+        lock(&self.inner.conforms).forget(path);
         let mut c = lock(&self.inner.cache);
         let keys: Vec<Key> = c.lru.map.keys().filter(|k| &*k.path == path).cloned().collect();
         for k in keys {
@@ -1066,16 +1107,24 @@ impl MediaPool {
     /// forgotten and opened again.
     #[cfg(not(target_arch = "wasm32"))]
     fn conform(&self, footage: &Footage, file: std::path::PathBuf, stamp: FileStamp, frames: usize, rate: u32) {
-        if lock(&self.inner.conform_failed).contains_key(&file) {
+        if lock(&self.inner.conforms).failed.contains_key(&file) {
             return;
         }
         // (opened by the asking read, which decodes from the same source next)
         let (opened, opened_as) = self.inner.opened(&footage.path.as_str().into());
-        if opened_as != stamp || !lock(&self.inner.conforming).insert(file.clone()) {
+        if opened_as != stamp || !lock(&self.inner.conforms).start(&file, &footage.path) {
             return;
         }
         let (pool, path) = (self.clone(), footage.path.clone());
         let spawned = std::thread::Builder::new().name("ec-conform-audio".into()).spawn(move || {
+            #[cfg(test)]
+            {
+                // (not holding the lock while it runs)
+                let hold = lock(&pool.inner.conforms).hold.clone();
+                if let Some(hold) = hold {
+                    hold();
+                }
+            }
             let tmp = file.with_extension("tmp");
             let written = match file.parent().map(std::fs::create_dir_all) {
                 Some(Ok(())) => Self::write_conformed(opened, &tmp, frames, rate).and_then(|()| std::fs::rename(&tmp, &file)),
@@ -1084,15 +1133,14 @@ impl MediaPool {
             };
             // A failed decode leaves no file: one written silent would keep the footage silent
             // in every later session (#324).
-            if let Err(e) = written {
+            if let Err(e) = &written {
                 let _ = std::fs::remove_file(&tmp);
                 log::warn!("media: could not write conformed audio {} of {path}: {e}", file.display());
-                lock(&pool.inner.conform_failed).insert(file.clone(), path);
             }
-            lock(&pool.inner.conforming).remove(&file);
+            lock(&pool.inner.conforms).ended(file, written.is_err());
         });
         if spawned.is_err() {
-            lock(&self.inner.conforming).clear();
+            lock(&self.inner.conforms).writing.clear();
         }
     }
 
@@ -1129,7 +1177,7 @@ impl MediaPool {
             && let Some((file, stamp)) = self.conform_file(CONFORM_VERSION, &footage.path, rate)
         {
             let s0 = start.to_units_floor(rate as i64);
-            if file.exists() && !lock(&self.inner.conforming).contains(&file) {
+            if file.exists() && !lock(&self.inner.conforms).writing.contains_key(&file) {
                 let skip = (-s0).max(0) as usize;
                 if skip >= frames {
                     return vec![0.0; frames * 2];
@@ -2274,7 +2322,7 @@ mod tests {
         let s = pool.audio_samples(&footage, Tick::from_seconds_f64(3600.0), 1024, 48_000);
         assert_eq!(s.len(), 2048);
         assert!(s.iter().all(|v| *v == 0.0));
-        assert!(lock(&pool.inner.conforming).is_empty(), "no conform thread started");
+        assert!(lock(&pool.inner.conforms).writing.is_empty(), "no conform thread started");
         assert!(!conformed.exists(), "nothing was written");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2303,22 +2351,22 @@ mod tests {
         assert!(pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000).iter().all(|v| *v == 0.0));
         conforms_finish(&pool);
         assert!(!file.exists() && !file.with_extension("tmp").exists(), "no conformed file was left");
-        assert!(lock(&pool.inner.conform_failed).contains_key(&file));
+        assert!(lock(&pool.inner.conforms).failed.contains_key(&file));
         // Later reads go to the decoder without trying again.
         pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000);
-        assert!(lock(&pool.inner.conforming).is_empty());
+        assert!(lock(&pool.inner.conforms).writing.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Waits for `pool`'s conform threads to finish (failing after 5 s).
     fn conforms_finish(pool: &MediaPool) {
         for _ in 0..500 {
-            if lock(&pool.inner.conforming).is_empty() {
+            if lock(&pool.inner.conforms).writing.is_empty() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(lock(&pool.inner.conforming).is_empty(), "the conform thread finished");
+        assert!(lock(&pool.inner.conforms).writing.is_empty(), "the conform thread finished");
     }
 
     /// A movie with sound whose Dolby Vision record is of `profile` and `compatibility`.
@@ -2451,6 +2499,43 @@ mod tests {
         assert!(sound().iter().any(|v| *v != 0.0), "the replacement plays");
         conforms_finish(&pool);
         assert!(file.exists(), "the replacement conformed once its path was forgotten");
+    }
+
+    /// A conform that fails after its path is forgotten keeps no failure, as a failure kept before
+    /// the forget goes with it: the conformed audio folder fails while a conform runs, is put
+    /// right, and File ▸ Reload Footage forgets the path before the conform gives up. The file
+    /// then conforms instead of decoding for the rest of the session.
+    #[test]
+    fn a_conform_failing_after_its_path_is_forgotten_keeps_no_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reloaded.mkv");
+        std::fs::write(&path, movie(8, 4)).unwrap();
+        let footage = crate::probe::probe(&path).unwrap();
+        let pool = MediaPool::new();
+        let conformed = dir.path().join("conformed");
+        pool.set_conform_folder(Some(conformed.clone()));
+        let file = pool.conformed_path(&footage.path, 48_000).unwrap();
+        // The conform waits until it is let go, after the forget.
+        let (held, holding) = std::sync::mpsc::channel();
+        let (let_go, go) = std::sync::mpsc::channel::<()>();
+        let go = Mutex::new(go);
+        lock(&pool.inner.conforms).hold = Some(Arc::new(move || {
+            let _ = held.send(());
+            let _ = lock(&go).recv_timeout(std::time::Duration::from_secs(10));
+        }));
+        let sound = || pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000);
+        sound();
+        holding.recv_timeout(std::time::Duration::from_secs(10)).expect("a conform started");
+        // (a file where the folder goes: the conform can't make it)
+        std::fs::write(&conformed, b"in the way").unwrap();
+        pool.forget(&footage.path);
+        lock(&pool.inner.conforms).hold = None;
+        let_go.send(()).unwrap();
+        conforms_finish(&pool);
+        std::fs::remove_file(&conformed).unwrap();
+        sound();
+        conforms_finish(&pool);
+        assert!(file.exists(), "the file conformed once the folder was put right");
     }
 
     // Regression test for #382 (#274): resampling footage audio divided by the requested mix
