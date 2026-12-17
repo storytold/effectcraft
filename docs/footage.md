@@ -190,7 +190,8 @@ differ only in the Dolby Vision level play as one clip.
 
 Agents: `item.metadata` and `mediaBrowser.fileInfo` report it as `dolbyVision`, and the saved
 footage keeps `dolby_vision` (left out when a movie has none, so older projects open and save
-unchanged). `file.import` lists a refused file in `errors`.
+unchanged). `file.import` lists a refused file in `errors`, and so does `footage.check` when a
+project saved without its footage's metadata points at one.
 
 ## Replacing and reloading
 

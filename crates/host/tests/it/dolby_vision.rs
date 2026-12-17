@@ -12,9 +12,9 @@ use craft_media::isobmff::{
     Brand, CodecConfig, ColorInfo, DolbyVisionConfig, FourCc, FragmentedWriter, HevcConfig, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions,
 };
 use craft_media::matroska::{self, BlockAdditionMapping, MkvWriter, MuxOptions, TrackKind, TrackSpec};
-use effectcraft_engine::Session;
 use effectcraft_engine::render::RenderOpts;
-use effectcraft_project::{ColorSpace, Footage, ItemId, ItemKind};
+use effectcraft_engine::{Event, Session};
+use effectcraft_project::{ColorSpace, Footage, FootageKind, ItemId, ItemKind};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -300,7 +300,11 @@ fn import(dir: &TempDir, name: &str, bytes: &[u8]) -> (Session, Value) {
 }
 
 fn footage(s: &Session, r: &Value) -> Footage {
-    let id = ItemId(r["items"][0].as_u64().unwrap_or_else(|| panic!("no item: {r}")));
+    item(s, ItemId(r["items"][0].as_u64().unwrap_or_else(|| panic!("no item: {r}"))))
+}
+
+/// The footage of item `id`.
+fn item(s: &Session, id: ItemId) -> Footage {
     match &s.project.item(id).expect("the item").kind {
         ItemKind::Footage(f) => f.clone(),
         k => panic!("not footage: {k:?}"),
@@ -409,6 +413,28 @@ fn profile_5_fails_to_import_naming_the_profile() {
         let e = effectcraft_media::probe_bytes(&name, bytes.into()).err().unwrap_or_else(|| panic!("{name} probed from memory"));
         assert!(e.to_string().contains("Dolby Vision profile 5"), "{name}: {e}");
     }
+}
+
+/// A project saved without its footage's metadata (written by hand, or converted) has its movies
+/// probed by the check after it opens. A movie the probe refuses is there, so it isn't missing and
+/// is left as it was saved, and the check says why it couldn't read it, to its caller and to the
+/// user.
+#[test]
+fn the_footage_check_says_why_it_cannot_read_profile_5_saved_without_metadata() {
+    let dir = folder();
+    let p = path(&dir, "profile-5.mov");
+    std::fs::write(&p, movie(b"dvh1", profile_5(), false)).expect("write");
+    let mut s = effectcraft_host::session();
+    let saved = Footage { path: p.clone(), kind: FootageKind::Video, ..Footage::default() };
+    let id = std::sync::Arc::make_mut(&mut s.project).add_item("profile-5.mov", Default::default(), None, ItemKind::Footage(saved.clone()));
+    s.drain_events();
+    let r = s.execute_checked("footage.check", json!({"wait": true})).expect("check");
+    assert_eq!((&r["missing"], &r["probed"]), (&json!(0), &json!(0)), "{r}");
+    let errors = r["errors"].to_string();
+    assert!(errors.contains(&p) && errors.contains("Dolby Vision profile 5"), "{r}");
+    let told = s.drain_events().into_iter().any(|e| matches!(e, Event::Toast { message, .. } if message.contains("Dolby Vision profile 5")));
+    assert!(told, "the user is told why");
+    assert_eq!(item(&s, id), saved);
 }
 
 /// A fragmented movie's header can declare a video track whose samples never come. What is read

@@ -256,7 +256,7 @@ Short recipes; every step is one tool call.
 | Inspect a layer | `get_layer {"layer":2,"flat":true}` (every property with its `path`, value, key count) |
 | Check the result | `render_frame {"time":1.5,"max_side":640}`; in bridge mode `screenshot {"panel":"Timeline"}` |
 | Undo a mistake | `undo {}`, or `history {}` then `history {"goto": n}` |
-| Missing media after opening | `execute_command footage.check {"wait":true}` → `{checked, missing, probed}`; then `file.findMissing {"what":"footage"}` |
+| Missing media after opening | `execute_command footage.check {"wait":true}` → `{checked, missing, probed}` (and `errors`: files that are there but can't be read); then `file.findMissing {"what":"footage"}` |
 | Save | `save_project {"path":"out.ecproj"}` |
 
 The desktop app checks footage in the background after every open (a "Checking footage" job in
