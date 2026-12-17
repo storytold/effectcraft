@@ -74,6 +74,9 @@ const MAX_PRORES_ALPHA_SAMPLE_BYTES: u32 = 32 * 1024 * 1024;
 /// together (an H.264 picture with the samples from where decoding starts). Larger samples retain
 /// the existing colour policy; the ProRes header parser requires the complete declared frame.
 const MAX_MXF_COLOR_SAMPLE_BYTES: u32 = 4 * 1024 * 1024;
+/// A ProRes frame's size, identifier and frame header up to its colour fields: a shorter sample
+/// states no colour.
+const PRORES_FRAME_HEADER_BYTES: u32 = 28;
 
 /// Only migrate APV MP4 files with bounded complete access-unit reads.
 const MAX_SHARED_APV_SAMPLE_BYTES: u32 = 32 * 1024 * 1024;
@@ -2983,8 +2986,9 @@ fn mxf_picture_color(file: &MxfFile, source: &dyn ByteSource, track_idx: usize) 
     let track = file.tracks.get(track_idx)?;
     let descriptor = color_from_mxf(track.picture.as_ref()?);
     // The stored samples up to the first presented picture, from the sync sample before it when
-    // `from_sync`, as a decoder reads them to show that picture; `None` past the read bound.
-    let packets = |from_sync: bool| -> Option<Vec<Vec<u8>>> {
+    // `from_sync`, as a decoder reads them to show that picture; `None` past the read bound or
+    // when the picture is shorter than `min_picture` bytes.
+    let packets = |from_sync: bool, min_picture: u32| -> Option<Vec<Vec<u8>>> {
         let (start, len) = mxf_picture_window(track);
         if len == 0 {
             return None;
@@ -2993,18 +2997,19 @@ fn mxf_picture_color(file: &MxfFile, source: &dyn ByteSource, track_idx: usize) 
         let first = if from_sync { track.sync_before(index).min(index) } else { index };
         let run = track.samples.get(first..=index)?;
         let total: u64 = run.iter().map(|s| u64::from(s.size)).sum();
-        ((28..=MAX_MXF_COLOR_SAMPLE_BYTES).contains(&run.last()?.size) && total <= u64::from(MAX_MXF_COLOR_SAMPLE_BYTES))
+        ((min_picture..=MAX_MXF_COLOR_SAMPLE_BYTES).contains(&run.last()?.size) && total <= u64::from(MAX_MXF_COLOR_SAMPLE_BYTES))
             .then(|| (first..=index).map(|i| file.read_sample(source, track_idx, i).ok()).collect())
             .flatten()
     };
     let tags = match track.codec {
         mxf::Codec::ProRes { .. } => {
-            let c = craft_video::prores::probe(packets(false)?.last()?).ok()?.color;
+            let c = craft_video::prores::probe(packets(false, PRORES_FRAME_HEADER_BYTES)?.last()?).ok()?.color;
             ColorTags { primaries: c.primaries, transfer: c.transfer, matrix: c.matrix, full_range: false }
         }
         // A picture after the sync sample can use parameter sets that only an earlier sample of
-        // the decoder's run carries.
-        mxf::Codec::Avc { .. } => h264_color(&packets(true)?),
+        // the decoder's run carries. H.264 sets no minimum picture size: a P picture whose
+        // macroblocks are all skipped takes a few bytes, and its slice header still names its PPS.
+        mxf::Codec::Avc { .. } => h264_color(&packets(true, 0)?),
         // A VC-3 header names a matrix at most: the descriptor alone says which transfer was used.
         mxf::Codec::Vc3 => ColorTags::UNSPECIFIED,
         _ => return None,
@@ -4563,7 +4568,7 @@ mod tests {
     /// An H.264 MXF whose material starts at a P picture, after the intra picture that carries the
     /// parameter sets: its colour is that of the SPS the P picture uses, which the decoder reads
     /// from the intra picture it starts at, and the descriptor fills in only what that SPS leaves
-    /// unspecified.
+    /// unspecified. A P picture of a few bytes, shorter than any ProRes frame, counts the same.
     #[test]
     fn mxf_h264_colour_takes_parameter_sets_from_where_decoding_starts() {
         use craft_media::bitstream::annexb_nals;
@@ -4580,20 +4585,25 @@ mod tests {
             let parameter_sets = |packet: &[u8]| annexb_nals(packet).into_iter().filter(|n| matches!(n[0] & 0x1f, 7 | 8)).count();
             assert!(parameter_sets(&frames[0]) >= 2, "the intra picture carries the SPS and PPS");
             assert_eq!(parameter_sets(&frames[1]), 0, "the P picture doesn't repeat them");
-            // Filler data (NAL type 12), which decoders skip, makes the flat test picture's P
-            // frame as large as a real one, past the probe's minimum sample size.
-            let p_frame = [&frames[1][..], &[0, 0, 0, 1, 0x0c], &[0xff; 32], &[0x80]].concat();
-            let bytes = mxf_color_fixture(PictureCoding::Avc { profile_idc: 100, intra: false }, (16, 16), Label::Rec2020Hlg, &[&frames[0], &p_frame]);
-            let mut file = mxf::open(bytes.as_ref()).expect("demux fixture");
-            // The material starts at the P picture, which a decoder can't start at.
-            file.tracks[0].start_position = 1;
-            file.tracks[0].samples[1].key = false;
-            let source = open_parsed_mxf("color.mxf", Arc::new(bytes), file).expect("shared MXF").expect("open parsed");
-            let footage = crate::probe::footage_from_craft_info("color.mxf", source.info());
-            assert_eq!(footage.color_profile, Some(profile), "{name} under an HLG descriptor");
-            assert_eq!(source.info().video.as_ref().expect("video").color, expected, "{name} under an HLG descriptor");
-            let decoded = source.video_frame(FrameRequest { time: Tick::ZERO, scale: 1.0 }).expect("decode frame");
-            assert_eq!(decoded.color, expected, "{name} under an HLG descriptor: the decoded picture");
+            // The flat test picture's P frame takes a few bytes, as one whose macroblocks are all
+            // skipped does. Filler data (NAL type 12), which decoders skip, makes it as large as
+            // a real one.
+            assert!(frames[1].len() < PRORES_FRAME_HEADER_BYTES as usize, "the P picture is {} bytes", frames[1].len());
+            let filled = [&frames[1][..], &[0, 0, 0, 1, 0x0c], &[0xff; 32], &[0x80]].concat();
+            for (size, p_frame) in [("short", &frames[1]), ("filled", &filled)] {
+                let name = format!("{name}, a {size} P picture,");
+                let bytes = mxf_color_fixture(PictureCoding::Avc { profile_idc: 100, intra: false }, (16, 16), Label::Rec2020Hlg, &[&frames[0], p_frame]);
+                let mut file = mxf::open(bytes.as_ref()).expect("demux fixture");
+                // The material starts at the P picture, which a decoder can't start at.
+                file.tracks[0].start_position = 1;
+                file.tracks[0].samples[1].key = false;
+                let source = open_parsed_mxf("color.mxf", Arc::new(bytes), file).expect("shared MXF").expect("open parsed");
+                let footage = crate::probe::footage_from_craft_info("color.mxf", source.info());
+                assert_eq!(footage.color_profile, Some(profile), "{name} under an HLG descriptor");
+                assert_eq!(source.info().video.as_ref().expect("video").color, expected, "{name} under an HLG descriptor");
+                let decoded = source.video_frame(FrameRequest { time: Tick::ZERO, scale: 1.0 }).expect("decode frame");
+                assert_eq!(decoded.color, expected, "{name} under an HLG descriptor: the decoded picture");
+            }
         }
     }
 
