@@ -5,9 +5,11 @@
 //! background thread; the timeline draws from that summary at any zoom.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use effectcraft_engine::project::{ItemId, ItemKind, Layer, LayerSource, Project, Property};
+use effectcraft_engine::media_cache;
+use effectcraft_engine::project::{Footage, ItemId, ItemKind, Layer, LayerSource, Project, Property};
 use effectcraft_engine::render::audio::{self, db_to_gain};
 use effectcraft_engine::time::Tick;
 use egui::{Color32, Painter, Rect, Stroke, pos2};
@@ -24,9 +26,29 @@ pub struct Summary {
     pub peaks: Vec<[f32; 4]>,
 }
 
-type Summaries = HashMap<(ItemId, bool), Option<Arc<Summary>>>;
+/// A fresh probe can extend an unchanged program stream, even within the last bin.
+/// Identify the exact source span requested from footage_peaks.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PeakKey {
+    item: ItemId,
+    picture_origin: bool,
+    duration: Tick,
+}
 
-/// Summaries by footage item and picture origin (`None` while computing).
+impl PeakKey {
+    fn new(item: ItemId, f: &Footage) -> Self {
+        Self { item, picture_origin: f.ts_picture_origin, duration: f.duration }
+    }
+
+    fn file(self, folder: &Path, path: &str) -> Option<PathBuf> {
+        let file = media_cache::peaks_path_with_origin(folder, path, BINS_PER_SEC, self.picture_origin)?;
+        Some(file.with_extension(format!("{}.ecpk", self.duration.0)))
+    }
+}
+
+type Summaries = HashMap<PeakKey, Option<Arc<Summary>>>;
+
+/// Summaries by footage item, picture origin and duration (`None` while computing).
 #[derive(Default)]
 pub struct Cache {
     map: Arc<Mutex<Summaries>>,
@@ -78,7 +100,7 @@ fn column_bins<'a>(layer: &Layer, s: &'a Summary, ta: f64, tb: f64, mirror: bool
 /// The summary for `item`, starting its computation on first request.
 pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Option<Arc<Summary>> {
     let ItemKind::Footage(f) = &app.session.project.item(item)?.kind else { return None };
-    let key = (item, f.ts_picture_origin);
+    let key = PeakKey::new(item, f);
     let mut m = app.waveforms.map.lock().ok()?;
     if let Some(s) = m.get(&key) {
         return s.clone();
@@ -90,8 +112,7 @@ pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Optio
     std::thread::Builder::new()
         .name("ec-waveform".into())
         .spawn(move || {
-            use effectcraft_engine::media_cache;
-            let file = cache.filter(|_| !f.missing).and_then(|d| media_cache::peaks_path_with_origin(&d, &f.path, BINS_PER_SEC, f.ts_picture_origin));
+            let file = cache.filter(|_| !f.missing).and_then(|d| key.file(&d, &f.path));
             let peaks = match file.as_deref().and_then(media_cache::load_peaks) {
                 Some(p) => p,
                 None => {
@@ -166,6 +187,27 @@ mod tests {
     use effectcraft_engine::project::{Comp, Footage, FootageKind, Keyframe, Value, build};
     use effectcraft_engine::render::{FootageSource, Image, audio::mix_comp};
     use effectcraft_engine::time::FrameRate;
+
+    #[test]
+    fn longer_program_stream_does_not_reuse_short_waveform() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clip.mpg");
+        std::fs::write(&src, b"unchanged").unwrap();
+        let mut f = Footage { path: src.to_str().unwrap().into(), duration: Tick::from_seconds_f64(1.0), ..Default::default() };
+        let item = ItemId(1);
+        let short = PeakKey::new(item, &f);
+        let mut summaries = Summaries::new();
+        summaries.insert(short, None); // The old worker is still running.
+        let file = short.file(dir.path(), &f.path).unwrap();
+        let peaks = audio::footage_peaks(&Half, item, &f, f.duration, BINS_PER_SEC);
+        media_cache::store_peaks(&file, &peaks).unwrap();
+        assert_eq!(media_cache::load_peaks(&file).unwrap(), peaks);
+
+        f.duration = Tick::from_seconds_f64(1.25);
+        let full = PeakKey::new(item, &f);
+        assert!(!summaries.contains_key(&full));
+        assert!(media_cache::load_peaks(&full.file(dir.path(), &f.path).unwrap()).is_none());
+    }
 
     #[test]
     fn waveform_follows_audio_levels() {
