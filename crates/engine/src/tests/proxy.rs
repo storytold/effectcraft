@@ -1103,6 +1103,39 @@ fn tone_mapped_views_show_the_footage_itself_at_any_time() {
     assert_eq!(*panel(&s, still, 5.0), *first, "the still is gone 5 s in");
 }
 
+/// Tone-mapped HLG footage whose duration ends off the frame grid has a final partial frame, which
+/// the comp shows: the Footage panel draws it from the time it starts and holds it past the end,
+/// not the frame before it.
+#[test]
+fn tone_mapped_views_reach_a_final_partial_frame() {
+    let mut s = session();
+    let h = import(&mut s, "/m/flash.mov");
+    s.execute_checked("file.interpretFootage", json!({"item": h.0, "colorProfile": "rec2100hlg", "toneMapHdr": true})).unwrap();
+    // 1.7 frames at 10 fps: red, then blue from 0.1 s, which a layer of it shows to its end.
+    s.edit("shorten", None, |p, _| {
+        if let Some(ItemKind::Footage(f)) = p.item_mut(h).map(|i| &mut i.kind) {
+            f.duration = Tick::from_seconds_f64(0.17);
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("comp.new", json!({"name": "C", "width": 10, "height": 10, "frameRate": 10, "duration": 1})).unwrap();
+    let c = s.active_comp_id().unwrap();
+    s.execute("layer.addItem", json!({"item": h.0})).unwrap();
+    let f = match &s.project.item(h).unwrap().kind {
+        ItemKind::Footage(f) => f.clone(),
+        _ => panic!("not footage"),
+    };
+    let panel = |t: f64| crate::commands::footage_panel::frame(&s, h, &f, Tick::from_seconds_f64(t)).unwrap();
+    let (first, last) = (s.render(c, Tick::ZERO, RenderOpts::default()), s.render(c, Tick::from_seconds_f64(0.1), RenderOpts::default()));
+    assert!(gap(&first, &last) > 0.01, "the comp shows one picture throughout: nothing to compare");
+    assert!(gap(&panel(0.0), &first) < 1e-3, "the Footage panel's first frame is not the comp's");
+    for t in [0.1, 0.12, 0.5] {
+        let shown = panel(t);
+        assert!(gap(&shown, &last) < 1e-3, "at {t} s the Footage panel shows {:?}, the comp's final partial frame {:?}", shown.get(5, 5), last.get(5, 5));
+    }
+}
+
 /// The Footage panel's frame and the Project panel thumbnail of footage `item` at its first frame
 /// match `shown`, the comp's frame of it (the thumbnail within 8-bit rounding).
 fn assert_views_show(s: &Session, item: ItemId, shown: &Image, what: &str) {
