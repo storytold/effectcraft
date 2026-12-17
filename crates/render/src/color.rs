@@ -32,6 +32,10 @@ use effectcraft_project::{Footage, HdrMode, ProjectSettings};
 use effectcraft_raster::{Image, quantize_px};
 use rayon::prelude::*;
 
+/// The steps of [`output_hdr`]: to linear light in the output space's primaries (`None`: the
+/// pixels are that already), the HDR mode, then the output space's encoding.
+pub type HdrStep = (Option<Conversion>, HdrMode, Conversion);
+
 /// The colour pipeline of a project (see the module docs).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pipe {
@@ -122,12 +126,18 @@ impl Pipe {
 
     /// HLG footage `f` converted for SDR as views of the footage alone draw it (the Footage
     /// panel, the Project panel's thumbnail), where [`Pipe::hlg_to_sdr`] applies: into the
-    /// encoding the top-level comp is shown in ([`Pipe::output_linear_space`], not linear), as
-    /// the comp shows the footage. Views draw their values as display values, as they draw other
-    /// footage's file values, and a working space can be linear or wider than the display.
-    /// Unmanaged, this is [`Pipe::tone_map_in`].
-    pub fn tone_map_view(&self, f: &Footage) -> Option<Conversion> {
-        self.hlg_to_sdr(f).map(|_| Conversion::hlg_to_sdr(self.output_linear_space(), false))
+    /// encoding the top-level comp is shown in ([`Pipe::output_linear_space`], not linear),
+    /// through the comp's HDR step where [`Pipe::output_hdr`] applies, as the comp shows the
+    /// footage. Views draw their values as display values, as they draw other footage's file
+    /// values, and a working space can be linear or wider than the display. The steps of
+    /// [`output_hdr`]: the conversion to light in the output's primaries, the HDR mode (`Clip`
+    /// without a step) and the output's curve, so a working space's own encoding, linear or
+    /// not, never reaches the view. Unmanaged, this converts as [`Pipe::tone_map_in`].
+    pub fn tone_map_view(&self, f: &Footage) -> Option<HdrStep> {
+        self.hlg_to_sdr(f)?;
+        let out = self.output_linear_space();
+        let mode = self.output_hdr().map_or(HdrMode::Clip, |(_, mode, _)| mode);
+        Some((Some(Conversion::hlg_to_sdr(out, true)), mode, Conversion::delinearize(out)))
     }
 
     /// How views of the footage alone ([`crate::footage_view_frame`]) read footage `f`: with
@@ -203,7 +213,7 @@ impl Pipe {
 
     /// Output with HDR compand / tone mapping (standard-dynamic-range outputs only): working
     /// space → linear output primaries, the HDR curve, then the output's encoding.
-    pub fn output_hdr(&self) -> Option<(Option<Conversion>, HdrMode, Conversion)> {
+    pub fn output_hdr(&self) -> Option<HdrStep> {
         let ws = self.space?;
         (self.hdr != HdrMode::Clip && !self.out.is_hdr())
             .then(|| (Conversion::new(ws, self.linear, self.out, true), self.hdr, Conversion::delinearize(self.out)))

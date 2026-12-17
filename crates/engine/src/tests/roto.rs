@@ -535,7 +535,7 @@ fn freeze_saves_and_renders_under_a_legacy_key() {
     s.layer_cache = Default::default();
     for (f, want) in live.iter().enumerate() {
         let got = alpha_at(&s, f as u32);
-        let worst = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let worst = super::worst_gap(&got, want);
         assert!(worst <= 1.0 / 255.0 + 1e-4, "frame {f}: the frozen matte does not render: {worst}");
     }
 }

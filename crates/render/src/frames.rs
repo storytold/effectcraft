@@ -55,40 +55,42 @@ pub fn cineon_frame(img: Arc<Image>, f: &Footage) -> Arc<Image> {
 /// says, as views of the footage alone draw it (the Footage panel, the Project panel's
 /// thumbnail) in a project with colour pipeline `pipe`: its Cineon Settings applied, and where
 /// compositions convert its HLG for SDR, interpreted as the layer interprets before the
-/// conversion and converted into the encoding the comp is shown in
-/// ([`crate::color::Pipe::tone_map_view`]), so the view shows the footage as the comp does at
-/// its native size. Footage no conversion touches is drawn as read.
+/// conversion and converted into the encoding the comp is shown in, through the comp's HDR step
+/// where one applies ([`crate::color::Pipe::tone_map_view`]), so the view shows the footage as
+/// the comp does at its native size. Footage no conversion touches is drawn as read.
 pub fn footage_view_frame(img: Arc<Image>, f: &Footage, pipe: &crate::color::Pipe) -> Arc<Image> {
-    converted_footage_frame(img, f, pipe, pipe.tone_map_view(f))
+    let view = pipe.tone_map_view(f).map(|(to_linear, mode, encode)| move |img: &mut Image| crate::color::output_hdr(img, to_linear, mode, encode));
+    converted_footage_frame(img, f, pipe, view)
 }
 
 /// [`footage_view_frame`] as analyses reading footage at its native size take it: the HLG
 /// converted for SDR as compositions convert it, into the working space
 /// ([`crate::color::Pipe::tone_map_in`]), so the frame is the layer's picture.
 pub fn footage_analysis_frame(img: Arc<Image>, f: &Footage, pipe: &crate::color::Pipe) -> Arc<Image> {
-    converted_footage_frame(img, f, pipe, pipe.tone_map_in(f))
+    converted_footage_frame(img, f, pipe, pipe.tone_map_in(f).map(|c| move |img: &mut Image| crate::color::convert(img, &c)))
 }
 
 /// The steps the two views of footage alone share: `img` with its Cineon Settings, and where
 /// the HLG-for-SDR `tone_map` applies, the interpretation applied first and then the conversion:
 /// the layer interprets before it converts, because Interpret As Linear Light encodes the light
 /// in the footage's profile and the conversion decodes it from there.
-fn converted_footage_frame(img: Arc<Image>, f: &Footage, pipe: &crate::color::Pipe, tone_map: Option<effectcraft_color::Conversion>) -> Arc<Image> {
+fn converted_footage_frame(img: Arc<Image>, f: &Footage, pipe: &crate::color::Pipe, tone_map: Option<impl FnOnce(&mut Image)>) -> Arc<Image> {
     let img = cineon_frame(img, f);
-    let Some(c) = tone_map else { return img };
+    let Some(convert) = tone_map else { return img };
     let mut out = interpret_pixels(&img, f, pipe.linear_footage_space(f));
-    crate::color::convert(&mut out, &c);
+    convert(&mut out);
     Arc::new(out)
 }
 
 /// What [`footage_view_frame`] of a frame read with [`crate::color::Pipe::footage_view_float`]
 /// takes from the colour pipeline `pipe` for footage `f`, for the keys of cached views: a
-/// pipeline change that leaves it alone leaves the view's pixels alone. `None` for footage no
-/// conversion touches: its view takes nothing from the pipeline.
+/// pipeline change that leaves it alone leaves the view's pixels alone. That includes the HDR
+/// mode the view's conversion goes through. `None` for footage no conversion touches: its view
+/// takes nothing from the pipeline.
 pub fn footage_view_key(
     f: &Footage,
     pipe: &crate::color::Pipe,
-) -> Option<(crate::FloatCurve, Option<effectcraft_color::ColorSpace>, Option<effectcraft_color::Conversion>)> {
+) -> Option<(crate::FloatCurve, Option<effectcraft_color::ColorSpace>, Option<crate::color::HdrStep>)> {
     pipe.hlg_to_sdr(f).map(|_| (pipe.footage_view_float(f), f.linear_light_applies().then(|| pipe.linear_footage_space(f)), pipe.tone_map_view(f)))
 }
 
