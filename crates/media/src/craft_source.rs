@@ -1607,9 +1607,24 @@ fn open_avi(name: &str, source: SharedBytes) -> Option<Result<SharedSource>> {
     finish_container_source(name, "avi", source, ContainerFile::Avi(Box::new(file)), video, duration.max(delayed_audio_end), audio_candidates)
 }
 
+/// The index flags sequence headers but does not retain their rates. Read only
+/// the prefix (at most 140 bytes of sequence header including both quantisation
+/// matrices, then 10 bytes of sequence extension), even for all-I footage.
+fn mpeg2_sequence_rate<S: ByteSource + ?Sized>(file: &mut mpegts::File, source: &S, video_idx: usize, i: usize) -> Option<FrameRate> {
+    let unit = file.streams.get_mut(video_idx)?.units.get_mut(i)?;
+    let size = unit.size;
+    // read_unit uses the indexed size as its read limit. Restore it even on error.
+    unit.size = size.min(150);
+    let prefix = file.read_unit(source, video_idx, i);
+    file.streams[video_idx].units[i].size = size;
+    let sequence = craft_video::mpeg2::probe(&prefix.ok()?)?;
+    let (num, den) = sequence.frame_rate?;
+    (sequence.mpeg2 && sequence.progressive_sequence).then(|| FrameRate::new(i64::from(num), i64::from(den)))
+}
+
 /// Every available timestamp must agree with the coded cadence and every
 /// temporal reference with decode order before we count whole pictures.
-fn mpeg2_picture_clock<S: ByteSource + ?Sized>(file: &mpegts::File, source: &S, video_idx: usize) -> Option<(i64, FrameRate, Tick)> {
+fn mpeg2_picture_clock<S: ByteSource + ?Sized>(file: &mut mpegts::File, source: &S, video_idx: usize) -> Option<(i64, FrameRate, Tick)> {
     use mpegts::{Codec, Format};
 
     let video = file.streams.get(video_idx)?;
@@ -1622,13 +1637,13 @@ fn mpeg2_picture_clock<S: ByteSource + ?Sized>(file: &mpegts::File, source: &S, 
     if !first.key || video.units.len() < 2 {
         return None;
     }
-    let sequence = craft_video::mpeg2::probe(&file.read_unit(source, video_idx, 0).ok()?)?;
-    let (num, den) = sequence.frame_rate?;
-    let period = 90_000 * i64::from(den);
-    let step = period.checked_div(i64::from(num))?;
-    if !sequence.mpeg2 || !sequence.progressive_sequence || step * i64::from(num) != period || step <= 0 {
+    let rate = mpeg2_sequence_rate(file, source, video_idx, 0)?;
+    let period = 90_000 * rate.den;
+    let step = period.checked_div(rate.num)?;
+    if step * rate.num != period || step <= 0 {
         return None;
     }
+    let video = &file.streams[video_idx];
     let mut gop_start = 0;
     let mut stamps = 0;
     for (i, unit) in video.units.iter().enumerate() {
@@ -1661,7 +1676,6 @@ fn mpeg2_picture_clock<S: ByteSource + ?Sized>(file: &mpegts::File, source: &S, 
     }
     let count = i64::try_from(video.units.len()).ok()?;
     start.checked_add(count.checked_mul(step)?)?;
-    let rate = FrameRate::new(i64::from(num), i64::from(den));
     Some((start, rate, rate.tick_of(count)))
 }
 
@@ -1749,7 +1763,7 @@ fn mpeg_omission_note(name: &str, streams: &[mpegts::Stream]) -> Option<String> 
 }
 
 fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes) -> Option<Result<SharedSource>> {
-    let file = mpegts::open(&*source).ok()?;
+    let mut file = mpegts::open(&*source).ok()?;
     let origin_pts = file.streams.iter().filter_map(|s| s.pts_range().map(|(lo, _)| lo)).min().unwrap_or(0);
     let plays = |s: &mpegts::Stream, kind| s.kind() == kind && !s.units.is_empty() && !unplayed_mpeg_stream(s);
     let video_idx = file.streams.iter().position(|s| plays(s, mpegts::Kind::Video));
@@ -1758,13 +1772,22 @@ fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes) -> Option<Res
 
     // Keep multiple tracks and omission reporting on their existing paths.
     let clock = if audio_candidates.len() <= 1 && file.streams.len() == 1 + audio_candidates.len() {
-        video_idx.and_then(|idx| mpeg2_picture_clock(&file, &*source, idx))
+        video_idx.and_then(|idx| mpeg2_picture_clock(&mut file, &*source, idx))
     } else {
         None
     };
-    if clock.is_some() && matches!(file.format, mpegts::Format::Ps { .. }) {
-        // FilmCraft reconstructs missing PS timestamps from the picture order.
-        return None;
+    if let (Some(idx), Some((_, rate, _))) = (video_idx, clock) {
+        // An unstamped PS tail can change cadence without contradicting any PTS.
+        // Neither reader can reconstruct that timeline with a single frame rate.
+        for i in 1..file.streams[idx].units.len() {
+            if file.streams[idx].units[i].picture.is_some_and(|p| p.sequence_header) && mpeg2_sequence_rate(&mut file, &*source, idx, i) != Some(rate) {
+                return Some(Err(MediaError::Unsupported("MPEG-2 requires a consistent progressive sequence frame rate".into())));
+            }
+        }
+        if matches!(file.format, mpegts::Format::Ps { .. }) {
+            // FilmCraft reconstructs missing PS timestamps from the picture order.
+            return None;
+        }
     }
     // Use the same video origin for TS lookups and signed audio packet positions.
     let origin_pts = clock.map_or(origin_pts, |(start, _, _)| start);

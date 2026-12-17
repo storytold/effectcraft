@@ -866,6 +866,31 @@ fn mpeg2_picture_clock_preserves_sparse_ps_and_regular_ts() {
 }
 
 #[test]
+fn mpeg2_picture_clock_rejects_a_late_sequence_rate_change() {
+    // Generate small I pictures so the last PS packet holds several pictures
+    // under one timestamp. Leave every PES timestamp and picture header intact.
+    for name in ["clock-change.mpg", "clock-change.ts"] {
+        let ramp = "nullsrc=size=160x96:rate=25:duration=1,geq=lum=20+8*N:cb=128:cr=128";
+        let Some(path) = ffmpeg_fixture(name, &["-f", "lavfi", "-i", ramp, "-c:v", "mpeg2video", "-g", "1", "-bf", "0"]) else { return };
+        let mut bytes = std::fs::read(path).unwrap();
+        let file = craft_media::mpegts::open(bytes.as_slice()).unwrap();
+        let units = &file.streams[0].units;
+        let changed = &units[units.len() - 2];
+        assert!(changed.picture.unwrap().sequence_header);
+        if name.ends_with(".mpg") {
+            assert!(changed.pts.is_none());
+            assert!(units.iter().filter_map(|u| u.pts).count() >= 2);
+        }
+        // Keep the first and last rates equal so checking just the endpoints fails.
+        let (pos, _) = bytes.windows(4).enumerate().rev().filter(|(_, w)| *w == [0, 0, 1, 0xb3]).nth(1).unwrap();
+        assert_eq!(bytes[pos + 7] & 15, 3);
+        bytes[pos + 7] = (bytes[pos + 7] & 0xf0) | 2; // 25 → 24 fps
+        let error = probe_bytes(name, bytes.into()).expect_err("a single clock would mistime the last picture");
+        assert!(matches!(error, effectcraft_media::MediaError::Unsupported(_)), "{name}: {error}");
+    }
+}
+
+#[test]
 fn mxf_mpeg2_with_pcm_audio() {
     let Some(p) = mpeg2_mxf() else { return };
     let f = probe(&p).expect("probe");
