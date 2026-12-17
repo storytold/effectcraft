@@ -427,6 +427,54 @@ fn every_output_module_of_renders_that_are_not_files_takes_a_new_version() {
     assert_eq!(unique.len(), handed.len(), "a later render reused a name: {handed:?}");
 }
 
+/// [`Downloads`] whose second export fails, once: a later output module that fails after the
+/// first one's file was handed on.
+#[derive(Default)]
+struct SecondFails {
+    handed: std::sync::Mutex<Vec<String>>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::Exporter for SecondFails {
+    fn formats(&self) -> Vec<effectcraft_project::render_queue::OutputFormat> {
+        effectcraft_project::render_queue::OutputFormat::ALL.to_vec()
+    }
+    fn writes_files(&self) -> bool {
+        false
+    }
+    fn export(&self, job: &crate::ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<crate::ExportResult, String> {
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+            return Err("the second output module failed".into());
+        }
+        self.handed.lock().unwrap().push(job.path.to_string());
+        Ok(crate::ExportResult { path: job.path.to_string(), ..Default::default() })
+    }
+}
+
+/// Renders that are not files ([`Downloads`]) of an item whose second output module fails: the
+/// first module's file was already handed on, so the retry does not hand on another file under its
+/// name.
+#[test]
+fn a_render_that_fails_after_handing_on_a_file_keeps_that_name_taken() {
+    let mut f = Fixture::new("version-downloads-failed-module");
+    f.comp("Comp");
+    let exporter = std::sync::Arc::new(SecondFails::default());
+    f.s.exporter = Some(exporter.clone());
+    let id = f.s.execute("renderQueue.add", json!({"output": AUTOMATIC})).unwrap()["item"].clone();
+    f.s.execute("render.addOutputModule", json!({"item": id})).unwrap();
+    let _ = render(&mut f);
+    assert!(matches!(f.s.project.render_queue[0].status, RenderStatus::Failed(_)), "{:?}", f.s.project.render_queue[0].status);
+    assert_eq!(exporter.handed.lock().unwrap().len(), 1, "the first module's file was handed on before the second failed");
+    f.s.execute("renderQueue.setRender", json!({"item": id, "render": true})).unwrap();
+    render(&mut f).unwrap();
+    let handed = exporter.handed.lock().unwrap().clone();
+    assert_eq!(handed.len(), 3, "a failed render, then one of two modules: {handed:?}");
+    let mut unique = handed.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), handed.len(), "the retry reused the name of a file the failed render handed on: {handed:?}");
+}
+
 /// Output To chosen for several selected items at once (`versionNumber: "keep"`, as the panel's
 /// menu sends it): each item keeps its own automatic number or none, whichever row the choice
 /// came from, and an image sequence among them is not a reason to refuse the change.

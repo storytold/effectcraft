@@ -349,24 +349,30 @@ pub(crate) fn default_output_base(home: Option<std::path::PathBuf>) -> Option<st
 /// render is handed a name an earlier one had ([`Session::versioned_output`]).
 #[derive(Default)]
 pub struct HandedOn {
-    /// Of items that rendered.
-    done: Vec<String>,
-    /// Of the running render, by item: an item that does not finish gives its names back.
-    running: Vec<(u64, String)>,
+    /// Of items whose render started.
+    taken: Vec<String>,
+    /// Of the running render's items that have not started yet, by item.
+    waiting: Vec<(u64, String)>,
 }
 
 impl HandedOn {
     fn names(&self) -> impl Iterator<Item = &str> {
-        self.done.iter().map(String::as_str).chain(self.running.iter().map(|(_, path)| path.as_str()))
+        self.taken.iter().map(String::as_str).chain(self.waiting.iter().map(|(_, path)| path.as_str()))
     }
 
-    /// Item `id` of the running render finished: its names stay taken if it rendered.
-    fn finish(&mut self, id: u64, rendered: bool) {
-        let (of_item, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.running).into_iter().partition(|(item, _)| *item == id);
-        self.running = others;
-        if rendered {
-            self.done.extend(of_item.into_iter().map(|(_, path)| path));
-        }
+    /// Item `id` of the running render started: its names stay taken whatever the outcome, as
+    /// each output module's file is handed on when that module is done, so a later module that
+    /// fails or is stopped leaves the earlier ones handed on.
+    fn start(&mut self, id: u64) {
+        let (of_item, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting).into_iter().partition(|(item, _)| *item == id);
+        self.waiting = others;
+        self.taken.extend(of_item.into_iter().map(|(_, path)| path));
+    }
+
+    /// Item `id` of the running render finished: one that never started (stopped before its
+    /// turn) handed nothing on and gives its names back.
+    fn finish(&mut self, id: u64) {
+        self.waiting.retain(|(item, _)| *item != id);
     }
 }
 
@@ -950,7 +956,7 @@ impl Session {
         // Files that are handed on are taken from now: the next number is above them also while
         // this render runs ([`HandedOn`]).
         if !self.outputs_on_disk() {
-            self.handed_on.running.extend(items.iter().flatten().map(|(item, path)| (item.id, path.clone())));
+            self.handed_on.waiting.extend(items.iter().flatten().map(|(item, path)| (item.id, path.clone())));
         }
         if let Some(off) = offload {
             let id = crate::offload::next_id();
@@ -1070,6 +1076,7 @@ impl Session {
             for u in &updates {
                 match u {
                     ItemUpdate::Started { id, unix } => {
+                        self.handed_on.start(*id);
                         if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
                             i.status = RenderStatus::Rendering;
                             i.started = Some(*unix);
@@ -1079,7 +1086,7 @@ impl Session {
                     }
                     ItemUpdate::Finished { id, status, seconds, output, timing } => {
                         self.last_render_item = u.outcome();
-                        self.handed_on.finish(*id, matches!(status, RenderStatus::Done));
+                        self.handed_on.finish(*id);
                         if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
                             i.status = status.clone();
                             // A rendered item is done: untick Render so the next Render does not take it again.
