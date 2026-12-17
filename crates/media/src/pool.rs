@@ -541,10 +541,6 @@ struct Sources {
     /// Conformed files being written right now.
     #[cfg(not(target_arch = "wasm32"))]
     conforming: HashSet<std::path::PathBuf>,
-    /// Runs in work on a path's source once it has the source, before it publishes what it found
-    /// (tests: one holds it there to forget the path meanwhile).
-    #[cfg(test)]
-    hold: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// What work on the sources found, by path ([`Sources::findings`]). Kept until the path is
@@ -787,6 +783,13 @@ struct Inner {
     /// Runs before each decode; `Some` answers in its place (tests).
     #[cfg(test)]
     gate: Mutex<Option<Gate>>,
+    /// Runs in work on a path's source once it has the source, before it publishes what it found,
+    /// and in a conform again just before it renames its file into place (tests: one holds it
+    /// there to forget the path meanwhile, or as a rename on a stalled share would). Behind its
+    /// own lock, not `sources`: run by work holding that lock, it shows that lock held instead of
+    /// deadlocking.
+    #[cfg(test)]
+    hold: Mutex<Option<Hold>>,
     /// Settings ▸ Disk ▸ Conformed Audio Folder: decoded audio tracks written once per file and
     /// rate, read back instead of decoding again (`None` = off).
     conform: Mutex<Option<std::path::PathBuf>>,
@@ -798,6 +801,10 @@ struct Inner {
 /// [`Inner::gate`].
 #[cfg(test)]
 type Gate = Arc<dyn Fn() -> Option<Result<Image>> + Send + Sync>;
+
+/// The hook in [`Inner`]'s `hold` (tests).
+#[cfg(test)]
+type Hold = Arc<dyn Fn() + Send + Sync>;
 
 /// Footage whose channels effects read ([`Inner::aux_footage`]), by [`Footage::path`].
 #[derive(Default)]
@@ -950,6 +957,8 @@ impl MediaPool {
                 waiting: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 gate: Mutex::default(),
+                #[cfg(test)]
+                hold: Mutex::default(),
                 opened: AtomicU64::new(0),
                 conform: Mutex::default(),
                 aux_footage: Mutex::default(),
@@ -1181,30 +1190,42 @@ impl MediaPool {
                 Some(Err(e)) => Err(e),
                 None => Err(std::io::Error::other("no folder")),
             };
-            // Renamed into place, or its failure kept, only while its slot is still the path's,
-            // checked and renamed under the lock `forget` takes: sound conformed from a source the
-            // path was forgotten of would be read for the file put in its place, which has the same
-            // name at the same size and time.
-            let mut sources = lock(&pool.inner.sources);
-            let kept = sources.findings_of(&path, &slot).map(|findings| {
-                let kept = written.and_then(|()| std::fs::rename(&tmp, &file));
-                if kept.is_err() {
-                    findings.conform_failed.insert(file.clone(), path.clone());
-                }
-                kept
+            // Renamed before taking the lock `forget` takes: the folder can be on a network share,
+            // where a rename can stall, and every footage's frames and problems wait for that lock.
+            let renamed = written.and_then(|()| {
+                pool.inner.hold();
+                std::fs::rename(&tmp, &file)
             });
+            // Kept, or its failure kept, only while its slot is still the path's, checked under
+            // that lock: sound conformed from a source the path was forgotten of would be read for
+            // the file put in its place, which has the same name at the same size and time. Until
+            // then the file is still being written, so this pool neither reads it nor conforms it
+            // again, and one of a forgotten source is removed below. Another session reading the
+            // folder meanwhile finds it only for a file of the same path, size and modification
+            // time, which the name is made of: a file every cache takes for the same one.
+            let mut sources = lock(&pool.inner.sources);
+            let current = match sources.findings_of(&path, &slot) {
+                Some(findings) => {
+                    if renamed.is_err() {
+                        findings.conform_failed.insert(file.clone(), path.clone());
+                    }
+                    true
+                }
+                None => false,
+            };
             // (no longer being written in the same step, so a read between them neither starts the
             // conform again nor misses it)
-            if matches!(kept, Some(Ok(()))) {
+            if current && renamed.is_ok() {
                 sources.conforming.remove(&file);
                 return;
             }
             drop(sources);
             // A failed decode leaves no file: one written silent would keep the footage silent
-            // in every later session (#324). (Being written until the `.tmp` is gone: a conform
-            // started meanwhile would write the same `.tmp`.)
-            let _ = std::fs::remove_file(&tmp);
-            if let Some(Err(e)) = &kept {
+            // in every later session (#324). Nor does sound from a forgotten source. (Being written
+            // until the `.tmp` or the file is gone: a conform started meanwhile would write the
+            // same names.)
+            let _ = std::fs::remove_file(if renamed.is_ok() { &file } else { &tmp });
+            if current && let Err(e) = &renamed {
                 log::warn!("media: could not write conformed audio {} of {path}: {e}", file.display());
             }
             lock(&pool.inner.sources).conforming.remove(&file);
@@ -1483,12 +1504,12 @@ impl Inner {
         }
     }
 
-    /// Runs [`Sources::hold`] (tests).
+    /// Runs the hook a test set in `hold` (none otherwise).
     fn hold(&self) {
         #[cfg(test)]
         {
-            // (not holding the lock while it runs)
-            let hold = lock(&self.sources).hold.clone();
+            // (not holding its lock while it runs)
+            let hold = lock(&self.hold).clone();
             if let Some(hold) = hold {
                 hold();
             }
@@ -2633,11 +2654,41 @@ mod tests {
         assert!(file.exists(), "the path's next source didn't conform");
     }
 
-    /// A pool whose conform of a movie with sound (at `dir`/reloaded.mkv, into `dir`/conformed)
-    /// ends after the movie's path is forgotten, as File ▸ Reload Footage forgets it: the conform
-    /// is held once it has its source while `meanwhile` runs and the path is forgotten, then let
-    /// go and waited for. The footage, and its conformed file.
-    fn conform_outliving_a_forget(dir: &std::path::Path, meanwhile: impl FnOnce()) -> (MediaPool, Footage, std::path::PathBuf) {
+    /// A conform's rename holds up no other footage: the conformed audio folder can be on a network
+    /// share, where a rename can stall, and every footage's frames and problems wait for the lock
+    /// a conform checks its slot under. The conform is held as it renames its file into place
+    /// while another movie's frame is read.
+    #[test]
+    fn a_stalled_conform_rename_holds_up_no_other_footage() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other.mkv");
+        std::fs::write(&other, movie(8, 4)).unwrap();
+        let other = crate::probe::probe(&other).unwrap();
+        let HeldConform { pool, file, holding, let_go, .. } = held_conform(dir.path());
+        let_go.send(()).unwrap();
+        holding.recv_timeout(std::time::Duration::from_secs(10)).expect("the conform wrote its sound");
+        assert!(pool.frame(ItemId(1), &other, Tick::ZERO).is_some(), "the other movie shows");
+        assert!(!file.exists(), "the other movie's frame waited for the conform's rename");
+        *lock(&pool.inner.hold) = None;
+        let_go.send(()).unwrap();
+        conforms_finish(&pool);
+        assert!(file.exists(), "the conform put its file in place");
+    }
+
+    /// A conform held once it has its source ([`held_conform`]).
+    struct HeldConform {
+        pool: MediaPool,
+        footage: Footage,
+        /// The footage's conformed file.
+        file: std::path::PathBuf,
+        /// [`hold_work`]'s receiver and sender.
+        holding: std::sync::mpsc::Receiver<()>,
+        let_go: std::sync::mpsc::Sender<()>,
+    }
+
+    /// Starts the conform of a movie with sound (at `dir`/reloaded.mkv, into `dir`/conformed) and
+    /// holds it once it has its source ([`hold_work`]).
+    fn held_conform(dir: &std::path::Path) -> HeldConform {
         let path = dir.join("reloaded.mkv");
         std::fs::write(&path, movie(8, 4)).unwrap();
         let footage = crate::probe::probe(&path).unwrap();
@@ -2647,21 +2698,31 @@ mod tests {
         let (holding, let_go) = hold_work(&pool);
         pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000);
         holding.recv_timeout(std::time::Duration::from_secs(10)).expect("a conform started");
+        HeldConform { pool, footage, file, holding, let_go }
+    }
+
+    /// A pool whose conform of a movie with sound ([`held_conform`]) ends after the movie's path is
+    /// forgotten, as File ▸ Reload Footage forgets it: the conform is held once it has its source
+    /// while `meanwhile` runs and the path is forgotten, then let go and waited for. The footage,
+    /// and its conformed file.
+    fn conform_outliving_a_forget(dir: &std::path::Path, meanwhile: impl FnOnce()) -> (MediaPool, Footage, std::path::PathBuf) {
+        let HeldConform { pool, footage, file, let_go, .. } = held_conform(dir);
         meanwhile();
         pool.forget(&footage.path);
-        lock(&pool.inner.sources).hold = None;
+        *lock(&pool.inner.hold) = None;
         let_go.send(()).unwrap();
         conforms_finish(&pool);
         (pool, footage, file)
     }
 
-    /// Holds `pool`'s work on a source once it has the source ([`Sources::hold`]): the receiver
-    /// hears when it is held, the sender lets it go (it goes after 10 s anyway).
+    /// Holds `pool`'s work on a source once it has the source, and a conform again as it renames
+    /// its file into place (`Inner`'s `hold`): the receiver hears each time it is held, the
+    /// sender lets it go (it goes after 10 s anyway).
     fn hold_work(pool: &MediaPool) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
         let (held, holding) = std::sync::mpsc::channel();
         let (let_go, go) = std::sync::mpsc::channel::<()>();
         let go = Mutex::new(go);
-        lock(&pool.inner.sources).hold = Some(Arc::new(move || {
+        *lock(&pool.inner.hold) = Some(Arc::new(move || {
             let _ = held.send(());
             let _ = lock(&go).recv_timeout(std::time::Duration::from_secs(10));
         }));
@@ -2688,7 +2749,7 @@ mod tests {
         std::thread::scope(|s| {
             let refusing = s.spawn(frame);
             holding.recv_timeout(std::time::Duration::from_secs(10)).expect("the read refused the movie");
-            lock(&pool.inner.sources).hold = None;
+            *lock(&pool.inner.hold) = None;
             pool.forget(&footage.path);
             std::fs::write(&path, &shown).unwrap();
             assert!(frame().is_some(), "the new movie shows");
