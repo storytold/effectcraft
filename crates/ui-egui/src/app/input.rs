@@ -83,7 +83,7 @@ impl EffectcraftApp {
         // A second withdrawal can cancel the cleanup itself. Requests queued since
         // the interruption do not belong to the failed gesture.
         if host.take_injected_withdrawn() && !self.synthetic_in_flight_events.is_empty() {
-            // Discard only the interrupted source. Its completed requests already replied.
+            // Discard only the interrupted source.
             if self.agent_in_flight {
                 self.synthetic.drain(..self.agent_pending);
                 self.agent_pending = 0;
@@ -95,10 +95,19 @@ impl EffectcraftApp {
             self.synthetic_in_flight_events.clear();
             ending = true;
             let waiters = if self.agent_in_flight { &mut self.agent_waiters } else { &mut self.input_waiters };
-            for (index, waiter) in waiters.drain(..).enumerate() {
+            // A drag still has its trailing ModifiersChanged queued even on an unrun
+            // release. Leave earlier completed requests for the normal success reply.
+            let completed = waiters.partition_point(|w| w.remaining == 0);
+            for (index, waiter) in waiters.drain(completed..).enumerate() {
                 let error = if index == 0 { "drag interrupted by a window change" } else { "queued input discarded after an interrupted drag" };
                 let _ = waiter.reply.send(serde_json::json!({"ok":false,"error":error}));
             }
+        }
+        // Once the up ran, only host cleanup remains. A blur can withdraw that
+        // modifier reset without interrupting the drag or its queued successors.
+        if ending && !self.synthetic_in_flight_events.is_empty() && ctx.input(|i| i.pointer.primary_released()) {
+            self.synthetic_in_flight_events.clear();
+            self.synthetic_pointer = None;
         }
         if !host.injected_idle_at_pass_end() {
             ctx.request_repaint();

@@ -953,6 +953,55 @@ fn control_drag_preserves_ctrl_on_non_mac_platforms() {
 }
 
 #[test]
+fn focus_loss_only_interrupts_a_shift_drag_before_its_release_runs() {
+    for released in [true, false] {
+        let ctx = headless();
+        let frame = eframe::Frame::_new_kittest();
+        let mut app = app_with_comp();
+        ready(&mut app, &ctx, &frame);
+        let mut params = drag_params();
+        params["modifiers"] = json!({"shift":true});
+        let drag = send(&mut app, "ui.drag", params);
+        hidden_tick(&mut app, &ctx, &frame);
+        let later = send(&mut app, "ui.move", json!({"x":400,"y":40}));
+        hidden_tick(&mut app, &ctx, &frame);
+        let size = egui::vec2(800.0, 480.0);
+        for _ in 0..24 {
+            pass(&mut app, &ctx, &frame, &mut raw(size));
+            if matches!(app.synthetic.first(), Some(egui::Event::PointerButton { pressed: false, .. })) {
+                break;
+            }
+        }
+        assert!(matches!(app.synthetic.first(), Some(egui::Event::PointerButton { pressed: false, .. })));
+        if released {
+            pass(&mut app, &ctx, &frame, &mut raw(size));
+            assert!(ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, modifiers, .. } if modifiers.shift))));
+        }
+        assert!(drag.try_recv().is_err() && later.try_recv().is_err());
+        // Model a completed request still awaiting a non-discarded pass.
+        let (reply, completed) = std::sync::mpsc::channel();
+        app.input_waiters.insert(0, InputWaiter { remaining: 0, reply });
+        let mut blur = raw(size);
+        blur.focused = false;
+        blur.events.push(egui::Event::WindowFocused(false));
+        pass(&mut app, &ctx, &frame, &mut blur);
+        for _ in 0..8 {
+            pass(&mut app, &ctx, &frame, &mut raw(size));
+            if app.synthetic.is_empty() && !app.synthetic_in_flight() {
+                break;
+            }
+        }
+        assert_eq!(completed.try_recv().unwrap()["ok"], true);
+        assert_eq!(drag.try_recv().unwrap()["ok"], released);
+        assert_eq!(later.try_recv().unwrap()["ok"], released);
+        assert!(!ctx.input(|i| i.pointer.primary_down()));
+        if released {
+            assert_eq!(ctx.input(|i| i.pointer.latest_pos()), Some(egui::pos2(400.0, 40.0)));
+        }
+    }
+}
+
+#[test]
 fn focus_loss_releases_the_applied_drag_under_its_gate() {
     let ctx = headless();
     let frame = eframe::Frame::_new_kittest();
