@@ -1651,3 +1651,32 @@ fn paste_formatting_only_formats_the_layer_it_names_while_another_is_edited() {
     assert_eq!(d.style_at(0).size, copied);
     assert_ne!(d.style_at(2).size, copied, "only the selection");
 }
+
+/// Edits sharing a `merge` token are one undo step in two compositions too: one Undo takes back
+/// both, whichever composition is active, and Redo brings both back.
+#[test]
+fn one_undo_restores_the_texts_of_two_compositions_edited_with_one_merge_token() {
+    let (mut s, t) = session("abc");
+    let a = s.state.active_comp.unwrap().0;
+    s.execute("text.endEdit", json!({})).unwrap();
+    let b = new_other_comp(&mut s);
+    let other = s.execute("layer.newText", json!({"text": "xyz"})).unwrap()["layer"].as_u64().unwrap();
+    let texts = |s: &Session| (text_in(s, a, t), text_in(s, b, other));
+    let pair = |x: &str, y: &str| (x.to_string(), y.to_string());
+
+    s.execute_checked("text.insert", json!({"comp": a, "layer": t, "text": "1", "merge": "both"})).unwrap();
+    s.execute_checked("text.insert", json!({"comp": b, "layer": other, "text": "2", "merge": "both"})).unwrap();
+    s.execute_checked("text.insert", json!({"comp": a, "layer": t, "text": "3", "merge": "both"})).unwrap();
+    assert_eq!(texts(&s), pair("abc13", "xyz2"));
+
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(texts(&s), pair("abc", "xyz"), "one Undo takes back every edit of the token");
+    assert_eq!(s.state.active_comp.map(|c| c.0), Some(b), "and the active composition stays");
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(texts(&s), pair("abc13", "xyz2"));
+
+    // A token of its own is a step of its own.
+    s.execute_checked("text.insert", json!({"comp": a, "layer": t, "text": "4", "merge": "next"})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(texts(&s), pair("abc13", "xyz2"));
+}
