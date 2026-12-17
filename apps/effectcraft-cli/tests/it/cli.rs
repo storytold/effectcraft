@@ -437,6 +437,25 @@ fn render_frame_writes_png() {
 }
 
 #[test]
+fn render_errors_name_the_cli_command_and_keep_the_format_choices() {
+    let out = tmp("bad-format.mp4");
+    let args = ["render", "--demo", "--format", "bogus", "--out", out.to_str().unwrap()];
+    let (code, result) = run_json(&args);
+    assert_eq!(code, 1);
+    let message = result["error"].as_str().unwrap();
+    assert_eq!(message, "render: invalid parameters: format: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff");
+    let plain = bin().env_remove("EFFECTCRAFT_HELPERS").args(args).output().unwrap();
+    assert_eq!(plain.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&plain.stderr);
+    assert_eq!(stderr.trim(), format!("effectcraft-cli {message}"));
+
+    // Unrelated parameter errors keep the original engine diagnostic.
+    let (code, other) = run_json(&["render", "--demo", "--channels", "bogus", "--out", out.to_str().unwrap()]);
+    assert_eq!(code, 1);
+    assert_eq!(other["error"], "invalid parameters for `renderQueue.add`: channels: rgb|rgba|alpha");
+}
+
+#[test]
 fn errors_are_json() {
     let (code, v) = run_json(&["exec", "no.such.command", "--empty"]);
     assert_eq!(code, 1);
