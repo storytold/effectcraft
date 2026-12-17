@@ -1625,27 +1625,38 @@ fn estimate_mpeg_frame_rate(units: &[mpegts::Unit]) -> FrameRate {
 
 /// A timestamp is the start of a picture, not the end of its display interval.
 fn regular_ts_picture_end(units: &[mpegts::Unit], origin_pts: i64, rate: FrameRate) -> Option<Tick> {
-    let [first, second, rest @ ..] = units else { return None };
-    let first_pts = first.pts?;
-    // A complete index can still contain a unit the public reader refuses to allocate.
-    let readable = |unit: &mpegts::Unit| unit.size > 0 && unit.size <= mpegts::MAX_UNIT_BYTES;
-    if !first.key || first_pts != origin_pts || rate.num <= 0 || rate.den <= 0 || !readable(first) || !readable(second) {
+    let first = units.first()?;
+    if units.len() < 2 || !first.key || first.pts? != origin_pts || rate.num <= 0 || rate.den <= 0 {
         return None;
     }
-    let mut last = second.pts?;
-    let step = last.checked_sub(first_pts)?;
-    // Do not infer a tail from a snapped rate or extrapolate an irregular track.
-    if step <= 0 || i128::from(step) * i128::from(rate.num) != 90_000 * i128::from(rate.den) {
+    // A snapped rate must still give an exact step on the 90 kHz clock.
+    let period = 90_000 * i128::from(rate.den);
+    let frequency = i128::from(rate.num);
+    if period % frequency != 0 {
         return None;
     }
-    for unit in rest {
-        let pts = unit.pts?;
-        if pts.checked_sub(last)? != step || !readable(unit) {
+    let step = i64::try_from(period / frequency).ok()?;
+    // B pictures arrive out of presentation order. N distinct slots in 0..N
+    // prove a gapless grid without moving any units out of decode order.
+    let mut seen = vec![0_u64; units.len().div_ceil(64)];
+    for unit in units {
+        let offset = unit.pts?.checked_sub(origin_pts)?;
+        if unit.size == 0 || unit.size > mpegts::MAX_UNIT_BYTES || offset % step != 0 {
             return None;
         }
-        last = pts;
+        let slot = usize::try_from(offset / step).ok()?;
+        if slot >= units.len() {
+            return None;
+        }
+        let word = &mut seen[slot / 64];
+        let bit = 1_u64 << (slot % 64);
+        if *word & bit != 0 {
+            return None;
+        }
+        *word |= bit;
     }
-    let end = last.checked_add(step)?.checked_sub(origin_pts)?;
+    let end = i64::try_from(units.len()).ok()?.checked_mul(step)?;
+    origin_pts.checked_add(end)?;
     let ticks = i128::from(end) * i128::from(craft_time::TICKS_PER_SECOND) / 90_000;
     Some(Tick(i64::try_from(ticks).ok()?))
 }
@@ -5485,6 +5496,26 @@ mod tests {
             let crate::stream::MediaSource::Craft(source) = source else { panic!("existing shared route") };
             assert_eq!(source.info().duration, Tick(craft_time::TICKS_PER_SECOND / 25));
         }
+    }
+
+    #[test]
+    fn ts_picture_end_counts_reordered_pictures_in_presentation_order() {
+        let bytes = generated_two_frame_ts();
+        let parsed = mpegts::open(bytes.as_slice()).unwrap();
+        let pair = &parsed.streams[0].units;
+        let mut units = [pair[0], pair[1], pair[1]];
+        let mut picture_end = |origin: i64, offsets: [i64; 3]| {
+            for (unit, offset) in units.iter_mut().zip(offsets) {
+                unit.pts = Some(origin + offset);
+            }
+            regular_ts_picture_end(&units, origin, FrameRate::FPS_25)
+        };
+        // Decode I, P, B. The last decoded picture precedes the P picture.
+        assert_eq!(picture_end(90_000, [0, 7_200, 3_600]), Some(Tick(craft_time::TICKS_PER_SECOND * 3 / 25)));
+        assert_eq!(picture_end(90_000, [0, 7_200, 0]), None);
+        assert_eq!(picture_end(90_000, [0, 10_800, 3_600]), None);
+        assert_eq!(picture_end(90_000, [0, 3_600, -3_600]), None);
+        assert_eq!(picture_end(i64::MAX - 7_200, [0, 7_200, 3_600]), None);
     }
 
     #[test]
