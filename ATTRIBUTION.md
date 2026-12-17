@@ -8,6 +8,12 @@ The complete licence texts and copyright notices for the bundled fonts, includin
 by the pinned egui dependency, are reproduced in [`NOTICE`](NOTICE), which every package ships; the
 `assets/fonts/OFL-*.txt` files are the upstream copies kept beside the fonts.
 
+## JPEG encoder
+
+[`jpeg-encoder` 0.7.1](https://crates.io/crates/jpeg-encoder/0.7.1) by Volker Ströbel is
+used through `craft-image-codecs` under the MIT and IJG licences. See [`NOTICE`](NOTICE)
+for the copyright notices and terms. This software is based in part on the work of the Independent JPEG Group.
+
 ## Bundled dependency fonts
 
 These fonts are embedded by the pinned egui dependency (epaint_default_fonts 0.37 at
