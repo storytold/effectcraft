@@ -366,36 +366,65 @@ fn a_version_in_a_storage_overflow_folder_is_taken() {
 }
 
 /// An exporter that hands its files on instead of writing them (the web app, whose renders
-/// become downloads): there is no folder to count versions in, so each render of an item takes
-/// a number above the one it took last time, and two renders do not get one name.
-#[test]
-fn renders_that_are_not_files_still_take_new_versions() {
-    use crate::{ExportJob, ExportResult, Exporter};
-    use effectcraft_project::render_queue::OutputFormat;
-    #[derive(Default)]
-    struct Downloads(std::sync::Mutex<Vec<String>>);
-    impl Exporter for Downloads {
-        fn formats(&self) -> Vec<OutputFormat> {
-            OutputFormat::ALL.to_vec()
-        }
-        fn writes_files(&self) -> bool {
-            false
-        }
-        fn export(&self, job: &ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
-            self.0.lock().unwrap().push(job.path.to_string());
-            Ok(ExportResult { path: job.path.to_string(), ..Default::default() })
-        }
+/// become downloads): the paths it was given, in order.
+#[derive(Default)]
+struct Downloads(std::sync::Mutex<Vec<String>>);
+
+impl crate::Exporter for Downloads {
+    fn formats(&self) -> Vec<effectcraft_project::render_queue::OutputFormat> {
+        effectcraft_project::render_queue::OutputFormat::ALL.to_vec()
     }
-    let mut f = Fixture::new("version-downloads");
-    f.comp("Comp");
+    fn writes_files(&self) -> bool {
+        false
+    }
+    fn export(&self, job: &crate::ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<crate::ExportResult, String> {
+        self.0.lock().unwrap().push(job.path.to_string());
+        Ok(crate::ExportResult { path: job.path.to_string(), ..Default::default() })
+    }
+}
+
+/// [`Downloads`] as the fixture's exporter.
+fn downloads(f: &mut Fixture) -> std::sync::Arc<Downloads> {
     let downloads = std::sync::Arc::new(Downloads::default());
     f.s.exporter = Some(downloads.clone());
+    downloads
+}
+
+/// Renders that are not files ([`Downloads`]): there is no folder to count versions in, so each
+/// render of an item takes a number above the one it took last time, and two renders do not get
+/// one name.
+#[test]
+fn renders_that_are_not_files_still_take_new_versions() {
+    let mut f = Fixture::new("version-downloads");
+    f.comp("Comp");
+    let downloads = downloads(&mut f);
     let id = f.s.execute("renderQueue.add", json!({"output": AUTOMATIC})).unwrap()["item"].clone();
     let first = render(&mut f).unwrap()["items"][0]["last_output"].clone();
     f.s.execute("renderQueue.setRender", json!({"item": id, "render": true})).unwrap();
     let second = render(&mut f).unwrap()["items"][0]["last_output"].clone();
     assert!(version(&first).is_some() && version(&second) > version(&first), "{first} then {second}");
     assert_eq!(*downloads.0.lock().unwrap(), [first.as_str().unwrap(), second.as_str().unwrap()]);
+}
+
+/// Renders that are not files ([`Downloads`]) of an item with two output modules: the second
+/// module's name is not the item's last output, and it still takes a new number on each render,
+/// so no download is handed the name of an earlier one.
+#[test]
+fn every_output_module_of_renders_that_are_not_files_takes_a_new_version() {
+    let mut f = Fixture::new("version-downloads-modules");
+    f.comp("Comp");
+    let downloads = downloads(&mut f);
+    let id = f.s.execute("renderQueue.add", json!({"output": AUTOMATIC})).unwrap()["item"].clone();
+    f.s.execute("render.addOutputModule", json!({"item": id})).unwrap();
+    render(&mut f).unwrap();
+    f.s.execute("renderQueue.setRender", json!({"item": id, "render": true})).unwrap();
+    render(&mut f).unwrap();
+    let handed = downloads.0.lock().unwrap().clone();
+    assert_eq!(handed.len(), 4, "two renders of two modules: {handed:?}");
+    let mut unique = handed.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), handed.len(), "a later render reused a name: {handed:?}");
 }
 
 /// Output To chosen for several selected items at once (`versionNumber: "keep"`, as the panel's

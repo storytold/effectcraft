@@ -343,6 +343,33 @@ pub(crate) fn default_output_base(home: Option<std::path::PathBuf>) -> Option<st
     Some(if movies.is_dir() { movies } else { home })
 }
 
+/// The files renders handed on instead of writing them ([`Exporter::writes_files`] is false: the
+/// web app's downloads) since the session started, of every output module and every item, also
+/// one removed from the queue since. With no folder to read, Version Number counts these, so no
+/// render is handed a name an earlier one had ([`Session::versioned_output`]).
+#[derive(Default)]
+pub struct HandedOn {
+    /// Of items that rendered.
+    done: Vec<String>,
+    /// Of the running render, by item: an item that does not finish gives its names back.
+    running: Vec<(u64, String)>,
+}
+
+impl HandedOn {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.done.iter().map(String::as_str).chain(self.running.iter().map(|(_, path)| path.as_str()))
+    }
+
+    /// Item `id` of the running render finished: its names stay taken if it rendered.
+    fn finish(&mut self, id: u64, rendered: bool) {
+        let (of_item, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.running).into_iter().partition(|(item, _)| *item == id);
+        self.running = others;
+        if rendered {
+            self.done.extend(of_item.into_iter().map(|(_, path)| path));
+        }
+    }
+}
+
 /// The most steps from the counted version number to a name no file has.
 const MAX_VERSION_STEPS: u32 = 10_000;
 
@@ -663,8 +690,10 @@ impl Session {
             folders.extend(self.project.render_prefs.overflow_folders.iter().map(std::path::PathBuf::from));
         }
         // An exporter that writes no files (the web app, whose renders become downloads) has no
-        // folder to read: the files the queue's items last rendered there count instead.
-        let on_disk = !cfg!(target_arch = "wasm32") && self.exporter.as_ref().is_none_or(|exporter| exporter.writes_files());
+        // folder to read: the files the queue's items last rendered there count instead, and
+        // every file this session's renders handed on there (each output module's, not only the
+        // first one an item keeps as its last output).
+        let on_disk = self.outputs_on_disk();
         let mut number = if on_disk {
             let mut number = output_version::next_number([], name, extension);
             for folder in &folders {
@@ -677,6 +706,7 @@ impl Session {
                 .render_queue
                 .iter()
                 .filter_map(|it| it.last_output.as_deref())
+                .chain(self.handed_on.names())
                 .map(std::path::Path::new)
                 .filter(|path| path.parent().is_some_and(|parent| folders.iter().any(|folder| folder.as_path() == parent)))
                 .filter_map(|path| path.file_name()?.to_str());
@@ -701,6 +731,12 @@ impl Session {
             number = next;
         }
         Err(format!("no free version number for {name}.{extension}"))
+    }
+
+    /// Whether renders write files to the file system, so Version Number reads the output folder
+    /// (see [`Exporter::writes_files`]).
+    fn outputs_on_disk(&self) -> bool {
+        !cfg!(target_arch = "wasm32") && self.exporter.as_ref().is_none_or(|exporter| exporter.writes_files())
     }
 
     /// `text` (a piece of an Output To template) with the item's tokens expanded. `None` when the
@@ -911,6 +947,11 @@ impl Session {
             });
         }
         let ids: Vec<u64> = items.iter().filter_map(|m| m.first().map(|(i, _)| i.id)).collect();
+        // Files that are handed on are taken from now: the next number is above them also while
+        // this render runs ([`HandedOn`]).
+        if !self.outputs_on_disk() {
+            self.handed_on.running.extend(items.iter().flatten().map(|(item, path)| (item.id, path.clone())));
+        }
         if let Some(off) = offload {
             let id = crate::offload::next_id();
             let inbox = Arc::new(crate::offload::Inbox::default());
@@ -1038,6 +1079,7 @@ impl Session {
                     }
                     ItemUpdate::Finished { id, status, seconds, output, timing } => {
                         self.last_render_item = u.outcome();
+                        self.handed_on.finish(*id, matches!(status, RenderStatus::Done));
                         if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
                             i.status = status.clone();
                             // A rendered item is done: untick Render so the next Render does not take it again.

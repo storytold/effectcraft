@@ -51,7 +51,7 @@ The name template shows the number as `[versionNumber]`, for example `[compName]
 
 To give every new item a version number, turn on **Add Version Number to File Name** in **Edit ▸ Preferences ▸ Export...** (where the app has its own menu: **EffectCraft ▸ Settings... ▸ Export...**).
 
-In the web app, where renders become downloads and there is no output folder to read, each render takes a number above the last render of the Render Queue's items.
+In the web app, where renders become downloads and there is no output folder to read, each render takes a number above the last render of the Render Queue's items and above every file rendered since the app was opened, for each output module.
 
 Image sequences number their own files and take no version number. Version Number cannot be used together with **Append Bit Depth to File Name** or segmented files: such an item fails with a message before anything is written. An earlier EffectCraft that has no Version Number reads `[versionNumber]` as plain text: it writes a file with that text in its name, and the next render there writes over it.
 
