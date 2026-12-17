@@ -93,6 +93,36 @@ fn a_damaged_page_branch_never_renumbers_the_remaining_pages() {
     }
 }
 
+#[test]
+fn a_recovered_untyped_branch_is_a_gap_not_a_blank_page() {
+    let deep = format!("{}0{}", "[".repeat(80), "]".repeat(80));
+    for entry in [format!("/Count 2 /Kids {deep}"), format!("/K#69ds % children\n {deep}")] {
+        let branch = [(6, 0, format!("<< /Parent 2 0 R {entry} >>"))];
+        let before = document_with_kids("", "[6 0 R 3 0 R]", &branch);
+        assert_eq!(crate::page_count(&before), 0);
+        assert_eq!(parse(&before), Err(Error::NoPages));
+        let after = document_with_kids("", "[3 0 R 6 0 R]", &branch);
+        assert_eq!(crate::page_count(&after), 1);
+        assert_eq!(parse(&after).unwrap().root, parse(&document("", &[])).unwrap().root);
+    }
+}
+
+#[test]
+fn an_untyped_leaf_survives_recovery_of_an_unrelated_entry() {
+    let deep = format!("{}0{}", "[".repeat(80), "]".repeat(80));
+    for extra in ["", "/Kids null"] {
+        let leaf = format!(
+            "<< /Parent 2 0 R /Count 2 /MediaBox [0 0 20 10] /Contents 4 0 R {extra}
+                /Title (/Kids [fake]) % /Kids [comment]
+                /Label /Kids /Metadata << /Kids [1] >> /Extra {deep} >>"
+        );
+        let bytes = document_with_kids("", "[6 0 R 3 0 R]", &[(6, 0, leaf)]);
+        assert_eq!(crate::page_count(&bytes), 2);
+        assert!(!parse(&bytes).unwrap().root.children.is_empty());
+        assert_eq!(crate::parse_page(&bytes, 1).unwrap().root, parse(&document("", &[])).unwrap().root);
+    }
+}
+
 fn object_stream(entries: &[(u32, &str)]) -> String {
     let (mut header, mut body) = (String::new(), String::new());
     for (number, value) in entries {

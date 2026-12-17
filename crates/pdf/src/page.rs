@@ -52,8 +52,9 @@ pub fn pages(file: &File) -> Vec<Page> {
         let media = file.get(node, "MediaBox").map(|m| file.nums(m)).filter(|v| is_area(v)).or(inherited.1);
         let crop = file.get(node, "CropBox").map(|m| file.nums(m)).filter(|v| is_area(v)).or(inherited.2);
         let rot = file.get_num(node, "Rotate").map(|r| r as i32).unwrap_or(inherited.3);
+        let kind = file.get(node, "Type").and_then(Obj::name);
         match file.get(node, "Kids").and_then(Obj::array) {
-            Some(kids) if file.get(node, "Type").and_then(Obj::name) != Some("Page") => {
+            Some(kids) if kind != Some("Page") => {
                 for k in kids {
                     if let Some(d) = file.resolve(k).dict() {
                         walk(file, d, (res.clone(), media.clone(), crop.clone(), rot), out, gap, depth + 1)?;
@@ -66,7 +67,7 @@ pub fn pages(file: &File) -> Vec<Page> {
             }
             // Keep real pages before a damaged tail. If another page follows a gap,
             // its saved index is ambiguous and skipping the gap would select different art.
-            None if file.get(node, "Type").and_then(Obj::name) == Some("Pages") => *gap = true,
+            None if kind == Some("Pages") || (kind.is_none() && matches!(node.get("Kids"), Some(Obj::OmittedKids))) => *gap = true,
             _ if *gap => return None,
             _ => {
                 let b = crop.or(media).unwrap_or_else(|| vec![0.0, 0.0, 612.0, 792.0]);
