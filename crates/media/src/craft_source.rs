@@ -70,8 +70,9 @@ const AUDIO_SEEK_BACKUP_PACKETS: usize = 2;
 
 /// Complete first-sample read cap for the ProRes alpha probe; larger samples use the legacy route.
 const MAX_PRORES_ALPHA_SAMPLE_BYTES: u32 = 32 * 1024 * 1024;
-/// Complete first-presented sample cap for the MXF colour probe. Larger samples retain the existing
-/// colour policy; the ProRes header parser requires the complete declared frame.
+/// Complete first-presented sample cap for the MXF colour probe, and for the samples it reads
+/// together (an H.264 picture with the samples from where decoding starts). Larger samples retain
+/// the existing colour policy; the ProRes header parser requires the complete declared frame.
 const MAX_MXF_COLOR_SAMPLE_BYTES: u32 = 4 * 1024 * 1024;
 
 /// Only migrate APV MP4 files with bounded complete access-unit reads.
@@ -2981,21 +2982,29 @@ fn mxf_picture_color(file: &MxfFile, source: &dyn ByteSource, track_idx: usize) 
 
     let track = file.tracks.get(track_idx)?;
     let descriptor = color_from_mxf(track.picture.as_ref()?);
-    let first_packet = || {
+    // The stored samples up to the first presented picture, from the sync sample before it when
+    // `from_sync`, as a decoder reads them to show that picture; `None` past the read bound.
+    let packets = |from_sync: bool| -> Option<Vec<Vec<u8>>> {
         let (start, len) = mxf_picture_window(track);
         if len == 0 {
             return None;
         }
         let index = track.sample_at(start)?;
-        let size = track.samples.get(index)?.size;
-        (28..=MAX_MXF_COLOR_SAMPLE_BYTES).contains(&size).then(|| file.read_sample(source, track_idx, index).ok()).flatten()
+        let first = if from_sync { track.sync_before(index).min(index) } else { index };
+        let run = track.samples.get(first..=index)?;
+        let total: u64 = run.iter().map(|s| u64::from(s.size)).sum();
+        ((28..=MAX_MXF_COLOR_SAMPLE_BYTES).contains(&run.last()?.size) && total <= u64::from(MAX_MXF_COLOR_SAMPLE_BYTES))
+            .then(|| (first..=index).map(|i| file.read_sample(source, track_idx, i).ok()).collect())
+            .flatten()
     };
     let tags = match track.codec {
         mxf::Codec::ProRes { .. } => {
-            let c = craft_video::prores::probe(&first_packet()?).ok()?.color;
+            let c = craft_video::prores::probe(packets(false)?.last()?).ok()?.color;
             ColorTags { primaries: c.primaries, transfer: c.transfer, matrix: c.matrix, full_range: false }
         }
-        mxf::Codec::Avc { .. } => h264_color(&first_packet()?),
+        // A picture after the sync sample can use parameter sets that only an earlier sample of
+        // the decoder's run carries.
+        mxf::Codec::Avc { .. } => h264_color(&packets(true)?),
         // A VC-3 header names a matrix at most: the descriptor alone says which transfer was used.
         mxf::Codec::Vc3 => ColorTags::UNSPECIFIED,
         _ => return None,
@@ -3010,10 +3019,11 @@ fn mxf_picture_color(file: &MxfFile, source: &dyn ByteSource, track_idx: usize) 
     }
 }
 
-/// The colour that the sequence parameter set of the first picture in an H.264 byte-stream sample
-/// states, as the decoder tags the picture. A sample can carry several: the picture's parameter
-/// set names the one it uses, so another one never decides the colour.
-fn h264_color(packet: &[u8]) -> ColorTags {
+/// The colour that the sequence parameter set of the first picture in the last of `run`'s H.264
+/// byte-stream samples states, as the decoder tags the picture: the samples before it are those
+/// a decoder reads first, and their parameter sets count too. A sample can carry several: the
+/// picture's parameter set names the one it uses, so another one never decides the colour.
+fn h264_color(run: &[Vec<u8>]) -> ColorTags {
     use craft_media::bitstream::{annexb_nals, unescape_rbsp};
     use craft_video::h264::decode::{
         Error,
@@ -3021,9 +3031,11 @@ fn h264_color(packet: &[u8]) -> ColorTags {
         slice::{NalHeader, SliceHeader},
     };
 
+    let Some((picture, before)) = run.split_last() else { return ColorTags::UNSPECIFIED };
     let mut spss: Vec<Option<Sps>> = (0..32).map(|_| None).collect();
     let mut ppss: Vec<Option<Pps>> = (0..256).map(|_| None).collect();
-    for nal in annexb_nals(packet) {
+    let nals = before.iter().flat_map(|p| annexb_nals(p).into_iter().map(|nal| (false, nal))).chain(annexb_nals(picture).into_iter().map(|nal| (true, nal)));
+    for (presented, nal) in nals {
         let Some((header, payload)) = nal.split_first().and_then(|(h, p)| Some((NalHeader::parse(*h).ok()?, p))) else { continue };
         let rbsp = unescape_rbsp(payload);
         // nal_unit_type (ITU-T H.264 table 7-1)
@@ -3042,7 +3054,7 @@ fn h264_color(packet: &[u8]) -> ColorTags {
                     *slot = Some(pps);
                 }
             }
-            1 | 5 => {
+            1 | 5 if presented => {
                 let used = SliceHeader::parse(&rbsp, header, |id| {
                     let pps = ppss.get(id as usize).and_then(Option::as_ref).ok_or_else(|| Error::MissingParameterSet(format!("PPS {id}")))?;
                     let sps =
@@ -4475,7 +4487,8 @@ mod tests {
             let grey = dnx::Frame::new(256, 128, config.chroma(), 8, false);
             dnx::Encoder::with_config(config).expect("VC-3 encoder").encode(&grey).expect("encode VC-3")
         };
-        let h264 = |(primaries, transfer, matrix), full_range| two_h264_frames_tagged(ColorConfig { primaries, transfer, matrix, full_range }).swap_remove(0);
+        let h264 =
+            |(primaries, transfer, matrix), full_range| two_h264_frames_tagged(ColorConfig { primaries, transfer, matrix, full_range }, true).swap_remove(0);
         // An HLG SPS the picture doesn't use, renumbered 1, ahead of the `picture`'s own SPS 0.
         let unused_hlg_sps_before = |picture: Vec<u8>| {
             use craft_media::bitstream::{BitReader, BitWriter, annexb_nals, escape_rbsp, unescape_rbsp};
@@ -4544,6 +4557,43 @@ mod tests {
             assert_eq!(source.info().video.as_ref().expect("video").color, expected, "{name} without colour labels");
             let decoded = source.video_frame(FrameRequest { time: Tick::ZERO, scale: 1.0 }).expect("decode frame");
             assert_eq!(decoded.color, expected, "{name} without colour labels");
+        }
+    }
+
+    /// An H.264 MXF whose material starts at a P picture, after the intra picture that carries the
+    /// parameter sets: its colour is that of the SPS the P picture uses, which the decoder reads
+    /// from the intra picture it starts at, and the descriptor fills in only what that SPS leaves
+    /// unspecified.
+    #[test]
+    fn mxf_h264_colour_takes_parameter_sets_from_where_decoding_starts() {
+        use craft_media::bitstream::annexb_nals;
+        use craft_video::h264::ColorConfig;
+        use effectcraft_project::ColorSpace;
+        use mxf::write::{ColorSpace as Label, PictureCoding};
+
+        let hlg = ColorInfo { primaries: Primaries::Bt2020, transfer: Transfer::Hlg, matrix: Matrix::Bt2020Ncl, range: Range::Limited };
+        for (name, (primaries, transfer, matrix), profile, expected) in [
+            ("an SPS that states BT.709", (1, 1, 1), ColorSpace::Rec709, ColorInfo::REC709),
+            ("an SPS that states nothing", (2, 2, 2), ColorSpace::Rec2100Hlg, hlg),
+        ] {
+            let frames = two_h264_frames_tagged(ColorConfig { primaries, transfer, matrix, full_range: false }, false);
+            let parameter_sets = |packet: &[u8]| annexb_nals(packet).into_iter().filter(|n| matches!(n[0] & 0x1f, 7 | 8)).count();
+            assert!(parameter_sets(&frames[0]) >= 2, "the intra picture carries the SPS and PPS");
+            assert_eq!(parameter_sets(&frames[1]), 0, "the P picture doesn't repeat them");
+            // Filler data (NAL type 12), which decoders skip, makes the flat test picture's P
+            // frame as large as a real one, past the probe's minimum sample size.
+            let p_frame = [&frames[1][..], &[0, 0, 0, 1, 0x0c], &[0xff; 32], &[0x80]].concat();
+            let bytes = mxf_color_fixture(PictureCoding::Avc { profile_idc: 100, intra: false }, (16, 16), Label::Rec2020Hlg, &[&frames[0], &p_frame]);
+            let mut file = mxf::open(bytes.as_ref()).expect("demux fixture");
+            // The material starts at the P picture, which a decoder can't start at.
+            file.tracks[0].start_position = 1;
+            file.tracks[0].samples[1].key = false;
+            let source = open_parsed_mxf("color.mxf", Arc::new(bytes), file).expect("shared MXF").expect("open parsed");
+            let footage = crate::probe::footage_from_craft_info("color.mxf", source.info());
+            assert_eq!(footage.color_profile, Some(profile), "{name} under an HLG descriptor");
+            assert_eq!(source.info().video.as_ref().expect("video").color, expected, "{name} under an HLG descriptor");
+            let decoded = source.video_frame(FrameRequest { time: Tick::ZERO, scale: 1.0 }).expect("decode frame");
+            assert_eq!(decoded.color, expected, "{name} under an HLG descriptor: the decoded picture");
         }
     }
 
@@ -5551,16 +5601,18 @@ mod tests {
     }
 
     fn two_h264_frames() -> Vec<Vec<u8>> {
-        two_h264_frames_tagged(craft_video::h264::ColorConfig::default())
+        two_h264_frames_tagged(craft_video::h264::ColorConfig::default(), true)
     }
 
-    /// Two intra frames whose parameter sets state `color`.
-    fn two_h264_frames_tagged(color: craft_video::h264::ColorConfig) -> Vec<Vec<u8>> {
+    /// Two frames whose parameter sets state `color`: two intra frames when `intra_only`, else
+    /// an intra frame and a P frame after it, with no B frames.
+    fn two_h264_frames_tagged(color: craft_video::h264::ColorConfig, intra_only: bool) -> Vec<Vec<u8>> {
         use craft_video::h264::{Encoder, EncoderConfig, YuvFrame};
 
         let mut config = EncoderConfig::new(16, 16, 25, 1);
         config.color = color;
-        config.intra_only = true;
+        config.intra_only = intra_only;
+        config.bframes = 0;
         config.threads = 1;
         let mut encoder = Encoder::new(config).unwrap();
         let mut packets = Vec::new();
@@ -5570,8 +5622,8 @@ mod tests {
             packets.extend(encoder.encode(&YuvFrame { y: &y, u: &uv, v: &uv, y_stride: 16, uv_stride: 8 }, pts).unwrap());
         }
         packets.extend(encoder.flush());
-        assert_eq!(packets.len(), 2);
-        assert!(packets.iter().all(|p| p.keyframe && p.dts == p.pts));
+        assert_eq!(packets.iter().map(|p| p.keyframe).collect::<Vec<_>>(), [true, intra_only]);
+        assert!(packets.iter().all(|p| p.dts == p.pts));
         packets.into_iter().map(|p| p.data).collect()
     }
 
