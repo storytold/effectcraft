@@ -78,11 +78,10 @@ fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
     store_q(vec2<i32>(x, y), blend_pixel(mode, d, s, n), P.f[3].z, P.f[3].w);
 }
 
-// Blend `src` (same size) onto `aux` (Image::blend_from).
-// u[0] = (mode, _, seed); f[0].x = opacity
-// raster::accumulate_smear: `aux` plus `src` spread along the move `step` (output pixel → output
-// pixel), a box of its length centred on each pixel (trapezoid rule, taps at most a pixel apart).
-// f[0..3] = step rows; f[3].x = the most pieces
+// One pass of raster::accumulate_smear (smear_pass): each pixel takes the mean of `src` over a box
+// of `frac` times the move `step` makes at the output pixel `at` from it (trapezoid rule, at most
+// the most pieces), centred `read` from it, plus `aux` when u[0].x is 1.
+// u[0].x = add aux; f[0..3] = step rows; f[3] = (most pieces, frac, read x, read y); f[4].xy = at
 @compute @workgroup_size(16, 16)
 fn smear(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
@@ -91,15 +90,17 @@ fn smear(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let c = vec2<f32>(p) + vec2<f32>(0.5);
-    let h = vec3<f32>(c, 1.0);
+    let at = c + P.f[4].xy;
+    let h = vec3<f32>(at, 1.0);
     let q = vec3<f32>(dot(P.f[0].xyz, h), dot(P.f[1].xyz, h), dot(P.f[2].xyz, h));
     var to = q.xy;
     if (q.z != 1.0 && q.z != 0.0) {
         to = q.xy / q.z;
     }
-    let g = to - c;
+    let g = (to - at) * P.f[3].y;
     let len = length(g);
-    var v = textureLoad(src, p, 0);
+    let s = c + P.f[3].zw;
+    var v = sample_bilinear_clamped(src, s.x, s.y);
     if (len > 1.0 && len < 3.0e38) {
         // a move of a whole number of pixels takes that many pieces, whatever the rounding
         let pieces = u32(clamp(ceil(len - 1.0e-3), 1.0, P.f[3].x));
@@ -109,14 +110,19 @@ fn smear(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (j == 0u || j == pieces) {
                 w = 0.5;
             }
-            let at = c + g * (f32(j) / f32(pieces) - 0.5);
-            sum += sample_bilinear_clamped(src, at.x, at.y) * w;
+            let tap = s + g * (f32(j) / f32(pieces) - 0.5);
+            sum += sample_bilinear_clamped(src, tap.x, tap.y) * w;
         }
         v = sum / f32(pieces);
     }
-    textureStore(out, p, textureLoad(aux, p, 0) + v);
+    if (P.u[0].x == 1u) {
+        v += textureLoad(aux, p, 0);
+    }
+    textureStore(out, p, v);
 }
 
+// Blend `src` (same size) onto `aux` (Image::blend_from).
+// u[0] = (mode, _, seed); f[0].x = opacity
 @compute @workgroup_size(16, 16)
 fn blend_full(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use effectcraft_color::BlendMode;
 use effectcraft_effects::Buf;
+use effectcraft_geom::{Mat3, vec2};
 use effectcraft_project::{ItemId, Layer, LayerSource, Quality};
 use effectcraft_raster::Image;
 use effectcraft_render::{EvalCtx, Renderer, styles};
@@ -641,21 +642,25 @@ fn place_src(
     if let [m] = pl.matrices.as_slice() {
         return Some(ops::warp_q(e, target, &src, m, ops::WarpOptions { sampling: pl.sampling, mode, opacity, seed: pl.seed }, None, levels));
     }
-    // The CPU's batches (`Renderer::place`): one that lands over a pixel apart sums on its own and
-    // is spread along the move into the rest.
+    // The CPU's runs (`Renderer::place`): one that lands over a pixel apart sums on its own, over
+    // the target and around it, and is spread along the move into the rest.
     let mut acc = e.zeros(target.width, target.height);
     let k = 1.0 / pl.matrices.len() as f32;
     let opts = || ops::WarpOptions { sampling: pl.sampling, mode: BlendMode::Normal, opacity: 1.0, seed: 0 };
-    for (b, ms) in pl.matrices.chunks(effectcraft_render::SMEAR_BATCH).enumerate() {
-        let step = pl.smear.get(b).copied().flatten();
-        let mut sum = if step.is_some() { e.zeros(target.width, target.height) } else { acc.clone() };
-        for m in ms {
-            sum = ops::warp(e, &sum, &src, m, opts(), Some(k));
-        }
-        acc = match step {
-            Some(step) => ops::smear(e, &acc, &sum, &step, effectcraft_render::MAX_SMEAR_TAPS),
-            None => sum,
+    let area = (!pl.smear.is_empty()).then(|| r.smear_area(ctx, &pl, (target.width, target.height)));
+    for (run, ms) in pl.runs() {
+        let (Some(step), Some(area)) = (run.step, &area) else {
+            for m in ms {
+                acc = ops::warp(e, &acc, &src, m, opts(), Some(k));
+            }
+            continue;
         };
+        let shift = Mat3::translate(vec2(area.origin.0 as f64, area.origin.1 as f64));
+        let mut sum = e.zeros(area.width, area.height);
+        for m in ms {
+            sum = ops::warp(e, &sum, &src, &(shift * *m), opts(), Some(k));
+        }
+        acc = ops::smear(e, &acc, &sum, area.origin, &step, effectcraft_render::MAX_SMEAR_TAPS, area.prefilters);
     }
     Some(ops::blend_full(e, target, &acc, mode, opacity, pl.seed, levels))
 }

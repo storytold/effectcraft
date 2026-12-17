@@ -91,18 +91,31 @@ pub fn warp_q(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpO
     out
 }
 
-/// [`effectcraft_raster::accumulate_smear`]: `dst` plus `src` (same size) spread along the move
-/// `step`, in at most `max_taps` pieces a pixel.
-pub fn smear(e: &mut Enc, dst: &GpuImage, src: &GpuImage, step: &Mat3, max_taps: usize) -> GpuImage {
-    let mut p = Params::default();
-    let r = rows(step);
-    p.f[0] = r[0];
-    p.f[1] = r[1];
-    p.f[2] = r[2];
-    p.f[3] = [max_taps.max(1) as f32, 0.0, 0.0, 0.0];
-    let out = e.scratch(dst.width, dst.height);
-    e.pixels("smear", &p, src, Some(dst), &out, None);
-    out
+/// [`effectcraft_raster::accumulate_smear`]: `dst` plus `src` spread along the move `step`, in at
+/// most `max_taps` pieces a pixel after `prefilters` passes; `dst`'s pixel (0, 0) is `src`'s
+/// pixel `origin`.
+pub fn smear(e: &mut Enc, dst: &GpuImage, src: &GpuImage, origin: (i64, i64), step: &Mat3, max_taps: usize, prefilters: usize) -> GpuImage {
+    let max_taps = max_taps.max(1);
+    let o = [origin.0 as f32, origin.1 as f32];
+    let pass = |e: &mut Enc, aux: Option<&GpuImage>, src: &GpuImage, read: [f32; 2], at: [f32; 2], frac: f64, (w, h): (u32, u32)| {
+        let mut p = Params::default();
+        let r = rows(step);
+        p.f[0] = r[0];
+        p.f[1] = r[1];
+        p.f[2] = r[2];
+        p.f[3] = [max_taps as f32, frac as f32, read[0], read[1]];
+        p.f[4] = [at[0], at[1], 0.0, 0.0];
+        p.u[0][0] = u32::from(aux.is_some());
+        let out = e.scratch(w, h);
+        e.pixels("smear", &p, src, aux, &out, None);
+        out
+    };
+    let mut pre = src.clone();
+    for k in (1..=prefilters.min(effectcraft_raster::MAX_SMEAR_PREFILTERS)).rev() {
+        let frac = (max_taps as f64).powi(-(k as i32));
+        pre = pass(e, None, &pre, [0.0, 0.0], [-o[0], -o[1]], frac, (src.width, src.height));
+    }
+    pass(e, Some(dst), &pre, o, [0.0, 0.0], 1.0, (dst.width, dst.height))
 }
 
 /// `Image::blend_from`: blend `src` (same size) onto `dst`, clamping and quantising the result

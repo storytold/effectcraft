@@ -107,3 +107,63 @@ fn a_jump_at_a_hold_key_stays_two_places_without_a_smear() {
     let between = (482..1439).filter(|&x| alpha[x] > 1e-4).count();
     assert_eq!(between, 0, "{between} pixels lit between the two places");
 }
+
+/// [`scene`] with the comp's Adaptive Sample Limit and Samples Per Frame set.
+fn scene_with(w: u32, keys: &[(f64, f64, bool)], limit: u32, per_frame: u32) -> (Project, ItemId) {
+    let (mut p, cid) = scene(w, false, keys);
+    let comp = p.comp_mut(cid).unwrap();
+    (comp.motion_blur_adaptive_limit, comp.motion_blur_samples) = (limit, per_frame);
+    (p, cid)
+}
+
+/// A one-pixel column moving 3840 px a frame under a limit of 16: the 180° shutter spans
+/// 1920 px, so the 16 samples land 128 px apart, on pixels 0, 128 … 1920, twice the most pieces
+/// a smear takes.
+fn far_move() -> (Project, ItemId) {
+    scene_with(1, &[(0.0, 960.5 - 3840.0, false), (2.0, 960.5 + 3840.0, false)], 16, 16)
+}
+
+#[test]
+fn a_move_past_the_most_smear_pieces_leaves_no_gaps() {
+    let (p, cid) = far_move();
+    let alpha = row(&render(&p, cid, frame(1.0)));
+    let inner = &alpha[64..=1856];
+    let (lo, hi) = inner.iter().fold((f32::MAX, 0.0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    let dark = inner.iter().filter(|&&v| v <= 1e-6).count();
+    assert_eq!(dark, 0, "{dark} dark pixels inside the streak");
+    assert!(hi < 1.5 * lo, "the streak is uneven: {lo} to {hi}");
+}
+
+#[test]
+fn a_region_of_a_smear_equals_the_crop_of_the_whole_frame() {
+    // the region starts on pixel 520, 8 px past the sample on pixel 512, whose smear reaches
+    // 64 px into it
+    let (p, cid) = far_move();
+    let full = render(&p, cid, frame(1.0));
+    let roi =
+        Renderer::new(&p, &Stripes, RenderOpts { motion_blur: true, roi: Some([520.0, 0.0, 400.0, 8.0]), ..Default::default() }).comp_frame(cid, frame(1.0));
+    assert_eq!((roi.width, roi.height), (400, 8));
+    for x in 0..400 {
+        let (a, b) = (roi.get(x, 4)[3], full.get(x + 520, 4)[3]);
+        assert!((a - b).abs() < 1e-6, "pixel {}: {a} in the region, {b} in the frame", x + 520);
+    }
+}
+
+#[test]
+fn a_speeding_up_move_leaves_no_gaps() {
+    // a column keyed on every sample time, 16 samples at 2i² px: 2, 6, 10 … 58 px apart
+    let keys: Vec<(f64, f64, bool)> = (0..16).map(|i| (0.75 + i as f64 / 30.0, 100.5 + 2.0 * (i * i) as f64, false)).collect();
+    let (p, cid) = scene_with(1, &keys, 16, 16);
+    let alpha = row(&render(&p, cid, frame(1.0)));
+    let dark: Vec<usize> = (100..=550).filter(|&x| alpha[x] <= 1e-6).collect();
+    assert!(dark.is_empty(), "dark pixels inside the streak: {dark:?}");
+}
+
+#[test]
+fn a_small_jump_at_a_hold_key_with_two_samples_is_not_smeared() {
+    // Samples Per Frame 2 and a 2 px jump in the middle of the shutter: two samples, 2 px apart
+    let (p, cid) = scene_with(1, &[(0.0, 480.5, true), (1.0, 482.5, true)], 16, 2);
+    let alpha = row(&render(&p, cid, frame(1.0)));
+    assert!(alpha[480] > 0.4 && alpha[482] > 0.4, "both places show: {} and {}", alpha[480], alpha[482]);
+    assert!(alpha[481] < 1e-6, "pixel 481 between them is lit: {}", alpha[481]);
+}
