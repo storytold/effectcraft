@@ -1435,6 +1435,34 @@ fn render_progress_finishes_once_across_one_frame_items() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn render_progress_totals_every_output_module() {
+    let root = tmp("progress-outputs");
+    std::fs::create_dir_all(&root).unwrap();
+    let project = root.join("q.ecproj");
+    let p = project.to_str().unwrap();
+    let output = |name: &str| json!({"format": "gif", "output": root.join(name)}).to_string();
+    ok_json(&[
+        "run",
+        "--empty",
+        "--save-as",
+        p,
+        "comp.new",
+        r#"{"name":"Main","width":16,"height":16,"frameRate":10,"duration":0.3}"#,
+        "layer.newSolid",
+        "{}",
+        "renderQueue.add",
+        &output("first.gif"),
+        "render.addOutputModule",
+        &output("second.gif"),
+    ]);
+    let result = bin().args(["render", "--queue", "--project", p, "--progress"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert_progress(&stderr, 6);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn assert_progress(stderr: &str, expected: u64) {
     let mut last_done = None;
     let mut totals = vec![];

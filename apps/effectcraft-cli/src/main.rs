@@ -22,6 +22,8 @@
 //!     [--allow-missing]  render an item whose footage is missing or unreadable anyway (it fails otherwise, exit 1)
 //!     [--progress]  report queue progress on piped stderr up to four times a second, plus a final line on success:
 //!     `progress <frames done> <frames total> <seconds elapsed> <seconds left, or - when unknown>`
+//!     Counts frames once per output module across the queue. Elapsed time starts with the job.
+//!     Item descriptions start with `render: `. Line breaks in descriptions and diagnostics become spaces.
 //!     [--allow-missing-effects]  render although the project uses effects that are not installed (default: exit 1)
 //! effectcraft-cli render --template T.ectemplate [--values V.json] --out FILE
 //! effectcraft-cli render-frame --template T.ectemplate [--values V.json] [--time S] [--out F.png]
@@ -133,6 +135,9 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            anyway (it fails with exit 1 otherwise)
                                            --progress: progress lines on stderr when it is not a terminal
                                            (progress <frames done> <total> <seconds elapsed> <seconds left|->)
+                                           Counts frames per output across the queue and seconds since job start.
+                                           Prefixes item descriptions with `render: ` and replaces line breaks
+                                           in descriptions and diagnostics with spaces.
                                            --allow-missing-effects: render although the project uses effects
                                            that are not installed (default: exit 1 naming them; EFFECTCRAFT_HELPERS=1
                                            starts the external effect helpers first)
@@ -1170,21 +1175,36 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     Ok(())
 }
 
+fn output_frames(s: &Session, item: &effectcraft_engine::project::render_queue::RenderQueueItem) -> Option<u64> {
+    Some(item.settings.frame_count(s.project.comp(item.comp)?).saturating_mul(item.output_modules().count() as u64))
+}
+
+fn queue_frames_done(s: &Session, attempted: &std::collections::HashSet<u64>, p: &effectcraft_engine::JobState) -> Option<u64> {
+    use effectcraft_engine::project::render_queue::RenderStatus;
+    let current = p.current?;
+    // The worker accounts for segments that finished between polls. Only add
+    // earlier items whose success has reached the project.
+    let done = p.completed_output_frames.saturating_add(p.done);
+    s.project
+        .render_queue
+        .iter()
+        .take_while(|it| it.id != current)
+        .filter(|it| attempted.contains(&it.id) && matches!(it.status, RenderStatus::Done))
+        .try_fold(done, |done, it| Some(done.saturating_add(output_frames(s, it)?)))
+}
+
 /// Poll the queue and return the count for a final piped update. The caller
 /// emits that update only after checking all item outcomes.
 fn wait_for_render(s: &mut Session, attempted: &std::collections::HashSet<u64>, lines: bool) -> Option<u64> {
-    use effectcraft_engine::project::render_queue::RenderStatus;
     let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
     // `--progress`: one line per update for a program reading stderr (a terminal gets the live line).
-    // The engine restarts its counter for each item and output module. Count
-    // each item's frames once, even when an entire item falls between polls.
     let mut total = 0u64;
     let mut single_output = attempted.len() == 1;
     if lines {
         for it in s.project.render_queue.iter().filter(|i| attempted.contains(&i.id)) {
             single_output &= it.output_modules().count() == 1;
-            if let Some(comp) = s.project.comp(it.comp) {
-                total = total.saturating_add(it.settings.frame_count(comp));
+            if let Some(frames) = output_frames(s, it) {
+                total = total.saturating_add(frames);
             }
         }
     }
@@ -1194,13 +1214,7 @@ fn wait_for_render(s: &mut Session, attempted: &std::collections::HashSet<u64>, 
         if lines
             && last_line.elapsed() >= std::time::Duration::from_millis(250)
             && let Some(p) = s.render_progress()
-            && let Some(current) = p.current
-            // A refused or failed item contributes no completed frames. Only
-            // advance past items whose success has reached the project.
-            && let Some(done) = s.project.render_queue.iter()
-                .take_while(|it| it.id != current)
-                .filter(|it| attempted.contains(&it.id) && matches!(it.status, RenderStatus::Done))
-                .try_fold(p.done, |done, it| Some(done.saturating_add(it.settings.frame_count(s.project.comp(it.comp)?))))
+            && let Some(done) = queue_frames_done(s, attempted, &p)
             && p.total > 0
             && done < total
             && last_done.is_none_or(|last| done > last)
@@ -1876,6 +1890,26 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Args, String> {
         Args::parse(args.iter().map(|a| a.to_string()).collect())
+    }
+
+    #[test]
+    fn queue_progress_counts_unobserved_outputs_and_prior_successes() {
+        use effectcraft_engine::project::render_queue::RenderStatus;
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name":"Main","frameRate":10,"duration":1})).unwrap();
+        for name in ["first", "failed", "current"] {
+            s.execute("renderQueue.add", json!({"output":format!("{name}.gif")})).unwrap();
+            s.execute("render.addOutputModule", json!({"output":format!("{name}-extra.gif")})).unwrap();
+        }
+        let queue = &mut std::sync::Arc::make_mut(&mut s.project).render_queue;
+        let attempted = queue.iter().map(|it| it.id).collect();
+        queue[0].status = RenderStatus::Done;
+        queue[1].status = RenderStatus::Failed("refused".into());
+        // The first poll already sees the second output of the third item.
+        let mut p = effectcraft_engine::JobState { current: Some(queue[2].id), completed_output_frames: 10, done: 1, total: 10, ..Default::default() };
+        assert_eq!(queue_frames_done(&s, &attempted, &p), Some(31));
+        p.done += 1;
+        assert_eq!(queue_frames_done(&s, &attempted, &p), Some(32));
     }
 
     /// Unknown options are usage errors naming them, not ignored (#168).
