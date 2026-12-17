@@ -885,9 +885,10 @@ fn footage_views_keep_the_pixels_of_footage_no_conversion_touches() {
 /// In a managed project, the Footage panel and the Project panel thumbnail draw tone-mapped HLG
 /// footage as the composition shows it at native size, in display values whatever the working
 /// space (linear, or wider than the output) and through the HDR step Project Settings choose
-/// (Compand, Tone Map), while the trackers' native-size frames hold the layer's working-space
-/// picture. Linearize Working Space changes neither view, so the thumbnail keeps its key; another
-/// SDR output space or HDR mode changes both, and the key.
+/// (Compand, Tone Map), at every bit depth: 8 and 16 bpc clip light above 1.0 in the working space
+/// before the HDR step, as integer pipelines do. The trackers' native-size frames hold the layer's
+/// working-space picture. At 32 bpc Linearize Working Space changes neither view, so the thumbnail
+/// keeps its key; another SDR output space, HDR mode or bit depth changes the key.
 #[test]
 fn tone_mapped_hlg_views_draw_the_footage_as_the_comp_shows_it() {
     let mut s = session();
@@ -899,34 +900,54 @@ fn tone_mapped_hlg_views_draw_the_footage_as_the_comp_shows_it() {
     let thumb = |s: &Session| (s.thumbnail_job(h, Tick::ZERO, 64).unwrap())().unwrap().2;
     for hdr in ["clip", "compand", "toneMap"] {
         for settings in [json!({"workingSpace": "srgb", "linearize": true}), json!({"workingSpace": "rec2020", "linearize": false})] {
-            let what = format!("{hdr}, {settings}");
-            s.execute_checked("file.projectSettings", json!({"bitDepth": 32, "outputSpace": "srgb", "hdr": hdr})).unwrap();
-            s.execute_checked("file.projectSettings", settings.clone()).unwrap();
-            let f = match &s.project.item(h).unwrap().kind {
-                ItemKind::Footage(f) => f.clone(),
-                _ => panic!("not footage"),
-            };
-            let shown = s.render(c, Tick::ZERO, RenderOpts::default());
-            if hdr != "clip" {
-                let unstepped = s.render(c, Tick::ZERO, RenderOpts { skip_hdr_step: true, ..Default::default() });
-                assert!(gap(&shown, &unstepped) > 0.01, "{what}: the HDR step leaves the comp as it is: nothing to compare");
+            let mut float = None;
+            for depth in [32, 16, 8] {
+                let what = format!("{hdr}, {settings}, {depth} bpc");
+                s.execute_checked("file.projectSettings", json!({"bitDepth": depth, "outputSpace": "srgb", "hdr": hdr})).unwrap();
+                s.execute_checked("file.projectSettings", settings.clone()).unwrap();
+                let f = match &s.project.item(h).unwrap().kind {
+                    ItemKind::Footage(f) => f.clone(),
+                    _ => panic!("not footage"),
+                };
+                let shown = s.render(c, Tick::ZERO, RenderOpts::default());
+                let comp = s.project.comp(c).unwrap();
+                let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
+                let layer = r.layer_source(&effectcraft_render::EvalCtx::new(&s.project, c, comp, Tick::ZERO), &comp.layers[0]).unwrap();
+                assert!(gap(&shown, &layer.img) > 0.01, "{what}: the working space draws as the display does: nothing to compare");
+                if depth == 32 {
+                    if hdr != "clip" {
+                        let unstepped = s.render(c, Tick::ZERO, RenderOpts { skip_hdr_step: true, ..Default::default() });
+                        assert!(gap(&shown, &unstepped) > 0.01, "{what}: the HDR step leaves the comp as it is: nothing to compare");
+                    }
+                    assert!(layer.img.data.iter().any(|p| p[..3].iter().any(|&v| v > p[3] + 0.01)), "{what}: no light above 1.0 in the working space to clip");
+                    float = Some(shown.clone());
+                } else if hdr != "clip" {
+                    // The float comp's frame, clipped after its HDR step: what a view that skips
+                    // the depth's clip before the step shows.
+                    let mut clipped_after = float.clone().expect("the 32 bpc frame");
+                    clipped_after.data.iter_mut().for_each(|p| p[..3].iter_mut().for_each(|v| *v = v.clamp(0.0, 1.0)));
+                    assert!(gap(&shown, &clipped_after) > 0.01, "{what}: clipping before the HDR step draws as clipping after it: nothing to compare");
+                }
+                let panel = crate::commands::footage_panel::frame(&s, h, &f, Tick::ZERO).unwrap();
+                assert!(gap(&panel, &shown) < 1e-3, "{what}: Footage panel {:?} against the comp's {:?}", panel.data, shown.data);
+                let want = shown.to_rgba8();
+                let worst = thumb(&s).iter().zip(&want).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+                assert!(worst <= 1, "{what}: thumbnail {:?} against the comp's {want:?}", thumb(&s));
+                let (img, _) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
+                assert!(gap(&img, &layer.img) < 1e-4, "{what}: tracker source frame {:?} against the layer's {:?}", img.data, layer.img.data);
             }
-            let comp = s.project.comp(c).unwrap();
-            let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
-            let layer = r.layer_source(&effectcraft_render::EvalCtx::new(&s.project, c, comp, Tick::ZERO), &comp.layers[0]).unwrap();
-            assert!(gap(&shown, &layer.img) > 0.01, "{what}: the working space draws as the display does: nothing to compare");
-            let panel = crate::commands::footage_panel::frame(&s, h, &f, Tick::ZERO).unwrap();
-            assert!(gap(&panel, &shown) < 1e-3, "{what}: Footage panel {:?} against the comp's {:?}", panel.data, shown.data);
-            let want = shown.to_rgba8();
-            let worst = thumb(&s).iter().zip(&want).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
-            assert!(worst <= 1, "{what}: thumbnail {:?} against the comp's {want:?}", thumb(&s));
-            let (img, _) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
-            assert!(gap(&img, &layer.img) < 1e-4, "{what}: tracker source frame {:?} against the layer's {:?}", img.data, layer.img.data);
         }
+        let keys = [8, 16, 32].map(|depth| {
+            s.execute_checked("file.projectSettings", json!({"bitDepth": depth, "workingSpace": "srgb", "linearize": true, "outputSpace": "srgb", "hdr": hdr}))
+                .unwrap();
+            s.thumbnail_key(h, Tick::ZERO, 64).unwrap()
+        });
+        assert!(keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2], "{hdr}: bit depths share a thumbnail key: {keys:?}");
     }
     let mut seen: Vec<(&str, u128, Vec<u8>)> = Vec::new();
     for hdr in ["clip", "compand", "toneMap"] {
-        s.execute_checked("file.projectSettings", json!({"workingSpace": "srgb", "linearize": false, "outputSpace": "srgb", "hdr": hdr})).unwrap();
+        s.execute_checked("file.projectSettings", json!({"bitDepth": 32, "workingSpace": "srgb", "linearize": false, "outputSpace": "srgb", "hdr": hdr}))
+            .unwrap();
         let (key, before) = (s.thumbnail_key(h, Tick::ZERO, 64).unwrap(), thumb(&s));
         s.execute_checked("file.projectSettings", json!({"linearize": true})).unwrap();
         assert_eq!(s.thumbnail_key(h, Tick::ZERO, 64).unwrap(), key, "{hdr}: Linearize Working Space rebuilt the thumbnail");
