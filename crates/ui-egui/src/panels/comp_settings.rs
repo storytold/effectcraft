@@ -166,11 +166,7 @@ fn ae_timecode(smpte: &str) -> String {
 
 /// A length as the Duration field shows it: a plain frame count in Frames style, else timecode.
 fn field_text(frames: i64, rate: FrameRate, as_frames: bool) -> String {
-    if as_frames {
-        frames.to_string()
-    } else {
-        ae_timecode(&format_timecode_frames(frames, rate, rate.supports_drop_frame()))
-    }
+    if as_frames { frames.to_string() } else { ae_timecode(&format_timecode_frames(frames, rate, rate.supports_drop_frame())) }
 }
 
 /// The frame count typed into a field; in Frames style bare digits are a count of frames.
