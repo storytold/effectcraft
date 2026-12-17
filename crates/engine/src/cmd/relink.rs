@@ -506,6 +506,15 @@ mod tests {
         assert!(s.execute("footage.relink", json!({"item": id.0, "path": main})).is_err());
         assert_eq!(get(&s, id), original);
         assert_eq!(get(&s, ItemId(other)).path, old);
+
+        // Replace Footage probes the main file before searching for companions too.
+        std::fs::write(&main, b"valid").unwrap();
+        let before = s.history.undo.len();
+        let err = s.execute("file.replaceFootage", json!({"items": [id.0], "path": main})).unwrap_err();
+        assert!(err.to_string().contains("changed"), "{err}");
+        assert_eq!(get(&s, id), original);
+        assert_eq!(get(&s, ItemId(other)).path, old);
+        assert_eq!(s.history.undo.len(), before);
     }
 
     #[test]

@@ -1136,6 +1136,12 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let src = crate::sequence::source_of(s.services.as_ref(), &path, opts);
+    // Companion checks may take long enough for the selected file to
+    // change. A picture clock is only valid for the version we probed.
+    let before = match &src {
+        crate::sequence::Source::File(file) => s.services.stamp(file),
+        _ => None,
+    };
     // Replace also locates moved media. Existing MPEG-2 edits address the source on their saved clock.
     let mut f = match (&src, existing) {
         (crate::sequence::Source::File(path), Some(ItemKind::Footage(old)))
@@ -1165,6 +1171,9 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => vec![],
     };
+    if f.mpeg_picture_clock && (before.is_none() || s.services.stamp(&f.path) != before) {
+        return Err(bad("file.replaceFootage", "footage changed or could not be verified during replacement; try again"));
+    }
     let relinked: Vec<u64> = moved.iter().map(|(id, _)| id.0).collect();
     for nf in std::iter::once(&f).chain(moved.iter().map(|(_, nf)| nf)) {
         s.stored_paths.allow(nf);
