@@ -18,8 +18,9 @@ use crate::render::{FloatCurve, FootageSource, RenderOpts};
 /// the second frame), `matte_black.png` / `matte_white.png` (a
 /// semi-transparent green premultiplied against black / white, read as straight), `half.png`
 /// (white at 25 % alpha), `wide.png` (10×10 white), `hlg.mov` (4×4, 10 fps: a colour ramp
-/// across, as an HLG recording's signal), `ramp.exr` (4×4: a grey ramp across in linear light,
-/// handed over encoded as the read's [`FloatCurve`] says, as float files are).
+/// across, and a saturated green along the bottom row, as an HLG recording's signal), `ramp.exr`
+/// (4×4: a grey ramp across in linear light, handed over encoded as the read's [`FloatCurve`]
+/// says, as float files are).
 struct Synthetic;
 
 fn file_px(path: &str, x: u32, y: u32) -> [f32; 4] {
@@ -40,7 +41,8 @@ fn file_px(path: &str, x: u32, y: u32) -> [f32; 4] {
         "half.png" => [1.0, 1.0, 1.0, 0.25],
         "hlg.mov" => {
             let v = [0.25, 0.5, 0.75, 1.0][x.min(3) as usize];
-            [v, v * 0.6, v * 0.3, 1.0]
+            // BT.2020 green outside sRGB's gamut: negative red and blue there.
+            if y == 3 { [v * 0.2, v, v * 0.2, 1.0] } else { [v, v * 0.6, v * 0.3, 1.0] }
         }
         "ramp.exr" => {
             let v = [0.05, 0.2, 0.5, 0.9][x.min(3) as usize];
@@ -885,9 +887,10 @@ fn footage_views_keep_the_pixels_of_footage_no_conversion_touches() {
 /// In a managed project, the Footage panel and the Project panel thumbnail draw tone-mapped HLG
 /// footage as the composition shows it at native size, in display values whatever the working
 /// space (linear, or wider than the output) and through the HDR step Project Settings choose
-/// (Compand, Tone Map), at every bit depth: 8 and 16 bpc clip light above 1.0 in the working space
-/// before the HDR step, as integer pipelines do. The trackers' native-size frames hold the layer's
-/// working-space picture. At 32 bpc Linearize Working Space changes neither view, so the thumbnail
+/// (Compand, Tone Map), at every bit depth: 8 and 16 bpc clip the working-space picture to 0..1
+/// before the output steps, as integer pipelines do, so light above 1.0 and colours outside the
+/// working space's gamut are cut before the HDR step and the conversion to a wider output. The
+/// trackers' native-size frames hold the layer's working-space picture. At 32 bpc Linearize Working Space changes neither view, so the thumbnail
 /// keeps its key; another SDR output space, HDR mode or bit depth changes the key.
 #[test]
 fn tone_mapped_hlg_views_draw_the_footage_as_the_comp_shows_it() {
@@ -899,11 +902,17 @@ fn tone_mapped_hlg_views_draw_the_footage_as_the_comp_shows_it() {
     s.execute("layer.addItem", json!({"item": h.0})).unwrap();
     let thumb = |s: &Session| (s.thumbnail_job(h, Tick::ZERO, 64).unwrap())().unwrap().2;
     for hdr in ["clip", "compand", "toneMap"] {
-        for settings in [json!({"workingSpace": "srgb", "linearize": true}), json!({"workingSpace": "rec2020", "linearize": false})] {
+        // An sRGB working space under a Rec. 2020 output also clips the footage's colours outside
+        // its gamut before the output conversion, which shows without an HDR step too.
+        for (settings, narrower) in [
+            (json!({"workingSpace": "srgb", "linearize": false, "outputSpace": "rec2020"}), true),
+            (json!({"workingSpace": "srgb", "linearize": true, "outputSpace": "srgb"}), false),
+            (json!({"workingSpace": "rec2020", "linearize": false, "outputSpace": "srgb"}), false),
+        ] {
             let mut float = None;
             for depth in [32, 16, 8] {
                 let what = format!("{hdr}, {settings}, {depth} bpc");
-                s.execute_checked("file.projectSettings", json!({"bitDepth": depth, "outputSpace": "srgb", "hdr": hdr})).unwrap();
+                s.execute_checked("file.projectSettings", json!({"bitDepth": depth, "hdr": hdr})).unwrap();
                 s.execute_checked("file.projectSettings", settings.clone()).unwrap();
                 let f = match &s.project.item(h).unwrap().kind {
                     ItemKind::Footage(f) => f.clone(),
@@ -920,13 +929,22 @@ fn tone_mapped_hlg_views_draw_the_footage_as_the_comp_shows_it() {
                         assert!(gap(&shown, &unstepped) > 0.01, "{what}: the HDR step leaves the comp as it is: nothing to compare");
                     }
                     assert!(layer.img.data.iter().any(|p| p[..3].iter().any(|&v| v > p[3] + 0.01)), "{what}: no light above 1.0 in the working space to clip");
+                    if narrower {
+                        assert!(
+                            layer.img.data.iter().any(|p| p[..3].iter().any(|&v| v < -0.01)),
+                            "{what}: no colour outside the working space's gamut to clip"
+                        );
+                    }
                     float = Some(shown.clone());
-                } else if hdr != "clip" {
-                    // The float comp's frame, clipped after its HDR step: what a view that skips
-                    // the depth's clip before the step shows.
+                } else if hdr != "clip" || narrower {
+                    // The float comp's frame, clipped after its output steps: what a view that
+                    // skips the depth's clip in the working space shows.
                     let mut clipped_after = float.clone().expect("the 32 bpc frame");
                     clipped_after.data.iter_mut().for_each(|p| p[..3].iter_mut().for_each(|v| *v = v.clamp(0.0, 1.0)));
-                    assert!(gap(&shown, &clipped_after) > 0.01, "{what}: clipping before the HDR step draws as clipping after it: nothing to compare");
+                    assert!(
+                        gap(&shown, &clipped_after) > 0.01,
+                        "{what}: clipping in the working space draws as clipping after the output steps: nothing to compare"
+                    );
                 }
                 let panel = crate::commands::footage_panel::frame(&s, h, &f, Tick::ZERO).unwrap();
                 assert!(gap(&panel, &shown) < 1e-3, "{what}: Footage panel {:?} against the comp's {:?}", panel.data, shown.data);

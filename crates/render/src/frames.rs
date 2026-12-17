@@ -85,7 +85,7 @@ fn converted_footage_frame(img: Arc<Image>, f: &Footage, pipe: &crate::color::Pi
 /// takes from the colour pipeline `pipe` for footage `f`, for the keys of cached views: a
 /// pipeline change that leaves it alone leaves the view's pixels alone. That includes the HDR
 /// mode the view's conversion goes through and, at 8 and 16 bpc, the depth and the working space
-/// it clamps in. `None` for footage no conversion touches: its view takes nothing from the
+/// it clamps in (its gamut and encoding). `None` for footage no conversion touches: its view takes nothing from the
 /// pipeline.
 pub fn footage_view_key(
     f: &Footage,

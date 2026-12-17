@@ -46,9 +46,10 @@ pub enum ToneMapView {
     Float(HdrStep),
     /// 8 and 16 bpc: converted into the working space as the layer is ([`Pipe::tone_map_in`]),
     /// clamped and quantised to the depth there as the layer is, then the comp's output steps
-    /// ([`Pipe::encode_output`]): an integer comp clips light above 1.0 in the working space
-    /// before its HDR step. The pipe holds only what those steps read, so the view's key changes
-    /// with nothing else.
+    /// ([`Pipe::encode_output`]). An integer comp clips the working-space picture to 0..1 before
+    /// those steps: light above 1.0 before the HDR step, and colours outside the working space's
+    /// gamut before a wider output space. The view still ends in the output's encoding. The pipe
+    /// holds only what those steps read, so the view's key changes with nothing else.
     Quantized(Conversion, Pipe),
 }
 
@@ -163,8 +164,8 @@ impl Pipe {
     /// of [`output_hdr`]: the conversion to light in the output's primaries, the HDR mode (`Clip`
     /// without a step) and the output's curve, so a working space's own encoding, linear or not,
     /// never reaches the view; unmanaged, this converts as [`Pipe::tone_map_in`]. At 8 and 16
-    /// bpc, the comp's own steps, which clamp and quantise in the working space
-    /// ([`ToneMapView::Quantized`]).
+    /// bpc, the comp's own steps, which clamp and quantise in the working space and then encode
+    /// for the output ([`ToneMapView::Quantized`]).
     pub fn tone_map_view(&self, f: &Footage) -> Option<ToneMapView> {
         let to_working = self.tone_map_in(f)?;
         if self.levels.is_some() {
