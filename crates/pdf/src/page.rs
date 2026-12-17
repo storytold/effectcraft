@@ -52,6 +52,9 @@ pub fn pages(file: &File) -> Vec<Page> {
                     }
                 }
             }
+            // The reader can omit an unreadable Kids array. A Pages branch
+            // with no children must not turn into a blank page.
+            None if file.get(node, "Type").and_then(Obj::name) == Some("Pages") => {}
             _ => {
                 let b = crop.or(media).unwrap_or_else(|| vec![0.0, 0.0, 612.0, 792.0]);
                 let bbox = normalized(&b).unwrap_or([0.0, 0.0, 612.0, 792.0]);

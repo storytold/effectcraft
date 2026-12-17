@@ -3,14 +3,14 @@
 use crate::{Error, parse};
 
 fn document(extra: &str, tail: &[(u32, u16, String)]) -> Vec<u8> {
-    document_with_catalog(&format!("/Pages 2 0 R {extra}"), tail)
+    document_with_kids(extra, "[3 0 R]", tail)
 }
 
-fn document_with_catalog(entries: &str, tail: &[(u32, u16, String)]) -> Vec<u8> {
+fn document_with_kids(extra: &str, kids: &str, tail: &[(u32, u16, String)]) -> Vec<u8> {
     let content = "/GS gs 1 0 0 rg 0 0 20 10 re f";
     let mut objects = vec![
-        (1, 0, format!("<< /Type /Catalog {entries} >>")),
-        (2, 0, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+        (1, 0, format!("<< /Type /Catalog /Pages 2 0 R {extra} >>")),
+        (2, 0, format!("<< /Type /Pages /Kids {kids} /Count 1 >>")),
         (3, 0, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 10] /Resources << /ExtGState << /GS << /ca 5 7 R >> >> >> /Contents 4 0 R >>".into()),
         (4, 0, format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len())),
         (5, 7, "0.25".into()),
@@ -62,8 +62,14 @@ fn excessive_inline_nesting_omits_the_entire_optional_value_without_changing_the
 
 #[test]
 fn excessive_inline_nesting_in_required_pages_returns_an_error_instead_of_partial_art() {
-    let pages = format!("/Pages << /Type /Pages /Kids [3 0 R {}0{}] /Count 2 >>", "[".repeat(80), "]".repeat(80));
-    let bytes = document_with_catalog(&pages, &[]);
+    let fixture = |depth| {
+        let kids = format!("[3 0 R {}0{}]", "[".repeat(depth), "]".repeat(depth));
+        document_with_kids("", &kids, &[])
+    };
+    let shallow = fixture(1);
+    assert_eq!(crate::page_count(&shallow), 1);
+    assert_eq!(parse(&shallow).unwrap(), parse(&document("", &[])).unwrap());
+    let bytes = fixture(80);
     assert_eq!(crate::page_count(&bytes), 0);
     assert_eq!(parse(&bytes), Err(Error::NoPages));
 }
