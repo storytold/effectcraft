@@ -51,13 +51,20 @@ fn import_timeline(s: &mut Session, p: &Value) -> Result<Value> {
         }
         crate::sequence::probe_path(importer.as_deref()?, services.as_ref(), m, rate).ok()
     };
-    let res = s.edit("Import Timeline", None, |proj, st| {
+    let mut res = s.edit("Import Timeline", None, |proj, st| {
         let r = effectcraft_interchange::import(proj, &bytes, format, &opts, &mut probe).map_err(|e| EngineError::Other(e.to_string()))?;
         st.project_selection = r.comps.clone();
         Ok(r)
     })?;
     if let Some(c) = res.comps.first() {
         s.open_comp(*c);
+    }
+    if res.format == Some(TimelineFormat::Edl) {
+        for warning in &mut res.warnings {
+            if warning.starts_with("EDL has no frame rate") {
+                *warning = warning.replace("ImportOptions::edl_frame_rate", "edlFrameRate");
+            }
+        }
     }
     let n = res.missing.len();
     s.toast(match n {

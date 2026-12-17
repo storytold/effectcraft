@@ -374,7 +374,8 @@ fn main() {
             if json_out {
                 say!("{}", json!({"error": e}));
             }
-            note!("effectcraft-cli {cmd}: {e}");
+            let detail = e.strip_prefix(&format!("{cmd}: ")).unwrap_or(&e);
+            note!("effectcraft-cli {cmd}: {detail}");
             std::process::exit(1);
         }
     }
@@ -1039,7 +1040,12 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     } else if args.flag("--demo") || !args.flag("--empty") {
         s.execute("file.openDemoProject", json!({})).map_err(|e| Failure::Error(e.to_string()))?;
     }
-    let err = |e: effectcraft_engine::EngineError| Failure::Error(e.to_string());
+    let err = |e: effectcraft_engine::EngineError| match e {
+        effectcraft_engine::EngineError::BadParams { cmd, msg } if cmd == "renderQueue.add" && msg.starts_with("format: ") => {
+            Failure::Error(format!("render: invalid parameters: {msg}"))
+        }
+        other => Failure::Error(other.to_string()),
+    };
     if !args.flag("--queue") {
         let Some(out) = args.opt("--out") else { return usage_err("render: --out FILE is required (or --queue)") };
         let out = &from_cwd(out)?;
