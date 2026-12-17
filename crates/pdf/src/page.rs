@@ -29,24 +29,17 @@ pub struct Page {
     pub rotate: i32,
 }
 
-/// The pages in order.
+/// The pages whose indices are known. Stop at the first gap: the pages
+/// before it are still usable, but later siblings could select different art.
 pub fn pages(file: &File) -> Vec<Page> {
     let mut out = vec![];
     let Some(cat) = file.catalog() else { return out };
     let Some(root) = file.get_dict(cat, "Pages") else { return out };
     /// Collects the pages under `node`, passing on the attributes pages inherit (resources,
     /// MediaBox, CropBox, /Rotate); bounded in depth and page count.
-    fn walk(
-        file: &File,
-        node: &Dict,
-        inherited: (Option<Dict>, Option<Vec<f64>>, Option<Vec<f64>>, i32),
-        out: &mut Vec<Page>,
-        gap: &mut bool,
-        depth: usize,
-    ) -> Option<()> {
+    fn walk(file: &File, node: &Dict, inherited: (Option<Dict>, Option<Vec<f64>>, Option<Vec<f64>>, i32), out: &mut Vec<Page>, depth: usize) -> Option<()> {
         if depth > 32 || out.len() > 10_000 {
-            *gap = true;
-            return Some(());
+            return None;
         }
         let res = file.get_dict(node, "Resources").cloned().or(inherited.0);
         let media = file.get(node, "MediaBox").map(|m| file.nums(m)).filter(|v| is_area(v)).or(inherited.1);
@@ -57,18 +50,15 @@ pub fn pages(file: &File) -> Vec<Page> {
             Some(kids) if kind != Some("Page") => {
                 for k in kids {
                     if let Some(d) = file.resolve(k).dict() {
-                        walk(file, d, (res.clone(), media.clone(), crop.clone(), rot), out, gap, depth + 1)?;
+                        walk(file, d, (res.clone(), media.clone(), crop.clone(), rot), out, depth + 1)?;
                     } else if matches!(k, Obj::Ref(..)) {
                         // A broken page reference can hide a page. Keep accepting
                         // stray numeric tokens that never referred to a page.
-                        *gap = true;
+                        return None;
                     }
                 }
             }
-            // Keep real pages before a damaged tail. If another page follows a gap,
-            // its saved index is ambiguous and skipping the gap would select different art.
-            None if kind == Some("Pages") || (kind.is_none() && matches!(node.get("Kids"), Some(Obj::OmittedKids))) => *gap = true,
-            _ if *gap => return None,
+            None if kind == Some("Pages") || (kind.is_none() && matches!(node.get("Kids"), Some(Obj::OmittedKids))) => return None,
             _ => {
                 let b = crop.or(media).unwrap_or_else(|| vec![0.0, 0.0, 612.0, 792.0]);
                 let bbox = normalized(&b).unwrap_or([0.0, 0.0, 612.0, 792.0]);
@@ -85,10 +75,7 @@ pub fn pages(file: &File) -> Vec<Page> {
         }
         Some(())
     }
-    let mut gap = false;
-    if walk(file, root, (None, None, None, 0), &mut out, &mut gap, 0).is_none() {
-        out.clear();
-    }
+    let _ = walk(file, root, (None, None, None, 0), &mut out, 0);
     out
 }
 
