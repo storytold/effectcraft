@@ -498,3 +498,26 @@ fn failed_save_or_delete_of_a_saved_workspace_keeps_the_file() {
     restarted.set_workspace("Kept");
     assert_eq!(restarted.ui.dock, saved);
 }
+
+#[test]
+fn workspace_order_and_bar_count_persist_and_survive_rename_and_reset() {
+    let dir = scratch_dir("ws-order");
+    let launch = || EffectcraftApp::new(Session { config: Some(Arc::new(DirConfig::new(&dir))), ..Default::default() });
+    let mut app = launch();
+    let ctx = egui::Context::default();
+    let invoke = |app: &mut EffectcraftApp, id: &str, params| effectcraft_ui_egui::menus::invoke(app, &ctx, id, params).unwrap();
+
+    invoke(&mut app, "window.saveWorkspaceAs", json!({"name": "vfx"}));
+    invoke(&mut app, "window.editWorkspaces", json!({"order": ["vfx", "Default", "Standard"], "barCount": 3}));
+    assert_eq!(app.bar_workspaces(), ["vfx", "Default", "Standard"]);
+
+    invoke(&mut app, "window.editWorkspaces", json!({"name": "vfx", "rename": "VFX Pro"}));
+    assert_eq!(app.bar_workspaces(), ["VFX Pro", "Default", "Standard"]);
+    drop(app);
+
+    let mut restarted = launch();
+    assert_eq!(restarted.bar_workspaces(), ["VFX Pro", "Default", "Standard"]);
+    invoke(&mut restarted, "window.editWorkspaces", json!({"resetOrder": true}));
+    assert_eq!(restarted.bar_workspaces(), ["Default", "Review", "Learn", "Small Screen", "Standard"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
