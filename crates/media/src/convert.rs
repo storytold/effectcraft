@@ -58,9 +58,9 @@ impl AlphaOp {
     #[inline(always)]
     fn float(self, v: f32) -> f32 {
         match self.float {
-            // Float footage with no HLG or PQ signal to restore (OpenEXR) gets the default.
-            FloatCurve::Srgb | FloatCurve::Signal => encode(v),
-            FloatCurve::Gamma24 => v.abs().powf(1.0 / 2.4).copysign(v),
+            // Float footage with no HLG or PQ signal to restore (OpenEXR) gets the project's curve.
+            FloatCurve::Srgb | FloatCurve::Signal { gamma24: false } => encode(v),
+            FloatCurve::Gamma24 | FloatCurve::Signal { gamma24: true } => v.abs().powf(1.0 / 2.4).copysign(v),
             FloatCurve::Linear => v,
         }
     }
@@ -200,7 +200,7 @@ pub(crate) fn frame_to_image_in<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp, mu
         PixelsRef::Rgba8(d) => convert_rgba8(&mut img.data, d, w, op, |p| p),
         PixelsRef::RgbaF32 { pixels: d, curve } => {
             // linear premultiplied → encoded premultiplied
-            let curve = curve.filter(|_| op.float == FloatCurve::Signal);
+            let curve = curve.filter(|_| matches!(op.float, FloatCurve::Signal { .. }));
             let encode = |v: f32| curve.map_or_else(|| op.float(v), |t| craft_color::from_linear(v, t));
             img.data.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
                 let src = &d[y * w * 4..(y + 1) * w * 4];

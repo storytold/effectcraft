@@ -300,8 +300,8 @@ impl FootageSource for FloatFile {
     }
     fn frame_with(&self, _: ItemId, f: &Footage, _: Tick, _: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
         let c = self.0.map(|v| match float {
-            FloatCurve::Srgb | FloatCurve::Signal => ColorSpace::Srgb.encode(v),
-            FloatCurve::Gamma24 => v.powf(1.0 / 2.4),
+            FloatCurve::Srgb | FloatCurve::Signal { gamma24: false } => ColorSpace::Srgb.encode(v),
+            FloatCurve::Gamma24 | FloatCurve::Signal { gamma24: true } => v.powf(1.0 / 2.4),
             FloatCurve::Linear => v,
         });
         Some(Arc::new(Image::filled(f.width, f.height, [c[0], c[1], c[2], 1.0])))

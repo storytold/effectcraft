@@ -97,8 +97,8 @@ impl Synthetic {
                 }
                 if f.path.ends_with(".exr") {
                     let encode = |v: f32| match float {
-                        FloatCurve::Srgb | FloatCurve::Signal => effectcraft_color::ColorSpace::Srgb.encode(v),
-                        FloatCurve::Gamma24 => v.powf(1.0 / 2.4),
+                        FloatCurve::Srgb | FloatCurve::Signal { gamma24: false } => effectcraft_color::ColorSpace::Srgb.encode(v),
+                        FloatCurve::Gamma24 | FloatCurve::Signal { gamma24: true } => v.powf(1.0 / 2.4),
                         FloatCurve::Linear => v,
                     };
                     p = [encode(p[0]), encode(p[1]), encode(p[2]), p[3]];

@@ -185,9 +185,9 @@ fn worst_gap(a: &effectcraft_raster::Image, b: &effectcraft_raster::Image) -> f3
 }
 
 /// RGB deeper than 8 bits tagged HLG or PQ reaches a project that decodes the footage's
-/// Rec. 2100 profile (with a working space, or HLG the tone map converts without one) as the
-/// signal it carries, as the same signal in 8-bit RGB does: the profile then decodes it once,
-/// and the two render alike.
+/// Rec. 2100 profile (with a working space, or HLG the tone map converts without one, at either
+/// Working Gamma) as the signal it carries, as the same signal in 8-bit RGB does: the profile
+/// then decodes it once, and the two render alike.
 #[test]
 fn hlg_and_pq_wide_rgb_reach_the_compositor_as_8_bit_rgb_does() -> TestResult {
     use crate::convert::{AlphaOp, frame_to_image};
@@ -196,20 +196,20 @@ fn hlg_and_pq_wide_rgb_reach_the_compositor_as_8_bit_rgb_does() -> TestResult {
     use effectcraft_render::color::Pipe;
 
     let managed = ProjectSettings { working_space: Some(ColorSpace::Srgb), ..Default::default() };
-    let unmanaged = ProjectSettings { working_space: None, ..Default::default() };
+    let unmanaged = |gamma| ProjectSettings { working_space: None, working_gamma: gamma, ..Default::default() };
     for (curve, profile) in [(Transfer::Hlg, ColorSpace::Rec2100Hlg), (Transfer::Pq, ColorSpace::Rec2100Pq)] {
         let (wide, narrow) = (Decoded(hdr_rgb_frame(curve, 12)?), Decoded(hdr_rgb_frame(curve, 8)?));
         let footage = hdr_footage(profile);
         let mut decoding = vec![managed.clone()];
         if curve == Transfer::Hlg {
-            decoding.push(unmanaged.clone());
+            decoding.extend([unmanaged(2.2), unmanaged(2.4)]);
         }
         for settings in &decoding {
             let op = AlphaOp::of(&footage, Pipe::of(settings).float_curve(&footage));
             let gap = worst_gap(&frame_to_image(&wide.0, op), &frame_to_image(&narrow.0, op));
-            assert!(gap < 1e-4, "{curve:?} handed over to {:?}: {gap}", settings.working_space);
+            assert!(gap < 1e-4, "{curve:?} handed over to {:?} at {}: {gap}", settings.working_space, settings.working_gamma);
             let gap = worst_gap(&render_hdr(&wide, &footage, settings), &render_hdr(&narrow, &footage, settings));
-            assert!(gap < 1e-3, "{curve:?} rendered with {:?}: {gap}", settings.working_space);
+            assert!(gap < 1e-3, "{curve:?} rendered with {:?} at {}: {gap}", settings.working_space, settings.working_gamma);
         }
     }
     Ok(())
