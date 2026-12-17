@@ -242,3 +242,52 @@ fn a_layer_panel_track_drag_stops_when_the_current_track_changes() {
     h.run_steps(3);
     assert_eq!(second(&mut h), before, "the drag on the first track moved the second one");
 }
+
+/// vangel76 on #4727: a track point drag stays on the frame where it began. When the time moves
+/// under a held drag (`time.set`, a running preview), the drag ends instead of writing its point
+/// on the new frame.
+#[test]
+fn a_layer_panel_track_drag_stops_when_the_time_changes() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Track", "width": 1920, "height": 1080, "duration": 2})).unwrap();
+    s.execute("layer.newSolid", json!({"name": "Plate", "width": 1280, "height": 720, "color": "#406080"})).unwrap();
+    s.execute("layer.select", json!({"layers": ["Plate"]})).unwrap();
+    s.execute("track.motion", json!({})).unwrap();
+    s.execute("time.set", json!({"time": 0.0})).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(move |_| EffectcraftApp::new(s));
+    h.state_mut().show_panel(PanelKind::Layer);
+    h.run_steps(3);
+    // The point at `t`; the time goes back to the start afterwards.
+    let at = |h: &mut Harness<'_, EffectcraftApp>, t: f64| {
+        let s = &mut h.state_mut().session;
+        s.execute("time.set", json!({"time": t})).unwrap();
+        let p = s.execute("track.status", json!({})).unwrap()["tracker"]["points"][0]["center"].clone();
+        s.execute("time.set", json!({"time": 0.0})).unwrap();
+        p
+    };
+    let fr = rect(&h, "layerPanel.track.1.feature");
+    let from = fr.center() + egui::vec2(fr.width() * 0.35, 0.0);
+    let to = from + egui::vec2(40.0, 20.0);
+    h.event(egui::Event::PointerMoved(from));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::PointerMoved(from.lerp(to, 0.3)));
+    h.step();
+    let when_the_time_moved = at(&mut h, 0.0);
+    // The time moves on while the button is held.
+    h.state_mut().session.execute("time.set", json!({"time": 0.5})).unwrap();
+    h.step();
+    for f in [0.6, 1.0] {
+        h.event(egui::Event::PointerMoved(from.lerp(to, f)));
+        h.step();
+    }
+    h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(3);
+    h.state_mut().session.execute("time.set", json!({"time": 0.0})).unwrap();
+    // The moves after the time changed wrote nothing: the point is where the drag left it then.
+    assert_eq!(at(&mut h, 0.5), when_the_time_moved, "the drag went on writing after the time moved");
+}

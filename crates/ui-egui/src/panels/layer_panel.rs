@@ -560,6 +560,9 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
 struct TrackDrag {
     layer: LayerId,
     tracker: effectcraft_engine::project::Uid,
+    /// The time the drag began at: `track.setPoint` writes at the current time, so a drag ends
+    /// when the time moves under it (vangel76 on #4727).
+    time: Tick,
     drag: super::tracker::Drag,
     merge: String,
 }
@@ -595,11 +598,11 @@ fn track_drag(
             d.insert_temp(egui::Id::unique("layer-panel-track-n"), n);
             n
         });
-        ui.data_mut(|d| d.insert_temp(did, TrackDrag { layer: layer.id, tracker, drag, merge: format!("layer-panel-track-{n}") }));
+        ui.data_mut(|d| d.insert_temp(did, TrackDrag { layer: layer.id, tracker, time, drag, merge: format!("layer-panel-track-{n}") }));
     }
     let Some(td) = ui.data(|d| d.get_temp::<TrackDrag>(did)) else { return };
-    // A drag ends when the layer or the current tracker changes under it.
-    if td.layer != layer.id || td.tracker != tracker {
+    // A drag ends when the layer, the current tracker or the time changes under it.
+    if td.layer != layer.id || td.tracker != tracker || td.time != time {
         ui.data_mut(|d| d.remove::<TrackDrag>(did));
         return;
     }
