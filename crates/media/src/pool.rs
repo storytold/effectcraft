@@ -45,8 +45,9 @@ fn colour_bars(w: u32, h: u32) -> Image {
 struct Key {
     path: Arc<str>,
     frame: i64,
-    /// The alpha interpretation (bits 0–1), how float values are encoded (bits 2–3: sRGB, as
-    /// stored, a 2.4 power curve) and a placed PDF / Illustrator page's framing (bit 4,
+    /// The alpha interpretation (bits 0–1), how float values are encoded (bits 2–4: sRGB, as
+    /// stored, a 2.4 power curve, or an HLG or PQ picture's signal with either curve for other
+    /// float footage) and a placed PDF / Illustrator page's framing (bit 5,
     /// [`Footage::placed_page`]): they change the decoded pixels.
     interp: u8,
     matte: [u32; 3],
@@ -1360,8 +1361,9 @@ impl Inner {
                 FloatCurve::Srgb => 0,
                 FloatCurve::Linear => 1,
                 FloatCurve::Gamma24 => 2,
+                FloatCurve::Signal { gamma24 } => 3 + u8::from(gamma24),
             } << 2)
-            | (u8::from(footage.placed_page) << 4);
+            | (u8::from(footage.placed_page) << 5);
         let matte = if footage.alpha == AlphaMode::Premultiplied { footage.premul_color.map(f32::to_bits) } else { [0; 3] };
         let key = |path: &str, frame| Key { path: path.into(), frame, interp, matte, size: (0, 0), nominal: (0, 0), rows: None, q8: false };
         match footage.kind {
@@ -2533,7 +2535,9 @@ mod tests {
 
     /// #750: float footage is handed over as the renderer asks: sRGB-encoded, with Working
     /// Gamma 2.4's pure power curve, or as stored (Interpret As Linear Light encodes it then);
-    /// Preserve RGB reads it as stored whatever is asked. Each decodes and caches apart.
+    /// Preserve RGB reads it as stored whatever is asked. Each decodes and caches apart. An
+    /// OpenEXR has no HLG signal to hand back, so where the tone map decodes the Rec. 2100 HLG
+    /// profile it is assigned, it is handed over as with the tone map off, at either Working Gamma.
     #[test]
     fn float_exr_is_encoded_with_the_requested_curve() {
         use exr::prelude::*;
@@ -2560,6 +2564,14 @@ mod tests {
         // Each curve is cached apart: asking again returns the same pixels.
         assert_eq!(px(&f, FloatCurve::Srgb), srgb);
         assert_eq!(px(&f, FloatCurve::Gamma24), g24);
+        let hlg = Footage { color_profile: Some(effectcraft_color::ColorSpace::Rec2100Hlg), tone_map_hdr: true, ..f.clone() };
+        let off = Footage { tone_map_hdr: false, ..hlg.clone() };
+        for gamma in [2.2, 2.4] {
+            let pipe =
+                effectcraft_render::color::Pipe::of(&effectcraft_project::ProjectSettings { working_space: None, working_gamma: gamma, ..Default::default() });
+            assert!(pipe.hlg_to_sdr(&hlg).is_some(), "the tone map converts at {gamma}");
+            assert_eq!(px(&hlg, pipe.float_curve(&hlg)), px(&off, pipe.float_curve(&off)), "Working Gamma {gamma}");
+        }
     }
 
     /// A model's material library is read beside it; one named by a path to another computer is

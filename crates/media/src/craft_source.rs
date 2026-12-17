@@ -2758,8 +2758,8 @@ fn to_craft_frame(vf: DecodedVideoFrame, presentation: FramePresentation, pts: T
                 let a = (f32::from(a) / f32::from(alpha_max)).min(1.0);
                 rgba.extend_from_slice(&[linear(r) * a, linear(g) * a, linear(b) * a, a]);
             }
-            // HLG and PQ keep their tag, so the conversion to the compositor encodes the light
-            // back into the signal that the footage's Rec. 2100 profile decodes.
+            // HLG and PQ keep their tag, so a read for a pipeline that decodes the footage's
+            // Rec. 2100 profile (`FloatCurve::Signal`) gets the light back as that signal.
             if crate::convert::signal_curve(color.transfer).is_none() {
                 color.transfer = Transfer::Linear;
             }
@@ -4586,13 +4586,13 @@ mod tests {
         }
     }
 
-    /// DNxHR 444 RGB that its MXF descriptor labels HLG or PQ reaches the compositor as the
+    /// DNxHR 444 RGB that its MXF descriptor labels HLG or PQ reaches a managed project as the
     /// signal it codes, which the footage's Rec. 2100 profile then decodes once.
     #[test]
     fn mxf_dnxhr_444_rgb_reaches_the_compositor_as_its_signal() {
         use craft_video::dnx;
-        use effectcraft_project::ColorSpace;
-        use effectcraft_render::FloatCurve;
+        use effectcraft_project::{ColorSpace, ProjectSettings};
+        use effectcraft_render::color::Pipe;
         use mxf::write::{ColorSpace as Label, PictureCoding};
 
         let (width, height) = (256, 128);
@@ -4611,7 +4611,8 @@ mod tests {
             assert_eq!(footage.color_profile, Some(profile), "{label:?}");
             let source = open_bytes("rgb.mxf", bytes).expect("recognized MXF").expect("shared MXF");
             let decoded = source.video_frame(FrameRequest { time: Tick::ZERO, scale: 1.0 }).expect("decode frame");
-            let image = crate::convert::frame_to_image(&*decoded, crate::convert::AlphaOp::of(&footage, FloatCurve::Srgb));
+            let managed = Pipe::of(&ProjectSettings { working_space: Some(ColorSpace::Srgb), ..Default::default() });
+            let image = crate::convert::frame_to_image(&*decoded, crate::convert::AlphaOp::of(&footage, managed.float_curve(&footage)));
             let got = image.data[image.data.len() / 2];
             for (channel, code) in [r, g, b].into_iter().enumerate() {
                 let want = f32::from(code) / f32::from(max);

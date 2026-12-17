@@ -11,14 +11,15 @@ use effectcraft_time::{FrameRate, Tick};
 use serde_json::json;
 
 use crate::Session;
-use crate::render::{FootageSource, RenderOpts};
+use crate::render::{FloatCurve, FootageSource, RenderOpts};
 
 /// Files by name: `red16.png` (16×16 red), `blue8.png` (8×8 blue), `lines.mov` (interlaced:
 /// even rows red, odd rows blue; 4×4, 10 fps), `flash.mov` (10×10, 10 fps: red, then blue from
 /// the second frame), `matte_black.png` / `matte_white.png` (a
 /// semi-transparent green premultiplied against black / white, read as straight), `half.png`
 /// (white at 25 % alpha), `wide.png` (10×10 white), `hlg.mov` (4×4, 10 fps: a colour ramp
-/// across, as an HLG recording's signal).
+/// across, as an HLG recording's signal), `ramp.exr` (4×4: a grey ramp across in linear light,
+/// handed over encoded as the read's [`FloatCurve`] says, as float files are).
 struct Synthetic;
 
 fn file_px(path: &str, x: u32, y: u32) -> [f32; 4] {
@@ -41,6 +42,10 @@ fn file_px(path: &str, x: u32, y: u32) -> [f32; 4] {
             let v = [0.25, 0.5, 0.75, 1.0][x.min(3) as usize];
             [v, v * 0.6, v * 0.3, 1.0]
         }
+        "ramp.exr" => {
+            let v = [0.05, 0.2, 0.5, 0.9][x.min(3) as usize];
+            [v, v, v, 1.0]
+        }
         // A log film scan: code values 95, 685, 400 and 1023 across, as the DPX reader hands
         // them out (code / 1023).
         "scan.dpx" | "plate.dpx" => {
@@ -58,13 +63,22 @@ fn size_of(path: &str) -> (u32, u32) {
     match std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("") {
         "red16.png" => (16, 16),
         "blue8.png" => (8, 8),
-        "lines.mov" | "hlg.mov" | "matte_black.png" | "matte_white.png" | "half.png" | "scan.dpx" | "plate.dpx" => (4, 4),
+        "lines.mov" | "hlg.mov" | "ramp.exr" | "matte_black.png" | "matte_white.png" | "half.png" | "scan.dpx" | "plate.dpx" => (4, 4),
         _ => (10, 10),
     }
 }
 
 impl FootageSource for Synthetic {
     fn frame(&self, _: ItemId, f: &Footage, t: Tick) -> Option<Arc<Image>> {
+        Synthetic::read(f, t, FloatCurve::Srgb)
+    }
+    fn frame_with(&self, _: ItemId, f: &Footage, t: Tick, _: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
+        Synthetic::read(f, t, float)
+    }
+}
+
+impl Synthetic {
+    fn read(f: &Footage, t: Tick, float: FloatCurve) -> Option<Arc<Image>> {
         let (w, h) = size_of(&f.path);
         let mut img = Image::new(w, h);
         // `flash.mov` is red for its first frame and blue from its second (0.1 s) on.
@@ -80,6 +94,14 @@ impl FootageSource for Synthetic {
                 if f.path.ends_with("frames.dpx") {
                     let v = if f.frame_rate.frame_at(t) % 2 == 0 { 95.0 } else { 685.0 } / 1023.0;
                     p = [v, v, v, 1.0];
+                }
+                if f.path.ends_with(".exr") {
+                    let encode = |v: f32| match float {
+                        FloatCurve::Srgb | FloatCurve::Signal { gamma24: false } => effectcraft_color::ColorSpace::Srgb.encode(v),
+                        FloatCurve::Gamma24 | FloatCurve::Signal { gamma24: true } => v.powf(1.0 / 2.4),
+                        FloatCurve::Linear => v,
+                    };
+                    p = [encode(p[0]), encode(p[1]), encode(p[2]), p[3]];
                 }
                 img.set(x, y, [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]]);
             }
@@ -760,4 +782,150 @@ fn hlg_tone_map_output_space_switch_rebuilds_the_project_panel_thumbnail() {
     let raw = thumb(&s);
     let gap = mapped.iter().zip(&raw).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
     assert!(gap > 10, "the thumbnail kept the conversion after the output went HDR: gap {gap} of 255");
+}
+
+/// Where Tone Map HDR to SDR converts HLG footage, the Footage panel, the Project panel
+/// thumbnail and the trackers' native-size frames read and interpret the footage as its layer
+/// does: a float file with the comp's float curve, and Interpret As Linear Light encodes the
+/// light in the footage's profile, which the conversion decodes from there. A view that read or
+/// interpreted otherwise would decode other pixels.
+#[test]
+fn footage_views_interpret_tone_mapped_footage_as_the_layer_does() {
+    let gap = |a: &Image, b: &Image| {
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        a.data.iter().zip(&b.data).flat_map(|(p, q)| p.iter().zip(q).map(|(x, y)| (x - y).abs())).fold(0.0f32, f32::max)
+    };
+    let mut s = session();
+    s.execute_checked("file.projectSettings", json!({"workingSpace": "none", "bitDepth": 32})).unwrap();
+    // A movie and a float file with linear light, and a float file without it at the Working
+    // Gamma whose curve isn't the one a plain read encodes with.
+    for (path, linear_light, gamma) in [("/m/hlg.mov", true, 2.2), ("/m/ramp.exr", true, 2.2), ("/m/ramp.exr", false, 2.4)] {
+        let what = format!("{path}, linear light {linear_light}, Working Gamma {gamma}");
+        let hlg = import(&mut s, path);
+        s.execute_checked("file.projectSettings", json!({"workingGamma": gamma})).unwrap();
+        s.execute_checked("file.interpretFootage", json!({"item": hlg.0, "colorProfile": "rec2100hlg", "linearLight": linear_light, "toneMapHdr": true}))
+            .unwrap();
+        s.execute("comp.new", json!({"name": "C", "width": 4, "height": 4, "frameRate": 10, "duration": 1})).unwrap();
+        let c = s.active_comp_id().unwrap();
+        s.execute("layer.addItem", json!({"item": hlg.0})).unwrap();
+        let f = match &s.project.item(hlg).unwrap().kind {
+            ItemKind::Footage(f) => f.clone(),
+            _ => panic!("not footage"),
+        };
+        let comp = s.project.comp(c).unwrap();
+        let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
+        let layer = r.layer_source(&effectcraft_render::EvalCtx::new(&s.project, c, comp, Tick::ZERO), &comp.layers[0]).unwrap();
+        assert!((layer.scale - 1.0).abs() < 1e-9, "{what}: the layer source is not at native size: {}", layer.scale);
+        let decoded = s.footage.frame(hlg, &f, Tick::ZERO).unwrap();
+        assert!(gap(&decoded, &layer.img) > 0.01, "{what}: the layer reads the footage as decoded: nothing to compare");
+        let panel = crate::commands::footage_panel::frame(&s, hlg, &f, Tick::ZERO).unwrap();
+        assert!(gap(&panel, &layer.img) < 1e-4, "{what}: Footage panel {:?} against the layer's {:?}", panel.data, layer.img.data);
+        let (img, offset) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
+        assert_eq!(offset, [0.0; 2]);
+        assert!(gap(&img, &layer.img) < 1e-4, "{what}: tracker source frame {:?} against the layer's {:?}", img.data, layer.img.data);
+        let (_, _, rgba) = (s.thumbnail_job(hlg, Tick::ZERO, 64).unwrap())().unwrap();
+        let want = layer.img.to_rgba8();
+        let worst = rgba.iter().zip(&want).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+        assert!(worst <= 1, "{what}: thumbnail {rgba:?} against the layer's {want:?}");
+    }
+}
+
+/// Footage no HLG conversion touches keeps the pixels its views always had: the decoded frame,
+/// whatever Invert Alpha, Interpret As Linear Light, the Working Gamma, the working space or
+/// the output space say. Those are the values the switch-off gives older projects, and the
+/// frames their unchanged analysis keys stand for.
+#[test]
+fn footage_views_keep_the_pixels_of_footage_no_conversion_touches() {
+    let mut s = session();
+    s.execute_checked("file.projectSettings", json!({"workingSpace": "none", "bitDepth": 32})).unwrap();
+    let cases = [
+        // Alpha to invert on footage no step converts.
+        (import(&mut s, "/m/half.png"), json!({"invertAlpha": true, "linearLight": true})),
+        // A linear-light float file: read with the plain file curve, not the Working Gamma's,
+        // and left unencoded.
+        (import(&mut s, "/m/ramp.exr"), json!({"linearLight": true})),
+        // A linear-light file carrying an HLG recording's signal, its conversion off.
+        (import(&mut s, "/m/plain/hlg.mov"), json!({"linearLight": true})),
+        // HLG footage whose conversion is switched off.
+        (import(&mut s, "/m/hlg.mov"), json!({"colorProfile": "rec2100hlg", "toneMapHdr": false})),
+    ];
+    for (item, mut interp) in cases {
+        interp["item"] = json!(item.0);
+        s.execute_checked("file.interpretFootage", interp).unwrap();
+        s.execute("comp.new", json!({"name": "C", "width": 4, "height": 4, "frameRate": 10, "duration": 1})).unwrap();
+        let c = s.active_comp_id().unwrap();
+        s.execute("layer.addItem", json!({"item": item.0})).unwrap();
+        let f = match &s.project.item(item).unwrap().kind {
+            ItemKind::Footage(f) => f.clone(),
+            _ => panic!("not footage"),
+        };
+        let want = s.footage.frame(item, &f, Tick::ZERO).unwrap();
+        let want8 = want.to_rgba8();
+        let check = |s: &Session, what: &str| {
+            let comp = s.project.comp(c).unwrap();
+            let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
+            let panel = crate::commands::footage_panel::frame(s, item, &f, Tick::ZERO).unwrap();
+            assert_eq!(*panel, *want, "{what}: the Footage panel redrew {item:?}");
+            let (img, offset) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
+            assert_eq!(offset, [0.0; 2]);
+            assert_eq!(*img, *want, "{what}: the native-size analysis frame redrew {item:?}");
+            let (_, _, rgba) = (s.thumbnail_job(item, Tick::ZERO, 64).unwrap())().unwrap();
+            assert_eq!(rgba, want8, "{what}: the thumbnail redrew {item:?}");
+        };
+        check(&s, "interpretation");
+        let key = s.thumbnail_key(item, Tick::ZERO, 64).unwrap();
+        // Pipeline settings none of them can reach the view through: the Working Gamma a float
+        // file might be read with, a working space, and an HDR output edge with the switch off.
+        for settings in [json!({"workingGamma": 2.4}), json!({"workingSpace": "srgb"}), json!({"workingSpace": "none", "outputSpace": "rec2100hlg"})] {
+            s.execute_checked("file.projectSettings", settings.clone()).unwrap();
+            assert_eq!(s.thumbnail_key(item, Tick::ZERO, 64).unwrap(), key, "{settings}: rebuilt the thumbnail of {item:?}");
+            check(&s, &settings.to_string());
+        }
+    }
+}
+
+/// In a managed project, the Footage panel and the Project panel thumbnail draw tone-mapped HLG
+/// footage as the composition shows it at native size, in display values whatever the working
+/// space (linear, or wider than the output), while the trackers' native-size frames hold the
+/// layer's working-space picture. Linearize Working Space changes neither view, so the thumbnail
+/// keeps its key; another SDR output space changes both, and the key.
+#[test]
+fn tone_mapped_hlg_views_draw_the_footage_as_the_comp_shows_it() {
+    let mut s = session();
+    let h = import(&mut s, "/m/hlg.mov");
+    s.execute_checked("file.interpretFootage", json!({"item": h.0, "colorProfile": "rec2100hlg", "toneMapHdr": true})).unwrap();
+    s.execute("comp.new", json!({"name": "C", "width": 4, "height": 4, "frameRate": 10, "duration": 1})).unwrap();
+    let c = s.active_comp_id().unwrap();
+    s.execute("layer.addItem", json!({"item": h.0})).unwrap();
+    let gap = |a: &Image, b: &Image| a.data.iter().zip(&b.data).flat_map(|(p, q)| p.iter().zip(q).map(|(x, y)| (x - y).abs())).fold(0.0f32, f32::max);
+    let thumb = |s: &Session| (s.thumbnail_job(h, Tick::ZERO, 64).unwrap())().unwrap().2;
+    for settings in [json!({"workingSpace": "srgb", "linearize": true}), json!({"workingSpace": "rec2020", "linearize": false})] {
+        s.execute_checked("file.projectSettings", json!({"bitDepth": 32, "outputSpace": "srgb"})).unwrap();
+        s.execute_checked("file.projectSettings", settings.clone()).unwrap();
+        let f = match &s.project.item(h).unwrap().kind {
+            ItemKind::Footage(f) => f.clone(),
+            _ => panic!("not footage"),
+        };
+        let shown = s.render(c, Tick::ZERO, RenderOpts::default());
+        let comp = s.project.comp(c).unwrap();
+        let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
+        let layer = r.layer_source(&effectcraft_render::EvalCtx::new(&s.project, c, comp, Tick::ZERO), &comp.layers[0]).unwrap();
+        assert!(gap(&shown, &layer.img) > 0.01, "{settings}: the working space draws as the display does: nothing to compare");
+        let panel = crate::commands::footage_panel::frame(&s, h, &f, Tick::ZERO).unwrap();
+        assert!(gap(&panel, &shown) < 1e-3, "{settings}: Footage panel {:?} against the comp's {:?}", panel.data, shown.data);
+        let want = shown.to_rgba8();
+        let worst = thumb(&s).iter().zip(&want).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+        assert!(worst <= 1, "{settings}: thumbnail {:?} against the comp's {want:?}", thumb(&s));
+        let (img, _) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
+        assert!(gap(&img, &layer.img) < 1e-4, "{settings}: tracker source frame {:?} against the layer's {:?}", img.data, layer.img.data);
+    }
+    s.execute_checked("file.projectSettings", json!({"workingSpace": "srgb", "linearize": false})).unwrap();
+    let (key, before) = (s.thumbnail_key(h, Tick::ZERO, 64).unwrap(), thumb(&s));
+    s.execute_checked("file.projectSettings", json!({"linearize": true})).unwrap();
+    assert_eq!(s.thumbnail_key(h, Tick::ZERO, 64).unwrap(), key, "Linearize Working Space rebuilt the thumbnail");
+    let worst = thumb(&s).iter().zip(&before).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+    assert!(worst <= 1, "Linearize Working Space changed the thumbnail by {worst} of 255");
+    s.execute_checked("file.projectSettings", json!({"outputSpace": "rec709"})).unwrap();
+    assert_ne!(s.thumbnail_key(h, Tick::ZERO, 64).unwrap(), key, "another SDR output space kept the thumbnail");
+    assert_ne!(thumb(&s), before, "the thumbnail ignores the output space the comp is shown in");
 }
