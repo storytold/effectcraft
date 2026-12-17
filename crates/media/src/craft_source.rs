@@ -3289,7 +3289,7 @@ fn estimate_matroska_frame_rate(track: &matroska::Track) -> FrameRate {
 }
 
 #[cfg(test)]
-mod dolby_vision_tests;
+pub(crate) mod dolby_vision_tests;
 #[cfg(all(test, any(unix, windows)))]
 mod flac_tracks_tests;
 #[cfg(all(test, any(unix, windows)))]

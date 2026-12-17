@@ -66,6 +66,12 @@ fn mp4((hvcc, data): &(Vec<u8>, Vec<u8>), record: &DolbyVisionConfig, tag: Tag) 
     writer.finish().unwrap().into_inner().into()
 }
 
+/// A Matroska movie of a picture whose Dolby Vision configuration is `record`, with a Vorbis track
+/// of sound.
+pub(crate) fn movie_with_sound(record: &DolbyVisionConfig) -> Arc<[u8]> {
+    mkv(&picture(UNSTATED), record, Tag::None, Some(&vorbis_track()))
+}
+
 /// With `sound`, a track and its packets, beside the picture.
 fn mkv((hvcc, data): &(Vec<u8>, Vec<u8>), record: &DolbyVisionConfig, tag: Tag, sound: Option<&(TrackSpec, Vec<(i64, Vec<u8>)>)>) -> Arc<[u8]> {
     let mut video = TrackSpec::new(TrackKind::Video, "V_MPEGH/ISO/HEVC");

@@ -123,8 +123,11 @@ struct Entry {
 /// Conformed audio files written by builds before this version are ignored (and written again):
 /// version 1 files of sources longer than about 12:36 at 48 kHz were silent from there on (#172);
 /// version 2 files were written silent where the source failed to decode, and kept the footage
-/// silent from then on (#324).
-const CONFORM_VERSION: u32 = 3;
+/// silent from then on (#324); version 3 files were written from movies the pool now refuses when
+/// they open (Dolby Vision profile 5), whose sound they went on playing. A file is written only
+/// from a source the pool opened, and so admitted, from the file it is named after: a build that
+/// refuses more sources bumps this again.
+const CONFORM_VERSION: u32 = 4;
 
 /// Footage longer than this (24 hours) is read from its decoder rather than conformed: its
 /// duration comes from the file's header, and a damaged one claiming days of audio had the
@@ -1016,13 +1019,20 @@ impl MediaPool {
     /// modification time, so an edited file conforms again, and of `CONFORM_VERSION`). Notes
     /// `path` as read with that identity (see [`crate::reads`]): its samples come from it.
     pub fn conformed_path(&self, path: &str, rate: u32) -> Option<std::path::PathBuf> {
+        self.conform_file(CONFORM_VERSION, path, rate).map(|(file, _)| file)
+    }
+
+    /// [`MediaPool::conformed_path`] as builds writing conformed files of `version` name it, and
+    /// the identity of the file it is named after.
+    fn conform_file(&self, version: u32, path: &str, rate: u32) -> Option<(std::path::PathBuf, FileStamp)> {
         use std::hash::{Hash, Hasher};
         let folder = lock(&self.inner.conform).clone()?;
         let meta = std::fs::metadata(path).ok()?;
-        reads::note(ReadFile::new(path, FileStamp::of_metadata(&meta)));
+        let stamp = FileStamp::of_metadata(&meta);
+        reads::note(ReadFile::new(path, stamp));
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (CONFORM_VERSION, path, meta.len(), meta.modified().ok()).hash(&mut h);
-        Some(folder.join(format!("{:016x}_{rate}.ecaf", h.finish())))
+        (version, path, meta.len(), meta.modified().ok()).hash(&mut h);
+        Some((folder.join(format!("{:016x}_{rate}.ecaf", h.finish())), stamp))
     }
 
     /// Samples from a conformed file: `Some` when it exists and covers the request.
@@ -1045,10 +1055,10 @@ impl MediaPool {
         Some(out)
     }
 
-    /// Conform `frames` sample frames of `footage`'s audio at `rate` into `file` on a worker
-    /// thread (once).
+    /// Conform `frames` sample frames of `footage`'s audio at `rate` into `file`, named after the
+    /// file at `stamp`, on a worker thread (once).
     #[cfg(not(target_arch = "wasm32"))]
-    fn conform(&self, footage: &Footage, file: std::path::PathBuf, frames: usize, rate: u32) {
+    fn conform(&self, footage: &Footage, file: std::path::PathBuf, stamp: FileStamp, frames: usize, rate: u32) {
         if lock(&self.inner.conform_failed).contains(&file) || !lock(&self.inner.conforming).insert(file.clone()) {
             return;
         }
@@ -1056,7 +1066,7 @@ impl MediaPool {
         let spawned = std::thread::Builder::new().name("ec-conform-audio".into()).spawn(move || {
             let tmp = file.with_extension("tmp");
             let written = match file.parent().map(std::fs::create_dir_all) {
-                Some(Ok(())) => pool.write_conformed(&f, &tmp, frames, rate).and_then(|()| std::fs::rename(&tmp, &file)),
+                Some(Ok(())) => pool.write_conformed(&f, &tmp, stamp, frames, rate).and_then(|()| std::fs::rename(&tmp, &file)),
                 Some(Err(e)) => Err(e),
                 None => Err(std::io::Error::other("no folder")),
             };
@@ -1076,15 +1086,23 @@ impl MediaPool {
 
     /// Write `frames` sample frames of `footage`'s audio at `rate` to `path` (raw interleaved
     /// stereo `f32`) a chunk at a time: the whole track was held in memory before it was written.
-    /// Fails when any chunk doesn't decode.
+    /// Fails when any chunk doesn't decode, and when the pool's source isn't of the file at
+    /// `stamp`, which `path` is named after: a source is kept until its path is forgotten, so it can
+    /// still be of the file before a change, whose sound would then play for the changed file, even
+    /// one the pool refuses.
     #[cfg(not(target_arch = "wasm32"))]
-    fn write_conformed(&self, footage: &Footage, path: &std::path::Path, frames: usize, rate: u32) -> std::io::Result<()> {
+    fn write_conformed(&self, footage: &Footage, path: &std::path::Path, stamp: FileStamp, frames: usize, rate: u32) -> std::io::Result<()> {
         use std::io::Write;
+        let (opened, opened_as) = self.inner.opened(&footage.path.as_str().into());
+        if opened_as != stamp {
+            return Err(std::io::Error::other("the file changed after its source was opened"));
+        }
+        let opened = opened.ok_or_else(|| std::io::Error::other("the file can't be opened"))?;
         let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
         let mut at = 0usize;
         while at < frames {
             let n = (frames - at).min(1 << 16);
-            for v in self.try_decode_audio(footage, sample_time(at, rate), n, rate).map_err(std::io::Error::other)? {
+            for v in Self::read_audio(opened.clone(), sample_time(at, rate), n, rate).map_err(std::io::Error::other)? {
                 out.write_all(&v.to_le_bytes())?;
             }
             at += n;
@@ -1102,7 +1120,7 @@ impl MediaPool {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(conform) = conform_frames(footage, rate)
-            && let Some(file) = self.conformed_path(&footage.path, rate)
+            && let Some((file, stamp)) = self.conform_file(CONFORM_VERSION, &footage.path, rate)
         {
             let s0 = start.to_units_floor(rate as i64);
             if file.exists() && !lock(&self.inner.conforming).contains(&file) {
@@ -1116,7 +1134,7 @@ impl MediaPool {
                     return out;
                 }
             } else {
-                self.conform(footage, file, conform, rate);
+                self.conform(footage, file, stamp, conform, rate);
             }
         }
         self.decode_audio(footage, start, frames, rate)
@@ -1137,7 +1155,12 @@ impl MediaPool {
     /// [`MediaPool::decode_audio`], failing when the source can't be opened or read.
     fn try_decode_audio(&self, footage: &Footage, start: Tick, frames: usize, rate: u32) -> std::result::Result<Vec<f32>, String> {
         let path: Arc<str> = footage.path.as_str().into();
-        let Opened { src, order, .. } = self.inner.opened(&path).ok_or("the file can't be opened")?;
+        let (opened, _) = self.inner.opened(&path);
+        Self::read_audio(opened.ok_or("the file can't be opened")?, start, frames, rate)
+    }
+
+    /// [`MediaPool::try_decode_audio`] from the source `opened`.
+    fn read_audio(Opened { src, order, .. }: Opened, start: Tick, frames: usize, rate: u32) -> std::result::Result<Vec<f32>, String> {
         let s0 = start.to_units_floor(rate as i64);
         let native = src.primary_audio().map_or(rate, |(sr, _, _)| sr);
         // The header's rate scales the samples read: 0xFFFFFFFF Hz made one conform chunk about
@@ -1261,16 +1284,18 @@ impl Inner {
     /// files are decoded whole); callers asking for the same file meanwhile wait for that instead
     /// of opening it again: a preview's frame workers, audio feeder, conform and waveform threads
     /// each decoded a long FLAC in full at once (#408).
-    /// Each call notes the file as read (see [`crate::reads`]), with its identity as opened.
-    fn opened(&self, path: &Arc<str>) -> Option<Opened> {
+    /// Each call notes the file as read (see [`crate::reads`]), with its identity as opened, which
+    /// it returns too: the source is kept until the path is forgotten, so it can be of the file
+    /// before a change.
+    fn opened(&self, path: &Arc<str>) -> (Option<Opened>, FileStamp) {
         let slot = lock(&self.sources).slot(path);
         self.opened_in(path, &slot)
     }
 
-    fn opened_in(&self, path: &Arc<str>, slot: &SourceSlot) -> Option<Opened> {
+    fn opened_in(&self, path: &Arc<str>, slot: &SourceSlot) -> (Option<Opened>, FileStamp) {
         let (opened, file) = slot.opened.get_or_init(|| self.open(path));
         reads::note(file.clone());
-        opened.clone()
+        (opened.clone(), file.stamp)
     }
 
     /// Open the movie/audio file at `path` (see [`Inner::opened`]), with its identity as opened.
@@ -1864,7 +1889,7 @@ impl Inner {
                 Ok(f32(dynamic_to_image(frame, op)))
             }
             Some(mt) => {
-                let opened = source.map_or_else(|| self.opened(path), |slot| self.opened_in(path, slot));
+                let (opened, _) = source.map_or_else(|| self.opened(path), |slot| self.opened_in(path, slot));
                 let Opened { src, turn, .. } = opened.ok_or_else(|| MediaError::Io(format!("{path}: cannot open")))?;
                 // A movie shown turned a quarter (a phone held upright): the footage's size and
                 // the render's are the turned picture's, the decoded frame's are the file's.
@@ -2270,6 +2295,17 @@ mod tests {
         pool.set_conform_folder(Some(conformed.clone()));
         let file = pool.conformed_path(&footage.path, 48_000).unwrap();
         assert!(pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000).iter().all(|v| *v == 0.0));
+        conforms_finish(&pool);
+        assert!(!file.exists() && !file.with_extension("tmp").exists(), "no conformed file was left");
+        assert!(lock(&pool.inner.conform_failed).contains(&file));
+        // Later reads go to the decoder without trying again.
+        pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000);
+        assert!(lock(&pool.inner.conforming).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Waits for `pool`'s conform threads to finish (failing after 5 s).
+    fn conforms_finish(pool: &MediaPool) {
         for _ in 0..500 {
             if lock(&pool.inner.conforming).is_empty() {
                 break;
@@ -2277,12 +2313,61 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(lock(&pool.inner.conforming).is_empty(), "the conform thread finished");
-        assert!(!file.exists() && !file.with_extension("tmp").exists(), "no conformed file was left");
-        assert!(lock(&pool.inner.conform_failed).contains(&file));
-        // Later reads go to the decoder without trying again.
-        pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000);
-        assert!(lock(&pool.inner.conforming).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A movie the pool refuses when it opens (Dolby Vision profile 5) plays no conformed sound:
+    /// neither a file a build that played it conformed, nor one conformed while a session still had
+    /// the path's earlier movie open, which held that movie's sound under the refused file's name.
+    #[test]
+    fn a_refused_movie_plays_no_conformed_sound() {
+        use crate::craft_source::dolby_vision_tests::movie_with_sound;
+        let record = |profile, compatibility| craft_media::isobmff::DolbyVisionConfig::new(profile, 4, true, false, true, compatibility).unwrap();
+        let (shown, refused) = (movie_with_sound(&record(8, 4)), movie_with_sound(&record(5, 0)));
+        let dir = tempfile::tempdir().unwrap();
+        let conformed = dir.path().join("conformed");
+        let session = || {
+            let pool = MediaPool::new();
+            pool.set_conform_folder(Some(conformed.clone()));
+            pool
+        };
+        let (rate, frames) = (48_000, 1024);
+        let sound = |pool: &MediaPool, footage: &Footage| pool.audio_samples(footage, Tick::ZERO, frames, rate);
+        // The item the movie was imported as, from the same movie with a configuration that plays.
+        let item = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &shown).unwrap();
+            crate::probe::probe(&path).unwrap()
+        };
+        let refused_without_sound = |pool: &MediaPool, footage: &Footage, what: &str| {
+            assert!(sound(pool, footage).iter().all(|v| *v == 0.0), "{what}: the refused movie played");
+            let problem = FootageSource::problem(pool, footage).unwrap_or_default();
+            assert!(problem.contains("Dolby Vision profile 5"), "{what}: {problem}");
+        };
+
+        // A build before the refusal conformed it (version 3 files) and played that.
+        let earlier = item("earlier.mkv");
+        std::fs::write(&earlier.path, &refused).unwrap();
+        let pool = session();
+        let (file, _) = pool.conform_file(3, &earlier.path, rate).unwrap();
+        std::fs::create_dir_all(&conformed).unwrap();
+        std::fs::write(&file, vec![0.25f32; frames * 2].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        refused_without_sound(&pool, &earlier, "conformed by an earlier build");
+
+        // Saved over, as apps save (a new file renamed into place, a moment later), while a
+        // session had the earlier movie open: the pool keeps that source until the path is
+        // forgotten, and the watcher doesn't forget a file it can't import.
+        let over = item("over.mkv");
+        let pool = MediaPool::new();
+        assert!(sound(&pool, &over).iter().any(|v| *v != 0.0), "the earlier movie plays");
+        let saving = dir.path().join("saving.tmp");
+        std::fs::write(&saving, &refused).unwrap();
+        let later = std::fs::metadata(&over.path).unwrap().modified().unwrap() + std::time::Duration::from_secs(2);
+        std::fs::File::options().write(true).open(&saving).unwrap().set_modified(later).unwrap();
+        std::fs::rename(&saving, &over.path).unwrap();
+        pool.set_conform_folder(Some(conformed.clone()));
+        sound(&pool, &over);
+        conforms_finish(&pool);
+        refused_without_sound(&session(), &over, "conformed from the earlier movie");
     }
 
     // Regression test for #382 (#274): resampling footage audio divided by the requested mix
