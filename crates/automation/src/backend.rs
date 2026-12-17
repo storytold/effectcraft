@@ -416,7 +416,6 @@ pub(crate) fn lock(inner: &std::sync::Mutex<Backend>) -> std::sync::MutexGuard<'
 const UNROUTED: &str = "the live session found no window and no headless session for this call";
 
 /// What a tool that needs the window answers in plain `mcp`'s session without one.
-pub const NO_WINDOW: &str = "this tool needs the open EffectCraft window, and this session has none: open EffectCraft and turn on the ArtCraft Launcher's Settings › AI agents switch, or start `effectcraft-cli mcp --when-closed launch`";
+pub const NO_WINDOW: &str = "this tool needs the open EffectCraft window, and this session has none: open EffectCraft, turn on Settings › AI Agents › Let AI agents use this window (with the AI-MCP flag, the ArtCraft Launcher's Settings › AI agents switch) and run the MCP server as `effectcraft-cli mcp --connect PORT`";
 
-pub const NEED_BRIDGE: &str =
-    "this tool drives the live app: start it with `effectcraft --control 9877` and run the MCP server as `effectcraft-cli mcp --bridge 9877`";
+pub const NEED_BRIDGE: &str = "this tool drives the live app: open EffectCraft, turn on Settings › AI Agents › Let AI agents use this window and run the MCP server as `effectcraft-cli mcp --connect PORT`";

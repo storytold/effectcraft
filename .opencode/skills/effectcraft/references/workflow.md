@@ -4,7 +4,7 @@
 
 OpenCode discovers the skill automatically in the EffectCraft checkout. To use it from another project, copy the whole skill directory to that project's `.opencode/skills/` or to `~/.config/opencode/skills/` for user-wide discovery. Register the EffectCraft MCP server separately.
 
-For OpenCode V2, add the following server under `mcp.servers` in `opencode.json`. Replace the paths with the installed CLI and existing folders for inputs and outputs. Remove `--headless` if the intended target is the open EffectCraft window and the ArtCraft Launcher is configured to let agents use it.
+For OpenCode V2, add the following server under `mcp.servers` in `opencode.json`. Replace the paths with the installed CLI and existing folders for inputs and outputs. To work in the open EffectCraft window instead, turn on Settings › AI Agents › Let AI agents use this window in EffectCraft (with the suite's `AI-MCP` flag, the ArtCraft Launcher's Settings › AI agents switch instead), set a fixed Control Port there and register `mcp --connect PORT` with that port (no `--headless`, no roots: the window keeps the agent to its agent folders); see `docs/mcp.md`. Every other `mcp` refuses to start without both roots.
 
 ```json
 {

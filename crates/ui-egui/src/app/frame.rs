@@ -92,7 +92,9 @@ impl EffectcraftApp {
             let footage = req.agent.as_ref().map(|scope| scope.footage.clone());
             // The person's own channel (`--control`) isn't confined, even while an agent's input waits.
             let outer = (std::mem::replace(&mut self.session.command_gate, gate.clone()), std::mem::replace(&mut self.session.agent_footage, footage.clone()));
+            self.in_control_request = true;
             let outcome = control::handle(self, ctx, &req, now);
+            self.in_control_request = false;
             (self.session.command_gate, self.session.agent_footage) = outer;
             if let Some(scope) = req.agent.clone()
                 && self.synthetic.len() > queued
