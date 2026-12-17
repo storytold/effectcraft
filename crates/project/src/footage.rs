@@ -280,6 +280,10 @@ pub struct Footage {
     /// the page as a PDF viewer does, at its own size.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub placed_page: bool,
+    /// New MPEG-2 transport stream imports use the first picture as time zero when
+    /// the picture clock is regular. Older edits count from the earliest stream PTS.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ts_picture_origin: bool,
 }
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
@@ -319,6 +323,7 @@ impl Default for Footage {
             file_timecode: None,
             markers: vec![],
             placed_page: false,
+            ts_picture_origin: false,
         }
     }
 }

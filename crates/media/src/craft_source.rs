@@ -191,7 +191,7 @@ pub(crate) const NATIVE_SNIFF_HEAD_LEN: usize = 64 * 1024 + 16;
 /// Open an in-place ISO-BMFF, Matroska/WebM, MXF, AVI, MPEG-TS/PS, or standalone audio source via `craft-media` / `craft-video` / `craft-audio`.
 /// Returns `None` when the container/codec/audio combination should fall back to `filmcraft-codecs`.
 #[cfg(any(unix, windows))]
-pub(crate) fn open_reader(name: &str, head: &[u8], reader: &SharedBytes) -> Option<Result<SharedSource>> {
+pub(crate) fn open_reader(name: &str, head: &[u8], reader: &SharedBytes, ts_picture_origin: bool) -> Option<Result<SharedSource>> {
     let usual_head = &head[..head.len().min(craft_media_source::HEAD_LEN)];
     if looks_like_isobmff(usual_head) {
         return open_isobmff(name, reader.clone());
@@ -206,7 +206,7 @@ pub(crate) fn open_reader(name: &str, head: &[u8], reader: &SharedBytes) -> Opti
         return open_avi(name, reader.clone());
     }
     if let Some(fmt) = mpegts::sniff(usual_head) {
-        return open_mpeg(name, fmt, reader.clone());
+        return open_mpeg(name, fmt, reader.clone(), ts_picture_origin);
     }
     if craft_media_source::y4m::sniff(usual_head) {
         return open_y4m(name, reader.clone());
@@ -218,7 +218,12 @@ pub(crate) fn open_reader(name: &str, head: &[u8], reader: &SharedBytes) -> Opti
 }
 
 /// Open an in-memory ISO-BMFF, Matroska/WebM, MXF, AVI, MPEG-TS/PS, or standalone audio source via `craft-media` / `craft-video` / `craft-audio`.
+#[cfg(test)]
 pub(crate) fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Option<Result<SharedSource>> {
+    open_bytes_with_origin(name, bytes, true)
+}
+
+pub(crate) fn open_bytes_with_origin(name: &str, bytes: Arc<[u8]>, ts_picture_origin: bool) -> Option<Result<SharedSource>> {
     if looks_like_isobmff(&bytes) {
         return open_isobmff(name, Arc::new(bytes));
     }
@@ -232,7 +237,7 @@ pub(crate) fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Option<Result<SharedSo
         return open_avi(name, Arc::new(bytes));
     }
     if let Some(fmt) = mpegts::sniff(&bytes) {
-        return open_mpeg(name, fmt, Arc::new(bytes));
+        return open_mpeg(name, fmt, Arc::new(bytes), ts_picture_origin);
     }
     if craft_media_source::y4m::sniff(&bytes) {
         return open_y4m(name, Arc::new(bytes));
@@ -1762,7 +1767,7 @@ fn mpeg_omission_note(name: &str, streams: &[mpegts::Stream]) -> Option<String> 
     Some(format!("{name}: {} can't be played, so {} left out", clauses.join(" and "), if clauses.len() == 1 { "it was" } else { "they were" }))
 }
 
-fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes) -> Option<Result<SharedSource>> {
+fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes, ts_picture_origin: bool) -> Option<Result<SharedSource>> {
     let mut file = mpegts::open(&*source).ok()?;
     let origin_pts = file.streams.iter().filter_map(|s| s.pts_range().map(|(lo, _)| lo)).min().unwrap_or(0);
     let plays = |s: &mpegts::Stream, kind| s.kind() == kind && !s.units.is_empty() && !unplayed_mpeg_stream(s);
@@ -1789,7 +1794,9 @@ fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes) -> Option<Res
             return None;
         }
     }
-    // Use the same video origin for TS lookups and signed audio packet positions.
+    // Stored edits without the opt-in keep the original TS span and earliest PTS
+    // for both picture lookups and signed audio packet positions.
+    let clock = clock.filter(|_| ts_picture_origin);
     let origin_pts = clock.map_or(origin_pts, |(start, _, _)| start);
 
     if video_idx.is_none() && audio_candidates.is_empty() {

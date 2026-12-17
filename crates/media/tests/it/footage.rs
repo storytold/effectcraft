@@ -866,6 +866,84 @@ fn mpeg2_picture_clock_preserves_sparse_ps_and_regular_ts() {
 }
 
 #[test]
+fn mpeg2_picture_clock_keeps_saved_ts_edits_at_the_earliest_pts() {
+    use effectcraft_color::Label;
+    use effectcraft_project::{ItemKind, Project};
+
+    // Own ramp and impulses. MP2 adds 481 samples of delay, so advance the
+    // input by another 1439 samples to lead picture zero by exactly one frame.
+    let name = "clock-origin-25.ts";
+    let ramp = "nullsrc=size=160x96:rate=25:duration=1,geq=lum=20+8*N:cb=128:cr=128";
+    let sound = "aevalsrc='0.5*eq(n,480)+eq(n,12000)':s=48000:d=1";
+    let mut args = vec!["-f", "lavfi", "-i", ramp, "-itsoffset", "-0.029979", "-f", "lavfi", "-i", sound];
+    args.extend(["-map", "0:v", "-c:v", "mpeg2video", "-g", "10", "-bf", "0", "-map", "1:a", "-c:a", "mp2", "-b:a", "192k"]);
+    let Some(path) = ffmpeg_fixture(name, &args) else { return };
+    let bytes: Arc<[u8]> = std::fs::read(&path).unwrap().into();
+    let index = craft_media::mpegts::open(&*bytes).unwrap();
+    let first = |i: usize| index.streams[i].pts_range().unwrap().0;
+    assert_eq!(first(0) - first(1), 3600);
+
+    for (probe_result, memory) in [(probe(&path), false), (probe_bytes(name, bytes.clone()), true)] {
+        let mut project = Project::default();
+        let id = project.add_item(name, Label::Aqua, None, ItemKind::Footage(probe_result.unwrap()));
+        let saved = project.to_json_compact();
+        let load = |json: &str| {
+            let p = Project::from_json(json).unwrap();
+            let ItemKind::Footage(f) = &p.item(id).unwrap().kind else { panic!("expected footage") };
+            f.clone()
+        };
+        let fresh = load(&saved);
+        // The old span (24 intervals + audio lead) was also exactly one second.
+        let legacy = load(&saved.replace(r#","ts_picture_origin":true"#, ""));
+        assert_eq!(fresh.duration, Tick(TICKS_PER_SECOND));
+        assert_eq!(legacy.duration, fresh.duration);
+        for order in [[&legacy, &fresh], [&fresh, &legacy]] {
+            let pool = MediaPool::new();
+            if memory {
+                pool.add_bytes(name, bytes.clone());
+            }
+            let level = |f: &Footage, n| pool.frame_at(f, t_of(f.frame_rate, n)).unwrap().data[0][0];
+            for f in order {
+                level(f, 5);
+            }
+            assert_eq!(level(&legacy, 5), level(&fresh, 4));
+            assert!(level(&legacy, 5) < level(&fresh, 5));
+            let last = level(&fresh, 24);
+            let levels: Vec<_> = (0..25).map(|n| level(&fresh, n)).collect();
+            assert!(levels.windows(2).all(|w| w[0] < w[1]));
+            assert_eq!(levels[24], last);
+
+            let samples = |f: &Footage| pool.audio_samples(f, Tick::ZERO, 48_000, 48_000);
+            let peak = |s: &[f32]| s.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0 / 2;
+            let old = samples(&legacy);
+            let new = samples(&fresh);
+            assert!(old[..3840].iter().any(|x| x.abs() > 0.01));
+            assert!(new[..3840].iter().all(|x| x.abs() < 0.01));
+            assert_eq!(peak(&old), peak(&new) + 1920);
+            if !memory {
+                // Seed a pre-upgrade conform, then force both items through the warm cache.
+                let folder = tempfile::tempdir().unwrap();
+                pool.set_conform_folder(Some(folder.path().into()));
+                let file = pool.conformed_path(&legacy.path, 48_000).unwrap();
+                std::fs::write(file, old.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+                assert_eq!(samples(&fresh), new);
+                let start = Instant::now();
+                while std::fs::read_dir(folder.path()).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|ext| ext == "ecaf")).count() < 2
+                {
+                    assert!(start.elapsed().as_secs() < 60, "missing picture-relative conform");
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                let warm = MediaPool::new();
+                warm.set_conform_folder(Some(folder.path().into()));
+                assert_eq!(warm.audio_samples(&legacy, Tick::ZERO, 48_000, 48_000), old);
+                assert_eq!(warm.audio_samples(&fresh, Tick::ZERO, 48_000, 48_000), new);
+                assert_eq!(warm.stats().opened, 0);
+            }
+        }
+    }
+}
+
+#[test]
 fn mpeg2_picture_clock_rejects_a_late_sequence_rate_change() {
     // Generate small I pictures so the last PS packet holds several pictures
     // under one timestamp. Leave every PES timestamp and picture header intact.

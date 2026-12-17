@@ -94,8 +94,12 @@ fn preferring_film_for_vorbis(craft: craft_media_source::SharedSource, film: imp
 
 /// Open an in-memory movie/audio source, trying migrated `craft-media-source` routes first.
 pub(crate) fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Result<MediaSource> {
+    open_bytes_with_origin(name, bytes, true)
+}
+
+pub(crate) fn open_bytes_with_origin(name: &str, bytes: Arc<[u8]>, ts_picture_origin: bool) -> Result<MediaSource> {
     let film = || filmcraft_codecs::open_bytes(name, bytes.clone());
-    if let Some(res) = crate::craft_source::open_bytes(name, bytes.clone()) {
+    if let Some(res) = crate::craft_source::open_bytes_with_origin(name, bytes.clone(), ts_picture_origin) {
         return res.map(|craft| preferring_film_for_vorbis(craft, || film().ok())).map_err(MediaError::from);
     }
     film().map(MediaSource::Film).map_err(MediaError::from)
@@ -188,8 +192,13 @@ fn name_of(path: &Path) -> String {
 /// reader openers don't handle are read whole and opened from memory, exactly as before. `None`
 /// when the file can't be opened in place (the caller reads it whole, which reports the error).
 /// With the file's identity as opened.
-#[cfg(any(unix, windows))]
+#[cfg(test)]
 pub(crate) fn open_source(path: &Path) -> Option<(Result<MediaSource>, FileStamp)> {
+    open_source_with_origin(path, true)
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn open_source_with_origin(path: &Path, ts_picture_origin: bool) -> Option<(Result<MediaSource>, FileStamp)> {
     let reader = Arc::new(FileReader::open(path).ok()?);
     let stamp = reader.stamp;
     let name = name_of(path);
@@ -197,7 +206,7 @@ pub(crate) fn open_source(path: &Path) -> Option<(Result<MediaSource>, FileStamp
     let fc_reader: filmcraft_media::SharedReader = reader;
     let film = || filmcraft_media::reader::open_reader(&name, fc_reader.clone(), &filmcraft_codecs::reader_openers(), &filmcraft_codecs::openers());
     if let Ok(head) = craft_media_source::read_range(&*craft_reader, 0, crate::craft_source::NATIVE_SNIFF_HEAD_LEN)
-        && let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader)
+        && let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader, ts_picture_origin)
     {
         return Some((res.map(|craft| preferring_film_for_vorbis(craft, || film().ok())).map_err(MediaError::from), stamp));
     }
@@ -206,7 +215,7 @@ pub(crate) fn open_source(path: &Path) -> Option<(Result<MediaSource>, FileStamp
 
 /// Without a native file system there is no in-place source: always `None`.
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn open_source(_path: &Path) -> Option<(Result<MediaSource>, FileStamp)> {
+pub(crate) fn open_source_with_origin(_path: &Path, _ts_picture_origin: bool) -> Option<(Result<MediaSource>, FileStamp)> {
     None
 }
 
@@ -292,7 +301,7 @@ pub(crate) fn probe_source(path: &Path) -> Option<Result<MediaSource>> {
     let craft_reader: craft_media_source::SharedBytes = reader.clone();
     let fc_reader: filmcraft_media::SharedReader = reader;
     let film = || filmcraft_codecs::reader_openers().into_iter().find_map(|open| open(&name, legacy_head, &fc_reader));
-    if let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader) {
+    if let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader, true) {
         return Some(res.map(|craft| preferring_film_for_vorbis(craft, || film().and_then(|r| r.ok()))).map_err(MediaError::from));
     }
     film().map(|r| r.map(MediaSource::Film).map_err(Into::into))

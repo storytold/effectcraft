@@ -13,6 +13,8 @@ use super::fnv;
 pub(crate) fn signatures(p: &Project, comp: ItemId, layer: &Layer) -> Vec<String> {
     let src = match &layer.source {
         LayerSource::Footage { item } | LayerSource::Solid { item } | LayerSource::Comp { item } => match p.item(*item).map(|i| &i.kind) {
+            // These versions only knew the earliest-stream timeline.
+            Some(ItemKind::Footage(f)) if f.ts_picture_origin => return Vec::new(),
             Some(ItemKind::Footage(f)) => {
                 let mut out = Vec::with_capacity(4);
                 for missing in [false, true] {
@@ -398,6 +400,7 @@ impl std::fmt::Debug for FootageText<'_> {
             file_timecode,
             markers,
             placed_page,
+            ts_picture_origin: _,
         } = self.f;
         let mut d = out.debug_struct("Footage");
         d.field("path", path)

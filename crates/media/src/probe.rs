@@ -256,6 +256,8 @@ pub(crate) fn footage_from_craft_info(path: &str, info: &craft_media_source::Med
         missing: false,
         sequence: Vec::new(),
         color_profile: v.and_then(|v| profile_of_craft(&v.color)),
+        // Includes the 192-byte BDAV/AVCHD variant. The reader checks clock eligibility.
+        ts_picture_origin: info.container.starts_with("MPEG-2 TS") && v.is_some_and(|v| v.codec == "MPEG-2"),
         file_timecode: v.and(info.start_timecode),
         ..Default::default()
     }

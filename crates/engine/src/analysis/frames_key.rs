@@ -306,6 +306,7 @@ impl Text {
             // Markers annotate the footage; they never change its frames.
             markers: _,
             placed_page,
+            ts_picture_origin,
         } = f;
         self.word("footage");
         self.str("path", path);
@@ -363,6 +364,10 @@ impl Text {
         self.opt("startTimecode", start_timecode.as_ref(), |t, v| t.field("frame", v));
         self.opt("fileTimecode", file_timecode.as_ref(), |t, v| t.field("frame", v));
         self.field("placedPage", placed_page);
+        // Keep the saved keys of all footage using the original timeline.
+        if *ts_picture_origin {
+            self.field("tsPictureOrigin", ts_picture_origin);
+        }
     }
 
     fn source_layer(&mut self, l: &SourceLayer) {
