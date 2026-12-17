@@ -20,7 +20,7 @@
 //!     [--exr-compression none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab] [--exr-depth half|float]
 //!     (a relative --out is relative to the working directory; --queue outputs follow the project's own settings)
 //!     [--allow-missing]  render an item whose footage is missing or unreadable anyway (it fails otherwise, exit 1)
-//!     [--progress]  report progress on stderr when it is not a terminal, up to four lines a second:
+//!     [--progress]  report queue progress on piped stderr up to four times a second, plus a final line on success:
 //!     `progress <frames done> <frames total> <seconds elapsed> <seconds left, or - when unknown>`
 //!     [--allow-missing-effects]  render although the project uses effects that are not installed (default: exit 1)
 //! effectcraft-cli render --template T.ectemplate [--values V.json] --out FILE
@@ -1117,22 +1117,79 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     }
     refuse_missing_effects(&s, args)?;
     let attempted: std::collections::HashSet<u64> = s.project.render_queue.iter().filter(|i| i.is_queued()).map(|i| i.id).collect();
+    let started = std::time::Instant::now();
     s.execute("renderQueue.render", json!({"wait": false, "allowMissing": args.flag("--allow-missing")})).map_err(err)?;
+    let total = wait_for_render(&mut s, &attempted, args.flag("--progress"));
+    let mut results = vec![];
+    let mut failed = vec![];
+    for it in s.project.render_queue.iter().filter(|i| attempted.contains(&i.id)) {
+        let name = s.project.item(it.comp).map(|i| i.name.clone()).unwrap_or_else(|| "?".into());
+        match &it.status {
+            RenderStatus::Done => {
+                note!("done: {name} → {} in {:.2}s", it.last_output.as_deref().unwrap_or("?"), it.render_time.unwrap_or(0.0));
+                if let Some(t) = &it.last_timing {
+                    note!("timing: {}", t.summary());
+                }
+                results.push(json!({"comp": name, "output": it.last_output, "seconds": it.render_time, "timing": it.last_timing, "timingSummary": it.last_timing.as_ref().map(|t| t.summary())}));
+            }
+            RenderStatus::Failed(e) => failed.push(format!("{name}: {e}")),
+            other => failed.push(format!("{name}: {}", other.label())),
+        }
+    }
+    if !failed.is_empty() {
+        return Err(Failure::Error(failed.join("; ")));
+    }
+    // Encoding or finalizing the file can still fail after the last frame callback.
+    if let Some(total) = total {
+        note!("progress {total} {total} {:.1} 0.0", started.elapsed().as_secs_f64());
+    }
+    if json_out {
+        emit(&json!({"rendered": results}), true);
+    }
+    Ok(())
+}
+
+/// Poll the queue and return the count for a final piped update. The caller
+/// emits that update only after checking all item outcomes.
+fn wait_for_render(s: &mut Session, attempted: &std::collections::HashSet<u64>, progress: bool) -> Option<u64> {
+    use effectcraft_engine::project::render_queue::RenderStatus;
     let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
     // `--progress`: one line per update for a program reading stderr (a terminal gets the live line).
-    let lines = args.flag("--progress") && !tty;
-    let (mut last_line, mut last_done) = (std::time::Instant::now(), u64::MAX);
+    let lines = progress && !tty;
+    // The engine restarts its counter for each item and output module. Count
+    // each item's frames once, even when an entire item falls between polls.
+    let mut total = 0u64;
+    let mut single_output = attempted.len() == 1;
+    if lines {
+        for it in s.project.render_queue.iter().filter(|i| attempted.contains(&i.id)) {
+            single_output &= it.output_modules().count() == 1;
+            if let Some(comp) = s.project.comp(it.comp) {
+                total = total.saturating_add(it.settings.frame_count(comp));
+            }
+        }
+    }
+    let (mut last_line, mut last_done) = (std::time::Instant::now(), None);
     while s.is_rendering() {
         std::thread::sleep(std::time::Duration::from_millis(100));
         if lines
             && last_line.elapsed() >= std::time::Duration::from_millis(250)
             && let Some(p) = s.render_progress()
-            && p.done != last_done
+            && let Some(current) = p.current
+            // A refused or failed item contributes no completed frames. Only
+            // advance past items whose success has reached the project.
+            && let Some(done) = s.project.render_queue.iter()
+                .take_while(|it| it.id != current)
+                .filter(|it| attempted.contains(&it.id) && matches!(it.status, RenderStatus::Done))
+                .try_fold(p.done, |done, it| Some(done.saturating_add(it.settings.frame_count(s.project.comp(it.comp)?))))
+            && p.total > 0
+            && done < total
+            && last_done.is_none_or(|last| done > last)
         {
             last_line = std::time::Instant::now();
-            last_done = p.done;
-            let left = p.remaining.map_or_else(|| "-".to_string(), |r| format!("{r:.1}"));
-            note!("progress {} {} {:.1} {left}", p.done, p.total, p.item_elapsed);
+            last_done = Some(done);
+            let remaining = p.remaining.filter(|_| single_output);
+            let left = remaining.map_or_else(|| "-".to_string(), |r| format!("{r:.1}"));
+            note!("progress {done} {total} {:.1} {left}", p.elapsed);
         }
         if tty && let Some(p) = s.render_progress() {
             let left = p.remaining.map(|r| format!(", ~{r:.1}s left")).unwrap_or_default();
@@ -1153,29 +1210,7 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     if tty {
         note!();
     }
-    let mut results = vec![];
-    let mut failed = vec![];
-    for it in s.project.render_queue.iter().filter(|i| attempted.contains(&i.id)) {
-        let name = s.project.item(it.comp).map(|i| i.name.clone()).unwrap_or_else(|| "?".into());
-        match &it.status {
-            RenderStatus::Done => {
-                note!("done: {name} → {} in {:.2}s", it.last_output.as_deref().unwrap_or("?"), it.render_time.unwrap_or(0.0));
-                if let Some(t) = &it.last_timing {
-                    note!("timing: {}", t.summary());
-                }
-                results.push(json!({"comp": name, "output": it.last_output, "seconds": it.render_time, "timing": it.last_timing, "timingSummary": it.last_timing.as_ref().map(|t| t.summary())}));
-            }
-            RenderStatus::Failed(e) => failed.push(format!("{name}: {e}")),
-            other => failed.push(format!("{name}: {}", other.label())),
-        }
-    }
-    if !failed.is_empty() {
-        return Err(Failure::Error(failed.join("; ")));
-    }
-    if json_out {
-        emit(&json!({"rendered": results}), true);
-    }
-    Ok(())
+    (lines && total > 0).then_some(total)
 }
 
 /// A render skips an effect nothing provides without an error: refuse that unless it is asked for.
