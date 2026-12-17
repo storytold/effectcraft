@@ -6,7 +6,7 @@ use std::path::Path;
 use effectcraft_project::{Footage, FootageKind, ItemId, ItemKind};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, bad, str_p};
+use super::{CommandSpec, bad, relink_moved::Candidate, str_p};
 use crate::{Result, Session, cmd};
 
 const COMMAND: &str = "file.relinkFootage";
@@ -99,7 +99,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     s.spawn_task("relink", "Relinking missing footage", wait, move |ctl| {
         let index = files(&folder, ctl)?;
         // Each candidate file is probed once per saved clock, however many missing items share its name.
-        let mut probes: HashMap<(String, bool), std::result::Result<Footage, String>> = HashMap::new();
+        let mut probes = HashMap::new();
         let mut rows = vec![];
         let mut updates = vec![];
         for (n, (id, old)) in missing.iter().enumerate() {
@@ -120,13 +120,13 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut reason = "source type requires manual replacement".to_string();
                 let mut confidence = "low";
                 if supported {
-                    let probed = probes.entry((path.clone(), old.mpeg_picture_clock)).or_insert_with(|| importer.probe_with_origin(path, old.mpeg_picture_clock));
+                    let probed = probes.entry((path.clone(), old.mpeg_picture_clock)).or_insert_with(|| Candidate::probe(services.as_ref(), importer.as_ref(), path, old.mpeg_picture_clock));
                     match probed {
-                        Ok(f) if compatible(old, f) => {
+                        Ok(candidate) if compatible(old, &candidate.footage) => {
                             if old.kind != FootageKind::Sequence || (!old.sequence.is_empty() && sequence_at(old, path).is_some()) {
                                 confidence = "high";
                                 reason = "exact filename and compatible source metadata".into();
-                                accepted.push(path.clone());
+                                accepted.push((path.clone(), candidate.stamp));
                             } else {
                                 reason = "sequence is incomplete".into();
                             }
@@ -141,24 +141,26 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 candidates.push(json!({"path": path, "confidence": confidence, "reason": reason}));
             }
             let status = if !supported { "unsupported" } else if candidates.is_empty() { "notFound" } else if candidates.len() > 1 { "ambiguous" } else if accepted.len() == 1 { "matched" } else { "incompatible" };
-            if status == "matched" && let Some(path) = accepted.first() {
+            if status == "matched" && let Some((path, stamp)) = accepted.first() {
                 let mut new = old.clone();
                 new.path = path.clone();
                 if old.kind == FootageKind::Sequence {
                     new.sequence = sequence_at(old, path).ok_or_else(|| "sequence changed during search; run the search again".to_string())?;
                 }
                 new.missing = false;
-                updates.push((*id, old.clone(), new));
+                updates.push((*id, old.clone(), Candidate { footage: new, stamp: *stamp }));
             }
             rows.push(json!({"item": id.0, "original": old.path, "status": status, "candidates": candidates}));
         }
         ctl.progress(missing.len() as u64, missing.len() as u64);
         let apply: crate::jobs::Apply = Box::new(move |s| {
             // A background search must not overwrite edits made while it was running.
-            for (id, old, new) in &updates {
+            for (id, old, candidate) in &updates {
+                let new = &candidate.footage;
                 if s.project.item(*id).is_none_or(|i| !matches!(&i.kind, ItemKind::Footage(f) if f == old))
                     || stored.exists(services.as_ref(), &old.path)
                     || !services.exists(&new.path)
+                    || !candidate.current(services.as_ref())
                     || (new.kind == FootageKind::Sequence && new.sequence.iter().any(|p| !services.exists(p)))
                 {
                     return Err(bad(COMMAND, "footage changed during search; run the search again"));
@@ -167,12 +169,12 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             let matched = updates.len();
             if !dry_run && !updates.is_empty() {
                 for (_, _, new) in &updates {
-                    s.stored_paths.allow(new);
+                    s.stored_paths.allow(&new.footage);
                 }
                 s.edit("Relink Missing Footage", None, |project, _| {
                     for (id, _, new) in updates {
                         if let Some(item) = project.item_mut(id) {
-                            item.kind = ItemKind::Footage(new);
+                            item.kind = ItemKind::Footage(new.footage);
                         }
                     }
                     Ok(())
@@ -209,7 +211,9 @@ mod tests {
             self.probe_with_origin(path, true)
         }
         fn probe_with_origin(&self, path: &str, mpeg_picture_clock: bool) -> std::result::Result<Footage, String> {
-            if std::fs::read(path).map_err(|e| e.to_string())? != b"valid" {
+            let data = std::fs::read(path).map_err(|e| e.to_string())?;
+            let indexed = path.ends_with(".ts") && data == b"indexed";
+            if data != b"valid" && !indexed {
                 return Err("invalid media".into());
             }
             if path.ends_with(".ts") {
@@ -223,7 +227,7 @@ mod tests {
                     codec: "MPEG-2".into(),
                     frame_rate,
                     duration: frame_rate.tick_of(if mpeg_picture_clock { 25 } else { 24 }),
-                    mpeg_picture_clock,
+                    mpeg_picture_clock: mpeg_picture_clock && !indexed,
                     ..Default::default()
                 });
             }
@@ -312,6 +316,74 @@ mod tests {
         let (_, _, fresh) = setup(&dir, "clip.ts");
         let indexed = Footage { mpeg_picture_clock: false, ..fresh.clone() };
         assert!(!compatible(&fresh, &indexed));
+    }
+
+    #[test]
+    fn recursive_relink_rejects_a_rewritten_picture_clock_candidate() {
+        struct Rewrite;
+        impl crate::Importer for Rewrite {
+            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+                let result = Probe.probe(path)?;
+                // The probe read the original bytes, but the path now holds an
+                // indexed-only clip of the same frame rate and duration.
+                std::fs::write(path, b"indexed").unwrap();
+                Ok(result)
+            }
+        }
+
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "clip.ts");
+        dir.file("new/clip.ts", b"valid");
+        s.importer = Some(Arc::new(Rewrite));
+        let before = s.history.undo.len();
+        let result = s.execute(COMMAND, json!({"folder": dir.0.join("new"), "wait": true}));
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(get(&s, id), old);
+        assert_eq!(s.history.undo.len(), before);
+    }
+
+    #[test]
+    fn relink_only_restores_companions_that_can_use_the_saved_picture_clock() {
+        let dir = Fixture::new();
+        let (mut s, id, _) = setup(&dir, "plate.png");
+        let mut add = |name: &str| {
+            let path = dir.file(name, b"valid");
+            let result = s.execute("file.import", json!({"paths": [path]})).unwrap();
+            std::fs::remove_file(path).unwrap();
+            ItemId(result["items"][0].as_u64().unwrap())
+        };
+        let good = add("old/good.ts");
+        let bad = add("old/bad.ts");
+        let plate = dir.file("new/plate.png", b"valid");
+        let moved = dir.file("new/good.ts", b"valid");
+        let wrong = dir.file("new/bad.ts", b"indexed");
+        let original = get(&s, bad);
+        assert!(original.mpeg_picture_clock);
+        let result = s.execute("file.replaceFootage", json!({"items": [id.0], "path": plate})).unwrap();
+        assert_eq!(result["relinked"], json!([good.0]));
+        assert_eq!(get(&s, good).path, moved);
+        assert_eq!(get(&s, bad), original);
+        s.execute("edit.undo", json!({})).unwrap();
+        let result = s.execute("footage.relink", json!({"item": id.0, "path": plate})).unwrap();
+        assert_eq!(result["relinked"], json!([id.0, good.0]));
+        assert_eq!(result["stillMissing"], 1);
+        assert!(s.execute("footage.relink", json!({"item": bad.0, "path": wrong})).is_err());
+        assert_eq!(get(&s, bad), original);
+    }
+
+    #[test]
+    fn moved_project_keeps_a_picture_clock_item_missing_until_it_can_play() {
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "clip.ts");
+        s.path = Some(dir.0.join("new/test.ecproj").to_string_lossy().into_owned());
+        dir.file("new/clip.ts", b"indexed");
+        let result = s.execute("footage.check", json!({"wait": true})).unwrap();
+        assert_eq!(result["missing"], 1);
+        assert_eq!(get(&s, id), Footage { missing: true, ..old.clone() });
+        let path = dir.file("new/clip.ts", b"valid");
+        let result = s.execute("footage.check", json!({"wait": true})).unwrap();
+        assert_eq!(result["relinked"], 1);
+        assert_eq!(get(&s, id), Footage { path, missing: false, ..old });
     }
 
     #[test]

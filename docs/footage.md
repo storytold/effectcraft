@@ -213,13 +213,14 @@ including files overwritten at the same path and byte size.
   the longest layer that showed a still or solid. One undo step (`file.replaceWithPrecomp
   {"item"?}`).
 - **Relinking moved files.** `footage.relink {"item": id, "path": …}` points a missing item at
-  its file's new location, keeping its interpretation, and relinks every other missing item that
-  was in the same place relative to it (the whole folder moved, a drive was renamed, a project
-  made on Windows opened on macOS); File ▸ Replace Footage on a missing item does the same. One
-  undo step; `footage.missing` lists what is still missing.
+  its file's new location and keeps its interpretation. It also looks for other missing items
+  in the same relative locations. File ▸ Replace Footage does the same when you locate a missing
+  item. Both operations take one undo step. Use `footage.missing` to see what is still missing.
 - **A project moved with its footage** finds it again on open: the footage check that runs after
   File ▸ Open tries each missing file at the same place under the project's new folder, without
-  marking the project modified.
+  marking the project modified. When locating moved files, EffectCraft leaves an MPEG-2 item
+  missing if the candidate cannot use its saved picture timing. Use File ▸ Replace Footage
+  on that item to accept different timing.
 - **File ▸ Reload Footage** (Ctrl+Alt+L) reads the files again. A sequence picks up frames
   added to its folder (a render still in progress) and keeps its interpretation; a still is
   read as its one file, even when numbered files sit next to it.
@@ -227,10 +228,12 @@ including files overwritten at the same path and byte size.
 **File ▸ Dependencies ▸ Relink Missing Footage…** searches a chosen folder and its subfolders
 for missing source files on the desktop. It relinks unique exact filenames whose decoded type,
 dimensions, codec and audio/video flags agree with the saved footage (movies and audio also
-require matching native frame rate and frame count). The Progress panel reports completion;
-the result includes each candidate's high or low confidence and reason. Confidence is a metadata
-heuristic, not proof of identical contents. Duplicate filenames remain unresolved even if only
-one decodes successfully; use Replace Footage to choose them manually.
+require matching native frame rate and frame count). MPEG-2 footage must support the saved
+timing. If a matched file changes size or modification time during the search, run the search
+again. The Progress panel reports completion. Each candidate gets a confidence rating and
+a reason based on metadata. Matching metadata does not guarantee identical contents. Duplicate
+filenames remain unresolved even if only one decodes successfully. Use Replace Footage to
+choose them manually.
 
 Relinking preserves item names, interpretation, layer timing and the saved sequence range, and
 the entire operation is one undo step. Sequences require every saved frame in the new folder;

@@ -117,12 +117,50 @@ pub(crate) fn moved_candidates(project_dir: &str, path: &str) -> Vec<String> {
     (1..=MOVED_PARTS.min(p.len())).rev().filter_map(|k| p.get(p.len() - k..)).map(|tail| join(project_dir, tail)).collect()
 }
 
+/// Capture the version before probing. A background result can sit in the
+/// job queue while another application finishes writing the same path.
+pub(crate) struct Candidate {
+    pub footage: Footage,
+    pub(super) stamp: Option<crate::footage_reload::Stamp>,
+}
+
+impl Candidate {
+    pub(super) fn probe(services: &dyn Services, importer: &dyn crate::Importer, path: &str, picture: bool) -> std::result::Result<Self, String> {
+        let stamp = services.stamp(path);
+        if picture && stamp.is_none() {
+            return Err("cannot verify the file version for MPEG picture timing".into());
+        }
+        let footage = importer.probe_with_origin(path, picture)?;
+        Ok(Self { footage, stamp })
+    }
+
+    // Location-based recovery keeps the saved metadata. Only picture-clock
+    // edits require a probe, since playback refuses an indexed-only source.
+    pub(crate) fn moved(services: &dyn Services, importer: Option<&dyn crate::Importer>, footage: Footage) -> Option<Self> {
+        let stamp = if footage.mpeg_picture_clock {
+            let checked = Self::probe(services, importer?, &footage.path, true).ok()?;
+            if !checked.footage.mpeg_picture_clock {
+                return None;
+            }
+            checked.stamp
+        } else {
+            None
+        };
+        Some(Self { footage, stamp })
+    }
+
+    pub(crate) fn current(&self, services: &dyn Services) -> bool {
+        self.stamp.is_none_or(|stamp| services.stamp(&self.footage.path) == Some(stamp))
+    }
+}
+
 /// A missing item found again under a moved project's folder ([`moved_candidates`]), with its
 /// sequence frames moved alongside.
-pub(crate) fn find_moved(services: &dyn Services, project_dir: &str, f: &Footage) -> Option<Footage> {
+pub(crate) fn find_moved(services: &dyn Services, importer: Option<&dyn crate::Importer>, project_dir: &str, f: &Footage) -> Option<Candidate> {
     moved_candidates(project_dir, &f.path).into_iter().filter(|c| services.exists(c)).find_map(|hit| {
         let (old_root, new_root) = moved_root(&f.path, &hit)?;
-        moved_footage(f, |q| if q == f.path { Some(hit.clone()) } else { remap(q, &old_root, &new_root) })
+        let moved = moved_footage(f, |q| if q == f.path { Some(hit.clone()) } else { remap(q, &old_root, &new_root) })?;
+        Candidate::moved(services, importer, moved)
     })
 }
 
@@ -189,11 +227,13 @@ pub(crate) fn moved_with(s: &Session, item: ItemId, old_path: &str, new_path: &s
                 present(services.as_ref(), &s.stored_paths, nf) && parts(&nf.path).len() == dir_parts.len() + 1
             })
         };
-        if let Some(nf) = same_place.or_else(same_folder) {
-            found.push((id, nf));
+        if let Some(nf) = same_place.or_else(same_folder)
+            && let Some(candidate) = Candidate::moved(services.as_ref(), s.importer.as_deref(), nf)
+        {
+            found.push((id, candidate));
         }
     }
-    found
+    found.into_iter().filter(|(_, c)| c.current(services.as_ref())).map(|(id, c)| (id, c.footage)).collect()
 }
 
 /// `footage.relink {item, path}`
@@ -210,8 +250,11 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // The item itself: its file is `path`; its sequence frames move with it.
     let main =
         moved_footage(&old, |q| if q == old.path { Some(path.clone()) } else { remap(q, &old_root, &new_root) }).ok_or_else(|| bad(CMD, "cannot relink"))?;
-    let mut found = vec![(item, main)];
-    found.extend(moved_with(s, item, &old.path, &path));
+    let mut found = moved_with(s, item, &old.path, &path);
+    let main = Candidate::moved(s.services.as_ref(), s.importer.as_deref(), main)
+        .filter(|c| c.current(s.services.as_ref()))
+        .ok_or_else(|| bad(CMD, "cannot verify saved MPEG picture timing; use Replace Footage to change timing"))?;
+    found.insert(0, (item, main.footage));
     apply(s, "Relink Footage", found)
 }
 
