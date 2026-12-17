@@ -454,9 +454,10 @@ fn clip_footage(p: &mut Project) -> &mut Footage {
 }
 
 /// Interpret Footage ▸ Tone Map HDR to SDR is keyed as the conversion it makes, and only while it
-/// makes one. Footage it makes none for (an HDR output, Preserve RGB, another profile) has the key
-/// it has with the switch off, as every project from before the switch has: 0.24's keys are kept
-/// for it, and dropped while it converts (those releases converted as with it off).
+/// makes one. Footage it makes none for (an HDR output with a working space, Preserve RGB, another
+/// profile) has the key it has with the switch off, as every project from before the switch has:
+/// 0.24's keys are kept for it, and dropped while it converts (those releases converted as with it
+/// off).
 #[test]
 fn tone_map_hdr_is_keyed_as_the_conversion_it_makes() {
     use crate::analysis::frames_key::{legacy, signature_text};

@@ -383,8 +383,9 @@ fn output_linear_decodes_with_the_output_curve() {
 }
 
 /// Interpret Footage ▸ Tone Map HDR to SDR: `Pipe::media_in` converts Rec. 2100 HLG footage as
-/// an SDR display shows it when the switch is on, Preserve RGB is off and the output is SDR, in
-/// managed and unmanaged projects. Otherwise the conversion is what it was before the switch.
+/// an SDR display shows it when the switch is on and Preserve RGB is off: without a working space
+/// whatever the output space, and with one while the working and output spaces are SDR.
+/// Otherwise the conversion is what it was before the switch.
 #[test]
 fn media_in_converts_hlg_for_sdr_outputs_only() {
     use effectcraft_color::Conversion;
