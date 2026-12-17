@@ -1041,7 +1041,9 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
         s.execute("file.openDemoProject", json!({})).map_err(|e| Failure::Error(e.to_string()))?;
     }
     let err = |e: effectcraft_engine::EngineError| match e {
-        effectcraft_engine::EngineError::BadParams { cmd, msg } if cmd == "renderQueue.add" => Failure::Error(format!("render: invalid parameters: {msg}")),
+        effectcraft_engine::EngineError::BadParams { cmd, msg } if cmd == "renderQueue.add" && msg.starts_with("format: ") => {
+            Failure::Error(format!("render: invalid parameters: {msg}"))
+        }
         other => Failure::Error(other.to_string()),
     };
     if !args.flag("--queue") {
