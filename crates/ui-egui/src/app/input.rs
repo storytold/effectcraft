@@ -12,6 +12,14 @@ impl EffectcraftApp {
     /// pass that cannot draw (fonts still installing): egui applies what it receives, so putting
     /// an applied batch back would apply its pointer/key state twice.
     pub fn feed_synthetic(&mut self, raw_input: &mut egui::RawInput) {
+        self.feed_input(raw_input, None);
+    }
+
+    pub(super) fn feed_input(&mut self, raw_input: &mut egui::RawInput, ctx: Option<&egui::Context>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ctx) = ctx {
+            self.drop_revoked_agent_input(ctx);
+        }
         if self.synthetic_in_flight || self.synthetic.is_empty() {
             return;
         }
@@ -30,9 +38,71 @@ impl EffectcraftApp {
         self.agent_in_flight = self.agent_pending > 0;
         self.agent_pending -= n.min(self.agent_pending);
         let batch: Vec<egui::Event> = self.synthetic.drain(..n).collect();
-        raw_input.events.extend(batch.iter().cloned());
+        if !ctx.is_some_and(|ctx| self.inject_drag_step(ctx, &batch)) {
+            raw_input.events.extend(batch.iter().cloned());
+        }
         self.synthetic_in_flight_events.extend(batch);
         self.synthetic_in_flight = true;
+    }
+
+    /// Only a drag has moves after a primary press. Give its steps to the runtime so its
+    /// missed-release check knows the physical mouse need not be down. Keep the rest of
+    /// the gesture in our queue for the control limits, agent gate and revocation.
+    fn inject_drag_step(&mut self, ctx: &egui::Context, batch: &[egui::Event]) -> bool {
+        use craft_ui::runtime::windows::{InjectedPointer, WindowHost};
+        use egui::{Event, PointerButton};
+
+        let step = match (batch, self.control_drag) {
+            ([Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers }], None)
+                if matches!(self.synthetic.first(), Some(Event::PointerMoved(_))) =>
+            {
+                let mods = craft_keymap::Mods { cmd: modifiers.command, ctrl: modifiers.ctrl, alt: modifiers.alt, shift: modifiers.shift };
+                self.control_drag = Some(mods);
+                InjectedPointer::down(craft_behavior::PointerButton::Primary, *pos, mods, None)
+            }
+            ([Event::PointerMoved(pos)], Some(mods)) => InjectedPointer::move_to(*pos, mods, None),
+            ([Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. }], Some(mods)) => InjectedPointer::up(*pos, mods),
+            _ => return false,
+        };
+        WindowHost::of(ctx).inject_pointer(egui::ViewportId::ROOT, step);
+        true
+    }
+
+    /// The host may position the pointer before pressing or clear modifiers after releasing.
+    /// Keep this batch in flight (and its gate installed) until those passes finish too.
+    pub(super) fn drag_step_pending(&mut self, ctx: &egui::Context) -> bool {
+        if !self.synthetic_in_flight || self.control_drag.is_none() {
+            return false;
+        }
+        let host = craft_ui::runtime::windows::WindowHost::of(ctx);
+        let mut ending = matches!(self.synthetic_in_flight_events.as_slice(), [] | [egui::Event::PointerButton { pressed: false, .. }]);
+        if host.take_injected_withdrawn() {
+            // Replies cover a whole source. Nothing we report as failed may run later.
+            if self.agent_in_flight {
+                self.synthetic.drain(..self.agent_pending);
+                self.agent_pending = 0;
+                self.agent_pointer = None;
+            } else {
+                self.synthetic.truncate(self.agent_pending);
+            }
+            host.inject_release(egui::ViewportId::ROOT, None, craft_ui::runtime::windows::Released::All);
+            // No original step remains while we wait for the cleanup release.
+            self.synthetic_in_flight_events.clear();
+            ending = true;
+            let waiters = if self.agent_in_flight { &mut self.agent_waiters } else { &mut self.input_waiters };
+            for waiter in waiters.drain(..) {
+                let _ = waiter.send(serde_json::json!({"ok":false,"error":"drag interrupted by a window change"}));
+            }
+        }
+        if !host.injected_idle_at_pass_end() {
+            ctx.request_repaint();
+            self.want_paint = true;
+            return true;
+        }
+        if ending {
+            self.control_drag = None;
+        }
+        false
     }
 
     /// Clear the single-pending-batch guard: a UI pass has applied the injected batch.
@@ -40,6 +110,13 @@ impl EffectcraftApp {
     /// [`EffectcraftApp::draw`] calls this itself; harnesses that feed synthetic input
     /// themselves (the headless kittest tests) call it after each pass they ran.
     pub fn mark_synthetic_applied(&mut self) {
+        if self.agent_in_flight {
+            match self.synthetic_in_flight_events.as_slice() {
+                [egui::Event::PointerButton { pos, pressed, .. }] => self.agent_pointer = pressed.then_some(*pos),
+                [egui::Event::PointerMoved(pos)] if self.agent_pointer.is_some() => self.agent_pointer = Some(*pos),
+                _ => {}
+            }
+        }
         self.synthetic_in_flight_events.clear();
         self.synthetic_in_flight = false;
         self.agent_in_flight = false;
@@ -63,16 +140,35 @@ impl EffectcraftApp {
     /// A gesture an applied batch started keeps its release, so no button stays down. The gate
     /// stays until that release and any batch already handed to egui have been applied.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn drop_revoked_agent_input(&mut self) {
+    pub(crate) fn drop_revoked_agent_input(&mut self, ctx: &egui::Context) {
         let Some(scope) = &self.agent_input else { return };
         if !self.agents.as_ref().is_some_and(|agents| !agents.still_allows(scope)) {
             return;
         }
         let end = self.agent_pending.min(self.synthetic.len());
-        let region = &self.synthetic[..end];
-        let keep = match region.iter().position(|e| matches!(e, egui::Event::PointerButton { .. })) {
-            Some(i) if matches!(region[i], egui::Event::PointerButton { pressed: false, .. }) => i + 1,
-            _ => 0,
+        // The raw hook can have queued a drag step before this logic tick learned of
+        // revocation. Withdraw it before the runtime delivers it to the next UI pass.
+        if self.agent_in_flight
+            && self.control_drag.is_some()
+            && matches!(self.synthetic_in_flight_events.as_slice(), [egui::Event::PointerMoved(_) | egui::Event::PointerButton { pressed: true, .. }])
+        {
+            craft_ui::runtime::windows::WindowHost::of(ctx).withdraw_injected(egui::ViewportId::ROOT);
+        }
+        // A raw press already handed to egui also needs its release. Never keep the
+        // intervening moves or the original endpoint: even an up can move a layer.
+        let held = match self.synthetic_in_flight_events.as_slice() {
+            [egui::Event::PointerButton { pos, pressed, .. }] => pressed.then_some(*pos),
+            _ => self.agent_pointer,
+        };
+        let release = self.synthetic[..end].iter().position(|e| matches!(e, egui::Event::PointerButton { .. }));
+        let keep = if let (Some(at), Some(i)) = (held, release)
+            && let egui::Event::PointerButton { pos, pressed: false, .. } = &mut self.synthetic[i]
+        {
+            *pos = at;
+            self.synthetic.swap(0, i);
+            1
+        } else {
+            0
         };
         self.synthetic.drain(keep..end);
         self.agent_pending = keep;

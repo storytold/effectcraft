@@ -33,7 +33,7 @@ impl EffectcraftApp {
             None => false,
         };
         #[cfg(not(target_arch = "wasm32"))]
-        self.drop_revoked_agent_input();
+        self.drop_revoked_agent_input(ctx);
         #[cfg(target_arch = "wasm32")]
         let agents = false;
         let rx = self.control_rx.take();
@@ -531,6 +531,9 @@ impl EffectcraftApp {
             }
             self.draw_geom = Some(DrawGeometry { rect, ppp, epoch: self.geometry_epoch });
             self.ui_pass_seq = self.ui_pass_seq.saturating_add(1);
+        }
+        if self.drag_step_pending(&ctx) {
+            return;
         }
         // A batch is acknowledged once a UI pass applied it, even if layout was later discarded.
         self.mark_synthetic_applied();

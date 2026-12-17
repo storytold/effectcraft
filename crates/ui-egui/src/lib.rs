@@ -387,6 +387,8 @@ pub struct EffectcraftApp {
     want_paint: bool,
     /// The synthetic batch moved into raw input has not been applied by a UI pass yet.
     synthetic_in_flight: bool,
+    /// Modifiers held by a control drag from its runtime press through its release.
+    control_drag: Option<craft_keymap::Mods>,
     /// The events of that batch while egui applies them (never fed to a second pass).
     synthetic_in_flight_events: Vec<egui::Event>,
     /// The viewer scale the last UI pass drew at: playback prefetches without a viewer pass.
@@ -405,6 +407,8 @@ pub struct EffectcraftApp {
     pub(crate) agent_pending: usize,
     /// The batch handed to egui ([`Self::synthetic_in_flight`]) is the agent's.
     pub(crate) agent_in_flight: bool,
+    /// Last applied point of the agent's held pointer, for a release after revocation.
+    agent_pointer: Option<egui::Pos2>,
     /// The agent's `AfterInput` replies, answered once its own input was applied (or dropped).
     pub(crate) agent_waiters: Vec<Sender<serde_json::Value>>,
     pub(crate) deferred: Vec<(ControlRequest, f64)>,
