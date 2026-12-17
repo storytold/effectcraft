@@ -349,6 +349,8 @@ impl ErrorToast {
 }
 
 struct InputWaiter {
+    /// Original length of this request, excluding native Edit events between requests.
+    event_count: usize,
     /// Events up to this request's end still queued in its own source.
     /// Zero waits for the in-flight batch and a non-discarded pass.
     remaining: usize,

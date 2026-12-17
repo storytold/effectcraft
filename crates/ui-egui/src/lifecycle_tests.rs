@@ -923,6 +923,93 @@ fn drag_params() -> serde_json::Value {
 }
 
 #[test]
+fn a_cancelled_floating_paste_does_not_interrupt_the_next_drag() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let panel = egui::ViewportId::from_hash_of("panel");
+    craft_ui::runtime::windows::WindowHost::of(&ctx).inject_text(panel, "paste");
+    let mut blur = raw(egui::vec2(320.0, 200.0));
+    blur.viewport_id = panel;
+    blur.viewports.insert(panel, Default::default());
+    blur.focused = false;
+    blur.events.push(egui::Event::WindowFocused(false));
+    ctx.run_ui(blur, |_| {}).textures_delta.clear();
+
+    let drag = send(&mut app, "ui.drag", drag_params());
+    hidden_tick(&mut app, &ctx, &frame);
+    for _ in 0..24 {
+        pass(&mut app, &ctx, &frame, &mut raw(egui::vec2(800.0, 480.0)));
+        if let Ok(reply) = drag.try_recv() {
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(ctx.input(|i| i.pointer.latest_pos()), Some(egui::pos2(240.0, 40.0)));
+            return;
+        }
+    }
+    panic!("drag did not finish after a cancelled paste");
+}
+
+#[test]
+fn withdrawing_an_unapplied_press_clears_the_raw_drag_modifiers() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let mut params = drag_params();
+    params["modifiers"] = json!({"shift":true});
+    let drag = send(&mut app, "ui.drag", params);
+    hidden_tick(&mut app, &ctx, &frame);
+    let size = egui::vec2(800.0, 480.0);
+    // Only the raw modifier change and the initial move have run.
+    for _ in 0..2 {
+        pass(&mut app, &ctx, &frame, &mut raw(size));
+    }
+    assert!(ctx.input(|i| i.modifiers.shift && !i.pointer.primary_down()));
+    let mut input = raw(size);
+    eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+    craft_ui::runtime::windows::WindowHost::of(&ctx).withdraw_injected(egui::ViewportId::ROOT);
+    ctx.run_ui(input, |ui| app.draw(ui, &frame)).textures_delta.clear();
+    assert_eq!(drag.try_recv().unwrap()["ok"], false);
+    pass(&mut app, &ctx, &frame, &mut raw(size));
+    assert!(ctx.input(|i| i.modifiers.is_none() && !i.pointer.primary_down()));
+}
+
+#[test]
+fn revoking_a_drag_before_the_press_resets_modifiers_before_personal_input() {
+    for prepared in [false, true] {
+        let ctx = headless();
+        let frame = eframe::Frame::_new_kittest();
+        let mut app = app_with_comp();
+        ready(&mut app, &ctx, &frame);
+        let dir = tempfile::tempdir().unwrap();
+        let mut params = drag_params();
+        params["modifiers"] = json!({"shift":true});
+        let drag = send_agent(&mut app, &agent_scope(dir.path()), "ui.drag", params);
+        hidden_tick(&mut app, &ctx, &frame);
+        let size = egui::vec2(800.0, 480.0);
+        for _ in 0..2 {
+            pass(&mut app, &ctx, &frame, &mut raw(size));
+        }
+        assert!(ctx.input(|i| i.modifiers.shift && !i.pointer.primary_down()));
+        let mut input = raw(size);
+        if prepared {
+            eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+        }
+        app.agents = Some(agents_turned_off(dir.path()));
+        hidden_tick(&mut app, &ctx, &frame);
+        assert_eq!(drag.try_recv().unwrap()["ok"], false);
+        if prepared {
+            ctx.run_ui(input, |ui| app.draw(ui, &frame)).textures_delta.clear();
+        }
+        app.synthetic.push(egui::Event::Copy);
+        pass(&mut app, &ctx, &frame, &mut raw(size));
+        assert!(ctx.input(|i| i.events.contains(&egui::Event::Copy) && i.modifiers.is_none() && !i.pointer.primary_down()), "prepared={prepared}");
+        assert!(app.session.command_gate.is_none());
+    }
+}
+
+#[test]
 fn control_drag_preserves_ctrl_on_non_mac_platforms() {
     let ctx = headless();
     let frame = eframe::Frame::_new_kittest();
@@ -980,18 +1067,18 @@ fn focus_loss_only_interrupts_a_shift_drag_before_its_release_runs() {
         assert!(drag.try_recv().is_err() && later.try_recv().is_err());
         // Model a completed request still awaiting a non-discarded pass.
         let (reply, completed) = std::sync::mpsc::channel();
-        app.input_waiters.insert(0, InputWaiter { remaining: 0, reply });
+        app.input_waiters.insert(0, InputWaiter { event_count: 1, remaining: 0, reply });
         let mut blur = raw(size);
         blur.focused = false;
         blur.events.push(egui::Event::WindowFocused(false));
         pass(&mut app, &ctx, &frame, &mut blur);
+        assert_eq!(completed.try_recv().expect("a repair release must not delay a completed reply")["ok"], true);
         for _ in 0..8 {
             pass(&mut app, &ctx, &frame, &mut raw(size));
             if app.synthetic.is_empty() && !app.synthetic_in_flight() {
                 break;
             }
         }
-        assert_eq!(completed.try_recv().unwrap()["ok"], true);
         assert_eq!(drag.try_recv().unwrap()["ok"], released);
         assert_eq!(later.try_recv().unwrap()["ok"], released);
         assert!(!ctx.input(|i| i.pointer.primary_down()));
@@ -1047,8 +1134,10 @@ fn a_later_drag_interruption_does_not_fail_a_completed_click() {
     hidden_tick(&mut app, &ctx, &frame);
     let drag = send(&mut app, "ui.drag", drag_params());
     hidden_tick(&mut app, &ctx, &frame);
+    app.synthetic.push(egui::Event::Copy);
     let later = send(&mut app, "ui.click", json!({"x":320,"y":40}));
     hidden_tick(&mut app, &ctx, &frame);
+    app.synthetic.push(egui::Event::Paste("after".into()));
     drag_in_progress(&mut app, &ctx, &frame);
     assert_eq!(first.try_recv().expect("the click already finished")["ok"], true);
     assert!(drag.try_recv().is_err() && later.try_recv().is_err());
@@ -1061,7 +1150,7 @@ fn a_later_drag_interruption_does_not_fail_a_completed_click() {
     assert_eq!(interrupted["ok"], false);
     assert_eq!(discarded["ok"], false);
     assert_ne!(interrupted["error"], discarded["error"]);
-    assert!(app.synthetic.is_empty());
+    assert_eq!(app.synthetic, [egui::Event::Copy, egui::Event::Paste("after".into())]);
 }
 
 #[test]

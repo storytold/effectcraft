@@ -61,6 +61,9 @@ impl EffectcraftApp {
                 if matches!(self.synthetic.first(), Some(Event::PointerMoved(_))) =>
             {
                 let mods = craft_keymap::Mods::from_egui(modifiers, craft_keymap::egui::platform(ctx));
+                // Withdrawal is app-wide. A cancelled paste in another viewport
+                // before this press says nothing about the new gesture.
+                let _ = WindowHost::of(ctx).take_injected_withdrawn();
                 self.control_drag = Some(mods);
                 InjectedPointer::down(craft_behavior::PointerButton::Primary, *pos, mods, None)
             }
@@ -70,6 +73,25 @@ impl EffectcraftApp {
         };
         WindowHost::of(ctx).inject_pointer(egui::ViewportId::ROOT, step);
         true
+    }
+
+    /// Cleanup precedes the source's queued work, but never delays a completed reply.
+    fn prepend_cleanup(&mut self, event: egui::Event, agent: bool, ctx: &egui::Context) {
+        let waiters = if agent {
+            self.synthetic.insert(0, event);
+            self.agent_pending += 1;
+            &mut self.agent_waiters
+        } else {
+            self.synthetic.insert(self.agent_pending, event);
+            &mut self.input_waiters
+        };
+        for waiter in waiters {
+            if waiter.remaining > 0 {
+                waiter.remaining += 1;
+            }
+        }
+        self.want_paint = true;
+        ctx.request_repaint();
     }
 
     /// The host may position the pointer before pressing or clear modifiers after releasing.
@@ -88,7 +110,12 @@ impl EffectcraftApp {
                 self.synthetic.drain(..self.agent_pending);
                 self.agent_pending = 0;
             } else {
-                self.synthetic.truncate(self.agent_pending);
+                // Native Edit commands have no waiter. Remove request ranges
+                // backwards so their endpoints stay valid across those gaps.
+                for waiter in self.input_waiters.iter().rev() {
+                    let start = waiter.remaining.saturating_sub(waiter.event_count);
+                    self.synthetic.drain(self.agent_pending + start..self.agent_pending + waiter.remaining);
+                }
             }
             host.inject_release(egui::ViewportId::ROOT, None, craft_ui::runtime::windows::Released::All);
             // No original step remains while we wait for the cleanup release.
@@ -101,6 +128,11 @@ impl EffectcraftApp {
             for (index, waiter) in waiters.drain(completed..).enumerate() {
                 let error = if index == 0 { "drag interrupted by a window change" } else { "queued input discarded after an interrupted drag" };
                 let _ = waiter.reply.send(serde_json::json!({"ok":false,"error":error}));
+            }
+            // The raw modifier change can precede a press the host never
+            // delivered. Its reset must survive even if agent access was revoked.
+            if self.control_drag != Some(craft_keymap::Mods::NONE) {
+                self.prepend_cleanup(egui::Event::ModifiersChanged(egui::Modifiers::NONE), false, ctx);
             }
         }
         // Once the up ran, only host cleanup remains. A blur can withdraw that
@@ -123,18 +155,7 @@ impl EffectcraftApp {
                 && ctx.input(|i| i.pointer.primary_down())
             {
                 let up = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
-                self.synthetic.insert(0, up);
-                let waiters = if self.agent_in_flight {
-                    self.agent_pending += 1;
-                    &mut self.agent_waiters
-                } else {
-                    &mut self.input_waiters
-                };
-                for waiter in waiters {
-                    waiter.remaining += 1;
-                }
-                self.want_paint = true;
-                ctx.request_repaint();
+                self.prepend_cleanup(up, self.agent_in_flight, ctx);
             } else {
                 self.synthetic_pointer = None;
             }
@@ -207,8 +228,18 @@ impl EffectcraftApp {
         } else {
             0
         };
+        // A raw gesture may already have applied ModifiersChanged before the
+        // runtime sees a press. Preserve only its reset, outside the revoked prefix.
+        let reset_modifiers = self.control_drag.is_none()
+            && self
+                .agent_waiters
+                .iter()
+                .any(|w| w.remaining > 0 && w.remaining < w.event_count && matches!(self.synthetic[w.remaining - 1], egui::Event::ModifiersChanged(_)));
         self.synthetic.drain(keep..end);
         self.agent_pending = keep;
+        if reset_modifiers {
+            self.prepend_cleanup(egui::Event::ModifiersChanged(egui::Modifiers::NONE), false, ctx);
+        }
         for waiter in self.agent_waiters.drain(..) {
             let _ = waiter.reply.send(serde_json::json!({"ok": false, "error": "agents may no longer use EffectCraft: the queued input was not applied"}));
         }

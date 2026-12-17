@@ -116,10 +116,11 @@ impl EffectcraftApp {
                     }
                 }
                 control::Outcome::AfterInput => {
+                    let event_count = self.synthetic.len() - queued;
                     if req.agent.is_some() {
-                        self.agent_waiters.push(InputWaiter { remaining: self.agent_pending, reply });
+                        self.agent_waiters.push(InputWaiter { event_count, remaining: self.agent_pending, reply });
                     } else {
-                        self.input_waiters.push(InputWaiter { remaining: self.synthetic.len() - self.agent_pending, reply });
+                        self.input_waiters.push(InputWaiter { event_count, remaining: self.synthetic.len() - self.agent_pending, reply });
                     }
                     // The reply waits for a real UI pass: a hidden window must run one.
                     self.want_paint = true;
