@@ -97,7 +97,9 @@ impl EffectPlugin for Fake {
             Kind::Crash => std::process::exit(3),
             Kind::Hang => {
                 let mut out = std::io::stdout();
-                out.write_all(reply_line(&Reply::ParamsAt { time: -1.0 })?.as_bytes()).and_then(|_| out.flush()).map_err(|e| e.to_string())?;
+                out.write_all(reply_line(&Reply::ParamsAt { time: -1.0, texts_known: false })?.as_bytes())
+                    .and_then(|_| out.flush())
+                    .map_err(|e| e.to_string())?;
                 std::thread::sleep(Duration::from_secs(3600));
             }
             Kind::Noisy => {

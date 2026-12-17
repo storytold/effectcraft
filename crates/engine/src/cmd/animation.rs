@@ -185,8 +185,14 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let doc: Value = match (p.get("preset"), str_p(p, "path")) {
         (Some(v), _) => v.clone(),
         (None, Some(path)) => {
-            let bytes = s.services.read_file(path).map_err(|e| EngineError::Other(format!("cannot read {path}: {e}")))?;
-            serde_json::from_slice(&bytes).map_err(|e| bad("anim.applyPreset", format!("not a preset: {e}")))?
+            if let Some(found) = super::plugin_presets::read(path, str_p(p, "presetName"), first_layer_size(s, p)) {
+                // A preset an effect helper reads: the plug-in effects it was saved from.
+                let found = found.map_err(|e| bad("anim.applyPreset", e))?;
+                json!({ PRESET_TAG: PRESET_VERSION, "effects": found.effects, "pluginSkipped": found.skipped })
+            } else {
+                let bytes = s.services.read_file(path).map_err(|e| EngineError::Other(format!("cannot read {path}: {e}")))?;
+                serde_json::from_slice(&bytes).map_err(|e| bad("anim.applyPreset", format!("not a preset: {e}")))?
+            }
         }
         _ => return Err(bad("anim.applyPreset", "missing `path` (or inline `preset`)")),
     };
@@ -264,6 +270,8 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let mut skipped = vec![];
     // Channel selections whose keys or expression the preset had: their first value is kept.
     let mut static_kept: Vec<String> = vec![];
+    // Effect Controls' Presets menu: the preset's effect takes the place of this one.
+    let replace = p.get("replaceEffect").and_then(Value::as_u64);
     s.edit("Apply Animation Preset", None, |proj, _| {
         let mut next = proj.next_id;
         for (li, lid) in ids.iter().enumerate() {
@@ -290,7 +298,15 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                     retime_effect(&mut g, 1.0, "anim.applyPreset", |t| Ok(Tick(t.0.checked_add(lt.0).ok_or_else(|| effect_time_error("anim.applyPreset"))?)))?;
                     g.reassign_uids(&mut next);
                     next += 1;
-                    fx.children.push(Node::Group(g));
+                    let at = replace.and_then(|u| fx.children.iter().position(|c| matches!(c, Node::Group(o) if o.uid == u && o.match_id == g.match_id)));
+                    match at.map(|i| &mut fx.children[i]) {
+                        Some(Node::Group(old)) => {
+                            // Same effect, name, switch and label; the preset's values.
+                            (g.uid, g.name, g.enabled, g.label) = (old.uid, old.name.clone(), old.enabled, old.label);
+                            *old = g;
+                        }
+                        _ => fx.children.push(Node::Group(g)),
+                    }
                     applied += 1;
                 }
             }
@@ -419,7 +435,49 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
         s.save_prefs();
         s.prefs_revision += 1;
     }
-    Ok(json!({"applied": applied, "skipped": skipped, "staticKept": static_kept}))
+    let mut out = json!({"applied": applied, "skipped": skipped, "staticKept": static_kept});
+    if let Some(v) = doc.get("pluginSkipped") {
+        // Preset values no parameter of the plug-in effect took.
+        out["notInEffect"] = v.clone();
+    }
+    Ok(out)
+}
+
+/// `anim.pluginPresets`: the plug-in presets of one effect, the ones whose name contains `query`,
+/// or the number per effect.
+fn plugin_presets(s: &mut Session, p: &Value) -> Result<Value> {
+    use super::plugin_preset_index as ix;
+    let store = super::plugin_preset_index::store(s);
+    Ok(match (str_p(p, "effect"), str_p(p, "query")) {
+        (Some(id), _) => json!({ "presets": ix::list(store.as_ref(), id) }),
+        (None, Some(q)) => json!({ "effects": ix::search(store.as_ref(), &q.to_lowercase()) }),
+        (None, None) => json!({ "counts": *ix::counts(&store) }),
+    })
+}
+
+/// `anim.refreshPluginPresets`: add `folders` (optional) to the plug-in preset folders and list
+/// their presets again; with `background`, in the background (Refresh List).
+fn refresh_plugin_presets(s: &mut Session, p: &Value) -> Result<Value> {
+    let store = super::plugin_preset_index::store(s);
+    if p.get("background").and_then(Value::as_bool) == Some(true) {
+        super::plugin_preset_index::refresh(&store);
+        return Ok(json!({ "started": true }));
+    }
+    let folders: Vec<String> =
+        p.get("folders").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let n = super::plugin_preset_index::rebuild(store.as_ref(), &folders);
+    Ok(json!({ "presets": n }))
+}
+
+/// The size of the first layer `anim.applyPreset` applies to (point values of plug-in presets
+/// scale to it).
+fn first_layer_size(s: &Session, p: &Value) -> [f64; 2] {
+    let size = || {
+        let (cid, ids) = layers_p(s, p).ok()?;
+        let comp = s.project.comp(cid)?;
+        Some(effectcraft_render::effect_bounds(&s.project, comp, comp.layer(*ids.first()?)?).0)
+    };
+    size().unwrap_or([1920.0, 1080.0])
 }
 
 /// The preset path of the Version of the Cineon Converter whose Gamma is at preset path `path`
@@ -810,9 +868,27 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Animation Preset...",
             ["Animation"],
             None,
-            "{path | preset, layers?} — saved effects and text animators are added to each layer, with their keys at the CTI",
+            "{path | preset, layers?, presetName? (which preset of a plug-in preset file holding several; default the first), replaceEffect? (an effect uid: the preset's effect of the same kind takes its place)} — saved effects and text animators are added to each layer, with their keys at the CTI. path may also be a preset file an effect helper reads (its plug-in effect must be loaded) → {applied, skipped, staticKept, notInEffect? (preset values the plug-in effect has no setting for)}",
             has_layers,
             apply_preset
+        ),
+        cmd!(
+            "anim.pluginPresets",
+            "Plug-in Presets",
+            [],
+            None,
+            "{effect? | query?} — the presets the effect helpers find for a loaded plug-in effect → {presets: [{name, path, pick?}]}; with query, those whose name contains it → {effects: {id: [...]}}; with neither → {counts: {id: n}}. Apply one with anim.applyPreset {path, presetName: pick}",
+            super::always,
+            plugin_presets
+        ),
+        cmd!(
+            "anim.refreshPluginPresets",
+            "Refresh Plug-in Presets",
+            [],
+            None,
+            "{folders?, background?} — adds the folders to the plug-in preset folders, then lists their presets again → {presets}; with background: true (folders ignored) it lists them in the background → {started}",
+            super::always,
+            refresh_plugin_presets
         ),
         cmd!("anim.addKeyframe", "Add Keyframe", ["Animation"], None, "{} — keys the selected properties at the CTI", has_selected_props, add_keyframe),
         cmd!(

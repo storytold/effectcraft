@@ -664,7 +664,7 @@ pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) ->
         "comp.saveFrameAsExr" => ("path", Ask::Save("Frame.exr".into())),
         "file.watchFolder" if params.get("stop").is_none() => ("folder", Ask::Save("Watch Folder".into())),
         "anim.savePreset" => ("path", Ask::Save("Preset.ecpreset".into())),
-        "anim.applyPreset" => ("path", Ask::Open(&["ecpreset", "json"])),
+        "anim.applyPreset" => ("path", Ask::Open(&["ecpreset", "json", "rgx", "xml", "bsp", "gp"])),
         "view.exportGuides" => ("path", Ask::Save("Guides.json".into())),
         "view.importGuides" => ("path", Ask::Open(&["json"])),
         "camera.exportBlender" => ("path", Ask::Save("Tracked Scene.py".into())),

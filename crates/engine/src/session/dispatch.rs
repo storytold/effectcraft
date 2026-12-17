@@ -126,6 +126,16 @@ impl Session {
     }
 
     pub fn drain_events(&mut self) -> Vec<Event> {
-        std::mem::take(&mut self.events)
+        let mut events = std::mem::take(&mut self.events);
+        let late = std::mem::take(&mut *LATE_TOASTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        events.extend(late.into_iter().map(|message| Event::Toast { message, error: false }));
+        events
     }
+}
+
+static LATE_TOASTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// A toast from work done off the session's thread; it shows with the next events drained.
+pub(crate) fn toast_later(message: String) {
+    LATE_TOASTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(message);
 }

@@ -101,6 +101,8 @@ pub enum PresetRef {
     Builtin(String),
     /// A user `.ecpreset` file path (`anim.applyPreset`).
     File(String),
+    /// A plug-in vendor's preset file, and which preset of a file holding several (`anim.applyPreset`).
+    Plugin { path: String, pick: Option<String> },
 }
 
 impl PresetRef {
@@ -110,6 +112,7 @@ impl PresetRef {
             PresetRef::Text(id) => ("layer.applyTextPreset", serde_json::json!({"preset": id})),
             PresetRef::Builtin(id) => ("anim.applyBuiltinPreset", serde_json::json!({"preset": id})),
             PresetRef::File(path) => ("anim.applyPreset", serde_json::json!({"path": path})),
+            PresetRef::Plugin { path, pick } => ("anim.applyPreset", serde_json::json!({"path": path, "presetName": pick})),
         }
     }
 
@@ -120,7 +123,7 @@ impl PresetRef {
             // `layer.applyTextPreset` takes one `layer`; the animation preset commands take `layers`.
             match self {
                 PresetRef::Text(_) => obj.insert("layer".into(), serde_json::json!(layer)),
-                PresetRef::Builtin(_) | PresetRef::File(_) => obj.insert("layers".into(), serde_json::json!([layer])),
+                PresetRef::Builtin(_) | PresetRef::File(_) | PresetRef::Plugin { .. } => obj.insert("layers".into(), serde_json::json!([layer])),
             };
         }
         (id, params)

@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use effectcraft_effects::plugin::PluginManifest;
+use effectcraft_effects::plugin::{ParamChange, PluginManifest};
 use serde::{Deserialize, Serialize};
 
 /// The protocol version this build speaks. A helper that answers `hello` with another version
@@ -86,6 +86,13 @@ pub struct RenderRequest {
     /// The layer's source range in layer-time seconds, when it has one.
     #[serde(default)]
     pub frame_range: Option<(f64, f64)>,
+    /// No parameter changes over time: `flat` / `texts` are the values at every time, so the
+    /// helper need not ask ([`Reply::ParamsAt`]). Sent only when true; `false` when absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub params_static: bool,
+    /// The project's bits per channel (8, 16, 32); absent from an older EffectCraft (unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<u32>,
 }
 
 /// EffectCraft → helper.
@@ -106,10 +113,32 @@ pub enum Request {
     Render(RenderRequest),
     /// The answer to [`Reply::InputAt`] / [`Reply::LayerInput`]: the image, or `None`.
     Image { image: Option<ImageRef> },
-    /// The answer to [`Reply::ParamsAt`]: flattened values and texts, or `None`.
-    Params { values: Option<(Vec<f64>, Vec<String>)> },
+    /// The answer to [`Reply::ParamsAt`]: flattened values and texts, or `None`. `same_texts`
+    /// (only when the helper asked with `texts_known`): indexes of texts equal to the render
+    /// request's, sent empty so a large text is not resent for every time asked.
+    Params {
+        values: Option<(Vec<f64>, Vec<String>)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        same_texts: Vec<usize>,
+    },
     /// The effect instance is gone; the helper may free what it keeps for it. No reply.
     Destroy { instance: u64 },
+    /// Button `param` of the effect instance was pressed → [`Reply::Changes`] (what the
+    /// plug-in set in response) or [`Reply::Error`]. Points in `flat` are in layer pixels.
+    Press { effect: String, instance: u64, param: String, time: f64, layer_size: [f64; 2], flat: Vec<f64>, texts: Vec<String> },
+    /// Parameters the effect instance set on its own since last asked → [`Reply::Changes`].
+    Changes { effect: String, instance: u64 },
+    /// Which of the helper's effects each preset file (of an extension the helper's hello
+    /// listed in `presets`) holds presets for → [`Reply::PresetTargets`], one list per path.
+    PresetTargets { paths: Vec<String> },
+    /// The effects preset `path` holds, with its values (`pick`: which preset of a file holding
+    /// several; points in layer pixels of `layer_size`) → [`Reply::Preset`] or [`Reply::Error`].
+    ReadPreset {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pick: Option<String>,
+        layer_size: [f64; 2],
+    },
     /// Heartbeat → [`Reply::Pong`].
     Ping,
     /// Exit. No reply. (Closing stdin means the same.)
@@ -126,6 +155,24 @@ pub struct RemoteEffect {
     pub padding: bool,
 }
 
+/// One preset a file holds for one of the helper's effects.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PresetTarget {
+    pub effect: String,
+    /// What lists show.
+    pub name: String,
+    /// What [`Request::ReadPreset`] needs to pick this preset in a file holding several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick: Option<String>,
+}
+
+/// One effect of a preset, with parameter values by parameter id.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PresetEffect {
+    pub effect: String,
+    pub values: Vec<(String, effectcraft_keyframe::Value)>,
+}
+
 /// Helper → EffectCraft.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -139,6 +186,9 @@ pub enum Reply {
         helper_version: String,
         #[serde(default)]
         loads: Vec<String>,
+        /// Extensions of preset files the helper reads ([`Request::PresetTargets`]).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        presets: Vec<String>,
     },
     Effects {
         effects: Vec<RemoteEffect>,
@@ -157,12 +207,33 @@ pub enum Reply {
         param: String,
         time: f64,
     },
-    /// During a render: the parameter values at another layer time.
+    /// During a render: the parameter values at another layer time. `texts_known`: the helper
+    /// fills texts listed in the answer's `same_texts` from the render request.
     ParamsAt {
         time: f64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        texts_known: bool,
     },
-    /// The render finished; the result is in the request's frame.
-    Done,
+    /// The render finished; the result is in the request's frame. `varies`: the effect's picture
+    /// changes over time even on a still input, so the host must not reuse one frame for every
+    /// time (sent only when true).
+    Done {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        varies: bool,
+    },
+    /// Answer to [`Request::Press`] / [`Request::Changes`].
+    Changes {
+        changes: Vec<ParamChange>,
+    },
+    PresetTargets {
+        targets: Vec<Vec<PresetTarget>>,
+    },
+    /// Answer to [`Request::ReadPreset`]; `skipped`: values no parameter took.
+    Preset {
+        effects: Vec<PresetEffect>,
+        #[serde(default)]
+        skipped: Vec<String>,
+    },
     /// The request failed (the helper keeps running).
     Error {
         message: String,
@@ -201,6 +272,26 @@ mod tests {
         assert_eq!(parse_reply(&format!("loading...{line}")).unwrap().unwrap(), r);
         assert!(parse_reply("plug-in chatter").is_none());
         assert!(parse_reply("@ec-helper {nope").unwrap().is_err());
+    }
+
+    #[test]
+    fn done_says_varies_only_when_true() {
+        // An older helper's plain `done` still reads, and a still effect sends exactly that.
+        assert_eq!(serde_json::from_str::<Reply>(r#"{"op":"done"}"#).unwrap(), Reply::Done { varies: false });
+        assert_eq!(serde_json::to_string(&Reply::Done { varies: false }).unwrap(), r#"{"op":"done"}"#);
+        let line = reply_line(&Reply::Done { varies: true }).unwrap();
+        assert_eq!(parse_reply(&line).unwrap().unwrap(), Reply::Done { varies: true });
+    }
+
+    #[test]
+    fn params_at_texts_known_and_same_texts_are_optional_on_the_wire() {
+        // Old helpers / hosts: the plain forms still read and are still what's sent.
+        assert_eq!(serde_json::from_str::<Reply>(r#"{"op":"params_at","time":2.0}"#).unwrap(), Reply::ParamsAt { time: 2.0, texts_known: false });
+        assert_eq!(serde_json::to_string(&Reply::ParamsAt { time: 2.0, texts_known: false }).unwrap(), r#"{"op":"params_at","time":2.0}"#);
+        let old = r#"{"op":"params","values":[[1.0],["a"]]}"#;
+        let plain = Request::Params { values: Some((vec![1.0], vec!["a".into()])), same_texts: vec![] };
+        assert_eq!(serde_json::from_str::<Request>(old).unwrap(), plain);
+        assert_eq!(serde_json::to_string(&plain).unwrap(), old);
     }
 
     #[test]

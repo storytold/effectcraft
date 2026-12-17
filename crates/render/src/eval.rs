@@ -471,6 +471,17 @@ pub fn layer_span(project: &Project, layer: &Layer) -> Option<(f64, f64)> {
     (span.0.is_finite() && span.1.is_finite() && span.1 > span.0).then_some(span)
 }
 
+/// The span plug-in effects get as the layer's source range ([`effectcraft_effects::EffectEnv::layer_span`]):
+/// [`layer_span`], or for a source without a duration (solid, text, shape, still) the layer's
+/// visible span (in to out point, in layer time), as After Effects gives its plug-ins. Without it the
+/// helper reports a 100000-frame effect, which plug-ins that simulate from the start can't handle.
+pub fn plugin_span(project: &Project, layer: &Layer) -> Option<(f64, f64)> {
+    layer_span(project, layer).or_else(|| {
+        let (a, b) = (layer.layer_time(layer.in_point).seconds(), layer.layer_time(layer.out_point).seconds());
+        (a.is_finite() && b.is_finite() && a != b).then(|| (a.min(b), a.max(b)))
+    })
+}
+
 /// Size of a layer's source in layer pixels.
 pub fn source_size(project: &Project, layer: &Layer) -> (u32, u32) {
     match &layer.source {

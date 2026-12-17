@@ -30,7 +30,7 @@
 //! Effects Project…, EffectCraft Project…, Timeline Interchange File…); the formats only
 //! EffectCraft imports follow a separator at the end, in alphabetical order (#3103).
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, PoisonError};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -268,14 +268,20 @@ pub fn top_level() -> Vec<&'static str> {
 
 /// The menu bar for this platform.
 pub fn menu_bar() -> &'static [MenuNode] {
-    static BAR: OnceLock<Vec<MenuNode>> = OnceLock::new();
-    BAR.get_or_init(|| {
+    // Rebuilt when plug-in effects come or go: helpers add theirs after the window opens.
+    static BAR: Mutex<(usize, &[MenuNode])> = Mutex::new((usize::MAX, &[]));
+    let n = crate::effects::plugin::plugins().len();
+    let mut bar = BAR.lock().unwrap_or_else(PoisonError::into_inner);
+    if bar.0 != n {
         // The tree is a constant (a test parses it on every platform); never panic over it.
-        parse(TREE, cfg!(target_os = "macos")).unwrap_or_else(|e| {
+        let tree = parse(TREE, cfg!(target_os = "macos")).unwrap_or_else(|e| {
             log::error!("menu tree: {e}");
             Vec::new()
-        })
-    })
+        });
+        // shortcut: the old tree is leaked (callers hold `&'static`); a few per session, when a helper adds effects.
+        *bar = (n, Box::leak(tree.into_boxed_slice()));
+    }
+    bar.1
 }
 
 /// Every entry with its submenu path (`["Layer", "Blending Mode"]`), depth first.

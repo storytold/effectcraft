@@ -1963,3 +1963,23 @@ fn the_queue_skips_a_nested_composition_drawn_through_its_proxy() {
     assert_eq!(proxy_use(&mut s, ProxyUse::CurrentSettings), ["vendor.helper.gone"]);
     assert!(proxy_use(&mut s, ProxyUse::UseAll).is_empty());
 }
+
+/// Effect Controls' Presets menu: a preset applied with `replaceEffect` takes that effect's place
+/// (same uid, still one effect) with the preset's values.
+#[test]
+fn a_preset_can_replace_an_effect_in_place() {
+    let (mut s, a, b) = comp_with_two_solids();
+    let ua = apply(&mut s, a, "Slider Control");
+    s.execute("prop.set", json!({"layer": a, "path": "effects/#1/slider", "value": 42.0})).unwrap();
+    select_effect(&mut s, a, ua);
+    let path = std::env::temp_dir().join(format!("ec-replace-preset-{}.ecpreset", std::process::id()));
+    s.execute("anim.savePreset", json!({"path": path})).unwrap();
+    let uid = apply(&mut s, b, "Slider Control");
+    let r = s.execute("anim.applyPreset", json!({"path": path, "layers": [b], "replaceEffect": uid}));
+    std::fs::remove_file(&path).unwrap();
+    r.unwrap();
+    let fx: Vec<_> = layer(&s, b).effects().unwrap().groups().cloned().collect();
+    assert_eq!(fx.len(), 1);
+    assert_eq!(fx[0].uid, uid);
+    assert_eq!(fx[0].get("slider").unwrap().value, KV::Scalar(42.0));
+}

@@ -274,6 +274,61 @@ fn dropdown_edit_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &Editor
     (reset, name_area)
 }
 
+/// Where Presets ▾ goes, for an effect a plug-in vendor has presets for (Effects & Presets ▸
+/// Plug-in Presets): Reset moves left to make room.
+fn presets_button_rect(app: &EffectcraftApp, effect: &str, r: Rect, reset: &mut Rect, name_area: &mut Rect) -> Option<Rect> {
+    use effectcraft_engine::commands::plugin_preset_index as ix;
+    if r.width() < 260.0 || ix::counts(&ix::store(&app.session)).get(effect).copied().unwrap_or(0) == 0 {
+        return None;
+    }
+    let b = Rect::from_min_size(pos2(reset.max.x - 58.0, reset.min.y), vec2(58.0, reset.height()));
+    *reset = reset.translate(vec2(-62.0, 0.0));
+    *name_area = Rect::from_min_max(r.min, pos2(reset.min.x - 4.0, r.max.y)).intersect(*name_area);
+    Some(b)
+}
+
+/// Presets ▾: the vendor's presets for this effect, read from the preset list when opened;
+/// picking one sets this effect to it (`anim.applyPreset` with `replaceEffect`).
+fn presets_button(
+    app: &mut EffectcraftApp,
+    ui: &mut egui::Ui,
+    cx: &EditorCx,
+    g: &PropGroup,
+    r: Rect,
+    (reset, name_area): (&mut Rect, &mut Rect),
+    actions: &mut Actions,
+) {
+    use effectcraft_engine::commands::plugin_preset_index as ix;
+    let GroupKind::Effect { effect } = &g.kind else { return };
+    let Some(b) = presets_button_rect(app, effect, r, reset, name_area) else { return };
+    let (bp, comp, layer) = (cx.bp, cx.ectx.comp_id.0, cx.layer.id.0);
+    type List = std::sync::Arc<Vec<ix::Entry>>;
+    let id = egui::Id::unique(("ec-presets", g.uid));
+    let list_id = id.with("list");
+    let resp = ui.interact(b, id.with("button"), Sense::click());
+    let label = format!("{} ▾", crate::i18n::tr("Presets"));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), crate::i18n::tr("Presets")));
+    let t = &app.tokens;
+    bp.text(b.center(), Align2::CENTER_CENTER, label, Tokens::ui(11.5), if resp.hovered() { t.hot_text } else { t.text_dim });
+    widgets::focus_outline(ui, &resp, t);
+    app.auto.add_response(&format!("effectControls.effect.{}.presets", g.uid), &resp, "Presets");
+    if resp.clicked() {
+        let v: List = std::sync::Arc::new(ix::list(ix::store(&app.session).as_ref(), effect));
+        ui.data_mut(|d| d.insert_temp(list_id, v));
+        widgets::open_popup(ui, id);
+    }
+    if !widgets::popup_is_open(ui, id) {
+        // Closed: the list leaves memory.
+        ui.data_mut(|d| d.remove_temp::<List>(list_id));
+        return;
+    }
+    let Some(list) = ui.data(|d| d.get_temp::<List>(list_id)) else { return };
+    let names: Vec<String> = list.iter().map(|e| e.name.clone()).collect();
+    if let Some(e) = widgets::popup_menu(ui, id, b.left_bottom(), &names, None).and_then(|i| list.get(i)) {
+        actions.push(("anim.applyPreset".into(), json!({"comp": comp, "layers": [layer], "path": e.path, "presetName": e.pick, "replaceEffect": g.uid})));
+    }
+}
+
 fn about_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, bp: &egui::Painter, t: &Tokens, effect: &str, g: &PropGroup, r: Rect) {
     // About…: the effect's name and category (AE's About dialog).
     let about = Rect::from_min_size(pos2(r.max.x - 50.0, r.center().y - 9.0), vec2(44.0, 18.0));
@@ -391,7 +446,8 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         app.auto.add(&format!("effectControls.effect.{}.twirl", g.uid), tw, &g.name);
         let rename_id = egui::Id::unique(("ec-rename", g.uid));
         let editing: Option<String> = ctx.data(|d| d.get_temp(rename_id));
-        let (reset, name_area) = dropdown_edit_button(app, ui, &editor_cx, g, r, tw, &mut y);
+        let (mut reset, mut name_area) = dropdown_edit_button(app, ui, &editor_cx, g, r, tw, &mut y);
+        presets_button(app, ui, &editor_cx, g, r, (&mut reset, &mut name_area), &mut actions);
         let missing = effectcraft_engine::effects::find(effect).is_none();
         let hdr_cx = EffectHdr { g, shown: &shown, missing, r, tw, reset, rename_id, layer_id: layer.id.0 };
         if let Some(value) = editing.as_ref().cloned() {
