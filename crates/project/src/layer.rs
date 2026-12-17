@@ -654,10 +654,6 @@ fn is_default_text_name(name: &str) -> bool {
 }
 
 impl Layer {
-    /// Whether this text layer's name follows its Source Text, whose first line gives the name
-    /// `current` (see [`text_layer_name`]). Without a recorded state (an older project), a name
-    /// that is empty, the text's own, or the default "Text"/"Text 2"… follows; any other name was
-    /// given by the user.
     /// A text layer's Source Name, as the Timeline's Source Name column shows it (#5009): the name
     /// its Source Text gives at comp time `t` ([`text_layer_name`]), "Text" when that is empty,
     /// whatever the layer is called. `None` for a layer that isn't a text layer.
@@ -673,6 +669,10 @@ impl Layer {
         Some(if name.is_empty() { "Text".to_string() } else { name })
     }
 
+    /// Whether this text layer's name follows its Source Text, whose first line gives the name
+    /// `current` (see [`text_layer_name`]). Without a recorded state (an older project), a name
+    /// that is empty, the text's own, or the default "Text"/"Text 2"… follows; any other name was
+    /// given by the user.
     pub fn name_follows_text(&self, current: &str) -> bool {
         self.name_follows_text.unwrap_or_else(|| self.name.is_empty() || self.name == current || is_default_text_name(&self.name))
     }
