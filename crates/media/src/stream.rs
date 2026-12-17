@@ -44,10 +44,13 @@ pub(crate) enum MediaSource {
     Craft(craft_media_source::SharedSource),
     Film(filmcraft_media::SharedSource),
     /// The shared route's picture with FilmCraft's sound of the same file (see
-    /// [`preferring_film_for_vorbis`]).
+    /// [`preferring_film_for_vorbis`]). FilmCraft counts its media from the file's origin,
+    /// the shared route from the file's own timestamps: `sound_origin` is where FilmCraft's
+    /// media time zero sits on the shared route's timeline.
     CraftPicture {
         picture: craft_media_source::SharedSource,
         sound: filmcraft_media::SharedSource,
+        sound_origin: craft_time::Tick,
     },
 }
 
@@ -66,7 +69,14 @@ impl MediaSource {
     pub(crate) fn audio(&self, start: i64, frames: usize, rate: u32) -> std::result::Result<Vec<Vec<f32>>, String> {
         match self {
             MediaSource::Craft(s) => s.audio(start, frames, rate).map(|b| b.channels).map_err(|e| e.to_string()),
-            MediaSource::Film(s) | MediaSource::CraftPicture { sound: s, .. } => s.audio(start, frames, rate).map(|b| b.channels).map_err(|e| e.to_string()),
+            MediaSource::Film(s) => s.audio(start, frames, rate).map(|b| b.channels).map_err(|e| e.to_string()),
+            MediaSource::CraftPicture { sound: s, sound_origin, .. } => {
+                // The sound reader counts its frames from its own media zero, which sits
+                // `sound_origin` into the shared route's timeline. Requests before it fall in the
+                // leading silence, which the reader returns as zeros.
+                let origin = sound_origin.to_units_floor(i64::from(rate));
+                s.audio(start.saturating_sub(origin), frames, rate).map(|b| b.channels).map_err(|e| e.to_string())
+            }
         }
     }
 
@@ -82,7 +92,8 @@ impl MediaSource {
 /// place the file's Vorbis sound at container times, FilmCraft's reader of the same file (`film`)
 /// plays the sound instead, placing the packets back to back: the whole file when that reader shows
 /// its picture too, or the sound alone beside the shared route's picture, such as FFV1, which only
-/// the shared route decodes.
+/// the shared route decodes. The sound alone keeps the shared route's timeline, so a file whose
+/// timestamps start after zero does not move its sound off its picture.
 ///
 /// FilmCraft's reader is opened and tried as if the request were not cancelled: the pool keeps the
 /// source it opens for every later request, so a cancelled request opening the file must not keep
@@ -102,7 +113,14 @@ fn preferring_film_for_vorbis(craft: craft_media_source::SharedSource, film: imp
     let uncancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     craft_media_source::cancel::with_cancel(&uncancelled, || match film() {
         Some(film) if shows(&film) && same_sound(&film) => MediaSource::Film(film),
-        Some(sound) if same_sound(&sound) && sound.info().audio().is_some() => MediaSource::CraftPicture { picture: craft, sound },
+        Some(sound) if same_sound(&sound) && sound.info().audio().is_some() => {
+            // A file's media ends at the same last frame however each reader starts counting:
+            // FilmCraft rebases its media to the file's origin, where the shared route keeps the
+            // container's own timestamps. What each states as its duration says where its media
+            // ends; the difference is where FilmCraft's media zero sits on the shared timeline.
+            let sound_origin = craft_time::Tick(craft.info().duration.0.saturating_sub(sound.info().duration.0).max(0));
+            MediaSource::CraftPicture { picture: craft, sound, sound_origin }
+        }
         _ => MediaSource::Craft(craft),
     })
 }

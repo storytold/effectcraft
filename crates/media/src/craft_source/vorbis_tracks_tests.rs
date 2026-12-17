@@ -155,3 +155,35 @@ fn vorbis_after_the_sound_that_plays_keeps_the_shared_route() {
         assert!(matches!(source, stream::MediaSource::Craft(_)), "{name}: only the first sound plays, and the shared route decodes it");
     }
 }
+
+/// A split file's sound sits on the shared route's timeline even when the file's first timestamps
+/// are well after zero, as in a cut from a longer recording that kept its timestamps: nothing is
+/// heard before the file starts, and the tone plays where its picture shows.
+#[test]
+fn sound_of_a_file_that_starts_its_clock_late_sits_at_its_source_times() {
+    const LATE_NS: i64 = 5_000_000_000;
+    let (picture, mut pictures) = ffv1_picture();
+    pictures[0].0 = LATE_NS + 1_000_000_000;
+    let (sound, packets) = vorbis_track();
+    let late = |ns: i64| ns * i64::from(RATE) / 1_000_000_000;
+    let source = stream::open_bytes(
+        "late.mkv",
+        matroska_movie(vec![(picture, pictures), (sound, packets.into_iter().map(|(ns, packet)| (LATE_NS + ns, packet)).collect())]),
+    )
+    .unwrap();
+
+    source.video_frame(effectcraft_time::Tick::from_units(7, 1), 1.0).expect("the picture shows at its time in the file");
+
+    // Before the file's clock starts there is nothing to hear.
+    for channel in source.audio(0, late(LATE_NS) as usize - 3 * RATE as usize, RATE).unwrap() {
+        assert!(channel.iter().all(|&v| v == 0.0), "the sound plays before the file's first timestamp");
+    }
+    // The tone plays where the file places it, within its tenth of a second there.
+    let window = source.audio(late(LATE_NS) - RATE as i64 / 10, FRAMES + RATE as usize / 5, RATE).unwrap();
+    assert_eq!(window.len(), 2);
+    for channel in window {
+        let peak = channel.iter().fold(0.0f32, |loudest, &v| loudest.max(v.abs()));
+        assert!(peak > 0.1, "no tone at the picture's time");
+    }
+}
+
