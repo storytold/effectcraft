@@ -4602,6 +4602,9 @@ mod tests {
                 assert_eq!(footage.color_profile, Some(profile), "{name} under an HLG descriptor");
                 assert_eq!(source.info().video.as_ref().expect("video").color, expected, "{name} under an HLG descriptor");
                 let decoded = source.video_frame(FrameRequest { time: Tick::ZERO, scale: 1.0 }).expect("decode frame");
+                // Both pictures decode to the same colour: only the time tells the presented P
+                // picture, at the material's zero point, from the sync picture before it.
+                assert_eq!(decoded.pts, Tick::ZERO, "{name} under an HLG descriptor: the presented picture");
                 assert_eq!(decoded.color, expected, "{name} under an HLG descriptor: the decoded picture");
             }
         }
