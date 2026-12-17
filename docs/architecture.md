@@ -504,8 +504,11 @@ Interpret Footage, else sRGB) and the top-level comp is converted to the sRGB di
 HLG footage with Interpret Footage ▸ Tone Map HDR to SDR (on for HLG imports) is converted as an
 SDR display shows it (`Conversion::hlg_to_sdr`: craft-libs' BT.2100 OOTF for 100 cd/m²,
 `craft_color_transform::hlg::Ootf`, HLG 100% at SDR white; the GPU kernel takes its weights and
-exponent) whenever the output is SDR, also without a working space (into the Working Gamma's
-encoding); HDR output spaces keep the BT.2408 scene-light mapping. Linearize
+exponent). Without a working space it always is, into the Working Gamma's encoding: nothing
+converts to the output space then, so an HDR output space doesn't stop it. With one it is
+converted into the working space while the working and output spaces are both SDR; an HDR
+working or output space (Rec. 2100 PQ or HLG) keeps the BT.2408 scene-light mapping
+(`Pipe::hlg_to_sdr`). Linearize
 Working Space runs everything in linear light; Blend Colors Using 1.0 Gamma linearises only for
 blending. Layer cache keys include these settings. Project Settings ▸ HDR (compand / tone
 mapping) is the last top-level step, for standard-dynamic-range displays and outputs; OpenEXR

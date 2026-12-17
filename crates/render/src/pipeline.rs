@@ -1354,7 +1354,7 @@ impl<'a> Renderer<'a> {
             return Some(Arc::new(interpret_pixels(&field_frame(&img, parity), f, self.pipe.linear_footage_space(f))));
         }
         // Interpretation is per pixel but not linear: it runs on the frame before resampling.
-        let per_pixel = f.invert_alpha || f.linear_light_applies();
+        let per_pixel = super::frames::interprets_pixels(f);
         let size = size.filter(|_| !(per_pixel || f.cineon_applies()));
         let img = match rows {
             // (no frame blending, no fields: see `footage_rows`)
