@@ -830,6 +830,32 @@ fn footage_views_interpret_tone_mapped_footage_as_the_layer_does() {
     }
 }
 
+/// The Warp Stabilizer, 3D Camera Tracker and Roto Brush key of tone-mapped float footage follows
+/// the curve its frames are read with: an OpenEXR assigned Rec. 2100 HLG is encoded with it before
+/// the conversion. A Rec. 709 working space and no working space at Working Gamma 2.4 convert into
+/// the same space but read the file with other curves, so the analyses get other frames, and the
+/// key has to change with them.
+#[test]
+fn analysis_keys_of_tone_mapped_float_footage_follow_its_float_read() {
+    let mut s = session();
+    let exr = import(&mut s, "/m/ramp.exr");
+    s.execute_checked("file.interpretFootage", json!({"item": exr.0, "colorProfile": "rec2100hlg", "toneMapHdr": true})).unwrap();
+    s.execute("comp.new", json!({"name": "C", "width": 4, "height": 4, "frameRate": 10, "duration": 1})).unwrap();
+    let c = s.active_comp_id().unwrap();
+    s.execute("layer.addItem", json!({"item": exr.0})).unwrap();
+    let analysed = |s: &mut Session, settings: serde_json::Value| {
+        s.execute_checked("file.projectSettings", settings).unwrap();
+        let comp = s.project.comp(c).unwrap();
+        let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
+        let (frame, _) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
+        (frame, crate::analysis::frames_key::signature(&s.project, c, &comp.layers[0]))
+    };
+    let (managed, managed_key) = analysed(&mut s, json!({"workingSpace": "rec709", "linearize": false}));
+    let (unmanaged, unmanaged_key) = analysed(&mut s, json!({"workingSpace": "none", "workingGamma": 2.4}));
+    assert!(gap(&managed, &unmanaged) > 0.01, "both pipelines give the analyses the same frames: nothing to compare");
+    assert_ne!(managed_key, unmanaged_key, "the analyses' frames changed and their key didn't");
+}
+
 /// Footage no HLG conversion touches keeps the pixels its views always had: the decoded frame,
 /// whatever Invert Alpha, Interpret As Linear Light, the Working Gamma, the working space or
 /// the output space say. Those are the values the switch-off gives older projects, and the
