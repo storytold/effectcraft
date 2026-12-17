@@ -182,8 +182,19 @@ impl Session {
 
     /// Where `m` is installed, if it is (a file of the published size).
     pub fn model_path(&self, m: &ModelInfo) -> Option<PathBuf> {
-        let p = self.models_dir()?.join(m.file_name);
-        std::fs::metadata(&p).ok().filter(|md| md.len() == m.size).map(|_| p)
+        self.find_model(m).ok().flatten()
+    }
+
+    /// [`Self::model_path`], telling "not installed" (`Ok(None)`: no file, or not one of the published
+    /// size) from a file that could not be checked (its path and why, e.g. no permission).
+    pub fn find_model(&self, m: &ModelInfo) -> std::result::Result<Option<PathBuf>, (PathBuf, std::io::Error)> {
+        let Some(dir) = self.models_dir() else { return Ok(None) };
+        let p = dir.join(m.file_name);
+        match std::fs::metadata(&p) {
+            Ok(md) => Ok((md.len() == m.size).then_some(p)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err((p, e)),
+        }
     }
 
     /// The model chosen for `task` (Settings).

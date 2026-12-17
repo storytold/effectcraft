@@ -70,6 +70,7 @@ impl EffectcraftApp {
             synthetic_in_flight: false,
             synthetic_in_flight_events: vec![],
             last_viewer_scale: None,
+            viewer_base_scale: None,
             control_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
@@ -94,6 +95,7 @@ impl EffectcraftApp {
             viewer_tex: None,
             passive_tex: std::collections::HashMap::new(),
             viewer_native: None,
+            video_native: None,
             viewer_shown: None,
             crypto_probe_busy: Default::default(),
             viewer_image: None,

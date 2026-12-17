@@ -195,6 +195,20 @@ pub(super) fn vertex_grab_radius(pos: Pos2, handles: impl IntoIterator<Item = Po
     if handles.into_iter().any(|h| h.distance(pos) < HANDLE + 2.0) { HANDLE + 2.0 } else { VERTEX_GRAB }
 }
 
+impl Gesture {
+    /// Whether the drag carries on when the pointer reaches the edge of the screen (the pointer
+    /// reappears on the opposite side). True only for the listed gestures: Move, Scale, Rotate,
+    /// Anchor, Pan and Camera. Every other gesture (a drawn shape, a marquee, a vertex, a pin, the
+    /// Pen, the puppet rotate and scale, and overlay drags such as free transform) keeps stopping
+    /// at the edge.
+    pub(super) fn follows_a_wrapped_pointer(&self) -> bool {
+        matches!(
+            self,
+            Gesture::Move { .. } | Gesture::Scale { .. } | Gesture::Rotate { .. } | Gesture::Anchor { .. } | Gesture::Pan { .. } | Gesture::Camera { .. }
+        )
+    }
+}
+
 /// Shown when a Roto Brush tool is used in the Composition panel (#753).
 pub(super) const ROTO_HINT: &str = "The Roto Brush works in the Layer panel. Double-click the layer to open it.";
 

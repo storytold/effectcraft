@@ -58,16 +58,29 @@ fn side_file_reader(model: &Path) -> impl Fn(&str) -> Option<Vec<u8>> + use<> {
 }
 
 thread_local! {
-    /// What the last model probed on this thread left out (see [`probe_noting`]).
-    static MODEL_WARNING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// What the last file opened on this thread left out of itself (see [`note_left_out`]).
+    static LEFT_OUT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-/// [`probe`], and what the import left out of the file (a 3D model's textures over the limits),
-/// for the user.
+/// Note what a file being read leaves out of itself (a 3D model's textures over the limits, a
+/// movie's streams nothing can play), in plain words that name the file. The [`probe_noting`] or
+/// [`probe_bytes_noting`] reading the file returns it, and the import shows it to the user.
+pub(crate) fn note_left_out(note: String) {
+    LEFT_OUT.with(|n| *n.borrow_mut() = Some(note));
+}
+
+/// Run `probe` and return the note it leaves with its footage. A note left before it, by a source
+/// opened to play on this thread, is another file's and is dropped first.
+fn collect_left_out(probe: impl FnOnce() -> Result<Footage>) -> Result<(Footage, Option<String>)> {
+    LEFT_OUT.with(|n| n.borrow_mut().take());
+    let footage = probe()?;
+    Ok((footage, LEFT_OUT.with(|n| n.borrow_mut().take())))
+}
+
+/// [`probe`], and what the import left out of the file (a 3D model's textures over the limits,
+/// a movie's streams nothing can play), for the user.
 pub fn probe_noting(path: impl AsRef<Path>) -> Result<(Footage, Option<String>)> {
-    MODEL_WARNING.with(|w| w.borrow_mut().take());
-    let f = probe(path)?;
-    Ok((f, MODEL_WARNING.with(|w| w.borrow_mut().take())))
+    collect_left_out(|| probe(path))
 }
 
 /// Probe a 3D model (glTF 2.0 / OBJ / STL / FBX): a [`FootageKind::Model`] item whose duration is its
@@ -75,7 +88,9 @@ pub fn probe_noting(path: impl AsRef<Path>) -> Result<(Footage, Option<String>)>
 pub fn probe_model(path: &str, bytes: &[u8], resolve: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Footage> {
     let m = effectcraft_model::load(path, bytes, resolve).map_err(|e| MediaError::Decode(format!("{path}: {e}")))?;
     let s = m.summary();
-    MODEL_WARNING.with(|w| *w.borrow_mut() = (!m.warnings.is_empty()).then(|| format!("{path}: {}", m.warnings.join("; "))));
+    if !m.warnings.is_empty() {
+        note_left_out(format!("{path}: {}", m.warnings.join("; ")));
+    }
     let dur = s.animations.iter().map(|a| a.1).fold(0.0f64, f64::max);
     let codec = match effectcraft_model::format_of(path) {
         Some("obj") => "OBJ",
@@ -146,6 +161,12 @@ pub fn probe_bytes(path: &str, bytes: Arc<[u8]>) -> Result<Footage> {
     correct_rate(&mut f, rate);
     trim_to_edits(&mut f, shown);
     Ok(f)
+}
+
+/// [`probe_bytes`], and what the import left out of the file (see [`probe_noting`]): for the
+/// importers that probe bytes, as the browser's does.
+pub fn probe_bytes_noting(path: &str, bytes: Arc<[u8]>) -> Result<(Footage, Option<String>)> {
+    collect_left_out(|| probe_bytes(path, bytes))
 }
 
 /// A movie lasts as long as its video edit list shows (#2592): the reader reports the media

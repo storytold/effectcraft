@@ -321,6 +321,52 @@ fn anchor_grouping_line_rotates_around_line_centre() {
     assert!(cy.windows(2).all(|w| w[1] > w[0] + 10.0), "{cy:?}");
 }
 
+#[test]
+fn text_runs_inside_a_closed_path_of_either_winding_until_reversed() {
+    let centre = kurbo::Point::new(200.0, 200.0);
+    for turn in [1.0, -1.0] {
+        let ring: Vec<[f64; 2]> = (0..32)
+            .map(|k| {
+                let a = turn * k as f64 * std::f64::consts::TAU / 32.0;
+                [centre.x + 120.0 * a.sin(), centre.y - 120.0 * a.cos()]
+            })
+            .collect();
+        for reverse in [false, true] {
+            let (mut p, cid, comp) = setup(400, 400);
+            let mut l = text_layer(&mut p, &comp, doc("PATH", 30.0));
+            mask(&mut p, &mut l, &ring, true);
+            set(&mut l, "text/pathOptions/path", Value::Enum(1));
+            set(&mut l, "text/pathOptions/reversePath", Value::Bool(reverse));
+            p.comp_mut(cid).unwrap().layers.push(l);
+            let g = glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]);
+            let c: Vec<kurbo::Vec2> = g.iter().take(2).map(|x| effectcraft_path::bounds(std::slice::from_ref(&x.0)).unwrap().center() - centre).collect();
+            let (a, b) = (c[0], c[1]);
+            let case = format!("winding {turn}, reverse {reverse}: {a:?} then {b:?}");
+            assert!(a.y < -60.0 && a.x.abs() < 60.0, "starts at the first vertex, the top: {case}");
+            if reverse {
+                assert!(a.hypot() > 120.0 && a.cross(b) > 0.0, "outside, clockwise: {case}");
+            } else {
+                assert!(a.hypot() < 120.0 && a.cross(b) < 0.0, "inside, counter-clockwise: {case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn text_on_a_closed_path_with_no_inside_runs_the_way_it_was_drawn() {
+    for rounding in [0.0, 0.1, 0.2, 0.3, 0.7] {
+        let (mut p, cid, comp) = setup(400, 400);
+        let mut l = text_layer(&mut p, &comp, doc("PATH", 30.0));
+        let bowtie = [[100.0, 100.0], [300.0, 300.0], [300.0, 100.0], [100.0, 300.0]].map(|[x, y]| [x + rounding, y + rounding]);
+        mask(&mut p, &mut l, &bowtie, true);
+        set(&mut l, "text/pathOptions/path", Value::Enum(1));
+        p.comp_mut(cid).unwrap().layers.push(l);
+        let g = glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]);
+        let c: Vec<kurbo::Point> = g.iter().take(2).map(|x| effectcraft_path::bounds(std::slice::from_ref(&x.0)).unwrap().center()).collect();
+        assert!(c[1].x > c[0].x && c[1].y > c[0].y, "along the first edge, down and to the right, moved by {rounding}: {c:?}");
+    }
+}
+
 fn mask(p: &mut Project, l: &mut Layer, pts: &[[f64; 2]], closed: bool) {
     let mut next = p.next_id;
     let mut ids = Ids(&mut next);
