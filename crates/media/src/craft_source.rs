@@ -883,6 +883,45 @@ fn continuous_edit_mapping(track: &isobmff::Track, movie_timescale: u32) -> Opti
     (offset == track.edit_offset).then_some((media.media_time, offset))
 }
 
+/// A VFR track's decode duration (mdhd) can end before its last displayed
+/// picture. Only extend for a picture starting in the missing part of a
+/// single media edit. Keep shorter edits under the probe's trim policy.
+fn indexed_video_extension(file: &Mp4File, track: &isobmff::Track, file_size: u64) -> Option<Tick> {
+    let [edit] = track.edits.as_slice() else { return None };
+    if file.fragmented || file.fragment_count != 0 || track.duration == 0 {
+        return None;
+    }
+    let (origin, _) = continuous_edit_mapping(track, file.timescale)?;
+    let movie_clock = i128::from(file.timescale);
+    let length = i64::try_from(edit.segment_duration).ok()?;
+    let edit_end = i128::from(length) * i128::from(track.timescale);
+    let media_end = i128::from(track.duration);
+    if edit_end <= media_end * movie_clock {
+        return None;
+    }
+
+    // Decode order need not be presentation order. Compare in the common
+    // clock before rounding so the exclusive edit boundary stays exclusive.
+    let mut last_end = None;
+    for sample in &track.samples {
+        let start = i128::from(sample.pts) - i128::from(origin);
+        if start >= media_end && start * movie_clock < edit_end {
+            if sample.duration == 0 || sample.size == 0 || sample.offset.checked_add(u64::from(sample.size))? > file_size {
+                return None;
+            }
+            let end = i64::try_from(start + i128::from(sample.duration)).ok()?;
+            last_end = last_end.max(Some(end));
+        }
+    }
+    let ticks = |units: i64, clock: u32| {
+        let t = (i128::from(units) * i128::from(craft_time::TICKS_PER_SECOND)).checked_div(i128::from(clock))?;
+        i64::try_from(t).ok().map(Tick)
+    };
+    let indexed = ticks(last_end?, track.timescale)?;
+    let shown = ticks(length, file.timescale)?;
+    Some(indexed.min(shown))
+}
+
 /// The EDL origin is the timecode at presentation time zero, not the raw
 /// counter at the start of the timecode sample. Its own track's edit and media
 /// clock determine that sample's position; the video may have a different edit.
@@ -1064,7 +1103,8 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
             video_track.video().is_some_and(|v| v.depth == 32)
         };
         let frame_rate = estimate_isobmff_frame_rate(video_track);
-        let duration = Tick::from_units(i64::try_from(video_track.duration).unwrap_or(i64::MAX), i64::from(video_track.timescale));
+        let duration = indexed_video_extension(&file, video_track, source.len())
+            .unwrap_or_else(|| Tick::from_units(i64::try_from(video_track.duration).unwrap_or(i64::MAX), i64::from(video_track.timescale)));
         let (codec_name, pixel_format, bitrate) = if let Some(profile) = apv_profile {
             let format = if has_alpha { "YUVA 4:4:4:4 10-bit" } else { "YUV 4:2:2 10-bit" };
             let bytes: u128 = video_track.samples.iter().map(|sample| u128::from(sample.size)).sum();
@@ -4488,6 +4528,39 @@ mod tests {
         assert_eq!(picture.color_codes(), (None, None, None));
         assert_eq!(color_from_mxf(&picture), None);
         assert_eq!(resolve_color(ColorTags::UNSPECIFIED, color_from_mxf(&picture)), ColorInfo::REC709);
+    }
+
+    #[test]
+    fn edited_vfr_duration_requires_a_picture_inside_the_extension() {
+        use isobmff::{Brand, Edit, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+
+        let mut encoder = prores::Encoder::new(prores::Profile::P4444, 64, 48);
+        let frame = prores::Frame::new(64, 48, prores::ChromaFormat::Yuv444, 12, true).unwrap();
+        let packet = encoder.encode(&frame).unwrap();
+        let duration = |shown_ms, late_offset, delayed| {
+            let mut config = TrackConfig::new(SampleEntry::prores(isobmff::FourCc(*b"ap4h"), 64, 48), 2_000);
+            if delayed {
+                config.edits.push(Edit { segment_duration: 10, media_time: -1, media_rate: 0x0001_0000 });
+            }
+            config.edits.push(Edit { segment_duration: shown_ms, media_time: 20, media_rate: 0x0001_0000 });
+            let mut writer = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mov)).unwrap();
+            let track = writer.add_track(config).unwrap();
+            // Decode span 100 ms. With offset 140 the displayed starts are
+            // 0, 100, 40 ms after the edit, with the middle packet ending at 120 ms.
+            for (duration, composition_offset) in [(80, 20), (40, late_offset), (80, -20)] {
+                writer.write_sample(track, WriteSample { data: &packet, duration, composition_offset, is_sync: true }).unwrap();
+            }
+            let bytes = writer.finish().unwrap().into_inner();
+            crate::probe_bytes("vfr.mov", bytes.into()).unwrap().duration
+        };
+        let ms = |n| effectcraft_time::Tick::from_units(n, 1_000);
+        assert_eq!(duration(120, 140, false), ms(120));
+        assert_eq!(duration(110, 140, false), ms(110), "edit ends inside the last picture");
+        assert_eq!(duration(900, 140, false), ms(120), "inflated edit");
+        assert_eq!(duration(900, 100, false), ms(100), "no later picture");
+        assert_eq!(duration(110, 160, false), ms(100), "picture at exclusive edit end");
+        assert_eq!(duration(80, 140, false), ms(80), "shorter edit still trims");
+        assert_eq!(duration(120, 140, true), ms(100), "leading empty edit");
     }
 
     #[test]
