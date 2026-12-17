@@ -36,6 +36,10 @@ impl EffectcraftApp {
         // A batch is the agent's or the person's, never both: each runs under its own gate.
         let n = if self.agent_pending > 0 { n.min(self.agent_pending) } else { n };
         self.agent_in_flight = self.agent_pending > 0;
+        let waiters = if self.agent_in_flight { &mut self.agent_waiters } else { &mut self.input_waiters };
+        for waiter in waiters {
+            waiter.remaining = waiter.remaining.saturating_sub(n);
+        }
         self.agent_pending -= n.min(self.agent_pending);
         let batch: Vec<egui::Event> = self.synthetic.drain(..n).collect();
         if !ctx.is_some_and(|ctx| self.inject_drag_step(ctx, &batch)) {
@@ -56,7 +60,7 @@ impl EffectcraftApp {
             ([Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers }], None)
                 if matches!(self.synthetic.first(), Some(Event::PointerMoved(_))) =>
             {
-                let mods = craft_keymap::Mods { cmd: modifiers.command, ctrl: modifiers.ctrl, alt: modifiers.alt, shift: modifiers.shift };
+                let mods = craft_keymap::Mods::from_egui(modifiers, craft_keymap::egui::platform(ctx));
                 self.control_drag = Some(mods);
                 InjectedPointer::down(craft_behavior::PointerButton::Primary, *pos, mods, None)
             }
@@ -76,12 +80,13 @@ impl EffectcraftApp {
         }
         let host = craft_ui::runtime::windows::WindowHost::of(ctx);
         let mut ending = matches!(self.synthetic_in_flight_events.as_slice(), [] | [egui::Event::PointerButton { pressed: false, .. }]);
-        if host.take_injected_withdrawn() {
-            // Replies cover a whole source. Nothing we report as failed may run later.
+        // A second withdrawal can cancel the cleanup itself. Requests queued since
+        // the interruption do not belong to the failed gesture.
+        if host.take_injected_withdrawn() && !self.synthetic_in_flight_events.is_empty() {
+            // Discard only the interrupted source. Its completed requests already replied.
             if self.agent_in_flight {
                 self.synthetic.drain(..self.agent_pending);
                 self.agent_pending = 0;
-                self.agent_pointer = None;
             } else {
                 self.synthetic.truncate(self.agent_pending);
             }
@@ -90,8 +95,9 @@ impl EffectcraftApp {
             self.synthetic_in_flight_events.clear();
             ending = true;
             let waiters = if self.agent_in_flight { &mut self.agent_waiters } else { &mut self.input_waiters };
-            for waiter in waiters.drain(..) {
-                let _ = waiter.send(serde_json::json!({"ok":false,"error":"drag interrupted by a window change"}));
+            for (index, waiter) in waiters.drain(..).enumerate() {
+                let error = if index == 0 { "drag interrupted by a window change" } else { "queued input discarded after an interrupted drag" };
+                let _ = waiter.reply.send(serde_json::json!({"ok":false,"error":error}));
             }
         }
         if !host.injected_idle_at_pass_end() {
@@ -101,6 +107,28 @@ impl EffectcraftApp {
         }
         if ending {
             self.control_drag = None;
+            // Focus loss forgets the host's held buttons without releasing egui's.
+            // Only repair our own applied press, after any host release has run.
+            if self.synthetic_in_flight_events.is_empty()
+                && let Some(pos) = self.synthetic_pointer
+                && ctx.input(|i| i.pointer.primary_down())
+            {
+                let up = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+                self.synthetic.insert(0, up);
+                let waiters = if self.agent_in_flight {
+                    self.agent_pending += 1;
+                    &mut self.agent_waiters
+                } else {
+                    &mut self.input_waiters
+                };
+                for waiter in waiters {
+                    waiter.remaining += 1;
+                }
+                self.want_paint = true;
+                ctx.request_repaint();
+            } else {
+                self.synthetic_pointer = None;
+            }
         }
         false
     }
@@ -110,10 +138,10 @@ impl EffectcraftApp {
     /// [`EffectcraftApp::draw`] calls this itself; harnesses that feed synthetic input
     /// themselves (the headless kittest tests) call it after each pass they ran.
     pub fn mark_synthetic_applied(&mut self) {
-        if self.agent_in_flight {
+        if self.agent_in_flight || self.control_drag.is_some() || self.synthetic_pointer.is_some() {
             match self.synthetic_in_flight_events.as_slice() {
-                [egui::Event::PointerButton { pos, pressed, .. }] => self.agent_pointer = pressed.then_some(*pos),
-                [egui::Event::PointerMoved(pos)] if self.agent_pointer.is_some() => self.agent_pointer = Some(*pos),
+                [egui::Event::PointerButton { pos, pressed, .. }] => self.synthetic_pointer = pressed.then_some(*pos),
+                [egui::Event::PointerMoved(pos)] if self.synthetic_pointer.is_some() => self.synthetic_pointer = Some(*pos),
                 _ => {}
             }
         }
@@ -158,7 +186,7 @@ impl EffectcraftApp {
         // intervening moves or the original endpoint: even an up can move a layer.
         let held = match self.synthetic_in_flight_events.as_slice() {
             [egui::Event::PointerButton { pos, pressed, .. }] => pressed.then_some(*pos),
-            _ => self.agent_pointer,
+            _ => self.synthetic_pointer,
         };
         let release = self.synthetic[..end].iter().position(|e| matches!(e, egui::Event::PointerButton { .. }));
         let keep = if let (Some(at), Some(i)) = (held, release)
@@ -173,7 +201,7 @@ impl EffectcraftApp {
         self.synthetic.drain(keep..end);
         self.agent_pending = keep;
         for waiter in self.agent_waiters.drain(..) {
-            let _ = waiter.send(serde_json::json!({"ok": false, "error": "agents may no longer use EffectCraft: the queued input was not applied"}));
+            let _ = waiter.reply.send(serde_json::json!({"ok": false, "error": "agents may no longer use EffectCraft: the queued input was not applied"}));
         }
         if keep == 0 && !self.agent_in_flight {
             self.agent_input = None;
@@ -203,6 +231,9 @@ impl EffectcraftApp {
     pub fn take_synthetic_input(&mut self) -> Vec<egui::Event> {
         self.agent_in_flight = self.agent_pending > 0;
         self.agent_pending = 0;
+        for waiter in self.agent_waiters.iter_mut().chain(&mut self.input_waiters) {
+            waiter.remaining = 0;
+        }
         std::mem::take(&mut self.synthetic)
     }
 }

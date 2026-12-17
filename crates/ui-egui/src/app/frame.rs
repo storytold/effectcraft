@@ -117,9 +117,9 @@ impl EffectcraftApp {
                 }
                 control::Outcome::AfterInput => {
                     if req.agent.is_some() {
-                        self.agent_waiters.push(reply);
+                        self.agent_waiters.push(InputWaiter { remaining: self.agent_pending, reply });
                     } else {
-                        self.input_waiters.push(reply);
+                        self.input_waiters.push(InputWaiter { remaining: self.synthetic.len() - self.agent_pending, reply });
                     }
                     // The reply waits for a real UI pass: a hidden window must run one.
                     self.want_paint = true;
@@ -542,22 +542,17 @@ impl EffectcraftApp {
             self.session.command_gate = None;
             self.session.agent_footage = None;
         }
-        if !ctx.will_discard() && self.agent_pending == 0 {
-            for w in self.agent_waiters.drain(..) {
-                let _ = w.send(json!({"ok": true, "result": null}));
+        // A later gesture can still be withdrawn. Acknowledge each request as soon as
+        // its last batch has reached a non-discarded pass, even with more input queued.
+        if !ctx.will_discard() {
+            for waiters in [&mut self.agent_waiters, &mut self.input_waiters] {
+                let completed = waiters.partition_point(|w| w.remaining == 0);
+                for waiter in waiters.drain(..completed) {
+                    let _ = waiter.reply.send(json!({"ok": true, "result": null}));
+                }
             }
-        } else if !self.agent_waiters.is_empty() {
-            self.want_paint = true;
-            ctx.request_repaint();
         }
-        // `AfterInput` replies wait for the final (non-discarded) pass that applied the last
-        // synthetic event: a hidden request is answered only after its forced pass, and a pass
-        // egui throws away cannot produce an early success reply.
-        if !ctx.will_discard() && self.synthetic.is_empty() {
-            for w in self.input_waiters.drain(..) {
-                let _ = w.send(json!({"ok": true, "result": null}));
-            }
-        } else if !self.input_waiters.is_empty() {
+        if !self.agent_waiters.is_empty() || !self.input_waiters.is_empty() {
             self.want_paint = true;
             ctx.request_repaint();
         }

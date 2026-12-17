@@ -77,7 +77,7 @@ impl EffectcraftApp {
             agents: None,
             agent_input: None,
             agent_pending: 0,
-            agent_pointer: None,
+            synthetic_pointer: None,
             agent_in_flight: false,
             agent_waiters: vec![],
             deferred: vec![],
