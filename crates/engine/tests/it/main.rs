@@ -6,3 +6,4 @@ mod key_time_reply_contract;
 mod menu_commands;
 mod parenting_3d_position;
 mod prop_set_type_mismatch;
+mod spring_keys;

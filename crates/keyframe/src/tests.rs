@@ -935,3 +935,23 @@ fn text_and_layer_values_reject_tagged_values_of_another_kind() {
     assert_eq!(layer.coerce_json(&serde_json::json!(null)), Some(Value::Layer(None)));
     assert_eq!(layer.coerce_json(&serde_json::json!({"t": "Scalar", "v": 3})), None);
 }
+
+#[test]
+fn a_spring_key_overshoots_in_real_time_or_over_its_span() {
+    let key = |secs: i64, v: f64| Keyframe::new(Tick(TICKS_PER_SECOND * secs), Value::Scalar(v));
+    let mut keys = vec![key(0, 10.0), key(2, 110.0)];
+    keys[0].spring = Some(Spring { stiffness: 80.0, damping: 15.0, mass: 0.8, span: None });
+    let at = |keys: &[Keyframe], s: f64| evaluate(keys, Tick((s * TICKS_PER_SECOND as f64) as i64), false).unwrap().as_f64();
+    // Real time: a quarter of a second in, whatever the segment's length.
+    assert!((at(&keys, 0.25) - (10.0 + 100.0 * 0.740_509_445_570_077)).abs() < 1e-6, "{}", at(&keys, 0.25));
+    // One second of spring motion spread over the two second segment.
+    keys[0].spring = Some(Spring { stiffness: 80.0, damping: 15.0, mass: 0.8, span: Some(1.0) });
+    assert!((at(&keys, 0.5) - (10.0 + 100.0 * 0.740_509_445_570_077)).abs() < 1e-6, "{}", at(&keys, 0.5));
+    keys[0].spring = Some(Spring { stiffness: 100.0, damping: 10.0, mass: 1.0, span: None });
+    assert!(at(&keys, 0.4) > 110.0, "an underdamped spring passes the next key: {}", at(&keys, 0.4));
+    // Constants the curve cannot compute with are not a spring.
+    assert!(!Spring { stiffness: 100.0, damping: 20.0, mass: 1.0, span: Some(1e308) }.is_valid());
+    // A later outgoing ease takes over from the spring.
+    keys[0].out_interp = Interp::Hold;
+    assert_eq!(at(&keys, 0.4), 10.0);
+}

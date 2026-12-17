@@ -21,7 +21,7 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use effectcraft_keyframe::{Ease, FeatherPoint, Gradient, Interp, Keyframe, ShapePath, Value};
+use effectcraft_keyframe::{Ease, FeatherPoint, Gradient, Interp, Keyframe, ShapePath, Spring, Value};
 use effectcraft_project::{
     AlphaMode, CineonSettings, CineonUnits, Comp, Expression, FeatherFalloff, FieldOrder, Footage, FootageKind, GroupKind, ItemId, ItemKind, Layer,
     LayerSource, LightKind, Marker, MaskMode, MaskMotionBlur, Node, PrimitiveKind, Project, PropGroup, Property, Solid, SourceLayer, Switches, TrackMatte, Uid,
@@ -688,6 +688,7 @@ impl Text {
             roving,
             label: _,
             muted,
+            spring,
         } = k;
         self.tick("key", *time);
         self.value(value);
@@ -706,6 +707,11 @@ impl Text {
         self.field("spatialContinuous", spatial_continuous);
         self.field("roving", roving);
         self.field("muted", muted);
+        // Written only for a spring key, so keys saved before springs still match.
+        if let Some(Spring { stiffness, damping, mass, span }) = spring {
+            self.nums("spring", &[*stiffness, *damping, *mass]);
+            self.opt("springSpan", span.as_ref(), |t, v| t.num("seconds", *v));
+        }
     }
 
     fn value(&mut self, v: &Value) {
