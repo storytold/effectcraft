@@ -398,7 +398,8 @@ fn latm_fallback_keeps_playable_streams_and_warns_only_about_omissions() {
                 assert!(warning.contains(name), "{warning}");
                 assert_eq!(warning.contains("MPEG-4 Part 2"), !h264, "{warning}");
                 assert_eq!(warning.contains("Opus"), opus, "{warning}");
-                assert!(!warning.contains("AAC") && !warning.contains("H.264"), "{warning}");
+                assert_eq!(warning.contains("AAC"), bad_latm, "{warning}");
+                assert!(!warning.contains("H.264"), "{warning}");
             }
         }
     }

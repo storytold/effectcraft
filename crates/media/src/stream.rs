@@ -94,7 +94,7 @@ fn preferring_film_for_vorbis(craft: craft_media_source::SharedSource, film: imp
 
 /// FilmCraft keeps unsupported tracks as placeholders when it has no playable track of
 /// that kind. Only strip those placeholders for MPEG files the demuxer flagged.
-fn film_fallback(source: filmcraft_media::SharedSource, note: Option<String>) -> Result<MediaSource> {
+fn film_fallback(source: filmcraft_media::SharedSource, note: Option<crate::craft_source::MpegOmission>) -> Result<MediaSource> {
     let Some(note) = note else { return Ok(MediaSource::Film(source)) };
     let mut info = source.info().clone();
     if info.video.as_ref().is_some_and(|v| v.codec.ends_with(" (unsupported)")) {
@@ -107,7 +107,7 @@ fn film_fallback(source: filmcraft_media::SharedSource, note: Option<String>) ->
     if !info.has_video() && info.audio().is_none() {
         return Err(MediaError::Unsupported(format!("{}: no playable streams", info.name)));
     }
-    crate::probe::note_left_out(note);
+    crate::probe::note_left_out(if info.audio().is_none() { note.without_audio } else { note.known });
     if &info == source.info() {
         return Ok(MediaSource::Film(source));
     }

@@ -191,7 +191,7 @@ pub(crate) const NATIVE_SNIFF_HEAD_LEN: usize = 64 * 1024 + 16;
 /// Open an in-place ISO-BMFF, Matroska/WebM, MXF, AVI, MPEG-TS/PS, or standalone audio source via `craft-media` / `craft-video` / `craft-audio`.
 /// Returns `None` when the container/codec/audio combination should fall back to `filmcraft-codecs`.
 #[cfg(any(unix, windows))]
-pub(crate) fn open_reader(name: &str, head: &[u8], reader: &SharedBytes, fallback_note: &mut Option<String>) -> Option<Result<SharedSource>> {
+pub(crate) fn open_reader(name: &str, head: &[u8], reader: &SharedBytes, fallback_note: &mut Option<MpegOmission>) -> Option<Result<SharedSource>> {
     let usual_head = &head[..head.len().min(craft_media_source::HEAD_LEN)];
     if looks_like_isobmff(usual_head) {
         return open_isobmff(name, reader.clone());
@@ -223,7 +223,7 @@ fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Option<Result<SharedSource>> {
 }
 
 /// Open an in-memory ISO-BMFF, Matroska/WebM, MXF, AVI, MPEG-TS/PS, or standalone audio source via `craft-media` / `craft-video` / `craft-audio`.
-pub(crate) fn open_bytes_with_fallback(name: &str, bytes: Arc<[u8]>, fallback_note: &mut Option<String>) -> Option<Result<SharedSource>> {
+pub(crate) fn open_bytes_with_fallback(name: &str, bytes: Arc<[u8]>, fallback_note: &mut Option<MpegOmission>) -> Option<Result<SharedSource>> {
     if looks_like_isobmff(&bytes) {
         return open_isobmff(name, Arc::new(bytes));
     }
@@ -1674,13 +1674,20 @@ fn unplayed_mpeg_stream(stream: &mpegts::Stream) -> bool {
     matches!(stream.codec, mpegts::Codec::Opus | mpegts::Codec::Mpeg4Part2)
 }
 
+/// FilmCraft exposes only one placeholder when it rejects every audio track.
+/// Keep the full list from the demuxer until the reader reports what played.
+pub(crate) struct MpegOmission {
+    pub(crate) known: String,
+    pub(crate) without_audio: String,
+}
+
 /// The note for a transport stream that opens without streams nothing can play: it names the
 /// file and the codecs in plain words, so the user learns the clip came in incomplete. `None`
 /// when everything the file holds plays.
-fn mpeg_omission_note(name: &str, streams: &[mpegts::Stream]) -> Option<String> {
+fn mpeg_omission_note(name: &str, streams: &[mpegts::Stream], no_audio: bool) -> Option<String> {
     let left = |kind: mpegts::Kind, word: &str| {
         let mut codecs: Vec<String> = Vec::new();
-        for s in streams.iter().filter(|s| s.kind() == kind && !s.units.is_empty() && unplayed_mpeg_stream(s)) {
+        for s in streams.iter().filter(|s| s.kind() == kind && !s.units.is_empty() && (unplayed_mpeg_stream(s) || (no_audio && kind == mpegts::Kind::Audio))) {
             let codec = s.codec.name();
             if !codecs.contains(&codec) {
                 codecs.push(codec);
@@ -1695,7 +1702,7 @@ fn mpeg_omission_note(name: &str, streams: &[mpegts::Stream]) -> Option<String> 
     Some(format!("{name}: {} can't be played, so {} left out", clauses.join(" and "), if clauses.len() == 1 { "it was" } else { "they were" }))
 }
 
-fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes, fallback_note: &mut Option<String>) -> Option<Result<SharedSource>> {
+fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes, fallback_note: &mut Option<MpegOmission>) -> Option<Result<SharedSource>> {
     let file = mpegts::open(&*source).ok()?;
     let origin_pts = file.streams.iter().filter_map(|s| s.pts_range().map(|(lo, _)| lo)).min().unwrap_or(0);
     let plays = |s: &mpegts::Stream, kind| s.kind() == kind && !s.units.is_empty() && !unplayed_mpeg_stream(s);
@@ -1711,7 +1718,8 @@ fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes, fallback_note
 
     // FilmCraft can play LATM but loses the identity of skipped audio tracks. Carry the
     // demuxer's note across that handoff, and publish it only once a reader succeeds.
-    *fallback_note = mpeg_omission_note(name, &file.streams);
+    *fallback_note = mpeg_omission_note(name, &file.streams, false)
+        .map(|known| MpegOmission { without_audio: mpeg_omission_note(name, &file.streams, true).unwrap_or_else(|| known.clone()), known });
     let (video, duration) = if let Some(v_idx) = video_idx {
         let video_stream = &file.streams[v_idx];
         let video_params = video_stream.codec_params();
@@ -1760,7 +1768,7 @@ fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes, fallback_note
     if matches!(opened, Some(Ok(_)))
         && let Some(note) = fallback_note.take()
     {
-        crate::probe::note_left_out(note);
+        crate::probe::note_left_out(note.known);
     }
     opened
 }
