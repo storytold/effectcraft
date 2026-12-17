@@ -299,8 +299,13 @@ fn import(dir: &TempDir, name: &str, bytes: &[u8]) -> (Session, Value) {
     (s, r)
 }
 
+/// The item an import made.
+fn id_of(r: &Value) -> ItemId {
+    ItemId(r["items"][0].as_u64().unwrap_or_else(|| panic!("no item: {r}")))
+}
+
 fn footage(s: &Session, r: &Value) -> Footage {
-    item(s, ItemId(r["items"][0].as_u64().unwrap_or_else(|| panic!("no item: {r}"))))
+    item(s, id_of(r))
 }
 
 /// The footage of item `id`.
@@ -435,6 +440,48 @@ fn the_footage_check_says_why_it_cannot_read_profile_5_saved_without_metadata() 
     let told = s.drain_events().into_iter().any(|e| matches!(e, Event::Toast { message, .. } if message.contains("Dolby Vision profile 5")));
     assert!(told, "the user is told why");
     assert_eq!(item(&s, id), saved);
+}
+
+/// What the session shows of item `id`, whose file is a movie the probe refuses but which no probe
+/// read: no frame of it, and the item's problem gives the probe's reason, `refused`.
+fn shows_only_the_refusal(s: &mut Session, id: ItemId, refused: &str, what: &str) {
+    for frame in frames(s) {
+        assert!(frame.iter().all(|p| p[3] == 0.0), "{what}: a frame shows");
+    }
+    let summary = s.execute("project.summary", json!({})).expect("summary");
+    let listed = summary["items"].as_array().and_then(|items| items.iter().find(|i| i["id"] == id.0)).cloned().unwrap_or_default();
+    assert!(listed["problem"].as_str().is_some_and(|why| why.contains(refused)), "{what}: {listed}");
+}
+
+/// `footage.relink` points an item at a file without probing it. A profile 5 movie it points at
+/// is refused when its file is opened to be read, whatever container holds it and whichever reader
+/// opens it: nothing of it shows, and the item says why.
+#[test]
+fn footage_relinked_to_profile_5_shows_nothing_and_says_why() {
+    let dir = folder();
+    for (name, bytes) in movies(profile_5) {
+        let (mut s, r) = import(&dir, "iphone.mov", &movie(b"hvc1", iphone(), false));
+        let target = path(&dir, &name);
+        std::fs::write(&target, bytes).expect("write");
+        s.execute_checked("footage.relink", json!({"item": r["items"][0], "path": target})).expect("relink");
+        shows_only_the_refusal(&mut s, id_of(&r), "Dolby Vision profile 5", &name);
+    }
+}
+
+/// A file written over after its import is read without a probe. When it now holds a movie the
+/// probe would refuse, profile 5 or one whose configuration changes partway, it is refused when it
+/// is opened to be read: nothing of it shows, and the item gives the probe's reason.
+#[test]
+fn footage_written_over_with_a_refused_movie_shows_nothing_and_says_why() {
+    let dir = folder();
+    let changing = with_a_description(movie(b"hvc1", iphone(), false), &movie(b"dvh1", profile_5(), false), false, [1, 1, 2, 2]);
+    for (name, bytes, refused) in
+        [("profile-5.mov", movie(b"dvh1", profile_5(), false), "Dolby Vision profile 5"), ("changing.mov", changing, "Dolby Vision configuration changes")]
+    {
+        let (mut s, r) = import(&dir, name, &movie(b"hvc1", iphone(), false));
+        std::fs::write(path(&dir, name), bytes).expect("write over");
+        shows_only_the_refusal(&mut s, id_of(&r), refused, name);
+    }
 }
 
 /// A fragmented movie's header can declare a video track whose samples never come. What is read

@@ -216,28 +216,40 @@ fn turn_footage(f: &mut Footage, turn: Orientation) {
     }
 }
 
-/// Footage `path` as the source opened for it describes it. A movie whose Dolby Vision base layer
-/// doesn't show without the Dolby Vision metadata (profile 5) is refused, with the profile named:
-/// EffectCraft shows only the base layer and doesn't apply the metadata, so its colours would be
-/// wrong. Which configuration that is, and whether its base layer shows, is the source's report
-/// of the track it decodes. A movie whose frames change configuration partway is refused too: one
-/// decoder and one colour profile, its first frame's, serve the whole clip, so the frames after an
-/// HLG part that are HDR10 or profile 5 would show in wrong colours with nothing to say so.
+/// Footage `path` as the source opened for it describes it, unless [`check_dolby_vision`] refuses
+/// the source.
 pub(crate) fn footage_from_source(path: &str, src: &crate::stream::MediaSource) -> Result<Footage> {
-    let f = match src {
+    check_dolby_vision(src)?;
+    Ok(match src {
         crate::stream::MediaSource::Craft(s) => footage_from_craft_info(path, s.info()),
         crate::stream::MediaSource::Film(s) => footage_from_info(path, s.info()),
+    })
+}
+
+/// Refuses a movie whose Dolby Vision EffectCraft can't show. A movie whose Dolby Vision base
+/// layer doesn't show without the Dolby Vision metadata (profile 5) is refused, with the profile
+/// named: EffectCraft shows only the base layer and doesn't apply the metadata, so its colours
+/// would be wrong. Which configuration that is, and whether its base layer shows, is the source's
+/// report of the track it decodes. A movie whose frames change configuration partway is refused
+/// too: one decoder and one colour profile, its first frame's, serve the whole clip, so the frames
+/// after an HLG part that are HDR10 or profile 5 would show in wrong colours with nothing to say
+/// so.
+///
+/// The probe refuses such a movie before it becomes footage, and the media pool refuses it when it
+/// opens the file to read it, because footage can reach a file without a probe.
+pub(crate) fn check_dolby_vision(src: &crate::stream::MediaSource) -> Result<()> {
+    let (dolby_vision, switches) = match src {
+        crate::stream::MediaSource::Craft(s) => (s.info().video.as_ref().and_then(|v| v.dolby_vision), false),
+        crate::stream::MediaSource::Film(s) => s.info().video.as_ref().map_or((None, false), |v| (v.dolby_vision, v.dolby_vision_switches)),
     };
-    if let crate::stream::MediaSource::Film(s) = src
-        && s.info().video.as_ref().is_some_and(|v| v.dolby_vision_switches)
-    {
+    if switches {
         return Err(MediaError::Unsupported("Dolby Vision configuration changes partway through the video, so EffectCraft can't show it".into()));
     }
-    match f.dolby_vision {
+    match dolby_vision {
         Some(dv) if !dv.base_layer_compatible() => {
             Err(MediaError::Unsupported(format!("Dolby Vision profile {} has no HDR10, SDR or HLG base layer, so EffectCraft can't show it", dv.profile)))
         }
-        _ => Ok(f),
+        _ => Ok(()),
     }
 }
 

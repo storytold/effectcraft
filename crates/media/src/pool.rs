@@ -1294,7 +1294,9 @@ impl Inner {
             });
             (opened, read)
         });
-        match opened {
+        // Footage can name a file no probe has read (relinked, found where a moved project's files
+        // went, or written over since it was imported): it is refused here as the probe refuses it.
+        match opened.and_then(|o| crate::probe::check_dolby_vision(&o.src).map(|()| o)) {
             Ok(s) => (Some(s), read),
             Err(e) => {
                 self.note_problem(path, "", &e);

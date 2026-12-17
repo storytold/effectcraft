@@ -188,6 +188,13 @@ kind of base layer partway, or stop or start being Dolby Vision (clips joined wi
 them again), is refused as well, with a message saying the configuration changes. Frames that
 differ only in the Dolby Vision level play as one clip.
 
+Footage can also come to name such a movie without File ▸ Import reading it: Relink Footage
+(`footage.relink`) and the check after a moved project opens point items at files they don't
+read, and a file can be written over after its import. A movie import would refuse is refused
+again when it is opened to be read, with the same message: nothing of it shows or plays, and the
+Project panel, the viewer and `project.summary` (the item's `problem`) say why. A project saved
+before EffectCraft refused these movies shows that reason in place of the movie in wrong colours.
+
 Agents: `item.metadata` and `mediaBrowser.fileInfo` report it as `dolbyVision`, and the saved
 footage keeps `dolby_vision` (left out when a movie has none, so older projects open and save
 unchanged). `file.import` lists a refused file in `errors`, and so does `footage.check` when a
