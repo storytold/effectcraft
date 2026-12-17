@@ -879,6 +879,26 @@ fn opening_a_project_leaves_the_home_screen_whatever_its_composition_id() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn vector_conversion_shows_skipped_sources_in_the_status_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = EffectcraftApp::new(effectcraft_host::session());
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    app.session.execute("comp.new", json!({"name": "V", "width": 120, "height": 80})).unwrap();
+    let layers = ["ok.svg", "missing.svg"].map(|name| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, include_bytes!("../../../svg/tests/fixtures/basic-shapes.svg")).unwrap();
+        let item = app.session.execute("file.import", json!({"paths": [path]})).unwrap()["items"][0].as_u64().unwrap();
+        app.session.execute("layer.addItem", json!({"item": item})).unwrap()["layer"].as_u64().unwrap()
+    });
+    std::fs::remove_file(dir.path().join("missing.svg")).unwrap();
+    let r = invoke(&mut app, &ctx, "layer.create", json!({"op": "shapesFromVector", "layers": layers})).unwrap();
+    assert_eq!(r["layers"].as_array().unwrap().len(), 1);
+    assert!(app.ui.status.contains("missing.svg"), "{}", app.ui.status);
+    assert_eq!(app.ui.status, r["skipped"][0]);
+}
+
 /// A successful command that reports per-item problems (`errors`) shows a compact, readable
 /// report in the status line: `file: error; …`, first three and a count, never raw JSON.
 #[test]

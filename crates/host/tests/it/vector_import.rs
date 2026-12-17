@@ -357,6 +357,34 @@ fn two_page_pdf() -> Vec<u8> {
 }
 
 #[test]
+fn vector_batch_reports_created_layers_and_unreadable_sources() {
+    let svg = tmp("batch.svg");
+    let pdf = tmp("batch.pdf");
+    std::fs::write(&svg, SVG).unwrap();
+    for bad_first in [false, true] {
+        std::fs::write(&pdf, layered_pdf()).unwrap();
+        let mut s = effectcraft_host::session();
+        s.execute("comp.new", json!({"name": "V", "width": 120, "height": 80, "frameRate": 30, "duration": 1})).unwrap();
+        let [good, bad] = [&svg, &pdf].map(|path| {
+            let item = s.execute_checked("file.import", json!({"paths": [path]})).unwrap()["items"][0].as_u64().unwrap();
+            s.execute_checked("layer.addItem", json!({"item": item})).unwrap()["layer"].as_u64().unwrap()
+        });
+        // A saved edit can refer to a PDF that no longer has a readable page tree.
+        std::fs::write(&pdf, b"%PDF-1.5\n%%EOF").unwrap();
+        let layers = if bad_first { [bad, good] } else { [good, bad] };
+        let r = s.execute_checked("layer.create", json!({"op": "shapesFromVector", "layers": layers})).unwrap();
+        let comp = s.active_comp().unwrap();
+        assert_eq!(comp.layers.len(), 3);
+        assert_eq!(r["layers"], json!([comp.layers.iter().find(|l| !layers.contains(&l.id.0)).unwrap().id.0]));
+        assert!(!comp.layer(effectcraft_project::LayerId(good)).unwrap().switches.video);
+        assert!(comp.layer(effectcraft_project::LayerId(bad)).unwrap().switches.video);
+        assert_eq!(r["skipped"].as_array().unwrap().len(), 1);
+        assert!(r["skipped"][0].as_str().unwrap().contains("batch.pdf"));
+        assert!(s.execute_checked("layer.create", json!({"op": "shapesFromVector", "layers": [bad]})).is_err());
+    }
+}
+
+#[test]
 fn pdf_pages_text_and_clips_to_masks() {
     let bytes = two_page_pdf();
     let path = tmp("pages.pdf");

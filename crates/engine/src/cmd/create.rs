@@ -87,6 +87,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         }
         return Ok(json!({"layers": created, "skipped": skipped}));
     }
+    let multiple = lids.len() > 1;
     for lid in lids {
         let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
         let Some(src) = comp.layer(lid).cloned() else { continue };
@@ -100,13 +101,23 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                     skipped.push(format!("{}: not a vector (SVG, PDF, AI or EPS) footage layer", src.name));
                     continue;
                 };
-                let bytes = s.services.read_file(&f.path).map_err(|e| EngineError::Other(format!("cannot read {}: {e}", f.path)))?;
+                // Each conversion commits its own edit. Report an unreadable source alongside
+                // the completed layer ids so a caller can retry just the skipped layers.
+                let doc = s
+                    .services
+                    .read_file(&f.path)
+                    .map_err(|e| format!("cannot read {}: {e}", f.path))
+                    .and_then(|bytes| crate::vector::footage_doc(&f, &bytes).unwrap_or_else(|| Err(format!("{}: not a vector file", f.path))));
                 // In the source layer's pixels, as the footage is drawn (a placed page of an After
                 // Effects project fills the stored size, #3099).
-                let doc = crate::vector::footage_doc(&f, &bytes)
-                    .unwrap_or_else(|| Err(format!("{}: not a vector file", f.path)))
-                    .map(|d| crate::vector::fitted_to_footage(d, &f))
-                    .map_err(EngineError::Other)?;
+                let doc = match doc {
+                    Ok(doc) => crate::vector::fitted_to_footage(doc, &f),
+                    Err(e) if multiple => {
+                        skipped.push(format!("{}: {e}", src.name));
+                        continue;
+                    }
+                    Err(e) => return Err(EngineError::Other(e)),
+                };
                 // Images become footage layers (PNG files written next to the source and
                 // imported), parented to the shape layer below it.
                 let (images, masks) = crate::vector::vector_images(&doc);
