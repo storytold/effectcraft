@@ -785,9 +785,10 @@ fn hlg_tone_map_output_space_switch_rebuilds_the_project_panel_thumbnail() {
 }
 
 /// Where Tone Map HDR to SDR converts HLG footage, the Footage panel, the Project panel
-/// thumbnail and the trackers' native-size frames interpret the footage as its layer does:
-/// Interpret As Linear Light encodes the light in the footage's profile, and the conversion
-/// decodes it from there, so a view that skipped the interpretation would decode other pixels.
+/// thumbnail and the trackers' native-size frames read and interpret the footage as its layer
+/// does: a float file with the comp's float curve, and Interpret As Linear Light encodes the
+/// light in the footage's profile, which the conversion decodes from there. A view that read or
+/// interpreted otherwise would decode other pixels.
 #[test]
 fn footage_views_interpret_tone_mapped_footage_as_the_layer_does() {
     let gap = |a: &Image, b: &Image| {
@@ -795,31 +796,38 @@ fn footage_views_interpret_tone_mapped_footage_as_the_layer_does() {
         a.data.iter().zip(&b.data).flat_map(|(p, q)| p.iter().zip(q).map(|(x, y)| (x - y).abs())).fold(0.0f32, f32::max)
     };
     let mut s = session();
-    let hlg = import(&mut s, "/m/hlg.mov");
     s.execute_checked("file.projectSettings", json!({"workingSpace": "none", "bitDepth": 32})).unwrap();
-    s.execute_checked("file.interpretFootage", json!({"item": hlg.0, "colorProfile": "rec2100hlg", "linearLight": true, "toneMapHdr": true})).unwrap();
-    s.execute("comp.new", json!({"name": "C", "width": 4, "height": 4, "frameRate": 10, "duration": 1})).unwrap();
-    let c = s.active_comp_id().unwrap();
-    s.execute("layer.addItem", json!({"item": hlg.0})).unwrap();
-    let f = match &s.project.item(hlg).unwrap().kind {
-        ItemKind::Footage(f) => f.clone(),
-        _ => panic!("not footage"),
-    };
-    let comp = s.project.comp(c).unwrap();
-    let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
-    let layer = r.layer_source(&effectcraft_render::EvalCtx::new(&s.project, c, comp, Tick::ZERO), &comp.layers[0]).unwrap();
-    assert!((layer.scale - 1.0).abs() < 1e-9, "the layer source is not at native size: {}", layer.scale);
-    let decoded = s.footage.frame(hlg, &f, Tick::ZERO).unwrap();
-    assert!(gap(&decoded, &layer.img) > 0.01, "the layer reads the footage as decoded: nothing to compare");
-    let panel = crate::commands::footage_panel::frame(&s, hlg, &f, Tick::ZERO).unwrap();
-    assert!(gap(&panel, &layer.img) < 1e-4, "Footage panel {:?} against the layer's {:?}", panel.data, layer.img.data);
-    let (img, offset) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
-    assert_eq!(offset, [0.0; 2]);
-    assert!(gap(&img, &layer.img) < 1e-4, "tracker source frame {:?} against the layer's {:?}", img.data, layer.img.data);
-    let (_, _, rgba) = (s.thumbnail_job(hlg, Tick::ZERO, 64).unwrap())().unwrap();
-    let want = layer.img.to_rgba8();
-    let worst = rgba.iter().zip(&want).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
-    assert!(worst <= 1, "thumbnail {rgba:?} against the layer's {want:?}");
+    // A movie and a float file with linear light, and a float file without it at the Working
+    // Gamma whose curve isn't the one a plain read encodes with.
+    for (path, linear_light, gamma) in [("/m/hlg.mov", true, 2.2), ("/m/ramp.exr", true, 2.2), ("/m/ramp.exr", false, 2.4)] {
+        let what = format!("{path}, linear light {linear_light}, Working Gamma {gamma}");
+        let hlg = import(&mut s, path);
+        s.execute_checked("file.projectSettings", json!({"workingGamma": gamma})).unwrap();
+        s.execute_checked("file.interpretFootage", json!({"item": hlg.0, "colorProfile": "rec2100hlg", "linearLight": linear_light, "toneMapHdr": true}))
+            .unwrap();
+        s.execute("comp.new", json!({"name": "C", "width": 4, "height": 4, "frameRate": 10, "duration": 1})).unwrap();
+        let c = s.active_comp_id().unwrap();
+        s.execute("layer.addItem", json!({"item": hlg.0})).unwrap();
+        let f = match &s.project.item(hlg).unwrap().kind {
+            ItemKind::Footage(f) => f.clone(),
+            _ => panic!("not footage"),
+        };
+        let comp = s.project.comp(c).unwrap();
+        let r = crate::render::Renderer::new(&s.project, s.footage.as_ref(), RenderOpts::default());
+        let layer = r.layer_source(&effectcraft_render::EvalCtx::new(&s.project, c, comp, Tick::ZERO), &comp.layers[0]).unwrap();
+        assert!((layer.scale - 1.0).abs() < 1e-9, "{what}: the layer source is not at native size: {}", layer.scale);
+        let decoded = s.footage.frame(hlg, &f, Tick::ZERO).unwrap();
+        assert!(gap(&decoded, &layer.img) > 0.01, "{what}: the layer reads the footage as decoded: nothing to compare");
+        let panel = crate::commands::footage_panel::frame(&s, hlg, &f, Tick::ZERO).unwrap();
+        assert!(gap(&panel, &layer.img) < 1e-4, "{what}: Footage panel {:?} against the layer's {:?}", panel.data, layer.img.data);
+        let (img, offset) = crate::tracking::source_frame(&r, &s.project, c, comp, &comp.layers[0], Tick::ZERO, None).unwrap();
+        assert_eq!(offset, [0.0; 2]);
+        assert!(gap(&img, &layer.img) < 1e-4, "{what}: tracker source frame {:?} against the layer's {:?}", img.data, layer.img.data);
+        let (_, _, rgba) = (s.thumbnail_job(hlg, Tick::ZERO, 64).unwrap())().unwrap();
+        let want = layer.img.to_rgba8();
+        let worst = rgba.iter().zip(&want).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+        assert!(worst <= 1, "{what}: thumbnail {rgba:?} against the layer's {want:?}");
+    }
 }
 
 /// Footage no HLG conversion touches keeps the pixels its views always had: the decoded frame,
