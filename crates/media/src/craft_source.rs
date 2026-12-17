@@ -1670,56 +1670,57 @@ fn clean_ts_packet_index<S: ByteSource + ?Sized>(file: &mpegts::File, source: &S
 /// Whether the demuxer names a stream that neither this route nor FilmCraft's reader plays. Nothing
 /// decodes MPEG-4 Part 2. Opus puts several packets under one timestamp and carries its own start
 /// and end trims, which the audio timeline doesn't read: most of the sound would be lost.
-fn unplayed_mpeg_stream(stream: &mpegts::Stream) -> bool {
-    matches!(stream.codec, mpegts::Codec::Opus | mpegts::Codec::Mpeg4Part2)
+fn unplayed_mpeg_codec(codec: &mpegts::Codec) -> bool {
+    matches!(codec, mpegts::Codec::Opus | mpegts::Codec::Mpeg4Part2)
 }
 
 /// FilmCraft exposes only one placeholder when it rejects every audio track.
 /// Keep the full list from the demuxer until the reader reports what played.
 pub(crate) struct MpegOmission {
-    pub(crate) known: String,
-    pub(crate) without_audio: String,
+    name: String,
+    codecs: Vec<mpegts::Codec>,
 }
 
-/// The note for a transport stream that opens without streams nothing can play: it names the
-/// file and the codecs in plain words, so the user learns the clip came in incomplete. `None`
-/// when everything the file holds plays.
-fn mpeg_omission_note(name: &str, streams: &[mpegts::Stream], no_audio: bool) -> Option<String> {
-    let left = |kind: mpegts::Kind, word: &str| {
-        let mut codecs: Vec<String> = Vec::new();
-        for s in streams.iter().filter(|s| s.kind() == kind && !s.units.is_empty() && (unplayed_mpeg_stream(s) || (no_audio && kind == mpegts::Kind::Audio))) {
-            let codec = s.codec.name();
-            if !codecs.contains(&codec) {
-                codecs.push(codec);
+impl MpegOmission {
+    /// Include every codec of a kind when the chosen reader plays none of it.
+    pub(crate) fn message(&self, has_video: bool, has_audio: bool) -> Option<String> {
+        let left = |kind: mpegts::Kind, word: &str, plays: bool| {
+            let mut codecs = Vec::new();
+            for codec in self.codecs.iter().filter(|c| c.kind() == kind && (!plays || unplayed_mpeg_codec(c))) {
+                let label = codec.name();
+                if !codecs.contains(&label) {
+                    codecs.push(label);
+                }
             }
+            (!codecs.is_empty()).then(|| format!("its {} {word}", codecs.join(" and ")))
+        };
+        let clauses: Vec<String> =
+            [left(mpegts::Kind::Video, "picture", has_video), left(mpegts::Kind::Audio, "sound", has_audio)].into_iter().flatten().collect();
+        if clauses.is_empty() {
+            return None;
         }
-        (!codecs.is_empty()).then(|| format!("its {} {word}", codecs.join(" and ")))
-    };
-    let clauses: Vec<String> = [left(mpegts::Kind::Video, "picture"), left(mpegts::Kind::Audio, "sound")].into_iter().flatten().collect();
-    if clauses.is_empty() {
-        return None;
+        Some(format!("{}: {} can't be played, so {} left out", self.name, clauses.join(" and "), if clauses.len() == 1 { "it was" } else { "they were" }))
     }
-    Some(format!("{name}: {} can't be played, so {} left out", clauses.join(" and "), if clauses.len() == 1 { "it was" } else { "they were" }))
 }
 
 fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes, fallback_note: &mut Option<MpegOmission>) -> Option<Result<SharedSource>> {
     let file = mpegts::open(&*source).ok()?;
     let origin_pts = file.streams.iter().filter_map(|s| s.pts_range().map(|(lo, _)| lo)).min().unwrap_or(0);
-    let plays = |s: &mpegts::Stream, kind| s.kind() == kind && !s.units.is_empty() && !unplayed_mpeg_stream(s);
+    let plays = |s: &mpegts::Stream, kind| s.kind() == kind && !s.units.is_empty() && !unplayed_mpeg_codec(&s.codec);
     let video_idx = file.streams.iter().position(|s| plays(s, mpegts::Kind::Video));
     let audio_candidates: Vec<(usize, usize, CodecParams, u64)> =
         file.streams.iter().enumerate().filter(|(_, s)| plays(s, mpegts::Kind::Audio)).map(|(idx, s)| (idx, s.units.len(), s.codec_params(), 0)).collect();
 
     if video_idx.is_none() && audio_candidates.is_empty() {
         // FilmCraft's reader would open such a file as a picture of no size or as silence.
-        let unplayed = file.streams.iter().find(|s| unplayed_mpeg_stream(s))?;
+        let unplayed = file.streams.iter().find(|s| unplayed_mpeg_codec(&s.codec))?;
         return Some(Err(MediaError::Unsupported(format!("{} in {}", unplayed.codec.name(), fmt.name()))));
     }
 
-    // FilmCraft can play LATM but loses the identity of skipped audio tracks. Carry the
-    // demuxer's note across that handoff, and publish it only once a reader succeeds.
-    *fallback_note = mpeg_omission_note(name, &file.streams, false)
-        .map(|known| MpegOmission { without_audio: mpeg_omission_note(name, &file.streams, true).unwrap_or_else(|| known.clone()), known });
+    // The fallback can reject a codec the shared reader normally plays.
+    // Preserve the identities until the chosen reader reports its streams.
+    *fallback_note =
+        Some(MpegOmission { name: name.to_owned(), codecs: file.streams.iter().filter(|s| !s.units.is_empty()).map(|s| s.codec.clone()).collect() });
     let (video, duration) = if let Some(v_idx) = video_idx {
         let video_stream = &file.streams[v_idx];
         let video_params = video_stream.codec_params();
@@ -1765,10 +1766,11 @@ fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes, fallback_note
     };
 
     let opened = finish_container_source(name, fmt.name(), source, ContainerFile::Mpeg { file: Box::new(file), origin_pts }, video, duration, audio_candidates);
-    if matches!(opened, Some(Ok(_)))
-        && let Some(note) = fallback_note.take()
+    if let Some(Ok(source)) = &opened
+        && let Some(omission) = fallback_note.take()
+        && let Some(note) = omission.message(source.info().video.is_some(), source.info().audio().is_some())
     {
-        crate::probe::note_left_out(note.known);
+        crate::probe::note_left_out(note);
     }
     opened
 }
@@ -5396,6 +5398,15 @@ mod tests {
 
     fn generated_two_frame_ts() -> Vec<u8> {
         generated_ts(&[(mpegts::mux::Codec::H264, &two_h264_frames())])
+    }
+
+    #[test]
+    fn mpeg_fallback_names_the_unavailable_picture_but_not_playable_audio() {
+        use mpegts::Codec;
+        let streams = MpegOmission { name: "fallback.ts".into(), codecs: vec![Codec::Av1, Codec::Opus, Codec::AacLatm] };
+        let warning = streams.message(false, true).unwrap();
+        assert!(warning.contains("AV1") && warning.contains("Opus") && !warning.contains("AAC"), "{warning}");
+        assert!(!streams.message(true, true).unwrap().contains("AV1"));
     }
 
     #[test]

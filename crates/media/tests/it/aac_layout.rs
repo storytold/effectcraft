@@ -336,6 +336,7 @@ fn latm_fallback_keeps_playable_streams_and_warns_only_about_omissions() {
         ("both-latm.ts", false, true, false),
         ("opus-latm.ts", true, true, false),
         ("h264-latm.ts", true, false, false),
+        ("bad-latm-only.ts", true, false, true),
         ("bad-latm-first.ts", true, true, true),
         ("bad-latm-last.ts", true, true, true),
     ] {
@@ -391,7 +392,7 @@ fn latm_fallback_keeps_playable_streams_and_warns_only_about_omissions() {
             } else {
                 assert!(footage.codec.contains("AAC"));
             }
-            if h264 && !opus {
+            if h264 && !opus && !bad_latm {
                 assert_eq!(warning, None);
             } else {
                 let warning = warning.expect("partial import must warn");
