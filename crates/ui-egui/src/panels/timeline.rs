@@ -1136,12 +1136,17 @@ fn reveal_matches(p: &Property, path_matches: &[&str], kind: &str) -> bool {
     }
 }
 
-/// The name shown for a layer: its name, or its source's name (Source Name column).
+/// The name shown for a layer: its name, or its source's name (Source Name column). A text
+/// layer's source is its text, as in After Effects: the column shows what the text says, whatever
+/// the layer is called (#5009).
 fn display_name(app: &EffectcraftApp, l: &Layer) -> String {
-    if app.ui.timeline.source_name
-        && let Some(item) = l.source.item().and_then(|i| app.session.project.item(i))
-    {
-        return item.name.clone();
+    if app.ui.timeline.source_name {
+        if let Some(item) = l.source.item().and_then(|i| app.session.project.item(i)) {
+            return item.name.clone();
+        }
+        if let Some(text) = l.text_source_name(app.session.time()) {
+            return text;
+        }
     }
     l.name.clone()
 }

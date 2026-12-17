@@ -658,6 +658,21 @@ impl Layer {
     /// `current` (see [`text_layer_name`]). Without a recorded state (an older project), a name
     /// that is empty, the text's own, or the default "Text"/"Text 2"… follows; any other name was
     /// given by the user.
+    /// A text layer's Source Name, as the Timeline's Source Name column shows it (#5009): the name
+    /// its Source Text gives at comp time `t` ([`text_layer_name`]), "Text" when that is empty,
+    /// whatever the layer is called. `None` for a layer that isn't a text layer.
+    pub fn text_source_name(&self, t: Tick) -> Option<String> {
+        if !matches!(self.source, LayerSource::Text) {
+            return None;
+        }
+        let name = match self.props.prop("text/sourceText")?.value_at(self.layer_time(t)) {
+            Value::Text(d) => text_layer_name(&d.text),
+            Value::Str(txt) => text_layer_name(&txt),
+            _ => String::new(),
+        };
+        Some(if name.is_empty() { "Text".to_string() } else { name })
+    }
+
     pub fn name_follows_text(&self, current: &str) -> bool {
         self.name_follows_text.unwrap_or_else(|| self.name.is_empty() || self.name == current || is_default_text_name(&self.name))
     }
