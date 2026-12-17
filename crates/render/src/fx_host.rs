@@ -120,7 +120,7 @@ impl EffectHost for FxHost<'_, '_, '_> {
         }
         let sub = self.r.nested();
         if other.source.is_model() {
-            return Some(self.pixels(other, sub.solo_3d(self.ctx, other), false));
+            return Some(self.pixels(&sub, self.ctx, other, sub.solo_3d(self.ctx, other), false));
         }
         let buf = (*sub.layer_input(self.ctx, other, 0)?).clone();
         Some(self.pixels(&sub, self.ctx, other, buf, false))
@@ -205,7 +205,7 @@ impl EffectHost for FxHost<'_, '_, '_> {
         let ctx = self.ctx.at(Tick::from_seconds_f64(comp_time));
         let sub = self.r.nested();
         if other.source.is_model() {
-            return Some(self.pixels(other, sub.solo_3d(&ctx, other), false));
+            return Some(self.pixels(&sub, &ctx, other, sub.solo_3d(&ctx, other), false));
         }
         Some(if masks_and_effects {
             self.pixels(&sub, &ctx, other, (*sub.content_buf(&ctx, other)?).clone(), !ctx.effects_in_comp(other))
@@ -225,9 +225,9 @@ impl EffectHost for FxHost<'_, '_, '_> {
         let ctx = self.ctx.at(Tick::from_seconds_f64(comp_time));
         let sub = self.r.nested();
         if other.source.is_model() {
-            return Some(self.pixels(other, sub.solo_3d(&ctx, other), false));
+            return Some(self.pixels(&sub, &ctx, other, sub.solo_3d(&ctx, other), false));
         }
-        Some(self.pixels(other, sub.source(&ctx, other)?, true))
+        Some(self.pixels(&sub, &ctx, other, sub.source(&ctx, other)?, true))
     }
 
     fn comp_time_at_layer(&self, layer_time: f64) -> Option<f64> {
@@ -246,7 +246,7 @@ impl EffectHost for FxHost<'_, '_, '_> {
         let ctx = self.ctx.at(Tick::from_seconds_f64(comp_time));
         let sub = self.r.nested();
         if other.source.is_model() {
-            return Some(self.pixels(other, sub.solo_3d(&ctx, other), false));
+            return Some(self.pixels(&sub, &ctx, other, sub.solo_3d(&ctx, other), false));
         }
         // Source and masks without effects, as `layer_masks`: a self-reference can't recurse.
         Some(self.pixels(&sub, &ctx, other, (*sub.layer_input(&ctx, other, 0)?).clone(), false))
