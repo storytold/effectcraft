@@ -124,7 +124,8 @@ struct Entry {
 /// version 2 files were written silent where the source failed to decode, and kept the footage
 /// silent from then on (#324); version 3 files hold a Vorbis sound as the reader that had taken
 /// the file placed it, before the route chose the reader that really plays it: at the container's
-/// own times beside a picture only the shared route decodes, or on a rate the header did not state.
+/// own times beside a picture only the shared route decodes, or on a rate or channel count the
+/// header did not state.
 const CONFORM_VERSION: u32 = 4;
 
 /// Footage longer than this (24 hours) is read from its decoder rather than conformed: its

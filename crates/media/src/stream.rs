@@ -114,13 +114,15 @@ fn preferring_film_for_vorbis(opened: crate::craft_source::OpenedSource, film: i
     // the same sounds in the same order; elsewhere two lists of one length can differ, and
     // FilmCraft's reader would play another sound as the file's, or count its media from a sound
     // the shared route left out.
-    // FilmCraft also resamples by the rate the container declares, where the shared route plays the
-    // rate the codec header states: a sound that declares one rate and carries another runs on the
-    // wrong clock through FilmCraft.
+    // FilmCraft also takes the rate and the channel count the container declares, where the shared
+    // route plays the ones the codec header states: a sound that declares one rate and carries
+    // another runs on the wrong clock through FilmCraft, and one that declares another channel
+    // count plays as many channels as it declares: a stereo sound declared mono loses its right
+    // channel.
     let shared_sounds = craft.info().audio_streams.len();
-    let shared_rate = craft.info().audio().map(|a| a.sample_rate);
+    let shared_shape = craft.info().audio().map(|a| (a.sample_rate, a.channels));
     let same_sound = |f: &filmcraft_media::SharedSource| {
-        plays_every_sound && f.info().audio_streams.len() == shared_sounds && f.info().audio().map(|a| a.sample_rate) == shared_rate
+        plays_every_sound && f.info().audio_streams.len() == shared_sounds && f.info().audio().map(|a| (a.sample_rate, a.channels)) == shared_shape
     };
     let uncancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     craft_media_source::cancel::with_cancel(&uncancelled, || match film() {

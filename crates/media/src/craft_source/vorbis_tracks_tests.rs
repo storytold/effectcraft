@@ -19,9 +19,14 @@ fn tone(i: usize) -> f32 {
 /// nanosecond it starts at. The file's millisecond clock can't state where a packet of 21.33 ms
 /// starts.
 pub(super) fn vorbis_track() -> (matroska::TrackSpec, Vec<(i64, Vec<u8>)>) {
+    vorbis_of(tone, tone)
+}
+
+/// `left` and `right` as the channels of a [`vorbis_track`].
+fn vorbis_of(left: fn(usize) -> f32, right: fn(usize) -> f32) -> (matroska::TrackSpec, Vec<(i64, Vec<u8>)>) {
     let mut encoder = Encoder::new(EncoderConfig::new(RATE, 2, 5.0)).unwrap();
-    let samples: Vec<f32> = (0..FRAMES).map(tone).collect();
-    let mut packets = encoder.encode(&[&samples, &samples]).unwrap();
+    let [left, right] = [left, right].map(|channel| (0..FRAMES).map(channel).collect::<Vec<f32>>());
+    let mut packets = encoder.encode(&[&left, &right]).unwrap();
     packets.extend(encoder.finish().unwrap());
 
     let (id, comment, setup) = (encoder.identification(), ogg::vorbis_comment("effectcraft", &[]), encoder.setup());
@@ -35,18 +40,17 @@ pub(super) fn vorbis_track() -> (matroska::TrackSpec, Vec<(i64, Vec<u8>)>) {
     (track, (-1i64..).zip(packets).map(|(k, (packet, _))| (ns(k * PACKET), packet)).collect())
 }
 
-/// The [`vorbis_track`] in a container that declares it at `rate`, while its identification header
-/// still says the tone's rate.
-fn vorbis_declared_at(rate: f64) -> (matroska::TrackSpec, Vec<(i64, Vec<u8>)>) {
-    let (mut sound, packets) = vorbis_track();
-    sound.audio = Some((rate, 2, None));
+/// The Vorbis `sound` in a container that declares it at `rate` with `channels`, while its
+/// identification header still says the tone's rate and two channels.
+fn declared_as((mut sound, packets): (matroska::TrackSpec, Vec<(i64, Vec<u8>)>), rate: f64, channels: u64) -> (matroska::TrackSpec, Vec<(i64, Vec<u8>)>) {
+    sound.audio = Some((rate, channels, None));
     (sound, packets)
 }
 
 /// The [`vorbis_track`] at a declared rate beyond the bound FilmCraft's reader gives a stream:
 /// that reader lists no sound for it, while the shared route plays it from its header.
 fn vorbis_beyond_filmcrafts_bounds() -> (matroska::TrackSpec, Vec<(i64, Vec<u8>)>) {
-    vorbis_declared_at(800_000.)
+    declared_as(vorbis_track(), 800_000., 2)
 }
 
 /// A Matroska file of the tracks and their frames, each with the nanosecond its frame starts at.
@@ -349,10 +353,24 @@ fn vorbis_in_an_avi_plays_on_the_shared_route() {
 /// its rate plays.
 #[test]
 fn vorbis_on_a_declared_rate_other_than_its_header_keeps_the_shared_route() {
-    let mismatched = || vorbis_declared_at(96_000.);
+    let mismatched = || declared_as(vorbis_track(), 96_000., 2);
     for (name, tracks) in [("h264.mkv", vec![h264_picture(), mismatched()]), ("ffv1.mkv", vec![ffv1_picture(), mismatched()])] {
         let source = stream::open_bytes(name, matroska_movie(tracks)).unwrap();
         assert!(matches!(source, stream::MediaSource::Craft(_)), "{name}: FilmCraft resamples at the declared rate, which is not the rate this sound plays at");
         assert_eq!(source.primary_audio().map(|(rate, _, _)| rate), Some(RATE), "the shared route plays the rate the header states");
+    }
+}
+
+/// A Matroska file can declare fewer channels than the Vorbis identification header it carries
+/// says. The shared route plays the header's channels; FilmCraft's reader keeps the declared count
+/// and takes that many of the decoded channels, so a stereo sound declared mono loses its right
+/// channel. Such a sound stays where every channel plays: a tone in the right channel alone is
+/// heard.
+#[test]
+fn vorbis_declared_mono_over_a_stereo_header_plays_both_channels() {
+    let right_alone = || declared_as(vorbis_of(|_| 0.0, tone), f64::from(RATE), 1);
+    for (name, picture) in [("ffv1.mkv", ffv1_picture()), ("h264.mkv", h264_picture())] {
+        let source = stream::open_bytes(name, matroska_movie(vec![picture, right_alone()])).unwrap();
+        assert_heard_from(&source, 0, &format!("{name}, the tone in the right channel alone"));
     }
 }
