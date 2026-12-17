@@ -769,11 +769,23 @@ fn movies_carry_resampled_footage_audio() {
         // Older FFmpeg demuxers only skip priming. When the demuxer also signals
         // end padding, the decoder must return exactly the selected span.
         if fmt == OutputFormat::H264 {
-            let trims_tail = Command::new("ffprobe")
+            let probe = Command::new("ffprobe")
                 .args(["-v", "error", "-select_streams", "a:0", "-show_packets", "-show_entries", "packet_side_data=discard_padding", "-of", "default=nw=1"])
                 .arg(&path)
-                .output()
-                .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).lines().any(|line| line.strip_prefix("discard_padding=").is_some_and(|n| n != "0")));
+                .output();
+            let trims_tail = match probe {
+                Ok(out) if out.status.success() => {
+                    String::from_utf8_lossy(&out.stdout).lines().any(|line| line.strip_prefix("discard_padding=").is_some_and(|n| n != "0"))
+                }
+                Ok(out) => {
+                    crate::ffmpeg_skip(&format!("ffprobe failed to inspect AAC padding: {}", String::from_utf8_lossy(&out.stderr)));
+                    false
+                }
+                Err(e) => {
+                    crate::ffmpeg_skip(&format!("could not run ffprobe to inspect AAC padding: {e}"));
+                    false
+                }
+            };
             if trims_tail {
                 assert_eq!(got.len(), 96_096 * 2, "AAC stereo frames after priming and padding");
             }
