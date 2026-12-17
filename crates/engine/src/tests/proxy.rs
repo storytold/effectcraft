@@ -97,7 +97,7 @@ impl Synthetic {
                 }
                 if f.path.ends_with(".exr") {
                     let encode = |v: f32| match float {
-                        FloatCurve::Srgb => effectcraft_color::ColorSpace::Srgb.encode(v),
+                        FloatCurve::Srgb | FloatCurve::Signal => effectcraft_color::ColorSpace::Srgb.encode(v),
                         FloatCurve::Gamma24 => v.powf(1.0 / 2.4),
                         FloatCurve::Linear => v,
                     };

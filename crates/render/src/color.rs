@@ -80,10 +80,20 @@ impl Pipe {
 
     /// How float footage `f` (OpenEXR, float TIFF; linear light) is decoded: as stored when
     /// Interpret As Linear Light encodes it afterwards (once, with
-    /// [`Pipe::linear_footage_space`]), else with the Working Gamma's curve when unmanaged and
-    /// the sRGB curve otherwise (the working space converts from there).
+    /// [`Pipe::linear_footage_space`]); back into its HLG or PQ signal when the pipeline decodes
+    /// its Rec. 2100 profile (with a working space, or HLG the tone map converts), so the light
+    /// is decoded once; else with the Working Gamma's curve when unmanaged and the sRGB curve
+    /// otherwise (the working space converts from there). Pictures of footage nothing decodes
+    /// keep the values they had before HLG and PQ pictures could hand over their signal.
     pub fn float_curve(&self, f: &Footage) -> crate::FloatCurve {
-        if f.linear_light_applies() { crate::FloatCurve::Linear } else { self.float_encoding() }
+        let decodes_signal = f.color_profile.is_some_and(ColorSpace::is_hdr) && ((self.space.is_some() && !f.preserve_rgb) || self.hlg_to_sdr(f).is_some());
+        if f.linear_light_applies() {
+            crate::FloatCurve::Linear
+        } else if decodes_signal {
+            crate::FloatCurve::Signal
+        } else {
+            self.float_encoding()
+        }
     }
 
     /// The curve float footage is encoded with when nothing interprets it afterwards: the

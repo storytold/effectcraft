@@ -20,7 +20,8 @@ pub(crate) struct AlphaOp {
     mode: AlphaMode,
     matte: [f32; 3],
     /// How float values (linear light) are encoded: sRGB by default, a pure 2.4 power curve
-    /// (Working Gamma 2.4), or not at all (Preserve RGB, Interpret As Linear Light).
+    /// (Working Gamma 2.4), not at all (Preserve RGB, Interpret As Linear Light), or back into
+    /// an HLG or PQ picture's signal.
     float: FloatCurve,
 }
 
@@ -57,7 +58,8 @@ impl AlphaOp {
     #[inline(always)]
     fn float(self, v: f32) -> f32 {
         match self.float {
-            FloatCurve::Srgb => encode(v),
+            // Float footage with no HLG or PQ signal to restore (OpenEXR) gets the default.
+            FloatCurve::Srgb | FloatCurve::Signal => encode(v),
             FloatCurve::Gamma24 => v.abs().powf(1.0 / 2.4).copysign(v),
             FloatCurve::Linear => v,
         }
@@ -87,15 +89,18 @@ impl AlphaOp {
 /// The curve that turns a linear-light RGB picture tagged `transfer` back into the signal the
 /// footage's colour profile decodes, when the float encoding of [`AlphaOp`] would not: HLG and
 /// PQ. The sRGB curve it uses by default is the inverse of the Rec. 709 and sRGB pictures'
-/// decode only, and a Rec. 2100 profile would otherwise decode the light a second time.
+/// decode only, and a Rec. 2100 profile would otherwise decode the light a second time. Only a
+/// read asking for [`FloatCurve::Signal`] gets it: elsewhere nothing decodes the profile, and
+/// the picture keeps the float encoding it always had.
 pub(crate) fn signal_curve(transfer: craft_color::Transfer) -> Option<craft_color::Transfer> {
     matches!(transfer, craft_color::Transfer::Hlg | craft_color::Transfer::Pq).then_some(transfer)
 }
 
 /// Borrowed frame view so both `craft_frame::VideoFrame` and `filmcraft_frame::VideoFrame`
 /// convert through the same pixel pipeline without copying. `RgbaF32` is linear light,
-/// premultiplied; its `curve` is the file's own when that hands the compositor the signal
-/// ([`signal_curve`]), else the footage's float encoding applies.
+/// premultiplied; its `curve` is the file's own when that can hand the compositor the signal
+/// ([`signal_curve`]), which a [`FloatCurve::Signal`] read uses; else, and for other reads, the
+/// footage's float encoding applies.
 pub(crate) enum PixelsRef<'a> {
     Nv12(&'a VideoFrame),
     Rgba8(&'a [u8]),
@@ -195,6 +200,7 @@ pub(crate) fn frame_to_image_in<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp, mu
         PixelsRef::Rgba8(d) => convert_rgba8(&mut img.data, d, w, op, |p| p),
         PixelsRef::RgbaF32 { pixels: d, curve } => {
             // linear premultiplied → encoded premultiplied
+            let curve = curve.filter(|_| op.float == FloatCurve::Signal);
             let encode = |v: f32| curve.map_or_else(|| op.float(v), |t| craft_color::from_linear(v, t));
             img.data.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
                 let src = &d[y * w * 4..(y + 1) * w * 4];

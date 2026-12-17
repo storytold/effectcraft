@@ -14,6 +14,10 @@ pub enum FloatCurve {
     Gamma24,
     /// The linear values as stored (Interpret As Linear Light encodes them afterwards).
     Linear,
+    /// Light decoded from an HLG or PQ picture (10- to 16-bit RGB) encoded back into that
+    /// signal, for a pipeline that decodes the footage's Rec. 2100 profile; other float footage
+    /// as [`FloatCurve::Srgb`].
+    Signal,
 }
 
 /// Supplies decoded footage frames (implemented by the media layer).
