@@ -561,12 +561,19 @@ pub(crate) fn target_masks(s: &Session, p: &Value) -> Result<(ItemId, Vec<(Layer
                     let n = n.as_u64().unwrap_or(1);
                     masks.children.iter().find(|c| c.uid() == n).or_else(|| masks.children.get(n.saturating_sub(1) as usize))
                 }
-                Value::String(name) => masks.children.iter().find(|c| c.name() == name),
+                Value::String(name) => match super::id_ref(m) {
+                    Some(r) => masks.children.iter().find(|c| Some(c.uid()) == r.uid()),
+                    None => masks.children.iter().find(|c| c.name() == name),
+                },
                 _ => None,
             };
             if let Some(g) = g {
                 out.push((*lid, g.uid()));
             }
+        }
+        // A stale `"@uid"` is refused rather than answered with no masks.
+        if out.is_empty() && super::id_ref(m).is_some() {
+            return Err(bad("mask", format!("no mask {m} on the given layers")));
         }
         return Ok((cid, out));
     }

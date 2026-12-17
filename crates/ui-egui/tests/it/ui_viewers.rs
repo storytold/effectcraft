@@ -178,6 +178,24 @@ fn the_viewer_header_menu_offers_the_composition_entries() {
     assert_eq!(h.state().ui.viewer.show_layer_controls, layer_controls, "and leaves Show Layer Controls alone");
 }
 
+#[test]
+fn the_composition_header_menu_leaves_view_options_disabled_without_a_comp() {
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(Session::default()));
+    h.run_steps(3);
+    assert!(h.state().session.active_comp_id().is_none());
+
+    let menu = format!("panel.menu.{}", PanelKind::Composition.id());
+    click(&mut h, &menu);
+    let status = h.state().ui.status.clone();
+    click(&mut h, &format!("{menu}.viewOptions"));
+    assert!(h.state().dialog.is_none(), "a disabled row does not open View Options");
+    assert_eq!(h.state().ui.status, status, "the disabled row does not invoke the command");
+    assert!(h.state().auto.find(&format!("{menu}.viewOptions")).is_some(), "the disabled row does not dismiss the menu");
+}
+
 fn click_copying_images(h: &mut Harness<'_, EffectcraftApp>, id: &str) -> Vec<egui::ColorImage> {
     let p = hover(h, id);
     let mut images = vec![];

@@ -3326,14 +3326,18 @@ fn layer_row_background(g: &Rw, rc: &RowCtx<'_>) {
     let rect = g.tl.rect;
     let graph_x0 = g.tl.graph_x0;
     let lp = g.lp.clone();
-    let gp = g.gp.clone();
     let r = rc.r;
     let left = rc.left;
     let is_sel = rc.is_sel;
     lp.rect_filled(left, 0.0, if is_sel { t.row_selected } else { t.row_alt });
-    gp.rect_filled(Rect::from_min_max(pos2(graph_x0, r.min.y), r.max), 0.0, if is_sel { t.tl_graph_selected } else { t.tl_bg });
+    graph_row(g, r, if is_sel { t.tl_graph_selected } else { t.tl_bg });
     lp.line_segment([pos2(rect.min.x, r.max.y - 0.5), pos2(graph_x0, r.max.y - 0.5)], Stroke::new(1.0, t.app_bg));
-    gp.line_segment([pos2(graph_x0, r.max.y - 0.5), pos2(r.max.x, r.max.y - 0.5)], Stroke::new(1.0, t.app_bg));
+}
+
+fn graph_row(g: &Rw, r: Rect, fill: Color32) {
+    let x0 = g.tl.graph_x0;
+    g.gp.rect_filled(Rect::from_min_max(pos2(x0, r.min.y), r.max), 0.0, fill);
+    g.gp.line_segment([pos2(x0, r.max.y - 0.5), pos2(r.max.x, r.max.y - 0.5)], Stroke::new(1.0, g.tl.t.app_bg));
 }
 
 /// The A/V feature switches (video, audio, solo, lock).
@@ -4004,9 +4008,7 @@ fn layer_bar_markers(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw, rc: &R
 /// The group row's background and effect label bar; returns its display name and missing status.
 fn group_background(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>) -> (String, bool) {
     let t = g.tl.t;
-    let graph_x0 = g.tl.graph_x0;
     let lp = g.lp.clone();
-    let gp = g.gp.clone();
     let layer = rc.layer;
     let r = rc.r;
     let left = rc.left;
@@ -4034,7 +4036,7 @@ fn group_background(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>) -> (Strin
             t.row_alt
         },
     );
-    gp.rect_filled(Rect::from_min_max(pos2(graph_x0, r.min.y), r.max), 0.0, t.tl_bg);
+    graph_row(g, r, t.tl_bg);
     // An effect's colour label (26.5): the same bar the Effect Controls header wears,
     // on the row's left edge.
     if let Some(lab) =
@@ -4330,7 +4332,7 @@ fn waveform_row(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>) {
     let indent = cw.name + 6.0 + 14.0 * row.depth as f32;
     lp.text(pos2(indent + 10.0, cy), Align2::LEFT_CENTER, crate::i18n::tr("Waveform"), Tokens::ui(12.0), t.text);
     let wr = Rect::from_min_max(pos2(graph_x0, r.min.y), r.max);
-    gp.rect_filled(wr, 0.0, t.tl_bg);
+    graph_row(g, r, t.tl_bg);
     app.auto.add(&format!("timeline.layer.{}.waveform", layer.id.0), wr, "Waveform");
     match super::waveform::summary(app, &ctx, ItemId(*item)) {
         Some(s) => super::waveform::draw(&gp, wr.shrink2(vec2(0.0, 2.0)), &tm, layer, &s, Color32::from_rgb(0x5f, 0xc8, 0x8a)),
@@ -4344,6 +4346,12 @@ fn waveform_row(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>) {
             );
         }
     }
+}
+
+/// The name a property row draws: the interface language's row for a built-in property, the
+/// stored name for an Essential Properties control, which the user named (#4421).
+fn shown_name(prop: &Property) -> &str {
+    if effectcraft_engine::project::essential::control_of(&prop.match_id).is_some() { &prop.name } else { tr(&prop.name) }
 }
 
 /// The expression row's outline side: enable, pick whip and syntax warning.
@@ -4374,7 +4382,7 @@ fn expr_controls(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &R
     );
     let indent = cw.name + 6.0 + 14.0 * row.depth as f32;
     lp.text(pos2(indent + 12.0, cy), Align2::LEFT_CENTER, crate::i18n::tr("Expression:"), Tokens::ui(11.5), t.text_dim);
-    lp.text(pos2(indent + 82.0, cy), Align2::LEFT_CENTER, &prop.name, Tokens::ui(11.5), t.text);
+    lp.text(pos2(indent + 82.0, cy), Align2::LEFT_CENTER, shown_name(prop), Tokens::ui(11.5), t.text);
     // "=" enable switch and the property pick whip (AE's expression controls).
     let en_r = Rect::from_center_size(pos2(cw.switches + 10.0, cy), vec2(16.0, 16.0));
     let en = ui.interact(en_r, egui::Id::unique(("expr-en", uid)), Sense::click()).on_hover_text(crate::i18n::tr("Enable Expression"));
@@ -4476,6 +4484,7 @@ fn expr_language_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, r
 /// The expression editor in the time-graph area.
 fn expr_editor_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, st: &ExprRow<'_>) {
     let ExprRow { prop, ex, buf_id, edit_id, .. } = *st;
+    graph_row(g, rc.r, g.tl.t.expr_bg);
     let t = g.tl.t;
     let rect = g.tl.rect;
     let graph_x0 = g.tl.graph_x0;
@@ -4483,14 +4492,12 @@ fn expr_editor_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc:
     let ctx = g.tl.ctx.clone();
     let actions = &mut g.tl.actions;
     let right_clip = g.right_clip;
-    let gp = g.gp.clone();
     let layer = rc.layer;
     let r = rc.r;
     let RowKind::Expr { uid, lines, .. } = &rc.row.kind else { return };
     let expr_col = t.expr_text;
     // The editor in the time-graph area.
     ui.set_clip_rect(right_clip);
-    gp.rect_filled(Rect::from_min_max(pos2(graph_x0, r.min.y), r.max), 0.0, t.expr_bg);
     let er = Rect::from_min_max(pos2(graph_x0 + 8.0, r.min.y + 3.0), pos2(rect.max.x - 14.0, r.max.y - 3.0));
     let mut buf: String = ctx.data(|d| d.get_temp(buf_id)).unwrap_or_else(|| ex.text.clone());
     // Not in the pass it was asked for in: a click that asked for it from another panel (an
@@ -4546,9 +4553,7 @@ fn expr_editor_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc:
 
 fn prop_background(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>, prop: &Property) {
     let t = g.tl.t;
-    let graph_x0 = g.tl.graph_x0;
     let lp = g.lp.clone();
-    let gp = g.gp.clone();
     let layer = rc.layer;
     let r = rc.r;
     let left = rc.left;
@@ -4568,7 +4573,7 @@ fn prop_background(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>, prop: &Pro
             t.row_alt
         },
     );
-    gp.rect_filled(Rect::from_min_max(pos2(graph_x0, r.min.y), r.max), 0.0, t.tl_bg);
+    graph_row(g, r, t.tl_bg);
 }
 
 /// The keyframe navigator (previous, toggle, next).
@@ -4682,7 +4687,8 @@ fn prop_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCt
     // 3D layers show Rotation as "Z Rotation" next to X/Y Rotation.
     let is_tr_rot = layer.transform().and_then(|t| t.get("rotation")).is_some_and(|r| r.uid == prop.uid);
     let base = if is_tr_rot && prop.name == "Rotation" && layer.is_3d() { "Z Rotation".to_string() } else { prop.name.clone() };
-    let pname = if prop.has_expression() { format!("{base}  =") } else { base };
+    let shown = if base == prop.name { shown_name(prop) } else { tr(&base) };
+    let pname = if prop.has_expression() { format!("{shown}  =") } else { shown.to_string() };
     lp.text(pos2(name_x, cy), Align2::LEFT_CENTER, &pname, Tokens::ui(12.0), if prop.has_expression() { t.expr_text } else { t.text });
     let name_rect = Rect::from_min_max(pos2(name_x, r.min.y), pos2(cw.switches - 2.0, r.max.y));
     let name_resp = ui.interact(name_rect, egui::Id::unique(("pname", uid)), Sense::click_and_drag());
@@ -4692,7 +4698,8 @@ fn prop_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCt
         egui::DragAndDrop::set_payload(&ctx, crate::panels::DragPayload::Property { layer: layer.id.0, prop: *uid });
     }
     if name_resp.dragged() {
-        egui::Tooltip::always_open(ctx.clone(), ui.layer_id(), egui::Id::unique("prop-drag-tip"), egui::PopupAnchor::Pointer).show(|ui| ui.label(&prop.name));
+        egui::Tooltip::always_open(ctx.clone(), ui.layer_id(), egui::Id::unique("prop-drag-tip"), egui::PopupAnchor::Pointer)
+            .show(|ui| ui.label(shown_name(prop)));
     }
     if name_resp.clicked() {
         actions.push(("prop.select".into(), json!({"layer": layer.id.0, "prop": uid, "add": ui.input(|i| i.modifiers.shift)})));

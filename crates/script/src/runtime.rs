@@ -69,9 +69,9 @@ impl Outcome {
 pub(crate) struct Active {
     pub(crate) session: crate::ui::SessionParcel,
     pub(crate) output: Vec<String>,
-    /// Open groups: name, project snapshot, original bounded history and saved-project
-    /// identity. The history snapshot preserves earlier steps if long groups hit the limit.
-    pub(crate) groups: Vec<(String, Arc<Project>, History, Arc<Project>)>,
+    /// Open groups: name, project snapshot, original bounded history and save generation.
+    /// The history snapshot preserves earlier steps if long groups hit the limit.
+    pub(crate) groups: Vec<(String, Arc<Project>, History, u64)>,
     pub(crate) name: String,
     /// The script context running (its `app.scheduleTask` tasks are kept under this id, see
     /// [`crate::tasks`]).
@@ -100,7 +100,7 @@ impl Drop for Active {
         if self.session.recoverable()
             && let Some((name, snap, prior, saved)) = self.groups.first()
         {
-            collapse(&mut self.session, name, snap, prior, saved);
+            collapse(&mut self.session, name, snap, prior, *saved);
         }
     }
 }
@@ -212,9 +212,10 @@ fn leave_comp(s: &mut Session, id: &str, c: effectcraft_engine::project::ItemId,
 /// Run a keyframe command that acts on the selected keys (`keys.velocity`, `keys.interpolation`,
 /// `keys.delete`) on the keys `targets` names instead (`[{layer, prop, index}]`, 0-based, in the
 /// command's comp): After Effects' per-key methods (`setTemporalEaseAtKey`, `removeKey`…) leave
-/// the user's key selection as it was. Selected keys that no longer exist drop out of it.
-fn exec_on_keys(s: &mut Session, id: &str, params: J, targets: &J) -> Result<J, String> {
-    use effectcraft_engine::KeyRef;
+/// the user's key selection as it was. The commands take the keys as their own `keys` and `comp`,
+/// so neither the active comp nor any selection is touched on the way. Each key goes by its stored
+/// place (`index`), not by a time, so a key on a retimed layer needs no time conversion to be found.
+fn exec_on_keys(s: &mut Session, id: &str, mut params: J, targets: &J) -> Result<J, String> {
     use effectcraft_engine::project::{ItemId, LayerId};
     let cid = params.get("comp").and_then(J::as_u64).map(ItemId).or(s.state.active_comp).ok_or("no composition is open")?;
     let comp = s.project.comp(cid).ok_or("the composition no longer exists")?;
@@ -227,21 +228,11 @@ fn exec_on_keys(s: &mut Session, id: &str, params: J, targets: &J) -> Result<J, 
         if l.switches.locked {
             return Err(format!("Can not change keyframes of \"{}\": the layer is locked", l.name));
         }
-        let key = l.props.find(prop).and_then(|pr| pr.keys.get(usize::try_from(index).ok()?)).ok_or("the keyframe no longer exists")?;
-        keys.push(KeyRef { layer: LayerId(layer), prop, time: key.time });
+        l.props.find(prop).and_then(|pr| pr.keys.get(usize::try_from(index).ok()?)).ok_or("the keyframe no longer exists")?;
+        keys.push(json!({"layer": layer, "prop": prop, "index": index}));
     }
-    // Make the keys' comp active before selecting them: activating a comp brings back the key
-    // selection it had, which would replace these keys and leave the command nothing to act on
-    // when the comp isn't the active one (#1531).
-    let prev = s.state.active_comp;
-    s.activate_comp(cid);
-    let saved = std::mem::replace(&mut s.state.selected_keys, keys);
-    let r = exec(s, id, params);
-    let comp = s.active_comp();
-    let exists = |k: &KeyRef| comp.and_then(|c| c.layer(k.layer)).and_then(|l| l.props.find(k.prop)).is_some_and(|pr| pr.keys.iter().any(|x| x.time == k.time));
-    s.state.selected_keys = saved.into_iter().filter(exists).collect();
-    leave_comp(s, id, cid, prev);
-    r
+    params.as_object_mut().ok_or("the command's parameters must be an object")?.insert("keys".into(), J::Array(keys));
+    s.execute_for_script(id, params).map_err(|e| e.to_string())
 }
 
 /// `__query(kind, json)` → JSON.
@@ -287,13 +278,13 @@ fn native_undo(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
                     if name.is_empty() || name == "undefined" { "Script".into() } else { name },
                     snap,
                     a.session.history.clone(),
-                    a.session.saved_project.clone(),
+                    a.session.saved_baseline_generation,
                 ));
             }
             _ => {
                 if a.groups.len() == 1 {
                     if let Some((name, snap, prior, saved)) = a.groups.pop() {
-                        collapse(&mut a.session, &name, &snap, &prior, &saved);
+                        collapse(&mut a.session, &name, &snap, &prior, saved);
                     }
                 } else {
                     a.groups.pop();
@@ -308,19 +299,19 @@ fn native_undo(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
 
 /// Fold every command in a group into a single bounded-history entry, even if the
 /// oldest intermediate undo state was trimmed before the group ended.
-pub(crate) fn collapse(s: &mut Session, name: &str, snap: &Arc<Project>, prior: &History, saved: &Arc<Project>) {
+pub(crate) fn collapse(s: &mut Session, name: &str, snap: &Arc<Project>, prior: &History, saved_generation: u64) {
     let h = &mut s.history;
-    if let Some(start) = h.undo.iter().rposition(|(_, p)| Arc::ptr_eq(p, snap)) {
+    if let Some(start) = h.undo.iter().rposition(|(_, p)| h.same_state(p, snap)) {
         // The group is short enough that its opening snapshot is still in history.
         let first = h.undo[start].1.clone();
         h.undo.truncate(start);
         h.undo.push((name.to_string(), first));
         h.merge_key = None;
-    } else if !Arc::ptr_eq(&s.project, snap) && Arc::ptr_eq(&s.saved_project, saved) && !h.undo.is_empty() {
+    } else if !h.same_state(&s.project, snap) && s.saved_baseline_generation == saved_generation && !h.undo.is_empty() {
         // The group exceeded Levels of Undo. Restore the pre-group history (including
         // older steps and redo branches) and record one step for the *whole* group.
-        // A New / Open Project changes saved_project; never resurrect the old history.
-        *h = prior.clone();
+        // A New / Open Project changes the save generation; never resurrect the old history.
+        h.restore_before_group(prior);
         h.record(name, snap.clone(), s.prefs.general.undo_levels.max(1) as usize);
     }
 }
@@ -727,7 +718,7 @@ impl Drop for Restore<'_> {
 pub(crate) fn settle() -> Vec<String> {
     with_active(|a| {
         if let Some((name, snap, prior, saved)) = a.groups.first().cloned() {
-            collapse(&mut a.session, &name, &snap, &prior, &saved);
+            collapse(&mut a.session, &name, &snap, &prior, saved);
             a.groups.clear();
         }
         a.session.sanitize_state();
