@@ -1012,11 +1012,17 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
     let menu = egui::Popup::context_menu(&resp).style(crate::widgets::menu_style);
     let open = forwarded.map(|_| egui::containers::SetOpenCommand::Bool(true));
     if open.is_some() { menu.open_memory(open) } else { menu }.show(|ui| {
+        let hits = ui.data(|d| d.get_temp::<Vec<(u64, String)>>(menu_hits_id)).unwrap_or_default();
         if !type_menu_layers.is_empty() {
-            super::viewer_text::context_menu(app, ui, &type_menu_layers, &mut context_actions);
+            // The text layer that was right-clicked (the topmost one under the pointer) leads the
+            // menu, as a right-click on an already selected layer keeps the selection's order.
+            let mut layers = type_menu_layers.clone();
+            if let Some(i) = hits.iter().find_map(|(id, _)| layers.iter().position(|l| l == id)) {
+                layers[..=i].rotate_right(1);
+            }
+            super::viewer_text::context_menu(app, ui, &layers, &mut context_actions);
             return;
         }
-        let hits = ui.data(|d| d.get_temp::<Vec<(u64, String)>>(menu_hits_id)).unwrap_or_default();
         if !hits.is_empty() {
             ui.menu_button(crate::i18n::tr("Select"), |ui| {
                 crate::widgets::menu_scroll(ui, false, |ui| {

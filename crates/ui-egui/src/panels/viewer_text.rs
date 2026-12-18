@@ -801,8 +801,9 @@ fn paragraph_box_around(doc: &TextDoc) -> [f64; 4] {
 /// The `prop.set` steps that keep paragraph text `doc` of layer `id` where it is when its box
 /// goes: point text lays out from the layer origin, so the first line moves by the difference and
 /// the anchor moves with it. A keyed Anchor Point moves every key by that same difference, so the
-/// animation stays as it was; an unkeyed one is set once. Empty when the text has no line or the
-/// anchor is not known.
+/// animation stays as it was (each key is addressed at its own exact time, not through the
+/// selection or the frame grid, so no key is moved twice or left behind); an unkeyed one is set
+/// once. Empty when the text has no line or the anchor is not known.
 fn point_text_anchor_steps(app: &EffectcraftApp, id: u64, doc: &TextDoc) -> Vec<Value> {
     let first_line = |d: &TextDoc| layout_doc(d).line_boxes.first().map(|b| [b[0], b[1]]);
     let mut point = doc.clone();
@@ -813,17 +814,16 @@ fn point_text_anchor_steps(app: &EffectcraftApp, id: u64, doc: &TextDoc) -> Vec<
     let Some(layer) = comp.layer(LayerId(id)) else { return Vec::new() };
     let Some(anchor) = layer.props.prop("transform/anchor") else { return Vec::new() };
     let moved = |v: [f64; 3]| [v[0] + delta[0], v[1] + delta[1], v[2]];
-    let step = |value: [f64; 3], time: Option<f64>| {
-        let mut p = json!({"layer": id, "path": "transform/anchor", "value": value});
-        if let Some(t) = time {
-            p["time"] = json!(t);
-        }
-        json!({"command": "prop.set", "params": p})
-    };
     if anchor.keys.is_empty() {
-        return vec![step(moved(anchor.value_at(layer.layer_time(app.session.time())).as_vec3()), None)];
+        let value = moved(anchor.value_at(layer.layer_time(app.session.time())).as_vec3());
+        return vec![json!({"command": "prop.set", "params": {"layer": id, "path": "transform/anchor", "value": value}})];
     }
-    anchor.keys.iter().map(|k| step(moved(k.value.as_vec3()), Some(k.time.seconds()))).collect()
+    // `keys.set` takes the key's own layer time unsnapped and edits only that key.
+    anchor
+        .keys
+        .iter()
+        .map(|k| json!({"command": "keys.set", "params": {"layer": id, "path": "transform/anchor", "time": k.time.seconds(), "value": moved(k.value.as_vec3())}}))
+        .collect()
 }
 
 /// The Type tool's right-click menu on text layers `layers`, as After Effects shows it with the
@@ -862,13 +862,29 @@ pub(super) fn context_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, layers: 
     // Point text has no lines to box while it is empty. The entry is enabled when any layer converts.
     let to_paragraph = first.box_size.is_none();
     let label = if to_paragraph { "Convert to Paragraph Text" } else { "Convert to Point Text" };
-    let converts = |d: &TextDoc| d.box_size.is_none() == to_paragraph && !(to_paragraph && d.text.is_empty());
-    let r = ui.add_enabled(docs.iter().any(|(_, d)| converts(d)), egui::Button::new(crate::i18n::tr(label)));
+    // Taking the box away moves the Anchor Point by what one Source Text value needs, and the
+    // conversion edits only the value at the current time: with Source Text keyed, its other
+    // keys would shift, so such a layer stays as it is.
+    let keyed_text: Vec<u64> = docs
+        .iter()
+        .filter(|(id, _)| {
+            app.session.active_comp().and_then(|c| c.layer(LayerId(*id))).and_then(|l| l.props.prop("text/sourceText")).is_some_and(|p| !p.keys.is_empty())
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    let converts =
+        |id: u64, d: &TextDoc| d.box_size.is_none() == to_paragraph && !(to_paragraph && d.text.is_empty()) && (to_paragraph || !keyed_text.contains(&id));
+    let r = ui.add_enabled(docs.iter().any(|(id, d)| converts(*id, d)), egui::Button::new(crate::i18n::tr(label)));
+    let r = if !to_paragraph && docs.iter().any(|(id, d)| d.box_size.is_some() && keyed_text.contains(id)) {
+        r.on_disabled_hover_text(crate::i18n::tr("Source Text is animated: converting would move the text at its other keys."))
+    } else {
+        r
+    };
     app.auto.add("viewer.typeMenu.convert", r.rect, label);
     if r.clicked() {
         // One undo step for all the layers.
         let mut steps = Vec::new();
-        for (id, doc) in docs.iter().filter(|(_, d)| converts(d)) {
+        for (id, doc) in docs.iter().filter(|(id, d)| converts(*id, d)) {
             if to_paragraph {
                 steps.push(json!({"command": "layer.setText", "params": {"layer": id, "box": paragraph_box_around(doc)}}));
             } else {
