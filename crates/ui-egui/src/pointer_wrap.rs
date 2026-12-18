@@ -73,7 +73,6 @@ fn typing_drawn_id() -> Id {
 /// in the pass before.
 pub(crate) fn track_typing(response: &Response) {
     let ctx = &response.ctx;
-    eprintln!("DIAG4909 track_typing id={:?} has_focus={} lost_focus={}", response.id, response.has_focus(), response.lost_focus());
     if response.lost_focus() {
         ctx.data_mut(|d| {
             if d.get_temp::<Id>(typing_id()) == Some(response.id) {
@@ -230,13 +229,7 @@ pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -
                 raw.events.insert(0, Event::PointerMoved(p));
             }
             // A typed commit during a scrub leaves the scrub one step (#4894).
-            let result = committed && !was_active;
-            if typing.is_some() || committed {
-                eprintln!(
-                    "DIAG4909 prepare_input typing={typing:?} focused={typing_focused} drawn={drawn} committed={committed} result={result} (not finished)"
-                );
-            }
-            return result;
+            return committed && !was_active;
         }
         *state = State {
             #[cfg(any(not(target_arch = "wasm32"), test))]
@@ -246,11 +239,7 @@ pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -
         if let Some(p) = real_pos {
             d.insert_temp(restore_id(), p);
         }
-        let result = (was_active && closes_undo) || committed;
-        if typing.is_some() || committed {
-            eprintln!("DIAG4909 prepare_input typing={typing:?} focused={typing_focused} drawn={drawn} committed={committed} result={result} (finished)");
-        }
-        result
+        (was_active && closes_undo) || committed
     })
 }
 

@@ -1220,12 +1220,11 @@ fn committing_a_typed_value_during_a_scrub_does_not_split_the_scrub() {
 #[test]
 fn a_typed_value_whose_field_is_hidden_while_open_is_its_own_undo_step() {
     let (mut h, _) = harness();
-    let (layer, rotation, bare) = {
+    let (layer, rotation) = {
         let s = &mut h.state_mut().session;
         let l = s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
         let rotation = s.execute("essential.addProperty", json!({"layer": l, "path": "transform/rotation"})).unwrap()["controls"][0].as_u64().unwrap();
-        let bare = s.execute("layer.newSolid", json!({"name": "Bare", "color": "#806040"})).unwrap()["layer"].as_u64().unwrap();
-        (l, rotation, bare)
+        (l, rotation)
     };
     let ctx = h.ctx.clone();
     effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "window.panel", json!({"panel": "essentialGraphics"})).unwrap();
@@ -1234,10 +1233,13 @@ fn a_typed_value_whose_field_is_hidden_while_open_is_its_own_undo_step() {
     let before = undo_steps(&h);
 
     hooked_type_over(&mut h, &field, "30");
-    // Another layer has no controls, so the field is not drawn while it still has the keyboard.
-    h.state_mut().session.execute("layer.select", json!({"layers": [bare]})).unwrap();
+    // The Essential Graphics panel lists the comp's controls whatever layer is selected, so hiding
+    // the field means closing the panel while the typed value is still open. Its controls are then
+    // not drawn, and so not registered for automation (the registry keeps one previous frame).
+    h.state_mut().close_panel(effectcraft_ui_egui::dock::PanelKind::EssentialGraphics);
     hooked_passes(&mut h, 3);
-    h.state_mut().session.execute("layer.select", json!({"layers": [layer]})).unwrap();
+    assert!(h.state().auto.find(&field).is_none(), "{field} is not drawn with its panel closed");
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "window.panel", json!({"panel": "essentialGraphics"})).unwrap();
     hooked_passes(&mut h, 3);
 
     hooked_type_over(&mut h, &field, "40");
