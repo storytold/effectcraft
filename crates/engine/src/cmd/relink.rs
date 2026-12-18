@@ -539,11 +539,11 @@ mod tests {
 
     /// A path can still exist after a grant stops covering the directory
     /// at that path. Refusal must not promote a shorter suffix.
-    fn check_refused_location(allowed_opens: usize) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    fn check_refused_location(allow_first_open: bool) {
+        use std::sync::atomic::{AtomicBool, Ordering};
         struct RefusePreferred {
             path: String,
-            remaining: AtomicUsize,
+            first_open: AtomicBool,
         }
         impl crate::Services for RefusePreferred {
             fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
@@ -553,7 +553,7 @@ mod tests {
                 Err(std::io::ErrorKind::PermissionDenied.into())
             }
             fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
-                if path == self.path && self.remaining.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
+                if path == self.path && !self.first_open.swap(false, Ordering::Relaxed) {
                     return Err(std::io::ErrorKind::PermissionDenied.into());
                 }
                 crate::FsServices.open_picture_file(path)
@@ -564,7 +564,7 @@ mod tests {
         let preferred = dir.file("new/old/clip.ts", b"valid");
         dir.file("new/clip.ts", b"valid");
         s.path = Some(dir.0.join("new/test.ecproj").to_string_lossy().into_owned());
-        let services = Arc::new(RefusePreferred { path: preferred.clone(), remaining: AtomicUsize::new(allowed_opens) });
+        let services = Arc::new(RefusePreferred { path: preferred.clone(), first_open: AtomicBool::new(allow_first_open) });
         s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| services.clone()) });
         s.execute("footage.check", json!({"wait":true})).unwrap();
         assert_eq!(get(&s, id).path, old.path);
@@ -575,12 +575,12 @@ mod tests {
 
     #[test]
     fn a_refused_preferred_open_does_not_promote_a_shorter_suffix() {
-        check_refused_location(0);
+        check_refused_location(false);
     }
 
     #[test]
     fn a_refused_preferred_recheck_does_not_promote_a_shorter_suffix() {
-        check_refused_location(1);
+        check_refused_location(true);
     }
 
     #[test]
