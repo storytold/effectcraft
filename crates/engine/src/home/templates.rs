@@ -496,11 +496,13 @@ pub fn decode_thumb(text: &str) -> Option<Vec<u8>> {
 /// frame (no poster time chosen and `t` at 0: a template whose content animates in, saved with the
 /// playhead at 0), when that shows nothing but the comp's background colour, it is the first of
 /// the middle, the first quarter, the last quarter and the last frame of the comp that shows
-/// something. A chosen poster time is shown as it is, plain or not.
+/// something. A chosen poster time ([`effectcraft_project::Comp::poster_chosen`], the first frame
+/// too) is shown as it
+/// is, plain or not.
 fn poster_frame(s: &Session, cid: ItemId, t: Tick, max_side: u32) -> Result<(u32, u32, Vec<u8>)> {
     let first = s.render_rgba8(cid, t, max_side)?;
     let Some(comp) = s.project.comp(cid) else { return Ok(first) };
-    if comp.poster_time != Tick::ZERO || t != Tick::ZERO {
+    if comp.poster_chosen() || t != Tick::ZERO {
         return Ok(first);
     }
     let bg = comp.background.map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as i16);
@@ -884,10 +886,11 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let cid = s.active_comp_id().or_else(|| main_comp(&s.project)).ok_or(EngineError::NoComp)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
-    // The active comp becomes the template's main comp: give it the poster time it shows now.
+    // The active comp becomes the template's main comp: unless one was chosen, give it the poster
+    // time it shows now.
     let mut proj = (*s.project).clone();
     if let Some(c) = proj.comp_mut(cid)
-        && c.poster_time == Tick::ZERO
+        && !c.poster_chosen()
     {
         c.poster_time = s.time_of(cid);
     }
@@ -1103,11 +1106,63 @@ mod tests {
         s.execute("prop.addKey", json!({"layer": id.0, "path": "transform/opacity", "time": 1.0, "value": 100.0})).unwrap();
         s.set_time(Tick::ZERO);
         let r = s.execute("templates.saveAs", json!({"name": "Fade"})).unwrap();
-        let (th, poster, _) = saved_images(&s, r["id"].as_str().unwrap());
+        let (th, poster, proj) = saved_images(&s, r["id"].as_str().unwrap());
         let bright = th.as_chunks::<3>().0.iter().filter(|c| c[0] > 200).count();
         assert!(bright > THUMB_W * THUMB_H / 2, "the thumbnail is the empty first frame: {bright} bright pixels");
         let bright = poster.pixels().filter(|p| p[0] > 200).count();
         assert!(bright > poster.pixels().len() / 2, "the poster is the empty first frame: {bright} bright pixels");
+        // No poster time was chosen, so a thumbnail rendered from the saved project looks on too.
+        let th = decode_thumb(&render_thumb(&proj).unwrap()).unwrap();
+        let bright = th.as_chunks::<3>().0.iter().filter(|c| c[0] > 200).count();
+        assert!(bright > THUMB_W * THUMB_H / 2, "the rendered thumbnail is the empty first frame: {bright} bright pixels");
+    }
+
+    /// A fade-in template with Set Poster Time chosen at its first frame, where it shows only the
+    /// background: a chosen 0 is not "no poster time".
+    fn chosen_plain_first_frame() -> Project {
+        let mut s = Session { config: Some(Arc::new(MemoryConfig::default())), ..Default::default() };
+        comp(&mut s, "Blank Start", 320, 180, 2.0, "#000000").unwrap();
+        let id = solid(&mut s, "White", "#ffffff").unwrap();
+        s.execute("prop.addKey", json!({"layer": id.0, "path": "transform/opacity", "time": 0.0, "value": 0.0})).unwrap();
+        s.execute("prop.addKey", json!({"layer": id.0, "path": "transform/opacity", "time": 1.0, "value": 100.0})).unwrap();
+        s.set_time(Tick::ZERO);
+        s.execute("comp.setPosterTime", json!({})).unwrap();
+        let r = s.execute("templates.saveAs", json!({"name": "Blank Start"})).unwrap();
+        let (th, poster, proj) = saved_images(&s, r["id"].as_str().unwrap());
+        let lit = th.as_chunks::<3>().0.iter().filter(|c| c[0] > 64).count();
+        assert_eq!(lit, 0, "the thumbnail is not the chosen plain first frame");
+        let lit = poster.pixels().filter(|p| p[0] > 64).count();
+        assert_eq!(lit, 0, "the poster is not the chosen plain first frame");
+        proj
+    }
+
+    #[test]
+    fn a_chosen_plain_first_frame_is_kept_after_save_and_reopen() {
+        let proj = chosen_plain_first_frame();
+        // Reopened from the saved file, the choice is still there and the thumbnail keeps it.
+        let reopened = Project::from_json(&proj.to_json()).unwrap();
+        let c = reopened.comp(main_comp(&reopened).unwrap()).unwrap();
+        assert_eq!(c.poster_time, Tick::ZERO);
+        assert!(c.poster_chosen(), "the chosen first frame was not saved as chosen");
+        let th = decode_thumb(&render_thumb(&reopened).unwrap()).unwrap();
+        let lit = th.as_chunks::<3>().0.iter().filter(|c| c[0] > 64).count();
+        assert_eq!(lit, 0, "the rendered thumbnail is not the chosen plain first frame");
+    }
+
+    /// A project saved before the chosen-poster marker existed has only `poster_time: 0`: it
+    /// keeps the automatic fallback it had.
+    #[test]
+    fn a_project_without_the_poster_marker_keeps_the_automatic_fallback() {
+        let proj = chosen_plain_first_frame();
+        let cid = main_comp(&proj).unwrap();
+        let mut v: Value = serde_json::from_str(&proj.to_json()).unwrap();
+        let kind = v["items"][cid.0.to_string()]["kind"].as_object_mut().expect("the comp's item");
+        assert_eq!(kind.remove("poster_set"), Some(json!(true)), "the marker is not where older projects lack it");
+        let legacy = Project::from_json(&v.to_string()).unwrap();
+        assert!(!legacy.comp(cid).unwrap().poster_chosen());
+        let th = decode_thumb(&render_thumb(&legacy).unwrap()).unwrap();
+        let bright = th.as_chunks::<3>().0.iter().filter(|c| c[0] > 200).count();
+        assert!(bright > THUMB_W * THUMB_H / 2, "the legacy thumbnail is the empty first frame: {bright} bright pixels");
     }
 
     /// A poster time chosen on purpose is the template's poster even when that frame is plain:
