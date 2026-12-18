@@ -218,6 +218,27 @@ impl Text {
                     self.field("h", c.height);
                     self.rate("rate", c.frame_rate);
                     self.tick("duration", c.duration);
+                    // A descendant on the MPEG picture clock draws other pictures than the
+                    // indexed ones, however alike this comp's size, rate and duration stay:
+                    // name the picture-clock descendants, so a key made before one of them
+                    // changed clock (or after) is not taken for the other's frames. A precomp
+                    // whose descendants all use indexed timing keeps the text it always had.
+                    let mut picture_clock: Vec<u64> = Vec::new();
+                    p.comp_any_source(item, |s| {
+                        if let Some(i) = s.item()
+                            && matches!(p.item(i).map(|x| &x.kind), Some(ItemKind::Footage(f)) if f.mpeg_picture_clock)
+                            && !picture_clock.contains(&i.0)
+                        {
+                            picture_clock.push(i.0);
+                        }
+                        false
+                    });
+                    if !picture_clock.is_empty() {
+                        picture_clock.sort_unstable();
+                        for i in picture_clock {
+                            self.field("nestedPictureClock", i);
+                        }
+                    }
                 }
                 Some(ItemKind::Folder) | None => self.word("item=none"),
             }
@@ -801,5 +822,56 @@ fn interp(i: Interp) -> &'static str {
         Interp::Linear => "linear",
         Interp::Bezier => "bezier",
         Interp::Hold => "hold",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Roto Brush / Object Matte on a precomp layer: the current signature records the
+    /// precomp's size, rate and duration, so a nested clip changing to the MPEG picture
+    /// clock (those unchanged) must still change the signature, or a stale `frames/1`
+    /// key made from the indexed pictures matches the picture-clock ones. All-indexed
+    /// descendants keep the signature text they always had.
+    #[test]
+    fn a_precomp_signature_names_its_picture_clock_descendants() {
+        use std::sync::Arc;
+
+        use effectcraft_project::{Comp, build};
+        use effectcraft_time::{FrameRate, Tick};
+
+        let mut p = Project::default();
+        let footage =
+            p.add_item("clip.mpg", effectcraft_color::Label::None, None, ItemKind::Footage(Footage { path: "clip.mpg".into(), ..Default::default() }));
+        let comp = |p: &mut Project, name: &str| {
+            p.add_item(
+                name,
+                effectcraft_color::Label::None,
+                None,
+                ItemKind::Comp(Arc::new(Comp::new(320, 180, FrameRate::FPS_25, Tick::from_seconds_f64(2.0)))),
+            )
+        };
+        let inner = comp(&mut p, "Inner");
+        let main = comp(&mut p, "Main");
+        let add_layer = |p: &mut Project, comp: ItemId, source: LayerSource| {
+            let c = p.comp(comp).cloned().unwrap();
+            let layer = build::layer(p, &c, "layer", source, (320, 180), None);
+            let mut c = c;
+            c.layers.insert(0, layer);
+            p.item_mut(comp).unwrap().kind = ItemKind::Comp(Arc::new(c));
+        };
+        add_layer(&mut p, inner, LayerSource::Footage { item: footage });
+        add_layer(&mut p, main, LayerSource::Comp { item: inner });
+        let layer = p.comp(main).unwrap().layers.first().unwrap().clone();
+        let indexed_text = signature_text(&p, main, &layer);
+        assert!(!indexed_text.contains("nestedPictureClock"), "{indexed_text}");
+        let indexed = signature(&p, main, &layer);
+        assert!(key_matches(&p, main, &layer, &indexed, |s, _| s));
+        let ItemKind::Footage(f) = &mut p.item_mut(footage).unwrap().kind else { panic!("footage") };
+        f.mpeg_picture_clock = true;
+        assert!(signature_text(&p, main, &layer).contains("nestedPictureClock"), "{}", signature_text(&p, main, &layer));
+        assert_ne!(signature(&p, main, &layer), indexed);
+        assert!(!key_matches(&p, main, &layer, &indexed, |s, _| s), "a stale frames/1 key matched picture-clock frames");
     }
 }

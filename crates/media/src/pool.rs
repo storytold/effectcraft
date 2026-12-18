@@ -1311,20 +1311,28 @@ impl MediaPool {
                 // was saved over the one it was conformed from (same size and time, so the same
                 // name) plays none of it: the source is checked first, once per open, as the frames are.
                 let path: Arc<str> = footage.path.as_str().into();
-                if self.inner.opened(&path, footage.mpeg_picture_clock).0.is_none() {
+                let (opened, opened_as, _) = self.inner.opened(&path, footage.mpeg_picture_clock);
+                if opened.is_none() {
                     // A failed open is an error here, as without a conform (`try_decode_audio`):
                     // answering silence would let a waveform store it as the file's sound
                     // instead of retrying. Playback's `audio_samples` still answers silence.
                     return Err("the file can't be opened".into());
                 }
-                let skip = (-s0).max(0) as usize;
-                if skip >= frames {
-                    return Ok(vec![0.0; frames * 2]);
-                }
-                if let Some(v) = Self::read_conformed(&file, s0.max(0) as usize, frames - skip, conform) {
-                    let mut out = vec![0.0; skip * 2];
-                    out.extend(v);
-                    return Ok(out);
+                // The conform is named after the file now at the path, but the pool may
+                // still hold the decoder of the file it replaced: that decoder is what a
+                // read without a conform decodes, until the path is invalidated, so its
+                // sound is what this read returns too — not the replacement's conform.
+                // The conform writer already refuses the same mismatch (`conform`).
+                if opened_as == stamp {
+                    let skip = (-s0).max(0) as usize;
+                    if skip >= frames {
+                        return Ok(vec![0.0; frames * 2]);
+                    }
+                    if let Some(v) = Self::read_conformed(&file, s0.max(0) as usize, frames - skip, conform) {
+                        let mut out = vec![0.0; skip * 2];
+                        out.extend(v);
+                        return Ok(out);
+                    }
                 }
             }
             self.conform(footage, file, stamp, conform, rate);
@@ -2824,6 +2832,33 @@ mod tests {
         conforms_finish(&pool);
         assert!(file.exists(), "the saved file conformed once its path was forgotten");
         assert!(!started, "a conform started while the earlier file was open");
+    }
+
+    /// The conform is named after the file now at the path, but while the pool still
+    /// holds the earlier file's decoder, a read decodes that decoder — as the same
+    /// read without a conform does — until the path is forgotten. It must not return
+    /// the replacement's conformed sound in the meantime.
+    #[test]
+    fn a_conform_of_the_replacement_is_not_read_while_the_earlier_decoder_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replaced.mkv");
+        let shown = movie(8, 4);
+        std::fs::write(&path, &shown).unwrap();
+        let footage = crate::probe::probe(&path).unwrap();
+        let pool = MediaPool::new();
+        let earlier = pool.try_audio_samples(&footage, Tick::ZERO, 1024, 48_000).unwrap();
+        assert!(earlier.iter().any(|v| *v != 0.0), "the earlier file plays");
+        // Saved over (a later stamp) while its decoder is open; the replacement's
+        // conform already exists, holding a constant no decoder read would produce.
+        save_over(&path, &shown);
+        let conformed = dir.path().join("conformed");
+        pool.set_conform_folder(Some(conformed.clone()));
+        let file = pool.conformed_path(&footage.path, 48_000).unwrap();
+        std::fs::create_dir_all(&conformed).unwrap();
+        std::fs::write(&file, vec![0.25f32; 48_000 * 2 * 10].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        let read = pool.try_audio_samples(&footage, Tick::ZERO, 1024, 48_000).unwrap();
+        assert_eq!(read, earlier, "the replacement's conform was read over the open decoder");
+        conforms_finish(&pool);
     }
 
     /// A movie that replaces one the pool refuses, at the same size and modification time,

@@ -14,8 +14,8 @@ use effectcraft_engine::project::{Footage, ItemKind, Project};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
-use crate::media_handoff::Accepted;
-use crate::store::{Store, canonical_path};
+use crate::media_handoff::{Accepted, PriorSync};
+use crate::store::{Store, canonical_path, content_hash};
 
 /// The page's store (each worker has its own, unpersisted).
 pub static STORE: LazyLock<Arc<Store>> = LazyLock::new(|| {
@@ -30,8 +30,12 @@ static OUTPUTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Saves that write to browser storage only (no download): `api.saveToBrowser`.
 static QUIET: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Store a file in the table (persisted).
+/// Store a file in the table (persisted). Replacing a file first persists the accepted
+/// picture-clock revision it would strand ([`sync_prior_against`]), including a
+/// replacement that never reaches an accepting probe (Add Files, a drop): the prior
+/// flushes to browser storage before the replacement does.
 pub fn put(path: &str, data: Arc<[u8]>) {
+    sync_prior_against(path, Some(data.clone()));
     STORE.put_file(path, data, true);
 }
 
@@ -58,33 +62,86 @@ pub fn add_to_pool(pool: &effectcraft_media::MediaPool, path: &str, bytes: Arc<[
     sync_prior(path);
 }
 
-/// Persist `path`'s kept picture-clock revision beside the table ([`Store::put_prior`]), so
-/// a restart does not strand the edit that needs it. Only ever writes: a prior that stops
-/// being kept in memory is revalidated (and dropped) at restore time, because the table may
-/// still hold the indexed replacement the prior is needed against.
+/// Bring the stored prior revision of `path` in line with the accepted revisions and
+/// the table's current entry ([`Accepted::prior_sync`]): persist the picture-clock
+/// revision a restart would lose, against the table revision it sits beside, or clear
+/// a prior a picture-capable revision in the table has superseded.
 fn sync_prior(path: &str) {
+    sync_prior_against(path, STORE.file(path));
+}
+
+/// [`sync_prior`] against `table`, the revision the table holds or is about to hold
+/// (a replacement being put, so the prior is persisted before it supersedes the
+/// accepted source in the table and in the flush order).
+fn sync_prior_against(path: &str, table: Option<Arc<[u8]>>) {
     if crate::is_worker() {
         return;
     }
-    if let Some(bytes) = ACCEPTED.picture_prior(path)
-        && !STORE.prior(path).is_some_and(|stored| Arc::ptr_eq(&stored, &bytes))
+    // Measure an unmeasured accepted revision when the decision depends on its clock:
+    // it diverges from the table (restored media a replacement is about to strand), or
+    // a kept prior sits beside it (an unmeasured install may have superseded the
+    // prior). A failed read proves nothing and leaves it unmeasured; an unmeasured
+    // revision in the table itself (startup registration) is not probed, so a stored
+    // prior survives until [`restore_priors`] revalidates it.
+    if let Some((current, None)) = ACCEPTED.current(path)
+        && (ACCEPTED.picture_prior(path).is_some() || table.as_ref().is_some_and(|t| !Arc::ptr_eq(t, &current)))
+        && let Ok(footage) = effectcraft_media::probe_picture_clock_bytes_outcome(path, current.clone())
+        && let Some((_, version)) = ACCEPTED.for_worker(&STORE, path)
     {
-        STORE.put_prior(path, bytes);
+        ACCEPTED.record_probed(path, current, version, Some(footage.mpeg_picture_clock));
+    }
+    match ACCEPTED.prior_sync(path, table.as_ref(), picture_sibling(path)) {
+        PriorSync::Persist(bytes) => {
+            let Some(table) = table else { return };
+            // The identity the prior is kept against: the table entry's cached hash
+            // when the table holds these bytes, else a hash of the incoming
+            // replacement (the one case that walks the new bytes).
+            let against = match STORE.file(path) {
+                Some(stored) if Arc::ptr_eq(&stored, &table) => STORE.file_identity(path).unwrap_or((table.len() as u64, content_hash(&table))),
+                _ => (table.len() as u64, content_hash(&table)),
+            };
+            if against.0 == bytes.len() as u64 && against.1 == content_hash(&bytes) {
+                // The table holds the same revision under a new allocation: no prior
+                // is needed beside it.
+                STORE.remove_prior(path);
+                return;
+            }
+            match STORE.prior(path) {
+                Some((stored, identity)) if Arc::ptr_eq(&stored, &bytes) => {
+                    if identity != Some(against) {
+                        STORE.put_prior_against(path, against);
+                    }
+                }
+                _ => STORE.put_prior(path, bytes, against),
+            }
+        }
+        PriorSync::Clear => {
+            STORE.remove_prior(path);
+        }
+        PriorSync::Leave => {}
     }
 }
 
-/// Re-attach persisted picture-clock revisions after a restart: for each stored prior whose
-/// table file now only plays indexed, keep it beside the accepted replacement so
-/// [`reconcile_accepted`] can swap it in for a picture-clock edit. A prior the table file
-/// no longer needs (it keeps the picture clock itself, or is gone) is dropped; one whose
-/// replacement cannot be read right now is left stored for the next visit.
+/// Re-attach persisted picture-clock revisions after a restart: for each stored prior
+/// kept against the table revision still in place, whose table file now only plays
+/// indexed, keep it beside the accepted replacement so [`reconcile_accepted`] can swap
+/// it in for a picture-clock edit. A prior the table file no longer needs (it keeps
+/// the picture clock itself, or is gone), or that was kept against a different table
+/// revision than the one now in place (a superseded prior a newer edit must not be
+/// revived under), is dropped; one whose replacement cannot be read right now is
+/// left stored for the next visit.
 pub fn restore_priors() {
-    for (path, prior) in STORE.priors() {
+    for (path, prior, against) in STORE.priors() {
         let Some((current, _)) = ACCEPTED.for_worker(&STORE, &path) else {
             STORE.remove_prior(&path);
             continue;
         };
         if Arc::ptr_eq(&current, &prior) {
+            continue;
+        }
+        if against.is_none() || against != ACCEPTED.identity(&STORE, &path) {
+            log::info!("footage {path}: dropped a stored picture-clock revision kept against a different replacement");
+            STORE.remove_prior(&path);
             continue;
         }
         match effectcraft_media::probe_picture_clock_bytes_outcome(&path, current) {
@@ -351,6 +408,9 @@ impl effectcraft_engine::Importer for WebImporter {
             note_pool(&self.pool);
             self.pool.add_bytes(path, bytes.clone());
             ACCEPTED.record_probed(path, bytes, version, Some(true));
+            // A picture-capable accept supersedes any kept prior in storage too, so
+            // it is not revived under this edit after a later deferred replacement.
+            sync_prior(path);
         }
         Ok(footage)
     }

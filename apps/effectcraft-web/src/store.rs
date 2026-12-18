@@ -33,6 +33,11 @@ pub const FILES: &str = "files";
 /// listed or registered as media) so a picture-clock edit still plays after a restart
 /// ([`crate::media_handoff`]).
 pub const PRIOR: &str = "prior";
+/// Prefix of the identity a kept prior revision was kept against (followed by the absolute
+/// path, `prior-against/clip.mpg`): the size and content hash of the table revision the
+/// prior sits beside, so a prior left behind by a superseded edit is not revived against
+/// a different replacement at restore time.
+pub const PRIOR_AGAINST: &str = "prior-against";
 /// The session snapshot (project + editor state), written while the app runs and restored
 /// on the next visit.
 pub const SNAPSHOT: &str = "session.ecproj";
@@ -162,6 +167,21 @@ fn prior_key(path: &str) -> String {
     format!("{PRIOR}{}", canonical_path(path))
 }
 
+/// The key of the identity a path's kept prior revision was kept against.
+fn prior_against_key(path: &str) -> String {
+    format!("{PRIOR_AGAINST}{}", canonical_path(path))
+}
+
+/// A revision identity ([`Store::file_identity`]) as stored beside a kept prior.
+fn encode_identity(identity: (u64, u64)) -> Arc<[u8]> {
+    format!("{}:{}", identity.0, identity.1).into_bytes().into()
+}
+
+fn decode_identity(data: &[u8]) -> Option<(u64, u64)> {
+    let (len, hash) = std::str::from_utf8(data).ok()?.split_once(':')?;
+    Some((len.parse().ok()?, hash.parse().ok()?))
+}
+
 /// The path of a file-table key.
 pub fn key_path(key: &str) -> Option<&str> {
     key.strip_prefix(FILES).filter(|p| p.starts_with('/'))
@@ -277,31 +297,60 @@ impl Store {
 
     // ---- kept prior revisions (see [`PRIOR`])
 
-    /// Keep `data` as `path`'s prior revision in browser storage.
-    pub fn put_prior(&self, path: &str, data: Arc<[u8]>) {
+    /// Keep `data` as `path`'s prior revision in browser storage, kept against the table
+    /// revision `against` identifies. The bytes flush before the identity, so a crash
+    /// between the two leaves a prior whose identity does not match the table (dropped
+    /// at restore) rather than a stale prior legitimised against a new replacement.
+    pub fn put_prior(&self, path: &str, data: Arc<[u8]>, against: (u64, u64)) {
         let now = self.now();
-        self.lock().put(&prior_key(path), data, now, true);
+        let mut m = self.lock();
+        m.put(&prior_key(path), data, now, true);
+        m.put(&prior_against_key(path), encode_identity(against), now, true);
+        drop(m);
         self.changed();
     }
 
-    /// `path`'s kept prior revision, when one is stored.
-    pub fn prior(&self, path: &str) -> Option<Arc<[u8]>> {
-        self.lock().get(&prior_key(path)).map(|e| e.data.clone())
+    /// Record that `path`'s stored prior revision is now kept against the table revision
+    /// `against` identifies, without rewriting the prior bytes themselves.
+    pub fn put_prior_against(&self, path: &str, against: (u64, u64)) {
+        let now = self.now();
+        self.lock().put(&prior_against_key(path), encode_identity(against), now, true);
+        self.changed();
     }
 
-    /// Forget `path`'s kept prior revision. Returns whether one was stored.
+    /// `path`'s kept prior revision and the identity it was kept against, when stored.
+    /// The identity is `None` for a prior stored without one (or with an unreadable one):
+    /// restore drops those rather than revive a revision it cannot place.
+    pub fn prior(&self, path: &str) -> Option<(Arc<[u8]>, Option<(u64, u64)>)> {
+        let m = self.lock();
+        let data = m.get(&prior_key(path))?.data.clone();
+        let against = m.get(&prior_against_key(path)).and_then(|e| decode_identity(&e.data));
+        Some((data, against))
+    }
+
+    /// Forget `path`'s kept prior revision and its identity. Returns whether either was stored.
     pub fn remove_prior(&self, path: &str) -> bool {
-        let r = self.lock().remove(&prior_key(path));
-        if r {
+        let mut m = self.lock();
+        let r = m.remove(&prior_key(path));
+        let against = m.remove(&prior_against_key(path));
+        drop(m);
+        if r || against {
             self.changed();
         }
-        r
+        r || against
     }
 
-    /// Every kept prior revision: (path, bytes).
-    pub fn priors(&self) -> Vec<(String, Arc<[u8]>)> {
+    /// Every kept prior revision: (path, bytes, identity it was kept against).
+    pub fn priors(&self) -> Vec<(String, Arc<[u8]>, Option<(u64, u64)>)> {
         let m = self.lock();
-        m.list(&format!("{PRIOR}/")).into_iter().filter_map(|(k, ..)| Some((k.strip_prefix(PRIOR)?.to_string(), m.get(&k)?.data.clone()))).collect()
+        m.list(&format!("{PRIOR}/"))
+            .into_iter()
+            .filter_map(|(k, ..)| {
+                let path = k.strip_prefix(PRIOR)?.to_string();
+                let against = m.get(&prior_against_key(&path)).and_then(|e| decode_identity(&e.data));
+                Some((path, m.get(&k)?.data.clone(), against))
+            })
+            .collect()
     }
 
     /// Every file: (path, size, modified ms, persisted).
@@ -323,7 +372,7 @@ impl Store {
             }
             if k == FileKind::Media {
                 // Kept prior revisions are media the storage holds too.
-                for (_, data) in self.priors() {
+                for (_, data, _) in self.priors() {
                     count += 1;
                     bytes += data.len() as u64;
                 }
@@ -345,10 +394,18 @@ impl Store {
             }
         }
         if kind == FileKind::Media {
-            for (path, data) in self.priors() {
-                self.lock().remove(&prior_key(&path));
+            for (path, data, _) in self.priors() {
+                let mut m = self.lock();
+                m.remove(&prior_key(&path));
+                m.remove(&prior_against_key(&path));
+                drop(m);
                 count += 1;
                 bytes += data.len() as u64;
+            }
+            // Identities whose prior revision is already gone go too.
+            let orphans: Vec<String> = self.lock().list(&format!("{PRIOR_AGAINST}/")).into_iter().map(|(k, ..)| k).collect();
+            for key in orphans {
+                self.lock().remove(&key);
             }
         }
         if count > 0 {
@@ -664,18 +721,27 @@ mod tests {
     fn prior_revisions_persist_outside_the_file_table() {
         let s = store();
         s.put_file("/a.mpg", Arc::from(&b"indexed"[..]), true);
-        s.put_prior("a.mpg", Arc::from(&b"picture clock"[..]));
-        assert_eq!(s.prior("/a.mpg").as_deref(), Some(&b"picture clock"[..]));
-        assert_eq!(s.priors(), vec![("/a.mpg".to_string(), Arc::from(&b"picture clock"[..]))]);
+        let against = s.file_identity("/a.mpg").unwrap();
+        s.put_prior("a.mpg", Arc::from(&b"picture clock"[..]), against);
+        assert_eq!(s.prior("/a.mpg"), Some((Arc::from(&b"picture clock"[..]), Some(against))));
+        assert_eq!(s.priors(), vec![("/a.mpg".to_string(), Arc::from(&b"picture clock"[..]), Some(against))]);
         assert_eq!(s.files().len(), 1, "the prior is not a table file");
         assert_eq!(s.usage()["media"], serde_json::json!({"count": 2, "bytes": 20}));
         let keys: Vec<String> = s.lock().take_pending().into_iter().map(|p| p.key).collect();
-        assert_eq!(keys, ["files/a.mpg", "prior/a.mpg"], "both flush to browser storage");
+        assert_eq!(keys, ["files/a.mpg", "prior/a.mpg", "prior-against/a.mpg"], "all flush to browser storage, prior before its identity");
+        // Re-placing the same prior against a newer table revision rewrites only the identity.
+        s.put_prior_against("/a.mpg", (3, 4));
+        assert_eq!(s.prior("a.mpg").and_then(|(_, id)| id), Some((3, 4)));
+        let keys: Vec<String> = s.lock().take_pending().into_iter().map(|p| p.key).collect();
+        assert_eq!(keys, ["prior-against/a.mpg"]);
         assert!(s.remove_prior("a.mpg") && s.prior("/a.mpg").is_none());
+        assert!(!s.remove_prior("/a.mpg"), "the identity went with the prior");
 
-        s.put_prior("/a.mpg", Arc::from(&b"picture clock"[..]));
+        s.put_prior("/a.mpg", Arc::from(&b"picture clock"[..]), against);
         assert_eq!(s.clear_kind(FileKind::Media), (2, 20));
-        assert!(s.priors().is_empty() && s.file("/a.mpg").is_none());
+        assert!(s.priors().is_empty() && s.file("/a.mpg").is_none() && s.prior("/a.mpg").is_none());
+        let deleted: Vec<String> = s.lock().take_pending().into_iter().filter(|p| p.data.is_none()).map(|p| p.key).collect();
+        assert!(deleted.contains(&"prior-against/a.mpg".to_string()), "clearing media deletes the identity too: {deleted:?}");
     }
 
     /// Scripts in a subfolder of the Scripts folder (`Tools/Hello.jsx`) are listed, as on the desktop.

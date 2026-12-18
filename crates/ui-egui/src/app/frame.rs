@@ -243,7 +243,7 @@ impl EffectcraftApp {
                     // A reload can replace a clip's bytes without changing its metadata (or
                     // the project), so no project observation would retire its waveform:
                     // the purge that forgets its decoder retires the request too.
-                    self.waveforms.invalidate_all();
+                    self.waveforms.invalidate_all(&self.session.project);
                     crate::panels::project::forget_thumbnails(ctx);
                     crate::property_display::forget(ctx);
                     // (frames made after it get keys of their own: see `Self::purge_stamp`)
@@ -292,7 +292,7 @@ impl EffectcraftApp {
     pub fn tick(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         self.now = self.clock.now();
         // A hidden waveform row never asks for its summary while its footage is offline.
-        self.waveforms.observe(&self.session.project);
+        self.waveforms.observe(&self.session.project, ctx);
         // Preview workers share the export's GPU, but are outside its in-flight limit.
         self.frames.suspend_background(self.session.is_rendering());
         // The compositor exists before the first paint and while hidden (device-loss handling

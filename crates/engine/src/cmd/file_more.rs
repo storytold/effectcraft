@@ -1164,13 +1164,15 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     // change. Metadata is only valid for the version we probed.
     let services = s.selected_services();
     // An agent request may select only footage both its own and the project's
-    // policy allow, every sequence frame included. Name no path in the error.
+    // policy allow, every sequence frame included, and every frame must still
+    // be a regular file: one that became a directory while companions were
+    // probed is not a frame the sequence can read. Name no path in the error.
     let frames_selectable = || {
         let frames: Vec<&str> = match &src {
             crate::sequence::Source::File(file) => vec![file.as_str()],
             crate::sequence::Source::Sequence { files, .. } => files.iter().map(String::as_str).collect(),
         };
-        !frames.is_empty() && frames.iter().all(|p| services.exists(p))
+        !frames.is_empty() && frames.iter().all(|p| super::relink_moved::regular_file(services.as_ref(), p))
     };
     if s.agent_footage.is_some() && !frames_selectable() {
         return Err(bad("file.replaceFootage", "selected footage is outside the project folders"));
@@ -1224,15 +1226,25 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
             Some(clock) => (Candidate::probe(svc, imp, first, clock).map_err(|e| e.why), false),
             // No saved clock to preserve: like a direct import, an eligible
             // MPEG takes picture timing, so the picture-clock handle is
-            // tried first and taken only when it proves the clock.
-            // Anything else falls to the checked general probe, which is
-            // the relink probe on indexed timing. That probe is not the
-            // import probe — a WAV it opens as a stream comes back without
-            // its cue markers, which only a checked import probe in the
-            // importer could read from the same input.
+            // tried first and taken only when it proves the clock. A proven
+            // mismatch (the probe read the file and it has no picture clock)
+            // and a confirmed non-MPEG file fall to the checked general
+            // probe, which is the relink probe on indexed timing. A failed
+            // picture read proves nothing: if the general probe still finds
+            // MPEG-2, the failure is reported and the item left unchanged,
+            // as a direct import propagates the read error, rather than
+            // saving indexed timing the stream may not support. That probe
+            // is not the import probe — a WAV it opens as a stream comes
+            // back without its cue markers, which only a checked import
+            // probe in the importer could read from the same input.
             None => match Candidate::probe(svc, imp, first, true) {
                 Ok(candidate) if candidate.footage.mpeg_picture_clock => (Ok(candidate), true),
-                _ => (Candidate::probe(svc, imp, first, false).map_err(|e| e.why), false),
+                Ok(_) => (Candidate::probe(svc, imp, first, false).map_err(|e| e.why), false),
+                Err(why) => match Candidate::probe(svc, imp, first, false) {
+                    Ok(candidate) if confirmed_non_mpeg(&candidate.footage) => (Ok(candidate), false),
+                    Ok(_) => (Err(format!("cannot verify MPEG picture timing: {}", why.why)), false),
+                    Err(e) => (Err(e.why), false),
+                },
             },
         }
     } else {
@@ -1447,7 +1459,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Check Footage",
             [],
             None,
-            "{items?: [id], wait?} — look for every footage file (in the background unless `wait`), flag missing items and probe those saved without metadata; `errors` lists files that are there but can't be read",
+            "{items?: [id], wait?} — look for every footage file (in the background unless `wait`), flag missing items and probe those saved without metadata; `errors` lists files that are there but can't be read, `unverified` sources the check could not verify or repair",
             has_items,
             crate::footage_check::command
         ),

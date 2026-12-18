@@ -116,7 +116,16 @@ fn missing_items(s: &Session) -> Vec<(ItemId, Footage)> {
 /// `/new/proj` → `/new/proj/old/proj/shots/a.mov`, …, `/new/proj/shots/a.mov`, `/new/proj/a.mov`).
 pub(crate) fn moved_candidates(project_dir: &str, path: &str) -> Vec<String> {
     let p = parts(path);
-    (1..=MOVED_PARTS.min(p.len())).rev().filter_map(|k| p.get(p.len() - k..)).map(|tail| join(project_dir, tail)).collect()
+    (1..=MOVED_PARTS.min(p.len()))
+        .rev()
+        // A tail that keeps a leading drive letter (`D:`) as an interior component is not a
+        // valid Windows path (`C:\move\D:\old\clip.png`): opening it fails with an error that
+        // is neither absence nor a refusal, which would stop the search before the shorter
+        // tails. Genuine inspection errors still stop it (see `find_moved`).
+        .filter(|&k| !(k == p.len() && p.first().is_some_and(|c| c.ends_with(':'))))
+        .filter_map(|k| p.get(p.len() - k..))
+        .map(|tail| join(project_dir, tail))
+        .collect()
 }
 
 /// File size and time alone cannot distinguish two files exchanged
@@ -177,6 +186,14 @@ impl ProbeError {
     /// Whether the file that failed is still the file at its path.
     pub(crate) fn confirmed(&self, services: &dyn Services) -> bool {
         self.failed.as_deref().is_some_and(|(path, version)| version.current(services, path))
+    }
+
+    /// Whether no file version was ever acquired for this failure (the candidate could not
+    /// be opened, or changed while opening), so it is attributed to no particular file: it
+    /// can be reported as a source the check could not verify, never as the file now at the
+    /// path being unreadable.
+    pub(crate) fn unattributed(&self) -> bool {
+        self.failed.is_none()
     }
 }
 
@@ -366,6 +383,19 @@ impl Candidate {
 }
 
 const CHANGED: &str = "file changed while opening it; try again";
+
+/// Whether `path` is there under `services`' policy and is still a regular file: a frame
+/// that became a directory (or another non-file) while companions were probed is not the
+/// frame that was selected. The checked input is opened and dropped, never decoded; a
+/// backend without versioned input has no file type to offer, so its `exists` answer
+/// stands, as in `presence`.
+pub(crate) fn regular_file(services: &dyn Services, path: &str) -> bool {
+    services.exists(path)
+        && match services.picture_input(path) {
+            Ok(_) => true,
+            Err(e) => e.kind() == io::ErrorKind::Unsupported,
+        }
+}
 
 /// Whether `services`' policy permits `f`'s file and every saved sequence frame,
 /// whether or not each is there now.
@@ -718,7 +748,18 @@ mod tests {
         // Windows paths keep their separator, and a UNC share its `\\`.
         assert_eq!(project_dir("C:\\Work\\Job\\p.ecproj").as_deref(), Some("C:\\Work\\Job"));
         assert_eq!(project_dir("\\\\server\\share\\Job\\p.ecproj").as_deref(), Some("\\\\server\\share\\Job"));
-        assert_eq!(moved_candidates("\\\\server\\share\\Job", "D:\\Old\\Job\\shots\\a.png")[2], "\\\\server\\share\\Job\\shots\\a.png");
+        // No candidate keeps the saved drive letter as an interior component: that path is
+        // invalid on Windows and its open error would stop the search.
+        assert_eq!(
+            moved_candidates("\\\\server\\share\\Job", "D:\\Old\\Job\\shots\\a.png"),
+            [
+                "\\\\server\\share\\Job\\Old\\Job\\shots\\a.png",
+                "\\\\server\\share\\Job\\Job\\shots\\a.png",
+                "\\\\server\\share\\Job\\shots\\a.png",
+                "\\\\server\\share\\Job\\a.png"
+            ]
+        );
+        assert_eq!(moved_candidates("C:\\move", "D:\\old\\clip.png"), ["C:\\move\\old\\clip.png", "C:\\move\\clip.png"]);
         // Hostile input doesn't panic.
         for (a, b) in [("", ""), ("/", "/"), ("x", ""), ("\\\\", "//"), ("/a", "/a/b/c")] {
             let _ = moved_root(a, b);

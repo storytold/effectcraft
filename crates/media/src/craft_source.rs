@@ -766,7 +766,11 @@ fn isobmff_audio_position(track: &isobmff::Track, sample_idx: usize, native_rate
     i64::try_from(scaled).unwrap_or(if scaled < 0 { i64::MIN } else { i64::MAX })
 }
 
-fn open_audio_tracks<I>(container: &ContainerFile, source: &dyn ByteSource, candidates: I) -> Option<(Vec<AudioTrackEntry>, Vec<AudioStreamInfo>)>
+/// `None` when the audio reader declines a track (the caller falls back to the other
+/// reader); `Some(Err(_))` when a lookahead read fails. A read failure is not a refusal:
+/// carrying it out keeps a transient I/O error from being read as the file not supporting
+/// its saved clock, or lost altogether when the fallback also fails.
+fn open_audio_tracks<I>(container: &ContainerFile, source: &dyn ByteSource, candidates: I) -> Option<Result<(Vec<AudioTrackEntry>, Vec<AudioStreamInfo>)>>
 where
     I: IntoIterator<Item = (usize, usize, CodecParams, u64)>,
 {
@@ -779,8 +783,10 @@ where
         let n = AUDIO_LOOKAHEAD.min(sample_count);
         let mut lookahead = Vec::with_capacity(n);
         for s_idx in 0..n {
-            let pkt = container.read_sample(source, idx, s_idx).ok()?;
-            lookahead.push(pkt);
+            match container.read_sample(source, idx, s_idx) {
+                Ok(pkt) => lookahead.push(pkt),
+                Err(e) => return Some(Err(e)),
+            }
         }
         let refs: Vec<&[u8]> = lookahead.iter().map(Vec::as_slice).collect();
         let mut dec = AudioTrackDecoder::new(&params, &refs).ok()?;
@@ -818,7 +824,7 @@ where
             },
         });
     }
-    Some((audio_tracks, audio_infos))
+    Some(Ok((audio_tracks, audio_infos)))
 }
 
 /// A probe hint only: a single configured SPS can signal a visible size different from the
@@ -1211,7 +1217,10 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
         .is_some_and(|entry| matches!(entry.codec, isobmff::CodecConfig::Apv(_)))
         .then(ApvFrameCache::default);
     let container = ContainerFile::Isobmff(file);
-    let (audio_tracks, audio_infos) = open_audio_tracks(&container, &*source, audio_candidates)?;
+    let (audio_tracks, audio_infos) = match open_audio_tracks(&container, &*source, audio_candidates)? {
+        Ok(tracks) => tracks,
+        Err(e) => return Some(Err(e)),
+    };
     if video_info.is_none() && audio_tracks.is_empty() {
         return None;
     }
@@ -1333,7 +1342,10 @@ fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<SharedSource>
     };
 
     let container = ContainerFile::Matroska(Box::new(file));
-    let (audio_tracks, audio_infos) = open_audio_tracks(&container, &*source, audio_candidates)?;
+    let (audio_tracks, audio_infos) = match open_audio_tracks(&container, &*source, audio_candidates)? {
+        Ok(tracks) => tracks,
+        Err(e) => return Some(Err(e)),
+    };
     if video_info.is_none() && audio_tracks.is_empty() {
         return None;
     }
@@ -1377,7 +1389,10 @@ fn finish_container_source(
     duration: Tick,
     audio_candidates: Vec<(usize, usize, CodecParams, u64)>,
 ) -> Option<Result<SharedSource>> {
-    let (mut audio_tracks, audio_infos) = open_audio_tracks(&container, &*source, audio_candidates)?;
+    let (mut audio_tracks, audio_infos) = match open_audio_tracks(&container, &*source, audio_candidates)? {
+        Ok(tracks) => tracks,
+        Err(e) => return Some(Err(e)),
+    };
     if video.is_none() && audio_tracks.is_empty() {
         return None;
     }
@@ -4068,12 +4083,12 @@ mod tests {
         expected_positions: &[i64],
         lead: usize,
     ) -> Vec<Vec<f32>> {
-        let (mut tracks, _) = open_audio_tracks(file, source, [(0, OPUS_PACKETS, params.clone(), delay)]).unwrap();
+        let (mut tracks, _) = open_audio_tracks(file, source, [(0, OPUS_PACKETS, params.clone(), delay)]).unwrap().unwrap();
         assert_eq!(*source.packets.lock().unwrap(), (0..AUDIO_LOOKAHEAD).collect::<Vec<_>>());
 
         let first = expected_positions[0];
         assert_eq!(tracks[0].decoder_parts().1.decoded_pos, first);
-        let (mut reference, _) = open_audio_tracks(file, &source.bytes, [(0, OPUS_PACKETS, params.clone(), delay)]).unwrap();
+        let (mut reference, _) = open_audio_tracks(file, &source.bytes, [(0, OPUS_PACKETS, params.clone(), delay)]).unwrap().unwrap();
         reference[0].decoder_parts().1.audio_starts = AudioStarts::complete(expected_positions.to_vec());
 
         let decode = |track: &mut AudioTrackEntry, src: &dyn ByteSource, start, frames| {
@@ -4124,8 +4139,8 @@ mod tests {
             decode_audio_range(file, src, 0, OPUS_RATE, 1, preroll, state, start, frames).unwrap()
         };
         // A genuinely random first request is not the leading-silence shortcut.
-        let (mut fresh, _) = open_audio_tracks(file, source, [(0, OPUS_PACKETS, params.clone(), delay)]).unwrap();
-        let (mut eager, _) = open_audio_tracks(file, &source.bytes, [(0, OPUS_PACKETS, params, delay)]).unwrap();
+        let (mut fresh, _) = open_audio_tracks(file, source, [(0, OPUS_PACKETS, params.clone(), delay)]).unwrap().unwrap();
+        let (mut eager, _) = open_audio_tracks(file, &source.bytes, [(0, OPUS_PACKETS, params, delay)]).unwrap().unwrap();
         eager[0].decoder_parts().1.audio_starts = AudioStarts::complete(expected_positions.to_vec());
         if laced {
             assert_eq!(file.audio_seek_info(0, expected_positions, fresh[0].decoder_parts().0, start).0, 144);
@@ -4212,7 +4227,7 @@ mod tests {
             // Check the conversion itself: a decode error substituted with silence cannot pass.
             assert_eq!(isobmff_audio_position(track, 0, RATE), expected);
             let file = ContainerFile::Isobmff(mov);
-            let (mut tracks, infos) = open_audio_tracks(&file, &bytes, [(0, packets.len(), params, 0)]).expect("shared AAC source");
+            let (mut tracks, infos) = open_audio_tracks(&file, &bytes, [(0, packets.len(), params, 0)]).expect("shared AAC source").unwrap();
             assert_eq!(infos[0].sample_rate, RATE);
             let (preroll, state) = tracks[0].decoder_parts();
             assert_eq!(state.audio_starts.start(&file, 0, 0), Some(expected));
@@ -6186,6 +6201,35 @@ mod tests {
     }
 
     #[test]
+    fn audio_lookahead_read_failures_are_carried_out_not_declined() {
+        // A lookahead read failure is `Some(Err(_))`, so the caller reports the I/O
+        // error instead of falling back as for a reader refusal (`None`): after MPEG-2
+        // clock detection that fallback would read as an indexed-clock mismatch.
+        use std::io::Cursor;
+
+        struct Unreadable<'a>(&'a [u8]);
+        impl ByteSource for Unreadable<'_> {
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+                Err(std::io::Error::other("unreadable after indexing"))
+            }
+        }
+
+        let mut track = matroska::TrackSpec::new(matroska::TrackKind::Audio, "A_PCM/INT/LIT");
+        track.audio = Some((48_000.0, 1, Some(16)));
+        let mut mux = matroska::MkvWriter::new(Cursor::new(Vec::new()), vec![track], matroska::MuxOptions::default()).unwrap();
+        mux.write_frame(0, 0, true, &pcm_s16le_bytes(8_000, 120), None).unwrap();
+        let bytes = mux.finish().unwrap().into_inner();
+        let mkv = matroska::open(bytes.as_slice()).unwrap();
+        let params = mkv.tracks[0].codec_params();
+        let file = ContainerFile::Matroska(Box::new(mkv));
+        let failed = open_audio_tracks(&file, &Unreadable(&bytes), [(0, 1, params, 0)]);
+        assert!(matches!(failed, Some(Err(MediaError::Io(_)))), "a lookahead read failure was declined instead of reported");
+    }
+
+    #[test]
     fn ts_damaged_or_partial_tail_keeps_the_earlier_indexed_duration() {
         let mut transport_error = [0xff; 188];
         // A dropped error-marked packet does not alter the two indexed pictures.
@@ -6383,7 +6427,7 @@ mod tests {
         }
         let params = mkv.tracks[0].codec_params();
         let file = ContainerFile::Matroska(Box::new(mkv));
-        let (mut tracks, _) = open_audio_tracks(&file, &bytes, [(0, 4, params.clone(), 0)]).unwrap();
+        let (mut tracks, _) = open_audio_tracks(&file, &bytes, [(0, 4, params.clone(), 0)]).unwrap().unwrap();
 
         let decode = |track: &mut AudioTrackEntry, start: i64, frames: usize| {
             let (preroll, state) = track.decoder_parts();
@@ -6399,7 +6443,7 @@ mod tests {
         assert!((full[0][400] - (4_000.0 / 32_768.0)).abs() < 1e-4);
 
         // Chunked sequential reads and a backward seek into the lace must match the full read.
-        let (mut chunked_tracks, _) = open_audio_tracks(&file, &bytes, [(0, 4, params, 0)]).unwrap();
+        let (mut chunked_tracks, _) = open_audio_tracks(&file, &bytes, [(0, 4, params, 0)]).unwrap().unwrap();
         let mut chunked = Vec::new();
         for (start, frames) in [(0, 150), (150, 200), (350, 150)] {
             chunked.extend_from_slice(&decode(&mut chunked_tracks[0], start, frames)[0]);
@@ -6425,7 +6469,7 @@ mod tests {
         let file = ContainerFile::Matroska(Box::new(mkv));
 
         let open_with_overlap = || {
-            let (mut tracks, _) = open_audio_tracks(&file, &bytes, [(0, 2, params.clone(), 0)]).unwrap();
+            let (mut tracks, _) = open_audio_tracks(&file, &bytes, [(0, 2, params.clone(), 0)]).unwrap().unwrap();
             tracks[0].decoder_parts().1.audio_starts = AudioStarts::complete(vec![0, 512]);
             tracks
         };

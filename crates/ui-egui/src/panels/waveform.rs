@@ -87,13 +87,38 @@ fn mark_missing(map: &mut HashMap<ItemId, Entry>, offline: &mut HashMap<ItemId, 
     }
 }
 
+/// Queue source-version checks, coalesced by item: a newer observation of the same clip
+/// replaces its queued check instead of piling up behind it, so the checker only ever
+/// inspects the latest version each request read.
+fn queue_checks(pending: &mut Vec<(ItemId, String, media_cache::Source)>, candidates: Vec<(ItemId, String, media_cache::Source)>) {
+    for candidate in candidates {
+        pending.retain(|(id, ..)| *id != candidate.0);
+        pending.push(candidate);
+    }
+}
+
+/// Retire the requests whose source version changed. Only the request that read the old
+/// version goes; a fresher one stays. Returns whether anything was removed, so the
+/// checker wakes the UI exactly when a visible waveform was retired (the next
+/// [`summary`] call starts the replacement read, and nothing else schedules it).
+fn retire_changed(map: &mut HashMap<ItemId, Entry>, changed: Vec<(ItemId, String, media_cache::Source)>) -> bool {
+    let mut removed = false;
+    for (id, path, read) in changed {
+        if map.get(&id).is_some_and(|entry| entry.path == path && entry.source.get() == Some(&read)) {
+            map.remove(&id);
+            removed = true;
+        }
+    }
+    removed
+}
+
 impl Cache {
     /// Forget requests for footage that went missing since the last observed project.
     ///
     /// The Timeline hides a missing clip's waveform row, so [`summary`] alone may never see
     /// an outage, and a same-path recovery would reuse the old request. An unchanged project
     /// costs one pointer comparison, and other edits keep their requests.
-    pub(crate) fn observe(&self, project: &Arc<Project>) {
+    pub(crate) fn observe(&self, project: &Arc<Project>, ctx: &egui::Context) {
         let Ok(mut seen) = self.seen.lock() else { return };
         if std::ptr::eq(seen.as_ptr(), Arc::as_ptr(project)) {
             return;
@@ -123,15 +148,12 @@ impl Cache {
             return;
         }
         if let Ok(mut pending) = self.pending_checks.lock() {
-            for candidate in candidates {
-                pending.retain(|(id, ..)| *id != candidate.0);
-                pending.push(candidate);
-            }
+            queue_checks(&mut pending, candidates);
         }
         if self.checking.swap(true, Ordering::SeqCst) {
             return;
         }
-        let (map, pending, checking) = (self.map.clone(), self.pending_checks.clone(), self.checking.clone());
+        let (map, pending, checking, ctx) = (self.map.clone(), self.pending_checks.clone(), self.checking.clone(), ctx.clone());
         let spawned = std::thread::Builder::new().name("ec-waveform-check".into()).spawn(move || {
             loop {
                 let batch = pending.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
@@ -145,16 +167,14 @@ impl Cache {
                     continue;
                 }
                 // Inspect every source with no lock held, then retire the changed requests.
+                // The Timeline may be drawing the retired summary, so wake it to start the
+                // replacement read; versions that still match wake nothing.
                 let changed: Vec<_> = batch.into_iter().filter(|(_, path, read)| media_cache::source(path).is_some_and(|now| now != *read)).collect();
                 if !changed.is_empty()
                     && let Ok(mut m) = map.lock()
+                    && retire_changed(&mut m, changed)
                 {
-                    for (id, path, read) in changed {
-                        // Only the request that read the old version goes; a fresher one stays.
-                        if m.get(&id).is_some_and(|entry| entry.path == path && entry.source.get() == Some(&read)) {
-                            m.remove(&id);
-                        }
-                    }
+                    ctx.request_repaint();
                 }
             }
         });
@@ -166,12 +186,22 @@ impl Cache {
 
     /// Forget every request (the engine purged its caches: footage was reloaded, relinked
     /// or replaced, possibly with identical metadata at the same path). The next
-    /// [`summary`] of each clip reads its file again; outage flags are kept, so a recovery
-    /// still bypasses its disk peaks. Workers in flight fill only their retired slots.
-    pub(crate) fn invalidate_all(&self) {
-        if let Ok(mut m) = self.map.lock() {
-            m.clear();
+    /// [`summary`] of each clip reads its file again. Every footage item of `project`
+    /// (requested or not) and every retired request is marked recovering, so that read
+    /// bypasses disk peaks a same-size, same-mtime replacement would otherwise reuse
+    /// under the same cache key, and replaces them after a successful decode
+    /// ([`DiskRequest::peaks`]). Workers in flight fill only their retired slots.
+    pub(crate) fn invalidate_all(&self, project: &Project) {
+        let (Ok(mut m), Ok(mut offline)) = (self.map.lock(), self.offline.lock()) else { return };
+        let items: Vec<ItemId> =
+            m.keys().copied().chain(project.items.values().filter(|item| matches!(item.kind, ItemKind::Footage(_))).map(|item| item.id)).collect();
+        for item in items {
+            // A fresh flag even where a completed recovery left a cleared one, and even
+            // where a worker in flight still holds the old flag: only the next request's
+            // successful decode may clear this one.
+            offline.insert(item, Arc::new(AtomicBool::new(true)));
         }
+        m.clear();
     }
 }
 
@@ -605,22 +635,22 @@ mod tests {
         assert!(summary(&app, &ctx, other).is_none());
         let slot = |app: &EffectcraftApp, item: ItemId| app.waveforms.map.lock().unwrap()[&item].result.clone();
         let (old, kept) = (slot(&app, item), slot(&app, other));
-        app.waveforms.observe(&app.session.project);
+        app.waveforms.observe(&app.session.project, &egui::Context::default());
         let set_missing = |app: &mut EffectcraftApp, missing| {
             let ItemKind::Footage(f) = &mut Arc::make_mut(&mut app.session.project).item_mut(item).unwrap().kind else { panic!() };
             f.missing = missing;
         };
         // The Timeline hides the row while the file is offline, so only the per-tick hook sees it.
         set_missing(&mut app, true);
-        app.waveforms.observe(&app.session.project);
+        app.waveforms.observe(&app.session.project, &egui::Context::default());
         set_missing(&mut app, false);
-        app.waveforms.observe(&app.session.project);
+        app.waveforms.observe(&app.session.project, &egui::Context::default());
         assert!(summary(&app, &ctx, item).is_none());
         assert!(!Arc::ptr_eq(&old, &slot(&app, item)), "same-path recovery reused the offline request");
         assert!(Arc::ptr_eq(&kept, &slot(&app, other)), "an unrelated clip lost its waveform");
         // An unchanged project keeps every request.
         let fresh = slot(&app, item);
-        app.waveforms.observe(&app.session.project);
+        app.waveforms.observe(&app.session.project, &egui::Context::default());
         let _ = summary(&app, &ctx, item);
         assert!(Arc::ptr_eq(&fresh, &slot(&app, item)));
     }
@@ -657,13 +687,13 @@ mod tests {
             let f = Footage { path: "clip.mpg".into(), has_audio: true, missing: true, ..Default::default() };
             let item = Arc::make_mut(&mut app.session.project).add_item("clip", Label::None, None, ItemKind::Footage(f));
             if observe {
-                app.waveforms.observe(&app.session.project);
+                app.waveforms.observe(&app.session.project, &egui::Context::default());
             } else {
                 assert!(summary(&app, &egui::Context::default(), item).is_none());
             }
             let ItemKind::Footage(f) = &mut Arc::make_mut(&mut app.session.project).item_mut(item).unwrap().kind else { panic!() };
             f.missing = false;
-            app.waveforms.observe(&app.session.project);
+            app.waveforms.observe(&app.session.project, &egui::Context::default());
             assert!(app.waveforms.offline.lock().unwrap()[&item].load(Ordering::Relaxed));
         }
     }
@@ -904,16 +934,71 @@ mod tests {
     /// the next summary reads the replacement instead of serving the old peaks.
     #[test]
     fn purge_invalidation_retires_waveform_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clip.mpg");
+        std::fs::write(&src, b"unchanged").unwrap();
+        let path = src.to_str().unwrap().to_owned();
         let mut app = EffectcraftApp::new(Default::default());
         let ctx = egui::Context::default();
-        let f = Footage { path: "clip.mpg".into(), has_audio: true, ..Default::default() };
-        let item = Arc::make_mut(&mut app.session.project).add_item("clip", Label::None, None, ItemKind::Footage(f));
+        let f = Footage { path: path.clone(), has_audio: true, ..Default::default() };
+        let project = Arc::make_mut(&mut app.session.project);
+        let item = project.add_item("clip", Label::None, None, ItemKind::Footage(f.clone()));
+        // A clip whose waveform was never requested, with a cleared recovery flag left
+        // behind: a same-stamp reload must still bypass its disk peaks.
+        let unrequested = project.add_item("other", Label::None, None, ItemKind::Footage(Footage { path: "other.mpg".into(), ..f.clone() }));
+        app.waveforms.offline.lock().unwrap().insert(unrequested, Arc::new(AtomicBool::new(false)));
         assert!(summary(&app, &ctx, item).is_none());
         assert!(app.waveforms.map.lock().unwrap().contains_key(&item));
-        app.waveforms.invalidate_all();
+        app.waveforms.invalidate_all(&app.session.project);
         assert!(!app.waveforms.map.lock().unwrap().contains_key(&item), "the old request survived the purge");
+        let recovering = |app: &EffectcraftApp, item: ItemId| app.waveforms.offline.lock().unwrap()[&item].clone();
+        assert!(recovering(&app, item).load(Ordering::Relaxed), "the purged clip may reuse its disk peaks");
+        assert!(recovering(&app, unrequested).load(Ordering::Relaxed), "an unrequested clip may reuse its disk peaks");
+        // The next request reads the audio instead of serving the same-key disk peaks,
+        // and replaces them after the successful read.
+        let key = PeakKey::new(item, &f);
+        let file = key.file(dir.path(), &path).unwrap();
+        media_cache::store_peaks(&file, &[[0.0; 4]]).unwrap();
+        let result = Arc::default();
+        let request = DiskRequest { retry: Arc::default(), source: Arc::default(), recovering: Some(recovering(&app, item)), result: Arc::downgrade(&result) };
+        let sound = vec![[-0.5, 0.5, -0.25, 0.25]];
+        assert_eq!(request.peaks(Some(dir.path()), key, &path, |_| Some(sound.clone())), sound, "stale disk peaks were served after the purge");
+        assert_eq!(media_cache::load_peaks(&file).unwrap(), sound, "the fresh peaks did not replace the stale ones");
         assert!(summary(&app, &ctx, item).is_none(), "a fresh request starts for the replacement");
         assert!(app.waveforms.map.lock().unwrap().contains_key(&item));
+    }
+
+    /// Queued source checks coalesce by item, and the checker reports a removal only
+    /// when it actually retired a request (the repaint condition).
+    #[test]
+    fn pending_checks_coalesce_by_item_and_retirement_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clip.mpg");
+        std::fs::write(&src, b"one").unwrap();
+        let path = src.to_str().unwrap().to_owned();
+        let read = media_cache::source(&path).unwrap();
+        std::fs::write(&src, b"replaced").unwrap();
+        let newer = media_cache::source(&path).unwrap();
+        let (a, b) = (ItemId(1), ItemId(2));
+        let mut pending = Vec::new();
+        queue_checks(&mut pending, vec![(a, path.clone(), read), (b, path.clone(), read)]);
+        queue_checks(&mut pending, vec![(a, path.clone(), newer)]);
+        assert_eq!(pending.len(), 2, "a second check for one item piled up");
+        assert_eq!(pending.iter().find(|(id, ..)| *id == a).map(|(_, _, s)| *s), Some(newer), "the stale check was kept over the newer one");
+
+        let entry = |source: media_cache::Source| Entry {
+            key: PeakKey::new(a, &Footage::default()),
+            path: path.clone(),
+            result: Arc::default(),
+            retry: Arc::default(),
+            source: Arc::new(OnceLock::from(source)),
+        };
+        let mut map = HashMap::from([(a, entry(newer))]);
+        assert!(!retire_changed(&mut map, vec![(a, path.clone(), read)]), "a fresher request was retired by an older check");
+        assert!(map.contains_key(&a));
+        assert!(retire_changed(&mut map, vec![(a, path.clone(), newer)]), "the changed request was not retired");
+        assert!(!map.contains_key(&a));
+        assert!(!retire_changed(&mut map, vec![(a, path, newer)]), "removing nothing still reported a removal");
     }
 
     #[test]
@@ -971,9 +1056,9 @@ mod tests {
         app.waveforms.map.lock().unwrap().insert(item, entry);
         let edit = |app: &mut EffectcraftApp| {
             let _ = Arc::make_mut(&mut app.session.project);
-            app.waveforms.observe(&app.session.project);
+            app.waveforms.observe(&app.session.project, &egui::Context::default());
         };
-        app.waveforms.observe(&app.session.project);
+        app.waveforms.observe(&app.session.project, &egui::Context::default());
         edit(&mut app);
         // The version check runs off the UI thread; wait for it to settle either way.
         let settled = |app: &EffectcraftApp, want: bool| {

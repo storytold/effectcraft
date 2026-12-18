@@ -37,7 +37,8 @@ enum Found {
 
 /// Start the check (all footage, or `items`). `wait` runs it to completion first (always on
 /// wasm32); the result is then `{checked, missing, probed}`, with `errors` listing the files that
-/// are there but saved without metadata the probe couldn't read.
+/// are there but saved without metadata the probe couldn't read, and `unverified` the sources
+/// that could not be acquired for versioning, so the check could not verify or repair them.
 pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::Result<Value> {
     let jobs: Vec<_> = super::availability::sources(s).into_iter().filter(|j| items.as_ref().is_none_or(|v| v.contains(&j.id))).collect();
     if jobs.is_empty() {
@@ -205,7 +206,19 @@ fn repair(saved: &mut Footage, measured: Footage) {
     saved.markers = measured.markers;
     saved.data = measured.data;
     saved.sequence = measured.sequence;
-    saved.color_profile = saved.color_profile.or(measured.color_profile);
+    // The Dolby Vision configuration describes the file, not the saved interpretation:
+    // refresh it from the measurement, including `None`, so Interpret Footage neither
+    // omits the base-layer notice for a repaired Dolby Vision movie nor keeps an
+    // obsolete one.
+    saved.dolby_vision = measured.dolby_vision;
+    // Adopting the measured profile adopts how it was got: a profile detected in the
+    // file must stay marked detected, or a later reload treats it as a user assignment
+    // and retains it over a replacement's own profile. An assigned profile and its
+    // flag are preserved together.
+    if saved.color_profile.is_none() && measured.color_profile.is_some() {
+        saved.color_profile = measured.color_profile;
+        saved.color_profile_detected = measured.color_profile_detected;
+    }
     if saved.pixel_aspect == 1.0 {
         saved.pixel_aspect = measured.pixel_aspect;
     }
@@ -231,6 +244,7 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
     let checked = found.len();
     let (mut missing, mut probed, mut moved, mut changed) = (0, 0, 0, false);
     let mut unreadable = vec![];
+    let mut unverified = vec![];
     for (source, f) in found {
         let Some(cur) = source.current(std::sync::Arc::make_mut(&mut s.project)) else { continue };
         let unavailable = match f {
@@ -246,8 +260,18 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
                 // old file's evidence, and a later check probes it afresh.
                 // Availability above is decided either way.
                 let unavailable = !available(&s.stored_paths, s.services.as_ref(), cur);
-                if !unavailable && let Some(why) = why.filter(|e| e.confirmed(services)) {
-                    unreadable.push(why.why);
+                if !unavailable && let Some(why) = why {
+                    if why.confirmed(services) {
+                        unreadable.push(why.why);
+                    } else if why.unattributed() {
+                        // The file could not even be acquired for versioning (visible but
+                        // not openable, say), so the failure is attributed to no version:
+                        // report that the check could not verify the source and did not
+                        // repair it, without labelling the file now at the path unreadable
+                        // on that earlier failure. An attributed failure whose version is
+                        // gone is dropped, as before: a later check probes afresh.
+                        unverified.push(format!("{} (the check could not verify the source and did not repair it)", why.why));
+                    }
                 }
                 unavailable
             }
@@ -299,12 +323,18 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
     if !unreadable.is_empty() {
         s.toast(format!("{} footage item(s) can't be read:\n{}", unreadable.len(), unreadable.join("\n")));
     }
+    if !unverified.is_empty() {
+        s.toast(format!("{} footage item(s) could not be verified and were not repaired:\n{}", unverified.len(), unverified.join("\n")));
+    }
     let mut out = json!({"checked": checked, "missing": missing, "probed": probed});
     if moved > 0 {
         out["relinked"] = json!(moved);
     }
     if !unreadable.is_empty() {
         out["errors"] = json!(unreadable);
+    }
+    if !unverified.is_empty() {
+        out["unverified"] = json!(unverified);
     }
     out
 }
@@ -326,6 +356,83 @@ mod tests {
             std::sync::Arc::make_mut(&mut s.project).add_item(&format!("f{i}"), crate::color::Label::None, None, ItemKind::Footage(f));
         }
         s
+    }
+
+    #[test]
+    fn repair_refreshes_file_metadata_and_keeps_the_detected_flag_with_its_profile() {
+        use effectcraft_project::dolby_vision::DolbyVisionSummary;
+        let dv = DolbyVisionSummary::from_record(&[1, 0, 0x10, 0x25, 0x40]);
+        assert!(dv.is_some());
+        let measured = Footage {
+            width: 64,
+            height: 32,
+            has_video: true,
+            dolby_vision: dv,
+            color_profile: Some(effectcraft_project::ColorSpace::AcesCg),
+            color_profile_detected: true,
+            ..Default::default()
+        };
+        // Saved without dimensions or a profile: the measured Dolby Vision summary and
+        // the detected profile are adopted together, flag included.
+        let mut saved = Footage::default();
+        repair(&mut saved, measured.clone());
+        assert_eq!(saved.dolby_vision, dv);
+        assert_eq!(saved.color_profile, measured.color_profile);
+        assert!(saved.color_profile_detected);
+        // A file that no longer carries Dolby Vision clears the obsolete summary, and
+        // an assigned profile keeps its own flag over the measured one.
+        let mut saved =
+            Footage { dolby_vision: dv, color_profile: Some(effectcraft_project::ColorSpace::Rec2020), color_profile_detected: false, ..Default::default() };
+        repair(&mut saved, Footage { width: 64, height: 32, ..measured });
+        assert_eq!(saved.dolby_vision, dv, "the measured summary is copied as measured");
+        repair(&mut saved, Footage { width: 64, height: 32, has_video: true, ..Default::default() });
+        assert_eq!(saved.dolby_vision, None);
+        assert_eq!(saved.color_profile, Some(effectcraft_project::ColorSpace::Rec2020));
+        assert!(!saved.color_profile_detected);
+    }
+
+    #[test]
+    fn a_source_that_cannot_be_acquired_is_reported_unverified_not_unreadable() {
+        // Visible but not openable, saved without dimensions: the probe fails before
+        // any version exists. The check reports it could not verify or repair the
+        // source; it does not drop the failure, and does not call the file unreadable.
+        struct Unopenable;
+        impl crate::Services for Unopenable {
+            fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn exists(&self, _: &str) -> bool {
+                true
+            }
+            fn open_picture_file(&self, _: &str) -> std::io::Result<std::fs::File> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+        }
+        struct Never;
+        impl crate::Importer for Never {
+            fn probe(&self, _: &str) -> Result<Footage, String> {
+                panic!("the source cannot be acquired, so nothing is probed")
+            }
+        }
+        let mut s = Session::default();
+        let f = Footage { path: "/media/clip.mov".into(), kind: FootageKind::Video, has_video: true, ..Default::default() };
+        std::sync::Arc::make_mut(&mut s.project).add_item("clip", crate::color::Label::None, None, ItemKind::Footage(f.clone()));
+        s.services = std::sync::Arc::new(Unopenable);
+        s.importer = Some(std::sync::Arc::new(Never));
+        let r = s.execute("footage.check", json!({ "wait": true })).unwrap();
+        assert_eq!((r["checked"].as_u64(), r["missing"].as_u64(), r["probed"].as_u64()), (Some(1), Some(0), Some(0)), "{r}");
+        assert!(r.get("errors").is_none(), "{r}");
+        let unverified = r["unverified"].as_array().unwrap();
+        assert_eq!(unverified.len(), 1, "{r}");
+        assert!(unverified[0].as_str().unwrap().contains("could not verify the source and did not repair it"), "{r}");
+        let kept = s.project.items.values().find_map(|i| match &i.kind {
+            ItemKind::Footage(f) => Some(f.clone()),
+            _ => None,
+        });
+        assert_eq!(kept, Some(f));
     }
 
     #[test]

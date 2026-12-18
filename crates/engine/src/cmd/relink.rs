@@ -209,8 +209,13 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 // Apply the same visibility rule as the search. A lost grant
                 // must neither expose a path nor discard independent matches.
+                // Every stored frame must also still be a regular file, as
+                // discovery required: the leading frame's version check does
+                // not cover a later frame that became a directory, and
+                // saving it would save an incomplete sequence. Only this
+                // sequence is rejected.
                 if !services.exists(&new.path)
-                    || (new.kind == FootageKind::Sequence && new.sequence.iter().any(|p| !services.exists(p)))
+                    || (new.kind == FootageKind::Sequence && new.sequence.iter().any(|p| !super::relink_moved::regular_file(services.as_ref(), p)))
                 {
                     rows[row]["status"] = json!("notFound");
                     rows[row]["candidates"] = json!([]);
@@ -1715,6 +1720,165 @@ mod tests {
         s.execute("file.replaceFootage", json!({"items": [id.0], "path": plate})).unwrap();
         let replaced = get(&s, id);
         assert_eq!((replaced.path.as_str(), replaced.codec.as_str(), replaced.mpeg_picture_clock), (plate.as_str(), "PNG", false));
+    }
+
+    #[test]
+    fn scoped_replacement_without_a_saved_clock_refuses_mpeg_after_a_failed_picture_read() {
+        // No saved clock: an eligible MPEG takes picture timing as on import, so a
+        // failed picture read followed by an indexed MPEG probe is a failure to
+        // report, not indexed timing to save. A confirmed non-MPEG file and a
+        // proven clock mismatch still take the checked fallback.
+        struct PictureFails;
+        impl crate::Importer for PictureFails {
+            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+                CheckedOnly.probe(path)
+            }
+            fn probe_relink(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+                Probe.probe_relink(path, input)
+            }
+            fn probe_picture_clock(&self, _: &str, _: crate::PictureInput) -> std::result::Result<Footage, String> {
+                Err("picture header read failed".into())
+            }
+        }
+        struct PictureMismatch;
+        impl crate::Importer for PictureMismatch {
+            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+                CheckedOnly.probe(path)
+            }
+            fn probe_relink(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+                Probe.probe_relink(path, input)
+            }
+            fn probe_picture_clock(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+                // Readable, but proved to have no picture clock.
+                Probe.probe_relink(path, input)
+            }
+        }
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "plate.png");
+        let selected = dir.file("new/clip.ts", b"valid");
+        let allowed = selected.clone();
+        s.importer = Some(Arc::new(PictureFails));
+        s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| Arc::new(SelectedOnly(allowed.clone()))) });
+        let history = s.history.undo.len();
+        let error = s.execute("file.replaceFootage", json!({ "items": [id.0], "path": selected })).unwrap_err().to_string();
+        assert!(error.contains("cannot verify MPEG picture timing"), "{error}");
+        assert_eq!(get(&s, id), old);
+        assert_eq!(s.history.undo.len(), history);
+        // A confirmed still takes the checked fallback after the failed read.
+        let plate = dir.file("new/plate.png", b"valid");
+        let allowed = plate.clone();
+        s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| Arc::new(SelectedOnly(allowed.clone()))) });
+        s.execute("file.replaceFootage", json!({ "items": [id.0], "path": plate })).unwrap();
+        assert_eq!(get(&s, id).codec, "PNG");
+        s.execute("edit.undo", json!({})).unwrap();
+        // A proven mismatch accepts indexed timing.
+        let allowed = selected.clone();
+        s.importer = Some(Arc::new(PictureMismatch));
+        s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| Arc::new(SelectedOnly(allowed.clone()))) });
+        s.execute("file.replaceFootage", json!({ "items": [id.0], "path": selected })).unwrap();
+        let replaced = get(&s, id);
+        assert_eq!((replaced.path.as_str(), replaced.codec.as_str(), replaced.mpeg_picture_clock), (selected.as_str(), "MPEG-2", false));
+    }
+
+    #[test]
+    fn recursive_relink_rejects_a_sequence_frame_that_became_a_directory() {
+        // The later frame is a regular file at discovery and a directory by apply:
+        // only that sequence is rejected, the independent match still relinks.
+        struct SwapFrame(String);
+        impl crate::Importer for SwapFrame {
+            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+                Probe.probe(path)
+            }
+            fn probe_relink(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+                let f = Probe.probe_relink(path, input)?;
+                if path.ends_with("other.png") {
+                    std::fs::remove_file(&self.0).unwrap();
+                    std::fs::create_dir(&self.0).unwrap();
+                }
+                Ok(f)
+            }
+        }
+        let dir = Fixture::new();
+        let (mut s, id, mut old) = setup(&dir, "shot_0002.png");
+        old.kind = FootageKind::Sequence;
+        old.sequence = vec![old.path.clone(), dir.0.join("old/shot_0004.png").to_str().unwrap().into()];
+        Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind = ItemKind::Footage(old.clone());
+        let other = dir.file("old/other.png", b"valid");
+        let other_id = ItemId(s.execute("file.import", json!({ "paths": [other] })).unwrap()["items"][0].as_u64().unwrap());
+        std::fs::remove_file(&other).unwrap();
+        dir.file("new/shot_0002.png", b"valid");
+        let frame = dir.file("new/shot_0004.png", b"valid");
+        let stable = dir.file("new/other.png", b"valid");
+        s.importer = Some(Arc::new(SwapFrame(frame)));
+        let report = search(&mut s, &dir, false);
+        assert_eq!(report["matched"], 1, "{report}");
+        assert_eq!(report["relinked"], 1, "{report}");
+        let row = report["items"].as_array().unwrap().iter().find(|r| r["item"] == id.0).unwrap();
+        assert_eq!(row["status"], "notFound", "{report}");
+        assert_eq!(row["candidates"], json!([]));
+        assert_eq!(get(&s, id), old);
+        assert_eq!(get(&s, other_id).path, stable);
+    }
+
+    #[test]
+    fn agent_replacement_rejects_a_selected_frame_that_became_a_directory() {
+        struct AllowUnder(String);
+        impl crate::Services for AllowUnder {
+            fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+                if path.starts_with(&self.0) { crate::FsServices.read_file(path) } else { Err(std::io::ErrorKind::PermissionDenied.into()) }
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn exists(&self, path: &str) -> bool {
+                path.starts_with(&self.0) && crate::FsServices.exists(path)
+            }
+            fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+                if path.starts_with(&self.0) { crate::FsServices.open_picture_file(path) } else { Err(std::io::ErrorKind::PermissionDenied.into()) }
+            }
+            fn stamp(&self, path: &str) -> Option<(u64, u128)> {
+                if path.starts_with(&self.0) { crate::FsServices.stamp(path) } else { None }
+            }
+        }
+        struct SwapSecond(String);
+        impl SwapSecond {
+            fn swap(&self) {
+                if std::fs::remove_file(&self.0).is_ok() {
+                    std::fs::create_dir(&self.0).unwrap();
+                }
+            }
+        }
+        impl crate::Importer for SwapSecond {
+            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+                CheckedOnly.probe(path)
+            }
+            fn probe_relink(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+                let f = Probe.probe_relink(path, input)?;
+                self.swap();
+                Ok(f)
+            }
+            fn probe_picture_clock(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+                let f = Probe.probe_picture_clock(path, input)?;
+                self.swap();
+                Ok(f)
+            }
+        }
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "plate.png");
+        let first = dir.file("new/shot_0001.png", b"valid");
+        let second = dir.file("new/shot_0002.png", b"valid");
+        let under = dir.0.join("new").to_string_lossy().into_owned();
+        s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| Arc::new(AllowUnder(under.clone()))) });
+        // An unchanged sequence is accepted.
+        s.execute("file.replaceFootage", json!({ "items": [id.0], "path": first, "sequence": true })).unwrap();
+        assert_eq!(get(&s, id).sequence.len(), 2);
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(get(&s, id), old);
+        // The second frame becoming a directory during the probe is not.
+        s.importer = Some(Arc::new(SwapSecond(second)));
+        let error = s.execute("file.replaceFootage", json!({ "items": [id.0], "path": first, "sequence": true })).unwrap_err().to_string();
+        assert!(error.contains("changed or could not be verified"), "{error}");
+        assert_eq!(get(&s, id), old);
     }
 
     #[test]
