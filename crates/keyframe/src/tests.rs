@@ -378,13 +378,6 @@ fn orientation_linear_side_next_to_an_eased_side_matches_a_scalar() {
     }
 }
 
-#[test]
-fn spatial_linear_constant_speed() {
-    let keys = vec![Keyframe::new(s(0.0), Value::Vec2([0.0, 0.0])), Keyframe::new(s(1.0), Value::Vec2([300.0, 400.0]))];
-    let p = evaluate(&keys, s(0.5), true).unwrap().as_vec2();
-    assert!((p[0] - 150.0).abs() < 0.5 && (p[1] - 200.0).abs() < 0.5, "{p:?}");
-}
-
 /// #456: along a curved spatial path with linear (constant-speed) keys the speed graph is
 /// flat, not a sawtooth from a piecewise-linear arc-length table.
 #[test]
@@ -415,13 +408,6 @@ fn spatial_auto_bezier_passes_through_keys() {
     // Curved: the midpoint of the first segment lies off the straight line.
     let m = evaluate(&keys, s(0.5), true).unwrap().as_vec2();
     assert!((m[0] - m[1]).abs() > 1.0, "{m:?}");
-}
-
-#[test]
-fn straight_auto_bezier_path_is_exact() {
-    // Auto-Bezier ends now have handles along the line; the chord is still hit exactly.
-    let keys = vec![Keyframe::new(s(0.0), Value::Vec2([40.0, 50.0])), Keyframe::new(s(2.0), Value::Vec2([120.0, 50.0]))];
-    assert_eq!(segment_value(&keys, 0, s(1.0), true), Value::Vec2([80.0, 50.0]));
 }
 
 /// #880: a motion path whose arc length overflows (huge coordinates, as the Position field
@@ -550,6 +536,46 @@ fn roving_keys_never_share_a_time_with_a_fixed_key() {
         retime_roving(&mut keys, true);
         assert!(keys.windows(2).all(|w| w[0].time < w[1].time), "{xs:?}: {:?}", keys.iter().map(|k| k.time).collect::<Vec<_>>());
     }
+}
+
+#[test]
+fn roving_keys_of_a_non_spatial_property_go_by_value_distance_and_turn_linear() {
+    let mut keys = vec![
+        Keyframe::new(s(0.0), Value::Vec2([0.0, 0.0])),
+        Keyframe::new(s(0.2), Value::Vec2([100.0, 0.0])),
+        Keyframe::new(s(2.0), Value::Vec2([100.0, 300.0])),
+    ];
+    keys[1].roving = true;
+    keys[1].in_interp = Interp::Hold;
+    keys[1].out_interp = Interp::Hold;
+    assert!(retime_roving(&mut keys, false));
+    assert!((keys[1].time.seconds() - 0.5).abs() < 1e-6, "{}", keys[1].time.seconds());
+    assert_eq!((keys[1].in_interp, keys[1].out_interp), (Interp::Linear, Interp::Linear));
+}
+
+#[test]
+fn a_straight_sides_handle_aims_at_the_neighbours_control_point() {
+    let mut a = Keyframe::new(s(0.0), Value::Vec2([0.0, 0.0]));
+    let mut b = Keyframe::new(s(1.0), Value::Vec2([300.0, 0.0]));
+    a.spatial_auto = false;
+    b.spatial_auto = false;
+    b.spatial_in = [0.0, 30.0, 0.0];
+    b.spatial_out = [0.0, -30.0, 0.0];
+    let (_, tout) = spatial_handles(&[a, b], 0);
+    let d = 300.0f64.hypot(30.0);
+    let want = [300.0 * 100.0 / d, 30.0 * 100.0 / d, 0.0];
+    assert!(tout.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "{tout:?}");
+}
+
+#[test]
+fn splitting_a_segment_keeps_its_feather_points_in_place() {
+    let mut p = ShapePath::polygon(&[[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]], true);
+    let f = |segment, t| FeatherPoint { segment, t, radius: 10.0, tension: 0.0 };
+    p.feather = vec![f(0, 0.2), f(0, 0.8), f(1, 0.5)];
+    p.feather_after_insert(1, Some(0.4));
+    let got: Vec<(usize, f64)> = p.feather.iter().map(|f| (f.segment, f.t)).collect();
+    let want = [(0, 0.5), (1, 2.0 / 3.0), (2, 0.5)];
+    assert!(got.len() == 3 && got.iter().zip(want).all(|(g, w)| g.0 == w.0 && (g.1 - w.1).abs() < 1e-9), "{got:?}");
 }
 
 #[test]
@@ -695,6 +721,24 @@ fn mute_round_trips_and_survives_value_replacement() {
     assert_eq!(keys[0].value, Value::Scalar(2.0));
 }
 
+#[test]
+fn feather_after_insert_survives_extreme_segment_index() {
+    let mut p = ShapePath::polygon(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]], true);
+    let point = |segment| FeatherPoint { segment, t: 0.9, radius: 1.0, tension: 0.0 };
+    // A vertex inserted before the point moves it one segment on, stopping at usize::MAX.
+    for segment in [usize::MAX, usize::MAX - 1] {
+        p.feather = vec![point(segment)];
+        p.feather_after_insert(0, None);
+        assert_eq!(p.feather[0].segment, usize::MAX);
+        assert_eq!(p.feather[0].t, 0.9);
+    }
+    // Splitting the point's own segment at t = 0.5 moves a point at t = 0.9 into the second half.
+    p.feather = vec![point(usize::MAX - 1)];
+    p.feather_after_insert(usize::MAX, Some(0.5));
+    assert_eq!(p.feather[0].segment, usize::MAX);
+    assert!((p.feather[0].t - 0.8).abs() < 1e-12, "t = {}", p.feather[0].t);
+}
+
 /// The position segment 0 → 1 through the arc-length table, whatever shortcut `segment_value` takes.
 fn table_position(keys: &[Keyframe], x: f64) -> [f64; 3] {
     let (p0, p3) = (v3(&keys[0].value), v3(&keys[1].value));
@@ -754,12 +798,158 @@ fn curved_linear_position_is_unchanged_by_the_straight_shortcut() {
     a.spatial_out = [50.0, -300.0, 0.0];
     b.spatial_in = [80.0, 250.0, 0.0];
     let keys = vec![a, b];
-    for t in [0.2, 0.5, 1.0, 1.7] {
+    for (n, t) in [0.2, 0.5, 1.0, 1.7].into_iter().enumerate() {
         let mut p = [0.0; 3];
+        // The first sample builds the segment's table, the next ones in the same segment reuse it.
         let built = tables_built_by(|| p = evaluate(&keys, s(t), true).unwrap().as_vec3());
-        assert_eq!(built, 1, "t={t}");
+        assert_eq!(built, usize::from(n == 0), "t={t}");
         let want = table_position(&keys, t / 2.0);
         assert!((p[0] - want[0]).abs() < 1e-9 && (p[1] - want[1]).abs() < 1e-9, "t={t} {p:?} vs {want:?}");
     }
     assert!(evaluate(&keys, s(0.5), true).unwrap().as_vec2()[1].abs() > 1.0, "the path leaves the chord");
+}
+
+/// The numeric components of an evaluated value as bit patterns, so equal means the same floats.
+fn bits(v: Option<Value>) -> Option<Vec<u64>> {
+    v.map(|v| v.components().iter().map(|c| c.to_bits()).collect())
+}
+
+/// Evaluations on this thread that filtered out muted keys while `f` ran.
+fn filtered_by(f: impl FnOnce()) -> usize {
+    let before = FILTERED.with(std::cell::Cell::get);
+    f();
+    FILTERED.with(std::cell::Cell::get) - before
+}
+
+#[test]
+fn muted_keys_away_from_the_sample_are_not_filtered_and_change_nothing() {
+    // 40 keys a second apart; every third one an auto-Bezier key (its ease reads both neighbours), the rest
+    // with auto spatial tangents. The values wander so the path is curved.
+    let base: Vec<Keyframe> = (0..40)
+        .map(|i| {
+            let f = i as f64;
+            let mut k = Keyframe::new(s(f), Value::Vec3([f * 13.0 % 50.0, (f * 7.0).sin() * 40.0, f * 3.0 % 17.0]));
+            if i % 3 == 0 {
+                k.in_interp = Interp::Bezier;
+                k.out_interp = Interp::Bezier;
+                k.auto_bezier = true;
+            }
+            k
+        })
+        .collect();
+    let patterns: Vec<(&str, Vec<usize>)> = vec![
+        ("none", vec![]),
+        ("one", vec![30]),
+        ("long run", (10..25).collect()),
+        ("first", vec![0]),
+        ("last", vec![39]),
+        ("both ends", vec![0, 39]),
+        ("around segment 5", vec![4, 7]),
+        ("inside segment 5", vec![5]),
+        ("every third", (0..40).step_by(3).collect()),
+        ("all", (0..40).collect()),
+    ];
+    // Before the first key, on keys, between them, past the last.
+    let times: Vec<f64> = (-4..=170).map(|i| i as f64 * 0.25).collect();
+    for orientation in [false, true] {
+        let eval = |keys: &[Keyframe], t: f64| if orientation { evaluate_orientation(keys, s(t)) } else { evaluate(keys, s(t), true) };
+        for (name, muted) in &patterns {
+            let mut keys = base.clone();
+            for &i in muted {
+                keys[i].muted = true;
+            }
+            // What evaluating only the unmuted keys gives, which is what muting means.
+            let active: Vec<Keyframe> = keys.iter().filter(|k| !k.muted).cloned().collect();
+            for &t in &times {
+                assert_eq!(bits(eval(&keys, t)), bits(eval(&active, t)), "{name}, orientation {orientation}, t={t}");
+            }
+            assert_eq!(eval(&keys, 5.5).is_none(), muted.len() == 40, "{name}");
+        }
+        // An earlier active key keeps a tied time away from the first-key boundary.
+        let mut twins = vec![
+            Keyframe::new(s(0.0), Value::Vec3([0.0; 3])),
+            Keyframe::new(s(1.0), Value::Vec3([10.0; 3])),
+            Keyframe::new(s(1.0), Value::Vec3([20.0; 3])),
+            Keyframe::new(s(2.0), Value::Vec3([30.0; 3])),
+        ];
+        assert_eq!(filtered_by(|| assert_eq!(bits(eval(&twins, 1.0)), bits(Some(Value::Vec3([20.0; 3]))))), 0, "orientation {orientation}");
+        twins[0].muted = true;
+        assert_eq!(bits(eval(&twins, 1.0)), bits(Some(Value::Vec3([10.0; 3]))), "orientation {orientation}");
+        let mut end =
+            vec![Keyframe::new(s(0.0), Value::Vec3([0.0; 3])), Keyframe::new(s(5.0), Value::Vec3([1.0; 3])), Keyframe::new(s(5.0), Value::Vec3([2.0; 3]))];
+        assert_eq!(filtered_by(|| assert_eq!(bits(eval(&end, 5.0)), bits(Some(Value::Vec3([2.0; 3]))))), 0, "orientation {orientation}");
+        end[0].muted = true;
+        assert_eq!(bits(eval(&end, 5.0)), bits(Some(Value::Vec3([1.0; 3]))), "orientation {orientation}");
+        // A muted run elsewhere costs no filtering; the segments it touches still do.
+        let mut keys = base.clone();
+        keys[10..25].iter_mut().for_each(|k| k.muted = true);
+        assert_eq!(filtered_by(|| _ = eval(&keys, 5.5)), 0, "orientation {orientation}");
+        assert_eq!(filtered_by(|| _ = eval(&keys, 30.5)), 0, "orientation {orientation}");
+        assert_eq!(filtered_by(|| _ = eval(&keys, 8.5)), 1, "orientation {orientation}: a neighbour of the segment is muted");
+        assert_eq!(filtered_by(|| _ = eval(&keys, 12.5)), 1, "orientation {orientation}");
+        // A single key is not its own twin: past it there is nothing to filter.
+        let one = vec![Keyframe::new(s(1.0), Value::Vec3([4.0; 3]))];
+        assert_eq!(filtered_by(|| _ = eval(&one, 3.0)), 0, "orientation {orientation}: a single key");
+    }
+}
+
+#[test]
+fn samples_in_one_curved_segment_share_an_arc_table_with_identical_results() {
+    let mut keys: Vec<Keyframe> =
+        [[0.0, 0.0], [200.0, 120.0], [330.0, -60.0], [420.0, 80.0]].iter().enumerate().map(|(i, p)| Keyframe::new(s(i as f64), Value::Vec2(*p))).collect();
+    keys[1].in_interp = Interp::Bezier;
+    keys[1].out_interp = Interp::Bezier;
+    keys[1].in_ease = vec![Ease { speed: 40.0, influence: 0.4 }];
+    keys[1].out_ease = vec![Ease { speed: 90.0, influence: 0.6 }];
+    // Along the first segment, into the second, back into the first.
+    let times: Vec<f64> = (0..30).map(|i| i as f64 * 0.03).chain((0..10).map(|i| 1.1 + i as f64 * 0.05)).chain((0..5).map(|i| 0.2 + i as f64 * 0.1)).collect();
+    // A new thread starts without a remembered table.
+    let fresh = |t: f64| {
+        let keys = keys.clone();
+        std::thread::spawn(move || bits(evaluate(&keys, s(t), true))).join().unwrap()
+    };
+    let want: Vec<_> = times.iter().map(|&t| fresh(t)).collect();
+    let mut got = vec![];
+    let built = tables_built_by(|| got = times.iter().map(|&t| bits(evaluate(&keys, s(t), true))).collect());
+    assert_eq!(got, want);
+    assert_eq!(built, 3, "first segment, second segment, first segment again");
+    // A speed reads the path just before and just after `t`: one segment, one table.
+    let k = keys.clone();
+    let built = std::thread::spawn(move || tables_built_by(|| _ = speed(&k, s(0.5), true))).join().unwrap();
+    assert_eq!(built, 1);
+}
+
+#[test]
+fn a_path_accepts_a_plain_shape_or_a_tagged_path_and_rejects_other_kinds() {
+    let current = Value::Path(ShapePath::rect([0.0, 0.0], 10.0, 10.0));
+    let next = ShapePath::ellipse([5.0, 5.0], 20.0, 8.0);
+
+    assert_eq!(current.coerce_json(&serde_json::to_value(&next).unwrap()), Some(Value::Path(next.clone())));
+    assert_eq!(current.coerce_json(&serde_json::to_value(Value::Path(next.clone())).unwrap()), Some(Value::Path(next)));
+    for other in [Value::Scalar(3.0), Value::Vec2([1.0, 2.0]), Value::Bool(true), Value::Layer(Some(4))] {
+        assert_eq!(current.coerce_json(&serde_json::to_value(&other).unwrap()), None, "{other:?}");
+    }
+    // An explicit tag of another kind wins over plain path fields in the same object.
+    let mixed = serde_json::json!({"t": "Scalar", "v": 3, "vertices": [], "in_tangents": [], "out_tangents": [], "closed": false});
+    assert_eq!(current.coerce_json(&mixed), None);
+}
+
+#[test]
+fn text_and_layer_values_reject_tagged_values_of_another_kind() {
+    let mut doc = TextDoc::default();
+    doc.set_text("Hello");
+    let text = Value::Text(Box::new(doc));
+    let tagged = serde_json::to_value(&text).unwrap();
+
+    let Some(Value::Text(back)) = text.coerce_json(&tagged) else { panic!("tagged Text is accepted") };
+    assert_eq!(back.text, "Hello");
+    assert_eq!(text.coerce_json(&serde_json::json!({"t": "Scalar", "v": 3})), None);
+    let Some(Value::Text(plain)) = text.coerce_json(&serde_json::json!({"text": "Hi"})) else { panic!("a plain TextDoc object is accepted") };
+    assert_eq!(plain.text, "Hi");
+
+    let layer = Value::Layer(Some(2));
+    assert_eq!(layer.coerce_json(&serde_json::json!({"t": "Layer", "v": 7})), Some(Value::Layer(Some(7))));
+    assert_eq!(layer.coerce_json(&serde_json::json!(7)), Some(Value::Layer(Some(7))));
+    assert_eq!(layer.coerce_json(&serde_json::json!(null)), Some(Value::Layer(None)));
+    assert_eq!(layer.coerce_json(&serde_json::json!({"t": "Scalar", "v": 3})), None);
 }

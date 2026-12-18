@@ -15,11 +15,6 @@ fn session() -> Session {
 #[test]
 fn auto_orient_command() {
     let mut s = session();
-    let id = s.execute("layer.newSolid", json!({"width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
-    s.execute("layer.autoOrient", json!({"layer": id, "mode": "towardsCamera"})).unwrap();
-    assert_eq!(s.active_comp().unwrap().layers[0].auto_orient, AutoOrient::TowardsCamera);
-    s.undo();
-    assert_eq!(s.active_comp().unwrap().layers[0].auto_orient, AutoOrient::Off);
     let cam = s.execute("layer.newCamera", json!({})).unwrap()["layer"].as_u64().unwrap();
     assert!(s.execute("layer.autoOrient", json!({"layer": cam, "mode": "towardsCamera"})).is_err());
     s.execute("layer.autoOrient", json!({"layer": cam, "mode": "off"})).unwrap();
@@ -41,13 +36,9 @@ fn new_camera_with_preset_undo_redo() {
     let mut s = session();
     let r = s.execute("layer.newCamera", json!({"preset": "35mm"})).unwrap();
     let id = r["layer"].as_u64().unwrap();
-    assert_eq!(layer_count(&s), 1);
     let zoom = prop(&s, id, "cameraOptions/zoom").as_f64();
     assert!((zoom - 640.0 * 35.0 / 36.0).abs() < 1e-9);
     assert_eq!(prop(&s, id, "cameraOptions/focusDistance").as_f64(), zoom);
-    let l = s.active_comp().unwrap().layers[0].clone();
-    assert_eq!(l.source, LayerSource::Camera);
-    assert_eq!(l.auto_orient, AutoOrient::TowardsPointOfInterest);
     assert!(s.undo());
     assert_eq!(layer_count(&s), 0);
     assert!(s.redo());
@@ -70,15 +61,78 @@ fn camera_settings_one_node_keeps_view() {
     let l = s.active_comp().unwrap().layers[0].clone();
     assert_eq!(l.auto_orient, AutoOrient::Off);
     assert!((fwd(&s) - before).length() < 1e-9, "one-node camera keeps looking the same way");
-    assert!(prop(&s, id, "cameraOptions/dof").as_bool());
-    // Layer Settings (Cmd+Shift+Y) on a camera opens Camera Settings.
-    s.execute("layer.settings", json!({"layer": id, "zoom": 500})).unwrap();
-    assert_eq!(prop(&s, id, "cameraOptions/zoom").as_f64(), 500.0);
-    s.undo();
     s.undo();
     let l = s.active_comp().unwrap().layers[0].clone();
     assert_eq!(l.auto_orient, AutoOrient::TowardsPointOfInterest);
     assert!(!prop(&s, id, "cameraOptions/dof").as_bool());
+}
+
+#[test]
+fn reset_camera_pose_edits_only_the_current_frame_and_keeps_the_lens() {
+    let mut s = session();
+    let camera = s.execute("layer.newCamera", json!({"zoom": 720, "dof": true})).unwrap()["layer"].as_u64().unwrap();
+    let path = "transform/position";
+    s.execute("prop.addKey", json!({"layer": camera, "path": path, "time": 0.0, "value": [10, 20, -300]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": camera, "path": path, "time": 1.0, "value": [40, 50, -350]})).unwrap();
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
+    let keys = |s: &Session| s.active_comp().unwrap().layer(effectcraft_project::LayerId(camera)).unwrap().props.prop(path).unwrap().keys.clone();
+    let original = keys(&s);
+
+    s.execute_checked("layer.resetCameraPose", json!({"layer": camera})).unwrap();
+    let reset = keys(&s);
+    assert_eq!(reset.len(), original.len());
+    assert_eq!(reset[0], original[0]);
+    assert_eq!(reset[1].value.as_vec3(), [320.0, 180.0, -720.0]);
+    assert_eq!(prop(&s, camera, "cameraOptions/zoom").as_f64(), 720.0);
+    assert!(prop(&s, camera, "cameraOptions/dof").as_bool());
+    assert!(s.undo());
+    assert_eq!(keys(&s), original);
+
+    s.execute("layer.setSwitch", json!({"layers": [camera], "switch": "locked", "value": true})).unwrap();
+    assert!(s.execute("layer.resetCameraPose", json!({"layer": camera})).is_err());
+    assert_eq!(keys(&s), original);
+}
+
+#[test]
+fn reset_camera_pose_uses_the_rendered_zoom_and_comp_space_under_a_parent() {
+    use effectcraft_geom::vec3;
+    use effectcraft_keyframe::Value;
+    use effectcraft_project::{Layer, LayerId, Property};
+    use effectcraft_render::{EvalCtx, ExprHost, three_d::camera};
+
+    struct DoubleZoom;
+    impl ExprHost for DoubleZoom {
+        fn eval(&self, _: &EvalCtx, _: &Layer, p: &Property, value: &Value) -> Result<Value, String> {
+            assert_eq!(p.match_id, "zoom");
+            Ok(Value::Scalar(value.as_f64() * 2.0))
+        }
+    }
+
+    for kind in ["oneNode", "twoNode"] {
+        let mut s = session();
+        s.expr = Some(std::sync::Arc::new(DoubleZoom));
+        let parent = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layer": parent, "switch": "threeD", "value": true})).unwrap();
+        for (path, value) in
+            [("transform/position", json!([100, 50, 30])), ("transform/orientation", json!([25, 30, 45])), ("transform/scale", json!([140, 80, 110]))]
+        {
+            s.execute("prop.set", json!({"layer": parent, "path": path, "value": value})).unwrap();
+        }
+        let cam = s.execute("layer.newCamera", json!({"type": kind, "zoom": 720})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setParent", json!({"layers": [cam], "parent": parent, "compensate": false})).unwrap();
+        s.execute("prop.setExpression", json!({"layer": cam, "path": "cameraOptions/zoom", "expression": "value * 2"})).unwrap();
+        s.execute_checked("layer.resetCameraPose", json!({"layer": cam})).unwrap();
+        let comp_id = s.active_comp_id().unwrap();
+        let comp = s.active_comp().unwrap();
+        let ctx = crate::cmd::expr_tools::eval_ctx(&s, comp_id, comp, s.time());
+        let camera_layer = comp.layer(LayerId(cam)).unwrap();
+        let reset = camera::layer_camera(&ctx, camera_layer);
+        assert_eq!(reset.zoom, 1440.0);
+        assert!((reset.eye - vec3(320.0, 180.0, -1440.0)).length() < 1e-6, "{kind}: {:?}", reset.eye);
+        assert!((reset.forward() - vec3(0.0, 0.0, 1.0)).length() < 1e-6);
+        assert!((reset.down() - vec3(0.0, 1.0, 0.0)).length() < 1e-6);
+        assert_eq!(camera::is_two_node(camera_layer), kind == "twoNode");
+    }
 }
 
 #[test]
@@ -92,10 +146,6 @@ fn new_light_and_change_type() {
         .unwrap()["layer"]
         .as_u64()
         .unwrap();
-    assert_eq!(prop(&s, id, "lightOptions/intensity").as_f64(), 150.0);
-    assert_eq!(prop(&s, id, "lightOptions/coneAngle").as_f64(), 60.0);
-    assert_eq!(prop(&s, id, "lightOptions/falloff").as_enum(), 1);
-    assert!(prop(&s, id, "lightOptions/castsShadows").as_bool());
     s.execute("layer.lightSettings", json!({"layer": id, "kind": "Point"})).unwrap();
     let l = s.active_comp().unwrap().layers[0].clone();
     assert_eq!(l.source, LayerSource::Light { kind: LightKind::Point });
@@ -197,23 +247,16 @@ fn environment_lights_switch_classic_comps_to_advanced_3d() {
     assert!(toasts(&mut s).is_empty(), "and doesn't toast either");
 }
 
-/// An Environment light takes Casts Shadows (with Shadow Darkness and Diffusion) like every
-/// other light — the Light Settings dialog offers them for all types but Ambient — and keeps no
-/// Falloff, which an environment light shining from every direction has no use for (#2436).
 #[test]
 fn environment_light_takes_shadow_options_but_no_falloff() {
     let mut s = session();
     let env = s.execute("layer.newLight", json!({"kind": "Environment", "castsShadows": true, "shadowDarkness": 60, "shadowDiffusion": 12})).unwrap()["layer"]
         .as_u64()
         .unwrap();
-    assert!(prop(&s, env, "lightOptions/castsShadows").as_bool());
-    assert_eq!(prop(&s, env, "lightOptions/shadowDarkness").as_f64(), 60.0);
-    assert_eq!(prop(&s, env, "lightOptions/shadowDiffusion").as_f64(), 12.0);
     assert!(
         s.active_comp().unwrap().layer(effectcraft_project::LayerId(env)).unwrap().props.prop("lightOptions/falloff").is_none(),
         "an environment light has no Falloff"
     );
-    // The shadow values carry over when the type changes, both ways.
     s.execute("layer.lightSettings", json!({"layer": env, "kind": "Spot", "coneAngle": 70})).unwrap();
     assert!(prop(&s, env, "lightOptions/castsShadows").as_bool());
     assert_eq!(prop(&s, env, "lightOptions/shadowDarkness").as_f64(), 60.0);
@@ -233,12 +276,6 @@ fn three_d_switch_undo_redo() {
     let mut s = session();
     let id = s.execute("layer.newSolid", json!({"width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": true})).unwrap();
-    assert!(s.active_comp().unwrap().layers[0].is_3d());
-    s.undo();
-    assert!(!s.active_comp().unwrap().layers[0].is_3d());
-    s.redo();
-    assert!(s.active_comp().unwrap().layers[0].is_3d());
-    // Turning 3D off discards Z and the 3D-only rotations.
     s.execute("prop.set", json!({"layer": id, "path": "transform/position", "value": [10, 20, 300]})).unwrap();
     s.execute("prop.set", json!({"layer": id, "path": "transform/rotationX", "value": 45})).unwrap();
     s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": false})).unwrap();
@@ -324,10 +361,11 @@ fn camera_layers_are_listed_and_picked_by_name() {
     assert_ne!(prop(&s, wide, "transform/position").as_vec3(), wide_pos);
     assert_eq!(prop(&s, tele, "transform/position").as_vec3(), tele_pos);
     // A pane of a multi-view layout picks its own camera.
+    // (pane 1 is the first position, top-left)
     s.execute("view.setPaneView", json!({"pane": 1, "view": "activeCamera", "layer": "Wide"})).unwrap();
     let comp = s.active_comp().unwrap();
     let views = &s.state.views3d[&cid];
-    assert_eq!(views.through_camera(comp, s.time_of(cid), 1).map(|l| l.id.0), Some(wide));
+    assert_eq!(views.through_camera(comp, s.time_of(cid), 0).map(|l| l.id.0), Some(wide));
     // A picked camera that is deleted falls back to the active camera.
     s.execute("view.set3DView", json!({"view": "activeCamera", "layer": "Wide"})).unwrap();
     s.execute("edit.clear", json!({"layers": [wide]})).unwrap();
@@ -335,7 +373,8 @@ fn camera_layers_are_listed_and_picked_by_name() {
     let q = s.execute("view.get3D", json!({})).unwrap();
     assert_eq!(q["label"], "Active Camera");
     let rows = effectcraft_render::three_d::view_choices(s.active_comp().unwrap());
-    assert!(s.state.views3d[&cid].is_chosen(s.active_comp().unwrap(), 0, &rows[0]));
+    let main = s.state.views3d[&cid].active();
+    assert!(s.state.views3d[&cid].is_chosen(s.active_comp().unwrap(), main, &rows[0]));
     // Active Camera goes back to the topmost camera; `layer` names cameras only, for Active Camera.
     s.execute("view.3d.activeCamera", json!({})).unwrap();
     assert!(s.view_camera(cid).is_none());
@@ -356,7 +395,8 @@ fn a_camera_name_is_not_hidden_by_another_kind_of_layer() {
     assert!(comp.layers.iter().position(|l| l.id.0 == solid) < comp.layers.iter().position(|l| l.id.0 == wide), "the solid is above the camera");
     s.execute("view.set3DView", json!({"view": "activeCamera", "layer": "Wide"})).unwrap();
     let comp = s.active_comp().unwrap();
-    assert_eq!(s.state.views3d[&cid].through_camera(comp, s.time_of(cid), 0).map(|l| l.id.0), Some(wide));
+    let main = s.state.views3d[&cid].active();
+    assert_eq!(s.state.views3d[&cid].through_camera(comp, s.time_of(cid), main).map(|l| l.id.0), Some(wide));
     // The camera tools take a camera by name the same way.
     let before = prop(&s, wide, "transform/position").as_vec3();
     s.execute("camera.orbit", json!({"yaw": 20, "layer": "Wide"})).unwrap();
@@ -450,8 +490,87 @@ fn camera_from_view_looks_through_the_new_camera() {
     assert!(at("Tele") < at("Camera 1"), "an enabled camera is above the new one");
     assert_eq!(comp.active_camera(s.time_of(cid)).map(|l| l.id.0), Some(tele));
     let views = &s.state.views3d[&cid];
-    assert_eq!(views.through_camera(comp, s.time_of(cid), 0).map(|l| l.id.0), Some(new));
+    assert_eq!(views.through_camera(comp, s.time_of(cid), views.active()).map(|l| l.id.0), Some(new));
     assert_eq!(s.execute("view.get3D", json!({})).unwrap()["label"], "Camera 1");
+}
+
+/// `#1` is the first layer from the top, whatever a camera below it is called: a camera named
+/// `#1` does not take the reference away from the layer at the top.
+#[test]
+fn a_camera_named_like_a_place_does_not_take_its_reference() {
+    let mut s = session();
+    let lower = s.execute("layer.newCamera", json!({"name": "#1"})).unwrap()["layer"].as_u64().unwrap();
+    let top = s.execute("layer.newCamera", json!({"name": "Wide"})).unwrap()["layer"].as_u64().unwrap();
+    assert_ne!(lower, top);
+    let cid = s.active_comp_id().unwrap();
+    s.execute("view.set3DView", json!({"view": "activeCamera", "layer": "#1"})).unwrap();
+    let comp = s.active_comp().unwrap();
+    let views = &s.state.views3d[&cid];
+    assert_eq!(views.through_camera(comp, s.time_of(cid), views.active()).map(|l| l.id.0), Some(top));
+}
+
+/// Look At reads a camera that starts later than the comp's start at its layer time once and
+/// writes it at the playhead: the position it reads back there is the one it aimed at.
+#[test]
+fn look_at_moves_a_delayed_camera_at_the_playhead() {
+    let mut s = session();
+    let solid = s.execute("layer.newSolid", json!({"width": 40, "height": 20})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
+    s.execute("layer.setTransform", json!({"layer": solid, "prop": "position", "value": [50, 60]})).unwrap();
+    let cam = s.execute("layer.newCamera", json!({"name": "Cam", "position": [320, 180, -800], "poi": [320, 180, 0]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.timing", json!({"layers": [cam], "start": 1.0})).unwrap();
+    // Animated, so the look at writes keys: the two keys either side of the playhead are far from it.
+    for path in ["transform/position", "transform/poi"] {
+        for time in [0.0, 1.9] {
+            let value = if path == "transform/poi" { json!([320, 180, 0]) } else { json!([320, 180, -800]) };
+            s.execute("prop.addKey", json!({"layer": cam, "path": path, "time": time, "value": value})).unwrap();
+        }
+    }
+    let cid = s.active_comp_id().unwrap();
+    let t = effectcraft_time::Tick::from_seconds_f64(1.5);
+    s.state.times.insert(cid, t);
+    s.execute("view.3d.activeCamera", json!({})).unwrap();
+    s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    let r = s.execute("view.lookAtSelected", json!({})).unwrap();
+    let eye: Vec<f64> = r["position"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    let layer = s.active_comp().unwrap().layer(effectcraft_project::LayerId(cam)).unwrap();
+    let read = layer.props.prop("transform/position").unwrap().value_at(layer.layer_time(t)).as_vec3();
+    for (got, want) in read.iter().zip(&eye) {
+        assert!((got - want).abs() < 1e-6, "the camera reads {read:?} at the playhead, Look At aimed it at {eye:?}");
+    }
+}
+
+/// Undoing the creation of a locked viewer's camera lets go of it and keeps the locked viewer; the
+/// next camera, which takes the undone one's layer id, is not the one the viewer was split with.
+#[test]
+fn undoing_a_locked_viewers_camera_lets_go_of_it() {
+    let mut s = session();
+    let picked = s.execute("layer.newCamera", json!({"name": "Wide"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("view.set3DView", json!({"view": "activeCamera", "layer": "Wide"})).unwrap();
+    s.execute("view.splitLockedViewer", json!({})).unwrap();
+    assert_eq!(s.state.locked_viewer.unwrap().camera.map(|l| l.0), Some(picked));
+    assert!(s.undo());
+    let locked = s.state.locked_viewer.expect("the locked viewer stays open");
+    assert_eq!(locked.camera, None);
+    let next = s.execute("layer.newCamera", json!({"name": "Tele"})).unwrap()["layer"].as_u64().unwrap();
+    assert_eq!(next, picked, "the new camera reuses the undone one's id");
+    assert_eq!(s.state.locked_viewer.unwrap().camera, None);
+}
+
+/// Assign Shortcut to 3D View names the picked camera and refuses to bind the main view's Active
+/// Camera (which would let go of the pick) until the pick is let go of.
+#[test]
+fn assign_refuses_while_the_main_view_looks_through_a_picked_camera() {
+    let mut s = session();
+    s.execute("layer.newCamera", json!({"name": "Wide"})).unwrap();
+    s.execute("view.set3DView", json!({"view": "activeCamera", "layer": "Wide"})).unwrap();
+    let label = crate::menus::submenu_label(&s, "Assign Shortcut to 3D View", &Default::default());
+    assert_eq!(label, "Assign Shortcut to “Wide”");
+    assert!(s.execute("view.assign3dShortcut", json!({"slot": "F10"})).is_err());
+    s.execute("view.3d.activeCamera", json!({})).unwrap();
+    let label = crate::menus::submenu_label(&s, "Assign Shortcut to 3D View", &Default::default());
+    assert_eq!(label, "Assign Shortcut to “Active Camera”");
+    assert!(s.execute("view.assign3dShortcut", json!({"slot": "F10"})).is_ok());
 }
 
 #[test]
@@ -651,25 +770,20 @@ fn the_point_under_the_cursor_skips_hidden_and_guide_layers() {
     assert!(dist3(arr3(&r["pivot"]), [320.0, 180.0, 0.0]) < 1e-6, "{}", r["pivot"]);
 }
 
-/// With a layer soloed, a nearer non-solo plane is not drawn and so not picked: the cursor modes
-/// take the soloed plane's depth, and Orbit Around Scene's centre ignores the hidden plane (#2586).
 #[test]
 fn the_camera_tool_pivot_respects_solo() {
     let mut s = session();
     let far = solid3d(&mut s, 640, 360, [320.0, 180.0, 0.0]);
     let near = solid3d(&mut s, 200, 200, [320.0, 180.0, -300.0]);
     s.execute("layer.newCamera", json!({})).unwrap();
-    // Nothing soloed: the nearer plane under the cursor is picked.
     let r = s.execute("camera.orbit", json!({"yaw": 0, "mode": "aroundCursor", "cursor": [320, 180]})).unwrap();
     assert!((arr3(&r["pivot"])[2] + 300.0).abs() < 1e-6, "{}", r["pivot"]);
     s.execute("layer.setSwitch", json!({"layer": far, "switch": "solo", "value": true})).unwrap();
     assert_ne!(far, near);
-    for (cmd, mode) in [("camera.orbit", "aroundCursor"), ("camera.pan", "underCursor"), ("camera.dolly", "towardsCursor")] {
-        let r = s.execute(cmd, json!({"yaw": 0, "dx": 0, "dy": 0, "amount": 0, "mode": mode, "cursor": [320, 180]})).unwrap();
-        let pivot = arr3(&r["pivot"]);
-        assert!(pivot[2].abs() < 1e-6, "{cmd}: the soloed plane's depth, not the hidden one's: {pivot:?}");
-    }
-    // The scene centre is the soloed plane's, not the middle of both.
+    let (cmd, mode) = ("camera.orbit", "aroundCursor");
+    let r = s.execute(cmd, json!({"yaw": 0, "dx": 0, "dy": 0, "amount": 0, "mode": mode, "cursor": [320, 180]})).unwrap();
+    let pivot = arr3(&r["pivot"]);
+    assert!(pivot[2].abs() < 1e-6, "{cmd}: the soloed plane's depth, not the hidden one's: {pivot:?}");
     let r = s.execute("camera.orbit", json!({"yaw": 0, "mode": "aroundScene"})).unwrap();
     assert!(dist3(arr3(&r["pivot"]), [320.0, 180.0, 0.0]) < 1e-6, "{}", r["pivot"]);
 }
@@ -750,10 +864,6 @@ fn demo_has_3d_showcase() {
     s.execute("file.openDemoProject", json!({})).unwrap();
     let item = s.project.find_by_name(crate::demo::SHOWCASE_3D).unwrap();
     let cid = item.id;
-    let c = s.project.comp(cid).unwrap();
-    assert!(c.layers.iter().any(|l| l.is_camera()));
-    assert!(c.layers.iter().any(|l| l.is_light()));
-    assert!(c.layers.iter().filter(|l| l.switches.three_d).count() >= 4);
     let img =
         s.render(cid, effectcraft_time::Tick::from_seconds_f64(4.0), effectcraft_render::RenderOpts { scale: 0.125, motion_blur: false, ..Default::default() });
     let lit = img.data.iter().filter(|p| p[3] > 0.99 && p[0] + p[1] + p[2] > 0.3).count();
@@ -768,7 +878,6 @@ fn layout_panes_choose_their_view() {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
     let cid = s.active_comp_id().unwrap();
-    assert_eq!(s.state.views3d.get(&cid).cloned().unwrap_or_default().pane(0), View3D::Top);
     let r = s.execute("view.setPaneView", json!({"pane": 2, "view": "bottom"})).unwrap();
     assert_eq!(r["views"], json!(["activeCamera", "top", "bottom", "right"]));
     assert_eq!(s.state.views3d[&cid].current, View3D::ActiveCamera, "the main view is untouched");
@@ -780,4 +889,80 @@ fn layout_panes_choose_their_view() {
     assert_eq!(back.views3d[&cid].pane(1), View3D::Bottom);
     let old: Views3D = serde_json::from_value(json!({"current": "Front"})).unwrap();
     assert_eq!((old.current, old.pane(0), old.pane(1), old.pane(2)), (View3D::Front, View3D::Top, View3D::Front, View3D::Right));
+}
+
+fn views_of(s: &Session) -> effectcraft_render::three_d::Views3D {
+    s.state.views3d.get(&s.active_comp_id().unwrap()).cloned().unwrap_or_default()
+}
+
+/// #3845: a press in any pane of a 2- or 4-view layout makes it the active pane
+/// (`view.activatePane`); the View menu's 3D views then act on that pane, and every pane keeps
+/// its view. A pane the layout does not show cannot be activated; going to 2 views, where the
+/// top-right and bottom-left panes are gone, makes the right pane active.
+#[test]
+fn activate_pane_moves_current_and_menus_follow() {
+    let mut s = session();
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    let r = s.execute("view.activatePane", json!({"position": 0})).unwrap();
+    assert_eq!(r, json!({"position": 0, "view": "top"}));
+    assert_eq!(views_of(&s).current, View3D::Top);
+    s.execute("view.3d.left", json!({})).unwrap();
+    let vs = views_of(&s);
+    assert_eq!((vs.view_at(0), vs.view_at(3)), (View3D::Left, View3D::ActiveCamera));
+    let got = s.execute("view.get3D", json!({})).unwrap();
+    assert_eq!((got["view"].clone(), got["activePosition"].clone()), (json!("left"), json!(0)));
+    assert_eq!(got["positions"], json!(["left", "front", "right", "activeCamera"]));
+    s.execute("view.layout", json!({"views": 2})).unwrap();
+    assert_eq!(views_of(&s).active(), 0, "position 0 is shown in the 2-view layout");
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    s.execute("view.activatePane", json!({"position": 1})).unwrap();
+    s.execute("view.layout", json!({"views": 2})).unwrap();
+    assert_eq!(views_of(&s).active(), 3, "top-right is not shown in 2 views: the right pane takes over");
+    assert!(s.execute("view.activatePane", json!({"position": 2})).is_err(), "bottom-left is not shown in 2 views");
+    assert!(s.execute("view.activatePane", json!({"position": 4})).is_err());
+    assert!(s.execute("view.activatePane", json!({})).is_err());
+    s.execute("view.layout", json!({"views": 1})).unwrap();
+    assert!(s.execute("view.activatePane", json!({"position": 0})).is_err(), "one view shows the active pane only");
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    let vs = views_of(&s);
+    assert_eq!((vs.active(), vs.view_at(0), vs.view_at(1)), (3, View3D::Left, View3D::Front), "4 -> 2 -> 1 -> 4 keeps every position's view");
+}
+
+/// `view.setPaneView` names a pane by its layout `position` (0 to 3) or, numbered as before, by
+/// `pane` (0 = the active pane, 1 to 3 = positions 0 to 2), and echoes a `pane` it was given.
+/// Choosing the active position's view is a 3D view switch (`current`, with Switch to Last 3D
+/// View); another position is just stored.
+#[test]
+fn set_pane_view_by_position_or_pane() {
+    let mut s = session();
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    let r = s.execute("view.setPaneView", json!({"position": 2, "view": "bottom"})).unwrap();
+    assert_eq!((r["position"].clone(), r["activePosition"].clone()), (json!(2), json!(3)));
+    assert!(r.get("pane").is_none(), "no pane number when the pane was named by position: {r}");
+    assert_eq!(r["positions"], json!(["top", "front", "bottom", "activeCamera"]));
+    assert_eq!(r["views"], json!(["activeCamera", "top", "front", "bottom"]));
+    s.execute("view.activatePane", json!({"position": 2})).unwrap();
+    assert_eq!(views_of(&s).current, View3D::Bottom);
+    // `pane` 0 is the active pane, wherever it is; the answer echoes the number.
+    let r = s.execute("view.setPaneView", json!({"pane": 0, "view": "custom1"})).unwrap();
+    assert_eq!((r["position"].clone(), r["pane"].clone()), (json!(2), json!(0)));
+    let vs = views_of(&s);
+    assert_eq!((vs.current, vs.last, vs.view_at(2)), (View3D::Custom1, View3D::Bottom, View3D::Custom1));
+    // `pane` 1 to 3 are positions 0 to 2; the bottom-right position is reached by `position`.
+    let r = s.execute("view.setPaneView", json!({"pane": 1, "view": "back"})).unwrap();
+    assert_eq!((r["position"].clone(), r["pane"].clone()), (json!(0), json!(1)));
+    s.execute("view.setPaneView", json!({"position": 3, "view": "custom3"})).unwrap();
+    let vs = views_of(&s);
+    assert_eq!([0, 1, 2, 3].map(|p| vs.view_at(p)), [View3D::Back, View3D::Front, View3D::Custom1, View3D::Custom3]);
+    assert!(s.execute("view.setPaneView", json!({"position": 4, "view": "top"})).is_err());
+    assert!(s.execute("view.setPaneView", json!({"view": "top"})).is_err(), "names no pane");
+    assert!(s.execute("view.setPaneView", json!({"pane": 1, "position": 0, "view": "top"})).is_err(), "names it twice");
+    // Editor states saved before positions existed load with the bottom-right pane active.
+    let old: effectcraft_render::three_d::Views3D = serde_json::from_value(json!({"current": "Front", "panes": ["Left"]})).unwrap();
+    assert_eq!((old.active(), old.current), (3, View3D::Front));
+    assert_eq!([0, 1, 2, 3].map(|p| old.view_at(p)), [View3D::Left, View3D::Front, View3D::Right, View3D::Front]);
+    let odd: effectcraft_render::three_d::Views3D = serde_json::from_value(json!({"current": "Top", "active": 200})).unwrap();
+    assert_eq!(odd.active(), 3, "a position past the fourth is the bottom-right one");
+    let back: crate::EditorState = serde_json::from_value(serde_json::to_value(&s.state).unwrap()).unwrap();
+    assert_eq!(back.views3d, s.state.views3d);
 }

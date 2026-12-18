@@ -6,7 +6,6 @@ use super::{
     Align2, Color32, EffectcraftApp, EvalCtx, GroupKind, Layer, Mat3, Node, ParamUi, PropGroup, Property, Rect, Sense, Stroke, Tokens, fw, json, vec2,
 };
 
-// ---------------------------------------------------------------------------------------------
 // Viewer hook
 
 /// Collect point controls through visible parameter groups. Hidden optional slots do not

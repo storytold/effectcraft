@@ -356,7 +356,6 @@ pub(crate) fn alias_json(p: &FootagePlan) -> Vec<u8> {
     .into_bytes()
 }
 
-// ---------------------------------------------------------------------------------------------
 // Emit.
 
 use crate::Chunk;

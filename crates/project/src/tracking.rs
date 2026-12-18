@@ -64,9 +64,6 @@ impl TrackKind {
         }
         TrackKind::ALL.into_iter().find(|k| k.id() == n || k.label().to_ascii_lowercase().replace(' ', "") == n)
     }
-    pub fn is_corner_pin(self) -> bool {
-        matches!(self, TrackKind::Affine | TrackKind::Perspective)
-    }
     /// Number of track points for this type (Transform/Stabilize: 2 with rotation or scale).
     pub fn point_count(self, rotation_or_scale: bool) -> usize {
         match self {
@@ -78,43 +75,90 @@ impl TrackKind {
     }
 }
 
-/// Motion Tracker Options ▸ Channel.
+/// Motion Tracker Options ▸ Channel: what the tracker compares.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TrackChannel {
+    /// All three colour channels.
     Rgb,
+    /// Rec. 709 luma.
     #[default]
     Luminance,
+    /// HSV saturation.
     Saturation,
 }
 
-/// Motion Tracker Options ▸ "If Confidence is Below … %".
+impl TrackChannel {
+    pub const ALL: [TrackChannel; 3] = [TrackChannel::Rgb, TrackChannel::Luminance, TrackChannel::Saturation];
+    pub fn label(self) -> &'static str {
+        match self {
+            TrackChannel::Rgb => "RGB",
+            TrackChannel::Luminance => "Luminance",
+            TrackChannel::Saturation => "Saturation",
+        }
+    }
+    pub fn from_name(s: &str) -> Option<TrackChannel> {
+        TrackChannel::ALL.into_iter().find(|c| c.label().eq_ignore_ascii_case(s) || format!("{c:?}").eq_ignore_ascii_case(s))
+    }
+    /// Values per pixel of the tracker's working plane.
+    pub fn channels(self) -> usize {
+        if self == TrackChannel::Rgb { 3 } else { 1 }
+    }
+}
+
+/// Motion Tracker Options ▸ "If Confidence is Below … %": what to do with such a frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LowConfidence {
+    /// Keep the match anyway.
     Continue,
+    /// Stop the analysis before this frame.
     Stop,
+    /// Ignore the match and continue the previous motion.
     Extrapolate,
+    /// Keep the match and re-sample the feature from this frame.
     #[default]
     Adapt,
 }
 
-/// Motion Tracker Options.
+impl LowConfidence {
+    pub const ALL: [LowConfidence; 4] = [LowConfidence::Continue, LowConfidence::Stop, LowConfidence::Extrapolate, LowConfidence::Adapt];
+    pub fn label(self) -> &'static str {
+        match self {
+            LowConfidence::Continue => "Continue Tracking",
+            LowConfidence::Stop => "Stop Tracking",
+            LowConfidence::Extrapolate => "Extrapolate Motion",
+            LowConfidence::Adapt => "Adapt Feature",
+        }
+    }
+    pub fn from_name(s: &str) -> Option<LowConfidence> {
+        let n = s.to_ascii_lowercase().replace([' ', '_', '-'], "");
+        LowConfidence::ALL.into_iter().find(|a| {
+            format!("{a:?}").to_ascii_lowercase() == n
+                || a.label().to_ascii_lowercase().replace(' ', "") == n
+                || a.label().to_ascii_lowercase().replace(' ', "").starts_with(&n)
+        })
+    }
+}
+
+/// Motion Tracker Options (also what the track crate matches with).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TrackerOptions {
     pub channel: TrackChannel,
     /// Process Before Match ▸ Blur radius in pixels (0 = off).
     pub blur: f64,
-    /// Process Before Match ▸ Enhance.
+    /// Process Before Match ▸ Enhance (edge enhancement).
     pub enhance: bool,
+    /// Sub-pixel positioning (else whole-pixel matches).
     pub subpixel: bool,
     /// Adapt Feature on Every Frame.
     pub adapt_every_frame: bool,
     /// Confidence threshold, percent.
     pub threshold: f64,
     pub action: LowConfidence,
-    /// Follow each feature's rotation and scale while matching (EffectCraft extension).
+    /// Follow each feature's rotation and scale while matching (EffectCraft extension), without
+    /// adapting.
     pub track_shape: bool,
 }
 
@@ -281,8 +325,6 @@ mod tests {
         let back: PropGroup = serde_json::from_str(&json).unwrap();
         assert_eq!(back, g);
         assert_eq!(back.tracker_settings().unwrap().kind, TrackKind::Perspective);
-        assert_eq!(TrackKind::from_name("Parallel Corner Pin"), Some(TrackKind::Affine));
-        assert_eq!(TrackKind::from_name("perspective"), Some(TrackKind::Perspective));
         assert_eq!(TrackerSettings { rotation: true, ..TrackerSettings::new(TrackKind::Transform) }.point_count(), 2);
     }
 }

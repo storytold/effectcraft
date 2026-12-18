@@ -58,7 +58,7 @@ pub fn gop_stats() -> GopStats {
 }
 
 pub use pool::{DEFAULT_BUDGET, MediaPool, PoolStats};
-pub use probe::{DEFAULT_SEQUENCE_RATE, probe, probe_bytes, probe_model, probe_noting};
+pub use probe::{DEFAULT_SEQUENCE_RATE, probe, probe_bytes, probe_bytes_noting, probe_model, probe_noting};
 
 /// Errors from probing or decoding footage.
 #[derive(Clone, Debug, thiserror::Error)]
@@ -101,8 +101,29 @@ impl From<craft_media_source::MediaError> for MediaError {
 }
 
 /// File extensions recognised as stills.
-pub const STILL_EXTENSIONS: &[&str] =
-    &["png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "exr", "tga", "hdr", "psd", "psb", "pcraft", "svg", "pdf", "ai", "eps", "vectorcraft"];
+pub const STILL_EXTENSIONS: &[&str] = &[
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "webp",
+    "tif",
+    "tiff",
+    "bmp",
+    "exr",
+    "tga",
+    "hdr",
+    "psd",
+    "psb",
+    "pcraft",
+    "svg",
+    "pdf",
+    "ai",
+    "eps",
+    "epsf",
+    "epsi",
+    "vectorcraft",
+];
 /// File extensions recognised as audio-only files.
 pub const AUDIO_EXTENSIONS: &[&str] = craft_media_source::AUDIO_EXTENSIONS;
 pub use effectcraft_project::VIDEO_EXTENSIONS;

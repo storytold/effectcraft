@@ -14,6 +14,8 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
+pub use effectcraft_geom::signed_area;
+
 /// A triangle mesh in layer space. Triangles are counter-clockwise in the (x right, y down)
 /// layer coordinates, i.e. `cross(b - a, c - a) > 0`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -274,16 +276,6 @@ pub fn trace(g: &Grid) -> Vec<[f64; 2]> {
         }
     }
     out
-}
-
-pub fn signed_area(p: &[[f64; 2]]) -> f64 {
-    let n = p.len();
-    let mut a = 0.0;
-    for i in 0..n {
-        let (u, v) = (p[i], p[(i + 1) % n]);
-        a += u[0] * v[1] - v[0] * u[1];
-    }
-    a * 0.5
 }
 
 fn seg_dist2(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {

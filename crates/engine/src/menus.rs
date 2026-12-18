@@ -27,7 +27,7 @@
 //! Where EffectCraft has entries After Effects lacks, After Effects' entries keep their order and
 //! the others get a fixed place. File ▸ Import: the project imports sit together where After
 //! Effects has Adobe Premiere Pro Project…, in alphabetical order and named in full (Adobe After
-//! Effects Project…, Adobe Premiere Pro Project…, EffectCraft Project…); the formats only
+//! Effects Project…, EffectCraft Project…, Timeline Interchange File…); the formats only
 //! EffectCraft imports follow a separator at the end, in alphabetical order (#3103).
 
 use std::sync::OnceLock;
@@ -217,8 +217,14 @@ pub fn dynamic_nodes(s: &Session, name: &str, cx: &DynCtx) -> (Vec<MenuNode>, Op
 pub fn submenu_label(s: &Session, label: &str, cx: &DynCtx) -> String {
     match label {
         "Assign Shortcut to 3D View" => {
-            let v = s.active_comp_id().and_then(|c| s.state.views3d.get(&c)).map(|v| v.current).unwrap_or_default();
-            let name = crate::commands::find(crate::commands::view_command(v)).map(|c| c.label).unwrap_or("Active Camera");
+            // The view of the active position, or the camera layer picked for it by name.
+            let cid = s.active_comp_id();
+            let vs = cid.and_then(|c| s.state.views3d.get(&c)).cloned().unwrap_or_default();
+            let picked = cid.and_then(|c| s.project.comp(c)).and_then(|comp| vs.picked_camera_name(comp, vs.active()));
+            let name = match picked {
+                Some(n) => n.to_string(),
+                None => crate::commands::find(crate::commands::view_command(vs.current)).map_or("Active Camera", |c| c.label).to_string(),
+            };
             format!("Assign Shortcut to “{name}”")
         }
         "Assign Shortcut to Workspace" => format!("Assign Shortcut to “{}” Workspace", cx.workspace.unwrap_or("Default")),
@@ -598,8 +604,8 @@ File
     File... | file.import
     Multiple Files... | file.importMultiple
     Adobe After Effects Project... | file.importAep
-    Adobe Premiere Pro Project... | file.importTimeline
     EffectCraft Project... | file.importProject
+    Timeline Interchange File... | file.importTimeline
     Vanishing Point (.vpe)... | file.importVanishingPoint
     Placeholder... | file.importPlaceholder
     Solid... | file.importSolid
@@ -1028,6 +1034,7 @@ Layer
     Link Focus Distance to Layer | camera.linkFocusToLayer
     Set Focus Distance to Layer | camera.setFocusToLayer
     Camera Settings... | layer.cameraSettings
+    Reset Camera Pose at Current Time | layer.resetCameraPose
     Reset 3D View | view.reset3DView
   Light
     Create Lights from 3D Model | light.fromModel

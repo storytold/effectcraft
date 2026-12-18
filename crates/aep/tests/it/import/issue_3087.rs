@@ -2,19 +2,13 @@
 //! files; the values are made up, the layouts are docs/aep-format.md's). The Photoshop layers and
 //! placeholders of the issue are tested in `synthetic.rs` and `placeholders.rs`.
 
+use crate::import::helpers::visit;
 use effectcraft_aep::import::{ImportOptions, ImportResult, LossCategory, import};
 use effectcraft_aep::{Body, Chunk, parse, write};
 use effectcraft_keyframe::Value;
 use effectcraft_project::Project;
 
 const SYNTHETIC: &[u8] = include_bytes!("../../fixtures/synthetic.aep");
-
-fn visit(chunks: &mut [Chunk<'_>], f: &mut dyn FnMut(&mut Chunk<'_>)) {
-    for c in chunks {
-        f(c);
-        visit(c.children_mut(), f);
-    }
-}
 
 fn import_all(bytes: &[u8]) -> (Project, ImportResult) {
     let mut project = Project::default();

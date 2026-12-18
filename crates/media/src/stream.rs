@@ -72,12 +72,81 @@ impl MediaSource {
     }
 }
 
+/// A source the shared route opened, or FilmCraft's reader of the same file (`film`) when the
+/// shared route would place its Vorbis sound at container times and FilmCraft's reader shows the
+/// file's picture: that reader places the packets back to back. A picture only the shared route
+/// decodes, such as FFV1, keeps the file there.
+///
+/// FilmCraft's reader is opened and tried as if the request were not cancelled: the pool keeps the
+/// source it opens for every later request, so a cancelled request opening the file must not keep
+/// it on the shared route.
+fn preferring_film_for_vorbis(craft: craft_media_source::SharedSource, film: impl FnOnce() -> Option<filmcraft_media::SharedSource>) -> MediaSource {
+    let shows = |f: &filmcraft_media::SharedSource| {
+        f.info().video.is_none() || f.video_frame(filmcraft_media::FrameRequest { time: filmcraft_time::Tick::ZERO, scale: 1.0 }).is_ok()
+    };
+    let uncancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let try_film = || craft_media_source::cancel::with_cancel(&uncancelled, || film().filter(shows));
+    match crate::craft_source::places_vorbis_by_container_time(craft.info()).then(try_film).flatten() {
+        Some(film) => MediaSource::Film(film),
+        None => MediaSource::Craft(craft),
+    }
+}
+
+/// FilmCraft keeps unsupported tracks as placeholders when it has no playable track of
+/// that kind. Only strip those placeholders on the MPEG fallback path.
+fn film_fallback(source: filmcraft_media::SharedSource, note: Option<crate::craft_source::MpegOmission>) -> Result<MediaSource> {
+    let Some(note) = note else { return Ok(MediaSource::Film(source)) };
+    let mut info = source.info().clone();
+    if info.video.as_ref().is_some_and(|v| v.codec.ends_with(" (unsupported)")) {
+        info.video = None;
+        info.kind = filmcraft_media::MediaKind::AudioOnly;
+    }
+    // The reader keeps only the first rejected track if no audio plays.
+    // Its codec depends on the stream order, even for the same set of tracks.
+    info.audio_streams.retain(|a| !a.codec.ends_with(" (unsupported)"));
+    if !info.has_video() && info.audio().is_none() {
+        return Err(MediaError::Unsupported(format!("{}: no playable streams", info.name)));
+    }
+    if let Some(warning) = note.message(info.has_video(), info.audio().is_some()) {
+        crate::probe::note_left_out(warning);
+    }
+    if &info == source.info() {
+        return Ok(MediaSource::Film(source));
+    }
+    Ok(MediaSource::Film(Arc::new(MpegFallback { source, info })))
+}
+
+struct MpegFallback {
+    source: filmcraft_media::SharedSource,
+    info: filmcraft_media::MediaInfo,
+}
+
+impl filmcraft_media::MediaSource for MpegFallback {
+    fn info(&self) -> &filmcraft_media::MediaInfo {
+        &self.info
+    }
+
+    fn video_frame(&self, request: filmcraft_media::FrameRequest) -> filmcraft_media::Result<Arc<filmcraft_frame::VideoFrame>> {
+        self.source.video_frame(request)
+    }
+
+    fn audio(&self, start: i64, frames: usize, rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+        self.source.audio(start, frames, rate)
+    }
+
+    fn audio_stream(&self, stream: usize, start: i64, frames: usize, rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+        self.source.audio_stream(stream, start, frames, rate)
+    }
+}
+
 /// Open an in-memory movie/audio source, trying migrated `craft-media-source` routes first.
 pub(crate) fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Result<MediaSource> {
-    if let Some(res) = crate::craft_source::open_bytes(name, bytes.clone()) {
-        return res.map(MediaSource::Craft).map_err(MediaError::from);
+    let film = || filmcraft_codecs::open_bytes(name, bytes.clone());
+    let mut note = None;
+    if let Some(res) = crate::craft_source::open_bytes_with_fallback(name, bytes.clone(), &mut note) {
+        return res.map(|craft| preferring_film_for_vorbis(craft, || film().ok())).map_err(MediaError::from);
     }
-    filmcraft_codecs::open_bytes(name, bytes).map(MediaSource::Film).map_err(MediaError::from)
+    film().map_err(MediaError::from).and_then(|source| film_fallback(source, note))
 }
 
 /// A file on disk read in place: it stays open and only the requested ranges are read.
@@ -173,14 +242,15 @@ pub(crate) fn open_source(path: &Path) -> Option<(Result<MediaSource>, FileStamp
     let stamp = reader.stamp;
     let name = name_of(path);
     let craft_reader: craft_media_source::SharedBytes = reader.clone();
-    if let Ok(head) = craft_media_source::read_range(&*craft_reader, 0, crate::craft_source::NATIVE_SNIFF_HEAD_LEN)
-        && let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader)
-    {
-        return Some((res.map(MediaSource::Craft).map_err(MediaError::from), stamp));
-    }
     let fc_reader: filmcraft_media::SharedReader = reader;
-    let opened = filmcraft_media::reader::open_reader(&name, fc_reader, &filmcraft_codecs::reader_openers(), &filmcraft_codecs::openers());
-    Some((opened.map(MediaSource::Film).map_err(MediaError::from), stamp))
+    let mut note = None;
+    let film = || filmcraft_media::reader::open_reader(&name, fc_reader.clone(), &filmcraft_codecs::reader_openers(), &filmcraft_codecs::openers());
+    if let Ok(head) = craft_media_source::read_range(&*craft_reader, 0, crate::craft_source::NATIVE_SNIFF_HEAD_LEN)
+        && let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader, &mut note)
+    {
+        return Some((res.map(|craft| preferring_film_for_vorbis(craft, || film().ok())).map_err(MediaError::from), stamp));
+    }
+    Some((film().map_err(MediaError::from).and_then(|source| film_fallback(source, note)), stamp))
 }
 
 /// Without a native file system there is no in-place source: always `None`.
@@ -269,11 +339,13 @@ pub(crate) fn probe_source(path: &Path) -> Option<Result<MediaSource>> {
     }
     let name = name_of(path);
     let craft_reader: craft_media_source::SharedBytes = reader.clone();
-    if let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader) {
-        return Some(res.map(MediaSource::Craft).map_err(MediaError::from));
-    }
     let fc_reader: filmcraft_media::SharedReader = reader;
-    filmcraft_codecs::reader_openers().into_iter().find_map(|open| open(&name, legacy_head, &fc_reader)).map(|r| r.map(MediaSource::Film).map_err(Into::into))
+    let mut note = None;
+    let film = || filmcraft_codecs::reader_openers().into_iter().find_map(|open| open(&name, legacy_head, &fc_reader));
+    if let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader, &mut note) {
+        return Some(res.map(|craft| preferring_film_for_vorbis(craft, || film().and_then(|r| r.ok()))).map_err(MediaError::from));
+    }
+    film().map(|r| r.map_err(MediaError::from).and_then(|source| film_fallback(source, note)))
 }
 
 #[cfg(not(any(unix, windows)))]

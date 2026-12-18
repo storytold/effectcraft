@@ -5,9 +5,10 @@
 //! The comp is 33×20 so 24-bit rows (99 bytes) need their padding byte, and a 16-px solid centred
 //! in it sits on a half pixel, so its edges carry partial alpha.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
+use crate::support::out_dir;
 use crate::support::write_tone;
 use craft_media::isobmff::TrackKind;
 use effectcraft_color::Label;
@@ -21,13 +22,6 @@ use effectcraft_time::{FrameRate, Tick};
 const W: u32 = 33;
 const H: u32 = 20;
 const FRAMES: u64 = 6;
-
-fn out_dir(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out/export").join(name);
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("mkdir");
-    d
-}
 
 fn project(audio: Option<&Path>) -> (Project, ItemId) {
     let mut p = Project::default();
@@ -123,6 +117,7 @@ fn ffprobe_streams(path: &Path) -> Option<String> {
         ])
         .arg(path)
         .output()
+        .inspect_err(|_| crate::ffmpeg_skip("ffprobe not found: skipping the oracle"))
         .ok()?;
     assert!(out.status.success(), "ffprobe rejected {}", path.display());
     Some(String::from_utf8_lossy(&out.stdout).to_string())
@@ -149,11 +144,12 @@ fn check(name: &str, channels: Channels) {
         assert_eq!(got.len() as u64, FRAMES);
         want_rgba.truncate(got.len());
         assert!(got == want_rgba, "ffmpeg decodes the rendered frames exactly");
-        let s = ffprobe_streams(&path).unwrap_or_default();
-        let fmt = if alpha { "argb" } else { "rgb24" };
-        assert_eq!(s.trim(), format!("rawvideo|video|raw |{W}|{H}|{fmt}"), "{s}");
+        if let Some(s) = ffprobe_streams(&path) {
+            let fmt = if alpha { "argb" } else { "rgb24" };
+            assert_eq!(s.trim(), format!("rawvideo|video|raw |{W}|{H}|{fmt}"), "{s}");
+        }
     } else {
-        eprintln!("ffmpeg not found: skipping oracle decode");
+        crate::ffmpeg_skip("ffmpeg not found: skipping oracle decode");
     }
 }
 
