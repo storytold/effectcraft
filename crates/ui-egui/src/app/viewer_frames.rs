@@ -1,9 +1,25 @@
 use super::*;
 
 impl EffectcraftApp {
+    /// Frame Render Time: how long the frame on screen in the active viewer took to render, in
+    /// milliseconds (`None` when it wasn't timed). A frame read back from the disk cache is timed
+    /// as its read.
+    pub fn frame_render_ms(&self) -> Option<f64> {
+        let (_, shown) = self.viewer_shown.as_ref()?;
+        let (key, took) = self.viewer_shown_render_time.as_ref()?;
+        let active = self.session.active_comp_id()?;
+        (key == shown && shown.comp == active.0).then_some(took.as_secs_f64() * 1000.0)
+    }
+
+    /// The frame number on screen in the active viewer.
+    #[doc(hidden)]
+    pub fn shown_frame(&self) -> Option<i64> {
+        self.viewer_shown.as_ref().map(|(_, k)| k.frame)
+    }
+
     /// The size of the viewer frame's texture (CPU frames; fitted to the GPU's texture limit).
     pub fn viewer_texture_size(&self) -> Option<[usize; 2]> {
-        self.viewer_tex.as_ref().map(|(t, _, _)| t.size())
+        self.viewer_tex.as_ref().map(|t| t.handle.size())
     }
 
     /// The viewer's current pixels as 8-bit premultiplied RGBA, reading a GPU frame back the

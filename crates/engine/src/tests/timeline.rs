@@ -702,9 +702,13 @@ fn time_set_round_trips_the_displayed_timecode_at_drop_frame_rates() {
             let r = s.execute("time.set", json!({"timecode": display})).unwrap();
             assert_eq!(r["frame"], frame, "{fps} fps: displayed {display}");
         }
-        // Explicit drop-frame fields still mean drop-frame.
-        let r = s.execute("time.set", json!({"timecode": "0;01;00;02"})).unwrap();
-        assert_eq!(r["frame"], if fps > 30.0 { 3598 } else { 1800 });
+        // Explicit drop-frame fields still mean drop-frame: the first label of minute 1 skips
+        // frames 0-1 at 29.97 (`;02`) and 0-3 at 59.94 (`;04`), so that label is frame 1800 / 3600.
+        let (first, skipped) = if fps > 30.0 { ("0;01;00;04", "0;01;00;02") } else { ("0;01;00;02", "0;01;00;00") };
+        let r = s.execute("time.set", json!({"timecode": first})).unwrap();
+        assert_eq!(r["frame"], if fps > 30.0 { 3600 } else { 1800 });
+        // A drop-frame label that names no frame is refused, not read as a nearby frame.
+        assert!(s.execute("time.set", json!({"timecode": skipped})).is_err(), "{fps} fps: {skipped} is a skipped label");
     }
 }
 
