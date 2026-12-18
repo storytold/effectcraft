@@ -1,5 +1,13 @@
 use super::*;
 
+/// The camera a side pane looks through: `view` is the 3D view camera (`None`: the comp's own
+/// camera), `camera` a camera layer picked for the pane (`None`: none picked).
+#[derive(Clone, Copy)]
+pub(crate) struct PaneLens {
+    pub(crate) view: Option<effectcraft_engine::render::three_d::CameraState>,
+    pub(crate) camera: Option<effectcraft_engine::project::LayerId>,
+}
+
 impl EffectcraftApp {
     /// Frame Render Time: how long the frame on screen in the active viewer took to render, in
     /// milliseconds (`None` when it wasn't timed). A frame read back from the disk cache is timed
@@ -191,7 +199,8 @@ impl EffectcraftApp {
 
     /// The frame the side pane at layout position `pos` of the view layout shows: frame `frame` of
     /// `comp` at `scale` through the 3D view camera `view` (`None`: through the comp's own camera,
-    /// as an Active Camera pane or a 2D comp's panes show it), a draft of the whole frame. As a
+    /// as an Active Camera pane or a 2D comp's panes show it; `camera`: a camera layer picked for
+    /// the pane, evaluated at each frame's own time), a draft of the whole frame. As a
     /// passive viewer's: the cached frame, or while that renders (an edit, a drag) the newest
     /// completed revision of the same frame after `drawn`, the frame the pane drew last, never
     /// another time or view. Until the exact frame is cached it stays asked for, one queued frame
@@ -202,12 +211,12 @@ impl EffectcraftApp {
         comp: ItemId,
         frame: i64,
         scale: f64,
-        view: Option<effectcraft_engine::render::three_d::CameraState>,
+        lens: PaneLens,
         pos: usize,
         drawn: Option<FrameKey>,
     ) -> (FrameKey, Option<(FrameKey, frames::FrameImage)>) {
-        let opts = RenderOpts { view, draft: true, roi: None, ..self.frame_opts(comp, scale) };
-        let view_key = view_key(view);
+        let opts = RenderOpts { view: lens.view, camera: lens.camera, draft: true, roi: None, ..self.frame_opts(comp, scale) };
+        let view_key = view_key(lens.view);
         let key = FrameKey {
             revision: self.session.revision,
             content: self.frames.content_of(&self.session.project, self.session.revision, comp),
@@ -279,7 +288,13 @@ impl EffectcraftApp {
         if let Some(r) = roi {
             r.map(f64::to_bits).hash(&mut h);
         }
-        let Some(cam) = self.session.view_camera(comp) else { return if roi.is_some() { h.finish() | 1 } else { 0 } };
+        // A picked camera layer is hashed by its id, not by the camera as it is at the playhead:
+        // the frames of the series look through it at their own times.
+        let picked = self.session.view_camera_layer(comp);
+        if let Some(id) = picked {
+            id.0.hash(&mut h);
+        }
+        let Some(cam) = self.session.view_override(comp) else { return if roi.is_some() || picked.is_some() { h.finish() | 1 } else { 0 } };
         hash_camera(&cam, &mut h);
         h.finish() | 1
     }
@@ -333,7 +348,10 @@ impl EffectcraftApp {
                 || (self.ui.viewer.cpu_preview == craft_preview_policy::Mode::Performance
                     && (self.cpu_preview(comp, scale) || (base != scale && self.cpu_preview(comp, base)))
                     && (self.playback.playing || self.ui.viewer.interacting || self.ui.viewer.property_interacting)),
-            view: self.session.view_camera(comp),
+            view: self.session.view_override(comp),
+            // A picked camera layer is not evaluated here: the renderer does it at each frame's
+            // own time, and the key stays the same for every frame of the series.
+            camera: self.session.view_camera_layer(comp),
             roi,
             // The desktop opt-in requests a resident chain. Auto benchmarks
             // individual frames with a blocking GPU wait and may switch to CPU.

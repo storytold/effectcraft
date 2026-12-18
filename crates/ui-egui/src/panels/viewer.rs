@@ -41,6 +41,18 @@ pub(crate) fn view3d_label(v: View3D) -> &'static str {
     crate::i18n::command_label(id, v.label())
 }
 
+/// A row of a 3D View menu in the interface's language: a camera layer by its name, a view by
+/// [`view3d_label`].
+pub(crate) fn choice_label(c: &three_d::ViewChoice) -> String {
+    c.camera.as_ref().map_or_else(|| view3d_label(c.view).to_string(), |(_, name)| name.clone())
+}
+
+/// The name of the view at layout position `pos`: the camera layer picked by name, else
+/// [`view3d_label`].
+pub(crate) fn pane_view_label(views: &three_d::Views3D, comp: &Comp, pos: usize) -> String {
+    views.picked_camera_name(comp, pos).map_or_else(|| view3d_label(views.view_at(pos)).to_string(), str::to_string)
+}
+
 /// Viewer mapping published each frame (for the control channel and other panels).
 #[derive(Clone, Copy, Debug)]
 pub struct ViewerMap {
@@ -931,13 +943,14 @@ fn phase_rigs(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
 
     // Cameras and lights (wireframes) and the 3D view name.
     if comp.has_3d() {
-        let through_active = VIEW_CAM.with(|c| c.get()).is_none();
+        let views = app.session.state.views3d.get(&cid).cloned().unwrap_or_default();
+        let active = views.active();
+        let through = views.through_camera(comp, time, active);
         let handles = (app.ui.tool == Tool::Selection && app.layer_controls_visible()).then_some(&mut v.light_handles);
-        draw_rigs(app, &painter, &map, ectx, &selected, cam_state(ectx), through_active, None, handles);
-        let view = app.session.state.views3d.get(&cid).map(|v| v.current).unwrap_or_default();
-        let label = match (view, comp.active_camera(time)) {
-            (View3D::ActiveCamera, Some(c)) => crate::i18n::tr_args("Active Camera ({})", &[&c.name]),
-            (v, _) => view3d_label(v).to_string(),
+        draw_rigs(app, &painter, &map, ectx, &selected, cam_state(ectx), through.map(|l| l.id), None, handles);
+        let label = match (views.view_at(active), through) {
+            (View3D::ActiveCamera, Some(c)) if views.picked_camera_name(comp, active).is_none() => crate::i18n::tr_args("Active Camera ({})", &[&c.name]),
+            _ => pane_view_label(&views, comp, active),
         };
         painter.text(area.left_top() + vec2(12.0, 10.0), Align2::LEFT_TOP, label, Tokens::ui(12.0), t.text_dim);
     }
