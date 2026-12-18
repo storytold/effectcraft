@@ -10,12 +10,16 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use craft_zip::{Compression, Writer};
+use effectcraft_engine::project::render_queue::RenderStatus;
+use effectcraft_engine::render_queue::ItemUpdate;
 
 type Entry = (String, Arc<[u8]>);
 pub(crate) type Outputs = BTreeMap<String, Arc<[u8]>>;
 
 /// The largest ZIP offered as one download. A larger file gets a part of its own.
 pub(crate) const PART_BYTES: usize = 64 << 20;
+/// Two maximum-sized strict modules can wait for download in one tab.
+pub(crate) const PENDING_BYTES: usize = 512 << 20;
 /// A bound on the ZIP64 local header, central record and descriptor bytes of one entry, excluding its name.
 const ENTRY_OVERHEAD: usize = 256;
 /// A bound on the end records of one archive.
@@ -152,9 +156,36 @@ fn split(files: Outputs, part_bytes: usize) -> Vec<Part> {
     groups.into_iter().map(|entries| Part::new(entries, true)).collect()
 }
 
+/// Worker messages are ordered by queue item. Rejecting a module must prevent
+/// its individual files (or a later module) from turning the same item into a
+/// partial success. Start fresh at the next item, even after a worker error.
+#[derive(Default)]
+pub(crate) struct ItemDelivery {
+    refused: bool,
+}
+
+impl ItemDelivery {
+    pub(crate) fn accept(&mut self, pending: &Deliveries, bytes: usize) -> bool {
+        self.refused |= !pending.fits(bytes);
+        !self.refused
+    }
+
+    pub(crate) fn update(&mut self, update: &mut ItemUpdate, full: impl FnOnce() -> String) {
+        if let ItemUpdate::Finished { status, output, timing, .. } = update {
+            if self.refused && matches!(status, RenderStatus::Done) {
+                *status = RenderStatus::Failed(full());
+                *output = None;
+                *timing = None;
+            }
+            self.refused = false;
+        }
+    }
+}
+
 /// Render outputs waiting to download, kept for the session until delivered or dismissed.
 pub(crate) struct Deliveries {
     collecting: Outputs,
+    retained: usize,
     batches: Vec<Batch>,
     next_id: u64,
     part_bytes: usize,
@@ -162,7 +193,7 @@ pub(crate) struct Deliveries {
 
 impl Deliveries {
     pub(crate) const fn new(part_bytes: usize) -> Self {
-        Self { collecting: Outputs::new(), batches: Vec::new(), next_id: 1, part_bytes }
+        Self { collecting: Outputs::new(), retained: 0, batches: Vec::new(), next_id: 1, part_bytes }
     }
 
     /// Collect an output. A path already collected first seals the batch, so the earlier render
@@ -170,6 +201,7 @@ impl Deliveries {
     #[must_use]
     pub(crate) fn add(&mut self, path: &str, data: Arc<[u8]>) -> Option<(u64, usize)> {
         let offer = if self.collecting.contains_key(path) { self.seal() } else { None };
+        self.retained += data.len();
         self.collecting.insert(path.to_owned(), data);
         offer
     }
@@ -208,6 +240,7 @@ impl Deliveries {
         let result = p.payload().and_then(|bytes| send(&p.name, &bytes));
         match &result {
             Ok(()) => {
+                self.retained -= p.bytes;
                 p.state = PartState::Delivered;
                 p.entries = Vec::new();
                 if self.batches[b].parts.iter().all(|p| p.state == PartState::Delivered) {
@@ -221,7 +254,13 @@ impl Deliveries {
 
     /// Forget a batch and release its bytes.
     pub(crate) fn dismiss(&mut self, id: u64) {
-        self.batches.retain(|b| b.id != id);
+        if let Some(i) = self.batches.iter().position(|b| b.id == id) {
+            for p in self.batches.remove(i).parts {
+                if p.state != PartState::Delivered {
+                    self.retained -= p.bytes;
+                }
+            }
+        }
     }
 
     /// Batches with a part still to download.
@@ -229,9 +268,14 @@ impl Deliveries {
         &self.batches
     }
 
-    /// Bytes held for parts not yet delivered.
+    /// Count unflushed files too. A later write of the same path needs its own bytes.
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.batches.iter().flat_map(|b| &b.parts).filter(|p| p.state != PartState::Delivered).map(|p| p.bytes).sum()
+        self.retained
+    }
+
+    /// A strict module is admitted in one step, before copying any file into the tab.
+    pub(crate) fn fits(&self, bytes: usize) -> bool {
+        bytes <= PENDING_BYTES.saturating_sub(self.retained_bytes())
     }
 }
 
@@ -394,6 +438,51 @@ mod tests {
         assert!(d.batches().is_empty());
         assert_eq!(d.retained_bytes(), 0);
         assert!(d.deliver(id, 2, |_, _| Ok(())).is_err());
+    }
+
+    #[test]
+    fn a_refused_module_keeps_every_frame_out_and_fails_only_its_item() {
+        let mut d = Deliveries::new(PART_BYTES);
+        let _ = d.add("earlier", Arc::from([7]));
+        let (earlier, _) = d.seal().unwrap();
+        let mut item = ItemDelivery::default();
+        assert!(!item.accept(&d, PENDING_BYTES));
+        assert!(!item.accept(&d, 1), "even the first small frame must stay out");
+        d.dismiss(earlier);
+        assert!(!item.accept(&d, 1), "later modules cannot rescue a refused item");
+        let done = |id| ItemUpdate::Finished { id, status: RenderStatus::Done, seconds: 1.0, output: Some("new".into()), timing: None };
+        let mut first = done(1);
+        item.update(&mut first, || "full".into());
+        assert!(matches!(first, ItemUpdate::Finished { status: RenderStatus::Failed(_), output: None, .. }));
+        assert!(item.accept(&d, PENDING_BYTES));
+        let mut second = done(2);
+        item.update(&mut second, || "full".into());
+        assert!(matches!(second, ItemUpdate::Finished { status: RenderStatus::Done, output: Some(_), .. }));
+    }
+
+    #[test]
+    fn the_pending_budget_counts_repeated_paths_and_releases_only_delivered_or_dismissed_bytes() {
+        let mut d = Deliveries::new(PART_BYTES);
+        let _ = d.add("/out/a", Arc::from([1, 2]));
+        assert_eq!(d.retained_bytes(), 2, "even before a flush");
+        let (id, part) = d.seal().unwrap();
+        assert!(d.deliver(id, part, |_, _| Err("offline".into())).is_err());
+        let _ = d.add("/out/a", Arc::from([3, 4]));
+        assert_eq!(d.retained_bytes(), 4);
+        assert!(d.fits(PENDING_BYTES - 4));
+        assert!(!d.fits(PENDING_BYTES - 3));
+        assert!(!d.fits(usize::MAX));
+        let (second, _) = d.seal().unwrap();
+        d.deliver(id, part, |_, bytes| {
+            assert_eq!(bytes, [1, 2]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d.retained_bytes(), 2);
+        assert!(d.fits(PENDING_BYTES - 2));
+        d.dismiss(second);
+        assert!(d.fits(PENDING_BYTES));
+        assert_eq!(d.retained_bytes(), 0);
     }
 
     #[test]

@@ -67,12 +67,18 @@ impl Offload for WorkerOffload {
             }
         }
         let json = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+        // The worker has no access to the page's pending downloads. A refusal
+        // belongs to the current item, even when progress snapshots are throttled.
+        let mut delivery = crate::downloads::ItemDelivery::default();
         let on: OnMessage = Closure::new(move |kind: String, json: JsValue, path: JsValue, bytes: JsValue| {
             match kind.as_str() {
                 "reply" => {
                     let Some(t) = json.as_string() else { return };
                     match serde_json::from_str::<WorkerReply>(&t) {
-                        Ok(r) => {
+                        Ok(mut r) => {
+                            if let WorkerReply::Item { update } = &mut r {
+                                delivery.update(update, crate::files::downloads_full);
+                            }
                             if let WorkerReply::Segs { segs } = &r {
                                 crate::frames::relay_segs(segs);
                             }
@@ -86,10 +92,18 @@ impl Offload for WorkerOffload {
                     }
                 }
                 // Package each strict worker module separately, even within one UI tick.
-                "module" => crate::files::flush_downloads(),
+                "module" => {
+                    crate::files::flush_downloads();
+                    let bytes = json.as_f64().map_or(usize::MAX, |n| n as usize);
+                    delivery.accept(&crate::files::deliveries(), bytes);
+                }
                 "file" => {
                     if let (Some(p), Ok(b)) = (path.as_string(), bytes.dyn_into::<js_sys::Uint8Array>()) {
-                        crate::files::add_output(&p, b.to_vec().into());
+                        // Individual files also arrive outside modules for permissive renders.
+                        let accepted = delivery.accept(&crate::files::deliveries(), b.length() as usize);
+                        if accepted {
+                            crate::files::add_output(&p, b.to_vec().into());
+                        }
                     }
                 }
                 "store" => {
@@ -154,11 +168,11 @@ pub(crate) fn post_store(path: &str, data: &[u8]) {
 
 /// A worker can be terminated between any two messages. Transfer the
 /// completed strict module in a single post, independent of later modules.
-struct WorkerExporter(effectcraft_host::FileExporter);
+pub(crate) struct WebExporter;
 
-impl Exporter for WorkerExporter {
+impl Exporter for WebExporter {
     fn formats(&self) -> Vec<OutputFormat> {
-        self.0.formats()
+        effectcraft_export::available_formats()
     }
 
     fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
@@ -166,10 +180,25 @@ impl Exporter for WorkerExporter {
     }
 
     fn export_async<'a>(&'a self, job: &'a ExportJob<'a>, progress: &'a mut dyn FnMut(u64, u64) -> bool) -> LocalFuture<'a, Result<ExportResult, String>> {
-        if !job.strict_footage {
-            return self.0.export_async(job, progress);
-        }
         Box::pin(async move {
+            if !job.strict_footage {
+                use std::sync::atomic::{AtomicBool, Ordering};
+                let full = Arc::new(AtomicBool::new(false));
+                let refused = full.clone();
+                let sink: Arc<effectcraft_export::Sink> = Arc::new(move |path, data| {
+                    if crate::is_worker() {
+                        post_file(path, &data);
+                    } else if !refused.load(Ordering::Relaxed) && crate::files::fits_download(data.len()) {
+                        crate::files::add_output(path, data.into());
+                    } else {
+                        refused.store(true, Ordering::Relaxed);
+                    }
+                });
+                let result = effectcraft_host::FileExporter { sink: Some(sink) }
+                    .export_async(job, &mut |done, total| !full.load(Ordering::Relaxed) && progress(done, total))
+                    .await;
+                return if full.load(Ordering::Relaxed) { Err(crate::files::downloads_full()) } else { result };
+            }
             let pending = Arc::new(Mutex::new(Vec::new()));
             let output = pending.clone();
             let sink: Arc<effectcraft_export::Sink> = Arc::new(move |path: &str, data| {
@@ -177,9 +206,22 @@ impl Exporter for WorkerExporter {
             });
             let result = effectcraft_host::FileExporter { sink: Some(sink) }.export_async(job, progress).await;
             // On failure the strict exporter can deliver only a diagnostic log.
+            let outputs = std::mem::take(&mut *pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            if !crate::is_worker() {
+                // Without workers, make the same all-or-nothing check before
+                // changing the page's file table. No await splits this handoff.
+                crate::files::flush_downloads();
+                if !crate::files::fits_download(outputs.iter().map(|(_, data)| data.len()).sum()) {
+                    return result.and(Err(crate::files::downloads_full()));
+                }
+                for (path, data) in outputs {
+                    crate::files::add_output(&path, data.into());
+                }
+                return result;
+            }
             let files = js_sys::Array::new();
             let transfer = js_sys::Array::new();
-            for (path, data) in std::mem::take(&mut *pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) {
+            for (path, data) in outputs {
                 let buf = js_sys::Uint8Array::from(&data[..]).buffer();
                 files.push(&js_sys::Array::of2(&path.into(), &buf));
                 transfer.push(&buf);
@@ -196,6 +238,12 @@ impl Exporter for WorkerExporter {
     }
 }
 
+fn post_file(path: &str, data: &[u8]) {
+    let bytes = js_sys::Uint8Array::from(data);
+    let buf = bytes.buffer();
+    post(&obj(&[("type", "file".into()), ("path", path.into()), ("bytes", buf.clone().into())]), Some(&js_sys::Array::of1(&buf)));
+}
+
 /// Set up the worker's engine session (called once by `web/worker.js`).
 #[wasm_bindgen(js_name = workerInit)]
 pub fn worker_init() {
@@ -203,19 +251,13 @@ pub fn worker_init() {
     eframe::WebLogger::init(log::LevelFilter::Info).ok();
     let pool = Arc::new(effectcraft_media::MediaPool::new());
     POOL.with(|p| *p.borrow_mut() = Some(pool.clone()));
-    // Rendered files go back to the page (transferred, not copied).
-    let sink: Arc<effectcraft_export::Sink> = Arc::new(|path: &str, data: Vec<u8>| {
-        let bytes = js_sys::Uint8Array::from(&data[..]);
-        let buf = bytes.buffer();
-        post(&obj(&[("type", "file".into()), ("path", path.into()), ("bytes", buf.clone().into())]), Some(&js_sys::Array::of1(&buf)));
-    });
     let s = Session {
         services: Arc::new(crate::files::WebServices),
         footage: pool.clone(),
         importer: Some(Arc::new(crate::files::WebImporter { pool })),
         expr: Some(Arc::new(effectcraft_expr::Expressions)),
         expr_check: Some(effectcraft_expr::check_syntax),
-        exporter: Some(Arc::new(WorkerExporter(effectcraft_host::FileExporter { sink: Some(sink) }))),
+        exporter: Some(Arc::new(WebExporter)),
         ..Default::default()
     };
     SESSION.with(|c| *c.borrow_mut() = Some(s));

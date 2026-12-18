@@ -377,7 +377,9 @@ export function workerRun(id, json, files, base, onMessage) {
       } else if (m.type === "module") {
         // One event: neither Stop nor the next download flush can split a sequence.
         // "module" first lets the page download earlier outputs before taking this one.
-        onMessage("module", null, null, null);
+        // Check the whole module before the page copies even its first frame.
+        const size = m.files.reduce((n, [, bytes]) => n + bytes.byteLength, 0);
+        onMessage("module", size, null, null);
         for (const [path, bytes] of m.files) onMessage("file", null, path, new Uint8Array(bytes));
       } else if (m.type === "file") {
         onMessage("file", null, m.path, new Uint8Array(m.bytes));

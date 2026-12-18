@@ -2,7 +2,7 @@
 //! pickers for Open/Import, and downloads for what the user saves and renders.
 //!
 //! Picked or dropped files are read into the table under `/<name>`; the engine, the media pool and
-//! the exporter read and write through it ([`WebServices`], [`WebImporter`], [`export_sink`]).
+//! the exporter read and write through it ([`WebServices`], [`WebImporter`], [`add_output`]).
 //! The table is the persistent [`Store`]'s file namespace: imported media, saved projects and
 //! auto-saves survive reloads ([`crate::persist`]); render outputs don't (they download).
 
@@ -56,7 +56,7 @@ pub fn save_quietly(path: &str) {
 /// A rendered file (from the page's exporter or a worker): kept in the table unpersisted and
 /// downloaded at the next [`flush_downloads`]. A second write of a path not yet flushed first
 /// seals the earlier one into its own download.
-pub fn add_output(path: &str, data: Arc<[u8]>) {
+pub(crate) fn add_output(path: &str, data: Arc<[u8]>) {
     STORE.put_file(path, data.clone(), false);
     let offer = deliveries().add(path, data);
     if let Some((id, part)) = offer {
@@ -64,7 +64,7 @@ pub fn add_output(path: &str, data: Arc<[u8]>) {
     }
 }
 
-fn deliveries() -> std::sync::MutexGuard<'static, Deliveries> {
+pub(crate) fn deliveries() -> std::sync::MutexGuard<'static, Deliveries> {
     DELIVERIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -204,10 +204,12 @@ impl effectcraft_engine::Importer for WebImporter {
     }
 }
 
-/// Render Queue output: files land in the table and are downloaded after the render
-/// ([`flush_downloads`]; several files, e.g. an image sequence, as one `.zip` or as parts).
-pub fn export_sink() -> Arc<effectcraft_export::Sink> {
-    Arc::new(|path: &str, data: Vec<u8>| add_output(path, data.into()))
+pub(crate) fn fits_download(bytes: usize) -> bool {
+    deliveries().fits(bytes)
+}
+
+pub(crate) fn downloads_full() -> String {
+    tr("Pending downloads would exceed 512 MiB. Download or dismiss earlier parts in Render Downloads, or shorten the render.").to_string()
 }
 
 /// Download the render outputs written since the last call: a lone file or a ZIP up to
