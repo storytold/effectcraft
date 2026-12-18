@@ -8,6 +8,27 @@ use super::{
 /// Bounded path probes shared by ordinary placement and paired effect-domain travel.
 const SHUTTER_PROBES: usize = 8;
 
+/// The most motion-blur samples drawn together before their run is spread along the move
+/// ([`Placement::smear`]).
+pub const SMEAR_BATCH: usize = 8;
+
+/// How much longer one sample's move to its neighbours may be than another's in the same run of
+/// [`Placement::smear`]: the run is spread along the longest, so the others spread at most this
+/// much further than they need.
+const SMEAR_SPREAD: f64 = 1.5;
+
+/// The smaller half of a move between two neighbouring samples, as a part of it, below which the
+/// layer jumps there (a Hold key) instead of moving along a path ([`smear_runs`]).
+const SMEAR_JUMP: f64 = 1.0 / 8.0;
+
+/// Output pixels past the comp frame that a smeared run is drawn into, so that what lands just
+/// outside the frame is spread into it ([`Renderer::smear_area`]).
+const SMEAR_MARGIN: f64 = 128.0;
+
+/// The most pieces a batch of samples is spread over at a pixel: one a pixel of the move between
+/// two samples, at most this many.
+pub const MAX_SMEAR_TAPS: usize = 64;
+
 /// Source raster geometry, kept separate from its pixels so cache lookup does not draw it.
 #[derive(Clone, Copy)]
 struct SourceWindow {
@@ -572,11 +593,45 @@ impl<'a> Renderer<'a> {
         let samples = self.mb_samples(ctx, layer, buf);
         let (sampling, seed) = (self.sampling(layer), layer.id.0 as u32);
         if samples <= 1 {
-            return Placement { matrices: vec![self.buf_matrix(ctx, layer, buf)], sampling, seed };
+            return Placement { matrices: vec![self.buf_matrix(ctx, layer, buf)], sampling, seed, smear: Vec::new() };
         }
         let sh = self.shutter(ctx);
-        let matrices = (0..samples).map(|i| self.buf_matrix_at(ctx, layer, buf, sh.offset(i, samples))).collect();
-        Placement { matrices, sampling, seed }
+        let matrices: Vec<Mat3> = (0..samples).map(|i| self.buf_matrix_at(ctx, layer, buf, sh.offset(i, samples))).collect();
+        // A draft keeps its four samples as they are.
+        let smear = if self.opts.draft {
+            Vec::new()
+        } else {
+            let mid = |i: usize| self.buf_matrix_at(ctx, layer, buf, (sh.offset(i, samples) + sh.offset(i + 1, samples)) * 0.5);
+            smear_runs(&matrices, mid, (buf.img.width as f64, buf.img.height as f64))
+        };
+        Placement { matrices, sampling, seed, smear }
+    }
+
+    /// The pixels a placement's smeared runs are drawn into for a `w` x `h` target: the target and
+    /// as far around it as the smear reads, within the comp frame (or the region of interest
+    /// reaching past it) and [`SMEAR_MARGIN`] around that. A region of interest then reads what
+    /// the whole frame would, so it shows the same pixels.
+    pub fn smear_area(&self, ctx: &EvalCtx, pl: &Placement, (w, h): (u32, u32)) -> SmearArea {
+        let (tw, th) = (w as f64, h as f64);
+        let mut bounds = [0.0, 0.0, tw, th];
+        if let Some((ox, oy, rw, rh)) = self.roi_offset()
+            && (rw, rh) == (w, h)
+        {
+            let top = self.links().next().map_or(ctx.comp, |l| l.comp);
+            let (fw, fh) = super::frame_size(top.width, top.height, self.opts.scale);
+            bounds = [bounds[0].min(-ox), bounds[1].min(-oy), bounds[2].max(fw as f64 - ox), bounds[3].max(fh as f64 - oy)];
+        }
+        let longest = pl.smear.iter().filter_map(|r| r.step).map(|s| effectcraft_raster::smear_longest(&s, bounds)).fold(0.0, f64::max);
+        let prefilters = effectcraft_raster::smear_prefilters(longest, MAX_SMEAR_TAPS);
+        // half the move, half of each prefilter's, and the bilinear taps' pixel
+        let boxes: f64 = (0..=prefilters).map(|k| (MAX_SMEAR_TAPS as f64).powi(-(k as i32))).sum();
+        let reach = longest * 0.5 * boxes + 2.0;
+        let margin = reach.min(SMEAR_MARGIN);
+        let x0 = (-reach).max(bounds[0] - margin).floor();
+        let y0 = (-reach).max(bounds[1] - margin).floor();
+        let x1 = (tw + reach).min(bounds[2] + margin).ceil();
+        let y1 = (th + reach).min(bounds[3] + margin).ceil();
+        SmearArea { origin: (-x0 as i64, -y0 as i64), width: (x1 - x0) as u32, height: (y1 - y0) as u32, prefilters }
     }
 
     /// Draw a processed layer into `target` (transform, motion blur) with `mode`/`opacity`.
@@ -593,11 +648,26 @@ impl<'a> Renderer<'a> {
         if let [m] = pl.matrices.as_slice() {
             return composite_warp_changed(target, &buf.img, m, &opts, quantize);
         }
-        // Sub-samples sum straight into one buffer (each warp is row-parallel).
+        // Sub-samples sum straight into one buffer (each warp is row-parallel); a run of them
+        // that lands over a pixel apart sums into its own buffer, spread along the move into it.
         let mut acc = Image::new(target.width, target.height);
+        let area = (!pl.smear.is_empty()).then(|| self.smear_area(ctx, &pl, (target.width, target.height)));
+        let mut batch: Option<Image> = None;
         let k = 1.0 / pl.matrices.len() as f32;
-        for m in &pl.matrices {
-            effectcraft_raster::accumulate_warp(&mut acc, &buf.img, m, opts.sampling, k);
+        for (run, ms) in pl.runs() {
+            let (Some(step), Some(area)) = (run.step, &area) else {
+                for m in ms {
+                    effectcraft_raster::accumulate_warp(&mut acc, &buf.img, m, opts.sampling, k);
+                }
+                continue;
+            };
+            let batch = batch.get_or_insert_with(|| Image::new(area.width, area.height));
+            batch.data.fill([0.0; 4]);
+            let shift = Mat3::translate(vec2(area.origin.0 as f64, area.origin.1 as f64));
+            for m in ms {
+                effectcraft_raster::accumulate_warp(batch, &buf.img, &(shift * *m), opts.sampling, k);
+            }
+            effectcraft_raster::accumulate_smear(&mut acc, batch, area.origin, &step, MAX_SMEAR_TAPS, area.prefilters);
         }
         target.blend_from(&acc, mode, opacity, pl.seed);
         None
@@ -842,6 +912,102 @@ pub struct Placement {
     pub sampling: effectcraft_raster::Sampling,
     /// Dissolve noise seed.
     pub seed: u32,
+    /// Where the sub-samples land over a pixel apart (the layer moves further in the shutter
+    /// than the Adaptive Sample Limit has samples for): runs of them, in order, each with the
+    /// move from one sample to the next (output pixel → output pixel) it is spread along
+    /// ([`effectcraft_raster::accumulate_smear`]), or none for a run drawn as it is. Empty when
+    /// every sample is drawn as it is.
+    pub smear: Vec<SmearRun>,
+}
+
+/// A run of motion-blur sub-samples drawn together ([`Placement::smear`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SmearRun {
+    /// How many sub-samples, following the run before.
+    pub samples: usize,
+    /// The move the run is spread along, `None` when it is drawn as it is.
+    pub step: Option<Mat3>,
+}
+
+/// Where a placement's smeared runs are drawn ([`Renderer::smear_area`]): a `width` x `height`
+/// buffer whose pixel `origin` is the target's pixel (0, 0).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SmearArea {
+    pub origin: (i64, i64),
+    pub width: u32,
+    pub height: u32,
+    /// Prefilter passes for the longest move (see [`effectcraft_raster::accumulate_smear`]).
+    pub prefilters: usize,
+}
+
+impl Placement {
+    /// The runs of [`Self::smear`] with their matrices: one run drawn as it is when that is
+    /// empty.
+    pub fn runs(&self) -> Vec<(SmearRun, &[Mat3])> {
+        if self.smear.is_empty() {
+            return vec![(SmearRun { samples: self.matrices.len(), step: None }, self.matrices.as_slice())];
+        }
+        let mut rest = self.matrices.as_slice();
+        self.smear
+            .iter()
+            .map(|&run| {
+                let (ms, next) = rest.split_at(run.samples.min(rest.len()));
+                rest = next;
+                (run, ms)
+            })
+            .collect()
+    }
+}
+
+/// [`Placement::smear`] for the sub-samples `matrices` of a `w` x `h` buffer; `mid(i)` places the
+/// buffer halfway in time between samples `i` and `i + 1`. Moves are measured at the buffer's
+/// corners and centre. A move between neighbours whose smaller half is under [`SMEAR_JUMP`] of
+/// it is a jump (a Hold key), not a path: it is not spread, so the layer shows in its two places.
+/// Each sample needs a spread as long as the longer move along a path to its neighbours. A run
+/// takes up to [`SMEAR_BATCH`] samples in a row whose needs are all over a pixel, at most
+/// [`SMEAR_SPREAD`] apart, and is spread along the move of its neediest sample, so a layer that
+/// speeds up leaves no gaps; samples that need no spread are drawn as they are.
+fn smear_runs(matrices: &[Mat3], mid: impl Fn(usize) -> Mat3, (w, h): (f64, f64)) -> Vec<SmearRun> {
+    let points = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h), (w * 0.5, h * 0.5)].map(|(x, y)| vec2(x, y));
+    let moved = |a: &Mat3, b: &Mat3| points.iter().map(|&p| (b.apply(p) - a.apply(p)).length()).fold(0.0, f64::max);
+    let paths: Vec<f64> = matrices
+        .windows(2)
+        .enumerate()
+        .map(|(i, pair)| {
+            let d = moved(&pair[0], &pair[1]);
+            if !(d > 1.0 && d.is_finite()) {
+                return 0.0;
+            }
+            let m = mid(i);
+            let half = moved(&pair[0], &m).min(moved(&m, &pair[1]));
+            if half < d * SMEAR_JUMP { 0.0 } else { d }
+        })
+        .collect();
+    // what each sample needs, and the pair of samples that move is between
+    let need = |i: usize| {
+        let before = i.checked_sub(1).map(|j| (paths[j], j));
+        let after = paths.get(i).map(|&d| (d, i));
+        before.into_iter().chain(after).max_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((0.0, 0))
+    };
+    let step = |j: usize| matrices[j].inverse().map(|inv| matrices[j + 1] * inv);
+    let mut runs: Vec<SmearRun> = Vec::new();
+    // the open run: its length, least and most need, and the pair of samples of the most
+    let mut open: Option<(usize, f64, f64, usize)> = None;
+    let close = |(n, _, most, pair): (usize, f64, f64, usize)| SmearRun { samples: n, step: if most > 1.0 { step(pair) } else { None } };
+    for i in 0..matrices.len() {
+        let (d, pair) = need(i);
+        if let Some((n, least, most, p)) = open {
+            let joins = if most > 1.0 { d > 1.0 && n < SMEAR_BATCH && d.max(most) <= SMEAR_SPREAD * d.min(least) } else { d <= 1.0 };
+            if joins {
+                open = Some(if d > most { (n + 1, least.min(d), d, pair) } else { (n + 1, least.min(d), most, p) });
+                continue;
+            }
+            runs.push(close((n, least, most, p)));
+        }
+        open = Some((1, d, d, pair));
+    }
+    runs.extend(open.map(close));
+    if runs.iter().all(|r| r.step.is_none()) { Vec::new() } else { runs }
 }
 
 /// The part of `footprint` a warp actually changed (`drawn`, see [`composite_warp_changed`]):
