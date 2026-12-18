@@ -756,6 +756,7 @@ fn a_required_parent_movie_must_sample_its_overridden_descendant() {
     s.execute("essential.set", json!({"control": "Fade", "value": 25})).unwrap();
     let l = &mut std::sync::Arc::make_mut(&mut s.project).comp_mut(host).unwrap().layers[0];
     (l.start_time, l.in_point, l.out_point) = (Tick::from_seconds_f64(0.05), Tick::from_seconds_f64(0.05), Tick::from_seconds_f64(0.09));
+    let short = l.id;
     let mid = comp(&mut s, "Mid", 10);
     s.execute("layer.addItem", json!({"item": host.0})).unwrap();
     let l = &mut std::sync::Arc::make_mut(&mut s.project).comp_mut(mid).unwrap().layers[0];
@@ -773,9 +774,30 @@ fn a_required_parent_movie_must_sample_its_overridden_descendant() {
     let refused = |r: crate::Result<serde_json::Value>| r.is_err_and(|e| e.to_string().contains("no frame at the composition's frame rate"));
     // Host's own source covers every 10 fps bake time, but its override does not.
     assert!(refused(export(&mut s, "MissedDescendant.xml")));
+    let reaches_encoder = |r: crate::Result<serde_json::Value>| {
+        let err = r.unwrap_err().to_string();
+        assert!(err.contains("export is not available in this build"), "{err}");
+    };
+    // A second instance of the same source, visible on the first bake frame,
+    // must not certify the short one. Neither may a non-solo sibling.
+    let host_comp = std::sync::Arc::make_mut(&mut s.project).comp_mut(host).unwrap();
+    let mut sibling = host_comp.layers[0].clone();
+    sibling.id = crate::project::LayerId(9_000_001);
+    sibling.start_time = Tick::ZERO;
+    sibling.in_point = Tick::ZERO;
+    sibling.out_point = Tick::from_seconds_f64(1.0);
+    host_comp.layers.insert(0, sibling);
+    assert!(refused(export(&mut s, "MissedSibling.xml")));
+    // A trim that ends before the short instance shows only the long one.
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(root).unwrap().layers[0].out_point = Tick::from_units(4, 100);
+    reaches_encoder(export(&mut s, "TrimmedSibling.xml"));
+    let p = std::sync::Arc::make_mut(&mut s.project);
+    p.comp_mut(root).unwrap().layers[0].out_point = Tick::from_units(1, 1);
+    p.comp_mut(host).unwrap().layer_mut(short).unwrap().switches.solo = true;
+    assert!(refused(export(&mut s, "MissedSolo.xml")));
     // At 100 fps the bake reaches Host at 0.05 to 0.08 s.
     std::sync::Arc::make_mut(&mut s.project).comp_mut(mid).unwrap().frame_rate = FrameRate::new(100, 1);
-    assert!(!refused(export(&mut s, "SampledDescendant.xml")));
+    reaches_encoder(export(&mut s, "SampledDescendant.xml"));
     // A remap that holds 0.06 reaches it even at 10 fps.
     let c = std::sync::Arc::make_mut(&mut s.project).comp_mut(mid).unwrap();
     c.frame_rate = FrameRate::new(10, 1);
@@ -789,7 +811,7 @@ fn a_required_parent_movie_must_sample_its_overridden_descendant() {
         effectcraft_keyframe::Keyframe::new(Tick::ZERO, effectcraft_keyframe::Value::Scalar(0.06)),
         effectcraft_keyframe::Keyframe::new(Tick::from_seconds_f64(1.0), effectcraft_keyframe::Value::Scalar(0.07)),
     ];
-    assert!(!refused(export(&mut s, "RemappedDescendant.xml")));
+    reaches_encoder(export(&mut s, "RemappedDescendant.xml"));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -834,5 +856,30 @@ fn a_parent_holding_before_an_override_does_not_require_a_movie() {
         layer.props.children.insert(0, effectcraft_project::Node::Prop(remap));
         assert_eq!(effectcraft_interchange::override_carriers(&f.s.project, outer).contains(&(outer, id)), needed);
         std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[0].props.children.remove(0);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_deep_branch_does_not_hide_a_shallow_override_in_the_same_movie() {
+    let mut f = overridden_timeline("override-depth");
+    let host = f.s.active_comp_id().unwrap();
+    let mut deep = host;
+    for i in 0..17 {
+        f.comp(&format!("Level {i}"));
+        f.s.execute("layer.addItem", json!({"item": deep.0})).unwrap();
+        deep = f.s.active_comp_id().unwrap();
+    }
+    f.comp("Both");
+    let both = f.s.active_comp_id().unwrap();
+    f.s.execute("layer.addItem", json!({"item": host.0})).unwrap();
+    f.s.execute("layer.addItem", json!({"item": deep.0})).unwrap();
+    f.comp("Root");
+    f.s.execute("layer.addItem", json!({"item": both.0})).unwrap();
+    f.s.exporter = None;
+    for name in ["First.xml", "Reversed.xml"] {
+        let err = f.s.execute("file.exportTimeline", json!({"path": f.text(name), "precomps": "prerender"})).unwrap_err();
+        assert!(err.to_string().contains("export is not available in this build"), "{err}");
+        std::sync::Arc::make_mut(&mut f.s.project).comp_mut(both).unwrap().layers.reverse();
     }
 }

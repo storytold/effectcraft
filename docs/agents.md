@@ -1014,8 +1014,11 @@ beside the timeline. Formats with absolute paths may require you to relink the m
 On success, `prerendered` lists the movies for this export. A failed or cancelled
 export can leave unpublished movies in these folders because other projects may
 already refer to them. Check references before deleting any files. A parent movie
-that carries an overridden descendant is also required. If no frame samples a
-required layer, the command refuses to publish the timeline.
+that replaces nested layers must capture every overridden instance visible at
+the exported timeline’s frame times. If its frame rate misses even one of those
+instances, export stops before creating any movies. The check follows trims,
+solo switches and time remapping. It stops if the timeline or a movie exceeds
+one million checks of frames and candidate layers.
 Automation needs write access to the document and its containing folder.
 
 In the browser, a timeline with pre-renders downloads as one ZIP after all required
