@@ -278,7 +278,7 @@ impl Session {
         if let Some(p) = self.roto_progress()
             && !p.finished
         {
-            out.push(info("roto", "roto", "Roto Brush propagation".into(), p.done, p.total, true, String::new()));
+            out.push(info("roto", "roto", "Roto Brush propagation".into(), p.done, p.total, true, p.preparing.map_or_else(String::new, |_| p.banner())));
         }
         if let Some(j) = self.offloaded(crate::offload::JobKind::WarpPlan) {
             out.push(info("warpPlan", "warp", "Warp Stabilizer: Stabilizing".into(), j.progress.done, j.progress.total, true, String::new()));

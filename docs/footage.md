@@ -12,7 +12,9 @@ the way it does in After Effects, and every step is a command an agent can run t
   they also become layers there.
 - **The Media Browser** (Window ▸ Media Browser) browses folders and imports what you pick.
 
-Agents: `file.import {"paths": ["/shots/plate.mov", "/shots/logo.psd"]}`.
+Agents: `file.import {"paths": ["/shots/plate.mov", "/shots/logo.psd"]}`. `mediaBrowser.list
+{"path": "/shots", "collapseSequences": true}` lists a folder with each numbered run as one entry
+(`sequence`: its file count, first and last frame, missing frames and files).
 
 ## Image sequences
 
@@ -21,13 +23,20 @@ VFX plates, 3D renders and hand-drawn animation usually come as numbered stills:
 plays like a movie. Its name shows the range, for example `shot_[0001-0250].png`, and its type in
 the Project panel is *Image Sequence*.
 
-**File ▸ Import ▸ File…:** pick any one numbered file of the run. The *Import Image Sequence*
-dialog shows the run it found (and any missing frames) with these options:
+**File ▸ Import ▸ File…:** the desktop app's import file browser lists the folder with the
+sequence options under the file list. Tick **Collapse sequences** to see each numbered run as one
+entry with its frame range and number of files, for example `shot_[0001-0250].png`; pick one or
+several and each imports as its own sequence. With **Collapse sequences** off, pick any one
+numbered file of the run and turn on the file-type sequence option, such as **PNG Sequence**.
+The options below the list show the run it found (and any missing frames). **Import Folder**
+imports the picked folder, or the one shown. **System Dialog…** opens the system's file dialog
+for this import; Settings ▸ Import ▸ Use System File Dialog for Import does so every time, and
+the *Import Image Sequence* dialog then asks after the pick. The options:
 
 | Option | What it does |
 |---|---|
 | **PNG Sequence** (EXR, TIFF, JPG… after the file type) | On: the whole run imports as one sequence. Off (the default, as in After Effects): the picked files import as stills. |
-| **Force alphabetical order** | Imports every image of that type in the folder in name order, whatever the numbering, and plays the files one after another (gaps in the numbering don't count). Use it for files that aren't numbered consistently. |
+| **Force alphabetical order** | Plays frames in name order without gaps. Selected collapsed runs stay separate. With **Collapse sequences** off, select one image to bring in every image of that type in the folder. |
 | **Frame rate (fps)** | The sequence's frame rate. The default comes from Settings ▸ Import ▸ Sequence Footage (30 fps). |
 
 Other ways in:
@@ -117,6 +126,18 @@ false` goes back to Use Source File Timecode). Cineon Settings: `{"logConversion
 
 Float OpenEXR renders hold linear light; EffectCraft sRGB-encodes them as they are read, like
 After Effects with Interpret As Linear Light for 32 bpc, unless the item preserves RGB (above).
+
+**ACES files.** A single-part file whose `chromaticities` attribute names the ACES primaries
+imports with that colour profile: AP0 as ACES2065-1, AP1 as ACEScg (Interpret Footage ▸ Assign
+Profile shows it, and you can change it). In a colour-managed project, float footage whose ACES
+profile was read from the file is converted from its linear values into the working space, with
+Interpret As Linear Light on or off. Without a working space that profile is ignored, as in After
+Effects. Untagged files (Rec. 709 primaries, as OpenEXR assumes), other primaries, and
+multi-part, tiled or deep files keep the default interpretation; assign an ACES profile to those
+by hand and turn on Interpret As Linear Light: a profile assigned by hand (also one you change on
+a tagged file) converts the float footage from its linear values only with Linear Light on, and
+is not ignored without a working space.
+
 A multi-layer file shows its main picture, as in After Effects: the channels without a layer
 prefix, `R`, `G`, `B` (and `A`) of the first part that has all three, else the first part that
 has a `Y` (its `Y` and `A`) as grey. Renders that keep every pass in named layers (Blender's
@@ -191,8 +212,10 @@ including files overwritten at the same path and byte size.
   File ▸ Open tries each missing file at the same place under the project's new folder, without
   marking the project modified.
 - **File ▸ Reload Footage** (Ctrl+Alt+L) reads the files again. A sequence picks up frames
-  added to its folder (a render still in progress) and keeps its interpretation; a still is
-  read as its one file, even when numbered files sit next to it.
+  added to its folder (a render still in progress) and keeps its interpretation, except a
+  colour profile read from the file (an ACES OpenEXR's), which follows the first frame as it is
+  now (or goes, when the file no longer names one); a still is read as its one file, even when
+  numbered files sit next to it.
 
 **File ▸ Dependencies ▸ Relink Missing Footage…** searches a chosen folder and its subfolders
 for missing source files on the desktop. It relinks unique exact filenames whose decoded type,

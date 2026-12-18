@@ -1,8 +1,10 @@
-# Windows, Linux and macOS release-ref nightly: supervised manual go-live
+# Windows, Linux and macOS release-ref nightly: daily scheduled builds and supervised manual runs
 
-**Enabled for supervised manual runs, not yet qualified.** The producer (`nightly.yml`, main) and the
-signer (`nightly-sign.yml`, on the dedicated `nightly-signer` branch) keep only their exact context guards and run when one of the reviewed
-manual actors dispatches them. There is no schedule yet. The installed policy
+**Enabled for daily scheduled builds and supervised manual runs, not yet qualified.** The producer (`nightly.yml`, main) and the
+signer (`nightly-sign.yml`, on the dedicated `nightly-signer` branch) keep only their exact context guards. The producer runs on a daily schedule
+(`cron: '0 2 * * *'`, 02:00 UTC) or when one of the reviewed manual actors dispatches it. When a scheduled producer run succeeds on its first attempt,
+`nightly-dispatch.yml` dispatches the signer for it; the signer is otherwise dispatched by one of the reviewed manual actors. Daily scheduled builds and the
+automatic signer dispatch were enabled by [#4243](https://github.com/storytold/effectcraft/pull/4243). The installed policy
 [`.github/nightly-signing-policy.json`](../.github/nightly-signing-policy.json) is the v3 policy
 structure; `producer_workflow_id` is the registered `nightly.yml` workflow id, read with:
 
@@ -78,7 +80,7 @@ Read on 2026-11-24; re-read anything that may have moved  before `nightly-signer
 | `repository_id` | `1400136506` | `gh api repos/storytold/effectcraft --jq .id` |
 | `producer_workflow_id` | `429759943` | `gh api repos/storytold/effectcraft/actions/workflows/nightly.yml` (path `.github/workflows/nightly.yml`, state `active`) |
 | `producer_tooling_revision`, `signer_tooling_revision`, `producer_workflow_ref` | `be00e5cc…` (craft-common-actions exact-analysis admission, #371 after #370 and #369, following #364) | The callers' pin |
-| `manual_actors` / `automatic_signer_actors` | the five release managers / `[]` | release-managers team (id 19837241) members who can push; equals the producer caller's `manual-actors` |
+| `manual_actors` / `automatic_signer_actors` | the five release managers / `["github-actions[bot]"]` | `manual_actors`: release-managers team (id 19837241) members who can push, equal to the producer caller's `manual-actors`. `automatic_signer_actors`: the identity `nightly-dispatch.yml` dispatches the signer as (its `GITHUB_TOKEN`), admitted only for a scheduled first-attempt producer run |
 | `max_age_seconds`, `max_artifact_bytes` | `86400`, `2147483648` | Go-live checklist |
 | `platforms` | three rows | Storytold stable signing identities (`Learning Machines Inc` Windows Authenticode, Linux OpenPGP `2B76741B414AAD6CD33E631213A005C0B9D7C3ED`, Apple Team `DJ6XS33FX8`) |
 | `candidate_policy.required_workflows` | CI (`ci.yml`, workflow `380135792`), `gate / gate (ubuntu-24.04)`, `gate / lint (ubuntu-24.04)` | Workflow list API and recent main push run |
@@ -93,7 +95,7 @@ those values in the same reviewed change that promotes the policy to `release`.
 ## Ownership and interface
 
 - `.github/workflows/nightly.yml`: default-main registration of the unsigned producer, named
-  `EffectCraft unsigned nightly`, enabled for manual dispatch by `manual-actors`; no signing secrets
+  `EffectCraft unsigned nightly`, enabled for the daily schedule (02:00 UTC) and for manual dispatch by `manual-actors`; no signing secrets
   may be passed or inherited.
 - `.github/workflows/nightly-sign.yml`: top-level signer registration, enabled for manual dispatch
   on `nightly-signer`, which carries a reviewed main commit. It rejects wrong repository/event/actual branch,
@@ -113,8 +115,9 @@ contacting GitHub:
 - Exact context guards on `nightly.yml` and `nightly-sign.yml` (reading every `if:` form and
   continuation line).
 - `manual_actors` matches the reviewed release managers in both `nightly.yml` and
-  `.github/nightly-signing-policy.json`, and `automatic_signer_actors` is empty.
-- No nightly schedule is registered.
+  `.github/nightly-signing-policy.json`, and `automatic_signer_actors` is `["github-actions[bot]"]`.
+- `nightly.yml` has the reviewed daily schedule (`cron: '0 2 * * *'`) and `workflow_dispatch`; `nightly-sign.yml` has only
+  `workflow_dispatch`, and `nightly-dispatch.yml` only `workflow_run`.
 - No cache actions, cache setup options, `environment:`, or `secrets` appear in the callers.
 - Root serialization in `nightly-sign.yml` keeps the fixed `effectcraft-nightly-release` group,
   `queue: max`, and `cancel-in-progress: false`.

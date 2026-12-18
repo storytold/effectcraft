@@ -25,12 +25,14 @@ pub(crate) struct EffectStack {
     pub origin: [f64; 2],
 }
 
-/// A footage layer's source as the decoded picture itself (see [`Renderer::footage_picture`]):
-/// its buffer in layer space is `img` at offset `[0, 0]` and `scale`; in effect space (what
-/// [`Renderer::layer_input`] gives) at `effect_offset`.
+/// A footage layer's source as a shared decoded picture (see [`Renderer::footage_picture`]).
+/// After applying `conversion`, its layer-space buffer is at offset `[0, 0]` and `scale`.
+/// In effect space ([`Renderer::layer_input`]), it is at `effect_offset`.
 #[derive(Clone, Debug)]
 pub struct FootagePicture {
     pub img: Arc<Image>,
+    /// Colour conversion to apply to the decoded premultiplied pixels before effects.
+    pub conversion: Option<effectcraft_color::Conversion>,
     pub scale: f64,
     pub effect_offset: [f64; 2],
 }
@@ -888,7 +890,7 @@ impl<'a> Renderer<'a> {
                 buf
             });
         }
-        let host = FxHost { r: self, ctx, layer, origin, index: 0, original: original.as_ref() };
+        let host = FxHost { r: self, ctx, layer, origin, index: 0, original: original.as_ref(), aux: &Default::default() };
         let env = EffectEnv {
             masks: &mask_shapes,
             host: Some(&host),
@@ -1130,9 +1132,11 @@ impl<'a> Renderer<'a> {
 
     /// [`Renderer::footage_buf`]'s quantised buffer made from the footage's 8-bit levels
     /// ([`FootageSource::frame8`]), the same pixels to the bit, when nothing before the quantise
-    /// changes them: an 8 bpc render at Full size of plain footage (no masks, colour profile,
-    /// Separate Fields, Frame Blending, Cineon, Invert Alpha or linear light interpretation).
-    /// `None` otherwise, and when the source has no 8-bit frame.
+    /// changes them: an 8 bpc render of plain footage (no masks, colour profile, Separate
+    /// Fields, Frame Blending, Cineon, Invert Alpha or linear light interpretation). At a reduced
+    /// size, only levels the source resampled to that size (laid out as `footage_layout` lays out
+    /// such a float frame; never a proxy's). `None` otherwise, and when the source
+    /// has no 8-bit frame.
     // ponytail: the media pool keeps the 8-bit and the float frame as separate entries, so a
     // movie shown by both a plain and a masked layer in one 8 bpc comp is decoded twice per
     // frame; derive one from the other in the pool if a comp like that turns out common.
@@ -1140,7 +1144,6 @@ impl<'a> Renderer<'a> {
     fn footage_buf8(&self, ctx: &EvalCtx, layer: &Layer, item: ItemId, pf: &Footage, f: &Footage, t: Tick) -> Option<Buf> {
         let plain = self.pipe.levels == Some(255.0)
             && Self::prequantized_footage(layer)
-            && self.reduced_size(f.width, f.height).is_none()
             && self.pipe.media_in(pf).is_none()
             && pf.fields == effectcraft_project::FieldOrder::Off
             && !(pf.invert_alpha || pf.linear_light_applies() || pf.cineon_applies())
@@ -1148,7 +1151,17 @@ impl<'a> Renderer<'a> {
         if !plain {
             return None;
         }
-        let fr = self.read(|| self.footage.frame8(item, pf, t, self.pipe.float_curve(pf)))?;
+        let reduced = self.reduced_size(f.width, f.height);
+        // (a proxy's levels at a reduced size would come back at the proxy's size, never used)
+        if reduced.is_some() && self.proxy_for(item).is_some() {
+            return None;
+        }
+        let fr = self.read(|| self.footage.frame8(item, pf, t, reduced, self.pipe.float_curve(pf)))?;
+        let scale = match reduced {
+            None => 1.0 / if fr.width > 0 { f.width.max(1) as f64 / fr.width as f64 } else { 1.0 },
+            Some(s) if (fr.width, fr.height) == s => self.opts.scale,
+            Some(_) => return None,
+        };
         let n = (fr.width as usize).checked_mul(fr.height as usize)?;
         let px = fr.rgba.as_chunks::<4>().0;
         if px.len() != n {
@@ -1156,8 +1169,7 @@ impl<'a> Renderer<'a> {
         }
         use rayon::prelude::*;
         let data = px.par_iter().map(|&p| effectcraft_raster::expand_u8(p)).collect();
-        let k = if fr.width > 0 { f.width.max(1) as f64 / fr.width as f64 } else { 1.0 };
-        Some(Buf { img: Image { width: fr.width, height: fr.height, data }, offset: [0.0; 2], scale: 1.0 / k })
+        Some(Buf { img: Image { width: fr.width, height: fr.height, data }, offset: [0.0; 2], scale })
     }
 
     /// The layer's source is footage that [`Renderer::source`] hands over already quantised
@@ -1195,13 +1207,12 @@ impl<'a> Renderer<'a> {
         Some((img, pf))
     }
 
-    /// The decoded footage picture a layer's masked source is, bit for bit, with no copy: a
-    /// footage layer (not continuously rasterised vector footage) without masks whose frame
-    /// needs no colour conversion, no resampling and no quantisation (32 bpc). The buffer
-    /// [`Renderer::layer_input`] gives for no effects is this picture at `effect_offset` and
-    /// `scale`.
+    /// The decoded footage picture and its optional colour conversion for a 32 bpc footage
+    /// layer whose source needs no masks or resampling. The buffer [`Renderer::layer_input`]
+    /// gives for no effects is the converted picture at `effect_offset` and `scale`.
     /// Layers showing the same frame get the same `Arc` (the footage source's cached frame), so
-    /// an accelerator uploads it once and shares the texture. `None`: the layer's buffer is
+    /// an accelerator can share one converted upload for a frame with the same conversion. With
+    /// no conversion it can upload the original without copying it. `None`: the layer's buffer is
     /// made the usual way (any of the above applies, or the frame is missing), and also when the
     /// frame is made per call rather than served by the footage source (frame blending,
     /// separate fields, Invert Alpha, Interpret As Linear Light, Cineon conversion: a new
@@ -1218,12 +1229,7 @@ impl<'a> Renderer<'a> {
             return None;
         }
         let pf = self.proxy_for(item).unwrap_or(f);
-        if self.pipe.media_in(pf).is_some()
-            || pf.fields != effectcraft_project::FieldOrder::Off
-            || pf.invert_alpha
-            || pf.linear_light_applies()
-            || pf.cineon_applies()
-        {
+        if pf.fields != effectcraft_project::FieldOrder::Off || pf.invert_alpha || pf.linear_light_applies() || pf.cineon_applies() {
             return None;
         }
         if let Some(cache) = self.cache {
@@ -1239,12 +1245,12 @@ impl<'a> Renderer<'a> {
         if self.proxy_for(item).is_none() && self.footage_rows(ctx, layer, f).is_some() {
             return None;
         }
-        let (img, _) = self.footage_picture_of(ctx, layer, item, f)?;
+        let (img, pf) = self.footage_picture_of(ctx, layer, item, f)?;
         let FootageLayout::Native { scale } = self.footage_layout(&img, f.width, f.height) else { return None };
         // `layer_input`'s rebase into effect space (`Buf::rebase` of a buffer at the origin).
         let mut at = Buf { img: Image { width: 0, height: 0, data: Vec::new() }, offset: [0.0; 2], scale };
         at.rebase(ctx.effect_bounds(layer).1);
-        Some(FootagePicture { img, scale, effect_offset: at.offset })
+        Some(FootagePicture { img, conversion: self.pipe.media_in(pf), scale, effect_offset: at.offset })
     }
 
     /// The size of `w` × `h` layer pixels in this render when it is reduced enough that footage

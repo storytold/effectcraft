@@ -20,8 +20,11 @@
 //!     [--exr-compression none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab] [--exr-depth half|float]
 //!     (a relative --out is relative to the working directory; --queue outputs follow the project's own settings)
 //!     [--allow-missing]  render an item whose footage is missing or unreadable anyway (it fails otherwise, exit 1)
-//!     [--progress]  report progress on stderr when it is not a terminal, up to four lines a second:
+//!     [--progress]  report queue progress on piped stderr up to four times a second, plus a final line on success:
 //!     `progress <frames done> <frames total> <seconds elapsed> <seconds left, or - when unknown>`
+//!     Counts frames once per output module across the queue. Elapsed time starts with the job.
+//!     Item descriptions start with `render: `. Line breaks in descriptions and diagnostics become spaces.
+//!     [--allow-missing-effects]  render although the project uses effects that are not installed (default: exit 1)
 //! effectcraft-cli render --template T.ectemplate [--values V.json] --out FILE
 //! effectcraft-cli render-frame --template T.ectemplate [--values V.json] [--time S] [--out F.png]
 //! effectcraft-cli render F.ecproj --queue                    render the project's Render Queue
@@ -132,6 +135,12 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            anyway (it fails with exit 1 otherwise)
                                            --progress: progress lines on stderr when it is not a terminal
                                            (progress <frames done> <total> <seconds elapsed> <seconds left|->)
+                                           Counts frames per output across the queue and seconds since job start.
+                                           Prefixes item descriptions with `render: ` and replaces line breaks
+                                           in descriptions and diagnostics with spaces.
+                                           --allow-missing-effects: render although the project uses effects
+                                           that are not installed (default: exit 1 naming them; EFFECTCRAFT_HELPERS=1
+                                           starts the external effect helpers first)
                                            render/render-frame warn on stderr about failing expressions
                                            they hit, in any comp they render (render: on any rendered frame); the exit code stays 0
   render/render-frame --template T.ectemplate [--values V.json]   render one template instance
@@ -248,6 +257,7 @@ const FLAGS: &[&str] = &[
     "--headless",
     "--keep-going",
     "--progress",
+    "--allow-missing-effects",
 ];
 
 struct Args {
@@ -364,15 +374,18 @@ fn main() {
         fail_usage("missing subcommand");
     }
     let cmd = args.pos.remove(0);
+    let progress = cmd == "render" && piped_progress(&args);
     match run(&cmd, &args, json_out) {
         Ok(()) if stdout_broken() => std::process::exit(1),
         Ok(()) => {}
-        Err(Failure::Usage(e)) => fail_usage(&e),
+        Err(Failure::Usage(e)) => fail_usage(&diagnostic(e, progress)),
         Err(Failure::Error(e)) => {
             if json_out {
                 say!("{}", json!({"error": e}));
             }
-            note!("effectcraft-cli {cmd}: {e}");
+            let e = diagnostic(e, progress);
+            let detail = e.strip_prefix(&format!("{cmd}: ")).unwrap_or(&e);
+            note!("effectcraft-cli {cmd}: {detail}");
             std::process::exit(1);
         }
     }
@@ -546,6 +559,11 @@ fn wired_session(autosave: bool, gpu: bool) -> Result<effectcraft_engine::Sessio
     } else {
         s.accel_note = Some("headless: renders on the CPU unless started with --gpu".into());
     }
+    // `EFFECTCRAFT_HELPERS=1` starts the effect helpers as it does for the desktop app, so a
+    // project that uses their effects renders them without a scan command first.
+    for e in effectcraft_host::start_helpers_if_opted_in(&mut s) {
+        note!("effect helpers: {e}");
+    }
     Ok(s)
 }
 
@@ -598,15 +616,16 @@ fn project_expression_errors(b: &mut Backend) -> ExpressionCheck {
 }
 
 /// One stderr line per failing expression, or one line saying the check could not run; the exit
-/// code stays 0 so existing callers keep working.
-fn warn_expression_errors(check: &ExpressionCheck) {
+/// code stays 0 so existing callers keep working. With `--progress` (`one_line`), line breaks in the
+/// message become spaces, like the render's other diagnostics.
+fn warn_expression_errors(check: &ExpressionCheck, one_line: bool) {
     match check {
         Ok(errors) => {
             for e in errors {
-                note!("warning: expression error: {e}");
+                note!("warning: expression error: {}", diagnostic(e.clone(), one_line));
             }
         }
-        Err(e) => note!("warning: could not check expressions: {e}"),
+        Err(e) => note!("warning: could not check expressions: {}", diagnostic(e.clone(), one_line)),
     }
 }
 
@@ -645,7 +664,7 @@ fn script_cmd(args: &Args, json_out: bool) -> Result<(), Failure> {
         }
     }
     // After the script's own output, so a warning (or "could not check") doesn't land above it.
-    warn_expression_errors(&check);
+    warn_expression_errors(&check, false);
     if let Some(e) = r.get("error").filter(|e| !e.is_null()) {
         let pos = match (e["line"].as_u64(), e["column"].as_u64()) {
             (Some(l), Some(c)) => format!(":{l}:{c}"),
@@ -1067,10 +1086,21 @@ fn from_cwd(path: &str) -> Result<String, Failure> {
     std::path::absolute(path).map(|p| p.to_string_lossy().into_owned()).map_err(|e| Failure::Error(format!("render: cannot resolve --out {path}: {e}")))
 }
 
+fn piped_progress(args: &Args) -> bool {
+    args.flag("--progress") && !std::io::IsTerminal::is_terminal(&std::io::stderr())
+}
+
+// Project names, paths and engine errors can span lines, including before a queue
+// starts. Keep them inside a single diagnostic on the progress stream only.
+fn diagnostic(text: String, progress: bool) -> String {
+    if progress { text.replace(['\r', '\n'], " ") } else { text }
+}
+
 /// `render`: queue `--comp` (or the active comp) with the given settings unless `--queue`, then
 /// render the queue with a progress line on stderr. Fails if any item fails.
 fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     use effectcraft_engine::project::render_queue::{OutputFormat, RenderStatus};
+    let progress = piped_progress(args);
     if args.opt("--bridge").is_some() {
         return usage_err("render runs headless; use `exec renderQueue.add` / `renderQueue.render` with --bridge");
     }
@@ -1085,7 +1115,12 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     } else if args.flag("--demo") || !args.flag("--empty") {
         s.execute("file.openDemoProject", json!({})).map_err(|e| Failure::Error(e.to_string()))?;
     }
-    let err = |e: effectcraft_engine::EngineError| Failure::Error(e.to_string());
+    let err = |e: effectcraft_engine::EngineError| match e {
+        effectcraft_engine::EngineError::BadParams { cmd, msg } if cmd == "renderQueue.add" && msg.starts_with("format: ") => {
+            Failure::Error(format!("render: invalid parameters: {msg}"))
+        }
+        other => Failure::Error(other.to_string()),
+    };
     if !args.flag("--queue") {
         let Some(out) = args.opt("--out") else { return usage_err("render: --out FILE is required (or --queue)") };
         let out = &from_cwd(out)?;
@@ -1151,7 +1186,7 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
             let _ = s.execute("renderQueue.setRender", json!({"index": k + 1, "render": false}));
         }
         let r = s.execute("renderQueue.add", p).map_err(err)?;
-        note!(
+        let description = format!(
             "{} → {} ({}×{}, {} frames, {})",
             r["compName"].as_str().unwrap_or("?"),
             r["outputPath"].as_str().unwrap_or("?"),
@@ -1160,44 +1195,17 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
             r["frames"],
             r["outputModuleSummary"].as_str().unwrap_or("")
         );
+        if progress {
+            note!("render: {}", diagnostic(description, progress));
+        } else {
+            note!("{description}");
+        }
     }
+    refuse_missing_effects(&s, args)?;
     let attempted: std::collections::HashSet<u64> = s.project.render_queue.iter().filter(|i| i.is_queued()).map(|i| i.id).collect();
+    let started = std::time::Instant::now();
     s.execute("renderQueue.render", json!({"wait": false, "allowMissing": args.flag("--allow-missing")})).map_err(err)?;
-    let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
-    // `--progress`: one line per update for a program reading stderr (a terminal gets the live line).
-    let lines = args.flag("--progress") && !tty;
-    let (mut last_line, mut last_done) = (std::time::Instant::now(), u64::MAX);
-    while s.is_rendering() {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        if lines
-            && last_line.elapsed() >= std::time::Duration::from_millis(250)
-            && let Some(p) = s.render_progress()
-            && p.done != last_done
-        {
-            last_line = std::time::Instant::now();
-            last_done = p.done;
-            let left = p.remaining.map_or_else(|| "-".to_string(), |r| format!("{r:.1}"));
-            note!("progress {} {} {:.1} {left}", p.done, p.total, p.item_elapsed);
-        }
-        if tty && let Some(p) = s.render_progress() {
-            let left = p.remaining.map(|r| format!(", ~{r:.1}s left")).unwrap_or_default();
-            let _ = write!(
-                std::io::stderr(),
-                "
-  [{}/{}] frame {}/{}  {:.1}s{left}\x1b[K",
-                (p.items_done + 1).min(p.items_total),
-                p.items_total,
-                p.done,
-                p.total,
-                p.item_elapsed
-            );
-        }
-        s.poll_render();
-    }
-    s.poll_render();
-    if tty {
-        note!();
-    }
+    let total = wait_for_render(&mut s, &attempted, progress, started);
     let mut results = vec![];
     let mut failed = vec![];
     let mut checks = vec![];
@@ -1205,9 +1213,12 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
         let name = s.project.item(it.comp).map(|i| i.name.clone()).unwrap_or_else(|| "?".into());
         match &it.status {
             RenderStatus::Done => {
-                note!("done: {name} → {} in {:.2}s", it.last_output.as_deref().unwrap_or("?"), it.render_time.unwrap_or(0.0));
+                note!(
+                    "done: {}",
+                    diagnostic(format!("{name} → {} in {:.2}s", it.last_output.as_deref().unwrap_or("?"), it.render_time.unwrap_or(0.0)), progress)
+                );
                 if let Some(t) = &it.last_timing {
-                    note!("timing: {}", t.summary());
+                    note!("timing: {}", diagnostic(t.summary(), progress));
                 }
                 results.push(json!({"comp": name, "output": it.last_output, "seconds": it.render_time, "timing": it.last_timing, "timingSummary": it.last_timing.as_ref().map(|t| t.summary())}));
                 // Besides what the render itself hit, the syntax errors that disabled an expression, read
@@ -1220,9 +1231,13 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
         }
     }
     // Checked after the loop, which borrows the queue.
-    attach_expression_errors(&mut s, &mut results, checks);
+    attach_expression_errors(&mut s, &mut results, checks, progress);
     if !failed.is_empty() {
         return Err(Failure::Error(failed.join("; ")));
+    }
+    // Encoding or finalizing the file can still fail after the last frame callback.
+    if let Some(total) = total {
+        note!("progress {total} {total} {:.1} 0.0", started.elapsed().as_secs_f64());
     }
     if json_out {
         emit(&json!({"rendered": results}), true);
@@ -1281,8 +1296,9 @@ fn frame_expression_errors(b: &mut Backend, hit: Option<Vec<String>>, comp: &Val
 /// `expr.errors` at its first frame). An expression that fails only where the render doesn't
 /// evaluate it (a layer it doesn't draw) isn't reported. Each item lists every failure once, and a
 /// failure is warned about once even when several items hit it. `checks` holds each rendered
-/// item's (result index, queue item id, comp id, first frame time).
-fn attach_expression_errors(s: &mut effectcraft_engine::Session, results: &mut [Value], checks: Vec<(usize, u64, u64, f64)>) {
+/// item's (result index, queue item id, comp id, first frame time). With `--progress`
+/// (`progress`), line breaks in a warning become spaces.
+fn attach_expression_errors(s: &mut effectcraft_engine::Session, results: &mut [Value], checks: Vec<(usize, u64, u64, f64)>, progress: bool) {
     let mut warned = std::collections::HashSet::new();
     let mut checked: std::collections::HashMap<(u64, u64), ExpressionCheck> = std::collections::HashMap::new();
     for (i, item, comp, time) in checks {
@@ -1300,11 +1316,11 @@ fn attach_expression_errors(s: &mut effectcraft_engine::Session, results: &mut [
         if let Err(e) = &start
             && warned.insert(format!("could not check expressions: {e}"))
         {
-            warn_expression_errors(&start);
+            warn_expression_errors(&start, progress);
         }
         for e in &errors {
             if warned.insert(e.clone()) {
-                note!("warning: expression error: {e}");
+                note!("warning: expression error: {}", diagnostic(e.clone(), progress));
             }
         }
         if !errors.is_empty()
@@ -1313,6 +1329,105 @@ fn attach_expression_errors(s: &mut effectcraft_engine::Session, results: &mut [
             r["expressionErrors"] = json!(errors);
         }
     }
+}
+
+fn output_frames(s: &Session, item: &effectcraft_engine::project::render_queue::RenderQueueItem) -> Option<u64> {
+    Some(item.settings.frame_count(s.project.comp(item.comp)?).saturating_mul(item.output_modules().count() as u64))
+}
+
+fn queue_frames_done(s: &Session, attempted: &std::collections::HashSet<u64>, p: &effectcraft_engine::JobState) -> Option<u64> {
+    use effectcraft_engine::project::render_queue::RenderStatus;
+    let current = p.current?;
+    // The worker accounts for segments that finished between polls. Only add
+    // earlier items whose success has reached the project.
+    let done = p.completed_output_frames.saturating_add(p.done);
+    s.project
+        .render_queue
+        .iter()
+        .take_while(|it| it.id != current)
+        .filter(|it| attempted.contains(&it.id) && matches!(it.status, RenderStatus::Done))
+        .try_fold(done, |done, it| Some(done.saturating_add(output_frames(s, it)?)))
+}
+
+// The worker estimates only its current segment, even for a single output module.
+fn queue_remaining(p: &effectcraft_engine::JobState, total: u64) -> Option<f64> {
+    p.remaining.filter(|_| p.completed_output_frames == 0 && p.total == total)
+}
+
+/// Poll the queue and return the count for a final piped update. The caller
+/// emits that update only after checking all item outcomes.
+fn wait_for_render(s: &mut Session, attempted: &std::collections::HashSet<u64>, lines: bool, started: std::time::Instant) -> Option<u64> {
+    let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
+    // `--progress`: one line per update for a program reading stderr (a terminal gets the live line).
+    let mut total = 0u64;
+    if lines {
+        for it in s.project.render_queue.iter().filter(|i| attempted.contains(&i.id)) {
+            if let Some(frames) = output_frames(s, it) {
+                total = total.saturating_add(frames);
+            }
+        }
+    }
+    let (mut last_line, mut last_done) = (std::time::Instant::now(), None);
+    while s.is_rendering() {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if lines
+            && last_line.elapsed() >= std::time::Duration::from_millis(250)
+            && let Some(p) = s.render_progress()
+            && let Some(done) = queue_frames_done(s, attempted, &p)
+            && p.total > 0
+            && done < total
+            && last_done.is_none_or(|last| done > last)
+        {
+            last_line = std::time::Instant::now();
+            last_done = Some(done);
+            let remaining = queue_remaining(&p, total);
+            let left = remaining.map_or_else(|| "-".to_string(), |r| format!("{r:.1}"));
+            note!("progress {done} {total} {:.1} {left}", started.elapsed().as_secs_f64());
+        }
+        if tty && let Some(p) = s.render_progress() {
+            let left = p.remaining.map(|r| format!(", ~{r:.1}s left")).unwrap_or_default();
+            let _ = write!(
+                std::io::stderr(),
+                "
+  [{}/{}] frame {}/{}  {:.1}s{left}\x1b[K",
+                (p.items_done + 1).min(p.items_total),
+                p.items_total,
+                p.done,
+                p.total,
+                p.item_elapsed
+            );
+        }
+        s.poll_render();
+    }
+    s.poll_render();
+    if tty {
+        note!();
+    }
+    (lines && total > 0).then_some(total)
+}
+
+/// A render skips an effect nothing provides without an error: refuse that unless it is asked for.
+fn refuse_missing_effects(s: &effectcraft_engine::Session, args: &Args) -> Result<(), Failure> {
+    let missing = s.queued_missing_effects();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let list = missing.join(", ");
+    if !args.flag("--allow-missing-effects") {
+        // With the variable set, the helpers were already started: the reason an effect is still
+        // missing is in the "effect helpers:" lines above (a helper that failed to start, or a
+        // blocked effect).
+        let hint = if std::env::var_os("EFFECTCRAFT_HELPERS").is_some_and(|v| v == "1") {
+            "EFFECTCRAFT_HELPERS=1 is set, so the helpers were started: if they come from an external effect helper, it did not start or its effect is blocked (see the \"effect helpers:\" lines on stderr)"
+        } else {
+            "If they come from an external effect helper, set EFFECTCRAFT_HELPERS=1 to start the helpers"
+        };
+        return Err(Failure::Error(format!(
+            "render: the queued render would run effects that are not installed, so it would leave them out: {list}. {hint}. Effects that an After Effects import could not convert are listed here too. Pass --allow-missing-effects to render without them"
+        )));
+    }
+    note!("warning: rendering without effects that are not installed: {}", diagnostic(list, piped_progress(args)));
+    Ok(())
 }
 
 /// `commands` / `exec --list`: every engine command (id, label, shortcut, params doc; with
@@ -1368,20 +1483,42 @@ fn bench_cmd(args: &Args) -> Result<(), Failure> {
 }
 
 /// The model a bench option asks for: the file named on the command line, where failing to read or
-/// build it is an error saying why (not "not installed"); else the installed file, where a file that
-/// cannot be used just leaves the model out.
+/// build it is an error saying why (not "not installed"); else the installed file, where a missing
+/// file is skipped silently and any other lookup, read or load error is noted on stderr, and the run
+/// goes on without the model. The flag is true when an installed file could not be checked or used, so
+/// the caller does not also report the model as "not installed".
 fn bench_weights<T>(
     flag: &str,
     named: Option<&str>,
-    installed: Option<std::path::PathBuf>,
+    installed: Result<Option<std::path::PathBuf>, (std::path::PathBuf, std::io::Error)>,
     build: impl Fn(&[u8]) -> Result<T, String>,
-) -> Result<Option<T>, Failure> {
+) -> Result<(Option<T>, bool), Failure> {
     match named {
         Some(path) => {
             let bytes = std::fs::read(path).map_err(|e| Failure::Error(format!("{flag} {path}: {e}")))?;
-            build(&bytes).map(Some).map_err(|e| Failure::Error(format!("{flag} {path}: {e}")))
+            build(&bytes).map(|m| (Some(m), false)).map_err(|e| Failure::Error(format!("{flag} {path}: {e}")))
         }
-        None => Ok(installed.and_then(|p| std::fs::read(p).ok()).and_then(|bytes| build(&bytes).ok())),
+        None => Ok(match installed {
+            Ok(None) => (None, false),
+            Err((p, e)) => {
+                note!("{flag}: installed model {}: {e}", p.display());
+                (None, true)
+            }
+            Ok(Some(p)) => match std::fs::read(&p) {
+                Ok(bytes) => match build(&bytes) {
+                    Ok(m) => (Some(m), false),
+                    Err(e) => {
+                        note!("{flag}: installed model {}: {e}", p.display());
+                        (None, true)
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, false),
+                Err(e) => {
+                    note!("{flag}: installed model {}: {e}", p.display());
+                    (None, true)
+                }
+            },
+        }),
     }
 }
 
@@ -1393,21 +1530,23 @@ fn bench_roto(args: &Args) -> Result<(), Failure> {
     let session = effectcraft_host::session();
     // `--mobilesam FILE` uses the weights at FILE (a file that cannot be used is an error);
     // otherwise the installed ones.
-    let mobilesam: Option<std::sync::Arc<dyn MaskModel>> = bench_weights("--mobilesam", args.opt("--mobilesam"), session.model_path(&MOBILE_SAM), |bytes| {
-        match effectcraft_segment::load(MOBILE_SAM.id, bytes)? {
-            Loaded::Mask(m) => Ok(m),
-            _ => Err("not a mask model".to_string()),
-        }
-    })?;
-    if mobilesam.is_none() {
+    let (mobilesam, mobilesam_unusable): (Option<std::sync::Arc<dyn MaskModel>>, bool) =
+        bench_weights("--mobilesam", args.opt("--mobilesam"), session.find_model(&MOBILE_SAM), |bytes| {
+            match effectcraft_segment::load(MOBILE_SAM.id, bytes)? {
+                Loaded::Mask(m) => Ok(m),
+                _ => Err("not a mask model".to_string()),
+            }
+        })?;
+    if mobilesam.is_none() && !mobilesam_unusable {
         note!("bench --roto: MobileSAM is not installed; comparing the classical engine only");
     }
     // `--sam2 FILE` uses the weights at FILE (a file that cannot be used is an error); otherwise
     // the installed ones.
-    let installed_sam2 = effectcraft_sam2::mask::SIZES.iter().find_map(|m| session.model_path(m));
-    let sam2: Option<std::sync::Arc<dyn MaskModel>> =
+    // The first size that is installed, or that cannot be checked.
+    let installed_sam2 = effectcraft_sam2::mask::SIZES.iter().find_map(|m| session.find_model(m).transpose()).transpose();
+    let (sam2, sam2_unusable): (Option<std::sync::Arc<dyn MaskModel>>, bool) =
         bench_weights("--sam2", args.opt("--sam2"), installed_sam2, |bytes| effectcraft_sam2::mask::load(bytes).map(|m| m as std::sync::Arc<dyn MaskModel>))?;
-    if sam2.is_none() {
+    if sam2.is_none() && !sam2_unusable {
         note!("bench --roto: no SAM 2.1 size is installed; no SAM 2 column");
     }
     // `--fixes`: count correction rounds before every frame reaches IoU 0.9 (up to 6 rounds, each up to two strokes).
@@ -1910,6 +2049,35 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Args, String> {
         Args::parse(args.iter().map(|a| a.to_string()).collect())
+    }
+
+    #[test]
+    fn queue_eta_only_covers_a_single_unsplit_output() {
+        let mut p = effectcraft_engine::JobState { total: 30, done: 10, remaining: Some(2.0), ..Default::default() };
+        assert_eq!(queue_remaining(&p, 30), Some(2.0));
+        assert_eq!(queue_remaining(&p, 60), None);
+        p.completed_output_frames = 30;
+        assert_eq!(queue_remaining(&p, 60), None);
+    }
+
+    #[test]
+    fn queue_progress_counts_unobserved_outputs_and_prior_successes() {
+        use effectcraft_engine::project::render_queue::RenderStatus;
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name":"Main","frameRate":10,"duration":1})).unwrap();
+        for name in ["first", "failed", "current"] {
+            s.execute("renderQueue.add", json!({"output":format!("{name}.gif")})).unwrap();
+            s.execute("render.addOutputModule", json!({"output":format!("{name}-extra.gif")})).unwrap();
+        }
+        let queue = &mut std::sync::Arc::make_mut(&mut s.project).render_queue;
+        let attempted = queue.iter().map(|it| it.id).collect();
+        queue[0].status = RenderStatus::Done;
+        queue[1].status = RenderStatus::Failed("refused".into());
+        // The first poll already sees the second output of the third item.
+        let mut p = effectcraft_engine::JobState { current: Some(queue[2].id), completed_output_frames: 10, done: 1, total: 10, ..Default::default() };
+        assert_eq!(queue_frames_done(&s, &attempted, &p), Some(31));
+        p.done += 1;
+        assert_eq!(queue_frames_done(&s, &attempted, &p), Some(32));
     }
 
     /// Unknown options are usage errors naming them, not ignored (#168).
