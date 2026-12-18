@@ -758,7 +758,7 @@ impl Session {
             .then(|| {
                 let l = self.project.comp(comp)?.layer(layer)?;
                 let g = l.props.find_group(uid)?;
-                Some(crate::roto::Started::of(g))
+                Some(crate::roto::Started::of(&self.project, comp, l, uid, g))
             })
             .flatten();
         let req = WorkerRequest { id, project: self.project.to_json(), files: footage_files(&self.project), job };
