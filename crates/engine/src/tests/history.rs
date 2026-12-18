@@ -81,6 +81,71 @@ fn undo_then_new_step_keeps_a_branch() {
     assert!(s.execute("edit.history.goto", json!({})).is_err());
 }
 
+fn check_resolution_at_fork(return_to_fork: impl FnOnce(&mut Session, &str)) {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 2})).unwrap();
+    solid(&mut s, "A");
+    let fork = current_id(&mut s);
+    s.mark_saved();
+    solid(&mut s, "B");
+    solid(&mut s, "C");
+    let c = current_id(&mut s);
+    assert!(s.undo() && s.undo());
+    solid(&mut s, "Sibling");
+    assert!(s.undo());
+    solid(&mut s, "D");
+    let d = current_id(&mut s);
+    let before = ids(&mut s);
+
+    return_to_fork(&mut s, &fork);
+    assert_eq!(current_id(&mut s), fork);
+    assert!(s.is_dirty(), "the saved fork had a different resolution");
+    assert_eq!(ids(&mut s), before);
+    assert!(s.redo());
+    assert_eq!(current_id(&mut s), d);
+    solid(&mut s, "E"); // Recording an edit prunes unreachable branches.
+    s.execute("edit.history.goto", json!({"id": c})).unwrap();
+    assert_eq!(names(&s), ["C", "B", "A"]);
+    assert_eq!(s.active_comp().unwrap().resolution, effectcraft_project::Resolution::Half);
+    s.execute("edit.history.goto", json!({"id": d})).unwrap();
+    assert_eq!(names(&s), ["D", "A"]);
+    assert_eq!(ids(&mut s).len(), before.len() + 1);
+}
+
+#[test]
+fn resolution_preserves_branches_on_undo() {
+    check_resolution_at_fork(|s, _| {
+        s.execute("view.res.half", json!({})).unwrap();
+        assert!(s.undo());
+    });
+}
+
+#[test]
+fn resolution_preserves_branches_at_current_fork() {
+    check_resolution_at_fork(|s, _| {
+        assert!(s.undo());
+        assert!(!s.is_dirty());
+        s.execute("view.res.half", json!({})).unwrap();
+    });
+}
+
+#[test]
+fn resolution_preserves_branches_on_redo() {
+    check_resolution_at_fork(|s, _| {
+        assert!(s.undo() && s.undo());
+        s.execute("view.res.half", json!({})).unwrap();
+        assert!(s.redo());
+    });
+}
+
+#[test]
+fn resolution_preserves_branches_on_goto() {
+    check_resolution_at_fork(|s, fork| {
+        s.execute("view.res.half", json!({})).unwrap();
+        s.execute("edit.history.goto", json!({"id": fork})).unwrap();
+    });
+}
+
 #[test]
 fn branches_of_branches_and_purge() {
     let mut s = Session::default();
