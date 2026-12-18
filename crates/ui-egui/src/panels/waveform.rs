@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use effectcraft_engine::media_cache;
 use effectcraft_engine::project::{Footage, ItemId, ItemKind, Layer, LayerSource, Project, Property};
@@ -57,6 +57,27 @@ struct Entry {
 #[derive(Default)]
 pub struct Cache {
     map: Mutex<HashMap<ItemId, Entry>>,
+    /// The project [`Cache::observe`] last swept. Holding it weakly also makes copy-on-write
+    /// edits move the project, so a changed project never keeps the old pointer.
+    seen: Mutex<Weak<Project>>,
+}
+
+impl Cache {
+    /// Forget requests for footage that went missing since the last observed project.
+    ///
+    /// The Timeline hides a missing clip's waveform row, so [`summary`] alone may never see
+    /// an outage, and a same-path recovery would reuse the old request. An unchanged project
+    /// costs one pointer comparison, and other edits keep their requests.
+    pub(crate) fn observe(&self, project: &Arc<Project>) {
+        let Ok(mut seen) = self.seen.lock() else { return };
+        if std::ptr::eq(seen.as_ptr(), Arc::as_ptr(project)) {
+            return;
+        }
+        *seen = Arc::downgrade(project);
+        drop(seen);
+        let Ok(mut m) = self.map.lock() else { return };
+        m.retain(|item, _| !matches!(project.item(*item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if f.missing));
+    }
 }
 
 /// The footage item whose audio a layer plays, when it has audio.
@@ -241,6 +262,38 @@ mod tests {
                 assert!(!Arc::ptr_eq(&old, &entries[&item].result));
             }
         }
+    }
+
+    #[test]
+    fn same_path_recovery_without_a_drawn_row_starts_a_fresh_waveform() {
+        let mut app = EffectcraftApp::new(Default::default());
+        let ctx = egui::Context::default();
+        let f = Footage { path: "clip.mpg".into(), has_audio: true, ..Default::default() };
+        let project = Arc::make_mut(&mut app.session.project);
+        let item = project.add_item("clip", Label::None, None, ItemKind::Footage(f.clone()));
+        let other = project.add_item("other", Label::None, None, ItemKind::Footage(Footage { path: "other.mpg".into(), ..f }));
+        assert!(summary(&app, &ctx, item).is_none());
+        assert!(summary(&app, &ctx, other).is_none());
+        let slot = |app: &EffectcraftApp, item: ItemId| app.waveforms.map.lock().unwrap()[&item].result.clone();
+        let (old, kept) = (slot(&app, item), slot(&app, other));
+        app.waveforms.observe(&app.session.project);
+        let set_missing = |app: &mut EffectcraftApp, missing| {
+            let ItemKind::Footage(f) = &mut Arc::make_mut(&mut app.session.project).item_mut(item).unwrap().kind else { panic!() };
+            f.missing = missing;
+        };
+        // The Timeline hides the row while the file is offline, so only the per-tick hook sees it.
+        set_missing(&mut app, true);
+        app.waveforms.observe(&app.session.project);
+        set_missing(&mut app, false);
+        app.waveforms.observe(&app.session.project);
+        assert!(summary(&app, &ctx, item).is_none());
+        assert!(!Arc::ptr_eq(&old, &slot(&app, item)), "same-path recovery reused the offline request");
+        assert!(Arc::ptr_eq(&kept, &slot(&app, other)), "an unrelated clip lost its waveform");
+        // An unchanged project keeps every request.
+        let fresh = slot(&app, item);
+        app.waveforms.observe(&app.session.project);
+        let _ = summary(&app, &ctx, item);
+        assert!(Arc::ptr_eq(&fresh, &slot(&app, item)));
     }
 
     #[test]
