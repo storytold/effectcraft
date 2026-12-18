@@ -423,6 +423,33 @@ fn forced_tracked_text_on_a_closed_path_closes_with_the_same_gap() {
 }
 
 #[test]
+fn forced_kerned_text_on_a_closed_path_closes_with_the_same_gap() {
+    use effectcraft_keyframe::text_doc::Kerning;
+    for kern in [-300.0, 600.0] {
+        for text in ["AAAA", "AAAA "] {
+            let (mut p, cid, comp) = setup(400, 400);
+            let mut l = text_layer(&mut p, &comp, TextDoc { kerning: Kerning::Manual(kern), ..doc(text, 30.0) });
+            let ring: Vec<[f64; 2]> = (0..64)
+                .map(|k| {
+                    let a = k as f64 * std::f64::consts::TAU / 64.0;
+                    [200.0 + 120.0 * a.sin(), 200.0 - 120.0 * a.cos()]
+                })
+                .collect();
+            mask(&mut p, &mut l, &ring, true);
+            set(&mut l, "text/pathOptions/path", Value::Enum(1));
+            set(&mut l, "text/pathOptions/forceAlignment", Value::Bool(true));
+            p.comp_mut(cid).unwrap().layers.push(l);
+            let g = glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]);
+            assert_eq!(g.len(), 4);
+            let c: Vec<kurbo::Point> = g.iter().map(|x| effectcraft_path::bounds(std::slice::from_ref(&x.0)).unwrap().center()).collect();
+            let gaps: Vec<f64> = (0..4).map(|i| c[i].distance(c[(i + 1) % 4])).collect();
+            let (lo, hi) = gaps.iter().fold((f64::INFINITY, 0.0f64), |(lo, hi), g| (lo.min(*g), hi.max(*g)));
+            assert!(hi < lo * 1.03, "{text:?}, manual kerning {kern}: every gap, the closing one too, is the same: {gaps:?}");
+        }
+    }
+}
+
+#[test]
 fn forced_text_on_a_partial_arc_of_a_loop_puts_its_end_pivots_on_the_margins() {
     // A closed square, 200 a side, from (100, 100) clockwise: 800 long. First Margin 100 is
     // (200, 100) on the top side; Last Margin 300 is 500 along, (200, 300) on the bottom side.
@@ -484,10 +511,10 @@ fn a_single_tracked_character_on_a_loop_stays_where_it_is() {
 
 #[test]
 fn trailing_spaces_leave_forced_text_on_a_loop_where_it_was() {
-    use effectcraft_keyframe::text_doc::Direction;
-    let drawn = |text: &str, direction: Direction, tracking: f64, space_tracking: Option<f64>| -> Vec<kurbo::Point> {
+    use effectcraft_keyframe::text_doc::{Direction, Kerning};
+    let drawn = |text: &str, direction: Direction, kerning: Kerning, tracking: f64, space_tracking: Option<f64>| -> Vec<kurbo::Point> {
         let (mut p, cid, comp) = setup(400, 400);
-        let mut d = TextDoc { tracking, direction, ..doc(text, 30.0) };
+        let mut d = TextDoc { tracking, direction, kerning, ..doc(text, 30.0) };
         if let Some(t) = space_tracking {
             d.apply_style(text.trim_end().chars().count()..text.chars().count(), |s| s.tracking = t);
         }
@@ -505,16 +532,18 @@ fn trailing_spaces_leave_forced_text_on_a_loop_where_it_was() {
         let g = glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]);
         g.iter().map(|x| effectcraft_path::bounds(std::slice::from_ref(&x.0)).unwrap().center()).collect()
     };
-    for (letters, direction) in [("A", Direction::Ltr), ("ABCD", Direction::Ltr), ("\u{05D0}\u{05D1}\u{05D2}", Direction::Rtl)] {
-        for tracking in [0.0, 300.0] {
-            let alone = drawn(letters, direction, tracking, None);
-            assert_eq!(alone.len(), letters.chars().count(), "{letters:?} draws every letter");
-            for spaces in 1..=3 {
-                let text = format!("{letters}{}", " ".repeat(spaces));
-                for space_tracking in [None, Some(-150.0)] {
-                    let with = drawn(&text, direction, tracking, space_tracking);
-                    let moved = alone.len() != with.len() || alone.iter().zip(&with).any(|(a, b)| a.distance(*b) > 1e-6);
-                    assert!(!moved, "{text:?}, tracking {tracking}, spaces' tracking {space_tracking:?}: {alone:?} became {with:?}");
+    for kerning in [Kerning::Metrics, Kerning::Manual(600.0)] {
+        for (letters, direction) in [("A", Direction::Ltr), ("ABCD", Direction::Ltr), ("\u{05D0}\u{05D1}\u{05D2}", Direction::Rtl)] {
+            for tracking in [0.0, 300.0] {
+                let alone = drawn(letters, direction, kerning, tracking, None);
+                assert_eq!(alone.len(), letters.chars().count(), "{letters:?} draws every letter");
+                for spaces in 1..=3 {
+                    let text = format!("{letters}{}", " ".repeat(spaces));
+                    for space_tracking in [None, Some(-150.0)] {
+                        let with = drawn(&text, direction, kerning, tracking, space_tracking);
+                        let moved = alone.len() != with.len() || alone.iter().zip(&with).any(|(a, b)| a.distance(*b) > 1e-6);
+                        assert!(!moved, "{text:?}, kerning {kerning:?}, tracking {tracking}, spaces' tracking {space_tracking:?}: {alone:?} became {with:?}");
+                    }
                 }
             }
         }
