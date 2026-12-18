@@ -458,13 +458,13 @@ const MAX_REQUEST_HEAD: u64 = 8 * 1024;
 /// `Err(Some(431))` when the headers are, and `Err(None)` when reading the request line failed.
 /// As before, a header that ends early or fails to read ends the headers.
 fn read_request_head<R: std::io::BufRead>(reader: R) -> Result<String, Option<u16>> {
-    use std::io::{BufRead, Read};
+    use std::io::BufRead;
     let mut reader = reader.take(MAX_REQUEST_HEAD);
-    let mut line = String::new();
-    if reader.read_line(&mut line).is_err() {
+    let mut line = Vec::new();
+    if reader.read_until(b'\n', &mut line).is_err() {
         return Err(None);
     }
-    if !line.ends_with('\n') && reader.limit() == 0 {
+    if line.last() != Some(&b'\n') && reader.limit() == 0 {
         return Err(Some(414));
     }
     loop {
@@ -474,7 +474,7 @@ fn read_request_head<R: std::io::BufRead>(reader: R) -> Result<String, Option<u1
             return Err(Some(431));
         }
         if end {
-            return Ok(line);
+            return Ok(String::from_utf8_lossy(&line).into_owned());
         }
     }
 }
@@ -1079,6 +1079,8 @@ mod serve_tests {
         assert_eq!(super::read_request_head(ok), Ok("GET /a HTTP/1.1\r\n".to_string()));
         let long_line = format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(20_000));
         assert_eq!(super::read_request_head(std::io::Cursor::new(long_line.into_bytes())), Err(Some(414)));
+        let split_char = format!("GET /{}€ HTTP/1.1\r\n\r\n", "a".repeat(8186));
+        assert_eq!(super::read_request_head(std::io::Cursor::new(split_char.into_bytes())), Err(Some(414)));
         let long_header = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(20_000));
         assert_eq!(super::read_request_head(std::io::Cursor::new(long_header.into_bytes())), Err(Some(431)));
         let many_headers = format!("GET / HTTP/1.1\r\n{}\r\n", "X: y\r\n".repeat(5_000));
