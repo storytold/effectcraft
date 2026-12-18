@@ -454,6 +454,18 @@ fn marker_shortcut_target<'a>(app: &EffectcraftApp, id: &'a str) -> &'a str {
     if id == "comp.addMarker" && !app.session.state.selected_layers.is_empty() { "layer.addMarker" } else { id }
 }
 
+/// Numpad 0 right after a numpad digit is part of the layer number (1, 0 → layer 10); otherwise
+/// it is the Preview key. `true`: the press was taken as a digit.
+fn layer_number_zero(app: &mut EffectcraftApp, ctx: &egui::Context, mods: egui::Modifiers, physical_key: Option<egui::Key>) -> bool {
+    if mods.any() || physical_key != Some(egui::Key::Numpad0) || !super::invoke::continues_layer_number(app) {
+        return false;
+    }
+    if let Err(e) = invoke(app, ctx, "timeline.layerNumber0", json!({})) {
+        app.ui.status = e;
+    }
+    true
+}
+
 /// Panels that handle Enter themselves (rename, apply, open the row).
 fn panel_owns_enter(kind: PanelKind) -> bool {
     matches!(kind, PanelKind::Project | PanelKind::EffectsPresets | PanelKind::RenderQueue | PanelKind::Flowchart)
@@ -520,6 +532,9 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
             continue;
         }
         if app.dialog.is_some() {
+            continue;
+        }
+        if pressed && layer_number_zero(app, ctx, mods, physical_key) {
             continue;
         }
         if !mods.any() && crate::panels::effect_controls::handle_arrow_key(app, ctx, key) {

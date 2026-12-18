@@ -69,6 +69,7 @@ mod ui_menus;
 mod ui_mini_flowchart;
 mod ui_multiview;
 mod ui_new_primitive;
+mod ui_numpad_layer_number;
 mod ui_object_matte;
 mod ui_panel_focus;
 mod ui_panel_windows;

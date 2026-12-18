@@ -149,6 +149,32 @@ fn nudge(app: &mut EffectcraftApp, ctx: &egui::Context, dir: &str) -> Result<Val
     run_engine(app, ctx, "layer.nudge", json!({"x": x * k, "y": y * k}))
 }
 
+/// A numeric-keypad digit: adds to the layer number being typed (digits within
+/// [`crate::state::LAYER_NUMBER_WINDOW`] of each other make one number, so 1 then 2 is 12) and
+/// selects that layer at once. A number with no layer keeps the selection and says so.
+fn type_layer_number(app: &mut EffectcraftApp, ctx: &egui::Context, digit: &str, now: f64) -> Result<Value, String> {
+    if digit.len() != 1 || !digit.as_bytes()[0].is_ascii_digit() {
+        return Err(format!("unknown layer number digit `{digit}`"));
+    }
+    let digits = match app.ui.layer_number.take() {
+        Some((d, at)) if now - at <= crate::state::LAYER_NUMBER_WINDOW && d.len() < 4 => d + digit,
+        _ => digit.to_string(),
+    };
+    app.ui.layer_number = Some((digits.clone(), now));
+    let n: usize = digits.parse().map_err(|_| format!("bad layer number `{digits}`"))?;
+    let count = app.session.active_comp().ok_or_else(|| crate::i18n::tr("No composition is open").to_string())?.layers.len();
+    if n == 0 || n > count {
+        return Err(crate::i18n::tr_args("No layer {} in this composition", &[&n]));
+    }
+    run_engine(app, ctx, "layer.select", json!({"layers": [format!("#{n}")]}))
+}
+
+/// Whether a numeric-keypad 0 continues a layer number being typed (1 then 0 is 10) rather than
+/// running its own shortcut (Preview).
+pub(super) fn continues_layer_number(app: &EffectcraftApp) -> bool {
+    app.ui.layer_number.as_ref().is_some_and(|(_, at)| app.now() - at <= crate::state::LAYER_NUMBER_WINDOW)
+}
+
 /// Like a drag, every selected point takes the first one's local-space delta.
 fn vertex_delta(app: &EffectcraftApp, v: effectcraft_engine::VertexRef, d: [f64; 2]) -> Option<[f64; 2]> {
     use effectcraft_engine::geom::vec2;
@@ -602,6 +628,9 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
         let k = crate::theme::ThemeKind::from_name(th).ok_or("unknown theme")?;
         app.set_theme(ctx, k);
         return Ok(Value::Null);
+    }
+    if let Some(digit) = id.strip_prefix("timeline.layerNumber") {
+        return type_layer_number(app, ctx, digit, now);
     }
     let timing = |app: &mut EffectcraftApp, op: &str| app.session.execute("layer.timing", json!({"op": op})).map_err(|e| e.to_string());
     match id {
