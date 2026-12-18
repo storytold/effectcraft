@@ -42,9 +42,16 @@ pub fn page_tree(file: &File) -> PageTree {
     let Some(cat) = file.catalog() else { return out };
     let Some(root) = file.get_dict(cat, "Pages") else { return out };
     /// Collects the pages under `node`, passing on the attributes pages inherit (resources,
-    /// MediaBox, CropBox, /Rotate); bounded in depth and page count.
-    fn walk(file: &File, node: &Dict, inherited: (Option<Dict>, Option<Vec<f64>>, Option<Vec<f64>>, i32), out: &mut Vec<Page>, depth: usize) -> Option<()> {
-        if depth > 32 || out.len() > 10_000 {
+    /// MediaBox, CropBox, /Rotate); bounded in depth, page count and total child visits.
+    fn walk(
+        file: &File,
+        node: &Dict,
+        inherited: (Option<Dict>, Option<Vec<f64>>, Option<Vec<f64>>, i32),
+        out: &mut Vec<Page>,
+        depth: usize,
+        remaining: &mut usize,
+    ) -> Option<()> {
+        if depth > 32 {
             return None;
         }
         let res = file.get_dict(node, "Resources").cloned().or(inherited.0);
@@ -55,8 +62,10 @@ pub fn page_tree(file: &File) -> PageTree {
         match file.get(node, "Kids").and_then(Obj::array) {
             Some(kids) if kind != Some("Page") => {
                 for k in kids {
+                    // Shared, empty branches can multiply the work without adding a leaf.
+                    *remaining = remaining.checked_sub(1)?;
                     if let Some(d) = file.resolve(k).dict() {
-                        walk(file, d, (res.clone(), media.clone(), crop.clone(), rot), out, depth + 1)?;
+                        walk(file, d, (res.clone(), media.clone(), crop.clone(), rot), out, depth + 1, remaining)?;
                     } else if matches!(k, Obj::Ref(..)) {
                         // A broken page reference can hide a page. Keep accepting
                         // stray numeric tokens that never referred to a page.
@@ -69,6 +78,10 @@ pub fn page_tree(file: &File) -> PageTree {
             // entry so only an absent or explicit null Kids can mean a leaf.
             None if kind != Some("Page") && !matches!(node.get("Kids"), None | Some(Obj::Null)) => return None,
             _ => {
+                // Only a further leaf drops a page. An empty sibling branch is still complete.
+                if out.len() > 10_000 {
+                    return None;
+                }
                 let b = crop.or(media).unwrap_or_else(|| vec![0.0, 0.0, 612.0, 792.0]);
                 let bbox = normalized(&b).unwrap_or([0.0, 0.0, 612.0, 792.0]);
                 // The ArtBox is the page's own (not inherited), clipped to the crop box.
@@ -84,7 +97,8 @@ pub fn page_tree(file: &File) -> PageTree {
         }
         Some(())
     }
-    out.truncated = walk(file, root, (None, None, None, 0), &mut out.pages, 0).is_none();
+    let mut remaining = 100_000;
+    out.truncated = walk(file, root, (None, None, None, 0), &mut out.pages, 0, &mut remaining).is_none();
     out
 }
 
