@@ -655,6 +655,29 @@ fn type_tool_convert_to_point_is_off_for_keyed_source_text() {
     assert!(layer_doc(&h.state().session, LayerId(lid)).unwrap().box_size.is_some(), "the text keeps its box");
 }
 
+/// #4323: with a paragraph layer whose Source Text is keyed selected next to one that is not, the
+/// conversion converts the second and says the first stays paragraph text.
+#[test]
+fn type_tool_convert_to_point_reports_the_keyed_source_text_layers_it_skips() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let keyed = s.execute("layer.newText", json!({"text": "alpha beta", "size": 80, "box": [20, 150, 600, 120]})).unwrap()["layer"].as_u64().unwrap();
+    let plain = s.execute("layer.newText", json!({"text": "gamma", "size": 40, "box": [20, 10, 600, 60]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.toggleAnimation", json!({"layer": keyed, "path": "text/sourceText", "value": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [keyed, plain]})).unwrap();
+    let mut h = harness(EffectcraftApp::new(s));
+    h.state_mut().ui.tool = effectcraft_ui_egui::state::Tool::Type;
+    h.run_steps(3);
+    let comp = rect(&h, "viewer.comp");
+    secondary_click(&mut h, comp.min + egui::vec2(330.0, 180.0) * (comp.width() / 640.0));
+    h.state_mut().ui.status.clear();
+    h.get_by_label("Convert to Point Text").click();
+    h.run_steps(3);
+    assert!(layer_doc(&h.state().session, LayerId(plain)).unwrap().box_size.is_none(), "the plain layer converts");
+    assert!(layer_doc(&h.state().session, LayerId(keyed)).unwrap().box_size.is_some(), "the keyed one stays paragraph text");
+    assert!(h.state().ui.status.contains("paragraph text"), "the skipped layer is reported: {:?}", h.state().ui.status);
+}
+
 /// #4323: with text layers A and B selected (A first), right-clicking B makes B the menu's layer:
 /// its conversion label, and Edit Text... edits B.
 #[test]

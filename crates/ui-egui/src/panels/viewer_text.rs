@@ -895,6 +895,10 @@ pub(super) fn context_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, layers: 
         if !steps.is_empty() {
             actions.push(("engine.batch".into(), json!({"label": label, "steps": steps})));
         }
+        // A partial result is said so: layers whose Source Text is keyed stay paragraph text.
+        if !to_paragraph && docs.iter().any(|(id, d)| d.box_size.is_some() && keyed_text.contains(id)) {
+            app.ui.status = crate::i18n::tr("Some layers stay paragraph text: their Source Text is animated.").to_string();
+        }
         ui.close();
     }
     ui.separator();
