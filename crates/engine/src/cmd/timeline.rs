@@ -201,6 +201,8 @@ fn export_timeline(s: &mut Session, p: &Value) -> Result<Value> {
     let fp = std::path::Path::new(&path);
     let dir = fp.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     let stem = fp.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Timeline".into());
+    #[cfg(target_arch = "wasm32")]
+    let stem = safe(&stem);
     let relative_to = Some(dir.to_string_lossy().to_string()).filter(|d| !d.is_empty());
     let opts = ExportOptions { format, prerender: prerender_mode, precomps, relative_to };
     let project = s.project.clone();
@@ -270,7 +272,7 @@ fn export_timeline_work(
             let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default();
             staging::browser_instance_path(&file, now.as_millis(), |p| cx.services.exists(p))?
         };
-        let mut movie = staging::Movie::new(&file)?;
+        let mut movie = staging::Movie::new(&file, ctl)?;
         let file = movie.path.clone();
         // The movies are outputs too: never over footage, a proxy or the project file.
         if let Some(source) = cx.protected.find(std::path::Path::new(&file)) {
@@ -292,8 +294,10 @@ fn export_timeline_work(
                         return Err("timeline movies exceed 256 MiB. Export a shorter composition or use the desktop app".into());
                     }
                 }
-                r.path = file;
-                rendered.push(r.path.clone());
+                // A downloaded archive has no browser storage prefix. The
+                // document resolves its siblings relative to its own location.
+                r.path = if cfg!(target_arch = "wasm32") { file.rsplit('/').next().unwrap_or(&file).to_owned() } else { file.clone() };
+                rendered.push(file);
                 pre.insert((c, l), r);
                 staged.push(movie);
             }

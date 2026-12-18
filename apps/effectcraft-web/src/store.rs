@@ -246,6 +246,12 @@ impl Store {
         download(&zip.finish().map_err(std::io::Error::other)?)?;
         let now = self.now();
         let mut mirror = self.lock();
+        // A second export can replace a still-pending document. Its old
+        // position would put the latest bytes ahead of the new movies.
+        if let Some((document, _)) = files.last() {
+            let key = file_key(document);
+            mirror.dirty.retain(|pending| pending != &key);
+        }
         for (path, data) in files {
             mirror.put(&file_key(&path), data, now, true);
         }
@@ -512,6 +518,18 @@ mod tests {
         let s = Arc::new(Store::default());
         let _ = s.clock.set(|| 1_000.0);
         s
+    }
+
+    #[test]
+    fn a_repeated_timeline_write_places_the_latest_document_after_its_movies() {
+        let s = store();
+        for (movie, body) in [("one.mov", b"one"), ("two.mov", b"two")] {
+            s.publish_timeline(vec![(format!("/edit/{movie}"), Arc::from(&body[..])), ("/edit/Cut.xml".into(), Arc::from(&body[..]))], |_| Ok(())).unwrap();
+        }
+        let writes = s.lock().take_pending();
+        let order: Vec<_> = writes.iter().map(|p| p.key.clone()).collect();
+        assert_eq!(order, ["one.mov", "two.mov", "Cut.xml"].map(|name| file_key(&format!("/edit/{name}"))));
+        assert_eq!(writes.last().unwrap().data.as_deref(), Some(&b"two"[..]));
     }
 
     #[test]
