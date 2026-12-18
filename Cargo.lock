@@ -2986,6 +2986,7 @@ name = "effectcraft-engine"
 version = "0.26.0"
 dependencies = [
  "chrono",
+ "craft-atomic",
  "craft-doc",
  "craft-docpath",
  "craft-time",
@@ -3196,6 +3197,7 @@ dependencies = [
 name = "effectcraft-media"
 version = "0.26.0"
 dependencies = [
+ "craft-atomic",
  "craft-audio",
  "craft-color",
  "craft-doc",
@@ -3329,6 +3331,7 @@ dependencies = [
 name = "effectcraft-render"
 version = "0.26.0"
 dependencies = [
+ "craft-atomic",
  "craft-texture",
  "craft-time",
  "effectcraft-color",

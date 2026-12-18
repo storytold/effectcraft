@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 craft-doc = { workspace = true, features = ["pcraft-pixels"] }
+craft-atomic = { workspace = true }
 craft-docpath = { workspace = true }
 effectcraft-time = { workspace = true }
 effectcraft-color = { workspace = true }

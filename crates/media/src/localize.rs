@@ -581,7 +581,8 @@ fn copy_file(original: &Path, folder: &Path, make_room: &dyn Fn(u64) -> bool) ->
         let mut from = std::fs::File::open(original)?;
         let mut to = std::fs::File::create(&tmp)?;
         let n = std::io::copy(&mut from, &mut to)?;
-        to.sync_all()?;
+        // A cache folder on an SMB share refuses macOS' full flush (#3657).
+        craft_atomic::sync_file(&to)?;
         if let Ok(t) = meta.modified() {
             to.set_modified(t)?;
         }
