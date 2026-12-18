@@ -1394,7 +1394,7 @@ dependencies = [
 [[package]]
 name = "craft-aep"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=c4d4a635272323ceb0a16c0f6febf6c55353065e#c4d4a635272323ceb0a16c0f6febf6c55353065e"
+source = "git+https://github.com/storytold/craft-libs?rev=96d844229469f2d40ee567162f3179991e3bcd5c#96d844229469f2d40ee567162f3179991e3bcd5c"
 
 [[package]]
 name = "craft-ai-agents"
