@@ -147,7 +147,7 @@ impl EffectcraftApp {
         self.series_with_opts(comp, scale, &self.frame_opts(comp, scale))
     }
 
-    fn series_with_opts(&self, comp: ItemId, scale: f64, opts: &RenderOpts) -> FrameKey {
+    pub(crate) fn series_with_opts(&self, comp: ItemId, scale: f64, opts: &RenderOpts) -> FrameKey {
         FrameKey {
             revision: self.session.revision,
             content: self.frames.content_of(&self.session.project, self.session.revision, comp),
@@ -288,6 +288,11 @@ impl EffectcraftApp {
 
     /// Render options of viewer frames of `comp` at `scale`.
     pub fn frame_opts(&self, comp: ItemId, scale: f64) -> RenderOpts {
+        self.frame_opts_when(comp, scale, self.playback.playing)
+    }
+
+    /// Render options of viewer frames of `comp` at `scale` while playing or paused.
+    pub(crate) fn frame_opts_when(&self, comp: ItemId, scale: f64, playing: bool) -> RenderOpts {
         let base = self.viewer_base_scale.filter(|(id, _)| *id == comp).map_or(scale, |(_, s)| s);
         let (draft, _) = self.session.state.viewer.fast_previews.render(self.ui.viewer.interacting || self.ui.viewer.property_interacting);
         let roi = self.viewer_region(comp);
@@ -299,7 +304,7 @@ impl EffectcraftApp {
                 || draft
                 || (self.ui.viewer.cpu_preview == craft_preview_policy::Mode::Performance
                     && (self.cpu_preview(comp, scale) || (base != scale && self.cpu_preview(comp, base)))
-                    && (self.playback.playing || self.ui.viewer.interacting || self.ui.viewer.property_interacting)),
+                    && (playing || self.ui.viewer.interacting || self.ui.viewer.property_interacting)),
             view: self.session.view_camera(comp),
             roi,
             // The desktop opt-in requests a resident chain. Auto benchmarks

@@ -4780,7 +4780,9 @@ mod stale {
     /// A frame of `series` queued or rendering, as a worker holds it while it renders.
     fn rendering(f: &Frames, k: FrameKey) {
         f.inflight.lock().unwrap().insert(k);
-        f.queue.lock().unwrap().running.insert(k);
+        let mut q = f.queue.lock().unwrap();
+        q.running.insert(k);
+        q.running_cancels.push(RunningCancel { key: k, cancel: Arc::default(), urgent: false, background: false, remote: false });
     }
 
     #[test]
@@ -4915,9 +4917,10 @@ mod stale {
         assert_eq!(f.inflight(), 2, "neither the queued nor the running frame is called off");
         {
             let q = f.queue.lock().unwrap();
-            assert!(q.jobs.iter().any(|j| j.key == queued), "the queued job stays queued");
+            assert!(q.jobs.iter().any(|j| j.key == queued && !j.cancel.load(Ordering::Relaxed)), "the queued job stays queued, not called off");
             assert!(q.running.contains(&running));
-            assert!(q.running_cancels.iter().all(|r| !r.cancel.load(Ordering::Relaxed)), "nothing is cancelled");
+            let r = q.running_cancels.iter().find(|r| r.key == running).expect("the running frame's cancel record stays");
+            assert!(!r.cancel.load(Ordering::Relaxed), "the running frame is not called off");
         }
         f.worker().finish_key(running, false, false, img(), None, None, Instant::now());
         assert!(f.is_cached(&running), "a frame that finishes for a stale series enters the cache");

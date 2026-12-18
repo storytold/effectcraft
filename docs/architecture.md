@@ -248,7 +248,8 @@ the other big caches (Settings ▸ Memory & CPU); when it is full the memory acc
 least valuable data first, by cost to make again per byte and time since last use.
 Frames of a series (comp content, scale, view and options) that no viewer shows, no preview plays
 and nothing requested for `STALE_GRACE` (3 s) leave RAM too, with the project snapshot they kept;
-frames worth caching on disk load from the disk cache again when needed. The timeline's green bar
+frames already in the disk cache load from it again, and the others render again when needed. The
+timeline's green bar
 counts cached frames of the current content and viewer settings.
 Resolution Auto renders the pixels the magnification needs, as in After Effects (Full above
 50 %, Half down to 33.3 %, Third down to 25 %, then Quarter). The Resolution is the comp's

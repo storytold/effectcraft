@@ -543,4 +543,48 @@ mod tests {
         assert!(frames.is_cached(&played), "the frames playback would show stay while paused");
         assert!(frames.is_cached(&paused), "the paused viewer's frame stays");
     }
+
+    /// #4669: in CPU Performance mode playback renders draft frames, and at Full resolution at
+    /// the paused view's scale: that draft series stays in RAM while paused too. Run it alone,
+    /// like the tests above.
+    #[test]
+    fn paused_viewer_keeps_its_comps_draft_playback_frames() {
+        let mut s = effectcraft_engine::Session::default();
+        let c = comp(&mut s, "Shown", "#0000ff");
+        s.execute("view.res.full", json!({})).unwrap();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .with_context_setup(crate::framework::install_headless)
+            .build_eframe(|_| EffectcraftApp::new(s));
+        h.state_mut().ui.viewer.cpu_preview = craft_preview_policy::Mode::Performance;
+        let settle = |h: &mut egui_kittest::Harness<'_, EffectcraftApp>, key: FrameKey, what: &str| {
+            for _ in 0..400 {
+                h.step();
+                if h.state().frames.is_cached(&key) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("{what}");
+        };
+        let paused = h.state().frame_key(c, 0, 1.0);
+        settle(&mut h, paused, "the paused viewer's frame is cached");
+        assert_eq!(h.state().last_viewer_scale, Some(1.0), "the paused viewer draws at full scale");
+        // A play cached a draft frame at the same scale, then stopped.
+        h.state_mut().playback.playing = true;
+        h.state_mut().request_frame_urgent(c, 0, 1.0);
+        let played = h.state().frame_key(c, 0, 1.0);
+        h.state_mut().playback.playing = false;
+        assert_ne!(played, paused, "playback renders draft frames in Performance mode");
+        settle(&mut h, played, "the draft playback frame is cached");
+        // Idle, paused, past the grace.
+        let deadline = web_time::Instant::now() + crate::frames::STALE_GRACE + std::time::Duration::from_millis(1500);
+        while web_time::Instant::now() < deadline {
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let frames = &h.state().frames;
+        assert!(frames.is_cached(&played), "the draft frames playback would show stay while paused");
+        assert!(frames.is_cached(&paused), "the paused viewer's frame stays");
+    }
 }
