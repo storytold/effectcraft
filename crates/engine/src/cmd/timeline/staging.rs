@@ -86,8 +86,8 @@ impl Movie {
             let folder = directory.path().to_owned();
             let published = Arc::new(AtomicBool::new(false));
             let keep = published.clone();
-            // Dropping a session without finishing its jobs gives us no live
-            // sources to check. Only the checked callback may remove files.
+            // Only the checked callback may remove files, including when a
+            // session is dropped without applying the completed job.
             directory.disable_cleanup(true);
             ctl.defer_cleanup(move |protected| {
                 // Leave unreadable or unexpected contents alone. A movie or

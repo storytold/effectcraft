@@ -285,6 +285,9 @@ fn export_timeline_work(
     }
     let n = plan.len() as u64;
     for (i, (c, l)) in (0u64..).zip(plan) {
+        if ctl.cancelled() {
+            return Err(crate::render_queue::CANCELLED.into());
+        }
         let comp_name = project.item(c).map(|it| it.name.clone()).unwrap_or_default();
         let layer = project.comp(c).and_then(|cc| cc.layer(l)).ok_or("missing pre-render layer")?;
         let layer_name = &layer.name;

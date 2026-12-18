@@ -91,6 +91,26 @@ pub struct Task {
     started: web_time::Instant,
     result: Arc<Mutex<Option<Result<Apply, String>>>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    // Only an asynchronous timeline export owns unpublished files. Keep
+    // its last source guard in case the session never polls the result.
+    #[cfg(not(target_arch = "wasm32"))]
+    teardown_sources: Option<Arc<crate::output_guard::Protected>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Task {
+    fn drop(&mut self) {
+        // Normal completion and project replacement already took the worker
+        // and ran cleanup against the live session.
+        let (Some(protected), Some(worker)) = (self.teardown_sources.take(), self.thread.take()) else { return };
+        self.ctl.cancel.store(true, Ordering::Relaxed);
+        let _ = worker.join();
+        // Never apply the result or publish the document during teardown.
+        let pending = std::mem::take(&mut *lock(&self.ctl.cleanup));
+        for cleanup in pending {
+            cleanup(&protected);
+        }
+    }
 }
 
 /// A finished job (kept for the Progress panel and agents).
@@ -178,7 +198,17 @@ impl Session {
         } else {
             Some(std::thread::Builder::new().name(format!("task-{kind}")).spawn(run).map_err(|e| crate::EngineError::Other(e.to_string()))?)
         };
-        self.tasks.push(Task { id, kind, label, ctl, started: web_time::Instant::now(), result, thread });
+        self.tasks.push(Task {
+            id,
+            kind,
+            label,
+            ctl,
+            started: web_time::Instant::now(),
+            result,
+            thread,
+            #[cfg(not(target_arch = "wasm32"))]
+            teardown_sources: (!wait && kind == "exportTimeline").then(|| Arc::new(self.protected_files())),
+        });
         if wait {
             let rec = self.finish_task(self.tasks.len() - 1);
             return match rec.status.as_str() {
@@ -187,6 +217,30 @@ impl Session {
             };
         }
         Ok(json!({"job": format!("task:{id}"), "started": true}))
+    }
+
+    /// Refresh on edits and Save As. The session fields may already be gone
+    /// when an abandoned job is dropped, so cleanup cannot query them then.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn refresh_timeline_sources(&mut self) {
+        if self.tasks.iter().any(|t| t.teardown_sources.is_some()) {
+            let protected = Arc::new(self.protected_files());
+            for guard in self.tasks.iter_mut().filter_map(|t| t.teardown_sources.as_mut()) {
+                *guard = protected.clone();
+            }
+        }
+    }
+
+    /// Desktop shutdown can terminate the process before session destructors run.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn discard_timeline_exports(&mut self) {
+        self.refresh_timeline_sources();
+        for task in &self.tasks {
+            if task.teardown_sources.is_some() {
+                task.ctl.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        self.tasks.retain(|t| t.teardown_sources.is_none());
     }
 
     fn finish_task(&mut self, i: usize) -> JobRecord {

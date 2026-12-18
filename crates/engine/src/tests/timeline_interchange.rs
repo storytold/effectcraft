@@ -527,3 +527,61 @@ fn nested_trims_keep_a_long_preserved_sequence_compact() {
     parent.layers[0].out_point = end;
     assert_eq!(try_plan_prerender(project, outer, &ExportOptions::default()).unwrap(), [movie]);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dropping_a_session_discards_only_unpublished_unadopted_movies() {
+    for adopt in [false, true] {
+        let mut f = overridden_timeline(&format!("discard-timeline-{adopt}"));
+        f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml"),"background":true})).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while f.s.jobs().iter().any(|j| j.running) {
+            assert!(std::time::Instant::now() < until, "pre-render did not finish");
+            std::thread::yield_now();
+        }
+        let movie = f.exported()[0].clone();
+        let folder = std::path::Path::new(&movie).parent().unwrap();
+        assert!(folder.is_dir());
+        if adopt {
+            f.footage(&movie);
+            f.s.execute("file.save", json!({})).unwrap();
+        }
+        drop(std::mem::take(&mut f.s));
+        assert!(!f.path("Cut.xml").exists());
+        assert_eq!(folder.exists(), adopt);
+        assert_eq!(std::path::Path::new(&movie).is_file(), adopt);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn desktop_exit_cancels_the_encoder_before_discarding_its_staging_folder() {
+    use crate::project::render_queue::OutputFormat;
+    use std::sync::{Arc, mpsc};
+    struct Encoding(mpsc::Sender<String>);
+    impl crate::Exporter for Encoding {
+        fn formats(&self) -> Vec<OutputFormat> {
+            vec![OutputFormat::ProRes]
+        }
+        fn export(&self, job: &crate::ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<crate::ExportResult, String> {
+            std::fs::write(job.path, b"partial").unwrap();
+            self.0.send(job.path.into()).unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while progress(1, 2) {
+                assert!(std::time::Instant::now() < until, "encoder did not receive cancellation");
+                std::thread::yield_now();
+            }
+            std::fs::write(job.path, b"encoder finished").unwrap();
+            Err("cancelled".into())
+        }
+    }
+    let mut f = overridden_timeline("timeline-on-exit");
+    let (tx, rx) = mpsc::channel();
+    f.s.exporter = Some(Arc::new(Encoding(tx)));
+    f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml"),"background":true})).unwrap();
+    let movie = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    f.s.discard_timeline_exports();
+    assert!(f.s.tasks.is_empty());
+    assert!(!f.path("Cut.xml").exists());
+    assert!(!std::path::Path::new(&movie).parent().unwrap().exists());
+}
