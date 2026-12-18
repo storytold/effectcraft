@@ -296,12 +296,15 @@ see [agents.md](agents.md).
 Keyframe command times (`prop.set`, `prop.addKey`, `keys.set`, `keys.select`) default to layer
 seconds. Set `timeBase: "comp"` for comp seconds; `keys.set.newTime` and every
 `keys.select.keys[].time` use the same input base. Omitted `prop.set` or `prop.addKey` times use
-the target comp's CTI. Supplied write times snap to its nearest comp frame before conversion
-to stored layer time, including on stretched or reversed layers. Existing `keys.set` neighbor
+the target comp's CTI. By default, supplied write times snap to its nearest comp frame before conversion
+to stored layer time, including on stretched or reversed layers. Pass `snapToFrame: false` to
+`prop.addKey` to keep subframe times in either time base. Existing `keys.set` neighbor
 constraints and roving adjustment can change the final stored time.
 
 Explicit bases add `layerTime` and `compTime` to unsplit `prop.set` and `prop.addKey` replies,
-alongside `value` or `count`. Separated Position `prop.set` keeps an array of per-axis replies.
+alongside `value` or `count`. With an explicit `timeBase` and `snapToFrame: false`, `prop.addKey`
+also returns the zero-based `index` of the inserted or replaced key.
+Separated Position `prop.set` keeps an array of per-axis replies.
 Explicit `keys.select` replies contain `count` and `keys[]`, with timing on each key in the
 resulting selection. Key metadata's `time` remains layer seconds regardless of the input base.
 Without `timeBase`, these three commands retain their existing JSON value/count replies,
@@ -309,6 +312,12 @@ including outside the layer's `[in, out)` range. Timing metadata carries outside
 `keys.set` and `prop.get.keys[]` report both bases and warnings without an explicit base too.
 `prop.get.time` is comp seconds. For these commands, `path` or `prop` identifies a property, not a group.
 Set a layer's offset with `layer.timing {layer, start}` (comp seconds).
+
+For a stored key, `compTime` reports a comp tick that maps back to the key's layer tick
+when one exists. Otherwise `compTime` is approximate. At 50% stretch, each comp tick
+advances two layer ticks, so keys at layer ticks 0 and 1 both report the layer's start
+time. Passing that `compTime` to `keys.set` with `timeBase: "comp"` edits the first key.
+To edit the second, pass its `layerTime` as `time` with `timeBase: "layer"`.
 
 Panels dock in craft-ui's shared docking (`craft_ui::docking`): split frames, tab groups,
 stacked panels and floating windows. Every change, by pointer, menu or command, is one

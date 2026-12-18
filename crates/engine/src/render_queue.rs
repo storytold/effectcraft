@@ -910,12 +910,13 @@ impl Session {
         items.retain(|modules| modules.first().is_none_or(|(it, _)| !refused.iter().any(|r| r.item == it.id)));
         problems.extend(refused.iter().map(|r| (r.item, RenderStatus::Failed(r.reason.clone()))));
         if !problems.is_empty() {
-            let p = Arc::make_mut(&mut self.project);
-            for (id, st) in problems {
-                if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == id) {
-                    i.status = st;
+            self.edit_without_undo(|p| {
+                for (id, st) in problems {
+                    if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == id) {
+                        i.status = st;
+                    }
                 }
-            }
+            });
             self.bump();
         }
         if let Some(first) = refused.first() {
@@ -1052,39 +1053,42 @@ impl Session {
         let changed = !updates.is_empty();
         let mut post: Vec<(u64, String)> = vec![];
         if changed {
-            let p = Arc::make_mut(&mut self.project);
-            for u in &updates {
-                match u {
-                    ItemUpdate::Started { id, unix } => {
-                        if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
-                            i.status = RenderStatus::Rendering;
-                            i.started = Some(*unix);
-                            i.render_time = None;
-                            i.last_timing = None;
+            if let Some(last) = updates.iter().rev().find_map(ItemUpdate::outcome) {
+                self.last_render_item = Some(last);
+            }
+            self.edit_without_undo(|p| {
+                for u in &updates {
+                    match u {
+                        ItemUpdate::Started { id, unix } => {
+                            if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
+                                i.status = RenderStatus::Rendering;
+                                i.started = Some(*unix);
+                                i.render_time = None;
+                                i.last_timing = None;
+                            }
                         }
-                    }
-                    ItemUpdate::Finished { id, status, seconds, output, timing } => {
-                        self.last_render_item = u.outcome();
-                        if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
-                            i.status = status.clone();
-                            // A rendered item is done: untick Render so the next Render does not take it again.
-                            if matches!(status, RenderStatus::Done) {
-                                i.render = false;
-                            }
-                            i.render_time = Some(*seconds);
-                            if output.is_some() {
-                                i.last_output = output.clone();
-                            }
-                            i.last_timing = timing.clone();
-                            if let (RenderStatus::Done, Some(o)) = (status, output)
-                                && !i.post_render.is_none()
-                            {
-                                post.push((*id, o.clone()));
+                        ItemUpdate::Finished { id, status, seconds, output, timing } => {
+                            if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
+                                i.status = status.clone();
+                                // A rendered item is done: untick Render so the next Render does not take it again.
+                                if matches!(status, RenderStatus::Done) {
+                                    i.render = false;
+                                }
+                                i.render_time = Some(*seconds);
+                                if output.is_some() {
+                                    i.last_output = output.clone();
+                                }
+                                i.last_timing = timing.clone();
+                                if let (RenderStatus::Done, Some(o)) = (status, output)
+                                    && !i.post_render.is_none()
+                                {
+                                    post.push((*id, o.clone()));
+                                }
                             }
                         }
                     }
                 }
-            }
+            });
             self.bump();
         }
         let mut completed = None;

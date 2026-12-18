@@ -544,10 +544,13 @@ fn toggle_closed_ignores_selections_retained_on_other_layers() {
     let b_path =
         s.execute("shape.newPath", json!({"layer": b_layer, "vertices": [[0, 0], [50, 0], [50, 50]], "closed": true})).unwrap()["path"].as_u64().unwrap();
     s.execute("prop.select", json!({"layer": b_layer, "prop": b_path})).unwrap();
+    let (rows, points) = (s.state.selected_props.clone(), s.state.selected_vertices.clone());
+    assert!(!points.is_empty());
     s.execute("layer.selectNext", json!({})).unwrap();
     assert_eq!(s.state.selected_layers, vec![LayerId(a_layer)]);
-    assert!(s.state.selected_vertices.iter().any(|v| v.layer == LayerId(b_layer)), "navigation retains old vertices");
-    assert!(s.state.selected_props.contains(&(LayerId(b_layer), b_path)));
+    assert!(s.state.selected_props.is_empty() && s.state.selected_vertices.is_empty(), "navigation drops the rows and their points");
+    // A selection left on a deselected layer all the same is ignored.
+    (s.state.selected_props, s.state.selected_vertices) = (rows, points);
     assert_eq!(crate::menus::checked(&s, "path.toggleClosed", &json!({})), Some(true));
     s.execute("path.toggleClosed", json!({})).unwrap();
     assert!(!shape_path(&s, a_layer, a_path).closed);
@@ -559,7 +562,9 @@ fn toggle_closed_ignores_selections_retained_on_other_layers() {
     s.execute("path.toggleClosed", json!({})).unwrap();
     assert!(!shape_path(&s, b_layer, b_path).closed);
     s.execute("edit.undo", json!({})).unwrap();
+    let rows = s.state.selected_props.clone();
     s.execute("layer.selectNext", json!({})).unwrap();
+    s.state.selected_props = rows;
     s.execute("path.toggleClosed", json!({})).unwrap();
     assert!(shape_path(&s, a_layer, a_path).closed, "a property retained on another layer cannot block this layer");
     assert!(shape_path(&s, b_layer, b_path).closed);
