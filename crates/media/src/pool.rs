@@ -45,8 +45,9 @@ fn colour_bars(w: u32, h: u32) -> Image {
 struct Key {
     path: Arc<str>,
     frame: i64,
-    /// The alpha interpretation (bits 0–1), how float values are encoded (bits 2–3: sRGB, as
-    /// stored, a 2.4 power curve) and a placed PDF / Illustrator page's framing (bit 4,
+    /// The alpha interpretation (bits 0–1), how float values are encoded (bits 2–4: sRGB, as
+    /// stored, a 2.4 power curve, or an HLG or PQ picture's signal with either curve for other
+    /// float footage) and a placed PDF / Illustrator page's framing (bit 5,
     /// [`Footage::placed_page`]): they change the decoded pixels.
     interp: u8,
     matte: [u32; 3],
@@ -1340,9 +1341,13 @@ impl Inner {
         rate.frame_at(t).clamp(0, total - 1) % n
     }
 
-    /// Number of frames in `d` at `rate` (rounded).
+    /// Number of frames in `d` at `rate` (rounded); 0 when `rate.den` is 0, a guard for footage that
+    /// did not go through project limits.
     fn frame_count(rate: FrameRate, d: Tick) -> i64 {
         let den = TICKS_PER_SECOND as i128 * rate.den as i128;
+        if den == 0 {
+            return 0;
+        }
         ((d.0 as i128 * rate.num as i128 + den / 2) / den) as i64
     }
 
@@ -1360,8 +1365,9 @@ impl Inner {
                 FloatCurve::Srgb => 0,
                 FloatCurve::Linear => 1,
                 FloatCurve::Gamma24 => 2,
+                FloatCurve::Signal { gamma24 } => 3 + u8::from(gamma24),
             } << 2)
-            | (u8::from(footage.placed_page) << 4);
+            | (u8::from(footage.placed_page) << 5);
         let matte = if footage.alpha == AlphaMode::Premultiplied { footage.premul_color.map(f32::to_bits) } else { [0; 3] };
         let key = |path: &str, frame| Key { path: path.into(), frame, interp, matte, size: (0, 0), nominal: (0, 0), rows: None, q8: false };
         match footage.kind {
@@ -2333,6 +2339,13 @@ mod tests {
     }
 
     #[test]
+    fn frame_count_tolerates_zero_denominator() {
+        let r = FrameRate { num: 30, den: 0 };
+        assert_eq!(Inner::frame_count(r, Tick(2 * TICKS_PER_SECOND)), 0);
+        assert_eq!(Inner::frame_index(r, Tick(0), 0, 1), 0);
+    }
+
+    #[test]
     fn lru_respects_budget_and_recycles() {
         let mut c = Lru::default();
         let img = || Pixels::F32(Arc::new(Image::new(16, 16))); // 4 KiB + overhead
@@ -2531,7 +2544,9 @@ mod tests {
 
     /// #750: float footage is handed over as the renderer asks: sRGB-encoded, with Working
     /// Gamma 2.4's pure power curve, or as stored (Interpret As Linear Light encodes it then);
-    /// Preserve RGB reads it as stored whatever is asked. Each decodes and caches apart.
+    /// Preserve RGB reads it as stored whatever is asked. Each decodes and caches apart. An
+    /// OpenEXR has no HLG signal to hand back, so where the tone map decodes the Rec. 2100 HLG
+    /// profile it is assigned, it is handed over as with the tone map off, at either Working Gamma.
     #[test]
     fn float_exr_is_encoded_with_the_requested_curve() {
         use exr::prelude::*;
@@ -2558,6 +2573,27 @@ mod tests {
         // Each curve is cached apart: asking again returns the same pixels.
         assert_eq!(px(&f, FloatCurve::Srgb), srgb);
         assert_eq!(px(&f, FloatCurve::Gamma24), g24);
+        let hlg = Footage { color_profile: Some(effectcraft_color::ColorSpace::Rec2100Hlg), tone_map_hdr: true, ..f.clone() };
+        let off = Footage { tone_map_hdr: false, ..hlg.clone() };
+        for gamma in [2.2, 2.4] {
+            let pipe =
+                effectcraft_render::color::Pipe::of(&effectcraft_project::ProjectSettings { working_space: None, working_gamma: gamma, ..Default::default() });
+            assert!(pipe.hlg_to_sdr(&hlg).is_some(), "the tone map converts at {gamma}");
+            assert_eq!(px(&hlg, pipe.float_curve(&hlg)), px(&off, pipe.float_curve(&off)), "Working Gamma {gamma}");
+        }
+        // With a working space the pipeline asks float footage assigned a Rec. 2100 profile for
+        // its signal, which a float file doesn't carry: it is read with the sRGB curve, as it was
+        // before the request existed, so its pixels, and what its analysis keys stand for, stay.
+        let managed = effectcraft_render::color::Pipe::of(&effectcraft_project::ProjectSettings {
+            working_space: Some(effectcraft_color::ColorSpace::Srgb),
+            ..Default::default()
+        });
+        let pq = Footage { color_profile: Some(effectcraft_color::ColorSpace::Rec2100Pq), tone_map_hdr: false, ..f.clone() };
+        for footage in [&hlg, &off, &pq] {
+            let float = managed.float_curve(footage);
+            assert!(matches!(float, FloatCurve::Signal { .. }), "{:?}: {float:?}", footage.color_profile);
+            assert_eq!(px(footage, float), srgb, "{:?}, tone map {}, in a managed project", footage.color_profile, footage.tone_map_hdr);
+        }
     }
 
     /// A model's material library is read beside it; one named by a path to another computer is

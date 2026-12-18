@@ -14,6 +14,7 @@ use effectcraft_track::Homography;
 use serde_json::json;
 
 use crate::Session;
+use crate::tests::offload::Deferred;
 use crate::tests::track::{FPS, H, W, frame_time, patch_frames, rotating_pose, setup, texture};
 
 fn pose_h(f: u32) -> Homography {
@@ -495,35 +496,6 @@ fn warp_analysis_invalidates_and_cancels() {
     assert_eq!(s.execute("warp.status", json!({"layer": clip.0, "effect": fx})).unwrap()["analyzed"], false);
     let _ = FPS;
     let _ = Tick::ZERO;
-}
-
-/// Jobs recorded by the session (the browser's job workers), run on demand in a second session
-/// through JSON.
-#[derive(Default)]
-struct Deferred(std::sync::Mutex<Vec<(crate::offload::WorkerRequest, std::sync::Arc<crate::offload::Inbox>)>>);
-
-impl crate::offload::Offload for Deferred {
-    fn start(&self, req: crate::offload::WorkerRequest, inbox: std::sync::Arc<crate::offload::Inbox>) -> Result<(), String> {
-        self.0.lock().unwrap().push((req, inbox));
-        Ok(())
-    }
-    fn cancel(&self, _: u64) {}
-}
-
-impl Deferred {
-    fn kinds(&self) -> Vec<crate::offload::JobKind> {
-        self.0.lock().unwrap().iter().map(|(r, _)| r.job.kind()).collect()
-    }
-    /// Run the recorded jobs in a worker session (sharing `footage`).
-    fn run(&self, footage: std::sync::Arc<dyn effectcraft_render::FootageSource>) {
-        let jobs = std::mem::take(&mut *self.0.lock().unwrap());
-        for (req, inbox) in jobs {
-            let req: crate::offload::WorkerRequest = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
-            let mut w = Session { footage: footage.clone(), ..Default::default() };
-            let post: crate::offload::Post = std::rc::Rc::new(move |r| inbox.push(serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap()));
-            crate::offload::run_request(&mut w, req, &post);
-        }
-    }
 }
 
 /// #1249: a setting changed while the analysis runs in a worker survives its result, which

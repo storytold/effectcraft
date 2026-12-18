@@ -1998,6 +1998,598 @@ fn clicking_off_a_mask_deselects_its_points() {
     assert_eq!(h.state().session.state.selected_layers, vec![LayerId(plate)], "the layer stays selected");
 }
 
+fn pen_target(kind: &str, side: f64) -> (Harness<'static, EffectcraftApp>, u64, u64) {
+    let mut h = harness();
+    let corners = [[100.0, 60.0], [100.0 + side, 60.0], [100.0 + side, 60.0 + side.min(240.0)], [100.0, 60.0 + side.min(240.0)]];
+    let s = &mut h.state_mut().session;
+    s.execute("view.snapping", json!({"value": false})).unwrap();
+    let (layer, uid) = if kind == "mask" {
+        let plate = s.active_comp().unwrap().layers.iter().find(|l| l.name == "Plate").unwrap().id.0;
+        let m = s.execute("mask.new", json!({"layer": plate, "vertices": corners, "closed": true})).unwrap()["mask"].as_u64().unwrap();
+        (plate, m)
+    } else {
+        let r = s
+            .execute("shape.newPath", json!({"vertices": corners, "closed": true, "space": "comp", "fill": false, "stroke": "#ffffff", "strokeWidth": 2}))
+            .unwrap();
+        (r["layer"].as_u64().unwrap(), r["path"].as_u64().unwrap())
+    };
+    s.execute("layer.select", json!({"layers": [layer]})).unwrap();
+    s.state.selected_vertices.clear();
+    h.state_mut().ui.tool = Tool::Pen;
+    h.run_steps(3);
+    (h, layer, uid)
+}
+
+fn path_by_uid(h: &Harness<'_, EffectcraftApp>, layer: u64, uid: u64) -> effectcraft_engine::keyframe::ShapePath {
+    let l = h.state().session.active_comp().unwrap().layer(LayerId(layer)).unwrap().clone();
+    l.props.find_group(uid).unwrap().get("path").unwrap().value.as_path().unwrap().clone()
+}
+
+fn drawn_paths(h: &Harness<'_, EffectcraftApp>) -> usize {
+    let comp = h.state().session.active_comp().unwrap();
+    let shape_paths = |l: &effectcraft_engine::project::Layer| {
+        let mut n = 0;
+        let mut stack: Vec<&effectcraft_engine::project::PropGroup> = l.props.sub("contents").into_iter().collect();
+        while let Some(g) = stack.pop() {
+            n += usize::from(g.get("path").is_some());
+            stack.extend(g.groups());
+            stack.extend(g.sub("contents"));
+        }
+        n
+    };
+    comp.layers.len() + comp.layers.iter().map(|l| l.masks().map_or(0, |m| m.groups().count()) + shape_paths(l)).sum::<usize>()
+}
+
+fn click_with(h: &mut Harness<'_, EffectcraftApp>, p: Pos2, modifiers: egui::Modifiers) {
+    h.input_mut().events.push(Event::ModifiersChanged(modifiers));
+    h.input_mut().events.push(Event::PointerMoved(p));
+    h.step();
+    h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers });
+    h.step();
+    h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers });
+    h.input_mut().events.push(Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.run_steps(2);
+}
+
+fn cursor_at(h: &mut Harness<'_, EffectcraftApp>, p: Pos2, modifiers: egui::Modifiers) -> egui::CursorIcon {
+    h.input_mut().events.push(Event::ModifiersChanged(modifiers));
+    h.input_mut().events.push(Event::PointerMoved(p));
+    h.run_steps(2);
+    h.output().platform_output.cursor_icon
+}
+
+#[test]
+fn pen_drags_an_existing_point_instead_of_adding_one() {
+    for side in [400.0, 30.0] {
+        for kind in ["mask", "shapePath"] {
+            let (mut h, layer, uid) = pen_target(kind, side);
+            let before = path_by_uid(&h, layer, uid);
+            let paths = drawn_paths(&h);
+            let undo = h.state().session.history.undo.len();
+            let from = rect(&h, &format!("viewer.{kind}.{uid}.vertex.1")).center();
+            drag(&mut h, from, from + vec2(40.0, 20.0));
+            let after = path_by_uid(&h, layer, uid);
+            assert_eq!(after.vertices.len(), before.vertices.len(), "{kind}, side {side}: no point added: {after:?}");
+            assert_eq!(drawn_paths(&h), paths, "{kind}, side {side}: no new path");
+            assert!(
+                after.vertices[1][0] > before.vertices[1][0] && after.vertices[1][1] > before.vertices[1][1],
+                "{kind}, side {side}: the point follows: {after:?}"
+            );
+            assert_eq!((after.vertices[0], &after.vertices[2..]), (before.vertices[0], &before.vertices[2..]), "{kind}, side {side}: only that point moves");
+            assert_eq!(h.state().session.history.undo.len(), undo + 1, "{kind}, side {side}: one undo step");
+        }
+    }
+}
+
+#[test]
+fn pen_alt_click_converts_and_ctrl_click_deletes_a_point() {
+    for kind in ["mask", "shapePath"] {
+        let (mut h, layer, uid) = pen_target(kind, 300.0);
+        let before = path_by_uid(&h, layer, uid);
+        let paths = drawn_paths(&h);
+        let undo = h.state().session.history.undo.len();
+        let at = rect(&h, &format!("viewer.{kind}.{uid}.vertex.2")).center();
+        click_with(&mut h, at, egui::Modifiers::ALT);
+        let smooth = path_by_uid(&h, layer, uid);
+        assert_eq!(smooth.vertices, before.vertices, "{kind}: no point added or moved");
+        assert_ne!(smooth.out_tangents[2], [0.0; 2], "{kind}: Alt-click makes the corner smooth");
+        assert_eq!(h.state().session.history.undo.len(), undo + 1, "{kind}: one undo step");
+        click_with(&mut h, at, egui::Modifiers::ALT);
+        assert_eq!(path_by_uid(&h, layer, uid).out_tangents[2], [0.0; 2], "{kind}: and a corner again");
+        h.state_mut().session.state.selected_vertices.clear();
+        h.run_steps(2);
+        click_with(&mut h, at, egui::Modifiers::COMMAND);
+        let deleted = path_by_uid(&h, layer, uid);
+        assert_eq!(deleted.vertices.len(), 3, "{kind}: Ctrl/Cmd-click deletes the point");
+        assert!(!deleted.vertices.contains(&before.vertices[2]), "{kind}: the point under the pen: {deleted:?}");
+        assert_eq!(drawn_paths(&h), paths, "{kind}: no new path");
+        assert_eq!(h.state().session.history.undo.len(), undo + 3, "{kind}: one undo step each");
+        h.state_mut().session.undo();
+        assert_eq!(path_by_uid(&h, layer, uid).vertices, before.vertices, "{kind}: undo puts the point back");
+    }
+}
+
+#[test]
+fn pen_drags_a_tangent_handle_of_the_selected_point() {
+    for kind in ["mask", "shapePath"] {
+        let (mut h, layer, uid) = pen_target(kind, 300.0);
+        let s = &mut h.state_mut().session;
+        s.execute("mask.setVertex", json!({"layer": layer, "mask": uid, "index": 0, "out": [40, 0], "in": [-40, 0]})).unwrap();
+        s.execute("mask.selectVertices", json!({"vertices": [{"layer": layer, "mask": uid, "index": 0}]})).unwrap();
+        h.run_steps(2);
+        let z = rect(&h, "viewer.comp").width() / 640.0;
+        let handle = rect(&h, &format!("viewer.{kind}.{uid}.vertex.0")).center() + vec2(40.0 * z, 0.0);
+        assert_eq!(cursor_at(&mut h, handle, egui::Modifiers::NONE), egui::CursorIcon::Move, "{kind}: a handle moves");
+        let before = path_by_uid(&h, layer, uid);
+        drag(&mut h, handle, handle + vec2(0.0, 30.0));
+        let pulled = path_by_uid(&h, layer, uid);
+        let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
+        assert_eq!(pulled.vertices, before.vertices, "{kind}: no point added or moved");
+        assert!(pulled.out_tangents[0][1] > 0.0, "{kind}: the handle follows: {pulled:?}");
+        assert!(near(pulled.in_tangents[0], [-pulled.out_tangents[0][0], -pulled.out_tangents[0][1]]), "{kind}: the other side mirrors it");
+        let handle = handle + vec2(0.0, 30.0);
+        drag_path(&mut h, &[handle, handle + vec2(0.0, 30.0)], egui::Modifiers::ALT);
+        let split = path_by_uid(&h, layer, uid);
+        assert!(split.out_tangents[0][1] > pulled.out_tangents[0][1], "{kind}: the handle follows: {split:?}");
+        assert_eq!(split.in_tangents[0], pulled.in_tangents[0], "{kind}: Alt moves one side only");
+    }
+}
+
+#[test]
+fn pen_pointer_shows_what_a_press_does() {
+    let (mut h, layer, uid) = pen_target("mask", 300.0);
+    let point = rect(&h, &format!("viewer.mask.{uid}.vertex.1")).center();
+    assert_eq!(cursor_at(&mut h, point, egui::Modifiers::NONE), egui::CursorIcon::Move, "a point moves");
+    assert_eq!(cursor_at(&mut h, point, egui::Modifiers::SHIFT), egui::CursorIcon::Move, "Shift: a point moves on one axis");
+    assert_eq!(cursor_at(&mut h, point, egui::Modifiers::ALT), egui::CursorIcon::None, "Alt: the Convert pen is painted");
+    assert_eq!(cursor_at(&mut h, point, egui::Modifiers::COMMAND), egui::CursorIcon::None, "Ctrl/Cmd: the Delete pen is painted");
+    let empty = screen(&h, [250.0, 200.0]);
+    assert_eq!(cursor_at(&mut h, empty, egui::Modifiers::NONE), egui::CursorIcon::None);
+    click(&mut h, empty);
+    let masks = |h: &Harness<'_, EffectcraftApp>| {
+        let l = h.state().session.active_comp().unwrap().layer(LayerId(layer)).unwrap().clone();
+        l.masks().unwrap().groups().map(|g| (g.uid, g.get("path").unwrap().value.as_path().unwrap().vertices.len())).collect::<Vec<_>>()
+    };
+    let drawing = masks(&h).into_iter().find(|m| m.0 != uid).expect("a new mask").0;
+    assert_eq!(cursor_at(&mut h, point, egui::Modifiers::NONE), egui::CursorIcon::None, "while drawing, the pen draws on a point");
+    click(&mut h, point);
+    let edge = screen(&h, [250.0, 60.0]);
+    assert_eq!(cursor_at(&mut h, edge, egui::Modifiers::NONE), egui::CursorIcon::None, "and on a segment");
+    click(&mut h, edge);
+    assert_eq!(masks(&h), vec![(uid, 4), (drawing, 3)], "both presses added to the path being drawn");
+}
+
+#[test]
+fn pen_edits_motion_path_keys() {
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 1.0);
+    h.state_mut().ui.tool = Tool::Pen;
+    h.run_steps(3);
+    let paths = drawn_paths(&h);
+    let keys = |h: &Harness<'_, EffectcraftApp>| {
+        h.state().session.active_comp().unwrap().layer(box_id).unwrap().props.prop("transform/position").unwrap().keys.clone()
+    };
+    let key = screen(&h, [500.0, 100.0]);
+    assert_eq!(cursor_at(&mut h, key, egui::Modifiers::NONE), egui::CursorIcon::Move, "a key moves");
+    let undo = h.state().session.history.undo.len();
+    let to = screen(&h, [500.0, 300.0]);
+    drag(&mut h, key, to);
+    let v1 = keys(&h)[1].value.as_vec3();
+    assert!((v1[1] - 300.0).abs() < 2.0 && (v1[0] - 500.0).abs() < 2.0, "the key follows the pen: {v1:?}");
+    assert_eq!(drawn_paths(&h), paths, "no mask or path is drawn");
+    assert_eq!(h.state().session.history.undo.len(), undo + 1, "one undo step");
+    click_with(&mut h, to, egui::Modifiers::ALT);
+    let k = keys(&h);
+    assert!(!k[1].spatial_auto && k[1].spatial_in == [0.0; 3] && k[1].spatial_out == [0.0; 3], "Alt-click makes the key Linear");
+    click_with(&mut h, to, egui::Modifiers::COMMAND);
+    assert_eq!(keys(&h).len(), 1, "Ctrl/Cmd-click deletes the key");
+    assert_eq!(drawn_paths(&h), paths, "no mask or path is drawn");
+}
+
+fn drawn_mask(h: &Harness<'_, EffectcraftApp>, layer: u64, existing: u64) -> (u64, effectcraft_engine::keyframe::ShapePath) {
+    let l = h.state().session.active_comp().unwrap().layer(LayerId(layer)).unwrap().clone();
+    let g = l.masks().unwrap().groups().find(|g| g.uid != existing).expect("a drawn mask").clone();
+    (g.uid, g.get("path").unwrap().value.as_path().unwrap().clone())
+}
+
+#[test]
+fn pen_alt_and_ctrl_on_the_first_point_edit_it_while_drawing() {
+    let (mut h, layer, uid) = pen_target("mask", 30.0);
+    let [p0, p1, p2] = [[200.0, 150.0], [300.0, 150.0], [300.0, 250.0]].map(|p| screen(&h, p));
+    for p in [p0, p1, p2] {
+        click(&mut h, p);
+    }
+    click_with(&mut h, p0, egui::Modifiers::ALT);
+    let (_, path) = drawn_mask(&h, layer, uid);
+    assert!(!path.closed && path.vertices.len() == 3, "Alt converts the first point instead of closing: {path:?}");
+    assert!(path.out_tangents[0] != [0.0; 2], "the first point is smooth: {path:?}");
+    click_with(&mut h, p0, egui::Modifiers::COMMAND);
+    let (_, path) = drawn_mask(&h, layer, uid);
+    assert!(!path.closed && path.vertices.len() == 2, "Ctrl/Cmd deletes the first point instead of closing: {path:?}");
+    click(&mut h, p1);
+    assert!(drawn_mask(&h, layer, uid).1.closed, "a plain click on the first point still closes");
+}
+
+#[test]
+fn pen_resumes_an_open_path_from_7_points_beyond_its_end() {
+    let (mut h, layer, uid) = pen_target("mask", 30.0);
+    let [p0, p1, p2] = [[200.0, 150.0], [300.0, 150.0], [300.0, 250.0]].map(|p| screen(&h, p));
+    click(&mut h, p0);
+    click(&mut h, p1);
+    h.state_mut().ui.tool = Tool::Selection;
+    h.run_steps(2);
+    h.state_mut().ui.tool = Tool::Pen;
+    h.run_steps(2);
+    let near = p1 + egui::vec2(7.0, 0.0);
+    assert_eq!(cursor_at(&mut h, near, egui::Modifiers::NONE), egui::CursorIcon::Move, "the end point is under the pen");
+    click(&mut h, near);
+    click(&mut h, p2);
+    let (_, path) = drawn_mask(&h, layer, uid);
+    assert_eq!(path.vertices.len(), 3, "the click resumed the path and the next one added to it: {path:?}");
+    assert_eq!(h.state().session.active_comp().unwrap().layer(LayerId(layer)).unwrap().masks().unwrap().groups().count(), 2, "no new mask");
+}
+
+#[test]
+fn pen_resumes_the_topmost_of_two_open_paths_that_end_together() {
+    for offset in [3.0, 7.0] {
+        let (mut h, layer, uid) = pen_target("mask", 30.0);
+        let s = &mut h.state_mut().session;
+        let mut open = |vertices: serde_json::Value| {
+            s.execute("mask.new", json!({"layer": layer, "vertices": vertices, "closed": false})).unwrap()["mask"].as_u64().unwrap()
+        };
+        let below = open(json!([[200, 150], [300, 150]]));
+        let top = open(json!([[300, 250], [300, 150]]));
+        h.run_steps(3);
+        let count = |h: &Harness<'_, EffectcraftApp>, m: u64| path_by_uid(h, layer, m).vertices.len();
+        let (end, next) = (screen(&h, [300.0, 150.0]) + egui::vec2(offset, 0.0), screen(&h, [380.0, 200.0]));
+        click(&mut h, end);
+        click(&mut h, next);
+        assert_eq!((count(&h, top), count(&h, below)), (3, 2), "{offset} pt away: the click resumes the path drawn on top");
+        assert_eq!(count(&h, uid), 4);
+    }
+}
+
+#[test]
+fn pen_ctrl_click_does_nothing_when_the_point_changed_before_release() {
+    let (mut h, layer, uid) = pen_target("mask", 300.0);
+    let pressed = rect(&h, &format!("viewer.mask.{uid}.vertex.2")).center();
+    let m = egui::Modifiers::COMMAND;
+    h.input_mut().events.push(Event::ModifiersChanged(m));
+    h.input_mut().events.push(Event::PointerMoved(pressed));
+    h.step();
+    h.input_mut().events.push(Event::PointerButton { pos: pressed, button: egui::PointerButton::Primary, pressed: true, modifiers: m });
+    h.step();
+    h.state_mut().session.execute("mask.deleteVertices", json!({"vertices": [{"layer": layer, "mask": uid, "index": 1}]})).unwrap();
+    h.step();
+    let after_script = path_by_uid(&h, layer, uid);
+    h.input_mut().events.push(Event::PointerButton { pos: pressed, button: egui::PointerButton::Primary, pressed: false, modifiers: m });
+    h.input_mut().events.push(Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.run_steps(2);
+    assert_eq!(path_by_uid(&h, layer, uid), after_script, "the press named a point that has moved in the list: nothing more is deleted");
+}
+
+fn pen_gesture_with_an_edit(
+    h: &mut Harness<'_, EffectcraftApp>,
+    from: Pos2,
+    to: Pos2,
+    modifiers: egui::Modifiers,
+    at_move: usize,
+    edit: impl FnOnce(&mut Session),
+) {
+    let mut edit = Some(edit);
+    h.input_mut().events.push(Event::ModifiersChanged(modifiers));
+    h.input_mut().events.push(Event::PointerMoved(from));
+    h.step();
+    h.input_mut().events.push(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers });
+    h.step();
+    let moves = if from == to { 0 } else { 8 };
+    for i in 0..=moves {
+        if i == at_move
+            && let Some(edit) = edit.take()
+        {
+            edit(&mut h.state_mut().session);
+            h.step();
+        }
+        if i < moves {
+            h.input_mut().events.push(Event::PointerMoved(from + (to - from) * ((i + 1) as f32 / moves as f32)));
+            h.step();
+        }
+    }
+    h.input_mut().events.push(Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers });
+    h.input_mut().events.push(Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.run_steps(2);
+}
+
+fn position_keys(h: &Harness<'_, EffectcraftApp>, layer: LayerId, path: &str) -> Vec<(f64, [f64; 3])> {
+    let l = h.state().session.active_comp().unwrap().layer(layer).unwrap().clone();
+    l.props.prop(path).unwrap().keys.iter().map(|k| (k.time.seconds(), k.value.as_vec3())).collect()
+}
+
+fn delete_key(s: &mut Session, layer: LayerId, path: &str, time: f64) {
+    let prop = s.active_comp().unwrap().layer(layer).unwrap().props.prop(path).unwrap().uid;
+    s.execute("keys.select", json!({"keys": [{"layer": layer.0, "prop": prop, "time": time}]})).unwrap();
+    s.execute("keys.delete", json!({})).unwrap();
+}
+
+#[test]
+fn pen_ctrl_click_on_a_separated_dot_does_nothing_when_an_axis_key_went_before_release() {
+    let (mut h, box_id) = box_with_motion_path([500.0, 300.0], 1.0);
+    let s = &mut h.state_mut().session;
+    s.execute("prop.separateDimensions", json!({"layer": box_id.0, "value": true})).unwrap();
+    for time in [1.5, 3.0] {
+        s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/positionX", "time": time, "value": 500})).unwrap();
+    }
+    h.state_mut().ui.tool = Tool::Pen;
+    h.run_steps(3);
+    let dot = screen(&h, [500.0, 300.0]);
+    let mut after_script = None;
+    pen_gesture_with_an_edit(&mut h, dot, dot, egui::Modifiers::COMMAND, 0, |s| {
+        delete_key(s, box_id, "transform/positionX", 2.0);
+        after_script = Some(s.project.clone());
+    });
+    let count = |path: &str| position_keys(&h, box_id, path).len();
+    assert_eq!((count("transform/positionX"), count("transform/positionY")), (3, 2), "no other X key is deleted in its place, nor the Y key");
+    assert!(std::sync::Arc::ptr_eq(&h.state().session.project, &after_script.unwrap()), "the click changes nothing");
+}
+
+#[test]
+fn pen_ctrl_click_does_nothing_when_another_point_took_the_pressed_ones_place() {
+    let (mut h, layer, _) = pen_target("mask", 300.0);
+    let uid = h
+        .state_mut()
+        .session
+        .execute("mask.new", json!({"layer": layer, "vertices": [[150, 320], [250, 320], [252, 320], [252, 340]], "closed": false}))
+        .unwrap()["mask"]
+        .as_u64()
+        .unwrap();
+    h.run_steps(3);
+    let pressed = screen(&h, [250.0, 320.0]);
+    pen_gesture_with_an_edit(&mut h, pressed, pressed, egui::Modifiers::COMMAND, 0, |s| {
+        s.execute("mask.deleteVertices", json!({"vertices": [{"layer": layer, "mask": uid, "index": 1}]})).unwrap();
+    });
+    assert_eq!(path_by_uid(&h, layer, uid).vertices, vec![[150.0, 320.0], [252.0, 320.0], [252.0, 340.0]], "the point that slid into its place stays");
+}
+
+#[test]
+fn pen_alt_drag_pulls_no_tangents_when_the_path_changed_before_the_drag() {
+    let (mut h, layer, uid) = pen_target("mask", 300.0);
+    let from = rect(&h, &format!("viewer.mask.{uid}.vertex.2")).center();
+    let mut after_script = None;
+    pen_gesture_with_an_edit(&mut h, from, from + vec2(0.0, 60.0), egui::Modifiers::ALT, 0, |s| {
+        s.execute("mask.deleteVertices", json!({"vertices": [{"layer": layer, "mask": uid, "index": 1}]})).unwrap();
+        after_script = Some(path_by_uid_in(s, layer, uid));
+    });
+    assert_eq!(path_by_uid(&h, layer, uid), after_script.unwrap(), "no tangents land on the point now at that index");
+}
+
+fn path_by_uid_in(s: &Session, layer: u64, uid: u64) -> effectcraft_engine::keyframe::ShapePath {
+    let l = s.active_comp().unwrap().layer(LayerId(layer)).unwrap();
+    l.props.find_group(uid).unwrap().get("path").unwrap().value.as_path().unwrap().clone()
+}
+
+#[test]
+fn pen_point_drag_stops_when_the_selection_changes_under_it() {
+    let (mut h, layer, uid) = pen_target("mask", 300.0);
+    let before = path_by_uid(&h, layer, uid);
+    let from = rect(&h, &format!("viewer.mask.{uid}.vertex.1")).center();
+    pen_gesture_with_an_edit(&mut h, from, from + vec2(40.0, 40.0), egui::Modifiers::NONE, 4, |s| {
+        s.execute("mask.selectVertices", json!({"vertices": [{"layer": layer, "mask": uid, "index": 3}]})).unwrap();
+    });
+    let after = path_by_uid(&h, layer, uid);
+    assert_eq!(after.vertices[3], before.vertices[3], "the newly selected point is not dragged: {after:?}");
+    assert_ne!(after.vertices[1], before.vertices[1], "the drag moved its own point before the change");
+}
+
+#[test]
+fn pen_motion_key_drag_stops_when_the_key_list_shifts() {
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 1.0);
+    h.state_mut().session.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/position", "time": 1.0, "value": [300, 100, 0]})).unwrap();
+    h.state_mut().ui.tool = Tool::Pen;
+    h.run_steps(3);
+    let (from, to) = (screen(&h, [300.0, 100.0]), screen(&h, [300.0, 300.0]));
+    pen_gesture_with_an_edit(&mut h, from, to, egui::Modifiers::NONE, 4, |s| delete_key(s, box_id, "transform/position", 0.0));
+    let keys = position_keys(&h, box_id, "transform/position");
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    assert_eq!(keys[1].1, [500.0, 100.0, 0.0], "the key that slid into the dragged one's slot keeps its value");
+}
+
+#[test]
+fn pen_grouped_motion_key_drag_stops_when_a_layer_is_locked() {
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 1.0);
+    let plate = h.state().session.active_comp().unwrap().layers.iter().find(|l| l.name == "Plate").unwrap().id;
+    let s = &mut h.state_mut().session;
+    for (time, value) in [(0.0, [320.0, 180.0, 0.0]), (2.0, [320.0, 250.0, 0.0])] {
+        s.execute("prop.addKey", json!({"layer": plate.0, "path": "transform/position", "time": time, "value": value})).unwrap();
+    }
+    s.execute("layer.select", json!({"layers": [box_id.0, plate.0]})).unwrap();
+    let prop = |s: &Session, l: LayerId| s.active_comp().unwrap().layer(l).unwrap().props.prop("transform/position").unwrap().uid;
+    let keys = json!([{"layer": box_id.0, "prop": prop(s, box_id), "time": 2.0}, {"layer": plate.0, "prop": prop(s, plate), "time": 2.0}]);
+    s.execute("keys.select", json!({"keys": keys})).unwrap();
+    h.state_mut().ui.tool = Tool::Pen;
+    h.run_steps(3);
+    let mut at_lock = None;
+    let (from, to) = (screen(&h, [500.0, 100.0]), screen(&h, [500.0, 300.0]));
+    pen_gesture_with_an_edit(&mut h, from, to, egui::Modifiers::NONE, 4, |s| {
+        s.execute("layer.setSwitch", json!({"layers": [plate.0], "switch": "locked", "value": true})).unwrap();
+        at_lock = Some(s.project.clone());
+    });
+    let at_lock = at_lock.unwrap();
+    let moved = position_keys(&h, box_id, "transform/position")[1].1;
+    let locked_value = at_lock.comps().find_map(|(_, c)| c.layer(box_id)).unwrap().props.prop("transform/position").unwrap().keys[1].value.as_vec3();
+    assert_ne!(locked_value, [500.0, 100.0, 0.0], "the group moved before the lock");
+    assert_eq!(moved, locked_value, "the rest of the group stops with the locked layer");
+}
+
+fn locked_pen_mask(open: bool) -> (Harness<'static, EffectcraftApp>, u64, u64) {
+    let (mut h, layer, _) = pen_target("mask", 30.0);
+    let s = &mut h.state_mut().session;
+    let uid =
+        s.execute("mask.new", json!({"layer": layer, "vertices": [[200, 150], [400, 150], [400, 300]], "closed": !open})).unwrap()["mask"].as_u64().unwrap();
+    s.execute("layer.mask.lock", json!({"layer": layer, "mask": uid, "value": true})).unwrap();
+    s.state.selected_vertices.clear();
+    h.run_steps(3);
+    (h, layer, uid)
+}
+
+#[test]
+fn pen_leaves_a_locked_mask_alone_but_shows_it() {
+    let presses: [(&str, [f32; 2], [f32; 2], egui::Modifiers); 5] = [
+        ("drag a point", [400.0, 150.0], [450.0, 200.0], egui::Modifiers::NONE),
+        ("Ctrl/Cmd-click a point", [400.0, 150.0], [400.0, 150.0], egui::Modifiers::COMMAND),
+        ("Alt-click a point", [400.0, 150.0], [400.0, 150.0], egui::Modifiers::ALT),
+        ("Alt-drag a point", [400.0, 150.0], [450.0, 200.0], egui::Modifiers::ALT),
+        ("click a segment", [300.0, 150.0], [300.0, 150.0], egui::Modifiers::NONE),
+    ];
+    for (what, from, to, modifiers) in presses {
+        let (mut h, layer, uid) = locked_pen_mask(false);
+        assert!(h.state().auto.find(&format!("viewer.mask.{uid}.vertex.1")).is_some(), "the locked mask's points are shown");
+        let before = path_by_uid(&h, layer, uid);
+        let (from, to) = (screen(&h, from), screen(&h, to));
+        pen_gesture_with_an_edit(&mut h, from, to, modifiers, 8, |_| {});
+        assert_eq!(path_by_uid(&h, layer, uid), before, "{what}: the locked mask is unchanged");
+    }
+    let (mut h, layer, uid) = locked_pen_mask(true);
+    let before = path_by_uid(&h, layer, uid);
+    let (end, next) = (screen(&h, [400.0, 300.0]), screen(&h, [250.0, 320.0]));
+    click(&mut h, end);
+    click(&mut h, next);
+    assert_eq!(path_by_uid(&h, layer, uid), before, "a click on its open end does not resume it");
+}
+
+#[test]
+fn pen_does_not_drag_a_selection_that_holds_locked_mask_points() {
+    let (mut h, layer, unlocked) = pen_target("mask", 300.0);
+    let locked = h.state_mut().session.execute("mask.new", json!({"layer": layer, "vertices": [[500, 150], [600, 150], [600, 300]], "closed": true})).unwrap()
+        ["mask"]
+        .as_u64()
+        .unwrap();
+    let s = &mut h.state_mut().session;
+    s.execute("layer.mask.lock", json!({"layer": layer, "mask": locked, "value": true})).unwrap();
+    s.execute("mask.selectVertices", json!({"vertices": [{"layer": layer, "mask": unlocked, "index": 1}, {"layer": layer, "mask": locked, "index": 0}]}))
+        .unwrap();
+    h.run_steps(3);
+    let before = path_by_uid(&h, layer, locked);
+    let from = rect(&h, &format!("viewer.mask.{unlocked}.vertex.1")).center();
+    drag(&mut h, from, from + vec2(30.0, 30.0));
+    assert_eq!(path_by_uid(&h, layer, locked), before, "the locked mask's selected point stays");
+}
+
+#[test]
+fn pen_refused_shift_press_adds_nothing_to_the_selection() {
+    let (mut h, layer, unlocked) = pen_target("mask", 300.0);
+    let locked = h.state_mut().session.execute("mask.new", json!({"layer": layer, "vertices": [[500, 150], [600, 150], [600, 300]], "closed": true})).unwrap()
+        ["mask"]
+        .as_u64()
+        .unwrap();
+    let s = &mut h.state_mut().session;
+    s.execute("layer.mask.lock", json!({"layer": layer, "mask": locked, "value": true})).unwrap();
+    s.execute("mask.selectVertices", json!({"vertices": [{"layer": layer, "mask": locked, "index": 0}]})).unwrap();
+    h.run_steps(3);
+    let before = h.state().session.state.selected_vertices.len();
+    let from = rect(&h, &format!("viewer.mask.{unlocked}.vertex.1")).center();
+    pen_gesture_with_an_edit(&mut h, from, from + vec2(30.0, 30.0), egui::Modifiers { shift: true, ..Default::default() }, 99, |_| {});
+    let selected = &h.state().session.state.selected_vertices;
+    assert_eq!(selected.len(), before, "the refused press leaves the selection as it was: {selected:?}");
+    assert!(!selected.iter().any(|v| v.mask == unlocked), "the pressed point is not added");
+}
+
+#[test]
+fn pen_point_drag_survives_a_revision_that_changes_nothing_in_the_comp() {
+    let (mut h, layer, uid) = pen_target("mask", 300.0);
+    let before = path_by_uid(&h, layer, uid);
+    let from = rect(&h, &format!("viewer.mask.{uid}.vertex.1")).center();
+    // Background jobs, footage reloads and render-queue updates move the revision like this.
+    pen_gesture_with_an_edit(&mut h, from, from + vec2(40.0, 40.0), egui::Modifiers::NONE, 4, |s| s.bump());
+    let after = path_by_uid(&h, layer, uid);
+    assert_ne!(after.vertices[1], before.vertices[1], "the drag went on past the revision: {after:?}");
+}
+
+#[test]
+fn pen_alt_released_mid_tangent_drag_keeps_the_one_sided_pull() {
+    let (mut h, layer, uid) = pen_target("mask", 300.0);
+    let s = &mut h.state_mut().session;
+    s.execute("mask.setVertex", json!({"layer": layer, "mask": uid, "index": 0, "out": [40, 0], "in": [-40, 0]})).unwrap();
+    s.execute("mask.selectVertices", json!({"vertices": [{"layer": layer, "mask": uid, "index": 0}]})).unwrap();
+    h.run_steps(2);
+    let z = rect(&h, "viewer.comp").width() / 640.0;
+    let from = rect(&h, &format!("viewer.mask.{uid}.vertex.0")).center() + vec2(40.0 * z, 0.0);
+    let to = from + vec2(0.0, 30.0);
+    let before = path_by_uid(&h, layer, uid);
+    let alt = egui::Modifiers { alt: true, ..Default::default() };
+    h.input_mut().events.push(Event::ModifiersChanged(alt));
+    h.input_mut().events.push(Event::PointerMoved(from));
+    h.step();
+    h.input_mut().events.push(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: alt });
+    h.step();
+    for i in 1..=8 {
+        // Alt is let go half way: the drag stays one-sided, as the pointer shown at the press said.
+        if i == 4 {
+            h.input_mut().events.push(Event::ModifiersChanged(egui::Modifiers::NONE));
+        }
+        h.input_mut().events.push(Event::PointerMoved(from + (to - from) * (i as f32 / 8.0)));
+        h.step();
+    }
+    h.input_mut().events.push(Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(2);
+    let after = path_by_uid(&h, layer, uid);
+    assert!(after.out_tangents[0][1] > before.out_tangents[0][1], "the handle followed: {after:?}");
+    assert_eq!(after.in_tangents[0], before.in_tangents[0], "the press was Alt: the other side stays");
+}
+
+#[test]
+fn pen_alt_shift_drag_on_a_separated_key_adds_nothing_to_the_selection() {
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 1.0);
+    h.state_mut().session.execute("prop.separateDimensions", json!({"layer": box_id.0, "value": true})).unwrap();
+    h.state_mut().ui.tool = Tool::Pen;
+    h.run_steps(3);
+    // A plain click on the last key selects its X and Y keys; the Alt+Shift press on the first key
+    // is a click too, so it replaces that selection, and its drag must not add to it.
+    let last = screen(&h, [500.0, 100.0]);
+    click(&mut h, last);
+    assert_eq!(h.state().session.state.selected_keys.len(), 2, "the click selects the key's X and Y");
+    let first = position_keys(&h, box_id, "transform/position")[0].1;
+    let (from, to) = (screen(&h, [first[0] as f32, first[1] as f32]), screen(&h, [first[0] as f32, first[1] as f32 + 100.0]));
+    let alt_shift = egui::Modifiers { alt: true, shift: true, ..Default::default() };
+    pen_gesture_with_an_edit(&mut h, from, to, alt_shift, 99, |_| {});
+    assert_eq!(h.state().session.state.selected_keys.len(), 2, "the drag replaces the selection as its click does");
+}
+
+#[test]
+fn pen_adds_a_motion_key_where_the_motion_path_crosses_a_shape_path() {
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 1.0);
+    let s = &mut h.state_mut().session;
+    let r = s
+        .execute("shape.newPath", json!({"vertices": [[300, 20], [300, 180]], "closed": false, "space": "comp", "stroke": "#ffffff", "strokeWidth": 2}))
+        .unwrap();
+    let (shape, path) = (r["layer"].as_u64().unwrap(), r["path"].as_u64().unwrap());
+    s.execute("layer.select", json!({"layers": [box_id.0, shape]})).unwrap();
+    h.state_mut().ui.tool = Tool::Pen;
+    h.run_steps(3);
+    let before = path_by_uid(&h, shape, path);
+    let keys =
+        |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().unwrap().layer(box_id).unwrap().props.prop("transform/position").unwrap().keys.len();
+    let crossing = screen(&h, [300.0, 100.0]);
+    click_with(&mut h, crossing, egui::Modifiers::NONE);
+    assert_eq!(keys(&h), 3, "the motion path gets a key");
+    assert_eq!(path_by_uid(&h, shape, path), before, "the shape path keeps its points");
+}
+
+#[test]
+fn pen_alt_on_a_separated_motion_key_selects_it() {
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 1.0);
+    h.state_mut().session.execute("prop.separateDimensions", json!({"layer": box_id.0, "value": true})).unwrap();
+    h.state_mut().ui.tool = Tool::Pen;
+    h.run_steps(3);
+    let key = screen(&h, [500.0, 100.0]);
+    assert_eq!(cursor_at(&mut h, key, egui::Modifiers::ALT), egui::CursorIcon::Move, "no Convert glyph: there is nothing to convert");
+    let layer = h.state().session.active_comp().unwrap().layer(box_id).unwrap().clone();
+    let axis = |path: &str| layer.props.prop(path).unwrap().uid;
+    let (x, y) = (axis("transform/positionX"), axis("transform/positionY"));
+    click_with(&mut h, key, egui::Modifiers::ALT);
+    let mut selected: Vec<u64> = h.state().session.state.selected_keys.iter().map(|k| k.prop).collect();
+    selected.sort_unstable();
+    assert_eq!(selected, [x.min(y), x.max(y)], "the press selects the X and Y keys, as the pointer says");
+}
+
 /// A straight two-key motion path shows Bezier handles at both keys, and dragging one pulls the
 /// path into a curve (#290).
 #[test]
