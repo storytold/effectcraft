@@ -917,15 +917,30 @@ impl Session {
         Ok(n)
     }
 
-    /// Save the tracker's frames in the instance, unless its strokes changed while it tracked. No undo
-    /// step: the frames are a cache of the strokes and the span (a stale copy is ignored).
-    fn save_tracks(&mut self, cid: ItemId, lid: LayerId, uid: Uid, strokes: &str, json: String) {
+    /// Save the tracker's frames in the instance. When its strokes changed while it tracked, only the frames the
+    /// change left alone are saved (each frame is tracked under its own key), and this returns how many were kept
+    /// of how many. No undo step: the frames are a cache of the strokes and the span (a stale copy is ignored).
+    fn save_tracks(&mut self, cid: ItemId, lid: LayerId, uid: Uid, strokes: &str, json: String) -> Option<(usize, usize)> {
+        let comp = self.project.comp(cid)?;
+        let layer = comp.layer(lid)?;
+        let g = layer.props.find_group(uid)?;
+        let (json, kept) = if guard_of(g) == strokes {
+            (json, None)
+        } else {
+            let made = fx::TrackCache::from_json(&json)?;
+            let of = made.frames.len();
+            let current = fx::still_current(made, &params_static(g), layer_size(&self.project, comp, layer), comp.frame_rate.as_f64());
+            let kept = current.frames.len();
+            (if kept > 0 { current.to_json() } else { String::new() }, Some((kept, of)))
+        };
+        if kept.is_some_and(|(n, _)| n == 0) {
+            return kept;
+        }
         let p = Arc::make_mut(&mut self.project);
-        if let Some(g) = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_group_mut(uid))
-            && guard_of(g) == strokes
-        {
+        if let Some(g) = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_group_mut(uid)) {
             set_str(g, TRACKED, json);
         }
+        kept
     }
 
     /// Finish a done job: Freeze writes the frozen mattes (one undo step).
@@ -948,11 +963,23 @@ impl Session {
         match job.task {
             RotoTask::Propagate => {
                 let verb = if job.object_matte { "tracked" } else { "propagated" };
-                self.events.push(Event::Toast { message: format!("{name}: {verb} {} frame(s) in {:.1} s", st.done, st.elapsed), error: false });
-                // The frames the tracker followed are saved with the instance.
-                if let Some(json) = lock(&job.shared.out.saved).take() {
-                    self.save_tracks(job.comp, job.layer, job.effect, &job.strokes, json);
+                let mut message = format!("{name}: {verb} {} frame(s) in {:.1} s", st.done, st.elapsed);
+                // The frames the tracker followed are saved with the instance: those the strokes painted meanwhile
+                // left alone, if any were.
+                let saved = lock(&job.shared.out.saved).take();
+                if let Some(json) = saved
+                    && let Some((kept, of)) = self.save_tracks(job.comp, job.layer, job.effect, &job.strokes, json)
+                {
+                    let rest = of - kept;
+                    message += &if rest == 0 {
+                        ". The strokes changed while it ran; every tracked frame still applies".to_string()
+                    } else if self.state.roto.auto_propagate {
+                        format!(". The strokes changed while it ran: {kept} of {of} tracked frame(s) kept, the other {rest} will be tracked again")
+                    } else {
+                        format!(". The strokes changed while it ran: {kept} of {of} tracked frame(s) kept, the other {rest} need Propagate again")
+                    };
                 }
+                self.events.push(Event::Toast { message, error: false });
                 // Rendered frames depend on the cache: redraw.
                 self.bump();
             }
