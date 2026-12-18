@@ -331,12 +331,18 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
         img
     };
     let tmp = if matches!(layer.blend_mode, BlendMode::Dissolve | BlendMode::DancingDissolve) {
-        let below = average_samples(e, canvas, pl.samples, |e, i, img| warp_passes(e, knock(e, i, img), &passes, i));
+        let below = average_samples(e, canvas, pl.samples, |e, i, img| {
+            let img = knock(e, i, img);
+            warp_passes(e, img, &passes, i)
+        });
         let clear = e.zeros(w, h);
         let averaged = average_samples(e, &clear, pl.samples, |e, i, img| body.warp(e, img, i, BlendMode::Normal));
         ops::blend_full(e, &below, &averaged, layer.blend_mode, 1.0, body.at.seed, None)
     } else {
-        average_samples(e, canvas, pl.samples, |e, i, img| warp_stack(e, knock(e, i, img), &passes, &body, i, layer.blend_mode))
+        average_samples(e, canvas, pl.samples, |e, i, img| {
+            let img = knock(e, i, img);
+            warp_stack(e, img, &passes, &body, i, layer.blend_mode)
+        })
     };
     *canvas = ops::channel_mix(e, canvas, &tmp, bl.channels, opacity);
     Some(())
