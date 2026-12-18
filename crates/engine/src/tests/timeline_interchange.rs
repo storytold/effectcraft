@@ -149,7 +149,7 @@ fn save_then_undo_movie_import(s: &mut Session, movie: &str) {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn dropping_a_session_discards_only_unpublished_unadopted_movies() {
+fn dropping_a_session_keeps_movies_another_project_could_have_adopted() {
     for state in ["unused", "imported", "undone", "resaved"] {
         let mut f = overridden_timeline(&format!("discard-timeline-{state}"));
         f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml"),"background":true,"precomps":"prerender"})).unwrap();
@@ -170,17 +170,21 @@ fn dropping_a_session_discards_only_unpublished_unadopted_movies() {
                 f.s.execute("file.save", json!({})).unwrap();
             }
         }
-        let adopt = matches!(state, "imported" | "undone");
+        // This other session is invisible to the exporting session, even if the latter
+        // never imported the file or subsequently removed it from its saved project.
+        let mut other = overridden_timeline(&format!("other-project-{state}"));
+        import_movie(&mut other.s, &movie);
+        let original = std::fs::read(&movie).unwrap();
         drop(std::mem::take(&mut f.s));
         assert!(!f.path("Cut.xml").exists());
-        assert_eq!(folder.exists(), adopt, "{state}");
-        assert_eq!(std::path::Path::new(&movie).is_file(), adopt);
+        assert!(folder.is_dir(), "{state}");
+        assert_eq!(std::fs::read(&movie).unwrap(), original, "{state}");
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn desktop_exit_cancels_the_encoder_before_discarding_its_staging_folder() {
+fn desktop_exit_waits_for_cancellation_and_preserves_the_last_file() {
     use crate::project::render_queue::OutputFormat;
     use std::sync::{Arc, mpsc};
     struct Encoding(mpsc::Sender<String>);
@@ -208,5 +212,5 @@ fn desktop_exit_cancels_the_encoder_before_discarding_its_staging_folder() {
     f.s.discard_timeline_exports();
     assert!(f.s.tasks.is_empty());
     assert!(!f.path("Cut.xml").exists());
-    assert!(!std::path::Path::new(&movie).parent().unwrap().exists());
+    assert_eq!(std::fs::read(movie).unwrap(), b"encoder finished");
 }
