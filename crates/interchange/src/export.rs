@@ -186,7 +186,7 @@ pub fn instance_overrides(project: &Project, l: &Layer) -> bool {
 }
 
 fn plan(project: &Project, comp: &Comp, l: &Layer, opts: &ExportOptions) -> Plan {
-    if l.switches.guide {
+    if l.switches.guide || clip_span(l, comp).is_none() {
         return Plan::Skip(String::new());
     }
     match &l.source {
@@ -259,6 +259,11 @@ pub fn plan_prerender(project: &Project, comp: ItemId, opts: &ExportOptions) -> 
 }
 
 /// Export composition `comp` (with the precomps it nests) as a timeline document.
+///
+/// For complete pictures, supply every movie from [`plan_prerender`]. A partial map is
+/// best effort. A missing overridden instance falls back to the editable master without
+/// its overrides. Its children may need movies absent from the original plan, so the
+/// fallback can omit those layers too. Inspect [`ExportOutput::warnings`] before delivery.
 pub fn export(project: &Project, comp: ItemId, opts: &ExportOptions, prerendered: &HashMap<(ItemId, LayerId), Prerendered>) -> Result<ExportOutput> {
     project.comp(comp).ok_or(Error::NoComp(comp.0))?;
     let name = project.item(comp).map(|i| i.name.clone()).unwrap_or_else(|| "Composition".into());
@@ -315,12 +320,15 @@ struct Timing {
     reverse: bool,
 }
 
-fn timing(l: &Layer, comp: &Comp) -> Option<Timing> {
+// The planner and writer must agree before a movie is required, even for nested layers.
+fn clip_span(l: &Layer, comp: &Comp) -> Option<(Tick, Tick)> {
     let a = l.in_point.max(Tick::ZERO);
     let b = l.out_point.min(comp.duration);
-    if b <= a {
-        return None;
-    }
+    (b > a).then_some((a, b))
+}
+
+fn timing(l: &Layer, comp: &Comp) -> Option<Timing> {
+    let (a, b) = clip_span(l, comp)?;
     let reverse = l.stretch < 0.0;
     let speed = if l.stretch.abs() < 1e-9 { 1.0 } else { 100.0 / l.stretch.abs() };
     let (la, lb) = (l.layer_time(a), l.layer_time(b));
@@ -473,7 +481,7 @@ impl Exporter<'_> {
             // A caller supplying only some of the planned movies can still
             // preserve the editable master instead of leaving a gap.
             if matches!(pl, Plan::Render(_)) && !self.pre.contains_key(&(cid, l.id)) && instance_overrides(self.p, l) {
-                self.warn(format!("layer \"{}\": pre-render unavailable, using the nested composition without Essential Properties overrides", l.name));
+                self.warn(format!("layer \"{}\": pre-render unavailable, using the nested composition without Essential Properties overrides. Nested layers needing their own movies may be omitted", l.name));
                 pl = Plan::Nest;
             }
             let link = self.fp.alloc_id();

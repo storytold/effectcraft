@@ -164,3 +164,20 @@ fn an_override_without_a_movie_cannot_silently_lose_its_picture() {
     assert_eq!(fallback["sequences"], 2);
     assert!(fallback["warnings"].to_string().contains("Essential Properties"));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_override_outside_the_timeline_does_not_require_a_movie() {
+    let mut f = overridden_timeline("override-outside");
+    f.s.exporter = None;
+    let host = f.s.active_comp_id().unwrap();
+    let comp = std::sync::Arc::make_mut(&mut f.s.project).comp_mut(host).unwrap();
+    let layer = &mut comp.layers[0];
+    layer.in_point = comp.duration;
+    layer.out_point = comp.duration + comp.duration;
+    f.s.execute("layer.newSolid", json!({"color":"#00ff00"})).unwrap();
+    let out = f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml")})).unwrap();
+    assert_eq!(out["clips"], 1);
+    assert_eq!(out["prerendered"], json!([]));
+    assert_eq!(out["warnings"], json!([]));
+}

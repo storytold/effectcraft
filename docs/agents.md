@@ -989,10 +989,11 @@ effectcraft-cli exec file.exportTimeline '{"comp":"Main","path":"Main.otio","pre
 (`.xml`, which Premiere Pro opens with File ▸ Import) unless `format` or the extension says
 `fcpxml`, `otio`, `edl`, `aaf` or `omf`; `prerender` (`unsupported` by default, `all`, `none`) controls which
 layers are rendered to ProRes 4444 movies next to the document. By default, a nested composition
-with Essential Properties overrides needs its own movie. If it cannot be rendered, export
-fails. With `prerender: "none"`, the timeline uses the master values and reports a warning.
+with Essential Properties overrides needs its own movie if it overlaps the exported interval.
+If it cannot be rendered, export fails. With `prerender: "none"`, the timeline uses the master values and reports a warning.
 On desktop, each export puts these movies in fresh `EffectCraft-Media-*` folders beside the
-document so earlier timelines keep their media. If you move the document, take those folders
+document so earlier timelines keep their media. Automation needs write access to both the
+document and its containing folder. If you move the document, take those folders
 with it. Formats that store absolute paths may require you to relink the movies.
 The command returns `{path, format,
 sequences, videoTracks, audioTracks, clips, prerendered, warnings}`. Native `.prproj` files are
