@@ -1422,6 +1422,9 @@ impl<'a> Renderer<'a> {
                     let img = blend_frames(mode, &a, &b, w as f32);
                     let _kept = self.keep(key, Arc::new(Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }), &files);
                     return Some(Arc::new(img));
+                } else {
+                    // Falling back to the nearest frame is only sufficient for preview.
+                    self.note_movie_failure(f);
                 }
             }
         }
@@ -1458,11 +1461,16 @@ impl<'a> Renderer<'a> {
         // A weighted sum in one buffer, divided by the total weight at the end. A frame that does
         // not decode, or has another size than the first (a sequence of mixed sizes), is left
         // out and the mix renormalises over the rest. Log scans are converted before they mix.
-        let ((acc, total), files) = self.recorded(key, |r| {
+        let ((acc, total, complete), files) = self.recorded(key, |r| {
             let mut acc: Option<Image> = None;
             let mut total = 0.0;
+            let mut complete = true;
             for (j, w) in frames {
-                let Some(img) = r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(j), size, float)).map(|a| cineon_frame(a, f)) else { continue };
+                let Some(img) = r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(j), size, float)).map(|a| cineon_frame(a, f)) else {
+                    complete = false;
+                    r.note_movie_failure(f);
+                    continue;
+                };
                 let sum = acc.get_or_insert_with(|| Image::new(img.width, img.height));
                 if (sum.width, sum.height) != (img.width, img.height) {
                     continue;
@@ -1475,7 +1483,7 @@ impl<'a> Renderer<'a> {
                 });
                 total += w;
             }
-            (acc, total)
+            (acc, total, complete)
         });
         let mut img = acc?;
         if total <= 1e-9 {
@@ -1487,7 +1495,10 @@ impl<'a> Renderer<'a> {
                 *c *= norm;
             }
         });
-        let _kept = self.keep(key, Arc::new(Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }), &files);
+        // A later strict render must retry every sample omitted from a preview.
+        if complete {
+            let _kept = self.keep(key, Arc::new(Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }), &files);
+        }
         Some(Arc::new(img))
     }
 
