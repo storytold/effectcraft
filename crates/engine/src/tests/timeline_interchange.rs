@@ -204,3 +204,23 @@ fn an_override_outside_the_timeline_does_not_require_a_movie() {
     assert_eq!(out["prerendered"], json!([]));
     assert_eq!(out["warnings"], json!([]));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_optional_movie_survives_a_later_failed_timeline_write() {
+    let mut f = super::render_overwrite::Fixture::new("optional-movie-write");
+    f.comp("Host");
+    f.s.execute("layer.newSolid", json!({"name":"Red"})).unwrap();
+    let first = f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.otio")})).unwrap();
+    let movie = first["prerendered"][0].as_str().unwrap();
+    std::fs::write(movie, b"first render").unwrap();
+    std::fs::create_dir(f.path("Cut.xml")).unwrap();
+    let entries = || std::fs::read_dir(&f.dir).unwrap().count();
+    let before = entries();
+    assert!(f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml"),"prerender":"all"})).is_err());
+    assert_eq!(std::fs::read(movie).unwrap(), b"first render");
+    assert_eq!(entries(), before);
+    let later = f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.otio")})).unwrap();
+    assert_ne!(first["prerendered"], later["prerendered"]);
+    assert_eq!(std::fs::read(movie).unwrap(), b"first render");
+}

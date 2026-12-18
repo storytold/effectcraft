@@ -262,8 +262,8 @@ fn export_timeline_work(
         } else {
             file
         };
-        let movie = staging::Movie::new(&file, required)?;
-        let file = if required { movie.path.clone() } else { file };
+        let movie = staging::Movie::new(&file)?;
+        let file = movie.path.clone();
         // The movies are outputs too: never over footage, a proxy or the project file.
         if let Some(source) = cx.protected.find(std::path::Path::new(&file)) {
             let reason = format!("{comp_name} ▸ {layer_name}: {}", source.refusal(&file, crate::output_guard::Use::Export));
