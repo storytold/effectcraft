@@ -66,7 +66,7 @@ fn drop_shadow_offset_colour_and_opacity() {
         set(l, "dropShadow/blendMode", Value::Enum(NORMAL));
     });
     let img = render(&p, cid);
-    // Global light 120° → the shadow falls down-right by (5, 8.66).
+    // The style's own Angle 120° (Use Global Light is off by default) → the shadow falls down-right by (5, 8.66).
     assert!(near(img.get(123, 75)[0], 0.0, 0.02), "shadow: {:?}", img.get(123, 75));
     assert!(near(img.get(82, 75)[0], 0.5, 0.01), "left of the shadow stays grey");
     assert!(near(img.get(100, 50)[0], 1.0, 0.01), "layer on top");
@@ -246,6 +246,7 @@ fn bevel_scene(angle: f64) -> Image {
     let (p, cid) = scene([0.5; 3], None, |p, c, l| {
         add(p, c, l, "bevelEmboss");
         set(l, "bevelEmboss/size", Value::Scalar(6.0));
+        set(l, "bevelEmboss/useGlobalLight", Value::Bool(true));
         set(l, "blendingOptions/globalLightAngle", Value::Scalar(angle));
     });
     render(&p, cid)
@@ -284,6 +285,27 @@ fn global_light_drives_linked_styles() {
     // Own angle 90° (from above): shadow below.
     let o = shadow_at(false);
     assert!(o.get(100, 75)[3] > 0.98 && o.get(75, 50)[3] < 0.01);
+}
+
+#[test]
+fn new_styles_follow_their_own_angle() {
+    let (p, cid) = scene([1.0; 3], None, |p, c, l| {
+        add(p, c, l, "dropShadow");
+        set(l, "dropShadow/size", Value::Scalar(0.0));
+        set(l, "dropShadow/distance", Value::Scalar(10.0));
+        set(l, "dropShadow/opacity", Value::Scalar(100.0));
+        set(l, "dropShadow/angle", Value::Scalar(90.0));
+        set(l, "blendingOptions/globalLightAngle", Value::Scalar(0.0));
+    });
+    let img = render(&p, cid);
+    assert!(img.get(100, 75)[3] > 0.98 && img.get(75, 50)[3] < 0.01, "lit from above, not from the right: {:?}", img.get(100, 75));
+    let (p, cid) = scene([0.5; 3], None, |p, c, l| {
+        add(p, c, l, "bevelEmboss");
+        set(l, "bevelEmboss/size", Value::Scalar(6.0));
+        set(l, "bevelEmboss/angle", Value::Scalar(-60.0));
+    });
+    let img = render(&p, cid);
+    assert!(img.get(82, 50)[0] < 0.4 && img.get(117, 50)[0] > 0.6, "lit from the lower right: {:?} {:?}", img.get(82, 50), img.get(117, 50));
 }
 
 #[test]
@@ -429,6 +451,7 @@ fn render_cached(p: &Project, cid: ItemId, cache: &crate::LayerCache) -> Image {
 fn style_edits_invalidate_the_cache() {
     let (mut p, cid) = scene([1.0; 3], Some([0.5; 3]), |p, c, l| {
         add(p, c, l, "dropShadow");
+        set(l, "dropShadow/useGlobalLight", Value::Bool(true));
         add(p, c, l, "stroke");
     });
     let cache = crate::LayerCache::default();
@@ -481,6 +504,7 @@ fn gradient_glow_uses_gradient() {
 fn workers_styling_a_layer_at_once_share_its_buffers() {
     let (p, cid) = scene([1.0; 3], None, |p, c, l| {
         add(p, c, l, "dropShadow");
+        set(l, "dropShadow/useGlobalLight", Value::Bool(true));
         add(p, c, l, "stroke");
     });
     let cache = crate::LayerCache::default();
