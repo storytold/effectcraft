@@ -13,6 +13,7 @@ use effectcraft_engine::project::Footage;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
+use crate::downloads::{Outputs, archive};
 use crate::store::Store;
 
 /// The page's store (each worker has its own, unpersisted).
@@ -22,7 +23,7 @@ pub static STORE: LazyLock<Arc<Store>> = LazyLock::new(|| {
     s
 });
 /// Render outputs written since the last [`flush_downloads`].
-static OUTPUTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static OUTPUTS: Mutex<Outputs> = Mutex::new(Outputs::new());
 /// Saves that write to browser storage only (no download): `api.saveToBrowser`.
 static QUIET: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -54,8 +55,8 @@ pub fn save_quietly(path: &str) {
 /// A rendered file (from the page's exporter or a worker): kept in the table unpersisted and
 /// downloaded at the next [`flush_downloads`].
 pub fn add_output(path: &str, data: Arc<[u8]>) {
-    STORE.put_file(path, data, false);
-    OUTPUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(path.to_string());
+    STORE.put_file(path, data.clone(), false);
+    OUTPUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(path.to_string(), data);
 }
 
 /// The table path for a picked/dropped file name.
@@ -65,7 +66,7 @@ pub fn path_for(name: &str) -> String {
 }
 
 fn file_name(path: &str) -> &str {
-    path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("effectcraft-output")
+    path.rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).unwrap_or("effectcraft-output")
 }
 
 fn mime(name: &str) -> &'static str {
@@ -202,67 +203,21 @@ pub fn export_sink() -> Arc<effectcraft_export::Sink> {
 
 /// Download the render outputs written since the last call.
 pub fn flush_downloads() {
-    let paths = std::mem::take(&mut *OUTPUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-    let mut out: Vec<(String, Arc<[u8]>)> = paths.into_iter().filter_map(|p| get(&p).map(|d| (file_name(&p).to_string(), d))).collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out.dedup_by(|a, b| a.0 == b.0);
-    let r = match out.len() {
-        0 => return,
-        1 => download(&out[0].0, &out[0].1),
-        n => {
-            let first = &out[0].0;
-            let stem = first.rsplit_once('.').map_or(first.as_str(), |(s, _)| s).trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
-            let stem = if stem.is_empty() { "render" } else { stem };
-            log::info!("render: {n} files → {stem}.zip");
-            download(&format!("{stem}.zip"), &zip_store(&out))
-        }
+    let out = std::mem::take(&mut *OUTPUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    let Some((path, data)) = out.first_key_value() else { return };
+    let first = file_name(path);
+    let result = if out.len() == 1 {
+        download(first, data)
+    } else {
+        let stem = first.rsplit_once('.').map_or(first, |(s, _)| s).trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
+        let stem = if stem.is_empty() { "render" } else { stem };
+        log::info!("render: {} files → {stem}.zip", out.len());
+        archive(&out).map_err(|e| JsValue::from_str(&e.to_string())).and_then(|bytes| download(&format!("{stem}.zip"), &bytes))
     };
-    if let Err(e) = r {
+    if let Err(e) = result {
         log::warn!("download failed: {e:?}");
+        crate::post(move |app| app.ui.status = format!("Render download failed: {e:?}"));
     }
-}
-
-/// A `.zip` with the files stored uncompressed (PKWARE APPNOTE 6.3: local headers, central
-/// directory, end record; no data descriptors, no ZIP64).
-pub fn zip_store(entries: &[(String, Arc<[u8]>)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut central = Vec::new();
-    for (name, data) in entries {
-        let (crc, n, off) = (crc32fast::hash(data), data.len() as u32, out.len() as u32);
-        let common = |v: &mut Vec<u8>| {
-            v.extend_from_slice(&20u16.to_le_bytes()); // version needed
-            v.extend_from_slice(&0x0800u16.to_le_bytes()); // flags: UTF-8 names
-            v.extend_from_slice(&0u16.to_le_bytes()); // stored
-            v.extend_from_slice(&0u16.to_le_bytes()); // time
-            v.extend_from_slice(&0x21u16.to_le_bytes()); // date: 1980-01-01
-            v.extend_from_slice(&crc.to_le_bytes());
-            v.extend_from_slice(&n.to_le_bytes());
-            v.extend_from_slice(&n.to_le_bytes());
-            v.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            v.extend_from_slice(&0u16.to_le_bytes()); // extra
-        };
-        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        common(&mut out);
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(data);
-        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
-        common(&mut central);
-        central.extend_from_slice(&[0; 6]); // comment len, disk, internal attrs
-        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
-        central.extend_from_slice(&off.to_le_bytes());
-        central.extend_from_slice(name.as_bytes());
-    }
-    let (cd_off, cd_len, count) = (out.len() as u32, central.len() as u32, entries.len() as u16);
-    out.extend_from_slice(&central);
-    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    out.extend_from_slice(&[0; 4]); // disk numbers
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&cd_len.to_le_bytes());
-    out.extend_from_slice(&cd_off.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out
 }
 
 /// Show the browser's file picker; `then` gets the picked files' table paths once they are read.
