@@ -993,6 +993,8 @@ skips all picture pre-renders. For video formats, by default a nested compositio
 with Essential Properties overrides needs its own movie if video is enabled and it
 overlaps the exported interval through at least one visible instance. If every parent clip
 trims it out or has video off, its sound can still export without a movie.
+For editable timelines, each needed movie covers the layer’s full in–out span,
+including frames outside the parent trims. Check the entire movie before sharing it.
 If it cannot be rendered, export fails. With `prerender: "none"`, the timeline uses the master values and reports a warning.
 On desktop, each pre-render gets a fresh `EffectCraft-Media-*` folder beside the
 timeline. Move those folders with the document. Older exports can also have loose movies
@@ -1003,14 +1005,12 @@ In the browser, a timeline with pre-renders downloads as one ZIP after all requi
 movies succeed. Extract the files together. Keep the original source media separately.
 The ZIP includes the timeline and its pre-rendered movies only. Keep the ZIP as
 the saved copy. The command returns the offered download name in `archive`.
-When `installedInTab` is true, the individual files are also available to
-`effectcraft.readFile` in the exporting tab until reload. The tab retains up to
-256 MiB and 4,097 files across timeline packages. If adding a package would
-exceed either limit or a file changes during download, `installedInTab` is false.
-Check `warnings` and use the ZIP. The previous files stay in place.
-These copies do not use storage reserved for projects and recovery. Choose a new
-name if the timeline already exists in browser storage. To use a movie in a saved
-project, import the extracted file so it persists across visits.
+The browser reports `installedInTab: false` and explains why in `warnings`.
+A tab cannot see every save made in another tab, so the export leaves the file
+table untouched. `effectcraft.readFile` at an export path may return an older
+file or no file. Read the extracted ZIP for the exported bytes. If this tab
+already sees a saved timeline at that path, choose a new name before exporting.
+To use a movie in a saved project, import the extracted file.
 The document and movies together can contain up to 256 MiB before packaging.
 For larger exports use the desktop app.
 
