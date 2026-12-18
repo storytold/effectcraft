@@ -90,8 +90,16 @@ proxy where Proxy Use selects it, the original for the sound of an output with a
 instance's replacement media in place of the footage it replaces, every frame of an image
 sequence).
 
-Preflight does not open and decode every file. During a strict export, if a
-continuous vector draw and its fallback both fail, the item
+Preflight does not open and decode every file. It can still refuse a required vector image
+when the session has already failed to decode that page or layer in ordinary mode. A layer
+with Continuously Rasterize enabled can draw the original at a different size. A previous
+ordinary decode error on the original or its fallback proxy does not prevent that draw.
+The selected proxy, including a movie proxy, must still be present and permitted.
+If the original is missing or failed to parse, a known fallback decode error stops
+the export. Preflight applies a previous drawing limit only at the same known scale.
+For nested, parented, 3D or animated transforms, it leaves the scale check to the
+renderer. A document parse error alone still permits the ordinary fallback. During
+a strict export, if a continuous vector draw and its fallback both fail, the item
 fails and the exporter removes the partial files for that output module. On disk,
 strict exports reserve a private `.effectcraft-cleanup-*` directory in each
 folder before creating its first new output. Frames in that folder share the
@@ -147,6 +155,11 @@ Retry packaging or download setup failures before leaving the page. A completed
 render does not confirm that the browser saved the files. Stopping a worker
 discards undelivered modules, but leaves completed downloads alone.
 A failed or stopped render can still produce a diagnostic log.
+
+If two items share an output path, a strict render first excludes an item whose
+continuous draw has an unknown scale and whose selected proxy has already failed
+to decode. Give it a separate output path to try the draw. Duplicate destinations
+among the remaining items still stop the queue before it writes any output.
 
 `allowMissing` must be true or false when given. MCP and the CLI treat a missing or `null` value as false, and a
 batch step must write its `renderQueue.render` params out rather than take them from a `$N`
