@@ -507,7 +507,17 @@ after every effect, and the comp after every layer (16 bpc uses 0..32768), so ov
 (Add, Screen, Exposure…) only survive in 32 bpc; blend modes without HDR support clamp their
 inputs in 32 bpc. With a working space (sRGB, Rec. 709, Rec. 2020, Display P3; matrices derived
 from the published primaries), footage is converted from its colour profile (stream metadata or
-Interpret Footage, else sRGB) and the top-level comp is converted to the sRGB display. Linearize
+Interpret Footage, else sRGB) and the top-level comp is converted to the sRGB display. Rec. 2100
+HLG footage with Interpret Footage ▸ Tone Map HDR to SDR (on for HLG imports) is converted as an
+SDR display shows it (`Conversion::hlg_to_sdr`: craft-libs' BT.2100 OOTF for 100 cd/m²,
+`craft_color_transform::hlg::Ootf`, HLG 100% at SDR white; the GPU kernel takes its weights and
+exponent), unless Interpret Footage ▸ Preserve RGB is on too: that passes the file's values
+through unconverted and wins (`Footage::tone_map_hdr_applies`). Without Preserve RGB and without
+a working space it always is, into the Working Gamma's encoding: nothing converts to the output
+space then, so an HDR output space doesn't stop it. With one it is
+converted into the working space while the working and output spaces are both SDR; an HDR
+working or output space (Rec. 2100 PQ or HLG) keeps the BT.2408 scene-light mapping
+(`Pipe::hlg_to_sdr`). Linearize
 Working Space runs everything in linear light; Blend Colors Using 1.0 Gamma linearises only for
 blending. Layer cache keys include these settings. Project Settings ▸ HDR (compand / tone
 mapping) is the last top-level step, for standard-dynamic-range displays and outputs; OpenEXR

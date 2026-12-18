@@ -2909,6 +2909,7 @@ dependencies = [
 name = "effectcraft-color"
 version = "0.26.0"
 dependencies = [
+ "craft-color-transform",
  "serde",
 ]
 
@@ -3033,6 +3034,7 @@ name = "effectcraft-gpu"
 version = "0.26.0"
 dependencies = [
  "bytemuck",
+ "craft-color-transform",
  "effectcraft-color",
  "effectcraft-effects",
  "effectcraft-geom",
