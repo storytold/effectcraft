@@ -1814,9 +1814,18 @@ impl Frames {
     /// Change the RAM preview cache budget (Settings ▸ Memory & CPU), evicting the oldest
     /// frames when it shrinks.
     pub fn set_budget(&self, bytes: usize) {
-        if let Ok(mut c) = self.cache.lock() {
+        let reduced = {
+            let Ok(mut c) = self.cache.lock() else { return };
+            let reduced = bytes < c.budget;
             c.budget = bytes;
             c.evict_to_budget();
+            reduced
+        };
+        // Never hold the cache lock while waiting for the queue. Invalidate
+        // any sampler that took its RAM snapshot before the new limit.
+        if reduced && let Ok(mut q) = self.queue.lock() {
+            q.gpu_sampled = None;
+            q.set_gpu_capacity(1);
         }
     }
 
@@ -2763,6 +2772,7 @@ impl Worker {
                 return;
             }
             q.gpu_sampled = Some(now);
+            q.idle_series = None;
         }
         let sample = gpu.context().preview_frame_memory();
         let Ok((ram, vram)) = self.cache.lock().map(|c| (c.budget, c.gpu_budget)) else { return };
@@ -2781,7 +2791,7 @@ impl Worker {
             q.idle_series =
                 (job.background && q.playhead.is_none() && sample.is_some() && capacity > 1 && !job.cancel.load(Ordering::Relaxed)).then_some(job.key);
             #[cfg(not(target_arch = "wasm32"))]
-            if q.idle_series.is_some() && q.gpu_lanes == 0 && q.jobs.len() > 1 {
+            if q.gpu_lanes == 0 && q.jobs.len() > 1 && q.idle_headroom().is_some() {
                 self.start_lanes(&mut q, 1);
             }
         }
@@ -3156,6 +3166,9 @@ struct Queue {
     idle_series: Option<FrameKey>,
     /// The limit that last stalled the window: tried again only after [`GPU_LANE_RETRY`].
     gpu_stalled_at: usize,
+    /// The playback limit above is remembered indefinitely. Idle caching
+    /// can recover independently, but needs a sample taken after backoff.
+    idle_retry_after: Option<web_time::Instant>,
     /// While a preview plays: the window's last frame, and since when it has been smooth.
     ui_last: Option<web_time::Instant>,
     ui_smooth_since: Option<web_time::Instant>,
@@ -3188,6 +3201,7 @@ impl Default for Queue {
             gpu_sampled: None,
             idle_series: None,
             gpu_stalled_at: 0,
+            idle_retry_after: None,
             ui_last: None,
             ui_smooth_since: None,
             #[cfg(test)]
@@ -3289,9 +3303,8 @@ impl Queue {
     fn idle_headroom(&self) -> Option<FrameKey> {
         self.idle_series.filter(|s| {
             self.playhead.is_none()
-                && self.gpu_stalled_at == 0
                 && self.gpu_capacity.is_some_and(|n| n > 1)
-                && self.gpu_sampled.is_some_and(|at| at.elapsed() < GPU_LANE_RETRY)
+                && self.gpu_sampled.is_some_and(|at| self.idle_retry_after.is_none_or(|retry| at >= retry) && at.elapsed() < GPU_LANE_RETRY)
                 && self.running_cancels.iter().all(|r| r.background && r.key.same_series(s))
         })
     }
@@ -3336,6 +3349,7 @@ impl Queue {
         };
         if gap > UI_STALL && self.gpu_lanes > 0 {
             self.gpu_stalled_at = limit;
+            self.idle_retry_after = Some(now + GPU_LANE_RETRY);
             self.gpu_limit = (limit / 2).max(1);
             self.ui_smooth_since = Some(now);
         } else if gap > UI_SMOOTH {

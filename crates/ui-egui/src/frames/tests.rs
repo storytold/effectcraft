@@ -1696,6 +1696,28 @@ fn idle_fill_overlaps_only_with_measured_headroom_for_the_same_series() {
     assert!(q.next(true, true).is_none(), "pressure revokes idle concurrency");
 }
 
+#[test]
+fn idle_fill_recovers_after_a_stall_only_with_a_new_budget_sample() {
+    let frames = Frames::default();
+    let mut q = frames.queue.lock().unwrap();
+    q.gpu_lanes = 1;
+    q.set_gpu_capacity(MAX_GPU_RENDERS);
+    let t = web_time::Instant::now();
+    q.ui_frame(Some(t));
+    let stalled = t + UI_STALL + std::time::Duration::from_millis(1);
+    q.ui_frame(Some(stalled));
+    q.ui_frame(None);
+    q.idle_series = Some(key(1, 0, 0));
+    q.gpu_sampled = Some(stalled);
+    assert!(q.idle_headroom().is_none(), "sampling during backoff cannot grant another lane");
+    q.gpu_sampled = Some(stalled + GPU_LANE_RETRY);
+    assert!(q.idle_headroom().is_some(), "a playback stall must not disable idle overlap forever");
+    drop(q);
+    frames.set_budget(1);
+    let q = frames.queue.lock().unwrap();
+    assert!(q.idle_headroom().is_none(), "a smaller RAM cache invalidates previous headroom");
+}
+
 /// A GPU that keeps up with the window gets every lane, one more each half second the window
 /// stays smooth with every allowed lane compositing.
 #[test]
