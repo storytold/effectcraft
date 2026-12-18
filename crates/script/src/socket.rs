@@ -145,7 +145,7 @@ mod imp {
         if utf8 { String::from_utf8_lossy(b).into_owned() } else { b.iter().map(|&c| c as char).collect() }
     }
 
-    /// Fill a stream's buffer until `done(buf)` the timeout, or end of stream.
+    /// Fill a stream's buffer until `done(buf)`, the timeout, or end of stream.
     pub(super) fn fill(s: &mut TcpStream, buf: &mut Vec<u8>, eof: &mut bool, limit: Duration, mut done: impl FnMut(&[u8]) -> bool) -> std::io::Result<()> {
         let end = Instant::now() + limit;
         let mut chunk = [0u8; 4096];
@@ -621,6 +621,25 @@ mod tests {
         super::imp::fill(&mut stream, &mut buf, &mut eof, Duration::from_secs(1), |_| false).unwrap();
         assert!(eof);
         assert_eq!((buf.len(), buf.last()), (super::imp::MAX_READ, Some(&b'a')));
+        run("close", id, &J::Null);
+    }
+
+    /// The uncounted `read` returns a payload of exactly `MAX_READ` bytes when the peer then
+    /// closes its side, instead of rejecting it as over the limit.
+    #[test]
+    fn an_uncounted_read_returns_a_payload_of_exactly_the_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let id = open(&listener.local_addr().unwrap().to_string());
+        let (mut peer, _) = listener.accept().unwrap();
+        let writer = std::thread::spawn(move || {
+            peer.write_all(&vec![b'a'; super::imp::MAX_READ]).unwrap();
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+            peer
+        });
+        let r = run("read", id, &json!({"timeout": 60}));
+        let _peer = writer.join().unwrap();
+        let data = r.get("data").and_then(J::as_str).unwrap_or_else(|| panic!("{r}"));
+        assert_eq!(data.len(), super::imp::MAX_READ);
         run("close", id, &J::Null);
     }
 
