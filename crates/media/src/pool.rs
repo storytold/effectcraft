@@ -2099,10 +2099,21 @@ impl FootageSource for MediaPool {
         if !footage.mpeg_picture_clock || footage.missing || footage.kind != FootageKind::Video {
             return None;
         }
-        self.inner
-            .opened(&footage.path.as_str().into(), true)
-            .is_none()
-            .then(|| self.problem(footage).unwrap_or_else(|| "Cannot open the movie with its saved picture timing. Reload Footage to check the source.".into()))
+        let path: Arc<str> = footage.path.as_str().into();
+        let slot = lock(&self.inner.sources).slot(&path);
+        if self.inner.opened_in(&path, &slot, true).is_some() {
+            return None;
+        }
+        let mut sources = lock(&self.inner.sources);
+        if let Some(problem) = sources.problems[1].get(&path) {
+            return Some(problem.clone());
+        }
+        // An I/O failure has no decoder diagnostic. Do not pin it across retries or
+        // invalidate a newer open installed by a concurrent reload.
+        if sources.map.get(&path).is_some_and(|(current, _)| Arc::ptr_eq(current, &slot)) {
+            sources.map.remove(&path);
+        }
+        Some("Cannot open the movie with its saved picture timing. Check the source and retry.".into())
     }
 
     fn problem(&self, footage: &Footage) -> Option<String> {
@@ -2262,6 +2273,20 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picture_clock_preflight_retries_a_transient_open_without_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("returning.y4m");
+        let pool = MediaPool::new();
+        let saved = Footage { path: path.to_string_lossy().into_owned(), kind: FootageKind::Video, mpeg_picture_clock: true, ..Default::default() };
+        assert!(pool.clock_problem(&saved).is_some());
+        assert!(pool.problem(&saved).is_none());
+        std::fs::write(&path, b"YUV4MPEG2 W2 H2 F25:1 Ip A1:1 C420jpeg\nFRAME\n123456").unwrap();
+        // This time the decoder reaches the real file and detects the incompatible clock.
+        assert!(pool.clock_problem(&saved).unwrap().contains("Reload"));
+        assert_eq!(pool.stats().opened, 2);
+    }
 
     #[test]
     fn cold_picture_clock_preflight_refuses_an_indexed_only_audio_source() {
