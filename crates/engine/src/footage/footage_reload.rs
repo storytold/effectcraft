@@ -268,8 +268,26 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool) -> crate::Result<(usi
     let mut paths = BTreeSet::new();
     let mut failed = BTreeSet::new();
     let mut deferred = BTreeSet::new();
+    // A browser probe installs bytes shared by every edit of this path. Check the
+    // most restrictive clock before even an indexed sibling can update the pool.
+    if !undoable {
+        let mut checked = BTreeSet::new();
+        for id in ids {
+            if let Some(ItemKind::Footage(f)) = s.project.item(*id).map(|i| &i.kind)
+                && f.mpeg_picture_clock
+                && checked.insert(&f.path)
+                && (s.stored_paths.check(f).is_err() || !importer.can_refresh_picture_source(&f.path))
+            {
+                failed.insert(f.path.clone());
+            }
+        }
+    }
+    let blocked = failed.clone();
     for i in ids {
         if let Some(ItemKind::Footage(f)) = s.project.item(*i).map(|x| &x.kind) {
+            if blocked.contains(&f.path) {
+                continue;
+            }
             // A sequence is probed the way it imports by default, so its run is found again; any
             // other item is its one file, not the run a numbered still sits in (#2074). A path
             // that is not followed is not read.
@@ -646,6 +664,29 @@ mod watcher_tests {
             unfocused,
         )?;
         Some((w, wakes))
+    }
+
+    #[test]
+    fn a_deferred_browser_source_cannot_be_replaced_by_an_indexed_sibling() {
+        struct Browser;
+        impl crate::Importer for Browser {
+            fn probe(&self, _: &str) -> Result<Footage, String> {
+                panic!("must not publish the candidate bytes")
+            }
+            fn can_refresh_picture_source(&self, _: &str) -> bool {
+                false
+            }
+        }
+        let mut s = Session { importer: Some(Arc::new(Browser)), ..Default::default() };
+        let path = "both.ts".to_string();
+        let project = Arc::make_mut(&mut s.project);
+        for mpeg_picture_clock in [false, true] {
+            let f = Footage { path: path.clone(), kind: FootageKind::Video, mpeg_picture_clock, ..Default::default() };
+            project.add_item("shared", Default::default(), None, ItemKind::Footage(f));
+        }
+        s.footage_stamps.insert(path.clone(), (1, 1));
+        let result = apply_stamps(&mut s, vec![(path, Some((2, 1)))]).unwrap();
+        assert_eq!(result, json!({"files":0,"reloaded":0}));
     }
 
     #[test]
