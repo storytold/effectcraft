@@ -582,7 +582,7 @@ mod tests {
     use super::*;
     use craft_color::ColorInfo;
     use craft_frame::{Chroma, PixelData, VideoFrame};
-    use craft_time::Tick;
+    use effectcraft_time::Tick;
     use std::sync::Arc;
 
     fn yuv_frame(y: u8, u: u8, v: u8, color: ColorInfo) -> VideoFrame {
@@ -792,7 +792,7 @@ mod tests {
                 range: craft_color::Range::Limited,
             },
             par: (1, 1),
-            pts: craft_time::Tick::ZERO,
+            pts: effectcraft_time::Tick::ZERO,
         };
         struct Decoded(Arc<Image>);
         impl FootageSource for Decoded {
