@@ -257,6 +257,12 @@ pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> 
         }
         r = r.and(Err(error));
     }
+    if r.is_ok()
+        && job.options.strict_footage
+        && let Err(e) = cx.publish_replacements()
+    {
+        r = Err(e);
+    }
     outputs.0 = None;
     drop(render);
     let wall = t0.elapsed().as_secs_f64();
@@ -269,8 +275,8 @@ pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> 
         log::info!(target: "effectcraft_export", "{}: {}", cx.job.options.label, t.summary_of_unfinished(how));
         unfinished = Some(t);
     }
-    // A cancelled or failed export leaves none of the files it opened: a file at the output
-    // path means a finished render. Removed before the log is written, which is not a render.
+    // Remove partial outputs before writing the separate diagnostic log.
+    // A staged replacement leaves the previous deliverable in place.
     let cancelled = matches!(r, Err(ExportError::Cancelled));
     r = r.map_err(|e| match cx.remove_written_outputs() {
         None => e,

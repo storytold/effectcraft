@@ -278,7 +278,7 @@ pub(crate) struct Cx<'a> {
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
     /// Files written to an overflow folder.
     pub overflowed: Mutex<Vec<String>>,
-    written: Mutex<Vec<String>>,
+    written: Mutex<Vec<out::Written>>,
     /// Busy time per stage, for the log's timing line (#3713).
     phases: Phases,
 }
@@ -1009,11 +1009,22 @@ impl<'a> Cx<'a> {
     /// Open a file and remember ownership for the cleanup of an export that does not finish
     /// (including overflow paths).
     pub fn create(&self, path: &str) -> crate::Result<out::Out<'_>> {
-        let file = out::create(self.sink, path)?;
-        if self.sink.is_none() {
-            self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(path.to_owned());
+        if self.sink.is_some() {
+            return out::create(self.sink, path);
         }
+        let (file, written) = out::Written::open(path, self.job.options.strict_footage)?;
+        self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(written);
         Ok(file)
+    }
+
+    /// All writers have closed and even the last frame passed strict checks.
+    pub fn publish_replacements(&self) -> crate::Result<()> {
+        for file in self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+            if let Some(path) = &file.replace {
+                std::fs::rename(&file.path, path).map_err(|e| crate::io(format!("{path}: {e}")))?;
+            }
+        }
+        Ok(())
     }
 
     /// Remove every file [`Cx::create`] opened: an export that did not finish leaves none of
@@ -1021,7 +1032,8 @@ impl<'a> Cx<'a> {
     /// removed, with why (`"<path>: <error>"`).
     pub fn remove_written_outputs(&self) -> Option<String> {
         let mut failure = None;
-        for path in self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+        for file in self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+            let path = &file.path;
             if let Err(e) = std::fs::remove_file(path)
                 && e.kind() != std::io::ErrorKind::NotFound
             {
@@ -1120,7 +1132,8 @@ impl<'a> Cx<'a> {
                 s.push_str(&format!("  Frame {} ({:.3} s): rendered in {:.1} ms\n", f0 + i as i64, t.seconds(), secs * 1000.0));
             }
         }
-        let mut f = self.create(&path).ok()?;
+        // A diagnostic log is independent of the render, even on failure.
+        let mut f = out::create(self.sink, &path).ok()?;
         std::io::Write::write_all(&mut f, s.as_bytes()).ok()?;
         f.finish().ok()?;
         Some(path)

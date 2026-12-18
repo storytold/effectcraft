@@ -100,7 +100,11 @@ the export. Preflight applies a previous drawing limit only at the same known sc
 For nested, parented, 3D or animated transforms, it leaves the scale check to the
 renderer. A document parse error alone still permits the ordinary fallback. During
 a strict export, if a continuous vector draw and its fallback both fail, the item
-fails and the exporter removes the partial files for that output module.
+fails and the exporter removes the partial files for that output module. On disk,
+strict exports stage replacements beside existing files until rendering succeeds.
+This needs space for both versions and write access to the containing folder.
+Choose regular output files for replacements. A strict render refuses to replace a
+symbolic link.
 
 `allowMissing` must be true or false when given. MCP and the CLI treat a missing or `null` value as false, and a
 batch step must write its `renderQueue.render` params out rather than take them from a `$N`

@@ -1252,6 +1252,14 @@ fn strict_export_checks_the_actual_vector_draw_and_movie_fallback() {
     }
     assert!(!gif.exists(), "the failed movie must be removed");
     assert_eq!(pngs(), 0);
+
+    // A second strict attempt must leave a previous deliverable intact.
+    std::fs::write(&gif, b"prior deliverable").unwrap();
+    let movie_item = s.project.render_queue[1].id;
+    s.execute("renderQueue.setRender", json!({"item":movie_item,"render":true})).unwrap();
+    s.execute("renderQueue.render", json!({"wait":true,"allowMissing":false})).unwrap();
+    assert!(matches!(s.project.render_queue[1].status, RenderStatus::Failed(_)));
+    assert_eq!(std::fs::read(&gif).unwrap(), b"prior deliverable");
     s.execute("renderQueue.setRender", json!({"item":queued,"render":true})).unwrap();
     s.execute("renderQueue.render", json!({"wait":true,"allowMissing":true})).unwrap();
     assert_eq!(s.project.render_queue[0].status, RenderStatus::Done);

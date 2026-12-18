@@ -418,6 +418,44 @@ fn wav_and_aiff_headers_are_byte_exact() {
 }
 
 #[test]
+fn strict_export_publishes_replacements_only_after_the_last_draw() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let settings = custom(0.0, 0.12);
+    for (format, pattern, first, magic) in
+        [(OutputFormat::PngSequence, "clip_[#####].png", "clip_00000.png", &b"\x89PNG"[..]), (OutputFormat::Gif, "clip.gif", "clip.gif", &b"GIF"[..])]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(pattern);
+        let prior = dir.path().join(first);
+        std::fs::write(&prior, b"old").unwrap();
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &settings,
+            output: &OutputModule::for_format(format),
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let result = export(&job, &mut |progress| {
+            assert_eq!(std::fs::read(&prior).unwrap(), b"old");
+            progress.done < progress.total
+        });
+        assert!(matches!(result, Err(effectcraft_export::ExportError::Cancelled)));
+        assert_eq!(std::fs::read(&prior).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let report = export(&job, &mut |_| true).unwrap();
+        assert_eq!(report.frames, 3);
+        assert!(std::fs::read(&prior).unwrap().starts_with(magic));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), if format.is_sequence() { 3 } else { 1 });
+    }
+}
+
+#[test]
 fn cancelled_export_removes_only_files_it_opened() {
     use effectcraft_export::ExportError;
     let guard = tempfile::tempdir().unwrap();
