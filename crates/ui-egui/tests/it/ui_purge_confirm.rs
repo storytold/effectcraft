@@ -110,6 +110,26 @@ fn purge_asks_first_and_keeps_the_caches_unless_answered_purge() {
     assert_eq!((h.state().dialog, entries(&h)), (None, 0), "an agent's purge runs without asking");
 }
 
+/// Cancel and Purge answer a click whatever the prompt's text wraps to. The "all" text is the
+/// longest and wraps onto more lines than the others; the buttons must stay in view under it.
+/// Purge leaves the 3D purge's disk cache alone and empties the others.
+#[test]
+fn purge_and_cancel_answer_a_click_for_every_text() {
+    for what in ["all", "memoryAndDisk", "disk", "3d"] {
+        let mut h = harness(&format!("click-{what}"));
+        cache_one_frame(&mut h);
+        invoke(&mut h, what);
+        click(&mut h, "dialog.purge.cancel");
+        assert_eq!((h.state().dialog, entries(&h)), (None, 1), "{what}: a click on Cancel answers the prompt");
+
+        invoke(&mut h, what);
+        click(&mut h, "dialog.purge.purge");
+        assert_eq!(h.state().dialog, None, "{what}: a click on Purge answers the prompt");
+        let kept = if what == "3d" { 1 } else { 0 };
+        assert_eq!(entries(&h), kept, "{what}: Purge runs");
+    }
+}
+
 /// Settings ▸ Disk ▸ Empty Disk Cache asks too, and either answer goes back to Settings.
 #[test]
 fn empty_disk_cache_in_settings_asks_and_returns_to_settings() {

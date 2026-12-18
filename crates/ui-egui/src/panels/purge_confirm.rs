@@ -126,7 +126,6 @@ pub fn guard(app: &mut EffectcraftApp, id: &str, params: &Value) -> bool {
         ..prior
     };
     app.dialog = Some(Dialog::PurgeCaches);
-    eprintln!("DIAG4920 guard open={open} wait_for_release={} what={:?}", app.dialog_state.purge.wait_for_release, params["what"]);
     true
 }
 
@@ -169,58 +168,45 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     }
     app.dialog_state.purge.command = Some((params.clone(), disk));
     let reconfirm = replaced || app.dialog_state.purge.wait_for_release;
-    let wait_before = app.dialog_state.purge.wait_for_release;
-    let any_down = ctx.input(|i| i.pointer.any_down());
-    app.dialog_state.purge.wait_for_release = reconfirm && any_down;
-    eprintln!(
-        "DIAG4920 show what={what:?} replaced={replaced} wait_before={wait_before} wait_after={} reconfirm={reconfirm} pointer_any_down={any_down}",
-        app.dialog_state.purge.wait_for_release
-    );
+    app.dialog_state.purge.wait_for_release = reconfirm && ctx.input(|i| i.pointer.any_down());
     let opening = !app.dialog_state.purge.shown;
     if opening {
         app.dialog_state.purge.shown = true;
         app.dialog_state.purge.back_to = ctx.memory(|m| m.focused());
     }
     let mut answer: Option<bool> = None;
-    super::dialogs::modal(ctx, "Purge", vec2(460.0, 160.0), t, |ui| {
+    super::dialogs::modal_fit(ctx, "Purge", vec2(460.0, 180.0), t, |ui, height| {
+        // The buttons go first and stay in view whatever the text wraps to (translations too); the
+        // text scrolls above them.
+        let (mut body, body_h) = super::dialogs::above_footer(ui, height, |foot| {
+            foot.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let r = ui.add(egui::Button::new(egui::RichText::new(tr("Purge")).color(t.on_danger)).fill(t.danger).min_size(vec2(72.0, 0.0)));
+                    app.auto.add("dialog.purge.purge", r.rect, "Purge");
+                    if r.clicked() {
+                        answer = Some(true);
+                    }
+                    let r = ui.button(tr("Cancel"));
+                    app.auto.add("dialog.purge.cancel", r.rect, "Cancel");
+                    if opening || reconfirm {
+                        r.request_focus();
+                    }
+                    if r.clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        });
         let text = what_is_lost(what, disk);
-        ui.label(egui::RichText::new(text).color(t.tab_text_active));
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new(tr("You can't undo this.")).color(t.text_dim).size(11.0));
-        ui.add_space(18.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let r = ui.add(egui::Button::new(egui::RichText::new(tr("Purge")).color(t.on_danger)).fill(t.danger).min_size(vec2(72.0, 0.0)));
-            app.auto.add("dialog.purge.purge", r.rect, "Purge");
-            let (latest_pos, interact_pos) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.interact_pos()));
-            eprintln!(
-                "DIAG4920 purge_button rect={:?} clicked={} hovered={} down_on={} dragged={} id={:?} latest_pos={latest_pos:?} interact_pos={interact_pos:?} ui_enabled={} r_enabled={}",
-                r.rect,
-                r.clicked(),
-                r.hovered(),
-                r.is_pointer_button_down_on(),
-                r.dragged(),
-                r.id,
-                ui.is_enabled(),
-                r.enabled()
-            );
-            if r.clicked() {
-                answer = Some(true);
-            }
-            let r = ui.button(tr("Cancel"));
-            app.auto.add("dialog.purge.cancel", r.rect, "Cancel");
-            eprintln!("DIAG4920 cancel_button rect={:?} hovered={} clicked={} id={:?}", r.rect, r.hovered(), r.clicked(), r.id);
-            if opening || reconfirm {
-                r.request_focus();
-            }
-            if r.clicked() {
-                answer = Some(false);
-            }
+        egui::ScrollArea::vertical().max_height(body_h).auto_shrink([false, true]).show(&mut body, |ui| {
+            ui.label(egui::RichText::new(text).color(t.tab_text_active));
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(tr("You can't undo this.")).color(t.text_dim).size(11.0));
         });
     });
     if answer.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         answer = Some(false);
     }
-    eprintln!("DIAG4920 answer={answer:?} reconfirm={reconfirm}");
     let Some(purge) = answer else { return };
     if purge && reconfirm {
         return;
