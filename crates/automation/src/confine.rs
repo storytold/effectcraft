@@ -703,8 +703,10 @@ impl ConfinedServices {
 impl Services for ConfinedServices {
     #[cfg(any(unix, windows))]
     fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
-        use std::io::{Error, ErrorKind};
-        let resolved = self.confinement.check(path, Access::Read).map_err(|e| Error::new(ErrorKind::PermissionDenied, e.to_string()))?;
+        use std::io::ErrorKind;
+        // This policy may belong to the project rather than the caller.
+        // Refuse the read without exposing its list of granted folders.
+        let resolved = self.confinement.check(path, Access::Read).map_err(|_| ErrorKind::PermissionDenied)?;
         let (dir, relative) = self.recovery_dir(&resolved)?;
         let mut options = cap_std::fs::OpenOptions::new();
         options.read(true);
@@ -969,7 +971,9 @@ mod tests {
             let inner = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), project);
             let services = ConfinedServices::new(Arc::new(inner), request);
             assert!(services.open_picture_file(&inside.to_string_lossy()).is_ok());
-            assert!(services.open_picture_file(&other.to_string_lossy()).is_err());
+            let denial = services.open_picture_file(&other.to_string_lossy()).unwrap_err();
+            assert_eq!(denial.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(!denial.to_string().contains("shots"), "a nested refusal should not list the other policy's folders");
         }
     }
 
