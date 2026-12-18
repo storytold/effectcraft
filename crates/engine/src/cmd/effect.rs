@@ -88,6 +88,10 @@ const MAX_INSTALL_BYTES: u64 = 64 << 20;
 /// that fails to load is not copied: a broken plug-in must not fail every start.
 fn plugins_install(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "effect.plugins.install";
+    // An installed plug-in loads at every start, so a script can't install one.
+    if s.running_for_script() {
+        return Err(EngineError::Other(format!("{c}: scripts can't install plug-ins, which load at every start without asking")));
+    }
     let loader = s.plugin_loader.ok_or_else(|| EngineError::Other("WebAssembly effect plug-ins are not available in this build".into()))?;
     let cfg = s.config.clone().ok_or_else(|| EngineError::Other("this session has no settings folder to install plug-ins into".into()))?;
     let root = cfg.dir().ok_or_else(|| EngineError::Other("this session has no settings folder to install plug-ins into".into()))?;
