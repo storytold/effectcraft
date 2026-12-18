@@ -250,7 +250,7 @@ pub struct Footage {
     pub preserve_rgb: bool,
     /// Interpret Footage ▸ Color ▸ Tone Map HDR to SDR: Rec. 2100 HLG footage is converted for
     /// a standard-dynamic-range output as an SDR display shows HLG video (HLG 100% at SDR white,
-    /// as Apple's players render phone HDR recordings), without a working space or with an SDR
+    /// as BT.2100 defines HLG for an SDR display), without a working space or with an SDR
     /// one (an HDR working space keeps HLG as scene light: `render::color::Pipe::hlg_to_sdr`)
     /// ([`Footage::tone_map_hdr_applies`]). Off, a working space takes it with the BT.2408
     /// reference white at 1.0, and without one its values enter as stored. Import turns it on

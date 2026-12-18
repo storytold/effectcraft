@@ -101,6 +101,7 @@ impl EffectcraftApp {
             viewer_native: None,
             video_native: None,
             viewer_shown: None,
+            viewer_shown_render_time: None,
             crypto_probe_busy: Default::default(),
             viewer_image: None,
             viewer_f16: None,

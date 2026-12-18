@@ -368,6 +368,10 @@ DEALINGS IN THE SOFTWARE.
 
 The IJG terms, which cover jpeg-encoder's IJG-derived parts (src/fdct.rs and src/avx2/fdct.rs):
 
+Copyright notices in those files:
+src/fdct.rs: Copyright (C) 1991-1996, Thomas G. Lane. libjpeg-turbo modifications: Copyright (C) 2015, 2020, D. R. Commander.
+src/avx2/fdct.rs (ported from mozjpeg's jfdctint-avx2.asm, based on the x86 SIMD extension for the IJG JPEG library): Copyright 2009 Pierre Ossman <ossman@cendio.se> for Cendio AB; Copyright (C) 2009, 2016, 2018, 2020, D. R. Commander; Copyright (C) 1999-2006, MIYASAKA Masaru.
+
 The authors make NO WARRANTY or representation, either express or implied,
 with respect to this software, its quality, accuracy, merchantability, or
 fitness for a particular purpose.  This software is provided "AS IS", and you,

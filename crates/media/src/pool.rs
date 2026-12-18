@@ -1256,6 +1256,13 @@ impl MediaPool {
         {
             let s0 = start.to_units_floor(rate as i64);
             if file.exists() && !lock(&self.inner.sources).conforming.contains(&file) {
+                // The file is the sound of a source the pool admits. A movie the pool refuses that
+                // was saved over the one it was conformed from (same size and time, so the same
+                // name) plays none of it: the source is checked first, once per open, as the frames are.
+                let path: Arc<str> = footage.path.as_str().into();
+                if self.inner.opened(&path).0.is_none() {
+                    return vec![0.0; frames * 2];
+                }
                 let skip = (-s0).max(0) as usize;
                 if skip >= frames {
                     return vec![0.0; frames * 2];
@@ -1527,9 +1534,13 @@ impl Inner {
         rate.frame_at(t).clamp(0, total - 1) % n
     }
 
-    /// Number of frames in `d` at `rate` (rounded).
+    /// Number of frames in `d` at `rate` (rounded); 0 when `rate.den` is 0, a guard for footage that
+    /// did not go through project limits.
     fn frame_count(rate: FrameRate, d: Tick) -> i64 {
         let den = TICKS_PER_SECOND as i128 * rate.den as i128;
+        if den == 0 {
+            return 0;
+        }
         ((d.0 as i128 * rate.num as i128 + den / 2) / den) as i64
     }
 
@@ -2610,6 +2621,38 @@ mod tests {
         assert!(file.exists(), "the replacement conformed once its path was forgotten");
     }
 
+    /// A conformed file (of the current version, from a movie the pool admitted) plays no sound once
+    /// a movie the pool refuses takes its place at the same size and time: it keeps the same name,
+    /// so a later session would otherwise read the admitted movie's sound for the refused one.
+    #[test]
+    fn a_conformed_file_plays_nothing_for_a_movie_now_refused() {
+        let (shown, refused) = (movie(8, 4), movie(5, 0));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapped.mkv");
+        std::fs::write(&path, &shown).unwrap();
+        let footage = crate::probe::probe(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let conformed = dir.path().join("conformed");
+        let (rate, frames) = (48_000, 1024);
+
+        // An earlier session admits the movie and conforms its sound (version 4).
+        let earlier = MediaPool::new();
+        earlier.set_conform_folder(Some(conformed.clone()));
+        assert!(earlier.audio_samples(&footage, Tick::ZERO, frames, rate).iter().any(|v| *v != 0.0), "the movie plays");
+        conforms_finish(&earlier);
+        let file = earlier.conformed_path(&footage.path, rate).unwrap();
+        assert!(file.exists(), "the movie was conformed");
+
+        // Replaced by the refused movie at the same size and time: the same conformed file.
+        write_dated(&path, &refused, modified);
+        let later = MediaPool::new();
+        later.set_conform_folder(Some(conformed.clone()));
+        assert_eq!(later.conformed_path(&footage.path, rate), Some(file), "the replacement has the same identity");
+        assert!(later.audio_samples(&footage, Tick::ZERO, frames, rate).iter().all(|v| *v == 0.0), "the refused movie played its conformed sound");
+        let problem = FootageSource::problem(&later, &footage).unwrap_or_default();
+        assert!(problem.contains("Dolby Vision profile 5"), "{problem}");
+    }
+
     /// A conform that fails after its path is forgotten keeps no failure, as a failure kept before
     /// the forget goes with it: the conformed audio folder fails while a conform runs, is put
     /// right, and File ▸ Reload Footage forgets the path before the conform gives up. The file
@@ -2792,6 +2835,13 @@ mod tests {
         assert_eq!(Inner::frame_index(r, r.tick_of(25), 10, 3), 5);
         assert_eq!(Inner::frame_index(r, r.tick_of(45), 10, 3), 9);
         assert_eq!(Inner::frame_count(r, Tick(2 * TICKS_PER_SECOND)), 60);
+    }
+
+    #[test]
+    fn frame_count_tolerates_zero_denominator() {
+        let r = FrameRate { num: 30, den: 0 };
+        assert_eq!(Inner::frame_count(r, Tick(2 * TICKS_PER_SECOND)), 0);
+        assert_eq!(Inner::frame_index(r, Tick(0), 0, 1), 0);
     }
 
     #[test]

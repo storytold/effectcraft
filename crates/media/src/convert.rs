@@ -741,30 +741,38 @@ mod tests {
 
     /// iPhone-style HLG video, decoded and rendered: 10-bit BT.2020 Y'CbCr in limited range, eight
     /// flat 8 px patches with known HLG R'G'B' signals. With Interpret Footage ▸ Tone Map HDR to
-    /// SDR on, every patch is within 6 codes of Apple's SDR rendering of them (`avconvert` of the
-    /// clip) and every grey within 2: unmanaged and with an sRGB working space at 8, 16 and 32
-    /// bpc, and with Rec. 709 at 8 bpc. Off, the project renders what it rendered before the
-    /// switch existed: the signal as it is unmanaged, BT.2408 reference white (clipping from 75%)
-    /// managed. Preserve RGB renders the signal either way.
+    /// SDR on, every patch is within 6 codes of the SDR rendering the BT.2100 HLG OOTF gives it
+    /// (derived from the published formulas in the test body) and every grey within 2: unmanaged
+    /// and with an sRGB working space at 8, 16 and 32 bpc, and with Rec. 709 at 8 bpc. Off, the
+    /// project renders what it rendered before the switch existed: the signal as it is unmanaged,
+    /// BT.2408 reference white (clipping from 75%) managed. Preserve RGB renders the signal either way.
     #[test]
-    fn hlg_video_renders_as_apple_renders_it_in_sdr() {
+    fn hlg_video_tone_maps_to_sdr_by_bt2100() {
         use effectcraft_color::{ColorSpace, Label};
         use effectcraft_project::{BitDepth, Comp, FootageKind, ItemId, ItemKind, LayerSource, Project, build};
         use effectcraft_render::{FootageSource, RenderOpts, Renderer};
         use effectcraft_time::{FrameRate, Tick};
         // HLG R'G'B' 0.25, 0.50, 0.75 and 1.00 grey, skin (0.68, 0.55, 0.47), foliage (0.40, 0.52,
-        // 0.30), denim (0.28, 0.31, 0.45) and bark (0.76, 0.75, 0.71) as Y'CbCr codes; Apple's SDR
-        // rendering; and the default project's and the sRGB 8 bpc project's before the switch.
+        // 0.30), denim (0.28, 0.31, 0.45) and bark (0.76, 0.75, 0.71) as Y'CbCr codes. The columns
+        // are 8-bit codes: the tone-mapped SDR rendering, derived as follows; the unmanaged signal;
+        // and the default project's and the sRGB 8 bpc project's (BT.2408 reference white) before
+        // the switch, which the same standards give to within a code.
+        //
+        // Tone-mapped (ITU-R BT.2100-2): E = HLG inverse OETF of each R'G'B' (E² / 3 up to 0.5, else
+        // (exp((V − 0.559910) / 0.178833) + 0.284669) / 12); Y = 0.2627 R + 0.6780 G + 0.0593 B on E;
+        // F = Y^(γ − 1) · E, with γ = 1.2 · 1.111^log2(100 / 1000) = 0.845907 for a 100 cd/m² SDR
+        // display; BT.2020 → BT.709 primaries (ITU-R BT.2087); sRGB encoding (IEC 61966-2-1); 255 ·
+        // the result, rounded. HLG 100% is SDR white.
         #[rustfmt::skip]
         const PATCHES: [([u16; 3], [i32; 3], [i32; 3], [i32; 3]); 8] = [
             ([283, 512, 512], [55, 55, 55], [64, 64, 64], [79, 79, 79]),
             ([502, 512, 512], [98, 98, 98], [127, 127, 127], [152, 152, 152]),
             ([721, 512, 512], [154, 154, 154], [191, 191, 191], [255, 255, 255]),
-            ([940, 512, 512], [254, 254, 254], [255, 255, 255], [255, 255, 255]),
-            ([572, 460, 573], [152, 98, 86], [173, 140, 120], [246, 160, 139]),
-            ([480, 428, 466], [64, 102, 50], [102, 133, 76], [99, 162, 83]),
-            ([336, 578, 494], [50, 63, 94], [72, 79, 115], [78, 98, 142]),
-            ([721, 493, 518], [161, 152, 141], [194, 191, 181], [255, 254, 231]),
+            ([940, 512, 512], [255, 255, 255], [255, 255, 255], [255, 255, 255]),
+            ([572, 460, 573], [157, 100, 87], [173, 140, 120], [246, 160, 139]),
+            ([480, 428, 466], [63, 105, 52], [102, 133, 76], [99, 162, 83]),
+            ([336, 578, 494], [52, 66, 98], [72, 79, 115], [78, 98, 142]),
+            ([721, 493, 518], [161, 154, 139], [194, 191, 181], [255, 254, 231]),
         ];
         let (w, h) = (8 * PATCHES.len(), 2);
         let plane = |k: usize, n: usize, step: usize| Arc::new((0..n).map(|x| PATCHES[x * step / 8].0[k]).collect::<Vec<u16>>());
@@ -842,7 +850,7 @@ mod tests {
                 near(&render(ws, depth, &Footage { preserve_rgb: true, ..f.clone() }), |p| p.2, [1, 1], &format!("{label}, Preserve RGB"));
             }
         }
-        // Off: as before (within the rounding of an encoder in the clip the columns were measured on).
+        // Off: as before (to within the rounding of 8-bit output).
         for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
             near(&render(None, depth, &off), |p| p.2, [1, 1], &format!("unmanaged {depth:?}, off"));
         }
