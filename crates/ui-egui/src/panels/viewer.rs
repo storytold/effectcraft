@@ -1506,6 +1506,10 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                 }
                 Some(Gesture::PuppetPin { layer: h.layer, pin: h.pin, inv, place: false, made_mesh: None })
             }),
+            // A locked 3D view (`view.lock`) keeps still under the camera tools, and so does the
+            // camera layer on the Active Camera view: the drag starts nothing and the status line
+            // says why, once.
+            t if t.is_camera() && view_locked(app, v.cid) => None,
             // The cursor variants turn about / pan at / dolly towards the point under the press;
             // the engine resolves it on the first step and the drag keeps it (`pivot`).
             t if t.is_camera() => Some(Gesture::Camera { tool, cursor: map.to_comp(press), pivot: None }),
@@ -1669,6 +1673,28 @@ fn edge_pan_speed(area: Rect, pos: Pos2) -> egui::Vec2 {
         (depth / ZONE).clamp(-3.0, 3.0) * 400.0
     };
     vec2(axis(pos.x, area.min.x, area.max.x), axis(pos.y, area.min.y, area.max.y))
+}
+
+/// Whether the current 3D view of comp `cid` is locked (`view.lock`) against a camera tool's drag; the
+/// status line then says so.
+fn view_locked(app: &mut EffectcraftApp, cid: effectcraft_engine::project::ItemId) -> bool {
+    let locked = app.session.state.views3d.get(&cid).is_some_and(|vs| vs.is_locked(vs.current));
+    if locked {
+        app.ui.status = crate::i18n::tr("This 3D view is locked").to_string();
+    }
+    locked
+}
+
+/// One frame of a camera tool's drag that started at `cursor` and works about `pivot`, once known.
+/// A view locked while the drag is under way (`view.lock` from a script: the camera commands do not
+/// read the lock) ends the drag, as a locked view starts none: the camera stays where the lock found
+/// it and the status line says why, once.
+fn camera_step(app: &mut EffectcraftApp, ui: &egui::Ui, v: &Vw<'_>, tool: Tool, (cursor, pivot): ([f64; 2], Option<[f64; 3]>), d: egui::Vec2, merge: String) {
+    if view_locked(app, v.cid) {
+        ui.data_mut(|dd| dd.remove::<Gesture>(v.gid));
+    } else if let Some(found) = camera_drag(app, tool, cursor, pivot, d, v.zoom, merge) {
+        ui.data_mut(|dd| dd.insert_temp(v.gid, Gesture::Camera { tool, cursor, pivot: Some(found) }));
+    }
 }
 
 /// One step of a camera tool's drag: the tool's command with its `mode`, the press point and, once
@@ -1843,11 +1869,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                     let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": "transform/position", "value": np, "merge": merge}));
                 }
             }
-            Gesture::Camera { tool, cursor, pivot } => {
-                if let Some(found) = camera_drag(app, tool, cursor, pivot, resp.drag_delta(), zoom, merge) {
-                    ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Camera { tool, cursor, pivot: Some(found) }));
-                }
-            }
+            Gesture::Camera { tool, cursor, pivot } => camera_step(app, ui, v, tool, (cursor, pivot), resp.drag_delta(), merge),
             Gesture::Create { tool, start } => {
                 if let Some(d) = shape_drag(app, tool, start, cpt, mods) {
                     draw_shape_ghost(&painter, &map, app, &d, &t);
