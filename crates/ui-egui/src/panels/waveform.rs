@@ -50,6 +50,7 @@ struct Entry {
     key: PeakKey,
     path: String,
     result: Arc<OnceLock<Arc<Summary>>>,
+    disk: Arc<Mutex<()>>,
 }
 
 /// Keep only the latest request for each footage item. A worker finishing
@@ -57,6 +58,9 @@ struct Entry {
 #[derive(Default)]
 pub struct Cache {
     map: Mutex<HashMap<ItemId, Entry>>,
+    // A recovery bypasses the old disk summary once. Only workers lock the inner
+    // mutex, so a late write cannot overtake the recovered write or block the UI.
+    offline: Mutex<HashMap<ItemId, Arc<Mutex<()>>>>,
     /// The project [`Cache::observe`] last swept. Holding it weakly also makes copy-on-write
     /// edits move the project, so a changed project never keeps the old pointer.
     seen: Mutex<Weak<Project>>,
@@ -76,7 +80,15 @@ impl Cache {
         *seen = Arc::downgrade(project);
         drop(seen);
         let Ok(mut m) = self.map.lock() else { return };
-        m.retain(|item, _| !matches!(project.item(*item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if f.missing));
+        let Ok(mut offline) = self.offline.lock() else { return };
+        offline.retain(|item, _| project.item(*item).is_some());
+        m.retain(|item, entry| {
+            if matches!(project.item(*item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if f.missing) {
+                offline.insert(*item, entry.disk.clone());
+                return false;
+            }
+            true
+        });
     }
 }
 
@@ -123,13 +135,42 @@ fn column_bins<'a>(layer: &Layer, s: &'a Summary, ta: f64, tb: f64, mirror: bool
     s.peaks.get(ba as usize..bb as usize)
 }
 
+struct DiskRequest {
+    disk: Arc<Mutex<()>>,
+    recovering: bool,
+    result: Weak<OnceLock<Arc<Summary>>>,
+}
+
+impl DiskRequest {
+    fn peaks(&self, cache: Option<&Path>, key: PeakKey, path: &str, decode: impl FnOnce() -> Vec<[f32; 4]>) -> Vec<[f32; 4]> {
+        let Some(dir) = cache else { return decode() };
+        let Some(file) = key.file(dir, path) else { return decode() };
+        if !self.recovering
+            && let Some(peaks) = media_cache::load_peaks(&file)
+        {
+            return peaks;
+        }
+        let peaks = decode();
+        if let Ok(_write) = self.disk.lock()
+            && self.result.strong_count() != 0
+            && key.file(dir, path).as_ref() == Some(&file)
+            && let Err(e) = media_cache::store_peaks(&file, &peaks)
+        {
+            log::warn!("media cache: {}: {e}", file.display());
+        }
+        peaks
+    }
+}
+
 /// The summary for `item`, starting its computation on first request.
 pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Option<Arc<Summary>> {
     let ItemKind::Footage(f) = &app.session.project.item(item)?.kind else { return None };
     let mut m = app.waveforms.map.lock().ok()?;
     if f.missing {
         // A same-path relink must start a fresh request, even if the old worker is still running.
-        m.remove(&item);
+        if let Some(entry) = m.remove(&item) {
+            app.waveforms.offline.lock().ok()?.insert(item, entry.disk);
+        }
         return None;
     }
     let key = PeakKey::new(item, f);
@@ -139,30 +180,26 @@ pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Optio
     {
         return entry.result.get().cloned();
     }
-    let entry = Entry { key, path: f.path.clone(), result: Arc::default() };
-    let (f, footage, result, ctx) = (f.clone(), app.session.footage.clone(), entry.result.clone(), ctx.clone());
+    let mut offline = app.waveforms.offline.lock().ok()?;
+    let recovering = offline.contains_key(&item);
+    let disk = offline.get(&item).or_else(|| m.get(&item).map(|e| &e.disk)).cloned().unwrap_or_default();
+    let entry = Entry { key, path: f.path.clone(), result: Arc::default(), disk: disk.clone() };
+    let request = DiskRequest { disk, recovering, result: Arc::downgrade(&entry.result) };
+    let (f, footage, ctx) = (f.clone(), app.session.footage.clone(), ctx.clone());
     // Settings ▸ Disk ▸ Database and Cache Folder: summaries are kept on disk between sessions.
     let cache = app.session.media_cache_folder();
     std::thread::Builder::new()
         .name("ec-waveform".into())
         .spawn(move || {
-            let file = cache.and_then(|d| key.file(&d, &f.path));
-            let peaks = match file.as_deref().and_then(media_cache::load_peaks) {
-                Some(p) => p,
-                None => {
-                    let p = effectcraft_engine::render::audio::footage_peaks(footage.as_ref(), item, &f, f.duration, BINS_PER_SEC);
-                    if let Some(file) = &file
-                        && let Err(e) = media_cache::store_peaks(file, &p)
-                    {
-                        log::warn!("media cache: {}: {e}", file.display());
-                    }
-                    p
-                }
-            };
+            let peaks = request.peaks(cache.as_deref(), key, &f.path, || {
+                effectcraft_engine::render::audio::footage_peaks(footage.as_ref(), item, &f, f.duration, BINS_PER_SEC)
+            });
+            let Some(result) = request.result.upgrade() else { return };
             let _ = result.set(Arc::new(Summary { bins_per_sec: BINS_PER_SEC, peaks }));
             ctx.request_repaint();
         })
         .ok()?;
+    offline.remove(&item);
     m.insert(item, entry);
     None
 }
@@ -294,6 +331,30 @@ mod tests {
         app.waveforms.observe(&app.session.project);
         let _ = summary(&app, &ctx, item);
         assert!(Arc::ptr_eq(&fresh, &slot(&app, item)));
+    }
+
+    #[test]
+    fn disk_peaks_ignore_silence_from_an_offline_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clip.mpg");
+        std::fs::write(&src, b"unchanged").unwrap();
+        let path = src.to_str().unwrap();
+        let key = PeakKey::new(ItemId(1), &Footage::default());
+        let file = key.file(dir.path(), path).unwrap();
+        let silence = vec![[0.0; 4]];
+        let sound = vec![[-0.5, 0.5, -0.25, 0.25]];
+        let old = Arc::default();
+        let late = DiskRequest { disk: Arc::default(), recovering: false, result: Arc::downgrade(&old) };
+        let fresh = Arc::default();
+        let retry = DiskRequest { disk: late.disk.clone(), recovering: true, result: Arc::downgrade(&fresh) };
+        // Pause the first worker in decode while its slot is retired and the clip returns.
+        late.peaks(Some(dir.path()), key, path, || {
+            drop(old);
+            media_cache::store_peaks(&file, &silence).unwrap();
+            assert_eq!(retry.peaks(Some(dir.path()), key, path, || sound.clone()), sound);
+            silence
+        });
+        assert_eq!(media_cache::load_peaks(&file).unwrap(), sound);
     }
 
     #[test]
