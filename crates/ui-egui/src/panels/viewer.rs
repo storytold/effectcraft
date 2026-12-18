@@ -1563,7 +1563,9 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 }
                 for (lid, p0, ax, ay) in layers {
                     let v = json!([p0[0] + ax[0] * d[0] + ay[0] * d[1], p0[1] + ax[1] * d[0] + ay[1] * d[1], p0[2] + ax[2] * d[0] + ay[2] * d[1]]);
-                    let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/position", "value": v, "merge": merge}));
+                    let _ = app
+                        .session
+                        .execute("prop.set", json!({"layer": lid.0, "path": "transform/position", "value": v, "merge": merge, "editAllSelected": true}));
                 }
             }
             Gesture::Scale { layer, start_scale, start_local, handle, anchor, axes, l2c, inv, others } => {
@@ -1575,7 +1577,9 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 let f = snap_handle(f, handle, anchor, &l2c, axes, uniform, |p| vt::snap(app, &ctx, ectx, &map, &[layer], &[p], mods));
                 for (lid, s0) in std::iter::once((layer, start_scale)).chain(others) {
                     let v = [s0[0] * f[0], s0[1] * f[1], s0[2]];
-                    let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/scale", "value": v, "merge": merge}));
+                    let _ = app
+                        .session
+                        .execute("prop.set", json!({"layer": lid.0, "path": "transform/scale", "value": v, "merge": merge, "editAllSelected": true}));
                 }
             }
             Gesture::Rotate { layer, pivot, sign, last_angle, turned, start_rot, others } => {
@@ -1586,10 +1590,14 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Rotate { layer, pivot, sign, last_angle: ang, turned, start_rot, others: others.clone() }));
                 // Shift snaps the accumulated value (so 405° snaps to 1x +45°, not to 45°).
                 let r = rotate_value(start_rot, turned, mods.shift);
-                let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": "transform/rotation", "value": r, "merge": merge}));
+                let _ = app
+                    .session
+                    .execute("prop.set", json!({"layer": layer.0, "path": "transform/rotation", "value": r, "merge": merge, "editAllSelected": true}));
                 for (lid, r0, other) in others {
                     let v = r0 + other * (r - start_rot);
-                    let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/rotation", "value": v, "merge": merge}));
+                    let _ = app
+                        .session
+                        .execute("prop.set", json!({"layer": lid.0, "path": "transform/rotation", "value": v, "merge": merge, "editAllSelected": true}));
                 }
             }
             Gesture::Anchor { layer, start_anchor, start_pos, start, inv, l2p, own, anchor_only } => {
@@ -1605,12 +1613,16 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 let b = inv.apply(gv2(start[0] + d[0] + sc[0], start[1] + d[1] + sc[1]));
                 let dl = gv2(b.x - a.x, b.y - a.y);
                 let na = [start_anchor[0] + dl.x, start_anchor[1] + dl.y, start_anchor[2]];
-                let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": "transform/anchor", "value": na, "merge": merge}));
+                let _ = app
+                    .session
+                    .execute("prop.set", json!({"layer": layer.0, "path": "transform/anchor", "value": na, "merge": merge, "editAllSelected": true}));
                 // Position follows so the layer stays put, unless Alt moves the anchor point alone.
                 if !anchor_only {
                     let dp = l2p.apply_vec(dl);
                     let np = [start_pos[0] + dp.x, start_pos[1] + dp.y, start_pos[2]];
-                    let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": "transform/position", "value": np, "merge": merge}));
+                    let _ = app
+                        .session
+                        .execute("prop.set", json!({"layer": layer.0, "path": "transform/position", "value": np, "merge": merge, "editAllSelected": true}));
                 }
             }
             Gesture::Camera { tool, cursor, pivot } => {

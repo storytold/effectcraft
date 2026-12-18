@@ -109,7 +109,10 @@ impl PropCx<'_> {
 
     fn push(&self, actions: &mut Actions, v: serde_json::Value, merge: Option<String>) {
         let (layer, uid, scrub) = (self.layer, self.uid, self.scrub);
-        actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": uid, "value": v, "merge": merge, "selected": true, "offset": scrub})))
+        actions.push((
+            "prop.set".into(),
+            json!({"layer": layer.id.0, "prop": uid, "value": v, "merge": merge, "selected": true, "offset": scrub, "editAllSelected": scrub}),
+        ))
     }
 
     fn twirl_open(&self, app: &mut EffectcraftApp, ui: &mut egui::Ui) {
