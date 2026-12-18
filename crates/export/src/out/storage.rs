@@ -22,10 +22,11 @@ pub(crate) struct Written {
     journal: Option<tempfile::TempPath>,
     #[cfg(unix)]
     refused_folder: bool,
-    // Declared last so the locks outlive cleanup. None: locking is
-    // unsupported there and the job is not strict.
     #[cfg(unix)]
-    folders: std::collections::HashMap<PathBuf, Option<File>>,
+    folders: std::collections::HashSet<PathBuf>,
+    // Declared last so locks outlive cleanup. Aliases share one handle.
+    #[cfg(unix)]
+    folder_locks: std::collections::HashMap<Identity, File>,
 }
 
 // One private directory per output folder, reserved while there is still
@@ -400,7 +401,7 @@ fn snapshot(file: &mut File, mut backup: impl Write) -> io::Result<OutputVersion
 // On Windows keep the handle. Existing outputs deny delete sharing. New
 // ones allow a rename so cleanup can check identity after taking the name.
 #[cfg(unix)]
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq, Hash)]
 struct Identity(u64, u64, Option<std::time::SystemTime>);
 
 #[cfg(unix)]
@@ -556,7 +557,8 @@ impl Written {
     /// if the owner finishes and drops its lock before we report the error.
     #[cfg(unix)]
     pub(crate) fn reserve_log(&mut self, path: &str, strict: bool) -> bool {
-        !self.refused_folder && self.reserve_folder(parent(Path::new(path)), strict).is_ok()
+        let dir = parent(Path::new(path));
+        !self.refused_folder && fs::create_dir_all(dir).is_ok() && self.reserve_folder(dir, strict).is_ok()
     }
 
     /// A strict job holds an exclusive lock on each output folder from its
@@ -568,44 +570,40 @@ impl Written {
     /// directories cannot be locked on Windows.
     #[cfg(unix)]
     fn reserve_folder(&mut self, folder: &Path, strict: bool) -> Result<()> {
-        if self.folders.contains_key(folder) {
+        if self.folders.contains(folder) {
             return Ok(());
         }
-        let unsupported = |e: io::Error| -> Result<Option<File>> {
-            if strict { Err(export_io(format!("cannot reserve {} for a strict export: {e}", folder.display()))) } else { Ok(None) }
+        // Index each held lock by the opened directory, so even a sequence
+        // with a different folder per frame never rescans earlier handles.
+        let lock = || -> std::result::Result<_, fs::TryLockError> {
+            let dir = File::open(folder).map_err(fs::TryLockError::Error)?;
+            let id = Identity::capture(&dir).map_err(fs::TryLockError::Error)?;
+            if self.folder_locks.contains_key(&id) {
+                return Ok(None);
+            }
+            if strict {
+                dir.try_lock()?;
+            } else {
+                dir.try_lock_shared()?;
+            }
+            Ok(Some((id, dir)))
         };
-        let opened = File::open(folder);
-        // Another spelling (a symlink or `..`) of a folder this job already
-        // holds: share that lock through a duplicate of its descriptor.
-        // Locking it again would refuse our own job as a competing export.
-        if let Ok(dir) = &opened
-            && let Some(prior) = self.held_folder(dir)
-        {
-            let shared = prior.try_clone().map_err(export_io)?;
-            self.folders.insert(folder.to_owned(), Some(shared));
-            return Ok(());
+        match lock() {
+            Ok(Some((id, dir))) => {
+                self.folder_locks.insert(id, dir);
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                self.refused_folder = true;
+                return Err(export_io(format!("another export is writing to {}; run these exports one at a time", folder.display())));
+            }
+            Err(fs::TryLockError::Error(e)) if strict => {
+                return Err(export_io(format!("cannot reserve {} for a strict export: {e}. Choose a readable folder that supports locking", folder.display())));
+            }
+            // An alias of a held folder, or a plain export without lock support.
+            Ok(None) | Err(fs::TryLockError::Error(_)) => {}
         }
-        let held = match opened {
-            Ok(dir) => match if strict { dir.try_lock() } else { dir.try_lock_shared() } {
-                Ok(()) => Some(dir),
-                Err(fs::TryLockError::WouldBlock) => {
-                    self.refused_folder = true;
-                    return Err(export_io(format!("another export is writing to {}; run these exports one at a time", folder.display())));
-                }
-                Err(fs::TryLockError::Error(e)) => unsupported(e)?,
-            },
-            Err(e) => unsupported(e)?,
-        };
-        self.folders.insert(folder.to_owned(), held);
+        self.folders.insert(folder.to_owned());
         Ok(())
-    }
-
-    /// The held folder lock for the directory `dir` opens, matched by
-    /// device and inode rather than by the path spelling it was reached by.
-    #[cfg(unix)]
-    fn held_folder(&self, dir: &File) -> Option<&File> {
-        let id = Identity::capture(dir).ok()?;
-        self.folders.values().flatten().find(|held| Identity::capture(held).is_ok_and(|other| other == id))
     }
 
     fn replace(&mut self, path: &str) -> Result<Option<Out<'static>>> {
@@ -766,21 +764,67 @@ impl Written {
 /// Overwriting a file changes every name it has: another frame of this job
 /// or another export's output. Refuse rather than account for either.
 fn single_link(file: &File) -> io::Result<()> {
+    if has_other_links(file)? {
+        return Err(io::Error::other("output has other hard links, left in place"));
+    }
+    Ok(())
+}
+
+// Ask the opened handle: another link can be added at any time.
+fn has_other_links(file: &File) -> io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if file.metadata()?.nlink() > 1 {
-            return Err(io::Error::other("output has other hard links, left in place"));
-        }
+        Ok(file.metadata()?.nlink() > 1)
     }
-    // Ask the opened handle, not the name: another link can be added at any
-    // time, so staging, publication and rollback each check again.
     #[cfg(windows)]
-    if winx::winapi_util::file::information(file)?.number_of_links() > 1 {
-        return Err(io::Error::other("output has other hard links, left in place"));
+    {
+        Ok(winx::winapi_util::file::information(file)?.number_of_links() > 1)
     }
     #[cfg(not(any(unix, windows)))]
-    let _ = file;
+    {
+        let _ = file;
+        Ok(false)
+    }
+}
+
+/// Keep an ordinary log's owner, mode and ACL by writing through its own
+/// handle. A link is a separate case: replace the entry, never its target.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn diagnostic(path: &str, data: &[u8]) -> io::Result<()> {
+    let target = Path::new(path);
+    let dir = parent(target);
+    fs::create_dir_all(dir)?;
+    let replace_link = match fs::symlink_metadata(target) {
+        Ok(meta) if meta.is_symlink() => true,
+        Ok(meta) if meta.is_file() && !meta.permissions().readonly() => {
+            let mut file = options().read(false).open(target)?;
+            let id = Identity::capture(&file)?;
+            #[cfg(unix)]
+            if id != Identity::from_meta(&meta) {
+                return Err(io::Error::other("render log changed while opening"));
+            }
+            still_named(&id, path)?;
+            if !has_other_links(&file)? {
+                file.try_lock().map_err(io::Error::other)?;
+                still_named(&id, path)?;
+                single_link(&file)?;
+                file.write_all(data)?;
+                return file.set_len(data.len() as u64);
+            }
+            true
+        }
+        Ok(_) => return Err(io::Error::other("render log is not a writable regular file")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(data)?;
+    if replace_link {
+        temp.persist(target)?;
+    } else {
+        temp.persist_noclobber(target)?;
+    }
     Ok(())
 }
 
@@ -1232,12 +1276,14 @@ mod tests {
     #[test]
     fn a_refused_export_cannot_replace_the_owners_log() {
         let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("shot_RenderLog.txt");
+        let folder = dir.path().join("first/error");
+        let log = folder.join("shot_RenderLog.txt");
         let path = log.to_str().unwrap();
         let mut owner = Written::default();
         let mut other = Written::default();
         assert!(owner.reserve_log(path, true));
-        assert!(busy(other.frame(dir.path().join("shot.mov").to_str().unwrap(), true, b"x")));
+        assert!(folder.is_dir(), "the log can precede the first output");
+        assert!(busy(other.frame(folder.join("shot.mov").to_str().unwrap(), true, b"x")));
         assert!(owner.reserve_log(path, true));
         assert!(!other.reserve_log(path, true));
         drop(owner);
@@ -1260,6 +1306,7 @@ mod tests {
         strict.stream(frames.join("one").to_str().unwrap(), true).unwrap().finish().unwrap();
         strict.stream(alias.join("two").to_str().unwrap(), true).unwrap().finish().unwrap();
         strict.stream(other.join("three").to_str().unwrap(), true).unwrap().finish().unwrap();
+        assert_eq!(strict.folder_locks.len(), 2, "one handle per distinct directory");
         strict.publish(None).unwrap();
         for folder in [&frames, &alias, &other] {
             let mut later = Written::default();

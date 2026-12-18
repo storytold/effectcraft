@@ -100,8 +100,14 @@ the export. Preflight applies a previous drawing limit only at the same known sc
 For nested, parented, 3D or animated transforms, it leaves the scale check to the
 renderer. A document parse error alone still permits the ordinary fallback. During
 a strict export, if a continuous vector draw and its fallback both fail, the item
-fails and the exporter removes the partial files for that output module. On disk,
-strict exports reserve a private `.effectcraft-cleanup-*` directory in each
+fails and the exporter removes the partial files for that output module.
+
+On Unix, strict exports must be able to open each output directory for reading
+and lock it exclusively, even for new files. If another export holds the lock,
+wait for it to finish. If the directory cannot be read or the filesystem does
+not support locking, choose a readable destination that supports file locks.
+
+On disk, strict exports reserve a private `.effectcraft-cleanup-*` directory in each
 folder before creating its first new output. Frames in that folder share the
 directory so cleanup need not create one after a disk fills up. If preparation
 fails, the exporter stops before creating the new file. On Unix, cleanup uses
@@ -156,7 +162,9 @@ choose each ZIP part in [Render Downloads](web.md#render-downloads).
 Retry packaging or download setup failures before leaving the page. A completed
 render does not confirm that the browser saved the files. Stopping a worker
 discards undelivered modules, but leaves completed downloads alone.
-A failed or stopped render can still produce a diagnostic log.
+A failed or stopped render can still produce a diagnostic log. Existing regular
+logs keep their permissions. If the exporter cannot write the log or reserve
+its folder, it skips the log. Links are replaced without writing to their targets.
 
 If two items share an output path, a strict render first excludes an item whose
 continuous draw has an unknown scale and whose selected proxy has already failed

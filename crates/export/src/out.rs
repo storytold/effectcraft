@@ -82,9 +82,7 @@ pub(crate) fn create<'a>(sink: Option<&'a Sink>, path: &str) -> Result<Out<'a>> 
 }
 
 /// Write a diagnostic file such as the render log. A sink receives it now, outside any strict
-/// media budget. On disk the contents go to a new file that is then renamed over `path`, so an
-/// existing entry there is replaced, never opened: a link from it to earlier output (a movie,
-/// another log) leaves that output untouched. On failure the existing entry stays as it was.
+/// media budget. Native logs retain existing access controls without writing through links.
 pub(crate) fn write_diagnostic(sink: Option<&Sink>, path: &str, data: &[u8]) -> Result<()> {
     if let Some(sink) = sink {
         sink(path, data.to_vec());
@@ -92,13 +90,7 @@ pub(crate) fn write_diagnostic(sink: Option<&Sink>, path: &str, data: &[u8]) -> 
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let target = std::path::Path::new(path);
-        let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
-        std::fs::create_dir_all(dir).map_err(io)?;
-        let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
-        temp.write_all(data).map_err(io)?;
-        temp.persist(target).map_err(io)?;
-        Ok(())
+        storage::diagnostic(path, data).map_err(io)
     }
     #[cfg(target_arch = "wasm32")]
     Err(io("browser diagnostics need an output sink"))
@@ -223,6 +215,26 @@ fn diagnostic_replaces_a_link_instead_of_writing_through_it() {
     let mut names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
     names.sort();
     assert_eq!(names, ["blocked", "shot.mov", "shot_RenderLog.txt"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn diagnostic_preserves_existing_log_access_and_refuses_read_only_logs() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("shot_RenderLog.txt");
+    let path = log.to_str().unwrap();
+    std::fs::write(&log, b"previous log").unwrap();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let before = log.metadata().unwrap();
+    write_diagnostic(None, path, b"new").unwrap();
+    let after = log.metadata().unwrap();
+    assert_eq!((after.ino(), after.mode()), (before.ino(), before.mode()));
+    assert_eq!(std::fs::read(&log).unwrap(), b"new");
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o440)).unwrap();
+    assert!(write_diagnostic(None, path, b"refused").is_err());
+    assert_eq!(std::fs::read(&log).unwrap(), b"new");
+    assert_eq!(log.metadata().unwrap().ino(), before.ino());
 }
 
 #[test]

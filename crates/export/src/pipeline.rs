@@ -1145,7 +1145,6 @@ impl<'a> Cx<'a> {
             }
         }
         // A diagnostic log is independent of the render, even on failure.
-        // (a fresh file renamed into place: never written through an existing entry)
         #[cfg(unix)]
         if self.sink.is_none() && !self.written().reserve_log(&path, self.job.options.strict_footage) {
             return None;
