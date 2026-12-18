@@ -94,6 +94,12 @@ fn scene_linear_is_identified_by_its_numbers_not_its_name() {
         let (_, got) = ocio_project::resolve_working_space(&parse(&config_text(ws, true))).unwrap();
         assert_eq!(got, ws);
     }
+    // The published ACES studio and CG configs name ACEScg's matrix by its built-in style.
+    let published = "ocio_profile_version: 2.4\nroles:\n  aces_interchange: ACES2065-1\n  scene_linear: ACEScg\n\
+                     colorspaces:\n  - !<ColorSpace>\n    name: ACES2065-1\n  - !<ColorSpace>\n    name: ACEScg\n    \
+                     to_scene_reference: !<BuiltinTransform> {style: ACEScg_to_ACES2065-1}\n";
+    let (name, got) = ocio_project::resolve_working_space(&parse(published)).unwrap();
+    assert_eq!((name.as_str(), got), ("ACEScg", ColorSpace::AcesCg));
     // Linear Rec. 709 (a Blender-style config): identified, and refused by name of its primaries.
     let e = ocio_project::resolve_working_space(&parse(&config_text(ColorSpace::Rec709, true))).unwrap_err();
     assert!(e.contains(ColorSpace::Rec709.label()) && e.contains(ColorSpace::AcesCg.label()), "{e}");
