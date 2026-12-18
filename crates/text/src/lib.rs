@@ -96,6 +96,9 @@ pub struct CharGlyph {
     /// Baseline origin in layer space.
     pub origin: Point,
     pub advance: f64,
+    /// The kerning space the layout puts before this glyph, which the previous glyph's advance
+    /// includes (so a trailing space's kern is in its tail's advance).
+    pub space_before: f64,
     /// Indices for selectors (characters, characters excluding spaces, words, lines).
     pub char_index: usize,
     pub char_index_no_space: usize,
@@ -346,6 +349,7 @@ pub fn layout_doc(doc: &TextDoc) -> TextLayout {
                 path,
                 origin,
                 advance,
+                space_before: f64::from(g.space_before),
                 char_index: ci,
                 char_index_no_space: nospace_of_char.get(ci).copied().unwrap_or(0),
                 word_index: word_of_char.get(ci).copied().unwrap_or(0),
