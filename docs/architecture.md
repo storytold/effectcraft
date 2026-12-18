@@ -313,12 +313,18 @@ the key keep the two kinds apart). LRU eviction keeps the cache under the size l
 
 Edit ▸ Purge clears the index and sets the entry folders aside. Window ▸ Progress tracks
 deletion across project changes. The cleanup job returns a report and cannot apply an edit
-to the next project. Cancel stops it between folders. When a rename fails, the cache removes
-that folder in place before allowing writes again. The same happens when the folder can't be set
-aside for two other reasons: its ownership record can't be written, or the folder can't be
-inspected. A later purge or reopening the cache recovers unfinished folders using their
-ownership records. Before a rename, the cache creates a sibling `.owner` file containing the
-exact destination name and holds an exclusive lock on it through the rename. Recovery skips
+to the next project. Cancel stops it between folders. When a folder can't be set aside (its
+rename, its ownership record or its inspection fails), the cache first writes a pending record
+`pending-<kind>` in the version folder, synced, then deletes the folder in place before allowing
+writes again. While the record stands the kind takes no writes and its entries are not indexed,
+so a deletion stopped half-way (the app quit) never serves a stale entry. The next open deletes
+what is left and removes the record once the folder is gone; a record that can't be read counts as
+standing. A folder whose record can't be written is not deleted in place: it stays, counted in
+`left`. Where a purge leaves files, the record stands until a later purge or open deletes them.
+The browser keeps no such folder, so it writes no records. A later purge or reopening the cache
+recovers unfinished folders using their ownership records. Before a rename, the cache creates a
+sibling `.owner` file containing the exact destination name and holds an exclusive lock on it
+through the rename. Recovery skips
 records still being written and folders that lack a matching record; it removes an empty record
 a crash left behind once it is old. The record is removed after deletion succeeds.
 
