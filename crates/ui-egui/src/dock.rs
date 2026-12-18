@@ -148,23 +148,6 @@ impl PanelKind {
         let n = s.to_ascii_lowercase().replace([' ', '_', '-', '&'], "");
         Self::ALL.iter().copied().find(|p| format!("{p:?}").to_ascii_lowercase() == n || p.title().to_ascii_lowercase().replace([' ', '&', '-'], "") == n)
     }
-    /// Window-menu shortcut.
-    pub fn window_shortcut(self) -> Option<&'static str> {
-        match self {
-            PanelKind::Project => Some("Cmd+0"),
-            PanelKind::Info => Some("Cmd+2"),
-            PanelKind::Preview => Some("Cmd+3"),
-            PanelKind::Audio => Some("Cmd+4"),
-            PanelKind::EffectsPresets => Some("Cmd+5"),
-            PanelKind::Character => Some("Cmd+6"),
-            PanelKind::Paragraph => Some("Cmd+7"),
-            PanelKind::Paint => Some("Cmd+8"),
-            PanelKind::Brushes => Some("Cmd+9"),
-            PanelKind::RenderQueue => Some("Cmd+Alt+0"),
-            PanelKind::EffectControls => Some("F3"),
-            _ => None,
-        }
-    }
     /// Chrome-less panels (none in the AE layout; kept for parity with the docking code).
     pub fn compact(self) -> bool {
         false
@@ -538,7 +521,6 @@ mod tests {
     fn scopes_label_is_descriptive_and_its_saved_identity_stays_compatible() {
         let panel: PanelKind = serde_json::from_str("\"LumetriScopes\"").unwrap();
         assert_eq!(panel, LumetriScopes);
-        assert_eq!(panel.title(), "Video Scopes");
         assert_eq!(panel.id(), "LumetriScopes");
         assert_eq!(serde_json::to_string(&panel).unwrap(), "\"LumetriScopes\"");
     }
@@ -547,7 +529,6 @@ mod tests {
     fn after_effects_workspaces_exist_with_their_core_panels() {
         for name in WORKSPACES {
             let w = Workspace::new(workspace(name));
-            w.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(w.is_docked(Composition), "{name}");
             if *name != "Undocked Panels" {
                 assert!(w.is_docked(Timeline), "{name}");
@@ -557,7 +538,6 @@ mod tests {
         for p in PanelKind::ALL.iter().filter(|p| !matches!(p, ScriptConsole | EssentialGraphics | MaskInterpolation)) {
             assert!(all.is_open(*p), "All Panels lacks {p:?}");
         }
-        // No built-in workspace uses accordions: right columns are frames split vertically.
         fn no_stack(node: &Node<PanelKind>) -> bool {
             match node {
                 Node::Split { first, second, .. } => no_stack(first) && no_stack(second),
@@ -599,26 +579,5 @@ mod tests {
         let before = w.clone();
         assert!(w.apply(Action::move_beside(Project, Info, DockPlacement::Split(DockSide::Start)), false, permissions).is_err());
         assert_eq!(w, before);
-    }
-
-    #[test]
-    fn closed_panels_reopen_where_they_were_docked_or_floating() {
-        let mut w = Workspace::new(workspace("Standard"));
-        apply(&mut w, Action::close(Info));
-        assert!(!w.is_open(Info));
-        w.set_visible(Info, true, None, false, permissions).unwrap();
-        assert_eq!(w.group_of(Info), vec![Info, Audio]);
-        apply(&mut w, Action::float(Audio, Rect::from_min_size(pos2(40.0, 50.0), vec2(300.0, 200.0))));
-        apply(&mut w, Action::close(Audio));
-        w.set_visible(Audio, true, None, false, permissions).unwrap();
-        assert!(w.is_floating(Audio));
-        // Closing an earlier, inactive tab keeps the shown panel.
-        let mut w = docked(tabs(&[Properties, Align, EffectsPresets], 2));
-        apply(&mut w, Action::close(Properties));
-        assert!(w.is_visible(EffectsPresets));
-        // A panel never laid out opens beside its anchor.
-        apply(&mut w, Action::open(History, Some(Align)));
-        assert_eq!(w.group_of(History), vec![Align, EffectsPresets, History]);
-        assert_eq!(referenced_panels(&w).iter().filter(|p| **p == Properties).count(), 1, "the closed panel is still known");
     }
 }

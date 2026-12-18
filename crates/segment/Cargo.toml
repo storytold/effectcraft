@@ -13,3 +13,4 @@ workspace = true
 miniz_oxide = "0.9"
 ndarray = { version = "0.17", default-features = false, features = ["std"] }
 rayon = { workspace = true }
+sha2 = "0.10"

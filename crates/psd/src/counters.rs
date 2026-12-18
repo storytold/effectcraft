@@ -6,8 +6,6 @@ thread_local! {
     pub static SCRATCH: Cell<usize> = const { Cell::new(0) };
     /// `inside the mask rect` evaluations of the layer-mask loop.
     pub static INSIDE: Cell<usize> = const { Cell::new(0) };
-    /// `square_to_quad` solves.
-    pub static QUAD: Cell<usize> = const { Cell::new(0) };
 }
 
 pub fn bump(c: &'static LocalKey<Cell<usize>>) {

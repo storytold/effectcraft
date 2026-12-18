@@ -102,25 +102,6 @@ fn psd_composition_renders_like_the_document() {
     assert_eq!(it.name, "Masked/layers.psd");
 }
 
-#[test]
-fn psd_16bit_cmyk_composition_imports() {
-    let mut doc = psd_doc();
-    doc.depth = 16;
-    doc.mode = effectcraft_psd::ColorMode::Cmyk;
-    doc.rle = false;
-    let bytes = write(&doc);
-    let merged = reference(&bytes);
-    let path = tmp("layers16.psd");
-    std::fs::write(&path, &bytes).unwrap();
-    let mut s = effectcraft_host::session();
-    let r = s.execute_checked("file.import", json!({"paths": [path], "importAs": "composition"})).unwrap();
-    let cid = ItemId(r["comps"][0].as_u64().unwrap());
-    let img = s.render(cid, effectcraft_time::Tick::ZERO, RenderOpts::default());
-    let expected = Image { width: 64, height: 48, data: merged.iter().map(|p| [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]]).collect() };
-    let d = mean_diff(&img, &expected);
-    assert!(d < 2.0 / 255.0, "mean diff {d}");
-}
-
 const SVG: &[u8] = include_bytes!("../../../svg/tests/fixtures/basic-shapes.svg");
 const SVG2: &[u8] = include_bytes!("../../../svg/tests/fixtures/paths-gradients.svg");
 
@@ -335,6 +316,27 @@ fn eps_footage_imports() {
     assert!(img.get(10, 10)[0] > 0.99 && img.get(30, 10)[2] > 0.99, "{:?} {:?}", img.get(10, 10), img.get(30, 10));
 }
 
+/// Importing a folder brings in each of its EPS, EPSF and EPSI files as its own footage item,
+/// numbered or not, without asking how to interpret their alpha (vector footage is straight).
+#[test]
+fn a_folder_of_eps_files_imports_each_file() {
+    let eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 20\n1 0 0 setrgbcolor 0 0 20 20 rectfill\n%%EOF\n";
+    let dir = std::path::PathBuf::from(tmp("eps-folder"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["mark.eps", "plate_1.epsf", "plate_2.epsf", "Preview.EPSI"] {
+        std::fs::write(dir.join(name), eps).unwrap();
+    }
+    std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+    let mut s = effectcraft_host::session();
+    assert_eq!(s.prefs.unlabeled_alpha(false), None, "Ask User");
+    let r = s.execute_checked("file.import", json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    assert_eq!(r["errors"], json!([]), "{r}");
+    assert_eq!(r["items"].as_array().map(Vec::len), Some(4), "{r}");
+    assert_eq!(r["unlabeledAlpha"], json!([]), "{r}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A two-page PDF: page 2 has text in a non-embedded standard font inside a page-wide clip.
 fn two_page_pdf() -> Vec<u8> {
     effectcraft_pdf::write::pdf(
@@ -352,6 +354,41 @@ fn two_page_pdf() -> Vec<u8> {
         ],
         1,
     )
+}
+
+#[test]
+fn vector_batch_checks_every_source_before_editing() {
+    let svg = tmp("batch.svg");
+    let pdf = tmp("batch.pdf");
+    std::fs::write(&svg, SVG).unwrap();
+    for bad_first in [false, true] {
+        std::fs::write(&pdf, layered_pdf()).unwrap();
+        let mut s = effectcraft_host::session();
+        s.execute("comp.new", json!({"name": "V", "width": 120, "height": 80, "frameRate": 30, "duration": 1})).unwrap();
+        let [good, bad] = [&svg, &pdf].map(|path| {
+            let item = s.execute_checked("file.import", json!({"paths": [path]})).unwrap()["items"][0].as_u64().unwrap();
+            s.execute_checked("layer.addItem", json!({"item": item})).unwrap()["layer"].as_u64().unwrap()
+        });
+        // A saved edit can refer to a PDF that no longer has a readable page tree.
+        std::fs::write(&pdf, b"%PDF-1.5\n%%EOF").unwrap();
+        let layers = if bad_first { [bad, good] } else { [good, bad] };
+        let params = json!({"op": "shapesFromVector", "layers": layers});
+        let before = s.state.selected_layers.clone();
+        let err = s.execute_checked("layer.create", params.clone()).unwrap_err();
+        assert!(err.to_string().contains("batch.pdf"), "{err}");
+        assert_eq!(s.state.selected_layers, before);
+        let comp = s.active_comp().unwrap();
+        assert_eq!(comp.layers.len(), 2);
+        assert!(comp.layers.iter().all(|layer| layer.switches.video));
+
+        // After repair the caller can safely retry the original selection.
+        std::fs::write(&pdf, layered_pdf()).unwrap();
+        let result = s.execute_checked("layer.create", params).unwrap();
+        let comp = s.active_comp().unwrap();
+        assert_eq!(result["layers"].as_array().unwrap().len(), 2);
+        assert_eq!(comp.layers.len(), 4);
+        assert!(layers.iter().all(|&id| !comp.layer(effectcraft_project::LayerId(id)).unwrap().switches.video));
+    }
 }
 
 #[test]

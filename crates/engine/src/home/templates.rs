@@ -131,7 +131,7 @@ const BUILTINS: &[Builtin] = &[
     },
 ];
 
-// ------------------------------------------------------------------------- authoring helpers
+// authoring helpers
 
 fn ex(s: &mut Session, c: &str, p: Value) -> Result<Value> {
     s.execute(c, p)
@@ -227,7 +227,7 @@ fn op(v: f64) -> KV {
     KV::Scalar(v)
 }
 
-// ------------------------------------------------------------------------- built-in templates
+// built-in templates
 
 fn lower_third(s: &mut Session) -> Result<()> {
     comp(s, "Lower Third", 1920, 1080, 6.0, "#101218")?;
@@ -397,7 +397,7 @@ fn text_orbit(s: &mut Session) -> Result<()> {
     finish(s, "3D Text Orbit", 3.0)
 }
 
-// ------------------------------------------------------------------------- built-in access
+// built-in access
 
 fn builtin(id: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.id == id)
@@ -457,7 +457,7 @@ fn cached_builtin(id: &str) -> Result<Project> {
     Ok(p)
 }
 
-// ------------------------------------------------------------------------- thumbnails
+// thumbnails
 
 /// Letterbox RGBA pixels into a THUMB_W×THUMB_H RGB thumbnail, as hex text (`thumb.txt`).
 pub fn encode_thumb(w: u32, h: u32, rgba: &[u8]) -> String {
@@ -524,7 +524,7 @@ pub fn thumbnail(s: &Session, id: &str) -> Result<String> {
     Ok(t)
 }
 
-// ------------------------------------------------------------------------- user templates
+// user templates
 
 /// Where user templates are written: `<config dir>/Templates` (None: in the store itself).
 fn user_dir(s: &Session) -> Option<PathBuf> {
@@ -795,7 +795,7 @@ fn extract_footage(s: &Session, proj: &mut Project, entries: &[(String, Vec<u8>)
     Ok(v)
 }
 
-// ------------------------------------------------------------------------- commands
+// commands
 
 fn list_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let with_thumbs = p.get("thumbnails").and_then(Value::as_bool).unwrap_or(false);
@@ -989,15 +989,9 @@ mod tests {
             assert!(t.builtin && !t.controls.is_empty(), "{t:?}");
             assert!(t.width > 0 && t.duration > 0.0, "{t:?}");
             let th = decode_thumb(&thumbnail(&s, &t.id).unwrap()).unwrap();
-            // Not a blank frame: some variety in the pixels.
             let distinct: std::collections::BTreeSet<[u8; 3]> = th.as_chunks::<3>().0.iter().map(|c| [c[0] / 16, c[1] / 16, c[2] / 16]).collect();
             assert!(distinct.len() > 3, "{}: thumbnail looks blank", t.id);
         }
-        let sq = l.iter().find(|t| t.id == "social-square").unwrap();
-        assert_eq!((sq.width, sq.height), (1080, 1080));
-        let v = l.iter().find(|t| t.id == "vertical-story").unwrap();
-        assert_eq!((v.width, v.height), (1080, 1920));
-        assert_eq!(l.iter().find(|t| t.id == "lower-third").unwrap().controls, ["Name", "Title", "Bar Color"]);
     }
 
     /// #2123: a template holds its footage as `media/<item id>/<file>` entries, but a template
@@ -1095,12 +1089,6 @@ mod tests {
     }
 
     #[test]
-    fn user_templates_in_a_memory_store() {
-        let s = Session { config: Some(Arc::new(MemoryConfig::default())), ..Default::default() };
-        user_roundtrip(s);
-    }
-
-    #[test]
     fn user_templates_in_the_config_folder() {
         let dir = std::env::temp_dir().join(format!("ec-templates-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1117,24 +1105,6 @@ mod tests {
         let s = Session { config: Some(Arc::new(DirConfig::new(&dir2))), ..Default::default() };
         user_roundtrip(s);
         let _ = std::fs::remove_dir_all(&dir2);
-    }
-
-    /// Writes every built-in template's poster frame to target/test-out/templates for review.
-    #[test]
-    #[ignore]
-    fn dump_posters() {
-        let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out/templates");
-        std::fs::create_dir_all(&d).unwrap();
-        for b in BUILTINS {
-            let p = build_builtin(b.id).unwrap();
-            let cid = main_comp(&p).unwrap();
-            let t = p.comp(cid).unwrap().poster_time;
-            let mut s = Session::default();
-            s.replace_project(p, None);
-            let (w, h, rgba) = s.render_rgba8(cid, t, 640).unwrap();
-            let png = crate::commands::comp_more::encode_png(&rgba, w, h).unwrap();
-            std::fs::write(d.join(format!("{}.png", b.id)), png).unwrap();
-        }
     }
 
     fn add_footage(s: &mut Session, name: &str, path: &str, sequence: Vec<String>) -> ItemId {

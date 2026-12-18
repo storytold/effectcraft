@@ -532,8 +532,15 @@ impl FootageSource for ConfinedFootage {
         self.readable(footage) && self.inner.reads_rows(footage, t)
     }
     /// The frame as 8-bit levels, or `None` when the footage lies outside the allowed roots.
-    fn frame8(&self, item: ItemId, footage: &Footage, t: Tick, float: FloatCurve) -> Option<Arc<effectcraft_engine::render::disk_cache::Frame8>> {
-        self.readable(footage).then(|| self.inner.frame8(item, footage, t, float)).flatten()
+    fn frame8(
+        &self,
+        item: ItemId,
+        footage: &Footage,
+        t: Tick,
+        size: Option<(u32, u32)>,
+        float: FloatCurve,
+    ) -> Option<Arc<effectcraft_engine::render::disk_cache::Frame8>> {
+        self.readable(footage).then(|| self.inner.frame8(item, footage, t, size, float)).flatten()
     }
     /// The footage audio from the inner source, or `None` when the footage lies outside the allowed roots.
     fn audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Option<Vec<f32>> {

@@ -2,8 +2,6 @@ use super::pieces::{Cam, Piece, PiecePlan, PieceTex, rot_axis, sort_far_first};
 use super::shatter::{ShatterPlan, shatter_impl};
 use super::{Acc, Buf, EffectCtx, IntoParallelIterator, ParallelIterator, Post, Shape, Sprite, SpritePlan, h, hs, unpremul};
 
-// ------------------------------------------------------------------ CC Ball Action
-
 /// CC Ball Action's Coloring: how a ball takes its colour from the layer under its grid cell.
 /// An approximation: After Effects' own meaning is not published beyond "how smooth the
 /// balls look". Crisp takes the nearest pixel, Medium keeps EffectCraft's earlier smooth
@@ -183,7 +181,7 @@ fn ball_action_plan(ctx: &EffectCtx, b: &Buf) -> SpritePlan {
     SpritePlan { sprites, tints: vec![], acc: Acc::Over, post: Post::Replace }
 }
 
-// ------------------------------------------------------------------ CC Pixel Polly
+// CC Pixel Polly
 
 pub(super) fn pixel_polly(ctx: &EffectCtx, b: Buf) -> Buf {
     match pixel_polly_plan(ctx, &b) {
@@ -262,7 +260,7 @@ fn pixel_polly_plan(ctx: &EffectCtx, b: &Buf) -> Option<PiecePlan> {
     Some(PiecePlan { pieces, front: PieceTex::Layer, back: None })
 }
 
-// ------------------------------------------------------------------ CC Scatterize
+// CC Scatterize
 
 pub(super) fn scatterize(ctx: &EffectCtx, b: Buf) -> Buf {
     match scatterize_plan(ctx, &b) {

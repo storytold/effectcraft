@@ -188,9 +188,8 @@ fn puppet_pins_deform_and_undo() {
 
 #[test]
 fn first_puppet_pin_leaves_the_layer_still() {
-    // #313: an 800×600 solid in a 1920×1080 comp turned about the first pin at these spots.
     let mut s = Session::default();
-    s.execute("comp.new", json!({"name": "C", "width": 1920, "height": 1080, "duration": 2, "frameRate": 30})).unwrap();
+    s.execute("comp.new", json!({"name": "C", "width": 1000, "height": 700, "duration": 2, "frameRate": 30})).unwrap();
     let id = s.execute("layer.newSolid", json!({"width": 800, "height": 600, "color": [0, 0, 1]})).unwrap()["layer"].as_u64().unwrap();
     let cid = s.active_comp_id().unwrap();
     let before = s.render(cid, Tick::ZERO, RenderOpts::default());

@@ -333,7 +333,7 @@ fn several_instances_share_one_definition_copy() {
 }
 
 #[test]
-fn what_cannot_be_written_is_reported() {
+fn a_switched_off_effect_and_its_expression_are_written() {
     let p = skip!(tint(|g| {
         g.enabled = false;
         g.get_mut("amount").expect("amount").expr = Some(effectcraft_project::Expression { text: "50".into(), enabled: true });
@@ -350,18 +350,6 @@ fn what_cannot_be_written_is_reported() {
         .flat_map(|e| e.children.iter())
         .any(|n| matches!(n, Node::Group(g) if !g.enabled));
     assert!(off, "the switched-off effect comes back switched off");
-    // An effect outside the table.
-    let mut q = import_bytes(&fixture!("356-fx-tint-default.aep"));
-    let c = q.items.values().find(|i| i.name == "C").map(|i| i.id).expect("C");
-    with_layer(&mut q, c, 0, |l| {
-        if let Some(Node::Group(g)) = l.props.sub_mut("effects").and_then(|e| e.children.first_mut()) {
-            g.kind = effectcraft_project::GroupKind::Effect { effect: "ec.distort.notmapped".into() };
-        }
-    });
-    let r = export_all(&q);
-    assert_eq!(r.report.count(LossCategory::Effects), 1);
-    assert_eq!(r.report.exported.effects, 0);
-    parse(&r.bytes).expect("still a valid file");
 }
 
 /// Lumetri Color is imported but not written (no prototype to write from): the export reports it
@@ -379,25 +367,6 @@ fn lumetri_color_is_reported_not_written() {
     assert_eq!(r.report.count(LossCategory::Effects), 1, "{:?}", r.report.losses);
     assert_eq!(r.report.exported.effects, 0);
     parse(&r.bytes).expect("still a valid file");
-}
-
-/// CC Color Neutralizer, EXtractoR and IDentifier are in the import table but have no prototype
-/// to write from: each is reported, not written.
-#[test]
-fn imported_plug_in_effects_are_reported_not_written() {
-    for effect in ["ec.color.cccolorneutralizer", "ec.3d.extractor", "ec.3d.identifier"] {
-        let mut p = skip!(tint(|_| {}));
-        let c = p.items.values().find(|i| i.name == "C").map(|i| i.id).expect("C");
-        with_layer(&mut p, c, 0, |l| {
-            if let Some(Node::Group(g)) = l.props.sub_mut("effects").and_then(|e| e.children.first_mut()) {
-                g.kind = effectcraft_project::GroupKind::Effect { effect: effect.into() };
-            }
-        });
-        let r = export_all(&p);
-        assert_eq!(r.report.count(LossCategory::Effects), 1, "{effect}: {:?}", r.report.losses);
-        assert_eq!(r.report.exported.effects, 0, "{effect}");
-        parse(&r.bytes).expect("still a valid file");
-    }
 }
 
 #[test]

@@ -87,40 +87,7 @@ fn is_analyzing(s: &Session) -> std::result::Result<(), String> {
 /// (comp, layer, effect uid) of a 3D Camera Tracker: `layer` / `effect` (uid, name or 1-based
 /// index), else a selected one, else the first in the comp.
 fn ct_p(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, LayerId, Uid)> {
-    let cid = super::comp_id(s, p)?;
-    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let candidates: Vec<LayerId> = match p.get("layer") {
-        Some(v) => vec![super::resolve_layer(comp, v).ok_or_else(|| bad(cmd, format!("no layer {v}")))?],
-        None => {
-            let mut v: Vec<LayerId> = s.state.selected_props.iter().map(|(l, _)| *l).collect();
-            v.extend(s.state.selected_layers.iter().copied());
-            v.extend(comp.layers.iter().map(|l| l.id));
-            v
-        }
-    };
-    for lid in candidates {
-        let Some(fx) = comp.layer(lid).and_then(Layer::effects) else { continue };
-        let g = match p.get("effect") {
-            Some(Value::Number(n)) => {
-                let n = n.as_u64().unwrap_or(0);
-                fx.groups().find(|g| g.uid == n).or_else(|| fx.groups().nth((n as usize).saturating_sub(1)))
-            }
-            Some(Value::String(name)) => fx.groups().find(|g| &g.name == name),
-            _ => s
-                .state
-                .selected_props
-                .iter()
-                .find_map(|(l, u)| (*l == lid).then(|| fx.groups().find(|g| g.uid == *u && is_tracker(g))).flatten())
-                .or_else(|| fx.groups().find(|g| is_tracker(g))),
-        };
-        if let Some(g) = g.filter(|g| is_tracker(g)) {
-            return Ok((cid, lid, g.uid));
-        }
-        if p.get("layer").is_some() {
-            break;
-        }
-    }
-    Err(bad(cmd, "no 3D Camera Tracker found (apply Animation ▸ Track Camera first)"))
+    super::roto_cmds::instance_lookup(s, p, cmd, is_tracker)?.ok_or_else(|| bad(cmd, "no 3D Camera Tracker found (apply Animation ▸ Track Camera first)"))
 }
 
 fn shot_p(p: &Value) -> Result<Option<ShotType>> {

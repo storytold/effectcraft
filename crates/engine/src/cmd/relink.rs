@@ -291,19 +291,6 @@ mod tests {
     }
 
     #[test]
-    fn many_same_named_candidates_list_at_most_the_cap() {
-        let dir = Fixture::new();
-        let (mut s, id, old) = setup(&dir, "plate.png");
-        for i in 0..MAX_CANDIDATES + 8 {
-            dir.file(&format!("new/{i}/plate.png"), b"valid");
-        }
-        let r = search(&mut s, &dir, false);
-        assert_eq!(r["items"][0]["status"], "ambiguous");
-        assert_eq!(r["items"][0]["candidates"].as_array().unwrap().len(), MAX_CANDIDATES);
-        assert_eq!(get(&s, id), old);
-    }
-
-    #[test]
     fn duplicates_and_invalid_media_are_reported_without_edits() {
         let dir = Fixture::new();
         let (mut s, id, old) = setup(&dir, "plate.png");

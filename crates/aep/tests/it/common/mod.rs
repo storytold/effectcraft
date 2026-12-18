@@ -145,8 +145,8 @@ pub fn try_fixture(name: &str) -> Option<Vec<u8>> {
 
 /// The bytes of a whole file of the directory (a combined project), or `None` when it is missing.
 pub fn try_file(file: &str) -> Option<Vec<u8>> {
-    let path = dir()?.join(file);
-    if is_fixture(&path) {
+    let path = dir().map(|d| d.join(file));
+    if let Some(path) = path.filter(|p| is_fixture(p)) {
         Some(std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
     } else {
         skipped(file);
