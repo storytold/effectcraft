@@ -310,3 +310,20 @@ fn an_empty_branch_after_the_page_limit_drops_no_page() {
         assert_eq!(tree.truncated, truncated, "{last}");
     }
 }
+
+#[test]
+fn repeated_empty_branches_cannot_bypass_the_page_tree_work_limit() {
+    let mut nodes = vec![(23, 0, "<< /Type /Pages /Kids [] /Count 0 >>".to_owned())];
+    for id in 6..23 {
+        let next = id + 1;
+        nodes.push((id, 0, format!("<< /Type /Pages /Kids [{next} 0 R {next} 0 R] /Count 0 >>")));
+    }
+    for count in [1, 10_001] {
+        let kids = format!("[{}6 0 R]", "3 0 R ".repeat(count));
+        let bytes = document_with_kids("", &kids, &nodes);
+        let file = crate::read::open(&bytes).unwrap();
+        let tree = crate::page::page_tree(&file);
+        assert_eq!(tree.pages.len(), count);
+        assert!(tree.truncated);
+    }
+}
