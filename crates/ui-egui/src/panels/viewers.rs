@@ -435,4 +435,68 @@ mod tests {
         }
         assert!(app.frames.is_cached(&later_key), "the setting off lets the passive viewer render again");
     }
+
+    /// #4669: with the app idle, the frames of a comp no viewer shows (an inactive comp tab)
+    /// leave RAM after the grace; the active viewer's and a passive viewer's frames stay.
+    ///
+    /// Run it alone (`cargo test -p effectcraft-ui-egui --lib panels::viewers::tests::stale`, or
+    /// with nextest, which CI uses): every `Frames` registers with the process-global memory
+    /// accountant, so other tests in the same process can trim this app's cache and make it fail
+    /// (or pass) for the wrong reason.
+    #[test]
+    fn stale_frames_of_a_comp_no_viewer_shows_leave_and_shown_ones_stay() {
+        use craft_behavior::DockSide;
+        use craft_behavior::dock::{Action, DockPlacement};
+        let mut s = effectcraft_engine::Session::default();
+        let gone = comp(&mut s, "Gone", "#00ff00");
+        let passive = comp(&mut s, "Passive", "#ff0000");
+        let active = comp(&mut s, "Active", "#0000ff");
+        s.open_comp(gone);
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .with_context_setup(crate::framework::install_headless)
+            .build_eframe(|_| EffectcraftApp::new(s));
+        let ctx = h.ctx.clone();
+        let settle = |h: &mut egui_kittest::Harness<'_, EffectcraftApp>, done: &dyn Fn(&EffectcraftApp) -> bool, what: &str| {
+            for _ in 0..400 {
+                h.step();
+                if done(h.state()) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("{what}");
+        };
+        let shown = |app: &EffectcraftApp, c: ItemId| app.frame_key(c, 0, 1.0);
+        settle(&mut h, &|app| app.frames.is_cached(&shown(app, gone)), "the first comp's frame is cached");
+        let gone_key = shown(h.state(), gone);
+        // `gone` is last shown before this point.
+        let left = web_time::Instant::now();
+        crate::menus::invoke(h.state_mut(), &ctx, "comp.open", json!({"comp": passive.0})).unwrap();
+        settle(&mut h, &|app| app.frames.is_cached(&shown(app, passive)), "the second comp's frame is cached");
+        // A new viewer beside the first (which it locks to `passive`) shows `active`.
+        let v = new_viewer(h.state_mut());
+        h.state_mut().apply_dock(Action::move_beside(panel(v), PanelKind::Composition, DockPlacement::Split(DockSide::End))).unwrap();
+        // (the split leaves the Composition panel behind; bring it to the front)
+        h.state_mut().show_panel(PanelKind::Composition);
+        crate::menus::invoke(h.state_mut(), &ctx, "comp.open", json!({"comp": active.0})).unwrap();
+        settle(&mut h, &|app| app.frames.is_cached(&shown(app, active)), "the active viewer shows its comp");
+        settle(&mut h, &|app| app.passive_tex.contains_key(&0), "the passive viewer shows its comp");
+        let active_key = shown(h.state(), active);
+        let passive_key = h.state().passive_tex.get(&0).map(|(k, _)| *k).unwrap();
+        // (only while the grace can't have run out yet: a slow runner may already be past it)
+        if left.elapsed() + std::time::Duration::from_millis(500) < crate::frames::STALE_GRACE {
+            assert!(h.state().frames.is_cached(&gone_key), "nothing has left within the grace");
+        }
+        // Idle: passes with no input.
+        let deadline = web_time::Instant::now() + crate::frames::STALE_GRACE + std::time::Duration::from_secs(2);
+        while h.state().frames.is_cached(&gone_key) && web_time::Instant::now() < deadline {
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let frames = &h.state().frames;
+        assert!(!frames.is_cached(&gone_key), "the frames of a comp no viewer shows leave RAM");
+        assert!(frames.is_cached(&active_key), "the active viewer's frame stays");
+        assert!(frames.is_cached(&passive_key), "the passive viewer's frame stays");
+    }
 }

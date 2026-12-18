@@ -46,6 +46,9 @@ use rayon::prelude::*;
 /// Comp identities (and the project snapshots behind them) the RAM preview keeps frames of.
 const MAX_KEEPERS: usize = 64;
 
+/// How long a series may go unused before its frames leave RAM.
+pub const STALE_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// GPU frames kept for RAM preview (bytes of video memory) at first. wgpu can't tell how much
 /// video memory there is: allocation pressure halves the budget (to [`MIN_GPU_BUDGET`])
 /// and the frame renders on the CPU (#106). One burst is counted once; successful GPU
@@ -1719,6 +1722,23 @@ impl Frames {
         if enabled {
             drop_inactive_comp_jobs(&mut q, &mut inf);
         }
+    }
+
+    /// `shown`: one key (any frame) of each series an on-screen viewer displays or a playing
+    /// preview plays. Marks those series live at `now`, then removes from RAM every cached
+    /// frame of a series that is not live at `now`. Returns how many frames it removed.
+    pub fn release_stale(&self, shown: &[FrameKey], now: web_time::Instant) -> usize {
+        // Stub (#4669): the tests come first; the implementation follows.
+        let _ = (shown, now);
+        0
+    }
+
+    /// How many per-series liveness records ([`Frames::release_stale`]) this cache holds, summed
+    /// over every structure that holds one (for example a shown map and an entered/requested
+    /// map each count), so tests can check the records stay bounded.
+    #[cfg(test)]
+    pub(crate) fn liveness_records(&self) -> usize {
+        0
     }
 
     /// Frames of `comp` queued or rendering (see [`Frames::inflight`]).
