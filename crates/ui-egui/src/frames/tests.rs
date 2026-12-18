@@ -4622,6 +4622,44 @@ fn gpu_worker_routes_admit_display_readback_and_auto_effects() {
     gpu.frame_end();
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl GpuRenderSlots {
+    fn acquire(&self, slots: usize) -> GpuRenderSlot<'_> {
+        self.wait_for_slot(slots.into(), || false).unwrap()
+    }
+}
+
+/// A superseded lane must become reusable while the old frame still owns all VRAM.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_render_slots_cancel_waiting_lane_without_admitting_it() {
+    let slots = GpuRenderSlots::new();
+    let request = RenderRequest { slots: 2, canvas: 8, capacity: 12 };
+    let live = slots.try_acquire(request).unwrap();
+    let before = slots.entered.load(Ordering::SeqCst);
+    let cancel = AtomicBool::new(false);
+    let (started, ready) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let timeout = std::time::Duration::from_secs(2);
+    let stopped = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let slot = slots.for_render(request, || {
+                let stopped = cancel.load(Ordering::Relaxed);
+                started.send(()).unwrap();
+                stopped
+            });
+            tx.send(slot.is_none()).unwrap();
+        });
+        ready.recv_timeout(timeout).unwrap();
+        slots.cancel(&cancel);
+        let result = rx.recv_timeout(timeout);
+        drop(live);
+        result
+    });
+    assert_eq!(stopped, Ok(true), "cancellation must wake the lane before the live render ends");
+    assert_eq!(slots.entered.load(Ordering::SeqCst), before, "a cancelled job must not reserve a slot");
+}
+
 /// Early returns and unwinding release admission even before another render starts.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -4654,7 +4692,7 @@ fn gpu_render_slots_never_block_rayon_helpers() {
     let declined = std::thread::scope(|scope| {
         scope.spawn(|| {
             pool.install(|| {
-                rayon::join(|| {}, || tx.send(slots.for_render(2).is_none()).unwrap());
+                rayon::join(|| {}, || tx.send(slots.for_render(2, || false).is_none()).unwrap());
             });
         });
         let result = rx.recv_timeout(std::time::Duration::from_secs(2));
@@ -4685,14 +4723,14 @@ fn gpu_preview_lane_waits_for_admission_and_resets_its_marker() {
                 assert!(Draining::enter(None, &drains).is_none(), "a lane cannot start a nested drain");
                 assert!(DRAINING_LANE.get(), "nested rejection must not clear the lane marker");
                 started.send(()).unwrap();
-                tx.send(slots.for_render(2).is_some()).unwrap();
+                tx.send(slots.for_render(2, || false).is_some()).unwrap();
             });
         });
         ready.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
         // Another thread of the same lane, while its drain thread waits: it declines.
         let (htx, hrx) = std::sync::mpsc::channel();
         let (pool, slots) = (&pool, &slots);
-        scope.spawn(move || pool.install(|| htx.send(slots.for_render(2).is_none()).unwrap()));
+        scope.spawn(move || pool.install(|| htx.send(slots.for_render(2, || false).is_none()).unwrap()));
         let helper = hrx.recv_timeout(std::time::Duration::from_secs(2));
         let early = rx.recv_timeout(std::time::Duration::from_millis(100));
         drop((first, second));
