@@ -115,6 +115,13 @@ fn automatic_reload_preserves_the_mpeg_picture_clock_until_an_undoable_reload() 
     assert_eq!(saved(&s), before);
     assert!(s.footage_reloads.load(std::sync::atomic::Ordering::Relaxed) > reloads);
     assert!(!s.warp_pending.contains(&(COMP, CLIP, WARP)));
+    // A deferred scan changes no item, so it keeps the saved snapshot: an edit and its Undo
+    // read as saved again.
+    assert!(!s.is_dirty());
+    s.execute_checked("project.rename", json!({"item": COMP.0, "name": "Renamed"})).unwrap();
+    assert!(s.is_dirty());
+    s.execute_checked("edit.undo", json!({})).unwrap();
+    assert!(!s.is_dirty(), "a deferred reload must not detach the saved baseline");
 
     // Restoring the original bytes and stamp should resume the original edit.
     s.importer = Some(Arc::new(Probe(picture.clone())));

@@ -211,10 +211,10 @@ impl effectcraft_engine::Importer for WebImporter {
 impl WebImporter {
     fn probe_bytes(&self, path: &str, mpeg_picture_clock: bool) -> Result<(Footage, Option<String>), String> {
         let bytes = get(path).ok_or_else(|| format!("{path}: not loaded (import it with File ▸ Import or drop it on the page)"))?;
-        self.pool.add_bytes(path, bytes.clone());
         // What the file left out (streams nothing can play, textures over the limits) comes back
-        // as the import's warning, the same as through a file-based importer.
-        effectcraft_media::probe_bytes_noting_with_origin(path, bytes, mpeg_picture_clock).map_err(|e| e.to_string())
+        // as the import's warning, the same as through a file-based importer. Refused bytes never
+        // reach the pool, so items sharing the path keep playing what they had.
+        self.pool.probe_and_add_bytes(path, bytes, mpeg_picture_clock).map_err(|e| e.to_string())
     }
 }
 

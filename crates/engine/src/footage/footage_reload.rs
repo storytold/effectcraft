@@ -323,17 +323,17 @@ fn apply_reloads(s: &mut Session, updates: Vec<(ItemId, Footage)>, undoable: boo
             Ok(())
         })?;
     } else {
-        let p = Arc::make_mut(&mut s.project);
-        let mut changed = false;
-        for (i, f) in updates {
-            if let Some(it) = p.item_mut(i)
-                && !matches!(&it.kind, ItemKind::Footage(cur) if *cur == f)
-            {
-                it.kind = ItemKind::Footage(f);
-                changed = true;
+        // Only items that differ: touching the project otherwise would detach it from the saved
+        // snapshot, and a later edit and Undo would no longer read as saved.
+        let updates: Vec<_> =
+            updates.into_iter().filter(|(i, f)| s.project.item(*i).is_some_and(|it| !matches!(&it.kind, ItemKind::Footage(cur) if cur == f))).collect();
+        if !updates.is_empty() {
+            let p = Arc::make_mut(&mut s.project);
+            for (i, f) in updates {
+                if let Some(it) = p.item_mut(i) {
+                    it.kind = ItemKind::Footage(f);
+                }
             }
-        }
-        if changed {
             let dirty = s.is_dirty();
             s.bump();
             if !dirty {
