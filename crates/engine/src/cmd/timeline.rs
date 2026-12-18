@@ -108,6 +108,8 @@ fn isolate(project: &Project, cid: ItemId, lid: LayerId) -> Option<Project> {
 
 /// What a pre-render needs from the session, so it can run on a background thread.
 struct PrerenderCx {
+    #[cfg(target_arch = "wasm32")]
+    services: Arc<dyn crate::Services>,
     protected: crate::output_guard::Protected,
     exporter: Option<Arc<dyn Exporter>>,
     footage: Arc<dyn effectcraft_render::FootageSource>,
@@ -124,7 +126,7 @@ fn prerender(
     project: &Project,
     cid: ItemId,
     lid: LayerId,
-    path: &str,
+    movie: &mut staging::Movie,
     progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> std::result::Result<Prerendered, String> {
     let exporter = cx.exporter.as_ref().ok_or("export is not available in this build")?;
@@ -143,6 +145,7 @@ fn prerender(
     item.output.channels = Channels::Rgba;
     item.output.prores_profile = ProResProfile::P4444;
     item.output.audio = AudioOutput::Off;
+    let path = movie.path.as_str();
     item.output.output = path.to_string();
     let job = crate::ExportJob {
         project: &q,
@@ -160,7 +163,14 @@ fn prerender(
         gpu_frames: None,
         cache_budget: Some(cx.cache_budget),
     };
+    #[cfg(not(target_arch = "wasm32"))]
     let r = exporter.export(&job, progress)?;
+    #[cfg(target_arch = "wasm32")]
+    let r = {
+        let (result, bytes) = exporter.timeline_movie(&job, progress)?;
+        movie.bytes = bytes;
+        result
+    };
     Ok(Prerendered { path: r.path, width: comp.width, height: comp.height, frame_rate: comp.frame_rate, duration: end - start })
 }
 
@@ -191,10 +201,14 @@ fn export_timeline(s: &mut Session, p: &Value) -> Result<Value> {
     let fp = std::path::Path::new(&path);
     let dir = fp.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     let stem = fp.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Timeline".into());
+    #[cfg(target_arch = "wasm32")]
+    let stem = safe(&stem);
     let relative_to = Some(dir.to_string_lossy().to_string()).filter(|d| !d.is_empty());
     let opts = ExportOptions { format, prerender: prerender_mode, precomps, relative_to };
     let project = s.project.clone();
     let cx = PrerenderCx {
+        #[cfg(target_arch = "wasm32")]
+        services: s.services.clone(),
         protected: crate::output_guard::Protected::of(s),
         exporter: s.exporter.clone(),
         footage: s.footage.clone(),
@@ -218,8 +232,25 @@ fn export_timeline(s: &mut Session, p: &Value) -> Result<Value> {
         });
         Ok(Box::new(move |s: &mut Session| {
             s.refuse_export(&path)?;
-            staging::commit(staged, s)?;
-            s.write_output(&path, &bytes)?;
+            #[cfg(target_arch = "wasm32")]
+            if !staged.is_empty() {
+                let media = staged.into_iter().map(|movie| (movie.path, movie.bytes)).collect();
+                let (archive, warning) =
+                    s.services.write_timeline(&path, &bytes, media).map_err(|e| crate::EngineError::Other(format!("cannot write {path}: {e}")))?;
+                result["archive"] = json!(archive);
+                result["installedInTab"] = json!(warning.is_none());
+                result["toast"] = if let Some(reason) = warning {
+                    let message = format!("Keep {archive}. The ZIP was offered for download, but the files were not added to this tab. {reason}");
+                    if let Some(warnings) = result["warnings"].as_array_mut() {
+                        warnings.push(json!(message));
+                    }
+                    json!(message)
+                } else {
+                    json!(format!("Keep {archive}. The timeline and movies are available only in this tab until reload."))
+                };
+                return Ok(result);
+            }
+            staging::commit(staged, s, &path, &bytes)?;
             Ok(result)
         }))
     })
@@ -240,28 +271,51 @@ fn export_timeline_work(
     let mut rendered = vec![];
     let mut errors = vec![];
     let mut staged = vec![];
+    #[cfg(target_arch = "wasm32")]
+    let mut total = 0usize;
     let plan = effectcraft_interchange::plan_prerender(project, cid, opts);
     if plan.len() > staging::MAX_MOVIES {
         return Err(format!("too many pre-render movies (limit {})", staging::MAX_MOVIES));
     }
     let n = plan.len() as u64;
     for (i, (c, l)) in (0u64..).zip(plan) {
+        if ctl.cancelled() {
+            return Err(crate::render_queue::CANCELLED.into());
+        }
         let comp_name = project.item(c).map(|it| it.name.clone()).unwrap_or_default();
-        let layer_name = project.comp(c).and_then(|cc| cc.layer(l)).map(|x| x.name.clone()).unwrap_or_default();
+        let layer = project.comp(c).and_then(|cc| cc.layer(l)).ok_or("missing pre-render layer")?;
+        let layer_name = &layer.name;
         ctl.message(format!("Pre-render {layer_name}"));
-        let file = dir.join(format!("{stem}_{}_{}_{}.mov", safe(&comp_name), safe(&layer_name), l.0)).to_string_lossy().to_string();
-        // The movies are outputs too: never over footage, a proxy or the project file.
-        if let Some(source) = cx.protected.find(std::path::Path::new(&file)) {
-            errors.push(format!("{comp_name} ▸ {layer_name}: {}", source.refusal(&file, crate::output_guard::Use::Export)));
+        let file = dir.join(format!("{stem}_{}_{}_{}.mov", safe(&comp_name), safe(layer_name), l.0)).to_string_lossy().to_string();
+        let mut movie = staging::Movie::new(&file, ctl)?;
+        // The native encoder writes to the staged path. The browser only
+        // encodes to memory and checks its final name below.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(source) = cx.protected.find(std::path::Path::new(&movie.path)) {
+            let file = &movie.path;
+            let reason = format!("{comp_name} ▸ {layer_name}: {}", source.refusal(file, crate::output_guard::Use::Export));
+            errors.push(reason);
             continue;
         }
         // Progress over all the layers, each one's frames a share of it.
         let mut progress = |done: u64, total: u64| ctl.progress(i * 1000 + done.saturating_mul(1000) / total.max(1), n * 1000);
-        let movie = staging::Movie::new(&file)?;
-        match prerender(cx, project, c, l, &movie.path, &mut progress) {
+        match prerender(cx, project, c, l, &mut movie, &mut progress) {
             Ok(mut r) => {
-                r.path = file;
-                rendered.push(r.path.clone());
+                #[cfg(target_arch = "wasm32")]
+                {
+                    total = total.saturating_add(movie.bytes.len());
+                    if total > 256 << 20 {
+                        return Err("timeline movies exceed 256 MiB. Export a shorter composition or use the desktop app".into());
+                    }
+                    movie.path = staging::browser_instance_path(&movie.path, &movie.bytes, |p| {
+                        cx.services.exists(p) || cx.protected.find(std::path::Path::new(p)).is_some()
+                    })?;
+                }
+                let file = movie.path.clone();
+                // A downloaded archive has no browser storage prefix. The
+                // document resolves its siblings relative to its own location.
+                r.path = if cfg!(target_arch = "wasm32") { file.rsplit('/').next().unwrap_or(&file).to_owned() } else { file.clone() };
+                rendered.push(file);
                 pre.insert((c, l), r);
                 staged.push(movie);
             }

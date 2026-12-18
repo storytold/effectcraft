@@ -119,6 +119,8 @@ impl Session {
     }
 
     pub fn bump(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.refresh_timeline_sources();
         self.revision += 1;
         // A Cryptomatte probe is keyed by the revision: an older one never answers again.
         self.drop_crypto_probe();
@@ -265,6 +267,8 @@ impl Session {
     /// The project as it is now is the saved one (after opening or saving it).
     pub fn mark_saved(&mut self) {
         self.saved_project = self.project.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.refresh_timeline_sources();
         self.saved_revision = self.revision;
         self.saved_baseline_generation = self.saved_baseline_generation.wrapping_add(1);
     }
