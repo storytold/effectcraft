@@ -929,7 +929,10 @@ impl Session {
         } else {
             let made = fx::TrackCache::from_json(&json)?;
             let of = made.frames.len();
-            let current = fx::still_current(made, &params_static(g), layer_size(&self.project, comp, layer), comp.frame_rate.as_f64());
+            // The parameters as Propagate evaluates them (at the base frame), so animated ones key the frames alike.
+            let t = comp_time_of(comp, layer, fx::data(&params_static(g)).base.unwrap_or(0));
+            let params = params_at(&self.project, cid, layer, g, t, self.expr.as_deref());
+            let current = fx::still_current(made, &params, layer_size(&self.project, comp, layer), comp.frame_rate.as_f64());
             let kept = current.frames.len();
             (if kept > 0 { current.to_json() } else { String::new() }, Some((kept, of)))
         };

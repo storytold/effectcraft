@@ -1104,6 +1104,33 @@ fn a_correction_painted_while_propagate_runs_keeps_the_frames_it_leaves_alone() 
     assert!(told, "{:?}", s.events);
 }
 
+/// The same with Search Radius animated: the frames are kept under the value Propagate used, not the one stored
+/// under the keyframes.
+#[test]
+fn a_correction_painted_while_propagate_runs_keeps_its_frames_with_an_animated_setting() {
+    let (mut s, clip, uid) = painted(center, "disk-corrected-mid-run-animated.mov");
+    for (time, value) in [(0.0, 30.0), (1.0, 40.0)] {
+        s.execute_checked("prop.addKey", json!({"layer": clip.0, "path": "effects/#1/rotoBrushPropagation/searchRadius", "time": time, "value": value}))
+            .unwrap();
+    }
+    let (go, gate) = std::sync::mpsc::channel();
+    let tracker = Watched { go: Some(std::sync::Mutex::new(gate)), ..Default::default() };
+    effectcraft_effects::roto::set_model(Some(std::sync::Arc::new(tracker)));
+    s.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both"})).unwrap();
+    correct(&mut s, clip, 15);
+    go.send(()).unwrap();
+    let t0 = std::time::Instant::now();
+    while s.roto_job.is_some() {
+        assert!(t0.elapsed().as_secs() < 300);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        s.poll_roto(false);
+    }
+    effectcraft_effects::roto::set_model(None);
+    forget(&s, clip, uid);
+    let told = s.events.iter().any(|e| matches!(e, crate::Event::Toast { message, error: false } if message.contains("15 of 21")));
+    assert!(told, "{:?}", s.events);
+}
+
 /// A tracker that emits a completed frame before failing must leave only classic results behind.
 #[test]
 fn a_partially_failing_tracker_falls_back_to_the_classic_engine() {
