@@ -256,7 +256,7 @@ instead of skipping pixels (Viewer Zoom Quality More Accurate): GPU frames carry
 sampled trilinearly, CPU frames go up averaged down by the whole factor that leaves about one
 texel per screen pixel.
 
-32 bpc projects keep **half-float frames** on the desktop (`frames::F16Frame`, 8 bytes a pixel:
+32 bpc projects keep **half-float frames** (`frames::F16Frame`, 8 bytes a pixel:
 the RAM preview holds half as many as of 8-bit frames). They are rendered without Project
 Settings ▸ HDR (`RenderOpts::skip_hdr_step`), so the values above 1.0 stay. The viewer's
 **display pass** (`engine::viewer::DisplayPass`; on the GPU `ui-egui/src/display_gpu.rs` +
@@ -273,7 +273,13 @@ stay 8-bit with the HDR step applied when rendered; they go through the same pas
 a channel view or a display conversion applies, else they are drawn as they are. Panels that
 read the viewer's pixels as 8-bit (Video Preview, keyers, thumbnails) get the half-float frame
 converted on demand with the HDR step and without the exposure; the Info panel shows the
-frame's float values. The browser keeps 8-bit frames for now (its frame workers send RGBA8).
+frame's float values. The browser keeps 8-bit frames while the viewer draws plainly (no
+exposure, channel view, region of interest or Extended Viewer;
+`EffectcraftApp::f16_viewer_frames`): its GPU compositor then keeps frames on the GPU, finished
+with the HDR step. Otherwise its frame workers
+send half floats (`FrameReply::Frame` `half`), the Origin Private File System keeps them as
+half-float entries, and the pass runs on the page's device (WebGPU or WebGL2: a render pass);
+its 8-bit frames keep the CPU pass, byte for byte as before.
 
 A persistent **disk cache** (`render::disk_cache`, Settings ▸ Media & Disk Cache) backs both
 the layer cache and the viewer's RAM preview: layer buffers that were slow to render, every
@@ -501,7 +507,17 @@ after every effect, and the comp after every layer (16 bpc uses 0..32768), so ov
 (Add, Screen, Exposure…) only survive in 32 bpc; blend modes without HDR support clamp their
 inputs in 32 bpc. With a working space (sRGB, Rec. 709, Rec. 2020, Display P3; matrices derived
 from the published primaries), footage is converted from its colour profile (stream metadata or
-Interpret Footage, else sRGB) and the top-level comp is converted to the sRGB display. Linearize
+Interpret Footage, else sRGB) and the top-level comp is converted to the sRGB display. Rec. 2100
+HLG footage with Interpret Footage ▸ Tone Map HDR to SDR (on for HLG imports) is converted as an
+SDR display shows it (`Conversion::hlg_to_sdr`: craft-libs' BT.2100 OOTF for 100 cd/m²,
+`craft_color_transform::hlg::Ootf`, HLG 100% at SDR white; the GPU kernel takes its weights and
+exponent), unless Interpret Footage ▸ Preserve RGB is on too: that passes the file's values
+through unconverted and wins (`Footage::tone_map_hdr_applies`). Without Preserve RGB and without
+a working space it always is, into the Working Gamma's encoding: nothing converts to the output
+space then, so an HDR output space doesn't stop it. With one it is
+converted into the working space while the working and output spaces are both SDR; an HDR
+working or output space (Rec. 2100 PQ or HLG) keeps the BT.2408 scene-light mapping
+(`Pipe::hlg_to_sdr`). Linearize
 Working Space runs everything in linear light; Blend Colors Using 1.0 Gamma linearises only for
 blending. Layer cache keys include these settings. Project Settings ▸ HDR (compand / tone
 mapping) is the last top-level step, for standard-dynamic-range displays and outputs; OpenEXR

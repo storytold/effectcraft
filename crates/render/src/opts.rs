@@ -15,6 +15,10 @@ pub struct RenderOpts {
     pub draft: bool,
     /// 3D view camera override (viewer Front/Top/Custom views); None = the comp's active camera.
     pub view: Option<three_d::CameraState>,
+    /// A camera layer the top-level comp looks through instead of its active camera (viewer 3D
+    /// View menu); evaluated at each frame's own time. Without a [`RenderOpts::view`] override
+    /// only; a layer that is gone or no longer a camera leaves the active camera.
+    pub camera: Option<effectcraft_project::LayerId>,
     /// CPU or GPU compositor (the GPU needs [`Renderer::accel`]).
     pub backend: Backend,
     /// Region of interest `[x, y, w, h]` in comp pixels (viewer only): the top-level frame covers
@@ -50,6 +54,7 @@ impl Default for RenderOpts {
             guides: false,
             draft: false,
             view: None,
+            camera: None,
             roi: None,
             backend: Backend::Cpu,
             nested_switches: true,

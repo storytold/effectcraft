@@ -704,7 +704,7 @@ fn a_called_off_render_keeps_nothing_in_the_layer_cache() {
     let (p, cid) = cache_scene();
     let t = Tick::from_seconds_f64(0.5);
     let cache = crate::LayerCache::default();
-    let off = crate::CancellableFootage { inner: &crate::NoFootage, cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)) };
+    let off = crate::CancellableFootage { inner: &crate::NoFootage, cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)), pictured: None };
     let mut r = crate::Renderer::new(&p, &off, crate::RenderOpts::default());
     r.cache = Some(&cache);
     r.comp_frame(cid, t);

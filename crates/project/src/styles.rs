@@ -16,7 +16,7 @@ use effectcraft_keyframe::{Gradient, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::build::Ids;
-use crate::props::{GroupKind, ParamUi, PropGroup, Property};
+use crate::props::{GroupKind, ParamUi, PropGroup, Property, Uid};
 use crate::{Comp, Layer, Project};
 
 /// Match id of the layer's Layer Styles group.
@@ -95,6 +95,37 @@ pub const STROKE_POSITION: &[&str] = &["Outside", "Inside", "Center"];
 /// Default Global Light (Photoshop / After Effects defaults).
 pub const DEFAULT_ANGLE: f64 = 120.0;
 pub const DEFAULT_ALTITUDE: f64 = 30.0;
+
+pub const USE_GLOBAL_LIGHT: &str = "useGlobalLight";
+
+const GLOBAL_LIGHT_LINKS: &[(&str, &str, &str)] = &[
+    ("dropShadow", "angle", "globalLightAngle"),
+    ("innerShadow", "angle", "globalLightAngle"),
+    ("bevelEmboss", "angle", "globalLightAngle"),
+    ("bevelEmboss", "altitude", "globalLightAltitude"),
+];
+
+pub fn global_light_source(style: &str, prop: &str) -> Option<&'static str> {
+    GLOBAL_LIGHT_LINKS.iter().find(|(s, p, _)| *s == style && *p == prop).map(|(_, _, g)| *g)
+}
+
+pub struct GlobalLightLink<'a> {
+    pub switch: &'a Property,
+    /// The Blending Options value. `None` when the layer lacks it: the renderer then still links the
+    /// style and uses [`Self::default`], so the UI must too.
+    pub global: Option<&'a Property>,
+    /// The value the renderer uses for the Global Light when [`Self::global`] is `None`.
+    pub default: f64,
+}
+
+pub fn global_light_link(layer: &Layer, uid: Uid) -> Option<GlobalLightLink<'_>> {
+    let ls = layer.layer_styles()?;
+    let style = ls.groups().find(|g| g.props().any(|p| p.uid == uid))?;
+    let prop = style.props().find(|p| p.uid == uid)?;
+    let source = global_light_source(&style.match_id, &prop.match_id)?;
+    let default = if source == "globalLightAltitude" { DEFAULT_ALTITUDE } else { DEFAULT_ANGLE };
+    Some(GlobalLightLink { switch: style.get(USE_GLOBAL_LIGHT)?, global: ls.sub(BLENDING).and_then(|b| b.get(source)), default })
+}
 
 /// A composition's Global Light, mirrored into every layer's Blending Options.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -197,7 +228,7 @@ pub fn style(ids: &mut Ids, id: &str) -> Option<PropGroup> {
             mode(ids, "blendMode", "Blend Mode", BlendMode::Multiply),
             color(ids, "color", "Color", rgb(0, 0, 0)),
             pct(ids, "opacity", "Opacity", 75.0),
-            check(ids, "useGlobalLight", "Use Global Light", true),
+            check(ids, USE_GLOBAL_LIGHT, "Use Global Light", false),
             angle(ids, "angle", "Angle", DEFAULT_ANGLE),
             ids.prop("distance", "Distance", Value::Scalar(5.0)).with_ui(crate::build::slider(0.0, 30000.0, 0.0, 100.0, 1)),
             pct(ids, "spread", "Spread", 0.0),
@@ -209,7 +240,7 @@ pub fn style(ids: &mut Ids, id: &str) -> Option<PropGroup> {
             mode(ids, "blendMode", "Blend Mode", BlendMode::Multiply),
             color(ids, "color", "Color", rgb(0, 0, 0)),
             pct(ids, "opacity", "Opacity", 75.0),
-            check(ids, "useGlobalLight", "Use Global Light", true),
+            check(ids, USE_GLOBAL_LIGHT, "Use Global Light", false),
             angle(ids, "angle", "Angle", DEFAULT_ANGLE),
             ids.prop("distance", "Distance", Value::Scalar(5.0)).with_ui(crate::build::slider(0.0, 30000.0, 0.0, 100.0, 1)),
             pct(ids, "choke", "Choke", 0.0),
@@ -252,7 +283,7 @@ pub fn style(ids: &mut Ids, id: &str) -> Option<PropGroup> {
             pop(ids, "direction", "Direction", 0, BEVEL_DIRECTION),
             px(ids, "size", "Size", 5.0, 250.0),
             px(ids, "soften", "Soften", 0.0, 16.0),
-            check(ids, "useGlobalLight", "Use Global Light", true),
+            check(ids, USE_GLOBAL_LIGHT, "Use Global Light", false),
             angle(ids, "angle", "Angle", DEFAULT_ANGLE),
             ids.prop("altitude", "Altitude", Value::Scalar(DEFAULT_ALTITUDE)).with_ui(ParamUi::Angle),
             mode(ids, "highlightMode", "Highlight Mode", BlendMode::Screen),
@@ -482,6 +513,22 @@ mod tests {
             assert_eq!(g.name, *name);
             assert!(!g.children.is_empty());
         }
+    }
+
+    /// A style whose Blending Options is missing (project data written by hand) is still linked:
+    /// the renderer uses the default Global Light for it, so the UI shows the link too.
+    #[test]
+    fn a_style_linked_without_blending_options_stays_linked() {
+        let (mut p, comp, mut l) = setup();
+        let gl = comp.global_light.clone();
+        let mut ids = Ids(&mut p.next_id);
+        add_style(&mut l, &mut ids, "dropShadow", &gl, true).unwrap();
+        let angle = l.layer_styles().unwrap().sub("dropShadow").unwrap().get("angle").unwrap().uid;
+        assert!(global_light_link(&l, angle).is_some_and(|link| link.global.is_some()), "linked to Blending Options");
+        l.props.sub_mut(GROUP).unwrap().children.retain(|c| c.match_id() != BLENDING);
+        let link = global_light_link(&l, angle).expect("still linked to Global Light");
+        assert!(link.global.is_none());
+        assert_eq!(link.default, DEFAULT_ANGLE);
     }
 
     #[test]

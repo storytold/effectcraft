@@ -473,11 +473,98 @@ fn forced_tracked_text_on_a_closed_path_closes_with_the_same_gap() {
 }
 
 #[test]
-fn trailing_spaces_leave_forced_text_on_a_loop_where_it_was() {
-    use effectcraft_keyframe::text_doc::Direction;
-    let drawn = |text: &str, direction: Direction, tracking: f64, space_tracking: Option<f64>| -> Vec<kurbo::Point> {
+fn forced_kerned_text_on_a_closed_path_closes_with_the_same_gap() {
+    use effectcraft_keyframe::text_doc::Kerning;
+    for kern in [-300.0, 600.0] {
+        for text in ["AAAA", "AAAA "] {
+            let (mut p, cid, comp) = setup(400, 400);
+            let mut l = text_layer(&mut p, &comp, TextDoc { kerning: Kerning::Manual(kern), ..doc(text, 30.0) });
+            let ring: Vec<[f64; 2]> = (0..64)
+                .map(|k| {
+                    let a = k as f64 * std::f64::consts::TAU / 64.0;
+                    [200.0 + 120.0 * a.sin(), 200.0 - 120.0 * a.cos()]
+                })
+                .collect();
+            mask(&mut p, &mut l, &ring, true);
+            set(&mut l, "text/pathOptions/path", Value::Enum(1));
+            set(&mut l, "text/pathOptions/forceAlignment", Value::Bool(true));
+            p.comp_mut(cid).unwrap().layers.push(l);
+            let g = glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]);
+            assert_eq!(g.len(), 4);
+            let c: Vec<kurbo::Point> = g.iter().map(|x| effectcraft_path::bounds(std::slice::from_ref(&x.0)).unwrap().center()).collect();
+            let gaps: Vec<f64> = (0..4).map(|i| c[i].distance(c[(i + 1) % 4])).collect();
+            let (lo, hi) = gaps.iter().fold((f64::INFINITY, 0.0f64), |(lo, hi), g| (lo.min(*g), hi.max(*g)));
+            assert!(hi < lo * 1.03, "{text:?}, manual kerning {kern}: every gap, the closing one too, is the same: {gaps:?}");
+        }
+    }
+}
+
+#[test]
+fn forced_text_on_a_partial_arc_of_a_loop_puts_its_end_pivots_on_the_margins() {
+    // A closed square, 200 a side, from (100, 100) clockwise: 800 long. First Margin 100 is
+    // (200, 100) on the top side; Last Margin 300 is 500 along, (200, 300) on the bottom side.
+    let square = [[100.0, 100.0], [300.0, 100.0], [300.0, 300.0], [100.0, 300.0]];
+    for tracking in [0.0, 300.0] {
         let (mut p, cid, comp) = setup(400, 400);
-        let mut d = TextDoc { tracking, direction, ..doc(text, 30.0) };
+        let mut l = text_layer(&mut p, &comp, TextDoc { tracking, ..doc("AAAA", 30.0) });
+        mask(&mut p, &mut l, &square, true);
+        set(&mut l, "text/pathOptions/path", Value::Enum(1));
+        // A clockwise loop runs inside, counter-clockwise, unless Reverse Path flips it: this one
+        // is to run clockwise from its first vertex, so Reverse Path is on.
+        set(&mut l, "text/pathOptions/reversePath", Value::Bool(true));
+        set(&mut l, "text/pathOptions/forceAlignment", Value::Bool(true));
+        set(&mut l, "text/pathOptions/firstMargin", Value::Scalar(100.0));
+        set(&mut l, "text/pathOptions/lastMargin", Value::Scalar(300.0));
+        p.comp_mut(cid).unwrap().layers.push(l);
+        let g = glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]);
+        assert_eq!(g.len(), 4);
+        let c: Vec<kurbo::Point> = g.iter().map(|x| effectcraft_path::bounds(std::slice::from_ref(&x.0)).unwrap().center()).collect();
+        // The first character stands on the top side, the last on the bottom side.
+        assert!(c[0].y < 100.0 && c[3].y > 300.0, "tracking {tracking}: {c:?}");
+        // The first character's slot is its advance and the tracking after it (in 1/1000 em), so
+        // its ink is half a tracking step before its pivot; the line's last character has no
+        // tracking after it, so its ink is centred on its pivot.
+        let half_step = tracking / 1000.0 * 30.0 / 2.0;
+        let off = [c[0].x + half_step - 200.0, c[3].x - 200.0];
+        assert!(off.iter().all(|d| d.abs() < 3.0), "tracking {tracking}: first and last pivots off the margins by {off:?}: {c:?}");
+        if tracking == 0.0 {
+            // Four evenly spaced pivots go 400 / 3 apart: the middle two at 100 + 400 / 3 and
+            // 100 + 800 / 3 along, (300, 100 + 100 / 3) and (300, 100 + 500 / 3) on the right side.
+            let off = [c[1].y - (100.0 + 100.0 / 3.0), c[2].y - (100.0 + 500.0 / 3.0)];
+            assert!(c[1].x > 300.0 && c[2].x > 300.0, "{c:?}");
+            assert!(off.iter().all(|d| d.abs() < 3.0), "the middle pivots are off even spacing by {off:?}: {c:?}");
+        }
+    }
+}
+
+#[test]
+fn a_single_tracked_character_on_a_loop_stays_where_it_is() {
+    let square = [[100.0, 100.0], [300.0, 100.0], [300.0, 300.0], [100.0, 300.0]];
+    let centre_for = |tracking: f64| {
+        let (mut p, cid, comp) = setup(400, 400);
+        let mut l = text_layer(&mut p, &comp, TextDoc { tracking, ..doc("A", 30.0) });
+        mask(&mut p, &mut l, &square, true);
+        set(&mut l, "text/pathOptions/path", Value::Enum(1));
+        // Clockwise from its first vertex: Reverse Path on (see the partial arc test).
+        set(&mut l, "text/pathOptions/reversePath", Value::Bool(true));
+        set(&mut l, "text/pathOptions/forceAlignment", Value::Bool(true));
+        set(&mut l, "text/pathOptions/firstMargin", Value::Scalar(100.0));
+        p.comp_mut(cid).unwrap().layers.push(l);
+        let g = glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]);
+        assert_eq!(g.len(), 1);
+        effectcraft_path::bounds(std::slice::from_ref(&g[0].0)).unwrap().center()
+    };
+    // Tracking has no gap to fill round one character, so the glyph's centre does not move.
+    let (plain, tracked) = (centre_for(0.0), centre_for(300.0));
+    assert!((plain - tracked).hypot() < 1.0, "{plain:?} against {tracked:?}");
+}
+
+#[test]
+fn trailing_spaces_leave_forced_text_on_a_loop_where_it_was() {
+    use effectcraft_keyframe::text_doc::{Direction, Kerning};
+    let drawn = |text: &str, direction: Direction, kerning: Kerning, tracking: f64, space_tracking: Option<f64>| -> Vec<kurbo::Point> {
+        let (mut p, cid, comp) = setup(400, 400);
+        let mut d = TextDoc { tracking, direction, kerning, ..doc(text, 30.0) };
         if let Some(t) = space_tracking {
             d.apply_style(text.trim_end().chars().count()..text.chars().count(), |s| s.tracking = t);
         }
@@ -495,16 +582,18 @@ fn trailing_spaces_leave_forced_text_on_a_loop_where_it_was() {
         let g = glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]);
         g.iter().map(|x| effectcraft_path::bounds(std::slice::from_ref(&x.0)).unwrap().center()).collect()
     };
-    for (letters, direction) in [("A", Direction::Ltr), ("ABCD", Direction::Ltr), ("\u{05D0}\u{05D1}\u{05D2}", Direction::Rtl)] {
-        for tracking in [0.0, 300.0] {
-            let alone = drawn(letters, direction, tracking, None);
-            assert_eq!(alone.len(), letters.chars().count(), "{letters:?} draws every letter");
-            for spaces in 1..=3 {
-                let text = format!("{letters}{}", " ".repeat(spaces));
-                for space_tracking in [None, Some(-150.0)] {
-                    let with = drawn(&text, direction, tracking, space_tracking);
-                    let moved = alone.len() != with.len() || alone.iter().zip(&with).any(|(a, b)| a.distance(*b) > 1e-6);
-                    assert!(!moved, "{text:?}, tracking {tracking}, spaces' tracking {space_tracking:?}: {alone:?} became {with:?}");
+    for kerning in [Kerning::Metrics, Kerning::Manual(600.0)] {
+        for (letters, direction) in [("A", Direction::Ltr), ("ABCD", Direction::Ltr), ("\u{05D0}\u{05D1}\u{05D2}", Direction::Rtl)] {
+            for tracking in [0.0, 300.0] {
+                let alone = drawn(letters, direction, kerning, tracking, None);
+                assert_eq!(alone.len(), letters.chars().count(), "{letters:?} draws every letter");
+                for spaces in 1..=3 {
+                    let text = format!("{letters}{}", " ".repeat(spaces));
+                    for space_tracking in [None, Some(-150.0)] {
+                        let with = drawn(&text, direction, kerning, tracking, space_tracking);
+                        let moved = alone.len() != with.len() || alone.iter().zip(&with).any(|(a, b)| a.distance(*b) > 1e-6);
+                        assert!(!moved, "{text:?}, kerning {kerning:?}, tracking {tracking}, spaces' tracking {space_tracking:?}: {alone:?} became {with:?}");
+                    }
                 }
             }
         }

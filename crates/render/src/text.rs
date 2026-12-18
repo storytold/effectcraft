@@ -795,6 +795,90 @@ fn line_content(glyphs: &[CharGlyph], line: std::ops::Range<usize>) -> std::ops:
     first..content.next_back().unwrap_or(first) + 1
 }
 
+/// The glyph index range of each line, in visual order.
+fn line_spans(glyphs: &[CharGlyph]) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        let line = glyphs.get(start)?.line_index;
+        let end = start + glyphs[start..].iter().take_while(|g| g.line_index == line).count();
+        let span = start..end;
+        start = end;
+        Some(span)
+    })
+}
+
+/// What a forced loop changes in each character's slot (its advance, in pixels). On each line's
+/// last visible character, `closing` is the gap across the loop's seam: the tracking after it and
+/// the manual kern the first character would have had, as every other gap has. `trim` is the kern
+/// of the space after it on a line with trailing white space: the advance includes it, but the
+/// visible content's fit must not.
+#[derive(Default)]
+struct LoopGaps {
+    closing: Vec<f64>,
+    trim: Vec<f64>,
+}
+
+impl LoopGaps {
+    /// The change to a character's advance that its slot on the loop takes.
+    fn fit(&self, gi: usize) -> f64 {
+        self.closing[gi] - self.trim[gi]
+    }
+}
+
+/// The closing gaps and trims of each line of a forced loop (none unless `forced_loop`).
+fn loop_gaps(lay: &TextLayout, forced_loop: bool) -> LoopGaps {
+    let n = lay.glyphs.len();
+    let mut gaps = LoopGaps { closing: vec![0.0; n], trim: vec![0.0; n] };
+    if !forced_loop {
+        return gaps;
+    }
+    let style = |gi: usize| lay.styles.get(lay.glyphs[gi].run).map(effectcraft_text::text_style);
+    for line in line_spans(&lay.glyphs) {
+        let content = line_content(&lay.glyphs, line.clone());
+        let visible = content.clone().filter(|&gi| !lay.glyphs[gi].is_space).count();
+        if visible == 0 {
+            continue;
+        }
+        let tail = content.end - 1;
+        if tail + 1 < line.end {
+            gaps.trim[tail] = lay.glyphs[tail + 1].space_before;
+        }
+        // A line of one visible character is not fitted (it stays on First Margin), so it has no
+        // closing gap to make up.
+        if visible > 1 {
+            let tracking = style(tail).map_or(0.0, |st| f64::from(st.tracking_step()));
+            let kern = style(content.start).map_or(0.0, |st| f64::from(st.manual_kern_step()));
+            gaps.closing[tail] = tracking + kern;
+        }
+    }
+    gaps
+}
+
+/// The arc-length offset of every character on a path, line by line (see
+/// [`path_text::arc_positions`]); `origin` and `slot` give a character's origin and slot.
+fn arc_offsets(
+    lay: &TextLayout,
+    xfs: &[CharXf],
+    fit: &path_text::PathFit,
+    align: u8,
+    origin: impl Fn(usize) -> [f64; 2],
+    slot: impl Fn(usize) -> f64,
+) -> Vec<f64> {
+    let mut arc = vec![0.0f64; lay.glyphs.len()];
+    for span in line_spans(&lay.glyphs) {
+        let line = lay.glyphs[span.start].line_index;
+        let content = line_content(&lay.glyphs, span.clone());
+        let (first, last) = (content.start, content.end - 1);
+        let xs: Vec<f64> = span.clone().map(|gi| origin(gi)[0] + slot(gi) / 2.0).collect();
+        let ends = [origin(first)[0] - xfs[first].track_before, origin(last)[0] + slot(last) + xfs[last].track_after];
+        let lb = lay.line_boxes.get(line).copied().unwrap_or([0.0; 4]);
+        let visible = first - span.start..last + 1 - span.start;
+        let pos = path_text::arc_positions(&xs, visible, [lb[0], lb[0] + lb[2]], ends, align, fit);
+        arc[span.clone()].copy_from_slice(&pos);
+    }
+    arc
+}
+
 /// Lay out and animate a text layer.
 pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
     text_geom_placed(ctx, layer).map(|(geom, _)| geom)
@@ -868,20 +952,21 @@ fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Optio
     // a line grows from where its paragraph's alignment pins it (left, centre or right).
     let paras = doc.paras();
     let on_path = text_path(ctx, layer, text);
-    let forced_loop = on_path.as_ref().is_some_and(|(pm, _, force, ..)| pm.closed && *force);
-    let mut closing_tracking = vec![0.0f64; n];
+    let path_fit = on_path.as_ref().map(|(pm, _, force, fm, lm)| path_text::PathFit {
+        length: pm.length(),
+        closed: pm.closed,
+        first_margin: *fm,
+        last_margin: *lm,
+        force: *force,
+    });
+    // Only a line spread round the whole loop closes it with tracking; on a partial arc the last
+    // visible pivot sits on Last Margin, as on an open path.
+    let forced_loop = path_fit.is_some_and(|fit| fit.spans_loop());
+    let gaps = loop_gaps(&lay, forced_loop);
     let mut shift = vec![0.0f64; n];
-    let mut li_start = 0;
-    while li_start < n {
+    for span in line_spans(&lay.glyphs) {
+        let (li_start, li_end) = (span.start, span.end);
         let line = lay.glyphs[li_start].line_index;
-        let mut li_end = li_start;
-        while li_end < n && lay.glyphs[li_end].line_index == line {
-            li_end += 1;
-        }
-        if forced_loop {
-            let tail = line_content(&lay.glyphs, li_start..li_end).end - 1;
-            closing_tracking[tail] = lay.styles.get(lay.glyphs[tail].run).map_or(0.0, |st| f64::from(effectcraft_text::text_style(st).tracking_step()));
-        }
         let mut pen = 0.0;
         let justify = lay.layout.lines.get(line).and_then(|l| paras.get(l.para)).map_or(doc.justify, |p| p.justify);
         let (mut la, mut la_k) = (50.0 * f64::from(align_index(justify)), 0.0);
@@ -892,7 +977,7 @@ fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Optio
             // the Character panel's tracking in 1/1000 em.
             pen += x.track_before;
             shift[gi] = pen;
-            pen += x.track_after + vadv[gi] + closing_tracking[gi];
+            pen += x.track_after + vadv[gi] + gaps.closing[gi];
             if x.line_anchor_k > la_k {
                 la = x.line_anchor;
                 la_k = x.line_anchor_k;
@@ -902,7 +987,6 @@ fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Optio
         for s in &mut shift[li_start..li_end] {
             *s -= back;
         }
-        li_start = li_end;
     }
 
     // Glyph origins after tracking / line spacing, and pivots by anchor point grouping.
@@ -938,27 +1022,11 @@ fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Optio
     // Path Options.
     let align = align_index(doc.justify);
     let first_baseline = lay.line_boxes.first().map(|b| b[1]).unwrap_or(0.0);
-    let mut arc = vec![0.0f64; n];
-    if let Some((pm, _, force, fm, lm)) = &on_path {
-        let mut i = 0;
-        while i < n {
-            let line = lay.glyphs[i].line_index;
-            let mut j = i;
-            while j < n && lay.glyphs[j].line_index == line {
-                j += 1;
-            }
-            let content = line_content(&lay.glyphs, i..j);
-            let (first, last) = (content.start, content.end - 1);
-            let slot = |gi: usize| advance(gi) + closing_tracking[gi];
-            let xs: Vec<f64> = (i..j).map(|gi| origin(gi)[0] + slot(gi) / 2.0).collect();
-            let ends = [origin(first)[0] - xfs[first].track_before, origin(last)[0] + slot(last) + xfs[last].track_after];
-            let lb = lay.line_boxes.get(line).copied().unwrap_or([0.0; 4]);
-            let fit = path_text::PathFit { length: pm.length(), closed: pm.closed, first_margin: *fm, last_margin: *lm, force: *force };
-            let pos = path_text::arc_positions(&xs, first - i..last + 1 - i, [lb[0], lb[0] + lb[2]], ends, align, &fit);
-            arc[i..j].copy_from_slice(&pos);
-            i = j;
-        }
-    }
+    let slot = |gi: usize| advance(gi) + gaps.fit(gi);
+    let arc = match &path_fit {
+        Some(fit) => arc_offsets(&lay, &xfs, fit, align, origin, slot),
+        None => vec![0.0f64; n],
+    };
 
     let base = doc.base_style();
     let mut glyphs = Vec::with_capacity(n);
@@ -976,7 +1044,8 @@ fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Optio
         let o = origin(gi);
         let st = lay.styles.get(g.run).unwrap_or(&base);
         let size = st.size;
-        let adv = advance(gi) + closing_tracking[gi];
+        // The slot the pivot sits in: the advance, with the closing gap of a loop's last character.
+        let adv = advance(gi) + gaps.fit(gi);
         let pivot = match extents.get(&group_key(g)) {
             Some(e) if grouping != 0 => [(e[0] + e[2]) / 2.0 + galign[0] / 100.0 * (e[2] - e[0]), (e[1] + e[3]) / 2.0 + galign[1] / 100.0 * size],
             _ => [o[0] + adv / 2.0 + galign[0] / 100.0 * adv, o[1] + galign[1] / 100.0 * size],
@@ -1011,8 +1080,8 @@ fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Optio
                 let (p, a) = substituted_glyph(ctx, st, c);
                 let dx = match x.char_align {
                     0 => 0.0,
-                    2 => g.advance - a,
-                    _ => (g.advance - a) / 2.0,
+                    2 => adv - a,
+                    _ => (adv - a) / 2.0,
                 };
                 kurbo::Affine::translate((dx, 0.0)) * p
             }

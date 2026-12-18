@@ -2909,6 +2909,7 @@ dependencies = [
 name = "effectcraft-color"
 version = "0.26.0"
 dependencies = [
+ "craft-color-transform",
  "serde",
 ]
 
@@ -2960,6 +2961,7 @@ dependencies = [
  "effectcraft-time",
  "effectcraft-track",
  "exr",
+ "half",
  "image",
  "kurbo",
  "log",
@@ -3032,6 +3034,7 @@ name = "effectcraft-gpu"
 version = "0.26.0"
 dependencies = [
  "bytemuck",
+ "craft-color-transform",
  "effectcraft-color",
  "effectcraft-effects",
  "effectcraft-geom",
@@ -3435,6 +3438,7 @@ dependencies = [
  "sys-locale",
  "tempfile",
  "toml",
+ "wasm-bindgen-futures",
  "web-time",
 ]
 

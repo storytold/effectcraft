@@ -27,9 +27,10 @@
 //! registers with egui-wgpu and draws directly; pixels are read back only when something needs
 //! them (Info panel, eyedroppers, histograms).
 //!
-//! 32 bpc projects keep half-float frames on the desktop ([`F16Frame`], rendered without the HDR
-//! step): twice the bytes of an 8-bit frame, so the RAM preview holds half as many. The disk
-//! cache keeps them as half-float entries.
+//! 32 bpc projects keep half-float frames ([`F16Frame`], rendered without the HDR step): twice
+//! the bytes of an 8-bit frame, so the RAM preview holds half as many. The disk cache keeps them
+//! as half-float entries. The browser does so only while the viewer needs the range (see
+//! `EffectcraftApp::f16_viewer_frames`).
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -154,6 +155,12 @@ pub enum FrameImage {
     Cpu(Arc<egui::ColorImage>),
     CpuF16(Arc<F16Frame>),
     Gpu(Arc<DisplayFrame>),
+}
+
+pub(crate) struct ViewerFrame {
+    pub key: FrameKey,
+    pub image: FrameImage,
+    pub render_time: Option<std::time::Duration>,
 }
 
 impl FrameImage {
@@ -284,6 +291,7 @@ struct Cached {
     used: u64,
     /// What rendering it took, in microseconds (a typical cost when not timed).
     cost_us: u64,
+    render_us: Option<u64>,
 }
 
 /// A disk cache and its drop generation ([`DiskCache::drop_generation`]) when a render started.
@@ -364,12 +372,11 @@ impl Cache {
             }
         }
         let (sz, gpu) = (img.bytes(), img.is_gpu());
-        let cost_us = took.map_or_else(
-            || effectcraft_engine::render::memory::default_cost(sz, effectcraft_engine::render::memory::DEFAULT_PREVIEW_US_PER_MB),
-            |t| u64::try_from(t.as_micros()).unwrap_or(u64::MAX).max(1),
-        );
+        let render_us = took.map(|t| u64::try_from(t.as_micros()).unwrap_or(u64::MAX).max(1));
+        let cost_us =
+            render_us.unwrap_or_else(|| effectcraft_engine::render::memory::default_cost(sz, effectcraft_engine::render::memory::DEFAULT_PREVIEW_US_PER_MB));
         let used = effectcraft_engine::render::memory::tick();
-        if let Some(old) = self.map.insert(k, Cached { img, pane, files, since, used, cost_us }) {
+        if let Some(old) = self.map.insert(k, Cached { img, pane, files, since, used, cost_us, render_us }) {
             self.forget(&old.img);
         } else {
             self.series.clear();
@@ -738,13 +745,42 @@ pub struct RemoteJob {
     pub disk_key: Option<u128>,
 }
 
-/// Premultiplied RGBA8 pixels from a [`RemoteFrames`] renderer.
+/// A frame from a [`RemoteFrames`] renderer.
 pub struct RemoteFrame {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub pixels: RemotePixels,
     /// Render time (ms).
     pub ms: f64,
+}
+
+/// A remote frame's pixels.
+pub enum RemotePixels {
+    /// Premultiplied RGBA8.
+    Rgba8(Vec<u8>),
+    /// Premultiplied RGBA half floats (IEEE binary16 bits): a frame rendered without the HDR
+    /// step (`RenderOpts::skip_hdr_step`, see [`f16_frames`]).
+    F16(Vec<u16>),
+}
+
+impl RemoteFrame {
+    /// The frame of a sealed disk-cache entry (8-bit or half floats; `disk_cache::frame_entry`,
+    /// written by `effectcraft_engine::remote::disk_entry`) if its source files are unchanged.
+    pub fn from_disk_entry(data: &[u8], virtual_id: Option<disk_cache::VirtualFileId<'_>>) -> Option<RemoteFrame> {
+        let frame = |width, height, pixels| RemoteFrame { width, height, pixels, ms: 0.0 };
+        match disk_cache::read_frame_entry(data, virtual_id) {
+            Some(f) => Some(frame(f.width, f.height, RemotePixels::Rgba8(f.rgba))),
+            None => disk_cache::read_frame_entry_f16(data, virtual_id).map(|f| frame(f.width, f.height, RemotePixels::F16(f.rgba))),
+        }
+    }
+
+    /// The frame as a cached viewer frame; `encoding`: how a half-float frame is encoded.
+    fn into_image(self, encoding: effectcraft_engine::viewer::FrameEncoding) -> FrameImage {
+        match self.pixels {
+            RemotePixels::Rgba8(px) => FrameImage::Cpu(Arc::new(egui::ColorImage::from_rgba_premultiplied([self.width as usize, self.height as usize], &px))),
+            RemotePixels::F16(bits) => FrameImage::CpuF16(Arc::new(F16Frame::from_bits(self.width, self.height, bits, encoding))),
+        }
+    }
 }
 
 /// Called once with a remote frame (or why there is none).
@@ -818,7 +854,7 @@ pub struct Frames {
     /// the OS refused the threads: those frames then render on `pool` too.
     lanes: Arc<[rayon::ThreadPool]>,
     ctx: Option<egui::Context>,
-    /// Render time of the last viewer (urgent) frame in ms, for the Info panel / perf readout.
+    /// Render time of the last viewer (urgent) frame in ms, for ui.inspect's renderMs.
     pub last_ms: Arc<Mutex<f64>>,
     content_keys: ContentKeys,
     /// Size and content hash for paths with no native metadata (the browser's file table): to
@@ -998,16 +1034,11 @@ impl Frames {
     }
 }
 
-/// Whether viewer frames of a project with `settings` are half floats ([`F16Frame`], rendered
-/// with `RenderOpts::skip_hdr_step`): 32 bpc on the desktop. The browser's frames (its frame
-/// worker's RGBA8, the GPU compositor's display textures) stay 8-bit for now.
+/// Whether viewer frames of a project with `settings` can be half floats ([`F16Frame`], rendered
+/// with `RenderOpts::skip_hdr_step`): 32 bpc. The browser keeps 8-bit frames while the viewer
+/// draws plainly (`EffectcraftApp::f16_viewer_frames`).
 pub fn f16_frames(settings: &effectcraft_engine::project::ProjectSettings) -> bool {
-    cfg!(not(target_arch = "wasm32")) && settings.bit_depth.levels().is_none()
-}
-
-/// Bytes per pixel of the viewer frames of a project with `settings` (see [`f16_frames`]).
-pub fn frame_pixel_bytes(settings: &effectcraft_engine::project::ProjectSettings) -> usize {
-    if f16_frames(settings) { F16_PIXEL_BYTES } else { 4 }
+    settings.bit_depth.levels().is_none()
 }
 
 /// A rendered frame as a cached viewer frame: half floats for `skip_hdr_step` renders (see
@@ -1201,31 +1232,36 @@ impl Frames {
     /// or view while scrubbing or switching comps. The exact content lookup above also means an
     /// undo can immediately reuse an old cache entry, regardless of its original revision.
     pub fn get_for_viewer(&self, wanted: &FrameKey, shown: Option<&FrameKey>) -> Option<(FrameKey, FrameImage)> {
-        if let Some(img) = self.get(wanted) {
-            return Some((*wanted, img));
-        }
-        let shown = shown?;
-        if shown.comp != wanted.comp || shown.frame != wanted.frame || shown.view != wanted.view || shown.revision >= wanted.revision {
-            return None;
-        }
+        self.viewer_frame(wanted, shown).map(|frame| (frame.key, frame.image))
+    }
+
+    pub(crate) fn viewer_frame(&self, wanted: &FrameKey, shown: Option<&FrameKey>) -> Option<ViewerFrame> {
         let mut c = self.cache.lock().ok()?;
-        let newest = c
-            .map
-            .keys()
-            .filter(|k| {
-                k.revision > shown.revision
-                    && k.revision < wanted.revision
-                    && k.comp == wanted.comp
-                    && k.frame == wanted.frame
-                    && k.scale == wanted.scale
-                    && k.view == wanted.view
-                    && k.opts == wanted.opts
-            })
-            .max_by_key(|k| k.revision)
-            .copied()?;
-        let img = c.map.get(&newest).map(|c| c.img.clone())?;
-        c.touch(&newest);
-        Some((newest, img))
+        let key = if c.map.contains_key(wanted) {
+            *wanted
+        } else {
+            let shown = shown?;
+            if shown.comp != wanted.comp || shown.frame != wanted.frame || shown.view != wanted.view || shown.revision >= wanted.revision {
+                return None;
+            }
+            c.map
+                .keys()
+                .filter(|k| {
+                    k.revision > shown.revision
+                        && k.revision < wanted.revision
+                        && k.comp == wanted.comp
+                        && k.frame == wanted.frame
+                        && k.scale == wanted.scale
+                        && k.view == wanted.view
+                        && k.opts == wanted.opts
+                })
+                .max_by_key(|k| k.revision)
+                .copied()?
+        };
+        let cached = c.map.get(&key)?;
+        let frame = ViewerFrame { key, image: cached.img.clone(), render_time: cached.render_us.map(std::time::Duration::from_micros) };
+        c.touch(&key);
+        Some(frame)
     }
 
     /// The [`comp_content`] identity of `comp` in `project` at `revision` (taken once per
@@ -2134,6 +2170,7 @@ impl Frames {
             let t0 = web_time::Instant::now();
             // (a side pane's frames stay out of the disk cache)
             let disk_key = (remote.disk() && !pane).then(|| frame_disk_key(&w.content_keys, &job.src.project, &key, opts_hash(&job.opts)));
+            let encoding = effectcraft_engine::viewer::FrameEncoding::of(&job.src.project.settings, true);
             let rj = RemoteJob { project: job.src.project.clone(), revision: key.revision, comp: job.comp, t: job.t, opts: job.opts, disk_key };
             remote.start(
                 rj,
@@ -2142,10 +2179,7 @@ impl Frames {
                         *b = b.saturating_sub(1);
                     }
                     match r {
-                        Ok(f) => {
-                            let img = egui::ColorImage::from_rgba_premultiplied([f.width as usize, f.height as usize], &f.rgba);
-                            fw.finish_key(key, urgent, pane, FrameImage::Cpu(Arc::new(img)), None, None, t0);
-                        }
+                        Ok(f) => fw.finish_key(key, urgent, pane, f.into_image(encoding), None, None, t0),
                         Err(e) => {
                             // Not rendered (a stale revision, a lost worker): the viewer asks again.
                             log::debug!("remote frame: {e}");
@@ -2705,7 +2739,7 @@ struct Job {
 impl Job {
     /// The footage this job's render reads, called off with the job.
     fn footage(&self) -> CancellableFootage<'_> {
-        CancellableFootage { inner: self.src.footage.as_ref(), cancel: self.cancel.clone() }
+        CancellableFootage { inner: self.src.footage.as_ref(), cancel: self.cancel.clone(), pictured: None }
     }
 }
 
