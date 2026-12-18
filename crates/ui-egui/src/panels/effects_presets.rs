@@ -1059,4 +1059,84 @@ mod tests {
         let depth = cached_list(&ctx, make_key("blur", "gpu"), &reg, &[]);
         assert!(!Arc::ptr_eq(&filtered, &depth));
     }
+
+    /// Every field of the key must invalidate the cache and show in the rebuilt rows, or the
+    /// panel would keep drawing the old list after that input changed.
+    #[test]
+    fn effects_list_cache_rebuilds_rows_when_any_key_field_changes() {
+        let ctx = egui::Context::default();
+        let reg = effectcraft_engine::effects::all();
+        let base = ListCacheKey {
+            query: String::new(),
+            depth: "all".into(),
+            presets: true,
+            alphabetical: false,
+            favorites: vec![],
+            recent: vec![],
+            language: "en".into(),
+            user_ptr: 0,
+            reg_len: reg.len(),
+        };
+        let flat = |l: &CachedList| l.categories.iter().flat_map(|(_, v)| v.iter().copied()).collect::<Vec<usize>>();
+        let first = cached_list(&ctx, base.clone(), &reg, &[]);
+        let all_rows = flat(&first);
+        assert!(!all_rows.is_empty());
+        assert!(!first.text_presets.is_empty());
+        assert!(first.favs.is_empty() && first.recent.is_empty() && first.user_files.is_empty() && first.alphabetical.is_empty());
+
+        // Depth: the rebuilt rows are only the GPU effects, a subset of the unfiltered rows.
+        let gpu = cached_list(&ctx, ListCacheKey { depth: "gpu".into(), ..base.clone() }, &reg, &[]);
+        assert!(!Arc::ptr_eq(&first, &gpu));
+        let gpu_rows = flat(&gpu);
+        assert!(gpu_rows.iter().all(|&i| reg[i].gpu && all_rows.contains(&i)));
+        assert!(gpu_rows.len() < all_rows.len());
+
+        // Query: the rows are only effects that match it.
+        let blur = cached_list(&ctx, ListCacheKey { query: "blur".into(), ..base.clone() }, &reg, &[]);
+        let blur_rows = flat(&blur);
+        assert!(!blur_rows.is_empty() && blur_rows.len() < all_rows.len());
+        assert!(
+            blur_rows
+                .iter()
+                .all(|&i| effectcraft_engine::effects::name_matches(reg[i], "blur") || crate::i18n::effects::matches(reg[i].id, reg[i].name, "blur"))
+        );
+
+        // Presets off: no preset rows.
+        let no_presets = cached_list(&ctx, ListCacheKey { presets: false, ..base.clone() }, &reg, &[]);
+        assert!(!Arc::ptr_eq(&first, &no_presets));
+        assert!(no_presets.text_presets.is_empty() && no_presets.builtin_categories.is_empty());
+
+        // Alphabetical: one flat list instead of categories.
+        let alpha = cached_list(&ctx, ListCacheKey { alphabetical: true, ..base.clone() }, &reg, &[]);
+        assert!(!Arc::ptr_eq(&first, &alpha));
+        assert!(alpha.categories.is_empty());
+        assert_eq!(alpha.alphabetical.len(), all_rows.len());
+
+        // Favourites and recents: the rows name the effect.
+        let id = reg[0].id.to_string();
+        let favs = cached_list(&ctx, ListCacheKey { favorites: vec![id.clone()], ..base.clone() }, &reg, &[]);
+        assert!(!Arc::ptr_eq(&first, &favs));
+        assert_eq!(favs.favs, [0]);
+        let recent = cached_list(&ctx, ListCacheKey { recent: vec![id], ..base.clone() }, &reg, &[]);
+        assert!(!Arc::ptr_eq(&favs, &recent));
+        assert_eq!(recent.recent, [0]);
+        assert!(recent.favs.is_empty());
+
+        // A new language or a changed registry size misses even when nothing else changed.
+        let other = cached_list(&ctx, ListCacheKey { language: "fr".into(), ..base.clone() }, &reg, &[]);
+        assert!(!Arc::ptr_eq(&recent, &other));
+        let grown = cached_list(&ctx, ListCacheKey { reg_len: reg.len() + 1, ..base.clone() }, &reg, &[]);
+        assert!(!Arc::ptr_eq(&other, &grown));
+
+        // A refreshed user-preset scan (new Arc address) replaces the old rows with the same query.
+        let old = [PresetFile { name: "Old Look".into(), path: "/p/Old Look.ecpreset".into() }];
+        let new = [PresetFile { name: "New Look".into(), path: "/p/New Look.ecpreset".into() }, old[0].clone()];
+        let before = cached_list(&ctx, ListCacheKey { user_ptr: 1, ..base.clone() }, &reg, &old);
+        assert_eq!(before.user_files, old);
+        let after = cached_list(&ctx, ListCacheKey { user_ptr: 2, ..base.clone() }, &reg, &new);
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert_eq!(after.user_files, new);
+        let same = cached_list(&ctx, ListCacheKey { user_ptr: 2, ..base.clone() }, &reg, &new);
+        assert!(Arc::ptr_eq(&after, &same));
+    }
 }
