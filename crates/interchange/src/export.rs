@@ -1,7 +1,7 @@
 //! Compositions → timeline documents (File ▸ Export ▸ Adobe Premiere Pro Project…, which writes
 //! Final Cut Pro XML that Premiere Pro imports; FCPXML, OTIO and EDL on request).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use effectcraft_keyframe::{Interp, Value};
 use effectcraft_project::{Comp, Footage, FootageKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Project, Property};
@@ -203,7 +203,7 @@ fn plan(project: &Project, comp: &Comp, l: &Layer, opts: &ExportOptions) -> Plan
     }
     // A disabled instance still carries nested audio. Its picture cannot
     // require an encoder or block that audio from reaching the timeline.
-    if !l.switches.video && instance_overrides(project, l) {
+    if !l.switches.video && matches!(l.source, LayerSource::Comp { .. }) {
         return Plan::Nest;
     }
     let why = unsupported(project, comp, l, opts.format);
@@ -240,27 +240,41 @@ pub fn prerender_reason(project: &Project, comp: ItemId, layer: LayerId, opts: &
 /// precomps included when they are exported as nested sequences.
 pub fn plan_prerender(project: &Project, comp: ItemId, opts: &ExportOptions) -> Vec<(ItemId, LayerId)> {
     let mut out = vec![];
-    let mut seen = vec![];
-    fn walk(p: &Project, cid: ItemId, opts: &ExportOptions, out: &mut Vec<(ItemId, LayerId)>, seen: &mut Vec<ItemId>) {
-        if seen.contains(&cid) {
+    picture_comps(project, comp, opts, &mut |cid, l| {
+        out.push((cid, l.id));
+        true
+    });
+    out
+}
+
+/// Only follow visible picture edges. A sequence shared by hidden and visible
+/// instances needs its movies regardless of which instance the writer sees first.
+/// The writer also visits nested sound, which must not introduce picture demand.
+fn picture_comps(project: &Project, comp: ItemId, opts: &ExportOptions, movie: &mut dyn FnMut(ItemId, &Layer) -> bool) -> HashSet<ItemId> {
+    fn walk(p: &Project, cid: ItemId, opts: &ExportOptions, movie: &mut dyn FnMut(ItemId, &Layer) -> bool, seen: &mut HashSet<ItemId>) {
+        if !seen.insert(cid) {
             return;
         }
-        seen.push(cid);
         let Some(c) = p.comp(cid) else { return };
         for l in &c.layers {
             match plan(p, c, l, opts) {
-                Plan::Render(_) => out.push((cid, l.id)),
-                Plan::Nest => {
-                    if let LayerSource::Comp { item } = l.source {
-                        walk(p, item, opts, out, seen);
+                Plan::Nest if l.switches.video => {}
+                Plan::Render(_) => {
+                    // A missing override movie falls back to the editable master.
+                    if movie(cid, l) || !instance_overrides(p, l) {
+                        continue;
                     }
                 }
-                _ => {}
+                _ => continue,
+            }
+            if let LayerSource::Comp { item } = l.source {
+                walk(p, item, opts, movie, seen);
             }
         }
     }
-    walk(project, comp, opts, &mut out, &mut seen);
-    out
+    let mut seen = HashSet::new();
+    walk(project, comp, opts, movie, &mut seen);
+    seen
 }
 
 /// Export composition `comp` (with the precomps it nests) as a timeline document.
@@ -276,6 +290,7 @@ pub fn export(project: &Project, comp: ItemId, opts: &ExportOptions, prerendered
         p: project,
         opts,
         pre: prerendered,
+        pictures: picture_comps(project, comp, opts, &mut |cid, l| prerendered.contains_key(&(cid, l.id))),
         fp: fp::Project::new(&name),
         out: ExportOutput::default(),
         seqs: HashMap::new(),
@@ -309,6 +324,7 @@ struct Exporter<'a> {
     pre: &'a HashMap<(ItemId, LayerId), Prerendered>,
     fp: fp::Project,
     out: ExportOutput,
+    pictures: HashSet<ItemId>,
     seqs: HashMap<ItemId, fp::ItemId>,
     /// Media items by (path or solid key).
     media: HashMap<String, fp::ItemId>,
@@ -483,6 +499,9 @@ impl Exporter<'_> {
         for l in comp.layers.iter().rev() {
             let Some(tm) = timing(l, &comp) else { continue };
             let mut pl = plan(self.p, &comp, l, self.opts);
+            if !self.pictures.contains(&cid) && !matches!(pl, Plan::Skip(_)) {
+                pl = Plan::AudioOnly;
+            }
             // A caller supplying only some of the planned movies can still
             // preserve the editable master instead of leaving a gap.
             if matches!(pl, Plan::Render(_)) && !self.pre.contains_key(&(cid, l.id)) && instance_overrides(self.p, l) {
@@ -845,6 +864,7 @@ mod tests {
             p: &p,
             opts: &opts,
             pre: &pre,
+            pictures: HashSet::new(),
             fp: fp::Project::new("x"),
             out: ExportOutput::default(),
             seqs: HashMap::new(),

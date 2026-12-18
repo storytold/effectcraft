@@ -299,3 +299,41 @@ fn a_disabled_override_picture_keeps_nested_sound_without_an_encoder() {
     let xml = String::from_utf8(f.read("Cut.xml")).unwrap();
     assert!(xml.contains("music.wav"));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_hidden_ancestor_keeps_nested_audio_and_a_visible_sibling_still_needs_the_movie() {
+    use effectcraft_interchange::{ExportOptions, plan_prerender};
+
+    let mut f = overridden_timeline("override-ancestor");
+    f.s.exporter = None;
+    let host = f.s.active_comp_id().unwrap();
+    let child = f.s.project.comp(host).unwrap().layers[0].id;
+    let audio = f.footage("theme.wav");
+    let project = std::sync::Arc::make_mut(&mut f.s.project);
+    let ItemKind::Footage(sound) = &mut project.item_mut(audio).unwrap().kind else { panic!("footage") };
+    sound.kind = crate::project::FootageKind::Audio;
+    sound.has_video = false;
+    sound.has_audio = true;
+    let LayerSource::Comp { item: inner } = project.comp(host).unwrap().layers[0].source else { panic!("precomp") };
+    f.s.execute("layer.addItem", json!({"comp":inner.0, "item":audio.0})).unwrap();
+    f.s.execute("essential.addProperty", json!({"comp":host.0,"layer":child.0,"path":"transform/opacity","name":"Outer Fade"})).unwrap();
+    f.comp("Outer");
+    let outer = f.s.active_comp_id().unwrap();
+    f.s.execute("layer.addItem", json!({"item":host.0})).unwrap();
+    f.s.execute("essential.set", json!({"control":"Outer Fade","value":50})).unwrap();
+    let parent = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[0];
+    parent.switches.video = false;
+    parent.switches.audio = true;
+    let out = f.s.execute("file.exportTimeline", json!({"path":f.text("Sound.xml")})).unwrap();
+    assert_eq!(out["prerendered"], json!([]));
+    assert_eq!(out["warnings"], json!([]));
+    assert_eq!(out["audioTracks"], 3);
+    assert!(String::from_utf8(f.read("Sound.xml")).unwrap().contains("theme.wav"));
+
+    f.s.execute("layer.addItem", json!({"item":host.0})).unwrap();
+    for _ in 0..2 {
+        assert_eq!(plan_prerender(&f.s.project, outer, &ExportOptions::default()), vec![(host, child)]);
+        std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers.reverse();
+    }
+}
