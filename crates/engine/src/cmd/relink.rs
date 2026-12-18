@@ -695,6 +695,18 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_preferred_probe_does_not_promote_a_shorter_suffix() {
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "clip.ts");
+        dir.file("new/old/clip.ts", b"unreadable");
+        dir.file("new/clip.ts", b"valid");
+        s.path = Some(dir.0.join("new/test.ecproj").to_string_lossy().into_owned());
+        s.execute("footage.check", json!({"wait":true})).unwrap();
+        assert_eq!(get(&s, id).path, old.path);
+        assert!(get(&s, id).missing);
+    }
+
+    #[test]
     fn a_refused_preferred_open_does_not_promote_a_shorter_suffix() {
         check_refused_location(false);
     }
