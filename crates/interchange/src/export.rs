@@ -201,6 +201,11 @@ fn plan(project: &Project, comp: &Comp, l: &Layer, opts: &ExportOptions) -> Plan
     if l.switches.adjustment {
         return Plan::Skip("adjustment layer (its effects apply to the layers below)".into());
     }
+    // A disabled instance still carries nested audio. Its picture cannot
+    // require an encoder or block that audio from reaching the timeline.
+    if !l.switches.video && instance_overrides(project, l) {
+        return Plan::Nest;
+    }
     let why = unsupported(project, comp, l, opts.format);
     // OMF has no video tracks. Even "all" must not stage visual movies
     // that the writer cannot use. Keep the source clips for their sound.

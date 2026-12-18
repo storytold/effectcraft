@@ -273,3 +273,29 @@ fn a_failed_or_cancelled_timeline_keeps_a_movie_adopted_by_the_live_project() {
         assert_eq!(std::fs::read_dir(&f.dir).unwrap().filter(|e| e.as_ref().unwrap().path().is_dir()).count(), 1);
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_disabled_override_picture_keeps_nested_sound_without_an_encoder() {
+    let mut f = overridden_timeline("override-sound");
+    f.s.exporter = None;
+    let host = f.s.active_comp_id().unwrap();
+    let audio = f.footage("music.wav");
+    let project = std::sync::Arc::make_mut(&mut f.s.project);
+    let ItemKind::Footage(sound) = &mut project.item_mut(audio).unwrap().kind else { panic!("footage") };
+    sound.kind = crate::project::FootageKind::Audio;
+    sound.has_video = false;
+    sound.has_audio = true;
+    let instance = &mut project.comp_mut(host).unwrap().layers[0];
+    instance.switches.video = false;
+    instance.switches.audio = true;
+    let LayerSource::Comp { item: inner } = instance.source else { panic!("precomp") };
+    f.s.execute("layer.addItem", json!({"comp":inner.0, "item":audio.0})).unwrap();
+    let out = f.s.execute("file.exportTimeline", json!({"comp":host.0,"path":f.text("Cut.xml")})).unwrap();
+    assert_eq!(out["prerendered"], json!([]));
+    assert_eq!(out["sequences"], 2);
+    assert_eq!(out["audioTracks"], 2);
+    assert_eq!(out["warnings"], json!([]));
+    let xml = String::from_utf8(f.read("Cut.xml")).unwrap();
+    assert!(xml.contains("music.wav"));
+}
