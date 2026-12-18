@@ -278,6 +278,23 @@ impl EffectcraftApp {
         self.frames.focus_comp(active);
     }
 
+    /// Frames of the series no viewer drew in the last pass, no playing preview plays and nothing
+    /// used for [`frames::STALE_GRACE`] leave RAM (#4669). While a cached series can still go
+    /// stale, the app wakes to release it.
+    fn release_stale_frames(&mut self, ctx: &egui::Context) {
+        // A script render hides the viewers; what they showed stays until they draw again.
+        if self.session.script_ui.render_host.is_some() {
+            return;
+        }
+        let playing = self.session.active_comp_id().filter(|_| self.playback.playing).map(|cid| self.frame_series(cid, self.last_viewer_scale.unwrap_or(1.0)));
+        let shown: Vec<FrameKey> = self.shown_series.iter().copied().chain(playing).collect();
+        let now = web_time::Instant::now();
+        self.frames.release_stale(&shown, now);
+        if let Some(due) = self.frames.stale_due() {
+            ctx.request_repaint_after(due.saturating_duration_since(now) + std::time::Duration::from_millis(250));
+        }
+    }
+
     /// The app's only non-paint entry: one tick of background work.
     ///
     /// This runs for every eframe logic callback, including the logic-only ticks of a hidden
@@ -405,6 +422,7 @@ impl EffectcraftApp {
             let (scale, active) = (self.last_viewer_scale.unwrap_or(1.0), self.input_active);
             self.advance_playback(ctx, scale, now, active, cid);
         }
+        self.release_stale_frames(ctx);
         self.drain_control(ctx, now);
         // A clean project may have passed the close guard before a control script created
         // unsaved edits and suspended. Cancel that same tick's close before the host handles it.
@@ -524,6 +542,9 @@ impl EffectcraftApp {
             return;
         }
         panels::crypto_pick::pass_start(self, &ctx);
+        if self.session.script_ui.render_host.is_none() {
+            self.shown_series.clear();
+        }
         self.frame(ui);
         panels::crypto_pick::upkeep(self, &ctx);
         panels::viewer::upkeep(self, &ctx);

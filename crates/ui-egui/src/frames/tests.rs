@@ -3922,6 +3922,28 @@ mod frame_files {
         assert_eq!(again.pool.stats(), effectcraft_media::PoolStats::default(), "no source file opened or decoded");
     }
 
+    /// #4669: frames released from RAM as stale keep their disk entries, and the next request
+    /// reads them back instead of rendering them; nothing new is written.
+    #[test]
+    fn released_stale_frames_come_back_from_disk_without_a_render() {
+        let tmp = folder("stale");
+        let dir = tmp.path();
+        let (p, cid, _) = project(dir);
+        let s = session(&p, dir);
+        let all: Vec<i64> = (0..FRAMES).collect();
+        let shown = s.show(cid, &all);
+        assert_eq!(s.hits(), (0, FRAMES as u64), "rendered, nothing on disk yet");
+        assert_eq!(s.disk.stats().entries, FRAMES as usize, "every frame stored");
+        let now = web_time::Instant::now();
+        assert_eq!(s.frames.release_stale(&[], now + STALE_GRACE + std::time::Duration::from_secs(1)), FRAMES as usize);
+        assert!(all.iter().all(|f| !s.frames.is_cached(&s.key(cid, *f))), "released from RAM");
+        assert!(all.iter().all(|f| s.disk.contains(disk_cache::Kind::Frame, s.disk_key(cid, *f))), "their disk entries stay");
+        let again = s.show(cid, &all);
+        assert_eq!(again, shown);
+        assert_eq!(s.hits(), (FRAMES as u64, FRAMES as u64), "every released frame came back from disk, none rendered");
+        assert_eq!(s.disk.stats().entries, FRAMES as usize, "nothing new written");
+    }
+
     /// No scan: opening a comp of a project that also holds a large sequence, and showing a
     /// frame, looks only at the files that frame reads; the comp's key looks at no file (it
     /// stays the same when its files change, and never asks for the identity of a path).
@@ -4807,4 +4829,240 @@ fn a_side_panes_frame_goes_to_the_frame_workers_not_the_local_gpu() {
     f.dispatch_remote();
     assert!(!f.is_cached(&pane), "the side pane's frame was not rendered here");
     assert_eq!(*started.0.lock().unwrap(), 1, "it went to the frame workers");
+}
+
+/// Frames of a series nobody shows, asks for or renders leave RAM after [`STALE_GRACE`] (#4669).
+/// Time moves by passing `now`; the calls are a second or more apart (a release may skip its
+/// scan when called again within half a second).
+mod stale {
+    use super::*;
+    use std::time::Duration;
+    use web_time::Instant;
+
+    const S: Duration = Duration::from_secs(1);
+
+    fn frames_of(f: &Frames, series: FrameKey, frames: &[i64]) {
+        for &frame in frames {
+            insert(f, FrameKey { frame, ..series });
+        }
+    }
+
+    /// A frame of `series` queued or rendering, as a worker holds it while it renders.
+    fn rendering(f: &Frames, k: FrameKey) {
+        f.inflight.lock().unwrap().insert(k);
+        f.queue.lock().unwrap().running.insert(k);
+    }
+
+    #[test]
+    fn stale_series_leaves_after_the_grace_and_not_before() {
+        let f = Frames::default();
+        let now = Instant::now();
+        let a = key(1, 0, 0);
+        frames_of(&f, a, &[0, 1, 2]);
+        // (a half-float frame goes the same way)
+        let f16 = FrameImage::CpuF16(Arc::new(F16Frame::from_image(&effectcraft_engine::render::Image::new(2, 2), SRGB)));
+        f.cache.lock().unwrap().insert(FrameKey { frame: 3, ..a }, f16);
+        assert_eq!(f.cached_frames(&a), vec![0, 1, 2, 3]);
+        assert_eq!(f.release_stale(&[], now + 2 * S), 0, "frames that entered within the grace stay");
+        assert_eq!(f.cached_frames(&a), vec![0, 1, 2, 3]);
+        assert_eq!(f.release_stale(&[], now + STALE_GRACE + S), 4, "nobody used the series for longer than the grace");
+        assert!(f.cached_frames(&a).is_empty(), "the series snapshot follows the cache");
+        let c = f.cache.lock().unwrap();
+        assert!(c.map.is_empty() && c.order.is_empty(), "{} frames, {} in the eviction order", c.map.len(), c.order.len());
+        assert_eq!(c.bytes, 0, "the released frames' bytes are no longer counted");
+    }
+
+    #[test]
+    fn stale_never_takes_a_shown_series_however_long_it_is_shown() {
+        let f = Frames::default();
+        let now = Instant::now();
+        let a = key(1, 0, 0);
+        frames_of(&f, a, &[0, 1]);
+        // (any frame of the series stands for it)
+        let shown = FrameKey { frame: 7, ..a };
+        for secs in [10, 100, 1000] {
+            assert_eq!(f.release_stale(&[shown], now + secs * S), 0, "shown at +{secs}s");
+            assert_eq!(f.cached_frames(&a), vec![0, 1], "shown at +{secs}s");
+        }
+        // Each call marked it live at its `now`: it goes once it is not shown for the grace.
+        assert_eq!(f.release_stale(&[], now + 1002 * S), 0, "shown 2 s ago");
+        assert_eq!(f.release_stale(&[], now + 1000 * S + STALE_GRACE + S), 2, "not shown for longer than the grace");
+        assert!(f.cached_frames(&a).is_empty());
+    }
+
+    #[test]
+    fn stale_spares_a_series_requested_within_the_grace() {
+        let (f, src, base, opts, _, _) = disk_fixture(&[]);
+        let cid = ItemId(base.comp);
+        let (a, b, c) = (base, FrameKey { content: 2, ..base }, FrameKey { content: 3, ..base });
+        for k in [a, b, c] {
+            insert(&f, k);
+        }
+        // (the requests come strictly after the frames entered: the grace below covers them only)
+        std::thread::sleep(Duration::from_millis(50));
+        let asked = Instant::now();
+        // A prefetch that finds its frame cached, and a viewer frame that queues (no renderer).
+        f.request(&src, a, cid, Tick::ZERO, opts);
+        f.request_urgent(&src, FrameKey { frame: 1, ..c }, cid, Tick::ZERO, opts);
+        let removed = f.release_stale(&[], asked + STALE_GRACE - Duration::from_millis(20));
+        assert!(f.is_cached(&a), "a series asked for within the grace keeps its frames (cached request)");
+        assert!(f.is_cached(&c), "a series asked for within the grace keeps its frames (queued request)");
+        assert!(!f.is_cached(&b), "a series only cached before the grace goes");
+        assert_eq!(removed, 1);
+        assert_eq!(f.release_stale(&[], asked + STALE_GRACE + S), 2, "requested only before the grace");
+        assert!(!f.is_cached(&a) && !f.is_cached(&c));
+    }
+
+    #[test]
+    fn stale_takes_only_the_stale_series_and_keeps_the_others_in_order() {
+        let f = Frames::default();
+        let now = Instant::now();
+        let b = key(2, 0, 0);
+        // Not shown: the same content in other options, or at another scale, is another series.
+        let other_opts = FrameKey { opts: 9, ..b };
+        let other_scale = FrameKey { scale: 500, ..b };
+        let e = key(3, 0, 0);
+        let at = |k: FrameKey, frame| FrameKey { frame, ..k };
+        for k in [at(b, 0), at(other_opts, 0), at(e, 0), at(other_scale, 0), at(b, 1), at(other_opts, 1), at(e, 1)] {
+            insert(&f, k);
+        }
+        assert_eq!(f.cached_frames(&other_opts), vec![0, 1]);
+        assert_eq!(f.release_stale(&[at(b, 5), e], now + STALE_GRACE + S), 3);
+        assert!(f.cached_frames(&other_opts).is_empty() && f.cached_frames(&other_scale).is_empty());
+        assert_eq!(f.cached_frames(&b), vec![0, 1]);
+        let c = f.cache.lock().unwrap();
+        assert_eq!(Vec::from(c.order.clone()), vec![at(b, 0), at(e, 0), at(b, 1), at(e, 1)], "the shown series keep their eviction order");
+        assert_eq!(c.map.len(), 4);
+        assert_eq!(c.bytes, 4 * img().bytes(), "bytes count exactly the frames left");
+    }
+
+    #[test]
+    fn stale_gpu_frames_leave_too() {
+        let Some(gpu) = crate::gpu_test::require_gpu("stale_gpu_frames_leave_too", Gpu::try_headless()) else { return };
+        let texture = gpu.device().create_texture(&eframe::wgpu::TextureDescriptor {
+            label: None,
+            size: eframe::wgpu::Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: eframe::wgpu::TextureDimension::D2,
+            format: eframe::wgpu::TextureFormat::Rgba8Unorm,
+            usage: eframe::wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let gpu_frame = || FrameImage::Gpu(Arc::new(DisplayFrame { texture: texture.clone(), width: 2, height: 2 }));
+        let f = Frames::default();
+        let now = Instant::now();
+        let (a, b) = (key(1, 0, 0), key(2, 0, 0));
+        {
+            let mut c = f.cache.lock().unwrap();
+            c.insert(a, gpu_frame());
+            c.insert(FrameKey { frame: 1, ..a }, img());
+            c.insert(b, gpu_frame());
+        }
+        assert_eq!(f.release_stale(&[b], now + STALE_GRACE + S), 2);
+        let c = f.cache.lock().unwrap();
+        assert!(!c.map.contains_key(&a) && c.map.contains_key(&b));
+        assert_eq!(c.gpu_bytes, gpu_frame().bytes(), "only the shown series' GPU frame is counted");
+        assert_eq!(c.bytes, gpu_frame().bytes());
+    }
+
+    #[test]
+    fn stale_leaves_renders_alone_and_their_frames_stay_for_the_grace() {
+        let (f, src, base, opts, _, _) = disk_fixture(&[]);
+        let cid = ItemId(base.comp);
+        insert(&f, base);
+        let queued = FrameKey { frame: 1, ..base };
+        let running = FrameKey { frame: 2, ..base };
+        // (no renderer: the queued frame stays queued)
+        f.request(&src, queued, cid, Tick::ZERO, opts);
+        rendering(&f, running);
+        // (after the setup: all of the series' activity so far is at or before `t0`)
+        let t0 = Instant::now();
+        // The render lands well after the series went quiet (later than one release's spacing).
+        std::thread::sleep(Duration::from_millis(800));
+        let quiet = t0 + STALE_GRACE + Duration::from_millis(100);
+        assert_eq!(f.release_stale(&[], quiet), 1, "the unused series' cached frame goes");
+        assert_eq!(f.inflight(), 2, "neither the queued nor the running frame is called off");
+        {
+            let q = f.queue.lock().unwrap();
+            assert!(q.jobs.iter().any(|j| j.key == queued), "the queued job stays queued");
+            assert!(q.running.contains(&running));
+            assert!(q.running_cancels.iter().all(|r| !r.cancel.load(Ordering::Relaxed)), "nothing is cancelled");
+        }
+        f.worker().finish_key(running, false, false, img(), None, None, Instant::now());
+        assert!(f.is_cached(&running), "a frame that finishes for a stale series enters the cache");
+        // It entered the cache at least 0.8 s after `t0`: live until 0.8 s past this call's grace.
+        assert_eq!(f.release_stale(&[], quiet + Duration::from_millis(600)), 0, "it landed within the grace");
+        assert!(f.is_cached(&running));
+        assert_eq!(f.release_stale(&[], Instant::now() + STALE_GRACE + S), 1, "stale again");
+        assert!(!f.is_cached(&running));
+        assert_eq!(f.inflight(), 1, "the queued frame is still queued");
+    }
+
+    #[test]
+    fn stale_release_takes_the_project_snapshot_with_the_last_frame() {
+        let mut s = effectcraft_engine::Session::default();
+        let mut comp = || {
+            s.execute("comp.new", serde_json::json!({"width": 32, "height": 18, "duration": 1})).unwrap();
+            s.active_comp_id().unwrap()
+        };
+        let (gone_comp, busy_comp, live_comp, queued_comp) = (comp(), comp(), comp(), comp());
+        let p = s.project.clone();
+        let mut f = Frames::default();
+        f.set_remote(Some(Arc::new(Idle)));
+        let at = |content, comp: ItemId, frame| FrameKey { revision: 1, content, comp: comp.0, frame, scale: 1000, view: 0, opts: 0 };
+        let gone = f.content_of(&p, 1, gone_comp);
+        let busy = f.content_of(&p, 1, busy_comp);
+        let live = f.content_of(&p, 1, live_comp);
+        let queued = f.content_of(&p, 1, queued_comp);
+        let ids: HashSet<u64> = [gone, busy, live, queued].into();
+        assert_eq!(ids.len(), 4);
+        let now = Instant::now();
+        insert(&f, at(gone, gone_comp, 0));
+        insert(&f, at(busy, busy_comp, 0));
+        insert(&f, at(live, live_comp, 0));
+        // The same identity at another scale: a stale series of an identity whose shown series stays.
+        insert(&f, FrameKey { scale: 500, ..at(live, live_comp, 0) });
+        insert(&f, at(queued, queued_comp, 0));
+        let render = at(busy, busy_comp, 1);
+        rendering(&f, render);
+        // (no renderer: `Idle` starts nothing, so the request stays queued, never running)
+        let src = RenderSource { project: p.clone(), ..idle_source() };
+        f.request(&src, at(queued, queued_comp, 1), queued_comp, Tick::ZERO, RenderOpts::default());
+        assert!(!f.queue.lock().unwrap().running.contains(&at(queued, queued_comp, 1)));
+        assert_eq!(f.release_stale(&[at(live, live_comp, 0)], now + STALE_GRACE + S), 4);
+        {
+            let keepers = &f.keepers.lock().unwrap().1;
+            assert!(!keepers.contains_key(&gone), "the snapshot of an identity whose last frame left is released");
+            assert!(keepers.contains_key(&busy), "an identity with a frame still rendering keeps its snapshot");
+            assert!(keepers.contains_key(&queued), "an identity with a frame still queued keeps its snapshot");
+            assert!(keepers.contains_key(&live), "an identity with frames in RAM (another series of it left) keeps its snapshot");
+        }
+        // The render lands, and its series later goes quiet: nothing holds the snapshot any more.
+        f.worker().finish_key(render, false, false, img(), None, None, Instant::now());
+        assert_eq!(f.release_stale(&[at(live, live_comp, 0)], now + 10 * S + STALE_GRACE), 1);
+        let keepers = &f.keepers.lock().unwrap().1;
+        assert!(!keepers.contains_key(&busy), "released once its last frame left and nothing renders");
+        assert!(keepers.contains_key(&live));
+    }
+
+    #[test]
+    fn stale_liveness_records_stay_bounded() {
+        let f = Frames::default();
+        let now = Instant::now();
+        let kept = key(5000, 0, 0);
+        insert(&f, kept);
+        for i in 0..200u64 {
+            // A series that comes and goes, and one shown without frames in RAM.
+            insert(&f, key(i + 1, 0, 0));
+            assert_eq!(f.release_stale(&[kept, key(10_000 + i, 0, 0)], now + Duration::from_secs((i + 1) * 10)), 1, "pass {i}");
+        }
+        assert_eq!(f.release_stale(&[kept], now + 2020 * S), 0);
+        assert!(f.is_cached(&kept));
+        assert!(
+            f.liveness_records() <= 2,
+            "{} records: only the shown series (and at most one more) are recorded, not the 400 that came and went",
+            f.liveness_records()
+        );
+    }
 }

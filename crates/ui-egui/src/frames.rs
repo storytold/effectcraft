@@ -46,6 +46,12 @@ use rayon::prelude::*;
 /// Comp identities (and the project snapshots behind them) the RAM preview keeps frames of.
 const MAX_KEEPERS: usize = 64;
 
+/// How long a series may go unused before its frames leave RAM.
+pub const STALE_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// [`Frames::release_stale`] looks at every cached frame at most this often.
+const STALE_SCAN_SPACING: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// GPU frames kept for RAM preview (bytes of video memory) at first. wgpu can't tell how much
 /// video memory there is: allocation pressure halves the budget (to [`MIN_GPU_BUDGET`])
 /// and the frame renders on the CPU (#106). One burst is counted once; successful GPU
@@ -333,9 +339,27 @@ struct Cache {
     /// For each position, the newest earlier revision of that frame that has landed: the pane
     /// shows it while the frame it asked for renders (a drag in the active pane).
     landed: [Option<FrameKey>; 4],
+    /// When each series (keyed with `frame` 0) last entered, was asked for or was shown (#4669).
+    live: HashMap<FrameKey, web_time::Instant>,
+    /// The series shown at the last [`Frames::release_stale`] call.
+    shown: Vec<FrameKey>,
+    /// The earliest time a cached series not in `shown` can go stale (`None`: none can).
+    stale_due: Option<web_time::Instant>,
+    /// When [`Frames::release_stale`] last looked at every cached frame.
+    scanned: Option<web_time::Instant>,
 }
 
 impl Cache {
+    /// The series of `k` is live at `t` ([`Frames::release_stale`]).
+    fn mark_live(&mut self, k: &FrameKey, t: web_time::Instant) {
+        let s = FrameKey { frame: 0, ..*k };
+        let last = self.live.entry(s).or_insert(t);
+        *last = (*last).max(t);
+        if !self.shown.contains(&s) {
+            let due = last.checked_add(STALE_GRACE);
+            self.stale_due = self.stale_due.into_iter().chain(due).min();
+        }
+    }
     /// A frame without its source files (tests).
     #[cfg(test)]
     fn insert(&mut self, k: FrameKey, img: FrameImage) {
@@ -381,6 +405,7 @@ impl Cache {
             self.series.clear();
             self.order.push_back(k);
         }
+        self.mark_live(&k, web_time::Instant::now());
         self.bytes += sz;
         if gpu {
             self.gpu_bytes += sz;
@@ -523,6 +548,7 @@ impl Cache {
     /// Move the frames of identity `from` that `keep` accepts to identity `to` (in place in the
     /// eviction order), unless `to` already has them.
     fn carry(&mut self, from: u64, to: u64, keep: impl Fn(i64) -> bool) {
+        let mut carried = Vec::new();
         for k in self.order.iter_mut().filter(|k| k.content == from && keep(k.frame)) {
             let moved = FrameKey { content: to, ..*k };
             if !self.map.contains_key(&moved)
@@ -531,7 +557,12 @@ impl Cache {
                 self.series.clear();
                 self.map.insert(moved, img);
                 *k = moved;
+                carried.push(moved);
             }
+        }
+        let now = web_time::Instant::now();
+        for k in &carried {
+            self.mark_live(k, now);
         }
     }
     fn evict_to_budget(&mut self) {
@@ -943,6 +974,10 @@ impl Frames {
             scale: None,
             panes: [None; 4],
             landed: [None; 4],
+            live: HashMap::new(),
+            shown: Vec::new(),
+            stale_due: None,
+            scanned: None,
         }));
         let memory: Arc<dyn effectcraft_engine::render::memory::MemoryHolder> = Arc::new(PreviewMemory(cache.clone()));
         effectcraft_engine::render::memory::Accountant::global().register(&memory);
@@ -1732,6 +1767,80 @@ impl Frames {
         }
     }
 
+    /// `shown`: one key (any frame) of each series an on-screen viewer displays or a playing
+    /// preview plays. Marks those series live at `now`, then removes from RAM every cached
+    /// frame of a series that is not live at `now`. Returns how many frames it removed.
+    /// Disk entries stay (a released frame loads from disk again), and queued or rendering
+    /// frames are left alone. The project snapshot of an identity whose last frame left goes too,
+    /// unless a frame of it is queued or rendering. Looks at the cached frames only when a series
+    /// can have gone stale, at most every half second (#4669).
+    pub fn release_stale(&self, shown: &[FrameKey], now: web_time::Instant) -> usize {
+        let series = |k: &FrameKey| FrameKey { frame: 0, ..*k };
+        let stale: Vec<FrameKey> = {
+            let Ok(mut c) = self.cache.lock() else { return 0 };
+            let c = &mut *c;
+            // A series shown no more can go stale from its last use on.
+            let before = std::mem::replace(&mut c.shown, shown.iter().map(series).collect());
+            for s in before.iter().filter(|s| !c.shown.contains(s)) {
+                let due = c.live.get(s).and_then(|t| t.checked_add(STALE_GRACE));
+                c.stale_due = c.stale_due.into_iter().chain(due).min();
+            }
+            for k in shown {
+                c.mark_live(k, now);
+            }
+            let due = c.stale_due.is_some_and(|d| now >= d);
+            if !due || c.scanned.is_some_and(|s| now.saturating_duration_since(s) < STALE_SCAN_SPACING) {
+                return 0;
+            }
+            c.scanned = Some(now);
+            let live = |t: &web_time::Instant| now.saturating_duration_since(*t) <= STALE_GRACE;
+            let stale: Vec<FrameKey> = c.map.keys().filter(|k| !c.live.get(&series(k)).is_some_and(live)).copied().collect();
+            for k in &stale {
+                c.remove(k);
+            }
+            if !stale.is_empty() {
+                let Cache { order, map, .. } = c;
+                order.retain(|k| map.contains_key(k));
+            }
+            // Records of series without frames go once they are not live.
+            let cached: HashSet<FrameKey> = c.map.keys().map(series).collect();
+            c.live.retain(|s, t| cached.contains(s) || live(t));
+            let next = c.live.iter().filter(|(s, _)| cached.contains(s) && !c.shown.contains(s)).filter_map(|(_, t)| t.checked_add(STALE_GRACE)).min();
+            c.stale_due = next;
+            stale
+        };
+        if !stale.is_empty()
+            && let Ok(mut guard) = self.keepers.lock()
+        {
+            // (keepers, then inflight, then cache: the order `content_of` locks them in)
+            let busy: HashSet<u64> = self.inflight.lock().map(|s| s.iter().map(|f| f.content).collect()).unwrap_or_default();
+            if let Ok(c) = self.cache.lock() {
+                let mut gone: HashSet<u64> = stale.iter().map(|k| k.content).filter(|i| !busy.contains(i)).collect();
+                for k in c.map.keys() {
+                    gone.remove(&k.content);
+                }
+                guard.1.retain(|i, _| !gone.contains(i));
+            }
+        }
+        stale.len()
+    }
+
+    /// When [`Frames::release_stale`] next has a series to look at (`None`: no cached series can go
+    /// stale): the app wakes then.
+    pub fn stale_due(&self) -> Option<web_time::Instant> {
+        let c = self.cache.lock().ok()?;
+        let due = c.stale_due?;
+        Some(c.scanned.and_then(|s| s.checked_add(STALE_SCAN_SPACING)).map_or(due, |s| s.max(due)))
+    }
+
+    /// How many per-series liveness records ([`Frames::release_stale`]) this cache holds, summed
+    /// over every structure that holds one (for example a shown map and an entered/requested
+    /// map each count), so tests can check the records stay bounded.
+    #[cfg(test)]
+    pub(crate) fn liveness_records(&self) -> usize {
+        self.cache.lock().map(|c| c.live.len() + c.shown.len()).unwrap_or(0)
+    }
+
     /// Frames of `comp` queued or rendering (see [`Frames::inflight`]).
     pub fn inflight_for(&self, comp: ItemId) -> usize {
         self.inflight.lock().map(|s| s.iter().filter(|k| k.comp == comp.0).count()).unwrap_or(0)
@@ -1852,6 +1961,7 @@ impl Frames {
             .lock()
             .map(|mut c| {
                 let c = &mut *c;
+                c.mark_live(&key, web_time::Instant::now());
                 if urgent {
                     c.scale = Some(key.scale);
                 }
