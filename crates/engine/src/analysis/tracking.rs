@@ -258,17 +258,23 @@ pub(crate) fn source_frame_checked(
     let buf = r.layer_source(&ctx, layer).ok_or(FrameError::Missing)?;
     if (buf.scale - 1.0).abs() > 1e-9 && buf.scale > 0.0 {
         // Footage decoded at another size: bring it to layer pixels.
-        let w = (buf.img.width as f64 / buf.scale).round().max(1.0) as u32;
-        let h = (buf.img.height as f64 / buf.scale).round().max(1.0) as u32;
-        // The scale comes from the footage's saved width alone: a decoded frame of another
-        // aspect would give a height far beyond anything the layer shows.
-        if u64::from(w) * u64::from(h) > MAX_SOURCE_PIXELS {
-            return Err(FrameError::TooLarge { width: w, height: h });
-        }
+        let (w, h) = layer_pixels(&buf.img, buf.scale)?;
         let off = [buf.offset[0] / buf.scale, buf.offset[1] / buf.scale];
         return Ok((Arc::new(effectcraft_raster::resample(&buf.img, w, h)), off));
     }
     Ok((Arc::new(buf.img), buf.offset))
+}
+
+/// The size of `img`, decoded at `scale`, at 100 % (layer pixels). The scale comes from the
+/// footage's saved width alone: a decoded frame of another aspect would give a height far beyond
+/// anything the layer shows, so a size past [`MAX_SOURCE_PIXELS`] is [`FrameError::TooLarge`].
+pub(crate) fn layer_pixels(img: &Image, scale: f64) -> Result<(u32, u32), FrameError> {
+    let w = (img.width as f64 / scale).round().max(1.0) as u32;
+    let h = (img.height as f64 / scale).round().max(1.0) as u32;
+    if u64::from(w) * u64::from(h) > MAX_SOURCE_PIXELS {
+        return Err(FrameError::TooLarge { width: w, height: h });
+    }
+    Ok((w, h))
 }
 
 pub(crate) async fn run_work(w: Work, shared: &TrackShared) {

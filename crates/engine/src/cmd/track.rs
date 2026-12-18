@@ -445,6 +445,9 @@ fn analyze(s: &mut Session, p: &V) -> Result<V> {
     if points.is_empty() {
         return Err(bad("track.analyze", "the tracker has no track points"));
     }
+    // Saved or typed regions past what analysis works with are tracked at the bounded size,
+    // not the one track.status and the viewer show.
+    let regions_limited = points.iter().any(|v| !v.spec.is_bounded());
     let work = Work {
         project: s.project.clone(),
         footage: s.footage.clone(),
@@ -463,11 +466,18 @@ fn analyze(s: &mut Session, p: &V) -> Result<V> {
         let message = format!("Tracking stops after {} frames: track again from the last tracked frame to go further", crate::warp::MAX_ANALYSIS_FRAMES);
         s.events.push(crate::Event::Toast { message, error: false });
     }
+    if regions_limited {
+        let side = effectcraft_track::MAX_REGION_SIDE;
+        let message = format!("A track point's feature or search region is larger than {side} pixels: it is tracked at {side} pixels");
+        s.events.push(crate::Event::Toast { message, error: false });
+    }
     let prog = s.track_progress();
     Ok(json!({
         "frames": times.len() - 1,
         // Hit the frame cap: track again from the last frame to go further.
         "truncated": truncated,
+        // A point's region was past MAX_REGION_SIDE (or not finite): it was tracked bounded.
+        "regionsLimited": regions_limited,
         "start": times[0].seconds(),
         "end": times.last().map(|t| t.seconds()),
         "running": s.is_tracking(),

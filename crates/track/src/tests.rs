@@ -339,3 +339,16 @@ fn saved_regions_larger_than_any_feature_are_bounded() {
         let _ = tr.step(&Frame::new(&img));
     }
 }
+
+#[test]
+fn bounding_changes_only_oversized_or_non_finite_regions() {
+    let ordinary = spec([4.0, 4.0], 20.0, 60.0);
+    assert!(ordinary.is_bounded());
+    assert_eq!(ordinary.bounded(), ordinary);
+    for size in [1e9, f64::INFINITY, f64::NAN] {
+        let big = spec([4.0, 4.0], 20.0, size);
+        assert!(!big.is_bounded());
+        assert!(big.bounded().is_bounded());
+        assert!(big.bounded().search_size[0] <= MAX_REGION_SIDE);
+    }
+}
