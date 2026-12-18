@@ -149,12 +149,14 @@ fn unsupported(project: &Project, comp: &Comp, l: &Layer, format: TimelineFormat
         return Some("layer styles".into());
     }
     // The planner can only bound a constant hold; an expression is evaluated per frame.
-    if l.props.get("timeRemap").is_some_and(|p| p.is_animated() || p.has_expression()) {
+    let remap = l.props.get("timeRemap");
+    if remap.is_some_and(|p| p.is_animated() || p.has_expression()) {
         return Some("time remapping".into());
     }
     // Responsive Design keeps protected regions at 1x inside a stretched precomp, which the
-    // uniform stretch used for planning can't map.
-    if let LayerSource::Comp { item } = l.source
+    // uniform stretch used for planning can't map. Time Remap takes precedence.
+    if remap.is_none()
+        && let LayerSource::Comp { item } = l.source
         && (l.stretch - 100.0).abs() > 1e-9
         && project.comp(item).is_some_and(|c| c.markers.iter().any(|m| m.protected && m.duration > Tick::ZERO))
     {
@@ -672,20 +674,18 @@ impl Exporter<'_> {
                 Plan::AudioOnly => None,
                 Plan::Render(why) => match self.pre.get(&(cid, l.id)).cloned() {
                     Some(r) => {
-                        if instance_overrides(self.p, l)
-                            && !self.pictures.ranges[&cid].iter().any(|span| span.start <= tm.start && span.end >= tm.start + tm.duration)
-                        {
-                            self.out.has_trimmed_media = true;
-                            self.warn(format!(
-                                "Layer \"{}\": the editable movie includes frames outside the parent trims. Check the full movie before sharing.",
-                                l.name
-                            ));
-                        }
                         let item = self.prerendered_item(&format!("{} (pre-rendered)", l.name), &r);
                         self.track_item(item, &l.name, fp::TrackKind::Video, &tm, rate).map(|mut ti| {
                             ti.source_in = filmcraft_time::Tick::ZERO;
                             ti.speed = 1.0;
                             ti.reverse = false;
+                            if !self.pictures.ranges[&cid].iter().any(|span| span.start <= tm.start && span.end >= tm.start + tm.duration) {
+                                self.out.has_trimmed_media = true;
+                                self.warn(format!(
+                                    "Layer \"{}\": the editable movie includes frames outside the parent trims. Check the full movie before sharing.",
+                                    l.name
+                                ));
+                            }
                             self.out.prerendered += 1;
                             ti
                         })

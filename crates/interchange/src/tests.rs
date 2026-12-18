@@ -1035,8 +1035,39 @@ fn stretched_responsive_precomp_needs_a_movie() {
     let protect = |c: &mut Comp| c.markers.push(effectcraft_project::Marker { time: Tick::ZERO, duration: t(1.0), protected: true, ..Default::default() });
     let (p, root, id) = nest_one(4.0, protect, |l| l.stretch = 200.0);
     assert_eq!(try_plan_prerender(&p, root, &ExportOptions::default()).unwrap(), [(root, id)]);
+    let (p, root, _) = nest_one(4.0, protect, |l| {
+        l.stretch = 200.0;
+        hold(l, 0.5, None);
+    });
+    assert!(try_plan_prerender(&p, root, &ExportOptions::default()).unwrap().is_empty(), "a hold bypasses protected timing");
     let (p, root, _) = nest_one(4.0, protect, |_| {});
     assert!(try_plan_prerender(&p, root, &ExportOptions::default()).unwrap().is_empty(), "unstretched keeps its timing");
+}
+
+#[test]
+fn nested_time_remap_warns_only_for_exported_movies_beyond_parent_trims() {
+    let opts = ExportOptions::default();
+    for trimmed in [true, false] {
+        let (p, root, _) = nest_one(
+            4.0,
+            |c| hold(&mut c.layers[0], 0.0, Some("time")),
+            |l| {
+                if trimmed {
+                    l.out_point = t(2.0);
+                }
+            },
+        );
+        let plan = try_plan_prerender(&p, root, &opts).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_ne!(plan[0].0, root);
+        let missing = export(&p, root, &opts, &HashMap::new()).unwrap();
+        assert!(!missing.has_trimmed_media);
+        let movie = Prerendered { path: "/render/clip.mov".into(), width: W, height: H, frame_rate: FrameRate::new(25, 1), duration: t(4.0) };
+        let out = export(&p, root, &opts, &HashMap::from([(plan[0], movie)])).unwrap();
+        assert_eq!(out.prerendered, 1);
+        assert_eq!(out.has_trimmed_media, trimmed);
+        assert_eq!(out.warnings.iter().any(|w| w.contains("outside the parent trims")), trimmed);
+    }
 }
 
 #[test]
