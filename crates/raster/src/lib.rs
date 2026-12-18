@@ -123,11 +123,14 @@ impl Image {
         let y0 = fy.floor();
         let tx = (fx - x0) as f32;
         let ty = (fy - y0) as f32;
+        // A coordinate past the i64 range saturates in the cast, so the neighbour is found without
+        // overflow and lies outside the image like the tap itself.
         let (x0, y0) = (x0 as i64, y0 as i64);
+        let (x1, y1) = (x0.saturating_add(1), y0.saturating_add(1));
         let a = self.get(x0, y0);
-        let b = self.get(x0 + 1, y0);
-        let c = self.get(x0, y0 + 1);
-        let d = self.get(x0 + 1, y0 + 1);
+        let b = self.get(x1, y0);
+        let c = self.get(x0, y1);
+        let d = self.get(x1, y1);
         let mut o = [0.0; 4];
         for i in 0..4 {
             let top = a[i] + (b[i] - a[i]) * tx;
@@ -146,10 +149,11 @@ impl Image {
         let tx = (fx - x0) as f32;
         let ty = (fy - y0) as f32;
         let (x0, y0) = (x0 as i64, y0 as i64);
+        let (x1, y1) = (x0.saturating_add(1), y0.saturating_add(1));
         let a = self.get_clamped(x0, y0);
-        let b = self.get_clamped(x0 + 1, y0);
-        let c = self.get_clamped(x0, y0 + 1);
-        let d = self.get_clamped(x0 + 1, y0 + 1);
+        let b = self.get_clamped(x1, y0);
+        let c = self.get_clamped(x0, y1);
+        let d = self.get_clamped(x1, y1);
         let mut o = [0.0; 4];
         for i in 0..4 {
             let top = a[i] + (b[i] - a[i]) * tx;
@@ -176,7 +180,7 @@ impl Image {
         let mut o = [0.0f32; 4];
         for j in 0..4 {
             for i in 0..4 {
-                let p = self.get(x0 as i64 - 1 + i as i64, y0 as i64 - 1 + j as i64);
+                let p = self.get((x0 as i64).saturating_add(i as i64 - 1), (y0 as i64).saturating_add(j as i64 - 1));
                 let k = wx[i] * wy[j];
                 for c in 0..4 {
                     o[c] += p[c] * k;
@@ -494,6 +498,30 @@ mod tests {
         assert_eq!(img.sample_bilinear(1.5, 1.5), [0.5, 0.25, 0.125, 1.0]);
         let half = img.sample_bilinear(2.0, 1.5);
         assert!((half[3] - 0.5).abs() < 1e-6);
+    }
+
+    /// A sample coordinate too large for an index (an expression can drive a displacement to
+    /// 1e300) reads as outside the image instead of overflowing the index arithmetic: transparent
+    /// for the plain samplers, the nearest edge pixel for the clamped one.
+    #[test]
+    fn samplers_take_coordinates_past_the_index_range() {
+        let mut img = Image::new(3, 2);
+        for (i, px) in img.data.iter_mut().enumerate() {
+            *px = [0.1 * (i + 1) as f32, 0.0, 0.0, 1.0];
+        }
+        let (first, last) = (img.get(0, 0), img.get(2, 1));
+        for v in [1e19, 1e300, f64::MAX] {
+            for (x, y) in [(v, 1.0), (-v, 1.0), (1.5, v), (1.5, -v), (v, v), (-v, -v)] {
+                assert_eq!(img.sample_bilinear(x, y), [0.0; 4], "bilinear at {x}, {y}");
+                assert_eq!(img.sample_bicubic(x, y), [0.0; 4], "bicubic at {x}, {y}");
+            }
+            assert_eq!(img.sample_bilinear_clamped(v, v), last, "clamped at {v}");
+            assert_eq!(img.sample_bilinear_clamped(-v, -v), first, "clamped at -{v}");
+        }
+        // A coordinate that is not finite has no place in the image; the call only has to return.
+        for (x, y) in [(f64::NAN, 1.0), (1.5, f64::NAN), (f64::INFINITY, 1.0), (1.5, f64::NEG_INFINITY)] {
+            let _ = (img.sample_bilinear(x, y), img.sample_bilinear_clamped(x, y), img.sample_bicubic(x, y));
+        }
     }
 
     #[test]

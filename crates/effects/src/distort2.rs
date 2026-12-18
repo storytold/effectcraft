@@ -1333,6 +1333,21 @@ mod tests {
         assert_eq!((o.img.width, o.img.height), (32 + 12, 24 + 12));
     }
 
+    /// An expression can drive Max Displacement far past the slider's range. The displaced samples
+    /// then lie outside the layer, or wrap back into it, without overflowing the sampler (#3829).
+    #[test]
+    fn displacement_map_takes_a_displacement_past_the_index_range() {
+        let img = test_img(32, 24);
+        let params = |wrap: bool| {
+            [("maxHorizontal", num(1e300)), ("maxVertical", num(-1e300)), ("expandOutput", Value::Bool(false)), ("wrapPixelsAround", Value::Bool(wrap))]
+        };
+        let o = run("ec.distort.displacementmap", &params(false), img.clone());
+        assert_eq!((o.img.width, o.img.height), (32, 24));
+        assert!(o.img.data.iter().flatten().all(|v| v.is_finite()));
+        let o = run("ec.distort.displacementmap", &params(true), img.clone());
+        assert!(o.img.data.iter().flatten().all(|v| v.is_finite()));
+    }
+
     #[test]
     fn turbulent_displace_pinning_and_cycle_evolution() {
         let img = test_img(40, 40);
