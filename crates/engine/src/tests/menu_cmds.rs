@@ -2,7 +2,7 @@
 //! View menus), including undo.
 
 use effectcraft_keyframe::Value as KV;
-use effectcraft_project::{ItemKind, MatteKind, Sampling};
+use effectcraft_project::{ItemKind, LayerId, MatteKind, Sampling};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
@@ -574,6 +574,74 @@ fn lift_and_extract_work_area() {
     let mut spans: Vec<(f64, f64)> = c.layers.iter().map(|l| (l.in_point.seconds(), l.out_point.seconds())).collect();
     spans.sort_by(|x, y| x.0.total_cmp(&y.0));
     assert!((spans[1].0 - 2.0).abs() < 1e-6 && (spans[1].1 - 8.0).abs() < 1e-6, "{spans:?}");
+}
+
+#[test]
+fn work_area_cut_unparents_both_halves_in_place() {
+    for cmd in ["edit.liftWorkArea", "edit.extractWorkArea"] {
+        let mut s = comp_640x360();
+        let child = solid(&mut s, "#ff0000");
+        let parent = solid(&mut s, "#ffffff");
+        let position = "transform/position";
+        s.execute("prop.set", json!({"layer": child, "path": position, "value": [105, 40]})).unwrap();
+        s.execute("layer.setParent", json!({"layers": [child], "parent": parent})).unwrap();
+        s.execute("layer.setTrackMatte", json!({"layer": child, "matte": parent, "kind": "alpha"})).unwrap();
+        s.execute("layer.timing", json!({"layers": [parent], "in": 2, "out": 4})).unwrap();
+        s.execute("comp.workArea", json!({"start": 2, "end": 4})).unwrap();
+        s.execute("layer.select", json!({"layers": [child, parent]})).unwrap();
+        // Parenting preserved the original world position but changed the local coordinates.
+        assert_ne!(layer(&s, child).props.prop(position).unwrap().value.as_vec2(), [105.0, 40.0]);
+        s.execute(cmd, json!({})).unwrap();
+        let comp = s.active_comp().unwrap();
+        assert!(comp.layer(LayerId(parent)).is_none());
+        assert_eq!(comp.layers.len(), 2);
+        for half in &comp.layers {
+            assert!(half.parent.is_none());
+            assert!(half.track_matte.is_none());
+            assert_eq!(half.props.prop(position).unwrap().value.as_vec2(), [105.0, 40.0]);
+        }
+        assert_eq!(s.state.selected_layers, [LayerId(child)]);
+        s.undo();
+        assert!(s.active_comp().unwrap().layer(LayerId(parent)).is_some());
+        assert_eq!(layer(&s, child).parent, Some(LayerId(parent)));
+        assert_eq!(layer(&s, child).track_matte.unwrap().layer, LayerId(parent));
+    }
+}
+
+#[test]
+fn work_area_cut_clears_unselected_light_source_and_keys() {
+    for cmd in ["edit.liftWorkArea", "edit.extractWorkArea"] {
+        let mut s = comp_640x360();
+        let sky = solid(&mut s, "#ffffff");
+        let env = s.execute("layer.newLight", json!({"kind": "Environment"})).unwrap()["layer"].as_u64().unwrap();
+        let path = "lightOptions/source";
+        s.execute("prop.set", json!({"layer": env, "path": path, "value": sky})).unwrap();
+        s.execute("prop.addKey", json!({"layer": env, "path": path, "time": 1})).unwrap();
+        s.execute("layer.timing", json!({"layers": [sky], "in": 2, "out": 4})).unwrap();
+        s.execute("comp.workArea", json!({"start": 2, "end": 4})).unwrap();
+        s.execute("prop.addKey", json!({"layer": sky, "path": "transform/opacity", "time": 3})).unwrap();
+        s.state.selected_props.clear();
+        s.state.selected_keys.clear();
+        for (id, property) in [(sky, "transform/opacity"), (env, path)] {
+            let l = layer(&s, id);
+            let prop = l.props.prop(property).unwrap();
+            s.state.selected_props.push((l.id, prop.uid));
+            s.state.selected_keys.push(crate::KeyRef { layer: l.id, prop: prop.uid, time: prop.keys[0].time });
+        }
+        s.execute(cmd, json!({"layers": [sky]})).unwrap();
+        let light = layer(&s, env);
+        let source = light.props.prop(path).unwrap();
+        assert_eq!(s.state.selected_props, [(light.id, source.uid)]);
+        assert_eq!(s.state.selected_keys.len(), 1);
+        assert_eq!(s.state.selected_keys[0].layer, light.id);
+        assert_eq!(source.value, KV::Layer(None));
+        assert_eq!(source.keys[0].value, KV::Layer(None));
+        s.undo();
+        let light = layer(&s, env);
+        let source = light.props.prop(path).unwrap();
+        assert_eq!(source.value, KV::Layer(Some(sky)));
+        assert_eq!(source.keys[0].value, KV::Layer(Some(sky)));
+    }
 }
 
 /// A project saved with an inverted work area (by an older build) is edited without a panic:

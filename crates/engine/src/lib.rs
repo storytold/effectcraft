@@ -181,6 +181,9 @@ pub struct Session {
     /// Roto Brush instances edited since their last propagation: (comp, layer, effect uid).
     pub roto_pending: Vec<(ItemId, LayerId, Uid)>,
     pub events: Vec<Event>,
+    /// Stepped each time Edit ▸ Copy or Cut replaces the clipboard, also when Cut then refuses to
+    /// remove anything, so a frontend knows to replace the system clipboard.
+    pub copies: u64,
     /// Commands executed: (id, params).
     pub journal: Vec<(String, Value)>,
     /// Processed-layer pixels reused across frames and edits (content-keyed, never stale).
@@ -467,6 +470,7 @@ impl Default for Session {
             models_dir: None,
             roto_pending: vec![],
             events: vec![],
+            copies: 0,
             journal: vec![],
             layer_cache: Arc::new(LayerCache::default()),
             project_closed: Default::default(),
