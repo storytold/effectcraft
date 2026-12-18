@@ -172,6 +172,14 @@ pub(super) enum Gesture {
         tracker: u64,
         drag: crate::panels::tracker::Drag,
     },
+    /// A Liquify brush stroke (Selection tool while a Liquify effect is selected, #4719): its
+    /// points in effect space (`inv`: comp → effect space), applied by `liquify.stroke` on release.
+    Liquify {
+        layer: LayerId,
+        effect: u64,
+        inv: Mat3,
+        points: Vec<[f64; 2]>,
+    },
     /// Motion paths, free transform, Mask Feather, guides and the region of interest
     /// (`viewer_overlays`).
     Overlay(ov::Drag),
