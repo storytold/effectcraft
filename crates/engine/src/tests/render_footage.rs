@@ -60,16 +60,24 @@ fn an_ordinary_vector_preview_error_does_not_block_a_smaller_continuous_draw() {
     assert_eq!(f.s.project.render_queue[1].status, RenderStatus::Done);
 }
 
+/// A failed continuous draw at a fixed scale falls back to the ordinary original,
+/// as the renderer does, so it blocks a strict render only if that read fails too.
 #[test]
-fn vector_preflight_checks_each_layer_rasterization_mode() {
-    struct ContinuousLimit;
+fn a_fixed_scale_continuous_failure_falls_back_to_a_readable_original() {
+    struct ContinuousLimit {
+        ordinary_failed: bool,
+    }
     impl effectcraft_render::FootageSource for ContinuousLimit {
         fn frame(&self, _: ItemId, _: &Footage, _: effectcraft_time::Tick) -> Option<Arc<effectcraft_render::Image>> {
             Some(Arc::new(effectcraft_render::Image::new(16, 16)))
         }
 
         fn render_problem(&self, _: &Footage, usage: RenderRead) -> Option<String> {
-            matches!(usage, RenderRead::Continuous { .. }).then(|| "continuous draw refused".into())
+            match usage {
+                RenderRead::Continuous { scale: Some(_), .. } => Some("continuous draw refused".into()),
+                RenderRead::Ordinary if self.ordinary_failed => Some("ordinary read refused".into()),
+                _ => None,
+            }
         }
     }
     let mut f = Fixture::new("vector-continuous-limit");
@@ -77,7 +85,7 @@ fn vector_preflight_checks_each_layer_rasterization_mode() {
     f.write("art.svg", br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>"#);
     let art = effectcraft_media::probe(f.path("art.svg")).unwrap();
     Arc::make_mut(&mut f.s.project).item_mut(item).unwrap().kind = ItemKind::Footage(art);
-    f.s.footage = Arc::new(ContinuousLimit);
+    f.s.footage = Arc::new(ContinuousLimit { ordinary_failed: false });
     queue(&mut f, "Continuous", item, "continuous.mp4");
     queue(&mut f, "Normal", item, "normal.mp4");
     queue(&mut f, "Both", item, "both.mp4");
@@ -88,9 +96,17 @@ fn vector_preflight_checks_each_layer_rasterization_mode() {
         layer.switches.collapse = true;
     }
     f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
-    assert!(failed_reason(&f, 0).contains("continuous draw refused"));
-    assert_eq!(f.s.project.render_queue[1].status, RenderStatus::Done);
-    assert!(failed_reason(&f, 2).contains("continuous draw refused"));
+    for (index, out) in ["continuous.mp4", "normal.mp4", "both.mp4"].into_iter().enumerate() {
+        assert_eq!(f.s.project.render_queue[index].status, RenderStatus::Done, "{out}");
+        assert!(f.path(out).exists(), "{out}");
+    }
+    // An unavailable fallback still blocks the same fixed-scale draw.
+    f.s.footage = Arc::new(ContinuousLimit { ordinary_failed: true });
+    let queued = f.s.project.render_queue[0].id;
+    f.s.execute("renderQueue.setRender", json!({"item": queued, "render": true})).unwrap();
+    let error = f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap_err();
+    assert!(error.to_string().contains("ordinary read refused"));
+    assert!(failed_reason(&f, 0).contains("ordinary read refused"));
 }
 
 fn continuous_with_proxy(name: &str) -> (Fixture, ItemId, Footage) {
