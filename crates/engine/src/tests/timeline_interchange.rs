@@ -448,3 +448,82 @@ fn nested_trims_reverse_includes_the_first_sample_and_excludes_the_end() {
     child.out_point = t(1) + Tick(1);
     assert!(plan_prerender(&f.s.project, outer, &ExportOptions::default()).is_empty());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn nested_trims_follow_the_preserved_frame_through_a_stretched_child() {
+    use effectcraft_interchange::{ExportOptions, plan_prerender};
+    use effectcraft_time::Tick;
+
+    let mut f = overridden_timeline("override-preserved");
+    let host = f.s.active_comp_id().unwrap();
+    let t = |hundredths| Tick::from_units(hundredths, 100);
+    let child = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(host).unwrap().layers[0];
+    child.in_point = t(10);
+    child.out_point = t(11);
+    let movie = (host, child.id);
+    f.comp("Middle");
+    let middle = f.s.active_comp_id().unwrap();
+    f.s.execute("layer.addItem", json!({"item":host.0})).unwrap();
+    std::sync::Arc::make_mut(&mut f.s.project).comp_mut(middle).unwrap().layers[0].stretch = 200.0;
+    f.comp("Outer");
+    let outer = f.s.active_comp_id().unwrap();
+    f.s.execute("layer.addItem", json!({"item":middle.0})).unwrap();
+    let parent = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[0];
+    parent.start_time = -t(25);
+    parent.out_point = t(1);
+    let plan = |s: &Session| plan_prerender(&s.project, outer, &ExportOptions::default());
+    assert!(plan(&f.s).is_empty());
+    // Middle holds 0.20 at 10 fps, so the stretched child samples 0.10.
+    std::sync::Arc::make_mut(&mut f.s.project).comp_mut(middle).unwrap().preserve_frame_rate = true;
+    assert_eq!(plan(&f.s), [movie]);
+    // A movie visible only between two held frames is not needed.
+    let project = std::sync::Arc::make_mut(&mut f.s.project);
+    project.comp_mut(outer).unwrap().layers[0].out_point = t(10);
+    let child = &mut project.comp_mut(host).unwrap().layers[0];
+    child.in_point = t(12);
+    child.out_point = t(14);
+    assert!(plan(&f.s).is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn nested_trims_warn_in_the_finished_background_job() {
+    use effectcraft_time::Tick;
+    let mut f = overridden_timeline("override-sharing");
+    let host = f.s.active_comp_id().unwrap();
+    f.comp("Outer");
+    f.s.execute("layer.addItem", json!({"item":host.0})).unwrap();
+    let outer = f.s.active_comp_id().unwrap();
+    std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[0].out_point = Tick::from_units(2, 10);
+    f.s.execute("file.exportTimeline", json!({"path":f.text("Share.xml"), "background":true})).unwrap();
+    f.s.wait_jobs();
+    let done = f.s.job_log.last().unwrap();
+    assert_eq!(done.status, "done");
+    assert!(done.result["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("outside the parent trims")));
+    assert!(done.message.contains("outside the parent trims"), "{}", done.message);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn nested_trims_keep_a_long_preserved_sequence_compact() {
+    use effectcraft_interchange::{ExportOptions, try_plan_prerender};
+    let mut f = overridden_timeline("override-long");
+    let host = f.s.active_comp_id().unwrap();
+    f.comp("Outer");
+    f.s.execute("layer.addItem", json!({"item":host.0})).unwrap();
+    let outer = f.s.active_comp_id().unwrap();
+    let project = std::sync::Arc::make_mut(&mut f.s.project);
+    let comp = project.comp_mut(host).unwrap();
+    comp.preserve_frame_rate = true;
+    let end = comp.frame_rate.tick_of(1_000_001);
+    comp.duration = end;
+    let layer = &mut comp.layers[0];
+    let movie = (host, layer.id);
+    layer.in_point = end - comp.frame_rate.frame_duration();
+    layer.out_point = end;
+    let parent = project.comp_mut(outer).unwrap();
+    parent.duration = end;
+    parent.layers[0].out_point = end;
+    assert_eq!(try_plan_prerender(project, outer, &ExportOptions::default()).unwrap(), [movie]);
+}

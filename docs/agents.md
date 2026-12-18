@@ -993,8 +993,11 @@ skips all picture pre-renders. For video formats, by default a nested compositio
 with Essential Properties overrides needs its own movie if video is enabled and it
 overlaps the exported interval through at least one visible instance. If every parent clip
 trims it out or has video off, its sound can still export without a movie.
-For editable timelines, each needed movie covers the layer’s full in–out span,
-including frames outside the parent trims. Check the entire movie before sharing it.
+A nested composition that preserves its frame rate shows only its own frame samples.
+Each editable movie covers the layer’s in–out span within its composition, including
+frames outside the parent trims. Extending the clip cannot recover frames beyond the
+composition bounds. When `hasTrimmedMedia` is true, check the entire movie before
+sharing it. The completion message also flags those extra frames.
 If it cannot be rendered, export fails. With `prerender: "none"`, the timeline uses the master values and reports a warning.
 On desktop, each pre-render gets a fresh `EffectCraft-Media-*` folder beside the
 timeline. Move those folders with the document. Older exports can also have loose movies

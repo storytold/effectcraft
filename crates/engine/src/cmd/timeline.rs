@@ -226,10 +226,16 @@ fn export_timeline(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(source.refusal(&path, crate::output_guard::Use::Export));
         }
         result["path"] = json!(path);
-        result["toast"] = json!(match format {
+        // The Finished list and completion toast use the same message. Keep
+        // the sharing warning visible even if the output path is very long.
+        let trimmed = result["hasTrimmedMedia"] == true;
+        let completion = move |message: String| {
+            if trimmed { format!("Check movies before sharing. They include frames outside the parent trims. {message}") } else { message }
+        };
+        result["toast"] = json!(completion(match format {
             TimelineFormat::Fcp7Xml => format!("Exported {path} (Final Cut Pro XML; import it in Premiere Pro with File ▸ Import)"),
             _ => format!("Exported {path} ({})", format.label()),
-        });
+        }));
         Ok(Box::new(move |s: &mut Session| {
             s.refuse_export(&path)?;
             #[cfg(target_arch = "wasm32")]
@@ -244,9 +250,9 @@ fn export_timeline(s: &mut Session, p: &Value) -> Result<Value> {
                     if let Some(warnings) = result["warnings"].as_array_mut() {
                         warnings.push(json!(message));
                     }
-                    json!(message)
+                    json!(completion(message))
                 } else {
-                    json!(format!("Keep {archive}. The timeline and movies are available only in this tab until reload."))
+                    json!(completion(format!("Keep {archive}. The timeline and movies are available only in this tab until reload.")))
                 };
                 return Ok(result);
             }
@@ -336,6 +342,7 @@ fn export_timeline_work(
         "audioTracks": out.audio_tracks,
         "clips": out.clips,
         "prerendered": rendered,
+        "hasTrimmedMedia": out.has_trimmed_media,
         "warnings": warnings,
     });
     Ok((out.bytes, result, staged))

@@ -91,6 +91,9 @@ pub struct ExportOutput {
     pub clips: usize,
     /// Layers referenced as pre-rendered media.
     pub prerendered: usize,
+    /// A nested movie has editable frames outside the visible parent trims.
+    #[serde(default)]
+    pub has_trimmed_media: bool,
 }
 
 /// How one layer is exported.
@@ -320,10 +323,21 @@ impl PicturePlan {
                 prev.end = prev.end.max(next.end);
                 true
             });
+            // A preserved nested comp holds each sample until its next frame.
+            // For visibility, compare the first sampled tick in the layer with
+            // the first sampled tick in the trim. Keep long trims compact.
+            let preserved = (cid != root && c.preserve_frame_rate).then_some(c.frame_rate);
+            let sample = |t| preserved.map_or(t, |rate| rate.snap(t));
             for l in &c.layers {
-                let i = spans.partition_point(|r| r.end <= l.in_point);
+                let mut first = l.in_point.max(Tick::ZERO);
+                if let Some(rate) = preserved
+                    && rate.snap(first) < first
+                {
+                    first = rate.tick_of(rate.frame_at(first).saturating_add(1));
+                }
+                let i = spans.partition_point(|r| r.end <= first);
                 let visible = &spans[i..];
-                if visible.first().is_none_or(|r| r.start >= l.out_point) {
+                if first >= l.out_point || visible.first().is_none_or(|r| sample(r.start) >= l.out_point) {
                     continue;
                 }
                 let key = (cid, l.id);
@@ -341,9 +355,22 @@ impl PicturePlan {
                 }
                 if let LayerSource::Comp { item } = l.source {
                     let child = pending.entry(item).or_default();
-                    for r in visible.iter().take_while(|r| r.start < l.out_point) {
-                        budget = budget.checked_sub(1).ok_or(Error::TooManyTrims)?;
-                        child.push(source_span(l, r.start.max(l.in_point), r.end.min(l.out_point)));
+                    for r in visible.iter().take_while(|r| sample(r.start) < l.out_point) {
+                        let start = sample(r.start).max(first);
+                        let end = r.end.min(l.out_point);
+                        if let Some(rate) = preserved {
+                            // Only a further nest needs the individual samples.
+                            // Passing a continuous span would fill the gaps
+                            // between them after applying the child's stretch.
+                            for frame in rate.frame_at(start)..=rate.frame_at(end - Tick(1)) {
+                                budget = budget.checked_sub(1).ok_or(Error::TooManyTrims)?;
+                                let t = rate.tick_of(frame);
+                                child.push(source_span(l, t, t + Tick(1)));
+                            }
+                        } else {
+                            budget = budget.checked_sub(1).ok_or(Error::TooManyTrims)?;
+                            child.push(source_span(l, start, end));
+                        }
                     }
                 }
             }
@@ -603,6 +630,7 @@ impl Exporter<'_> {
                         if instance_overrides(self.p, l)
                             && !self.pictures.ranges[&cid].iter().any(|span| span.start <= tm.start && span.end >= tm.start + tm.duration)
                         {
+                            self.out.has_trimmed_media = true;
                             self.warn(format!(
                                 "Layer \"{}\": the editable movie includes frames outside the parent trims. Check the full movie before sharing.",
                                 l.name
