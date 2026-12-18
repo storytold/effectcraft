@@ -1,5 +1,5 @@
 //! The files owned by one output module. New files are written directly. For
-//! replacements, append encoded frames to one anonymous file, then append the
+//! replacements, append encoded frames to one private file, then append the
 //! originals as an undo journal during publication. A movie uses the same spool
 //! as its seekable encoder output and is always the module's only file.
 
@@ -16,6 +16,8 @@ pub(crate) struct Written {
     direct: Vec<(String, Direct)>,
     replacements: Vec<Replacement>,
     spool: Option<File>,
+    #[cfg(not(target_arch = "wasm32"))]
+    journal: Option<tempfile::TempPath>,
 }
 
 enum Direct {
@@ -26,21 +28,55 @@ enum Direct {
 }
 
 impl Direct {
-    /// Consume the ownership guard before unlinking. On Windows it holds a
-    /// handle that denies delete sharing until it is closed.
-    fn release(self, path: &str) -> io::Result<bool> {
-        match self {
-            Self::Plain => Ok(true),
-            Self::Owned(id) => id.matches(path),
+    fn remove(self, path: &str, before_move: impl FnOnce()) -> io::Result<()> {
+        let id = match self {
+            Self::Plain => return fs::remove_file(path),
+            Self::Owned(id) => id,
             Self::Uncaptured(file) => {
-                // On Unix the name may already refer to a different file. If
-                // metadata still fails, report it instead of deleting blindly.
                 #[cfg(unix)]
                 let id = Identity::capture(&file)?;
                 #[cfg(not(unix))]
                 let id = Identity(file);
-                id.matches(path)
+                id
             }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = std::path::Path::new(path);
+            if !id.matches(path)? {
+                return Ok(());
+            }
+            // A check followed by unlink(path) could delete a successor. Take
+            // the name into a private directory first, then check what moved.
+            let mut builder = tempfile::Builder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(fs::Permissions::from_mode(0o700));
+            }
+            let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+            let dir = builder.prefix(".effectcraft-cleanup-").tempdir_in(parent)?;
+            let held = dir.path().join("frame");
+            before_move();
+            fs::rename(path, &held)?;
+            // Never recursively delete an unverified entry on error.
+            let dir = dir.keep();
+            let remove = || -> io::Result<()> {
+                if !id.matches(&held)? {
+                    // Put a racing successor back without clobbering a newer one.
+                    fs::hard_link(&held, path)?;
+                }
+                #[cfg(not(unix))]
+                drop(id);
+                fs::remove_file(&held)
+            };
+            remove().map_err(|e| io::Error::other(format!("check {}: {e}", held.display())))?;
+            fs::remove_dir(dir)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (id, before_move);
+            Err(io::Error::other("file cleanup requires native storage"))
         }
     }
 }
@@ -53,7 +89,8 @@ struct Replacement {
 
 // Unix sequences can easily outnumber the descriptor limit. Compare the
 // opened descriptor (never just a path check) with the original device/inode.
-// On Windows keep the original handle and deny delete sharing until close.
+// On Windows keep the handle. Existing outputs deny delete sharing. New
+// ones allow a rename so cleanup can check identity after taking the name.
 #[cfg(unix)]
 #[derive(PartialEq)]
 struct Identity(u64, u64, Option<std::time::SystemTime>);
@@ -69,12 +106,12 @@ impl Identity {
         file.metadata().map(|m| Self::from_meta(&m))
     }
 
-    fn matches(&self, path: &str) -> io::Result<bool> {
+    fn matches(&self, path: &std::path::Path) -> io::Result<bool> {
         Ok(*self == Self::from_meta(&fs::symlink_metadata(path)?))
     }
 
     fn open(&self, path: &str) -> io::Result<File> {
-        if self.matches(path)? {
+        if self.matches(path.as_ref())? {
             let file = open_regular(path)?;
             if *self == Self::capture(&file)? {
                 return Ok(file);
@@ -93,8 +130,10 @@ impl Identity {
         file.try_clone().map(Self)
     }
 
-    fn matches(&self, _path: &str) -> io::Result<bool> {
-        Ok(true)
+    #[cfg(not(target_arch = "wasm32"))]
+    fn matches(&self, path: &std::path::Path) -> io::Result<bool> {
+        use same_file::Handle;
+        Ok(fs::symlink_metadata(path)?.is_file() && Handle::from_file(self.0.try_clone()?)? == Handle::from_path(path)?)
     }
 
     fn open(&self, _path: &str) -> io::Result<File> {
@@ -126,17 +165,6 @@ fn open_regular(path: &str) -> io::Result<File> {
     Ok(file)
 }
 
-fn temporary() -> io::Result<File> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        tempfile::tempfile()
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        Err(io::Error::other("file replacement requires native storage"))
-    }
-}
-
 impl Written {
     /// None means the writer should use the spool. No descriptor for the
     /// spool escapes the lock except for a single-output seekable encoder.
@@ -153,7 +181,7 @@ impl Written {
         if let Some(dir) = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
             fs::create_dir_all(dir).map_err(export_io)?;
         }
-        match options().create_new(true).open(path) {
+        match OpenOptions::new().read(true).write(true).create_new(true).open(path) {
             Ok(file) => {
                 let id = match capture(&file) {
                     Ok(id) => id,
@@ -179,7 +207,18 @@ impl Written {
     fn spool(&mut self) -> Result<&mut File> {
         match self.spool {
             Some(ref mut file) => Ok(file),
-            None => Ok(self.spool.insert(temporary().map_err(export_io)?)),
+            None => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    // Allocate the recovery name before touching any originals. A failed
+                    // restore may leave no space to create another copy.
+                    let (file, path) = tempfile::Builder::new().prefix("effectcraft-recovery-").tempfile().map_err(export_io)?.into_parts();
+                    self.journal = Some(path);
+                    Ok(self.spool.insert(file))
+                }
+                #[cfg(target_arch = "wasm32")]
+                Err(export_io("file replacement requires native storage"))
+            }
         }
     }
 
@@ -208,6 +247,8 @@ impl Written {
         };
         check_stop()?;
         let Some(mut spool) = self.spool.take() else { return Ok(()) };
+        #[cfg(not(target_arch = "wasm32"))]
+        let journal = self.journal.take();
         let end = spool.metadata().map_err(export_io)?.len();
         let mut undo = Vec::with_capacity(self.replacements.len());
         for (i, output) in self.replacements.iter().enumerate() {
@@ -230,10 +271,17 @@ impl Written {
             if let Err(error) = publish() {
                 let mut failures = String::new();
                 for (prior, bytes) in undo.into_iter().rev() {
-                    let restore = prior.identity.open(&prior.path).and_then(|mut dst| overwrite(&mut dst, &mut spool, bytes));
+                    let restore = prior.identity.open(&prior.path).and_then(|mut dst| overwrite(&mut dst, &mut spool, bytes.clone()));
                     if let Err(err) = restore {
-                        failures.push_str(&format!("; cannot restore {}: {err}", prior.path));
+                        failures.push_str(&format!("; cannot restore {}: {err} (offset {}, length {})", prior.path, bytes.start, bytes.end - bytes.start));
                     }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if !failures.is_empty()
+                    && let Some(mut path) = journal
+                {
+                    path.disable_cleanup(true);
+                    failures.push_str(&format!("; recovery file: {}", path.display()));
                 }
                 return Err(match error {
                     ExportError::Io(reason) => export_io(format!("{reason}{failures}")),
@@ -247,10 +295,12 @@ impl Written {
 
     pub fn remove(&mut self) -> Option<String> {
         self.spool = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.journal.take();
         self.replacements.clear();
         let mut failures = Vec::new();
         for (path, guard) in self.direct.drain(..) {
-            let result = guard.release(&path).and_then(|owned| if owned { fs::remove_file(&path) } else { Ok(()) });
+            let result = guard.remove(&path, || {});
             if let Err(e) = result
                 && e.kind() != io::ErrorKind::NotFound
             {
@@ -350,6 +400,38 @@ mod tests {
         let error = result.unwrap_err().to_string();
         assert!(error.contains(&format!("cannot restore {}", first.display())), "{error}");
         assert_eq!(fs::read(first).unwrap(), b"successor");
+        let recovery = error.split_once("recovery file: ").unwrap().1;
+        assert_eq!(fs::metadata(recovery).unwrap().mode() & 0o077, 0);
+        fs::remove_file(recovery).unwrap();
+    }
+
+    #[test]
+    fn failed_rollback_keeps_the_original_bytes_after_output_directory_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let frames = dir.path().join("frames");
+        let moved = dir.path().join("moved");
+        fs::create_dir(&frames).unwrap();
+        let mut files = Written::default();
+        for name in ["one", "two"] {
+            let path = frames.join(name);
+            fs::write(&path, b"original frame").unwrap();
+            files.frame(path.to_str().unwrap(), true, b"new").unwrap();
+        }
+        let result = files.publish_with(None, |path| {
+            if path.ends_with("two") {
+                fs::rename(&frames, &moved).unwrap();
+            }
+        });
+        let reason = result.unwrap_err().to_string();
+        assert!(reason.contains("cannot publish") && reason.contains("cannot restore"), "{reason}");
+        files.remove();
+        drop(files);
+        assert_eq!(fs::read(moved.join("one")).unwrap(), b"new");
+        assert!(reason.contains("offset 6, length 14"), "{reason}");
+        let recovery = reason.split_once("recovery file: ").unwrap().1;
+        let bytes = fs::read(recovery).unwrap();
+        fs::remove_file(recovery).unwrap();
+        assert_eq!(&bytes[6..20], b"original frame");
     }
 
     #[test]
@@ -403,7 +485,25 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn cancellation_closes_new_output_handles_before_removal() {
+    fn cleanup_rechecks_the_file_taken_from_the_output_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        let name = path.to_str().unwrap();
+        let mut files = Written::default();
+        files.stream(name, true).unwrap().finish().unwrap();
+        let (_, guard) = files.direct.pop().unwrap();
+        guard
+            .remove(name, || {
+                fs::rename(&path, dir.path().join("moved")).unwrap();
+                fs::write(&path, b"successor").unwrap();
+            })
+            .unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"successor");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn cancellation_removes_new_outputs_and_cleanup_directories() {
         let dir = tempfile::tempdir().unwrap();
         let mut files = Written::default();
         for name in ["first", "second"] {

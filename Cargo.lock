@@ -3049,6 +3049,7 @@ dependencies = [
  "image",
  "log",
  "rayon",
+ "same-file",
  "tempfile",
  "thiserror 2.0.21",
  "web-time",

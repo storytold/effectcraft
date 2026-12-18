@@ -29,6 +29,9 @@ log = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tempfile = { workspace = true }
 
+[target.'cfg(not(any(unix, target_arch = "wasm32")))'.dependencies]
+same-file = { workspace = true }
+
 [dev-dependencies]
 exr = { workspace = true }
 gif = { workspace = true }
