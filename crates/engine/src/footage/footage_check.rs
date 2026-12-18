@@ -362,6 +362,28 @@ mod tests {
     }
 
     #[test]
+    fn moved_file_uses_the_next_match_if_the_preferred_copy_disappears() {
+        let dir = tempfile::tempdir().unwrap();
+        let preferred = dir.path().join("shots/plate.png");
+        let fallback = dir.path().join("plate.png");
+        std::fs::create_dir(dir.path().join("shots")).unwrap();
+        std::fs::write(&preferred, b"preferred").unwrap();
+        std::fs::write(&fallback, b"fallback").unwrap();
+        let mut s = session_with(&["/old/project/shots/plate.png"]);
+        let source = super::super::availability::sources(&s).pop().unwrap();
+        let id = source.id;
+        let services = s.recovery_services();
+        let find =
+            || crate::commands::relink_moved::find_moved(s.services.as_ref(), services.as_ref(), None, dir.path().to_str().unwrap(), &source.footage).unwrap();
+        assert_eq!(find().current(services.as_ref()).unwrap().path, preferred.to_string_lossy());
+        let locations = find();
+        std::fs::remove_file(preferred).unwrap();
+        let result = apply(&mut s, vec![(source, Found::Moved(locations))], services.as_ref());
+        assert_eq!(result, json!({"checked":1,"missing":0,"probed":0,"relinked":1}));
+        assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if !f.missing && f.path == fallback.to_string_lossy()));
+    }
+
+    #[test]
     fn vanished_moved_file_is_not_relinked() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("plate.png");

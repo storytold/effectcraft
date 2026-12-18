@@ -193,21 +193,12 @@ impl Candidate {
 }
 
 /// Keep compatible alternatives in preference order until the edit is applied.
-/// Ordinary media need only an existence check, so stop at their first hit.
+/// Even an ordinary file can disappear while the result waits to be applied.
 pub(crate) struct Locations(Vec<Candidate>);
 
 impl Locations {
     pub(crate) fn check(services: &dyn Services, importer: Option<&dyn crate::Importer>, paths: impl IntoIterator<Item = Footage>) -> Option<Self> {
-        let mut locations = Vec::new();
-        for footage in paths {
-            if let Some(candidate) = Candidate::moved(services, importer, footage) {
-                let unversioned = candidate.stamp.is_none();
-                locations.push(candidate);
-                if unversioned {
-                    break;
-                }
-            }
-        }
+        let locations: Vec<_> = paths.into_iter().filter_map(|f| Candidate::moved(services, importer, f)).collect();
         (!locations.is_empty()).then_some(Self(locations))
     }
 
