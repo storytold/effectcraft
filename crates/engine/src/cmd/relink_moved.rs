@@ -180,8 +180,16 @@ impl Locations {
 
 /// A missing item found again under a moved project's folder ([`moved_candidates`]), with its
 /// sequence frames moved alongside.
-pub(crate) fn find_moved(services: &dyn Services, importer: Option<&dyn crate::Importer>, project_dir: &str, f: &Footage) -> Option<Locations> {
-    let paths = moved_candidates(project_dir, &f.path).into_iter().filter(|c| services.exists(c)).filter_map(|hit| {
+pub(crate) fn find_moved(
+    inventory: &dyn Services,
+    services: &dyn Services,
+    importer: Option<&dyn crate::Importer>,
+    project_dir: &str,
+    f: &Footage,
+) -> Option<Locations> {
+    // A restricted check must not prefer a shorter suffix just because
+    // it cannot inspect a better match available to the project.
+    let paths = moved_candidates(project_dir, &f.path).into_iter().filter(|c| inventory.exists(c)).take_while(|c| services.exists(c)).filter_map(|hit| {
         let (old_root, new_root) = moved_root(&f.path, &hit)?;
         moved_footage(f, |q| if q == f.path { Some(hit.clone()) } else { remap(q, &old_root, &new_root) })
     });
@@ -252,7 +260,11 @@ pub(crate) fn moved_with(s: &Session, item: ItemId, old_path: &str, new_path: &s
                 Some(&nf.path) != relative.as_ref() && parts(&nf.path).len() == dir_parts.len() + 1
             })
         };
-        let paths = same_place.into_iter().chain(std::iter::once_with(same_folder).flatten()).filter(|nf| present(services.as_ref(), &s.stored_paths, nf));
+        let paths = same_place
+            .into_iter()
+            .chain(std::iter::once_with(same_folder).flatten())
+            .filter(|nf| present(s.services.as_ref(), &s.stored_paths, nf))
+            .take_while(|nf| present(services.as_ref(), &s.stored_paths, nf));
         if let Some(locations) = Locations::check(services.as_ref(), s.importer.as_deref(), paths) {
             found.push((id, locations));
         }

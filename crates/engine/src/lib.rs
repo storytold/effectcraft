@@ -349,8 +349,7 @@ impl Session {
 
     /// A direct choice does not lift the project's existing playback limits.
     pub(crate) fn check_selected_playback(&self, f: &effectcraft_project::Footage) -> Result<()> {
-        if f.mpeg_picture_clock
-            && self.agent_footage.is_none()
+        if self.agent_footage.is_none()
             && self.project_recovery.is_some()
             && !self.recovery_services().exists(&f.path)
             && let Some(reason) = self.footage.problem(f)

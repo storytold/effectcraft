@@ -73,7 +73,7 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
             if !present
                 && !j.proxy
                 && let Some(dir) = &project_dir
-                && let Some(nf) = crate::commands::relink_moved::find_moved(services.as_ref(), importer.as_deref(), dir, f)
+                && let Some(nf) = crate::commands::relink_moved::find_moved(inventory.as_ref(), services.as_ref(), importer.as_deref(), dir, f)
             {
                 found.push((j, Found::Moved(nf)));
                 continue;
@@ -94,10 +94,11 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
                     nf.sync_sequence_duration();
                     nf
                 }),
+                FootageKind::Video => imp.probe_with_origin(&f.path, f.mpeg_picture_clock),
                 _ => crate::sequence::probe_path(imp.as_ref(), services.as_ref(), &f.path, rate),
             });
             match probed {
-                Some(Ok(mut nf)) => {
+                Some(Ok(mut nf)) if nf.mpeg_picture_clock == f.mpeg_picture_clock => {
                     nf.alpha = f.alpha;
                     nf.loop_count = f.loop_count;
                     found.push((j, Found::Probed(Box::new(nf))));

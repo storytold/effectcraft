@@ -113,9 +113,17 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             let mut candidates = vec![];
             let mut accepted = vec![];
             // Past a few candidates the item is ambiguous anyway: list no more of them.
-            for path in paths.iter().take(MAX_CANDIDATES) {
+            for path in paths {
+                if candidates.len() >= MAX_CANDIDATES {
+                    break;
+                }
                 if ctl.cancelled() {
                     return Err(crate::render_queue::CANCELLED.into());
+                }
+                // An excluded file must neither trigger a probe nor compete
+                // with an eligible match or take up a candidate slot.
+                if !services.exists(path) {
+                    continue;
                 }
                 let mut reason = "source type requires manual replacement".to_string();
                 let mut confidence = "low";
@@ -123,7 +131,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                     let probed = probes.entry((path.clone(), old.mpeg_picture_clock)).or_insert_with(|| Candidate::probe(services.as_ref(), importer.as_ref(), path, old.mpeg_picture_clock));
                     match probed {
                         Ok(candidate) if compatible(old, &candidate.footage) => {
-                            if old.kind != FootageKind::Sequence || (!old.sequence.is_empty() && sequence_at(old, path).is_some()) {
+                            if old.kind != FootageKind::Sequence || (!old.sequence.is_empty() && sequence_at(old, path).is_some_and(|frames| frames.iter().all(|p| services.exists(p)))) {
                                 confidence = "high";
                                 reason = "exact filename and compatible source metadata".into();
                                 accepted.push((path.clone(), candidate.stamp));
@@ -433,6 +441,58 @@ mod tests {
     }
 
     #[test]
+    fn limited_check_defers_when_a_preferred_moved_copy_is_outside_the_request() {
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "clip.ts");
+        let preferred = dir.file("new/old/clip.ts", b"valid");
+        let fallback = dir.file("new/clip.ts", b"valid");
+        s.path = Some(dir.0.join("new/test.ecproj").to_string_lossy().into_owned());
+        s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| Arc::new(SelectedOnly(fallback.clone()))) });
+        s.execute("footage.check", json!({"wait":true})).unwrap();
+        assert_eq!(get(&s, id).path, old.path);
+        s.agent_footage = None;
+        s.execute("footage.check", json!({"wait":true})).unwrap();
+        assert_eq!(get(&s, id).path, preferred);
+    }
+
+    #[test]
+    fn recursive_relink_counts_only_permitted_candidates_and_keeps_other_matches() {
+        let dir = Fixture::new();
+        let (mut s, id, _) = legacy_ts(&dir);
+        let other = dir.file("old/other.png", b"valid");
+        let other_id = ItemId(s.execute("file.import", json!({"paths":[other]})).unwrap()["items"][0].as_u64().unwrap());
+        std::fs::remove_file(&other).unwrap();
+        let target = dir.file("new/z/clip.ts", b"valid");
+        dir.file("new/a/other.png", b"valid");
+        let allowed = target.clone();
+        s.project_recovery = Some(Arc::new(move |_| Arc::new(SelectedOnly(allowed.clone()))));
+        assert_eq!(search(&mut s, &dir, true)["matched"], 1);
+        for i in 0..=MAX_CANDIDATES {
+            dir.file(&format!("new/a{i}/clip.ts"), b"valid");
+        }
+        let result = search(&mut s, &dir, false);
+        assert_eq!(result["relinked"], 1);
+        assert_eq!(get(&s, id).path, target);
+        assert_eq!(get(&s, other_id).path, other);
+    }
+
+    #[test]
+    fn metadata_repair_keeps_the_saved_video_clock() {
+        for legacy in [true, false] {
+            let dir = Fixture::new();
+            let (mut s, id, old) = if legacy { legacy_ts(&dir) } else { setup(&dir, "clip.ts") };
+            dir.file("old/clip.ts", b"valid");
+            let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
+            (f.width, f.height) = (0, 0);
+            s.execute("footage.check", json!({"wait":true})).unwrap();
+            let repaired = get(&s, id);
+            assert_eq!((repaired.width, repaired.height), (64, 32));
+            assert_eq!(repaired.mpeg_picture_clock, old.mpeg_picture_clock);
+            assert_eq!(repaired.duration, old.duration);
+        }
+    }
+
+    #[test]
     fn selection_explains_a_project_playback_limit_before_editing() {
         struct Restricted;
         impl effectcraft_render::FootageSource for Restricted {
@@ -444,16 +504,18 @@ mod tests {
             }
         }
         let dir = Fixture::new();
-        let (mut s, id, before) = setup(&dir, "clip.ts");
-        let selected = dir.file("new/clip.ts", b"valid");
-        s.project_recovery = Some(Arc::new(|_| Arc::new(SelectedOnly(String::new()))));
-        s.footage = Arc::new(Restricted);
-        for (command, params) in
-            [("file.replaceFootage", json!({"items": [id.0], "path": selected})), ("footage.relink", json!({"item": id.0, "path": selected}))]
-        {
-            let error = s.execute(command, params).unwrap_err().to_string();
-            assert!(error.contains("Outside project folders") && error.contains("Reopen"), "{error}");
-            assert_eq!(get(&s, id), before);
+        for legacy in [false, true] {
+            let (mut s, id, before) = if legacy { legacy_ts(&dir) } else { setup(&dir, "clip.ts") };
+            let selected = dir.file("new/clip.ts", b"valid");
+            s.project_recovery = Some(Arc::new(|_| Arc::new(SelectedOnly(String::new()))));
+            s.footage = Arc::new(Restricted);
+            for (command, params) in
+                [("file.replaceFootage", json!({"items": [id.0], "path": selected})), ("footage.relink", json!({"item": id.0, "path": selected}))]
+            {
+                let error = s.execute(command, params).unwrap_err().to_string();
+                assert!(error.contains("Outside project folders") && error.contains("Reopen"), "{error}");
+                assert_eq!(get(&s, id), before);
+            }
         }
     }
 
