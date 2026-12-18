@@ -427,10 +427,11 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
     let header = audio_header(aiff, channels, sr, fmt, frames)?;
     let data = frames * u64::from(channels * bytes_per_sample);
     let size = header.len() as u64 + data + data % 2;
-    let path = job.place(job.path, size);
+    let streaming = job.sink.is_some() || job.options.strict_footage;
+    let mut path = if streaming { job.place(job.path, size) } else { String::new() };
     // Sinks and strict file replacements are private until success. An
     // ordinary desktop export must not truncate an existing file on cancel.
-    let mut file = if job.sink.is_some() || job.options.strict_footage {
+    let mut file = if streaming {
         let file = job.timed(Stage::Write, || job.create(&path))?;
         file.check_size(size)?;
         Some(file)
@@ -467,7 +468,15 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
     if data % 2 == 1 {
         write(&[0])?;
     }
-    let bytes = job.timed(Stage::Write, || if let Some(file) = file { file.finish() } else { job.write_frame(&path, &deferred) })?;
+    let bytes = job.timed(Stage::Write, || {
+        if let Some(file) = file {
+            file.finish()
+        } else {
+            // Space may have changed during mixing. Check only when ready to write.
+            path = job.place(job.path, size);
+            job.write_frame(&path, &deferred)
+        }
+    })?;
     Ok(Report { path, frames: 0, width: 0, height: 0, seconds: 0.0, bytes, audio: true, log: None, overflow: vec![], timing: Default::default() })
 }
 

@@ -975,3 +975,44 @@ fn renderer_choice_follows_the_measurement() {
     assert_eq!(pick_renderer(Some(f64::NAN), Some(1.0)), JobRenderer::Gpu);
     assert_eq!(pick_renderer(None, Some(50.0)), JobRenderer::Cpu);
 }
+
+#[test]
+fn deferred_audio_chooses_storage_after_mixing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Room(AtomicBool);
+    impl StorageQuota for Room {
+        fn has_room(&self, path: &str, _: u64) -> bool {
+            path.contains("overflow") || !self.0.load(Ordering::Relaxed)
+        }
+    }
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let settings = RenderSettings { storage_overflow: true, ..custom(0.0, 1.5) };
+    let dir = tempfile::tempdir().unwrap();
+    let primary = dir.path().join("audio.wav");
+    let overflow = dir.path().join("overflow");
+    let room = Room(AtomicBool::new(false));
+    let output = OutputModule::for_format(OutputFormat::Wav);
+    let job = Job {
+        project: &p,
+        footage: &NoFootage,
+        expr: None,
+        accel: None,
+        comp: cid,
+        settings: &settings,
+        output: &output,
+        path: primary.to_str().unwrap(),
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { storage: Some(&room), overflow: vec![overflow.to_string_lossy().into_owned()], ..Default::default() },
+    };
+    let report = export(&job, &mut |progress| {
+        if progress.done > 0 {
+            room.0.store(true, Ordering::Relaxed);
+        }
+        true
+    })
+    .unwrap();
+    assert!(!primary.exists());
+    assert!(overflow.join("audio.wav").is_file());
+    assert_eq!(report.overflow, [report.path]);
+}

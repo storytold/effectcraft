@@ -20,6 +20,10 @@ pub(crate) struct Written {
     spool: Option<File>,
     #[cfg(not(target_arch = "wasm32"))]
     journal: Option<tempfile::TempPath>,
+    // Declared last so the locks outlive cleanup. None: locking is
+    // unsupported there and the job is not strict.
+    #[cfg(unix)]
+    folders: std::collections::HashMap<PathBuf, Option<File>>,
 }
 
 // One private directory per output folder, reserved while there is still
@@ -109,13 +113,31 @@ impl CleanupDir {
             // Treat an unreadable identity as a successor and put it back.
             let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::WRONLY;
             let ours = at::openat(dir, slot, flags, Mode::empty()).is_ok_and(|fd| Identity::capture(&File::from(fd)).is_ok_and(|actual| actual == *id));
-            if !ours {
-                at::linkat(dir, slot, CWD, path, AtFlags::empty())?;
+            if ours {
+                at::unlinkat(dir, slot, AtFlags::empty())?;
+                return Ok(true);
             }
-            at::unlinkat(dir, slot, AtFlags::empty())?;
-            Ok(ours)
+            // Put a successor back only while its name is free. A directory
+            // cannot be hard-linked, so move it back instead.
+            #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox"))]
+            at::renameat_with(dir, slot, CWD, path, at::RenameFlags::NOREPLACE)?;
+            #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox")))]
+            {
+                at::linkat(dir, slot, CWD, path, AtFlags::empty())?;
+                at::unlinkat(dir, slot, AtFlags::empty())?;
+            }
+            Ok(false)
         };
-        finish().map_err(|e| io::Error::other(format!("check {}: {e}", self.path.join(slot).display())))
+        finish().map_err(|e| {
+            // The reservation can move while its handle is held: name the
+            // held slot only at a location that still resolves to it.
+            let held = if self.verify().is_ok() {
+                self.path.join(slot).display().to_string()
+            } else {
+                format!("{slot} in the cleanup directory moved from {} (current location unknown)", self.path.display())
+            };
+            io::Error::other(format!("check {held}: {e}"))
+        })
     }
 }
 
@@ -169,7 +191,7 @@ impl CleanupDir {
                 }
                 protected = File::from(at::openat(base, root.as_str(), flags, Mode::empty())?);
                 if !private(&protected)? || protected.metadata()?.mode() & 0o077 != 0 {
-                    return Ok(());
+                    return Err(io::Error::other("no private folder to retire it into; left in place"));
                 }
                 (&protected, base_path.join(root))
             };
@@ -195,7 +217,11 @@ impl CleanupDir {
         #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox")))]
         {
             before_move();
-            if private(&folder)? && is_reservation(&folder, name) {
+            // Removing by name is safe only where no one else can rename into it.
+            if !private(&folder)? {
+                return Err(io::Error::other("output folder is shared; left in place"));
+            }
+            if is_reservation(&folder, name) {
                 at::unlinkat(&folder, name, AtFlags::REMOVEDIR)?;
             }
         }
@@ -277,7 +303,26 @@ impl Direct {
             before_move();
             #[cfg(unix)]
             let ours = dir.take(path, &format!("frame-{index}"), &id)?;
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            let ours = {
+                use std::os::windows::io::AsHandle;
+                use winx::file::{AccessMode, Flags, ShareMode, reopen_file};
+
+                // Delete through the retained file handle. A path-based rename on
+                // Windows could replace a recovery file in the reserved slot.
+                let _ = index;
+                if !id.matches(path)? {
+                    return Err(changed());
+                }
+                let _delete = reopen_file(
+                    id.0.as_handle(),
+                    AccessMode::DELETE,
+                    ShareMode::FILE_SHARE_READ | ShareMode::FILE_SHARE_WRITE | ShareMode::FILE_SHARE_DELETE,
+                    Flags::FILE_FLAG_DELETE_ON_CLOSE,
+                )?;
+                true
+            };
+            #[cfg(not(any(unix, windows)))]
             let ours = {
                 // A prior restore may have failed. Leave its recovery copy alone.
                 let held = dir.path.join(format!("frame-{index}"));
@@ -313,7 +358,39 @@ impl Direct {
 struct Replacement {
     path: String,
     identity: Identity,
+    version: OutputVersion,
     start: u64,
+}
+
+/// A lock protects publication, but not the render that precedes it. Also compare
+/// the bytes in case an editor preserved the length and modification time.
+#[derive(PartialEq)]
+struct OutputVersion {
+    len: u64,
+    modified: std::time::SystemTime,
+    fingerprint: u64,
+}
+
+fn snapshot(file: &mut File, mut backup: impl Write) -> io::Result<OutputVersion> {
+    use std::hash::{DefaultHasher, Hasher};
+    let before = file.metadata()?;
+    let modified = before.modified()?;
+    let mut left = before.len();
+    let mut hash = DefaultHasher::new();
+    let mut buf = vec![0; 64 * 1024];
+    file.rewind()?;
+    while left > 0 {
+        let n = left.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..n])?;
+        hash.write(&buf[..n]);
+        backup.write_all(&buf[..n])?;
+        left -= n as u64;
+    }
+    let after = file.metadata()?;
+    if before.len() != after.len() || modified != after.modified()? {
+        return Err(io::Error::other("output changed while being read"));
+    }
+    Ok(OutputVersion { len: before.len(), modified, fingerprint: hash.finish() })
 }
 
 // Unix sequences can easily outnumber the descriptor limit. Compare the
@@ -428,13 +505,15 @@ impl Written {
         reserve: impl FnOnce(&Path) -> io::Result<CleanupDir>,
         capture: impl FnOnce(&File) -> io::Result<Identity>,
     ) -> Result<Option<Out<'static>>> {
+        let folder = parent(Path::new(path));
+        fs::create_dir_all(folder).map_err(export_io)?;
+        #[cfg(unix)]
+        self.reserve_folder(folder, strict)?;
         if !strict {
             let out = super::create(None, path)?;
             self.direct.push((path.to_owned(), Direct::Plain));
             return Ok(Some(out));
         }
-        let folder = parent(Path::new(path));
-        fs::create_dir_all(folder).map_err(export_io)?;
         match fs::symlink_metadata(path) {
             Ok(_) => return self.replace(path),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -446,7 +525,15 @@ impl Written {
         } else {
             self.cleanup.insert(folder.to_owned(), reserve(folder).map_err(prepare)?);
         }
-        match OpenOptions::new().read(true).write(true).create_new(true).open(path) {
+        let mut create = OpenOptions::new();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Permit handle-based cleanup, but prevent a second writer from
+            // adopting this newly created file before publication or cancellation.
+            create.share_mode(1 | 4); // FILE_SHARE_READ | FILE_SHARE_DELETE
+        }
+        match create.read(true).write(true).create_new(true).open(path) {
             Ok(file) => {
                 let id = match capture(&file) {
                     Ok(id) => id,
@@ -463,11 +550,42 @@ impl Written {
         }
     }
 
+    /// A strict job holds an exclusive lock on each output folder from its
+    /// first claim there until the job ends; any other job holds a shared one.
+    /// Cleanup and rollback can only check file identity and bytes, which
+    /// cannot tell this job's output from a later export's in-place write of
+    /// the same file. So a cooperating export must not write there at all
+    /// while this job could still remove or restore a file. Unix only:
+    /// directories cannot be locked on Windows.
+    #[cfg(unix)]
+    fn reserve_folder(&mut self, folder: &Path, strict: bool) -> Result<()> {
+        if self.folders.contains_key(folder) {
+            return Ok(());
+        }
+        let unsupported = |e: io::Error| -> Result<Option<File>> {
+            if strict { Err(export_io(format!("cannot reserve {} for a strict export: {e}", folder.display()))) } else { Ok(None) }
+        };
+        let held = match File::open(folder) {
+            Ok(dir) => match if strict { dir.try_lock() } else { dir.try_lock_shared() } {
+                Ok(()) => Some(dir),
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(export_io(format!("another export is writing to {}; run these exports one at a time", folder.display())));
+                }
+                Err(fs::TryLockError::Error(e)) => unsupported(e)?,
+            },
+            Err(e) => unsupported(e)?,
+        };
+        self.folders.insert(folder.to_owned(), held);
+        Ok(())
+    }
+
     fn replace(&mut self, path: &str) -> Result<Option<Out<'static>>> {
-        let original = open_regular(path).map_err(|e| export_io(format!("{path}: {e}")))?;
+        let mut original = open_regular(path).map_err(|e| export_io(format!("{path}: {e}")))?;
+        single_link(&original).map_err(|e| export_io(format!("{path}: {e}")))?;
         let identity = Identity::capture(&original).map_err(export_io)?;
+        let version = snapshot(&mut original, io::sink()).map_err(|e| export_io(format!("{path}: {e}")))?;
         let start = self.spool()?.stream_position().map_err(export_io)?;
-        self.replacements.push(Replacement { path: path.to_owned(), identity, start });
+        self.replacements.push(Replacement { path: path.to_owned(), identity, version, start });
         Ok(None)
     }
 
@@ -531,13 +649,21 @@ impl Written {
                 let failed = |e: io::Error| export_io(format!("cannot publish {}: {e}", output.path));
                 check_stop()?;
                 let mut output_file = output.identity.lock_output(&output.path).map_err(failed)?;
+                single_link(&output_file.0).map_err(failed)?;
                 let dst = &mut output_file.0;
                 let start = spool.seek(SeekFrom::End(0)).map_err(failed)?;
-                let len = io::copy(dst, &mut spool).map_err(failed)?;
+                let saved = snapshot(dst, &mut spool).map_err(failed)?;
+                if saved != output.version {
+                    return Err(failed(io::Error::other("output changed since staging, left in place")));
+                }
+                let len = saved.len;
                 // Backing up a long movie can outlast the final progress callback.
                 check_stop()?;
                 let original = start..start + len;
-                if let Err(error) = overwrite(dst, &mut spool, output.start..next) {
+                // Another process can rename the locked file during the backup.
+                // Never write into a displaced output or report it published.
+                still_named(&output.identity, &output.path).map_err(failed)?;
+                if let Err(error) = overwrite(dst, &mut spool, output.start..next).and_then(|()| still_named(&output.identity, &output.path)) {
                     undo.push((output, original, Undo::Partial(output_file)));
                     return Err(failed(error));
                 }
@@ -550,9 +676,10 @@ impl Written {
                 for (prior, bytes, write) in undo.into_iter().rev() {
                     let restore = match write {
                         Undo::Partial(mut dst) => restore(&mut dst.0, &mut spool, bytes.clone(), None),
-                        Undo::Complete(published) => {
-                            prior.identity.lock_output(&prior.path).and_then(|mut dst| restore(&mut dst.0, &mut spool, bytes.clone(), Some(published)))
-                        }
+                        Undo::Complete(published) => prior.identity.lock_output(&prior.path).and_then(|mut dst| {
+                            single_link(&dst.0)?;
+                            restore(&mut dst.0, &mut spool, bytes.clone(), Some(published))
+                        }),
                     };
                     if let Err(err) = restore {
                         failures.push_str(&format!("; cannot restore {}: {err} (offset {}, length {})", prior.path, bytes.start, bytes.end - bytes.start));
@@ -596,8 +723,37 @@ impl Written {
     }
 }
 
+/// Overwriting a file changes every name it has: another frame of this job
+/// or another export's output. Refuse rather than account for either.
+fn single_link(file: &File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if file.metadata()?.nlink() > 1 {
+            return Err(io::Error::other("output has other hard links, left in place"));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
+}
+
+/// Fails unless `path` still names the file `identity` was captured from.
+fn still_named(identity: &Identity, path: &str) -> io::Result<()> {
+    #[cfg(target_arch = "wasm32")]
+    let _ = (identity, path);
+    #[cfg(not(target_arch = "wasm32"))]
+    if !identity.matches(path.as_ref())? {
+        return Err(io::Error::other("output moved during publication"));
+    }
+    Ok(())
+}
+
 /// Puts an original back unless its published replacement was changed since.
 /// `published` is None while our own write may be partial: undo it as is.
+/// The byte check protects only edits made before it: Unix locks are
+/// advisory, so a writer that ignores the lock and edits between the check
+/// and the overwrite loses that edit. Only cooperating writers are safe.
 fn restore(dst: &mut File, spool: &mut File, original: Range<u64>, published: Option<Range<u64>>) -> io::Result<()> {
     if let Some(published) = published
         && !unchanged(dst, spool, published)?
@@ -694,6 +850,25 @@ fn rollback_retains_the_original_when_a_writer_holds_the_frame_lock() {
 }
 
 #[test]
+fn publication_keeps_an_in_place_edit_made_while_rendering() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    let mut files = Written::default();
+    for path in [&first, &second] {
+        fs::write(path, b"original").unwrap();
+        files.frame(path.to_str().unwrap(), true, b"new").unwrap();
+    }
+    let modified = fs::metadata(&second).unwrap().modified().unwrap();
+    fs::write(&second, b"my edits").unwrap();
+    options().open(&second).unwrap().set_modified(modified).unwrap();
+    let error = files.publish(None).unwrap_err().to_string();
+    assert!(error.contains("changed since staging"), "{error}");
+    assert_eq!(fs::read(first).unwrap(), b"original");
+    assert_eq!(fs::read(second).unwrap(), b"my edits");
+}
+
+#[test]
 fn publication_leaves_a_locked_file_alone() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("movie");
@@ -736,6 +911,21 @@ fn rollback_keeps_an_in_place_edit_of_a_published_frame() {
     let bytes = fs::read(recovery).unwrap();
     fs::remove_file(recovery).unwrap();
     assert_eq!(&bytes[offset..offset + 9], b"old frame");
+}
+
+// Windows outputs deny delete sharing, so only Unix can move one mid-publish.
+#[cfg(unix)]
+#[test]
+fn publication_refuses_an_output_whose_name_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("movie");
+    fs::write(&path, b"original").unwrap();
+    let identity = Identity::capture(&File::open(&path).unwrap()).unwrap();
+    let name = path.to_str().unwrap();
+    still_named(&identity, name).unwrap();
+    fs::rename(&path, dir.path().join("moved")).unwrap();
+    fs::write(&path, b"successor").unwrap();
+    assert!(still_named(&identity, name).is_err());
 }
 
 #[test]
@@ -865,6 +1055,95 @@ mod tests {
         assert_eq!(fs::read(path).unwrap(), b"new movie");
     }
 
+    fn busy(result: Result<Option<Out<'static>>>) -> bool {
+        matches!(result, Err(e) if e.to_string().contains("another export is writing"))
+    }
+
+    // Identity and bytes cannot tell a later export's in-place write from
+    // this job's own, so no cooperating export may write there meanwhile.
+    #[test]
+    fn a_strict_job_keeps_other_exports_out_of_its_folders_until_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let created = dir.path().join("created");
+        let replaced = dir.path().join("replaced");
+        fs::write(&replaced, b"prior").unwrap();
+        let mut strict = Written::default();
+        strict.stream(created.to_str().unwrap(), true).unwrap().finish().unwrap();
+        strict.frame(replaced.to_str().unwrap(), true, b"strict").unwrap();
+        strict.publish(None).unwrap();
+        for other in [true, false] {
+            let mut later = Written::default();
+            for path in [&created, &replaced] {
+                assert!(busy(later.frame(path.to_str().unwrap(), other, b"later")));
+            }
+        }
+        assert_eq!(fs::read(&replaced).unwrap(), b"strict");
+        drop(strict);
+        let mut later = Written::default();
+        assert!(later.frame(created.to_str().unwrap(), true, b"later").unwrap().is_none());
+        later.publish(None).unwrap();
+        assert_eq!(fs::read(&created).unwrap(), b"later");
+    }
+
+    #[test]
+    fn plain_exports_share_a_folder_but_keep_strict_jobs_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second] = ["first", "second"].map(|name| dir.path().join(name));
+        let mut plain = Written::default();
+        let mut other = Written::default();
+        for (files, path) in [(&mut plain, &first), (&mut other, &second)] {
+            let mut out = files.frame(path.to_str().unwrap(), false, b"x").unwrap().unwrap();
+            out.write_all(b"x").unwrap();
+            out.finish().unwrap();
+        }
+        let mut strict = Written::default();
+        assert!(busy(strict.frame(first.to_str().unwrap(), true, b"strict")));
+        assert_eq!(fs::read(&first).unwrap(), b"x");
+    }
+
+    #[test]
+    fn strict_replacement_refuses_hard_linked_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second, third, linked] = ["first", "second", "third", "linked"].map(|name| dir.path().join(name));
+        fs::write(&first, b"original").unwrap();
+        fs::hard_link(&first, &second).unwrap();
+        let mut files = Written::default();
+        let staged = files.frame(first.to_str().unwrap(), true, b"new");
+        assert!(matches!(staged, Err(e) if e.to_string().contains("hard links")));
+        drop(files);
+        // A link made after staging is refused at publication.
+        fs::write(&third, b"third").unwrap();
+        let mut files = Written::default();
+        files.frame(third.to_str().unwrap(), true, b"new").unwrap();
+        fs::hard_link(&third, &linked).unwrap();
+        let error = files.publish(None).unwrap_err().to_string();
+        assert!(error.contains("hard links"), "{error}");
+        assert_eq!(fs::read(&second).unwrap(), b"original");
+        assert_eq!(fs::read(&linked).unwrap(), b"third");
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox"))]
+    #[test]
+    fn cleanup_moves_back_a_directory_that_took_the_output_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output");
+        let name = path.to_str().unwrap();
+        let mut files = Written::default();
+        files.stream(name, true).unwrap().finish().unwrap();
+        let (_, guard) = files.direct.pop().unwrap();
+        let error = guard
+            .remove(name, files.cleanup.get(dir.path()), 0, || {
+                fs::rename(&path, dir.path().join("moved")).unwrap();
+                fs::create_dir(&path).unwrap();
+                fs::write(path.join("keep"), b"theirs").unwrap();
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("cannot verify cleanup"), "{error}");
+        assert_eq!(fs::read(path.join("keep")).unwrap(), b"theirs");
+        let held = &files.cleanup[dir.path()].path;
+        assert_eq!(fs::read_dir(held).unwrap().count(), 0);
+    }
+
     #[test]
     fn cancellation_leaves_a_successor_of_a_new_file_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -927,6 +1206,21 @@ mod cleanup_tests {
         guard.remove(name, Some(reserved), 0, || fs::rename(&reserved.path, &moved).unwrap()).unwrap();
         assert!(!path.exists());
         assert_eq!(fs::read_dir(moved).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cleanup_leaves_the_slot_alone_and_excludes_other_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output");
+        let mut files = Written::default();
+        files.stream(path.to_str().unwrap(), true).unwrap().finish().unwrap();
+        assert!(fs::write(&path, b"other").is_err());
+        let slot = files.cleanup[dir.path()].path.join("frame-0");
+        fs::write(&slot, b"recovery").unwrap();
+        assert_eq!(files.remove(), None);
+        assert_eq!(fs::read(slot).unwrap(), b"recovery");
+        assert!(!path.exists());
     }
 
     #[cfg(unix)]

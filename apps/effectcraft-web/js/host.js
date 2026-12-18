@@ -381,6 +381,8 @@ export function workerRun(id, json, files, base, onMessage) {
         const size = m.files.reduce((n, [, bytes]) => n + bytes.byteLength, 0);
         onMessage("module", size, null, null);
         for (const [path, bytes] of m.files) onMessage("file", null, path, new Uint8Array(bytes));
+        // Seal it too, so a page export cannot join this module's download batch.
+        onMessage("sealed", null, null, null);
       } else if (m.type === "file") {
         onMessage("file", null, m.path, new Uint8Array(m.bytes));
       } else if (m.type === "store") {

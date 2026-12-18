@@ -97,6 +97,8 @@ impl Offload for WorkerOffload {
                     let bytes = json.as_f64().map_or(usize::MAX, |n| n as usize);
                     delivery.accept(&crate::files::deliveries(), bytes);
                 }
+                // Dismiss in Render Downloads then discards only this module's files.
+                "sealed" => crate::files::flush_downloads(),
                 "file" => {
                     if let (Some(p), Ok(b)) = (path.as_string(), bytes.dyn_into::<js_sys::Uint8Array>()) {
                         // Individual files also arrive outside modules for permissive renders.

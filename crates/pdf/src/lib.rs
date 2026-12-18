@@ -131,7 +131,7 @@ pub fn parse_page_framed(bytes: &[u8], index: usize, framing: Framing) -> Result
 
 /// Number of pages (1 for EPS).
 pub fn page_count(bytes: &[u8]) -> usize {
-    let pdf_pages = |bytes: &[u8]| object::File::parse(bytes).map(|file| page::pages(&file).len()).unwrap_or(0);
+    let pdf_pages = |bytes: &[u8]| object::File::parse(bytes).map(|file| page::page_tree(&file).pages.len()).unwrap_or(0);
     match sniff(bytes) {
         Some(Format::Pdf) => pdf_pages(bytes),
         Some(Format::Eps) => 1,
@@ -209,7 +209,7 @@ fn finish(nodes: Vec<Node>, flags: Vec<bool>, skipped: Vec<String>, width: f64, 
 /// Page `index` of a PDF framed as `framing` says, as a document in points (y down).
 fn parse_pdf(bytes: &[u8], index: usize, framing: Framing) -> Result<Doc, Error> {
     let file = object::File::parse(bytes)?;
-    let pages = page::pages(&file);
+    let page::PageTree { pages, truncated } = page::page_tree(&file);
     if pages.is_empty() {
         return Err(Error::NoPages);
     }
@@ -230,6 +230,9 @@ fn parse_pdf(bytes: &[u8], index: usize, framing: Framing) -> Result<Doc, Error>
     let content = page::page_content(&file, pg);
     let mut it = page::Interp::new(&file, pg.bbox);
     it.b.skipped.extend(file.repairs.iter().cloned());
+    if truncated {
+        it.b.skip("PDF page tree truncated (damaged branch or traversal limit)");
+    }
     it.run(&content, &pg.resources, Affine::IDENTITY, 0);
     let (nodes, flags, skipped) = it.b.finish();
     Ok(finish(nodes, flags, skipped, dw.max(1.0), dh.max(1.0), to_doc))
