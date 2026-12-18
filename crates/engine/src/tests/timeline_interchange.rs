@@ -940,3 +940,38 @@ fn editable_timeline_essential_clip_requires_a_baked_frame_inside_its_trim() {
     let result = f.s.execute("file.exportTimeline", json!({"path": f.text("Sampled.xml")})).unwrap();
     assert_eq!(result["prerendered"].as_array().unwrap().len(), 1);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_editable_prefix_does_not_consume_a_timeline_movies_render_depth() {
+    use effectcraft_keyframe::{Keyframe, Value};
+    use effectcraft_time::Tick;
+
+    let mut f = overridden_timeline("override-depth-after-editable-prefix");
+    let mut source = f.s.active_comp_id().unwrap();
+    for i in 0..14 {
+        f.comp(&format!("Nested {i}"));
+        f.s.execute("layer.addItem", json!({"item": source.0})).unwrap();
+        source = f.s.active_comp_id().unwrap();
+    }
+    f.comp("Bake root");
+    let baked_comp = f.s.active_comp_id().unwrap();
+    f.s.execute("layer.addItem", json!({"item": source.0})).unwrap();
+    let layer = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(baked_comp).unwrap().layers[0];
+    let mut remap = effectcraft_project::Property::new(9_000_000 + layer.id.0, "timeRemap", "Time Remap", Value::Scalar(0.0));
+    remap.keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.0)), Keyframe::new(Tick::from_units(5, 10), Value::Scalar(0.5))];
+    layer.props.children.insert(0, effectcraft_project::Node::Prop(remap));
+    let movie = (baked_comp, layer.id);
+
+    f.comp("Editable root");
+    let root = f.s.active_comp_id().unwrap();
+    f.s.execute("layer.addItem", json!({"item": baked_comp.0})).unwrap();
+    assert_eq!(effectcraft_interchange::plan_prerender(&f.s.project, root, &Default::default()), [movie]);
+    // The last override is 16 layers below Bake root, but 17 below Editable root.
+    // It still belongs to the bake's picture and cannot be left out.
+    f.s.exporter = None;
+    f.write("Depth.xml", b"earlier timeline");
+    let err = f.s.execute("file.exportTimeline", json!({"path": f.text("Depth.xml")})).unwrap_err().to_string();
+    assert!(err.contains("Bake root") && err.contains("export is not available in this build"), "{err}");
+    assert_eq!(f.read("Depth.xml"), b"earlier timeline");
+}

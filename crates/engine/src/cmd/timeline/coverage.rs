@@ -36,6 +36,9 @@ struct Scan<'a> {
 
 /// Visits charged for one export: the root scan and every movie scan share it.
 const STEPS: usize = 1_000_000;
+const BAKE_DEPTH: usize = 16;
+// A separate guard for paths through editable sequences before any bake.
+const EDITABLE_DEPTH: usize = 16;
 
 impl Scan<'_> {
     fn charge(&mut self) -> Result<(), String> {
@@ -57,7 +60,12 @@ impl Scan<'_> {
         playback: Playback,
         visit: &mut impl FnMut(&[Instance], Playback),
     ) -> Result<(), String> {
-        if path.len() >= 16 {
+        let bake_depth = match playback {
+            Playback::Editable => None,
+            Playback::Movie { at, .. } => Some(path.len() - at),
+            Playback::Isolated => Some(path.len()),
+        };
+        if bake_depth.is_some_and(|depth| depth >= BAKE_DEPTH) {
             return Ok(());
         }
         let Some(comp) = project.comp(cid) else { return Ok(()) };
@@ -91,6 +99,12 @@ impl Scan<'_> {
                 let elapsed = t - layer.in_point.max(Tick::ZERO);
                 let frame = comp.frame_rate.frame_at(bake_start).saturating_add(comp.frame_rate.frame_at(elapsed));
                 Playback::Movie { at: path.len(), frame }
+            } else if matches!(playback, Playback::Editable) && path.len() >= EDITABLE_DEPTH {
+                let name = project.item(cid).map_or("", |it| it.name.as_str());
+                return Err(format!(
+                    "cannot pre-render Essential Properties for {name} ▸ {}: too many nested editable compositions to verify the override",
+                    layer.name
+                ));
             } else {
                 playback
             };
