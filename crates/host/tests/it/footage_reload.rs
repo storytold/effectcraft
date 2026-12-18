@@ -352,6 +352,12 @@ fn render_movie(dir: &std::path::Path, comp: ItemId, proxy_use: &str, allow_miss
     std::sync::Arc::make_mut(&mut s.project).comp_mut(comp).unwrap().layers[0].switches.video = visible;
     let params = json!({"comp":comp.0,"format":"gif","output":dir.join("out.gif"),"proxyUse":proxy_use,"timeSpan":"custom","start":0,"duration":1.0/30.0});
     s.execute("renderQueue.add", params).unwrap();
+    // Reopen the saved queue so no live probe or cached frame can supply the picture.
+    let queued = dir.join("queued.ecproj");
+    s.execute("file.saveAs", json!({"path":queued})).unwrap();
+    drop(s);
+    let mut s = effectcraft_host::session();
+    s.execute("file.open", json!({"path":queued})).unwrap();
     s.execute("renderQueue.render", json!({"wait":true,"allowMissing":allow_missing})).unwrap();
     s.project.render_queue[0].status.clone()
 }
