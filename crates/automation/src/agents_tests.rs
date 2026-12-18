@@ -223,18 +223,31 @@ fn client_roots_block_inferred_footage_reads_only_when_bridged() {
         ("file.open", json!({"path": root.join("cut.ecproj")})),
         ("file.openRecent", json!({"path": root.join("cut.ecproj")})),
         ("file.revert", json!({})),
+        ("file.importProject", json!({"path": root.join("cut.ecproj")})),
+        ("file.importAep", json!({"path": root.join("cut.aep")})),
+        ("file.import", json!({"path": root.join("cut.ecproj")})),
+        ("file.import", json!({"paths": [path, root.join("cut.AEPX")]})),
+        ("file.importMultiple", json!({"path": root.join("cut.ecprojx")})),
+        ("file.importRecent", json!({"path": root.join("cut.aep")})),
+        ("mediaBrowser.import", json!({"path": root.join("cut.ecproj")})),
+        ("layer.newModel", json!({"path": root.join("cut.ecproj")})),
+        ("engine.batch", json!({"steps": [{"command": "file.import", "params": {"paths": [root.join("cut.ECPROJ")]}}]})),
+        ("engine.batch", json!({"steps": [{"command": "file.importProject", "params": {"path": root.join("cut.ecproj")}}]})),
         ("engine.batch", json!({"atomic": false, "steps": [{"command": "project.summary"}, {"id": "footage.check"}]})),
     ] {
         let error = b.exec(id, params).unwrap_err().to_string();
         assert!(error.contains("--headless") && error.contains("--bridge"), "{id}: {error}");
     }
     assert!(seen.lock().unwrap().is_empty());
+    assert!(b.exec("file.importRecent", json!({"path": [path]})).is_err());
+    assert_eq!(b.exec("file.import", json!({"paths": [path]})).unwrap()["from"], "window");
     let query = json!({"steps": [{"command": "footage.missing"}]});
     assert_eq!(b.exec("engine.batch", query).unwrap()["from"], "window");
 
     // With only the window's own folders, it can enforce the grant itself.
     let mut window = live(config(dir.path(), allowed)).unwrap();
     assert_eq!(window.exec("footage.check", json!({})).unwrap()["from"], "window");
+    assert_eq!(window.exec("file.import", json!({"path": root.join("cut.ecproj")})).unwrap()["from"], "window");
 
     let mut local = Backend::headless(Session::default());
     local.confine(crate::confine::Confinement::new(&[root], &[]).unwrap());
