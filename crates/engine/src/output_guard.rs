@@ -451,17 +451,74 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// [`lexical`] `path` with links resolved in its deepest folder that exists, so a path under
-/// missing folders, or reached through a link, compares with a canonical one.
+/// `path` as the file system opens it: made absolute, and each link followed where the walk
+/// meets it, so a `..` after a link leaves the link's target (not the folder the link sits in),
+/// and a link to a file not made yet leads to where that file would be. Below a part that does
+/// not exist the rest is taken by name.
 #[cfg(not(target_arch = "wasm32"))]
-fn resolved(path: &Path) -> PathBuf {
-    let out = lexical(path);
-    for dir in out.ancestors() {
-        if let Ok(real) = std::fs::canonicalize(dir) {
-            return real.join(out.strip_prefix(dir).unwrap_or(Path::new("")));
+fn real_path(path: &Path) -> PathBuf {
+    real_path_within(path, &mut 0)
+}
+
+/// [`real_path`], counting the links followed in `hops` so a loop of links ends.
+#[cfg(not(target_arch = "wasm32"))]
+fn real_path_within(path: &Path, hops: &mut u32) -> PathBuf {
+    /// Links followed before a path counts as a loop, as on Linux.
+    const MAX_HOPS: u32 = 40;
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            Component::CurDir => {}
+            // `out` has its links resolved, so its parent is where `..` leads.
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(name) => {
+                let next = out.join(name);
+                if let Ok(real) = std::fs::canonicalize(&next) {
+                    out = real;
+                } else if *hops < MAX_HOPS
+                    && std::fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink())
+                    && let Ok(target) = std::fs::read_link(&next)
+                {
+                    // A link to nothing yet: a write through it makes its target.
+                    *hops += 1;
+                    out = real_path_within(&out.join(target), hops);
+                } else {
+                    out = next;
+                }
+            }
+            other => out.push(other.as_os_str()),
         }
     }
     out
+}
+
+/// Whether a write to `path` would land in the settings folder `settings`, so that a script must
+/// not make it: files there run or load without asking. It does when the path names a place in
+/// the folder before any link is followed (a link in the folder may lead outside it, and the app
+/// still loads what it finds through the link), once every link is followed (a link outside may
+/// lead in, a `..` after a link included), or once the links up to its folder are followed (a
+/// write that replaces the file by renaming replaces a link there rather than following it). A
+/// settings folder that is a filesystem root (the web build's file table) is no settings folder.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn writes_into_settings(settings: &Path, path: &Path) -> bool {
+    let roots = [lexical(settings), real_path(settings)];
+    if roots.iter().any(|r| r.parent().is_none()) {
+        return false;
+    }
+    let mut places = vec![lexical(path), real_path(path)];
+    if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+        places.push(real_path(dir).join(name));
+    }
+    places.iter().any(|p| roots.iter().any(|r| p.starts_with(r)))
+}
+
+/// The web build has no settings folder on disk.
+#[cfg(target_arch = "wasm32")]
+pub fn writes_into_settings(_settings: &Path, _path: &Path) -> bool {
+    false
 }
 
 /// The name a path is compared by: absolute, resolved by name, with `/` between its parts, a
@@ -896,12 +953,9 @@ impl Session {
     pub fn refuse_script_write(&self, path: &str) -> crate::Result<()> {
         // Files in the settings folder run or load without asking (startup scripts, panels,
         // helpers), so no script writes there, whatever the preference says.
-        #[cfg(not(target_arch = "wasm32"))]
         if self.running_for_script()
-            && let Some(root) = self.config.as_ref().and_then(|c| c.dir()).map(|d| resolved(&d))
-            // A root with no parent is a filesystem root, not a settings folder.
-            && root.parent().is_some()
-            && resolved(Path::new(path)).starts_with(&root)
+            && let Some(root) = self.config.as_ref().and_then(|c| c.dir())
+            && writes_into_settings(&root, Path::new(path))
         {
             return Err(crate::EngineError::Other(format!(
                 "Unable to write {path}: scripts can't write into EffectCraft's settings folder, where a file would run or load without asking"

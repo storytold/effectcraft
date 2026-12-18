@@ -686,6 +686,7 @@ fn security_gate_for_files() {
 fn scripts_cannot_write_into_the_apps_settings_folder() {
     use effectcraft_engine::config::DirConfig;
     let dir = std::env::temp_dir().join(format!("ec-script-settings-gate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     let settings = dir.join("settings");
     std::fs::create_dir_all(settings.join("Scripts/Startup")).unwrap();
     let mut s = session();
@@ -707,7 +708,39 @@ fn scripts_cannot_write_into_the_apps_settings_folder() {
         let o = run_code(&mut s, &format!("var f = new File({}); f.open('w'); f.write('x'); f.close();", q(&link.join("Scripts/New/x.jsx"))), "settings.jsx");
         assert!(o.error.expect("refused").message.contains("settings folder"));
         s.config = Some(Arc::new(DirConfig::new(settings.clone())));
+        let write =
+            |s: &mut Session, p: &std::path::Path| run_code(s, &format!("var f = new File({}); f.open('w'); f.write('x'); f.close();", q(p)), "settings.jsx");
+        // A link outside that leads in, with a `..` after it: the file lands in the settings folder.
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink(settings.join("Scripts"), out.join("in")).unwrap();
+        assert!(write(&mut s, &out.join("in/../persist.jsx")).error.expect("refused").message.contains("settings folder"));
+        assert!(!settings.join("persist.jsx").exists());
+        // A link outside to a file not made yet in the settings folder.
+        std::os::unix::fs::symlink(settings.join("Scripts/Startup/new.jsx"), out.join("new.jsx")).unwrap();
+        assert!(write(&mut s, &out.join("new.jsx")).error.expect("refused").message.contains("settings folder"));
+        assert!(!settings.join("Scripts/Startup/new.jsx").exists());
+        // A folder in the settings folder that links outside: the app still runs what it finds there.
+        let away = dir.join("away");
+        std::fs::create_dir_all(&away).unwrap();
+        std::os::unix::fs::symlink(&away, settings.join("Scripts/Linked")).unwrap();
+        assert!(write(&mut s, &settings.join("Scripts/Linked/x.jsx")).error.expect("refused").message.contains("settings folder"));
+        assert!(!away.join("x.jsx").exists());
+        // A file in the settings folder that links outside, which a rename would replace.
+        std::fs::write(away.join("target.jsx"), "").unwrap();
+        std::os::unix::fs::symlink(away.join("target.jsx"), settings.join("Scripts/Startup/linked.jsx")).unwrap();
+        assert!(write(&mut s, &settings.join("Scripts/Startup/linked.jsx")).error.expect("refused").message.contains("settings folder"));
     }
+    // Commands that install code into the settings folder are refused to a script.
+    let source = dir.join("panel.jsx");
+    std::fs::write(&source, "1;").unwrap();
+    for id in ["file.installScript", "file.installScriptUIPanel"] {
+        let o = run_code(&mut s, &format!("app.run('{id}', {{path: {}}})", q(&source)), "settings.jsx");
+        assert!(o.error.expect("refused").message.contains("settings folder"), "{id}");
+    }
+    assert!(!settings.join("Scripts/panel.jsx").exists() && !settings.join("Scripts/ScriptUI Panels/panel.jsx").exists());
+    let o = run_code(&mut s, &format!("app.run('effect.plugins.install', {{path: {}}})", q(&dir.join("fx.wasm"))), "settings.jsx");
+    assert!(o.error.expect("refused").message.contains("scripts can't install plug-ins"));
     // An engine command a script runs itself is refused there too.
     s.execute("comp.new", json!({"name": "Card", "width": 64, "height": 64, "duration": 1})).unwrap();
     let comp = s.active_comp_id().unwrap().0;
