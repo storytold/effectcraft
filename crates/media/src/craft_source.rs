@@ -1750,6 +1750,13 @@ fn mpeg2_picture_clock<S: ByteSource + ?Sized>(file: &mut mpegts::File, source: 
     }
     let count = i64::try_from(video.units.len()).ok()?;
     start.checked_add(count.checked_mul(step)?)?;
+    // Even with regular timestamps, a sparse tail can change cadence.
+    // If any later sequence cannot confirm the clock, keep indexed timing.
+    for i in 1..video.units.len() {
+        if file.streams[video_idx].units[i].picture.is_some_and(|p| p.sequence_header) && mpeg2_sequence_rate(file, source, video_idx, i) != Some(rate) {
+            return None;
+        }
+    }
     Some((start, rate, rate.tick_of(count)))
 }
 
@@ -1898,19 +1905,10 @@ fn open_mpeg(
     } else {
         None
     };
-    if let (Some(idx), Some((_, rate, _))) = (video_idx, clock) {
-        // An unstamped PS tail can change cadence without contradicting any PTS.
-        // Neither reader can reconstruct that timeline with a single frame rate.
-        for i in 1..file.streams[idx].units.len() {
-            if file.streams[idx].units[i].picture.is_some_and(|p| p.sequence_header) && mpeg2_sequence_rate(&mut file, &*source, idx, i) != Some(rate) {
-                return Some(Err(MediaError::Unsupported("MPEG-2 requires a consistent progressive sequence frame rate".into())));
-            }
-        }
-        if matches!(file.format, mpegts::Format::Ps { .. }) {
-            // FilmCraft reconstructs missing PS timestamps from the picture order.
-            timing.applied = true;
-            return None;
-        }
+    if clock.is_some() && matches!(file.format, mpegts::Format::Ps { .. }) {
+        // FilmCraft reconstructs missing PS timestamps from the picture order.
+        timing.applied = true;
+        return None;
     }
     let origin_pts = clock.map_or(origin_pts, |(start, _, _)| start);
 

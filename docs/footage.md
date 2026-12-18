@@ -21,8 +21,9 @@ Agents: `file.import {"paths": ["/shots/plate.mov", "/shots/logo.psd"]}`. `media
 On import, EffectCraft checks for a single progressive MPEG-2 video track with regular
 picture timing. The file can also have one playable audio track. For these files, EffectCraft
 can reconstruct missing timestamps in program streams and start transport streams at the
-first picture. Transport streams with two playable audio tracks keep the earliest stream
-timestamp. Their first picture may come later.
+first picture. If a later sequence changes rate or cannot confirm the same progressive
+rate, a new import keeps the indexed timestamps. Transport streams with two playable
+audio tracks keep the earliest stream timestamp. Their first picture may come later.
 
 Older projects keep the pictures and sound their edits and saved analyses used, even after
 reloading or relinking an unchanged file. To use the new timing, import the file as a new

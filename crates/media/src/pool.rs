@@ -1023,6 +1023,11 @@ impl MediaPool {
         self.conformed_path_with_origin(path, rate, false)
     }
 
+    /// Conformed sound for a specific edit, including its saved MPEG timing.
+    pub fn conformed_path_for(&self, footage: &Footage, rate: u32) -> Option<std::path::PathBuf> {
+        self.conformed_path_with_origin(&footage.path, rate, footage.mpeg_picture_clock)
+    }
+
     fn conformed_path_with_origin(&self, path: &str, rate: u32, mpeg_picture_clock: bool) -> Option<std::path::PathBuf> {
         use std::hash::{Hash, Hasher};
         let folder = lock(&self.inner.conform).clone()?;
@@ -1119,7 +1124,7 @@ impl MediaPool {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(conform) = conform_frames(footage, rate)
-            && let Some(file) = self.conformed_path_with_origin(&footage.path, rate, footage.mpeg_picture_clock)
+            && let Some(file) = self.conformed_path_for(footage, rate)
         {
             let s0 = start.to_units_floor(rate as i64);
             if file.exists() && !lock(&self.inner.conforming).contains(&file) {

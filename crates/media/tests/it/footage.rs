@@ -1012,14 +1012,12 @@ fn mpeg2_picture_clock_keeps_saved_ts_edits_at_the_earliest_pts() {
                 let folder = tempfile::tempdir().unwrap();
                 pool.set_conform_folder(Some(folder.path().into()));
                 let file = pool.conformed_path(&legacy.path, 48_000).unwrap();
-                std::fs::write(file, old.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
-                assert_eq!(samples(&fresh), new);
-                let start = Instant::now();
-                while std::fs::read_dir(folder.path()).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|ext| ext == "ecaf")).count() < 2
-                {
-                    assert!(start.elapsed().as_secs() < 60, "missing picture-relative conform");
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
+                std::fs::write(&file, old.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+                // Seed the other clock directly too. The warm reader must
+                // select the right samples without racing a background write.
+                let picture = pool.conformed_path_for(&fresh, 48_000).unwrap();
+                assert_ne!(file, picture);
+                std::fs::write(picture, new.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
                 let warm = MediaPool::new();
                 warm.set_conform_folder(Some(folder.path().into()));
                 assert_eq!(warm.audio_samples(&legacy, Tick::ZERO, 48_000, 48_000), old);
@@ -1031,7 +1029,7 @@ fn mpeg2_picture_clock_keeps_saved_ts_edits_at_the_earliest_pts() {
 }
 
 #[test]
-fn mpeg2_picture_clock_rejects_a_late_sequence_rate_change() {
+fn mpeg2_picture_clock_falls_back_to_the_index_for_inconsistent_sequences() {
     // Generate small I pictures so the last PS packet holds several pictures
     // under one timestamp. Leave every PES timestamp and picture header intact.
     for name in ["clock-change.mpg", "clock-change.ts"] {
@@ -1049,9 +1047,27 @@ fn mpeg2_picture_clock_rejects_a_late_sequence_rate_change() {
         // Keep the first and last rates equal so checking just the endpoints fails.
         let (pos, _) = bytes.windows(4).enumerate().rev().filter(|(_, w)| *w == [0, 0, 1, 0xb3]).nth(1).unwrap();
         assert_eq!(bytes[pos + 7] & 15, 3);
-        bytes[pos + 7] = (bytes[pos + 7] & 0xf0) | 2; // 25 → 24 fps
-        let error = probe_bytes(name, bytes.into()).expect_err("a single clock would mistime the last picture");
-        assert!(matches!(error, effectcraft_media::MediaError::Unsupported(_)), "{name}: {error}");
+        assert!(probe_bytes(name, bytes.clone().into()).unwrap().mpeg_picture_clock);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        let ext = pos + bytes[pos..].windows(4).position(|w| w == [0, 0, 1, 0xb5]).unwrap();
+        for offset in [pos + 7, ext + 3] {
+            let original = bytes[offset];
+            // Change 25 to 24 fps, or remove the sequence extension.
+            bytes[offset] = if offset == pos + 7 { (original & 0xf0) | 2 } else { 0xb2 };
+            std::fs::write(&path, &bytes).unwrap();
+            let data: Arc<[u8]> = bytes.clone().into();
+            let indexed = effectcraft_media::probe_with_origin(&path, false).unwrap();
+            let fresh = probe(&path).unwrap();
+            assert_eq!(fresh, indexed, "{name} at {offset}");
+            let memory = probe_bytes(name, data.clone()).unwrap();
+            assert_eq!(memory, effectcraft_media::probe_bytes_noting_with_origin(name, data.clone(), false).unwrap().0);
+            assert!(!fresh.mpeg_picture_clock && !memory.mpeg_picture_clock);
+            assert!(MediaPool::new().frame_at(&fresh, Tick::ZERO).is_ok());
+            // A saved picture-clock edit cannot silently change clocks.
+            assert!(effectcraft_media::probe_picture_clock_bytes(name, data).is_err());
+            bytes[offset] = original;
+        }
     }
 }
 
