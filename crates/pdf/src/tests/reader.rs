@@ -2,6 +2,10 @@
 
 use crate::{Error, parse};
 
+fn incomplete_page(page: usize) -> Error {
+    Error::Read(format!("cannot verify page {page} because the PDF page tree is incomplete"))
+}
+
 fn document(extra: &str, tail: &[(u32, u16, String)]) -> Vec<u8> {
     document_with_kids(extra, "[3 0 R]", tail)
 }
@@ -71,7 +75,7 @@ fn excessive_inline_nesting_in_required_pages_returns_an_error_instead_of_partia
     assert_eq!(parse(&shallow).unwrap(), parse(&document("", &[])).unwrap());
     let bytes = fixture(80);
     assert_eq!(crate::page_count(&bytes), 0);
-    assert_eq!(parse(&bytes), Err(Error::IncompletePageTree(0)));
+    assert_eq!(parse(&bytes), Err(incomplete_page(1)));
 }
 
 #[test]
@@ -81,7 +85,7 @@ fn a_damaged_page_branch_never_renumbers_the_remaining_pages() {
     for kids in ["[6 0 R 3 0 R 3 0 R]", "[7 0 R 3 0 R]"] {
         let bytes = document_with_kids("", kids, &branch);
         assert_eq!(crate::page_count(&bytes), 0);
-        assert_eq!(crate::parse_page(&bytes, 1), Err(Error::IncompletePageTree(1)));
+        assert_eq!(crate::parse_page(&bytes, 1), Err(incomplete_page(2)));
     }
     // A gap cannot renumber earlier pages, even when more siblings follow.
     for kids in ["[3 0 R 6 0 R]", "[3 0 R 7 0 R]", "[3 0 R 6 0 R 3 0 R]", "[3 0 R 7 0 R 3 0 R]"] {
@@ -89,7 +93,7 @@ fn a_damaged_page_branch_never_renumbers_the_remaining_pages() {
         assert_eq!(crate::page_count(&bytes), 1);
         let page = parse(&bytes).unwrap();
         assert_eq!(page.root, parse(&document("", &[])).unwrap().root);
-        assert_eq!(crate::parse_page(&bytes, 1), Err(Error::IncompletePageTree(1)));
+        assert_eq!(crate::parse_page(&bytes, 1), Err(incomplete_page(2)));
     }
 }
 
@@ -114,7 +118,7 @@ fn a_page_tree_cutoff_preserves_only_the_known_prefix() {
         assert!(first.skipped.iter().any(|warning| warning.contains("page tree")), "{:?}", first.skipped);
         assert_eq!(effectcraft_svg::rasterize(&first, 20, 10, 1.0).get(10, 5), [1.0, 0.0, 0.0, 1.0]);
         for index in [1, 2] {
-            assert_eq!(crate::parse_page_framed(&bytes, index, framing), Err(Error::IncompletePageTree(index)));
+            assert_eq!(crate::parse_page_framed(&bytes, index, framing), Err(incomplete_page(index + 1)));
         }
     }
 }
@@ -134,12 +138,12 @@ fn a_branch_with_unreadable_kids_never_becomes_a_blank_page() {
         let branch = [(6, 0, format!("<< /Parent 2 0 R {entry} >>"))];
         let before = document_with_kids("", "[6 0 R 3 0 R]", &branch);
         assert_eq!(crate::page_count(&before), 0, "{entry}");
-        assert_eq!(parse(&before), Err(Error::IncompletePageTree(0)));
+        assert_eq!(parse(&before), Err(incomplete_page(1)));
         for kids in ["[3 0 R 6 0 R]", "[3 0 R 6 0 R 3 0 R]"] {
             let after = document_with_kids("", kids, &branch);
             assert_eq!(crate::page_count(&after), 1, "{entry}");
             assert_eq!(parse(&after).unwrap().root, parse(&document("", &[])).unwrap().root);
-            assert_eq!(crate::parse_page(&after, 1), Err(Error::IncompletePageTree(1)));
+            assert_eq!(crate::parse_page(&after, 1), Err(incomplete_page(2)));
         }
     }
 }
