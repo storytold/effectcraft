@@ -583,9 +583,9 @@ fn reload_rereads_a_detected_profile_and_keeps_an_assigned_one() {
     assert_eq!(profile(&s, assigned), (Some(ColorSpace::Aces2065), false), "the assigned profile stays");
 }
 
-/// Apply Interpretation copies a profile read from the file with its mark only onto OpenEXR
-/// footage, which Reload Footage reads again; on other footage the profile is an assignment, so a
-/// reload keeps it.
+/// Apply Interpretation copies a profile read from the file as an assignment, on OpenEXR footage
+/// too: the target's own file (an untagged EXR here) names no profile, so a reload keeps what was
+/// applied, and no target is marked as having read it from its file.
 #[test]
 fn apply_interpretation_marks_a_copied_profile_only_on_exr_footage() {
     use effectcraft_project::ColorSpace;
@@ -603,10 +603,11 @@ fn apply_interpretation_marks_a_copied_profile_only_on_exr_footage() {
     s.state.project_selection = vec![source];
     s.execute("file.rememberInterpretation", json!({"item": source.0})).unwrap();
     s.execute("file.applyInterpretation", json!({"items": [exr.0, png.0]})).unwrap();
-    assert_eq!(profile(&s, exr), (Some(ColorSpace::AcesCg), true));
+    assert_eq!(profile(&s, exr), (Some(ColorSpace::AcesCg), false));
     assert_eq!(profile(&s, png), (Some(ColorSpace::AcesCg), false));
     s.execute("file.reloadFootage", json!({"items": [exr.0, png.0]})).unwrap();
-    assert_eq!(profile(&s, png), (Some(ColorSpace::AcesCg), false), "the applied profile stays");
+    assert_eq!(profile(&s, exr), (Some(ColorSpace::AcesCg), false), "the applied profile stays on the untagged EXR");
+    assert_eq!(profile(&s, png), (Some(ColorSpace::AcesCg), false), "the applied profile stays on the PNG");
 }
 
 /// Color ▸ Cineon Settings: Logarithmic Conversion turns a DPX file's log code values into the

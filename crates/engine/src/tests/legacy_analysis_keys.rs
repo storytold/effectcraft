@@ -80,7 +80,7 @@ fn analyses_saved_by_0_22_survive_edits_that_keep_their_frames() {
 }
 
 /// A key an earlier release saved stops matching once the footage's profile is marked as read from
-/// the file (Apply Interpretation can copy the mark), since that changes how its frames decode.
+/// the file, since that changes how its frames decode.
 #[test]
 fn a_detected_profile_rejects_keys_from_earlier_releases() {
     let s = open(include_str!("fixtures/tracked-0.22.ecproj"));
