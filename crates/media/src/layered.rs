@@ -267,6 +267,7 @@ mod tests {
         assert_eq!(pool.problem(&later), None);
         assert!(pool.vector_frame(ItemId(2), &later, 1.0).is_none());
         assert!(pool.problem(&later).is_some());
+        assert_eq!(pool.render_problem(&later, RenderRead::ContinuousOnly), pool.problem(&later));
         assert_eq!(pool.render_problem(&later, RenderRead::Continuous), None, "a document error still permits the ordinary fallback");
         assert!(pool.frame_at(&first, Tick::ZERO).is_ok());
         assert_eq!(pool.problem(&first), None);

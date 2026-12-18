@@ -204,17 +204,17 @@ impl Session {
         read
     }
 
-    /// A proxy with a known decode failure can be optional only while
-    /// the original is available to the continuous draw. Check it lazily
-    /// so an ordinary proxy render never needs to touch the original.
+    /// A failed ordinary read (of the original or its proxy) is optional only
+    /// while the continuous draw can still supply the frame. Check the original
+    /// lazily so an ordinary proxy render never needs to touch it.
     fn read_problem(&self, key: Read, f: &Footage) -> Option<String> {
         let problem = self.footage.render_problem(f, key.usage);
-        if problem.is_some() || key.usage != RenderRead::Fallback {
+        if problem.is_some() || key.usage == RenderRead::Ordinary {
             return problem;
         }
         let why = self.footage.render_problem(f, RenderRead::Ordinary)?;
         if let Some(ItemKind::Footage(original)) = self.project.item(key.id).map(|i| &i.kind)
-            && self.footage.render_problem(original, RenderRead::Continuous).is_none()
+            && self.footage.render_problem(original, RenderRead::ContinuousOnly).is_none()
             && self.stored_paths.exists(self.services.as_ref(), &original.path)
         {
             return None;

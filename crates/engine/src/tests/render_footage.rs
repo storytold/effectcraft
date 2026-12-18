@@ -143,6 +143,40 @@ fn a_remembered_proxy_decode_error_does_not_veto_a_continuous_draw() {
 }
 
 #[test]
+fn a_failed_continuous_parse_requires_a_working_ordinary_fallback() {
+    use effectcraft_render::FootageSource;
+    for use_proxy in [true, false] {
+        let (mut f, clip, art) = continuous_with_proxy("continuous-both-failed");
+        let queued = f.s.project.render_queue[0].id;
+        let fallback = if use_proxy {
+            f.write("proxy.svg", b"invalid proxy");
+            f.s.project.item(clip).unwrap().proxy.as_ref().unwrap().footage.clone()
+        } else {
+            f.s.execute("renderQueue.setRenderSettings", json!({"item": queued, "proxyUse": "none"})).unwrap();
+            art.clone()
+        };
+        let original = f.read("art.svg");
+        f.write("art.svg", b"invalid original");
+        let pool = Arc::new(effectcraft_media::MediaPool::new());
+        assert!(pool.vector_frame(clip, &art, 1.0).is_none());
+        assert!(pool.frame_at(&fallback, effectcraft_time::Tick::ZERO).is_err());
+        f.s.footage = pool.clone();
+        f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap_err();
+        assert!(failed_reason(&f, 0).contains(&fallback.path));
+        assert!(f.exported().is_empty());
+        assert!(!f.path("main.mp4").exists());
+
+        // Retrying the continuous draw successfully makes the ordinary read optional again.
+        f.write("art.svg", &original);
+        assert!(pool.vector_frame(clip, &art, 1.0).is_some());
+        assert!(pool.problem(&fallback).is_some());
+        f.s.execute("renderQueue.setRender", json!({"item": queued, "render": true})).unwrap();
+        f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
+        assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Done);
+    }
+}
+
+#[test]
 fn continuous_document_diagnostics_do_not_change_queue_admission() {
     use effectcraft_render::FootageSource;
     let (mut f, clip, art) = continuous_with_proxy("continuous-document");

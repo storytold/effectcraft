@@ -96,7 +96,9 @@ with Continuously Rasterize enabled can draw the original at a different size. A
 ordinary decode error on the original or its fallback proxy does not prevent that draw.
 The selected proxy must still be present and permitted. If the original is missing, the
 proxy is required. A continuous drawing limit can stop an export without a proxy, but
-a document parse error alone leaves the ordinary fallback available.
+a document parse error alone leaves the ordinary fallback available. If the original
+failed to parse and the fallback also failed to decode, strict preflight reports the
+fallback error before writing output.
 
 `allowMissing` must be true or false when given. MCP and the CLI treat a missing or `null` value as false, and a
 batch step must write its `renderQueue.render` params out rather than take them from a `$N`

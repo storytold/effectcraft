@@ -2118,9 +2118,10 @@ impl FootageSource for MediaPool {
         if usage == RenderRead::Fallback {
             return None;
         }
-        let key = VectorSelection::new(footage, usage == RenderRead::Continuous);
+        let key = VectorSelection::new(footage, matches!(usage, RenderRead::Continuous | RenderRead::ContinuousOnly));
         match lock(&self.inner.cache).vector_problems.get(&key)? {
             VectorProblem::Refusal(why) => Some(why.clone()),
+            VectorProblem::Diagnostic(why) if usage == RenderRead::ContinuousOnly => Some(why.clone()),
             VectorProblem::Diagnostic(_) => None,
         }
     }

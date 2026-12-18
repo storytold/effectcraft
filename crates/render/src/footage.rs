@@ -22,6 +22,8 @@ pub enum FloatCurve {
 pub enum RenderRead {
     Ordinary,
     Continuous,
+    /// The ordinary fallback already failed, so even a document parse error matters.
+    ContinuousOnly,
     Fallback,
 }
 
