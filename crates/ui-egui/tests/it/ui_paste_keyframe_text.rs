@@ -126,10 +126,7 @@ fn edit_paste_reports_unmatched_keyframe_properties() {
         let (mut h, layer) = harness();
         select(&mut h, &[layer]);
         let text = if partial {
-            KEYFRAME_TEXT.replace(
-                "End of Keyframe Data",
-                "Unknown\tThing\n\tFrame\tpercent\t\n\t12\t25\t\n\nEnd of Keyframe Data",
-            )
+            KEYFRAME_TEXT.replace("End of Keyframe Data", "Unknown\tThing\n\tFrame\tpercent\t\n\t12\t25\t\n\nEnd of Keyframe Data")
         } else {
             KEYFRAME_TEXT.replace("Transform\tOpacity", "Unknown\tThing")
         };
