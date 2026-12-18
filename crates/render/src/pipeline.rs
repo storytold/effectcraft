@@ -1418,13 +1418,15 @@ impl<'a> Renderer<'a> {
                     let frame = |i| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(i), None, float)).map(|a| cineon_frame(a, f));
                     (frame(i), frame(i + 1))
                 });
-                if let (Some(a), Some(b)) = (a, b) {
-                    let img = blend_frames(mode, &a, &b, w as f32);
+                if let (Some(a), Some(b)) = (&a, &b) {
+                    let img = blend_frames(mode, a, b, w as f32);
                     let _kept = self.keep(key, Arc::new(Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }), &files);
                     return Some(Arc::new(img));
-                } else {
-                    // Falling back to the nearest frame is only sufficient for preview.
-                    self.note_movie_failure(f);
+                }
+                // Preview can use either neighbour, but never cache it as a complete blend.
+                self.note_movie_failure(f);
+                if let Some(available) = a.or(b) {
+                    return Some(available);
                 }
             }
         }

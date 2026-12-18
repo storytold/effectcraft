@@ -353,6 +353,8 @@ fn check_failed_sample(rate: FrameRate, frame: i64) {
 #[test]
 fn strict_movie_blend_needs_both_neighbours() {
     check_failed_sample(FrameRate::FPS_24, 1);
+    // At 1.6 source frames the missing sample is the floor, not the ceiling.
+    check_failed_sample(FrameRate::FPS_24, 2);
 }
 
 #[test]
