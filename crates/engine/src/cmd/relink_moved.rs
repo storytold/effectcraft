@@ -193,7 +193,7 @@ impl Candidate {
 }
 
 /// Keep compatible alternatives in preference order until the edit is applied.
-/// Only a versioned candidate can go stale, so other media still stop at the first hit.
+/// Ordinary media need only an existence check, so stop at their first hit.
 pub(crate) struct Locations(Vec<Candidate>);
 
 impl Locations {
@@ -201,9 +201,9 @@ impl Locations {
         let mut locations = Vec::new();
         for footage in paths {
             if let Some(candidate) = Candidate::moved(services, importer, footage) {
-                let stable = candidate.stamp.is_none();
+                let unversioned = candidate.stamp.is_none();
                 locations.push(candidate);
-                if stable {
+                if unversioned {
                     break;
                 }
             }
@@ -212,7 +212,7 @@ impl Locations {
     }
 
     pub(crate) fn current(self, services: &dyn Services) -> Option<Footage> {
-        self.0.into_iter().find(|c| c.current(services)).map(|c| c.footage)
+        self.0.into_iter().find(|c| if c.stamp.is_some() { c.current(services) } else { services.exists(&c.footage.path) }).map(|c| c.footage)
     }
 }
 

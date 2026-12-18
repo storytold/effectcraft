@@ -648,6 +648,71 @@ mod tests {
     }
 
     #[test]
+    fn stale_picture_repair_only_updates_availability() {
+        struct Change(bool);
+        impl crate::Importer for Change {
+            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+                Probe.probe(path)
+            }
+            fn probe_picture_clock(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+                let measured = Probe.probe_picture_clock(path, input)?;
+                if self.0 {
+                    std::fs::remove_file(path).unwrap();
+                } else {
+                    std::fs::write(path, b"indexed").unwrap();
+                }
+                Ok(measured)
+            }
+        }
+        for removed in [false, true] {
+            let dir = Fixture::new();
+            let (mut s, id, old) = setup(&dir, "clip.ts");
+            dir.file("old/clip.ts", b"valid");
+            s.importer = Some(Arc::new(Change(removed)));
+            let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
+            (f.width, f.height, f.missing) = (0, 0, !removed);
+            s.mark_saved();
+            let result = s.execute("footage.check", json!({"wait":true})).unwrap();
+            assert_eq!(result, json!({"checked":1, "missing":usize::from(removed), "probed":0}));
+            assert_eq!(get(&s, id), Footage { width: 0, height: 0, missing: removed, ..old });
+            assert!(!s.is_dirty());
+        }
+    }
+
+    #[test]
+    fn metadata_repair_keeps_interpretation_and_conformed_frame_count() {
+        use crate::time::FrameRate;
+        for legacy in [false, true] {
+            let dir = Fixture::new();
+            let (mut s, id, old) = if legacy { legacy_ts(&dir) } else { setup(&dir, "clip.ts") };
+            dir.file("old/clip.ts", b"valid");
+            let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
+            (f.width, f.height, f.missing) = (0, 0, true);
+            f.fields = effectcraft_project::FieldOrder::UpperFirst;
+            f.alpha = effectcraft_project::AlphaMode::Premultiplied;
+            f.premul_color = [0.2, 0.3, 0.4];
+            f.linear_light = true;
+            f.color_profile = Some(effectcraft_project::ColorSpace::Rec2020);
+            f.pixel_aspect = 1.5;
+            f.native_rate = Some(FrameRate::new(30, 1));
+            f.frame_rate = FrameRate::new(12, 1);
+            let expected = Footage {
+                native_rate: Some(old.frame_rate),
+                duration: f.frame_rate.tick_of(if legacy { 24 } else { 25 }),
+                width: 64,
+                height: 32,
+                missing: false,
+                ..f.clone()
+            };
+            s.mark_saved();
+            let result = s.execute("footage.check", json!({"wait":true})).unwrap();
+            assert_eq!(result, json!({"checked":1, "missing":0, "probed":1}));
+            assert_eq!(get(&s, id), expected);
+            assert!(!s.is_dirty());
+        }
+    }
+
+    #[test]
     fn metadata_repair_keeps_the_saved_video_clock() {
         for legacy in [true, false] {
             let dir = Fixture::new();

@@ -85,11 +85,9 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
                 && f.mpeg_picture_clock
                 && let Some(imp) = importer.as_deref()
             {
-                if let Ok(mut candidate) = crate::commands::relink_moved::Candidate::probe(services.as_ref(), imp, &f.path, true)
+                if let Ok(candidate) = crate::commands::relink_moved::Candidate::probe(services.as_ref(), imp, &f.path, true)
                     && candidate.footage.mpeg_picture_clock
                 {
-                    candidate.footage.alpha = f.alpha;
-                    candidate.footage.loop_count = f.loop_count;
                     found.push((j, Found::Picture(Box::new(candidate))));
                 } else {
                     // The file is back at its saved path. Keep its original
@@ -116,9 +114,7 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
                 _ => crate::sequence::probe_path(imp.as_ref(), services.as_ref(), &f.path, rate),
             });
             match probed {
-                Some(Ok(mut nf)) if nf.mpeg_picture_clock == f.mpeg_picture_clock => {
-                    nf.alpha = f.alpha;
-                    nf.loop_count = f.loop_count;
+                Some(Ok(nf)) if nf.mpeg_picture_clock == f.mpeg_picture_clock => {
                     found.push((j, Found::Probed(Box::new(nf))));
                 }
                 _ => found.push((j, Found::Missing(!present))),
@@ -128,6 +124,40 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
         let apply: crate::jobs::Apply = Box::new(move |s: &mut Session| Ok(apply(s, found, services.as_ref())));
         Ok(apply)
     })
+}
+
+/// Fill in the missing measurements without replacing the saved interpretation,
+/// source layer or page with the importer's defaults.
+fn repair(saved: &mut Footage, measured: Footage) {
+    saved.missing = false;
+    saved.kind = measured.kind;
+    saved.width = measured.width;
+    saved.height = measured.height;
+    saved.codec = measured.codec;
+    saved.has_video = measured.has_video;
+    saved.has_audio = measured.has_audio;
+    saved.file_timecode = measured.file_timecode;
+    saved.markers = measured.markers;
+    saved.data = measured.data;
+    saved.sequence = measured.sequence;
+    saved.color_profile = saved.color_profile.or(measured.color_profile);
+    if saved.pixel_aspect == 1.0 {
+        saved.pixel_aspect = measured.pixel_aspect;
+    }
+    saved.duration = measured.duration;
+    if saved.native_rate.is_some() && matches!(saved.kind, FootageKind::Video | FootageKind::Sequence) {
+        // Match Interpret Footage: a conformed clip keeps its frame count.
+        saved.native_rate = Some(measured.native_rate.unwrap_or(measured.frame_rate));
+        if saved.kind == FootageKind::Sequence && !saved.sequence.is_empty() {
+            saved.sync_sequence_duration();
+        } else if measured.frame_rate != saved.frame_rate {
+            let frames = (measured.duration.seconds() * measured.frame_rate.as_f64()).round() as i64;
+            saved.duration = saved.frame_rate.tick_of(frames);
+        }
+    } else {
+        saved.frame_rate = measured.frame_rate;
+        saved.native_rate = measured.native_rate;
+    }
 }
 
 /// Write the findings into the project. Not an undo step: it records the state of the disk,
@@ -141,15 +171,18 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
             Found::Missing(m) => m,
             Found::Picture(candidate) => {
                 if candidate.current(services) {
-                    *cur = candidate.footage;
+                    repair(cur, candidate.footage);
                     probed += 1;
                     changed = true;
+                    continue;
                 }
-                continue;
+                // Discard stale measurements. A different file can still be
+                // present, and a narrower request cannot mark it missing.
+                !s.stored_paths.exists(s.services.as_ref(), &cur.path)
             }
             Found::Probed(nf) => {
                 probed += 1;
-                *cur = *nf;
+                repair(cur, *nf);
                 changed = true;
                 continue;
             }
@@ -312,7 +345,10 @@ mod tests {
         let source = super::super::availability::sources(&s).pop().unwrap();
         let id = source.id;
         let mut recovered = source.footage.clone();
-        recovered.path = "/new/project/plate.png".into();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plate.png");
+        std::fs::write(&path, b"plate").unwrap();
+        recovered.path = path.to_string_lossy().into_owned();
         let observed = super::super::availability::prepare(&s.project, std::slice::from_ref(&source), &[true]).unwrap();
         assert!(observed.apply(&mut s));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if f.missing));
@@ -320,9 +356,26 @@ mod tests {
         let services = s.recovery_services();
         let result = apply(&mut s, vec![(source, Found::Moved(locations))], services.as_ref());
         assert_eq!(result, json!({"checked": 1, "missing": 0, "probed": 0, "relinked": 1}));
-        assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if !f.missing && f.path == "/new/project/plate.png"));
+        assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if !f.missing && f.path == path.to_string_lossy()));
         assert!(!s.is_dirty());
         assert!(s.history.undo.is_empty());
+    }
+
+    #[test]
+    fn vanished_moved_file_is_not_relinked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plate.png");
+        std::fs::write(&path, b"plate").unwrap();
+        let mut s = session_with(&["/old/project/plate.png"]);
+        let source = super::super::availability::sources(&s).pop().unwrap();
+        let id = source.id;
+        let recovered = Footage { path: path.to_string_lossy().into_owned(), ..source.footage.clone() };
+        let services = s.recovery_services();
+        let locations = crate::commands::relink_moved::Locations::check(services.as_ref(), None, [recovered]).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let result = apply(&mut s, vec![(source, Found::Moved(locations))], services.as_ref());
+        assert_eq!(result, json!({"checked":1,"missing":1,"probed":0}));
+        assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if f.missing && f.path == "/old/project/plate.png"));
     }
 
     #[test]
