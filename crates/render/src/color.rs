@@ -239,7 +239,7 @@ impl PxRect {
         let c = |v: f64| v.clamp(0.0, u32::MAX as f64) as u32;
         Some(PxRect { x0: c((x0 - margin).floor()), y0: c((y0 - margin).floor()), x1: c((x1 + margin).ceil()), y1: c((y1 + margin).ceil()) })
     }
-    fn clamp_to(self, w: u32, h: u32) -> PxRect {
+    pub(crate) fn clamp_to(self, w: u32, h: u32) -> PxRect {
         let (x1, y1) = (self.x1.min(w), self.y1.min(h));
         PxRect { x0: self.x0.min(x1), y0: self.y0.min(y1), x1, y1 }
     }

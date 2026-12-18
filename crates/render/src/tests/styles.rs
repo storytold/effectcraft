@@ -537,3 +537,30 @@ fn a_cached_styled_layer_lists_the_files_of_its_cached_buffers() {
     assert!(std::sync::Arc::ptr_eq(&hit.body, &first.body), "the cached body");
     assert!(!hit.files.is_complete(), "{:?}", hit.files);
 }
+
+#[test]
+fn a_faded_styled_layer_fades_everything_it_paints_and_nothing_else() {
+    // A rotated square with a soft shadow thrown well clear of it, over grey: at 40 % opacity
+    // every pixel is 40 % of the way from the background to the full-strength frame. The layer
+    // is composited within the rectangle it paints, so a rectangle too small breaks this.
+    let frame = |opacity: f64| {
+        let (p, cid) = scene([1.0, 0.2, 0.2], Some([0.5; 3]), |p, c, l| {
+            add(p, c, l, "dropShadow");
+            set(l, "dropShadow/size", Value::Scalar(6.0));
+            set(l, "dropShadow/distance", Value::Scalar(30.0));
+            l.props.prop_mut("transform/rotation").unwrap().value = Value::Scalar(30.0);
+            l.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(opacity);
+        });
+        render(&p, cid)
+    };
+    let (full, faded) = (frame(100.0), frame(40.0));
+    let background = 0.5;
+    let mut painted = 0;
+    for (f, g) in full.data.iter().zip(&faded.data) {
+        for c in 0..3 {
+            assert!(near(g[c], background + (f[c] - background) * 0.4, 1.5 / 255.0), "{g:?} from {f:?}");
+        }
+        painted += usize::from((f[0] - background).abs() > 0.05);
+    }
+    assert!(painted > 1600, "the square and its shadow are drawn: {painted}");
+}
