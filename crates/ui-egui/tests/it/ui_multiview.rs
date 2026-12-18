@@ -8,7 +8,7 @@ use effectcraft_engine::Session;
 use effectcraft_engine::render::three_d::{View3D, Views3D};
 use effectcraft_engine::render::{NoFootage, Renderer};
 use effectcraft_ui_egui::EffectcraftApp;
-use effectcraft_ui_egui::frames::{RemoteDone, RemoteFrame, RemoteFrames, RemoteJob, to_color_image};
+use effectcraft_ui_egui::frames::{RemoteDone, RemoteFrame, RemoteFrames, RemoteJob, RemotePixels, to_color_image};
 use egui::{Event, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use serde_json::json;
@@ -70,7 +70,7 @@ impl Held {
     fn finish(job: RemoteJob, done: RemoteDone) {
         let image = Renderer::new(&job.project, &NoFootage, job.opts).comp_frame(job.comp, job.t);
         let rgba = to_color_image(&image).pixels.iter().flat_map(|c| c.to_array()).collect();
-        done(Ok(RemoteFrame { width: image.width, height: image.height, rgba, ms: 1.0 }));
+        done(Ok(RemoteFrame { width: image.width, height: image.height, pixels: RemotePixels::Rgba8(rgba), ms: 1.0 }));
     }
 }
 
