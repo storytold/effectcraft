@@ -73,6 +73,99 @@ fn blank_viewer_menu_creates_a_3d_primitive() {
     assert!(matches!(comp.layers[0].source, LayerSource::Primitive { kind: PrimitiveKind::Cube }));
 }
 
+/// Right-clicking a guide offers Remove Guide, which removes just that guide.
+#[test]
+fn right_clicking_a_guide_removes_it() {
+    let mut h = harness();
+    h.state_mut().session.execute("view.addGuide", json!({"position": 320})).unwrap();
+    h.run_steps(3);
+    let comp = rect(&h, "viewer.comp");
+    right_click(&mut h, pos2(comp.min.x + comp.width() / 2.0, comp.center().y));
+    assert!(h.state().auto.find("viewer.context.removeGuide").is_some());
+    h.get_by_label("Remove Guide").click();
+    h.run_steps(3);
+    assert!(h.state().session.active_comp().unwrap().guides.is_empty());
+}
+
+/// A guide edit while the menu is open dismisses the stale Remove Guide item instead of removing
+/// a different guide; right-clicking again removes the clicked one.
+#[test]
+fn remove_guide_follows_the_clicked_guide_when_the_list_changes() {
+    let mut h = harness();
+    for position in [100.0, 320.0, 500.0] {
+        h.state_mut().session.execute("view.addGuide", json!({"position": position})).unwrap();
+    }
+    h.run_steps(3);
+    let comp = rect(&h, "viewer.comp");
+    let at = || pos2(comp.min.x + comp.width() / 2.0, comp.center().y);
+    right_click(&mut h, at());
+    assert!(h.state().auto.find("viewer.context.removeGuide").is_some());
+    // Automation removes the left guide while the menu is open.
+    h.state_mut().session.execute("view.removeGuide", json!({"index": 0})).unwrap();
+    h.run_steps(2);
+    assert!(h.state().auto.find("viewer.context.removeGuide").is_none(), "the stale item is dismissed");
+    assert_eq!(h.state().session.active_comp().unwrap().guides.len(), 2, "nothing was removed by the stale menu");
+    egui::Popup::close_all(&h.ctx);
+    h.run_steps(1);
+    // Right-clicking the clicked guide again removes it.
+    right_click(&mut h, at());
+    assert!(h.state().auto.find("viewer.context.removeGuide").is_some());
+    h.get_by_label("Remove Guide").click();
+    h.run_steps(3);
+    let left: Vec<f64> = h.state().session.active_comp().unwrap().guides.iter().map(|g| g.position).collect();
+    assert_eq!(left, vec![500.0], "the clicked guide at 320 is removed, not the one that took its old index");
+}
+
+/// A pixel guide and a percentage guide can share the same raw position; the menu removes the
+/// guide that was right-clicked, not its namesake in the other unit.
+#[test]
+fn remove_guide_distinguishes_pixel_and_percentage_guides() {
+    let mut h = harness();
+    h.state_mut().session.execute("view.addGuide", json!({"position": 50})).unwrap();
+    h.state_mut().session.execute("view.addGuide", json!({"position": 50, "percent": true})).unwrap();
+    h.run_steps(3);
+    let comp = rect(&h, "viewer.comp");
+    // The percentage guide sits at 50% (320 px); the pixel guide is at 50 px.
+    right_click(&mut h, pos2(comp.min.x + comp.width() * 320.0 / 640.0, comp.center().y));
+    assert!(h.state().auto.find("viewer.context.removeGuide").is_some());
+    h.get_by_label("Remove Guide").click();
+    h.run_steps(3);
+    let guides = h.state().session.active_comp().unwrap().guides.clone();
+    assert!(!guides.iter().any(|g| g.vertical && g.percent), "the percentage guide is removed");
+    assert!(guides.iter().any(|g| g.vertical && !g.percent && (g.position - 50.0).abs() < 1e-9), "the pixel guide stays");
+}
+
+/// A right-click nearer one guide than another removes the nearer one, not the first in the list.
+#[test]
+fn remove_guide_picks_the_nearest_guide() {
+    let mut h = harness();
+    h.state_mut().session.execute("view.guideGrid", json!({"columns": 2, "rows": 2})).unwrap();
+    h.run_steps(3);
+    let comp = rect(&h, "viewer.comp");
+    let at = |x: f32, y: f32| pos2(comp.min.x + comp.width() * x / 640.0, comp.min.y + comp.height() * y / 360.0);
+    // On the column at x=320, 3 px above the row at y=180: the column is nearer.
+    right_click(&mut h, at(320.0, 177.0));
+    assert!(h.state().auto.find("viewer.context.removeGuide").is_some());
+    h.get_by_label("Remove Guide").click();
+    h.run_steps(3);
+    let guides = h.state().session.active_comp().unwrap().guides.clone();
+    assert!(!guides.iter().any(|g| g.vertical && (g.position - 320.0).abs() < 1e-6), "the vertical guide under the pointer is removed");
+    assert!(guides.iter().any(|g| !g.vertical && (g.position - 180.0).abs() < 1e-6), "the nearby row guide stays");
+}
+
+/// With overlays hidden during playback, an invisible guide is not offered for removal.
+#[test]
+fn remove_guide_is_not_offered_while_overlays_are_hidden() {
+    let mut h = harness();
+    h.state_mut().session.execute("view.addGuide", json!({"position": 320})).unwrap();
+    h.state_mut().playback.playing = true;
+    h.state_mut().playback.overlays = false;
+    h.run_steps(1);
+    let comp = rect(&h, "viewer.comp");
+    right_click(&mut h, pos2(comp.min.x + comp.width() / 2.0, comp.center().y));
+    assert!(h.state().auto.find("viewer.context.removeGuide").is_none());
+}
+
 /// Right-clicking the composition in the viewer offers Composition Settings…, which opens on the
 /// comp the viewer shows.
 #[test]

@@ -99,6 +99,10 @@ pub struct Form {
     pub command: String,
     pub base: Value,
     pub fields: Vec<Field>,
+    /// For the Add Guide dialog: the comp's (width, height) and the orientation last shown, so
+    /// switching Orientation moves Position to the centre of the new axis.
+    pub guide_axes: Option<(f64, f64)>,
+    pub guide_orientation: Option<usize>,
 }
 
 impl Form {
@@ -136,7 +140,7 @@ impl Form {
 
 /// Open a form dialog.
 pub fn form(app: &mut EffectcraftApp, title: &str, command: &str, base: Value, fields: Vec<Field>) {
-    app.dialog_state.form = Form { title: title.into(), command: command.into(), base, fields };
+    app.dialog_state.form = Form { title: title.into(), command: command.into(), base, fields, guide_axes: None, guide_orientation: None };
     app.dialog = Some(Dialog::Form);
 }
 
@@ -535,6 +539,60 @@ fn pcraft_note() -> Field {
     Field::note("pcraftNote", "Composition uses canvas-sized saved pixels. Masks, effects and profiles may differ; use Footage for the saved appearance.")
 }
 
+/// Whether a guide dialog (`view.addGuide`, `view.addPercentGuide`, `view.guideGrid`) is invoked
+/// without the parameters that answer it, so it asks for them.
+fn guide_form_missing(id: &str, p: &Value) -> bool {
+    match id {
+        "view.guideGrid" => {
+            !has(p, &["columns", "rows", "gutter", "columnGutter", "rowGutter", "margin", "marginTop", "marginLeft", "marginBottom", "marginRight"])
+        }
+        _ => !has(p, &["position"]),
+    }
+}
+
+/// The fields of a guide dialog; `comp` sizes Add Guide's default position, and `p` keeps values
+/// the caller already supplied (the fields otherwise overwrite the command's parameters).
+fn guide_form(id: &str, comp: Option<&effectcraft_engine::project::Comp>, p: &Value) -> (String, Vec<Field>) {
+    let orientation = usize::from(p.get("orientation").and_then(Value::as_str) == Some("horizontal"));
+    match id {
+        // Counts, gutters and margins, so a whole layout needs no per-guide pixel math. Zero
+        // columns (or rows) leaves that axis alone.
+        "view.guideGrid" => (
+            "Guide Grid".into(),
+            vec![
+                Field::num("columns", "Columns (0 for none)", 3.0),
+                Field::num("columnGutter", "Column Gutter (pixels)", 0.0),
+                Field::num("rows", "Rows (0 for none)", 3.0),
+                Field::num("rowGutter", "Row Gutter (pixels)", 0.0),
+                Field::num("marginTop", "Margin: Top (pixels)", 0.0),
+                Field::num("marginLeft", "Margin: Left (pixels)", 0.0),
+                Field::num("marginBottom", "Margin: Bottom (pixels)", 0.0),
+                Field::num("marginRight", "Margin: Right (pixels)", 0.0),
+                Field::bool("clear", "Clear Existing Guides", p.get("clear").and_then(Value::as_bool).unwrap_or(false)),
+                Field::bool("percent", "Percentage Guides", p.get("percent").and_then(Value::as_bool).unwrap_or(false)),
+                Field::note("guideGridNote", "One guide per margin edge and gutter center."),
+            ],
+        ),
+        "view.addPercentGuide" => (
+            "Add Percentage Guide".into(),
+            vec![
+                Field::choice("orientation", "Orientation", &[("Vertical", json!("vertical")), ("Horizontal", json!("horizontal"))], orientation),
+                Field::num("position", "Position (percent of the composition)", 50.0),
+            ],
+        ),
+        _ => {
+            let (w, h) = comp.map(|c| (f64::from(c.width), f64::from(c.height))).unwrap_or((1920.0, 1080.0));
+            (
+                "Add Guide".into(),
+                vec![
+                    Field::choice("orientation", "Orientation", &[("Vertical", json!("vertical")), ("Horizontal", json!("horizontal"))], orientation),
+                    Field::num("position", "Position (pixels)", if orientation == 1 { h / 2.0 } else { w / 2.0 }),
+                ],
+            )
+        }
+    }
+}
+
 /// If `id` is a dialog command invoked without its parameters, open its form and return true.
 pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
     let s = &app.session;
@@ -681,23 +739,8 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
             let shown = comp.map(|c| crate::panels::timecode(s, c, t)).unwrap_or_default();
             ("Go to Time".into(), vec![Field::text("timecode", "Time", &shown)])
         }
-        "view.addGuide" if !has(p, &["position"]) => {
-            let (w, _) = comp.map(|c| (c.width, c.height)).unwrap_or((1920, 1080));
-            (
-                "Add Guide".into(),
-                vec![
-                    Field::choice("orientation", "Orientation", &[("Vertical", json!("vertical")), ("Horizontal", json!("horizontal"))], 0),
-                    Field::num("position", "Position (pixels)", w as f64 / 2.0),
-                ],
-            )
-        }
-        "view.addPercentGuide" if !has(p, &["position"]) => (
-            "Add Percentage Guide".into(),
-            vec![
-                Field::choice("orientation", "Orientation", &[("Vertical", json!("vertical")), ("Horizontal", json!("horizontal"))], 0),
-                Field::num("position", "Position (percent of the composition)", 50.0),
-            ],
-        ),
+        // View ▸ Add Guide…, Add Percentage Guide… and Guide Grid….
+        id @ ("view.addGuide" | "view.addPercentGuide" | "view.guideGrid") if guide_form_missing(id, p) => guide_form(id, comp, p),
         // Several items selected: After Effects' New Composition from Selection dialog.
         "file.newCompFromSelection"
             if s.state.project_selection.len() > 1 && !has(p, &["single", "dimensionsFrom", "duration", "sequence", "addToRenderQueue"]) =>
@@ -883,7 +926,11 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
         }
         _ => return false,
     };
+    let guide_axes = (id == "view.addGuide").then(|| comp.map(|c| (f64::from(c.width), f64::from(c.height))).unwrap_or((1920.0, 1080.0)));
     form(app, &title, id, base, fields);
+    if let Some(axes) = guide_axes {
+        app.dialog_state.form.guide_axes = Some(axes);
+    }
     true
 }
 
@@ -952,11 +999,11 @@ fn string_list(
 fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect, String)>, browse: &mut Option<usize>, focused: &mut bool) {
     egui::Grid::new("form-grid").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
         for (i, fl) in f.fields.iter_mut().enumerate() {
-            ui.label(tr(&fl.label));
+            let label = ui.label(tr(&fl.label));
             let r = match &mut fl.kind {
                 FieldKind::Number { value, speed } => {
                     let dec = if *speed < 0.01 { 5 } else { 3 };
-                    let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(value).speed(*speed).max_decimals(dec)));
+                    let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(value).speed(*speed).max_decimals(dec))).labelled_by(label.id);
                     // The first field takes the keyboard when the form opens. (A number edits
                     // as text once focused; the selection is clamped to what it shows.)
                     if !std::mem::replace(focused, true) {
@@ -1006,7 +1053,7 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
                     .inner
                     .rect
                 }
-                FieldKind::Bool(b) => crate::widgets::labelled_checkbox(ui, b, "").rect,
+                FieldKind::Bool(b) => crate::widgets::labelled_checkbox(ui, b, "").labelled_by(label.id).rect,
                 FieldKind::Choice { options, sel } => {
                     let cur = options.get(*sel).map(|o| o.0.clone()).unwrap_or_default();
                     // The column keeps its width: a long choice (a GPU adapter's name) ends in an
@@ -1074,6 +1121,18 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             }
         });
     });
+    if let Some((w, h)) = f.guide_axes {
+        let sel = f.fields.iter().find_map(|fl| match &fl.kind {
+            FieldKind::Choice { sel, .. } if fl.key == "orientation" => Some(*sel),
+            _ => None,
+        });
+        if let Some(sel) = sel {
+            let changed = f.guide_orientation.replace(sel) != Some(sel);
+            if changed && let Some(FieldKind::Number { value, .. }) = f.fields.iter_mut().find(|fl| fl.key == "position").map(|fl| &mut fl.kind) {
+                *value = if sel == 1 { h / 2.0 } else { w / 2.0 };
+            }
+        }
+    }
     for (id, r, l) in regs {
         app.auto.add(&id, r, &l);
     }
@@ -1194,6 +1253,72 @@ mod tests {
         }
     }
 
+    /// View ▸ Guide Grid… asks for counts, gutters and margins instead of a pixel position, and OK
+    /// builds the guides from them; a zero gutter merges the touching column edges.
+    #[test]
+    fn guide_grid_form_builds_rows_and_columns() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.execute("comp.new", json!({"name": "Main", "width": 640, "height": 360, "frameRate": 24, "duration": 4})).unwrap();
+        let reply = crate::menus::invoke(&mut app, &egui::Context::default(), "view.guideGrid", json!({})).unwrap();
+        assert_eq!(reply["dialog"], "view.guideGrid");
+        let f = &app.dialog_state.form;
+        assert_eq!(f.title, "Guide Grid");
+        assert!(f.fields.iter().any(|field| field.key == "columns"));
+        assert!(f.fields.iter().any(|field| field.key == "marginTop"));
+        let params = f.params();
+        assert_eq!((params["columns"].clone(), params["rows"].clone()), (json!(3.0), json!(3.0)));
+        let (command, params) = (f.command.clone(), params);
+        app.session.execute(&command, params).unwrap();
+        assert_eq!(app.session.active_comp().unwrap().guides.len(), 8, "three columns and three rows put four lines on each axis");
+    }
+
+    /// A caller's clear/percent values survive the Guide Grid dialog, and a supplied orientation
+    /// survives the Add Guide dialogs; the fields used to reset them to their defaults.
+    #[test]
+    fn guide_forms_keep_supplied_toggles_and_orientation() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.execute("comp.new", json!({"name": "Main", "width": 640, "height": 360, "frameRate": 24, "duration": 4})).unwrap();
+        let ctx = egui::Context::default();
+        let reply = crate::menus::invoke(&mut app, &ctx, "view.guideGrid", json!({"clear": true, "percent": true})).unwrap();
+        assert_eq!(reply["dialog"], "view.guideGrid");
+        let params = app.dialog_state.form.params();
+        assert_eq!((params["clear"].clone(), params["percent"].clone()), (json!(true), json!(true)));
+        for id in ["view.addGuide", "view.addPercentGuide"] {
+            app.dialog = None;
+            let reply = crate::menus::invoke(&mut app, &ctx, id, json!({"orientation": "horizontal"})).unwrap();
+            assert_eq!(reply["dialog"], id);
+            assert_eq!(app.dialog_state.form.params()["orientation"], json!("horizontal"), "{id}");
+        }
+    }
+
+    /// Add Guide starts Horizontal at the comp height's centre, and switching Orientation in the
+    /// dialog moves Position to the centre of the new axis.
+    #[test]
+    fn add_guide_position_follows_orientation() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.execute("comp.new", json!({"name": "Main", "width": 640, "height": 360, "frameRate": 24, "duration": 4})).unwrap();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        let reply = crate::menus::invoke(&mut app, &ctx, "view.addGuide", json!({"orientation": "horizontal"})).unwrap();
+        assert_eq!(reply["dialog"], "view.addGuide");
+        assert_eq!(app.dialog_state.form.params()["position"], json!(180.0), "horizontal default is height / 2");
+        app.dialog = None;
+        let reply = crate::menus::invoke(&mut app, &ctx, "view.addGuide", json!({})).unwrap();
+        assert_eq!(reply["dialog"], "view.addGuide");
+        assert_eq!(app.dialog_state.form.params()["position"], json!(320.0), "vertical default is width / 2");
+        let orientation = app.dialog_state.form.fields.iter_mut().find(|f| f.key == "orientation").map(|f| &mut f.kind);
+        let Some(FieldKind::Choice { sel, .. }) = orientation else { panic!("no orientation choice") };
+        *sel = 1;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.auto.begin_frame();
+            crate::panels::dialogs::show(&mut app, ui.ctx());
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(app.dialog_state.form.params()["position"], json!(180.0), "changing Orientation recentres Position");
+    }
+
     #[test]
     fn photocraft_import_with_a_photoshop_file_keeps_the_note() {
         let has_note = |paths: Value| {
@@ -1234,6 +1359,8 @@ mod tests {
                 Field::num("value[1]", "Y", 20.0),
                 Field::choice("mode", "M", &[("A", json!("a")), ("B", json!("b"))], 1),
             ],
+            guide_axes: None,
+            guide_orientation: None,
         };
         assert_eq!(f.params(), json!({"prop": "position", "value": [10.0, 20.0], "mode": "b"}));
     }
@@ -1254,6 +1381,8 @@ mod tests {
                 command: "file.import".into(),
                 base: json!({"paths": [path, path], "importAs": import_as, "background": background}),
                 fields: vec![],
+                guide_axes: None,
+                guide_orientation: None,
             };
             app.dialog = Some(Dialog::Form);
             let raw = egui::RawInput {
@@ -1283,6 +1412,8 @@ mod tests {
             command: "layer.setTransform".into(),
             base: json!({"prop": "position"}),
             fields: vec![Field::num("value[0]", "X", 960.0), Field::num("value[1]", "Y", 540.0)],
+            guide_axes: None,
+            guide_orientation: None,
         };
         app.dialog = Some(Dialog::Form);
         let frame = |app: &mut EffectcraftApp, events: Vec<egui::Event>| {

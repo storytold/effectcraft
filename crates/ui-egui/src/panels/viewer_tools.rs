@@ -317,17 +317,23 @@ pub(crate) fn guide_color(app: &EffectcraftApp) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-/// The guide under a screen point (visible, unlocked guides only): (index, vertical).
+/// The nearest guide under a screen point (visible and unlocked, while overlays show): (index,
+/// vertical). Near a crossing, the closer axis wins; the earlier guide breaks a tie.
 pub(crate) fn guide_at(app: &EffectcraftApp, comp: &Comp, map: &ViewerMap, pos: Pos2) -> Option<(usize, bool)> {
-    if !app.ui.viewer.guides || app.ui.viewer.lock_guides {
+    if !app.ui.viewer.guides || app.ui.viewer.lock_guides || !app.overlays_visible() {
         return None;
     }
-    comp.guides.iter().enumerate().find_map(|(i, g)| {
-        let px = g.px(comp.width, comp.height);
-        let s = map.to_screen([px, px]);
-        let d = if g.vertical { (s.x - pos.x).abs() } else { (s.y - pos.y).abs() };
-        (d < 4.0).then_some((i, g.vertical))
-    })
+    comp.guides
+        .iter()
+        .enumerate()
+        .filter_map(|(i, g)| {
+            let px = g.px(comp.width, comp.height);
+            let s = map.to_screen([px, px]);
+            let d = if g.vertical { (s.x - pos.x).abs() } else { (s.y - pos.y).abs() };
+            (d < 4.0).then_some((d, i, g.vertical))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+        .map(|(_, i, vertical)| (i, vertical))
 }
 
 /// Proportional grid (Grid and guide options ▸ Proportional Grid): Settings ▸ Grids & Guides

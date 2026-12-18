@@ -996,6 +996,92 @@ fn guides_add_clear_import_export() {
 }
 
 #[test]
+fn guide_grid_draws_columns_rows_and_margins() {
+    let mut s = comp_640x360();
+    s.execute(
+        "view.guideGrid",
+        json!({
+            "columns": 3,
+            "columnGutter": 20,
+            "rows": 2,
+            "rowGutter": 10,
+            "marginLeft": 10,
+            "marginRight": 10,
+            "marginTop": 10,
+            "marginBottom": 10
+        }),
+    )
+    .unwrap();
+    let c = s.active_comp().unwrap();
+    let mut v: Vec<f64> = c.guides.iter().filter(|g| g.vertical).map(|g| g.position).collect();
+    let mut h: Vec<f64> = c.guides.iter().filter(|g| !g.vertical).map(|g| g.position).collect();
+    v.sort_by(f64::total_cmp);
+    h.sort_by(f64::total_cmp);
+    // 620 px between the margins, 3 columns of 193 1/3 px with 20 px gutters: a guide at each
+    // margin and one through each gutter's center.
+    assert_eq!(v.len(), 4, "{v:?}");
+    for (got, want) in v.iter().zip([10.0, 213.0 + 1.0 / 3.0, 426.0 + 2.0 / 3.0, 630.0]) {
+        assert!((got - want).abs() < 1e-6, "{v:?}");
+    }
+    // 340 px between the margins, 2 rows of 165 px with a 10 px gutter: one guide through the
+    // gutter's center.
+    assert_eq!(h.len(), 3, "{h:?}");
+    for (got, want) in h.iter().zip([10.0, 180.0, 350.0]) {
+        assert!((got - want).abs() < 1e-6, "{h:?}");
+    }
+    // One undo takes the whole grid away.
+    s.undo();
+    assert!(s.active_comp().unwrap().guides.is_empty());
+}
+
+#[test]
+fn guide_grid_merges_touching_edges_and_writes_percentage_guides() {
+    let mut s = comp_640x360();
+    s.execute("view.guideGrid", json!({"columns": 2, "rows": 2, "percent": true})).unwrap();
+    let c = s.active_comp().unwrap().clone();
+    let v: Vec<_> = c.guides.iter().filter(|g| g.vertical).collect();
+    assert_eq!(v.len(), 3, "0, 320 and 640 px: the two columns share their middle edge");
+    assert!(c.guides.iter().all(|g| g.percent));
+    assert_eq!(v.iter().map(|g| g.px(c.width, c.height)).collect::<Vec<_>>(), vec![0.0, 320.0, 640.0]);
+}
+
+#[test]
+fn guide_grid_clears_guides_and_refuses_a_layout_that_does_not_fit() {
+    let mut s = comp_640x360();
+    s.execute("view.addGuide", json!({"position": 77})).unwrap();
+    s.execute("view.guideGrid", json!({"rows": 2, "clear": true})).unwrap();
+    assert_eq!(s.active_comp().unwrap().guides.len(), 3, "the old guide is replaced by the rows' three edges");
+    assert!(s.execute("view.guideGrid", json!({"columns": 4, "columnGutter": 300})).is_err());
+    assert!(s.execute("view.guideGrid", json!({})).is_err());
+    assert!(s.execute("view.guideGrid", json!({"columns": -1})).is_err());
+    assert_eq!(s.active_comp().unwrap().guides.len(), 3, "a refused layout changes nothing");
+}
+
+#[test]
+fn guide_grid_refuses_a_percentage_position_that_is_not_finite() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Tiny", "width": 16, "height": 16, "frameRate": 30, "duration": 1})).unwrap();
+    s.execute("view.addGuide", json!({"position": 4})).unwrap();
+    assert!(s.execute("view.guideGrid", json!({"marginLeft": 1e308, "percent": true})).is_err());
+    assert_eq!(s.active_comp().unwrap().guides.len(), 1, "the refused layout changes nothing");
+    assert_eq!(s.active_comp().unwrap().guides[0].position, 4.0);
+}
+
+#[test]
+fn guide_grid_checks_room_only_on_axes_that_have_columns_or_rows() {
+    let mut s = comp_640x360();
+    // Columns with crossed margins on the row axis: the columns do not use area_h.
+    s.execute("view.guideGrid", json!({"columns": 2, "marginTop": 200, "marginBottom": 200})).unwrap();
+    assert_eq!(s.active_comp().unwrap().guides.len(), 5, "3 column edges and 2 margin lines");
+    s.execute("view.clearGuides", json!({})).unwrap();
+    // Margins that meet still put their edge guide in the comp.
+    s.execute("view.guideGrid", json!({"marginLeft": 320, "marginRight": 320})).unwrap();
+    assert_eq!(s.active_comp().unwrap().guides.len(), 1);
+    // A requested axis with no room still refuses.
+    assert!(s.execute("view.guideGrid", json!({"columns": 2, "marginLeft": 400, "marginRight": 400})).is_err());
+}
+
+#[test]
 fn remaining_stubs_are_disabled_and_refuse_to_run() {
     let mut s = comp_640x360();
     for id in ["layer.autoTrace", "layer.sceneEditDetection", "layer.create", "track.motion"] {
