@@ -704,6 +704,63 @@ fn a_stroke_and_its_blended_layer_each_blend_with_the_backdrop_between_pixels() 
 }
 
 #[test]
+fn dissolve_and_classic_seams_stay_in_range() {
+    use effectcraft_color::BlendMode::{ClassicColorBurn, Dissolve, Normal};
+    const DISSOLVE: u32 = 1;
+    // (layer mode, body, stroke mode, stroke colour, backdrop, seam range)
+    let cases = [
+        // A picked Dissolve body covers the seam pixel outright; the black ring beside it
+        // must not subtract the backdrop again (an unpicked pixel keeps the ring's share).
+        (Dissolve, [0.0; 3], NORMAL, [0.0; 3], [1.0; 3], (-0.02, 0.52)),
+        // A picked Dissolve ring is opaque under the body's share, not added to it.
+        (Normal, [1.0; 3], DISSOLVE, [1.0; 3], [0.0; 3], (0.48, 1.02)),
+        // Classic modes fade by coverage, so adding the ring's change double-counted the
+        // backdrop and went below zero at the seam.
+        (ClassicColorBurn, [0.0; 3], NORMAL, [0.0; 3], [0.5; 3], (-0.02, 0.02)),
+    ];
+    for (layer_mode, body, stroke_mode, stroke, bg, (lo, hi)) in cases {
+        let (p, cid) = scene(body, Some(bg), |p, c, l| {
+            l.blend_mode = layer_mode;
+            l.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.5, 50.0, 0.0]);
+            add(p, c, l, "stroke");
+            set(l, "stroke/size", Value::Scalar(6.0));
+            set(l, "stroke/blendMode", Value::Enum(stroke_mode));
+            set(l, "stroke/color", Value::Color([stroke[0] as f64, stroke[1] as f64, stroke[2] as f64, 1.0]));
+        });
+        let img = render(&p, cid);
+        for y in 40..60 {
+            for x in [80, 120] {
+                let px = img.get(x, y);
+                assert!((lo..=hi).contains(&px[0]), "{layer_mode:?} seam ({x}, {y}): {px:?}");
+            }
+        }
+        assert!(img.data.iter().all(|px| px.iter().all(|v| (-0.02..=1.02).contains(v))), "{layer_mode:?}: a pixel left 0..1");
+    }
+}
+
+#[test]
+fn a_moving_dissolve_styled_layer_keeps_its_grain() {
+    let (mut p, cid) = scene([0.0; 3], Some([1.0; 3]), |p, c, l| {
+        l.blend_mode = effectcraft_color::BlendMode::Dissolve;
+        l.switches.motion_blur = true;
+        l.props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Vec3([90.0, 50.0, 0.0])), Keyframe::new(FrameRate::FPS_30.tick_of(1), Value::Vec3([110.0, 50.0, 0.0]))];
+        add(p, c, l, "colorOverlay");
+        set(l, "colorOverlay/color", Value::Color([0.0, 0.0, 0.0, 1.0]));
+    });
+    let comp = p.comp_mut(cid).unwrap();
+    comp.enable_motion_blur = true;
+    (comp.shutter_angle, comp.shutter_phase) = (360.0, 0.0);
+    (comp.motion_blur_samples, comp.motion_blur_adaptive_limit) = (16, 16);
+    let img = render(&p, cid);
+    // Binary grain: every pixel is the black body or the white backdrop, never the averaged
+    // ramp per-sub-sample dissolving would give.
+    let ramp: Vec<_> = img.data.iter().enumerate().filter(|(_, px)| px[0] > 0.02 && px[0] < 0.98).map(|(i, px)| (i, *px)).collect();
+    assert!(ramp.is_empty(), "dissolve grain averaged into a ramp at {:?}", &ramp[..ramp.len().min(4)]);
+    assert!(img.data.iter().any(|px| px[0] < 0.02) && img.data.iter().any(|px| px[0] > 0.98), "both grains present");
+}
+
+#[test]
 fn a_bevel_blends_over_a_blended_outside_stroke_in_its_own_modes() {
     for style in [0, 2] {
         let render_with = |stroke_mode: u32, bevel: bool| {

@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use super::frames::adaptive_samples;
 use super::opts::{LayerTiming, Through};
 use super::{
@@ -676,42 +678,66 @@ impl<'a> Renderer<'a> {
         changed
     }
 
-    /// Composite a styled layer: exterior passes with their own modes, then the body with the
-    /// layer's mode; the layer's opacity fades the whole stack. Knockout clears what is below the
-    /// layer's content; switched-off R/G/B channels keep the values below. With motion blur the
-    /// whole stack is composited at each sub-sample and the results averaged, so the passes and
-    /// the body cover the layers below together, as they do at each sub-sample.
+    /// Composite a styled layer: exterior passes with their own modes and the body with the
+    /// layer's mode, the outside of a Stroke combined beside the body where they share a pixel
+    /// (see `styles::blend_beside_body`); the layer's opacity fades the whole stack. Knockout
+    /// clears what is below the layer's content; switched-off R/G/B channels keep the values
+    /// below. With motion blur the whole stack is composited at each sub-sample and the results
+    /// averaged, so the passes and the body cover the layers below together, as they do at each
+    /// sub-sample. A Dissolve body is the exception: its sub-samples are averaged first and
+    /// dissolved once, as a plain Dissolve layer is, so its grain does not turn into a ramp.
     fn composite_styled(&self, ctx: &EvalCtx, layer: &Layer, st: &StyledLayer, canvas: &mut Image, opacity: f32) {
         let bl = styles::blending(ctx, layer);
         let pl = self.styled_placement(ctx, layer, st);
+        let (w, h) = (canvas.width, canvas.height);
+        let rect = styled_rect(layer, st, &pl, bl.knockout > 0, w, h);
+        // Scratch for the knockout shape and the body/ring shares, reused across sub-samples
+        // and only cleared inside `rect` (the only pixels they are drawn on).
+        let beside = st.passes.iter().any(|(_, b)| b.coverage == styles::PassCoverage::BodyGap);
+        let scratch = RefCell::new((
+            if bl.knockout > 0 || beside { Image::new(w, h) } else { Image::new(0, 0) },
+            if beside { Image::new(w, h) } else { Image::new(0, 0) },
+        ));
         let matte = layer.track_matte.is_some_and(|tm| tm.layer != layer.id && ctx.comp.layer(tm.layer).is_some());
         if matte || layer.preserve_transparency {
-            let iso = average_samples(&Image::new(canvas.width, canvas.height), pl.samples, |i, img| {
-                warp_stack(img, st, &pl, i, BlendMode::Normal);
+            let iso = average_samples(&Image::new(w, h), pl.samples, rect, |i, img| {
+                warp_stack(img, st, &pl, i, BlendMode::Normal, rect, &mut scratch.borrow_mut());
             });
             self.composite_iso(ctx, layer, iso, canvas, opacity);
             return;
         }
-        let tmp = average_samples(canvas, pl.samples, |i, img| {
+        let knock = |i: usize, img: &mut Image| {
             if bl.knockout > 0 {
-                let mut k = Image::new(img.width, img.height);
-                warp_sample(&mut k, &st.content, &pl.content, i, BlendMode::Normal);
-                img.data.par_iter_mut().zip(k.data.par_iter()).for_each(|(p, q)| {
-                    let keep = 1.0 - q[3].clamp(0.0, 1.0);
-                    for c in p.iter_mut() {
-                        *c *= keep;
-                    }
-                });
+                knock_out(img, &st.content, &pl.content, i, &mut scratch.borrow_mut().0, rect);
             }
-            warp_stack(img, st, &pl, i, layer.blend_mode);
-        });
+        };
+        let tmp = if matches!(layer.blend_mode, BlendMode::Dissolve | BlendMode::DancingDissolve) {
+            let mut below = average_samples(canvas, pl.samples, rect, |i, img| {
+                knock(i, img);
+                warp_passes(img, st, &pl, i);
+            });
+            let body = average_samples(&Image::new(w, h), pl.samples, rect, |i, img| warp_sample(img, &st.body, &pl.body, i, BlendMode::Normal));
+            below.blend_from(&body, layer.blend_mode, 1.0, pl.body.seed);
+            below
+        } else {
+            average_samples(canvas, pl.samples, rect, |i, img| {
+                knock(i, img);
+                warp_stack(img, st, &pl, i, layer.blend_mode, rect, &mut scratch.borrow_mut());
+            })
+        };
+        // Outside `rect` the stack changed nothing, so the mix is the identity there.
         let ch = bl.channels;
-        canvas.data.par_iter_mut().zip(tmp.data.par_iter()).for_each(|(c, t)| {
-            for i in 0..4 {
-                let v = if i < 3 && !ch[i] { c[i] } else { t[i] };
-                c[i] += (v - c[i]) * opacity;
-            }
-        });
+        let (cw, x0, x1) = (w as usize, rect.x0 as usize, rect.x1 as usize);
+        canvas.data.par_chunks_mut(cw.max(1)).zip(tmp.data.par_chunks(cw.max(1))).skip(rect.y0 as usize).take((rect.y1 - rect.y0) as usize).for_each(
+            |(row, tmp_row)| {
+                for (c, t) in row[x0..x1].iter_mut().zip(&tmp_row[x0..x1]) {
+                    for i in 0..4 {
+                        let v = if i < 3 && !ch[i] { c[i] } else { t[i] };
+                        c[i] += (v - c[i]) * opacity;
+                    }
+                }
+            },
+        );
     }
 
     /// Composite a plain layer; returns the canvas pixels it changed when they are known (then
@@ -870,7 +896,26 @@ fn warp_sample(target: &mut Image, buf: &Buf, at: &Placement, sample: usize, mod
     composite_warp_changed(target, &buf.img, &at.matrices[sample], &opts, None);
 }
 
-fn warp_stack(target: &mut Image, st: &StyledLayer, pl: &StyledPlacement, sample: usize, body_mode: BlendMode) {
+/// The exterior passes, bottom first, each composited in its own mode (the outside of a
+/// Stroke included, for a Dissolve body drawn over them afterwards).
+fn warp_passes(target: &mut Image, st: &StyledLayer, pl: &StyledPlacement, sample: usize) {
+    for ((buf, blend), at) in st.passes.iter().zip(&pl.passes) {
+        warp_sample(target, buf, at, sample, blend.mode);
+    }
+}
+
+/// One sub-sample of the stack: the `Own` passes in their modes, then the body in
+/// `body_mode`, combined beside the outside of a Stroke where they share a pixel.
+/// `scratch` holds the placed body and ring shares; only `rect` of each is cleared or read.
+fn warp_stack(
+    target: &mut Image,
+    st: &StyledLayer,
+    pl: &StyledPlacement,
+    sample: usize,
+    body_mode: BlendMode,
+    rect: color::PxRect,
+    scratch: &mut (Image, Image),
+) {
     let mut beside = None;
     for ((buf, blend), at) in st.passes.iter().zip(&pl.passes) {
         match blend.coverage {
@@ -878,31 +923,130 @@ fn warp_stack(target: &mut Image, st: &StyledLayer, pl: &StyledPlacement, sample
             styles::PassCoverage::BodyGap => beside = Some((buf, at, blend.mode)),
         }
     }
-    let draw_body = |img: &mut Image| warp_sample(img, &st.body, &pl.body, sample, body_mode);
     match beside {
         Some((buf, at, mode)) => {
-            let mut pass = Image::new(target.width, target.height);
-            warp_sample(&mut pass, buf, at, sample, BlendMode::Normal);
-            styles::blend_beside_body(target, pass, mode, at.seed, draw_body);
+            let (body, ring) = scratch;
+            clear_rect(body, rect);
+            clear_rect(ring, rect);
+            warp_sample(body, &st.body, &pl.body, sample, BlendMode::Normal);
+            warp_sample(ring, buf, at, sample, BlendMode::Normal);
+            styles::blend_beside_body(target, body, ring, body_mode, mode, pl.body.seed, [rect.x0, rect.y0, rect.x1, rect.y1]);
         }
-        None => draw_body(target),
+        None => warp_sample(target, &st.body, &pl.body, sample, body_mode),
     }
 }
 
-fn average_samples(backdrop: &Image, samples: usize, draw: impl Fn(usize, &mut Image)) -> Image {
-    let mut sample = backdrop.clone();
-    if samples <= 1 {
-        draw(0, &mut sample);
-        return sample;
+/// Zero `rect` of `img` (scratch that is only drawn inside `rect`).
+fn clear_rect(img: &mut Image, rect: color::PxRect) {
+    let (w, x0, x1) = (img.width as usize, rect.x0 as usize, rect.x1 as usize);
+    for y in rect.y0 as usize..rect.y1 as usize {
+        img.data[y * w + x0..y * w + x1].fill([0.0; 4]);
     }
-    let mut acc = Image::new(backdrop.width, backdrop.height);
+}
+
+/// Clear the layer's knockout: what lies below the content's coverage. `k` is scratch for that
+/// coverage; it is only ever drawn inside `rect`, so only `rect` is cleared.
+fn knock_out(img: &mut Image, content: &Buf, at: &Placement, sample: usize, k: &mut Image, rect: color::PxRect) {
+    let (w, x0, x1) = (img.width as usize, rect.x0 as usize, rect.x1 as usize);
+    clear_rect(k, rect);
+    warp_sample(k, content, at, sample, BlendMode::Normal);
+    for y in rect.y0 as usize..rect.y1 as usize {
+        let row = y * w;
+        img.data[row + x0..row + x1].par_iter_mut().zip(k.data[row + x0..row + x1].par_iter()).for_each(|(p, q)| {
+            let keep = 1.0 - q[3].clamp(0.0, 1.0);
+            for c in p.iter_mut() {
+                *c *= keep;
+            }
+        });
+    }
+}
+
+/// The canvas pixels a styled layer's stack can change at any sub-sample: the union of where its
+/// buffers land (the content too, when it knocks out). A stencil mode clears what lies outside
+/// the layer, so then the whole canvas.
+fn styled_rect(layer: &Layer, st: &StyledLayer, pl: &StyledPlacement, knockout: bool, w: u32, h: u32) -> color::PxRect {
+    let full = color::PxRect { x0: 0, y0: 0, x1: w, y1: h };
+    if layer.blend_mode.is_stencil() || st.passes.iter().any(|(_, b)| b.mode.is_stencil()) {
+        return full;
+    }
+    let mut r = land_rect(&pl.body, &st.body, w, h);
+    for ((buf, _), at) in st.passes.iter().zip(&pl.passes) {
+        r = join_rect(r, land_rect(at, buf, w, h));
+    }
+    if knockout {
+        r = join_rect(r, land_rect(&pl.content, &st.content, w, h));
+    }
+    r
+}
+
+/// Canvas pixels (of `w` × `h`) that `buf` may cover at any of `at`'s sub-samples.
+fn land_rect(at: &Placement, buf: &Buf, w: u32, h: u32) -> color::PxRect {
+    let empty = color::PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
+    let (bw, bh) = (buf.img.width as f64, buf.img.height as f64);
+    let mut r = empty;
+    for m in &at.matrices {
+        let c = [(0.0, 0.0), (bw, 0.0), (0.0, bh), (bw, bh)].map(|(x, y)| m.apply(vec2(x, y)));
+        let (x0, x1) = (c.iter().map(|p| p.x).fold(f64::INFINITY, f64::min), c.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max));
+        let (y0, y1) = (c.iter().map(|p| p.y).fold(f64::INFINITY, f64::min), c.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max));
+        // A corner at or behind the camera plane lands nowhere finite; the buffer may then
+        // cover any of the canvas, so do not narrow the work to a rectangle.
+        let Some(q) = color::PxRect::covering(x0, y0, x1, y1, 3.0) else {
+            return color::PxRect { x0: 0, y0: 0, x1: w, y1: h };
+        };
+        r = join_rect(r, q);
+    }
+    color::PxRect { x0: r.x0.min(w), y0: r.y0.min(h), x1: r.x1.min(w), y1: r.y1.min(h) }
+}
+
+/// The bounding rectangle of two rectangles (an empty one adds nothing).
+fn join_rect(a: color::PxRect, b: color::PxRect) -> color::PxRect {
+    if a.x0 >= a.x1 || a.y0 >= a.y1 {
+        return b;
+    }
+    if b.x0 >= b.x1 || b.y0 >= b.y1 {
+        return a;
+    }
+    color::PxRect { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) }
+}
+
+/// The average of `draw`'s result over `samples` motion-blur sub-samples of `backdrop`. `draw`
+/// changes pixels only inside `rect`, so outside it every sample is the backdrop, and so is the
+/// average. Inside it each sample is drawn on the backdrop and summed plainly (a sum keeps the
+/// colour of a pixel whose alpha is zero, which an accumulating warp would drop).
+fn average_samples(backdrop: &Image, samples: usize, rect: color::PxRect, draw: impl Fn(usize, &mut Image)) -> Image {
+    let mut out = backdrop.clone();
+    if samples <= 1 {
+        draw(0, &mut out);
+        return out;
+    }
+    if rect.x0 >= rect.x1 || rect.y0 >= rect.y1 {
+        return out;
+    }
+    let w = backdrop.width as usize;
+    let (cols, rows) = (rect.x0 as usize..rect.x1 as usize, rect.y0 as usize..rect.y1 as usize);
+    let mut sample = backdrop.clone();
+    let mut acc = vec![[0.0f32; 4]; cols.len() * rows.len()];
     let k = 1.0 / samples as f32;
     for i in 0..samples {
-        sample.data.clone_from(&backdrop.data);
+        for y in rows.clone() {
+            let span = y * w + cols.start..y * w + cols.end;
+            sample.data[span.clone()].copy_from_slice(&backdrop.data[span]);
+        }
         draw(i, &mut sample);
-        effectcraft_raster::accumulate_warp(&mut acc, &sample, &Mat3::IDENTITY, effectcraft_raster::Sampling::Nearest, k);
+        acc.par_chunks_mut(cols.len()).enumerate().for_each(|(j, acc_row)| {
+            let span = (rows.start + j) * w + cols.start..(rows.start + j) * w + cols.end;
+            acc_row.iter_mut().zip(&sample.data[span]).for_each(|(a, p)| {
+                for c in 0..4 {
+                    a[c] += p[c] * k;
+                }
+            });
+        });
     }
-    acc
+    for (j, y) in rows.enumerate() {
+        let span = y * w + cols.start..y * w + cols.end;
+        out.data[span].copy_from_slice(&acc[j * cols.len()..(j + 1) * cols.len()]);
+    }
+    out
 }
 
 /// The part of `footprint` a warp actually changed (`drawn`, see [`composite_warp_changed`]):

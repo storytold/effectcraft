@@ -630,7 +630,9 @@ fn motion_blur_accumulates_like_the_cpu() {
         s.push(l);
         check(&format!("motion blur {depth:?}"), compare_at(&s, opts(), Tick::from_seconds_f64(0.2)), 0.0);
 
-        for (preserve_transparency, knockout) in [(false, 0), (false, 1), (true, 0)] {
+        for (layer_mode, preserve_transparency, knockout) in
+            [(BlendMode::Multiply, false, 0), (BlendMode::Multiply, false, 1), (BlendMode::Multiply, true, 0), (BlendMode::Dissolve, false, 0)]
+        {
             let mut s = Scene::new(depth);
             s.p.comp_mut(s.cid).unwrap().enable_motion_blur = true;
             s.comp.enable_motion_blur = true;
@@ -641,14 +643,14 @@ fn motion_blur_accumulates_like_the_cpu() {
             effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "dropShadow", &s.comp.global_light, true).unwrap();
             effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "stroke", &s.comp.global_light, true).unwrap();
             s.p.next_id = next;
-            l.blend_mode = BlendMode::Multiply;
+            l.blend_mode = layer_mode;
             l.preserve_transparency = preserve_transparency;
             l.switches.motion_blur = true;
             set(&mut l, "layerStyles/blendingOptions/advancedBlending/knockout", Value::Enum(knockout));
             let pos = l.props.prop_mut("transform/position").unwrap();
             pos.keys = vec![Keyframe::new(Tick::ZERO, v3(20.0, 25.0)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(80.0, 40.0))];
             s.push(l);
-            let label = format!("styled motion blur {preserve_transparency} {knockout} {depth:?}");
+            let label = format!("styled motion blur {layer_mode:?} {preserve_transparency} {knockout} {depth:?}");
             check(&label, compare_at(&s, opts(), Tick::from_seconds_f64(0.2)), 0.0);
         }
     }
@@ -729,7 +731,15 @@ fn layer_styles_collapsed_precomps_and_cpu_fallbacks() {
 #[test]
 fn stroked_stencil_and_silhouette_layers_match_the_cpu() {
     for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
-        for layer_mode in [BlendMode::StencilAlpha, BlendMode::StencilLuma, BlendMode::SilhouetteAlpha, BlendMode::SilhouetteLuma, BlendMode::Multiply] {
+        for layer_mode in [
+            BlendMode::StencilAlpha,
+            BlendMode::StencilLuma,
+            BlendMode::SilhouetteAlpha,
+            BlendMode::SilhouetteLuma,
+            BlendMode::Multiply,
+            BlendMode::Dissolve,
+            BlendMode::ClassicColorBurn,
+        ] {
             for stroke_mode in [0, 3] {
                 let mut s = Scene::new(depth);
                 let bg = s.footage(97, 61);
@@ -797,6 +807,15 @@ fn a_stroke_and_its_blended_layer_each_blend_with_the_backdrop_on_the_gpu() {
         ("black Screen layer, black Multiply stroke, grey backdrop", BlendMode::Screen, black, (3, black), Some(grey), false, [black, [0.25; 3], grey]),
         ("green Multiply layer, red Multiply stroke, white backdrop", BlendMode::Multiply, green, (3, red), Some(white), false, [red, [0.5, 0.5, 0.0], green]),
         ("white Multiply layer, black stroke, no backdrop", BlendMode::Multiply, white, (0, black), None, false, [black, grey, white]),
+        (
+            "black Classic Color Burn layer, black stroke, grey backdrop",
+            BlendMode::ClassicColorBurn,
+            black,
+            (0, black),
+            Some(grey),
+            false,
+            [black, black, black],
+        ),
     ];
     for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
         for (name, layer_mode, body, (stroke_mode, stroke), bg, moving, [ring, seam, inside]) in cases {

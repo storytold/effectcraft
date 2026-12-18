@@ -304,8 +304,10 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
     if st.plain {
         return composite_layer(e, r, ctx, layer, &st.body, canvas, opacity);
     }
-    // Layer styles: exterior passes with their own modes, then the body; the layer's opacity
-    // fades the whole stack; knockout, channel switches and motion blur sub-samples as on the CPU.
+    // Layer styles: exterior passes with their own modes and the body with the layer's mode,
+    // the outside of a Stroke combined beside the body where they share a pixel; the layer's
+    // opacity fades the whole stack; knockout, channel switches and motion blur sub-samples
+    // (a Dissolve body averaged first, then dissolved once) as on the CPU.
     let bl = styles::blending(ctx, layer);
     let (w, h) = (canvas.width, canvas.height);
     let pl = r.styled_placement(ctx, layer, &st);
@@ -320,14 +322,22 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
         return composite_iso(e, r, ctx, layer, iso, canvas, opacity);
     }
     let content = if bl.knockout > 0 { Some(Placed::upload(e, &st.content, pl.content)?) } else { None };
-    let tmp = average_samples(e, canvas, pl.samples, |e, i, mut img| {
+    let knock = |e: &mut Enc, i: usize, mut img: GpuImage| {
         if let Some(c) = &content {
             let clear = e.zeros(w, h);
             let k = c.warp(e, clear, i, BlendMode::Normal);
             img = ops::knockout(e, &img, &k);
         }
-        warp_stack(e, img, &passes, &body, i, layer.blend_mode)
-    });
+        img
+    };
+    let tmp = if matches!(layer.blend_mode, BlendMode::Dissolve | BlendMode::DancingDissolve) {
+        let below = average_samples(e, canvas, pl.samples, |e, i, img| warp_passes(e, knock(e, i, img), &passes, i));
+        let clear = e.zeros(w, h);
+        let averaged = average_samples(e, &clear, pl.samples, |e, i, img| body.warp(e, img, i, BlendMode::Normal));
+        ops::blend_full(e, &below, &averaged, layer.blend_mode, 1.0, body.at.seed, None)
+    } else {
+        average_samples(e, canvas, pl.samples, |e, i, img| warp_stack(e, knock(e, i, img), &passes, &body, i, layer.blend_mode))
+    };
     *canvas = ops::channel_mix(e, canvas, &tmp, bl.channels, opacity);
     Some(())
 }
@@ -618,18 +628,27 @@ impl Placed {
     }
 
     fn warp(&self, e: &mut Enc, target: GpuImage, sample: usize, mode: BlendMode) -> GpuImage {
-        let Some(src) = &self.src else { return target };
+        let Some(src) = &self.src else {
+            // An empty stencil covers nothing, so nothing below it shows through.
+            return if matches!(mode, BlendMode::StencilAlpha | BlendMode::StencilLuma) { e.zeros(target.width, target.height) } else { target };
+        };
         let opts = ops::WarpOptions { sampling: self.at.sampling, mode, opacity: 1.0, seed: self.at.seed };
         ops::warp_q(e, &target, src, &self.at.matrices[sample], opts, None, None)
     }
-
-    fn warp_change(&self, e: &mut Enc, backdrop: &GpuImage, sample: usize, mode: BlendMode) -> Option<GpuImage> {
-        let src = self.src.as_ref()?;
-        let opts = ops::WarpOptions { sampling: self.at.sampling, mode, opacity: 1.0, seed: self.at.seed };
-        Some(ops::warp_change(e, backdrop, src, &self.at.matrices[sample], opts))
-    }
 }
 
+/// The exterior passes, bottom first, each composited in its own mode (the outside of a
+/// Stroke included, for a Dissolve body drawn over them afterwards).
+fn warp_passes(e: &mut Enc, mut img: GpuImage, passes: &[(Placed, styles::PassBlend)], sample: usize) -> GpuImage {
+    for (pass, blend) in passes {
+        img = pass.warp(e, img, sample, blend.mode);
+    }
+    img
+}
+
+/// One sub-sample of the stack, as the CPU's `warp_stack`: the `Own` passes in their modes,
+/// then the body in `body_mode`, combined beside the outside of a Stroke where they share a
+/// pixel (each share placed on transparency, then `ops::blend_beside` over the backdrop).
 fn warp_stack(e: &mut Enc, mut img: GpuImage, passes: &[(Placed, styles::PassBlend)], body: &Placed, sample: usize, body_mode: BlendMode) -> GpuImage {
     let mut beside = None;
     for (pass, blend) in passes {
@@ -638,11 +657,14 @@ fn warp_stack(e: &mut Enc, mut img: GpuImage, passes: &[(Placed, styles::PassBle
             styles::PassCoverage::BodyGap => beside = Some((pass, blend.mode)),
         }
     }
-    let change = beside.and_then(|(pass, mode)| pass.warp_change(e, &img, sample, mode));
-    let drawn = body.warp(e, img, sample, body_mode);
-    match change {
-        Some(change) => ops::add_change(e, &drawn, &change),
-        None => drawn,
+    match beside {
+        Some((pass, mode)) => {
+            let (w, h) = (img.width, img.height);
+            let placed_body = body.warp(e, e.zeros(w, h), sample, BlendMode::Normal);
+            let placed_ring = pass.warp(e, e.zeros(w, h), sample, BlendMode::Normal);
+            ops::blend_beside(e, &img, &placed_body, &placed_ring, body_mode, mode, body.at.seed)
+        }
+        None => body.warp(e, img, sample, body_mode),
     }
 }
 

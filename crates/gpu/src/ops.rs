@@ -48,24 +48,13 @@ pub fn warp(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpOpt
 /// [`warp`], clamping and quantising the result to `levels` (8/16 bpc: the comp after a layer,
 /// in the same pass).
 pub fn warp_q(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpOptions, accumulate: Option<f32>, levels: Option<f32>) -> GpuImage {
-    warp_into(e, dst, src, m, opts, WarpStore::Blend { accumulate, levels }).unwrap_or_else(|| dst.clone())
+    // A stencil that lands on no pixel (empty source, singular transform, footprint off the
+    // canvas) covers nothing, so nothing below it shows through: clear, as the CPU warp does.
+    let stencil_miss = accumulate.is_none() && opts.opacity > 0.0 && matches!(opts.mode, BlendMode::StencilAlpha | BlendMode::StencilLuma);
+    warp_into(e, dst, src, m, opts, accumulate, levels).unwrap_or_else(|| if stencil_miss { e.zeros(dst.width, dst.height) } else { dst.clone() })
 }
 
-pub fn warp_change(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpOptions) -> GpuImage {
-    warp_into(e, dst, src, m, opts, WarpStore::Change).unwrap_or_else(|| e.zeros(dst.width, dst.height))
-}
-
-#[derive(Clone, Copy)]
-enum WarpStore {
-    Blend { accumulate: Option<f32>, levels: Option<f32> },
-    Change,
-}
-
-fn warp_into(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpOptions, store: WarpStore) -> Option<GpuImage> {
-    let (accumulate, levels, change) = match store {
-        WarpStore::Blend { accumulate, levels } => (accumulate, levels, false),
-        WarpStore::Change => (None, None, true),
-    };
+fn warp_into(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpOptions, accumulate: Option<f32>, levels: Option<f32>) -> Option<GpuImage> {
     let WarpOptions { sampling, mode, opacity, seed } = opts;
     if src.width == 0 || src.height == 0 || opacity <= 0.0 {
         return None;
@@ -95,7 +84,7 @@ fn warp_into(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpOp
     let (y0, y1) = (area.y0.max(0.0) as u32, area.y1.min(dst.height as f64) as u32);
     let mut p = Params::default();
     let clear = matches!(mode, BlendMode::StencilAlpha | BlendMode::StencilLuma);
-    let flags = u32::from(accumulate.is_some()) | if clear && accumulate.is_none() { 2 } else { 0 } | if change { 4 } else { 0 };
+    let flags = u32::from(accumulate.is_some()) | if clear && accumulate.is_none() { 2 } else { 0 };
     p.u[0] = [mode_id(mode), sampling_id(sampling), seed, flags];
     let r = rows(&inv);
     p.f[0] = r[0];
@@ -149,9 +138,14 @@ pub fn knockout(e: &mut Enc, canvas: &GpuImage, shape: &GpuImage) -> GpuImage {
     out
 }
 
-pub fn add_change(e: &mut Enc, img: &GpuImage, change: &GpuImage) -> GpuImage {
-    let out = e.scratch(img.width, img.height);
-    e.pixels("add_change", &Params::default(), img, Some(change), &out, None);
+/// `styles::blend_beside_body`: the placed body and outside-Stroke ring shares, each blended
+/// against `backdrop` in its own mode and combined where they share a pixel.
+pub fn blend_beside(e: &mut Enc, backdrop: &GpuImage, body: &GpuImage, ring: &GpuImage, body_mode: BlendMode, ring_mode: BlendMode, seed: u32) -> GpuImage {
+    let (rows, stride) = e.image_rows(backdrop);
+    let mut p = Params::default();
+    p.u[0] = [mode_id(body_mode), mode_id(ring_mode), seed, stride];
+    let out = e.scratch(backdrop.width, backdrop.height);
+    e.pixels("blend_beside", &p, body, Some(ring), &out, Some(&rows));
     out
 }
 
