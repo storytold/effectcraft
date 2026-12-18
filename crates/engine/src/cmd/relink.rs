@@ -165,18 +165,27 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             // A background search must not overwrite edits made while it was running.
             let expected_matches = updates.len();
             let mut stable = Vec::with_capacity(expected_matches);
+            let mut rewritten = 0;
             for (row, id, old, candidate) in updates {
                 let new = &candidate.footage;
                 if s.project.item(id).is_none_or(|i| !matches!(&i.kind, ItemKind::Footage(f) if f == &old))
                     || stored.exists(s.services.as_ref(), &old.path)
-                    || !services.exists(&new.path)
-                    || (new.kind == FootageKind::Sequence && new.sequence.iter().any(|p| !services.exists(p)))
                 {
                     return Err(bad(COMMAND, "footage changed during search; run the search again"));
+                }
+                // Apply the same visibility rule as the search. A lost grant
+                // must neither expose a path nor discard independent matches.
+                if !services.exists(&new.path)
+                    || (new.kind == FootageKind::Sequence && new.sequence.iter().any(|p| !services.exists(p)))
+                {
+                    rows[row]["status"] = json!("notFound");
+                    rows[row]["candidates"] = json!([]);
+                    continue;
                 }
                 // A rewritten file invalidates its own metadata, not the
                 // other matches. A matched row has exactly one candidate.
                 if !candidate.current(services.as_ref()) {
+                    rewritten += 1;
                     rows[row]["status"] = json!("incompatible");
                     rows[row]["candidates"][0]["confidence"] = json!("low");
                     rows[row]["candidates"][0]["reason"] = json!("file changed during search; run the search again");
@@ -185,8 +194,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 stable.push((id, candidate.footage));
             }
             let matched = stable.len();
-            // Keep the existing failure when every intended edit went stale.
-            if !dry_run && expected_matches > 0 && matched == 0 {
+            // Keep the existing failure when every matched file was rewritten.
+            if !dry_run && expected_matches > 0 && rewritten == expected_matches {
                 return Err(bad(COMMAND, "footage changed during search; run the search again"));
             }
             if !dry_run && !stable.is_empty() {
@@ -541,6 +550,60 @@ mod tests {
         s.agent_footage = None;
         s.execute("footage.check", json!({"wait":true})).unwrap();
         assert_eq!(get(&s, id).path, preferred);
+    }
+
+    #[test]
+    fn recursive_relink_skips_only_the_match_that_lost_access() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Withdraw {
+            path: String,
+            available: AtomicBool,
+        }
+        impl crate::Services for Withdraw {
+            fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn exists(&self, path: &str) -> bool {
+                // The search sees the file, but the grant expires before publication.
+                crate::FsServices.exists(path) && (path != self.path || self.available.swap(false, Ordering::SeqCst))
+            }
+        }
+
+        for sequence in [false, true] {
+            let dir = Fixture::new();
+            let (mut s, id, mut old) = setup(&dir, "clip.png");
+            let other = dir.file("old/other.png", b"valid");
+            let other_id = ItemId(s.execute("file.import", json!({"paths":[other]})).unwrap()["items"][0].as_u64().unwrap());
+            std::fs::remove_file(&other).unwrap();
+            let stable = dir.file("new/other.png", b"valid");
+            let target = dir.file("new/clip.png", b"valid");
+            let path = if sequence {
+                old.kind = FootageKind::Sequence;
+                old.sequence = vec![old.path.clone(), dir.0.join("old/next.png").to_str().unwrap().into()];
+                Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind = ItemKind::Footage(old.clone());
+                dir.file("new/next.png", b"valid")
+            } else {
+                target
+            };
+            s.project_recovery = Some(Arc::new(move |_| Arc::new(Withdraw { path: path.clone(), available: AtomicBool::new(true) })));
+            for dry in [true, false] {
+                let report = search(&mut s, &dir, dry);
+                assert_eq!(report["matched"], 1);
+                assert_eq!(report["unresolved"], 1);
+                assert_eq!(report["relinked"], if dry { 0 } else { 1 });
+                let row = report["items"].as_array().unwrap().iter().find(|r| r["item"] == id.0).unwrap();
+                assert_eq!(row["status"], "notFound");
+                assert_eq!(row["candidates"], json!([]));
+                assert_eq!(get(&s, id), old);
+                assert_eq!(&get(&s, other_id).path, if dry { &other } else { &stable });
+            }
+            s.execute("edit.undo", json!({})).unwrap();
+            assert_eq!(get(&s, other_id).path, other);
+            assert_eq!(get(&s, id), old);
+        }
     }
 
     #[test]

@@ -232,8 +232,9 @@ for missing source files on the desktop. It relinks unique exact filenames whose
 dimensions, codec and audio/video flags agree with the saved footage (movies and audio also
 require matching native frame rate and frame count). MPEG-2 footage must support the saved
 timing. If a matched file changes size or modification time during the search, it stays
-unresolved and other stable matches can still relink. Run the search again for the changed
-file. The Progress panel reports completion. Each candidate gets a confidence rating and
+unresolved. If a file or any frame of a sequence becomes inaccessible, the item appears
+as not found. Other stable matches can still relink. Run the search again after restoring
+access or finishing changes to the file. The Progress panel reports completion. Each candidate gets a confidence rating and
 a reason based on metadata. Matching metadata does not guarantee identical contents. Duplicate
 filenames remain unresolved even if only one copy can be accessed or decoded. Use Replace Footage to
 choose them manually.
