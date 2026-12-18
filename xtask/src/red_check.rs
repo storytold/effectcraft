@@ -834,13 +834,15 @@ fn plan(changes: &[Change], read: Reader) -> Result<Plan, String> {
     Ok(p)
 }
 
-/// A workspace package: its name, its directory relative to the workspace, and whether it has a
-/// library target of any kind.
+/// A workspace package: its name, its directory relative to the workspace, whether it has a
+/// library target of any kind, and its binaries as (name, source path in the package). `bins_known`
+/// is false when some binary's source lies outside the package directory and so is not listed.
 struct Package {
     name: String,
     dir: String,
     has_lib: bool,
     bins: Vec<(String, String)>,
+    bins_known: bool,
 }
 
 fn lib_kind(k: &Value) -> bool {
@@ -857,8 +859,9 @@ fn packages(md: &Value, root: &Path) -> Vec<Package> {
             let dir = Path::new(p["manifest_path"].as_str()?).parent()?;
             let dir = dir.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
             let has_lib = p["targets"].as_array().into_iter().flatten().any(|t| t["kind"].as_array().into_iter().flatten().any(lib_kind));
-            let bins = p["targets"]
-                .as_array()?
+            let targets = p["targets"].as_array()?;
+            let bin_count = targets.iter().filter(|t| t["kind"][0] == "bin").count();
+            let bins: Vec<(String, String)> = targets
                 .iter()
                 .filter(|t| t["kind"][0] == "bin")
                 .filter_map(|t| {
@@ -866,7 +869,8 @@ fn packages(md: &Value, root: &Path) -> Vec<Package> {
                     Some((t["name"].as_str()?.to_string(), src.to_string_lossy().replace('\\', "/")))
                 })
                 .collect();
-            Some(Package { name: p["name"].as_str()?.to_string(), dir, has_lib, bins })
+            let bins_known = bins.len() == bin_count;
+            Some(Package { name: p["name"].as_str()?.to_string(), dir, has_lib, bins, bins_known })
         })
         .collect();
     v.sort_by_key(|p| std::cmp::Reverse(p.dir.len()));
@@ -906,15 +910,27 @@ pub fn target_of(rel: &str, has_lib: bool) -> Option<(String, String)> {
     })
 }
 
-/// One `cargo test` run of one test binary.
+/// One run of one test binary: a `cargo test` run, or a test executable launched directly from a
+/// shared build (its outcomes, and the build's own result when it has one).
 #[derive(Default)]
 struct Run {
     outcomes: BTreeMap<String, Outcome>,
     built: bool,
     success: bool,
     errors: Vec<String>,
+    /// The build's error lines by package name (`""` when no package is named).
+    error_packages: BTreeMap<String, Vec<String>>,
     /// Tests that took the test process down (counted as failed).
     crashed: Vec<String>,
+}
+
+/// The package a Cargo package ID names: `path+file:///…/name#1.0.0`, or `…/dir#name@1.0.0`.
+fn package_name_of(id: &str) -> &str {
+    let Some((dir, frag)) = id.rsplit_once('#') else { return id };
+    match frag.split_once('@') {
+        Some((name, _)) => name,
+        None => dir.rsplit('/').next().unwrap_or(dir),
+    }
 }
 
 fn cargo_output(c: &mut Command, mut artifact: impl FnMut(Value)) -> Result<Run, String> {
@@ -932,15 +948,22 @@ fn cargo_output(c: &mut Command, mut artifact: impl FnMut(Value)) -> Result<Run,
             Some("compiler-artifact") if v["executable"].is_string() => artifact(v),
             Some("build-finished") => run.built = v["success"].as_bool() == Some(true),
             Some("compiler-message") if v["message"]["level"] == "error" => {
-                run.errors.extend(v["message"]["rendered"].as_str().unwrap_or_default().lines().map(str::to_string));
+                let name = package_name_of(v["package_id"].as_str().unwrap_or_default()).to_string();
+                let lines = v["message"]["rendered"].as_str().unwrap_or_default().lines().map(str::to_string);
+                run.error_packages.entry(name).or_default().extend(lines);
             }
             _ => {}
         }
     }
-    if !run.built && run.errors.is_empty() {
-        run.errors = String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.starts_with("error")).map(str::to_string).collect();
+    if !run.built && run.error_packages.is_empty() {
+        let lines = String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.starts_with("error")).map(str::to_string).collect();
+        run.error_packages.insert(String::new(), lines);
     }
-    run.errors.truncate(40);
+    // Each package keeps its own first 40 lines, so one package's errors cannot push out another's.
+    for lines in run.error_packages.values_mut() {
+        lines.truncate(40);
+    }
+    run.errors = run.error_packages.values().flatten().cloned().collect();
     run.outcomes = outcomes(&test_output);
     Ok(run)
 }
@@ -952,7 +975,8 @@ struct TestBinary {
 
 struct WorkspaceBuild {
     binaries: BTreeMap<(String, String), TestBinary>,
-    errors: Vec<String>,
+    /// The build's error lines by package name, as printed once after the build.
+    error_packages: BTreeMap<String, Vec<String>>,
 }
 
 impl WorkspaceBuild {
@@ -962,14 +986,29 @@ impl WorkspaceBuild {
         cmd
     }
 
+    /// The errors that concern one package, plus the build's unattributed ones (such as a failure
+    /// that reported no diagnostics), so a target's report names its own package's errors.
+    fn errors_of(&self, pkg: &str) -> Vec<String> {
+        self.error_packages.get(pkg).into_iter().chain(self.error_packages.get("")).flatten().cloned().collect()
+    }
+
     fn build(dir: &Path, target: &Path, which: &str) -> Result<Self, String> {
         let mut cmd = Self::command();
         cmd.current_dir(dir).env("CARGO_TARGET_DIR", target);
         println!("$ ({which}) {}", crate::shown(&cmd));
         let mut artifacts = Vec::new();
-        let run = cargo_output(&mut cmd, |m| artifacts.push(m))?;
+        let mut run = cargo_output(&mut cmd, |m| artifacts.push(m))?;
         if !run.success && run.errors.is_empty() {
-            return Err(format!("workspace test build on {which} failed without diagnostics"));
+            run.error_packages.insert(String::new(), vec![format!("workspace test build on {which} failed without diagnostics")]);
+        }
+        if !run.success {
+            println!("  {which} build errors, by package:");
+            for (name, lines) in &run.error_packages {
+                println!("    {}:", if name.is_empty() { "(no package)" } else { name.as_str() });
+                for l in lines {
+                    println!("      {l}");
+                }
+            }
         }
         let mut binaries = BTreeMap::new();
         if !artifacts.is_empty() {
@@ -1004,7 +1043,7 @@ impl WorkspaceBuild {
                 }
             }
         }
-        Ok(Self { binaries, errors: run.errors })
+        Ok(Self { binaries, error_packages: run.error_packages })
     }
 }
 
@@ -1028,11 +1067,18 @@ impl<'a> TestBuild<'a> {
         let test_once = |names: &[&String]| {
             if let Some(build) = &self.workspace {
                 let Some(TestBinary { exe, cwd }) = build.binaries.get(key) else {
-                    let mut errors = build.errors.clone();
+                    let mut errors = build.errors_of(pkg);
                     errors.push(format!("no test executable for {pkg} {sel}"));
                     return Ok(Run { errors, ..Run::default() });
                 };
-                let out = Command::new(exe)
+                // Cargo gives a test its package's variables, and reads `[env]`; a directly launched
+                // executable gets neither, so xtask's own `CARGO_PKG_*` (it runs under `cargo run`)
+                // must not reach it. A test that reads one then fails, and the check does not pass.
+                let mut cmd = Command::new(exe);
+                for (var, _) in std::env::vars_os().filter(|(var, _)| var.to_string_lossy().starts_with("CARGO_PKG_")) {
+                    cmd.env_remove(var);
+                }
+                let out = cmd
                     .current_dir(cwd)
                     .env("CARGO_TARGET_DIR", self.target)
                     .env("CARGO_MANIFEST_DIR", cwd)
@@ -1179,7 +1225,9 @@ fn cargo_may_use_runner(dir: &Path, home: Option<PathBuf>, mut keys: impl Iterat
     }
     dir.ancestors().map(|d| d.join(".cargo")).chain(home).any(|dir| {
         ["config", "config.toml"].iter().any(|file| match std::fs::read_to_string(dir.join(file)) {
-            Ok(config) => ["runner", "include", "\\"].iter().any(|key| config.contains(key)),
+            // `[env]` applies only when Cargo launches a test, and `runner` or `include` can change how
+            // it is launched; a directly launched test would miss either, so such a config keeps Cargo's run.
+            Ok(config) => ["runner", "include", "\\", "[env]"].iter().any(|key| config.contains(key)),
             Err(e) => e.kind() != std::io::ErrorKind::NotFound,
         })
     })
@@ -1198,6 +1246,20 @@ fn cargo_targets_and_config_stable(changes: &[Change]) -> bool {
         }
     }
     true
+}
+
+/// Whether every library and binary of the workspace is a test target. `cargo build --tests` builds
+/// only the targets whose `test` flag is on, so a target with it off has no executable to run in
+/// the shared build, though `cargo test -p P --lib` (or `--bin N`) would still test it.
+fn every_target_is_tested(md: &Value) -> bool {
+    md["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["source"].is_null())
+        .flat_map(|p| p["targets"].as_array().into_iter().flatten())
+        .filter(|t| t["kind"].as_array().into_iter().flatten().any(|k| k.as_str() == Some("bin") || lib_kind(k)))
+        .all(|t| t["test"] == true)
 }
 
 fn independent_binaries(md: &Value) -> bool {
@@ -1234,8 +1296,14 @@ fn test_runs(workspace_allowed: bool, pkgs: &[Package], tests: &[(String, String
             plan.not_run.push(format!("{file}: {test}"));
         }
     }
+    // A `--bins` test is split into one run per binary, which is right only when the module is in
+    // the binary that runs it: a module file of a package with several binaries, or a package whose
+    // binaries are not all listed, cannot be split, so such a run stays per package.
+    let unsplittable = |rel: &str, pkg: &Package, sel: &str| sel == "--bins" && (!pkg.bins_known || (pkg.bins.len() > 1 && rel != "src/main.rs"));
     if workspace_allowed && let Some((first, ..)) = targets.first() {
-        plan.workspace = targets.iter().any(|(pkg, ..)| pkg.name != first.name) && targets.iter().any(|(_, _, sel, _)| sel.starts_with("--test "));
+        plan.workspace = targets.iter().any(|(pkg, ..)| pkg.name != first.name)
+            && targets.iter().any(|(_, _, sel, _)| sel.starts_with("--test "))
+            && !targets.iter().any(|(pkg, rel, sel, _)| unsplittable(*rel, *pkg, sel.as_str()));
     }
     for (pkg, rel, sel, path) in targets {
         if plan.workspace && sel == "--bins" {
@@ -1290,6 +1358,7 @@ fn run(args: &[String]) -> Result<Option<(Verdict, String)>, String> {
     let workspace_allowed = a.share_target
         && cargo_targets_and_config_stable(&changes)
         && independent_binaries(&md)
+        && every_target_is_tested(&md)
         && !cargo_may_use_runner(&tree_parent, cargo_home, std::env::vars_os().map(|(key, _)| key));
     let TestRuns { workspace, runs, mut not_run } = test_runs(workspace_allowed, &pkgs, &p.tests);
     for test in &not_run {
@@ -1749,12 +1818,71 @@ mod tests {
             (home.join("config"), "[target.'cfg(unix)']\nrunner=['env','READY=1']"),
             (temp.path().join(".cargo/config.toml"), r#"include = ["tools.toml"]"#),
             (parent.join(".cargo/config"), r#"target.host."\x72unner" = "wrapper""#),
+            (temp.path().join(".cargo/config"), "[env]\nREADY = '1'"),
         ] {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(&file, config).unwrap();
             assert!(configured(&[]));
             std::fs::remove_file(file).unwrap();
         }
+    }
+
+    #[test]
+    fn the_checkouts_own_cargo_config_keeps_the_shared_build_on() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("checkout/target/red-check");
+        let cargo_dir = temp.path().join("checkout/.cargo");
+        std::fs::create_dir_all(&cargo_dir).unwrap();
+        std::fs::write(cargo_dir.join("config.toml"), include_str!("../../.cargo/config.toml")).unwrap();
+        assert!(!cargo_may_use_runner(&parent, None, std::iter::empty()));
+        assert!(cargo_may_use_runner(&parent, None, std::iter::once("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER".into())));
+    }
+
+    #[test]
+    fn a_target_cargo_skips_in_the_shared_build_leaves_it_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        std::fs::write(dir.join("lib.rs"), "").unwrap();
+        let manifest = |extra: &str| format!("[package]\nname='one'\nversion='0.1.0'\n[lib]\npath='lib.rs'\n{extra}");
+        std::fs::write(dir.join("Cargo.toml"), manifest("")).unwrap();
+        assert!(every_target_is_tested(&crate::metadata_at(dir).unwrap()));
+        std::fs::write(dir.join("Cargo.toml"), manifest("test=false")).unwrap();
+        assert!(!every_target_is_tested(&crate::metadata_at(dir).unwrap()));
+    }
+
+    #[test]
+    fn a_module_test_of_several_binaries_or_unlisted_binaries_runs_per_package() {
+        let package = |name: &str, bins: &[&str], bins_known: bool| Package {
+            name: name.into(),
+            dir: name.into(),
+            has_lib: false,
+            bins: bins.iter().map(|b| (b.to_string(), format!("src/bin/{b}.rs"))).collect(),
+            bins_known,
+        };
+        let pkgs = [package("two", &["a", "b"], true), package("lib", &[], true)];
+        let tests = [("lib/tests/it.rs", "t"), ("two/src/helpers.rs", "t")].map(|(f, t)| (f.to_string(), t.to_string()));
+        let shared = test_runs(true, &pkgs, &tests);
+        assert!(!shared.workspace && shared.runs.contains_key(&("two".into(), "--bins".into())));
+        let one_bin = [package("two", &["a"], true), package("lib", &[], true)];
+        assert!(test_runs(true, &one_bin, &tests).workspace);
+        let unlisted = [package("two", &["a"], false), package("lib", &[], true)];
+        assert!(!test_runs(true, &unlisted, &tests).workspace);
+    }
+
+    #[test]
+    fn a_binary_outside_its_package_directory_is_not_listed_as_known() {
+        let md = serde_json::json!({ "packages": [{
+            "name": "one",
+            "manifest_path": "/ws/one/Cargo.toml",
+            "targets": [
+                { "kind": ["bin"], "name": "a", "src_path": "/ws/one/src/main.rs" },
+                { "kind": ["bin"], "name": "b", "src_path": "/ws/elsewhere/b.rs" }
+            ]
+        }] });
+        let pkgs = packages(&md, Path::new("/ws"));
+        assert_eq!(pkgs.len(), 1);
+        assert!(!pkgs[0].bins_known);
+        assert_eq!(pkgs[0].bins, vec![("a".to_string(), "src/main.rs".to_string())]);
     }
 
     #[cfg(unix)]
@@ -1826,6 +1954,7 @@ mod tests {
             dir: name.into(),
             has_lib: true,
             bins: vec![("app".into(), "src/main.rs".into()), ("other".into(), "src/bin/other.rs".into())],
+            bins_known: true,
         });
         let tests = ["a/src/lib.rs", "b/src/lib.rs", "b/tests/it.rs", "b/src/main.rs"].map(|file| (file.into(), "same".into()));
         let plan = |shared, files: &[_]| test_runs(shared, &pkgs, files);
