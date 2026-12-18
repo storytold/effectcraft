@@ -17,12 +17,16 @@
 use effectcraft_engine::commands::text_edit::{ImeSurrounding, MAX_IME_TEXT_BYTES, ime_stamp_revision, ime_surrounding, layer_doc};
 use effectcraft_engine::geom::{Mat3, vec2 as gv2};
 use effectcraft_engine::keyframe::{Kerning, TextDoc};
-use effectcraft_engine::project::{Layer, LayerId, LayerSource};
-use effectcraft_engine::render::EvalCtx;
+use effectcraft_engine::project::{ItemId, Layer, LayerId, LayerSource, Project};
 use effectcraft_engine::render::text::{TextPlacement, edited_text_placement};
+use effectcraft_engine::render::{EvalCtx, ExprHost};
 use effectcraft_engine::text::kurbo::Point;
+use effectcraft_engine::text::layout_doc;
+use effectcraft_engine::time::Tick;
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, vec2};
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
 use super::panel_kit::exec;
 use super::viewer::ViewerMap;
@@ -682,6 +686,7 @@ pub(crate) fn end_viewport(app: &mut EffectcraftApp, ctx: &egui::Context, viewpo
 }
 
 /// The geometry of an edited text layer.
+#[derive(Clone)]
 struct Edited {
     layer: Layer,
     doc: TextDoc,
@@ -719,7 +724,83 @@ impl Edited {
     }
 }
 
+/// The Type tool's layouts, kept for as long as their [`HoverKey`] holds: a pointer that only moves
+/// lays out no text again (see [`edited`]). Lives in [`EffectcraftApp`](crate::EffectcraftApp).
+#[derive(Default)]
+pub struct HoverLayouts {
+    key: Option<HoverKey>,
+    layers: HashMap<LayerId, Option<Edited>>,
+}
+
+/// What the layouts in [`HoverLayouts`] were made from: the project, its revision, the comp and time
+/// they were laid out at, the active comp and session time `layer_doc` reads, and the expression
+/// host. The project is held weakly: a strong `Arc` would make the next `Arc::make_mut` copy the
+/// whole project, while a weak one keeps its address from being reused by another project.
+struct HoverKey {
+    project: Weak<Project>,
+    revision: u64,
+    comp: ItemId,
+    time: Tick,
+    active: Option<ItemId>,
+    session_time: Tick,
+    expr: Option<Arc<dyn ExprHost>>,
+}
+
+impl HoverKey {
+    fn of(app: &EffectcraftApp, ectx: &EvalCtx) -> Self {
+        Self {
+            project: Arc::downgrade(&app.session.project),
+            revision: app.session.revision,
+            comp: ectx.comp_id,
+            time: ectx.time,
+            active: app.session.active_comp_id(),
+            session_time: app.session.time(),
+            expr: app.session.expr.clone(),
+        }
+    }
+
+    fn is(&self, other: &HoverKey) -> bool {
+        let expr_same = match (&self.expr, &other.expr) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        Weak::ptr_eq(&self.project, &other.project)
+            && self.revision == other.revision
+            && self.comp == other.comp
+            && self.time == other.time
+            && self.active == other.active
+            && self.session_time == other.session_time
+            && expr_same
+    }
+}
+
+/// The text layer `lid` as [`edited_laid_out`] lays it out, memoized in the app's [`HoverLayouts`]
+/// while the project, comp, time and expression host are the same. Hovering with the Type tool asks
+/// every selectable text layer each frame, so without this each one was laid out again per frame.
+/// A snapshot of some other project is never cached.
 fn edited(app: &EffectcraftApp, ectx: &EvalCtx, lid: LayerId) -> Option<Edited> {
+    if !std::ptr::eq(ectx.project, Arc::as_ptr(&app.session.project)) {
+        return edited_laid_out(app, ectx, lid);
+    }
+    let key = HoverKey::of(app, ectx);
+    let cached = {
+        let mut hover = app.text_hover.borrow_mut();
+        if !hover.key.as_ref().is_some_and(|k| k.is(&key)) {
+            hover.key = Some(key);
+            hover.layers.clear();
+        }
+        hover.layers.get(&lid).cloned()
+    };
+    if let Some(e) = cached {
+        return e;
+    }
+    let e = edited_laid_out(app, ectx, lid);
+    app.text_hover.borrow_mut().layers.insert(lid, e.clone());
+    e
+}
+
+fn edited_laid_out(app: &EffectcraftApp, ectx: &EvalCtx, lid: LayerId) -> Option<Edited> {
     let layer = ectx.comp.layer(lid)?.clone();
     if !matches!(layer.source, LayerSource::Text) {
         return None;

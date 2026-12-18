@@ -130,6 +130,7 @@ impl EffectcraftApp {
             file_dialogs: FileDialogsUp::default(),
             command_inbox: None,
             pointer_comp: None,
+            text_hover: Default::default(),
             dialog_state: Default::default(),
             integrated_titlebar: false,
             audio: None,
