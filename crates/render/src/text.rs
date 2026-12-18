@@ -655,6 +655,13 @@ fn adjust_color(base: [f32; 4], rgb: Option<[f32; 4]>, k: f32, hsb: [f64; 3], op
     c
 }
 
+/// Whether `path` encloses more area clockwise than counter-clockwise. A path with no inside (a
+/// symmetric figure-eight) does not, whatever rounding leaves of its area.
+fn runs_clockwise(path: &BezPath) -> bool {
+    let bounds = kurbo::Shape::bounding_box(path);
+    kurbo::Shape::area(path) > bounds.area() * 1e-9
+}
+
 /// The mask path chosen in Path Options (layer space), measured.
 fn text_path(ctx: &EvalCtx, layer: &Layer, text: &PropGroup) -> Option<(PathMeasure, bool, bool, f64, f64)> {
     let po = text.sub("pathOptions")?;
@@ -665,7 +672,8 @@ fn text_path(ctx: &EvalCtx, layer: &Layer, text: &PropGroup) -> Option<(PathMeas
     let mask = layer.masks()?.groups().nth(k - 1)?;
     let Some(Value::Path(sp)) = ctx.group_value(layer, mask, "path") else { return None };
     let bp = effectcraft_path::to_kurbo(&sp);
-    let pm = PathMeasure::new(&bp, ctx.b(layer, po, "reversePath"));
+    let clockwise_loop = sp.closed && runs_clockwise(&bp);
+    let pm = PathMeasure::new(&bp, ctx.b(layer, po, "reversePath") != clockwise_loop);
     if pm.is_empty() {
         return None;
     }

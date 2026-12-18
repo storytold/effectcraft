@@ -3,7 +3,7 @@ use super::lut::load_file;
 use super::space::{ACES_CCT, ACES_CG, ACES2065_1, D65, IDENTITY, P3, REC709, REC2020, SPACES, Space, Tf, Xform, matrix, sp, space_names};
 use super::{Buf, ColorSpace, EffectCtx, EffectSpec, IntoParallelRefMutIterator, ParallelIterator, Value, invert, mul, mul_vec, p, popup, unpremul};
 
-// ---------------------------------------------------------------- displays, views and looks
+// displays, views and looks
 
 /// Displays of the built-in config: (name, display primaries/white, encoding).
 pub const DISPLAYS: &[(&str, [[f64; 2]; 3], Tf)] =
@@ -74,7 +74,7 @@ pub fn display_xform(input: &Space, display: usize, view: usize, inverse: bool) 
     }
 }
 
-// ---------------------------------------------------------------- effects
+// effects
 
 pub(super) fn spec(id: &'static str, name: &'static str, cat: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: cat, params, render, gpu: false, float: true }
@@ -298,7 +298,7 @@ pub(super) fn ocio_look(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Color Profile Converter (Utility)
+// Color Profile Converter (Utility)
 
 pub const PROFILES: &[&str] = &["Project Working Space", "sRGB IEC61966-2.1", "HDTV (Rec. 709)", "Rec. 2020", "Display P3", "ACEScg", "ACES2065-1"];
 
@@ -367,8 +367,6 @@ pub(super) fn profile_converter(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---- Color Stabilizer
 
 /// Mean straight colour of Color Stabilizer's sampled area for layer point `pt`, as After Effects
 /// 2026 samples it (#3125): a square `size` layer pixels wide (Sample Size is the full width)

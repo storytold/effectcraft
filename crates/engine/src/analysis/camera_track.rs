@@ -14,7 +14,7 @@
 //! scale in the comp), so the "3D Tracker Camera" reproduces the footage's view and created
 //! layers sit on the selected points.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use effectcraft_effects::camera_tracker::{self as ct, AVERAGE_ERROR, METHOD_USED, SOLVE, SOLVE_KEY, TRACKS, TRACKS_KEY};
@@ -27,6 +27,7 @@ use effectcraft_track::camtrack::{AnalyzeOpts, CameraSolve, CameraTracks, SolveS
 use serde::Serialize;
 
 use crate::analysis::frames_key;
+use crate::analysis::job::{Job, Progress, Shared};
 use crate::offload::JobKind;
 use crate::tracking::lock;
 use crate::warp::analysis_times;
@@ -62,38 +63,30 @@ impl CameraProgress {
     }
 }
 
-struct CamResult {
+pub struct CamResult {
     /// New tracks (None for a re-solve).
     tracks: Option<CameraTracks>,
     solve: Result<CameraSolve, String>,
 }
 
-#[derive(Default)]
-pub struct CameraShared {
-    pub cancel: AtomicBool,
-    pub state: Mutex<CameraProgress>,
-    result: Mutex<Option<CamResult>>,
+impl Progress for CameraProgress {
+    fn finished(&self) -> bool {
+        self.finished
+    }
 }
 
+/// The finished analysis is the job's result.
+pub type CameraShared = Shared<CameraProgress, Mutex<Option<CamResult>>>;
+
 /// A running (or finished, not yet polled) camera analysis.
-pub struct CameraJob {
-    pub shared: Arc<CameraShared>,
-    thread: Option<std::thread::JoinHandle<()>>,
-    pub comp: ItemId,
-    pub layer: LayerId,
+pub type CameraJob = Job<CameraProgress, Mutex<Option<CamResult>>, CameraInfo>;
+
+/// The effect a [`CameraJob`] analyses for.
+pub struct CameraInfo {
     pub effect: Uid,
     /// What the tracks are made from (`tracks_key`), and the solve settings key.
     key: String,
     solve_key: String,
-}
-
-impl CameraJob {
-    pub fn is_finished(&self) -> bool {
-        lock(&self.shared.state).finished
-    }
-    pub fn progress(&self) -> CameraProgress {
-        lock(&self.shared.state).clone()
-    }
 }
 
 struct CamWork {
@@ -197,7 +190,8 @@ pub(crate) fn invalidate(before: &Project, after: &mut Project) -> Vec<(ItemId, 
     todo
 }
 
-fn input_frame(r: &Renderer, ctx: &EvalCtx, layer: &Layer, effect_index: usize) -> Option<(Arc<effectcraft_raster::Image>, [f64; 2])> {
+/// The layer's input to effect `effect_index` at comp time `t`, in layer pixels at 100 %.
+pub(super) fn input_frame(r: &Renderer, ctx: &EvalCtx, layer: &Layer, effect_index: usize) -> Option<(Arc<effectcraft_raster::Image>, [f64; 2])> {
     let buf = r.layer_input(ctx, layer, effect_index)?;
     if (buf.scale - 1.0).abs() > 1e-9 && buf.scale > 0.0 {
         let w = (buf.img.width as f64 / buf.scale).round().max(1.0) as u32;
@@ -271,7 +265,7 @@ async fn run_work(w: CamWork, shared: &CameraShared) {
     if shared.cancel.load(Ordering::Relaxed) {
         return cancelled();
     }
-    *lock(&shared.result) = Some(CamResult { tracks: fresh.then(|| (*tracks).clone()), solve });
+    *lock(&shared.out) = Some(CamResult { tracks: fresh.then(|| (*tracks).clone()), solve });
     let mut s = lock(&shared.state);
     s.elapsed = t0.elapsed().as_secs_f64();
     s.finished = true;
@@ -358,30 +352,14 @@ impl Session {
             self.offload_analysis(crate::offload::WorkerJob::Camera { comp, layer, effect })?;
             return Ok(n);
         }
-        let wait = wait || cfg!(target_arch = "wasm32");
-        let shared = Arc::new(CameraShared::default());
+        let job = CameraJob::new(comp, layer, CameraInfo { effect, key, solve_key });
         {
-            let mut st = lock(&shared.state);
+            let mut st = lock(&job.shared.state);
             st.solve_only = tracks.is_some();
             st.step = if tracks.is_some() { 2 } else { 1 };
             st.total = n as u64;
         }
-        let thread = if wait {
-            crate::offload::run_or_queue({
-                let sh = shared.clone();
-                async move { run_work(work, &sh).await }
-            });
-            None
-        } else {
-            let sh = shared.clone();
-            Some(
-                std::thread::Builder::new()
-                    .name("camera-track".into())
-                    .spawn(move || effectcraft_render::passes::block_on(run_work(work, &sh)))
-                    .map_err(|e| e.to_string())?,
-            )
-        };
-        self.camera_job = Some(CameraJob { shared, thread, comp, layer, effect, key, solve_key });
+        self.camera_job = Some(job.start("camera-track", wait, |sh| async move { run_work(work, &sh).await })?);
         self.events.push(Event::ProjectChanged { revision: self.revision });
         self.poll_camera_job();
         Ok(n)
@@ -389,16 +367,11 @@ impl Session {
 
     /// Write a finished analysis into its effect (one undo step) and drop the job.
     fn poll_camera_job(&mut self) -> bool {
-        let Some(job) = &self.camera_job else { return false };
-        if !job.is_finished() {
+        if !self.camera_job.as_ref().is_some_and(CameraJob::is_finished) {
             return false;
         }
-        let Some(mut job) = self.camera_job.take() else { return false };
-        if let Some(t) = job.thread.take() {
-            let _ = t.join();
-        }
-        let st = job.progress();
-        let result = lock(&job.shared.result).take();
+        let Some((job, st)) = Job::finish(&mut self.camera_job) else { return false };
+        let result = lock(&job.shared.out).take();
         match (result, &st.error) {
             (Some(res), None) if !st.cancelled => {
                 let (cid, lid, uid) = (job.comp, job.layer, job.effect);
@@ -474,8 +447,6 @@ impl Session {
         changed
     }
 }
-
-// ---------------------------------------------------------------- solve → composition
 
 /// A tracker's solve placed in its composition.
 pub struct Placed {

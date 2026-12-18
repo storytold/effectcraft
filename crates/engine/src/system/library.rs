@@ -32,6 +32,9 @@ use crate::{PluginLoader, PluginPreviewer, Result, Session, cmd, query};
 
 /// The community catalog.
 pub const CATALOG_URL: &str = "https://raw.githubusercontent.com/storytold/effectcraft-plugins/main/index.json";
+/// Guidance for the missing official catalog, also used to identify this error in frontends.
+pub const COMMUNITY_CATALOG_UNAVAILABLE: &str =
+    "The community plug-in catalog is unavailable. To install a downloaded .wasm plug-in, choose Effect ▸ Install Effect Plug-in…";
 /// The catalog format this build reads.
 pub const CATALOG_SCHEMA: u32 = 1;
 /// Hosts plug-ins and catalogs may be downloaded from (release assets redirect to the last two).
@@ -456,6 +459,13 @@ fn source(url: &str, catalog: Option<&str>) -> std::result::Result<Source, Strin
     Err(format!("`{url}` isn't an https:// URL"))
 }
 
+fn download_error(url: &str, status: &str, stderr: &str) -> String {
+    if url == CATALOG_URL && status == "404" {
+        return COMMUNITY_CATALOG_UNAVAILABLE.into();
+    }
+    format!("download failed: {}", stderr.trim())
+}
+
 /// Read `src` (at most `max` bytes), downloading into `tmp_dir`.
 fn fetch(src: &Source, max: u64, tmp_dir: &Path) -> std::result::Result<Vec<u8>, String> {
     match src {
@@ -485,7 +495,7 @@ fn fetch(src: &Source, max: u64, tmp_dir: &Path) -> std::result::Result<Vec<u8>,
                     "--max-redirs",
                     "5",
                     "-w",
-                    "%{url_effective}",
+                    "%{http_code}\n%{url_effective}",
                     "--retry",
                     "2",
                     "--connect-timeout",
@@ -498,19 +508,20 @@ fn fetch(src: &Source, max: u64, tmp_dir: &Path) -> std::result::Result<Vec<u8>,
                 .arg(url)
                 .output()
                 .map_err(|e| format!("downloading needs curl ({e})"))?;
+            let metadata = String::from_utf8_lossy(&out.stdout);
+            let (http_status, end) = metadata.trim().split_once('\n').unwrap_or(("", ""));
             // The size is checked before reading: `--max-filesize` can't stop a stream of unknown length.
             let too_big = std::fs::metadata(&tmp).is_ok_and(|m| m.len() > max);
             let bytes = if too_big {
                 Err(format!("the download is larger than {} MB", max >> 20))
             } else if out.status.success() {
                 // Redirects are followed, so check where the download ended up.
-                let end = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                match source(&end, None) {
+                match source(end, None) {
                     Ok(Source::Https(_)) => std::fs::read(&tmp).map_err(|e| format!("cannot read the download: {e}")),
                     _ => Err(format!("`{url}` redirected to `{end}`, which isn't on GitHub")),
                 }
             } else {
-                Err(format!("download failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
+                Err(download_error(url, http_status.trim(), &String::from_utf8_lossy(&out.stderr)))
             };
             let _ = std::fs::remove_file(&tmp);
             let bytes = bytes?;
@@ -1346,6 +1357,16 @@ mod tests {
         assert!(parse_catalog(br#"{"schema": 2, "packages": []}"#).unwrap_err().contains("update EffectCraft"));
         assert!(parse_catalog(b"not json").is_err());
         assert!(parse_catalog(&vec![b' '; (MAX_CATALOG + 1) as usize]).unwrap_err().contains("larger"));
+    }
+
+    #[test]
+    fn missing_community_catalog_explains_how_to_install_a_local_plugin() {
+        let diagnostic = "curl: (22) The requested URL returned error: 404";
+        let message = download_error(CATALOG_URL, "404", diagnostic);
+        assert!(message.contains("community plug-in catalog is unavailable"));
+        assert!(message.contains("Install Effect Plug-in"));
+        assert!(download_error("https://raw.githubusercontent.com/user/test/main/index.json", "404", diagnostic).contains(diagnostic));
+        assert!(download_error(CATALOG_URL, "503", "service unavailable").contains("service unavailable"));
     }
 
     #[test]

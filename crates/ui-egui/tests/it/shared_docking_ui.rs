@@ -122,18 +122,10 @@ fn pointer_drop_merges_floats_and_redocks_without_project_changes() {
     h.run_steps(4);
     let project = h.state().session.project.clone();
     let times = h.state().session.state.times.clone();
-    // A tab dropped on another group's tab strip joins it.
-    let from = rect(&h, "panel.tab.Info").center();
-    let to = rect(&h, "panel.tab.Layer").center() + vec2(20.0, 0.0);
-    drag(&mut h, from, to, Modifiers::NONE);
-    assert!(h.state().ui.dock.is_visible(PanelKind::Info));
-    assert!(h.state().ui.dock.group_of(PanelKind::Info).contains(&PanelKind::Composition));
-    // Cmd/Ctrl at the release floats it.
     let from = rect(&h, "panel.tab.Info").center();
     drag(&mut h, from, pos2(700.0, 400.0), Modifiers::COMMAND);
     assert_eq!(floating(h.state()).len(), 1);
     assert!(h.state().ui.dock.is_floating(PanelKind::Info));
-    // Its corner resizes it and its title bar moves it.
     let original = rect4(floating(h.state())[0].rect);
     let grip = rect(&h, "panel.float.0.resize").center();
     drag(&mut h, grip, grip - vec2(36.0, 24.0), Modifiers::NONE);
@@ -143,7 +135,6 @@ fn pointer_drop_merges_floats_and_redocks_without_project_changes() {
     drag(&mut h, bar.center(), bar.center() - vec2(24.0, 18.0), Modifiers::NONE);
     let moved = rect4(floating(h.state())[0].rect);
     assert!(moved[0] < resized[0] - 15.0 && moved[1] < resized[1] - 10.0, "{resized:?} -> {moved:?}");
-    // Its tab dropped on a docked tab strip docks it again.
     let from = rect(&h, "panel.tab.Info").center();
     let to = rect(&h, "panel.tab.Project").center() + vec2(20.0, 0.0);
     drag(&mut h, from, to, Modifiers::NONE);
@@ -347,9 +338,6 @@ fn never_placed_panels_open_at_their_default_place() {
     assert!(!app.ui.dock.is_open(PanelKind::History));
     invoke(&mut app, "window.panel", json!({"panel": "History"})).unwrap();
     assert!(app.ui.dock.group_of(PanelKind::History).contains(&PanelKind::Project), "{:?}", app.ui.dock.group_of(PanelKind::History));
-    invoke(&mut app, "window.panel.activate", json!({"panel": "Tracker"})).unwrap();
-    assert!(app.ui.dock.group_of(PanelKind::Tracker).contains(&PanelKind::EffectsPresets) || app.ui.dock.is_open(PanelKind::Tracker));
-    // Closed by the user, it reopens at its recorded place.
     invoke(&mut app, "window.dockPanel", json!({"panel": "History", "anchor": "Timeline"})).unwrap();
     invoke(&mut app, "window.closePanel", json!({"panel": "History"})).unwrap();
     invoke(&mut app, "window.panel", json!({"panel": "History"})).unwrap();

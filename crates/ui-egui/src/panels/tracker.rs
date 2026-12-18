@@ -12,6 +12,7 @@ use effectcraft_engine::tracking::point_values;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
 
+use super::camera_tracker_ui::run;
 use super::viewer::ViewerMap;
 use crate::theme::Tokens;
 use crate::{Dialog, EffectcraftApp, widgets};
@@ -93,12 +94,6 @@ fn button(app: &mut EffectcraftApp, ui: &mut egui::Ui, r: Rect, text: &str, enab
     widgets::text_button(ui, r, text, false, &t, egui::Id::unique(id)).clicked()
 }
 
-fn run(app: &mut EffectcraftApp, ctx: &egui::Context, cmd: &str, p: serde_json::Value) {
-    if let Err(e) = crate::menus::invoke(app, ctx, cmd, p) {
-        app.ui.status = e;
-    }
-}
-
 /// Analyze button glyphs: ◀| ◀ ▶ |▶ (and ■ while analysing in that direction).
 fn analyze_glyph(p: &egui::Painter, r: Rect, forward: bool, frame: bool, stop: bool, col: Color32) {
     let c = r.center();
@@ -175,7 +170,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let field_x = x0 + 100.0;
     let field_w = (w - 100.0).max(80.0);
 
-    // Motion Source.
     label(&p, pos2(x0, y + 10.0), "Motion Source:", &t);
     let srcs: Vec<(LayerId, String)> =
         comp.layers.iter().enumerate().filter(|(_, l)| trackable(l)).map(|(i, l)| (l.id, format!("{}. {}", i + 1, l.name))).collect();
@@ -200,7 +194,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     y += ROW;
 
-    // Current Track.
     label(&p, pos2(x0, y + 10.0), "Current Track:", &t);
     let trackers: Vec<(Uid, String)> =
         source.and_then(|s| comp.layer(s)).map(|l| l.trackers().map(|(g, _)| (g.uid, g.name.clone())).collect()).unwrap_or_default();
@@ -233,7 +226,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         v
     };
 
-    // Track Type.
     label(&p, pos2(x0, y + 10.0), "Track Type:", &t);
     let dd = Rect::from_min_size(pos2(field_x, y), vec2(field_w, 20.0));
     let kind = settings.as_ref().map(|s| s.kind).unwrap_or_default();
@@ -278,7 +270,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     y += ROW;
 
-    // Motion Target.
     let target_name = settings
         .as_ref()
         .and_then(|s| s.target)
@@ -304,7 +295,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     y += 32.0;
 
-    // Analyze.
     label(&p, pos2(x0, y + 11.0), "Analyze:", &t);
     let tracking = app.session.is_tracking();
     let running_dir = app.session.track_job.as_ref().map(|j| j.direction);
@@ -350,7 +340,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     y += 32.0;
 
-    // Progress.
     if let Some(pr) = app.session.track_progress() {
         let bar = Rect::from_min_size(pos2(x0, y), vec2(w, 6.0));
         p.rect_filled(bar, 3.0, t.field_bg);
@@ -471,7 +460,7 @@ fn mask_mode(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Context, p
     }
 }
 
-// ---------------------------------------------------------------- dialogs
+// dialogs
 
 pub fn open_options(app: &mut EffectcraftApp) -> Result<(), String> {
     let (l, u) = current(app).ok_or("no current track")?;
@@ -663,7 +652,7 @@ pub fn apply_dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     }
 }
 
-// ---------------------------------------------------------------- viewer widgets
+// viewer widgets
 
 /// Which part of a track point a drag grabbed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -704,23 +693,6 @@ pub struct Drag {
 }
 
 const TRACK_COL: Color32 = Color32::from_rgb(0xf0, 0xc8, 0x3c);
-
-fn quad_contains(q: &[Pos2; 4], p: Pos2) -> bool {
-    let mut sign = 0.0f32;
-    for i in 0..4 {
-        let (a, b) = (q[i], q[(i + 1) % 4]);
-        let c = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
-        if c.abs() < 1e-6 {
-            continue;
-        }
-        if sign == 0.0 {
-            sign = c.signum();
-        } else if c.signum() != sign {
-            return false;
-        }
-    }
-    true
-}
 
 /// Draw the current track's points (layer → comp matrix `m`) and return their hit areas, from the
 /// most to the least specific.
@@ -774,7 +746,7 @@ pub fn draw_overlay(app: &mut EffectcraftApp, painter: &egui::Painter, map: &Vie
         // Zoomed out the feature region can be smaller than the attach point's grab area: keep the
         // grab to the region's inner half so the rest of it still grabs the point.
         let fr = Rect::from_points(&fq);
-        let grab = if quad_contains(&fq, a) { 12.0f32.min(fr.width().min(fr.height()) * 0.5) } else { 12.0 };
+        let grab = if super::viewer_overlays::point_in_quad(a, &fq) { 12.0f32.min(fr.width().min(fr.height()) * 0.5) } else { 12.0 };
         let hr = Rect::from_center_size(a, vec2(grab, grab));
         hits.push(Hit { point: n, part: Part::Attach, rect: hr, quad: None });
         app.auto.add(&format!("viewer.track.{n}.attach"), hr, "Attach Point");
@@ -810,7 +782,7 @@ pub fn draw_overlay(app: &mut EffectcraftApp, painter: &egui::Painter, map: &Vie
 pub fn hit_at(hits: &[Hit], pos: Pos2) -> Option<Hit> {
     hits.iter()
         .find(|h| match h.quad {
-            Some(q) => quad_contains(&q, pos),
+            Some(q) => super::viewer_overlays::point_in_quad(pos, &q),
             None => h.rect.contains(pos),
         })
         .copied()

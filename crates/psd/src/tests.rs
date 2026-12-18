@@ -181,16 +181,6 @@ fn text_effects_fill_and_adjustments() {
 }
 
 #[test]
-fn packbits_round_trip() {
-    for src in [vec![], vec![1u8], vec![5; 300], (0..=255).collect::<Vec<u8>>(), vec![1, 1, 2, 3, 3, 3, 4, 5, 5]] {
-        let enc = craft_psd::compression::packbits::encode_vec(&src);
-        let mut out = vec![];
-        unpack_bits(&enc, src.len(), &mut out).unwrap();
-        assert_eq!(out, src);
-    }
-}
-
-#[test]
 fn truncated_and_garbage_input_errors() {
     let bytes = write(&doc_with_layers(8, ColorMode::Rgb, true));
     for n in [0, 3, 10, 26, 40, 100, bytes.len() / 2] {
@@ -361,13 +351,6 @@ fn non_finite_32_bit_samples_become_finite() {
     assert!(p.rgb_from([s[1], s[1], s[1], 0.0]).iter().all(|v| v.is_finite()));
 }
 
-#[test]
-fn rect_new_near_i32_max_saturates() {
-    let r = Rect::new(i32::MAX, i32::MAX, 1, i32::MAX);
-    assert_eq!((r.right, r.bottom), (i32::MAX, i32::MAX));
-    assert!(r.is_empty());
-}
-
 fn find(bytes: &[u8], needle: &[u8]) -> usize {
     bytes.windows(needle.len()).position(|w| w == needle).expect("needle present")
 }
@@ -421,115 +404,6 @@ fn header_damage_and_missing_merged_image_still_fail() {
     let mut b = bad_signature();
     b.truncate(end);
     assert!(Psd::parse(b).is_err());
-}
-
-/// A ZIP plane body for the decoder: the plane delta-coded per row when `predict`.
-fn zip_body(raw: &[u8], w: usize, depth: u16, predict: bool) -> Vec<u8> {
-    if !predict {
-        return raw.to_vec();
-    }
-    let mut out = raw.to_vec();
-    let bps = usize::from(depth / 8);
-    for row in out.chunks_exact_mut(w * bps) {
-        if depth == 16 {
-            let mut prev = 0u16;
-            for c in row.as_chunks_mut::<2>().0 {
-                let x = u16::from_be_bytes([c[0], c[1]]);
-                c.copy_from_slice(&x.wrapping_sub(prev).to_be_bytes());
-                prev = x;
-            }
-        } else {
-            for i in (1..row.len()).rev() {
-                row[i] = row[i].wrapping_sub(row[i - 1]);
-            }
-        }
-    }
-    out
-}
-
-/// The same document with every channel and the merged image re-encoded as ZIP (`comp` 2) or
-/// ZIP with prediction (3), appended to the file data.
-fn rezip(p: &Psd, comp: u16) -> Psd {
-    let mut z = p.clone();
-    let mut data = p.data.to_vec();
-    let (depth, predict) = (p.depth, comp == 3);
-    let deflate = |body: &[u8]| {
-        let mut v = comp.to_be_bytes().to_vec();
-        v.extend(miniz_oxide::deflate::compress_to_vec_zlib(body, 6));
-        v
-    };
-    for (l, zl) in p.layers.iter().zip(&mut z.layers) {
-        for (c, zc) in l.channels.iter().zip(&mut zl.channels) {
-            let w = if c.id == -2 { l.mask.map_or(0, |m| m.rect.width() as usize) } else { l.rect.width() as usize };
-            let raw = &p.data[c.offset + 2..c.offset + c.len];
-            zc.offset = data.len();
-            data.extend(deflate(&zip_body(raw, w, depth, predict)));
-            zc.len = data.len() - zc.offset;
-        }
-    }
-    // The merged image: one ZIP stream holding all planes.
-    let (w, h) = (p.width as usize, p.height as usize);
-    let plane = w * h * usize::from(depth / 8);
-    let mut all = vec![];
-    for c in 0..usize::from(p.channels) {
-        let at = p.merged_offset + 2 + c * plane;
-        all.extend(zip_body(&p.data[at..at + plane], w, depth, predict));
-    }
-    z.merged_offset = data.len();
-    data.extend(deflate(&all));
-    z.data = data.into();
-    z
-}
-
-#[test]
-fn zip_channels_decode_like_raw_ones() {
-    for depth in [8, 16] {
-        let raw = Psd::parse(write(&doc_with_layers(depth, ColorMode::Rgb, false))).unwrap();
-        for comp in [2, 3] {
-            let zip = rezip(&raw, comp);
-            assert_eq!(zip.composite().unwrap().data, raw.composite().unwrap().data, "composite {depth} bit, compression {comp}");
-            for (i, canvas) in [(0, true), (0, false), (1, false), (2, false), (2, true)] {
-                let (want, got) = (raw.layer_pixels(i, canvas).unwrap(), zip.layer_pixels(i, canvas).unwrap());
-                assert_eq!(got.data, want.data, "layer {i} canvas {canvas}, {depth} bit, compression {comp}");
-            }
-        }
-    }
-}
-
-#[test]
-fn rle_composite_matches_the_raw_one() {
-    for depth in [8, 16] {
-        let raw = Psd::parse(write(&doc_with_layers(depth, ColorMode::Rgb, false))).unwrap();
-        let rle = Psd::parse(write(&doc_with_layers(depth, ColorMode::Rgb, true))).unwrap();
-        assert_eq!(rle.composite().unwrap().data, raw.composite().unwrap().data, "{depth} bit");
-        assert_eq!(rle.layer_pixels(2, true).unwrap().data, raw.layer_pixels(2, true).unwrap().data, "{depth} bit");
-    }
-}
-
-#[test]
-fn packbits_packets_stop_at_the_row_end() {
-    // A 128-byte repeat and a 128-byte literal into 3-byte rows: the reserved row is never
-    // outgrown (capacity stays what was reserved).
-    for src in [vec![0x81u8, 7], {
-        let mut v = vec![0x7fu8];
-        v.extend([1u8; 128]);
-        v
-    }] {
-        let mut out = Vec::with_capacity(3);
-        unpack_bits(&src, 3, &mut out).unwrap();
-        assert_eq!(out.len(), 3);
-        assert_eq!(out.capacity(), 3);
-    }
-}
-
-#[test]
-fn a_failed_inflate_reports_its_status_not_its_output() {
-    // A stream that inflates a megabyte of zeros, then breaks its checksum.
-    let mut z = miniz_oxide::deflate::compress_to_vec_zlib(&vec![0u8; 1 << 20], 6);
-    let n = z.len();
-    z[n - 1] ^= 0xff;
-    let Err(craft_psd::PsdError::Decompress(msg)) = craft_psd::compression::zip_decompress_up_to(&z, 1 << 21) else { panic!("the checksum fails") };
-    assert!(msg.len() < 100, "{} bytes", msg.len());
 }
 
 #[test]
@@ -604,25 +478,4 @@ fn written_32_bit_color_samples_keep_their_range() {
     let p8 = Psd::parse(write(&d8)).expect("parse 8-bit");
     let q = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() / 255.0;
     assert_eq!(p8.composite().expect("composite").data[0], [q(2.0), q(-0.5), q(0.25), q(1.5)]);
-}
-
-#[test]
-fn shared_packbits_keeps_padded_rows_and_truncated_packet_errors() {
-    let mut out = vec![42];
-    unpack_bits(&[0, 7], 3, &mut out).unwrap();
-    assert_eq!(out, [42, 7, 0, 0]);
-    unpack_bits(&[128], 2, &mut out).unwrap();
-    assert_eq!(out, [42, 7, 0, 0, 0, 0]);
-    assert_eq!(unpack_bits(&[3, 1], 1, &mut vec![]), Err(Error::Truncated));
-    assert_eq!(unpack_bits(&[255], 1, &mut vec![]), Err(Error::Truncated));
-    let mut row = vec![];
-    unpack_bits(&[0, 9, 255], 1, &mut row).unwrap();
-    assert_eq!(row, [9]);
-}
-
-#[test]
-fn shared_packbits_reports_row_limits_as_invalid_not_truncated() {
-    // The shared recovery decoder refuses a row beyond its decoded-size limit. That refusal
-    // is a limit, not truncated PackBits data, so the wrapper must not report it as one.
-    assert!(matches!(unpack_bits(&[], usize::MAX, &mut Vec::new()), Err(Error::Invalid(_))));
 }

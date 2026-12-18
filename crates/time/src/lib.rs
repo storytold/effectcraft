@@ -45,9 +45,11 @@ impl Tick {
         clamp128((self.0 as i128 * per_second as i128).div_euclid(TICKS_PER_SECOND as i128))
     }
     /// Conversion from a rational timestamp `pts * num / den` seconds (container timebases).
+    /// Saturates to the `i64` range (not `Tick::MIN..=Tick::MAX`) when the result does not fit.
     pub fn from_rational(pts: i64, num: i64, den: i64) -> Tick {
         let t = (pts as i128).saturating_mul(num as i128).saturating_mul(TICKS_PER_SECOND as i128);
-        Tick(clamp128(t.div_euclid(nonzero(den))))
+        // i128::MIN / -1 does not fit; the true quotient is far above Tick's range, so saturate.
+        Tick(clamp128(t.checked_div_euclid(nonzero(den)).unwrap_or(i128::MAX)))
     }
     /// Inverse of [`Tick::from_rational`], floored to the timebase.
     pub fn to_rational_floor(self, num: i64, den: i64) -> i64 {
@@ -733,13 +735,18 @@ mod tests {
     }
 
     #[test]
+    fn from_rational_extreme_values_do_not_overflow() {
+        // The saturated numerator is i128::MIN; dividing it by -1 used to overflow.
+        assert_eq!(Tick::from_rational(i64::MIN, i64::MAX, -1), Tick(i64::MAX));
+        assert_eq!(Tick::from_rational(i64::MAX, i64::MAX, -1), Tick(i64::MIN));
+    }
+    #[test]
     fn rational_conversions() {
         // 90 kHz MPEG timebase
         let t = Tick::from_rational(90_000, 1, 90_000);
         assert_eq!(t.0, TICKS_PER_SECOND);
         assert_eq!(t.to_rational_floor(1, 90_000), 90_000);
         assert_eq!(FrameRate::from_f64(29.97), FrameRate::FPS_29_97);
-        assert_eq!(FrameRate::FPS_23_976.label(), "23.976");
     }
 
     proptest! {

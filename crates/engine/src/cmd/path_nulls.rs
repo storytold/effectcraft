@@ -25,12 +25,9 @@ use effectcraft_keyframe::Value as KV;
 use effectcraft_project::{Comp, ItemId, Layer, LayerId, Uid};
 use serde_json::{Value, json};
 
+use super::link::quote;
 use super::{CommandSpec, b_p, bad, comp_id, has_layers};
 use crate::{EngineError, Result, Session, cmd};
-
-fn quote(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""))
-}
 
 /// The target path property: (comp, layer, uid).
 fn target(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, LayerId, Uid)> {

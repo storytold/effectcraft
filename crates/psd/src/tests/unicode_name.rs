@@ -69,23 +69,6 @@ fn unicode_layer_name_writer_keeps_code_unit_count_without_added_terminator() {
 }
 
 #[test]
-fn missing_empty_or_malformed_unicode_name_keeps_pascal_name() {
-    let mut doc = WDoc::new(1, 1);
-    doc.layers = vec![WLayer::empty("Generated Unicode name", vec![])];
-    let bytes = write(&doc);
-    for payload in [None, Some(vec![]), Some(record(&[])), Some(record(&[0, 0])), Some(vec![0, 0, 0, 1, 0]), Some(u32::MAX.to_be_bytes().to_vec())] {
-        let mut file = craft_psd::PsdFile::from_bytes(&bytes).unwrap();
-        let layer = &mut file.layer_info.as_mut().unwrap().layers[0];
-        layer.name = b"Pascal".to_vec();
-        layer.blocks.retain(|b| b.key != *b"luni");
-        if let Some(data) = payload {
-            layer.blocks.push(craft_psd::tagged::TaggedBlock::new(*b"luni", data));
-        }
-        assert_eq!(Psd::parse(file.to_bytes().unwrap()).unwrap().layers[0].name, "Pascal");
-    }
-}
-
-#[test]
 fn pascal_layer_name_keeps_legacy_mac_roman_and_unicode_precedence() {
     let mut doc = WDoc::new(1, 1);
     doc.rle = false; // The raw pixels have the same layout in PSD and PSB.

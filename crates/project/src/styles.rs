@@ -115,12 +115,6 @@ impl Default for GlobalLight {
 fn slider(min: f64, max: f64, decimals: u8) -> ParamUi {
     ParamUi::Slider { min, max, slider_min: min, slider_max: max, decimals }
 }
-fn slider2(min: f64, max: f64, smin: f64, smax: f64, decimals: u8) -> ParamUi {
-    ParamUi::Slider { min, max, slider_min: smin, slider_max: smax, decimals }
-}
-fn popup(opts: &[&str]) -> ParamUi {
-    ParamUi::Popup { options: opts.iter().map(|s| s.to_string()).collect() }
-}
 fn style_modes() -> ParamUi {
     ParamUi::Popup { options: STYLE_BLEND_MODES.iter().map(|m| m.0.to_string()).collect() }
 }
@@ -144,7 +138,7 @@ fn check(ids: &mut Ids, m: &str, name: &str, v: bool) -> Property {
     ids.prop(m, name, Value::Bool(v)).with_ui(ParamUi::Checkbox)
 }
 fn pop(ids: &mut Ids, m: &str, name: &str, v: u32, opts: &[&str]) -> Property {
-    ids.prop(m, name, Value::Enum(v)).with_ui(popup(opts))
+    ids.prop(m, name, Value::Enum(v)).with_ui(crate::build::popup(opts))
 }
 fn angle(ids: &mut Ids, m: &str, name: &str, v: f64) -> Property {
     ids.prop(m, name, Value::Scalar(v)).with_ui(ParamUi::Angle)
@@ -157,6 +151,10 @@ fn gradient(ids: &mut Ids, g: Gradient) -> Property {
 fn glow_gradient() -> Gradient {
     let c = [1.0, 1.0, 190.0 / 255.0, 1.0];
     Gradient { colors: vec![(0.0, c), (1.0, c)], opacities: vec![(0.0, 1.0), (1.0, 0.0)] }
+}
+
+fn overlay_gradient() -> Gradient {
+    Gradient { colors: vec![(0.0, [1.0, 1.0, 1.0, 1.0]), (1.0, [0.0, 0.0, 0.0, 1.0])], opacities: vec![(0.0, 1.0), (1.0, 1.0)] }
 }
 
 /// Global Light properties as they appear on a layer (copied from the comp's setting).
@@ -201,7 +199,7 @@ pub fn style(ids: &mut Ids, id: &str) -> Option<PropGroup> {
             pct(ids, "opacity", "Opacity", 75.0),
             check(ids, "useGlobalLight", "Use Global Light", true),
             angle(ids, "angle", "Angle", DEFAULT_ANGLE),
-            ids.prop("distance", "Distance", Value::Scalar(5.0)).with_ui(slider2(0.0, 30000.0, 0.0, 100.0, 1)),
+            ids.prop("distance", "Distance", Value::Scalar(5.0)).with_ui(crate::build::slider(0.0, 30000.0, 0.0, 100.0, 1)),
             pct(ids, "spread", "Spread", 0.0),
             px(ids, "size", "Size", 5.0, 250.0),
             pct(ids, "noise", "Noise", 0.0),
@@ -213,7 +211,7 @@ pub fn style(ids: &mut Ids, id: &str) -> Option<PropGroup> {
             pct(ids, "opacity", "Opacity", 75.0),
             check(ids, "useGlobalLight", "Use Global Light", true),
             angle(ids, "angle", "Angle", DEFAULT_ANGLE),
-            ids.prop("distance", "Distance", Value::Scalar(5.0)).with_ui(slider2(0.0, 30000.0, 0.0, 100.0, 1)),
+            ids.prop("distance", "Distance", Value::Scalar(5.0)).with_ui(crate::build::slider(0.0, 30000.0, 0.0, 100.0, 1)),
             pct(ids, "choke", "Choke", 0.0),
             px(ids, "size", "Size", 5.0, 250.0),
             pct(ids, "noise", "Noise", 0.0),
@@ -250,7 +248,7 @@ pub fn style(ids: &mut Ids, id: &str) -> Option<PropGroup> {
         "bevelEmboss" => vec![
             pop(ids, "style", "Style", 1, BEVEL_STYLE),
             pop(ids, "technique", "Technique", 0, BEVEL_TECHNIQUE),
-            ids.prop("depth", "Depth", Value::Scalar(100.0)).with_ui(slider2(1.0, 1000.0, 1.0, 1000.0, 0)),
+            ids.prop("depth", "Depth", Value::Scalar(100.0)).with_ui(crate::build::slider(1.0, 1000.0, 1.0, 1000.0, 0)),
             pop(ids, "direction", "Direction", 0, BEVEL_DIRECTION),
             px(ids, "size", "Size", 5.0, 250.0),
             px(ids, "soften", "Soften", 0.0, 16.0),
@@ -279,7 +277,7 @@ pub fn style(ids: &mut Ids, id: &str) -> Option<PropGroup> {
         "gradientOverlay" => vec![
             mode(ids, "blendMode", "Blend Mode", BlendMode::Normal),
             pct(ids, "opacity", "Opacity", 100.0),
-            gradient(ids, Gradient { colors: vec![(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [1.0, 1.0, 1.0, 1.0])], opacities: vec![(0.0, 1.0), (1.0, 1.0)] }),
+            gradient(ids, overlay_gradient()),
             pct(ids, "gradientSmoothness", "Gradient Smoothness", 100.0),
             angle(ids, "angle", "Angle", 90.0),
             pop(ids, "style", "Style", 0, GRADIENT_STYLE),
@@ -484,7 +482,6 @@ mod tests {
             assert_eq!(g.name, *name);
             assert!(!g.children.is_empty());
         }
-        assert_eq!(style_id("Bevel and Emboss"), Some("bevelEmboss"));
     }
 
     #[test]

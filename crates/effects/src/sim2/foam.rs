@@ -3,8 +3,6 @@ use super::{
     Sprite, Value, hs, params_key, splat, unpremul, value_noise,
 };
 
-// ------------------------------------------------------------------ Foam
-
 #[derive(Clone, Debug)]
 struct FoamBubble {
     p: [f32; 2],
