@@ -60,7 +60,7 @@ pub(crate) fn add_output(path: &str, data: Arc<[u8]>) {
     STORE.put_file(path, data.clone(), false);
     let offer = deliveries().add(path, data);
     if let Some((id, part)) = offer {
-        offer_part(id, part);
+        offer_part(id, part, true);
     }
 }
 
@@ -204,6 +204,12 @@ impl effectcraft_engine::Importer for WebImporter {
     }
 }
 
+/// A one-off preview is still useful to the editor when there is no queue space.
+pub(crate) fn keep_preview(path: &str, data: Arc<[u8]>) {
+    STORE.put_file(path, data, false);
+    crate::post(|app| app.ui.status = tr("Preview saved in this tab only. Pending downloads would exceed 512 MiB.").to_string());
+}
+
 pub(crate) fn fits_download(bytes: usize) -> bool {
     deliveries().fits(bytes)
 }
@@ -224,7 +230,7 @@ pub fn flush_downloads() {
         (offer, waiting)
     };
     if let Some((id, part)) = offer {
-        offer_part(id, part);
+        offer_part(id, part, true);
     }
     if let Some(n) = waiting {
         log::info!("render: {n} download parts");
@@ -233,8 +239,9 @@ pub fn flush_downloads() {
 }
 
 /// Offer a part as a download. A failure keeps it in the Render Downloads window to retry.
-fn offer_part(id: u64, part: usize) {
-    let result = deliveries().deliver(id, part, |name, bytes| download(name, bytes).map_err(|e| format!("{e:?}")));
+fn offer_part(id: u64, part: usize, automatic: bool) {
+    let send = |name: &str, bytes: &[u8]| download(name, bytes).map_err(|e| format!("{e:?}"));
+    let result = if automatic { deliveries().offer(id, part, true, send) } else { deliveries().deliver(id, part, send) };
     if let Err(e) = result {
         log::warn!("download failed: {e}");
         crate::post(move |app| app.ui.status = tr_args("Download failed. Retry in Render Downloads. {}", &[&e]));
@@ -280,7 +287,7 @@ pub fn downloads_window(ctx: &egui::Context) {
                                     }
                                     state => {
                                         let label = match state {
-                                            PartState::Failed(_) => tr_args("Retry {}", &[&part.name]),
+                                            PartState::Offered | PartState::Failed(_) => tr_args("Retry {}", &[&part.name]),
                                             _ => tr_args("Download {}", &[&part.name]),
                                         };
                                         if ui.button(label).clicked() {
@@ -304,7 +311,7 @@ pub fn downloads_window(ctx: &egui::Context) {
         });
     }
     match act {
-        Some(Act::Deliver(id, part)) => offer_part(id, part),
+        Some(Act::Deliver(id, part)) => offer_part(id, part, false),
         Some(Act::Dismiss(id)) => deliveries().dismiss(id),
         None => {}
     }

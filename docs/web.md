@@ -119,13 +119,16 @@ all parts to the same folder to restore the sequence.
 If packaging or download setup fails, use **Retry** in that window. The page
 keeps pending parts in memory even if you render to the same path again.
 Pending downloads can hold up to 512 MiB per tab, including files awaiting
-packaging. If a strict module would exceed that limit, the render item fails
+packaging. If a strict segment would exceed that limit, the render item fails
 before the page accepts any of its files. With **Allow Missing**, files already
 accepted remain available. Download or dismiss earlier parts and retry.
+Save Current Preview still writes to this tab’s file table if the preview cannot fit
+in the queue. In that case it reports that no download was offered.
 **Dismiss** discards one batch's pending parts. Stop does not discard segments
 the page already received, even if the item then shows User Stopped: dismiss
-them in **Render Downloads**. Reloading the page clears all of them. Once the page sends a part to the browser it cannot tell whether you
-saved it. Check the browser’s downloads for blocked or cancelled transfers.
+them in **Render Downloads**. Reloading the page clears all of them.
+An automatic download stays available for **Retry** until you request it manually
+or dismiss it. Check the browser’s downloads before dismissing a batch.
 
 ### Background jobs: Web Workers
 

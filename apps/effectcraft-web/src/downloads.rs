@@ -90,6 +90,7 @@ fn stem(files: &Outputs) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PartState {
     Ready,
+    Offered,
     Failed(String),
     Delivered,
 }
@@ -233,6 +234,12 @@ impl Deliveries {
     /// Package and send one part. On success the part releases its bytes, and a batch with
     /// every part delivered goes. On failure the part stays to retry.
     pub(crate) fn deliver(&mut self, id: u64, part: usize, send: impl FnOnce(&str, &[u8]) -> Result<(), String>) -> Result<(), String> {
+        self.offer(id, part, false, send)
+    }
+
+    /// An automatic browser click can be blocked without throwing. Keep those bytes
+    /// until the user explicitly downloads the part or dismisses the batch.
+    pub(crate) fn offer(&mut self, id: u64, part: usize, automatic: bool, send: impl FnOnce(&str, &[u8]) -> Result<(), String>) -> Result<(), String> {
         let Some(b) = self.batches.iter().position(|b| b.id == id) else { return Err("this download was dismissed".into()) };
         let Some(p) = self.batches[b].parts.get_mut(part) else { return Err("no such part".into()) };
         if p.state == PartState::Delivered {
@@ -240,6 +247,7 @@ impl Deliveries {
         }
         let result = p.payload().and_then(|bytes| send(&p.name, &bytes));
         match &result {
+            Ok(()) if automatic => p.state = PartState::Offered,
             Ok(()) => {
                 self.retained -= p.bytes;
                 p.state = PartState::Delivered;
@@ -532,5 +540,22 @@ mod tests {
         })
         .unwrap();
         assert_eq!(got, [vec![1], vec![2]]);
+    }
+
+    #[test]
+    fn an_automatic_download_can_be_retried_even_if_the_browser_reported_success() {
+        let mut d = Deliveries::new(1024);
+        assert!(d.add("/clip.mp4", Arc::from([42])).is_none());
+        let (id, index) = d.seal().unwrap();
+        d.offer(id, index, true, |_, _| Ok(())).unwrap();
+        assert_eq!(d.retained_bytes(), 1);
+        assert_eq!(d.batches()[0].parts[index].state, PartState::Offered);
+        d.deliver(id, index, |_, data| {
+            assert_eq!(data, &[42]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d.retained_bytes(), 0);
+        assert!(d.batches().is_empty());
     }
 }

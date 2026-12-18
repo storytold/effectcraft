@@ -187,11 +187,14 @@ impl Exporter for WebExporter {
                 use std::sync::atomic::{AtomicBool, Ordering};
                 let full = Arc::new(AtomicBool::new(false));
                 let refused = full.clone();
+                let preview = job.item.id == 0 && job.caches.is_none();
                 let sink: Arc<effectcraft_export::Sink> = Arc::new(move |path, data| {
                     if crate::is_worker() {
                         post_file(path, &data);
                     } else if !refused.load(Ordering::Relaxed) && crate::files::fits_download(data.len()) {
                         crate::files::add_output(path, data.into());
+                    } else if preview {
+                        crate::files::keep_preview(path, data.into());
                     } else {
                         refused.store(true, Ordering::Relaxed);
                     }
