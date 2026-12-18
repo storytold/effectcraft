@@ -2399,6 +2399,8 @@ impl Worker {
     /// are noted in `files` (a GPU attempt that falls back to the CPU notes both renders').
     fn render_job(&self, job: &Job, gpu: bool, files: &ReadLog) -> FrameImage {
         let footage = job.footage();
+        // Open for both attempts: a frame the GPU declines keeps its cameras for the CPU.
+        let _memo = effectcraft_engine::render::three_d::EvalMemo::scope(&job.src.project);
         let mut r = Renderer::new(&job.src.project, &footage, job.opts);
         r.expr = job.src.expr.as_deref();
         r.reads = Some(files);
