@@ -790,3 +790,36 @@ fn renderer_choice_follows_the_measurement() {
     assert_eq!(pick_renderer(Some(f64::NAN), Some(1.0)), JobRenderer::Gpu);
     assert_eq!(pick_renderer(None, Some(50.0)), JobRenderer::Cpu);
 }
+
+#[cfg(unix)]
+#[test]
+fn cancelling_a_staged_movie_keeps_the_file_now_occupying_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Layer.mov");
+    let (project, comp) = project(FrameRate::new(25, 1), |_, _| {});
+    let result = export(
+        &Job {
+            project: &project,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::ProRes),
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { staged_timeline: true, ..Default::default() },
+        },
+        &mut |progress| {
+            if progress.done == 0 || !path.exists() {
+                return true;
+            }
+            std::fs::rename(&path, dir.path().join("moved.mov")).unwrap();
+            std::fs::write(&path, b"another project").unwrap();
+            false
+        },
+    );
+    assert!(matches!(result, Err(effectcraft_export::ExportError::Cancelled)), "{result:?}");
+    assert_eq!(std::fs::read(path).unwrap(), b"another project");
+}
