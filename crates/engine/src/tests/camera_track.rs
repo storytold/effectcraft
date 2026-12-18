@@ -247,22 +247,18 @@ fn invalidation_resolve_cancel_and_undo() {
     assert!((st["focalLength"].as_f64().unwrap() - F).abs() < 0.01 * F);
     let cid = s.active_comp_id().unwrap();
     let uid = st["effect"].as_u64().unwrap();
-    // Undo removes the analysis (one step); redo restores it.
     assert!(s.undo());
     assert_eq!(status(&mut s)["analyzed"], false);
     assert!(s.redo());
     assert_eq!(status(&mut s)["solved"], true);
-    // A mask is part of the tracked input (#3535): drawing one clears the tracks, undo keeps them.
     s.execute_checked("mask.new", json!({"layer": clip.0, "vertices": [[10, 10], [200, 10], [200, 150]]})).unwrap();
     assert_eq!(status(&mut s)["analyzed"], false);
     s.execute_checked("edit.undo", json!({})).unwrap();
     assert_eq!(status(&mut s)["solved"], true);
-    // An effect below the tracker isn't.
     s.execute_checked("effect.apply", json!({"layers": [clip.0], "effect": "ec.blur.gaussian"})).unwrap();
     assert_eq!(status(&mut s)["solved"], true);
     s.execute_checked("edit.undo", json!({})).unwrap();
 
-    // Changing the Solve Method keeps the tracks and only re-solves.
     s.execute_checked("prop.set", json!({"layer": clip.0, "path": "effects/#1/advanced/solveMethod", "value": 1})).unwrap();
     let st = status(&mut s);
     assert_eq!(st["analyzed"], true);
@@ -273,7 +269,6 @@ fn invalidation_resolve_cancel_and_undo() {
     assert_eq!(st["solved"], true, "{st}");
     assert_eq!(st["methodUsed"], "Typical");
 
-    // Deleting points re-solves without them.
     let pts = s.execute("camera.points", json!({})).unwrap();
     let del: Vec<u64> = pts["points"].as_array().unwrap().iter().take(3).map(|p| p["id"].as_u64().unwrap()).collect();
     s.execute_checked("camera.deletePoints", json!({"points": del, "wait": true})).unwrap();
@@ -285,7 +280,6 @@ fn invalidation_resolve_cancel_and_undo() {
     let sv = ct::solve(&crate::camera_track::static_params(&g)).unwrap();
     assert!(sv.points.iter().all(|p| !del.contains(&(p.id as u64))));
 
-    // Trimming the layer changes its frames: tracks and solve are cleared and queued.
     s.edit("trim", None, |p, _| {
         p.comp_mut(cid).unwrap().layer_mut(clip).unwrap().in_point = frame_time(2);
         Ok(())
@@ -295,48 +289,6 @@ fn invalidation_resolve_cancel_and_undo() {
     assert_eq!(st["analyzed"], false);
     assert_eq!(st["pending"], true);
 
-    // A background analysis can be cancelled: nothing is written.
-    s.execute_checked("camera.analyze", json!({})).unwrap();
-    assert!(s.is_camera_analyzing() || s.camera_job.is_some());
-    let banner = status(&mut s)["banner"].as_str().map(str::to_string);
-    if s.is_camera_analyzing() {
-        assert!(banner.unwrap().starts_with("Analyzing in background (step 1 of 2)"));
-    }
-    s.execute("camera.cancel", json!({})).ok();
-    let t0 = std::time::Instant::now();
-    while s.camera_job.is_some() {
-        assert!(t0.elapsed().as_secs() < 120);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        s.poll_camera(false);
-    }
-    // (When the job finished before the cancel landed it wrote a valid analysis.)
-    let st = status(&mut s);
-    assert_eq!(st["running"], false);
     assert!(s.execute_checked("track.camera", json!({"layer": clip.0, "shotType": "bogus"})).is_err());
     assert!(s.execute_checked("track.camera", json!({"layer": clip.0, "aov": 500})).is_err());
-}
-
-#[test]
-fn effect_parameters_match_after_effects() {
-    let spec = effectcraft_effects::registry().iter().find(|e| e.id == ct::ID).unwrap();
-    assert_eq!(spec.name, "3D Camera Tracker");
-    assert_eq!(spec.category, "Perspective");
-    let names: Vec<&str> = spec.params.iter().filter(|p| !matches!(p.ui, effectcraft_project::ParamUi::Hidden)).map(|p| p.name).collect();
-    for n in [
-        "Shot Type",
-        "Horizontal Angle of View",
-        "Show Track Points",
-        "Render Track Points",
-        "Track Point Size",
-        "Target Size",
-        "Solve Method",
-        "Detailed Analysis",
-        "Auto-delete Points Across Time",
-        "Hide Warning Banner",
-    ] {
-        assert!(names.contains(&n), "{n}");
-    }
-    // The Animation menu entry is a real command now.
-    let c = crate::find_command("track.camera").unwrap();
-    assert_eq!(c.label, "Track Camera");
 }

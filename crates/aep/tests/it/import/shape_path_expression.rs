@@ -4,6 +4,7 @@
 //! nothing. It keeps the path, empty, with its expression; an empty path without one is still
 //! reported.
 
+use crate::import::helpers::visit;
 use effectcraft_aep::import::{ImportOptions, LossCategory, import};
 use effectcraft_aep::{AepFile, Body, Chunk, parse, write};
 use effectcraft_keyframe::Value;
@@ -11,13 +12,6 @@ use effectcraft_project::Project;
 
 const CASE: &str = "240-shape-custom-path-tangents.aep";
 const EXPRESSION: &str = "createPath([[0,0],[100,0],[100,50],[0,50]], [], [], true)";
-
-fn visit(chunks: &mut [Chunk<'_>], f: &mut dyn FnMut(&mut Chunk<'_>)) {
-    for c in chunks {
-        f(c);
-        visit(c.children_mut(), f);
-    }
-}
 
 /// The case with its shape path emptied, and with `expression` on it when given (as After Effects
 /// writes one: `tdsb` 1, the expression switches at `tdb4` 119 / 120 and a `Utf8` in `tdbs`).

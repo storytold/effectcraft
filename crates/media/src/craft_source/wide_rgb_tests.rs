@@ -61,6 +61,37 @@ fn full_range_rgb_ffv1_keeps_wide_samples_across_backward_seek() -> TestResult {
 }
 
 #[test]
+fn wide_rgb_conversions_reuse_exact_tables_across_depth_and_transfer_changes() -> TestResult {
+    let mut first_table = None;
+    for (depth, curve) in [(10, Transfer::Bt709), (16, Transfer::Bt709), (16, Transfer::Pq), (10, Transfer::Bt709)] {
+        let max_code = ((1u32 << depth) - 1) as u16;
+        let codes = [[0, 512, 256], [max_code, 1023, 1]];
+        let plane = |channel: usize| Plane::new(2, 1, 2, depth, Samples::U16(codes.map(|pixel| pixel[channel]).into()));
+        let alpha = [64u8, 255];
+        let alpha_plane = Plane::new(2, 1, 2, 8, Samples::U8(alpha.into()))?;
+        let decoded = DecodedVideoFrame::new(2, 1, ColorFamily::Rgb, Subsampling::S444, vec![plane(0)?, plane(1)?, plane(2)?], Some(alpha_plane))?;
+        let color = ColorInfo { transfer: curve, ..ColorInfo::SRGB_FULL };
+        let presentation = FramePresentation { container_color: Some(color), par: (1, 1), rotation: 0, aperture: None };
+        let frame = to_craft_frame(decoded, presentation, Tick::ZERO)?;
+        let PixelData::RgbaF32(pixels) = &frame.data else { panic!("expected linear floating-point RGBA") };
+        let expected = codes.into_iter().zip(alpha).flat_map(|(rgb, a)| {
+            let a = f32::from(a) / 255.0;
+            let [r, g, b] = rgb.map(|code| craft_color::to_linear(f32::from(code) / f32::from(max_code), curve) * a);
+            [r, g, b, a]
+        });
+        assert!(pixels.iter().copied().map(f32::to_bits).eq(expected.map(f32::to_bits)), "{depth}-bit {curve:?} pixels must match the uncached conversion");
+
+        if depth == 10 {
+            let table = wide_rgb_transfer_table(depth, curve)?;
+            if let Some(first) = first_table.replace(table) {
+                assert!(std::ptr::eq(first, table), "returning to the first format reuses its table");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn full_range_wide_rgb_crops_rotates_and_premultiplies() -> TestResult {
     let plane = |rows| Plane::new(3, 2, 4, 10, Samples::U16(rows));
     let red = plane(vec![8, 1023, 11, 999, 12, 1023, 13, 999])?;

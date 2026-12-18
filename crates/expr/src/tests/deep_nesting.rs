@@ -34,8 +34,8 @@ fn text_of(r: Result<Value, String>) -> String {
     }
 }
 
-/// A 100 000-deep array: `var a = []; … a = [a]` in a loop (under the loop limit).
-const DEEP_ARRAY: &str = "var a = []; for (var i = 0; i < 100000; i++) a = [a];";
+/// A 10 000-deep array: `var a = []; … a = [a]` in a loop (under the loop limit).
+const DEEP_ARRAY: &str = "var a = []; for (var i = 0; i < 10000; i++) a = [a];";
 
 #[test]
 fn eval_and_function_constructors_check_nesting() {

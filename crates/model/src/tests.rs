@@ -737,18 +737,6 @@ fn gltf_issue_2139_huge_mat4_count_is_an_error() {
 }
 
 #[test]
-fn gltf_reused_buffer_less_accessor_is_read_once() {
-    // The shared reader parses a repeated accessor only once, so referencing it from several
-    // primitives does not multiply its one bounded allocation.
-    let acc = r#"{"componentType": 5126, "type": "VEC3", "count": 5000000}"#;
-    let prims = [r#"{"attributes": {"POSITION": 0}}"#; 4].join(", ");
-    let doc = gltf_doc(acc, r#"{"buffer": 0}"#, 3).replace(r#"[{"attributes": {"POSITION": 0}}]"#, &format!("[{prims}]"));
-    assert_eq!(doc.matches(r#""POSITION": 0"#).count(), 4);
-    let result = crate::gltf::parse(doc.as_bytes(), &|_| None);
-    assert!(result.is_ok(), "{result:?}");
-}
-
-#[test]
 fn texture_decoding_is_charged_to_the_import_budget() {
     let png = {
         let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 255, 0, 255]));

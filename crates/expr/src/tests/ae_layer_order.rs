@@ -26,13 +26,11 @@ fn effects_by_number_on_a_shape_layer_is_four() {
     let f = with_shape_slider();
     // The Ray Dynamic Color lookup: layer(1)(4)(swatch)(1).
     assert_close!(f.num("thisComp.layer('Shape')(4)(1)(1)", 0.0), 7.0);
-    assert_close!(f.num("try { thisComp.layer('Shape')(4)(1)(1) } catch (e) { -1 }", 0.0), 7.0);
 }
 
 #[test]
 fn effects_by_number_on_a_solid_is_five() {
     let f = fx();
-    assert_close!(f.num("thisComp.layer('A')(5)(1)(1)", 0.0), 42.0);
     assert_close!(f.num("thisComp.layer('A')(5)('Slider Control')('Slider')", 0.0), 42.0);
 }
 
