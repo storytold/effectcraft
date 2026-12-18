@@ -191,12 +191,24 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let r = ui.add(egui::Button::new(egui::RichText::new(tr("Purge")).color(t.on_danger)).fill(t.danger).min_size(vec2(72.0, 0.0)));
             app.auto.add("dialog.purge.purge", r.rect, "Purge");
-            eprintln!("DIAG4920 purge_button rect={:?} clicked={}", r.rect, r.clicked());
+            let (latest_pos, interact_pos) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.interact_pos()));
+            eprintln!(
+                "DIAG4920 purge_button rect={:?} clicked={} hovered={} down_on={} dragged={} id={:?} latest_pos={latest_pos:?} interact_pos={interact_pos:?} ui_enabled={} r_enabled={}",
+                r.rect,
+                r.clicked(),
+                r.hovered(),
+                r.is_pointer_button_down_on(),
+                r.dragged(),
+                r.id,
+                ui.is_enabled(),
+                r.enabled()
+            );
             if r.clicked() {
                 answer = Some(true);
             }
             let r = ui.button(tr("Cancel"));
             app.auto.add("dialog.purge.cancel", r.rect, "Cancel");
+            eprintln!("DIAG4920 cancel_button rect={:?} hovered={} clicked={} id={:?}", r.rect, r.hovered(), r.clicked(), r.id);
             if opening || reconfirm {
                 r.request_focus();
             }
