@@ -1120,7 +1120,8 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     let importer = s.importer.clone().ok_or_else(|| EngineError::Other("media import is not available in this build".into()))?;
     // Replacing a still keeps it a still; replacing a sequence keeps bringing the new file's run.
     // `sequence`/`alphabetical` override that (#2073).
-    let previous = match s.project.item(item).map(|it| &it.kind) {
+    let existing = s.project.item(item).map(|it| &it.kind);
+    let previous = match existing {
         Some(ItemKind::Footage(f)) if f.kind == FootageKind::Sequence => (true, true, f.alphabetical),
         _ => (false, false, false),
     };
@@ -1135,7 +1136,34 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let src = crate::sequence::source_of(s.services.as_ref(), &path, opts);
-    let mut f = crate::sequence::probe(importer.as_ref(), &src, s.sequence_rate()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    // Companion checks may take long enough for the selected file to
+    // change. A picture clock is only valid for the version we probed.
+    let services = s.selected_services();
+    let before = match &src {
+        crate::sequence::Source::File(file) => services.stamp(file),
+        _ => None,
+    };
+    // An agent request may select only footage both its own and the project's
+    // policy allow, every sequence frame included. Name no path in the error.
+    if s.agent_footage.is_some() {
+        let frames: Vec<&str> = match &src {
+            crate::sequence::Source::File(file) => vec![file.as_str()],
+            crate::sequence::Source::Sequence { files, .. } => files.iter().map(String::as_str).collect(),
+        };
+        if frames.is_empty() || frames.iter().any(|p| !services.exists(p)) {
+            return Err(bad("file.replaceFootage", "selected footage is outside the project folders"));
+        }
+    }
+    // Replace also locates moved media. Existing MPEG-2 edits address the source on their saved clock.
+    let mut f = match (&src, existing) {
+        (crate::sequence::Source::File(path), Some(ItemKind::Footage(old)))
+            if old.codec == "MPEG-2" || (old.kind == FootageKind::Video && old.codec.is_empty()) =>
+        {
+            importer.probe_with_origin(path, old.mpeg_picture_clock)
+        }
+        _ => crate::sequence::probe(importer.as_ref(), &src, s.sequence_rate()),
+    }
+    .map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     // A single-file source comes back as a still; an inherited sequence kind keeps it a
     // one-frame sequence, so a later default replacement still brings numbered runs (#2073).
     if inherited && previous.0 && matches!(src, crate::sequence::Source::File(_)) && f.kind == FootageKind::Still {
@@ -1146,15 +1174,34 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         f.native_rate = None;
         f.sync_sequence_duration();
     }
+    // The general importer also handles stills, models and documents.
+    // For a picture clock, publish only metadata read from a versioned stream.
+    let verified = if f.mpeg_picture_clock {
+        let candidate = super::relink_moved::Candidate::probe(services.as_ref(), importer.as_ref(), src.path(), true)
+            .map_err(|why| bad("file.replaceFootage", format!("cannot verify MPEG picture timing: {why}")))?;
+        if !candidate.footage.mpeg_picture_clock {
+            return Err(bad("file.replaceFootage", "footage changed during replacement; try again"));
+        }
+        f = candidate.footage.clone();
+        Some(candidate)
+    } else {
+        None
+    };
+    s.check_selected_playback(&f)?;
     let name = src.name();
     // Replacing a missing file relinks the other missing files that moved with it (as After Effects
     // does when you locate one).
-    let moved = match s.project.item(item).map(|it| &it.kind) {
+    let moved = match existing {
         Some(ItemKind::Footage(previous)) if previous.missing || !s.stored_paths.exists(s.services.as_ref(), &previous.path) => {
             super::relink_moved::moved_with(s, item, &previous.path, &path)
         }
         _ => vec![],
     };
+    if let Some(candidate) = verified
+        && (before.is_none() || services.stamp(&f.path) != before || !candidate.current(services.as_ref()))
+    {
+        return Err(bad("file.replaceFootage", "footage changed or could not be verified during replacement; try again"));
+    }
     let relinked: Vec<u64> = moved.iter().map(|(id, _)| id.0).collect();
     for nf in std::iter::once(&f).chain(moved.iter().map(|(_, nf)| nf)) {
         s.stored_paths.allow(nf);

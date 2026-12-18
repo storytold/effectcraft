@@ -343,6 +343,49 @@ pub struct FootageWrap {
     pub recovery: ReadWrap<dyn Services>,
 }
 
+impl Session {
+    /// A person can choose a file directly even in a project opened by an
+    /// agent. Inferred companions always go through recovery_services.
+    pub(crate) fn selected_services(&self) -> Arc<dyn Services> {
+        if self.agent_footage.is_some() { self.recovery_services() } else { self.services.clone() }
+    }
+
+    /// A direct choice does not lift the project's existing playback limits.
+    pub(crate) fn check_selected_playback(&self, f: &effectcraft_project::Footage) -> Result<()> {
+        if self.agent_footage.is_none()
+            && self.project_recovery.is_some()
+            && !self.selected_inside_project(f)
+            && let Some(reason) = self.footage.problem(f)
+        {
+            return Err(EngineError::Other(format!(
+                "This project cannot play the selected footage. {reason}. Reopen the project directly and select the file again."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether the project's policy allows the footage's path and every sequence frame.
+    fn selected_inside_project(&self, f: &effectcraft_project::Footage) -> bool {
+        let services = self.recovery_services();
+        services.exists(&f.path) && f.sequence.iter().all(|p| services.exists(p))
+    }
+
+    /// Capture both the project's policy and that of the request starting a
+    /// recovery job. The job may finish after the request leaves the window.
+    pub(crate) fn recovery_services(&self) -> Arc<dyn Services> {
+        let mut services = self.services.clone();
+        if let Some(project) = &self.project_recovery {
+            services = project(services);
+        }
+        if let Some(scope) = &self.agent_footage
+            && !self.project_recovery.as_ref().is_some_and(|p| Arc::ptr_eq(p, &scope.recovery))
+        {
+            services = (scope.recovery)(services);
+        }
+        services
+    }
+}
+
 /// A check run before a command (id, params), with the session to look things up in: `Err` refuses
 /// the command with that reason. While it runs, the session has no gate, so the commands it runs
 /// to look things up aren't checked again.

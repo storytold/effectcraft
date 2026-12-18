@@ -6,7 +6,7 @@ use std::path::Path;
 use effectcraft_project::{Footage, FootageKind, ItemId, ItemKind};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, bad, str_p};
+use super::{CommandSpec, bad, relink_moved::Candidate, str_p};
 use crate::{Result, Session, cmd};
 
 const COMMAND: &str = "file.relinkFootage";
@@ -58,6 +58,7 @@ fn compatible(old: &Footage, new: &Footage) -> bool {
         && old.height == new.height
         && old.has_video == new.has_video
         && old.has_audio == new.has_audio
+        && old.mpeg_picture_clock == new.mpeg_picture_clock
         && (old.kind == FootageKind::Audio || (old.width > 0 && old.height > 0))
         && (old.codec.is_empty() || old.codec == new.codec)
         && (!matches!(old.kind, FootageKind::Video | FootageKind::Audio)
@@ -82,14 +83,14 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(COMMAND, "folder must be a directory"));
     }
     let importer = s.importer.clone().ok_or_else(|| bad(COMMAND, "media import is not available in this build"))?;
-    let services = s.services.clone();
+    let services = s.recovery_services();
     let stored = s.stored_paths.clone();
     let missing: Vec<(ItemId, Footage)> = s
         .project
         .items
         .values()
         .filter_map(|item| match &item.kind {
-            ItemKind::Footage(f) if !f.path.is_empty() && !stored.exists(services.as_ref(), &f.path) => Some((item.id, f.clone())),
+            ItemKind::Footage(f) if !f.path.is_empty() && !stored.exists(s.services.as_ref(), &f.path) => Some((item.id, f.clone())),
             _ => None,
         })
         .collect();
@@ -97,8 +98,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
     s.spawn_task("relink", "Relinking missing footage", wait, move |ctl| {
         let index = files(&folder, ctl)?;
-        // Each candidate file is probed once, however many missing items share its name.
-        let mut probes: HashMap<String, std::result::Result<Footage, String>> = HashMap::new();
+        // Each candidate file is probed once per saved clock, however many missing items share its name.
+        let mut probes = HashMap::new();
         let mut rows = vec![];
         let mut updates = vec![];
         for (n, (id, old)) in missing.iter().enumerate() {
@@ -112,20 +113,28 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             let mut candidates = vec![];
             let mut accepted = vec![];
             // Past a few candidates the item is ambiguous anyway: list no more of them.
-            for path in paths.iter().take(MAX_CANDIDATES) {
+            for path in paths {
+                if candidates.len() >= MAX_CANDIDATES {
+                    break;
+                }
                 if ctl.cancelled() {
                     return Err(crate::render_queue::CANCELLED.into());
+                }
+                // Count duplicate names from the directory listing. Never probe
+                // excluded files or expose their paths in the report.
+                if !services.exists(path) {
+                    continue;
                 }
                 let mut reason = "source type requires manual replacement".to_string();
                 let mut confidence = "low";
                 if supported {
-                    let probed = probes.entry(path.clone()).or_insert_with(|| importer.probe(path));
+                    let probed = probes.entry((path.clone(), old.mpeg_picture_clock)).or_insert_with(|| Candidate::probe(services.as_ref(), importer.as_ref(), path, old.mpeg_picture_clock));
                     match probed {
-                        Ok(f) if compatible(old, f) => {
-                            if old.kind != FootageKind::Sequence || (!old.sequence.is_empty() && sequence_at(old, path).is_some()) {
+                        Ok(candidate) if compatible(old, &candidate.footage) => {
+                            if old.kind != FootageKind::Sequence || (!old.sequence.is_empty() && sequence_at(old, path).is_some_and(|frames| frames.iter().all(|p| services.exists(p)))) {
                                 confidence = "high";
                                 reason = "exact filename and compatible source metadata".into();
-                                accepted.push(path.clone());
+                                accepted.push((path.clone(), candidate.stamp));
                             } else {
                                 reason = "sequence is incomplete".into();
                             }
@@ -139,37 +148,79 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 candidates.push(json!({"path": path, "confidence": confidence, "reason": reason}));
             }
-            let status = if !supported { "unsupported" } else if candidates.is_empty() { "notFound" } else if candidates.len() > 1 { "ambiguous" } else if accepted.len() == 1 { "matched" } else { "incompatible" };
-            if status == "matched" && let Some(path) = accepted.first() {
+            let status = if !supported { "unsupported" } else if candidates.is_empty() { "notFound" } else if paths.len() > 1 { "ambiguous" } else if accepted.len() == 1 { "matched" } else { "incompatible" };
+            if status == "matched" && let Some((path, stamp)) = accepted.first() {
                 let mut new = old.clone();
                 new.path = path.clone();
                 if old.kind == FootageKind::Sequence {
                     new.sequence = sequence_at(old, path).ok_or_else(|| "sequence changed during search; run the search again".to_string())?;
                 }
                 new.missing = false;
-                updates.push((*id, old.clone(), new));
+                updates.push((n, *id, old.clone(), Candidate { footage: new, stamp: *stamp }));
             }
             rows.push(json!({"item": id.0, "original": old.path, "status": status, "candidates": candidates}));
         }
         ctl.progress(missing.len() as u64, missing.len() as u64);
         let apply: crate::jobs::Apply = Box::new(move |s| {
             // A background search must not overwrite edits made while it was running.
-            for (id, old, new) in &updates {
-                if s.project.item(*id).is_none_or(|i| !matches!(&i.kind, ItemKind::Footage(f) if f == old))
-                    || stored.exists(services.as_ref(), &old.path)
-                    || !services.exists(&new.path)
-                    || (new.kind == FootageKind::Sequence && new.sequence.iter().any(|p| !services.exists(p)))
+            // A grant lost during the search hides its paths from every row.
+            for row in rows.iter_mut().filter(|r| r["status"] != "matched") {
+                let manual = row["status"] == "unsupported";
+                if let Some(list) = row["candidates"].as_array_mut() {
+                    list.retain(|c| c["path"].as_str().is_some_and(|p| services.exists(p)));
+                    if list.is_empty() && !manual {
+                        row["status"] = json!("notFound");
+                    }
+                }
+            }
+            let expected_matches = updates.len();
+            let mut stable = Vec::with_capacity(expected_matches);
+            let mut rewritten = 0;
+            for (row, id, old, candidate) in updates {
+                let new = &candidate.footage;
+                if s.project.item(id).is_none_or(|i| !matches!(&i.kind, ItemKind::Footage(f) if f == &old))
+                    || stored.exists(s.services.as_ref(), &old.path)
                 {
                     return Err(bad(COMMAND, "footage changed during search; run the search again"));
                 }
+                // Apply the same visibility rule as the search. A lost grant
+                // must neither expose a path nor discard independent matches.
+                if !services.exists(&new.path)
+                    || (new.kind == FootageKind::Sequence && new.sequence.iter().any(|p| !services.exists(p)))
+                {
+                    rows[row]["status"] = json!("notFound");
+                    rows[row]["candidates"] = json!([]);
+                    continue;
+                }
+                // A rewritten file invalidates its own metadata, not the
+                // other matches. A matched row has exactly one candidate.
+                let recheck = candidate.recheck(services.as_ref());
+                // Inaccessible media is notFound, not a changed file.
+                if recheck.as_ref().is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound)) {
+                    rows[row]["status"] = json!("notFound");
+                    rows[row]["candidates"] = json!([]);
+                    continue;
+                }
+                if !recheck.unwrap_or(false) {
+                    rewritten += 1;
+                    rows[row]["status"] = json!("incompatible");
+                    rows[row]["candidates"][0]["confidence"] = json!("low");
+                    rows[row]["candidates"][0]["reason"] = json!("file changed during search; run the search again");
+                    continue;
+                }
+                stable.push((id, candidate.footage));
             }
-            let matched = updates.len();
-            if !dry_run && !updates.is_empty() {
-                for (_, _, new) in &updates {
+            let matched = stable.len();
+            // Keep the existing failure when every matched file was rewritten.
+            if !dry_run && expected_matches > 0 && rewritten == expected_matches {
+                return Err(bad(COMMAND, "footage changed during search; run the search again"));
+            }
+            if !dry_run && !stable.is_empty() {
+                for (_, new) in &stable {
                     s.stored_paths.allow(new);
                 }
                 s.edit("Relink Missing Footage", None, |project, _| {
-                    for (id, _, new) in updates {
+                    for (id, new) in stable {
                         if let Some(item) = project.item_mut(id) {
                             item.kind = ItemKind::Footage(new);
                         }
@@ -204,9 +255,49 @@ mod tests {
 
     struct Probe;
     impl crate::Importer for Probe {
+        fn probe_relink(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+            use std::io::Read;
+            let crate::PictureInput::File(mut file) = input else { return Err("expected native file".into()) };
+            let mut data = vec![];
+            file.read_to_end(&mut data).map_err(|e| e.to_string())?;
+            Self::from_bytes(path, false, &data)
+        }
+        fn probe_picture_clock(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+            use std::io::Read;
+            let crate::PictureInput::File(mut file) = input else { return Err("expected native file".into()) };
+            let mut data = vec![];
+            file.read_to_end(&mut data).map_err(|e| e.to_string())?;
+            Self::from_bytes(path, true, &data)
+        }
         fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
-            if std::fs::read(path).map_err(|e| e.to_string())? != b"valid" {
+            self.probe_with_origin(path, true)
+        }
+        fn probe_with_origin(&self, path: &str, mpeg_picture_clock: bool) -> std::result::Result<Footage, String> {
+            let data = std::fs::read(path).map_err(|e| e.to_string())?;
+            Self::from_bytes(path, mpeg_picture_clock, &data)
+        }
+    }
+
+    impl Probe {
+        fn from_bytes(path: &str, mpeg_picture_clock: bool, data: &[u8]) -> std::result::Result<Footage, String> {
+            let indexed = path.ends_with(".ts") && data == b"indexed";
+            if data != b"valid" && !indexed {
                 return Err("invalid media".into());
+            }
+            if path.ends_with(".ts") || path.ends_with(".mp4") {
+                let frame_rate = crate::time::FrameRate::from_f64(25.0);
+                return Ok(Footage {
+                    path: path.into(),
+                    kind: FootageKind::Video,
+                    width: 64,
+                    height: 32,
+                    has_video: true,
+                    codec: "MPEG-2".into(),
+                    frame_rate,
+                    duration: frame_rate.tick_of(if mpeg_picture_clock { 25 } else { 24 }),
+                    mpeg_picture_clock: mpeg_picture_clock && !indexed,
+                    ..Default::default()
+                });
             }
             Ok(Footage { path: path.into(), width: 64, height: 32, has_video: true, codec: "PNG".into(), ..Default::default() })
         }
@@ -254,6 +345,891 @@ mod tests {
     fn get(s: &Session, id: ItemId) -> Footage {
         let ItemKind::Footage(f) = &s.project.item(id).unwrap().kind else { panic!("footage") };
         f.clone()
+    }
+
+    fn legacy_ts(dir: &Fixture) -> (Session, ItemId, Footage) {
+        let (mut s, id, fresh) = setup(dir, "clip.ts");
+        assert!(fresh.mpeg_picture_clock);
+        assert_eq!(fresh.duration, fresh.frame_rate.tick_of(25));
+        let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
+        f.mpeg_picture_clock = false;
+        f.duration = f.frame_rate.tick_of(24);
+        let old = f.clone();
+        (s, id, old)
+    }
+
+    #[test]
+    fn reload_and_replace_keep_the_saved_ts_clock() {
+        let dir = Fixture::new();
+        let (mut s, id, old) = legacy_ts(&dir);
+        let path = dir.file("new/renamed.ts", b"valid");
+        s.execute("file.replaceFootage", json!({"items": [id.0], "path": path})).unwrap();
+        let replaced = get(&s, id);
+        assert_eq!(replaced.path, path);
+        assert!(!replaced.mpeg_picture_clock);
+        assert_eq!(replaced.duration, old.duration);
+        // A stale duration must be measured again, even for legacy edits.
+        let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
+        f.duration = f.frame_rate.tick_of(20);
+        s.execute("file.reloadFootage", json!({"items": [id.0]})).unwrap();
+        let reloaded = get(&s, id);
+        assert!(!reloaded.missing);
+        assert!(!reloaded.mpeg_picture_clock);
+        assert_eq!(reloaded.duration, old.duration);
+    }
+
+    #[test]
+    fn relink_rejects_a_different_clock_even_when_the_duration_matches() {
+        let dir = Fixture::new();
+        let (_, _, fresh) = setup(&dir, "clip.ts");
+        let indexed = Footage { mpeg_picture_clock: false, ..fresh.clone() };
+        assert!(!compatible(&fresh, &indexed));
+    }
+
+    #[test]
+    fn replace_footage_verifies_the_file_selected_inside_a_folder() {
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "clip.ts");
+        let clip = dir.file("new/clip.mp4", b"valid");
+        for path in [dir.0.join("new"), std::path::PathBuf::from(&clip)] {
+            s.execute("file.replaceFootage", json!({"items": [id.0], "path": path})).unwrap();
+            let replaced = get(&s, id);
+            assert_eq!(replaced.path, clip);
+            assert!(replaced.mpeg_picture_clock);
+            s.execute("edit.undo", json!({})).unwrap();
+            assert_eq!(get(&s, id), old);
+        }
+    }
+
+    #[test]
+    fn recursive_relink_keeps_stable_matches_when_one_probe_goes_stale() {
+        struct Rewrite;
+        impl crate::Importer for Rewrite {
+            fn probe_picture_clock(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+                let f = Probe.probe_picture_clock(path, input)?;
+                std::fs::write(path, b"indexed").unwrap();
+                Ok(f)
+            }
+            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+                Probe.probe(path)
+            }
+            fn probe_relink(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+                let f = Probe.probe_relink(path, input)?;
+                if path.ends_with("clip.ts") {
+                    std::fs::write(path, b"indexed").unwrap();
+                }
+                Ok(f)
+            }
+        }
+        for legacy in [false, true] {
+            let dir = Fixture::new();
+            let (mut s, id, old) = if legacy { legacy_ts(&dir) } else { setup(&dir, "clip.ts") };
+            let other = dir.file("old/other.png", b"valid");
+            let other_id = ItemId(s.execute("file.import", json!({"paths":[other]})).unwrap()["items"][0].as_u64().unwrap());
+            std::fs::remove_file(&other).unwrap();
+            let stable = dir.file("new/other.png", b"valid");
+            s.importer = Some(Arc::new(Rewrite));
+            for dry in [true, false] {
+                dir.file("new/clip.ts", b"valid");
+                let report = search(&mut s, &dir, dry);
+                assert_eq!(report["matched"], 1);
+                assert_eq!(report["unresolved"], 1);
+                assert_eq!(report["relinked"], if dry { 0 } else { 1 });
+                let row = report["items"].as_array().unwrap().iter().find(|r| r["item"] == id.0).unwrap();
+                assert_eq!(row["status"], "incompatible");
+                assert_eq!(row["candidates"][0]["confidence"], "low");
+                assert!(row["candidates"][0]["reason"].as_str().unwrap().contains("changed"));
+                assert_eq!(get(&s, id), old);
+                assert_eq!(&get(&s, other_id).path, if dry { &other } else { &stable });
+            }
+            s.execute("edit.undo", json!({})).unwrap();
+            assert_eq!(get(&s, other_id).path, other);
+        }
+    }
+
+    #[test]
+    fn recursive_relink_rejects_a_rewritten_picture_clock_candidate() {
+        struct Rewrite;
+        impl crate::Importer for Rewrite {
+            fn probe_picture_clock(&self, path: &str, _: crate::PictureInput) -> std::result::Result<Footage, String> {
+                self.probe(path)
+            }
+            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+                let result = Probe.probe(path)?;
+                // The probe read the original bytes, but the path now holds an
+                // indexed-only clip of the same frame rate and duration.
+                std::fs::write(path, b"indexed").unwrap();
+                Ok(result)
+            }
+        }
+
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "clip.ts");
+        dir.file("new/clip.ts", b"valid");
+        s.importer = Some(Arc::new(Rewrite));
+        let before = s.history.undo.len();
+        let result = s.execute(COMMAND, json!({"folder": dir.0.join("new"), "wait": true}));
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(get(&s, id), old);
+        assert_eq!(s.history.undo.len(), before);
+    }
+
+    #[test]
+    fn relink_only_restores_companions_that_can_use_the_saved_picture_clock() {
+        let dir = Fixture::new();
+        let (mut s, id, _) = setup(&dir, "plate.png");
+        let mut add = |name: &str| {
+            let path = dir.file(name, b"valid");
+            let result = s.execute("file.import", json!({"paths": [path]})).unwrap();
+            std::fs::remove_file(path).unwrap();
+            ItemId(result["items"][0].as_u64().unwrap())
+        };
+        let good = add("old/good.ts");
+        let bad = add("old/bad.ts");
+        let plate = dir.file("new/plate.png", b"valid");
+        let moved = dir.file("new/good.ts", b"valid");
+        let wrong = dir.file("new/bad.ts", b"indexed");
+        let original = get(&s, bad);
+        assert!(original.mpeg_picture_clock);
+        let result = s.execute("file.replaceFootage", json!({"items": [id.0], "path": plate})).unwrap();
+        assert_eq!(result["relinked"], json!([good.0]));
+        assert_eq!(get(&s, good).path, moved);
+        assert_eq!(get(&s, bad), original);
+        s.execute("edit.undo", json!({})).unwrap();
+        let result = s.execute("footage.relink", json!({"item": id.0, "path": plate})).unwrap();
+        assert_eq!(result["relinked"], json!([id.0, good.0]));
+        assert_eq!(result["stillMissing"], 1);
+        let error = s.execute("footage.relink", json!({"item": bad.0, "path": wrong})).unwrap_err().to_string();
+        assert!(error.contains("Replace Footage"), "{error}");
+        assert_eq!(get(&s, bad), original);
+    }
+
+    struct SelectedOnly(String);
+    impl crate::Services for SelectedOnly {
+        fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }
+        fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }
+        fn exists(&self, path: &str) -> bool {
+            self.0 == path && crate::FsServices.exists(path)
+        }
+        fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+            if self.0 != path {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            crate::FsServices.open_picture_file(path)
+        }
+        fn stamp(&self, path: &str) -> Option<(u64, u128)> {
+            if self.0 == path { crate::FsServices.stamp(path) } else { None }
+        }
+    }
+
+    #[test]
+    fn limited_footage_check_does_not_mark_an_existing_audio_source_missing() {
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "sound.wav");
+        let path = dir.file("old/sound.wav", b"valid");
+        assert_eq!(old.path, path);
+        let ItemKind::Footage(audio) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
+        audio.kind = FootageKind::Audio;
+        audio.has_video = false;
+        audio.has_audio = true;
+        let before = get(&s, id);
+        s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(|_| Arc::new(SelectedOnly(String::new()))) });
+        s.execute("footage.check", json!({"wait": true})).unwrap();
+        assert_eq!(get(&s, id), before);
+        dir.file("new/sound.wav", b"valid");
+        assert_eq!(search(&mut s, &dir, false)["items"], json!([]));
+        assert_eq!(get(&s, id), before);
+    }
+
+    #[test]
+    fn explicit_replacement_uses_the_persons_file_version_but_keeps_companions_scoped() {
+        let dir = Fixture::new();
+        let (mut s, id, _) = setup(&dir, "clip.ts");
+        let other = dir.file("old/other.ts", b"valid");
+        let companion = ItemId(s.execute("file.import", json!({"paths": [other]})).unwrap()["items"][0].as_u64().unwrap());
+        std::fs::remove_file(&other).unwrap();
+        let selected = dir.file("new/clip.ts", b"valid");
+        dir.file("new/other.ts", b"valid");
+        s.project_recovery = Some(Arc::new(|_| Arc::new(SelectedOnly(String::new()))));
+        for (command, params) in
+            [("file.replaceFootage", json!({"items": [id.0], "path": selected})), ("footage.relink", json!({"item": id.0, "path": selected}))]
+        {
+            s.execute(command, params).unwrap();
+            assert_eq!(get(&s, id).path, selected);
+            assert_eq!(get(&s, companion).path, other);
+            s.execute("edit.undo", json!({})).unwrap();
+        }
+    }
+
+    #[test]
+    fn agent_replacement_checks_every_selected_frame_before_probing() {
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "clip.png");
+        let first = dir.file("new/shot_0001.png", b"valid");
+        dir.file("new/shot_0002.png", b"valid");
+        for (allowed, sequence) in [(String::new(), false), (first.clone(), true)] {
+            s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| Arc::new(SelectedOnly(allowed.clone()))) });
+            let error = s.execute("file.replaceFootage", json!({"items": [id.0], "path": first, "sequence": sequence})).unwrap_err().to_string();
+            assert!(error.contains("outside the project folders") && !error.contains(&*dir.0.to_string_lossy()), "{error}");
+            assert_eq!(get(&s, id), old);
+        }
+    }
+
+    #[test]
+    fn manual_replacement_reports_hide_candidates_after_grant_loss() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Once(AtomicBool);
+        impl crate::Services for Once {
+            fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+                crate::FsServices.read_file(path)
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn exists(&self, path: &str) -> bool {
+                crate::FsServices.exists(path) && !self.0.swap(true, Ordering::Relaxed)
+            }
+        }
+        let dir = Fixture::new();
+        let (mut s, id, _) = setup(&dir, "sheet.pdf");
+        let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
+        f.page = 1;
+        dir.file("new/sheet.pdf", b"valid");
+        let before = search(&mut s, &dir, true);
+        assert_eq!(before["items"][0]["status"], "unsupported");
+        assert_eq!(before["items"][0]["candidates"].as_array().unwrap().len(), 1);
+        s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(|_| Arc::new(Once(AtomicBool::new(false)))) });
+        let report = search(&mut s, &dir, true);
+        assert_eq!(report["items"][0]["status"], "unsupported");
+        assert_eq!(report["items"][0]["candidates"], json!([]));
+    }
+
+    #[test]
+    fn a_grant_lost_before_apply_hides_ambiguous_candidates() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        static REVOKED: AtomicBool = AtomicBool::new(false);
+        static PROBES: AtomicUsize = AtomicUsize::new(0);
+        struct Revocable;
+        impl crate::Services for Revocable {
+            fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+                crate::FsServices.read_file(path)
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+                crate::FsServices.open_picture_file(path)
+            }
+            fn exists(&self, path: &str) -> bool {
+                !REVOKED.load(Ordering::Relaxed) && crate::FsServices.exists(path)
+            }
+        }
+        struct RevokeAfterTwo;
+        impl crate::Importer for RevokeAfterTwo {
+            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+                Probe.probe(path)
+            }
+            fn probe_relink(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+                if PROBES.fetch_add(1, Ordering::Relaxed) == 1 {
+                    REVOKED.store(true, Ordering::Relaxed);
+                }
+                Probe.probe_relink(path, input)
+            }
+        }
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "clip.png");
+        dir.file("new/a/clip.png", b"valid");
+        dir.file("new/b/clip.png", b"valid");
+        s.importer = Some(Arc::new(RevokeAfterTwo));
+        s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(|_| Arc::new(Revocable)) });
+        let report = search(&mut s, &dir, true);
+        assert_eq!(PROBES.load(Ordering::Relaxed), 2);
+        let row = report["items"].as_array().unwrap().iter().find(|r| r["item"] == id.0).unwrap();
+        assert_eq!(row["status"], "notFound");
+        assert_eq!(row["candidates"], json!([]));
+        assert_eq!(get(&s, id), old);
+    }
+
+    /// A path can still exist after a grant stops covering the directory
+    /// at that path. Refusal must not promote a shorter suffix.
+    fn check_refused_location(allow_first_open: bool) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct RefusePreferred {
+            path: String,
+            first_open: AtomicBool,
+        }
+        impl crate::Services for RefusePreferred {
+            fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+                if path == self.path && !self.first_open.swap(false, Ordering::Relaxed) {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                crate::FsServices.open_picture_file(path)
+            }
+        }
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "clip.ts");
+        let preferred = dir.file("new/old/clip.ts", b"valid");
+        dir.file("new/clip.ts", b"valid");
+        s.path = Some(dir.0.join("new/test.ecproj").to_string_lossy().into_owned());
+        let services = Arc::new(RefusePreferred { path: preferred.clone(), first_open: AtomicBool::new(allow_first_open) });
+        s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| services.clone()) });
+        s.execute("footage.check", json!({"wait":true})).unwrap();
+        assert_eq!(get(&s, id).path, old.path);
+        let error = s.execute("footage.relink", json!({"item": id.0, "path": preferred})).unwrap_err().to_string();
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string();
+        assert!(error.contains(&denied) && !error.contains("Replace Footage"), "{error}");
+        assert_eq!(get(&s, id).path, old.path);
+        s.agent_footage = None;
+        s.execute("footage.check", json!({"wait":true})).unwrap();
+        assert_eq!(get(&s, id).path, preferred);
+    }
+
+    #[test]
+    fn a_failed_preferred_probe_does_not_promote_a_shorter_suffix() {
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "clip.ts");
+        dir.file("new/old/clip.ts", b"unreadable");
+        dir.file("new/clip.ts", b"valid");
+        s.path = Some(dir.0.join("new/test.ecproj").to_string_lossy().into_owned());
+        s.execute("footage.check", json!({"wait":true})).unwrap();
+        assert_eq!(get(&s, id).path, old.path);
+        assert!(get(&s, id).missing);
+    }
+
+    #[test]
+    fn a_refused_preferred_open_does_not_promote_a_shorter_suffix() {
+        check_refused_location(false);
+    }
+
+    #[test]
+    fn a_refused_preferred_recheck_does_not_promote_a_shorter_suffix() {
+        check_refused_location(true);
+    }
+
+    #[test]
+    fn limited_check_defers_when_a_preferred_moved_copy_is_outside_the_request() {
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "clip.ts");
+        let preferred = dir.file("new/old/clip.ts", b"valid");
+        let fallback = dir.file("new/clip.ts", b"valid");
+        s.path = Some(dir.0.join("new/test.ecproj").to_string_lossy().into_owned());
+        s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| Arc::new(SelectedOnly(fallback.clone()))) });
+        s.execute("footage.check", json!({"wait":true})).unwrap();
+        assert_eq!(get(&s, id).path, old.path);
+        s.agent_footage = None;
+        s.execute("footage.check", json!({"wait":true})).unwrap();
+        assert_eq!(get(&s, id).path, preferred);
+    }
+
+    #[test]
+    fn recursive_relink_skips_only_the_match_that_lost_access() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Withdraw {
+            path: String,
+            available: AtomicBool,
+        }
+        impl crate::Services for Withdraw {
+            fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+                crate::FsServices.open_picture_file(path)
+            }
+            fn exists(&self, path: &str) -> bool {
+                // The search sees the file, but the grant expires before publication.
+                crate::FsServices.exists(path) && (path != self.path || self.available.swap(false, Ordering::SeqCst))
+            }
+        }
+
+        for sequence in [false, true] {
+            let dir = Fixture::new();
+            let (mut s, id, mut old) = setup(&dir, "clip.png");
+            let other = dir.file("old/other.png", b"valid");
+            let other_id = ItemId(s.execute("file.import", json!({"paths":[other]})).unwrap()["items"][0].as_u64().unwrap());
+            std::fs::remove_file(&other).unwrap();
+            let stable = dir.file("new/other.png", b"valid");
+            let target = dir.file("new/clip.png", b"valid");
+            let path = if sequence {
+                old.kind = FootageKind::Sequence;
+                old.sequence = vec![old.path.clone(), dir.0.join("old/next.png").to_str().unwrap().into()];
+                Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind = ItemKind::Footage(old.clone());
+                dir.file("new/next.png", b"valid")
+            } else {
+                target
+            };
+            s.project_recovery = Some(Arc::new(move |_| Arc::new(Withdraw { path: path.clone(), available: AtomicBool::new(true) })));
+            for dry in [true, false] {
+                let report = search(&mut s, &dir, dry);
+                assert_eq!(report["matched"], 1);
+                assert_eq!(report["unresolved"], 1);
+                assert_eq!(report["relinked"], if dry { 0 } else { 1 });
+                let row = report["items"].as_array().unwrap().iter().find(|r| r["item"] == id.0).unwrap();
+                assert_eq!(row["status"], "notFound");
+                assert_eq!(row["candidates"], json!([]));
+                assert_eq!(get(&s, id), old);
+                assert_eq!(&get(&s, other_id).path, if dry { &other } else { &stable });
+            }
+            s.execute("edit.undo", json!({})).unwrap();
+            assert_eq!(get(&s, other_id).path, other);
+            assert_eq!(get(&s, id), old);
+        }
+    }
+
+    #[test]
+    fn recursive_relink_leaves_restricted_duplicates_ambiguous() {
+        let dir = Fixture::new();
+        let (mut s, id, old) = legacy_ts(&dir);
+        let other = dir.file("old/other.png", b"valid");
+        let other_id = ItemId(s.execute("file.import", json!({"paths":[other]})).unwrap()["items"][0].as_u64().unwrap());
+        std::fs::remove_file(&other).unwrap();
+        let target = dir.file("new/z/clip.ts", b"valid");
+        dir.file("new/a/other.png", b"valid");
+        let allowed = target.clone();
+        s.project_recovery = Some(Arc::new(move |_| Arc::new(SelectedOnly(allowed.clone()))));
+        assert_eq!(search(&mut s, &dir, true)["matched"], 1);
+        for i in 0..=MAX_CANDIDATES {
+            dir.file(&format!("new/a{i}/clip.ts"), b"valid");
+        }
+        let result = search(&mut s, &dir, false);
+        assert_eq!(result["relinked"], 0);
+        let row = result["items"].as_array().unwrap().iter().find(|r| r["item"] == id.0).unwrap();
+        assert_eq!(row["status"], "ambiguous");
+        assert_eq!(row["candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(row["candidates"][0]["path"], target);
+        assert_eq!(get(&s, id), old);
+        assert_eq!(get(&s, other_id).path, other);
+    }
+
+    #[test]
+    fn a_returned_picture_source_clears_missing_even_when_metadata_repair_fails() {
+        for bytes in [b"invalid", b"indexed"] {
+            let dir = Fixture::new();
+            let (mut s, id, old) = setup(&dir, "clip.ts");
+            dir.file("old/clip.ts", bytes);
+            let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
+            (f.width, f.height, f.missing) = (0, 0, true);
+            s.mark_saved();
+            let result = s.execute("footage.check", json!({"wait":true})).unwrap();
+            assert_eq!(result, json!({"checked":1, "missing":0, "probed":0}));
+            assert_eq!(get(&s, id), Footage { width: 0, height: 0, missing: false, ..old });
+            assert!(!s.is_dirty());
+        }
+    }
+
+    #[test]
+    fn stale_picture_repair_only_updates_availability() {
+        struct Change(bool);
+        impl crate::Importer for Change {
+            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+                Probe.probe(path)
+            }
+            fn probe_picture_clock(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+                let measured = Probe.probe_picture_clock(path, input)?;
+                if self.0 {
+                    std::fs::remove_file(path).unwrap();
+                } else {
+                    std::fs::write(path, b"indexed").unwrap();
+                }
+                Ok(measured)
+            }
+        }
+        for removed in [false, true] {
+            let dir = Fixture::new();
+            let (mut s, id, old) = setup(&dir, "clip.ts");
+            dir.file("old/clip.ts", b"valid");
+            s.importer = Some(Arc::new(Change(removed)));
+            let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
+            (f.width, f.height, f.missing) = (0, 0, !removed);
+            s.mark_saved();
+            let result = s.execute("footage.check", json!({"wait":true})).unwrap();
+            assert_eq!(result, json!({"checked":1, "missing":usize::from(removed), "probed":0}));
+            assert_eq!(get(&s, id), Footage { width: 0, height: 0, missing: removed, ..old });
+            assert!(!s.is_dirty());
+        }
+    }
+
+    #[test]
+    fn metadata_repair_keeps_interpretation_and_conformed_frame_count() {
+        use crate::time::FrameRate;
+        for legacy in [false, true] {
+            let dir = Fixture::new();
+            let (mut s, id, old) = if legacy { legacy_ts(&dir) } else { setup(&dir, "clip.ts") };
+            dir.file("old/clip.ts", b"valid");
+            let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
+            (f.width, f.height, f.missing) = (0, 0, true);
+            f.fields = effectcraft_project::FieldOrder::UpperFirst;
+            f.alpha = effectcraft_project::AlphaMode::Premultiplied;
+            f.premul_color = [0.2, 0.3, 0.4];
+            f.linear_light = true;
+            f.color_profile = Some(effectcraft_project::ColorSpace::Rec2020);
+            f.pixel_aspect = 1.5;
+            f.native_rate = Some(FrameRate::new(30, 1));
+            f.frame_rate = FrameRate::new(12, 1);
+            let expected = Footage {
+                native_rate: Some(old.frame_rate),
+                duration: f.frame_rate.tick_of(if legacy { 24 } else { 25 }),
+                width: 64,
+                height: 32,
+                missing: false,
+                ..f.clone()
+            };
+            s.mark_saved();
+            let result = s.execute("footage.check", json!({"wait":true})).unwrap();
+            assert_eq!(result, json!({"checked":1, "missing":0, "probed":1}));
+            assert_eq!(get(&s, id), expected);
+            assert!(!s.is_dirty());
+        }
+    }
+
+    #[test]
+    fn metadata_repair_keeps_the_saved_video_clock() {
+        for legacy in [true, false] {
+            let dir = Fixture::new();
+            let (mut s, id, old) = if legacy { legacy_ts(&dir) } else { setup(&dir, "clip.ts") };
+            dir.file("old/clip.ts", b"valid");
+            let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
+            (f.width, f.height) = (0, 0);
+            s.execute("footage.check", json!({"wait":true})).unwrap();
+            let repaired = get(&s, id);
+            assert_eq!((repaired.width, repaired.height), (64, 32));
+            assert_eq!(repaired.mpeg_picture_clock, old.mpeg_picture_clock);
+            assert_eq!(repaired.duration, old.duration);
+        }
+    }
+
+    #[test]
+    fn ordinary_relink_rejects_a_same_stamp_replacement() {
+        use crate::Services;
+        let dir = Fixture::new();
+        let path = dir.file("new/plate.png", b"valid");
+        let other = dir.file("other.png", b"wrong");
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(&other).unwrap().set_modified(time).unwrap();
+        let candidate = Candidate::probe(&crate::FsServices, &Probe, &path, false).unwrap();
+        std::fs::rename(&path, dir.0.join("saved.png")).unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        assert_eq!(crate::FsServices.stamp(&path), crate::FsServices.stamp(dir.0.join("saved.png").to_str().unwrap()));
+        assert!(!candidate.current(&crate::FsServices));
+    }
+
+    #[test]
+    fn a_changed_preferred_open_allows_a_stable_sibling() {
+        struct Rewrite(String);
+        impl crate::Services for Rewrite {
+            fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+                if path == self.0 {
+                    std::fs::write(path, b"indexed")?;
+                }
+                crate::FsServices.open_picture_file(path)
+            }
+        }
+        let dir = Fixture::new();
+        let (mut s, id, _) = setup(&dir, "clip.ts");
+        let preferred = dir.file("new/old/clip.ts", b"valid");
+        let fallback = dir.file("new/clip.ts", b"valid");
+        s.path = Some(dir.0.join("new/test.ecproj").to_string_lossy().into_owned());
+        s.services = Arc::new(Rewrite(preferred));
+        s.execute("footage.check", json!({"wait":true})).unwrap();
+        assert_eq!(get(&s, id).path, fallback);
+    }
+
+    #[test]
+    fn a_same_stamp_replacement_is_not_the_probed_picture_file() {
+        let dir = Fixture::new();
+        let path = dir.file("new/clip.ts", b"valid");
+        let other = dir.file("other.ts", b"valid");
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(&other).unwrap().set_modified(time).unwrap();
+        let candidate = Candidate::probe(&crate::FsServices, &Probe, &path, true).unwrap();
+        std::fs::rename(&path, dir.0.join("saved.ts")).unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        assert!(!candidate.current(&crate::FsServices));
+    }
+
+    #[test]
+    fn a_temporary_file_during_the_probe_cannot_supply_saved_picture_timing() {
+        // Simulate the path naming a second, same-stamp file just during
+        // the recovery open. All pathname observations see the original.
+        struct Switch(std::sync::Mutex<Option<String>>);
+        impl crate::Services for Switch {
+            fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+                let other = self.0.lock().unwrap().take();
+                crate::FsServices.open_picture_file(other.as_deref().unwrap_or(path))
+            }
+        }
+        for command in ["file.replaceFootage", "footage.relink"] {
+            let dir = Fixture::new();
+            let (mut s, id, old) = setup(&dir, "clip.ts");
+            let path = dir.file("new/clip.ts", b"valid");
+            let other = dir.file("other.ts", b"valid");
+            let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+            std::fs::File::options().write(true).open(&other).unwrap().set_modified(time).unwrap();
+            assert_eq!(s.services.stamp(&other), s.services.stamp(&path));
+            s.services = Arc::new(Switch(std::sync::Mutex::new(Some(other))));
+            let history = s.history.undo.len();
+            let result = s.execute(command, json!({"item":id.0,"items":[id.0],"path":path}));
+            assert!(result.unwrap_err().to_string().contains("changed"), "{command}");
+            assert_eq!(get(&s, id), old);
+            assert_eq!(s.history.undo.len(), history);
+        }
+    }
+
+    #[test]
+    fn selection_explains_a_project_playback_limit_before_editing() {
+        struct Restricted;
+        impl effectcraft_render::FootageSource for Restricted {
+            fn frame(&self, _: ItemId, _: &Footage, _: crate::time::Tick) -> Option<Arc<effectcraft_raster::Image>> {
+                None
+            }
+            fn problem(&self, _: &Footage) -> Option<String> {
+                Some("Outside project folders".into())
+            }
+        }
+        let dir = Fixture::new();
+        for legacy in [false, true] {
+            let (mut s, id, before) = if legacy { legacy_ts(&dir) } else { setup(&dir, "clip.ts") };
+            let selected = dir.file("new/clip.ts", b"valid");
+            s.project_recovery = Some(Arc::new(|_| Arc::new(SelectedOnly(String::new()))));
+            s.footage = Arc::new(Restricted);
+            for (command, params) in
+                [("file.replaceFootage", json!({"items": [id.0], "path": selected})), ("footage.relink", json!({"item": id.0, "path": selected}))]
+            {
+                let error = s.execute(command, params).unwrap_err().to_string();
+                assert!(error.contains("Outside project folders") && error.contains("Reopen"), "{error}");
+                assert_eq!(get(&s, id), before);
+            }
+        }
+    }
+
+    #[test]
+    fn window_recovery_uses_the_request_folders_for_companions() {
+        let dir = Fixture::new();
+        let (mut s, id, _) = setup(&dir, "plate.png");
+        let old = dir.file("old/shots/clip.ts", b"valid");
+        let clip = ItemId(s.execute("file.import", json!({"paths": [old]})).unwrap()["items"][0].as_u64().unwrap());
+        std::fs::remove_file(&old).unwrap();
+        let plate = dir.file("new/plate.png", b"valid");
+        let moved = dir.file("new/shots/clip.ts", b"valid");
+        let allowed = plate.clone();
+        s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| Arc::new(SelectedOnly(allowed.clone()))) });
+        let replace = json!({"items": [id.0], "path": plate});
+        let relink = json!({"item": id.0, "path": plate});
+        for (command, params) in [("file.replaceFootage", replace), ("footage.relink", relink.clone())] {
+            s.execute(command, params).unwrap();
+            assert_eq!(get(&s, id).path, plate);
+            assert_eq!(get(&s, clip).path, old);
+            s.execute("edit.undo", json!({})).unwrap();
+        }
+        // The project check runs after the window has finished the request.
+        s.path = Some(dir.0.join("new/project.ecproj").to_string_lossy().into_owned());
+        s.execute("footage.check", json!({"items": [clip.0]})).unwrap();
+        s.agent_footage = None;
+        s.execute("jobs.wait", json!({})).unwrap();
+        assert_eq!(get(&s, clip).path, old);
+        assert!(get(&s, clip).missing);
+        s.execute("footage.relink", relink).unwrap();
+        assert_eq!(get(&s, clip).path, moved);
+    }
+
+    #[test]
+    fn companion_relink_prefers_the_first_compatible_location() {
+        let dir = Fixture::new();
+        let (mut s, id, _) = setup(&dir, "plate.png");
+        let old = dir.file("old/shots/clip.ts", b"valid");
+        let clip = s.execute("file.import", json!({"paths": [old]})).unwrap()["items"][0].as_u64().unwrap();
+        std::fs::remove_file(old).unwrap();
+        let plate = dir.file("new/plate.png", b"valid");
+        let relative = dir.file("new/shots/clip.ts", b"indexed");
+        let sibling = dir.file("new/clip.ts", b"valid");
+        let params = json!({"items": [id.0], "path": plate});
+        let result = s.execute("file.replaceFootage", params.clone()).unwrap();
+        assert_eq!(result["relinked"], json!([clip]));
+        assert_eq!(get(&s, ItemId(clip)).path, sibling);
+        s.execute("edit.undo", json!({})).unwrap();
+        std::fs::write(&relative, b"valid").unwrap();
+        s.execute("file.replaceFootage", params).unwrap();
+        assert_eq!(get(&s, ItemId(clip)).path, relative);
+    }
+
+    #[test]
+    fn relink_requires_a_stream_probe_for_picture_clock_edits() {
+        struct Ordinary;
+        impl crate::Importer for Ordinary {
+            fn probe(&self, _: &str) -> std::result::Result<Footage, String> {
+                panic!("picture-clock recovery must not invoke general import")
+            }
+        }
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "clip.ts");
+        let path = dir.file("new/clip.ts", b"valid");
+        s.importer = None;
+        let params = json!({"item": id.0, "path": path});
+        let error = s.execute("footage.relink", params.clone()).unwrap_err().to_string();
+        assert!(error.contains("importer") && !error.contains("Replace Footage"), "{error}");
+        s.importer = Some(Arc::new(Ordinary));
+        let error = s.execute("footage.relink", params).unwrap_err().to_string();
+        assert!(error.contains("cannot verify saved MPEG") && !error.contains("Replace Footage"), "{error}");
+        assert_eq!(get(&s, id), old);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relink_verifies_pre_epoch_media_without_aliasing_newer_files() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let dir = Fixture::new();
+        let (mut s, id, _) = setup(&dir, "clip.ts");
+        let path = dir.file("new/clip.ts", b"valid");
+        let file = std::fs::File::open(&path).unwrap();
+        let offset = Duration::from_secs(10);
+        file.set_modified(UNIX_EPOCH - offset).unwrap();
+        let before = s.services.stamp(&path).expect("pre-epoch version");
+        s.execute("footage.relink", json!({"item": id.0, "path": path})).unwrap();
+        assert_eq!(get(&s, id).path, path);
+        file.set_modified(UNIX_EPOCH + offset).unwrap();
+        assert_ne!(s.services.stamp(&path).unwrap(), before);
+        assert_eq!(s.services.stamp(&path), Some((5, offset.as_nanos())));
+    }
+
+    #[test]
+    fn companion_relink_uses_stable_fallback_after_preferred_file_changes() {
+        struct Rewrite(String);
+        impl crate::Importer for Rewrite {
+            fn probe_picture_clock(&self, path: &str, _: crate::PictureInput) -> std::result::Result<Footage, String> {
+                self.probe(path)
+            }
+            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+                let result = Probe.probe(path)?;
+                if path == self.0 {
+                    std::fs::write(path, b"indexed").unwrap();
+                }
+                Ok(result)
+            }
+        }
+        for command in ["footage.relink", "file.replaceFootage", "footage.check"] {
+            let dir = Fixture::new();
+            let (mut s, id, _) = setup(&dir, "plate.png");
+            let old = dir.file("old/shots/clip.ts", b"valid");
+            let clip = s.execute("file.import", json!({"paths": [old]})).unwrap()["items"][0].as_u64().unwrap();
+            std::fs::remove_file(old).unwrap();
+            let plate = dir.file("new/plate.png", b"valid");
+            let relative = dir.file("new/shots/clip.ts", b"valid");
+            let sibling = dir.file("new/clip.ts", b"valid");
+            s.path = Some(dir.0.join("new/test.ecproj").to_string_lossy().into_owned());
+            s.importer = Some(Arc::new(Rewrite(relative.clone())));
+            let params = match command {
+                "footage.relink" => json!({"item": id.0, "path": plate}),
+                "file.replaceFootage" => json!({"items": [id.0], "path": plate}),
+                _ => json!({"wait": true}),
+            };
+            s.execute(command, params).unwrap();
+            assert_eq!(std::fs::read(relative).unwrap(), b"indexed");
+            assert_eq!(get(&s, ItemId(clip)).path, sibling, "{command}");
+        }
+    }
+
+    #[test]
+    fn companion_relink_rejects_a_rewrite_during_the_main_probe() {
+        struct Rewrite {
+            during: &'static str,
+            target: String,
+        }
+        impl crate::Importer for Rewrite {
+            fn probe_picture_clock(&self, path: &str, _: crate::PictureInput) -> std::result::Result<Footage, String> {
+                self.probe(path)
+            }
+            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+                if path.ends_with(self.during) {
+                    std::fs::write(&self.target, b"indexed").unwrap();
+                }
+                Probe.probe(path)
+            }
+        }
+
+        let dir = Fixture::new();
+        let (mut s, id, _) = setup(&dir, "main.ts");
+        let old = dir.file("old/other.ts", b"valid");
+        let other = s.execute("file.import", json!({"paths": [old]})).unwrap()["items"][0].as_u64().unwrap();
+        std::fs::remove_file(&old).unwrap();
+        let main = dir.file("new/main.ts", b"valid");
+        s.importer = Some(Arc::new(Rewrite { during: "main.ts", target: dir.file("new/other.ts", b"valid") }));
+        let result = s.execute("footage.relink", json!({"item": id.0, "path": main})).unwrap();
+        assert_eq!(result["relinked"], json!([id.0]));
+        assert_eq!(result["stillMissing"], 1);
+        assert_eq!(get(&s, ItemId(other)).path, old);
+
+        // If the selected file changes while checking a companion, abort the whole edit.
+        s.execute("edit.undo", json!({})).unwrap();
+        let original = get(&s, id);
+        dir.file("new/other.ts", b"valid");
+        s.importer = Some(Arc::new(Rewrite { during: "other.ts", target: main.clone() }));
+        assert!(s.execute("footage.relink", json!({"item": id.0, "path": main})).is_err());
+        assert_eq!(get(&s, id), original);
+        assert_eq!(get(&s, ItemId(other)).path, old);
+
+        // Replace Footage probes the main file before searching for companions too.
+        std::fs::write(&main, b"valid").unwrap();
+        let before = s.history.undo.len();
+        let err = s.execute("file.replaceFootage", json!({"items": [id.0], "path": main})).unwrap_err();
+        assert!(err.to_string().contains("changed"), "{err}");
+        assert_eq!(get(&s, id), original);
+        assert_eq!(get(&s, ItemId(other)).path, old);
+        assert_eq!(s.history.undo.len(), before);
+    }
+
+    #[test]
+    fn moved_project_keeps_a_picture_clock_item_missing_until_it_can_play() {
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "clip.ts");
+        s.path = Some(dir.0.join("new/test.ecproj").to_string_lossy().into_owned());
+        dir.file("new/clip.ts", b"indexed");
+        let result = s.execute("footage.check", json!({"wait": true})).unwrap();
+        assert_eq!(result["missing"], 1);
+        assert_eq!(get(&s, id), Footage { missing: true, ..old.clone() });
+        let path = dir.file("new/clip.ts", b"valid");
+        let result = s.execute("footage.check", json!({"wait": true})).unwrap();
+        assert_eq!(result["relinked"], 1);
+        assert_eq!(get(&s, id), Footage { path, missing: false, ..old });
+    }
+
+    #[test]
+    fn recursive_relink_probes_one_ts_candidate_on_both_saved_clocks() {
+        let dir = Fixture::new();
+        let (mut s, id, old) = legacy_ts(&dir);
+        let other = dir.file("other/clip.ts", b"valid");
+        let fresh = s.execute("file.import", json!({"paths": [other]})).unwrap()["items"][0].as_u64().unwrap();
+        std::fs::remove_file(other).unwrap();
+        let path = dir.file("new/clip.ts", b"valid");
+        assert_eq!(search(&mut s, &dir, false)["relinked"], 2);
+        assert_eq!(get(&s, id), Footage { path: path.clone(), ..old });
+        let current = get(&s, ItemId(fresh));
+        assert_eq!(current.path, path);
+        assert!(current.mpeg_picture_clock);
+        assert_eq!(current.duration, current.frame_rate.tick_of(25));
     }
 
     #[test]
@@ -346,10 +1322,13 @@ mod tests {
     }
     impl crate::Importer for BlockingProbe {
         fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+            Probe.probe(path)
+        }
+        fn probe_relink(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.started.send(()).map_err(|e| e.to_string())?;
             self.release.lock().map_err(|e| e.to_string())?.recv_timeout(std::time::Duration::from_secs(10)).map_err(|e| e.to_string())?;
-            Probe.probe(path)
+            Probe.probe_relink(path, input)
         }
     }
 
