@@ -661,6 +661,24 @@ impl ConfinedServices {
         Self { inner, confinement }
     }
 
+    /// The path used for a version check must still name the directory
+    /// that grants the read. A replacement at the same path needs a new grant.
+    #[cfg(any(unix, windows))]
+    fn recovery_dir<'a>(&self, resolved: &'a Path) -> std::io::Result<(&cap_std::fs::Dir, &'a Path)> {
+        use std::io::ErrorKind;
+        let (root, dir, relative) = self
+            .confinement
+            .directories
+            .iter()
+            .find_map(|(root, dir)| resolved.strip_prefix(root).ok().map(|relative| (root, dir, relative)))
+            .ok_or(ErrorKind::PermissionDenied)?;
+        let current = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+        if same_file::Handle::from_file(dir.try_clone()?.into_std_file())? != same_file::Handle::from_file(current.into_std_file())? {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        Ok((dir, relative))
+    }
+
     fn inside(&self, path: &str) -> bool {
         self.confinement.check(path, Access::Read).is_ok()
     }
@@ -671,12 +689,7 @@ impl Services for ConfinedServices {
     fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
         use std::io::{Error, ErrorKind};
         let resolved = self.confinement.check(path, Access::Read).map_err(|e| Error::new(ErrorKind::PermissionDenied, e.to_string()))?;
-        let (dir, relative) = self
-            .confinement
-            .directories
-            .iter()
-            .find_map(|(root, dir)| resolved.strip_prefix(root).ok().map(|relative| (dir, relative)))
-            .ok_or(ErrorKind::PermissionDenied)?;
+        let (dir, relative) = self.recovery_dir(&resolved)?;
         let mut options = cap_std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -706,7 +719,13 @@ impl Services for ConfinedServices {
         self.inside(path) && self.inner.exists(path)
     }
     fn stamp(&self, path: &str) -> Option<(u64, u128)> {
-        if self.inside(path) { self.inner.stamp(path) } else { None }
+        #[cfg(any(unix, windows))]
+        self.recovery_dir(&self.confinement.check(path, Access::Read).ok()?).ok()?;
+        #[cfg(not(any(unix, windows)))]
+        if !self.inside(path) {
+            return None;
+        }
+        self.inner.stamp(path)
     }
     fn store_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
         self.inner.store_file(path, data)
@@ -853,6 +872,26 @@ mod tests {
         }
         let no_roots = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), Confinement::new(&[], &[]).unwrap());
         assert!(no_roots.open_picture_file(&path.to_string_lossy()).is_err());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn picture_recovery_stops_when_the_granted_directory_is_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("shots");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("clip.ts");
+        std::fs::write(&path, b"original").unwrap();
+        let grant = Confinement::new(std::slice::from_ref(&root), &[]).unwrap();
+        let services = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), grant);
+        let name = path.to_string_lossy();
+        assert!(services.stamp(&name).is_some());
+        assert!(services.open_picture_file(&name).is_ok());
+        std::fs::rename(&root, tmp.path().join("previous")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(services.open_picture_file(&name).is_err());
+        assert!(services.stamp(&name).is_none());
     }
 
     #[cfg(unix)]

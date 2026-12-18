@@ -29,6 +29,7 @@ libc = { workspace = true }
 
 [target.'cfg(any(unix, windows))'.dependencies]
 cap-std = { workspace = true }
+same-file = { workspace = true }
 
 [dev-dependencies]
 effectcraft-script = { workspace = true }

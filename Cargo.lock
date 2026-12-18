@@ -2918,6 +2918,7 @@ dependencies = [
  "effectcraft-script",
  "image",
  "libc",
+ "same-file",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
