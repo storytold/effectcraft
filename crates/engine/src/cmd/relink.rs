@@ -164,10 +164,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let apply: crate::jobs::Apply = Box::new(move |s| {
             // A background search must not overwrite edits made while it was running.
             // A grant lost during the search hides its paths from every row.
-            for row in rows.iter_mut().filter(|r| r["status"] == "ambiguous" || r["status"] == "incompatible") {
+            for row in rows.iter_mut().filter(|r| r["status"] != "matched") {
+                let manual = row["status"] == "unsupported";
                 if let Some(list) = row["candidates"].as_array_mut() {
                     list.retain(|c| c["path"].as_str().is_some_and(|p| services.exists(p)));
-                    if list.is_empty() {
+                    if list.is_empty() && !manual {
                         row["status"] = json!("notFound");
                     }
                 }
@@ -579,6 +580,35 @@ mod tests {
     }
 
     #[test]
+    fn manual_replacement_reports_hide_candidates_after_grant_loss() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Once(AtomicBool);
+        impl crate::Services for Once {
+            fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+                crate::FsServices.read_file(path)
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn exists(&self, path: &str) -> bool {
+                crate::FsServices.exists(path) && !self.0.swap(true, Ordering::Relaxed)
+            }
+        }
+        let dir = Fixture::new();
+        let (mut s, id, _) = setup(&dir, "sheet.pdf");
+        let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
+        f.page = 1;
+        dir.file("new/sheet.pdf", b"valid");
+        let before = search(&mut s, &dir, true);
+        assert_eq!(before["items"][0]["status"], "unsupported");
+        assert_eq!(before["items"][0]["candidates"].as_array().unwrap().len(), 1);
+        s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(|_| Arc::new(Once(AtomicBool::new(false)))) });
+        let report = search(&mut s, &dir, true);
+        assert_eq!(report["items"][0]["status"], "unsupported");
+        assert_eq!(report["items"][0]["candidates"], json!([]));
+    }
+
+    #[test]
     fn a_grant_lost_before_apply_hides_ambiguous_candidates() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         static REVOKED: AtomicBool = AtomicBool::new(false);
@@ -662,6 +692,18 @@ mod tests {
         s.agent_footage = None;
         s.execute("footage.check", json!({"wait":true})).unwrap();
         assert_eq!(get(&s, id).path, preferred);
+    }
+
+    #[test]
+    fn a_failed_preferred_probe_does_not_promote_a_shorter_suffix() {
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "clip.ts");
+        dir.file("new/old/clip.ts", b"unreadable");
+        dir.file("new/clip.ts", b"valid");
+        s.path = Some(dir.0.join("new/test.ecproj").to_string_lossy().into_owned());
+        s.execute("footage.check", json!({"wait":true})).unwrap();
+        assert_eq!(get(&s, id).path, old.path);
+        assert!(get(&s, id).missing);
     }
 
     #[test]
