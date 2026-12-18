@@ -93,7 +93,8 @@ pub(super) fn aux_views(
         let id = egui::Id::unique(("viewer-aux", pos));
         let mut pic: PanePicture = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
         let drawn = pic.drawn.as_ref().map(|(k, _)| *k).filter(|k| k.comp == cid.0);
-        let (key, got) = app.pane_frame(cid, comp.frame_rate.frame_at(t), scale, (comp.has_3d() && !through_active).then_some(cam), picked_camera, pos, drawn);
+        let lens = crate::app::viewer_frames::PaneLens { view: (comp.has_3d() && !through_active).then_some(cam), camera: picked_camera };
+        let (key, got) = app.pane_frame(cid, comp.frame_rate.frame_at(t), scale, lens, pos, drawn);
         let mut changed = false;
         if let Some((k, img)) = got
             && pane_step(k, drawn, pic.failed) == PaneStep::Convert

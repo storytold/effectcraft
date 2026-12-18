@@ -1,5 +1,13 @@
 use super::*;
 
+/// The camera a side pane looks through: `view` is the 3D view camera (`None`: the comp's own
+/// camera), `camera` a camera layer picked for the pane (`None`: none picked).
+#[derive(Clone, Copy)]
+pub(crate) struct PaneLens {
+    pub(crate) view: Option<effectcraft_engine::render::three_d::CameraState>,
+    pub(crate) camera: Option<effectcraft_engine::project::LayerId>,
+}
+
 impl EffectcraftApp {
     /// Frame Render Time: how long the frame on screen in the active viewer took to render, in
     /// milliseconds (`None` when it wasn't timed). A frame read back from the disk cache is timed
@@ -193,13 +201,12 @@ impl EffectcraftApp {
         comp: ItemId,
         frame: i64,
         scale: f64,
-        view: Option<effectcraft_engine::render::three_d::CameraState>,
-        camera: Option<effectcraft_engine::project::LayerId>,
+        lens: PaneLens,
         pos: usize,
         drawn: Option<FrameKey>,
     ) -> (FrameKey, Option<(FrameKey, frames::FrameImage)>) {
-        let opts = RenderOpts { view, camera, draft: true, roi: None, ..self.frame_opts(comp, scale) };
-        let view_key = view_key(view);
+        let opts = RenderOpts { view: lens.view, camera: lens.camera, draft: true, roi: None, ..self.frame_opts(comp, scale) };
+        let view_key = view_key(lens.view);
         let key = FrameKey {
             revision: self.session.revision,
             content: self.frames.content_of(&self.session.project, self.session.revision, comp),

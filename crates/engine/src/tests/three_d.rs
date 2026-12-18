@@ -458,7 +458,7 @@ fn a_picked_camera_is_evaluated_at_each_frames_own_time() {
 fn undoing_a_picked_camera_lets_go_of_the_pick() {
     let mut s = session();
     let picked = s.execute("layer.newCamera", json!({"name": "Wide"})).unwrap()["layer"].as_u64().unwrap();
-    let wide_state = crate::history::state_id(&s.project);
+    let wide_state = s.current_state_id();
     s.execute("view.set3DView", json!({"view": "activeCamera", "layer": "Wide"})).unwrap();
     assert_eq!(s.execute("view.get3D", json!({})).unwrap()["label"], "Wide");
     assert!(s.undo());
