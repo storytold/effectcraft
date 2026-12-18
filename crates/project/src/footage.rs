@@ -248,6 +248,16 @@ pub struct Footage {
     /// colour profile, Interpret As Linear Light and the working space don't apply.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preserve_rgb: bool,
+    /// Interpret Footage ▸ Color ▸ Tone Map HDR to SDR: Rec. 2100 HLG footage is converted for
+    /// a standard-dynamic-range output as an SDR display shows HLG video (HLG 100% at SDR white,
+    /// as Apple's players render phone HDR recordings), with or without a working space
+    /// ([`Footage::tone_map_hdr_applies`]). Off, a working space takes it with the BT.2408
+    /// reference white at 1.0, and without one its values enter as stored. Import turns it on
+    /// for HLG footage, and so does assigning HLG to footage with another profile
+    /// ([`Footage::tone_map_hdr_with`]); footage saved without it reads as off, so older
+    /// projects keep their pixels.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tone_map_hdr: bool,
     /// Interpret Footage ▸ Cineon Settings (DPX and Cineon files only; [`Footage::cineon_applies`]).
     #[serde(default, skip_serializing_if = "is_default")]
     pub cineon: CineonSettings,
@@ -316,6 +326,7 @@ impl Default for Footage {
             invert_alpha: false,
             linear_light: false,
             preserve_rgb: false,
+            tone_map_hdr: false,
             cineon: CineonSettings::default(),
             data: None,
             layer: None,
@@ -344,6 +355,21 @@ impl Footage {
     /// Interpret As Linear Light applies (Preserve RGB passes the file's values through).
     pub fn linear_light_applies(&self) -> bool {
         self.linear_light && !self.preserve_rgb
+    }
+
+    /// Tone Map HDR to SDR applies to the footage: it is on, the footage's profile is Rec. 2100
+    /// HLG and Preserve RGB doesn't pass the file's values through. (Whether it takes effect
+    /// depends on the project's working and output spaces too: `render::color::Pipe::hlg_to_sdr`.)
+    pub fn tone_map_hdr_applies(&self) -> bool {
+        self.tone_map_hdr && self.color_profile == Some(ColorSpace::Rec2100Hlg) && !self.preserve_rgb
+    }
+
+    /// Tone Map HDR to SDR once the footage takes the colour profile `profile`: on when that
+    /// moves it to Rec. 2100 HLG from another profile, as HLG video (phone HDR recordings)
+    /// imports with it on; otherwise as it is. Import, Interpret Footage and its dialog all
+    /// follow this, so assigning HLG renders the same however it is done.
+    pub fn tone_map_hdr_with(&self, profile: Option<ColorSpace>) -> bool {
+        if profile == Some(ColorSpace::Rec2100Hlg) && self.color_profile != profile { true } else { self.tone_map_hdr }
     }
 
     /// The footage's colour profile is a linear one (ACES) that was read from the file, not

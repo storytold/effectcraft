@@ -5164,7 +5164,8 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
     let cy = rc.cy;
     let uid = &prop.uid;
 
-    let value = ectx.value(layer, prop);
+    let global = effectcraft_engine::render::styles::global_light_value(ectx, layer, *uid);
+    let value = global.clone().unwrap_or_else(|| ectx.value(layer, prop));
     let start_x = prop_value_x(cw, rc.indent);
     let mut vx = start_x;
     let whip = (vis.parent && !prop.static_only)
@@ -5205,8 +5206,23 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
     }
     g.value_rooms.push((*uid, room));
 
-    let ve = ValueEdit::new(ui, &lp, layer, prop, pos2(vx, cy), ectx.time);
-    let dims = value_editor(app, ui, &ve, &value, &mut *actions);
+    let mut ve = ValueEdit::new(ui, &lp, layer, prop, pos2(vx, cy), ectx.time);
+    let dims = if global.is_some() {
+        // The value shown is the Global Light's: its expression colours it, not the hidden own one.
+        ve.expression = effectcraft_engine::project::styles::global_light_link(layer, *uid).and_then(|link| link.global).is_some_and(|g| g.has_expression());
+        let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()).disabled());
+        let dims = widgets::with_follows_other_value(ui.ctx(), || value_editor(app, &mut cell, &ve, &value, &mut *actions));
+        // The tooltip goes on the degrees and on the revolutions of an angle, both disabled.
+        let tip = crate::i18n::tr(super::layer_styles_dialog::FOLLOWS_GLOBAL_LIGHT);
+        for id in [value_id(*uid, 0), value_id(*uid, 0).with("rev")] {
+            if let Some(r) = ui.ctx().read_response(id) {
+                r.on_disabled_hover_text(tip);
+            }
+        }
+        dims
+    } else {
+        value_editor(app, ui, &ve, &value, &mut *actions)
+    };
     if !dims.is_empty() {
         dim_hits.push((*uid, dims));
     }
@@ -6890,6 +6906,10 @@ fn effects_submenu(ui: &mut egui::Ui, layers: &[u64], item: &mut dyn FnMut(&mut 
     });
 }
 
+fn value_id(uid: u64, d: usize) -> egui::Id {
+    egui::Id::unique(("v", uid, d))
+}
+
 fn fmt_num(v: f64, d: usize) -> String {
     format!("{v:.d$}")
 }
@@ -6905,6 +6925,9 @@ struct ValueEdit<'a> {
     merge: String,
     scrub: bool,
     proportional: bool,
+    /// Whether the value shown is driven by an expression: the property's own, or the Global
+    /// Light value a linked Angle shows.
+    expression: bool,
     /// The composition time of the value shown.
     time: Tick,
 }
@@ -6919,7 +6942,7 @@ impl<'a> ValueEdit<'a> {
         // Proportional Scrubbing (After Effects 26.2): Ctrl+Alt (Cmd+Opt) spreads the change over the
         // selected layers by selection order, the first unchanged and the last by all of it.
         let proportional = scrub && ui.input(|i| widgets::proportional_scrub(i.modifiers));
-        Self { p, layer, prop, at, uid, merge: format!("scrub-{uid}"), scrub, proportional, time }
+        Self { p, layer, prop, at, uid, merge: format!("scrub-{uid}"), scrub, proportional, expression: prop.has_expression(), time }
     }
 
     /// Queues the `prop.set` of one edit; consecutive edits of the property (a scrub) are one undo step.
@@ -6936,7 +6959,7 @@ impl<'a> ValueEdit<'a> {
     fn push(&self, actions: &mut Vec<(String, serde_json::Value)>, v: serde_json::Value, merge: Option<&str>) {
         actions.push((
             "prop.set".into(),
-            json!({"layer": self.layer.id.0, "prop": self.uid, "value": v, "merge": merge, "selected": true, "offset": self.scrub, "proportional": self.proportional}),
+            json!({"layer": self.layer.id.0, "prop": self.uid, "value": v, "merge": merge, "selected": true, "offset": self.scrub, "editAllSelected": self.scrub, "proportional": self.proportional}),
         ))
     }
 }
@@ -7034,16 +7057,16 @@ fn value_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>,
 fn scalar_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>, actions: &mut Vec<(String, serde_json::Value)>, value: &Value) {
     let Value::Scalar(v) = value else { return };
     let (layer, prop, at, uid) = (ve.layer, ve.prop, ve.at, ve.uid);
-    // The values themselves: red while an expression drives the property (#1306).
-    let vt = app.tokens.for_value(prop.has_expression());
     let (x, y) = (at.x, at.y - 9.0);
+    // The values themselves: red while an expression drives the property (#1306).
+    let vt = app.tokens.for_value(ve.expression);
     let (min, max, dec, speed) = match &prop.ui {
         ParamUi::Slider { min, max, decimals, .. } => (*min, *max, *decimals as usize, widgets::slider_scrub_speed(&prop.ui)),
         ParamUi::Percent => (-1e6, 1e6, 1, 0.5),
         _ => (-1e9, 1e9, 1, 1.0),
     };
     if matches!(prop.ui, ParamUi::Angle) {
-        let (rr, dr, nv, step) = super::fx_widgets::angle_field_step(ui, pos2(x, y), egui::Id::unique(("v", uid, 0)), *v, 1, &vt);
+        let (rr, dr, nv, step) = super::fx_widgets::angle_field_step(ui, pos2(x, y), value_id(uid, 0), *v, 1, &vt);
         app.auto.add(&format!("timeline.prop.{uid}.value"), dr, &prop.name);
         app.auto.add(&format!("timeline.prop.{uid}.revolutions"), rr, &prop.name);
         if let Some(nv) = nv {
@@ -7055,7 +7078,7 @@ fn scalar_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
         let (r, nv, _, step) = widgets::hot_number_step_at(
             ui,
             pos2(x, y),
-            egui::Id::unique(("v", uid, 0)),
+            value_id(uid, 0),
             *v,
             &widgets::HotSpec { speed, range: (min, max), decimals: dec.max(1), suffix },
             &vt,
@@ -7097,7 +7120,7 @@ fn vector_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
         let (r, nv, _, step) = widgets::hot_number_step_at(
             ui,
             pos2(x, y),
-            egui::Id::unique(("v", uid, d)),
+            value_id(uid, d),
             c[d],
             &widgets::HotSpec { speed: if pct { 0.5 } else { 1.0 }, range, decimals: 1, suffix },
             &vt,

@@ -29,18 +29,25 @@ struct Picture {
     last_use: u64,
 }
 
-/// The exact operations applied to the decoded pixels. Keep the matrix's float bits so different
-/// conversions of the same frame have separate cache entries.
+/// The exact operations applied to the decoded pixels. Keep the float bits of the matrix and of
+/// the HLG tone map (its weights and exponent) so different conversions of the same frame have
+/// separate cache entries.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct PictureConversion {
     decode: Option<ColorSpace>,
+    hlg_ootf: Option<([u32; 3], u32)>,
     matrix: Option<[[u32; 3]; 3]>,
     encode: Option<ColorSpace>,
 }
 
 impl From<Conversion> for PictureConversion {
-    fn from(Conversion { decode, matrix, encode }: Conversion) -> Self {
-        Self { decode, matrix: matrix.map(|m| m.map(|row| row.map(f32::to_bits))), encode }
+    fn from(Conversion { decode, hlg_ootf, matrix, encode }: Conversion) -> Self {
+        Self {
+            decode,
+            hlg_ootf: hlg_ootf.map(|o| (o.weights().map(f32::to_bits), o.exponent().to_bits())),
+            matrix: matrix.map(|m| m.map(|row| row.map(f32::to_bits))),
+            encode,
+        }
     }
 }
 

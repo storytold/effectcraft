@@ -127,6 +127,8 @@ pub enum Dialog {
     CommandPalette,
     /// Settings (Preferences) on `dialog_state.settings_page`.
     Settings,
+    /// Empty the caches? (`panels::purge_confirm`).
+    PurgeCaches,
     /// Edit ▸ Keyboard Shortcuts.
     Shortcuts,
     /// A generic parameter form for a command (`dialog_state.form`).

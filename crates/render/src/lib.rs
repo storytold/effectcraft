@@ -41,6 +41,7 @@ use rayon::prelude::*;
 
 mod accel;
 mod footage;
+mod footage_view;
 mod frames;
 mod fx_host;
 mod layers;
@@ -49,11 +50,13 @@ mod pipeline;
 
 pub use accel::{Accelerator, Backend, FrameMemory, FxStep, FxTarget};
 pub use footage::{
-    CancellableFootage, FloatCurve, FootageSource, LocalizeConfig, LocalizeReport, NoFootage, is_vector_footage, missing_item_problem, vector_fit,
+    CancellableFootage, FloatCurve, FootageSource, LocalizeConfig, LocalizeReport, NoFootage, continuously_rasterised, is_vector_footage, missing_item_problem,
+    vector_fit,
 };
+pub use footage_view::FootageView;
 pub use frames::{
-    adaptive_samples, blend_frames, cineon_frame, content_bounds, extended_region, field_frame, frame_position, frame_size, interpret_pixels, kurbo_path,
-    mix_window, render_frame, roi_inside,
+    adaptive_samples, blend_frames, cineon_frame, content_bounds, extended_region, field_frame, footage_analysis_frame, frame_position, frame_size,
+    interpret_pixels, kurbo_path, mix_window, render_frame, roi_inside,
 };
 #[cfg(test)]
 use fx_host::FxHost;
