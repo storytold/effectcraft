@@ -53,10 +53,17 @@ fn check_graph(project: &Project, id: ItemId, depth: usize, limits: &wgpu::Limit
     let comp = project.comp(id).ok_or("missing nested composition")?;
     // Apply the shared device's full-float image ceiling to nested canvases
     // too. The host independently admits the output slot against free VRAM.
-    let max_pixels = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size) / 16;
-    let pixels = u64::from(comp.width) * u64::from(comp.height);
+    // A third input (for example an outside stroke) binds the entire copy
+    // made by Enc::image_rows, including padding at the end of each row.
+    let max_bytes = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size);
+    let aligned = (u64::from(comp.width) * 16).next_multiple_of(u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
     let side = comp.width.max(comp.height);
-    if pixels == 0 || pixels > max_pixels || side > limits.max_texture_dimension_2d || side.div_ceil(16) > limits.max_compute_workgroups_per_dimension {
+    if aligned == 0
+        || comp.height == 0
+        || aligned > max_bytes / u64::from(comp.height)
+        || side > limits.max_texture_dimension_2d
+        || side.div_ceil(16) > limits.max_compute_workgroups_per_dimension
+    {
         return Err("linked composition exceeds the shared device limits".into());
     }
     if comp.pixel_aspect != 1.0 {
@@ -470,6 +477,22 @@ mod tests {
         p.settings.linearize = false;
         std::fs::write(&path, p.to_json())?;
         Scene::load(&path, None, &wgpu::Limits::default())?;
+        Ok(())
+    }
+
+    #[test]
+    fn nested_canvas_must_fit_the_padded_storage_binding() -> Result<(), Box<dyn Error>> {
+        let mut p = Project::default();
+        let mut child = comp();
+        child.width = 193;
+        let child = p.add_item("Nested", Label::Red, None, ItemKind::Comp(child.into()));
+        let mut root = comp();
+        root.layers.push(build::layer(&mut p, &root, "Source", LayerSource::Comp { item: child }, (193, 108), None));
+        let id = p.add_item("Root", Label::Red, None, ItemKind::Comp(root.into()));
+        let limits = wgpu::Limits { max_storage_buffer_binding_size: 193 * 108 * 16, ..Default::default() };
+        assert!(check_graph(&p, id, 0, &limits, &mut HashMap::new()).is_err());
+        p.comp_mut(child).ok_or("missing child")?.width = 192;
+        check_graph(&p, id, 0, &limits, &mut HashMap::new())?;
         Ok(())
     }
 
