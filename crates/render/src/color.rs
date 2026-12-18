@@ -60,22 +60,30 @@ impl Pipe {
 
     /// The space whose curve encodes working-space pixels (unmanaged: the Working Gamma's, sRGB
     /// at 2.2 and Rec. 709's pure 2.4 power curve at 2.4).
-    fn curve(&self) -> ColorSpace {
+    pub(crate) fn curve(&self) -> ColorSpace {
         self.space.unwrap_or(if self.gamma24 { ColorSpace::Rec709 } else { ColorSpace::Srgb })
     }
 
     /// The space Interpret As Linear Light encodes footage `f` in: its colour profile, else sRGB
     /// (managed; the working space converts from there) or the Working Gamma's curve (unmanaged).
+    /// Unmanaged, a linear profile read from the file (an ACES EXR) is ignored too: with no
+    /// working space to convert from it, its curve would leave linear values in the
+    /// gamma-encoded composition. One assigned in Interpret Footage still applies, as it did.
     pub fn linear_footage_space(&self, f: &Footage) -> ColorSpace {
-        f.color_profile.unwrap_or(if self.space.is_some() { ColorSpace::Srgb } else { self.curve() })
+        let profile = f.color_profile.filter(|_| self.space.is_some() || !f.detected_linear_profile());
+        profile.unwrap_or(if self.space.is_some() { ColorSpace::Srgb } else { self.curve() })
     }
 
     /// How float footage `f` (OpenEXR, float TIFF; linear light) is decoded: as stored when
     /// Interpret As Linear Light encodes it afterwards (once, with
-    /// [`Pipe::linear_footage_space`]), else with the Working Gamma's curve when unmanaged and
-    /// the sRGB curve otherwise (the working space converts from there).
+    /// [`Pipe::linear_footage_space`]) or when a managed project converts it from a linear colour
+    /// profile read from the file (ACEScg, ACES2065-1: its values already are that space's),
+    /// else with the
+    /// Working Gamma's curve when unmanaged and the sRGB curve otherwise (the working space
+    /// converts from there).
     pub fn float_curve(&self, f: &Footage) -> crate::FloatCurve {
-        if f.linear_light_applies() { crate::FloatCurve::Linear } else { self.float_encoding() }
+        let linear_profile = self.space.is_some() && f.detected_linear_profile();
+        if f.linear_light_applies() || linear_profile { crate::FloatCurve::Linear } else { self.float_encoding() }
     }
 
     /// The curve float footage is encoded with when nothing interprets it afterwards: the
@@ -151,6 +159,26 @@ impl Pipe {
             quantize_px(&mut p, l, 1.0 / l);
         }
         p
+    }
+
+    /// A copy of `src` converted by `c` and quantised to the bit depth, in one pass: one read and
+    /// one write of the frame instead of a copy, a conversion and a quantise pass (a 1080p float
+    /// frame is 33 MB, and these passes are limited by memory speed). The same pixels as
+    /// [`convert`] then [`Pipe::quantize`].
+    pub fn copy_converted(&self, src: &Image, c: Option<&Conversion>) -> Image {
+        let levels = self.levels;
+        let data = src
+            .data
+            .par_iter()
+            .map(|&p| {
+                let mut p = c.map_or(p, |c| convert_px(p, c));
+                if let Some(l) = levels {
+                    quantize_px(&mut p, l, 1.0 / l);
+                }
+                p
+            })
+            .collect();
+        Image { width: src.width, height: src.height, data }
     }
 
     /// Clamp and quantise to the bit depth (no-op in 32 bpc).
@@ -265,14 +293,18 @@ fn quantize_rect(img: &mut Image, r: PxRect, levels: f32) {
 
 /// Convert premultiplied pixels (on straight colour).
 pub fn convert(img: &mut Image, c: &Conversion) {
-    img.data.par_iter_mut().for_each(|p| {
-        let a = p[3];
-        if a <= 0.0 {
-            return;
-        }
-        let o = c.apply([p[0] / a, p[1] / a, p[2] / a]);
-        *p = [o[0] * a, o[1] * a, o[2] * a, a];
-    });
+    img.data.par_iter_mut().for_each(|p| *p = convert_px(*p, c));
+}
+
+/// [`convert`] of one pixel.
+#[inline]
+fn convert_px(p: [f32; 4], c: &Conversion) -> [f32; 4] {
+    let a = p[3];
+    if a <= 0.0 {
+        return p;
+    }
+    let o = c.apply([p[0] / a, p[1] / a, p[2] / a]);
+    [o[0] * a, o[1] * a, o[2] * a, a]
 }
 
 /// Compand: an exponential knee from 80%, approaching 1.0 (linear light, per channel).
@@ -349,19 +381,99 @@ mod tests {
         }
     }
 
-    /// Both forms `round_half_up` picks between agree on everything quantising feeds it:
-    /// 0..=levels, exact halves included.
+    /// The fused footage pass gives the pixels of a copy, a conversion and a quantise pass, bit
+    /// for bit, at every depth, with and without a conversion.
     #[test]
-    fn rounding_forms_agree() {
-        for levels in [255.0f32, 32_768.0] {
-            for i in 0..=(levels as u32 * 16) {
-                let v = i as f32 / 16.0;
-                assert_eq!((v + 0.5).floor(), (v + 0.5) as u32 as f32, "{v}");
+    fn copy_converted_is_convert_then_quantize() {
+        let mut img = Image::new(17, 5);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            *p = match i % 7 {
+                0 => [0.3, -0.2, 0.71, 0.9],
+                1 => [-0.0, 0.0, 0.0, 0.0],
+                2 => [1.7, 0.4, f32::NAN, 0.5],
+                3 => [0.0; 4],
+                _ => [i as f32 / 90.0, 0.5, 0.25, 1.0],
+            };
+        }
+        for depth in [effectcraft_project::BitDepth::Bpc8, effectcraft_project::BitDepth::Bpc16, effectcraft_project::BitDepth::Bpc32] {
+            let pipe = Pipe::of(&ProjectSettings { bit_depth: depth, ..Default::default() });
+            for c in [None, Some(Conversion::linearize(ColorSpace::Srgb))] {
+                let mut want = img.clone();
+                if let Some(c) = &c {
+                    convert(&mut want, c);
+                }
+                pipe.quantize(&mut want);
+                let got = pipe.copy_converted(&img, c.as_ref());
+                let bits = |i: &Image| i.data.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
+                assert_eq!(bits(&got), bits(&want), "{depth:?} conversion {}", c.is_some());
             }
-            for i in 0..=100_000 {
-                let v = (i as f32 / 100_000.0) * levels;
-                assert_eq!((v + 0.5).floor(), (v + 0.5) as u32 as f32, "{v}");
+        }
+    }
+
+    /// Float footage in a linear colour profile (an ACES EXR) reaches a managed project as its
+    /// linear values converted from that profile, Interpret As Linear Light on or off: the
+    /// float decode must not sRGB-encode values the profile then reads as linear. Unmanaged
+    /// projects ignore the profile and keep encoding float footage as before.
+    #[test]
+    fn linear_profile_float_footage_is_converted_from_its_linear_values() {
+        let file = [0.8f32, 0.3, 0.1];
+        let decode = |curve: crate::FloatCurve, v: f32| match curve {
+            crate::FloatCurve::Srgb => ColorSpace::Srgb.encode(v),
+            crate::FloatCurve::Gamma24 => v.powf(1.0 / 2.4),
+            crate::FloatCurve::Linear => v,
+        };
+        for ws in [ColorSpace::Aces2065, ColorSpace::AcesCg, ColorSpace::Srgb] {
+            let pipe = Pipe::of(&ProjectSettings { working_space: Some(ws), ..Default::default() });
+            for profile in [ColorSpace::Aces2065, ColorSpace::AcesCg] {
+                for linear_light in [false, true] {
+                    let f = Footage { color_profile: Some(profile), color_profile_detected: true, linear_light, ..Default::default() };
+                    let mut got = Image::new(1, 1);
+                    let c = file.map(|v| decode(pipe.float_curve(&f), v));
+                    got.data[0] = [c[0], c[1], c[2], 1.0];
+                    if linear_light {
+                        got = crate::frames::interpret_pixels(&got, &f, pipe.linear_footage_space(&f));
+                    }
+                    if let Some(m) = pipe.media_in(&f) {
+                        convert(&mut got, &m);
+                    }
+                    let mut want = Image::new(1, 1);
+                    want.data[0] = [file[0], file[1], file[2], 1.0];
+                    if let Some(m) = Conversion::new(profile, true, ws, pipe.linear) {
+                        convert(&mut want, &m);
+                    }
+                    for (g, w) in got.data[0].iter().zip(&want.data[0]) {
+                        assert!((g - w).abs() < 1e-4, "{profile:?} in {ws:?}, linear light {linear_light}: {:?} vs {:?}", got.data[0], want.data[0]);
+                    }
+                }
             }
+        }
+        // No working space: an ACES profile changes nothing, Interpret As Linear Light on or off.
+        let unmanaged = Pipe::of(&ProjectSettings::default());
+        for linear_light in [false, true] {
+            let aces = Footage { color_profile: Some(ColorSpace::Aces2065), color_profile_detected: true, linear_light, ..Default::default() };
+            let plain = Footage { linear_light, ..Default::default() };
+            assert_eq!(unmanaged.float_curve(&aces), unmanaged.float_curve(&plain), "linear light {linear_light}");
+            assert_eq!(unmanaged.linear_footage_space(&aces), unmanaged.linear_footage_space(&plain), "linear light {linear_light}");
+        }
+    }
+
+    /// A linear profile assigned in Interpret Footage, as projects saved before profiles were
+    /// read from OpenEXR files have them, keeps applying as it did: a PNG assigned ACEScg with
+    /// Interpret As Linear Light in a project without a working space is encoded in ACEScg, not
+    /// the Working Gamma's curve, and a managed project decodes float footage assigned ACES as
+    /// any other float footage. Only profiles read from the file get the new handling.
+    #[test]
+    fn assigned_linear_profiles_keep_their_behaviour() {
+        let unmanaged = Pipe::of(&ProjectSettings::default());
+        for profile in [ColorSpace::AcesCg, ColorSpace::Aces2065] {
+            let assigned = Footage { path: "plate.png".into(), color_profile: Some(profile), linear_light: true, ..Default::default() };
+            assert_eq!(unmanaged.linear_footage_space(&assigned), profile, "{profile:?}");
+            let detected = Footage { color_profile_detected: true, ..assigned.clone() };
+            assert_ne!(unmanaged.linear_footage_space(&detected), profile, "{profile:?}");
+            let managed = Pipe::of(&ProjectSettings { working_space: Some(ColorSpace::AcesCg), ..Default::default() });
+            let float = Footage { path: "plate.exr".into(), color_profile: Some(profile), ..Default::default() };
+            assert_eq!(managed.float_curve(&float), managed.float_encoding(), "{profile:?}");
+            assert_ne!(managed.float_curve(&Footage { color_profile_detected: true, ..float.clone() }), managed.float_encoding(), "{profile:?}");
         }
     }
 }

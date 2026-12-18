@@ -114,6 +114,10 @@ ffmpeg elsewhere) to check the code tables against an independent implementation
   stitching and PostScript calculator (type 4) functions.
 - **Pages:** any page ([`parse_page`], [`page_count`]); File ▸ Import takes `page` (from 1) and
   the Import dialog asks for it; footage remembers its page (`Footage::page`).
+- **VectorCraft documents** (`.vectorcraft`, plain or compressed): the PDF the document carries
+  when VectorCraft saved it with Create PDF-Compatible File, one page per artboard, read through
+  `craft-doc` from craft-libs. The footage codec is `VectorCraft`. A document saved without that
+  option has no PDF, and importing it reports an error that names the option.
 
 ## Limitations
 
@@ -144,9 +148,10 @@ ffmpeg elsewhere) to check the code tables against an independent implementation
 ## Shared parser setup and bounds
 
 The workspace pins `craft-pdf` to `craft-libs` Git revision
-`92d392cff132eaf53e13afff77f38b5c11b73aa0`, with `default-features = false` and only the explicit `read`
-feature. This excludes the backend's bundled fonts and Adobe CMaps and preserves EffectCraft's
-font and asset policies. The shared parser does not change the supported drawing operators,
+`091863e4a615f38743bfd5d6dc62a2e8f37cd5d5`, with `default-features = false` and only the explicit `read`
+feature; `effectcraft-pdf` adds `fonts`, which has no dependencies and brings only the single-byte
+encoding tables and the Standard-14 font metrics. This excludes the backend's bundled fonts and
+Adobe CMaps and preserves EffectCraft's font and asset policies. The shared parser does not change the supported drawing operators,
 image codecs, continuously rasterized SVG tree, editable shapes, or EPS interpreter.
 This revision removes an unchecked lazy-array read and preserves later values and pages after
 sign-only numeric entries; the app exercises those inputs through its object adapter, public

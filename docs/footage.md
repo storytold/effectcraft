@@ -12,7 +12,9 @@ the way it does in After Effects, and every step is a command an agent can run t
   they also become layers there.
 - **The Media Browser** (Window ▸ Media Browser) browses folders and imports what you pick.
 
-Agents: `file.import {"paths": ["/shots/plate.mov", "/shots/logo.psd"]}`.
+Agents: `file.import {"paths": ["/shots/plate.mov", "/shots/logo.psd"]}`. `mediaBrowser.list
+{"path": "/shots", "collapseSequences": true}` lists a folder with each numbered run as one entry
+(`sequence`: its file count, first and last frame, missing frames and files).
 
 ## Image sequences
 
@@ -21,13 +23,20 @@ VFX plates, 3D renders and hand-drawn animation usually come as numbered stills:
 plays like a movie. Its name shows the range, for example `shot_[0001-0250].png`, and its type in
 the Project panel is *Image Sequence*.
 
-**File ▸ Import ▸ File…:** pick any one numbered file of the run. The *Import Image Sequence*
-dialog shows the run it found (and any missing frames) with these options:
+**File ▸ Import ▸ File…:** the desktop app's import file browser lists the folder with the
+sequence options under the file list. Tick **Collapse sequences** to see each numbered run as one
+entry with its frame range and number of files, for example `shot_[0001-0250].png`; pick one or
+several and each imports as its own sequence. With **Collapse sequences** off, pick any one
+numbered file of the run and turn on the file-type sequence option, such as **PNG Sequence**.
+The options below the list show the run it found (and any missing frames). **Import Folder**
+imports the picked folder, or the one shown. **System Dialog…** opens the system's file dialog
+for this import; Settings ▸ Import ▸ Use System File Dialog for Import does so every time, and
+the *Import Image Sequence* dialog then asks after the pick. The options:
 
 | Option | What it does |
 |---|---|
 | **PNG Sequence** (EXR, TIFF, JPG… after the file type) | On: the whole run imports as one sequence. Off (the default, as in After Effects): the picked files import as stills. |
-| **Force alphabetical order** | Imports every image of that type in the folder in name order, whatever the numbering, and plays the files one after another (gaps in the numbering don't count). Use it for files that aren't numbered consistently. |
+| **Force alphabetical order** | Plays frames in name order without gaps. Selected collapsed runs stay separate. With **Collapse sequences** off, select one image to bring in every image of that type in the folder. |
 | **Frame rate (fps)** | The sequence's frame rate. The default comes from Settings ▸ Import ▸ Sequence Footage (30 fps). |
 
 Other ways in:
@@ -117,20 +126,44 @@ false` goes back to Use Source File Timecode). Cineon Settings: `{"logConversion
 
 Float OpenEXR renders hold linear light; EffectCraft sRGB-encodes them as they are read, like
 After Effects with Interpret As Linear Light for 32 bpc, unless the item preserves RGB (above).
-A multi-layer file shows its main RGBA channels, as in After Effects. Renders that keep every
-pass in named layers (Blender's `ViewLayer.Combined`, its compositor's File Output `Image`,
-Nuke's `beauty`) show the beauty pass: the layer named Combined, Beauty, Image, RGBA, RGB or
-Color, else the first colour layer that isn't a data pass. Cryptomatte, depth, mist, normals,
-vectors, positions and IDs are never the picture. EXtractoR reads every other layer and channel.
+
+**ACES files.** A single-part file whose `chromaticities` attribute names the ACES primaries
+imports with that colour profile: AP0 as ACES2065-1, AP1 as ACEScg (Interpret Footage ▸ Assign
+Profile shows it, and you can change it). In a colour-managed project, float footage whose ACES
+profile was read from the file is converted from its linear values into the working space, with
+Interpret As Linear Light on or off. Without a working space that profile is ignored, as in After
+Effects. Untagged files (Rec. 709 primaries, as OpenEXR assumes), other primaries, and
+multi-part, tiled or deep files keep the default interpretation; assign an ACES profile to those
+by hand and turn on Interpret As Linear Light: a profile assigned by hand (also one you change on
+a tagged file) converts the float footage from its linear values only with Linear Light on, and
+is not ignored without a working space.
+
+A multi-layer file shows its main picture, as in After Effects: the channels without a layer
+prefix, `R`, `G`, `B` (and `A`) of the first part that has all three, else the first part that
+has a `Y` (its `Y` and `A`) as grey. Renders that keep every pass in named layers (Blender's
+`ViewLayer.Combined`, its compositor's File Output `Image`, Nuke's `beauty.R`) have no main
+picture and show black at the file's size, as After Effects shows them; EXtractoR (and
+Cryptomatte and the 3D Channel effects) read every layer and channel by name.
 
 Footage on its own keeps only the channels of its picture (a single-part file still
 decompresses all of its pixels to read them). Once an effect reads an item's channels
 (EXtractoR, Cryptomatte, the 3D Channel effects), each frame, the first included, is decoded
-once for the picture and the effects together, and kept for a while: about 1 GB of decoded
-channels (512 MB in the browser), a soft bound, as the newest file and files still in use
-stay whatever their size. Several frames asking for the same file at once wait for one
-decode. Once no enabled effect reads the item any more, its frames go back to the picture's
-channels alone.
+once for the picture and the effects together, and only the channels the effects pick are
+read (EXtractoR's channel names, Cryptomatte's layer, the 3D Channel effects' channel popups).
+The decoded channels are kept for a while, in the one memory budget the caches share
+(Settings ▸ Memory & CPU, see [preferences.md](preferences.md)): the least valuable item goes
+first, whichever cache holds it, and among channel sets and frames that cost the same to decode
+again, the least recently used; in the browser the channels take at most 256 MB, the footage
+frames' cap there. Files still in
+use stay whatever their size. The picture is kept once, converted: its own R, G, B and A planes are
+not kept beside it, unless an effect names one of them. Several frames asking for the same
+file at once wait for one decode. Once no enabled effect reads the item any more, its frames
+go back to the picture's channels alone.
+
+The parameters that pick channels (EXtractoR's Red, Green, Blue and Alpha, Cryptomatte's Layer
+and Layer Name, 3D Channel Extract's 3D Channel, ID Matte's Aux. Channel, IDentifier's Channel Type) can't be animated, as in After Effects, where they have no
+stopwatch either: they take no keyframes and no expression. A document that animated one
+opens with its first value.
 
 The Cryptomatte effect keys objects by their Cryptomatte ID passes, with the names from the
 file's manifest. Pick them with the eyedropper next to its Selection, then click in the
@@ -179,8 +212,10 @@ including files overwritten at the same path and byte size.
   File ▸ Open tries each missing file at the same place under the project's new folder, without
   marking the project modified.
 - **File ▸ Reload Footage** (Ctrl+Alt+L) reads the files again. A sequence picks up frames
-  added to its folder (a render still in progress) and keeps its interpretation; a still is
-  read as its one file, even when numbered files sit next to it.
+  added to its folder (a render still in progress) and keeps its interpretation, except a
+  colour profile read from the file (an ACES OpenEXR's), which follows the first frame as it is
+  now (or goes, when the file no longer names one); a still is read as its one file, even when
+  numbered files sit next to it.
 
 **File ▸ Dependencies ▸ Relink Missing Footage…** searches a chosen folder and its subfolders
 for missing source files on the desktop. It relinks unique exact filenames whose decoded type,

@@ -10,9 +10,62 @@ limits. This guard does not change ordinary-file overwrite defaults or add anoth
 
 | Interface | Best for | Needs a window |
 |---|---|---|
-| **MCP** (`effectcraft-cli mcp`) | Claude Code and other MCP clients | no (headless), or yes with `--bridge` |
+| **MCP** (`effectcraft-cli mcp`) | Claude Code and other MCP clients | the open window while the ArtCraft Launcher lets agents use EffectCraft, otherwise headless |
 | **CLI** (`effectcraft-cli exec/get/set/...`) | one-shot scripting and CI; JSON output with `--json` | no |
 | **Control channel** (`effectcraft --control 9877`) | driving and seeing the live UI; see [control-protocol.md](control-protocol.md) | yes |
+
+While the desktop app is open, a `.ecproj` saved by another process (CLI, headless MCP, an editor)
+is detected by the project watcher (1 s while the window is in front, 5 s otherwise) and reloaded
+into the running session once it is clean and idle. Unsaved GUI work is never discarded: the change
+is held and the status line asks for File ▸ Revert. Prefer the open window (below) for agent edits
+so they apply directly to the live session instead of going through a file round-trip.
+
+## Agents in the open window
+
+The ArtCraft Launcher has one switch for every Craft app: **Settings › AI agents › Let AI agents
+use Craft apps**. Turning it on registers the suite once in your MCP clients (Claude Desktop,
+Claude Code, Cursor, LM Studio). EffectCraft writes no client configuration of its own. While the
+switch names EffectCraft (behind the suite's `AI-MCP` flag):
+
+- **The open window serves agents.** It listens on `127.0.0.1` with a per-launch token and
+  publishes where in its settings folder (`agent-connection.json`, which holds the port, the
+  process id and the token file, but no secret). When the switch turns off, it stops at once and
+  removes the file. A file left behind by a crash is removed at the next start. This is the shared
+  `craft_automation::agents::AgentLink`; see [control-protocol.md](control-protocol.md#agents-channel).
+- **Plain `effectcraft-cli mcp` finds it** on every tool call, so the client's configuration holds no
+  port and no token, and EffectCraft may start, quit or change port while the client stays
+  connected. The CLI checks that the window holds the token before it sends anything (challenge
+  handshake). While agents aren't let in, the session runs headless. While they are and EffectCraft
+  is closed, the closed-app choice below decides. A session that went headless stays headless.
+- **When EffectCraft is closed**, Settings › AI Agents decides:
+  - start EffectCraft and wait (the default);
+  - use a session without a window, with the agent folders;
+  - report "EffectCraft isn't running: open it, then try again."
+
+  `--when-closed launch|headless|error` overrides the setting for one session, and `--headless`
+  never uses the window. So do `--autosave` and the project options (`--project`, `--demo`,
+  `--empty`).
+- **Agent folders.** Agent requests open files only from the agent folders and save only into
+  them, in the window too: the Automation Read and Write Folders on the Agents page, or
+  `Documents/ArtCraft/Agents/EffectCraft` (created when first used) when they are empty. The checks
+  are the same as for `--automation-read-root` / `--automation-write-root` (see
+  [MCP conventions](mcp.md#confining-file-access)). They cover each command an agent runs, and the
+  commands its queued keys and clicks run until they have been applied. A screenshot or frame
+  without a file comes back inline. A project an agent opens reads its footage only inside the
+  agent folders, as a headless session does: footage outside them shows as missing until the person
+  opens a project themselves. A folder that can't be used means no file access, never
+  unrestricted access, and the Agents page says why. The `agent_folders` tool names the folders the
+  session really uses. Agents can't change the agent settings; only the person can.
+  `--automation-read-root` / `--automation-write-root` on plain `mcp` bind calls to the window too:
+  they must pass both those and the window's agent folders.
+- **Settings › AI Agents** (shown with the `AI-MCP` flag) has the launcher's state, the port agents
+  connect on, Control Port, the two folders and the closed-app choice. These settings are saved as
+  you change them, in `agents.json` in the settings folder, where `effectcraft-cli mcp` reads them.
+  Browse… doesn't open a folder picker on this page yet: type the path.
+
+What the person does in the window is never confined. `--control` (below) is separate: it keeps
+its own channel for the whole run, and the Agents page then says the launch options manage the
+connection.
 
 ## MCP setup
 
@@ -44,8 +97,12 @@ Desktop, Cursor and the like) take the same `command` and `args`.
   unless you add `"--gpu"` (`["mcp", "--gpu"]`), which attaches the GPU compositor on a device of
   its own; if no adapter is usable the server says why and exits. `get_project`'s `renderer`
   (`render.backend`) reports `active` (`gpu` / `cpu`) and, on the CPU, `why`.
-- **Bridge** (`["mcp", "--bridge", "9877"]`): drives a running `effectcraft --control 9877`, so you
-  see every change live. Bridge mode adds `screenshot` and the `ui_*` tools.
+- **Bridge** (`["mcp", "--bridge", "9877"]`, deprecated): drives a running `effectcraft --control 9877`,
+  so you see every change live. Bridge mode adds `screenshot` and the `ui_*` tools. It signs in with
+  the token the app keeps for that port ([control-protocol.md](control-protocol.md#authentication)),
+  so run it as the same user as the app. Plain `mcp`
+  reaches the open window by itself (see above); `mcp --bridge` prints a deprecation line and will be
+  removed in a later release.
 
 After a broken connection, the bridge retries explicitly read-only control queries once.
 Engine commands, UI edits and unknown methods whose transmission or reply fails report an
@@ -60,7 +117,7 @@ The release packages ship `effectcraft-cli` alongside the desktop app, so no bui
 |---|---|
 | Windows (MSI) | `%LOCALAPPDATA%\Programs\ArtCraft\EffectCraft\effectcraft-cli.exe` by default (`C:\Program Files\ArtCraft\EffectCraft\effectcraft-cli.exe` for an all-users install, under `Program Files (x86)` instead for the 32-bit build, or wherever you installed it otherwise), not on `PATH` |
 | Linux (deb, rpm) | `/usr/bin/effectcraft-cli` |
-| macOS | the separate `effectcraft-cli-<version>-macos-<arch>.zip` release asset (the `.app` holds only the desktop app) |
+| macOS | `EffectCraft.app/Contents/MacOS/effectcraft-cli` inside the app, or the separate `effectcraft-cli-<version>-macos-<arch>.zip` release asset |
 
 ```sh
 # Windows (PowerShell), default install folder
@@ -118,20 +175,30 @@ See [MCP conventions](mcp.md) for core tools, resources, strict arguments, and r
 | `list_effects {filter?, compact?}` | Effect ids, names, categories, GPU / 32-bpc support and parameters; `compact` lists only ids, names and categories. |
 | `list_fonts {query?, variable?, rescan?}` | Font families text layers can use, bundled and installed, with their styles, origin, whether each is a variable font and own-language name; `variable` lists only variable fonts; `rescan` picks up fonts installed since launch. |
 | `add_effect {layer, effect, values?, comp?}` | Apply an effect and set its parameters in one call and one undo step (a failing value leaves nothing applied); returns the instance path (`effects/#n`) and its parameter paths. |
-| `render_frame {comp?, time?, max_side?, path?, inline?, transparent?}` | Returns a PNG image of a frame; `transparent: true` keeps the alpha (as an RGB + Alpha render writes it) instead of compositing over the comp background. |
+| `render_frame {comp?, time? \| times?, columns?, labels?, max_side?, path?, inline?, transparent?}` | Returns a PNG image of a frame; `transparent: true` keeps the alpha (as an RGB + Alpha render writes it) instead of compositing over the comp background. `times` (1 to 64 comp seconds, not with `time`) returns one contact-sheet PNG instead, the frames tiled row by row in the order given: `columns` sets the grid width (default near-square), `max_side` applies to each cell (default 320; a sheet is at most 7680 pixels on a side), `labels` (default true) draws each cell's time. The metadata gives `comp`, `times`, `columns`, `rows`, `cellWidth`, `cellHeight`, `width` and `height`. `path` writes the sheet in a headless session; bridged, a sheet comes back inline only. |
 | `open_project {path \| demo \| new}` / `save_project {path?}` | Open and save files. |
-| `undo {steps?}` / `redo {steps?}` | History. |
-| `history {goto?}` | The branching undo history (History panel): every state with its index, id, label, branch depth and whether it's current; `goto` (an index or id) jumps to any state, on any branch, without losing the others. |
+| `undo {steps?, expect?}` / `redo {steps?, expect?}` | History. `steps` (default 1) are taken as one engine command (`edit.undo` / `edit.redo` with `steps`), so no edit by the window or another controller can fall between two of them; the answer is `{steps, undoStack}`, `steps` being how many were done (fewer than asked when the history runs out). `expect` is a state id from `history`: the call refuses, changing nothing, when that state is not the current one (see History below). |
+| `history {goto?, expect?}` | The branching undo history (History panel): every state with its index, id, label, branch depth and whether it's current; `goto` (an index or id) jumps to any state, on any branch, without losing the others; `expect` (a state id) makes the jump refuse, changing nothing, unless that state is the current one. |
 | `script_ui {action?, window?, widget?, value?, result?}` | Drive ScriptUI windows that scripts opened: `list` (default) the open windows, `get` a window's control tree, `click` a button / checkbox / radio button, `set` text, a slider or a list item, `close` a window (`result`: what a dialog's `show()` returns, default 2 = Cancel). |
 | `batch {steps: [{command, params}], label?, atomic?}` | Several commands in one call and one undo step (`engine.batch`); `"$N.key"` in a param is step N's result (`"$1.layer"`). A failing step rolls the batch back and names the step. |
-| *(bridge)* `screenshot {panel?, id?, max_side?, path?}`, `ui_inspect`, `ui_elements {prefix?}`, `ui_click`, `ui_drag`, `ui_key`, `ui_type`, `ui_set`, `control {method, params}` | Look at and operate the live window. |
+| *(window)* `screenshot {panel?, id?, max_side?, path?}`, `ui_inspect`, `ui_elements {prefix?}`, `ui_click`, `ui_drag`, `ui_key`, `ui_type`, `ui_set`, `control {method, params}` | Look at and operate the live window. |
 | `command_list` | List commands (same arguments as `list_commands`). |
 | `command_run {id, params?}` | Run a command. |
 | `command_batch {steps, stop_on_error?}` | Run commands in order with per-step results; each edit has its own undo step. |
 | `doc_inspect` | Project overview and active composition. |
-| `render_preview` | Render a PNG without writing a file (`comp`, `time`, `max_side`, `transparent`). |
+| `agent_folders` | The folders this session's file commands may open from (`read_folder`) and save to (`write_folder`), or `unrestricted: true` for the deprecated `--bridge` started without automation roots. In the open window, the window answers from the agent folders it uses. |
+| `render_preview` | Render a PNG without writing a file (`comp`, `time`, `max_side`, `transparent`), or a contact sheet of several times (`times`, `columns`, `labels`, as `render_frame`). |
 
-Layers are referenced by id (from `get_comp`), `"#n"` (1-based index from the top) or name. Comps are
+Layers are referenced by id (from `get_comp`), `"@id"`, `"#n"` (1-based place from the top) or name.
+A bare number is an id when a layer of the comp has it, and otherwise the 1-based place it spells, so an
+id that was kept after its layer was deleted can land on another layer. For an id held across calls send
+`"@id"` instead: it is that id and nothing else, and the call is refused when no layer has it. The same
+`"@uid"` form names an effect (`effect`, `effects`), a mask (`mask`) or a text animator (`animator`) by
+its uid; their bare numbers are read as a uid first, then as a 1-based place. A layer, effect, mask or
+animator whose name is `@` followed by digits is reached by its id or place, not by that name. An
+`"@id"` whose digits are past `u64` names nothing and is refused too; for `liquify.stroke` and
+`liquify.clear`, an explicit `effect` that is not a uid or such an id is refused, and the last Liquify
+effect is the default only when `effect` is omitted. Comps are
 referenced by id or name, and default to the active comp. An id may also be sent as a string (`"98"`):
 an all-digit string that matches no name is taken as the id. Property paths come from `get_layer`, for
 example `transform/position`, `transform/opacity`, `effects/#1/blurriness` or `@57` (by uid). Times
@@ -142,9 +209,12 @@ Use MCP `execute_command` for engine commands `prop.set`, `prop.addKey`, `keys.s
 `keys.select` with `timeBase: "layer" | "comp"`; omitted means `layer`. The convenience tools
 `set_property` and `add_keyframe` take the same `timeBase` (layer time when omitted). The input base applies to
 both `keys.set.time` and `newTime`, and to every `keys.select.keys[].time`.
-Omitted `prop.set` or `prop.addKey` times use the target comp's CTI. Supplied write times snap
+Omitted `prop.set` or `prop.addKey` times use the target comp's CTI. By default, supplied write times snap
 to its nearest comp frame before conversion to stored layer time, including stretched or
-reversed layers; existing `keys.set` neighbor constraints and roving adjustment still apply.
+reversed layers. For subframe keys, use `execute_command` with `prop.addKey` and
+`snapToFrame: false`. With that option and an explicit `timeBase`, the command also returns the
+zero-based `index` of the inserted or replaced key. Existing `keys.set` neighbor constraints and
+roving adjustment still apply.
 
 Explicit bases add timing metadata to mutation replies; `keys.select` reports timing in
 `keys[]` for the resulting selection. Returned key `time` and `layerTime` are layer seconds;
@@ -153,6 +223,11 @@ their existing JSON value/count replies even outside the active range. Timing me
 carries outside-range warnings; the existing objects from `keys.set` and `prop.get.keys[]`
 also report both bases and warnings. `prop.get.time` is comp seconds. Separated Position
 `prop.set` retains per-axis replies; for these commands, `path` or `prop` identifies a property, not a group.
+
+On a stretched layer, `compTime` and a script's `keyTime(i)` are approximate when no comp
+tick maps to the stored layer tick. Adjacent keys can then share a comp time. To edit one
+key, pass its `layerTime` as `time` to `keys.set` with `timeBase: "layer"`. In a script,
+use `setValueAtKey(i, value)` with the key's one-based index.
 
 Set offsets with `layer.timing {layer, start: 10.5}`; `in`, `out` and `delta` also use comp seconds; `inDelta` / `outDelta` trim each layer from its own in/out point.
 For an unstretched layer starting at 10.5 s in a 30 fps comp,
@@ -202,7 +277,8 @@ Things that tripped up a long agent-driven session (a multi-scene 3D piece built
 - **Layer time vs comp time.** `add_keyframe` and `set_property` with `time` take layer time;
   `get_property` and `render_frame` take comp time. Those tools and the engine keyframe commands
   default to layer time; pass `timeBase: "comp"` to supply comp seconds on offset or
-  stretched layers. `run_script`'s `setValueAtTime` and `keyTime` also use comp time. Without an
+  stretched layers. In `run_script`, `setValueAtTime`, `setValuesAtTimes` and `addKey` keep
+  subframe times in comp seconds, the same time base that `keyTime` returns. Without an
   explicit engine time base, subtract the layer's start time before keying an unstretched layer
   ([#257](https://github.com/storytold/effectcraft/issues/257)).
 - **Moving a layer in time.** `execute_command layer.timing {"layers":["Scene 2"],"start":5.1}` sets
@@ -238,7 +314,7 @@ Things that tripped up a long agent-driven session (a multi-scene 3D piece built
 
 ### Cookbook (from end-to-end QA)
 
-The scenarios in `crates/automation/tests/qa/` and `apps/effectcraft-cli/tests/it/qa_template.rs`
+The scenarios in `crates/automation/tests/it/` and `apps/effectcraft-cli/tests/it/qa_template.rs`
 build real projects through these interfaces; they are worked examples of everything below.
 
 * **Name things when you create them**: `layer.newText`, `layer.newShape`, `layer.newSolid`,
@@ -320,6 +396,14 @@ build real projects through these interfaces; they are worked examples of everyt
   only on those properties (the Timeline passes its revealed ones, as J / K and Ctrl+Alt+A do).
 * **Easing with Keyframe Velocity**: select keys by path, `keys.select {"keys":[{"layer":"Ring","path":"contents/trim/end","time":0}]}`,
   then `keys.velocity {"outSpeed":0,"outInfluence":33.33}`.
+  `keys.delete`, `keys.velocity` and `keys.interpolation` also take the keys themselves, in
+  `keys.select`'s form, and the composition they are in: `keys.delete {"comp":"Intro","keys":[{"layer":"Ring","path":"contents/trim/end","time":0}]}`
+  acts on those keys of that composition (the active one when `comp` is left out) and leaves the
+  active composition and every key selection as they were, except that a deleted key is no longer selected. A key
+  entry gives `time` (snapped to the nearest stored key, read in `timeBase`) or `index` (the 0-based place of the stored key in its
+  property, with no time conversion; both is refused). A key
+  that matches nothing refuses the whole call. `keys.select` only selects in the active composition and refuses a
+  `comp` that names another.
 * **Gradients**: `set_property {"path":"contents/gfill/colors","value":["#0080ff","#ffff00"]}` or
   `{"colors":[[0,"#0080ff"],[1,[1,1,0]]],"opacities":[[0,1],[1,0.5]]}`.
 * **Projects**: `file.import` takes `.ecproj` / `.ecprojx` and After Effects projects (`.aep`, `.aepx`)
@@ -340,8 +424,9 @@ build real projects through these interfaces; they are worked examples of everyt
 * **OCIO effects**: with Configuration ▸ Custom, `configFile` is a `.ocio` path or the config's
   text; `effect.warning {layer, effect}` says what Effect Controls warns about (a config it
   can't read, a colour space it lacks, transforms that pass colours through) or `null`.
-* **Multi-layer OpenEXR**: the footage shows the beauty pass (an unnamed RGBA layer, else
-  Combined / Beauty / Image / RGBA…, never Cryptomatte or depth). `layer.channels {layer}`
+* **Multi-layer OpenEXR**: the footage shows the main picture as After Effects does (the
+  unprefixed `R`, `G`, `B` (`A`) of the first part with them, else `Y` as grey; a file of named
+  layers only, such as Blender's `ViewLayer.Combined.R`, is black). `layer.channels {layer}`
   lists a footage layer's EXR layers and
   channels (`{"layers":[{"name":"diffuse","rgba":["diffuse.R","diffuse.G","diffuse.B",""]}]}`);
   EXtractoR shows them when its `red` / `green` / `blue` / `alpha` are set to those names
@@ -351,7 +436,11 @@ build real projects through these interfaces; they are worked examples of everyt
   radius (`roundness`, layer pixels) is set when it's added and changed later with
   `mask.setRoundness {layer, mask, roundness}` (0 = square corners); it only reshapes a rectangular mask.
 * **Renders**: `renderQueue.add {comp, format: h264|prores|webm|png…, channels: rgba,
-  proresProfile: 4444, output}` then `renderQueue.render {"wait": true}`. Check a render by
+  proresProfile: 4444, output}` then `renderQueue.render {"wait": true}` (an item whose footage is
+  missing or outside the read roots fails unless `allowMissing: true`, see [mcp.md](mcp.md)). For an asynchronous
+  render, poll `renderQueue.progress {}` for frame counts, percentage, rate and ETA. A finished
+  job returns its most recent item's outcome in `lastItem`; before the first render this is null.
+  Check a render by
   importing it (`file.import`, `file.newCompFromSelection`) and `render_frame {transparent: true}`
   for its alpha (ProRes 4444 and WebM VP9 alpha both read back as straight alpha).
   OpenEXR sequences (`format: exr`) are scan-line files, linear and premultiplied, and take
@@ -386,6 +475,17 @@ build real projects through these interfaces; they are worked examples of everyt
 * **Essential Graphics**: controls can be addressed by name (`essential.set {"layer":"#1",
   "control":"Title","value":"John Smith"}`); a command that targets an explicit `comp` runs even
   when the active comp would disable it (`essential.exportTemplate {"comp":"Lower Third", …}`).
+  A template instance also has an identity (`instance`, a number) that the engine never gives to
+  another instance in the process: `essential.importTemplate`, `layer.addItem`, `comp.info` (per
+  layer) and `essential.instance` answer it, and `essential.set`, `essential.pushToComp`,
+  `essential.revert` and `essential.instance` accept it in place of `comp` and `layer`. Composition
+  and layer ids are given out again (after an undo, or in another project), so a script that keeps
+  an instance across edits should keep this number. A call whose `instance` names an instance that
+  is gone (a new, opened, reverted or closed project; an undo or history jump that removed it; its
+  layer deleted) is refused with `instance N no longer exists: ...` and changes nothing; a redo or
+  history jump that brings the same instance back makes the number valid again. Identities are not
+  saved: a project that is opened gives its instances new ones. `instance` together with a `layer`
+  that is another layer is refused.
   The CLI also renders an exported template directly:
   `effectcraft-cli render --template lt.ectemplate --values values.json --out 'title_[#####].png'`.
   `values.json` is an object such as `{"Title":"John Smith","Bar Color":"#00c080","Bar Opacity":50}`;
@@ -397,7 +497,21 @@ build real projects through these interfaces; they are worked examples of everyt
   Values must fit in 1 MiB. Invalid JSON, unknown controls and invalid values fail before rendering.
   Template mode cannot be combined with `--project`, `--demo`, `--bridge`, `--queue` or `--comp`.
 * **History**: Levels of Undo defaults to 32 (`prefs.set {"key":"general.undoLevels","value":99}`);
-  `history` lists branches and `history {"goto": id}` jumps between them. A command that changes
+  `history` lists branches and `history {"goto": id}` jumps between them. A state's id (`s` and
+  hexadecimal digits) is never given to another state of the session, not after the history
+  dropped the state (undo levels, Purge ▸ Undo) and not after New or Open Project; a state keeps
+  its id across undo, redo and jumps, and ids do not carry over to a reopened project. When
+  another controller may act on the same session, name the state you expect to leave:
+  `undo {"expect": id}`, `redo {"expect": id}` and `history {"goto": …, "expect": id}` (engine
+  commands `edit.undo`, `edit.redo`, `edit.history`, `edit.history.goto`) refuse with a bad-params
+  error naming both ids, changing nothing, when `id` is not the current state. `steps` checks it
+  once, against the state before the first step, and `undo` / `redo` run all their steps inside
+  that one command (one `engine.execute`, also over the GUI bridge), so the guard covers the whole
+  call: it either takes every step it can or refuses before the first; there is no partial result
+  from a mismatch. Without enough history the steps stop early and the answer's `steps` counts
+  those done. A wrong `expect` is refused even when there is nothing to undo or redo. An edit
+  that folds into the previous step (the same `merge` key, as in a drag) adds no undo step but
+  gives the current state a new id, so an id read before it is stale. A command that changes
   nothing (a value set to what it already is) records no undo step. `get_state` reports `dirty`
   (unsaved changes); it follows undo, so undoing back to the saved state clears it.
 * **Unsaved changes**: commands run through MCP / `engine.execute` never ask to save. In the
@@ -492,8 +606,9 @@ between the layer's In and Out points in the background ("Analyzing in backgroun
 then "Stabilizing..."; `warp.status` reports `progress`, `banner`, whether the effect is
 `analyzed`, and the current frame's `warp` matrix, `autoScale` and `crop`); `warp.cancel` stops it
 without writing anything. The analysis is stored in the effect (saved with the project) and is
-one undo step; trimming, slipping, time-remapping or replacing the layer's source clears it and
-the app re-analyses automatically (headless: run `warp.analyze` again). Settings are ordinary
+one undo step; trimming, slipping, time-remapping or replacing the layer's source, editing its
+masks, the effects above the Warp Stabilizer or, on a precomp layer, the precomp's contents
+clears it and the app re-analyses automatically (headless: run `warp.analyze` again). Settings are ordinary
 properties under the instance's groups, e.g. `effects/#1/stabilization/result` (0 Smooth Motion,
 1 No Motion), `effects/#1/stabilization/smoothness`, `effects/#1/stabilization/method`,
 `effects/#1/borders/framing` (0 Stabilize Only … 3 Stabilize, Synthesize Edges),
@@ -540,7 +655,8 @@ Each edit is one undo step; the first create adds the one-node "3D Tracker Camer
 startFrame?: 1, includePoints?: true}` exports the solve as an executable Blender scene script:
 baked camera/lens/focus, synced video background, points and ground. See
 [Blender camera export](blender-camera-export.md) for framing, assumptions and limitations.
-Changing the layer's frames clears the analysis; changing `effects/#1/shotType`,
+Changing the layer's frames, masks, the effects above the tracker or a precomp's contents
+clears the analysis; changing `effects/#1/shotType`,
 `effects/#1/horizontalAngleOfView`, `effects/#1/advanced/solveMethod` re-solves the stored tracks.
 
 ```sh
@@ -685,7 +801,15 @@ Scripts that build ScriptUI windows publish them to the session; agents drive th
 
 A dialog's `show()` waits for the user: the `script.run` / `file.runScript` reply carries
 `"waiting": true`, and the script continues (its final output arrives in the reply of the click
-that closes the dialog). File ▸ Scripts: `file.scripts.list`, `file.runScript {"name": …}`,
+that closes the dialog). A script's file dialog (`File.openDialog`, `File.saveDialog`,
+`Folder.selectDialog`, `openDlg` / `saveDlg` / `selectDlg`, as a Browse… button calls them) waits
+the same way in the app, which shows it. `scriptui.fileDialogs` lists the dialogs scripts wait on
+(`{id, host, kind: open|save|folder, prompt, exts, label, any, many, start, shown}`; `shown`: the
+app has shown it) and `scriptui.fileDialog {"id": …, "paths": […]}` (or `null`: cancelled) answers
+one. On Windows the system dialog blocks the app's window until a person closes it, so an agent
+can't answer it there; on macOS and Linux it doesn't block. The script's windows refuse events
+meanwhile, except `scriptui.close`, which cancels the file dialog first. Without the app (headless
+runs), in the Script Console and in Shutdown scripts these return `null` at once. File ▸ Scripts: `file.scripts.list`, `file.runScript {"name": …}`,
 `file.installScript` / `file.installScriptUIPanel {"path": …}`, `window.scriptPanel {"name": …}`,
 `window.restoreScriptPanels` (the panels open when the app last quit), `file.runStartupScripts` and
 `file.runShutdownScripts` (the scripts in `Scripts/Startup` and `Scripts/Shutdown`; the second closes
@@ -753,7 +877,9 @@ in the Plug-in Library: [publishing-plugins.md](publishing-plugins.md).
 
 * `edit.history.list` lists every undo state as a tree (undoing then editing keeps the undone
   states as a branch); `edit.history.goto {"index": n}` (or `id`, or `steps`) jumps to any of
-  them. MCP: the `history` tool.
+  them. MCP: the `history` tool. A listed id names that state for the whole session; `edit.undo`,
+  `edit.redo`, `edit.history` and `edit.history.goto` take an optional `expect` (the id of the
+  state the caller thinks is current) and refuse, changing nothing, when it is not.
 * `puppet.recordPin {"layer": "#1", "pin": "Puppet Pin 1", "samples": [[t, x, y]…]}` records a
   drag (t = seconds since it began, effect space) into Position keys at the comp frame rate from the
   current time; `puppet.recordOptions {speed, smoothing, useDraftDeformation, showMesh}`.
@@ -800,6 +926,8 @@ effectcraft-cli exec file.exportLottie '{"comp":"Main","path":"main.json","inclu
 effectcraft-cli exec file.importLottie '{"path":"anim.json"}' main.ecproj --save
 effectcraft-cli render main.ecproj --comp Main --out main.mov --format prores --progress   # progress lines on stderr for a program that reads them
 effectcraft-cli render main.ecproj --comp Main --out 'main_[#####].exr' --exr-compression piz --exr-depth half   # half-float PIZ OpenEXR frames
+EFFECTCRAFT_HELPERS=1 effectcraft-cli render main.ecproj --comp Main --out main.mov   # starts the external effect helpers first
+effectcraft-cli render main.ecproj --comp Main --out main.mov --allow-missing-effects   # renders although an effect is not installed
 ```
 
 Runs that save over the project they opened (`--save`, or `--save-as` the same file) take turns, so
@@ -809,6 +937,17 @@ the first one saved. A crash releases the lock, and the empty file left behind i
 CLI runs take the lock: the desktop app, `mcp`, and a `file.save` step in a run without `--save`
 don't. OS locks can also be unreliable over network shares and synced folders. If the lock can't be
 taken, the run warns on stderr and saves anyway.
+
+`render` exits 1 when a queued composition, or a composition nested in it, uses an enabled effect that is
+not installed, naming it, instead of leaving it out of the picture. Effects that are turned off, on layers whose
+Effects switch is off (after the render item's Effects setting, All On or All Off, is applied), or on layers that are
+never inside their composition's time are not reported, and neither are effects in compositions that are not
+rendered. Effects from an external effect helper need `EFFECTCRAFT_HELPERS=1` so the helpers are started first
+(`docs/external-helpers.md`). An effect that an After Effects import could not convert counts as not installed when the
+import kept it as a placeholder. `render` needs `--allow-missing-effects` only when it reports such a placeholder (one
+in an unrendered composition does not); an effect the import did not keep at all (see the import report) is not
+reported by `render`. `--allow-missing-effects` renders anyway and warns on stderr.
+Only `render` checks this; `render-frame`, `exec renderQueue.render` and `mcp` do not.
 
 A long `run` doesn't fit on a command line (Windows caps it at 32 767 characters, Linux one
 argument at 128 KiB). `run --args-file F` reads the same `<id> <json>` arguments one per line;
@@ -833,8 +972,9 @@ effectcraft-cli script tweak.jsx --bridge 9877              # against the live a
 
 `writeLn`/`$.writeln`/`alert` output is printed, then the value of the last expression. A script
 error exits with status 1 and `file:line:col: message`. Scripts may read files only in the
-project's folder and may not write files or use the network unless the user turns on Preferences ▸
-Scripting & Expressions ▸ Allow Scripts to Write Files and Access Network.
+project's folder and what the user picks in the script's own file dialogs, and may not write
+files or use the network unless the user turns on Preferences ▸ Scripting & Expressions ▸ Allow
+Scripts to Write Files and Access Network.
 
 `file.exportLottie` returns `{path, bytes, warnings}`: the warnings list every feature Lottie
 cannot express (most effects, cameras and lights, layer styles, audio, video footage…), so an
@@ -864,6 +1004,75 @@ not read or written.
 
 `<comp>` is an id or name, or `-` for the active comp. `<value>` is JSON (`50`, `[960,540]`,
 `"#ff0000"`) or a bare string.
+
+## Repro scripts
+
+Every journaled command the app runs (menus, panels, shortcuts, agents, scripts) goes into the session's
+command journal. A **repro script** is that journal as JSON lines, so a bug or crash becomes
+something an agent can replay and a regression test becomes a data file.
+
+```text
+// comments: lines starting with // or #; blank lines are skipped
+{"start": "new" | "demo" | {"project": "rel/or/abs.ecproj"}, "allow_errors": false}   optional, first line
+{"command": "comp.new", "params": {"name": "Main", "frameRate": 30}}
+{"command": "comp.settings", "params": {"frameRate": 0}, "expect_error": "frameRate"}
+{"expect": {"query": "comp.info", "pointer": "/frameRate", "equals": 30}}
+{"expect_no_error": true}
+```
+
+- `start`: the project to begin with (default `new`). A relative `project` path is relative to the
+  script. Other header keys (`version`, `app`, `os`, `crash`, `note`) are for people.
+- `command`: run like the app runs it. It must succeed, unless it has `expect_error` (`true`, or a
+  text the error must contain) or the header says `allow_errors` (errors are reported but
+  tolerated). A panic always fails the replay.
+- `expect`: run a command, normally a query (`prop.get`, `comp.info`, `layer.tree`, `project.summary`),
+  and compare the value at the JSON `pointer` of its result with `equals` (numbers within 1e-6).
+  Without `equals` it only checks that the query succeeds.
+- `expect_no_error`: the previous command succeeded.
+
+Where scripts come from:
+
+- `journal.export {path?}` returns `{script, steps}` (or writes `path`): the commands since the
+  project was last replaced (`file.newProject`, `file.open`, `file.openDemoProject`). Queries and
+  saves are not in it; commands a script or `file.runScript` ran are covered by that one step.
+  A successful Revert starts a new replay boundary at the saved file it reopened.
+- `help.exportRepro {path?}` saves the same for a bug report, by default to `Repros/` in the
+  settings folder (macOS `~/Library/Application Support/EffectCraft/Repros`, next to `Logs/`).
+  Confined automation must give an explicit path inside a write root; `journal.export {}`
+  remains available because it only returns the script in memory.
+- **Crash repros**: when the last-resort guard catches a panic in a command, the app writes
+  `Repros/crash-<unix time>-<command>.jsonl` there automatically (the newest 20 are kept): the
+  journal, then the command that panicked, with `"allow_errors": true` and the error in the header.
+  The error the user or agent sees names the file. Headless sessions without a settings folder
+  (the CLI, tests) don't write one.
+
+Privacy: a repro holds command ids and parameters only, never project, image or media file
+contents. Parameters can include file paths, layer and item names and text typed into text
+layers, so read a repro before sharing it.
+
+Replay one headless (a fully wired session, like the CLI's other subcommands):
+
+```sh
+effectcraft-cli replay crash.jsonl            # per-step ok/FAIL lines, then the first failure
+effectcraft-cli replay crash.jsonl --json     # {ok, panicked, steps, first_failure, skipped}
+effectcraft-cli replay crash.jsonl --keep-going
+```
+
+Replaying a repro runs its commands with your privileges and file access, including commands
+that write files or run scripts. Read repros from untrusted sources before running them, or use
+a disposable environment.
+
+It exits with status 1 when a step fails, an expectation is not met or a command panics, and
+stops at the first failure unless `--keep-going`. Steps that work on the user's files (`file.open`
+of their project, imports) need those files; replace them with a `start` project or generated
+content when you turn a report into a test. A repro only sees commands: UI state changed
+without one (a hover, a half-finished drag) is not in it.
+
+**Regression tests are data files.** A crash fix's regression test is the repro, trimmed to the
+steps that matter, with an `expect_error` or `expect` line where the fix changed the outcome,
+dropped into [`tests/repros/`](../tests/repros). `crates/host/tests/it/repros.rs` replays every
+`*.jsonl` there and fails on any panic or unmet expectation
+(`cargo nextest run -p effectcraft-host --test it -E 'test(/^repros::/)'`).
 
 ## Seeing the UI
 

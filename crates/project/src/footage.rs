@@ -49,6 +49,10 @@ impl FieldOrder {
 /// by this list.
 pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "mxf", "avi"];
 
+/// The largest PhotoCraft bundle that is read for import, in bytes. The engine's
+/// `Services::read_pcraft` and `effectcraft_media`'s file reader both use it.
+pub const PCRAFT_MAX_INPUT: u64 = 512 << 20;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AlphaMode {
     #[default]
@@ -172,12 +176,12 @@ impl CineonSettings {
     }
 }
 
-/// Cineon log to linear, shared by Interpret Footage ▸ Cineon Settings and the Cineon Converter
-/// effect. `v` is a code value as 0–1 of the 10-bit range; `black` and `white` are the 10 Bit
+/// Cineon log to linear for Interpret Footage ▸ Cineon Settings and version 1 Cineon Converter
+/// effects. `v` is a code value as 0–1 of the 10-bit range; `black` and `white` are the 10 Bit
 /// Black and White Points. The result is 0 at the black point and 1 at the white point, raised to
 /// `scale / gamma`, with values above `1 - rolloff / 100` ramped off toward 1 (Highlight Rolloff
 /// 0–100; 0 keeps over-range values). A Gamma below 0.01 is raised to 0.01. Cineon Settings passes
-/// a `scale` of 1 (Gamma 1 gives linear light) and the Cineon Converter passes 1.7 (its default
+/// a `scale` of 1 (Gamma 1 gives linear light) and a version 1 Cineon Converter passes 1.7 (its
 /// Gamma 1.7 gives linear light).
 pub fn cineon_log_to_lin(v: f32, black: f32, white: f32, scale: f32, gamma: f32, rolloff: f32) -> f32 {
     // Kodak printing density: 0.002 density per code value, negative gamma 0.6.
@@ -222,6 +226,11 @@ pub struct Footage {
     /// Colour profile (from the file's metadata, or Interpret Footage). `None` = sRGB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_profile: Option<ColorSpace>,
+    /// `color_profile` was read from the file (an OpenEXR's ACES primaries) rather than assigned
+    /// in Interpret Footage or saved by an earlier version: it decides how a linear profile is
+    /// treated without a working space ([`Footage::detected_linear_profile`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub color_profile_detected: bool,
     /// One layer of a layered file (Photoshop) instead of its merged image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer: Option<SourceLayer>,
@@ -302,6 +311,7 @@ impl Default for Footage {
             missing: false,
             sequence: vec![],
             color_profile: None,
+            color_profile_detected: false,
             fields: FieldOrder::Off,
             invert_alpha: false,
             linear_light: false,
@@ -334,6 +344,14 @@ impl Footage {
     /// Interpret As Linear Light applies (Preserve RGB passes the file's values through).
     pub fn linear_light_applies(&self) -> bool {
         self.linear_light && !self.preserve_rgb
+    }
+
+    /// The footage's colour profile is a linear one (ACES) that was read from the file, not
+    /// assigned by hand: projects without a working space ignore it, and managed ones decode
+    /// float pixels as stored before converting from it. An assigned profile keeps the behaviour
+    /// projects saved it with.
+    pub fn detected_linear_profile(&self) -> bool {
+        self.color_profile_detected && self.color_profile.is_some_and(|c| c.is_linear())
     }
 
     /// How long the footage plays: its duration times Interpret Footage ▸ Loop.

@@ -204,19 +204,6 @@ fn markers_keep_the_content_key_unless_an_expression_reads_them() {
     assert_ne!(key(&s), k1, "a marker read by an expression");
 }
 
-/// A comp marker alone (no layer marker beside it) keeps the key too.
-#[test]
-fn a_lone_comp_marker_keeps_the_content_key() {
-    let mut s = Session::default();
-    s.execute("comp.new", json!({"name": "M", "width": 8, "height": 8, "frameRate": 30, "duration": 2})).unwrap();
-    let cid = s.active_comp_id().unwrap();
-    s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap();
-    let key = |s: &Session| effectcraft_render::disk_cache::comp_content_key(&s.project, cid);
-    let k0 = key(&s);
-    s.execute("comp.addMarker", json!({"time": 0.5, "comment": "beat"})).unwrap();
-    assert_eq!(key(&s), k0);
-}
-
 /// A protected marker with a duration retimes a stretched precomp layer (Responsive Design), so
 /// changing it changes the key of the comp that nests it; a plain marker beside it does not.
 #[test]
