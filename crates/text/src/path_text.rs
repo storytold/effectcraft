@@ -146,11 +146,13 @@ impl PathFit {
 
 /// Arc-length positions for character pivots of one line, given each pivot's x along the
 /// line, the line's [x0, x1] extent, the [left, right] edges of its visible content and alignment
-/// (0 = left, 1 = centre, 2 = right). On a closed path with Force Alignment only the pivots in
-/// `visible` (the line without its logically trailing white space, at either visual end) are
-/// fitted; the rest follow them by the same map. When the margins span the whole loop
-/// ([`PathFit::spans_loop`]) the content's outer edges go on the margins, so the gap across the
-/// seam matches the others; on a partial arc the first and last visible pivots go on them.
+/// (0 = left, 1 = centre, 2 = right). With Force Alignment only the pivots in `visible` (the line
+/// without its logically trailing white space, at either visual end) are fitted round the path,
+/// open or closed; the rest follow them by the same map, so trailing white space never moves the
+/// fit. A single visible pivot cannot span an open path, so an open path with fewer than two
+/// visible pivots fits every pivot instead. When the margins span the whole loop
+/// ([`PathFit::spans_loop`]) the content's outer edges `ends` go on the margins, so the gap across
+/// the seam matches the others; on a partial arc the first and last visible pivots go on them.
 pub fn arc_positions(xs: &[f64], visible: Range<usize>, line: [f64; 2], ends: [f64; 2], align: u8, fit: &PathFit) -> Vec<f64> {
     if xs.is_empty() {
         return vec![];
@@ -160,7 +162,7 @@ pub fn arc_positions(xs: &[f64], visible: Range<usize>, line: [f64; 2], ends: [f
         let (a, b) = (first_margin, length - last_margin);
         let seam = fit.spans_loop();
         let fitted = match xs.get(visible) {
-            Some(v) if closed && !v.is_empty() => v,
+            Some(v) if !v.is_empty() && (closed || v.len() > 1) => v,
             _ => xs,
         };
         let (x0, x1) = (fitted[0], fitted[fitted.len() - 1]);
@@ -327,5 +329,17 @@ mod tests {
         assert_eq!(arc_positions(&[-5.0, 5.0, 15.0, 25.0], 1..4, [-10.0, 30.0], [0.0, 30.0], 0, &right_to_left), vec![-15.0, 15.0, 45.0, 75.0]);
         let open = PathFit { closed: false, ..fit };
         assert_eq!(arc_positions(&[5.0, 15.0, 25.0], 0..1, [0.0, 30.0], [0.0, 10.0], 0, &open), vec![0.0, 50.0, 100.0]);
+    }
+
+    #[test]
+    fn trailing_white_space_on_an_open_path_does_not_move_the_fit() {
+        let fit = PathFit { length: 100.0, closed: false, first_margin: 0.0, last_margin: 0.0, force: true };
+        let alone = arc_positions(&[5.0, 15.0], 0..2, [0.0, 20.0], [0.0, 20.0], 0, &fit);
+        let with = arc_positions(&[5.0, 15.0, 25.0], 0..2, [0.0, 30.0], [0.0, 30.0], 0, &fit);
+        assert_eq!(alone.len(), 2);
+        assert_eq!(with.len(), 3);
+        for (a, b) in alone.iter().zip(&with) {
+            assert!((a - b).abs() < 1e-9, "{alone:?} became {with:?}");
+        }
     }
 }
