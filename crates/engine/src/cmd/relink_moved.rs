@@ -220,6 +220,12 @@ impl Candidate {
         Ok(services.stamp(path) == Some(version.stamp))
     }
 
+    /// Like [`Self::current`], but keeps the error so callers can tell an
+    /// access refusal from a changed file.
+    pub(crate) fn recheck(&self, services: &dyn Services) -> io::Result<bool> {
+        self.check_version(services)
+    }
+
     pub(crate) fn current(&self, services: &dyn Services) -> bool {
         self.check_version(services).unwrap_or(false)
     }
