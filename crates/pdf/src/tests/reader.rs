@@ -111,6 +111,7 @@ fn a_page_tree_cutoff_preserves_only_the_known_prefix() {
     assert_eq!(crate::page_count(&bytes), 1);
     for framing in [crate::Framing::Viewer, crate::Framing::Placed] {
         let first = crate::parse_page_framed(&bytes, 0, framing).unwrap();
+        assert!(first.skipped.iter().any(|warning| warning.contains("page tree")), "{:?}", first.skipped);
         assert_eq!(effectcraft_svg::rasterize(&first, 20, 10, 1.0).get(10, 5), [1.0, 0.0, 0.0, 1.0]);
         for index in [1, 2] {
             assert_eq!(crate::parse_page_framed(&bytes, index, framing), Err(Error::PageOutOfRange(index)));
@@ -119,9 +120,17 @@ fn a_page_tree_cutoff_preserves_only_the_known_prefix() {
 }
 
 #[test]
-fn an_untyped_branch_with_unreadable_kids_never_becomes_a_blank_page() {
+fn a_branch_with_unreadable_kids_never_becomes_a_blank_page() {
     let deep = format!("{}0{}", "[".repeat(80), "]".repeat(80));
-    for entry in ["/Count 2 /Kids 99 0 R", "/Kids 5 7 R", "/Kids 5", &format!("/Count 2 /Kids {deep}"), &format!("/K#69ds % children\n {deep}")] {
+    for entry in [
+        "/Count 2 /Kids 99 0 R",
+        "/Kids 5 7 R",
+        "/Kids 5",
+        "/Type /Foo /Kids 5",
+        &format!("/Type /Foo /Kids {deep}"),
+        &format!("/Count 2 /Kids {deep}"),
+        &format!("/K#69ds % children\n {deep}"),
+    ] {
         let branch = [(6, 0, format!("<< /Parent 2 0 R {entry} >>"))];
         let before = document_with_kids("", "[6 0 R 3 0 R]", &branch);
         assert_eq!(crate::page_count(&before), 0, "{entry}");
@@ -287,5 +296,34 @@ fn a_trailer_string_in_a_stream_does_not_refuse_a_later_encrypt_name() {
         let content = format!("trailer{open}{}{key} 9 0 R", "text ".repeat(1024));
         let stream = (6, 0, format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()));
         assert_eq!(parse(&document("", &[stream])).as_ref(), Ok(&plain), "{open}");
+    }
+}
+
+#[test]
+fn an_empty_branch_after_the_page_limit_drops_no_page() {
+    let prefix = "3 0 R ".repeat(10_001);
+    for (last, truncated) in [("6 0 R", false), ("3 0 R", true)] {
+        let bytes = document_with_kids("", &format!("[{prefix}{last}]"), &[(6, 0, "<< /Type /Pages /Kids [] /Count 0 >>".into())]);
+        let file = crate::read::open(&bytes).unwrap();
+        let tree = crate::page::page_tree(&file);
+        assert_eq!(tree.pages.len(), 10_001);
+        assert_eq!(tree.truncated, truncated, "{last}");
+    }
+}
+
+#[test]
+fn repeated_empty_branches_cannot_bypass_the_page_tree_work_limit() {
+    let mut nodes = vec![(23, 0, "<< /Type /Pages /Kids [] /Count 0 >>".to_owned())];
+    for id in 6..23 {
+        let next = id + 1;
+        nodes.push((id, 0, format!("<< /Type /Pages /Kids [{next} 0 R {next} 0 R] /Count 0 >>")));
+    }
+    for count in [1, 10_001] {
+        let kids = format!("[{}6 0 R]", "3 0 R ".repeat(count));
+        let bytes = document_with_kids("", &kids, &nodes);
+        let file = crate::read::open(&bytes).unwrap();
+        let tree = crate::page::page_tree(&file);
+        assert_eq!(tree.pages.len(), count);
+        assert!(tree.truncated);
     }
 }
