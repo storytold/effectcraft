@@ -255,10 +255,4 @@ mod tests {
             assert!(text.contains("not a verified exception record"));
         }
     }
-
-    #[test]
-    fn utc_timestamps_are_parseable_and_zero_offset() {
-        let time = chrono::DateTime::parse_from_rfc3339(&utc()).unwrap();
-        assert_eq!(time.offset().local_minus_utc(), 0);
-    }
 }

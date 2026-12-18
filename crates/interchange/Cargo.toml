@@ -20,7 +20,5 @@ filmcraft-project = { workspace = true }
 filmcraft-media = { workspace = true }
 filmcraft-time = { workspace = true }
 filmcraft-geom = { workspace = true }
-filmcraft-color = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 thiserror = { workspace = true }

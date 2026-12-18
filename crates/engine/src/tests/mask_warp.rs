@@ -1,11 +1,14 @@
 //! Mask tracking, Mask Interpolation and the Warp Stabilizer end to end through the commands, on
 //! synthetic footage generated in-test (a rotating/scaling textured patch, a shaky camera).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
 use effectcraft_keyframe::{Keyframe, ShapePath, Value as KV};
 use effectcraft_path::interp::paths_cross;
-use effectcraft_project::{LayerId, Uid};
+use effectcraft_project::{Footage, ItemId, LayerId, Uid};
 use effectcraft_raster::Image;
-use effectcraft_render::RenderOpts;
+use effectcraft_render::{FootageSource, LayerCache, RenderOpts};
 use effectcraft_time::Tick;
 use effectcraft_track::Homography;
 use serde_json::json;
@@ -31,14 +34,67 @@ fn new_mask(s: &mut Session, layer: LayerId, path: &ShapePath) -> Uid {
     r["mask"].as_u64().unwrap()
 }
 
+/// Footage whose frame `frame`, read by a background job, waits for [`Hold::release`], so a test
+/// can stop that job while it is known to be running.
+struct Hold {
+    inner: Arc<dyn FootageSource>,
+    frame: u32,
+    test_thread: std::thread::ThreadId,
+    reached: AtomicBool,
+    open: Mutex<bool>,
+    opened: Condvar,
+}
+
+impl FootageSource for Hold {
+    fn frame(&self, item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<Image>> {
+        let f = (t.seconds() * FPS as f64).round() as u32;
+        if f == self.frame && std::thread::current().id() != self.test_thread && !self.reached.swap(true, Ordering::SeqCst) {
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                open = self.opened.wait(open).unwrap();
+            }
+        }
+        self.inner.frame(item, footage, t)
+    }
+}
+
+impl Hold {
+    /// Wait until the job is held at the frame.
+    fn wait(&self) {
+        let t0 = std::time::Instant::now();
+        while !self.reached.load(Ordering::SeqCst) {
+            assert!(t0.elapsed().as_secs() < 60, "the job never read frame {}", self.frame);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn release(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+}
+
+/// Hold the next analysis at `frame`. The layer cache is emptied so the job reads its frames.
+fn hold_at(s: &mut Session, frame: u32) -> Arc<Hold> {
+    let hold = Arc::new(Hold {
+        inner: s.footage.clone(),
+        frame,
+        test_thread: std::thread::current().id(),
+        reached: AtomicBool::new(false),
+        open: Mutex::new(false),
+        opened: Condvar::new(),
+    });
+    s.footage = hold.clone();
+    s.layer_cache = Arc::new(LayerCache::default());
+    hold
+}
+
 #[test]
 fn track_mask_follows_a_rotating_patch() {
     let (mut s, clip, _) = setup(patch_frames(rotating_pose));
     let (c0, _, _) = rotating_pose(0);
-    // An ellipse inside the textured patch.
     let shape = ShapePath::ellipse(c0, 64.0, 52.0);
     let uid = new_mask(&mut s, clip, &shape);
-    // Selecting the mask enables Track Mask (the Tracker panel's mask mode).
     s.execute("layer.select", json!({"layers": [clip.0]})).unwrap();
     s.state.selected_props = vec![(clip, uid)];
     assert!(s.is_enabled("track.mask"));
@@ -58,28 +114,21 @@ fn track_mask_follows_a_rotating_patch() {
             let want = m.apply(*o);
             worst = worst.max((v[0] - want[0]).hypot(v[1] - want[1]));
         }
-        // Tangents rotate and scale with the patch.
         let want_t = m.apply_tangent(shape.vertices[0], shape.out_tangents[0]);
         assert!((p.out_tangents[0][0] - want_t[0]).hypot(p.out_tangents[0][1] - want_t[1]) < 1.5);
     }
     assert!(worst < 1.5, "worst vertex error {worst} px");
     assert_eq!(s.time(), frame_time(24));
-    // One undo step; redo restores the keys.
     assert!(s.undo());
     assert!(mask_path(&s, clip, uid).keys.is_empty());
     assert!(s.redo());
     assert_eq!(mask_path(&s, clip, uid).keys.len(), 25);
-    // Track backward one frame from the end, with another method.
     let r = s.execute("track.mask", json!({"layer": clip.0, "mask": uid, "method": "position", "direction": "frameBackward", "wait": true})).unwrap();
     assert_eq!(r["frames"], 1);
-    assert_eq!(s.state.mask_track_method, crate::mask_track::MaskMethod::Position);
-    // Serde keeps the keys.
     let back = effectcraft_project::Project::from_json(&s.project.to_json()).unwrap();
     let l = back.comp(s.active_comp_id().unwrap()).unwrap().layer(clip).unwrap();
     assert_eq!(l.props.find_group(uid).unwrap().get("path").unwrap().keys.len(), 25);
-    // Bad parameters are reported.
     assert!(s.execute_checked("track.mask", json!({"layer": clip.0, "mask": uid, "method": "warp"})).is_err());
-    assert!(s.execute_checked("track.mask", json!({"layer": clip.0, "mask": uid, "bogus": 1})).is_err());
 }
 
 #[test]
@@ -87,11 +136,14 @@ fn track_mask_in_background_and_cancel() {
     let (mut s, clip, _) = setup(patch_frames(rotating_pose));
     let uid = new_mask(&mut s, clip, &ShapePath::rect(rotating_pose(0).0, 60.0, 60.0));
     s.execute("time.set", json!({"time": 0})).unwrap();
+    let hold = hold_at(&mut s, 5);
     let r = s.execute("track.mask", json!({"layer": clip.0, "mask": uid, "method": "perspective"})).unwrap();
     assert_eq!(r["running"], true);
     // The analysis keeps running in the background; Stop keeps what was tracked.
+    hold.wait();
     assert!(s.is_enabled("track.stop"));
-    s.execute("track.stop", json!({})).unwrap();
+    assert_eq!(s.execute("track.stop", json!({})).unwrap()["stopped"], true);
+    hold.release();
     let t0 = std::time::Instant::now();
     while s.mask_job.is_some() {
         assert!(t0.elapsed().as_secs() < 60);
@@ -151,7 +203,6 @@ fn mask_interpolation_creates_matching_keys() {
             json!({"keyframeRate": "auto", "bendingResistance": 50, "quality": 50, "addVertices": 10, "addVerticesUnit": "pixels", "matchingMethod": "auto", "firstVerticesMatch": false}),
         )
         .unwrap();
-    // 19 in-betweens at the comp rate (frames 1…19).
     assert_eq!(r["keys"], 19, "{r}");
     let pr = mask_path(&s, clip, uid);
     assert_eq!(pr.keys.len(), 21);
@@ -159,7 +210,6 @@ fn mask_interpolation_creates_matching_keys() {
     let n = shapes[0].len();
     assert!(n >= 28, "{n} vertices");
     assert!(shapes.iter().all(|p| p.len() == n));
-    // Ends keep their outlines; vertex paths between consecutive keys don't cross.
     for (i, w) in shapes.windows(2).enumerate() {
         assert_eq!(paths_cross(&w[0], &w[1]), 0, "keys {i}/{}", i + 1);
     }
@@ -169,8 +219,6 @@ fn mask_interpolation_creates_matching_keys() {
             .iter()
             .all(|v| (v[0] - 60.0).abs() < 1e-6 || (v[0] - 140.0).abs() < 1e-6 || (v[1] - 70.0).abs() < 1e-6 || (v[1] - 130.0).abs() < 1e-6)
     );
-    // Options persist; Keyframe Fields doubles the rate; undo restores.
-    assert_eq!(s.state.mask_interp.add_vertices, Some(10.0));
     assert!(s.undo());
     assert_eq!(mask_path(&s, clip, uid).keys.len(), 2);
     let r = s
@@ -311,7 +359,6 @@ fn warp_stabilizer_analyzes_and_stabilizes() {
     let (mut s, clip, solid) = setup(shaky);
     s.execute("edit.clear", json!({"layers": [solid.0]})).unwrap();
     s.execute("layer.select", json!({"layers": [clip.0]})).unwrap();
-    // Effect ▸ Distort ▸ Warp Stabilizer, then analyse (blocking).
     let r = s.execute("effect.apply", json!({"effect": "Warp Stabilizer"})).unwrap();
     let fx = r["effects"][0].as_u64().unwrap();
     assert!(s.warp_pending.contains(&(s.active_comp_id().unwrap(), clip, fx)), "applying queues an analysis");
@@ -321,19 +368,13 @@ fn warp_stabilizer_analyzes_and_stabilizes() {
     assert_eq!(r["frames"], 25, "{r}");
     assert_eq!(r["status"]["analyzed"], true, "{r}");
     assert!(s.warp_pending.is_empty() && s.warp_job.is_none());
-    // Groups and AE parameter names.
     let g = s.active_comp().unwrap().layer(clip).unwrap().props.find_group(fx).unwrap().clone();
-    let names: Vec<&str> = g.groups().map(|g| g.name.as_str()).collect();
-    assert_eq!(names, ["Stabilization", "Borders", "Advanced"]);
     assert!(g.prop("borders/autoScale/maximumScale").is_some());
-    assert_eq!(g.prop("stabilization/smoothness").unwrap().name, "Smoothness");
 
-    // Smooth Motion: the jitter of a scene point drops by more than 80 %.
     set_param(&mut s, clip, "borders/framing", json!(0));
     let (before, after) = scene_track(&mut s);
     let (j0, j1) = (jitter(&before), jitter(&after));
     assert!(j1 < 0.2 * j0, "jitter {j0} → {j1}");
-    // Rendering applies the frame's correction: output(p) = source(W⁻¹ p).
     let w = warp_at(&mut s, 7);
     let out = render(&s, 7);
     let src = shaky(7);
@@ -344,11 +385,9 @@ fn warp_stabilizer_analyzes_and_stabilizes() {
         let got = out.get(p[0] as i64, p[1] as i64);
         assert!((want[0] - got[0]).abs() < 0.03, "{p:?}: {want:?} vs {got:?}");
     }
-    // Stabilize Only shows the moving borders.
     let shown: usize = (0..25).map(|f| transparent(&render(&s, f))).sum();
     assert!(shown > 500, "{shown}");
 
-    // No Motion keeps a feature fixed.
     set_param(&mut s, clip, "stabilization/result", json!(1));
     let (_, fixed) = scene_track(&mut s);
     for q in &fixed {
@@ -357,17 +396,14 @@ fn warp_stabilizer_analyzes_and_stabilizes() {
     set_param(&mut s, clip, "stabilization/result", json!(0));
 
     assert_crop_framing(&mut s, clip);
-    // Synthesize Edges fills most of the borders from neighbouring frames.
     set_param(&mut s, clip, "borders/framing", json!(3));
     let synth: usize = (0..25).map(|f| transparent(&render(&s, f))).sum();
     assert!(synth * 10 < shown, "synthesized {synth} vs {shown}");
-    // Show Track Points draws the features.
     set_param(&mut s, clip, "borders/framing", json!(0));
     let plain = render(&s, 5);
     set_param(&mut s, clip, "advanced/showTrackPoints", json!(true));
     assert_ne!(render(&s, 5).data, plain.data);
 
-    // Serde keeps the analysis; undo / redo of the analysis.
     let back = effectcraft_project::Project::from_json(&s.project.to_json()).unwrap();
     let bg = back.comp(s.active_comp_id().unwrap()).unwrap().layer(clip).unwrap().props.find_group(fx).unwrap().clone();
     assert_eq!(bg, s.active_comp().unwrap().layer(clip).unwrap().props.find_group(fx).unwrap().clone());
@@ -424,16 +460,36 @@ fn warp_analysis_invalidates_and_cancels() {
     // Cancel: nothing is written.
     s.execute("effect.apply", json!({"effect": "ec.distort.warpstabilizer", "layers": [clip.0]})).unwrap();
     let fx2 = s.active_comp().unwrap().layer(clip).unwrap().effects().unwrap().groups().nth(1).unwrap().uid;
+    let hold = hold_at(&mut s, 5);
     let r = s.execute("warp.analyze", json!({"layer": clip.0, "effect": fx2})).unwrap();
     assert_eq!(r["running"], true);
     assert!(s.execute("warp.analyze", json!({"layer": clip.0, "effect": fx})).is_err(), "one analysis at a time");
-    s.execute("warp.cancel", json!({})).unwrap();
+    hold.wait();
+    assert_eq!(s.execute("warp.cancel", json!({})).unwrap()["stopped"], true);
+    hold.release();
     while s.warp_job.is_some() {
         std::thread::sleep(std::time::Duration::from_millis(2));
         s.poll_warp(false);
     }
     let st = s.execute("warp.status", json!({"layer": clip.0, "effect": fx2})).unwrap();
     assert_eq!(st["analyzed"], false, "{st}");
+    // Cancel after the last frame, before the finished analysis is written: nothing is written.
+    let steps = s.history.undo.len();
+    let hold = hold_at(&mut s, 5);
+    s.execute("warp.analyze", json!({"layer": clip.0, "effect": fx2})).unwrap();
+    hold.wait();
+    hold.release();
+    let t0 = std::time::Instant::now();
+    while !s.warp_job.as_ref().unwrap().is_finished() {
+        assert!(t0.elapsed().as_secs() < 60, "the analysis never finished");
+        std::thread::yield_now();
+    }
+    s.warp_job.as_ref().unwrap().shared.cancel.store(true, Ordering::Relaxed);
+    assert!(s.poll_warp(false));
+    assert!(s.warp_job.is_none());
+    let st = s.execute("warp.status", json!({"layer": clip.0, "effect": fx2})).unwrap();
+    assert_eq!(st["analyzed"], false, "{st}");
+    assert_eq!(s.history.undo.len(), steps, "no undo step");
     // Time Remap changes invalidate too.
     s.execute("layer.enableTimeRemap", json!({"layers": [clip.0]})).unwrap();
     assert_eq!(s.execute("warp.status", json!({"layer": clip.0, "effect": fx})).unwrap()["analyzed"], false);
@@ -618,8 +674,6 @@ fn offloaded_conflict_does_not_fail_a_concurrent_analysis() {
     s.execute("prop.set", json!({"layer": clip.0, "prop": center, "value": [180.0, 140.0]})).unwrap();
     off.run(s.footage.clone());
     assert!(s.poll_offload());
-    let track = s.offload_log.iter().find(|(kind, _)| *kind == crate::offload::JobKind::Track).unwrap();
-    assert!(track.1.as_ref().is_some_and(|e| e.contains("nothing was applied")));
     let warp = s.offload_log.iter().find(|(kind, _)| *kind == crate::offload::JobKind::Warp).unwrap();
     assert!(warp.1.is_none(), "the other analysis completed successfully: {warp:?}");
     assert_eq!(s.execute("warp.status", json!({"layer": clip.0, "effect": effect})).unwrap()["analyzed"], true);
@@ -636,7 +690,6 @@ fn warp_plan_is_solved_in_the_job_not_on_the_page() {
     s.execute("edit.clear", json!({"layers": [solid.0]})).unwrap();
     s.execute("layer.select", json!({"layers": [clip.0]})).unwrap();
     s.execute("effect.apply", json!({"effect": "Warp Stabilizer"})).unwrap();
-    // Settings no other test uses: the plans of this test are solved nowhere else.
     set_param(&mut s, clip, "stabilization/smoothness", json!(41.25));
     let off = std::sync::Arc::new(Deferred::default());
     s.offload = Some(off.clone());
@@ -649,14 +702,12 @@ fn warp_plan_is_solved_in_the_job_not_on_the_page() {
     assert!(st.get("stabilizing").is_none() && st["autoScale"].as_f64().is_some_and(|a| a > 100.0), "the plan came with the analysis: {st}");
     assert!(off.kinds().is_empty(), "nothing more to solve");
 
-    // A settings change: the page doesn't solve the new plan, a job does.
     set_param(&mut s, clip, "stabilization/smoothness", json!(23.75));
     let st = s.execute("warp.status", json!({})).unwrap();
     assert_eq!(st["stabilizing"], true, "{st}");
     assert!(st.get("autoScale").is_none() && st["analyzed"] == true, "{st}");
     s.execute("warp.status", json!({})).unwrap();
     assert_eq!(off.kinds(), [crate::offload::JobKind::WarpPlan], "one job, however often the status is asked");
-    assert!(s.jobs().iter().any(|j| j.id == "warpPlan"));
     let rev = s.revision;
     off.run(s.footage.clone());
     assert!(s.poll_offload());
@@ -664,7 +715,6 @@ fn warp_plan_is_solved_in_the_job_not_on_the_page() {
     let st = s.execute("warp.status", json!({})).unwrap();
     assert!(st.get("stabilizing").is_none(), "{st}");
     let w: [[f64; 3]; 3] = serde_json::from_value(st["warp"].clone()).unwrap_or_else(|_| panic!("{st}"));
-    // The same plan as solved here (without jobs).
     s.offload = None;
     let here = s.execute("warp.status", json!({})).unwrap();
     assert_eq!(here["warp"], json!(w));

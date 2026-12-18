@@ -335,7 +335,7 @@ fn justify(j: Justification, rtl: bool, what: &str, col: &mut Collector) -> Just
 }
 
 /// Whether a group holds any stored value (a set, keyed or expression property).
-fn has_stored(g: &PropGroup<'_, '_>, depth: usize) -> bool {
+pub(super) fn has_stored(g: &PropGroup<'_, '_>, depth: usize) -> bool {
     if depth > MAX_DEPTH {
         return true;
     }
@@ -369,15 +369,10 @@ pub(crate) fn report_text_extras(layer: &AepLayer<'_, '_>, what: &str, col: &mut
         col.lose(LossCategory::TextLayers, format!("{what}: Source Text keyframes are not imported (the first text document is)"));
     }
     let Some(PropNode::Group(text)) = layer.properties().and_then(|p| p.get("ADBE Text Properties")) else { return };
-    for e in text.entries() {
-        let PropNode::Group(g) = e.node else { continue };
-        match e.match_name.as_str() {
-            // Imported by `text_anim::import_animators`.
-            "ADBE Text Animators" => {}
-            "ADBE Text Path Options" if has_stored(&g, 0) => col.lose(LossCategory::TextLayers, format!("{what}: Path Options are not imported")),
-            "ADBE Text More Options" if has_stored(&g, 0) => col.lose(LossCategory::TextLayers, format!("{what}: More Options are not imported")),
-            _ => {}
-        }
+    if let Some(PropNode::Group(path)) = text.get("ADBE Text Path Options")
+        && has_stored(&path, 0)
+    {
+        col.lose(LossCategory::TextLayers, format!("{what}: Path Options are not imported"));
     }
 }
 

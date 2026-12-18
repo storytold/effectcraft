@@ -24,10 +24,10 @@ impl Ids<'_> {
     }
 }
 
-fn slider(min: f64, max: f64, smin: f64, smax: f64, decimals: u8) -> ParamUi {
+pub(crate) fn slider(min: f64, max: f64, smin: f64, smax: f64, decimals: u8) -> ParamUi {
     ParamUi::Slider { min, max, slider_min: smin, slider_max: smax, decimals }
 }
-fn popup(opts: &[&str]) -> ParamUi {
+pub(crate) fn popup(opts: &[&str]) -> ParamUi {
     ParamUi::Popup { options: opts.iter().map(|s| s.to_string()).collect() }
 }
 
@@ -351,7 +351,7 @@ pub fn text_anim_prop(ids: &mut Ids, kind: &str) -> Option<Property> {
     v.pop()
 }
 
-// ---------------------------------------------------------------- shape layer contents
+// shape layer contents
 
 pub fn contents(ids: &mut Ids) -> PropGroup {
     ids.group("contents", "Contents")
@@ -669,11 +669,7 @@ pub fn upgrade_shape_contents(ids: &mut Ids, contents: &mut PropGroup) -> bool {
     changed
 }
 
-// ---------------------------------------------------------------- camera / light / 3D
-
-pub fn camera_options(ids: &mut Ids, zoom: f64) -> PropGroup {
-    camera_options_for(ids, zoom, zoom * 36.0 / 50.0)
-}
+// camera / light / 3D
 
 /// Camera Options for a comp `comp_w` wide (aperture from the 50 mm preset: 25.3 mm at 1920 px).
 pub fn camera_options_for(ids: &mut Ids, zoom: f64, comp_w: f64) -> PropGroup {
@@ -820,7 +816,7 @@ pub fn audio(ids: &mut Ids) -> PropGroup {
     ids.group("audio", "Audio").with(ids.prop("levels", "Audio Levels", Value::Vec2([0.0, 0.0])))
 }
 
-// ---------------------------------------------------------------- layers
+// layers
 
 /// Label colour for a new layer: its Project item's label when it has one (later changes to the
 /// item's label leave existing layers alone), else the Labels preferences default for its type.

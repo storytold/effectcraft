@@ -1,348 +1,17 @@
-//! Placed-layer (smart object) geometry: the non-affine corner quad (a projective map of the
-//! content rectangle) and the placed-layer warp (`warp` in `SoLd`: the named warp styles with
-//! bend and horizontal / vertical distortion, and custom envelope warps whose quilt mesh is a
-//! grid of bicubic Bézier patches), and a renderer that bakes both into document-space pixels.
-//!
-//! The custom mesh is evaluated exactly (bicubic Bézier patches over `meshPoints`, split by
-//! `quiltSliceX` / `quiltSliceY`). Photoshop does not publish the curves of its named styles;
-//! the styles here are clean-room geometric definitions of what each name describes (Arc,
-//! Arch, Bulge, Shell, Flag, Wave, Fish, Rise, Fisheye, Inflate, Squeeze, Twist), matched by
-//! behaviour, not numerically.
+//! Placed-layer (smart object) geometry comes from [`craft_psd::smart`]: the corner quad, the
+//! warp and their bake. This module bakes into the app's [`Pixels`].
 
-use crate::descriptor::{DValue, Descriptor};
-use crate::{Pixels, SmartObject};
+use crate::Pixels;
+pub use craft_psd::smart::{MAX_BAKE_PIXELS, SmartObject, Warp};
 
-/// The most pixels a baked smart object may have: 2^24 (256 MiB as float RGBA). The size comes
-/// from the file's transform, which is untrusted.
-pub const MAX_BAKE_PIXELS: u64 = craft_psd::smart::MAX_BAKE_PIXELS;
-
-/// A placed layer's warp.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Warp {
-    /// `warpNone`, `warpArc`, `warpArcLower`, `warpArcUpper`, `warpArch`, `warpBulge`,
-    /// `warpShellLower`, `warpShellUpper`, `warpFlag`, `warpWave`, `warpFish`, `warpRise`,
-    /// `warpFisheye`, `warpInflate`, `warpSqueeze`, `warpTwist`, `warpCustom`.
-    pub style: String,
-    /// Bend, −100..100 (%).
-    pub bend: f64,
-    /// Horizontal and vertical distortion, −100..100 (%).
-    pub horizontal: f64,
-    pub vertical: f64,
-    /// The style is applied rotated a quarter turn (`warpRotate` = vertical).
-    pub rotate_vertical: bool,
-    /// The warped area in content pixels: left, top, right, bottom.
-    pub bounds: [f64; 4],
-    /// Custom envelope: patch columns / rows and the (3·cols+1)×(3·rows+1) control points
-    /// (content pixels, row-major).
-    pub cols: usize,
-    pub rows: usize,
-    pub mesh: Vec<[f64; 2]>,
-}
-
-pub(crate) fn floats(v: Option<&DValue>) -> Vec<f64> {
-    match v {
-        Some(DValue::UnitFloats(_, v)) => v.clone(),
-        Some(DValue::List(l)) => l
-            .iter()
-            .filter_map(|x| match x {
-                DValue::Double(v) | DValue::UnitFloat(_, v) => Some(*v),
-                DValue::Integer(i) => Some(*i as f64),
-                _ => None,
-            })
-            .collect(),
-        _ => vec![],
-    }
-}
-
-pub(crate) fn from_craft_smart(s: craft_psd::smart::SmartObject) -> SmartObject {
-    SmartObject { uuid: s.uuid, quad: s.quad, size: s.size, warp: s.warp.map(from_craft_warp) }
-}
-
-fn from_craft_warp(w: craft_psd::smart::Warp) -> Warp {
-    Warp {
-        style: w.style,
-        bend: w.bend,
-        horizontal: w.horizontal,
-        vertical: w.vertical,
-        rotate_vertical: w.rotate_vertical,
-        bounds: w.bounds,
-        cols: w.cols,
-        rows: w.rows,
-        mesh: w.mesh,
-    }
-}
-
-fn to_craft_smart(s: &SmartObject) -> craft_psd::smart::SmartObject {
-    craft_psd::smart::SmartObject { uuid: s.uuid.clone(), quad: s.quad, size: s.size, warp: s.warp.as_ref().map(to_craft_warp) }
-}
-
-fn to_craft_warp(w: &Warp) -> craft_psd::smart::Warp {
-    craft_psd::smart::Warp {
-        style: w.style.clone(),
-        bend: w.bend,
-        horizontal: w.horizontal,
-        vertical: w.vertical,
-        rotate_vertical: w.rotate_vertical,
-        bounds: w.bounds,
-        cols: w.cols,
-        rows: w.rows,
-        mesh: w.mesh.clone(),
-    }
-}
-
-impl Warp {
-    /// Read a `warp` descriptor; `None` for no warp.
-    pub fn read(d: &Descriptor) -> Option<Warp> {
-        let style = d.enum_value("warpStyle").unwrap_or("warpNone").to_string();
-        let b = d.obj("bounds");
-        let bounds = b
-            .map(|b| [b.num("Left").unwrap_or(0.0), b.num("Top ").unwrap_or(0.0), b.num("Rght").unwrap_or(0.0), b.num("Btom").unwrap_or(0.0)])
-            .unwrap_or([0.0; 4]);
-        let mut w = Warp {
-            bend: d.num("warpValue").unwrap_or(0.0),
-            horizontal: d.num("warpPerspective").unwrap_or(0.0),
-            vertical: d.num("warpPerspectiveOther").unwrap_or(0.0),
-            rotate_vertical: d.enum_value("warpRotate") == Some("Vrtc"),
-            bounds,
-            cols: 1,
-            rows: 1,
-            mesh: vec![],
-            style,
-        };
-        if let Some(env) = d.obj("customEnvelopeWarp") {
-            let cols = floats(env.get("quiltSliceX")).len().saturating_sub(1).max(1);
-            let rows = floats(env.get("quiltSliceY")).len().saturating_sub(1).max(1);
-            if let Some(DValue::ObjectArray(_, pts)) = env.get("meshPoints") {
-                let xs = floats(pts.get("Hrzn"));
-                let ys = floats(pts.get("Vrtc"));
-                let n = cols.checked_mul(3).zip(rows.checked_mul(3)).and_then(|(c, r)| (c + 1).checked_mul(r + 1));
-                if n.is_some_and(|n| xs.len() == n && ys.len() == n) {
-                    w.cols = cols;
-                    w.rows = rows;
-                    w.mesh = xs.into_iter().zip(ys).map(|(x, y)| [x, y]).collect();
-                }
-            }
-        }
-        let identity = w.style == "warpNone" || (w.style != "warpCustom" && w.bend == 0.0 && w.horizontal == 0.0 && w.vertical == 0.0);
-        let custom_ok = w.style != "warpCustom" || !w.mesh.is_empty();
-        (!identity && custom_ok).then_some(w)
-    }
-
-    /// The warp of a content point (content pixels → content pixels).
-    pub fn apply(&self, p: [f64; 2], w: f64, h: f64) -> [f64; 2] {
-        // Keep the local mapping facade aligned with the shared bake evaluator.
-        let valid_bounds = self.bounds.iter().all(|x| x.is_finite())
-            && (self.bounds[2] - self.bounds[0]).is_finite()
-            && self.bounds[2] > self.bounds[0]
-            && (self.bounds[3] - self.bounds[1]).is_finite()
-            && self.bounds[3] > self.bounds[1];
-        let [l, t, r, b] = if valid_bounds { self.bounds } else { [0.0, 0.0, w, h] };
-        let (bw, bh) = (r - l, b - t);
-        let (u, v) = ((p[0] - l) / bw, (p[1] - t) / bh);
-        if self.style == "warpCustom" {
-            // A mesh that does not match cols × rows (public fields) leaves the point where it is.
-            return self.mesh_point(u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)).unwrap_or(p);
-        }
-        // Styles work in a centred frame (pixels), optionally rotated a quarter turn.
-        let (x, y, fw, fh) = if self.rotate_vertical { (bh * (v - 0.5), -bw * (u - 0.5), bh, bw) } else { (bw * (u - 0.5), bh * (v - 0.5), bw, bh) };
-        let [mut x2, mut y2] = style_map(&self.style, self.bend / 100.0, x, y, fw, fh);
-        // Distortions: a perspective-like taper across the width (horizontal) or height.
-        let (hd, vd) = if self.rotate_vertical { (self.vertical / 100.0, self.horizontal / 100.0) } else { (self.horizontal / 100.0, self.vertical / 100.0) };
-        let s = (x2 / (fw / 2.0)).clamp(-1.5, 1.5);
-        let tt = (y2 / (fh / 2.0)).clamp(-1.5, 1.5);
-        y2 *= 1.0 + hd * s;
-        x2 *= 1.0 + vd * tt;
-        let (ox, oy) = if self.rotate_vertical { (-y2, x2) } else { (x2, y2) };
-        [l + bw / 2.0 + ox, t + bh / 2.0 + oy]
-    }
-
-    /// A point of the custom quilt mesh at (u, v) ∈ [0, 1]².
-    fn mesh_point(&self, u: f64, v: f64) -> Option<[f64; 2]> {
-        let (cols, rows) = (self.cols, self.rows);
-        if cols == 0 || rows == 0 {
-            return None;
-        }
-        let pu = (u * cols as f64).min(cols as f64 - 1e-9);
-        let pv = (v * rows as f64).min(rows as f64 - 1e-9);
-        let (ci, cj) = (pu.floor() as usize, pv.floor() as usize);
-        let (fu, fv) = (pu - ci as f64, pv - cj as f64);
-        let stride = cols.checked_mul(3)?.checked_add(1)?;
-        let bern = |t: f64| {
-            let s = 1.0 - t;
-            [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t]
-        };
-        let (bu, bv) = (bern(fu), bern(fv));
-        let mut out = [0.0; 2];
-        for j in 0..4 {
-            for i in 0..4 {
-                let idx = cj.saturating_mul(3).saturating_add(j).saturating_mul(stride).saturating_add(ci.saturating_mul(3)).saturating_add(i);
-                let q = self.mesh.get(idx)?;
-                let k = bu[i] * bv[j];
-                out[0] += q[0] * k;
-                out[1] += q[1] * k;
-            }
-        }
-        Some(out)
-    }
-}
-
-/// A named style in a centred frame `fw`×`fh` (y down), bend `b` ∈ [−1, 1].
-fn style_map(style: &str, b: f64, x: f64, y: f64, fw: f64, fh: f64) -> [f64; 2] {
-    use std::f64::consts::PI;
-    let (hw, hh) = (fw / 2.0, fh / 2.0);
-    let s = x / hw; // −1..1 across
-    let t = y / hh; // −1..1 down
-    // Concentric arcs: the midline bends through an angle of b·π, rows keep their distance.
-    let arc = |x: f64, y: f64| -> [f64; 2] {
-        let theta = b * PI;
-        if theta.abs() < 1e-9 {
-            return [x, y];
-        }
-        let r = fw / theta;
-        let phi = x / hw * theta / 2.0;
-        let rr = r - y;
-        // Arc centre below the shape for upward bends; keep the midline's centre fixed.
-        [rr * phi.sin(), r - rr * phi.cos()]
-    };
-    let bump = 1.0 - s * s;
-    match style {
-        "warpArc" => arc(x, y),
-        "warpArcLower" => {
-            let a = arc(x, y);
-            let k = (t + 1.0) / 2.0;
-            [x + (a[0] - x) * k, y + (a[1] - y) * k]
-        }
-        "warpArcUpper" => {
-            let a = arc(x, y);
-            let k = (1.0 - t) / 2.0;
-            [x + (a[0] - x) * k, y + (a[1] - y) * k]
-        }
-        "warpArch" => [x, y - b * hh * bump],
-        "warpBulge" => [x, y + t * b * hh * bump],
-        "warpShellLower" => [x * (1.0 - b * 0.25 * (1.0 - t) / 2.0), y + (t + 1.0) / 2.0 * b * hh * bump],
-        "warpShellUpper" => [x * (1.0 - b * 0.25 * (t + 1.0) / 2.0), y - (1.0 - t) / 2.0 * b * hh * bump],
-        "warpFlag" => [x, y - b * hh * 0.5 * (PI * s).sin()],
-        "warpWave" => [x + b * hw * 0.1 * (PI * t).sin(), y - b * hh * 0.5 * (PI * s).sin() * (1.0 - 0.5 * t)],
-        "warpFish" => [x, y + t * b * hh * (PI * (s + 1.0) / 2.0).sin() * (1.0 - 0.5 * (s + 1.0) / 2.0)],
-        "warpRise" => [x, y - b * hh * (PI * s / 2.0).sin()],
-        "warpFisheye" | "warpInflate" => {
-            let k = if style == "warpFisheye" { (1.0 - (s * s + t * t) / 2.0).max(0.0) } else { 1.0 };
-            [x * (1.0 + b * 0.5 * k * (1.0 - t * t)), y * (1.0 + b * 0.5 * k * bump)]
-        }
-        "warpSqueeze" => [x * (1.0 - b * 0.5 * (1.0 - t * t)), y * (1.0 + b * 0.5 * bump)],
-        "warpTwist" => {
-            let r = ((s * s + t * t) / 2.0).sqrt().min(1.0);
-            let a = b * PI / 2.0 * (1.0 - r);
-            let (sn, cs) = a.sin_cos();
-            [x * cs - y * sn, x * sn + y * cs]
-        }
-        _ => [x, y],
-    }
-}
-
-/// The projective map taking the unit square's corners (0,0), (1,0), (1,1), (0,1) to `q`
-/// (Heckbert's square-to-quad), as a 3×3 matrix applied to (u, v, 1).
-pub(crate) fn square_to_quad(q: [[f64; 2]; 4]) -> [[f64; 3]; 3] {
-    #[cfg(test)]
-    crate::counters::bump(&crate::counters::QUAD);
-    let [p0, p1, p2, p3] = q;
-    let sx = p0[0] - p1[0] + p2[0] - p3[0];
-    let sy = p0[1] - p1[1] + p2[1] - p3[1];
-    if sx.abs() < 1e-12 && sy.abs() < 1e-12 {
-        return [[p1[0] - p0[0], p2[0] - p1[0], p0[0]], [p1[1] - p0[1], p2[1] - p1[1], p0[1]], [0.0, 0.0, 1.0]];
-    }
-    let (dx1, dx2) = (p1[0] - p2[0], p3[0] - p2[0]);
-    let (dy1, dy2) = (p1[1] - p2[1], p3[1] - p2[1]);
-    let den = dx1 * dy2 - dx2 * dy1;
-    let g = (sx * dy2 - dx2 * sy) / den;
-    let h = (dx1 * sy - sx * dy1) / den;
-    [[p1[0] - p0[0] + g * p1[0], p3[0] - p0[0] + h * p3[0], p0[0]], [p1[1] - p0[1] + g * p1[1], p3[1] - p0[1] + h * p3[1], p0[1]], [g, h, 1.0]]
-}
-
-/// The baked size of placed content with document-space bounds `bb` at `k` pixels per document pixel.
-fn size_for(bb: [f64; 4], k: f64) -> (u32, u32) {
-    (((bb[2] - bb[0]) * k).ceil().clamp(1.0, 16384.0) as u32, ((bb[3] - bb[1]) * k).ceil().clamp(1.0, 16384.0) as u32)
-}
-
-impl SmartObject {
-    /// Whether the corner quad is a parallelogram (an affine placement).
-    pub fn is_affine(&self) -> bool {
-        let q = self.quad;
-        let ex = q[0][0] + q[2][0] - q[1][0] - q[3][0];
-        let ey = q[0][1] + q[2][1] - q[1][1] - q[3][1];
-        ex.abs() < 1e-3 && ey.abs() < 1e-3
-    }
-
-    /// Whether placing needs baking (a perspective quad or a warp).
-    pub fn needs_bake(&self) -> bool {
-        !self.is_affine() || self.warp.is_some()
-    }
-
-    /// A content point (pixels of a `w`×`h` content) in document pixels: the warp, then the quad.
-    pub fn map(&self, p: [f64; 2], w: f64, h: f64) -> [f64; 2] {
-        self.map_with(&square_to_quad(self.quad), p, w, h)
-    }
-
-    /// [`Self::map`] with the quad's projective matrix already solved (`square_to_quad(self.quad)`).
-    fn map_with(&self, m: &[[f64; 3]; 3], p: [f64; 2], w: f64, h: f64) -> [f64; 2] {
-        let p = match &self.warp {
-            Some(wp) => wp.apply(p, w, h),
-            None => p,
-        };
-        let (u, v) = (p[0] / w.max(1e-9), p[1] / h.max(1e-9));
-        let z = m[2][0] * u + m[2][1] * v + m[2][2];
-        let z = if z.abs() < 1e-12 { 1e-12 } else { z };
-        [(m[0][0] * u + m[0][1] * v + m[0][2]) / z, (m[1][0] * u + m[1][1] * v + m[1][2]) / z]
-    }
-
-    /// The document-space bounds (x0, y0, x1, y1) of the placed (warped) content.
-    pub fn placed_bounds(&self, w: f64, h: f64) -> [f64; 4] {
-        self.bounds_with(&square_to_quad(self.quad), w, h)
-    }
-
-    fn bounds_with(&self, m: &[[f64; 3]; 3], w: f64, h: f64) -> [f64; 4] {
-        let n = 32;
-        let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
-        for j in 0..=n {
-            for i in 0..=n {
-                let p = self.map_with(m, [i as f64 / n as f64 * w, j as f64 / n as f64 * h], w, h);
-                b = [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])];
-            }
-        }
-        [b[0].floor(), b[1].floor(), b[2].ceil(), b[3].ceil()]
-    }
-
-    /// The baked size for a `w`×`h` content at `k` pixels per document pixel.
-    pub fn placed_size(&self, w: f64, h: f64, k: f64) -> (u32, u32) {
-        size_for(self.placed_bounds(w, h), k)
-    }
-
-    /// The scale and size to bake a `w`×`h` content at, wanting `k` pixels per document pixel but
-    /// never more than [`MAX_BAKE_PIXELS`] pixels, nor more than 4× the `doc` size across either
-    /// way: a quad corner far outside the document lowers `k` (possibly below 1) instead of asking
-    /// for a gigantic image. Returns the scale actually used and the size in pixels.
-    pub fn bake_scale(&self, w: f64, h: f64, k: f64, doc: (u32, u32)) -> (f64, (u32, u32)) {
-        let bb = self.placed_bounds(w, h);
-        let (bw, bh) = ((bb[2] - bb[0]).max(1.0), (bb[3] - bb[1]).max(1.0));
-        if !(bw.is_finite() && bh.is_finite() && k.is_finite() && k > 0.0) {
-            return (1.0, (1, 1));
-        }
-        let (max_w, max_h) = ((f64::from(doc.0) * 4.0).max(1.0), (f64::from(doc.1) * 4.0).max(1.0));
-        let capped = k.min(max_w / bw).min(max_h / bh).min((MAX_BAKE_PIXELS as f64 / (bw * bh)).sqrt());
-        // Rounding up could step over a cap, so a lowered scale rounds down.
-        let side = |len: f64| if capped < k { (len * capped).floor() } else { (len * capped).ceil() }.clamp(1.0, 16384.0) as u32;
-        (capped, (side(bw), side(bh)))
-    }
-
-    /// Bake the content (straight RGBA) as placed: warped and mapped by the quad, rendered at
-    /// `k` pixels per document pixel (into `size` pixels when given; see [`Self::placed_size`]).
-    /// Returns the pixels and their document-space origin. `None` when the content is empty or
-    /// the baked image would exceed [`MAX_BAKE_PIXELS`] or the mesh needs more rasterising work than
-    /// the budget allows.
-    pub fn render_placed(&self, content: &Pixels, k: f64, size: Option<(u32, u32)>) -> Option<(Pixels, [f64; 2])> {
-        let (out, origin) = to_craft_smart(self).render_placed_pixels(content.width, content.height, &content.data, k, size)?;
-        Some((Pixels { width: out.width, height: out.height, data: out.data }, origin))
-    }
+/// Bake the content (straight RGBA) as placed: warped and mapped by the quad, rendered at
+/// `k` pixels per document pixel (into `size` pixels when given; see [`SmartObject::placed_size`]).
+/// Returns the pixels and their document-space origin. `None` when the content is empty or
+/// the baked image would exceed [`MAX_BAKE_PIXELS`] or the mesh needs more rasterising work than
+/// the budget allows.
+pub fn render_placed(so: &SmartObject, content: &Pixels, k: f64, size: Option<(u32, u32)>) -> Option<(Pixels, [f64; 2])> {
+    let (out, origin) = so.render_placed_pixels(content.width, content.height, &content.data, k, size)?;
+    Some((Pixels { width: out.width, height: out.height, data: out.data }, origin))
 }
 
 #[cfg(test)]
@@ -402,20 +71,6 @@ mod tests {
     }
 
     #[test]
-    fn render_placed_bakes_a_perspective_quad() {
-        // 2×1 content: red | green, pinned to a trapezoid.
-        let content = Pixels { width: 2, height: 1, data: vec![[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]] };
-        let s = SmartObject { uuid: "x".into(), quad: [[0.0, 0.0], [40.0, 5.0], [40.0, 15.0], [0.0, 20.0]], size: None, warp: None };
-        let (px, origin) = s.render_placed(&content, 1.0, None).unwrap();
-        assert_eq!(origin, [0.0, 0.0]);
-        assert_eq!((px.width, px.height), (40, 20));
-        let at = |x: usize, y: usize| px.data[y * 40 + x];
-        assert!(at(5, 10)[0] > 0.9 && at(5, 10)[3] > 0.99, "{:?}", at(5, 10));
-        assert!(at(35, 10)[1] > 0.9, "{:?}", at(35, 10));
-        assert_eq!(at(38, 1)[3], 0.0, "outside the trapezoid");
-    }
-
-    #[test]
     fn custom_warp_with_a_missing_or_short_mesh_does_not_panic() {
         let base = Warp { style: "warpCustom".into(), bounds: [0.0, 0.0, 20.0, 10.0], cols: 1, rows: 1, ..Default::default() };
         // Empty and too-short meshes leave the point where it is.
@@ -455,14 +110,14 @@ mod tests {
     fn render_placed_refuses_an_output_over_the_pixel_cap() {
         let content = Pixels { width: 2, height: 1, data: vec![[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]] };
         let s = SmartObject { uuid: "x".into(), quad: [[0.0, 0.0], [40.0, 5.0], [40.0, 15.0], [0.0, 20.0]], size: None, warp: None };
-        assert!(s.render_placed(&content, 1.0, Some((16384, 16384))).is_none());
-        assert!(s.render_placed(&content, 1.0, Some((u32::MAX, u32::MAX))).is_none());
+        assert!(render_placed(&s, &content, 1.0, Some((16384, 16384))).is_none());
+        assert!(render_placed(&s, &content, 1.0, Some((u32::MAX, u32::MAX))).is_none());
     }
 
     #[test]
     fn a_mesh_that_makes_every_triangle_cover_the_output_is_refused() {
         // A 48×48 custom mesh whose patch corners scatter over the four corners of the
-        // content, so most of the 4608 triangles span the whole 2048² output.
+        // content, so most of the 4608 triangles span the whole 512² output.
         let (cols, rows) = (48usize, 48usize);
         let stride = cols * 3 + 1;
         let mut mesh = vec![[0.0, 0.0]; stride * (rows * 3 + 1)];
@@ -475,9 +130,9 @@ mod tests {
             }
         }
         let warp = Warp { style: "warpCustom".into(), bounds: [0.0, 0.0, 16.0, 16.0], cols, rows, mesh, ..Default::default() };
-        let s = SmartObject { uuid: "x".into(), quad: [[0.0, 0.0], [2048.0, 0.0], [2048.0, 2048.0], [0.0, 2048.0]], size: None, warp: Some(warp) };
+        let s = SmartObject { uuid: "x".into(), quad: [[0.0, 0.0], [512.0, 0.0], [512.0, 512.0], [0.0, 512.0]], size: None, warp: Some(warp) };
         let content = Pixels { width: 16, height: 16, data: vec![[1.0, 0.0, 0.0, 1.0]; 256] };
-        assert!(s.render_placed(&content, 1.0, Some((2048, 2048))).is_none());
+        assert!(render_placed(&s, &content, 1.0, Some((512, 512))).is_none());
     }
 
     #[test]
@@ -489,6 +144,6 @@ mod tests {
             warp: Some(Warp { style: "warpArc".into(), bounds: [0.0, 0.0, 16.0, 16.0], bend: 20.0, ..Default::default() }),
         };
         let content = Pixels { width: 16, height: 16, data: vec![[1.0, 0.0, 0.0, 1.0]; 256] };
-        assert!(s.render_placed(&content, 1.0, Some((16384, 1))).is_some());
+        assert!(render_placed(&s, &content, 1.0, Some((16384, 1))).is_some());
     }
 }

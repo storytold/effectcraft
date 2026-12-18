@@ -108,8 +108,6 @@ pub(super) fn glue_gun(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Paint Bucket
-
 /// Paint Bucket's filled region (1 inside) on `b`: the flood fill from the Fill Point over the
 /// layer's pixels (shared with the GPU compositor, which reads the layer back for it).
 pub fn paint_bucket_region(ctx: &EffectCtx, b: &Buf) -> Plane {
@@ -249,8 +247,6 @@ pub(super) fn paint_bucket(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Eyedropper Fill
-
 pub(super) fn eyedropper_fill(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let pr = ctx.params;
     let fill = eyedropper_color(ctx, &b);
@@ -330,7 +326,7 @@ pub fn eyedropper_color(ctx: &EffectCtx, b: &Buf) -> Px {
     }
 }
 
-// ---------------------------------------------------------------- CC Threads
+// CC Threads
 
 pub(super) fn threads(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let pr = ctx.params;

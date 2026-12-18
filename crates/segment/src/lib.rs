@@ -116,6 +116,19 @@ pub trait ObjectTracker: Send + Sync {
         cancel: &dyn Fn() -> bool,
         out: &mut dyn FnMut(usize, i64, TrackedFrame),
     ) -> Result<()>;
+
+    /// [`ObjectTracker::track`], also telling `preparing(done, total)` how far it is with the prompts, which it works
+    /// through before the first frame is finished. A tracker that does not override this says nothing about them.
+    fn track_reporting(
+        &self,
+        req: &TrackRequest,
+        frames: &mut dyn FnMut(i64) -> Option<Arc<ClipFrame>>,
+        cancel: &dyn Fn() -> bool,
+        _preparing: &mut dyn FnMut(usize, usize),
+        out: &mut dyn FnMut(usize, i64, TrackedFrame),
+    ) -> Result<()> {
+        self.track(req, frames, cancel, out)
+    }
 }
 
 /// What a model is for.

@@ -5,19 +5,10 @@
 
 use crate::export::helpers::*;
 use effectcraft_aep::export::LossCategory;
-use effectcraft_aep::import::{ImportOptions, import};
 use effectcraft_aep::{Body, Chunk, parse};
 use effectcraft_keyframe::{Ease, Interp, Keyframe, Value};
 use effectcraft_project::{Expression, ItemKind, LayerSource, Project, Property};
 use effectcraft_time::FrameRate;
-
-fn reimport(bytes: &[u8]) -> Project {
-    let mut p = Project::default();
-    let none = |_: &str| false;
-    let opts = ImportOptions { allow_losses: true, ..ImportOptions::new(&none) };
-    import(&mut p, bytes, &opts).expect("import");
-    p
-}
 
 /// The enabled (`tdsb` 1) `ADBE Time Remapping` records of a file.
 fn enabled_remaps(bytes: &[u8]) -> Vec<Chunk<'static>> {

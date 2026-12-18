@@ -3,6 +3,7 @@
 //! the arrow keys, Home / End, Enter and Space work the nodes, and the toolbar switches say whether
 //! they are on.
 
+use crate::support::key;
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
@@ -36,14 +37,6 @@ fn sized(w: f32, hh: f32) -> Harness<'static, EffectcraftApp> {
     h.state_mut().ui.maximized = Some(PanelKind::Flowchart);
     h.run_steps(4);
     h
-}
-
-fn key(h: &mut Harness<'_, EffectcraftApp>, key: Key, modifiers: Modifiers) {
-    for pressed in [true, false] {
-        h.input_mut().events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
-        h.step();
-    }
-    h.run_steps(3);
 }
 
 fn click_at(h: &mut Harness<'_, EffectcraftApp>, p: Pos2) {

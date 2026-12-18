@@ -479,14 +479,34 @@ impl Value {
                     t.set_text(s);
                     Some(Value::Text(Box::new(t)))
                 } else {
-                    serde_json::from_value::<TextDoc>(j.clone()).ok().map(|mut t| {
-                        t.normalize();
-                        Value::Text(Box::new(t))
-                    })
+                    // Every `TextDoc` field has a default, so a tagged value of another kind would read as an empty document.
+                    let mut doc = if j.get("t").is_some() {
+                        match serde_json::from_value::<Value>(j.clone()).ok()? {
+                            Value::Text(t) => *t,
+                            _ => return None,
+                        }
+                    } else {
+                        serde_json::from_value::<TextDoc>(j.clone()).ok()?
+                    };
+                    doc.normalize();
+                    Some(Value::Text(Box::new(doc)))
                 }
             }
-            Value::Layer(_) => Some(Value::Layer(j.as_u64())),
-            Value::Path(_) => serde_json::from_value::<ShapePath>(j.clone()).ok().map(Value::Path).or_else(|| serde_json::from_value::<Value>(j.clone()).ok()),
+            // A number (or `null`) names the layer, or none; any other kind of value is a mismatch.
+            Value::Layer(_) => match j {
+                J::Null => Some(Value::Layer(None)),
+                J::Number(_) => Some(Value::Layer(j.as_u64())),
+                _ => serde_json::from_value::<Value>(j.clone()).ok().filter(|v| matches!(v, Value::Layer(_))),
+            },
+            // An explicit type tag decides first: a plain path object has no `t`, and every `ShapePath` field has a default,
+            // so a tagged value of another kind would otherwise read as a plain path.
+            Value::Path(_) => {
+                if j.get("t").is_some() {
+                    serde_json::from_value::<Value>(j.clone()).ok().filter(|v| matches!(v, Value::Path(_)))
+                } else {
+                    serde_json::from_value::<ShapePath>(j.clone()).ok().map(Value::Path)
+                }
+            }
             Value::Gradient(_) => serde_json::from_value::<Value>(j.clone())
                 .ok()
                 .filter(|v| matches!(v, Value::Gradient(g) if g.colors.len() <= MAX_GRADIENT_STOPS && g.opacities.len() <= MAX_GRADIENT_STOPS))

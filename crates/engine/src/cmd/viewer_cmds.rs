@@ -297,7 +297,7 @@ fn new_path(s: &mut Session, p: &Value) -> Result<Value> {
         let g = build::shape_group(&mut ids, "Shape 1", items);
         proj.next_id = next;
         let group = super::shape_tool::add_to_contents(proj, cid, lid, g, [0.0, 0.0], "shape.newPath")?;
-        st.selected_layers = vec![lid];
+        super::layer::set_layers(st, vec![lid]);
         st.selected_vertices = vec![VertexRef { layer: lid, mask: path_uid, index: n - 1 }];
         Ok((lid, group, path_uid))
     })?;
@@ -326,7 +326,7 @@ fn shape_layer_or_none(s: &Session) -> std::result::Result<(), String> {
     has_comp(s)
 }
 
-// ---------------------------------------------------------------- display colour, locked viewer
+// display colour, locked viewer
 
 /// View ▸ Use Display Color Management (toggle, or `value`).
 fn display_cm(s: &mut Session, p: &Value) -> Result<Value> {

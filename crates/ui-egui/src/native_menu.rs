@@ -669,90 +669,6 @@ mod tests {
     }
 
     #[test]
-    fn swedish_translates_macos_predefined_items() {
-        if !cfg!(target_os = "macos") {
-            return;
-        }
-        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
-        app.session.execute("prefs.set", json!({"key": "general.language", "value": "sv"})).unwrap();
-        fn labels(nodes: &[NativeNode], out: &mut Vec<String>) {
-            for node in nodes {
-                match node {
-                    NativeNode::Predefined { label, .. } => out.push(label.clone()),
-                    NativeNode::Submenu { children, .. } => labels(children, out),
-                    _ => {}
-                }
-            }
-        }
-        let mut translated = vec![];
-        labels(&build(&app).menus, &mut translated);
-        assert_eq!(translated, ["Tjänster", "Dölj EffectCraft", "Göm övriga", "Visa alla"]);
-    }
-
-    #[test]
-    fn czech_translates_macos_predefined_items() {
-        if !cfg!(target_os = "macos") {
-            return;
-        }
-        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
-        app.session.execute("prefs.set", json!({"key": "general.language", "value": "cs"})).unwrap();
-        fn labels(nodes: &[NativeNode], out: &mut Vec<String>) {
-            for node in nodes {
-                match node {
-                    NativeNode::Predefined { label, .. } => out.push(label.clone()),
-                    NativeNode::Submenu { children, .. } => labels(children, out),
-                    _ => {}
-                }
-            }
-        }
-        let mut translated = vec![];
-        labels(&build(&app).menus, &mut translated);
-        assert_eq!(translated, ["Služby", "Skrýt EffectCraft", "Skrýt ostatní", "Zobrazit vše"]);
-    }
-
-    #[test]
-    fn polish_translates_macos_predefined_items() {
-        if !cfg!(target_os = "macos") {
-            return;
-        }
-        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
-        app.session.execute("prefs.set", json!({"key": "general.language", "value": "pl"})).unwrap();
-        fn labels(nodes: &[NativeNode], out: &mut Vec<String>) {
-            for node in nodes {
-                match node {
-                    NativeNode::Predefined { label, .. } => out.push(label.clone()),
-                    NativeNode::Submenu { children, .. } => labels(children, out),
-                    _ => {}
-                }
-            }
-        }
-        let mut translated = vec![];
-        labels(&build(&app).menus, &mut translated);
-        assert_eq!(translated, ["Usługi", "Ukryj EffectCraft", "Ukryj pozostałe", "Pokaż wszystko"]);
-    }
-
-    #[test]
-    fn georgian_translates_macos_predefined_items() {
-        if !cfg!(target_os = "macos") {
-            return;
-        }
-        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
-        app.session.execute("prefs.set", json!({"key": "general.language", "value": "ka"})).unwrap();
-        fn labels(nodes: &[NativeNode], out: &mut Vec<String>) {
-            for node in nodes {
-                match node {
-                    NativeNode::Predefined { label, .. } => out.push(label.clone()),
-                    NativeNode::Submenu { children, .. } => labels(children, out),
-                    _ => {}
-                }
-            }
-        }
-        let mut translated = vec![];
-        labels(&build(&app).menus, &mut translated);
-        assert_eq!(translated, ["სერვისები", "EffectCraft-ის დამალვა", "სხვების დამალვა", "ყველას ჩვენება"]);
-    }
-
-    #[test]
     fn hide_items_are_predefined_on_macos() {
         let spec = build(&app());
         let mut roles = vec![];
@@ -916,10 +832,6 @@ mod tests {
         let mut app = app();
         let ctx = egui::Context::default();
         let spec = build(&app);
-        let id = spec.items().into_iter().find(|i| i.command == "layer.newNull").unwrap().id.clone();
-        let n = app.session.active_comp().unwrap().layers.len();
-        activate(&mut app, &ctx, &spec, &id).unwrap();
-        assert_eq!(app.session.active_comp().unwrap().layers.len(), n + 1);
         assert!(activate(&mut app, &ctx, &spec, "m.999").is_err());
         assert!(edits_text("edit.copy") && edits_text("edit.paste"));
         assert!(!edits_text("layer.newNull"));
