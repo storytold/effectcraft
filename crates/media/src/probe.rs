@@ -24,7 +24,7 @@ pub const DEFAULT_SEQUENCE_RATE: FrameRate = FrameRate::FPS_30;
 /// Probe one file. Image sequences are made by the engine, which groups numbered stills
 /// (`effectcraft_engine::sequence`) and probes their first frame here.
 pub fn probe(path: impl AsRef<Path>) -> Result<Footage> {
-    probe_with_origin(path, false)
+    probe_with_origin(path, true)
 }
 
 /// Validate a moved picture-clock edit against just its candidate stream.
@@ -182,7 +182,7 @@ pub fn probe_model(path: &str, bytes: &[u8], resolve: &dyn Fn(&str) -> Option<Ve
 
 /// Probe in-memory file contents; `path` names the footage (and is stored as `Footage::path`).
 pub fn probe_bytes(path: &str, bytes: Arc<[u8]>) -> Result<Footage> {
-    probe_bytes_with_origin(path, bytes, false)
+    probe_bytes_with_origin(path, bytes, true)
 }
 
 fn probe_bytes_with_origin(path: &str, bytes: Arc<[u8]>, mpeg_picture_clock: bool) -> Result<Footage> {
@@ -231,7 +231,7 @@ fn probe_bytes_with_origin(path: &str, bytes: Arc<[u8]>, mpeg_picture_clock: boo
 /// [`probe_bytes`], and what the import left out of the file (see [`probe_noting`]): for the
 /// importers that probe bytes, as the browser's does.
 pub fn probe_bytes_noting(path: &str, bytes: Arc<[u8]>) -> Result<(Footage, Option<String>)> {
-    probe_bytes_noting_with_origin(path, bytes, false)
+    probe_bytes_noting_with_origin(path, bytes, true)
 }
 
 /// Like [`probe_bytes_noting`] with the MPEG clock of an existing edit.

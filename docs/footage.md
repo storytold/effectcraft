@@ -16,6 +16,30 @@ Agents: `file.import {"paths": ["/shots/plate.mov", "/shots/logo.psd"]}`. `media
 {"path": "/shots", "collapseSequences": true}` lists a folder with each numbered run as one entry
 (`sequence`: its file count, first and last frame, missing frames and files).
 
+## MPEG-2 timing in older projects
+
+On import, EffectCraft checks for a single progressive MPEG-2 video track with regular
+picture timing. The file can also have one playable audio track. The interval between
+pictures must be a whole number of ticks on the 90 kHz clock, so 23.976 and 59.94 fps
+keep their indexed timestamps. For eligible files, EffectCraft
+can reconstruct missing timestamps in program streams and start transport streams at the
+first picture. If a later sequence changes rate or cannot confirm the same progressive
+rate, a new import keeps the indexed timestamps. Transport streams with two playable
+audio tracks keep the earliest stream timestamp. Their first picture may come later.
+
+Older projects keep the pictures and sound their edits and saved analyses used, even after
+reloading or relinking an unchanged file. To use the new timing, import the file as a new
+footage item. If a file temporarily loses its saved picture timing while another app writes it,
+automatic reload keeps your timing and analyses. Playback can resume when the original
+timing returns. To accept a permanent change, choose **File ▸ Reload Footage**. This switches
+to the available timestamps and clears analyses based on the old pictures. You can undo
+that change. Check your cuts and run any needed analysis again.
+
+**Keep a copy before saving in an older version of EffectCraft.** Versions that predate this
+timing setting discard it when they save. If timestamps are missing or audio starts before
+the first picture, your cuts can then land on different pictures and audio samples even when
+the duration looks the same. To recover the original edit, reopen the untouched copy in the version that imported it.
+
 ## Image sequences
 
 VFX plates, 3D renders and hand-drawn animation usually come as numbered stills:
@@ -192,13 +216,16 @@ including files overwritten at the same path and byte size.
   the longest layer that showed a still or solid. One undo step (`file.replaceWithPrecomp
   {"item"?}`).
 - **Relinking moved files.** `footage.relink {"item": id, "path": …}` points a missing item at
-  its file's new location, keeping its interpretation, and relinks every other missing item that
-  was in the same place relative to it (the whole folder moved, a drive was renamed, a project
-  made on Windows opened on macOS); File ▸ Replace Footage on a missing item does the same. One
-  undo step; `footage.missing` lists what is still missing.
+  its file's new location and keeps its interpretation. It also looks for other missing items
+  in the same relative locations. If a file is absent or cannot use the saved MPEG-2 picture
+  timing, EffectCraft tries a file with the same name beside the one you located. File ▸ Replace
+  Footage also searches for companions when you locate a missing item. Both operations take
+  one undo step. Use `footage.missing` to see what is still missing.
 - **A project moved with its footage** finds it again on open: the footage check that runs after
   File ▸ Open tries each missing file at the same place under the project's new folder, without
-  marking the project modified.
+  marking the project modified. When locating moved files, EffectCraft leaves an MPEG-2 item
+  missing if the candidate cannot use its saved picture timing. Use File ▸ Replace Footage
+  on that item to accept different timing.
 - **File ▸ Reload Footage** (Ctrl+Alt+L) reads the files again. A sequence picks up frames
   added to its folder (a render still in progress) and keeps its interpretation; a still is
   read as its one file, even when numbered files sit next to it.
@@ -206,10 +233,14 @@ including files overwritten at the same path and byte size.
 **File ▸ Dependencies ▸ Relink Missing Footage…** searches a chosen folder and its subfolders
 for missing source files on the desktop. It relinks unique exact filenames whose decoded type,
 dimensions, codec and audio/video flags agree with the saved footage (movies and audio also
-require matching native frame rate and frame count). The Progress panel reports completion;
-the result includes each candidate's high or low confidence and reason. Confidence is a metadata
-heuristic, not proof of identical contents. Duplicate filenames remain unresolved even if only
-one decodes successfully; use Replace Footage to choose them manually.
+require matching native frame rate and frame count). MPEG-2 footage must support the saved
+timing. If a matched file changes size or modification time during the search, it stays
+unresolved. If a file or any frame of a sequence becomes inaccessible, the item appears
+as not found. Other stable matches can still relink. Run the search again after restoring
+access or finishing changes to the file. The Progress panel reports completion. Each candidate gets a confidence rating and
+a reason based on metadata. Matching metadata does not guarantee identical contents. Duplicate
+filenames remain unresolved even if only one copy can be accessed or decoded. Use Replace Footage to
+choose them manually.
 
 Relinking preserves item names, interpretation, layer timing and the saved sequence range, and
 the entire operation is one undo step. Sequences require every saved frame in the new folder;

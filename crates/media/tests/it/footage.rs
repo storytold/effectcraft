@@ -844,7 +844,7 @@ fn mpeg2_picture_clock_preserves_sparse_ps_and_regular_ts() {
             args.extend(["-map", "1:a"]);
         }
         let Some(path) = ffmpeg_fixture(name, &args) else { return };
-        let disk = effectcraft_media::probe_with_origin(&path, true).expect("probe file");
+        let disk = probe(&path).expect("probe file");
         let bytes: Arc<[u8]> = std::fs::read(&path).unwrap().into();
         let checked_disk = effectcraft_media::probe_picture_clock(&disk.path, std::fs::File::open(&path).unwrap());
         let checked_memory = effectcraft_media::probe_picture_clock_bytes(name, bytes.clone());
@@ -856,7 +856,7 @@ fn mpeg2_picture_clock_preserves_sparse_ps_and_regular_ts() {
             }
             continue;
         }
-        let memory = effectcraft_media::probe_bytes_noting_with_origin(name, bytes.clone(), true).map(|(footage, _)| footage).expect("probe bytes");
+        let memory = probe_bytes(name, bytes.clone()).expect("probe bytes");
         assert_eq!(checked_disk.unwrap(), disk, "{name}");
         // A path is just the recorded name. A decoder must not need it to exist.
         let alias = format!("unmapped-{name}");
@@ -891,6 +891,23 @@ fn mpeg2_picture_clock_preserves_sparse_ps_and_regular_ts() {
 }
 
 #[test]
+fn mpeg2_picture_clock_reports_rejected_program_stream_audio() {
+    let name = "clock-dts.mpg";
+    let ramp = "nullsrc=size=160x96:rate=25:duration=1,geq=lum=20+8*N:cb=128:cr=128";
+    let tone = "sine=frequency=440:sample_rate=48000:duration=1";
+    let mut args = vec!["-f", "lavfi", "-i", ramp, "-f", "lavfi", "-i", tone];
+    args.extend(["-c:v", "mpeg2video", "-g", "10", "-bf", "0", "-c:a", "dca", "-strict", "-2", "-f", "vob"]);
+    let Some(path) = try_ffmpeg_fixture(name, &args) else { return };
+    let bytes: Arc<[u8]> = std::fs::read(&path).unwrap().into();
+    for (footage, warning) in [effectcraft_media::probe_noting(&path).unwrap(), effectcraft_media::probe_bytes_noting(name, bytes).unwrap()] {
+        assert!(footage.mpeg_picture_clock);
+        assert!(!footage.has_audio, "a rejected track must not become silent audio");
+        let warning = warning.expect("the rejected track must be reported");
+        assert!(warning.contains("DTS") && warning.contains("sound"), "{warning}");
+    }
+}
+
+#[test]
 fn mpeg2_picture_clock_keeps_the_reader_of_saved_program_stream_analyses() {
     let name = "clock-silent.mpg";
     let ramp = "nullsrc=size=160x96:rate=25:duration=1,geq=lum=20+8*N:cb=128:cr=128";
@@ -898,12 +915,9 @@ fn mpeg2_picture_clock_keeps_the_reader_of_saved_program_stream_analyses() {
     let bytes: Arc<[u8]> = std::fs::read(&path).unwrap().into();
     for memory in [false, true] {
         let (fresh, old) = if memory {
-            (
-                effectcraft_media::probe_bytes_noting_with_origin(name, bytes.clone(), true).map(|(footage, _)| footage).unwrap(),
-                effectcraft_media::probe_bytes_noting_with_origin(name, bytes.clone(), false).unwrap().0,
-            )
+            (probe_bytes(name, bytes.clone()).unwrap(), effectcraft_media::probe_bytes_noting_with_origin(name, bytes.clone(), false).unwrap().0)
         } else {
-            (effectcraft_media::probe_with_origin(&path, true).unwrap(), effectcraft_media::probe_with_origin(&path, false).unwrap())
+            (probe(&path).unwrap(), effectcraft_media::probe_with_origin(&path, false).unwrap())
         };
         assert_eq!(old.codec, "MPEG-2", "reloading the edit must retain the original reader");
         assert!(!old.mpeg_picture_clock);
@@ -980,7 +994,7 @@ fn mpeg2_picture_clock_keeps_saved_ts_edits_at_the_earliest_pts() {
     std::fs::write(&changed, &padded).unwrap();
     for memory in [false, true] {
         let pool = MediaPool::new();
-        let mut saved = effectcraft_media::probe_with_origin(&path, true).unwrap();
+        let mut saved = probe(&path).unwrap();
         let reloaded = if memory {
             let data: Arc<[u8]> = padded.clone().into();
             pool.add_bytes(name, data.clone());
@@ -997,10 +1011,7 @@ fn mpeg2_picture_clock_keeps_saved_ts_edits_at_the_earliest_pts() {
         check_clock_problems(&pool, &saved, &reloaded, memory);
     }
 
-    for (probe_result, memory) in [
-        (effectcraft_media::probe_with_origin(&path, true), false),
-        (effectcraft_media::probe_bytes_noting_with_origin(name, bytes.clone(), true).map(|(footage, _)| footage), true),
-    ] {
+    for (probe_result, memory) in [(probe(&path), false), (probe_bytes(name, bytes.clone()), true)] {
         let mut project = Project::default();
         let id = project.add_item(name, Label::Aqua, None, ItemKind::Footage(probe_result.unwrap()));
         let saved = project.to_json_compact();
@@ -1077,7 +1088,7 @@ fn mpeg2_picture_clock_falls_back_to_the_index_for_inconsistent_sequences() {
         // Keep the first and last rates equal so checking just the endpoints fails.
         let (pos, _) = bytes.windows(4).enumerate().rev().filter(|(_, w)| *w == [0, 0, 1, 0xb3]).nth(1).unwrap();
         assert_eq!(bytes[pos + 7] & 15, 3);
-        assert!(effectcraft_media::probe_bytes_noting_with_origin(name, bytes.clone().into(), true).map(|(footage, _)| footage).unwrap().mpeg_picture_clock);
+        assert!(probe_bytes(name, bytes.clone().into()).unwrap().mpeg_picture_clock);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(name);
         let ext = pos + bytes[pos..].windows(4).position(|w| w == [0, 0, 1, 0xb5]).unwrap();
@@ -1088,9 +1099,9 @@ fn mpeg2_picture_clock_falls_back_to_the_index_for_inconsistent_sequences() {
             std::fs::write(&path, &bytes).unwrap();
             let data: Arc<[u8]> = bytes.clone().into();
             let indexed = effectcraft_media::probe_with_origin(&path, false).unwrap();
-            let fresh = effectcraft_media::probe_with_origin(&path, true).unwrap();
+            let fresh = probe(&path).unwrap();
             assert_eq!(fresh, indexed, "{name} at {offset}");
-            let memory = effectcraft_media::probe_bytes_noting_with_origin(name, data.clone(), true).map(|(footage, _)| footage).unwrap();
+            let memory = probe_bytes(name, data.clone()).unwrap();
             assert_eq!(memory, effectcraft_media::probe_bytes_noting_with_origin(name, data.clone(), false).unwrap().0);
             assert!(!fresh.mpeg_picture_clock && !memory.mpeg_picture_clock);
             assert!(MediaPool::new().frame_at(&fresh, Tick::ZERO).is_ok());

@@ -183,7 +183,7 @@ impl effectcraft_engine::Importer for WebImporter {
         self.probe_noting(path).map(|(footage, _)| footage)
     }
     fn probe_noting(&self, path: &str) -> Result<(Footage, Option<String>), String> {
-        self.probe_bytes(path, false)
+        self.probe_bytes(path, true)
     }
     fn probe_with_origin(&self, path: &str, mpeg_picture_clock: bool) -> Result<Footage, String> {
         self.probe_bytes(path, mpeg_picture_clock).map(|(footage, _)| footage)
