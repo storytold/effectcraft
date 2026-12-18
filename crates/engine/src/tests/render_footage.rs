@@ -30,7 +30,7 @@ fn items(r: &Value) -> Vec<Value> {
 }
 
 #[test]
-fn vector_preflight_checks_each_layer_rasterization_mode() {
+fn an_ordinary_vector_preview_error_does_not_block_a_smaller_continuous_draw() {
     use effectcraft_render::FootageSource;
     let mut f = Fixture::new("vector-modes");
     let item = f.footage("art.svg");
@@ -39,8 +39,37 @@ fn vector_preflight_checks_each_layer_rasterization_mode() {
     Arc::make_mut(&mut f.s.project).item_mut(item).unwrap().kind = ItemKind::Footage(art.clone());
     let pool = Arc::new(effectcraft_media::MediaPool::new());
     assert!(pool.frame_at(&art, effectcraft_time::Tick::ZERO).is_err());
-    assert!(pool.vector_frame(item, &art, 0.01).is_some());
+    assert!(pool.vector_frame(item, &art, 0.0625).is_some());
+    assert!(pool.problem(&art).is_some());
+    assert!(pool.render_problem(&art, false).is_none());
     f.s.footage = pool;
+    queue(&mut f, "Continuous", item, "continuous.mp4");
+    let comp = f.s.project.render_queue[0].comp;
+    let layer = &mut Arc::make_mut(&mut f.s.project).comp_mut(comp).unwrap().layers[0];
+    layer.switches.collapse = true;
+    layer.props.prop_mut("transform/scale").unwrap().value = effectcraft_keyframe::Value::Vec3([6.25, 6.25, 100.0]);
+    f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
+    assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Done);
+}
+
+#[test]
+fn vector_preflight_checks_each_layer_rasterization_mode() {
+    struct ContinuousLimit;
+    impl effectcraft_render::FootageSource for ContinuousLimit {
+        fn frame(&self, _: ItemId, _: &Footage, _: effectcraft_time::Tick) -> Option<Arc<effectcraft_render::Image>> {
+            Some(Arc::new(effectcraft_render::Image::new(16, 16)))
+        }
+
+        fn render_problem(&self, _: &Footage, continuous: bool) -> Option<String> {
+            continuous.then(|| "continuous draw refused".into())
+        }
+    }
+    let mut f = Fixture::new("vector-continuous-limit");
+    let item = f.footage("art.svg");
+    f.write("art.svg", br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>"#);
+    let art = effectcraft_media::probe(f.path("art.svg")).unwrap();
+    Arc::make_mut(&mut f.s.project).item_mut(item).unwrap().kind = ItemKind::Footage(art);
+    f.s.footage = Arc::new(ContinuousLimit);
     queue(&mut f, "Continuous", item, "continuous.mp4");
     queue(&mut f, "Normal", item, "normal.mp4");
     queue(&mut f, "Both", item, "both.mp4");
@@ -49,12 +78,11 @@ fn vector_preflight_checks_each_layer_rasterization_mode() {
         let comp = f.s.project.render_queue[index].comp;
         let layer = Arc::make_mut(&mut f.s.project).comp_mut(comp).unwrap().layers.last_mut().unwrap();
         layer.switches.collapse = true;
-        layer.props.prop_mut("transform/scale").unwrap().value = effectcraft_keyframe::Value::Vec3([1.0, 1.0, 100.0]);
     }
     f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
-    assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Done);
-    assert!(failed_reason(&f, 1).contains("art.svg"));
-    assert!(failed_reason(&f, 2).contains("art.svg"));
+    assert!(failed_reason(&f, 0).contains("continuous draw refused"));
+    assert_eq!(f.s.project.render_queue[1].status, RenderStatus::Done);
+    assert!(failed_reason(&f, 2).contains("continuous draw refused"));
 }
 
 fn continuous_with_proxy(name: &str) -> (Fixture, ItemId, Footage) {
@@ -73,6 +101,22 @@ fn continuous_with_proxy(name: &str) -> (Fixture, ItemId, Footage) {
     let queued = project.render_queue[0].id;
     f.s.execute("renderQueue.setRenderSettings", json!({"item": queued, "proxyUse": "all"})).unwrap();
     (f, clip, art)
+}
+
+#[test]
+fn a_remembered_proxy_decode_error_does_not_veto_a_continuous_draw() {
+    use effectcraft_render::FootageSource;
+    let (mut f, clip, art) = continuous_with_proxy("continuous-optional-decode");
+    f.write("proxy.svg", br#"<svg xmlns="http://www.w3.org/2000/svg" width="30000" height="30000"/>"#);
+    let proxy = effectcraft_media::probe(f.path("proxy.svg")).unwrap();
+    Arc::make_mut(&mut f.s.project).item_mut(clip).unwrap().proxy.as_mut().unwrap().footage = proxy.clone();
+    let pool = Arc::new(effectcraft_media::MediaPool::new());
+    assert!(pool.frame_at(&proxy, effectcraft_time::Tick::ZERO).is_err());
+    assert!(pool.vector_frame(clip, &art, 1.0).is_some());
+    f.s.footage = pool.clone();
+    f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
+    assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Done);
+    assert!(pool.problem(&proxy).is_some(), "preflight must preserve the proxy diagnostic");
 }
 
 #[test]

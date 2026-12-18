@@ -2109,7 +2109,14 @@ impl FootageSource for MediaPool {
         if !effectcraft_render::is_vector_footage(footage) || footage.missing {
             return self.problem(footage);
         }
-        lock(&self.inner.cache).vector_problems.get(&VectorSelection::new(footage, continuous)).cloned()
+        // Ordinary vector decode failures are editor diagnostics. The file can
+        // be available to the queue even if a previous preview failed (and a
+        // selected proxy may never be needed). Preserve the existing refusal
+        // for a continuous rasterization problem only on a continuous draw.
+        if !continuous {
+            return None;
+        }
+        lock(&self.inner.cache).vector_problems.get(&VectorSelection::new(footage, true)).cloned()
     }
 
     fn vector_frame(&self, _item: ItemId, footage: &Footage, scale: f64) -> Option<Arc<Image>> {
