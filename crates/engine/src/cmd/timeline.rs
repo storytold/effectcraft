@@ -151,7 +151,8 @@ fn prerender(
         project: &q,
         footage: cx.footage.as_ref(),
         expr: cx.expr.as_deref(),
-        accel: cx.accel.as_deref(),
+        staged_timeline: true,
+        accel: effectcraft_render::passes::for_blocking_export(cx.accel.as_deref()),
         item: &item,
         path,
         storage: None,
@@ -185,6 +186,10 @@ fn export_timeline(s: &mut Session, p: &Value) -> Result<Value> {
         path = format!("{path}.{}", format.extension());
     }
     s.refuse_export(&path)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::path::Path::new(&path).is_dir() {
+        return Err(bad(CMD, "the timeline destination is a directory"));
+    }
     let cid = comp_id(s, p)?;
     let prerender_mode = match str_p(p, "prerender") {
         None => match p.get("prerender").and_then(Value::as_bool) {

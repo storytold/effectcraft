@@ -86,17 +86,16 @@ impl Movie {
             let folder = directory.path().to_owned();
             let published = Arc::new(AtomicBool::new(false));
             let keep = published.clone();
-            // Only the checked callback may remove files, including when a
-            // session is dropped without applying the completed job.
+            // Once visible, even an unpublished movie can be referenced by another
+            // project, a saved copy, or a history state outside the current session.
+            // Remove only an empty directory. Never recursively unlink its contents.
             directory.disable_cleanup(true);
-            ctl.defer_cleanup(move |protected| {
-                // Leave unreadable or unexpected contents alone. A movie or
-                // sidecar may have been imported after the worker started.
+            ctl.defer_cleanup(move |_| {
                 if !keep.load(Ordering::Acquire)
-                    && can_discard(directory.path(), protected)
-                    && let Err(error) = directory.close()
+                    && let Err(error) = std::fs::remove_dir(directory.path())
+                    && error.kind() != std::io::ErrorKind::NotFound
                 {
-                    log::warn!("cannot remove staged timeline movie: {error}");
+                    log::warn!("kept staged timeline folder {}: {error}", directory.path().display());
                 }
             });
             Ok(Self { path: staged, directory: folder, published })
@@ -108,15 +107,6 @@ impl Movie {
             Ok(Self { path: path.to_string(), bytes: Vec::new() })
         }
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn can_discard(dir: &std::path::Path, is_source: &crate::jobs::IsSource<'_>) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else { return false };
-    entries
-        .take(FILES_PER_MOVIE + 1)
-        .enumerate()
-        .all(|(i, e)| i < FILES_PER_MOVIE && e.is_ok_and(|file| file.file_type().is_ok_and(|kind| kind.is_file()) && !is_source(&file.path())))
 }
 
 pub(super) fn commit(movies: Vec<Movie>, session: &Session, path: &str, bytes: &[u8]) -> crate::Result<()> {
@@ -156,8 +146,7 @@ pub(super) fn commit(movies: Vec<Movie>, session: &Session, path: &str, bytes: &
             return Err(EngineError::Other(format!("staged pre-render {source} is now used by the project; its temporary folder was kept")));
         }
     }
-    // Keep the guard until the document write succeeds. A failed write
-    // drops only this export's private folders, leaving earlier movies intact.
+    // Publish the document last. Existing movies stay intact if the write fails.
     #[cfg(target_arch = "wasm32")]
     debug_assert!(movies.is_empty());
     session.write_output(path, bytes)?;

@@ -75,6 +75,7 @@ impl Exporter for FileExporter {
                 options: effectcraft_export::JobOptions {
                     log: job.item.log,
                     label: job.label.clone(),
+                    staged_timeline: job.staged_timeline,
                     storage: job.storage,
                     overflow: job.project.render_prefs.overflow_folders.clone(),
                     caches: job.caches.map(|c| effectcraft_export::JobCaches { gpu: &c.gpu, cpu: &c.cpu }),
