@@ -100,3 +100,39 @@ fn character_stroke_eyedropper_samples_viewer() {
         assert!((actual - expected).abs() < 0.02);
     }
 }
+
+/// A whole-layer pick samples into the text layers selected when it was armed, not the ones
+/// selected at the click (#2862).
+#[test]
+fn character_fill_eyedropper_keeps_the_layers_it_was_armed_on() {
+    let _device = crate::gpu_test::lock();
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"width": 320, "height": 180, "duration": 2})).unwrap();
+    s.execute("layer.newSolid", json!({"name": "Background", "color": "#20c040"})).unwrap();
+    let new_text =
+        |s: &mut Session, text: &str| s.execute("layer.newText", json!({"text": text, "font": "Inter", "size": 16})).unwrap()["layer"].as_u64().unwrap();
+    let [a, b, c] = ["A", "B", "C"].map(|t| new_text(&mut s, t));
+    s.execute("layer.select", json!({"layers": [a, b]})).unwrap();
+    let fill = |h: &Harness<'_, EffectcraftApp>, t: u64| layer_doc(&h.state().session, LayerId(t)).unwrap().fill;
+    let mut app = EffectcraftApp::new(s);
+    app.ui.viewer.show_layer_controls = false;
+    app.ui.dock = dock::docked(dock::hsplit(SplitSize::FixedSecond(360.0), dock::tabs(&[PanelKind::Composition], 0), dock::tabs(&[PanelKind::Character], 0)));
+    let mut h = Harness::builder().with_size(vec2(1200.0, 760.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
+    h.state_mut().show_panel(PanelKind::Character);
+    h.state_mut().show_panel(PanelKind::Composition);
+    settle(&mut h);
+    let before = fill(&h, c);
+    click_auto(&mut h, "character.fill.eyedropper");
+    assert!(h.state().ui.text_color_pick.is_some(), "the pick is armed");
+    // B leaves the selection and C joins it while the pick waits for its click.
+    h.state_mut().session.execute("layer.select", json!({"layers": [a, c]})).unwrap();
+    h.run_steps(2);
+    let sample = comp_to_screen(&h.ctx, [20.0, 20.0]).unwrap();
+    click(&mut h, sample);
+    assert!(h.state().ui.text_color_pick.is_none());
+    let want = [0x20 as f32 / 255.0, 0xc0 as f32 / 255.0, 0x40 as f32 / 255.0];
+    for t in [a, b] {
+        assert!(fill(&h, t).iter().zip(want).all(|(x, y)| (x - y).abs() < 0.02), "layer {t} takes the sample");
+    }
+    assert_eq!(fill(&h, c), before, "C, selected after the pick was armed, keeps its colour");
+}

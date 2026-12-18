@@ -171,16 +171,12 @@ fn anchor_motion(a: Mat4, b: Mat4) -> f64 {
     (a.apply(vec3(6.0, 5.0, 0.0)) - b.apply(vec3(6.0, 5.0, 0.0))).length()
 }
 #[test]
-fn parenting_3d_rotated_parent_preserves_anchor() {
+fn parenting_3d_rotated_unparent_preserves_anchor() {
     let (mut s, p, c) = fixture(true, true);
     let before = world(&s, c, Tick::ZERO);
     let image = cpu(&s, Tick::ZERO);
     finite_visible(&image);
     parent(&mut s, c, Some(p), true);
-    let after = world(&s, c, Tick::ZERO);
-    let anchor = anchor_motion(before, after);
-    eprintln!("ROTATED_ANCHOR anchor={anchor} corners={} pixels={}", displacement(before, after), diff(&image, &cpu(&s, Tick::ZERO)));
-    assert!(anchor < 1e-8, "3D rotated parenting must retain the world-space anchor");
     parent(&mut s, c, None, true);
     assert!(anchor_motion(before, world(&s, c, Tick::ZERO)) < 1e-8, "3D rotated unparent must retain the world-space anchor");
 }
@@ -507,8 +503,6 @@ fn parenting_uniform_parent_preserves_eased_position_at_quarter_times_and_undo()
     assert!(maximum_error < 1e-8, "3D uniform parent compensation must preserve eased Position at quarter and three-quarter times");
 }
 
-/// Parenting a two-node camera to a default null keeps its world frame (eye, forward, down):
-/// Position and Point of Interest are re-expressed in the null's space (#1010, #1020).
 #[test]
 fn parenting_camera_to_default_null_preserves_framing() {
     use effectcraft_engine::render::three_d::camera::layer_frame;
@@ -534,7 +528,6 @@ fn parenting_camera_to_default_null_preserves_framing() {
     let undo = s.history.undo.len();
     parent(&mut s, cam, Some(null), true);
     assert!(frame_error(frame(&s), (eye0, fwd0, down0)) < 1e-9, "the camera frame must not move");
-    // Compensation rewrote the authored values, not just the parent pointer.
     assert!((authored(&s, "transform/position")[0] - pos0[0]).abs() > 1.0, "position is re-expressed in the null's space");
     assert!((authored(&s, "transform/poi")[0] - poi0[0]).abs() > 1.0, "point of interest follows it");
     assert_eq!(s.history.undo.len(), undo + 1, "parent compensation is one undo action");

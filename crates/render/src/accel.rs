@@ -424,11 +424,6 @@ impl<'a> Renderer<'a> {
         self.draw_layer(ctx, layer, canvas, false);
     }
 
-    /// Draw a collapsed precomp layer into `canvas` on the CPU.
-    pub fn draw_collapsed_cpu(&self, ctx: &EvalCtx<'a>, layer: &'a Layer, collapsed: &crate::Collapsed, canvas: &mut Image) {
-        self.draw_collapsed(ctx, layer, collapsed, canvas, false);
-    }
-
     /// The layer's finished buffers (styles included) in the blending space.
     pub fn styled_layer(&self, ctx: &EvalCtx, layer: &Layer) -> Option<StyledLayer> {
         let mut timing = self.profile.map(|_| LayerTiming { depth: self.depth, layer: layer.name.clone(), ..Default::default() });

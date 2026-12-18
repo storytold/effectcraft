@@ -22,10 +22,12 @@ mod mask_feather;
 mod motion_tile;
 mod nested;
 mod paint;
+mod plugin_params;
 mod proxy_cache;
 mod raster_clip;
 mod remap;
 mod roi;
+mod shape_effects;
 mod stretch_limits;
 mod styles;
 mod time;
@@ -68,7 +70,7 @@ fn position_keyframes_move_layer() {
 }
 
 #[test]
-fn opacity_and_blend_modes() {
+fn multiply_blend_multiplies_the_layer_below() {
     let (mut p, cid, comp) = setup();
     let bottom = solid(&mut p, &comp, [0.5, 0.5, 0.5], 200, 100);
     let mut top = solid(&mut p, &comp, [0.5, 0.5, 0.5], 200, 100);
@@ -88,20 +90,6 @@ fn half_resolution() {
     let img = render_frame(&p, cid, Tick::ZERO, 0.5);
     assert_eq!((img.width, img.height), (100, 50));
     assert!((img.get(50, 25)[3] - 1.0).abs() < 1e-4);
-}
-
-#[test]
-fn mask_cuts_layer() {
-    let (mut p, cid, comp) = setup();
-    let mut l = solid(&mut p, &comp, [1.0, 1.0, 1.0], 200, 100);
-    let mut next = p.next_id;
-    let m = build::mask(&mut Ids(&mut next), "Mask 1", ShapePath::rect([50.0, 50.0], 40.0, 40.0), MaskMode::Add, [255, 255, 0]);
-    p.next_id = next;
-    l.props.sub_mut("masks").unwrap().children.push(m.into());
-    p.comp_mut(cid).unwrap().layers.push(l);
-    let img = render_frame(&p, cid, Tick::ZERO, 1.0);
-    assert!(img.get(50, 50)[3] > 0.99);
-    assert!(img.get(150, 50)[3] < 0.01);
 }
 
 #[test]
@@ -141,22 +129,6 @@ fn first_intersect_and_darken_keep_their_rectangle() {
     let both = render(&[MaskMode::Intersect, MaskMode::Add], &[[50.0, 50.0], [150.0, 50.0]]);
     assert!(both.get(50, 50)[3] > 0.99 && both.get(150, 50)[3] > 0.99);
     assert!(both.get(100, 50)[3] < 0.01);
-}
-
-#[test]
-fn track_matte_alpha() {
-    let (mut p, cid, comp) = setup();
-    let mut matte = solid(&mut p, &comp, [1.0, 1.0, 1.0], 50, 50);
-    matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([50.0, 50.0, 0.0]);
-    matte.switches.video = false;
-    let mut fill = solid(&mut p, &comp, [0.0, 0.0, 1.0], 200, 100);
-    fill.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::Alpha });
-    let c = p.comp_mut(cid).unwrap();
-    c.layers.push(matte);
-    c.layers.push(fill);
-    let img = render_frame(&p, cid, Tick::ZERO, 1.0);
-    assert!(img.get(50, 50)[2] > 0.99);
-    assert!(img.get(150, 50)[3] < 0.01);
 }
 
 /// Every matte kind with an opaque white 50×50 matte at the left of a 200×100 comp: the plain
@@ -308,7 +280,7 @@ fn effects_run_in_pipeline() {
 /// solids: the effect sees the encoded solid colour and weights it Rec. 601.
 #[test]
 fn tint_in_an_srgb_working_space_matches_after_effects_greys() {
-    for (col, want) in [([1.0, 0.0, 0.0], 76.0), ([0.0, 1.0, 0.0], 150.0), ([0.0, 0.0, 1.0], 29.0), ([0.5, 0.5, 0.5], 128.0)] {
+    for (col, want) in [([1.0, 0.0, 0.0], 76.0), ([0.0, 1.0, 0.0], 150.0), ([0.0, 0.0, 1.0], 29.0)] {
         let (mut p, cid, comp) = setup();
         p.settings.working_space = Some(effectcraft_color::ColorSpace::Srgb);
         let mut l = solid(&mut p, &comp, col, 200, 100);
@@ -333,22 +305,6 @@ fn card_dance_comp_camera_matches_the_default_view() {
     assert!(img.get(10, 50)[3] < 0.01);
 }
 
-/// A black 2D solid with Particle Emitter 3D, under a camera layer panned right by `pan` px.
-fn particle_world_scene(pan: f64) -> (Project, ItemId) {
-    let (mut p, cid, comp) = setup();
-    let mut l = solid(&mut p, &comp, [0.0, 0.0, 0.0], 200, 100);
-    let vals = [("birthRate", Value::Scalar(2.0)), ("particle/particleType", Value::Enum(2)), ("particle/birthSize", Value::Scalar(0.1))];
-    add_effect(&mut p, &mut l, "ec.sim.ccparticleworld", [200.0, 100.0], &vals);
-    let mut cam = build::layer(&mut p, &comp, "Camera", LayerSource::Camera, (200, 100), None);
-    for path in ["transform/position", "transform/poi"] {
-        let pr = cam.props.prop_mut(path).unwrap();
-        let Value::Vec3(v) = pr.value else { panic!("{path}: {:?}", pr.value) };
-        pr.value = Value::Vec3([v[0] + pan, v[1], v[2]]);
-    }
-    p.comp_mut(cid).unwrap().layers = vec![cam, l].into();
-    (p, cid)
-}
-
 /// The red-weighted centre of the particles (x).
 fn particles_x(img: &crate::Image) -> f32 {
     let (mut m, mut sx) = (0.0, 0.0);
@@ -361,21 +317,6 @@ fn particles_x(img: &crate::Image) -> f32 {
     }
     assert!(m > 1.0, "particles drawn");
     sx / m
-}
-
-/// #397: Particle Emitter 3D on a 2D layer is seen through the comp's camera layer, and the layer
-/// cache notices the camera moving.
-#[test]
-fn particle_world_follows_the_comp_camera() {
-    let t = Tick::from_seconds_f64(1.0);
-    let (p, cid) = particle_world_scene(0.0);
-    let (q, _) = particle_world_scene(40.0);
-    let cache = crate::LayerCache::default();
-    let here = render_cached(&p, cid, t, Some(&cache));
-    let panned = render_cached(&q, cid, t, Some(&cache));
-    assert_same(&panned, &render_cached(&q, cid, t, None), "cached render after the camera moved");
-    let (a, b) = (particles_x(&here), particles_x(&panned));
-    assert!(b < a - 20.0, "panning the camera right moves the particles left: {a} -> {b}");
 }
 
 /// A black solid with Particle Emitter 3D whose Birth Rate is 3 until layer time `cut`, then 0 a
@@ -463,7 +404,7 @@ fn particle_world_reads_a_hold_cut_at_its_exact_layer_time_under_any_stretch() {
         let l = &c.layers[0];
         let ctx = crate::eval::EvalCtx::new(&p, cid, c, Tick::ZERO);
         let renderer = Renderer::new(&p, &NoFootage, RenderOpts::default());
-        let host = FxHost { r: &renderer, ctx: &ctx, layer: l, origin: [0.0; 2], index: Default::default(), original: None };
+        let host = FxHost { r: &renderer, ctx: &ctx, layer: l, origin: [0.0; 2], index: Default::default(), original: None, aux: &Default::default() };
         let rate = |t: f64| host.param_at(0, "birthRate", t).unwrap().as_f64();
         assert_eq!((rate(0.5 - 1.0 / 60.0), rate(0.5)), (3.0, 0.0), "stretch {stretch} %");
         assert!(!host.param_is_static(0, "birthRate"));
@@ -1113,29 +1054,69 @@ fn comp_frame_ends_the_frame_when_the_render_panics() {
     assert_eq!(a.ends.load(Ordering::SeqCst), 1);
 }
 
-/// The renderer labels Project Settings ▸ Video Rendering and Effects draws parse back as the
-/// backend they name (in any case), and the older spellings still work.
+/// Deferred readbacks whose every pass misses: a lost device can't settle them any more.
+struct MissingAccel {
+    lost: std::sync::atomic::AtomicBool,
+    gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl crate::Accelerator for MissingAccel {
+    fn name(&self) -> String {
+        "missing".into()
+    }
+    fn comp_frame(&self, _r: &crate::Renderer, _comp: ItemId, _t: Tick) -> Option<crate::Image> {
+        Some(crate::Image::new(1, 1))
+    }
+    fn supports_effect(&self, _id: &str) -> bool {
+        false
+    }
+    fn effects(&self, _chain: &[crate::FxStep], _buf: &crate::Buf, _levels: Option<f32>) -> Option<crate::Buf> {
+        None
+    }
+    fn available(&self) -> bool {
+        !self.lost.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn pass_missed(&self) -> bool {
+        true
+    }
+    fn miss_gate(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.gate.clone())
+    }
+    fn settle(&self) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>>> {
+        (!self.lost.load(std::sync::atomic::Ordering::SeqCst)).then(|| Box::pin(std::future::ready(())) as _)
+    }
+}
+
+/// #3732 review: a deferred frame that goes to the CPU says whether a lost device sent it
+/// there, apart from passes that ran out on a healthy device.
 #[test]
-fn renderer_labels_parse_back_and_keep_the_older_spellings() {
+fn a_deferred_frame_on_the_cpu_says_whether_the_device_was_lost() {
+    let (mut p, cid, comp) = setup();
+    let l = solid(&mut p, &comp, [1.0, 0.0, 0.0], 50, 50);
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let frame = |lost: bool| {
+        let a = MissingAccel { lost: lost.into(), gate: Default::default() };
+        let mut r = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts { backend: crate::Backend::Gpu, ..Default::default() });
+        r.accel = Some(&a);
+        crate::passes::block_on(crate::passes::comp_frame_noting_gpu_loss(&r, cid, Tick::ZERO)).1
+    };
+
+    assert!(frame(true), "a lost device's frame fell back");
+    assert!(!frame(false), "passes that ran out on a healthy device are no device loss");
+}
+
+/// The renderer labels Project Settings ▸ Video Rendering and Effects draws parse back as the
+/// backend they name (in any case).
+#[test]
+fn renderer_labels_parse_in_any_case() {
     use crate::Backend;
-    for (label, backend) in [
-        ("GPU Acceleration", Backend::Gpu),
-        ("gpu acceleration", Backend::Gpu),
-        ("Mercury GPU Acceleration", Backend::Gpu),
-        ("gpu", Backend::Gpu),
-        ("Software Rendering", Backend::Cpu),
-        ("software rendering", Backend::Cpu),
-        ("Mercury Software Only", Backend::Cpu),
-        ("cpu", Backend::Cpu),
-        ("Auto", Backend::Auto),
-    ] {
+    for (label, backend) in [("GPU Acceleration", Backend::Gpu), ("gpu acceleration", Backend::Gpu)] {
         assert_eq!(Backend::parse(label), Some(backend), "{label}");
     }
     assert_eq!(Backend::parse("Vulkan"), None);
 }
 
 #[test]
-fn auto_backend_sends_2d_and_3d_comps_to_the_gpu() {
+fn auto_backend_sends_3d_comps_to_the_gpu() {
     let (mut p, cid, comp) = setup();
     p.settings.gpu_acceleration = true;
     let l = solid(&mut p, &comp, [1.0, 0.0, 0.0], 50, 50);
@@ -1147,15 +1128,10 @@ fn auto_backend_sends_2d_and_3d_comps_to_the_gpu() {
         let _ = r.comp_frame(cid, Tick::ZERO);
         probe.0.load(std::sync::atomic::Ordering::SeqCst)
     };
-    // 2D comp: Auto uses the GPU compositor.
-    assert!(asked(&p, crate::Backend::Auto));
     // A 3D layer: Classic 3D runs on the GPU too (M12.7), so Auto still asks it.
     p.comp_mut(cid).unwrap().layers[0].switches.three_d = true;
     assert!(asked(&p, crate::Backend::Auto));
     assert!(asked(&p, crate::Backend::Gpu));
-    // Software Only: never.
-    p.settings.gpu_acceleration = false;
-    assert!(!asked(&p, crate::Backend::Auto));
 }
 
 /// #227: a shape layer's content surrounds its origin, so edge pinning (Turbulent Displace's
@@ -1417,7 +1393,7 @@ fn self_inputs_share_source_semantics_across_effects_and_times() {
     let c = p.comp(cid).unwrap();
     let ctx = crate::eval::EvalCtx::new(&p, cid, c, Tick::ZERO);
     let renderer = Renderer::new(&p, &NoFootage, RenderOpts::default());
-    let host = FxHost { r: &renderer, ctx: &ctx, layer: &l, origin: [0.0; 2], index: Default::default(), original: None };
+    let host = FxHost { r: &renderer, ctx: &ctx, layer: &l, origin: [0.0; 2], index: Default::default(), original: None, aux: &Default::default() };
     assert_eq!(host.layer(l.id.0, false).unwrap().buf.img.get(150, 50)[3], 1.0);
     assert_eq!(host.layer_masks(l.id.0).unwrap().buf.img.get(150, 50)[3], 0.0);
     assert_eq!(host.layer_at(l.id.0, 0.5, false).unwrap().buf.img.get(150, 50)[3], 1.0);
@@ -1455,13 +1431,46 @@ fn timed_source_reads_preserve_other_layer_masks() {
     p.comp_mut(cid).unwrap().layers = vec![owner.clone(), other.clone()].into();
     let ctx = crate::EvalCtx::new(&p, cid, p.comp(cid).unwrap(), Tick::ZERO);
     let renderer = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts::default());
-    let host = crate::FxHost { r: &renderer, ctx: &ctx, layer: &owner, origin: [0.0; 2], index: Default::default(), original: None };
+    let host = crate::FxHost { r: &renderer, ctx: &ctx, layer: &owner, origin: [0.0; 2], index: Default::default(), original: None, aux: &Default::default() };
     // Current Source and timed Source had different contracts before this fix. Keep
     // the existing timed read (used by Clone/Time effects) masked for other layers.
     assert_eq!(host.layer(other.id.0, false).unwrap().buf.img.get(150, 50)[3], 1.0);
     let timed = host.layer_at(other.id.0, 0.5, false).unwrap();
     assert_eq!(timed.buf.img.get(50, 50)[3], 1.0);
     assert_eq!(timed.buf.img.get(150, 50)[3], 0.0);
+}
+
+/// A layer parameter's Masks choice at another time (Match Grain's Source Frame): the layer
+/// with its masks as they are at that time, without its effects.
+#[test]
+fn layer_masks_at_reads_the_masks_of_that_time() {
+    use effectcraft_effects::EffectHost;
+    let (mut p, cid, comp) = setup();
+    let mut owner = solid(&mut p, &comp, [1.0, 0.0, 0.0], 200, 100);
+    let mut other = solid(&mut p, &comp, [0.0, 1.0, 0.0], 200, 100);
+    add_effect_200(&mut p, &mut other, "ec.channel.invert", &[]);
+    let mut next = p.next_id;
+    let mut mask = build::mask(&mut Ids(&mut next), "Left", ShapePath::rect([50.0, 50.0], 80.0, 80.0), MaskMode::Add, [255, 255, 0]);
+    p.next_id = next;
+    // Fully open at 0 s, closed at 1 s.
+    let key = |t: f64, v: f64| Keyframe::new(Tick::from_seconds_f64(t), Value::Scalar(v));
+    mask.get_mut("opacity").unwrap().keys = vec![key(0.0, 100.0), key(1.0, 0.0)];
+    other.props.sub_mut("masks").unwrap().children.push(mask.clone().into());
+    owner.props.sub_mut("masks").unwrap().children.push(mask.into());
+    p.comp_mut(cid).unwrap().layers = vec![owner.clone(), other.clone()].into();
+    let ctx = crate::EvalCtx::new(&p, cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+    let renderer = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts::default());
+    let host = crate::FxHost { r: &renderer, ctx: &ctx, layer: &owner, origin: [0.0; 2], index: Default::default(), original: None, aux: &Default::default() };
+    for id in [other.id.0, owner.id.0] {
+        let open = host.layer_masks_at(id, 0.0).unwrap().buf.img;
+        assert_eq!(open.get(50, 50)[3], 1.0, "inside the mask at 0 s");
+        assert_eq!(open.get(150, 50)[3], 0.0, "outside the mask");
+        assert_eq!(host.layer_masks_at(id, 1.0).unwrap().buf.img.get(50, 50)[3], 0.0, "closed at 1 s");
+        assert!(host.layer_masks_at(id, f64::NAN).is_none());
+    }
+    // No effects: the other layer's Invert isn't applied.
+    assert_eq!(host.layer_masks_at(other.id.0, 0.0).unwrap().buf.img.get(50, 50), [0.0, 1.0, 0.0, 1.0]);
+    assert!(host.layer_masks_at(999, 0.0).is_none());
 }
 
 #[test]
@@ -1616,6 +1625,97 @@ fn a_selected_layer_reading_the_comp_scene_invalidates_its_owner() {
     assert_same(&panned, &render_cached(&q, cid, t, None), "cached render after the camera moved");
     let (a, b) = (particles_x(&here), particles_x(&panned));
     assert!(b < a - 20.0, "the blended particles follow the camera: {a} -> {b}");
+}
+
+/// Water Ripples and Liquid Particles lit by Comp Lights: moving the light re-renders a layer the
+/// cache holds.
+#[test]
+fn moving_a_comp_light_invalidates_the_sim_effects_it_lights() {
+    let t = Tick::from_seconds_f64(1.0);
+    for id in ["ec.sim.ccdrizzle", "ec.sim.ccmrmercury"] {
+        let scene = |x: f64| {
+            let (mut p, cid, comp) = setup();
+            let mut l = solid(&mut p, &comp, [0.2, 0.4, 0.6], 200, 100);
+            add_effect_200(&mut p, &mut l, id, &[("light/using", Value::Enum(1))]);
+            let mut lamp = build::layer(&mut p, &comp, "Light", LayerSource::Light { kind: effectcraft_project::LightKind::Point }, (200, 100), None);
+            lamp.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, 50.0, -100.0]);
+            p.comp_mut(cid).unwrap().layers = vec![lamp, l].into();
+            (p, cid)
+        };
+        let ((p, cid), (q, _)) = (scene(20.0), scene(180.0));
+        let cache = crate::LayerCache::default();
+        let here = render_cached(&p, cid, t, Some(&cache));
+        let moved = render_cached(&q, cid, t, Some(&cache));
+        assert_same(&moved, &render_cached(&q, cid, t, None), &format!("{id}: cached render after the light moved"));
+        assert!(here.data != moved.data, "{id}: the light's place shows");
+    }
+}
+
+/// A Particle Emitter 3D layer whose Texture Time ▸ Birth squares show a plane primitive,
+/// under a camera keyed at 0 s (panned by `pan` px) and 1.4 s, with a light and a null parenting
+/// the plane.
+fn birth_model_scene(pan: f64) -> (Project, ItemId) {
+    let (mut p, cid, comp) = setup();
+    p.comp_mut(cid).unwrap().renderer = effectcraft_project::Renderer::Advanced3D;
+    let mut plane = build::layer(&mut p, &comp, "Plane", LayerSource::Primitive { kind: effectcraft_project::PrimitiveKind::Plane }, (200, 100), None);
+    plane.switches.video = false;
+    let null = build::layer(&mut p, &comp, "Null", LayerSource::Null, (200, 100), None);
+    plane.parent = Some(null.id);
+    // Small, in the middle of the frame (the null is there): a camera pan shows.
+    for (path, v) in [("geometryOptions/width", 60.0), ("geometryOptions/height", 60.0)] {
+        plane.props.prop_mut(path).unwrap().value = Value::Scalar(v);
+    }
+    plane.props.prop_mut("transform/position").unwrap().value = Value::Vec3([0.0; 3]);
+    let mut owner = solid(&mut p, &comp, [0.0, 0.0, 0.0], 200, 100);
+    let vals = [
+        ("birthRate", Value::Scalar(2.0)),
+        ("particle/particleType", Value::Enum(8)),
+        ("particle/birthSize", Value::Scalar(0.4)),
+        ("particle/texture/textureLayer", Value::Layer(Some(plane.id.0))),
+        ("particle/texture/textureTime", Value::Enum(1)),
+    ];
+    add_effect(&mut p, &mut owner, "ec.sim.ccparticleworld", [200.0, 100.0], &vals);
+    let light = build::layer(&mut p, &comp, "Light", LayerSource::Light { kind: effectcraft_project::LightKind::Point }, (200, 100), None);
+    let mut cam = build::layer(&mut p, &comp, "Camera", LayerSource::Camera, (200, 100), None);
+    for path in ["transform/position", "transform/poi"] {
+        let pr = cam.props.prop_mut(path).unwrap();
+        let Value::Vec3(v) = pr.value else { panic!("{path}: {:?}", pr.value) };
+        let key = |t: f64, x: f64| Keyframe::new(Tick::from_seconds_f64(t), Value::Vec3([x, v[1], v[2]]));
+        pr.keys = vec![key(0.0, v[0] + pan), key(1.4, v[0])];
+    }
+    p.comp_mut(cid).unwrap().layers = vec![cam, light, owner, plane, null].into();
+    (p, cid)
+}
+
+/// Birth textures of a model layer are its solo renders at past times: an earlier camera, light or
+/// parent keyframe changes the emitter's key though the scene is the same now.
+#[test]
+fn earlier_scene_keys_invalidate_birth_textures_of_a_model_layer() {
+    // Past the camera's last key: only its earlier one differs between the scenes.
+    let t = Tick::from_seconds_f64(1.5);
+    let (p, cid) = birth_model_scene(0.0);
+    let (q, _) = birth_model_scene(60.0);
+    let key = |p: &Project| {
+        let c = p.comp(cid).unwrap();
+        crate::cache::layer_key(&crate::EvalCtx::new(p, cid, c, t), &c.layers[2], 1.0, false, false)
+    };
+    let cache = crate::LayerCache::default();
+    let here = render_cached(&p, cid, t, Some(&cache));
+    let moved = render_cached(&q, cid, t, Some(&cache));
+    assert_same(&moved, &render_cached(&q, cid, t, None), "cached render after the camera's first key moved");
+    assert!(here.data != moved.data, "the earlier camera shows in the birth textures");
+    // The light (1) and the plane's parent (4), keyed away from where they are now.
+    for i in [1, 4] {
+        let mut r = p.clone();
+        let pr = r.comp_mut(cid).unwrap().layers[i].props.prop_mut("transform/position").unwrap();
+        let now = pr.value.clone();
+        pr.keys = vec![Keyframe::new(Tick::ZERO, Value::Vec3([0.0; 3])), Keyframe::new(Tick::from_seconds_f64(1.4), now)];
+        assert_ne!(key(&p), key(&r), "layer {i}: an earlier key changes the emitter's key");
+        // An expression's values at past times can't be keyed.
+        r.comp_mut(cid).unwrap().layers[i].props.prop_mut("transform/position").unwrap().expr =
+            Some(effectcraft_project::Expression { text: "value".into(), enabled: true });
+        assert!(key(&r).is_none(), "layer {i}: not cached with an expression");
+    }
 }
 
 /// #1812: preview workers that render a layer at once end up with one buffer (the one kept

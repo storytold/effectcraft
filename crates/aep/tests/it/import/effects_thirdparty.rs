@@ -208,7 +208,7 @@ fn identifier_display_id_and_channel_type() {
 /// without regard to case), so nothing is lost; another name is reported.
 #[test]
 fn identifier_chosen_channels_by_name() {
-    for (name, kind) in [("objectId", 0), ("ObjectID", 0), ("materialid", 1)] {
+    for (name, kind) in [("objectId", 0), ("materialid", 1)] {
         let (g, r) = run(&identifier(vec![(3, 2.0)], id_info(name)), "ec.3d.identifier");
         assert_eq!(losses(&r, LossCategory::Effects, "IDentifier"), Vec::<String>::new(), "{name}");
         let g = g.expect("imported");

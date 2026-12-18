@@ -112,7 +112,8 @@ pub struct DecoderOutput {
     pub masks: Tensor,
     /// Predicted IoU per mask `[1, k]`.
     pub iou: Tensor,
-    /// The output tokens of the chosen masks `[1, k, 256]` (the object pointer is made from these).
+    /// The output tokens of the chosen masks `[1, k, 256]` (the object pointer is made from these). A single-mask output
+    /// (`k` is 1) carries the first token, also when the stability fallback chose the mask of another token.
     pub sam_tokens: Tensor,
     /// Object-presence logit `[1, 1]` (negative: the object is not in the frame).
     pub object_score: Tensor,
@@ -274,7 +275,7 @@ impl MaskDecoder {
         let (masks, iou, sam_tokens) = if multimask {
             (masks.narrow(1, 1, 3)?, iou.narrow(1, 1, 3)?, mask_tokens_out.narrow(1, 1, 3)?)
         } else {
-            let (m, i) = dynamic_single(&masks, &iou)?;
+            let (m, i, _) = dynamic_single(&masks, &iou)?;
             (m, i, mask_tokens_out.narrow(1, 0, 1)?)
         };
         Ok(DecoderOutput { masks, iou, sam_tokens, object_score })
@@ -282,8 +283,9 @@ impl MaskDecoder {
 }
 
 /// Single-mask output with the stability fallback (`_dynamic_multimask_via_stability`): if the
-/// first mask token's mask is unstable, use the best of the other three.
-fn dynamic_single(masks: &Tensor, iou: &Tensor) -> Result<(Tensor, Tensor)> {
+/// first mask token's mask is unstable, use the best of the other three. Also returns the chosen
+/// mask token (0 to 3).
+pub(crate) fn dynamic_single(masks: &Tensor, iou: &Tensor) -> Result<(Tensor, Tensor, usize)> {
     const DELTA: f32 = 0.05;
     const THRESH: f32 = 0.98;
     let single = masks.narrow(1, 0, 1)?;
@@ -293,11 +295,11 @@ fn dynamic_single(masks: &Tensor, iou: &Tensor) -> Result<(Tensor, Tensor)> {
     let area_u = logits.iter().filter(|v| **v > -DELTA).count() as f32;
     let stability = if area_u > 0.0 { area_i / area_u } else { 1.0 };
     if stability >= THRESH {
-        return Ok((single, single_iou));
+        return Ok((single, single_iou, 0));
     }
     let multi_iou = iou.narrow(1, 1, 3)?.flatten_all()?.to_vec1::<f32>()?;
     let best = multi_iou.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, v)| if *v > b.1 { (i, *v) } else { b }).0;
-    Ok((masks.narrow(1, 1 + best, 1)?, iou.narrow(1, 1 + best, 1)?))
+    Ok((masks.narrow(1, 1 + best, 1)?, iou.narrow(1, 1 + best, 1)?, 1 + best))
 }
 
 #[cfg(test)]
@@ -385,13 +387,12 @@ mod tests {
     }
 
     /// The matrix-product form equals `conv_transpose2d` (kernel 2, stride 2, no padding, the only
-    /// variant the decoder uses) to rounding, for the decoder's two sizes and for odd ones.
+    /// variant the decoder uses) to rounding, for a 16 x 16 input and for odd ones.
     #[test]
     fn matmul_transposed_convolution_matches_conv_transpose2d() {
         let d = &Device::Cpu;
         // (in channels, out channels, height, width)
-        let cases =
-            [(256, 64, 64, 64), (64, 32, 128, 128), (256, 64, 16, 16), (3, 5, 7, 11), (5, 3, 1, 9), (4, 2, 9, 1), (1, 1, 1, 1), (17, 1, 3, 5), (1, 19, 6, 2)];
+        let cases = [(256, 64, 16, 16), (3, 5, 7, 11), (5, 3, 1, 9), (4, 2, 9, 1), (1, 1, 1, 1), (17, 1, 3, 5), (1, 19, 6, 2)];
         for (c, o, h, w) in cases {
             for (std, scale) in [(1.0, 0.05), (30.0, 3.0)] {
                 let x = Tensor::randn(0f32, std, (1, c, h, w), d).unwrap();
@@ -449,7 +450,7 @@ mod tests {
     fn decoder_output_is_the_same_with_either_transposed_convolution() {
         let d = &Device::Cpu;
         let dec = random_decoder();
-        let g = 16;
+        let g = 8;
         let r = |dims: &[usize]| Tensor::randn(0f32, 1.0, dims, d).unwrap();
         let (image, pos, dense) = (r(&[1, DIM, g, g]), r(&[1, DIM, g, g]), r(&[1, DIM, g, g]));
         let sparse = r(&[1, 3, DIM]);

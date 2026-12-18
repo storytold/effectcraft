@@ -69,14 +69,13 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     };
     let watch = super::drag_preview::DragWatch::begin(app);
     let project = app.session.project.clone();
-    let expr = app.session.expr.clone();
-    let now = app.session.time();
+    let display = crate::property_display::PropertyDisplay::new(app, ui, rect, app.session.time());
     let ectx = EvalCtx {
         project: &project,
         comp_id: cid,
         comp: &comp,
-        time: now,
-        expr: expr.as_deref(),
+        time: display.time,
+        expr: display.expr(),
         footage: None,
         property_overrides: &[],
         media_overrides: &[],
@@ -102,7 +101,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         y += ROW_H + 4.0;
     }
 
-    // ---------------------------------------------------------------- Layer Transform
+    // Layer Transform
     if let Some(tr) = layer.transform().cloned() {
         section_header(app, &p, x0, w, y, "Layer Transform", "properties.transform");
         let rr = Rect::from_min_size(pos2(x0 + w - 40.0, y), vec2(40.0, ROW_H));
@@ -125,10 +124,11 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         y += 10.0;
     }
 
-    // ---------------------------------------------------------------- Text / Paragraph / Animation
-    // While the layer's text is edited in the viewer, the text sections show and change the
-    // selected characters.
-    let text_target = crate::panels::text_panels::text_target(app).filter(|tt| tt.layer == layer.id.0);
+    // Text / Paragraph / Animation
+    // Like the Character panel: while a text layer is edited in the viewer, the text sections
+    // show and change its selected characters, even when another layer is shown here; otherwise
+    // they show and change the selected text layers.
+    let text_target = crate::panels::text_panels::text_target(app);
     if matches!(layer.source, LayerSource::Text)
         && let Some(doc) = text_target.as_ref().map(|tt| tt.doc.clone()).or_else(|| effectcraft_engine::render::text::source_text(&ectx, &layer))
     {
@@ -205,7 +205,7 @@ fn divider(p: &egui::Painter, x0: f32, w: f32, y: f32, t: &Tokens) {
     p.line_segment([pos2(x0 - 4.0, y), pos2(x0 + w + 4.0, y)], Stroke::new(1.0, t.separator));
 }
 
-fn triangle(p: &egui::Painter, c: egui::Pos2, left: bool, col: Color32) {
+pub(crate) fn triangle(p: &egui::Painter, c: egui::Pos2, left: bool, col: Color32) {
     let (dx, h) = (if left { -3.5 } else { 3.5 }, 4.0);
     p.add(egui::Shape::convex_polygon(vec![pos2(c.x + dx, c.y), pos2(c.x - dx, c.y - h), pos2(c.x - dx, c.y + h)], col, Stroke::NONE));
 }
@@ -222,7 +222,8 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
     let base = format!("properties.prop.{uid}");
     if pr.is_animated() {
         // ◀ ◆ ▶: previous key, add/remove key at the CTI, next key.
-        let now = ectx.time;
+        // Key navigation edits the live playhead even when value readouts are held.
+        let now = app.session.time();
         let half = ectx.comp.frame_duration().0 / 2;
         let on_key = pr.keys.iter().any(|k| (layer.comp_time(k.time).0 - now.0).abs() <= half);
         let cells = [("prev", r.min.x + 4.0), ("key", r.min.x + 16.0), ("next", r.min.x + 28.0)];
@@ -265,11 +266,11 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
             actions.push(("prop.toggleAnimation".into(), json!({"layer": lid, "prop": uid, "selected": true})));
         }
     }
-    p.text(pos2(r.min.x + 42.0, cy), Align2::LEFT_CENTER, &pr.name, Tokens::ui(12.0), t.text);
+    p.text(pos2(r.min.x + 42.0, cy), Align2::LEFT_CENTER, tr(&pr.name), Tokens::ui(12.0), t.text);
     let vx = r.min.x + (r.width() * 0.5).max(130.0);
     let label = Rect::from_min_max(pos2(r.min.x + 42.0, r.min.y), pos2(vx - 20.0, r.max.y));
     let resp = ui.interact(label, egui::Id::unique(("props-label", uid)), Sense::click());
-    crate::a11y::role_name(&resp, egui::accesskit::Role::Button, &pr.name);
+    crate::a11y::role_name(&resp, egui::accesskit::Role::Button, tr(&pr.name));
     app.auto.add(&format!("{base}.label"), label, &pr.name);
     // A double click, or the keyboard's activation (a primary single click is not one).
     if resp.double_clicked() || (resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary)) {
@@ -580,9 +581,49 @@ fn more_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, x
 mod tests {
     use super::*;
 
+    fn drawn_text(app: &mut EffectcraftApp) -> Vec<String> {
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+        let run = |app: &mut EffectcraftApp| {
+            ctx.run_ui(Default::default(), |ui| {
+                app.auto.begin_frame();
+                show(app, ui, rect);
+            })
+        };
+        run(app).textures_delta.clear();
+        let mut frame = run(app);
+        frame.textures_delta.clear();
+        let mut out = Vec::new();
+        frame.shapes.iter().for_each(|c| collect(&c.shape, &mut out));
+        out
+    }
+
+    /// #4421: the property names of the Layer Transform section draw in the interface language,
+    /// while the automation labels keep the stored English name.
     #[test]
-    fn decimals_hide_whole_numbers() {
-        assert_eq!(decimals(960.0), 0);
-        assert_eq!(decimals(960.5), 1);
+    fn property_names_draw_in_the_interface_language() {
+        let mut s = effectcraft_engine::Session::default();
+        s.execute("comp.new", json!({"name": "C", "width": 64, "height": 64, "duration": 2})).unwrap();
+        s.execute("layer.newSolid", json!({"color": "#fff"})).unwrap();
+        let mut app = EffectcraftApp::new(s);
+        crate::i18n::set_current("zh-hans");
+        let chinese = drawn_text(&mut app);
+        assert!(app.auto.elements.iter().any(|e| e.label == "Opacity"), "the automation label stays English in Chinese");
+        crate::i18n::set_current("en");
+        let english = drawn_text(&mut app);
+        for (en, zh) in [("Anchor Point", "锚点"), ("Position", "位置"), ("Scale", "缩放"), ("Rotation", "旋转"), ("Opacity", "不透明度")] {
+            assert!(chinese.iter().any(|t| t == zh), "{zh} missing from {chinese:?}");
+            assert!(!chinese.iter().any(|t| t == en), "{en} still English in {chinese:?}");
+            assert!(english.iter().any(|t| t == en), "{en} missing from {english:?}");
+        }
+        assert!(app.auto.elements.iter().any(|e| e.label == "Opacity"), "the automation label stays English");
     }
 }

@@ -8,6 +8,10 @@ fn comp_frame_at(comp: &Comp, t: Tick) -> Tick {
     comp.frame_rate.snap_nearest(t.max(Tick::ZERO)).min(last)
 }
 
+fn mask_exists(project: &crate::Project, comp: ItemId, layer: LayerId, mask: crate::Uid) -> bool {
+    project.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| l.masks()).is_some_and(|m| m.groups().any(|g| g.uid == mask))
+}
+
 impl Session {
     /// Keep selections valid after the project was replaced by another state (undo, redo, a
     /// history jump, a rollback): the same layer id can name a different document, so the
@@ -26,22 +30,33 @@ impl Session {
     /// unverified document replacement, so it never inherits an old composition.
     pub fn sanitize_after_replacement(&mut self, before: Option<&commands::text_edit::EditorSnapshot>) {
         let project = self.project.clone();
-        self.retain_mask_reveals_in(&project);
+        self.retain_mask_targets_in(&project);
         self.sanitize_state();
         commands::text_edit::after_replacement(self, before);
     }
 
+    pub fn track_mask_target(&mut self, comp: ItemId, layer: LayerId, mask: crate::Uid) -> std::sync::Arc<crate::MaskTarget> {
+        let target = std::sync::Arc::new(crate::MaskTarget { comp, layer, mask });
+        self.mask_target = std::sync::Arc::downgrade(&target);
+        target
+    }
+
+    pub fn tracks_mask(&self, target: &std::sync::Arc<crate::MaskTarget>) -> bool {
+        self.mask_target.ptr_eq(&std::sync::Arc::downgrade(target)) && mask_exists(&self.project, target.comp, target.layer, target.mask)
+    }
+
     /// Drop reveals for removed masks before the restored allocator can reuse their IDs.
-    pub(crate) fn retain_mask_reveals_in(&mut self, project: &crate::Project) {
+    pub(crate) fn retain_mask_targets_in(&mut self, project: &crate::Project) {
+        if self.mask_target.upgrade().is_some_and(|t| !mask_exists(project, t.comp, t.layer, t.mask)) {
+            self.mask_target = Default::default();
+        }
         self.events.retain(|event| {
             let Event::Frontend { command, params } = event else { return true };
             if command != "timeline.revealMask" {
                 return true;
             }
-            let comp = params.get("comp").and_then(Value::as_u64).map(ItemId).and_then(|id| project.comp(id));
-            let layer = params.get("layer").and_then(Value::as_u64).map(LayerId).and_then(|id| comp.and_then(|c| c.layer(id)));
-            let mask = params.get("mask").and_then(Value::as_u64);
-            layer.and_then(|l| l.masks()).is_some_and(|m| m.groups().any(|g| Some(g.uid) == mask))
+            let id = |k: &str| params.get(k).and_then(Value::as_u64);
+            matches!((id("comp"), id("layer"), id("mask")), (Some(c), Some(l), Some(m)) if mask_exists(project, ItemId(c), LayerId(l), m))
         });
     }
 

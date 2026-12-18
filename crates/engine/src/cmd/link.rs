@@ -77,7 +77,7 @@ fn separate(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!(on))
 }
 
-// ---------------------------------------------------------------- pick-whip
+// pick-whip
 
 /// `X Position` → `xPosition`, `Mask Path` → `maskPath`.
 fn camel(name: &str) -> String {
@@ -96,7 +96,7 @@ fn camel(name: &str) -> String {
     out
 }
 
-fn quote(s: &str) -> String {
+pub(crate) fn quote(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""))
 }
 
