@@ -674,8 +674,9 @@ impl Purged {
     }
 
     /// [`Purged::delete`] with the files that could not be deleted when it is stopped too:
-    /// `Ok(left)` when every folder was processed, `Err(left)` for the files known to be left
-    /// by then.
+    /// `Err(left)` when `progress` stopped it (`left` is `0` for a plain cancellation, otherwise
+    /// the files known to be left by then, also when no folder was left to stop at), `Ok(left)`
+    /// when every folder was processed.
     pub fn delete_counted(self, mut progress: impl FnMut(u64, u64) -> bool) -> Result<u64, u64> {
         let total = self.folders.len() as u64;
         let mut left = self.left;
@@ -685,7 +686,11 @@ impl Purged {
             }
             left += remove_owned_folder(folder);
         }
-        progress(total, total);
+        // A stop after the last folder is only reported when files are known to be left: the
+        // purge finished, and a record left from an earlier purge still counts.
+        if !progress(total, total) && left > 0 {
+            return Err(left);
+        }
         Ok(left)
     }
 }
@@ -725,7 +730,13 @@ fn write_owner_record(dir: &Path, name: PurgeName) -> std::io::Result<std::fs::F
     use std::io::Write;
     let path = dir.join(name.owner_name());
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
-    let written = file.try_lock().map_err(std::io::Error::from).and_then(|()| file.write_all(name.folder_name().as_bytes()));
+    let written = file
+        .try_lock()
+        .map_err(std::io::Error::from)
+        .and_then(|()| file.write_all(name.folder_name().as_bytes()))
+        // The record must be readable by the purge that recovers it (a umask can leave a
+        // write-only file): otherwise the folder is deleted in place instead of set aside.
+        .and_then(|()| std::fs::File::open(&path).map(drop));
     if let Err(e) = written {
         drop(file);
         let _ = std::fs::remove_file(&path);

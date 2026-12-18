@@ -324,8 +324,10 @@ a crash left behind once it is old. The record is removed after deletion succeed
 
 A failed cleanup records `failed` and a nonzero `left` in the job log. A cancelled cleanup records
 `cancelled`, or `failed` with its `left` when files are already known to be left. The count
-includes unreadable folders when the exact number of files is unknown. Both `edit.purge {wait: true}`
-and the script method `app.purge()` wait for deletion and raise an error on incomplete cleanup.
+includes unreadable folders when the exact number of files is unknown. On the desktop, both
+`edit.purge {wait: true}` and the script method `app.purge()` wait for deletion and raise an error
+on incomplete cleanup. In the browser the purge returns before the origin-private files are
+deleted: a failed deletion is logged, not raised.
 
 In the browser the frames live in the Origin Private File System: frame workers write them, the
 page keeps the index (`DiskIndex`) and reads hits ([web.md](web.md#disk-cache)).
