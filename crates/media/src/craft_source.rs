@@ -201,7 +201,7 @@ pub(crate) const NATIVE_SNIFF_HEAD_LEN: usize = 64 * 1024 + 16;
 /// Open an in-place ISO-BMFF, Matroska/WebM, MXF, AVI, MPEG-TS/PS, or standalone audio source via `craft-media` / `craft-video` / `craft-audio`.
 /// Returns `None` when the container/codec/audio combination should fall back to `filmcraft-codecs`.
 #[cfg(any(unix, windows))]
-pub(crate) fn open_reader(name: &str, head: &[u8], reader: &SharedBytes) -> Option<Result<SharedSource>> {
+pub(crate) fn open_reader(name: &str, head: &[u8], reader: &SharedBytes, fallback_note: &mut Option<MpegOmission>) -> Option<Result<SharedSource>> {
     let usual_head = &head[..head.len().min(craft_media_source::HEAD_LEN)];
     if looks_like_isobmff(usual_head) {
         return open_isobmff(name, reader.clone());
@@ -216,7 +216,7 @@ pub(crate) fn open_reader(name: &str, head: &[u8], reader: &SharedBytes) -> Opti
         return open_avi(name, reader.clone());
     }
     if let Some(fmt) = mpegts::sniff(usual_head) {
-        return open_mpeg(name, fmt, reader.clone());
+        return open_mpeg(name, fmt, reader.clone(), fallback_note);
     }
     if craft_media_source::y4m::sniff(usual_head) {
         return open_y4m(name, reader.clone());
@@ -227,8 +227,13 @@ pub(crate) fn open_reader(name: &str, head: &[u8], reader: &SharedBytes) -> Opti
     open_standalone_audio(name, usual_head, reader.clone())
 }
 
+#[cfg(test)]
+fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Option<Result<SharedSource>> {
+    open_bytes_with_fallback(name, bytes, &mut None)
+}
+
 /// Open an in-memory ISO-BMFF, Matroska/WebM, MXF, AVI, MPEG-TS/PS, or standalone audio source via `craft-media` / `craft-video` / `craft-audio`.
-pub(crate) fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Option<Result<SharedSource>> {
+pub(crate) fn open_bytes_with_fallback(name: &str, bytes: Arc<[u8]>, fallback_note: &mut Option<MpegOmission>) -> Option<Result<SharedSource>> {
     if looks_like_isobmff(&bytes) {
         return open_isobmff(name, Arc::new(bytes));
     }
@@ -242,7 +247,7 @@ pub(crate) fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Option<Result<SharedSo
         return open_avi(name, Arc::new(bytes));
     }
     if let Some(fmt) = mpegts::sniff(&bytes) {
-        return open_mpeg(name, fmt, Arc::new(bytes));
+        return open_mpeg(name, fmt, Arc::new(bytes), fallback_note);
     }
     if craft_media_source::y4m::sniff(&bytes) {
         return open_y4m(name, Arc::new(bytes));
@@ -893,6 +898,45 @@ fn continuous_edit_mapping(track: &isobmff::Track, movie_timescale: u32) -> Opti
     (offset == track.edit_offset).then_some((media.media_time, offset))
 }
 
+/// A VFR track's decode duration (mdhd) can end before its last displayed
+/// picture. Only extend for a picture starting in the missing part of a
+/// single media edit. Keep shorter edits under the probe's trim policy.
+fn indexed_video_extension(file: &Mp4File, track: &isobmff::Track, file_size: u64) -> Option<Tick> {
+    let [edit] = track.edits.as_slice() else { return None };
+    if file.fragmented || file.fragment_count != 0 || track.duration == 0 {
+        return None;
+    }
+    let (origin, _) = continuous_edit_mapping(track, file.timescale)?;
+    let movie_clock = i128::from(file.timescale);
+    let length = i64::try_from(edit.segment_duration).ok()?;
+    let edit_end = i128::from(length) * i128::from(track.timescale);
+    let media_end = i128::from(track.duration);
+    if edit_end <= media_end * movie_clock {
+        return None;
+    }
+
+    // Decode order need not be presentation order. Compare in the common
+    // clock before rounding so the exclusive edit boundary stays exclusive.
+    let mut last_end = None;
+    for sample in &track.samples {
+        let start = i128::from(sample.pts) - i128::from(origin);
+        if start >= media_end && start * movie_clock < edit_end {
+            if sample.duration == 0 || sample.size == 0 || sample.offset.checked_add(u64::from(sample.size))? > file_size {
+                return None;
+            }
+            let end = i64::try_from(start + i128::from(sample.duration)).ok()?;
+            last_end = last_end.max(Some(end));
+        }
+    }
+    let ticks = |units: i64, clock: u32| {
+        let t = (i128::from(units) * i128::from(craft_time::TICKS_PER_SECOND)).checked_div(i128::from(clock))?;
+        i64::try_from(t).ok().map(Tick)
+    };
+    let indexed = ticks(last_end?, track.timescale)?;
+    let shown = ticks(length, file.timescale)?;
+    Some(indexed.min(shown))
+}
+
 /// The EDL origin is the timecode at presentation time zero, not the raw
 /// counter at the start of the timecode sample. Its own track's edit and media
 /// clock determine that sample's position; the video may have a different edit.
@@ -1117,7 +1161,8 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
             video.is_some_and(|v| v.depth == 32)
         };
         let frame_rate = estimate_isobmff_frame_rate(video_track);
-        let duration = Tick::from_units(i64::try_from(video_track.duration).unwrap_or(i64::MAX), i64::from(video_track.timescale));
+        let duration = indexed_video_extension(&file, video_track, source.len())
+            .unwrap_or_else(|| Tick::from_units(i64::try_from(video_track.duration).unwrap_or(i64::MAX), i64::from(video_track.timescale)));
         let (codec_name, pixel_format, bitrate) = if let Some(profile) = apv_profile {
             let format = if has_alpha { "YUVA 4:4:4:4 10-bit" } else { "YUV 4:2:2 10-bit" };
             let bytes: u128 = video_track.samples.iter().map(|sample| u128::from(sample.size)).sum();
@@ -1692,27 +1737,38 @@ fn estimate_mpeg_frame_rate(units: &[mpegts::Unit]) -> FrameRate {
 
 /// A timestamp is the start of a picture, not the end of its display interval.
 fn regular_ts_picture_end(units: &[mpegts::Unit], origin_pts: i64, rate: FrameRate) -> Option<Tick> {
-    let [first, second, rest @ ..] = units else { return None };
-    let first_pts = first.pts?;
-    // A complete index can still contain a unit the public reader refuses to allocate.
-    let readable = |unit: &mpegts::Unit| unit.size > 0 && unit.size <= mpegts::MAX_UNIT_BYTES;
-    if !first.key || first_pts != origin_pts || rate.num <= 0 || rate.den <= 0 || !readable(first) || !readable(second) {
+    let first = units.first()?;
+    if units.len() < 2 || !first.key || first.pts? != origin_pts || rate.num <= 0 || rate.den <= 0 {
         return None;
     }
-    let mut last = second.pts?;
-    let step = last.checked_sub(first_pts)?;
-    // Do not infer a tail from a snapped rate or extrapolate an irregular track.
-    if step <= 0 || i128::from(step) * i128::from(rate.num) != 90_000 * i128::from(rate.den) {
+    // A snapped rate must still give an exact step on the 90 kHz clock.
+    let period = 90_000 * i128::from(rate.den);
+    let frequency = i128::from(rate.num);
+    if period % frequency != 0 {
         return None;
     }
-    for unit in rest {
-        let pts = unit.pts?;
-        if pts.checked_sub(last)? != step || !readable(unit) {
+    let step = i64::try_from(period / frequency).ok()?;
+    // B pictures arrive out of presentation order. N distinct slots in 0..N
+    // prove a gapless grid without moving any units out of decode order.
+    let mut seen = vec![0_u64; units.len().div_ceil(64)];
+    for unit in units {
+        let offset = unit.pts?.checked_sub(origin_pts)?;
+        if unit.size == 0 || unit.size > mpegts::MAX_UNIT_BYTES || offset % step != 0 {
             return None;
         }
-        last = pts;
+        let slot = usize::try_from(offset / step).ok()?;
+        if slot >= units.len() {
+            return None;
+        }
+        let word = &mut seen[slot / 64];
+        let bit = 1_u64 << (slot % 64);
+        if *word & bit != 0 {
+            return None;
+        }
+        *word |= bit;
     }
-    let end = last.checked_add(step)?.checked_sub(origin_pts)?;
+    let end = i64::try_from(units.len()).ok()?.checked_mul(step)?;
+    origin_pts.checked_add(end)?;
     let ticks = i128::from(end) * i128::from(craft_time::TICKS_PER_SECOND) / 90_000;
     Some(Tick(i64::try_from(ticks).ok()?))
 }
@@ -1732,45 +1788,57 @@ fn clean_ts_packet_index<S: ByteSource + ?Sized>(file: &mpegts::File, source: &S
 /// Whether the demuxer names a stream that neither this route nor FilmCraft's reader plays. Nothing
 /// decodes MPEG-4 Part 2. Opus puts several packets under one timestamp and carries its own start
 /// and end trims, which the audio timeline doesn't read: most of the sound would be lost.
-fn unplayed_mpeg_stream(stream: &mpegts::Stream) -> bool {
-    matches!(stream.codec, mpegts::Codec::Opus | mpegts::Codec::Mpeg4Part2)
+fn unplayed_mpeg_codec(codec: &mpegts::Codec) -> bool {
+    matches!(codec, mpegts::Codec::Opus | mpegts::Codec::Mpeg4Part2)
 }
 
-/// The note for a transport stream that opens without streams nothing can play: it names the
-/// file and the codecs in plain words, so the user learns the clip came in incomplete. `None`
-/// when everything the file holds plays.
-fn mpeg_omission_note(name: &str, streams: &[mpegts::Stream]) -> Option<String> {
-    let left = |kind: mpegts::Kind, word: &str| {
-        let mut codecs: Vec<String> = Vec::new();
-        for s in streams.iter().filter(|s| s.kind() == kind && !s.units.is_empty() && unplayed_mpeg_stream(s)) {
-            let codec = s.codec.name();
-            if !codecs.contains(&codec) {
-                codecs.push(codec);
+/// FilmCraft exposes only one placeholder when it rejects every audio track.
+/// Keep the full list from the demuxer until the reader reports what played.
+pub(crate) struct MpegOmission {
+    name: String,
+    codecs: Vec<mpegts::Codec>,
+}
+
+impl MpegOmission {
+    /// Include every codec of a kind when the chosen reader plays none of it.
+    pub(crate) fn message(&self, has_video: bool, has_audio: bool) -> Option<String> {
+        let left = |kind: mpegts::Kind, word: &str, plays: bool| {
+            let mut codecs = Vec::new();
+            for codec in self.codecs.iter().filter(|c| c.kind() == kind && (!plays || unplayed_mpeg_codec(c))) {
+                let label = codec.name();
+                if !codecs.contains(&label) {
+                    codecs.push(label);
+                }
             }
+            (!codecs.is_empty()).then(|| format!("its {} {word}", codecs.join(" and ")))
+        };
+        let clauses: Vec<String> =
+            [left(mpegts::Kind::Video, "picture", has_video), left(mpegts::Kind::Audio, "sound", has_audio)].into_iter().flatten().collect();
+        if clauses.is_empty() {
+            return None;
         }
-        (!codecs.is_empty()).then(|| format!("its {} {word}", codecs.join(" and ")))
-    };
-    let clauses: Vec<String> = [left(mpegts::Kind::Video, "picture"), left(mpegts::Kind::Audio, "sound")].into_iter().flatten().collect();
-    if clauses.is_empty() {
-        return None;
+        Some(format!("{}: {} can't be played, so {} left out", self.name, clauses.join(" and "), if clauses.len() == 1 { "it was" } else { "they were" }))
     }
-    Some(format!("{name}: {} can't be played, so {} left out", clauses.join(" and "), if clauses.len() == 1 { "it was" } else { "they were" }))
 }
 
-fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes) -> Option<Result<SharedSource>> {
+fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes, fallback_note: &mut Option<MpegOmission>) -> Option<Result<SharedSource>> {
     let file = mpegts::open(&*source).ok()?;
     let origin_pts = file.streams.iter().filter_map(|s| s.pts_range().map(|(lo, _)| lo)).min().unwrap_or(0);
-    let plays = |s: &mpegts::Stream, kind| s.kind() == kind && !s.units.is_empty() && !unplayed_mpeg_stream(s);
+    let plays = |s: &mpegts::Stream, kind| s.kind() == kind && !s.units.is_empty() && !unplayed_mpeg_codec(&s.codec);
     let video_idx = file.streams.iter().position(|s| plays(s, mpegts::Kind::Video));
     let audio_candidates: Vec<(usize, usize, CodecParams, u64)> =
         file.streams.iter().enumerate().filter(|(_, s)| plays(s, mpegts::Kind::Audio)).map(|(idx, s)| (idx, s.units.len(), s.codec_params(), 0)).collect();
 
     if video_idx.is_none() && audio_candidates.is_empty() {
         // FilmCraft's reader would open such a file as a picture of no size or as silence.
-        let unplayed = file.streams.iter().find(|s| unplayed_mpeg_stream(s))?;
+        let unplayed = file.streams.iter().find(|s| unplayed_mpeg_codec(&s.codec))?;
         return Some(Err(MediaError::Unsupported(format!("{} in {}", unplayed.codec.name(), fmt.name()))));
     }
 
+    // The fallback can reject a codec the shared reader normally plays.
+    // Preserve the identities until the chosen reader reports its streams.
+    *fallback_note =
+        Some(MpegOmission { name: name.to_owned(), codecs: file.streams.iter().filter(|s| !s.units.is_empty()).map(|s| s.codec.clone()).collect() });
     let (video, duration) = if let Some(v_idx) = video_idx {
         let video_stream = &file.streams[v_idx];
         let video_params = video_stream.codec_params();
@@ -1815,11 +1883,11 @@ fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes) -> Option<Res
         (None, duration)
     };
 
-    let omitted = mpeg_omission_note(name, &file.streams);
     let opened = finish_container_source(name, fmt.name(), source, ContainerFile::Mpeg { file: Box::new(file), origin_pts }, video, duration, audio_candidates);
-    // The note belongs to a file this route takes: when it declines, FilmCraft's reader gets
-    // the whole file, so nothing was left out and nothing is noted.
-    if let Some(note) = omitted.filter(|_| matches!(opened, Some(Ok(_)))) {
+    if let Some(Ok(source)) = &opened
+        && let Some(omission) = fallback_note.take()
+        && let Some(note) = omission.message(source.info().video.is_some(), source.info().audio().is_some())
+    {
         crate::probe::note_left_out(note);
     }
     opened
@@ -4810,6 +4878,39 @@ mod tests {
     }
 
     #[test]
+    fn edited_vfr_duration_requires_a_picture_inside_the_extension() {
+        use isobmff::{Brand, Edit, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+
+        let mut encoder = prores::Encoder::new(prores::Profile::P4444, 64, 48);
+        let frame = prores::Frame::new(64, 48, prores::ChromaFormat::Yuv444, 12, true).unwrap();
+        let packet = encoder.encode(&frame).unwrap();
+        let duration = |shown_ms, late_offset, delayed| {
+            let mut config = TrackConfig::new(SampleEntry::prores(isobmff::FourCc(*b"ap4h"), 64, 48), 2_000);
+            if delayed {
+                config.edits.push(Edit { segment_duration: 10, media_time: -1, media_rate: 0x0001_0000 });
+            }
+            config.edits.push(Edit { segment_duration: shown_ms, media_time: 20, media_rate: 0x0001_0000 });
+            let mut writer = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mov)).unwrap();
+            let track = writer.add_track(config).unwrap();
+            // Decode span 100 ms. With offset 140 the displayed starts are
+            // 0, 100, 40 ms after the edit, with the middle packet ending at 120 ms.
+            for (duration, composition_offset) in [(80, 20), (40, late_offset), (80, -20)] {
+                writer.write_sample(track, WriteSample { data: &packet, duration, composition_offset, is_sync: true }).unwrap();
+            }
+            let bytes = writer.finish().unwrap().into_inner();
+            crate::probe_bytes("vfr.mov", bytes.into()).unwrap().duration
+        };
+        let ms = |n| effectcraft_time::Tick::from_units(n, 1_000);
+        assert_eq!(duration(120, 140, false), ms(120));
+        assert_eq!(duration(110, 140, false), ms(110), "edit ends inside the last picture");
+        assert_eq!(duration(900, 140, false), ms(120), "inflated edit");
+        assert_eq!(duration(900, 100, false), ms(100), "no later picture");
+        assert_eq!(duration(110, 160, false), ms(100), "picture at exclusive edit end");
+        assert_eq!(duration(80, 140, false), ms(80), "shorter edit still trims");
+        assert_eq!(duration(120, 140, true), ms(100), "leading empty edit");
+    }
+
+    #[test]
     fn shared_prores_mov_uses_the_decode_pool_with_edited_frame_and_alpha_parity() {
         use isobmff::{Brand, Edit, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 
@@ -5711,6 +5812,15 @@ mod tests {
     }
 
     #[test]
+    fn mpeg_fallback_names_the_unavailable_picture_but_not_playable_audio() {
+        use mpegts::Codec;
+        let streams = MpegOmission { name: "fallback.ts".into(), codecs: vec![Codec::Av1, Codec::Opus, Codec::AacLatm] };
+        let warning = streams.message(false, true).unwrap();
+        assert!(warning.contains("AV1") && warning.contains("Opus") && !warning.contains("AAC"), "{warning}");
+        assert!(!streams.message(true, true).unwrap().contains("AV1"));
+    }
+
+    #[test]
     fn mpeg_streams_nothing_plays_are_left_out_and_alone_refused() {
         use craft_audio::aac::{Encoder, EncoderConfig};
         use mpegts::mux::Codec;
@@ -5812,6 +5922,26 @@ mod tests {
             let crate::stream::MediaSource::Craft(source) = source else { panic!("existing shared route") };
             assert_eq!(source.info().duration, Tick(craft_time::TICKS_PER_SECOND / 25));
         }
+    }
+
+    #[test]
+    fn ts_picture_end_counts_reordered_pictures_in_presentation_order() {
+        let bytes = generated_two_frame_ts();
+        let parsed = mpegts::open(bytes.as_slice()).unwrap();
+        let pair = &parsed.streams[0].units;
+        let mut units = [pair[0], pair[1], pair[1]];
+        let mut picture_end = |origin: i64, offsets: [i64; 3]| {
+            for (unit, offset) in units.iter_mut().zip(offsets) {
+                unit.pts = Some(origin + offset);
+            }
+            regular_ts_picture_end(&units, origin, FrameRate::FPS_25)
+        };
+        // Decode I, P, B. The last decoded picture precedes the P picture.
+        assert_eq!(picture_end(90_000, [0, 7_200, 3_600]), Some(Tick(craft_time::TICKS_PER_SECOND * 3 / 25)));
+        assert_eq!(picture_end(90_000, [0, 7_200, 0]), None);
+        assert_eq!(picture_end(90_000, [0, 10_800, 3_600]), None);
+        assert_eq!(picture_end(90_000, [0, 3_600, -3_600]), None);
+        assert_eq!(picture_end(i64::MAX - 7_200, [0, 7_200, 3_600]), None);
     }
 
     #[test]

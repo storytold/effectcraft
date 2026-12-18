@@ -127,6 +127,18 @@ off). Cineon Settings: `{"logConversion": true, "tenBitBlack": 95, "tenBitWhite"
 
 Float OpenEXR renders hold linear light; EffectCraft sRGB-encodes them as they are read, like
 After Effects with Interpret As Linear Light for 32 bpc, unless the item preserves RGB (above).
+
+**ACES files.** A single-part file whose `chromaticities` attribute names the ACES primaries
+imports with that colour profile: AP0 as ACES2065-1, AP1 as ACEScg (Interpret Footage ▸ Assign
+Profile shows it, and you can change it). In a colour-managed project, float footage whose ACES
+profile was read from the file is converted from its linear values into the working space, with
+Interpret As Linear Light on or off. Without a working space that profile is ignored, as in After
+Effects. Untagged files (Rec. 709 primaries, as OpenEXR assumes), other primaries, and
+multi-part, tiled or deep files keep the default interpretation; assign an ACES profile to those
+by hand and turn on Interpret As Linear Light: a profile assigned by hand (also one you change on
+a tagged file) converts the float footage from its linear values only with Linear Light on, and
+is not ignored without a working space.
+
 A multi-layer file shows its main picture, as in After Effects: the channels without a layer
 prefix, `R`, `G`, `B` (and `A`) of the first part that has all three, else the first part that
 has a `Y` (its `Y` and `A`) as grey. Renders that keep every pass in named layers (Blender's
@@ -234,8 +246,10 @@ including files overwritten at the same path and byte size.
   File ▸ Open tries each missing file at the same place under the project's new folder, without
   marking the project modified.
 - **File ▸ Reload Footage** (Ctrl+Alt+L) reads the files again. A sequence picks up frames
-  added to its folder (a render still in progress) and keeps its interpretation; a still is
-  read as its one file, even when numbered files sit next to it.
+  added to its folder (a render still in progress) and keeps its interpretation, except a
+  colour profile read from the file (an ACES OpenEXR's), which follows the first frame as it is
+  now (or goes, when the file no longer names one); a still is read as its one file, even when
+  numbered files sit next to it.
 
 **File ▸ Dependencies ▸ Relink Missing Footage…** searches a chosen folder and its subfolders
 for missing source files on the desktop. It relinks unique exact filenames whose decoded type,

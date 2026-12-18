@@ -498,6 +498,7 @@ fn phase_frame(app: &mut EffectcraftApp, v: &mut Vw<'_>) {
     let painter = v.painter.clone();
     let comp = v.comp;
     // Frame.
+    app.viewer_base_scale = Some((cid, app.viewer_res().scale(zoom, ppp)));
     let scale = app.viewer_scale(zoom, ppp);
     if !app.playback.playing {
         // Queue the frame on screen before any prefetch.
@@ -1000,12 +1001,27 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
     }
     let context_layers: Vec<u64> =
         app.session.state.selected_layers.iter().filter(|id| comp.layer(**id).is_some_and(|l| !l.switches.locked)).map(|id| id.0).collect();
+    // With a Type tool active, a right-click on text opens the text menu instead of the layer menu.
+    let type_menu_layers: Vec<u64> = if matches!(app.ui.tool, Tool::Type | Tool::TypeVertical) {
+        context_layers.iter().copied().filter(|id| comp.layer(LayerId(*id)).is_some_and(|l| matches!(l.source, LayerSource::Text))).collect()
+    } else {
+        Vec::new()
+    };
     let mut context_actions = Vec::new();
-    let copy_frame = crate::i18n::label(app, "comp.copyFrame", "Copy Frame to Clipboard");
     let menu = egui::Popup::context_menu(&resp).style(crate::widgets::menu_style);
     let open = forwarded.map(|_| egui::containers::SetOpenCommand::Bool(true));
     if open.is_some() { menu.open_memory(open) } else { menu }.show(|ui| {
         let hits = ui.data(|d| d.get_temp::<Vec<(u64, String)>>(menu_hits_id)).unwrap_or_default();
+        if !type_menu_layers.is_empty() {
+            // The text layer that was right-clicked (the topmost one under the pointer) leads the
+            // menu, as a right-click on an already selected layer keeps the selection's order.
+            let mut layers = type_menu_layers.clone();
+            if let Some(i) = hits.iter().find_map(|(id, _)| layers.iter().position(|l| l == id)) {
+                layers[..=i].rotate_right(1);
+            }
+            super::viewer_text::context_menu(app, ui, &layers, &mut context_actions);
+            return;
+        }
         if !hits.is_empty() {
             ui.menu_button(crate::i18n::tr("Select"), |ui| {
                 crate::widgets::menu_scroll(ui, false, |ui| {
@@ -1036,28 +1052,9 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
             super::timeline::layer_menu(ui, &context_layers, caps, (&mut app.auto, "viewer.layerMenu"), &mut context_actions);
         }
         ui.separator();
-        if ui.button(copy_frame).clicked() {
-            context_actions.push(("comp.copyFrame".to_owned(), serde_json::json!({"comp": cid.0})));
+        if let Some(action) = comp_entries(ui, &mut app.auto, &app.session, "viewer.context", cid) {
+            context_actions.push(action);
             ui.close();
-        }
-        // The comp this viewer shows, which is not always the active one.
-        let settings = ui.button(crate::i18n::tr("Composition Settings…"));
-        app.auto.add("viewer.context.settings", settings.rect, "Composition Settings…");
-        if settings.clicked() {
-            context_actions.push(("comp.settings".to_owned(), serde_json::json!({"comp": cid.0})));
-            ui.close();
-        }
-        let params = serde_json::json!({"comp": cid.0});
-        for (key, label, command) in [
-            ("essentialGraphics", "Open in Essential Graphics", "comp.openInEssentialGraphics"),
-            ("revealComp", "Reveal Composition in Project", "comp.revealInProject"),
-        ] {
-            let response = ui.button(crate::i18n::context_item(command, &params, label));
-            app.auto.add(&format!("viewer.context.{key}"), response.rect, label);
-            if response.clicked() {
-                context_actions.push((command.into(), params.clone()));
-                ui.close();
-            }
         }
         let preview = ui.menu_button(crate::i18n::command_label("", "Preview"), |ui| {
             let params = serde_json::json!({});
@@ -1096,11 +1093,41 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
         app.auto.add_response("viewer.context.layout", &layout.response, "Switch View Layout");
     });
     for (id, params) in context_actions {
-        if let Err(e) = crate::menus::invoke(app, &ctx, &id, params) {
-            app.ui.status = e;
+        match crate::menus::invoke(app, &ctx, &id, params) {
+            // The edit starts typing at once, as a double-click on the text does.
+            Ok(_) if id == "text.edit" => ui.memory_mut(|m| m.request_focus(super::viewer_text::focus_id())),
+            Ok(_) => {}
+            Err(e) => app.ui.status = e,
         }
     }
     resp
+}
+
+const COMP_ENTRIES: [(&str, &str, &str, bool); 4] = [
+    ("copyFrame", "comp.copyFrame", "Copy Frame to Clipboard", true),
+    ("settings", "comp.settings", "Composition Settings…", false),
+    ("essentialGraphics", "comp.openInEssentialGraphics", "Open in Essential Graphics", false),
+    ("revealComp", "comp.revealInProject", "Reveal Composition in Project", false),
+];
+
+pub(crate) fn comp_entries(
+    ui: &mut egui::Ui,
+    auto: &mut crate::automation::Registry,
+    session: &effectcraft_engine::Session,
+    scope: &str,
+    comp: effectcraft_engine::project::ItemId,
+) -> Option<(String, serde_json::Value)> {
+    let params = serde_json::json!({"comp": comp.0});
+    let mut picked = None;
+    for (key, command, label, at_shown_time) in COMP_ENTRIES {
+        let response = ui.button(crate::i18n::context_item(command, &params, label));
+        auto.add(&format!("{scope}.{key}"), response.rect, label);
+        if response.clicked() {
+            let params = if at_shown_time { serde_json::json!({"comp": comp.0, "time": session.time_of(comp).seconds()}) } else { params.clone() };
+            picked = Some((command.to_owned(), params));
+        }
+    }
+    picked
 }
 
 /// Frames to step when wheel scrubbing is on, or `None` when this gesture should zoom or pan.
