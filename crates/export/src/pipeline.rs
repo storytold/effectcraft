@@ -279,6 +279,7 @@ pub(crate) struct Cx<'a> {
     /// Files written to an overflow folder.
     pub overflowed: Mutex<Vec<String>>,
     written: Mutex<out::Written>,
+    pending: out::Pending,
     /// Busy time per stage, for the log's timing line (#3713).
     phases: Phases,
 }
@@ -414,6 +415,7 @@ impl<'a> Cx<'a> {
             frame_times,
             overflowed: Mutex::new(vec![]),
             written: Mutex::default(),
+            pending: Mutex::default(),
             phases: Phases::default(),
         };
         if let Some(c) = cx.fixed_choice(std::env::var(RENDERER_ENV).ok().as_deref()) {
@@ -1010,6 +1012,9 @@ impl<'a> Cx<'a> {
     /// (including overflow paths).
     pub fn create(&self, path: &str) -> crate::Result<out::Out<'_>> {
         if self.sink.is_some() {
+            if self.job.options.strict_footage {
+                return Ok(out::Out::Mem { path: path.to_owned(), cur: Default::default(), delivery: out::Delivery::AfterSuccess(&self.pending) });
+            }
             return out::create(self.sink, path);
         }
         self.written().stream(path, self.job.options.strict_footage)
@@ -1022,7 +1027,7 @@ impl<'a> Cx<'a> {
     pub fn write_frame(&self, path: &str, data: &[u8]) -> crate::Result<u64> {
         use std::io::Write;
         let mut file = if self.sink.is_some() {
-            out::create(self.sink, path)?
+            self.create(path)?
         } else {
             match self.written().frame(path, self.job.options.strict_footage, data)? {
                 Some(file) => file,
@@ -1035,7 +1040,16 @@ impl<'a> Cx<'a> {
 
     /// All writers have closed and even the last frame passed strict checks.
     pub fn publish_replacements(&self) -> crate::Result<()> {
-        self.written().publish(self.job.options.stop)
+        self.written().publish(self.job.options.stop)?;
+        if let Some(sink) = self.sink {
+            // A receiver cannot recall a download. Commit the entire module
+            // after the final stop check and release the lock before callbacks.
+            let files = std::mem::take(&mut *self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            for (path, bytes) in files {
+                sink(&path, bytes);
+            }
+        }
+        Ok(())
     }
 
     pub fn remove_written_outputs(&self) -> Option<String> {

@@ -418,6 +418,42 @@ fn wav_and_aiff_headers_are_byte_exact() {
 }
 
 #[test]
+fn strict_export_waits_for_success_before_delivering_files_to_a_sink() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let count = Arc::new(AtomicUsize::new(0));
+    let delivered = count.clone();
+    let sink = move |_: &str, data: Vec<u8>| {
+        assert!(!data.is_empty());
+        delivered.fetch_add(1, Ordering::Relaxed);
+    };
+    for format in [OutputFormat::PngSequence, OutputFormat::Gif] {
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &custom(0.0, 0.12),
+            output: &OutputModule::for_format(format),
+            path: "clip",
+            sink: Some(&sink),
+            nested_switches: true,
+            options: JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let result = export(&job, &mut |progress| progress.done < progress.total);
+        assert!(matches!(result, Err(effectcraft_export::ExportError::Cancelled)));
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        let report = export(&job, &mut |_| {
+            assert_eq!(count.load(Ordering::Relaxed), 0);
+            true
+        })
+        .unwrap();
+        assert_eq!(report.frames, 3);
+        assert_eq!(count.swap(0, Ordering::Relaxed), if format.is_sequence() { 3 } else { 1 });
+    }
+}
+
+#[test]
 fn strict_export_publishes_replacements_only_after_the_last_draw() {
     let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
     let settings = custom(0.0, 0.12);

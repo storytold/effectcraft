@@ -110,7 +110,16 @@ a stop through the end of the last file copy, the exporter tries to restore
 earlier writes in that output module. A stop may take until the current copy
 finishes. The exporter reports each file it could not restore or remove.
 If cleanup fails, check those files before retrying. **Skip Existing Files** can
-otherwise reuse a partial frame. The temporary backup lasts only for this export.
+otherwise reuse a partial frame. If restoration fails, the error gives a recovery
+file and each original's byte offset and length. Copy those ranges to separate
+files before retrying. The recovery file is in temporary storage, so recover it
+before the system cleans that folder. Delete it once the originals are safe.
+When cleanup finds a different file under an output name, it leaves that file
+alone or puts it back. If it cannot put it back, the error names the saved copy.
+
+For jobs that deliver downloads, strict export holds all encoded files for one
+output module in memory until rendering succeeds and the final stop check passes.
+A failed or stopped render can still produce a diagnostic log.
 
 If two items share an output path, a strict render first excludes an item whose
 continuous draw has an unknown scale and whose selected proxy has already failed
