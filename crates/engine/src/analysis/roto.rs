@@ -122,6 +122,8 @@ pub struct RotoProgress {
     pub finished: bool,
     pub cancelled: bool,
     pub error: Option<String>,
+    /// The work before the tracker follows the first frame; `None` after it. `done` stays 0 until then.
+    pub preparing: Option<fx::Preparing>,
     /// The job works on an Object Matte (else a Roto Brush & Refine Edge).
     pub object_matte: bool,
     /// What the model's tracker found, when one followed the object (SAM 2).
@@ -132,6 +134,10 @@ pub struct RotoProgress {
 
 impl RotoProgress {
     pub fn banner(&self) -> String {
+        if let Some(p) = self.preparing {
+            let pc = (100 * p.done).checked_div(p.total).unwrap_or(0);
+            return format!("Preparing Roto Brush ({} of 2): {pc}%", p.step);
+        }
         let pc = (100 * self.done).checked_div(self.total).unwrap_or(0);
         match (self.task, self.object_matte) {
             (Some(RotoTask::Freeze), false) => format!("Freezing Roto Brush & Refine Edge: {pc}%"),
@@ -657,9 +663,12 @@ async fn run_work(mut w: Work, shared: &RotoShared) {
     // classic engine runs frame by frame.
     if w.task == RotoTask::Propagate && !w.object_matte && chain.has_tracker() {
         let mut get = |g: i64| src.get(g);
-        let mut report = |n: usize| {
+        let mut report = |p: fx::TrackProgress| {
             let mut s = lock(&shared.state);
-            s.done = n as u64;
+            (s.preparing, s.done) = match p {
+                fx::TrackProgress::Preparing(p) => (Some(p), 0),
+                fx::TrackProgress::Tracked(n) => (None, n as u64),
+            };
             s.elapsed = t0.elapsed().as_secs_f64();
             s.fps = if s.elapsed > 0.0 { s.done as f64 / s.elapsed } else { 0.0 };
             crate::offload::report(s.done, s.total);
@@ -680,6 +689,7 @@ async fn run_work(mut w: Work, shared: &RotoShared) {
             chain.forget_tracking();
         }
         let mut s = lock(&shared.state);
+        s.preparing = None;
         match result {
             Ok(summary) => s.tracked = summary,
             Err(e) => s.tracker_note = Some(format!("tracker unavailable, classic engine used: {e}")),
@@ -963,17 +973,19 @@ impl Session {
         Ok(n)
     }
 
-    /// Save the tracker's frames in the instance, unless its strokes or saved Input Key changed
-    /// while it tracked; then nothing is saved and it returns what changed. No undo step: the
-    /// frames are a cache of the strokes and the span (a stale copy is ignored).
+    /// Save the tracker's frames unless its strokes or saved Input Key changed while it tracked.
+    /// Like other derived caches, this updates the current History snapshot without adding an undo step.
     fn save_tracks(&mut self, cid: ItemId, lid: LayerId, uid: Uid, started: &Started, json: String) -> Option<&'static str> {
-        let p = Arc::make_mut(&mut self.project);
-        if let Some(what) = p.comp(cid).and_then(|c| c.layer(lid)).and_then(|l| changed_during_job(l, uid, started)) {
+        let layer = self.project.comp(cid)?.layer(lid)?;
+        layer.props.find_group(uid)?;
+        if let Some(what) = changed_during_job(layer, uid, started) {
             return Some(what);
         }
-        if let Some(g) = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_group_mut(uid)) {
-            set_str(g, TRACKED, json);
-        }
+        self.edit_without_undo(|p| {
+            if let Some(g) = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_group_mut(uid)) {
+                set_str(g, TRACKED, json);
+            }
+        });
         None
     }
 

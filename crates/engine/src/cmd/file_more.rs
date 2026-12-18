@@ -353,7 +353,7 @@ fn consolidate(s: &mut Session, _: &Value) -> Result<Value> {
         for cid in ids {
             if let Some(c) = proj.comp_mut(cid) {
                 for l in &mut c.layers {
-                    if let LayerSource::Footage { item } = &mut l.source
+                    if let LayerSource::Footage { item } | LayerSource::Model { item } = &mut l.source
                         && let Some(k) = remap.get(item)
                     {
                         *item = *k;
