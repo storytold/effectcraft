@@ -30,6 +30,9 @@ pub(crate) fn archive(files: &Outputs) -> Result<Vec<u8>, craft_zip::Error> {
             || name.split('/').any(|s| s.is_empty() || s == ".")
             || !seen.insert(name.to_lowercase())
     });
+    // Check after collecting every name. Case folding can put the child
+    // before its parent in the original order.
+    let numbered = numbered || seen.iter().any(|path| path.match_indices('/').any(|(i, _)| seen.contains(&path[..i])));
     for (i, (mut name, data)) in names.into_iter().zip(files.values()).enumerate() {
         if numbered {
             let leaf = name.rsplit('/').next().and_then(craft_zip::sanitize_path).filter(|s| *s != "." && s.len() <= 255).unwrap_or("output");
@@ -65,6 +68,19 @@ mod tests {
         assert_eq!(zip.len(), frames.len());
         for (i, data) in frames.values().enumerate() {
             assert_eq!(zip.read(&format!("{i:08}/shot.png"), 1).unwrap().as_deref(), Some(data.as_ref()));
+        }
+    }
+
+    #[test]
+    fn a_file_and_a_directory_with_the_same_name_extract_separately() {
+        for parent in ["shot.mp4", "SHOT.MP4"] {
+            let frames = Outputs::from([("/out/shot.mp4".to_owned(), Arc::from([1])), (format!("/out/{parent}/frame.mp4"), Arc::from([2]))]);
+            let bytes = archive(&frames).unwrap();
+            let mut zip = Archive::open(&bytes, Limits { max_entries: 2, max_total_bytes: 2 }).unwrap();
+            for (i, (path, data)) in frames.iter().enumerate() {
+                let leaf = path.rsplit('/').next().unwrap();
+                assert_eq!(zip.read(&format!("{i:08}/{leaf}"), 1).unwrap().as_deref(), Some(data.as_ref()));
+            }
         }
     }
 
