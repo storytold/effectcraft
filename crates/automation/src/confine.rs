@@ -665,18 +665,19 @@ impl ConfinedServices {
     /// that grants the read. A replacement at the same path needs a new grant.
     #[cfg(any(unix, windows))]
     fn recovery_dir<'a>(&self, resolved: &'a Path) -> std::io::Result<(&cap_std::fs::Dir, &'a Path)> {
-        use std::io::ErrorKind;
-        let (root, dir, relative) = self
-            .confinement
+        // Nested grants are independent. A stale ancestor cannot invalidate
+        // a directory which is still reachable under its own grant.
+        self.confinement
             .directories
             .iter()
-            .find_map(|(root, dir)| resolved.strip_prefix(root).ok().map(|relative| (root, dir, relative)))
-            .ok_or(ErrorKind::PermissionDenied)?;
-        let current = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
-        if same_file::Handle::from_file(dir.try_clone()?.into_std_file())? != same_file::Handle::from_file(current.into_std_file())? {
-            return Err(ErrorKind::PermissionDenied.into());
-        }
-        Ok((dir, relative))
+            .find_map(|(root, dir)| {
+                let relative = resolved.strip_prefix(root).ok()?;
+                let current = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority()).ok()?;
+                let retained = same_file::Handle::from_file(dir.try_clone().ok()?.into_std_file()).ok()?;
+                let now = same_file::Handle::from_file(current.into_std_file()).ok()?;
+                (retained == now).then_some((dir, relative))
+            })
+            .ok_or_else(|| std::io::ErrorKind::PermissionDenied.into())
     }
 
     fn inside(&self, path: &str) -> bool {
@@ -701,7 +702,19 @@ impl Services for ConfinedServices {
         if !file.metadata()?.is_file() {
             return Err(ErrorKind::InvalidInput.into());
         }
+        self.inner.verify_picture_file(path, &file)?;
         Ok(file)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn verify_picture_file(&self, path: &str, file: &std::fs::File) -> std::io::Result<()> {
+        // Each policy opens through its own directory handle. Only publish a
+        // handle to the decoder if all policies granted the same file.
+        let granted = self.open_picture_file(path)?;
+        if same_file::Handle::from_file(granted)? != same_file::Handle::from_file(file.try_clone()?)? {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
     }
 
     fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
@@ -892,6 +905,54 @@ mod tests {
         std::fs::write(&path, b"replacement").unwrap();
         assert!(services.open_picture_file(&name).is_err());
         assert!(services.stamp(&name).is_none());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn picture_recovery_uses_a_surviving_nested_grant_in_either_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("project");
+        let shots = parent.join("shots");
+        let previous = tmp.path().join("previous");
+        std::fs::create_dir_all(&shots).unwrap();
+        let clip = shots.join("clip.ts");
+        std::fs::write(&clip, b"clip").unwrap();
+        let scopes = [[parent.clone(), shots.clone()], [shots.clone(), parent.clone()]]
+            .map(|roots| ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), Confinement::new(&roots, &[]).unwrap()));
+        // Move the child out first: Windows can refuse to rename a parent
+        // while a descendant has an open directory handle.
+        let held = tmp.path().join("held");
+        std::fs::rename(&shots, &held).unwrap();
+        std::fs::rename(&parent, &previous).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::rename(&held, &shots).unwrap();
+        for scope in scopes {
+            assert!(scope.stamp(&clip.to_string_lossy()).is_some());
+            assert!(scope.open_picture_file(&clip.to_string_lossy()).is_ok());
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn picture_recovery_requires_both_project_and_request_grants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shots = tmp.path().join("shots");
+        std::fs::create_dir(&shots).unwrap();
+        let inside = shots.join("clip.ts");
+        let other = tmp.path().join("other.ts");
+        std::fs::write(&inside, b"clip").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        let narrow = Confinement::new(&[shots], &[]).unwrap();
+        let wide = Confinement::new(&[tmp.path().to_owned()], &[]).unwrap();
+        let broad = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), wide.clone());
+        let different = broad.open_picture_file(&other.to_string_lossy()).unwrap();
+        assert!(broad.verify_picture_file(&inside.to_string_lossy(), &different).is_err());
+        for (project, request) in [(narrow.clone(), wide.clone()), (wide, narrow)] {
+            let inner = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), project);
+            let services = ConfinedServices::new(Arc::new(inner), request);
+            assert!(services.open_picture_file(&inside.to_string_lossy()).is_ok());
+            assert!(services.open_picture_file(&other.to_string_lossy()).is_err());
+        }
     }
 
     #[cfg(unix)]

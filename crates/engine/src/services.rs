@@ -17,6 +17,11 @@ pub trait Services: Send + Sync {
     fn open_picture_file(&self, _path: &str) -> std::io::Result<std::fs::File> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
+    /// Check an already opened recovery file against this service's own
+    /// policy before the caller reads it. Unknown backends cannot vouch for it.
+    fn verify_picture_file(&self, _path: &str, _file: &std::fs::File) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
     /// Content identity for media, independent of its stored path.
     fn file_fingerprint(&self, path: &str) -> std::io::Result<[u8; 32]> {
         Ok(Sha256::digest(self.read_file(path)?).into())
@@ -95,6 +100,10 @@ pub trait Services: Send + Sync {
 pub struct FsServices;
 
 impl Services for FsServices {
+    // The native filesystem has no additional folder policy.
+    fn verify_picture_file(&self, _path: &str, _file: &std::fs::File) -> std::io::Result<()> {
+        Ok(())
+    }
     fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
