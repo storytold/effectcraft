@@ -108,11 +108,12 @@ Allow temporary space for both the replacements and the original contents.
 Readers can see updates in progress. If publication fails or the queue detects
 a stop through the end of the last file copy, the exporter tries to restore
 earlier writes in that output module. A stop may take until the current copy
-finishes. Before restoring a fully published file, the exporter checks that
-its bytes still match what it wrote. If they differ, it keeps the newer
-contents and reports the conflict. Avoid editing destinations during export.
-The check and restore do not lock out other writers. The exporter reports
-each file it could not restore or remove.
+finishes. The exporter takes an exclusive file lock for each replacement and
+again for each restore. If it cannot get the lock, it leaves that file alone
+and reports the conflict. Before restoring a fully published file it also
+checks that the contents still match what it wrote. Avoid editing destinations
+during export. On Unix, applications that ignore file locks can still write
+during a copy. The exporter reports each file it could not restore or remove.
 If restoration fails, the error gives a temporary recovery file and each
 original's byte offset and length. Copy those ranges to separate files before
 the system cleans the temporary folder. Verify the copies before deleting the
@@ -125,7 +126,8 @@ exporter can reuse a partial frame. First verify that the file belongs to this
 export. If another file now occupies that path or you are unsure, leave it
 alone and render to a new folder.
 When cleanup finds a different file under an output name, it leaves that file
-alone or puts it back. If it cannot put it back, the error names the saved copy.
+alone or puts it back and reports the original path as unverified. If it
+cannot put the other file back, the error names its saved copy.
 
 For jobs that deliver downloads, strict export holds all encoded files for one
 output module in memory until rendering succeeds and the final stop check passes.

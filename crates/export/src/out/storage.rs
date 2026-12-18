@@ -43,8 +43,9 @@ impl Direct {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let path = std::path::Path::new(path);
+            let changed = || io::Error::other("cannot verify cleanup after the output was replaced");
             if !id.matches(path)? {
-                return Ok(());
+                return Err(changed());
             }
             // A check followed by unlink(path) could delete a successor. Take
             // the name into a private directory first, then check what moved.
@@ -61,17 +62,23 @@ impl Direct {
             fs::rename(path, &held)?;
             // Never recursively delete an unverified entry on error.
             let dir = dir.keep();
-            let remove = || -> io::Result<()> {
-                if !id.matches(&held)? {
+            let remove = || -> io::Result<bool> {
+                let ours = id.matches(&held)?;
+                if !ours {
                     // Put a racing successor back without clobbering a newer one.
                     fs::hard_link(&held, path)?;
                 }
                 #[cfg(not(unix))]
                 drop(id);
-                fs::remove_file(&held)
+                fs::remove_file(&held)?;
+                Ok(ours)
             };
-            remove().map_err(|e| io::Error::other(format!("check {}: {e}", held.display())))?;
-            fs::remove_dir(dir)
+            let ours = remove().map_err(|e| io::Error::other(format!("check {}: {e}", held.display())))?;
+            fs::remove_dir(dir)?;
+            if !ours {
+                return Err(changed());
+            }
+            Ok(())
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -138,6 +145,26 @@ impl Identity {
 
     fn open(&self, _path: &str) -> io::Result<File> {
         self.0.try_clone()
+    }
+}
+
+// Hold a nonblocking lock from the first read through the last write. A
+// competing exporter must leave this frame alone, including during rollback.
+// Unix locks are advisory, so also check the bytes before restoring a frame.
+struct LockedOutput(File);
+
+impl Identity {
+    fn lock_output(&self, path: &str) -> io::Result<LockedOutput> {
+        let file = self.open(path)?;
+        file.try_lock().map_err(|e| io::Error::other(format!("cannot lock output: {e}")))?;
+        Ok(LockedOutput(file))
+    }
+}
+
+impl Drop for LockedOutput {
+    fn drop(&mut self) {
+        // The identity can retain a duplicate handle after this copy closes.
+        let _ = self.0.unlock();
     }
 }
 
@@ -250,6 +277,12 @@ impl Written {
         #[cfg(not(target_arch = "wasm32"))]
         let journal = self.journal.take();
         let end = spool.metadata().map_err(export_io)?.len();
+        // Only a partial write keeps a descriptor. Do not release its lock
+        // and reopen a possibly changed file for an unconditional restore.
+        enum Undo {
+            Partial(LockedOutput),
+            Complete(Range<u64>),
+        }
         let mut undo = Vec::with_capacity(self.replacements.len());
         for (i, output) in self.replacements.iter().enumerate() {
             let next = self.replacements.get(i + 1).map_or(end, |r| r.start);
@@ -257,25 +290,30 @@ impl Written {
             let mut publish = || -> Result<()> {
                 let failed = |e: io::Error| export_io(format!("cannot publish {}: {e}", output.path));
                 check_stop()?;
-                let mut dst = output.identity.open(&output.path).map_err(failed)?;
+                let mut output_file = output.identity.lock_output(&output.path).map_err(failed)?;
+                let dst = &mut output_file.0;
                 let start = spool.seek(SeekFrom::End(0)).map_err(failed)?;
-                let len = io::copy(&mut dst, &mut spool).map_err(failed)?;
+                let len = io::copy(dst, &mut spool).map_err(failed)?;
                 // Backing up a long movie can outlast the final progress callback.
                 check_stop()?;
-                // Include this frame even if its first write fails partway.
-                undo.push((output, start..start + len, None));
-                overwrite(&mut dst, &mut spool, output.start..next).map_err(failed)?;
-                // From here on, other bytes at this path belong to another writer.
-                if let Some(entry) = undo.last_mut() {
-                    entry.2 = Some(output.start..next);
+                let original = start..start + len;
+                if let Err(error) = overwrite(dst, &mut spool, output.start..next) {
+                    undo.push((output, original, Undo::Partial(output_file)));
+                    return Err(failed(error));
                 }
+                undo.push((output, original, Undo::Complete(output.start..next)));
                 // Keep the journal until even a stop during the last copy can roll back.
                 check_stop()
             };
             if let Err(error) = publish() {
                 let mut failures = String::new();
-                for (prior, bytes, published) in undo.into_iter().rev() {
-                    let restore = prior.identity.open(&prior.path).and_then(|mut dst| restore(&mut dst, &mut spool, bytes.clone(), published));
+                for (prior, bytes, write) in undo.into_iter().rev() {
+                    let restore = match write {
+                        Undo::Partial(mut dst) => restore(&mut dst.0, &mut spool, bytes.clone(), None),
+                        Undo::Complete(published) => {
+                            prior.identity.lock_output(&prior.path).and_then(|mut dst| restore(&mut dst.0, &mut spool, bytes.clone(), Some(published)))
+                        }
+                    };
                     if let Err(err) = restore {
                         failures.push_str(&format!("; cannot restore {}: {err} (offset {}, length {})", prior.path, bytes.start, bytes.end - bytes.start));
                     }
@@ -330,7 +368,8 @@ fn restore(dst: &mut File, spool: &mut File, original: Range<u64>, published: Op
 
 fn unchanged(dst: &mut File, spool: &mut File, bytes: Range<u64>) -> io::Result<bool> {
     let mut left = bytes.end - bytes.start;
-    if dst.metadata()?.len() != left {
+    let before = dst.metadata()?;
+    if before.len() != left {
         return Ok(false);
     }
     spool.seek(SeekFrom::Start(bytes.start))?;
@@ -348,7 +387,9 @@ fn unchanged(dst: &mut File, spool: &mut File, bytes: Range<u64>) -> io::Result<
         }
         left -= n as u64;
     }
-    Ok(true)
+    // Also catch an unlocked edit to a block we already compared.
+    let after = dst.metadata()?;
+    Ok(before.len() == after.len() && before.modified()? == after.modified()?)
 }
 
 fn overwrite(dst: &mut File, spool: &mut File, bytes: Range<u64>) -> io::Result<()> {
@@ -381,6 +422,49 @@ fn stop_between_replacements_restores_the_previous_frames() {
     assert!(matches!(result, Err(ExportError::Cancelled)));
     assert_eq!(fs::read(first).unwrap(), b"old frame");
     assert_eq!(fs::read(second).unwrap(), b"old frame");
+}
+
+#[test]
+fn rollback_retains_the_original_when_a_writer_holds_the_frame_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    let mut files = Written::default();
+    for path in [&first, &second] {
+        fs::write(path, b"original").unwrap();
+        files.frame(path.to_str().unwrap(), true, b"new").unwrap();
+    }
+    let writer = options().open(&first).unwrap();
+    let stop = AtomicBool::new(false);
+    let result = files.publish_with(Some(&stop), |path| {
+        if path == second.to_str().unwrap() {
+            writer.try_lock().unwrap();
+            stop.store(true, Ordering::Relaxed);
+        }
+    });
+    writer.unlock().unwrap();
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains(&format!("cannot restore {}", first.display())), "{error}");
+    assert_eq!(fs::read(first).unwrap(), b"new");
+    assert_eq!(fs::read(second).unwrap(), b"original");
+    let recovery = error.split_once("recovery file: ").unwrap().1;
+    assert_eq!(&fs::read(recovery).unwrap()[6..14], b"original");
+    fs::remove_file(recovery).unwrap();
+}
+
+#[test]
+fn publication_leaves_a_locked_file_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("movie");
+    fs::write(&path, b"original").unwrap();
+    let mut files = Written::default();
+    files.frame(path.to_str().unwrap(), true, b"replacement").unwrap();
+    let writer = options().open(&path).unwrap();
+    writer.try_lock().unwrap();
+    let result = files.publish(None);
+    writer.unlock().unwrap();
+    assert!(result.unwrap_err().to_string().contains("cannot publish"));
+    assert_eq!(fs::read(path).unwrap(), b"original");
 }
 
 #[test]
@@ -548,7 +632,7 @@ mod tests {
         files.stream(path.to_str().unwrap(), true).unwrap().finish().unwrap();
         fs::rename(&path, dir.path().join("moved")).unwrap();
         fs::write(&path, b"successor").unwrap();
-        assert_eq!(files.remove(), None);
+        assert!(files.remove().is_some_and(|why| why.contains(path.to_str().unwrap()) && why.contains("cannot verify cleanup")));
         assert_eq!(fs::read(path).unwrap(), b"successor");
     }
 }
@@ -576,12 +660,13 @@ mod cleanup_tests {
         let mut files = Written::default();
         files.stream(name, true).unwrap().finish().unwrap();
         let (_, guard) = files.direct.pop().unwrap();
-        guard
+        let error = guard
             .remove(name, || {
                 fs::rename(&path, dir.path().join("moved")).unwrap();
                 fs::write(&path, b"successor").unwrap();
             })
-            .unwrap();
+            .unwrap_err();
+        assert!(error.to_string().contains("cannot verify cleanup"));
         assert_eq!(fs::read(path).unwrap(), b"successor");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
@@ -606,14 +691,21 @@ mod cleanup_tests {
         fs::create_dir(&frames).unwrap();
         let old = frames.join("existing.png");
         let new = frames.join("new.png");
+        let reused = frames.join("reused.png");
         fs::write(&old, b"old").unwrap();
         let mut files = Written::default();
         files.stream(old.to_str().unwrap(), true).unwrap().finish().unwrap();
         files.stream(new.to_str().unwrap(), true).unwrap().finish().unwrap();
+        files.stream(reused.to_str().unwrap(), true).unwrap().finish().unwrap();
         let moved = dir.path().join("moved");
         fs::rename(&frames, &moved).unwrap();
+        fs::create_dir(&frames).unwrap();
+        fs::write(&reused, b"successor").unwrap();
         assert!(files.publish(None).is_err());
-        assert!(files.remove().is_some_and(|why| why.contains(new.to_str().unwrap())));
+        let reason = files.remove().unwrap();
+        assert!(reason.contains(new.to_str().unwrap()) && reason.contains(reused.to_str().unwrap()), "{reason}");
+        assert_eq!(fs::read(reused).unwrap(), b"successor");
+        assert!(moved.join("reused.png").exists());
         assert_eq!(fs::read(moved.join("existing.png")).unwrap(), b"old");
         assert!(moved.join("new.png").exists());
     }
@@ -646,7 +738,7 @@ mod cleanup_tests {
             Err(io::Error::other("capture failed"))
         });
         assert!(result.is_err());
-        assert_eq!(files.remove(), None);
+        assert!(files.remove().is_some_and(|why| why.contains(path.to_str().unwrap()) && why.contains("cannot verify cleanup")));
         assert_eq!(fs::read(&path).unwrap(), b"successor");
     }
 }
