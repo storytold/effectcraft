@@ -126,6 +126,7 @@ pub fn guard(app: &mut EffectcraftApp, id: &str, params: &Value) -> bool {
         ..prior
     };
     app.dialog = Some(Dialog::PurgeCaches);
+    eprintln!("DIAG4920 guard open={open} wait_for_release={} what={:?}", app.dialog_state.purge.wait_for_release, params["what"]);
     true
 }
 
@@ -168,7 +169,13 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     }
     app.dialog_state.purge.command = Some((params.clone(), disk));
     let reconfirm = replaced || app.dialog_state.purge.wait_for_release;
-    app.dialog_state.purge.wait_for_release = reconfirm && ctx.input(|i| i.pointer.any_down());
+    let wait_before = app.dialog_state.purge.wait_for_release;
+    let any_down = ctx.input(|i| i.pointer.any_down());
+    app.dialog_state.purge.wait_for_release = reconfirm && any_down;
+    eprintln!(
+        "DIAG4920 show what={what:?} replaced={replaced} wait_before={wait_before} wait_after={} reconfirm={reconfirm} pointer_any_down={any_down}",
+        app.dialog_state.purge.wait_for_release
+    );
     let opening = !app.dialog_state.purge.shown;
     if opening {
         app.dialog_state.purge.shown = true;
@@ -184,6 +191,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let r = ui.add(egui::Button::new(egui::RichText::new(tr("Purge")).color(t.on_danger)).fill(t.danger).min_size(vec2(72.0, 0.0)));
             app.auto.add("dialog.purge.purge", r.rect, "Purge");
+            eprintln!("DIAG4920 purge_button rect={:?} clicked={}", r.rect, r.clicked());
             if r.clicked() {
                 answer = Some(true);
             }
@@ -200,6 +208,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     if answer.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         answer = Some(false);
     }
+    eprintln!("DIAG4920 answer={answer:?} reconfirm={reconfirm}");
     let Some(purge) = answer else { return };
     if purge && reconfirm {
         return;
