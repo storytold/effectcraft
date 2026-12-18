@@ -7,6 +7,7 @@ use effectcraft_project::{Footage, FootageKind, ItemId, ItemKind};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, str_p};
+use crate::sequence::{Source, import_note};
 use crate::{Result, Session, cmd};
 
 const COMMAND: &str = "file.relinkFootage";
@@ -84,6 +85,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let importer = s.importer.clone().ok_or_else(|| bad(COMMAND, "media import is not available in this build"))?;
     let services = s.services.clone();
     let stored = s.stored_paths.clone();
+    let report_missing_frames = s.prefs.import.report_missing_frames;
     let missing: Vec<(ItemId, Footage)> = s
         .project
         .items
@@ -98,7 +100,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     s.spawn_task("relink", "Relinking missing footage", wait, move |ctl| {
         let index = files(&folder, ctl)?;
         // Each candidate file is probed once, however many missing items share its name.
-        let mut probes: HashMap<String, std::result::Result<Footage, String>> = HashMap::new();
+        let mut probes: HashMap<String, std::result::Result<(Footage, Option<String>), String>> = HashMap::new();
+        let mut warnings = vec![];
         let mut rows = vec![];
         let mut updates = vec![];
         for (n, (id, old)) in missing.iter().enumerate() {
@@ -119,13 +122,13 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut reason = "source type requires manual replacement".to_string();
                 let mut confidence = "low";
                 if supported {
-                    let probed = probes.entry(path.clone()).or_insert_with(|| importer.probe(path));
+                    let probed = probes.entry(path.clone()).or_insert_with(|| importer.probe_noting(path));
                     match probed {
-                        Ok(f) if compatible(old, f) => {
+                        Ok((f, note)) if compatible(old, f) => {
                             if old.kind != FootageKind::Sequence || (!old.sequence.is_empty() && sequence_at(old, path).is_some()) {
                                 confidence = "high";
                                 reason = "exact filename and compatible source metadata".into();
-                                accepted.push(path.clone());
+                                accepted.push((path.clone(), f.codec.clone(), note.clone()));
                             } else {
                                 reason = "sequence is incomplete".into();
                             }
@@ -140,13 +143,20 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 candidates.push(json!({"path": path, "confidence": confidence, "reason": reason}));
             }
             let status = if !supported { "unsupported" } else if candidates.is_empty() { "notFound" } else if candidates.len() > 1 { "ambiguous" } else if accepted.len() == 1 { "matched" } else { "incompatible" };
-            if status == "matched" && let Some(path) = accepted.first() {
+            if status == "matched" && let Some((path, codec, note)) = accepted.pop() {
                 let mut new = old.clone();
-                new.path = path.clone();
                 if old.kind == FootageKind::Sequence {
-                    new.sequence = sequence_at(old, path).ok_or_else(|| "sequence changed during search; run the search again".to_string())?;
+                    new.sequence = sequence_at(old, &path).ok_or_else(|| "sequence changed during search; run the search again".to_string())?;
                 }
+                new.path = path;
                 new.missing = false;
+                let src = match new.kind {
+                    FootageKind::Sequence => Source::Sequence { files: new.sequence.clone(), alphabetical: new.alphabetical },
+                    _ => Source::File(new.path.clone()),
+                };
+                // An item saved without a codec stays so, but the note depends on the file's.
+                let found = Footage { codec, ..new.clone() };
+                warnings.extend(import_note(services.as_ref(), report_missing_frames, &src.name(), &found, note));
                 updates.push((*id, old.clone(), new));
             }
             rows.push(json!({"item": id.0, "original": old.path, "status": status, "candidates": candidates}));
@@ -176,10 +186,14 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     Ok(())
                 })?;
+                s.toast_notes(&warnings);
             }
             let unresolved = rows.len().saturating_sub(matched);
-            let toast = format!("{} {matched} high-confidence match(es); {unresolved} unresolved. Duplicate filenames are left for Replace Footage.", if dry_run { "Found" } else { "Relinked" });
-            Ok(json!({"dryRun": dry_run, "matched": matched, "relinked": if dry_run { 0 } else { matched }, "unresolved": unresolved, "items": rows, "toast": toast}))
+            let mut toast = format!("{} {matched} high-confidence match(es); {unresolved} unresolved. Duplicate filenames are left for Replace Footage.", if dry_run { "Found" } else { "Relinked" });
+            if !warnings.is_empty() {
+                toast.push_str(&format!(" {} file(s) with a warning.", warnings.len()));
+            }
+            Ok(json!({"dryRun": dry_run, "matched": matched, "relinked": if dry_run { 0 } else { matched }, "unresolved": unresolved, "items": rows, "warnings": warnings, "toast": toast}))
         });
         Ok(apply)
     })
@@ -337,6 +351,37 @@ mod tests {
         dir.file("new/plate.png", b"valid");
         assert_eq!(search(&mut s, &dir, false)["relinked"], 0);
         assert_eq!(get(&s, id), old);
+    }
+
+    /// #4839: a relinked file's note comes back as its import gives it; a dry run reports it
+    /// without a toast of its own.
+    #[test]
+    fn relinking_reports_what_was_left_out_of_the_file() {
+        struct Noting;
+        impl crate::Importer for Noting {
+            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+                Probe.probe(path)
+            }
+            fn probe_noting(&self, path: &str) -> std::result::Result<(Footage, Option<String>), String> {
+                Ok((self.probe(path)?, path.contains("partial").then(|| format!("{path}: sound left out"))))
+            }
+        }
+        for name in ["partial.png", "whole.png"] {
+            let dir = Fixture::new();
+            let (mut s, _, _) = setup(&dir, name);
+            s.importer = Some(Arc::new(Noting));
+            let new = dir.file(&format!("new/{name}"), b"valid");
+            let want =
+                Session { importer: s.importer.clone(), ..Default::default() }.execute("file.import", json!({"paths": [new]})).unwrap()["warnings"].clone();
+            let note = want[0].as_str().unwrap_or("sound left out").to_string();
+            for dry in [true, false] {
+                s.drain_events();
+                let r = search(&mut s, &dir, dry);
+                assert_eq!((&r["matched"], &r["warnings"]), (&json!(1), &want), "{name} dry {dry}");
+                let toasted = s.drain_events().iter().any(|e| matches!(e, crate::Event::Toast { message, .. } if message.contains(&note)));
+                assert_eq!(toasted, !dry && name == "partial.png", "{name} dry {dry}");
+            }
+        }
     }
 
     struct BlockingProbe {

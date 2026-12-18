@@ -265,10 +265,15 @@ pub fn collapse_runs(paths: &[String]) -> Vec<Vec<String>> {
 /// `rate`, showing gaps in its numbering as placeholders, as in After Effects (in Force
 /// Alphabetical Order the files play one after another).
 pub fn probe(importer: &dyn Importer, src: &Source, rate: FrameRate) -> Result<Footage, String> {
-    let Source::Sequence { files, alphabetical } = src else { return importer.probe(src.path()) };
-    let mut f = importer.probe(src.path())?;
+    Ok(probe_noting(importer, src, rate)?.0)
+}
+
+/// [`probe`], and what the media layer left out of the file ([`Importer::probe_noting`]).
+pub(crate) fn probe_noting(importer: &dyn Importer, src: &Source, rate: FrameRate) -> Result<(Footage, Option<String>), String> {
+    let (mut f, note) = importer.probe_noting(src.path())?;
+    let Source::Sequence { files, alphabetical } = src else { return Ok((f, note)) };
     if f.kind != FootageKind::Still {
-        return Ok(f);
+        return Ok((f, note));
     }
     f.kind = FootageKind::Sequence;
     f.sequence = files.clone();
@@ -277,7 +282,35 @@ pub fn probe(importer: &dyn Importer, src: &Source, rate: FrameRate) -> Result<F
     f.native_rate = None;
     f.sync_sequence_duration();
     importer.add_frames(files.get(1..).unwrap_or_default());
-    Ok(f)
+    Ok((f, note))
+}
+
+/// What bringing in footage `f`, named `name`, tells the user: what the media layer left out of
+/// the file (`note`, from [`probe_noting`]), a PhotoCraft canvas larger or smaller than its saved
+/// composite, and, with `report_missing_frames`, the gaps in a numbered sequence.
+pub(crate) fn import_note(services: &dyn Services, report_missing_frames: bool, name: &str, f: &Footage, mut note: Option<String>) -> Option<String> {
+    // The composite has already probed successfully. Optional canvas metadata must
+    // not prevent Footage import when its read or outline exceeds another limit.
+    // (One layer of the document doesn't show the composite.)
+    if f.codec == "PhotoCraft"
+        && f.layer.is_none()
+        && let Ok(bytes) = services.read_pcraft(&f.path)
+        && let Ok(outline) = craft_doc::outline(&bytes, &craft_doc::Limits::default())
+        && let Some(canvas) = outline.canvas
+        && (canvas.width, canvas.height) != (f.width, f.height)
+    {
+        note = Some(format!("{name}: imported the saved {} × {} composite of a {} × {} PhotoCraft canvas", f.width, f.height, canvas.width, canvas.height));
+    }
+    // Settings ▸ Import ▸ Report Missing Frames (numbered sequences).
+    if f.kind == FootageKind::Sequence
+        && !f.alphabetical
+        && report_missing_frames
+        && let Some(gaps) = missing_report(&f.sequence)
+    {
+        let gaps = format!("{name}: {gaps} (the previous frame is held)");
+        note = Some(note.map_or(gaps.clone(), |w| format!("{w}; {gaps}")));
+    }
+    note
 }
 
 /// Probe one path the way it imports by default: a numbered still with numbered siblings
@@ -301,6 +334,19 @@ impl crate::Session {
     pub(crate) fn probe_footage(&self, path: &str) -> Result<Footage, String> {
         let importer = self.importer.as_ref().ok_or("media import is not available in this build")?;
         probe_path(importer.as_ref(), self.services.as_ref(), path, self.sequence_rate())
+    }
+
+    /// Probe `src` as footage, with the note File ▸ Import gives for it ([`import_note`]).
+    pub(crate) fn probe_with_note(&self, src: &Source) -> Result<(Footage, Option<String>), String> {
+        let importer = self.importer.as_ref().ok_or("media import is not available in this build")?;
+        let (f, note) = probe_noting(importer.as_ref(), src, self.sequence_rate())?;
+        let note = import_note(self.services.as_ref(), self.prefs.import.report_missing_frames, &src.name(), &f, note);
+        Ok((f, note))
+    }
+
+    /// Show the notes of footage that came in ([`import_note`]), one toast each.
+    pub(crate) fn toast_notes(&mut self, notes: &[String]) {
+        self.events.extend(notes.iter().map(|n| crate::Event::Toast { message: n.clone(), error: true }));
     }
 }
 

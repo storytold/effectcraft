@@ -1117,7 +1117,6 @@ fn apply_interpretation(s: &mut Session, p: &Value) -> Result<Value> {
 fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad("file.replaceFootage", "missing `path`"))?.to_string();
     let item = *items_p(s, p).first().ok_or_else(|| bad("file.replaceFootage", "select footage"))?;
-    let importer = s.importer.clone().ok_or_else(|| EngineError::Other("media import is not available in this build".into()))?;
     // Replacing a still keeps it a still; replacing a sequence keeps bringing the new file's run.
     // `sequence`/`alphabetical` override that (#2073).
     let previous = match s.project.item(item).map(|it| &it.kind) {
@@ -1135,7 +1134,7 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let src = crate::sequence::source_of(s.services.as_ref(), &path, opts);
-    let mut f = crate::sequence::probe(importer.as_ref(), &src, s.sequence_rate()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let (mut f, note) = s.probe_with_note(&src).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     // A single-file source comes back as a still; an inherited sequence kind keeps it a
     // one-frame sequence, so a later default replacement still brings numbered runs (#2073).
     if inherited && previous.0 && matches!(src, crate::sequence::Source::File(_)) && f.kind == FootageKind::Still {
@@ -1171,11 +1170,14 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(())
     })?;
-    if relinked.is_empty() {
-        return Ok(Value::Null);
+    let warnings = Vec::from_iter(note);
+    s.toast_notes(&warnings);
+    let mut out = json!({"warnings": warnings});
+    if !relinked.is_empty() {
+        s.toast(format!("Also relinked {} other missing footage item(s)", relinked.len()));
+        out["relinked"] = json!(relinked);
     }
-    s.toast(format!("Also relinked {} other missing footage item(s)", relinked.len()));
-    Ok(json!({"relinked": relinked}))
+    Ok(out)
 }
 
 /// Point every layer using `item` at a new source kind.
@@ -1234,8 +1236,11 @@ fn replace_with_solid(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn reload(s: &mut Session, p: &Value) -> Result<Value> {
     let items = items_p(s, p);
-    let n = crate::footage_reload::reload_items(s, &items)?;
-    Ok(json!({"reloaded": n}))
+    let r = crate::footage_reload::reload_items(s, &items)?;
+    let errors: Vec<String> = r.failed.iter().map(|(path, e)| format!("{path}: {e}")).collect();
+    s.toast_notes(&errors);
+    s.toast_notes(&r.notes);
+    Ok(json!({"reloaded": r.reloaded, "errors": errors, "warnings": r.notes}))
 }
 
 fn reveal_in_finder(s: &mut Session, p: &Value) -> Result<Value> {

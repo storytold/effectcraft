@@ -123,6 +123,72 @@ fn what_an_import_left_out_is_a_warning() {
     assert_eq!(r["warnings"], json!(["/m/scene.obj: texture `a.png` left out"]));
 }
 
+/// #4839: Replace Footage, Reload Footage and the Media Browser's file info report what they left
+/// out of a file as its import does, and say nothing about a file that came in whole.
+#[test]
+fn every_route_reports_what_an_import_left_out() {
+    use effectcraft_project::{Footage, FootageKind};
+    struct Probe;
+    impl crate::Importer for Probe {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            Ok(Footage { path: path.into(), kind: FootageKind::Model, ..Default::default() })
+        }
+        fn probe_noting(&self, path: &str) -> Result<(Footage, Option<String>), String> {
+            Ok((self.probe(path)?, path.contains("partial").then(|| format!("{path}: texture `a.png` left out"))))
+        }
+    }
+    let mut s = Session { importer: Some(std::sync::Arc::new(Probe)), ..Default::default() };
+    let mut run = |id: &str, p: serde_json::Value| {
+        s.drain_events();
+        let r = s.execute(id, p).unwrap();
+        let toasts: Vec<String> =
+            s.drain_events().into_iter().filter_map(|e| if let crate::Event::Toast { message, .. } = e { Some(message) } else { None }).collect();
+        (r, toasts)
+    };
+    for path in ["/m/partial.obj", "/m/whole.obj"] {
+        let (imported, _) = run("file.import", json!({"paths": [path]}));
+        let want = &imported["warnings"];
+        assert_eq!(want.as_array().unwrap().is_empty(), path.contains("whole"));
+        let (other, _) = run("file.import", json!({"paths": ["/m/other.obj"]}));
+        let item = &other["items"][0];
+        for (id, p) in [("file.replaceFootage", json!({"item": item, "path": path})), ("file.reloadFootage", json!({"item": item}))] {
+            let (r, toasts) = run(id, p);
+            assert_eq!(&r["warnings"], want, "{id} {path}");
+            assert_eq!(&json!(toasts), want, "{id} {path}");
+        }
+        assert_eq!(&run("mediaBrowser.fileInfo", json!({"path": path})).0["warnings"], want, "{path}");
+    }
+}
+
+/// #4839: an item whose file can't be read is marked missing and reported as an error, worded as
+/// its import words it, and isn't counted as reloaded.
+#[test]
+fn a_reload_reports_the_files_it_could_not_read() {
+    use effectcraft_project::{Footage, FootageKind, ItemId, ItemKind};
+    struct Probe {
+        broken: bool,
+    }
+    impl crate::Importer for Probe {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            if self.broken && path.contains("broken") {
+                return Err("unexpected end of file".into());
+            }
+            Ok(Footage { path: path.into(), kind: FootageKind::Model, ..Default::default() })
+        }
+    }
+    let mut s = Session { importer: Some(std::sync::Arc::new(Probe { broken: false })), ..Default::default() };
+    let items = s.execute("file.import", json!({"paths": ["/m/broken.obj", "/m/whole.obj"]})).unwrap()["items"].clone();
+    s.importer = Some(std::sync::Arc::new(Probe { broken: true }));
+    let want = s.execute("file.import", json!({"paths": ["/m/broken.obj"]})).unwrap()["errors"].clone();
+    assert_eq!(want.as_array().unwrap().len(), 1);
+    s.drain_events();
+    let r = s.execute("file.reloadFootage", json!({"items": items})).unwrap();
+    assert_eq!((&r["reloaded"], &r["errors"], &r["warnings"]), (&json!(1), &want, &json!([])));
+    assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::Toast { message, error: true } if want[0] == message.as_str())));
+    let missing = |i: usize| matches!(&s.project.item(ItemId(items[i].as_u64().unwrap())).unwrap().kind, ItemKind::Footage(f) if f.missing);
+    assert!(missing(0) && !missing(1));
+}
+
 /// #270: files dropped or picked in the Import dialog (`file.import {background}`) are probed in
 /// a background job that says which file it is reading and how many are left; then they arrive
 /// in one undo step, all selected, with a count. The same file imported again arrives again.

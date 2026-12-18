@@ -380,31 +380,9 @@ impl Prober {
             return f.map(|footage| Probed { name, footage, ask_alpha: false, warning: None }).map_err(fail);
         }
         let importer = self.importer.as_ref().ok_or_else(|| fail("media import is not available in this build".into()))?;
-        // What the file's own import left out (a model's textures over the limits) is a warning too.
-        let (mut f, mut warning) = match src {
-            Source::File(_) => importer.probe_noting(path).map_err(fail)?,
-            _ => (crate::sequence::probe(importer.as_ref(), src, self.sequence_rate).map_err(fail)?, None),
-        };
-        // The composite has already probed successfully. Optional canvas metadata must
-        // not prevent Footage import when its read or outline exceeds another limit.
-        if f.codec == "PhotoCraft"
-            && let Ok(bytes) = self.services.read_pcraft(path)
-            && let Ok(outline) = craft_doc::outline(&bytes, &craft_doc::Limits::default())
-            && let Some(canvas) = outline.canvas
-            && (canvas.width, canvas.height) != (f.width, f.height)
-        {
-            warning =
-                Some(format!("{name}: imported the saved {} × {} composite of a {} × {} PhotoCraft canvas", f.width, f.height, canvas.width, canvas.height));
-        }
-        // Settings ▸ Import ▸ Report Missing Frames (numbered sequences).
-        if f.kind == FootageKind::Sequence
-            && !f.alphabetical
-            && self.report_missing_frames
-            && let Some(gaps) = crate::sequence::missing_report(&f.sequence)
-        {
-            let gaps = format!("{name}: {gaps} (the previous frame is held)");
-            warning = Some(warning.map_or(gaps.clone(), |w| format!("{w}; {gaps}")));
-        }
+        // What the import left out of the file (a model's textures over the limits) is a warning too.
+        let (mut f, note) = crate::sequence::probe_noting(importer.as_ref(), src, self.sequence_rate).map_err(fail)?;
+        let warning = crate::sequence::import_note(self.services.as_ref(), self.report_missing_frames, &name, &f, note);
         // Settings ▸ Import ▸ Interpret Unlabeled Alpha As: images only (a 3D model renders its
         // own alpha, and audio and data have none).
         let mut ask_alpha = false;
@@ -637,9 +615,7 @@ fn add_footage(s: &mut Session, pending: PendingImport, probed: Vec<std::result:
     if let Some(c) = comps.first() {
         s.open_comp(ItemId(*c));
     }
-    for w in &warnings {
-        s.events.push(crate::Event::Toast { message: w.clone(), error: true });
-    }
+    s.toast_notes(&warnings);
     // Ask User: the frontend opens Interpret Footage for footage with unlabeled alpha.
     if let Some(first) = asked.first() {
         s.events.push(crate::Event::Frontend { command: "file.interpretFootage".into(), params: json!({"item": first, "reason": "unlabeledAlpha"}) });

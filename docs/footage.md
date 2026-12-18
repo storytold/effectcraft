@@ -202,6 +202,12 @@ including files overwritten at the same path and byte size.
 - **File ▸ Reload Footage** (Ctrl+Alt+L) reads the files again. A sequence picks up frames
   added to its folder (a render still in progress) and keeps its interpretation; a still is
   read as its one file, even when numbered files sit next to it.
+- **What was left out of a file** (a 3D model's missing textures, a PhotoCraft canvas that differs
+  from its saved composite, a sequence's missing frames) is reported by Replace Footage, Reload
+  Footage and Relink Missing Footage in the same words as File ▸ Import: a message in the app and
+  `warnings` in the command's result. `mediaBrowser.fileInfo` returns `warnings` too. The automatic
+  reload of files changed on disk reports none. A file Reload Footage can't read is marked missing
+  and reported the same way, in `errors`; `reloaded` doesn't count it.
 
 **File ▸ Dependencies ▸ Relink Missing Footage…** searches a chosen folder and its subfolders
 for missing source files on the desktop. It relinks unique exact filenames whose decoded type,
