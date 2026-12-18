@@ -875,6 +875,23 @@ fn mpeg2_picture_clock_preserves_sparse_ps_and_regular_ts() {
 }
 
 #[test]
+fn mpeg2_picture_clock_reports_rejected_program_stream_audio() {
+    let name = "clock-dts.mpg";
+    let ramp = "nullsrc=size=160x96:rate=25:duration=1,geq=lum=20+8*N:cb=128:cr=128";
+    let tone = "sine=frequency=440:sample_rate=48000:duration=1";
+    let mut args = vec!["-f", "lavfi", "-i", ramp, "-f", "lavfi", "-i", tone];
+    args.extend(["-c:v", "mpeg2video", "-g", "10", "-bf", "0", "-c:a", "dca", "-strict", "-2", "-f", "vob"]);
+    let Some(path) = try_ffmpeg_fixture(name, &args) else { return };
+    let bytes: Arc<[u8]> = std::fs::read(&path).unwrap().into();
+    for (footage, warning) in [effectcraft_media::probe_noting(&path).unwrap(), effectcraft_media::probe_bytes_noting(name, bytes).unwrap()] {
+        assert!(footage.mpeg_picture_clock);
+        assert!(!footage.has_audio, "a rejected track must not become silent audio");
+        let warning = warning.expect("the rejected track must be reported");
+        assert!(warning.contains("DTS") && warning.contains("sound"), "{warning}");
+    }
+}
+
+#[test]
 fn mpeg2_picture_clock_keeps_the_reader_of_saved_program_stream_analyses() {
     let name = "clock-silent.mpg";
     let ramp = "nullsrc=size=160x96:rate=25:duration=1,geq=lum=20+8*N:cb=128:cr=128";
@@ -916,7 +933,7 @@ fn check_clock_problems(pool: &MediaPool, saved: &Footage, reloaded: &Footage, m
         }
         assert!(pool.frame_at(saved, t).is_err());
         let reason = pool.problem(saved).expect("saved picture clock needs reload");
-        assert!(reason.contains("MPEG picture timing changed"), "{reason}");
+        assert!(reason.starts_with("MPEG picture timing changed") && reason.contains("Reload"), "{reason}");
         assert_eq!(pool.problem(reloaded), None, "memory={memory}, legacy_first={legacy_first}");
         pool.frame_at(reloaded, t).unwrap();
         assert_eq!(pool.problem(reloaded), None);

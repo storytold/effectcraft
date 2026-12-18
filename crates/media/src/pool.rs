@@ -1305,20 +1305,26 @@ impl Inner {
         let in_place = if in_memory { None } else { crate::stream::open_source_with_origin(file, &mut timing) };
         let in_place = in_place.map(|(src, stamp)| {
             let (header, reader) = (crate::stream::movie_header(file), crate::stream::file_reader(file));
-            (src.and_then(|src| timing.check_playback().map(|()| Opened::new(src, header.as_deref(), reader.as_deref()))), ReadFile::new(path.clone(), stamp))
+            (src.map(|src| Opened::new(src, header.as_deref(), reader.as_deref())), ReadFile::new(path.clone(), stamp))
         });
         let (opened, read) = in_place.unwrap_or_else(|| {
             let (bytes, read) = self.read_file(path);
             let opened = bytes.and_then(|bytes| {
                 let name = std::path::Path::new(&**path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let src = crate::stream::open_bytes_with_origin(&name, bytes.clone(), &mut timing)?;
-                timing.check_playback()?;
                 Ok(Opened::new(src, Some(&bytes), Some(&bytes)))
             });
             (opened, read)
         });
         match opened {
-            Ok(s) => (Some(s), read),
+            Ok(s) => match timing.check_playback() {
+                Ok(()) => (Some(s), read),
+                Err(reason) => {
+                    // The reader succeeded. The edit needs a reload, not a different decoder.
+                    self.remember_problem(path, mpeg_picture_clock, reason.into());
+                    (None, read)
+                }
+            },
             Err(e) => {
                 self.note_problem(path, mpeg_picture_clock, "", &e);
                 (None, read)
@@ -1339,7 +1345,10 @@ impl Inner {
         if matches!(e, MediaError::Io(_) | MediaError::Cancelled) {
             return;
         }
-        let reason = describe_problem(codec, e);
+        self.remember_problem(path, requested, describe_problem(codec, e));
+    }
+
+    fn remember_problem(&self, path: &Arc<str>, requested: bool, reason: String) {
         if self.problems_for(requested).insert(path.clone(), reason.clone()).is_none() {
             log::warn!("media: {path}: {reason}");
         }

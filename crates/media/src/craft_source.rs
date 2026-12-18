@@ -1875,9 +1875,9 @@ impl MpegClock {
     }
 
     /// Playback cannot update a project's analysis keys. Only reload can accept a different clock.
-    pub(crate) fn check_playback(&self) -> crate::Result<()> {
+    pub(crate) fn check_playback(&self) -> std::result::Result<(), &'static str> {
         if self.requested != self.applied {
-            return Err(crate::MediaError::Unsupported("MPEG picture timing changed. Reload the footage before playback.".into()));
+            return Err("MPEG picture timing changed. Reload the footage before playback.");
         }
         Ok(())
     }
@@ -1905,6 +1905,10 @@ fn open_mpeg(
     } else {
         None
     };
+    // The fallback can reject a codec the shared reader normally plays.
+    // Preserve the identities until the chosen reader reports its streams.
+    *fallback_note =
+        Some(MpegOmission { name: name.to_owned(), codecs: file.streams.iter().filter(|s| !s.units.is_empty()).map(|s| s.codec.clone()).collect() });
     if clock.is_some() && matches!(file.format, mpegts::Format::Ps { .. }) {
         // FilmCraft reconstructs missing PS timestamps from the picture order.
         timing.applied = true;
@@ -1918,10 +1922,6 @@ fn open_mpeg(
         return Some(Err(MediaError::Unsupported(format!("{} in {}", unplayed.codec.name(), fmt.name()))));
     }
 
-    // The fallback can reject a codec the shared reader normally plays.
-    // Preserve the identities until the chosen reader reports its streams.
-    *fallback_note =
-        Some(MpegOmission { name: name.to_owned(), codecs: file.streams.iter().filter(|s| !s.units.is_empty()).map(|s| s.codec.clone()).collect() });
     let (video, duration) = if let Some(v_idx) = video_idx {
         let video_stream = &file.streams[v_idx];
         let video_params = video_stream.codec_params();

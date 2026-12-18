@@ -677,8 +677,8 @@ impl ConfinedServices {
         Self { inner, confinement }
     }
 
-    /// The path used for a version check must still name the directory
-    /// that grants the read. A replacement at the same path needs a new grant.
+    /// A picture recovery read must use the directory that granted it.
+    /// A replacement at the same path needs a new grant for recovery.
     #[cfg(any(unix, windows))]
     fn recovery_dir<'a>(&self, resolved: &'a Path) -> std::io::Result<(cap_std::fs::Dir, &'a Path)> {
         // Nested grants are independent. A stale ancestor cannot invalidate
@@ -747,9 +747,8 @@ impl Services for ConfinedServices {
         self.inside(path) && self.inner.exists(path)
     }
     fn stamp(&self, path: &str) -> Option<(u64, u128)> {
-        #[cfg(any(unix, windows))]
-        self.recovery_dir(&self.confinement.check(path, Access::Read).ok()?).ok()?;
-        #[cfg(not(any(unix, windows)))]
+        // Like read_file, saves and watchers follow the permitted path. Only
+        // picture recovery needs the retained directory in open_picture_file.
         if !self.inside(path) {
             return None;
         }
@@ -919,7 +918,11 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         std::fs::write(&path, b"replacement").unwrap();
         assert!(services.open_picture_file(&name).is_err());
-        assert!(services.stamp(&name).is_none());
+        assert!(services.picture_input(&name).is_err());
+        // Ordinary project saves and file watchers still follow the permitted path.
+        assert_eq!(services.read_file(&name).unwrap(), b"replacement");
+        assert_eq!(services.stamp(&name).unwrap().0, b"replacement".len() as u64);
+        assert!(services.stamp(&tmp.path().join("previous/clip.ts").to_string_lossy()).is_none());
     }
 
     #[cfg(any(unix, windows))]

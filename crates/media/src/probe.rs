@@ -46,7 +46,7 @@ pub fn probe_picture_clock_bytes(path: &str, bytes: Arc<[u8]>) -> Result<Footage
 }
 
 fn picture_footage(path: &str, source: crate::stream::MediaSource, timing: crate::craft_source::MpegClock) -> Result<Footage> {
-    timing.check_playback()?;
+    timing.check_playback().map_err(|reason| MediaError::Unsupported(reason.into()))?;
     let mut footage = footage_from_source(path, &source);
     footage.mpeg_picture_clock = true;
     Ok(footage)
