@@ -341,10 +341,14 @@ impl Session {
                 let Some(n) = id.strip_prefix("task:").and_then(|n| n.parse::<u64>().ok()) else { return false };
                 match self.tasks.iter().find(|t| t.id == n) {
                     Some(t) => {
-                        if t.scope == TaskScope::Cache && lock(&t.ctl.state).finished {
+                        // (checked and flagged under the state lock the task finishes under, so
+                        // it can't finish between the two)
+                        let state = lock(&t.ctl.state);
+                        if t.scope == TaskScope::Cache && state.finished {
                             return false;
                         }
                         t.ctl.cancel.store(true, Ordering::Relaxed);
+                        drop(state);
                         true
                     }
                     None => false,

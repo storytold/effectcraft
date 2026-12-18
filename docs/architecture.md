@@ -314,14 +314,17 @@ the key keep the two kinds apart). LRU eviction keeps the cache under the size l
 Edit ▸ Purge clears the index and sets the entry folders aside. Window ▸ Progress tracks
 deletion across project changes. The cleanup job returns a report and cannot apply an edit
 to the next project. Cancel stops it between folders. When a rename fails, the cache removes
-that folder in place before allowing writes again. A later purge or reopening the cache
-recovers unfinished folders using their ownership records. Before a rename, the cache
-creates a sibling `.owner` file containing the exact destination name and holds an exclusive
-lock on it through the rename. Recovery skips records still being written and folders that
-lack a matching record. The record is removed after deletion succeeds.
+that folder in place before allowing writes again. The same happens when the folder can't be set
+aside for two other reasons: its ownership record can't be written, or the folder can't be
+inspected. A later purge or reopening the cache recovers unfinished folders using their
+ownership records. Before a rename, the cache creates a sibling `.owner` file containing the
+exact destination name and holds an exclusive lock on it through the rename. Recovery skips
+records still being written and folders that lack a matching record; it removes an empty record
+a crash left behind once it is old. The record is removed after deletion succeeds.
 
-A failed cleanup records `failed` and a nonzero `left` in the job log. The count includes
-unreadable folders when the exact number of files is unknown. Both `edit.purge {wait: true}`
+A failed cleanup records `failed` and a nonzero `left` in the job log. A cancelled cleanup records
+`cancelled`, or `failed` with its `left` when files are already known to be left. The count
+includes unreadable folders when the exact number of files is unknown. Both `edit.purge {wait: true}`
 and the script method `app.purge()` wait for deletion and raise an error on incomplete cleanup.
 
 In the browser the frames live in the Origin Private File System: frame workers write them, the
@@ -667,8 +670,10 @@ frame starting from the previous result warped along the flow; Surface carries o
 fill through the range; Edge Blend is the membrane fill alone. The frames are written as a PNG
 sequence and imported into a "Fill" layer above the source. It runs as a generic **background
 task** (`engine::jobs`: a closure with progress and cancel on a thread, inline on wasm32 or
-with `wait`, whose result is applied on the UI thread as one undo step); the Progress panel and
-`jobs.list` / `jobs.cancel` show these tasks together with the render queue and the analyses.
+with `wait`, whose result is applied on the UI thread as one undo step; a cache-scope task, such
+as the disk-cache purge, edits no project and makes no undo step, it returns only its report);
+the Progress panel and `jobs.list` / `jobs.cancel` show these tasks together with the render
+queue and the analyses.
 
 **Scene Edit Detection** (`raster::cuts`) compares consecutive frames by colour-histogram
 distance and motion-compensated (block-flow warped) luma error, takes their geometric mean and

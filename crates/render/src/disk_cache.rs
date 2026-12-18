@@ -659,21 +659,34 @@ impl Purged {
         self.folders.is_empty()
     }
 
+    /// The folders [`Purged::delete`] deletes: the ones set aside now and any an earlier purge
+    /// left (the entries they hold are [`Purged::entries`]).
+    pub fn folder_count(&self) -> u64 {
+        self.folders.len() as u64
+    }
+
     /// Delete the set-aside folders one by one, calling `progress(done, total)` (in folders)
     /// before each and once at the end; it stops when `progress` returns `false` (the rest is
     /// deleted by the next purge or when a cache opens on the folder). The number of files that
     /// could not be deleted, `None` when stopped.
-    pub fn delete(self, mut progress: impl FnMut(u64, u64) -> bool) -> Option<u64> {
+    pub fn delete(self, progress: impl FnMut(u64, u64) -> bool) -> Option<u64> {
+        self.delete_counted(progress).ok()
+    }
+
+    /// [`Purged::delete`] with the files that could not be deleted when it is stopped too:
+    /// `Ok(left)` when every folder was processed, `Err(left)` for the files known to be left
+    /// by then.
+    pub fn delete_counted(self, mut progress: impl FnMut(u64, u64) -> bool) -> Result<u64, u64> {
         let total = self.folders.len() as u64;
         let mut left = self.left;
         for (done, folder) in (0u64..).zip(&self.folders) {
             if !progress(done, total) {
-                return None;
+                return Err(left);
             }
             left += remove_owned_folder(folder);
         }
         progress(total, total);
-        Some(left)
+        Ok(left)
     }
 }
 
@@ -748,7 +761,8 @@ fn files_left(path: &Path) -> u64 {
         match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
             Ok(meta) if meta.is_dir() => match std::fs::read_dir(path) {
-                Ok(entries) => entries.flatten().map(|e| count(&e.path())).sum(),
+                // (an entry that can't be read counts as a file left)
+                Ok(entries) => entries.map(|e| e.map_or(1, |e| count(&e.path()))).sum(),
                 Err(_) => 1,
             },
             _ => 1,
@@ -765,19 +779,47 @@ struct Unfinished {
     unreadable: u64,
 }
 
+/// How old an ownership record that is still empty must be before it is taken for one a crash
+/// left behind: a writer fills its record at once, under its lock.
+const ABANDONED_RECORD_AGE: std::time::Duration = std::time::Duration::from_secs(600);
+
 fn unfinished_purges(dir: &Path) -> std::io::Result<Unfinished> {
     let mut found = Unfinished { folders: vec![], unreadable: 0 };
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
+    // (a cache folder removed from outside while the app runs has no earlier purge's folders)
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        // (an entry that can't be read is counted, the others are still listed)
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                found.unreadable += 1;
+                continue;
+            }
+        };
         let Some(name) = entry.file_name().to_str().and_then(PurgeName::parse_owner) else { continue };
         match owns(&entry.path(), name) {
             Ok(true) => found.folders.push(dir.join(name.folder_name())),
-            Ok(false) => {}
+            Ok(false) => remove_abandoned_record(&entry.path()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => found.unreadable += 1,
         }
     }
     Ok(found)
+}
+
+/// Remove an ownership record a crash left empty, between its creation and its write, once it is
+/// old enough to be no writer's (a record that is still being written stays).
+fn remove_abandoned_record(path: &Path) {
+    let abandoned =
+        std::fs::metadata(path).is_ok_and(|m| m.len() == 0 && m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > ABANDONED_RECORD_AGE));
+    if abandoned {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// One sweep of unfinished purges counted in [`Queue::sweeps`] (which [`DiskCache::flush`] waits
@@ -1673,7 +1715,8 @@ impl DiskCache {
     }
 
     /// The writer's part of [`DiskCache::drop_files`]: delete the entries made of `paths`, then
-    /// end their drop.
+    /// end their drop. A purge under way stops it, and the purge ends the drop
+    /// ([`DiskCache::clear`]).
     fn sweep(&self, paths: &[Arc<str>]) {
         let set: std::collections::HashSet<&str> = paths.iter().map(|p| &**p).collect();
         for kind in [Kind::Frame, Kind::Layer, Kind::Plane] {
@@ -3946,8 +3989,9 @@ mod tests {
     }
 
     /// Purging sets the entries aside at once (an empty index, no entry left in the live
-    /// folders) and `delete` removes them file by file, reporting progress up to the entries the
-    /// cache held, with nothing left behind.
+    /// folders) and `delete` removes them folder by folder, reporting progress in folders (the
+    /// frames and layers folders, two here, for the ten entries the cache held), with nothing left
+    /// behind.
     #[test]
     fn clear_sets_the_entries_aside_and_delete_removes_them() {
         let dc = DiskCache::open(tmpdir("purge"), 1 << 30).unwrap();
@@ -4328,6 +4372,51 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(dc.folder());
+    }
+
+    /// A purge cancelled before it deletes the folders it set aside still reports the files it
+    /// already could not delete (an ownership record it could not read, counted by `clear`).
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_purge_keeps_the_count_of_files_it_could_not_delete() {
+        use std::os::unix::fs::PermissionsExt;
+        let dc = DiskCache::open(tmpdir("purge-cancel-count"), 1 << 30).unwrap();
+        let name = PurgeName { pid: 1, n: 1, kind: Kind::Frame };
+        drop(write_owner_record(&dc.dir, name).unwrap());
+        let record = dc.dir.join(name.owner_name());
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&record).is_ok() {
+            return;
+        }
+        let purged = dc.clear();
+        assert_eq!(purged.delete_counted(|_, _| false), Err(1), "stopped before any folder: the record is still counted");
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(dc.folder());
+    }
+
+    /// A cache folder removed from outside while the app runs: nothing is set aside, and a purge
+    /// has no file to report (it is not a failure).
+    #[test]
+    fn a_purge_of_a_cache_folder_removed_from_outside_leaves_nothing() {
+        let dc = DiskCache::open(tmpdir("purge-folder-gone"), 1 << 30).unwrap();
+        std::fs::remove_dir_all(&dc.dir).unwrap();
+        let purged = dc.clear();
+        assert!(purged.is_empty());
+        assert_eq!(purged.delete(|_, _| true), Some(0));
+    }
+
+    /// A record a crash left empty is removed once it is old; one just created, which a writer
+    /// may still be filling, stays.
+    #[test]
+    fn an_empty_record_left_by_a_crash_is_removed_once_old() {
+        let dc = DiskCache::open(tmpdir("purge-empty-record"), 1 << 30).unwrap();
+        let old = dc.dir.join(PurgeName { pid: 1, n: 1, kind: Kind::Frame }.owner_name());
+        let fresh = dc.dir.join(PurgeName { pid: 1, n: 2, kind: Kind::Frame }.owner_name());
+        std::fs::File::create(&old).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        std::fs::File::create(&fresh).unwrap();
+        let _ = unfinished_purges(&dc.dir).unwrap();
+        assert!(!old.exists(), "an old empty record is removed");
+        assert!(fresh.exists(), "a new empty record may still be written");
     }
 
     /// An entry folder that can't even be looked at (its parent can't be searched) is not

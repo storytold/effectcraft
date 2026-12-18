@@ -883,9 +883,13 @@ fn purge_caches(s: &mut Session, p: &Value) -> Result<Value> {
         let entries = purged.entries();
         let wait = purged.is_empty() || b_p(p, "wait").unwrap_or(false);
         let report = s.spawn_cache_task("diskPurge", "Emptying the disk cache", wait, move |ctl| {
-            ctl.message(format!("Deleting {} files", purged.entries()));
-            let left = purged.delete(|done, total| ctl.progress(done, total)).ok_or_else(|| crate::render_queue::CANCELLED.to_string())?;
-            Ok(disk_purge_report(left, memory))
+            ctl.message(format!("Deleting {} folders", purged.folder_count()));
+            match purged.delete_counted(|done, total| ctl.progress(done, total)) {
+                // Cancelled with nothing known to be left: a plain cancellation. Otherwise the
+                // files already known to be left are reported as an error, not dropped.
+                Err(0) => Err(crate::render_queue::CANCELLED.to_string()),
+                Ok(left) | Err(left) => Ok(disk_purge_report(left, memory)),
+            }
         })?;
         return Ok(match report.get("job") {
             Some(job) => json!({"purged": what, "diskEntries": entries, "job": job}),
