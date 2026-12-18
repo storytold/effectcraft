@@ -3496,7 +3496,7 @@ dependencies = [
 name = "effectcraft-web"
 version = "0.26.0"
 dependencies = [
- "crc32fast",
+ "craft-zip",
  "effectcraft-engine",
  "effectcraft-export",
  "effectcraft-expr",

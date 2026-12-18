@@ -69,6 +69,38 @@ assert.equal(failed.kind, "error");
 assert.ok(workers[1].terminated, "the failed worker is terminated");
 assert.equal(host.workerStats().running, 0);
 
+// A strict output module crosses the worker boundary in one event. Stop
+// before a queued event reaches the page must discard the entire module.
+const downloads = [];
+host.workerRun(7, "{}", [], "http://localhost/", (kind, size, path, bytes) => {
+  if (kind === "file") downloads.push([path, bytes[0]]);
+  // The page downloads earlier outputs before taking a module, so it never holds two.
+  if (kind === "module") downloads.push(["module", size]);
+});
+await Promise.resolve(); // reuse the idle worker before its automatic Done
+const active = workers[0];
+const batch = structuredClone({ type: "module", files: [["one", red.buffer], ["two", blue.buffer]] }, {
+  transfer: [red.buffer, blue.buffer],
+});
+active.onmessage({ data: batch });
+assert.deepEqual(downloads, [["module", 1024], ["one", 1], ["two", 2]]);
+host.workerCancel(7);
+active.onmessage({ data: batch });
+await tick();
+assert.equal(downloads.length, 3, "a late module was discarded");
+assert.equal(host.workerStats().idle, 0, "a terminated worker cannot return to the pool");
+
+// A failed transfer cannot be followed by a successful Done.
+const messages = [];
+host.workerRun(8, "{}", [], "http://localhost/", (kind) => messages.push(kind));
+const broken = workers.at(-1);
+broken.onmessage({ data: { type: "ready" } });
+await Promise.resolve();
+broken.onmessageerror({});
+broken.onmessage({ data: { type: "reply", json: "{}", done: true } });
+assert.deepEqual(messages, ["error"]);
+assert.ok(broken.terminated);
+
 // A `new Worker` that throws (a sandboxed iframe's opaque origin): the job fails, and a frame
 // worker is reported dead, instead of the exception escaping into startup.
 failStart = false;

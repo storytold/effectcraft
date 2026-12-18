@@ -24,6 +24,10 @@ use crate::{Event, Session};
 
 /// One export handed to the [`Exporter`].
 pub struct ExportJob<'a> {
+    /// Fail if a continuous vector and its fallback both fail during the draw.
+    pub strict_footage: bool,
+    /// Background Stop remains observable after the final frame callback.
+    pub stop: Option<&'a AtomicBool>,
     pub project: &'a Project,
     pub footage: &'a dyn FootageSource,
     pub expr: Option<&'a dyn ExprHost>,
@@ -316,6 +320,7 @@ impl RenderJob {
 
 /// Everything the worker needs, detached from the session.
 struct Work {
+    strict_footage: bool,
     project: Arc<Project>,
     footage: Arc<dyn FootageSource>,
     expr: Option<Arc<dyn ExprHost>>,
@@ -412,12 +417,14 @@ pub(crate) fn unix_now() -> u64 {
 /// between its passes.
 pub(crate) async fn run_items(
     s: &Session,
+    strict_footage: bool,
     exporter: Arc<dyn Exporter>,
     items: Vec<Vec<(RenderQueueItem, String)>>,
     shared: &JobShared,
     notify: &mut dyn FnMut(&JobShared),
 ) {
     let work = Work {
+        strict_footage,
         project: s.project.clone(),
         footage: s.footage.clone(),
         expr: s.expr.clone(),
@@ -487,6 +494,8 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 notify(shared);
             }
             let job = ExportJob {
+                strict_footage: w.strict_footage,
+                stop: Some(&shared.cancel),
                 project: &w.project,
                 footage: w.footage.as_ref(),
                 expr: w.expr.as_deref(),
@@ -923,7 +932,7 @@ impl Session {
                 id,
                 project: self.project.to_json(),
                 files: crate::offload::footage_files(&self.project),
-                job: crate::offload::WorkerJob::Render { items },
+                job: crate::offload::WorkerJob::Render { items, strict_footage: !allow_missing },
             };
             off.start(req, inbox.clone())?;
             let shared = Arc::new(JobShared::default());
@@ -933,6 +942,7 @@ impl Session {
             return Ok(ids);
         }
         let work = Work {
+            strict_footage: !allow_missing,
             project: self.project.clone(),
             footage: self.footage.clone(),
             expr: self.expr.clone(),
