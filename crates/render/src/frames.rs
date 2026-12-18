@@ -219,6 +219,27 @@ pub fn render_frame(project: &Project, comp: ItemId, t: Tick, scale: f64) -> Ima
     Renderer::new(project, &NoFootage, RenderOpts { scale, ..Default::default() }).comp_frame(comp, t)
 }
 
+/// The layer-space part of a layer the renderer paints: [`content_bounds`], and for a text layer
+/// with a Background that is drawn, its boxes too. The renderer sizes and clips its buffers by
+/// this; handles, hit tests, align and anchor stay with [`content_bounds`].
+pub(crate) fn paint_bounds(ctx: &EvalCtx, layer: &effectcraft_project::Layer) -> Option<[f64; 4]> {
+    let b = content_bounds(ctx, layer);
+    // (The text is laid out once more only for a layer that has a Background.)
+    if !matches!(layer.source, LayerSource::Text) || layer.props.group("text/background").is_none() {
+        return b;
+    }
+    let text::BackgroundState::Drawn(bg) = text::background(ctx, layer) else { return b };
+    let boxes = bg.rects.iter().copied().filter(|_| bg.color[3] > 0.0).reduce(|a, r| a.union(r));
+    match (b, boxes) {
+        (Some(b), Some(r)) => {
+            let u = kurbo::Rect::new(b[0], b[1], b[2], b[3]).union(r);
+            Some([u.x0, u.y0, u.x1, u.y1])
+        }
+        (None, Some(r)) => Some([r.x0, r.y0, r.x1, r.y1]),
+        (b, None) => b,
+    }
+}
+
 /// Layer-space bounds `[x0, y0, x1, y1]` of a layer's content at the context time (source size
 /// for solids/footage/precomps, glyph bounds for text, painted bounds for shapes). Used for viewer
 /// handles and hit testing.

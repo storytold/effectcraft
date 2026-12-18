@@ -5,7 +5,7 @@ std::thread_local! {
 
 use super::accel::{Accelerator, Backend, CpuFx, FxStep, FxTarget};
 use super::footage::{FootageSource, is_vector_footage};
-use super::frames::{blend_frames, cineon_frame, content_bounds, field_frame, frame_blend_mode, frame_position, frame_size, interpret_pixels, roi_inside};
+use super::frames::{blend_frames, cineon_frame, field_frame, frame_blend_mode, frame_position, frame_size, interpret_pixels, paint_bounds, roi_inside};
 use super::fx_host::{FxHost, essential_overrides};
 use super::opts::{Collapse3d, LayerTiming, MAX_THROUGH, RenderOpts, Through};
 use super::reads::{ReadFiles, ReadLog};
@@ -518,7 +518,7 @@ impl<'a> Renderer<'a> {
         let mut k = 2f64.powf((k.log2() * 4.0 - 1e-6).ceil() / 4.0).clamp(1.0 / 16.0, 64.0);
         // Keep the buffer within about 16 million pixels (of the part the output shows, when
         // only that is rasterised: see `raster_clip`).
-        if let Some(b) = content_bounds(ctx, layer) {
+        if let Some(b) = paint_bounds(ctx, layer) {
             let b = match self.raster_clip(ctx, layer) {
                 Some(c) => {
                     let r = kurbo::Rect::new(b[0], b[1], b[2], b[3]).intersect(c);
@@ -558,7 +558,7 @@ impl<'a> Renderer<'a> {
             // Behind the camera.
             return Some(v);
         }
-        let b = content_bounds(ctx, layer).map(|b| kurbo::Rect::new(b[0], b[1], b[2], b[3]))?;
+        let b = paint_bounds(ctx, layer).map(|b| kurbo::Rect::new(b[0], b[1], b[2], b[3]))?;
         if v.x0 <= b.x0 && v.y0 <= b.y0 && v.x1 >= b.x1 && v.y1 >= b.y1 {
             return None;
         }

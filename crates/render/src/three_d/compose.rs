@@ -208,7 +208,7 @@ pub(crate) fn visible_clip(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option
     let hinv = (proj * world).plane_to_mat3().inverse()?;
     let cv = cam.view * world;
     let depth = |u: f64, v: f64| cv.0[2][0] * u + cv.0[2][1] * v + cv.0[2][3];
-    if let Some(b) = crate::content_bounds(ctx, layer)
+    if let Some(b) = crate::frames::paint_bounds(ctx, layer)
         && [(b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3])].iter().all(|&(u, v)| depth(u, v) < NEAR)
     {
         return Some(kurbo::Rect::ZERO);

@@ -766,3 +766,49 @@ fn properties_the_renderer_reads_elsewhen_keep_the_whole_span() {
     );
     assert_eq!(b.keyframe_spans(&a, true, false), None);
 }
+
+/// FNV-1a over `s`: a short stand-in for a long golden text.
+fn fnv1a(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// A text layer that never had a Background is built and saved exactly as before the Background
+/// existed: the same JSON (its length and hash, recorded before `build::text_background` did
+/// anything) and the same ids taken from the project. This is the one exact value here: a project
+/// without a Background must keep its bytes.
+#[test]
+fn text_background_absent_layer_saves_as_before() {
+    let mut p = Project::default();
+    let comp = Comp::new(1920, 1080, FrameRate::FPS_29_97, Tick::from_seconds_f64(10.0));
+    let layer = build::layer(&mut p, &comp, "Text 1", LayerSource::Text, (1920, 1080), None);
+    let json = serde_json::to_string(&layer).unwrap();
+    assert_eq!((json.len(), fnv1a(&json), p.next_id), (9595, 9_863_929_136_180_406_004, 40), "the saved text layer changed: {json}");
+    let text = layer.props.sub("text").unwrap();
+    let ids: Vec<&str> = text.children.iter().map(|n| n.match_id()).collect();
+    assert_eq!(ids, ["sourceText", "perChar3d", "pathOptions", "moreOptions", "animators"]);
+    assert!(!json.contains("\"background\""), "no Background until it is turned on");
+}
+
+/// The Background group as the renderer and the panels rely on it: Show and Fit To take no keys,
+/// the numbers and the colour do, each number has a range that `prop.set` limits a typed value
+/// to, and the group reads back from JSON as it was written.
+#[test]
+fn text_background_group_fixes_show_and_fit_and_limits_the_numbers() {
+    let mut next = 1;
+    let g = build::text_background(&mut Ids(&mut next));
+    assert_eq!(g.match_id, "background");
+    for m in ["enabled", "fit"] {
+        assert!(g.get(m).unwrap_or_else(|| panic!("no {m}")).static_only, "{m} takes no keys");
+    }
+    assert!(g.get("enabled").unwrap().value.as_bool(), "a Background that was just added shows");
+    for m in ["paddingX", "paddingY", "radius", "opacity"] {
+        let prop = g.get(m).unwrap_or_else(|| panic!("no {m}"));
+        assert!(!prop.static_only, "{m} can be keyframed");
+        let crate::ParamUi::Slider { min, max, .. } = prop.ui else { panic!("{m} has no range: {:?}", prop.ui) };
+        let v = prop.value.as_f64();
+        assert!(min == 0.0 && max > min && (min..=max).contains(&v), "{m}: {v} in {min}..{max}");
+    }
+    assert!(matches!(g.get("color").unwrap().value, Value::Color(_)) && !g.get("color").unwrap().static_only);
+    let back: crate::PropGroup = serde_json::from_str(&serde_json::to_string(&g).unwrap()).unwrap();
+    assert_eq!(back, g);
+}
