@@ -27,6 +27,15 @@ The shared patched syntax source is centralized in storytold/craft-libs, transfe
 PdfCraft revision 9ed3abe4907a127d36b12fbfeee71d7e26248da1. This parser-only use embeds no
 Hayro fonts, CMaps or image codecs; EffectCraft keeps its existing fonts and drawing filters.
 
+Audio decoding
+--------------
+The web build includes components of Symphonia 0.5.5 and 0.6.1, licensed under
+the Mozilla Public License 2.0 (https://www.mozilla.org/MPL/2.0/).
+The corresponding Source Code Form is available from the Symphonia project:
+
+- 0.5.5: https://github.com/pdeljanov/Symphonia/tree/v0.5.5
+- 0.6.1: https://github.com/pdeljanov/Symphonia/tree/v0.6.1
+
 Linux Wayland window decorations
 -------------------------------
 sctk-adwaita 0.10.1 (https://github.com/PolyMeilex/sctk-adwaita,
