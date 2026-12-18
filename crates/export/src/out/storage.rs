@@ -12,9 +12,36 @@ use crate::{Result, io as export_io};
 
 #[derive(Default)]
 pub(crate) struct Written {
-    direct: Vec<(String, Option<Identity>)>,
+    direct: Vec<(String, Direct)>,
     replacements: Vec<Replacement>,
     spool: Option<File>,
+}
+
+enum Direct {
+    Plain,
+    Owned(Identity),
+    // If initial capture failed, keep the original descriptor for cleanup.
+    Uncaptured(File),
+}
+
+impl Direct {
+    /// Consume the ownership guard before unlinking. On Windows it holds a
+    /// handle that denies delete sharing until it is closed.
+    fn release(self, path: &str) -> io::Result<bool> {
+        match self {
+            Self::Plain => Ok(true),
+            Self::Owned(id) => id.matches(path),
+            Self::Uncaptured(file) => {
+                // On Unix the name may already refer to a different file. If
+                // metadata still fails, report it instead of deleting blindly.
+                #[cfg(unix)]
+                let id = Identity::capture(&file)?;
+                #[cfg(not(unix))]
+                let id = Identity(file);
+                id.matches(path)
+            }
+        }
+    }
 }
 
 struct Replacement {
@@ -113,9 +140,13 @@ impl Written {
     /// None means the writer should use the spool. No descriptor for the
     /// spool escapes the lock except for a single-output seekable encoder.
     fn open(&mut self, path: &str, strict: bool) -> Result<Option<Out<'static>>> {
+        self.open_with(path, strict, Identity::capture)
+    }
+
+    fn open_with(&mut self, path: &str, strict: bool, capture: impl FnOnce(&File) -> io::Result<Identity>) -> Result<Option<Out<'static>>> {
         if !strict {
             let out = super::create(None, path)?;
-            self.direct.push((path.to_owned(), None));
+            self.direct.push((path.to_owned(), Direct::Plain));
             return Ok(Some(out));
         }
         if let Some(dir) = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -123,8 +154,14 @@ impl Written {
         }
         match options().create_new(true).open(path) {
             Ok(file) => {
-                let id = Identity::capture(&file).map_err(export_io)?;
-                self.direct.push((path.to_owned(), Some(id)));
+                let id = match capture(&file) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        self.direct.push((path.to_owned(), Direct::Uncaptured(file)));
+                        return Err(export_io(format!("{path}: {e}")));
+                    }
+                };
+                self.direct.push((path.to_owned(), Direct::Owned(id)));
                 Ok(Some(Out::File(BufWriter::new(file))))
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -196,23 +233,16 @@ impl Written {
     pub fn remove(&mut self) -> Option<String> {
         self.spool = None;
         self.replacements.clear();
-        let mut failure = None;
-        for (path, identity) in self.direct.drain(..) {
-            let remove = || {
-                if let Some(id) = identity
-                    && !id.matches(&path)?
-                {
-                    return Ok(());
-                }
-                fs::remove_file(&path)
-            };
-            if let Err(e) = remove()
+        let mut failures = Vec::new();
+        for (path, guard) in self.direct.drain(..) {
+            let result = guard.release(&path).and_then(|owned| if owned { fs::remove_file(&path) } else { Ok(()) });
+            if let Err(e) = result
                 && e.kind() != io::ErrorKind::NotFound
             {
-                failure.get_or_insert_with(|| format!("{path}: {e}"));
+                failures.push(format!("{path}: {e}"));
             }
         }
-        failure
+        (!failures.is_empty()).then(|| failures.join(", "))
     }
 }
 
@@ -317,5 +347,65 @@ mod tests {
         fs::write(&path, b"successor").unwrap();
         assert_eq!(files.remove(), None);
         assert_eq!(fs::read(path).unwrap(), b"successor");
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn identity_failure_does_not_leave_a_frame_to_skip_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame.png");
+        let mut files = Written::default();
+        let result = files.open_with(path.to_str().unwrap(), true, |_| Err(io::Error::other("capture failed")));
+        assert!(matches!(result, Err(e) if e.to_string().contains("capture failed")));
+        assert_eq!(files.remove(), None);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn cancellation_closes_new_output_handles_before_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = Written::default();
+        for name in ["first", "second"] {
+            let path = dir.path().join(name);
+            files.stream(path.to_str().unwrap(), true).unwrap().finish().unwrap();
+        }
+        assert_eq!(files.remove(), None);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_reports_each_unverifiable_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let frames = dir.path().join("frames");
+        let mut files = Written::default();
+        for name in ["first", "second"] {
+            let path = frames.join(name);
+            files.stream(path.to_str().unwrap(), true).unwrap().finish().unwrap();
+        }
+        fs::rename(&frames, dir.path().join("moved")).unwrap();
+        fs::write(frames, b"unrelated").unwrap();
+        let failure = files.remove().unwrap();
+        assert!(failure.contains("first") && failure.contains("second"), "{failure}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_failure_does_not_remove_a_successor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame.png");
+        let mut files = Written::default();
+        let result = files.open_with(path.to_str().unwrap(), true, |_| {
+            fs::rename(&path, dir.path().join("original")).unwrap();
+            fs::write(&path, b"successor").unwrap();
+            Err(io::Error::other("capture failed"))
+        });
+        assert!(result.is_err());
+        assert_eq!(files.remove(), None);
+        assert_eq!(fs::read(&path).unwrap(), b"successor");
     }
 }

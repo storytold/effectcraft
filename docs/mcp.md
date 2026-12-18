@@ -106,7 +106,9 @@ write to the original files in place to preserve their permissions and ACLs.
 Existing outputs must be readable and writable regular files, not symbolic links.
 Allow temporary space for both the replacements and the original contents.
 Readers can see updates in progress. If publication fails, the exporter tries to
-restore earlier writes and reports any files it could not restore.
+restore earlier writes. It reports each file it could not restore or remove.
+If cleanup fails, check those files before retrying. **Skip Existing Files** can
+otherwise reuse a partial frame. The temporary backup lasts only for this export.
 
 If two items share an output path, a strict render first excludes an item whose
 continuous draw has an unknown scale and whose selected proxy has already failed
