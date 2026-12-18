@@ -403,6 +403,14 @@ fn interpret_footage_form(s: &effectcraft_engine::Session, proxy: bool, base: &m
         Field::bool("preserveRgb", "Preserve RGB", f.preserve_rgb),
         Field::bool("linearLight", "Interpret As Linear Light", f.linear_light),
     ];
+    // Color: the file's Dolby Vision configuration and what is shown of it (read-only: no
+    // parameter of the command changes it). It names the base layer, so it comes before the
+    // profile that layer is read with.
+    if let Some(dv) = &f.dolby_vision {
+        let label = effectcraft_engine::project::dolby_vision::captioned(dv, |base| tr(base).to_owned());
+        let at = fields.iter().position(|x| x.key == "colorProfile").unwrap_or(fields.len());
+        fields.insert(at, Field::note("dolbyVision", &tr_args("{}: the base layer is shown; the Dolby Vision metadata is not applied.", &[&label])));
+    }
     // Color ▸ Tone Map HDR to SDR: it shows while the dialog assigns Rec. 2100 HLG, in its place
     // after Assign Profile, and keeps its value while the selection moves away and back. Footage
     // the dialog newly assigns HLG starts with it on, as importing HLG footage does.
@@ -1043,11 +1051,12 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
     egui::Grid::new("form-grid").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
         // A field that does not show gets no row at all: no label, no control, no automation id,
         // and no place in the keyboard order.
-        let shows: Vec<bool> = f.fields.iter().map(|fl| f.shows(fl)).collect();
-        for (i, fl) in f.fields.iter_mut().enumerate() {
-            if !shows[i] {
+        for i in 0..f.fields.len() {
+            // Read as the row is drawn: a choice drawn above can change which fields show.
+            if !f.shows(&f.fields[i]) {
                 continue;
             }
+            let fl = &mut f.fields[i];
             ui.label(tr(&fl.label));
             let r = match &mut fl.kind {
                 FieldKind::Number { value, speed } => {
@@ -1844,6 +1853,46 @@ mod tests {
         let Some(FieldKind::Note(text)) = note else { panic!("no sequence note: {note:?}") };
         assert!(text.contains("2 missing frames (3–4)") && text.contains("the previous frame is held"), "{text}");
         assert!(!text.contains("color bars"), "{text}");
+    }
+
+    /// Interpret Footage names a movie's Dolby Vision configuration, read-only (no parameter of the
+    /// command carries it), above the profile its base layer is read with and, for an HLG one,
+    /// Tone Map HDR to SDR; footage without a configuration has no such line.
+    #[test]
+    fn interpret_footage_names_the_dolby_vision_configuration() {
+        use effectcraft_engine::project::dolby_vision::{DolbyVisionSummary, captioned};
+        use effectcraft_engine::project::{ColorSpace, Footage, FootageKind, ItemKind};
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let movie = |dolby_vision| {
+            ItemKind::Footage(Footage {
+                path: "/m/clip.mov".into(),
+                kind: FootageKind::Video,
+                width: 4,
+                height: 4,
+                has_video: true,
+                color_profile: Some(ColorSpace::Rec2100Hlg),
+                tone_map_hdr: true,
+                dolby_vision,
+                ..Default::default()
+            })
+        };
+        let iphone = DolbyVisionSummary::from_record(&[1, 0, 0x10, 0x25, 0x40]);
+        let project = std::sync::Arc::make_mut(&mut app.session.project);
+        let with = project.add_item("iphone.mov", Default::default(), None, movie(iphone));
+        let plain = project.add_item("plain.mov", Default::default(), None, movie(None));
+        let note = |app: &mut EffectcraftApp, item| {
+            app.session.state.project_selection = vec![item];
+            assert!(open_form(app, "file.interpretFootage", &json!({})));
+            assert!(app.dialog_state.form.params().get("dolbyVision").is_none(), "{}", app.dialog_state.form.params());
+            app.dialog_state.form.fields.iter().find(|f| f.key == "dolbyVision").map(|f| f.kind.clone())
+        };
+        let Some(FieldKind::Note(text)) = note(&mut app, with) else { panic!("no Dolby Vision note") };
+        let named = captioned(&iphone.expect("an 8.4 record"), String::from);
+        assert!(text.starts_with(&format!("{named}: ")), "{text}");
+        let form = &app.dialog_state.form;
+        let keys: Vec<_> = form.fields.iter().filter(|f| form.shows(f)).map(|f| f.key.as_str()).collect();
+        assert!(keys.windows(3).any(|k| k == ["dolbyVision", "colorProfile", "toneMapHdr"]), "{keys:?}");
+        assert!(note(&mut app, plain).is_none());
     }
 
     /// Interpret Footage ▸ Color shows Tone Map HDR to SDR for Rec. 2100 HLG footage only, with

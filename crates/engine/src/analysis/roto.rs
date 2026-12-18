@@ -242,11 +242,16 @@ pub(crate) struct Started {
     /// worked out again: the saved one can be an older release's, and an edit undone by the next
     /// replaces it although the frames are the same again.
     key: String,
+    /// The Input Key the frames give, kept only when none is saved yet: [`sync`] writes that key
+    /// on the first edit, which then matches it, not the empty one.
+    frames_key: String,
 }
 
 impl Started {
-    pub(crate) fn of(g: &PropGroup) -> Started {
-        Started { guard: guard_of(g), key: str_of(g, INPUT_KEY) }
+    pub(crate) fn of(p: &Project, comp: ItemId, layer: &Layer, uid: Uid, g: &PropGroup) -> Started {
+        let key = str_of(g, INPUT_KEY);
+        let frames_key = if key.is_empty() { input_key(p, comp, layer, uid) } else { String::new() };
+        Started { guard: guard_of(g), key, frames_key }
     }
 }
 
@@ -260,7 +265,14 @@ fn changed_during_job(layer: &Layer, uid: Uid, started: &Started) -> Option<&'st
     if guard_of(g) != started.guard {
         return Some(if is_object_matte(g) { "prompt" } else { "strokes" });
     }
-    (str_of(g, INPUT_KEY) != started.key).then_some("input")
+    input_changed(g, started).then_some("input")
+}
+
+/// Whether the instance's saved Input Key changed since the job started. Filling in a key that was
+/// empty with the one the frames gave at the start is no change: [`sync`] does that on the first edit.
+fn input_changed(g: &PropGroup, started: &Started) -> bool {
+    let now = str_of(g, INPUT_KEY);
+    !(now == started.key || (started.key.is_empty() && now == started.frames_key))
 }
 
 /// [`changed_during_job`] for a finished job's result. `None` too when the layer or the effect is
@@ -960,7 +972,7 @@ impl Session {
             task,
             object_matte,
         };
-        let started = Started::of(g);
+        let started = Started::of(&self.project, comp, l, effect, g);
         if !wait && self.offloads() {
             drop(work);
             self.offload_analysis(match task {
@@ -993,7 +1005,7 @@ impl Session {
         let g = layer.props.find_group(uid)?;
         let (json, saved) = match changed_during_job(layer, uid, started) {
             None => (json, TracksSaved::All),
-            Some(what) if is_object_matte(g) || str_of(g, INPUT_KEY) != started.key => return Some(TracksSaved::Refused(what)),
+            Some(what) if is_object_matte(g) || input_changed(g, started) => return Some(TracksSaved::Refused(what)),
             Some(_) => {
                 let made = fx::TrackCache::from_json(&json)?;
                 let of = made.frames.len();

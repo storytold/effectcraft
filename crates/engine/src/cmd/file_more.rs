@@ -130,7 +130,7 @@ fn check_output(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn rate_of(p: &Value) -> FrameRate {
-    f_p(p, "frameRate").map(|f| limits::frame_rate(FrameRate::from_f64(f), FrameRate::FPS_29_97)).unwrap_or(FrameRate::FPS_29_97)
+    f_p(p, "frameRate").map(|f| limits::frame_rate(limits::decimal_rate(f), FrameRate::FPS_29_97)).unwrap_or(FrameRate::FPS_29_97)
 }
 
 fn placeholder_footage(p: &Value) -> Footage {
@@ -838,13 +838,13 @@ impl StartTimecode {
     }
 
     fn read(t: &str, rate: FrameRate) -> Option<i64> {
-        effectcraft_time::parse_timecode(t, rate, false, 0).ok().filter(|n| (0..=Self::MAX).contains(n))
+        effectcraft_time::parse_timecode_relative(t, rate, false, 0).ok().filter(|n| (0..=Self::MAX).contains(n))
     }
 }
 
 impl Interpretation {
     pub(crate) fn parse(p: &Value, cmd: &str) -> Result<Interpretation> {
-        let mut it = Interpretation { rate: f_p(p, "frameRate").map(FrameRate::from_f64), ..Default::default() };
+        let mut it = Interpretation { rate: f_p(p, "frameRate").map(limits::decimal_rate), ..Default::default() };
         if str_p(p, "frameRate") == Some("file") {
             it.native = true;
         }
@@ -972,8 +972,8 @@ impl Interpretation {
             f.fields = x;
         }
         if let Some(c) = self.profile {
-            // (`toneMapHdr`, when given, decides below)
             // The form sends the profile on every OK: only a different one makes it assigned.
+            // (`toneMapHdr`, when given, decides below.)
             if f.color_profile != c {
                 f.tone_map_hdr = f.tone_map_hdr_with(c);
                 f.color_profile = c;
@@ -1324,7 +1324,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Check Footage",
             [],
             None,
-            "{items?: [id], wait?} — look for every footage file (in the background unless `wait`) and flag missing items",
+            "{items?: [id], wait?} — look for every footage file (in the background unless `wait`), flag missing items and probe those saved without metadata; `errors` lists files that are there but can't be read",
             has_items,
             crate::footage_check::command
         ),
