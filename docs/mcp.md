@@ -108,7 +108,11 @@ Allow temporary space for both the replacements and the original contents.
 Readers can see updates in progress. If publication fails or the queue detects
 a stop through the end of the last file copy, the exporter tries to restore
 earlier writes in that output module. A stop may take until the current copy
-finishes. The exporter reports each file it could not restore or remove.
+finishes. Before restoring a fully published file, the exporter checks that
+its bytes still match what it wrote. If they differ, it keeps the newer
+contents and reports the conflict. Avoid editing destinations during export.
+The check and restore do not lock out other writers. The exporter reports
+each file it could not restore or remove.
 If restoration fails, the error gives a temporary recovery file and each
 original's byte offset and length. Copy those ranges to separate files before
 the system cleans the temporary folder. Verify the copies before deleting the
@@ -125,7 +129,10 @@ alone or puts it back. If it cannot put it back, the error names the saved copy.
 
 For jobs that deliver downloads, strict export holds all encoded files for one
 output module in memory until rendering succeeds and the final stop check passes.
-The browser receives each completed module in one message. Stopping a worker
+In the browser, each strict output module can contain up to 256 MiB of
+encoded media. If it exceeds that limit, the module fails without delivering
+media. Try a shorter range, a smaller frame size or stronger compression.
+A worker sends each completed module in one message. Stopping a worker
 discards undelivered modules, but leaves completed downloads alone.
 A failed or stopped render can still produce a diagnostic log.
 

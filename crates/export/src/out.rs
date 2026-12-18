@@ -10,7 +10,46 @@ use crate::{ExportError, Result, io};
 /// can deliver sequence frames from the render threads.
 pub type Sink = dyn Fn(&str, Vec<u8>) + Send + Sync;
 
-pub(crate) type Pending = std::sync::Mutex<Vec<(String, Vec<u8>)>>;
+/// A strict sink job's finished files, held until the module succeeds.
+#[derive(Default)]
+pub(crate) struct Pending {
+    files: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+    /// Total encoded bytes across finished files and open writers.
+    held: std::sync::atomic::AtomicU64,
+    /// `JobOptions::strict_sink_budget`.
+    budget: Option<u64>,
+}
+
+impl Pending {
+    pub(crate) fn new(budget: Option<u64>) -> Self {
+        Self { budget, ..Self::default() }
+    }
+
+    /// Reserve growth before allocating. Sequence writers can be open at the same time.
+    /// Any failed write aborts the module, so the reservation lasts until publication.
+    fn reserve(&self, growth: u64) -> std::io::Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(budget) = self.budget else { return Ok(()) };
+        if growth == 0 || self.held.try_update(Relaxed, Relaxed, |n| n.checked_add(growth).filter(|&total| total <= budget)).is_ok() {
+            return Ok(());
+        }
+        Err(std::io::Error::other(format!(
+            "the output module needs more than {} MiB. Render a shorter range, a smaller size or a more compressed format",
+            budget.div_ceil(1 << 20)
+        )))
+    }
+
+    fn hold(&self, path: String, data: Vec<u8>) {
+        self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((path, data));
+    }
+
+    /// The held files, in the order they finished.
+    pub(crate) fn take(&self) -> Vec<(String, Vec<u8>)> {
+        let files = std::mem::take(&mut *self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        self.held.store(0, std::sync::atomic::Ordering::Relaxed);
+        files
+    }
+}
 
 pub(crate) enum Delivery<'a> {
     Now(&'a Sink),
@@ -58,7 +97,7 @@ impl Out<'_> {
                 let n = data.len() as u64;
                 match delivery {
                     Delivery::Now(sink) => sink(&path, data),
-                    Delivery::AfterSuccess(pending) => pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((path, data)),
+                    Delivery::AfterSuccess(pending) => pending.hold(path, data),
                 }
                 Ok(n)
             }
@@ -70,7 +109,14 @@ impl Write for Out<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             Out::File(w) => w.write(buf),
-            Out::Mem { cur, .. } => cur.write(buf),
+            Out::Mem { cur, delivery, .. } => {
+                // Stop a strict file growing past the budget while it is being encoded.
+                if let Delivery::AfterSuccess(pending) = delivery {
+                    let end = cur.position().saturating_add(buf.len() as u64);
+                    pending.reserve(end.saturating_sub(cur.get_ref().len() as u64))?;
+                }
+                cur.write(buf)
+            }
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -88,4 +134,21 @@ impl Seek for Out<'_> {
             Out::Mem { cur, .. } => cur.seek(pos),
         }
     }
+}
+
+#[test]
+fn strict_sink_budget_counts_unfinished_files_and_only_charges_growth() {
+    let pending = Pending::new(Some(6));
+    let open = |name: &str| Out::Mem { path: name.into(), cur: Cursor::default(), delivery: Delivery::AfterSuccess(&pending) };
+    let mut first = open("a");
+    let mut second = open("b");
+    first.write_all(b"123").unwrap();
+    second.write_all(b"456").unwrap();
+    first.rewind().unwrap();
+    first.write_all(b"abc").unwrap();
+    assert!(second.write_all(b"x").is_err());
+    first.finish().unwrap();
+    assert!(second.write_all(b"y").is_err());
+    second.finish().unwrap();
+    assert_eq!(pending.take(), [("a".to_owned(), b"abc".to_vec()), ("b".to_owned(), b"456".to_vec())]);
 }

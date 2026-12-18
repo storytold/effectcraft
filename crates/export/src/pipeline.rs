@@ -415,7 +415,7 @@ impl<'a> Cx<'a> {
             frame_times,
             overflowed: Mutex::new(vec![]),
             written: Mutex::default(),
-            pending: Mutex::default(),
+            pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
         };
         if let Some(c) = cx.fixed_choice(std::env::var(RENDERER_ENV).ok().as_deref()) {
@@ -1044,8 +1044,7 @@ impl<'a> Cx<'a> {
         if let Some(sink) = self.sink {
             // A receiver cannot recall a download. Commit the entire module
             // after the final stop check and release the lock before callbacks.
-            let files = std::mem::take(&mut *self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-            for (path, bytes) in files {
+            for (path, bytes) in self.pending.take() {
                 sink(&path, bytes);
             }
         }

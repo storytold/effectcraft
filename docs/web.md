@@ -97,7 +97,15 @@ On the next visit the app reopens the snapshot (unsaved changes stay unsaved: th
 modified until saved, `Session::mark_unsaved`, so File ▸ New, Open, Close Project and Revert still
 ask to save it first), registers every stored media file with the media pool so its footage decodes, and File ▸
 Open Recent reopens saved projects from storage. Without a snapshot (first visit) it opens the
-demo project. Render outputs are not stored: they download.
+demo project. Render outputs download and stay in the page's file table for the current
+session so you can import them. They do not persist across visits.
+
+Strict renders hold each output module until it succeeds. The browser limits each
+such module to 256 MiB of encoded media, including all frames in a sequence. If a
+module is too large, it fails before sending any media. A diagnostic log can still
+download. Shorten the range, reduce the frame size or use a more compressed format.
+The worker sends each completed module separately. Allow extra memory for previously
+rendered files, the transfer, the ZIP archive and the browser's download buffer.
 
 ### Background jobs: Web Workers
 

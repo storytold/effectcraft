@@ -155,6 +155,10 @@ pub struct JobOptions<'a> {
     /// in the memory accountant's common budget, so together with the other caches they stay
     /// within it. `None`: [`CACHE_BUDGET`].
     pub cache_budget: Option<usize>,
+    /// Most bytes a strict job with a [`Sink`] may hold before its module succeeds, counting
+    /// files still being encoded (`None`: no limit). Going past it fails the job with no
+    /// media delivery. Diagnostic logs, non-strict jobs and file-system jobs are exempt.
+    pub strict_sink_budget: Option<u64>,
 }
 
 /// The layer caches of a Render Queue run (see [`JobOptions::caches`]): one per compositor,

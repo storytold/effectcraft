@@ -85,6 +85,8 @@ impl Offload for WorkerOffload {
                         Err(e) => log::warn!("worker reply: {e}"),
                     }
                 }
+                // Package each strict worker module separately, even within one UI tick.
+                "module" => crate::files::flush_downloads(),
                 "file" => {
                     if let (Some(p), Ok(b)) = (path.as_string(), bytes.dyn_into::<js_sys::Uint8Array>()) {
                         crate::files::add_output(&p, b.to_vec().into());

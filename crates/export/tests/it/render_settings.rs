@@ -453,6 +453,57 @@ fn strict_export_waits_for_success_before_delivering_files_to_a_sink() {
     }
 }
 
+/// A strict sink job holds its module until it succeeds, so a host with little memory (the web
+/// app) caps what it holds: one byte past the cap fails the job, files still being encoded
+/// included, and nothing is delivered. Non-strict jobs deliver as they go and are not capped.
+#[test]
+fn strict_sink_budget_fails_a_module_that_would_hold_more_and_delivers_nothing() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let got = delivered.clone();
+    let sink = move |path: &str, data: Vec<u8>| got.lock().unwrap().push((path.to_owned(), data.len() as u64));
+    let take_files = || {
+        let mut files = std::mem::take(&mut *delivered.lock().unwrap());
+        files.sort_unstable();
+        files
+    };
+    for format in [OutputFormat::PngSequence, OutputFormat::Gif, OutputFormat::H264] {
+        let settings = custom(0.0, 0.12);
+        let output = OutputModule::for_format(format);
+        let job = |strict_footage, strict_sink_budget| Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &settings,
+            output: &output,
+            path: "clip",
+            sink: Some(&sink),
+            nested_switches: true,
+            options: JobOptions { strict_footage, strict_sink_budget, ..Default::default() },
+        };
+        export(&job(true, None), &mut |_| true).unwrap();
+        let files = take_files();
+        let total: u64 = files.iter().map(|(_, n)| n).sum();
+        assert!(total > 1, "{format:?}");
+
+        let result = export(&job(true, Some(total - 1)), &mut |_| true);
+        let Err(e) = result else { panic!("{format:?}: a module over the budget succeeded") };
+        assert!(e.to_string().contains("output module needs more than"), "{format:?}: {e}");
+        // The default Errors Only log is sent separately, even for failed jobs.
+        let failed = take_files();
+        assert_eq!(failed.len(), 1, "{format:?}: {failed:?}");
+        assert!(failed[0].0.ends_with("_RenderLog.txt"), "{format:?}: {failed:?}");
+
+        export(&job(true, Some(total)), &mut |_| true).unwrap();
+        assert_eq!(take_files(), files, "{format:?}: a module within the budget");
+
+        export(&job(false, Some(1)), &mut |_| true).unwrap();
+        assert_eq!(take_files(), files, "{format:?}: non-strict jobs are not capped");
+    }
+}
+
 #[test]
 fn strict_export_publishes_replacements_only_after_the_last_draw() {
     let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
