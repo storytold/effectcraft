@@ -175,6 +175,7 @@ fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let p = p.clone();
         let immediate_errors = pending.errors.clone();
+        let immediate_already = pending.already.clone();
         // Compositions made during preparation stay when the job is canceled, so their notes are
         // shown now and returned in both results. The window keeps one notice at a time and shows
         // its first line, so they go in one notice led by a summary, and the finished job's toast
@@ -226,6 +227,9 @@ fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         if result["started"] == true {
             result["errors"] = json!(immediate_errors);
             result["warnings"] = json!(immediate_warnings);
+            if !immediate_already.is_empty() {
+                result["alreadyImported"] = json!(immediate_already);
+            }
         }
         return Ok(result);
     }
@@ -289,7 +293,9 @@ fn imported(s: &Session, r: &Value) -> Vec<u64> {
         }
     }
     let rest = ids("items").into_iter().filter(|i| !in_comps.contains(i) && !comps.contains(i) && !s.project.item(ItemId(*i)).is_some_and(|it| it.is_folder()));
-    comps.iter().copied().chain(rest).collect()
+    // files the project held already (`skipImported`) go into the comp as the items holding them
+    let held = r.get("alreadyImported").and_then(Value::as_array).into_iter().flatten().filter_map(|h| h.get("item").and_then(Value::as_u64));
+    comps.iter().copied().chain(rest).chain(held).collect()
 }
 
 /// With `newComp`, make one composition of the footage and solids an import (its result `r`)
@@ -337,6 +343,32 @@ struct PendingImport {
     warnings: Vec<String>,
     /// EffectCraft projects merged in (`file.importProject` results); never added to a comp.
     projects: Vec<Value>,
+    /// The files left out because the project holds them already (`skipImported`): each one's path, item and folder.
+    already: Vec<Value>,
+}
+
+/// The footage item that reads `src` already: the same whole file (not one layer of it) at the page `page` (0-based)
+/// as a file, or the same image sequence with the same frames, the paths compared as given and, where both exist on
+/// disk, as the files they name.
+fn held_footage(s: &Session, src: &Source, page: u32) -> Option<ItemId> {
+    let path = src.path();
+    let frames = match src {
+        Source::Sequence { files, alphabetical } => Some((files, *alphabetical)),
+        Source::File(_) => None,
+    };
+    let file = std::fs::canonicalize(path).ok();
+    let same = |other: &str| other == path || file.as_ref().is_some_and(|file| std::fs::canonicalize(other).ok().as_ref() == Some(file));
+    // a sequence is the same only with the same frames in the same order, played the same way (Force Alphabetical
+    // Order plays a gap in the numbers as no gap): two ranges can start at one file
+    let same_frames = |f: &effectcraft_project::Footage| match frames {
+        Some((files, alphabetical)) => f.kind == FootageKind::Sequence && f.sequence == *files && f.alphabetical == alphabetical,
+        None => f.kind != FootageKind::Sequence,
+    };
+    s.project
+        .items
+        .values()
+        .find(|item| matches!(&item.kind, ItemKind::Footage(f) if f.layer.is_none() && f.page == page && same_frames(f) && same(&f.path)))
+        .map(|item| item.id)
 }
 
 /// Everything probing a file needs, apart from the session (it can run on a background thread).
@@ -570,7 +602,21 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
         None | Some(Value::Null) => s.prefs.import.sequence_fps,
         Some(v) => v.as_f64().filter(|x| *x > 0.0 && *x <= 999.0).ok_or_else(|| bad("file.import", "frameRate: frames per second, up to 999"))?,
     };
-    let sources = crate::sequence::group(s.services.as_ref(), &paths, opts);
+    let mut sources = crate::sequence::group(s.services.as_ref(), &paths, opts);
+    // `skipImported`: a file or image sequence the project holds already as footage is not imported again; the item
+    // holding it is named
+    let mut already = vec![];
+    // a requested Photoshop layer is never the whole file an item holds, so it is always read
+    let layer = p.get("layer").is_some_and(|l| !l.is_null());
+    if b_p(p, "skipImported").unwrap_or(false) && !layer {
+        sources.retain(|src| match held_footage(s, src, page) {
+            Some(item) => {
+                already.push(json!({"path": src.path(), "item": item.0, "folder": s.project.item(item).and_then(|it| it.parent).map(|f| f.0)}));
+                false
+            }
+            None => true,
+        });
+    }
     let prober = Prober {
         importer: s.importer.clone(),
         services: s.services.clone(),
@@ -581,13 +627,13 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
         page,
         psd_layer: p.get("layer").cloned(),
     };
-    Ok(PendingImport { sources, prober, comps, items, errors, warnings, projects })
+    Ok(PendingImport { sources, prober, comps, items, errors, warnings, projects, already })
 }
 
 /// The last part of an import: add the probed files to the project (one undo step) and select
 /// everything the import made, so the Project panel shows it.
 fn add_footage(s: &mut Session, pending: PendingImport, probed: Vec<std::result::Result<Probed, String>>) -> Result<Value> {
-    let PendingImport { comps, mut items, mut errors, mut warnings, projects, .. } = pending;
+    let PendingImport { comps, mut items, mut errors, mut warnings, projects, already, .. } = pending;
     let mut found = vec![];
     for r in probed {
         match r {
@@ -647,6 +693,9 @@ fn add_footage(s: &mut Session, pending: PendingImport, probed: Vec<std::result:
     let mut out = json!({"items": items, "comps": comps, "errors": errors, "warnings": warnings, "unlabeledAlpha": asked});
     if !projects.is_empty() {
         out["projects"] = Value::Array(projects);
+    }
+    if !already.is_empty() {
+        out["alreadyImported"] = Value::Array(already);
     }
     Ok(out)
 }
@@ -916,7 +965,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "File...",
             ["File", "Import"],
             Some("Cmd+I"),
-            "{paths: [string] (files or folders), sequence?: bool (the Sequence checkbox: true imports numbered stills of one run as one image sequence, one picked file bringing its whole run and several picked files that range; default false: picked or dropped files import as stills, as in After Effects; folders' runs import as sequences; false imports stills and a folder's files individually), alphabetical?: bool (Force Alphabetical Order: every image of that type in the folder, by name), preserveSequenceRuns?: bool (with alphabetical, sort within numbered runs and keep them separate), frameRate?: fps (image sequences; default Settings ▸ Import ▸ Sequence Footage), importAs?: footage|composition|compositionLayerSizes (Photoshop, PhotoCraft, PDF, Illustrator and EPS files), layer?: name|index (footage of one Photoshop layer), page?: number from 1 (PDF / Illustrator page), drag?: bool (dropped files: Settings ▸ Import ▸ Default Drag Import As; files import as stills unless sequence), addToComp?: bool (also add them to the active comp, at time?, index?, position? as in layer.addItem), newComp?: bool (make one new composition of the footage and solids imported, as file.newCompFromSelection with single; a layered file imported as a composition is that composition and gets no other; takes precedence over addToComp), background?: bool (probe the files in a background job, jobs.list / jobs.wait; returns {job})}",
+            "{paths: [string] (files or folders), sequence?: bool (the Sequence checkbox: true imports numbered stills of one run as one image sequence, one picked file bringing its whole run and several picked files that range; default false: picked or dropped files import as stills, as in After Effects; folders' runs import as sequences; false imports stills and a folder's files individually), alphabetical?: bool (Force Alphabetical Order: every image of that type in the folder, by name), preserveSequenceRuns?: bool (with alphabetical, sort within numbered runs and keep them separate), frameRate?: fps (image sequences; default Settings ▸ Import ▸ Sequence Footage), importAs?: footage|composition|compositionLayerSizes (Photoshop, PhotoCraft, PDF, Illustrator and EPS files), layer?: name|index (footage of one Photoshop layer), page?: number from 1 (PDF / Illustrator page), drag?: bool (dropped files: Settings ▸ Import ▸ Default Drag Import As; files import as stills unless sequence), addToComp?: bool (also add them to the active comp, at time?, index?, position? as in layer.addItem), newComp?: bool (make one new composition of the footage and solids imported, as file.newCompFromSelection with single; a layered file imported as a composition is that composition and gets no other; takes precedence over addToComp), background?: bool (probe the files in a background job, jobs.list / jobs.wait; returns {job}), skipImported?: bool (leave out files the project holds already as footage; the result's alreadyImported lists each one's path, item and folder, and with addToComp or newComp those items go into the comp)}",
             always,
             import_cmd
         ),

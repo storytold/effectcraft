@@ -242,6 +242,14 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     if effectcraft_engine::find_command(id).is_none() {
         app.session.check_gate(id, &params)?;
     }
+    // Imports from the window leave out files the project holds already and show where they are.
+    let mut params = params;
+    if matches!(id, "file.import" | "file.importMultiple" | "mediaBrowser.import")
+        && params.get("skipImported").is_none()
+        && let Some(object) = params.as_object_mut()
+    {
+        object.insert("skipImported".into(), Value::Bool(true));
+    }
     if matches!(id, "effects.copyPresetsFolderPath" | "mediaBrowser.copySourcePath") {
         return frontend(app, ctx, id, params);
     }
