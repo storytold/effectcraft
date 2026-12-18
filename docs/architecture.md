@@ -247,6 +247,21 @@ are dropped; running jobs finish into the cache. The frames share one memory bud
 the other big caches (Settings ▸ Memory & CPU); when it is full the memory accountant frees the
 least valuable data first, by cost to make again per byte and time since last use. The timeline's green bar counts cached frames
 of the current content and viewer settings.
+
+When a native worker needs a full-frame 8 bpc RAM preview with HDR set to Clip,
+`Gpu::render_preview` runs the viewer's premultiplied RGBA8 conversion on the GPU.
+It builds only the base texture level and copies the mapped rows into the cached pixels,
+skipping staging padding. This transfers four bytes per output pixel. Direct display
+keeps its texture and mip chain. Crops, higher bit depths, other HDR settings and
+deferred readbacks keep their existing paths. The desktop shares a device but keeps
+Auto timings for these previews separate from the session accelerator used for exports.
+
+The GPU trace counts this output under `readbackByReason.ramPreviewRgba8`, a subset
+of total image readback bytes. The `cache_bench` example reports both. To verify the
+result, run it with `--gpu --backend gpu --scale 1 --project <file> --verify-gpu-cache`.
+After timing, it requires one packed output per frame and compares every RAM image
+with the float GPU render converted on the CPU.
+
 Resolution Auto renders the pixels the magnification needs, as in After Effects (Full above
 50 %, Half down to 33.3 %, Third down to 25 %, then Quarter). The Resolution is the comp's
 (`Comp::resolution`, saved with the project): setting it is no undo step (undo, redo and history

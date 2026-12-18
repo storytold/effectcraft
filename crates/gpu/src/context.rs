@@ -2739,9 +2739,22 @@ impl<'g> Enc<'g> {
     /// Convert to the viewer's premultiplied RGBA8 texture (egui-wgpu's native texture format),
     /// with a full mip chain so the viewer minifies it without aliasing (#417).
     pub fn display(&mut self, img: &GpuImage) -> wgpu::Texture {
+        self.display_levels(img, mip_levels(img.width, img.height))
+    }
+
+    /// A RAM preview only consumes level zero. Copy mapped rows directly into its pixel
+    /// storage, including when a texture row needs padding in the staging buffer.
+    pub(crate) fn download_preview<T: bytemuck::Pod>(&mut self, img: &GpuImage) -> Option<Vec<T>> {
+        if self.resident_only || std::mem::size_of::<T>() != 4 {
+            return None;
+        }
+        let texture = self.display_levels(img, 1);
+        self.read_texture_with(&texture, [0, 0, img.width, img.height], 4, crate::readback::rows::<T>)
+    }
+
+    fn display_levels(&mut self, img: &GpuImage, levels: u32) -> wgpu::Texture {
         self.uses(img);
         let g = self.g;
-        let levels = mip_levels(img.width, img.height);
         let tex = g.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("viewer frame"),
             size: wgpu::Extent3d { width: img.width, height: img.height, depth_or_array_layers: 1 },

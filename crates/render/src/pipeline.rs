@@ -633,11 +633,15 @@ impl<'a> Renderer<'a> {
     pub fn comp_frame_noting_gpu_loss(&self, comp_id: ItemId, t: Tick) -> (Image, bool) {
         let lost = std::cell::Cell::new(false);
         let img = self
-            .comp_frame_with(comp_id, t, false, |a| {
-                let img = a.comp_frame(self, comp_id, t);
-                lost.set(img.is_none() && !a.available());
-                Ok::<_, std::convert::Infallible>(img)
-            })
+            .comp_frame_with(
+                comp_id,
+                |a| {
+                    let img = a.comp_frame(self, comp_id, t);
+                    lost.set(img.is_none() && !a.available());
+                    Ok::<_, std::convert::Infallible>(img)
+                },
+                || Ok(self.comp_frame_cpu(comp_id, t)),
+            )
             .unwrap_or_else(|never| match never {});
         (img, lost.get())
     }
@@ -650,11 +654,27 @@ impl<'a> Renderer<'a> {
     /// the same behavior as [`Self::comp_frame`]. Its fallback disables acceleration for
     /// effects too: GPU work must never escape the supplied error scope.
     pub fn comp_frame_scoped<E>(&self, comp_id: ItemId, t: Tick, scope: impl FnOnce(&dyn Accelerator) -> Result<Option<Image>, E>) -> Result<Image, E> {
-        self.comp_frame_with(comp_id, t, true, scope)
+        self.comp_frame_scoped_output(comp_id, scope, |cpu| Ok(cpu.comp_frame_cpu(comp_id, t)))
     }
 
-    fn comp_frame_with<E>(&self, comp_id: ItemId, t: Tick, scoped: bool, scope: impl FnOnce(&dyn Accelerator) -> Result<Option<Image>, E>) -> Result<Image, E> {
-        let cpu = if scoped { self.with_accel(None) } else { self.with_accel(self.accel) };
+    /// Like [`Self::comp_frame_scoped`] for a consumer-specific output, e.g. a packed RAM
+    /// preview. Auto times both paths through conversion. The CPU callback receives a
+    /// renderer with acceleration disabled. Errors (including cancellation) discard the sample.
+    pub fn comp_frame_scoped_output<T, E>(
+        &self,
+        comp_id: ItemId,
+        scope: impl FnOnce(&dyn Accelerator) -> Result<Option<T>, E>,
+        cpu: impl FnOnce(&Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.comp_frame_with(comp_id, scope, || cpu(&self.with_accel(None)))
+    }
+
+    fn comp_frame_with<T, E>(
+        &self,
+        comp_id: ItemId,
+        scope: impl FnOnce(&dyn Accelerator) -> Result<Option<T>, E>,
+        cpu: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         // Classic 3D runs composite on the GPU too (M12.7), so Auto sends 3D comps there as well;
         // Auto renders each comp on whichever compositor measured faster ([`AutoPick`]).
         if self.depth == 0
@@ -675,13 +695,13 @@ impl<'a> Renderer<'a> {
                 }
             }
             let t0 = web_time::Instant::now();
-            let img = cpu.comp_frame_cpu(comp_id, t);
+            let img = cpu()?;
             if let Some(t) = ticket {
                 t.record(t0.elapsed().as_secs_f64() * 1e3);
             }
             return Ok(img);
         }
-        Ok(cpu.comp_frame_cpu(comp_id, t))
+        cpu()
     }
 
     /// The Auto timing history and key for a top-level frame of `comp` (`None` unless the

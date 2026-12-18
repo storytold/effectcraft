@@ -344,7 +344,8 @@ impl EffectcraftApp {
                 };
                 log::info!("GPU compositor: {}", effectcraft_engine::render::Accelerator::name(&g));
                 self.session.accel_note = None;
-                self.session.accel = Some(Arc::new(g.clone()));
+                // A packed RAM preview is cheaper than an export's float readback.
+                self.session.accel = Some(Arc::new(g.with_independent_auto()));
                 self.gpu = Some(g);
                 self.wgpu = Some(rs.clone());
             }

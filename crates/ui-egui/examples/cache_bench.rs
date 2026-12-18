@@ -18,6 +18,8 @@
 //! `--gpu` (composite on a GPU of its own, as the desktop app does with Mercury GPU Acceleration:
 //! the GPU or the CPU, whichever Auto measures faster per comp, read back to the CPU; the viewer's
 //! backend), `--backend cpu|gpu|auto` (with `--gpu`: force one compositor, default `auto`).
+//! `--verify-gpu-cache` compares each packed RAM frame to the float GPU readback after timing.
+//! Use a fresh 8-bit SDR project with `--gpu --backend gpu` and no disk cache.
 //!
 //! `--play SECS` instead plays the comp in the app (headless, a viewer at 100 %, Resolution
 //! Auto, nothing cached, Cache Frames When Idle off) for SECS seconds of wall time, as a first
@@ -76,6 +78,16 @@ fn clips(dir: &std::path::Path) -> Vec<String> {
 }
 
 fn main() {
+    let verify = std::env::args().any(|a| a == "--verify-gpu-cache");
+    if verify
+        && (arg("--play").is_some()
+            || !std::env::args().any(|a| a == "--gpu")
+            || arg("--backend").as_deref() != Some("gpu")
+            || std::env::args().any(|a| a == "--disk"))
+    {
+        eprintln!("--verify-gpu-cache requires --gpu --backend gpu without --play or --disk");
+        std::process::exit(2);
+    }
     let dir =
         arg("--dir").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/cache-bench"));
     let mut s = effectcraft_host::session();
@@ -180,6 +192,8 @@ fn main() {
         frames.lanes(),
         if src.gpu.is_some() { " on the GPU" } else { "" }
     );
+    let before = effectcraft_gpu::transfer_totals();
+    let previous = packed_previews();
     let (gop0, t0) = (effectcraft_media::gop_stats(), Instant::now());
     let mut next = 0;
     loop {
@@ -193,6 +207,17 @@ fn main() {
         std::thread::sleep(Duration::from_millis(1));
     }
     let secs = t0.elapsed().as_secs_f64();
+    let after = effectcraft_gpu::transfer_totals();
+    let packed = packed_previews();
+    let count = packed.count - previous.count;
+    if src.gpu.is_some() {
+        println!(
+            "image transfers   {} bytes uploaded, {} bytes read back, including {count} packed previews ({} bytes)",
+            after.upload_bytes - before.upload_bytes,
+            after.readback_bytes - before.readback_bytes,
+            packed.bytes - previous.bytes
+        );
+    }
     let gop = effectcraft_media::gop_stats();
     let cached = frames.cached_frames(&series).len();
     println!("frames cached     {cached}/{n} in {secs:.2} s: {:.1} frames/s, {:.1} ms each", cached as f64 / secs, secs * 1000.0 / cached.max(1) as f64);
@@ -220,6 +245,45 @@ fn main() {
         let d = dc.stats();
         println!("disk cache        {} written, {} dropped, {} entries ({} MB), flushed in {flushed:.2} s", d.writes, d.dropped, d.entries, d.bytes >> 20);
     }
+    if verify {
+        if n <= 0 || count != n as u64 {
+            eprintln!("expected {n} packed GPU previews, received {count}");
+            std::process::exit(1);
+        }
+        if let Err(message) = verify_previews(&src, &frames, series, opts, cid, n) {
+            eprintln!("{message}");
+            std::process::exit(1);
+        }
+        println!("verified          {n} packed images match the float reference byte for byte");
+    }
+}
+
+fn packed_previews() -> effectcraft_gpu::TransferCount {
+    effectcraft_gpu::readback_reasons().into_iter().find(|(reason, _)| *reason == "ramPreviewRgba8").map(|(_, count)| count).unwrap_or_default()
+}
+
+fn verify_previews(src: &RenderSource, frames: &Frames, series: FrameKey, opts: RenderOpts, cid: ItemId, n: i64) -> Result<(), String> {
+    use effectcraft_ui_egui::frames::{FrameImage, to_color_image};
+    let gpu = src.gpu.as_ref().ok_or("no GPU")?;
+    let comp = src.project.comp(cid).ok_or("no composition")?;
+    let mut r = effectcraft_engine::render::Renderer::new(&src.project, src.footage.as_ref(), opts);
+    r.accel = Some(gpu);
+    r.expr = src.expr.as_deref();
+    r.cache = Some(&src.layer_cache);
+    for frame in 0..n {
+        let Some(FrameImage::Cpu(actual)) = frames.get(&FrameKey { frame, ..series }) else {
+            return Err(format!("missing RAM image for frame {frame}"));
+        };
+        let reference = gpu
+            .within_memory(|| gpu.render(&r, cid, comp.frame_rate.tick_of(frame)))
+            .map_err(|e| format!("GPU reference failed on frame {frame}: {e}"))?
+            .ok_or_else(|| format!("no GPU reference for frame {frame}"))?;
+        let expected = to_color_image(&reference);
+        if actual.size != expected.size || actual.pixels != expected.pixels {
+            return Err(format!("RAM pixels differ from the float reference on frame {frame}"));
+        }
+    }
+    Ok(())
 }
 
 /// `--play`: a first playback of `cid` in the app, as someone pressing play in it would see.

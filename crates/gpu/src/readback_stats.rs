@@ -1,5 +1,5 @@
 //! Process-wide breakdown of successful image transfers. Readback format counters
-//! partition image traffic. Synchronous RGBA32F reasons and the final effect of
+//! partition image traffic. Synchronous readback reasons and the final effect of
 //! a materialized chain are subsets of that traffic, never additional bytes.
 
 use std::collections::BTreeMap;
@@ -107,6 +107,7 @@ pub fn readback_formats() -> [(&'static str, ReadbackCount); 6] {
 }
 
 pub(crate) static FRAME: Count = Count::new();
+pub(crate) static RAM_PREVIEW: Count = Count::new();
 pub(crate) static CPU_CANVAS: Count = Count::new();
 pub(crate) static CPU_STEP: Count = Count::new();
 pub(crate) static EFFECT_CHAIN: Count = Count::new();
@@ -152,9 +153,16 @@ pub fn chain_callers() -> [(&'static str, ReadbackCount); 4] {
     ]
 }
 
-/// Selected synchronous RGBA32F transfers at renderer boundaries.
-pub fn readback_reasons() -> [(&'static str, ReadbackCount); 4] {
-    [("compFrame", FRAME.snapshot()), ("cpuCanvas", CPU_CANVAS.snapshot()), ("cpuEffectStep", CPU_STEP.snapshot()), ("effectChain", EFFECT_CHAIN.snapshot())]
+/// Selected synchronous transfers at renderer boundaries. RAM previews are
+/// packed RGBA8. The other categories count RGBA32F images.
+pub fn readback_reasons() -> [(&'static str, ReadbackCount); 5] {
+    [
+        ("compFrame", FRAME.snapshot()),
+        ("ramPreviewRgba8", RAM_PREVIEW.snapshot()),
+        ("cpuCanvas", CPU_CANVAS.snapshot()),
+        ("cpuEffectStep", CPU_STEP.snapshot()),
+        ("effectChain", EFFECT_CHAIN.snapshot()),
+    ]
 }
 
 // Only built-in effect IDs enter the stream. Neither layer labels nor

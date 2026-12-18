@@ -188,6 +188,12 @@ impl Gpu {
         }
     }
 
+    /// Share the device and caches but calibrate Auto separately for a consumer
+    /// with a different output cost (e.g. float exports versus packed previews).
+    pub fn with_independent_auto(&self) -> Self {
+        Self { auto: Default::default(), ..self.clone() }
+    }
+
     /// Share the device and caches while attributing CPU-bound effect results
     /// to this render's caller, including work delegated to other threads.
     pub fn with_chain_caller(&self, chain_caller: ChainCaller) -> Self {
@@ -305,6 +311,21 @@ impl Gpu {
             return;
         }
         Enc::new(&self.ctx).read_texture_async(&f.texture, f.width, f.height, 4, done);
+    }
+
+    /// Full-size premultiplied RGBA8 pixels for an SDR RAM preview. `T` must hold
+    /// one pixel in RGBA byte order. No intermediate host float image or viewer mips.
+    pub fn render_preview<T: bytemuck::Pod>(&self, r: &Renderer, comp: ItemId, t: Tick) -> Option<([usize; 2], Vec<T>)> {
+        self.ctx.check_health().ok()?;
+        if !self.ctx.can_wait() || r.opts.roi.is_some() || r.opts.skip_hdr_step {
+            return None;
+        }
+        let mut e = Enc::new(&self.ctx);
+        let img = walk::render(&mut e, r, comp, t)?;
+        let size = [img.width as usize, img.height as usize];
+        let pixels = e.download_preview::<T>(&img)?;
+        readback_stats::RAM_PREVIEW.add(std::mem::size_of_val(pixels.as_slice()));
+        (size[0].checked_mul(size[1])? == pixels.len()).then_some((size, pixels))
     }
 
     /// Render a frame on the GPU and read it back (`None` = not handled).

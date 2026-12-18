@@ -3663,6 +3663,62 @@ fn gpu_renders_in_flight_stay_within_the_cap() {
     assert!(slots.busy.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
 }
 
+/// A RAM preview reads one RGBA8 row per scanline, stripping staging padding.
+/// Compare against the old float readback on the same device, including partial alpha.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_ram_preview_packs_only_sdr_frames_and_respects_auto() {
+    use effectcraft_engine::project::{BitDepth, HdrMode};
+    use effectcraft_engine::render::Backend;
+    use serde_json::json;
+    let Some(gpu) = crate::gpu_test::require_gpu("gpu_ram_preview_packs_only_sdr_frames_and_respects_auto", Gpu::try_headless()) else { return };
+    let mut session = effectcraft_engine::Session::default();
+    session.execute("comp.new", json!({"width": 31, "height": 13, "duration": 1})).unwrap();
+    let comp = session.active_comp_id().unwrap();
+    let solid = session.execute("layer.newSolid", json!({"color": "#e83682"})).unwrap()["layer"].clone();
+    session.execute("prop.set", json!({"layer": solid, "path": "transform/opacity", "value": 40})).unwrap();
+    Arc::make_mut(&mut session.project).settings.gpu_acceleration = true;
+    let frames = Frames::default();
+    let worker = frames.worker();
+    let opts = RenderOpts { backend: Backend::Gpu, ..Default::default() };
+    let mut job = Job {
+        key: key(1, 0, opts_hash(&opts)),
+        src: RenderSource { project: session.project, gpu: Some(gpu.clone()), ..idle_source() },
+        comp,
+        t: Tick::ZERO,
+        opts,
+        urgent: false,
+        background: true,
+        pane: None,
+        seq: 0,
+        cancel: Arc::default(),
+    };
+    let reference = Renderer::new(&job.src.project, job.src.footage.as_ref(), opts);
+    let expected = to_color_image(&gpu.render(&reference, comp, job.t).unwrap());
+    assert!(expected.pixels.iter().any(|p| p.a() > 0 && p.a() < 255));
+    let render = |job: &Job| {
+        let before = gpu.context().transfer_stats();
+        let frame = worker.render_job(job, true, &ReadLog::new()).unwrap();
+        (frame.img, gpu.context().transfer_stats().readback_bytes - before.readback_bytes)
+    };
+    let bytes = expected.as_raw().len() as u64;
+    let (FrameImage::Cpu(ram), read) = render(&job) else { panic!("expected RAM pixels") };
+    assert_eq!(ram.pixels, expected.pixels);
+    assert_eq!(read, bytes);
+    job.opts.backend = Backend::Auto;
+    assert_eq!(render(&job).1, 0, "Auto CPU warm-up");
+    assert_eq!(render(&job).1, bytes, "Auto GPU sample");
+    job.opts.backend = Backend::Gpu;
+    Arc::make_mut(&mut job.src.project).settings.hdr = HdrMode::ToneMap;
+    assert!(render(&job).1 > bytes);
+    Arc::make_mut(&mut job.src.project).settings.hdr = HdrMode::Clip;
+    Arc::make_mut(&mut job.src.project).settings.bit_depth = BitDepth::Bpc16;
+    assert!(render(&job).1 > bytes);
+    Arc::make_mut(&mut job.src.project).settings.bit_depth = BitDepth::Bpc32;
+    job.opts.skip_hdr_step = true;
+    assert!(matches!(render(&job).0, FrameImage::CpuF16(_)));
+}
+
 /// A GPU preview and its disk pixels share one packed read. Reclaiming
 /// the optional texture must not prevent a later write when disk space returns.
 #[cfg(not(target_arch = "wasm32"))]

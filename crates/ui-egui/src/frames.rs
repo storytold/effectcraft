@@ -2785,12 +2785,48 @@ impl Worker {
             return Some(img.into());
         }
         if let Some(g) = gpu {
-            // The GPU composites and the frame is read back.
-            return match r.comp_frame_scoped(job.comp, job.t, |a| self.gpu_attempt(g, job, || a.comp_frame(&r, job.comp, job.t))) {
-                Ok(img) => {
-                    self.gpu_succeeded();
-                    Some(cpu_frame(&img, &job.src.project, &job.opts).into())
-                }
+            // Only the ordinary SDR RAM cache wants RGBA8 here. Float frames, crops and
+            // deferred browser renders keep the regular image and its precision.
+            let settings = &job.src.project.settings;
+            let frame = if !job.src.gpu_display
+                && !job.opts.skip_hdr_step
+                && job.opts.roi.is_none()
+                && settings.bit_depth == effectcraft_engine::project::BitDepth::Bpc8
+                && settings.hdr == effectcraft_engine::project::HdrMode::Clip
+                && g.context().can_wait()
+            {
+                let cancelled = || job.cancel.load(Ordering::Relaxed);
+                r.comp_frame_scoped_output(
+                    job.comp,
+                    |_| {
+                        let packed = self.gpu_attempt(g, job, || g.render_preview::<egui::Color32>(&r, job.comp, job.t))?;
+                        if cancelled() {
+                            return Err(GpuAttemptError::Cancelled);
+                        }
+                        Ok(packed.map(|(size, pixels)| {
+                            self.gpu_succeeded();
+                            FrameImage::Cpu(Arc::new(egui::ColorImage::new(size, pixels)))
+                        }))
+                    },
+                    |cpu| {
+                        let img = cpu.comp_frame_cpu_cancellable(job.comp, job.t, cancelled).ok_or(GpuAttemptError::Cancelled)?;
+                        let frame = cpu_frame(&img, &job.src.project, &job.opts);
+                        if cancelled() { Err(GpuAttemptError::Cancelled) } else { Ok(frame) }
+                    },
+                )
+            } else {
+                r.comp_frame_scoped(job.comp, job.t, |a| {
+                    let img = self.gpu_attempt(g, job, || a.comp_frame(&r, job.comp, job.t))?;
+                    if img.is_some() {
+                        self.gpu_succeeded();
+                    }
+                    Ok(img)
+                })
+                .map(|img| cpu_frame(&img, &job.src.project, &job.opts))
+            };
+            return match frame {
+                Err(GpuAttemptError::Cancelled) => None,
+                Ok(img) => Some(img.into()),
                 Err(e) => {
                     self.gpu_attempt_rejected(g, &e);
                     self.render_job(job, false, files)
