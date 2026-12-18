@@ -52,12 +52,12 @@ pub trait FootageSource: Send + Sync {
         let _ = (footage, t);
         false
     }
-    /// [`FootageSource::frame_with`]'s full-size frame as 8-bit levels: each pixel is
-    /// [`effectcraft_raster::quantize_px_u8`] of the float pixel `frame_with` would give, so
-    /// [`effectcraft_raster::expand_u8`] makes that frame quantised to 8 bpc, bit for bit, from a
-    /// quarter of the memory (an 8 bpc render of 8-bit footage). `None` when the source has no
-    /// cheaper way than the float frame; the renderer then takes that.
-    fn frame8(&self, _item: ItemId, _footage: &Footage, _t: Tick, _float: FloatCurve) -> Option<Arc<crate::disk_cache::Frame8>> {
+    /// [`FootageSource::frame_with`]'s frame (full size, or resampled to `size`) as 8-bit levels:
+    /// each pixel is [`effectcraft_raster::quantize_px_u8`] of the float pixel `frame_with` would
+    /// give, so [`effectcraft_raster::expand_u8`] makes that frame quantised to 8 bpc, bit for bit,
+    /// from a quarter of the memory (an 8 bpc render of 8-bit footage). `None` when the source has
+    /// no cheaper way than the float frame; the renderer then takes that.
+    fn frame8(&self, _item: ItemId, _footage: &Footage, _t: Tick, _size: Option<(u32, u32)>, _float: FloatCurve) -> Option<Arc<crate::disk_cache::Frame8>> {
         None
     }
     /// `frames` interleaved stereo sample frames of `item`'s audio from source time `t` at
@@ -304,8 +304,8 @@ impl FootageSource for CancellableFootage<'_> {
     fn reads_rows(&self, footage: &Footage, t: Tick) -> bool {
         self.inner.reads_rows(footage, t)
     }
-    fn frame8(&self, item: ItemId, footage: &Footage, t: Tick, float: FloatCurve) -> Option<Arc<crate::disk_cache::Frame8>> {
-        self.read(|| self.inner.frame8(item, footage, t, float))
+    fn frame8(&self, item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<crate::disk_cache::Frame8>> {
+        self.read(|| self.inner.frame8(item, footage, t, size, float))
     }
 }
 

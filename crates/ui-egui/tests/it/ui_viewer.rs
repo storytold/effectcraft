@@ -113,6 +113,78 @@ fn mouse_wheel_zooms_by_default_without_stepping_frames() {
     assert_ne!(h.state().ui.viewer.zoom, z0);
 }
 
+/// #4721: a row of open comps wider than the viewer scrolls instead of losing its end. The wheel
+/// over the row moves it without zooming the view, the › arrow brings the last comp into reach so
+/// it can be picked, and a clipped comp taking the keyboard focus is scrolled into view.
+#[test]
+fn an_overflowing_comp_row_scrolls_by_wheel_arrow_and_focus_without_zooming() {
+    use effectcraft_engine::project::ItemId;
+    let mut s = Session::default();
+    let comps: Vec<(u64, String)> = (1..=16)
+        .map(|i| {
+            let name = format!("Lower Third Variant {i:02}");
+            let id = s.execute("comp.new", json!({"name": name, "width": 320, "height": 180, "duration": 4})).unwrap()["comp"].as_u64().unwrap();
+            (id, name)
+        })
+        .collect();
+    s.state.open_comps = comps.iter().map(|(c, _)| ItemId(*c)).collect();
+    s.state.active_comp = Some(ItemId(comps[0].0));
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
+    h.run_steps(3);
+    // A comp button's rect is the part of it inside the row: empty (no width) while clipped.
+    let chip = |h: &Harness<'_, EffectcraftApp>, i: usize| rect(h, &format!("viewer.nav.{}", comps[i].0));
+    let (first, last) = (0, comps.len() - 1);
+    let (back, fwd) = (rect(&h, "viewer.nav.back"), rect(&h, "viewer.nav.forward"));
+    assert!(chip(&h, last).width() <= 0.0, "the row overflows: the last comp starts clipped");
+    // The wheel over the row moves it and leaves the view's zoom alone.
+    let z0 = h.state().ui.viewer.zoom;
+    let before = chip(&h, first);
+    h.input_mut().events.push(Event::PointerMoved(before.center()));
+    h.step();
+    h.input_mut().events.push(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, -3.0),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+    });
+    h.run_steps(20);
+    assert_eq!(h.state().ui.viewer.zoom, z0, "the wheel over the comp row must not zoom the view");
+    assert!(chip(&h, first).max.x < before.max.x, "the wheel moved the row");
+    // The › arrow scrolls until the row's end; the last comp is then in view and can be picked.
+    // The automation registry answers with the frame before the last one, and a click's scroll is
+    // drawn one frame after its release, so every click gets two more frames before the row is
+    // read again. A clipped comp ends at the arrow's edge; at the row's end the arrow is disabled
+    // and a further click changes nothing.
+    for _ in 0..comps.len() * 2 {
+        let r = chip(&h, last);
+        if r.width() > 0.0 && r.max.x < fwd.min.x - 0.5 {
+            break;
+        }
+        click(&mut h, fwd.center());
+        h.run_steps(2);
+    }
+    let end = chip(&h, last);
+    assert!(end.width() > 0.0 && end.max.x <= fwd.min.x + 0.5, "the last comp {end:?} is in view before the arrow {fwd:?}");
+    click(&mut h, end.center());
+    assert_eq!(h.state().session.state.active_comp, Some(ItemId(comps[last].0)));
+    // Keyboard focus on a clipped comp scrolls it into view.
+    assert!(chip(&h, first).width() <= 0.0, "at the row's end the first comp is clipped");
+    h.query_all_by_role_and_label(egui::accesskit::Role::Button, &comps[first].1)
+        .find(|n| {
+            // An overlap test: a clipped button reports a flipped rect, so its min and max are not reliable.
+            let r = n.rect();
+            r.max.x >= back.min.x - 0.5 && r.min.x <= fwd.max.x + 0.5 && fwd.y_range().contains(r.center().y)
+        })
+        .expect("the first comp's button in the viewer's row")
+        .focus();
+    h.run_steps(3);
+    assert!(chip(&h, first).width() > 0.0, "the focused comp was scrolled into view");
+}
+
 /// Comp pixel → screen point.
 fn screen(h: &Harness<'_, EffectcraftApp>, p: [f32; 2]) -> Pos2 {
     let c = rect(h, "viewer.comp");
@@ -504,6 +576,83 @@ fn rulers_make_guides_and_guides_move() {
 }
 
 #[test]
+fn dragging_light_handles_moves_the_source_and_target_independently() {
+    let mut h = harness();
+    let s = &mut h.state_mut().session;
+    let light = s.execute("layer.newLight", json!({"kind": "Spot", "position": [220, 130, -120], "poi": [410, 210, 0]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [light]})).unwrap();
+    h.run_steps(3);
+    let values = |h: &Harness<'_, EffectcraftApp>| {
+        let layer = h.state().session.active_comp().unwrap().layer(LayerId(light)).unwrap();
+        ["transform/position", "transform/poi"].map(|p| layer.props.prop(p).unwrap().value.as_vec3())
+    };
+    let [position0, target0] = values(&h);
+    let source = rect(&h, &format!("viewer.light.{light}.position")).center();
+    drag(&mut h, source, source + vec2(50.0, 15.0));
+    let [position1, target1] = values(&h);
+    assert!(position1[0] > position0[0] && position1[1] > position0[1]);
+    assert_eq!(target1, target0);
+
+    let target = rect(&h, &format!("viewer.light.{light}.pointOfInterest")).center();
+    drag(&mut h, target, target + vec2(-35.0, 20.0));
+    let [position2, target2] = values(&h);
+    assert_eq!(position2, position1);
+    assert!(target2[0] < target0[0] && target2[1] > target0[1]);
+    assert!(h.state_mut().session.undo());
+    assert_eq!(values(&h), [position1, target0]);
+}
+
+#[test]
+fn light_handles_only_appear_when_their_transform_can_be_edited() {
+    let mut h = harness();
+    let parent = layer_id(&h, "Box");
+    let s = &mut h.state_mut().session;
+    let light = s.execute("layer.newLight", json!({"kind": "Spot", "position": [80, 70, -120], "poi": [150, 100, 0]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.separateDimensions", json!({"layer": light, "value": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [light]})).unwrap();
+    h.run_steps(3);
+    let (source, target) = (format!("viewer.light.{light}.position"), format!("viewer.light.{light}.pointOfInterest"));
+    assert!(h.state().auto.find(&source).is_some());
+
+    h.state_mut().session.execute("prop.setExpression", json!({"layer": light, "path": "transform/positionX", "expression": "120"})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().auto.find(&source).is_none());
+    assert!(h.state().auto.find(&target).is_some(), "Point of Interest remains editable");
+
+    let s = &mut h.state_mut().session;
+    s.execute("prop.setExpression", json!({"layer": light, "path": "transform/positionX", "expression": ""})).unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [parent], "switch": "threeD", "value": true})).unwrap();
+    for (path, value) in [("anchor", [0, 0, 0]), ("position", [100, 100, 0]), ("scale", [200, 100, 0])] {
+        s.execute("prop.set", json!({"layer": parent, "path": format!("transform/{path}"), "value": value})).unwrap();
+    }
+    s.execute("layer.setParent", json!({"layers": [light], "parent": parent, "compensate": false})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().auto.find(&format!("viewer.light.{light}")).is_some(), "the light wireframe stays visible");
+    assert!(h.state().auto.find(&source).is_none());
+    assert!(h.state().auto.find(&target).is_none());
+}
+
+#[test]
+fn double_clicking_a_light_handle_does_not_open_the_precomp_under_it() {
+    let mut s = Session::default();
+    let inner = s.execute("comp.new", json!({"name": "Inner", "width": 80, "height": 80, "duration": 4})).unwrap()["comp"].as_u64().unwrap();
+    let main = s.execute("comp.new", json!({"name": "Main", "width": 640, "height": 360, "duration": 4})).unwrap()["comp"].as_u64().unwrap();
+    s.execute("layer.addItem", json!({"item": inner})).unwrap();
+    let light = s.execute("layer.newLight", json!({"kind": "Spot", "position": [200, 100, -120], "poi": [320, 180, 0]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [light]})).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(move |_| EffectcraftApp::new(s));
+    h.run_steps(3);
+    let at = rect(&h, &format!("viewer.light.{light}.pointOfInterest")).center();
+    click(&mut h, at);
+    click(&mut h, at);
+    assert_eq!(h.state().session.active_comp_id().map(|c| c.0), Some(main));
+    assert_eq!(h.state().session.state.selected_layers, vec![LayerId(light)]);
+}
+
+#[test]
 fn layer_drag_snaps_to_comp_centre() {
     let mut h = harness();
     h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
@@ -519,6 +668,51 @@ fn layer_drag_snaps_to_comp_centre() {
     };
     let p = pos(&h);
     assert!((p[0] - 320.0).abs() < 0.01 && (p[1] - 180.0).abs() < 0.01, "{p:?}");
+}
+
+#[test]
+fn dragging_the_layer_can_translate_the_entire_animated_position() {
+    let mut h = harness();
+    let layer = h.state().session.active_comp().unwrap().layers[0].id;
+    let path = "transform/position";
+    let s = &mut h.state_mut().session;
+    s.execute("prefs.set", json!({"key": "composition.moveEntireMotionPath", "value": true})).unwrap();
+    s.execute("view.snapping", json!({"value": false})).unwrap();
+    s.execute("prop.addKey", json!({"layer": layer.0, "path": path, "time": 0.0, "value": [160.0, 120.0, 0.0]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": layer.0, "path": path, "time": 2.0, "value": [280.0, 180.0, 0.0]})).unwrap();
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
+    s.execute("edit.deselectAll", json!({})).unwrap();
+    h.run_steps(3);
+
+    let position = |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().unwrap().layer(layer).unwrap().props.prop(path).unwrap().clone();
+    let before = position(&h);
+    let at = before.value_at(h.state().session.time()).as_vec3();
+    let from = screen(&h, [at[0] as f32 + 14.0, at[1] as f32 + 12.0]);
+    let to = screen(&h, [at[0] as f32 + 54.0, at[1] as f32 + 32.0]);
+    drag_while_pressed(&mut h, from, to, Default::default());
+
+    let after = position(&h);
+    assert_eq!(after.keys.len(), before.keys.len());
+    for (old, new) in before.keys.iter().zip(&after.keys) {
+        let [x, y, z] = old.value.as_vec3();
+        let [nx, ny, nz] = new.value.as_vec3();
+        assert!(((nx - x) - 40.0).abs() < 0.01 && ((ny - y) - 20.0).abs() < 0.01);
+        assert_eq!((nz, new.time, new.spatial_in, new.spatial_out), (z, old.time, old.spatial_in, old.spatial_out));
+    }
+    // A background redraw can bump the revision without changing the project.
+    h.state_mut().session.bump();
+    let before_undo = screen(&h, [at[0] as f32 + 64.0, at[1] as f32 + 32.0]);
+    h.input_mut().events.push(Event::PointerMoved(before_undo));
+    h.step();
+    for (old, new) in before.keys.iter().zip(&position(&h).keys) {
+        assert!(((new.value.as_vec3()[0] - old.value.as_vec3()[0]) - 50.0).abs() < 0.01);
+    }
+    assert!(h.state_mut().session.undo());
+    let after_undo = screen(&h, [at[0] as f32 + 80.0, at[1] as f32 + 40.0]);
+    h.input_mut().events.push(Event::PointerMoved(after_undo));
+    h.step();
+    release(&mut h, after_undo, Default::default());
+    assert_eq!(position(&h).keys, before.keys, "pointer movement after Undo must not reapply the cancelled drag");
 }
 
 #[test]
@@ -694,10 +888,8 @@ fn settle_viewer(h: &mut Harness<'_, EffectcraftApp>) {
     h.run_steps(4);
 }
 
-/// Press at `from`, drag to `to` with `mods` held and return the frame drawn with the button still
-/// down — what the user sees mid-drag, before anything is committed. egui only takes modifiers
-/// from [`egui::Event::ModifiersChanged`], so they are set before the press and stay set.
-fn mid_drag(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2, mods: egui::Modifiers) -> image::RgbaImage {
+/// Move the pointer with the button down. egui takes modifiers from the event before the press.
+fn drag_while_pressed(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2, mods: egui::Modifiers) {
     h.input_mut().events.push(Event::ModifiersChanged(mods));
     h.input_mut().events.push(Event::PointerMoved(from));
     h.input_mut().events.push(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: mods });
@@ -706,6 +898,11 @@ fn mid_drag(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2, mods: egu
         h.input_mut().events.push(Event::PointerMoved(from + (to - from) * (i as f32 / 8.0)));
         h.step();
     }
+}
+
+/// Capture the frame the user sees with the drag still in progress.
+fn mid_drag(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2, mods: egui::Modifiers) -> image::RgbaImage {
+    drag_while_pressed(h, from, to, mods);
     h.render_serialized().expect("the mid-drag frame")
 }
 

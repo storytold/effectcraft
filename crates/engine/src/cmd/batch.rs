@@ -72,6 +72,13 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     // The project's OCIO refusal, and whether the `OCIO` variable's notice was given: both go
     // back with the project and the events.
     let (ocio_refused, ocio_env_noticed) = (s.ocio_refused.clone(), s.ocio_env_noticed);
+    let (saved, saved_generation) = (s.saved_project.clone(), s.saved_baseline_generation);
+    // The state `fold` looks for in the undo stack: the one before the batch's first undo step. A
+    // step that replaces the project without an undo step (a plug-in load upgrading the project's
+    // plug-in instances) moves it along.
+    let mut snap = project.clone();
+    let undo_top = |s: &Session| (s.history.undo.len(), s.history.undo.last().map(|(_, p)| Arc::as_ptr(p)));
+    let top_before = undo_top(s);
     // Rolled-back steps may have queued events (an `OpenComp`, a Toast) for the state that is
     // about to be dropped: the UI must not act on them.
     let event_mark = s.events.len();
@@ -90,7 +97,12 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
             s.execute_checked(id, params)
         };
         match run(s, &results) {
-            Ok(r) => results.push(r),
+            Ok(r) => {
+                results.push(r);
+                if undo_top(s) == top_before {
+                    snap = s.project.clone();
+                }
+            }
             Err(e) => {
                 let id = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or("?");
                 let note = if atomic {
@@ -103,6 +115,11 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     // failed batch did not advance it, so its value stays exactly as it was.
                     let edited = crate::commands::text_edit::active_editor_snapshot(s);
                     let interim_revision = s.ime_revision;
+                    // Undo in-memory adaptations of the saved snapshot. A save inside the
+                    // batch wrote to disk, so its baseline still applies after rollback.
+                    if s.saved_baseline_generation == saved_generation {
+                        s.saved_project = saved;
+                    }
                     s.project = project;
                     s.history = history;
                     s.state = state;
@@ -110,17 +127,18 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     (s.ocio_refused, s.ocio_env_noticed) = (ocio_refused.clone(), ocio_env_noticed);
                     s.sanitize_after_replacement(edited.as_ref());
                     s.ime_revision = s.ime_revision.max(interim_revision);
+                    s.plugin_instances_stale();
                     s.bump();
                     "; the batch was rolled back (nothing changed)".to_string()
                 } else {
-                    fold(s, &project, &label);
+                    fold(s, &snap, &label);
                     format!("; steps 1–{i} were applied")
                 };
                 return Err(EngineError::Other(format!("step {} ({id}): {e}{note}", i + 1)));
             }
         }
     }
-    fold(s, &project, &label);
+    fold(s, &snap, &label);
     Ok(json!({"steps": results.len(), "results": results}))
 }
 

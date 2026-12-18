@@ -272,7 +272,7 @@ pub(super) fn precompose(s: &mut Session, p: &Value) -> Result<Value> {
             let l = layer_mut(proj, cid, lid)?;
             l.source = LayerSource::Comp { item: iid };
             l.name = name.clone();
-            st.selected_layers = vec![lid];
+            super::set_layers(st, vec![lid]);
             Ok((iid, lid))
         })?;
         if b_p(p, "open").unwrap_or(false) {
@@ -321,7 +321,7 @@ pub(super) fn precompose(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let lid = l.id;
         c.layers.insert(at.min(c.layers.len()), l);
-        st.selected_layers = vec![lid];
+        super::set_layers(st, vec![lid]);
         Ok((iid, lid))
     })?;
     if b_p(p, "open").unwrap_or(false) {
@@ -617,7 +617,7 @@ pub(super) fn unprecompose(s: &mut Session, p: &Value) -> Result<Value> {
             if l.parent.is_none()
                 && let Some(tr) = l.transform_mut()
             {
-                super::offset_position(tr, dx, dy);
+                super::offset_position(tr, [dx, dy, 0.0]);
             }
         }
         proj.next_id = next;
@@ -638,7 +638,7 @@ pub(super) fn unprecompose(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // Comp markers are kept in time order (`thisComp.marker.key(n)`, next/previous marker).
         target.markers.sort_by_key(|m| m.time);
-        st.selected_layers = made.clone();
+        super::set_layers(st, made.clone());
         Ok(made)
     })?;
     Ok(json!({"layers": new.iter().map(|l| l.0).collect::<Vec<_>>(), "warnings": warnings}))
