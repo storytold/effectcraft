@@ -394,3 +394,21 @@ fn the_gpu_frames_setting_reaches_every_render_queue_job() {
     s.prefs.memory.gpu_frames_in_flight = "9".into();
     assert_eq!(s.prefs.memory.gpu_frames(), None);
 }
+
+/// The last render's failing expressions stay when a render can't start (nothing queued), are
+/// replaced by the next render that finishes, and are cleared with the project they name (#3459).
+#[test]
+fn render_expression_errors_last_until_the_next_render_or_project() {
+    let (mut s, _) = rq_session();
+    s.render_expr_errors = vec![(7, vec![])];
+    assert!(s.start_render(true).is_err(), "nothing is queued");
+    assert_eq!(s.render_expression_errors().len(), 1, "a render that didn't start keeps the last one's");
+    s.execute("renderQueue.add", json!({"output": "/x.gif"})).unwrap();
+    s.start_render(true).unwrap();
+    s.poll_render();
+    assert!(s.render_job.is_none());
+    assert!(s.render_expression_errors().is_empty(), "the render that finished replaced them");
+    s.render_expr_errors = vec![(7, vec![])];
+    s.replace_project(effectcraft_project::Project::default(), None);
+    assert!(s.render_expression_errors().is_empty(), "a new project has no render behind it");
+}
