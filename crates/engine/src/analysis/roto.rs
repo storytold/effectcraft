@@ -939,10 +939,11 @@ impl Session {
         if kept.is_some_and(|(n, _)| n == 0) {
             return kept;
         }
-        let p = Arc::make_mut(&mut self.project);
-        if let Some(g) = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_group_mut(uid)) {
-            set_str(g, TRACKED, json);
-        }
+        self.edit_without_undo(|p| {
+            if let Some(g) = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_group_mut(uid)) {
+                set_str(g, TRACKED, json);
+            }
+        });
         kept
     }
 

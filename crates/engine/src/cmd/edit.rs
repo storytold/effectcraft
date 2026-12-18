@@ -278,14 +278,14 @@ fn delete_selection(s: &mut Session, p: &Value) -> Result<Option<Value>> {
     Ok(None)
 }
 
-/// Removes layers `ids` from comp `cid` in one undoable step, and clears what referred to them.
-fn clear_layers(s: &mut Session, cid: ItemId, ids: &[LayerId]) -> Result<()> {
-    // Children of deleted layers are unparented where they are (like After Effects).
-    let comp = s.project.comp(cid).ok_or(crate::EngineError::NoComp)?;
+/// Compute compensation while all parents still exist. Apply before cloning any split tails.
+fn prepare_removal<'a>(s: &Session, cid: ItemId, comp: &Comp, ids: &'a [LayerId]) -> impl FnOnce(&mut Comp) + use<'a> {
     let orphans: Vec<LayerId> = comp.layers.iter().filter(|l| !ids.contains(&l.id) && l.parent.is_some_and(|p| ids.contains(&p))).map(|l| l.id).collect();
     let fixes = super::layer::parent_fixes(s, cid, &orphans, None);
-    s.edit("Clear", None, |proj, st| {
-        let comp = proj.comp_mut(cid).ok_or(crate::EngineError::NoComp)?;
+    move |comp| {
+        if ids.is_empty() {
+            return;
+        }
         comp.layers.retain(|l| !ids.contains(&l.id));
         for l in &mut comp.layers {
             if l.parent.is_some_and(|p| ids.contains(&p)) {
@@ -313,6 +313,15 @@ fn clear_layers(s: &mut Session, cid: ItemId, ids: &[LayerId]) -> Result<()> {
                 }
             });
         }
+    }
+}
+
+/// Removes layers `ids` from comp `cid` in one undoable step, and clears what referred to them.
+fn clear_layers(s: &mut Session, cid: ItemId, ids: &[LayerId]) -> Result<()> {
+    let remove = prepare_removal(s, cid, s.project.comp(cid).ok_or(EngineError::NoComp)?, ids);
+    s.edit("Clear", None, |proj, st| {
+        let comp = proj.comp_mut(cid).ok_or(crate::EngineError::NoComp)?;
+        remove(comp);
         st.selected_layers.clear();
         st.selected_props.clear();
         st.selected_keys.clear();
@@ -732,6 +741,7 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
         let mut next = proj.next_id;
         let comp = proj.comp_mut(cid).ok_or(crate::EngineError::NoComp)?;
         let mut created = vec![];
+        let mut map = vec![];
         for id in &ids {
             let Some(i) = comp.layers.iter().position(|l| l.id == *id) else { continue };
             if !(t > comp.layers[i].in_point && t < comp.layers[i].out_point) {
@@ -742,8 +752,12 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
             b.in_point = t;
             comp.layers[i].out_point = t;
             created.push(b.id);
+            map.push((*id, b.id));
             comp.layers.insert(if above { i } else { i + 1 }, b);
         }
+        // A second half whose matte or parent was split too follows that layer's second half,
+        // which is the one alive after the cut; links to layers not split stay as they were.
+        relink_copies(comp, &map);
         proj.next_id = next;
         st.selected_layers = created.clone();
         Ok(created)
@@ -820,10 +834,18 @@ fn work_area_cut(s: &mut Session, p: &Value, extract: bool) -> Result<Value> {
         v if v.is_empty() => comp.layers.iter().map(|l| l.id).collect(),
         v => v,
     };
+    let removed: Vec<_> = comp
+        .layers
+        .iter()
+        .filter(|l| !l.switches.locked && l.out_point > a && l.in_point < b && l.in_point >= a && l.out_point <= b && ids.contains(&l.id))
+        .map(|l| l.id)
+        .collect();
+    let remove = prepare_removal(s, cid, comp, &removed);
     let gap = b - a;
     s.edit(if extract { "Extract Work Area" } else { "Lift Work Area" }, None, |proj, st| {
         let mut next = proj.next_id;
         let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
+        remove(c);
         let shift = |l: &mut Layer, d: Tick| {
             l.start_time += d;
             l.in_point += d;
@@ -843,8 +865,6 @@ fn work_area_cut(s: &mut Session, p: &Value, extract: bool) -> Result<Value> {
                     shift(&mut c.layers[i], Tick::ZERO - gap);
                 }
                 i += 1;
-            } else if lin >= a && lout <= b {
-                c.layers.remove(i);
             } else if lin < a && lout > b {
                 // Split around the work area: the layer keeps the head, a copy takes the tail.
                 let mut tail = c.layers[i].clone();
@@ -869,6 +889,8 @@ fn work_area_cut(s: &mut Session, p: &Value, extract: bool) -> Result<Value> {
         }
         let alive: Vec<LayerId> = c.layers.iter().map(|l| l.id).collect();
         st.selected_layers.retain(|l| alive.contains(l));
+        st.selected_props.retain(|(l, _)| !removed.contains(l));
+        st.selected_keys.retain(|k| !removed.contains(&k.layer));
         proj.next_id = next;
         Ok(())
     })?;
