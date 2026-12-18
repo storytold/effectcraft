@@ -718,3 +718,31 @@ fn staged_timeline_movie_fits_its_exact_size_and_fails_one_byte_under() {
     assert_eq!(movie(size - 1).unwrap_err(), TIMELINE_MOVIES_TOO_LARGE);
     assert_eq!(movie(0).unwrap_err(), TIMELINE_MOVIES_TOO_LARGE);
 }
+
+#[test]
+fn staged_timeline_movie_keeps_render_error_when_the_diagnostic_does_not_fit() {
+    use effectcraft_engine::project::ItemId;
+    use effectcraft_engine::project::render_queue::{OutputFormat, OutputModule, RenderQueueItem};
+    let project = effectcraft_engine::project::Project::default();
+    let mut item = RenderQueueItem::new(0, ItemId(1));
+    item.output = OutputModule::for_format(OutputFormat::ProRes);
+    let job = effectcraft_engine::ExportJob {
+        project: &project,
+        footage: &effectcraft_engine::render::NoFootage,
+        expr: None,
+        staged_timeline: true,
+        accel: None,
+        item: &item,
+        path: "/staging/missing.mov",
+        storage: None,
+        label: "Pre-render".into(),
+        nested_switches: true,
+        caches: None,
+        renderer: None,
+        gpu_frames: None,
+        cache_budget: None,
+    };
+    let exporter = super::FileExporter::default();
+    let err = exporter.staged_movie(&job, 8, &mut |_, _| true).unwrap_err();
+    assert_eq!(err, "composition not found");
+}

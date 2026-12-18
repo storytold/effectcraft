@@ -9,8 +9,8 @@ use crate::{ExportError, Result, io};
 /// system. Called once per file; image sequences call it from the render threads.
 pub type Sink = dyn Fn(&str, Vec<u8>) + Send + Sync;
 
-/// Shared limit for in-memory output files. Once a write exceeds the
-/// limit, even an encoder that ignores the write error cannot deliver
+/// Shared limit for in-memory output files. Once a media write exceeds
+/// the limit, even an encoder that ignores the write error cannot deliver
 /// the incomplete file. Files already delivered still count toward it.
 #[derive(Debug)]
 pub struct SinkBudget {
@@ -32,6 +32,15 @@ impl SinkBudget {
         let mut remaining = self.remaining.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         *remaining = remaining.and_then(|n| n.checked_sub(growth));
         remaining.map(|_| ()).ok_or_else(|| self.error())
+    }
+
+    /// Charge a complete diagnostic against the same remaining bytes without
+    /// recording a failed media write if the supplemental file does not fit.
+    pub(crate) fn reserve_log(&self, bytes: u64) -> std::io::Result<()> {
+        let mut remaining = self.remaining.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let left = remaining.and_then(|n| n.checked_sub(bytes)).ok_or_else(|| self.error())?;
+        *remaining = Some(left);
+        Ok(())
     }
 
     fn error(&self) -> std::io::Error {

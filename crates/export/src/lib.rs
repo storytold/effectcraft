@@ -155,7 +155,8 @@ pub struct JobOptions<'a> {
     pub cache_budget: Option<usize>,
     /// Memory the job's [`Sink`] files may grow to, shared with any other job given the same
     /// budget (`None`: no limit). A write past it fails the job and nothing over budget is
-    /// delivered. File-system jobs ignore it.
+    /// delivered. If rendering already failed, a diagnostic that does not fit is omitted
+    /// without replacing that error. File-system jobs ignore the budget.
     pub sink_budget: Option<&'a SinkBudget>,
 }
 
@@ -280,7 +281,7 @@ pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> 
     if let Some(t) = &timing {
         log::info!(target: "effectcraft_export", "{}: {}", cx.job.options.label, t.summary());
     }
-    let log = cx.write_log(&r, wall, timing.as_ref().or(unfinished.as_ref()));
+    let log = cx.write_log(&r, wall, timing.as_ref().or(unfinished.as_ref()))?;
     if let Ok(rep) = &mut r {
         rep.timing = timing.unwrap_or_default();
         rep.log = log;
