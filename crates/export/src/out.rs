@@ -33,10 +33,14 @@ impl Pending {
         if growth == 0 || self.held.try_update(Relaxed, Relaxed, |n| n.checked_add(growth).filter(|&total| total <= budget)).is_ok() {
             return Ok(());
         }
-        Err(std::io::Error::other(format!(
+        Err(Self::over_budget(budget))
+    }
+
+    fn over_budget(budget: u64) -> std::io::Error {
+        std::io::Error::other(format!(
             "the output module needs more than {} MiB. Render a shorter range, a smaller size or a more compressed format",
             budget.div_ceil(1 << 20)
-        )))
+        ))
     }
 
     fn hold(&self, path: String, data: Vec<u8>) {
@@ -84,6 +88,18 @@ pub(crate) fn exists(sink: Option<&Sink>, path: &str) -> bool {
 }
 
 impl Out<'_> {
+    /// Reject a known oversized file before encoding. Writes still reserve
+    /// their actual growth atomically alongside any other open writers.
+    pub(crate) fn check_size(&self, size: u64) -> Result<()> {
+        if let Self::Mem { delivery: Delivery::AfterSuccess(pending), .. } = self
+            && let Some(limit) = pending.budget
+            && size > limit.saturating_sub(pending.held.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(io(Pending::over_budget(limit)));
+        }
+        Ok(())
+    }
+
     /// Flush and close, deferring strict sink delivery until publication. Returns the file size.
     pub(crate) fn finish(self) -> Result<u64> {
         match self {

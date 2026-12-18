@@ -467,9 +467,14 @@ fn strict_sink_budget_fails_a_module_that_would_hold_more_and_delivers_nothing()
         files.sort_unstable();
         files
     };
-    for format in [OutputFormat::PngSequence, OutputFormat::Gif, OutputFormat::H264] {
-        let settings = custom(0.0, 0.12);
-        let output = OutputModule::for_format(format);
+    for format in [OutputFormat::PngSequence, OutputFormat::Gif, OutputFormat::H264, OutputFormat::Wav, OutputFormat::Aiff] {
+        let pcm = matches!(format, OutputFormat::Wav | OutputFormat::Aiff);
+        let settings = custom(0.0, if pcm { 1.5 } else { 0.12 });
+        let mut output = OutputModule::for_format(format);
+        if pcm {
+            // Two mix blocks and an odd byte count: include the final pad in the size check.
+            (output.audio_format, output.audio_channels, output.audio_sample_rate) = (AudioFormat::S24, 1, 22_050);
+        }
         let job = |strict_footage, strict_sink_budget| Job {
             project: &p,
             footage: &NoFootage,
@@ -488,7 +493,14 @@ fn strict_sink_budget_fails_a_module_that_would_hold_more_and_delivers_nothing()
         let total: u64 = files.iter().map(|(_, n)| n).sum();
         assert!(total > 1, "{format:?}");
 
-        let result = export(&job(true, Some(total - 1)), &mut |_| true);
+        let mut mixed = 0;
+        let result = export(&job(true, Some(total - 1)), &mut |p| {
+            mixed = p.done;
+            true
+        });
+        if pcm {
+            assert_eq!(mixed, 0, "{format:?}: the known PCM size exceeds the budget before mixing starts");
+        }
         let Err(e) = result else { panic!("{format:?}: a module over the budget succeeded") };
         assert!(e.to_string().contains("output module needs more than"), "{format:?}: {e}");
         // The default Errors Only log is sent separately, even for failed jobs.
@@ -501,6 +513,42 @@ fn strict_sink_budget_fails_a_module_that_would_hold_more_and_delivers_nothing()
 
         export(&job(false, Some(1)), &mut |_| true).unwrap();
         assert_eq!(take_files(), files, "{format:?}: non-strict jobs are not capped");
+    }
+}
+
+#[test]
+fn wav_and_aiff_keep_previous_audio_on_cancel_and_match_the_sink_on_success() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let settings = custom(0.0, 1.5);
+    let dir = tempfile::tempdir().unwrap();
+    for (format, name) in [(OutputFormat::Wav, "clip.wav"), (OutputFormat::Aiff, "clip.aif")] {
+        let mut output = OutputModule::for_format(format);
+        (output.audio_format, output.audio_channels, output.audio_sample_rate) = (AudioFormat::S24, 1, 22_050);
+        let path = dir.path().join(name);
+        let files = run(&p, cid, &settings, &output, name);
+        let expected = &files.lock().unwrap()[0].1;
+        for strict_footage in [false, true] {
+            std::fs::write(&path, b"previous").unwrap();
+            let job = Job {
+                project: &p,
+                footage: &NoFootage,
+                expr: None,
+                accel: None,
+                comp: cid,
+                settings: &settings,
+                output: &output,
+                path: path.to_str().unwrap(),
+                sink: None,
+                nested_switches: true,
+                options: JobOptions { strict_footage, ..Default::default() },
+            };
+            let cancelled = export(&job, &mut |progress| progress.done == 0);
+            assert!(matches!(cancelled, Err(effectcraft_export::ExportError::Cancelled)));
+            assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+            let report = export(&job, &mut |_| true).unwrap();
+            assert_eq!(report.bytes, expected.len() as u64);
+            assert_eq!(&std::fs::read(&path).unwrap(), expected);
+        }
     }
 }
 
