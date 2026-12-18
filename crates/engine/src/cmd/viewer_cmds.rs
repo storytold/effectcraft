@@ -467,9 +467,19 @@ fn split_locked(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Split from a main view that looks through a picked camera, the locked viewer keeps that camera.
     let camera = if view == effectcraft_render::three_d::View3D::ActiveCamera { s.view_camera_layer(cid) } else { None };
-    s.state.locked_viewer = Some(LockedViewer { comp: cid, view, camera });
+    let locked = LockedViewer { comp: cid, view, camera };
+    s.state.locked_viewer = Some(locked);
     s.events.push(crate::Event::ProjectChanged { revision: s.revision });
-    Ok(json!({"comp": cid.0, "view": view.id(), "camera": camera.map(|l| l.0)}))
+    Ok(locked_json(&locked))
+}
+
+/// The locked viewer's JSON: `camera` appears only when a camera is picked, as in the struct.
+fn locked_json(l: &LockedViewer) -> Value {
+    let mut out = json!({"comp": l.comp.0, "view": l.view.id()});
+    if let Some(c) = l.camera {
+        out["camera"] = json!(c.0);
+    }
+    out
 }
 
 fn close_locked(s: &mut Session, _: &Value) -> Result<Value> {
@@ -492,7 +502,7 @@ fn display_color_state(s: &mut Session, _: &Value) -> Result<Value> {
         "display": s.prefs.previews.display_profile,
         "workingSpace": s.project.settings.working_space.map(|w| w.id()),
         "active": crate::viewer::DisplayColor::of(s).is_some(),
-        "lockedViewer": s.state.locked_viewer.map(|l| json!({"comp": l.comp.0, "view": l.view.id(), "camera": l.camera.map(|c| c.0)})),
+        "lockedViewer": s.state.locked_viewer.as_ref().map(locked_json),
     }))
 }
 
