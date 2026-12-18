@@ -126,6 +126,7 @@ mod ui_unreadable_footage;
 mod ui_video_preview_off;
 mod ui_view_layout;
 mod ui_viewer;
+mod ui_viewer_drag_keys;
 mod ui_viewer_trackpad;
 mod ui_viewers;
 mod ui_visual_review;
