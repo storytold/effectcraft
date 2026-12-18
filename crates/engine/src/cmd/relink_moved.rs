@@ -116,13 +116,18 @@ fn missing_items(s: &Session) -> Vec<(ItemId, Footage)> {
 /// `/new/proj` → `/new/proj/old/proj/shots/a.mov`, …, `/new/proj/shots/a.mov`, `/new/proj/a.mov`).
 pub(crate) fn moved_candidates(project_dir: &str, path: &str) -> Vec<String> {
     let p = parts(path);
+    // A Windows drive prefix (`D:\old\clip.png`, `D:/old/clip.png`): a tail that keeps it as
+    // an interior component is not a valid Windows path (`C:\move\D:\old\clip.png`): opening
+    // it fails with an error that is neither absence nor a refusal, which would stop the
+    // search before the shorter tails. Genuine inspection errors still stop it (see
+    // `find_moved`). A POSIX directory whose name ends in a colon (`/assets:/clip.png`, even
+    // `/D:/clip.png`) is not a drive prefix: its full tail is a valid place to look, and
+    // dropping it could miss the moved file or relink a same-named copy instead.
+    let b = path.as_bytes();
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
     (1..=MOVED_PARTS.min(p.len()))
         .rev()
-        // A tail that keeps a leading drive letter (`D:`) as an interior component is not a
-        // valid Windows path (`C:\move\D:\old\clip.png`): opening it fails with an error that
-        // is neither absence nor a refusal, which would stop the search before the shorter
-        // tails. Genuine inspection errors still stop it (see `find_moved`).
-        .filter(|&k| !(k == p.len() && p.first().is_some_and(|c| c.ends_with(':'))))
+        .filter(|&k| !(drive && k == p.len()))
         .filter_map(|k| p.get(p.len() - k..))
         .map(|tail| join(project_dir, tail))
         .collect()
@@ -317,24 +322,32 @@ impl Candidate {
     }
 
     /// Read a selected still from the same handle whose version we recheck at apply time.
-    pub(crate) fn selected_still(services: &dyn Services, saved: &Footage, measure: impl FnOnce(Vec<u8>) -> Option<Footage>) -> Option<Self> {
+    /// An acquisition failure (the checked open, versioning or reading the file) is an
+    /// unattributed [`ProbeError`], as in [`Self::probe`], so the caller can report a
+    /// source it could not verify instead of silently keeping the saved page or layer
+    /// unmeasured; `Ok(None)` is the measurement itself declining the bytes it read.
+    pub(crate) fn selected_still(
+        services: &dyn Services,
+        saved: &Footage,
+        measure: impl FnOnce(Vec<u8>) -> Option<Footage>,
+    ) -> std::result::Result<Option<Self>, ProbeError> {
         use std::io::Read;
-        let input = services.picture_input(&saved.path).ok()?;
-        let version = Version::of(&input)?;
+        let input = services.picture_input(&saved.path).map_err(|e| ProbeError::plain(e.to_string()))?;
+        let version = Version::of(&input).ok_or_else(|| ProbeError::plain(CHANGED.into()))?;
         let bytes = match input {
             crate::PictureInput::Bytes { data, .. } => data.to_vec(),
             crate::PictureInput::File(file) => {
                 let len = version.stamp.0;
                 let mut bytes = Vec::new();
-                bytes.try_reserve_exact(usize::try_from(len).ok()?).ok()?;
-                file.take(len).read_to_end(&mut bytes).ok()?;
+                bytes.try_reserve_exact(usize::try_from(len).map_err(|_| ProbeError::plain(CHANGED.into()))?).map_err(|_| ProbeError::plain(CHANGED.into()))?;
+                file.take(len).read_to_end(&mut bytes).map_err(|e| ProbeError::plain(e.to_string()))?;
                 if bytes.len() as u64 != len {
-                    return None;
+                    return Err(ProbeError::plain(CHANGED.into()));
                 }
                 bytes
             }
         };
-        Some(Self { footage: measure(bytes)?, stamp: Some(version) })
+        Ok(measure(bytes).map(|footage| Self { footage, stamp: Some(version) }))
     }
 
     // Location-based recovery keeps the saved metadata. Only picture-clock
@@ -760,6 +773,11 @@ mod tests {
             ]
         );
         assert_eq!(moved_candidates("C:\\move", "D:\\old\\clip.png"), ["C:\\move\\old\\clip.png", "C:\\move\\clip.png"]);
+        assert_eq!(moved_candidates("/move", "D:/old/clip.png"), ["/move/old/clip.png", "/move/clip.png"]);
+        // A POSIX directory name ending in a colon is not a drive prefix: the full tail is
+        // tried first, so the moved file is found in its own folder, not a same-named copy.
+        assert_eq!(moved_candidates("/move", "/assets:/clip.png"), ["/move/assets:/clip.png", "/move/clip.png"]);
+        assert_eq!(moved_candidates("/move", "/D:/clip.png"), ["/move/D:/clip.png", "/move/clip.png"]);
         // Hostile input doesn't panic.
         for (a, b) in [("", ""), ("/", "/"), ("x", ""), ("\\\\", "//"), ("/a", "/a/b/c")] {
             let _ = moved_root(a, b);

@@ -102,7 +102,14 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
                         Err(e) => (None, Some(ProbeError { why: format!("{}: {}", f.path, e.why), failed: e.failed })),
                     }
                 } else {
-                    (Candidate::selected_still(services.as_ref(), f, |bytes| measure_still(f, bytes)), None)
+                    // A saved page or layer whose file cannot be acquired is reported like
+                    // an ordinary source that cannot: unattributed, so apply says the check
+                    // could not verify it (while it is still there) instead of silently
+                    // keeping it unmeasured. The saved page or layer is unchanged either way.
+                    match Candidate::selected_still(services.as_ref(), f, |bytes| measure_still(f, bytes)) {
+                        Ok(candidate) => (candidate, None),
+                        Err(e) => (None, Some(ProbeError { why: format!("{}: {}", f.path, e.why), failed: e.failed })),
+                    }
                 };
                 if let Some(candidate) = candidate {
                     found.push((j, Found::Verified(Box::new(candidate))));
@@ -206,6 +213,12 @@ fn repair(saved: &mut Footage, measured: Footage) {
     saved.markers = measured.markers;
     saved.data = measured.data;
     saved.sequence = measured.sequence;
+    if saved.kind == FootageKind::Sequence {
+        // A sequence's path names its first frame: a still saved at a later frame
+        // (`shot_0002.png`) that repair turns into the run starting at `shot_0001.png`
+        // must not keep pointing at the frame it was saved as.
+        saved.path = saved.sequence.first().cloned().unwrap_or(measured.path);
+    }
     // The Dolby Vision configuration describes the file, not the saved interpretation:
     // refresh it from the measurement, including `None`, so Interpret Footage neither
     // omits the base-layer notice for a repaired Dolby Vision movie nor keeps an
@@ -786,16 +799,20 @@ mod tests {
         assert_eq!(result, json!({"checked":1,"missing":1,"probed":0}));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if f.missing));
         // A sequence with a surviving frame is there, even when its first
-        // frame is the one that vanished; that frame's probe refusal,
-        // unconfirmed against any version still at its path, is not said.
+        // frame is the one that vanished; that frame's probe refusal, tied
+        // to the version observed before it vanished and unconfirmed
+        // against any version still at its path, is not said — neither as
+        // unreadable nor as unverified, which is only for a failure
+        // attributed to no version at all.
         let first = dir.path().join("plate_001.png").to_string_lossy().into_owned();
         let second = dir.path().join("plate_002.png").to_string_lossy().into_owned();
+        std::fs::write(&first, b"plate").unwrap();
         std::fs::write(&second, b"plate").unwrap();
         let mut s = Session::default();
         let f = Footage {
             path: first.clone(),
             kind: FootageKind::Sequence,
-            sequence: vec![first, second],
+            sequence: vec![first.clone(), second],
             width: 64,
             height: 48,
             has_video: true,
@@ -804,9 +821,93 @@ mod tests {
         let id = std::sync::Arc::make_mut(&mut s.project).add_item("seq", crate::color::Label::None, None, ItemKind::Footage(f));
         let source = super::super::availability::sources(&s).pop().unwrap();
         let services = s.recovery_services();
-        let result = apply(&mut s, vec![(source, Found::Missing(Some(ProbeError { why: "unreadable".into(), failed: None })))], services.as_ref());
+        struct Never;
+        impl crate::Importer for Never {
+            fn probe(&self, _: &str) -> Result<Footage, String> {
+                panic!("the failing measurement is the closure's")
+            }
+        }
+        let refusal = Candidate::measure(services.as_ref(), &Never, &first, false, |_| Err("unreadable".into())).err().unwrap();
+        assert!(!refusal.unattributed(), "the failure is tied to the first frame's observed version");
+        std::fs::remove_file(&first).unwrap();
+        let result = apply(&mut s, vec![(source, Found::Missing(Some(refusal)))], services.as_ref());
         assert_eq!(result, json!({"checked":1,"missing":0,"probed":0}));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if !f.missing));
+    }
+
+    #[test]
+    fn a_saved_page_that_cannot_be_acquired_is_reported_unverified() {
+        // A PDF saved at a nonzero page, without dimensions, visible but not openable:
+        // the checked open fails before any version exists. The check reports it could
+        // not verify or repair the source and keeps the saved page; once the file is no
+        // longer there, it is simply missing and no diagnostic is said.
+        struct Unopenable(bool);
+        impl crate::Services for Unopenable {
+            fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn exists(&self, _: &str) -> bool {
+                self.0
+            }
+            fn open_picture_file(&self, _: &str) -> std::io::Result<std::fs::File> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+        }
+        struct Never;
+        impl crate::Importer for Never {
+            fn probe(&self, _: &str) -> Result<Footage, String> {
+                panic!("the selected still is measured from its checked handle, not probed")
+            }
+        }
+        for there in [true, false] {
+            let mut s = Session::default();
+            let f = Footage { path: "/media/pages.pdf".into(), kind: FootageKind::Still, page: 1, ..Default::default() };
+            std::sync::Arc::make_mut(&mut s.project).add_item("pages", crate::color::Label::None, None, ItemKind::Footage(f.clone()));
+            s.services = std::sync::Arc::new(Unopenable(there));
+            s.importer = Some(std::sync::Arc::new(Never));
+            let r = s.execute("footage.check", json!({ "wait": true })).unwrap();
+            assert!(r.get("errors").is_none(), "{r}");
+            if there {
+                assert_eq!((r["checked"].as_u64(), r["missing"].as_u64(), r["probed"].as_u64()), (Some(1), Some(0), Some(0)), "{r}");
+                let unverified = r["unverified"].as_array().unwrap();
+                assert_eq!(unverified.len(), 1, "{r}");
+                assert!(unverified[0].as_str().unwrap().contains("/media/pages.pdf"), "{r}");
+                assert!(unverified[0].as_str().unwrap().contains("could not verify the source and did not repair it"), "{r}");
+            } else {
+                assert_eq!(r, json!({"checked": 1, "missing": 1, "probed": 0}), "{r}");
+            }
+            let kept = s.project.items.values().find_map(|i| match &i.kind {
+                ItemKind::Footage(f) => Some(f.clone()),
+                _ => None,
+            });
+            assert_eq!(kept, Some(Footage { missing: !there, ..f }));
+        }
+    }
+
+    #[test]
+    fn repair_points_a_sequence_at_its_first_frame() {
+        // Saved as a still at the second frame, measured as the run from the first:
+        // the repaired item's path names sequence[0], not the frame it was saved as.
+        let mut saved = Footage { path: "shot_0002.png".into(), kind: FootageKind::Still, ..Default::default() };
+        let measured = Footage {
+            path: "shot_0001.png".into(),
+            kind: FootageKind::Sequence,
+            sequence: vec!["shot_0001.png".into(), "shot_0002.png".into()],
+            width: 64,
+            height: 48,
+            has_video: true,
+            ..Default::default()
+        };
+        repair(&mut saved, measured);
+        assert_eq!(saved.path, "shot_0001.png");
+        assert_eq!(saved.sequence.first().map(String::as_str), Some(saved.path.as_str()));
+        // A measured still does not move the saved path.
+        let mut saved = Footage { path: "plate.png".into(), kind: FootageKind::Still, ..Default::default() };
+        repair(&mut saved, Footage { path: "other.png".into(), kind: FootageKind::Still, width: 64, height: 48, has_video: true, ..Default::default() });
+        assert_eq!(saved.path, "plate.png");
     }
 
     #[test]

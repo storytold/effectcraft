@@ -15,7 +15,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 use crate::media_handoff::{Accepted, PriorSync};
-use crate::store::{Store, canonical_path, content_hash};
+use crate::store::{PriorConfirm, Store, canonical_path, content_hash};
 
 /// The page's store (each worker has its own, unpersisted).
 pub static STORE: LazyLock<Arc<Store>> = LazyLock::new(|| {
@@ -32,8 +32,9 @@ static QUIET: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Store a file in the table (persisted). Replacing a file first persists the accepted
 /// picture-clock revision it would strand ([`sync_prior_against`]), including a
-/// replacement that never reaches an accepting probe (Add Files, a drop): the prior
-/// flushes to browser storage before the replacement does.
+/// replacement that never reaches an accepting probe (Add Files, a drop): the replacement
+/// itself is held back from browser storage until that prior is confirmed stored
+/// ([`confirm_prior_flush`]), so a failed prior write cannot strand its source.
 pub fn put(path: &str, data: Arc<[u8]>) {
     sync_prior_against(path, Some(data.clone()));
     STORE.put_file(path, data, true);
@@ -114,12 +115,64 @@ fn sync_prior_against(path: &str, table: Option<Arc<[u8]>>) {
                 }
                 _ => STORE.put_prior(path, bytes, against),
             }
+            confirm_prior_flush(path);
         }
         PriorSync::Clear => {
             STORE.remove_prior(path);
         }
         PriorSync::Leave => {}
     }
+}
+
+/// Prior gates a confirmer is already driving, by (canonical path, prior version,
+/// identity version): two confirmers for one gate could advance it past a write that
+/// has not flushed yet.
+static PRIOR_CONFIRMERS: LazyLock<Mutex<HashSet<(String, u64, u64)>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Drive `path`'s prior gate ([`Store::confirm_prior`]): after each successful flush,
+/// release the identity, then the replacement the gate holds back. A failed flush
+/// (the prior write among them) releases nothing; the flusher retries the failed
+/// writes, and this waits with the same backoff before asking again, so the
+/// replacement reaches browser storage only once the prior it strands is stored.
+fn confirm_prior_flush(path: &str) {
+    let Some((prior_v, against_v)) = STORE.prior_gate_versions(path) else { return };
+    let key = (canonical_path(path), prior_v, against_v);
+    if !PRIOR_CONFIRMERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key.clone()) {
+        return;
+    }
+    let path = key.0.clone();
+    wasm_bindgen_futures::spawn_local(async move {
+        let mut delay = 2_000;
+        loop {
+            if STORE.prior_gate_versions(&path) != Some((prior_v, against_v)) {
+                break; // superseded or cleared while waiting
+            }
+            match wasm_bindgen_futures::JsFuture::from(crate::persist::flushed()).await {
+                Ok(_) => match STORE.confirm_prior(&path, prior_v, against_v) {
+                    PriorConfirm::Complete | PriorConfirm::Superseded => break,
+                    PriorConfirm::Advanced | PriorConfirm::Waiting => delay = 2_000,
+                },
+                Err(_) => {
+                    sleep_ms(delay).await;
+                    delay = (delay * 2).min(60_000);
+                }
+            }
+        }
+        PRIOR_CONFIRMERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
+    });
+}
+
+/// Resolve after `ms` milliseconds (the confirmer's retry backoff).
+async fn sleep_ms(ms: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+        let wake = Closure::once_into_js(move || {
+            let _ = resolve.call0(&JsValue::NULL);
+        });
+        if let Some(w) = web_sys::window() {
+            let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(wake.unchecked_ref(), ms);
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
 /// Re-attach persisted picture-clock revisions after a restart: for each stored prior

@@ -212,6 +212,11 @@ impl Text {
                 Some(ItemKind::Footage(f)) => self.footage(f, Pipe::of(&p.settings)),
                 Some(ItemKind::Solid(s)) => self.solid(s),
                 // Its contents are in an [`analysis_key`], not here: Roto Brush keys are made from this.
+                // The Essential media overrides that swap footage into it are here, though:
+                // they are set on this layer (or a layer inside it), so changing one changes
+                // the frames a Roto Brush or Object Matte on this layer was made from, and a
+                // swapped-in picture-clock clip draws other pictures than the indexed ones a
+                // saved key may have been made from.
                 Some(ItemKind::Comp(c)) => {
                     self.word("comp");
                     self.field("w", c.width);
@@ -239,6 +244,16 @@ impl Text {
                             self.field("nestedPictureClock", i);
                         }
                     }
+                    // Written only when an override is set, so keys of precomps without one
+                    // keep the text they always had. Sorted and deduplicated: the same comp
+                    // reached through several instances writes an override once.
+                    let mut media = Vec::new();
+                    Self::media_overrides(p, layer, item, &mut media);
+                    media.sort();
+                    media.dedup();
+                    for entry in media {
+                        self.word(&format!("essentialMedia{{{entry}}}"));
+                    }
                 }
                 Some(ItemKind::Folder) | None => self.word("item=none"),
             }
@@ -249,6 +264,68 @@ impl Text {
         self.num("stretch", layer.stretch);
         self.opt("timeRemap", layer.props.get("timeRemap"), |t, pr| t.property(pr));
         self.opt("compRate", p.comp(comp).map(|c| &c.frame_rate), |t, r| t.rate("rate", *r));
+    }
+
+    /// The Essential media overrides in force for a precomp layer: its own, against comp
+    /// `item`, and those of the precomp layers inside it at any depth (each comp walked
+    /// once, so a cycle ends). Each entry is the control and the overriding property, with
+    /// the picture clock of the footage it names: swapping the item, animating or
+    /// expressing the choice, or the named footage changing clock all change the entry.
+    fn media_overrides(p: &Project, layer: &Layer, item: ItemId, out: &mut Vec<String>) {
+        Self::layer_media_overrides(p, layer, item, out);
+        let mut seen = HashSet::new();
+        let mut stack = vec![item];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(c) = p.comp(id) else { continue };
+            for l in &c.layers {
+                if let LayerSource::Comp { item: sub } = l.source {
+                    Self::layer_media_overrides(p, l, sub, out);
+                    if !seen.contains(&sub) {
+                        stack.push(sub);
+                    }
+                }
+            }
+        }
+    }
+
+    /// One precomp layer's overridden Essential media controls, against the comp it nests.
+    fn layer_media_overrides(p: &Project, layer: &Layer, item: ItemId, out: &mut Vec<String>) {
+        let Some(controls) = p.comp(item).and_then(|c| c.essential.as_ref()) else { return };
+        let Some(group) = essential::group(layer) else { return };
+        let overridden = essential::overridden(layer);
+        if overridden.is_empty() {
+            return;
+        }
+        group.walk("", &mut |_, prop| {
+            if !overridden.contains(&prop.uid) {
+                return;
+            }
+            let Some(control) = essential::control_of(&prop.match_id).and_then(|id| controls.resolve(id)) else { return };
+            if !matches!(control.kind, essential::EgKind::Media { .. }) {
+                return;
+            }
+            let mut t = Text::new();
+            t.field("control", control.id);
+            t.property(prop);
+            let mut named: Vec<u64> = std::iter::once(&prop.value)
+                .chain(prop.keys.iter().map(|k| &k.value))
+                .filter_map(|v| match v {
+                    Value::Scalar(id) => Some(ItemId(id.max(0.0) as u64)),
+                    _ => None,
+                })
+                .filter(|id| matches!(p.item(*id).map(|i| &i.kind), Some(ItemKind::Footage(f)) if f.mpeg_picture_clock))
+                .map(|id| id.0)
+                .collect();
+            named.sort_unstable();
+            named.dedup();
+            for id in named {
+                t.field("pictureClock", id);
+            }
+            out.push(t.0);
+        });
     }
 
     fn layer_source(&mut self, s: &LayerSource) {
@@ -873,5 +950,51 @@ mod tests {
         assert!(signature_text(&p, main, &layer).contains("nestedPictureClock"), "{}", signature_text(&p, main, &layer));
         assert_ne!(signature(&p, main, &layer), indexed);
         assert!(!key_matches(&p, main, &layer, &indexed, |s, _| s), "a stale frames/1 key matched picture-clock frames");
+    }
+
+    /// A Roto Brush / Object Matte on a precomp layer whose Essential media override swaps
+    /// the nested clip: the override is set on the layer, so setting it (or the swapped-in
+    /// footage changing to the picture clock) must change the signature and the Input Key,
+    /// or a matte made from the original clip is kept for the replacement's frames. With
+    /// no override set, the text is what it always was.
+    #[test]
+    fn a_precomp_signature_names_its_essential_media_overrides() {
+        use serde_json::json;
+
+        use crate::Session;
+
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name": "Inner", "width": 16, "height": 16})).unwrap();
+        let inner = s.active_comp_id().unwrap();
+        let (original, replacement) = s
+            .edit("import media", None, |p, _| {
+                let mut add = |path: &str| {
+                    let f = Footage { path: path.into(), width: 16, height: 16, has_video: true, ..Default::default() };
+                    p.add_item(path, effectcraft_color::Label::None, None, ItemKind::Footage(f))
+                };
+                Ok((add("original.png"), add("replacement.png")))
+            })
+            .unwrap();
+        let child = s.execute("layer.addItem", json!({"item": original.0})).unwrap()["layer"].as_u64().unwrap();
+        let control = s.execute("essential.addMedia", json!({"layer": child})).unwrap()["control"].as_u64().unwrap();
+        s.execute("comp.new", json!({"name": "Outer", "width": 16, "height": 16})).unwrap();
+        let outer = s.active_comp_id().unwrap();
+        let instance = s.execute("layer.addItem", json!({"item": inner.0})).unwrap()["layer"].as_u64().unwrap();
+        let layer = |s: &Session| s.project.comp(outer).unwrap().layer(effectcraft_project::LayerId(instance)).unwrap().clone();
+        let plain_text = signature_text(&s.project, outer, &layer(&s));
+        assert!(!plain_text.contains("essentialMedia"), "{plain_text}");
+        let plain = signature(&s.project, outer, &layer(&s));
+        let plain_input = input_key(&s.project, outer, &layer(&s), 1);
+        s.execute("essential.set", json!({"layer": instance, "control": control, "item": replacement.0})).unwrap();
+        assert!(signature_text(&s.project, outer, &layer(&s)).contains("essentialMedia"), "{}", signature_text(&s.project, outer, &layer(&s)));
+        assert_ne!(signature(&s.project, outer, &layer(&s)), plain);
+        assert_ne!(input_key(&s.project, outer, &layer(&s), 1), plain_input);
+        assert!(!key_matches(&s.project, outer, &layer(&s), &plain, |sig, _| sig), "a key made from the original clip matched the replacement");
+        // The swapped-in footage changing clock changes the frames again.
+        let swapped = signature(&s.project, outer, &layer(&s));
+        let ItemKind::Footage(f) = &mut std::sync::Arc::make_mut(&mut s.project).item_mut(replacement).unwrap().kind else { panic!("footage") };
+        f.mpeg_picture_clock = true;
+        assert_ne!(signature(&s.project, outer, &layer(&s)), swapped);
+        assert!(!key_matches(&s.project, outer, &layer(&s), &swapped, |sig, _| sig));
     }
 }

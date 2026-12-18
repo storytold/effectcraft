@@ -1236,10 +1236,19 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
             // saving indexed timing the stream may not support. That probe
             // is not the import probe — a WAV it opens as a stream comes
             // back without its cue markers, which only a checked import
-            // probe in the importer could read from the same input.
+            // probe in the importer could read from the same input. The
+            // mismatch was proven for the file the picture probe read: the
+            // indexed metadata (kept for its movie-header corrections) is
+            // accepted only for that same version, or an eligible MPEG
+            // taking its place between the probes would be saved on
+            // indexed timing its clock was never checked against.
             None => match Candidate::probe(svc, imp, first, true) {
                 Ok(candidate) if candidate.footage.mpeg_picture_clock => (Ok(candidate), true),
-                Ok(_) => (Candidate::probe(svc, imp, first, false).map_err(|e| e.why), false),
+                Ok(mismatch) => match Candidate::probe(svc, imp, first, false) {
+                    Ok(candidate) if candidate.same_version(&mismatch) => (Ok(candidate), false),
+                    Ok(_) => (Err("footage changed during replacement; try again".into()), false),
+                    Err(e) => (Err(e.why), false),
+                },
                 Err(why) => match Candidate::probe(svc, imp, first, false) {
                     Ok(candidate) if confirmed_non_mpeg(&candidate.footage) => (Ok(candidate), false),
                     Ok(_) => (Err(format!("cannot verify MPEG picture timing: {}", why.why)), false),
@@ -1547,4 +1556,98 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("file.reloadFootage", "Reload Footage", ["File"], Some("Cmd+Alt+L"), "{items?|item?}", has_footage_selection, reload),
         cmd!("file.revealInFinder", "Reveal in Finder", ["File"], None, "{item?}", has_footage_selection, reveal_in_finder),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    /// Only the selected file is inside the agent's folders.
+    struct SelectedOnly(String);
+    impl crate::Services for SelectedOnly {
+        fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }
+        fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }
+        fn exists(&self, path: &str) -> bool {
+            self.0 == path && crate::FsServices.exists(path)
+        }
+        fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+            if self.0 != path {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            crate::FsServices.open_picture_file(path)
+        }
+        fn stamp(&self, path: &str) -> Option<(u64, u128)> {
+            if self.0 == path { crate::FsServices.stamp(path) } else { None }
+        }
+    }
+
+    /// An indexed-only MPEG: the picture probe reads it and proves no picture clock, the
+    /// indexed probe measures it. With `swap`, another file takes its place during the
+    /// picture probe, so the mismatch describes a file that is no longer there.
+    struct IndexedMpeg {
+        swap: bool,
+    }
+    impl IndexedMpeg {
+        fn footage(path: &str) -> Footage {
+            Footage {
+                path: path.into(),
+                kind: FootageKind::Video,
+                width: 16,
+                height: 16,
+                has_video: true,
+                codec: "MPEG-2".into(),
+                frame_rate: FrameRate::FPS_25,
+                duration: Tick::from_seconds_f64(2.0),
+                ..Default::default()
+            }
+        }
+    }
+    impl crate::Importer for IndexedMpeg {
+        fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+            Ok(Self::footage(path))
+        }
+        fn probe_picture_clock(&self, path: &str, _input: crate::PictureInput) -> std::result::Result<Footage, String> {
+            if self.swap {
+                std::fs::write(path, b"another MPEG, longer than the first").unwrap();
+            }
+            Ok(Self::footage(path))
+        }
+        fn probe_relink(&self, path: &str, _input: crate::PictureInput) -> std::result::Result<Footage, String> {
+            Ok(Self::footage(path))
+        }
+    }
+
+    #[test]
+    fn indexed_metadata_is_accepted_only_for_the_file_whose_clock_mismatch_was_proven() {
+        for swap in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let selected = dir.path().join("clip.mpg");
+            std::fs::write(&selected, b"indexed").unwrap();
+            let selected = selected.to_string_lossy().into_owned();
+            let mut s = Session { importer: Some(Arc::new(IndexedMpeg { swap })), ..Default::default() };
+            let still = Footage { path: "plate.png".into(), kind: FootageKind::Still, width: 16, height: 16, has_video: true, ..Default::default() };
+            let item = Arc::make_mut(&mut s.project).add_item("plate", Label::None, None, ItemKind::Footage(still.clone()));
+            let allowed = selected.clone();
+            s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| Arc::new(SelectedOnly(allowed.clone()))) });
+            let result = s.execute("file.replaceFootage", json!({"item": item.0, "path": selected}));
+            let kept = match &s.project.item(item).unwrap().kind {
+                ItemKind::Footage(f) => f.clone(),
+                k => panic!("{k:?}"),
+            };
+            if swap {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("changed during replacement"), "{error}");
+                assert_eq!(kept, still, "the replacement was saved on the first file's clock check");
+            } else {
+                result.unwrap();
+                assert_eq!((kept.path.as_str(), kept.codec.as_str(), kept.mpeg_picture_clock), (selected.as_str(), "MPEG-2", false));
+            }
+        }
+    }
 }
