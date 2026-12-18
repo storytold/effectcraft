@@ -1,7 +1,8 @@
 //! Compositions → timeline documents (File ▸ Export ▸ Adobe Premiere Pro Project…, which writes
 //! Final Cut Pro XML that Premiere Pro imports; FCPXML, OTIO and EDL on request).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use effectcraft_keyframe::{Interp, Value};
 use effectcraft_project::{Comp, Footage, FootageKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Project, Property};
@@ -90,6 +91,9 @@ pub struct ExportOutput {
     pub clips: usize,
     /// Layers referenced as pre-rendered media.
     pub prerendered: usize,
+    /// A nested movie has editable frames outside the visible parent trims.
+    #[serde(default)]
+    pub has_trimmed_media: bool,
 }
 
 /// How one layer is exported.
@@ -123,6 +127,9 @@ fn unsupported(project: &Project, comp: &Comp, l: &Layer, format: TimelineFormat
     if let Some(k) = kind {
         return Some(k.into());
     }
+    if instance_overrides(project, l) {
+        return Some("Essential Properties overrides".into());
+    }
     if l.effects().is_some_and(|e| !e.children.is_empty()) {
         return Some("effects".into());
     }
@@ -141,8 +148,19 @@ fn unsupported(project: &Project, comp: &Comp, l: &Layer, format: TimelineFormat
     if l.styles_change_pixels() {
         return Some("layer styles".into());
     }
-    if l.props.get("timeRemap").is_some_and(|p| p.is_animated()) {
+    // The planner can only bound a constant hold; an expression is evaluated per frame.
+    let remap = l.props.get("timeRemap");
+    if remap.is_some_and(|p| p.is_animated() || p.has_expression()) {
         return Some("time remapping".into());
+    }
+    // Responsive Design keeps protected regions at 1x inside a stretched precomp, which the
+    // uniform stretch used for planning can't map. Time Remap takes precedence.
+    if remap.is_none()
+        && let LayerSource::Comp { item } = l.source
+        && (l.stretch - 100.0).abs() > 1e-9
+        && project.comp(item).is_some_and(|c| c.markers.iter().any(|m| m.protected && m.duration > Tick::ZERO))
+    {
+        return Some("Responsive Design time".into());
     }
     let mut expr = false;
     if let Some(t) = l.transform() {
@@ -164,8 +182,26 @@ fn unsupported(project: &Project, comp: &Comp, l: &Layer, format: TimelineFormat
     None
 }
 
+/// Whether a precomp layer overrides its comp's Essential Properties. A nested sequence is shared
+/// by every instance of the comp and shows the master values, so an override only survives as a
+/// pre-render. Controls merely exposed on the master, and overrides whose control has gone (the
+/// renderer ignores them), keep the layer nested.
+pub fn instance_overrides(project: &Project, l: &Layer) -> bool {
+    use effectcraft_project::essential;
+    let LayerSource::Comp { item } = l.source else { return false };
+    let over = essential::overridden(l);
+    let (Some(g), Some(eg)) = (essential::group(l).filter(|_| !over.is_empty()), project.comp(item).and_then(|c| c.essential.as_ref())) else {
+        return false;
+    };
+    let mut live = false;
+    g.walk("", &mut |_, p| {
+        live |= over.contains(&p.uid) && essential::control_of(&p.match_id).is_some_and(|id| eg.resolve(id).is_some());
+    });
+    live
+}
+
 fn plan(project: &Project, comp: &Comp, l: &Layer, opts: &ExportOptions) -> Plan {
-    if l.switches.guide {
+    if l.switches.guide || clip_span(l, comp).is_none() {
         return Plan::Skip(String::new());
     }
     match &l.source {
@@ -179,6 +215,11 @@ fn plan(project: &Project, comp: &Comp, l: &Layer, opts: &ExportOptions) -> Plan
     }
     if l.switches.adjustment {
         return Plan::Skip("adjustment layer (its effects apply to the layers below)".into());
+    }
+    // A disabled instance still carries nested audio. Its picture cannot
+    // require an encoder or block that audio from reaching the timeline.
+    if !l.switches.video && matches!(l.source, LayerSource::Comp { .. }) {
+        return Plan::Nest;
     }
     let why = unsupported(project, comp, l, opts.format);
     // OMF has no video tracks. Even "all" must not stage visual movies
@@ -211,33 +252,187 @@ pub fn prerender_reason(project: &Project, comp: ItemId, layer: LayerId, opts: &
 }
 
 /// The layers the caller must pre-render before [`export`]: `(comp, layer)` pairs, nested
-/// precomps included when they are exported as nested sequences.
+/// precomps included when they are exported as nested sequences. Returns an empty
+/// list if the trim budget is exceeded. Use [`try_plan_prerender`] to distinguish
+/// that error from a timeline with no movies to render.
 pub fn plan_prerender(project: &Project, comp: ItemId, opts: &ExportOptions) -> Vec<(ItemId, LayerId)> {
-    let mut out = vec![];
-    let mut seen = vec![];
-    fn walk(p: &Project, cid: ItemId, opts: &ExportOptions, out: &mut Vec<(ItemId, LayerId)>, seen: &mut Vec<ItemId>) {
-        if seen.contains(&cid) {
-            return;
-        }
-        seen.push(cid);
-        let Some(c) = p.comp(cid) else { return };
-        for l in &c.layers {
-            match plan(p, c, l, opts) {
-                Plan::Render(_) => out.push((cid, l.id)),
-                Plan::Nest => {
-                    if let LayerSource::Comp { item } = l.source {
-                        walk(p, item, opts, out, seen);
-                    }
+    try_plan_prerender(project, comp, opts).unwrap_or_default()
+}
+
+/// Like [`plan_prerender`], but report excessive fragmentation before staging any files.
+/// [`export`] also refuses such a timeline even when passed an empty movie list.
+pub fn try_plan_prerender(project: &Project, comp: ItemId, opts: &ExportOptions) -> Result<Vec<(ItemId, LayerId)>> {
+    Ok(PicturePlan::new(project, comp, opts, None)?.movies)
+}
+
+type Movies = HashMap<(ItemId, LayerId), Prerendered>;
+
+/// Visit every parent before its shared children. Reversing DFS finish
+/// order gives that order without expanding the paths through a diamond.
+fn picture_order(p: &Project, root: ItemId) -> Vec<ItemId> {
+    let mut seen = HashSet::new();
+    let mut stack = vec![(root, false)];
+    let mut order = vec![];
+    while let Some((id, done)) = stack.pop() {
+        if done {
+            order.push(id);
+        } else if seen.insert(id)
+            && let Some(comp) = p.comp(id)
+        {
+            stack.push((id, true));
+            for l in &comp.layers {
+                if let LayerSource::Comp { item } = l.source {
+                    stack.push((item, false));
                 }
-                _ => {}
             }
         }
     }
-    walk(project, comp, opts, &mut out, &mut seen);
-    out
+    order.reverse();
+    order
+}
+
+/// The source tick a constant Time Remap holds (animated or expression-driven remaps vary).
+fn static_hold(l: &Layer) -> Option<Tick> {
+    l.props.get("timeRemap").filter(|p| !p.is_animated() && !p.has_expression()).map(|h| Tick::from_seconds_f64(h.value.as_f64()))
+}
+
+fn source_span(l: &Layer, start: Tick, end: Tick) -> Range<Tick> {
+    if let Some(held) = static_hold(l) {
+        return held..held + Tick(1);
+    }
+    // Map the first and last included ticks. A reversed instance samples
+    // its high endpoint, including after a further stretch in a child.
+    let first = l.layer_time(start);
+    let last = l.layer_time(end - Tick(1));
+    first.min(last)..first.max(last) + Tick(1)
+}
+
+#[derive(Default)]
+struct PicturePlan {
+    ranges: HashMap<ItemId, Vec<Range<Tick>>>,
+    visible: HashSet<(ItemId, LayerId)>,
+    movies: Vec<(ItemId, LayerId)>,
+}
+
+impl PicturePlan {
+    fn new(p: &Project, root: ItemId, opts: &ExportOptions, pre: Option<&Movies>) -> Result<Self> {
+        let mut pictures = Self::default();
+        // OMF writes sound only. The writer traverses audio independently.
+        if opts.format == TimelineFormat::Omf {
+            // Let the writer report omitted root video tracks as before.
+            pictures.ranges.insert(root, Vec::new());
+            return Ok(pictures);
+        }
+        let order = picture_order(p, root);
+        // Only branches that can need a movie must distinguish gaps between
+        // held samples. Work from children to parents once, including shared
+        // sequences, and leave native clips editable across their whole trim.
+        let mut needs_samples = HashSet::new();
+        if opts.prerender != PrerenderMode::None && order.iter().any(|&id| id != root && p.comp(id).is_some_and(|c| c.preserve_frame_rate)) {
+            for &id in order.iter().rev() {
+                let Some(c) = p.comp(id) else { continue };
+                if c.layers.iter().any(|l| match plan(p, c, l, opts) {
+                    Plan::Render(_) => true,
+                    Plan::Nest if l.switches.video => matches!(l.source, LayerSource::Comp { item } if needs_samples.contains(&item)),
+                    _ => false,
+                }) {
+                    needs_samples.insert(id);
+                }
+            }
+        }
+        let mut pending = HashMap::new();
+        pending.insert(root, Vec::from_iter(std::iter::once(Tick::ZERO..Tick::MAX)));
+        // Even after merging overlapping requests, disjoint trims can multiply.
+        let mut budget = 1_000_000usize;
+        for cid in order {
+            let Some(mut spans) = pending.remove(&cid) else { continue };
+            let Some(c) = p.comp(cid) else { continue };
+            for r in &mut spans {
+                r.start = r.start.max(Tick::ZERO);
+                r.end = r.end.min(c.duration);
+            }
+            spans.retain(|r| !r.is_empty());
+            if spans.is_empty() {
+                continue;
+            }
+            spans.sort_unstable_by_key(|r| r.start);
+            spans.dedup_by(|next, prev| {
+                if next.start > prev.end {
+                    return false;
+                }
+                prev.end = prev.end.max(next.end);
+                true
+            });
+            // A preserved nested comp holds each sample until its next frame.
+            // For visibility, compare the first sampled tick in the layer with
+            // the first sampled tick in the trim. Keep long trims compact.
+            let preserved = (cid != root && c.preserve_frame_rate).then_some(c.frame_rate);
+            let sample = |t| preserved.map_or(t, |rate| rate.snap(t));
+            for l in &c.layers {
+                let mut first = l.in_point.max(Tick::ZERO);
+                if let Some(rate) = preserved
+                    && rate.snap(first) < first
+                {
+                    first = rate.tick_of(rate.frame_at(first).saturating_add(1));
+                }
+                let i = spans.partition_point(|r| r.end <= first);
+                let visible = &spans[i..];
+                if first >= l.out_point || visible.first().is_none_or(|r| sample(r.start) >= l.out_point) {
+                    continue;
+                }
+                // A constant hold outside its source comp shows no picture.
+                if let (LayerSource::Comp { item }, Some(held)) = (&l.source, static_hold(l))
+                    && p.comp(*item).is_some_and(|c| held < Tick::ZERO || held >= c.duration)
+                {
+                    continue;
+                }
+                let key = (cid, l.id);
+                pictures.visible.insert(key);
+                match plan(p, c, l, opts) {
+                    Plan::Nest if l.switches.video => {}
+                    Plan::Render(_) => {
+                        pictures.movies.push(key);
+                        // A missing override movie falls back to its editable master.
+                        if pre.is_none_or(|m| m.contains_key(&key)) || !instance_overrides(p, l) {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                }
+                if let LayerSource::Comp { item } = l.source {
+                    let child = pending.entry(item).or_default();
+                    for r in visible.iter().take_while(|r| sample(r.start) < l.out_point) {
+                        let start = sample(r.start).max(first);
+                        let end = r.end.min(l.out_point);
+                        // A constant hold maps every sample to the same tick.
+                        if let Some(rate) = preserved.filter(|_| needs_samples.contains(&item) && static_hold(l).is_none()) {
+                            // Only a further movie needs the individual samples.
+                            // Passing a continuous span would fill the gaps
+                            // between them after applying the child's stretch.
+                            for frame in rate.frame_at(start)..=rate.frame_at(end - Tick(1)) {
+                                budget = budget.checked_sub(1).ok_or(Error::TooManyTrims)?;
+                                let t = rate.tick_of(frame);
+                                child.push(source_span(l, t, t + Tick(1)));
+                            }
+                        } else {
+                            budget = budget.checked_sub(1).ok_or(Error::TooManyTrims)?;
+                            child.push(source_span(l, start, end));
+                        }
+                    }
+                }
+            }
+            pictures.ranges.insert(cid, spans);
+        }
+        Ok(pictures)
+    }
 }
 
 /// Export composition `comp` (with the precomps it nests) as a timeline document.
+///
+/// For complete pictures, supply every movie from [`plan_prerender`]. A partial map is
+/// best effort. A missing overridden instance falls back to the editable master without
+/// its overrides. Its children may need movies absent from the original plan, so the
+/// fallback can omit those layers too. Inspect [`ExportOutput::warnings`] before delivery.
 pub fn export(project: &Project, comp: ItemId, opts: &ExportOptions, prerendered: &HashMap<(ItemId, LayerId), Prerendered>) -> Result<ExportOutput> {
     project.comp(comp).ok_or(Error::NoComp(comp.0))?;
     let name = project.item(comp).map(|i| i.name.clone()).unwrap_or_else(|| "Composition".into());
@@ -245,6 +440,7 @@ pub fn export(project: &Project, comp: ItemId, opts: &ExportOptions, prerendered
         p: project,
         opts,
         pre: prerendered,
+        pictures: PicturePlan::new(project, comp, opts, Some(prerendered))?,
         fp: fp::Project::new(&name),
         out: ExportOutput::default(),
         seqs: HashMap::new(),
@@ -278,6 +474,7 @@ struct Exporter<'a> {
     pre: &'a HashMap<(ItemId, LayerId), Prerendered>,
     fp: fp::Project,
     out: ExportOutput,
+    pictures: PicturePlan,
     seqs: HashMap<ItemId, fp::ItemId>,
     /// Media items by (path or solid key).
     media: HashMap<String, fp::ItemId>,
@@ -294,12 +491,15 @@ struct Timing {
     reverse: bool,
 }
 
-fn timing(l: &Layer, comp: &Comp) -> Option<Timing> {
+// The planner and writer must agree before a movie is required, even for nested layers.
+fn clip_span(l: &Layer, comp: &Comp) -> Option<(Tick, Tick)> {
     let a = l.in_point.max(Tick::ZERO);
     let b = l.out_point.min(comp.duration);
-    if b <= a {
-        return None;
-    }
+    (b > a).then_some((a, b))
+}
+
+fn timing(l: &Layer, comp: &Comp) -> Option<Timing> {
+    let (a, b) = clip_span(l, comp)?;
     let reverse = l.stretch < 0.0;
     let speed = if l.stretch.abs() < 1e-9 { 1.0 } else { 100.0 / l.stretch.abs() };
     let (la, lb) = (l.layer_time(a), l.layer_time(b));
@@ -447,8 +647,21 @@ impl Exporter<'_> {
         let mut video: Vec<fp::Track> = vec![];
         let mut audio: Vec<fp::Track> = vec![];
         for l in comp.layers.iter().rev() {
-            let pl = plan(self.p, &comp, l, self.opts);
             let Some(tm) = timing(l, &comp) else { continue };
+            let mut pl = plan(self.p, &comp, l, self.opts);
+            // Keep native clips editable outside the shown trims. A sequence
+            // reached only for sound still needs no picture tracks at all.
+            if (!self.pictures.ranges.contains_key(&cid) && !matches!(pl, Plan::Skip(_)))
+                || (matches!(pl, Plan::Render(_)) && !self.pictures.visible.contains(&(cid, l.id)))
+            {
+                pl = Plan::AudioOnly;
+            }
+            // A caller supplying only some of the planned movies can still
+            // preserve the editable master instead of leaving a gap.
+            if matches!(pl, Plan::Render(_)) && !self.pre.contains_key(&(cid, l.id)) && instance_overrides(self.p, l) {
+                self.warn(format!("layer \"{}\": pre-render unavailable, using the nested composition without Essential Properties overrides. Nested layers needing their own movies may be omitted", l.name));
+                pl = Plan::Nest;
+            }
             let link = self.fp.alloc_id();
             let mut has_video_clip = false;
             let clip = match &pl {
@@ -466,6 +679,13 @@ impl Exporter<'_> {
                             ti.source_in = filmcraft_time::Tick::ZERO;
                             ti.speed = 1.0;
                             ti.reverse = false;
+                            if !self.pictures.ranges[&cid].iter().any(|span| span.start <= tm.start && span.end >= tm.start + tm.duration) {
+                                self.out.has_trimmed_media = true;
+                                self.warn(format!(
+                                    "Layer \"{}\": the editable movie includes frames outside the parent trims. Check the full movie before sharing.",
+                                    l.name
+                                ));
+                            }
                             self.out.prerendered += 1;
                             ti
                         })
@@ -805,6 +1025,7 @@ mod tests {
             p: &p,
             opts: &opts,
             pre: &pre,
+            pictures: PicturePlan::default(),
             fp: fp::Project::new("x"),
             out: ExportOutput::default(),
             seqs: HashMap::new(),

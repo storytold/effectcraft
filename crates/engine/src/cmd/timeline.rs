@@ -231,10 +231,16 @@ fn export_timeline(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(source.refusal(&path, crate::output_guard::Use::Export));
         }
         result["path"] = json!(path);
-        result["toast"] = json!(match format {
+        // The Finished list and completion toast use the same message. Keep
+        // the sharing warning visible even if the output path is very long.
+        let trimmed = result["hasTrimmedMedia"] == true;
+        let completion = move |message: String| {
+            if trimmed { format!("Check movies before sharing. They include frames outside the parent trims. {message}") } else { message }
+        };
+        result["toast"] = json!(completion(match format {
             TimelineFormat::Fcp7Xml => format!("Exported {path} (Final Cut Pro XML; import it in Premiere Pro with File ▸ Import)"),
             _ => format!("Exported {path} ({})", format.label()),
-        });
+        }));
         Ok(Box::new(move |s: &mut Session| {
             s.refuse_export(&path)?;
             #[cfg(target_arch = "wasm32")]
@@ -249,9 +255,9 @@ fn export_timeline(s: &mut Session, p: &Value) -> Result<Value> {
                     if let Some(warnings) = result["warnings"].as_array_mut() {
                         warnings.push(json!(message));
                     }
-                    json!(message)
+                    json!(completion(message))
                 } else {
-                    json!(format!("Keep {archive}. The timeline and movies are available only in this tab until reload."))
+                    json!(completion(format!("Keep {archive}. The timeline and movies are available only in this tab until reload.")))
                 };
                 return Ok(result);
             }
@@ -278,7 +284,7 @@ fn export_timeline_work(
     let mut staged = vec![];
     #[cfg(target_arch = "wasm32")]
     let mut total = 0usize;
-    let plan = effectcraft_interchange::plan_prerender(project, cid, opts);
+    let plan = effectcraft_interchange::try_plan_prerender(project, cid, opts).map_err(|e| e.to_string())?;
     if plan.len() > staging::MAX_MOVIES {
         return Err(format!("too many pre-render movies (limit {})", staging::MAX_MOVIES));
     }
@@ -290,6 +296,7 @@ fn export_timeline_work(
         let comp_name = project.item(c).map(|it| it.name.clone()).unwrap_or_default();
         let layer = project.comp(c).and_then(|cc| cc.layer(l)).ok_or("missing pre-render layer")?;
         let layer_name = &layer.name;
+        let required = effectcraft_interchange::instance_overrides(project, layer);
         ctl.message(format!("Pre-render {layer_name}"));
         let file = dir.join(format!("{stem}_{}_{}_{}.mov", safe(&comp_name), safe(layer_name), l.0)).to_string_lossy().to_string();
         let mut movie = staging::Movie::new(&file, ctl)?;
@@ -299,6 +306,9 @@ fn export_timeline_work(
         if let Some(source) = cx.protected.find(std::path::Path::new(&movie.path)) {
             let file = &movie.path;
             let reason = format!("{comp_name} ▸ {layer_name}: {}", source.refusal(file, crate::output_guard::Use::Export));
+            if required {
+                return Err(reason);
+            }
             errors.push(reason);
             continue;
         }
@@ -325,6 +335,7 @@ fn export_timeline_work(
                 staged.push(movie);
             }
             Err(_) if ctl.cancelled() => return Err(crate::render_queue::CANCELLED.into()),
+            Err(e) if required => return Err(format!("cannot pre-render Essential Properties for {comp_name} ▸ {layer_name}: {e}")),
             Err(e) => errors.push(format!("{comp_name} ▸ {layer_name}: {e}")),
         }
     }
@@ -339,6 +350,7 @@ fn export_timeline_work(
         "audioTracks": out.audio_tracks,
         "clips": out.clips,
         "prerendered": rendered,
+        "hasTrimmedMedia": out.has_trimmed_media,
         "warnings": warnings,
     });
     Ok((out.bytes, result, staged))

@@ -71,6 +71,52 @@ fn export_and_reimport_timeline_commands() {
     assert!(s.execute_checked("file.importTimeline", json!({"path": "/nope/a.prproj"})).is_err());
 }
 
+/// Two instances of one template share a nested sequence, which shows the master values, so the
+/// instance that overrides an Essential Property is pre-rendered (#5077) while its untouched
+/// sibling stays nested. A control merely exposed on the master bakes nothing, Revert puts the
+/// instance back in its sequence, and with pre-rendering off the dropped override is named.
+#[test]
+fn an_overridden_template_instance_is_prerendered_and_its_sibling_stays_nested() {
+    use std::collections::HashMap;
+
+    use effectcraft_interchange::{ExportOptions, PrerenderMode, TimelineFormat, export, plan_prerender};
+
+    use crate::project::LayerId;
+
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Inner", "width": 64, "height": 64, "frameRate": 10, "duration": 1})).unwrap();
+    let inner = s.active_comp_id().unwrap();
+    let red = s.execute("layer.newSolid", json!({"name": "Red", "color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    let fade = s.execute("essential.addProperty", json!({"layer": red, "path": "transform/opacity", "name": "Fade"})).unwrap()["controls"][0].clone();
+    s.execute("comp.new", json!({"name": "Host", "width": 64, "height": 64, "frameRate": 10, "duration": 2})).unwrap();
+    let host = s.active_comp_id().unwrap();
+    let first = s.execute("layer.addItem", json!({"item": inner.0, "time": 0})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addItem", json!({"item": inner.0, "time": 1})).unwrap();
+    let opts = ExportOptions::default();
+    let off = ExportOptions { prerender: PrerenderMode::None, ..Default::default() };
+    let override_warnings = |s: &Session| {
+        let out = export(&s.project, host, &off, &HashMap::new()).unwrap();
+        assert_eq!(out.sequences, 2, "both instances stay nested when pre-rendering is off");
+        out.warnings.iter().filter(|w| w.contains("Essential Properties")).count()
+    };
+    assert!(plan_prerender(&s.project, host, &opts).is_empty(), "master-only controls keep both instances nested");
+    assert_eq!(override_warnings(&s), 0);
+
+    s.execute("essential.set", json!({"comp": host.0, "layer": first, "control": fade, "value": 25})).unwrap();
+    assert_eq!(plan_prerender(&s.project, host, &opts), vec![(host, LayerId(first))]);
+    assert_eq!(override_warnings(&s), 1);
+    // A direct writer without the movie warns and keeps both instances.
+    let fallback = export(&s.project, host, &opts, &HashMap::new()).unwrap();
+    assert_eq!(fallback.clips, 3, "both instances plus the master's solid");
+    assert!(fallback.warnings.iter().any(|w| w.contains("Essential Properties")));
+    // OMF writes no picture: the override changes nothing there.
+    assert!(plan_prerender(&s.project, host, &ExportOptions { format: TimelineFormat::Omf, ..Default::default() }).is_empty());
+
+    s.execute("essential.revert", json!({"comp": host.0, "layer": first})).unwrap();
+    assert!(plan_prerender(&s.project, host, &opts).is_empty());
+    assert_eq!(override_warnings(&s), 0);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn overridden_timeline(name: &str) -> super::render_overwrite::Fixture {
     let mut f = super::render_overwrite::Fixture::new(name);
@@ -86,7 +132,7 @@ fn overridden_timeline(name: &str) -> super::render_overwrite::Fixture {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn a_prerendered_movie_keeps_multiply_without_reapplying_opacity_or_rotation() {
+fn an_override_movie_keeps_multiply_without_reapplying_opacity_or_rotation() {
     let mut f = overridden_timeline("override-blend");
     let host = f.s.active_comp_id().unwrap();
     let id = f.s.project.comp(host).unwrap().layers[0].id.0;
@@ -95,7 +141,7 @@ fn a_prerendered_movie_keeps_multiply_without_reapplying_opacity_or_rotation() {
     f.s.execute("prop.set", json!({"layer": id, "path": "transform/rotation", "value": 30})).unwrap();
 
     let path = f.text("Blend.xml");
-    let out = f.s.execute("file.exportTimeline", json!({"path": path, "precomps":"prerender"})).unwrap();
+    let out = f.s.execute("file.exportTimeline", json!({"path": path})).unwrap();
     assert_eq!(out["prerendered"].as_array().unwrap().len(), 1);
     let imported = f.s.execute("file.importTimeline", json!({"path": path})).unwrap();
     let comp = f.s.project.comp(ItemId(imported["comps"][0].as_u64().unwrap())).unwrap();
@@ -105,6 +151,58 @@ fn a_prerendered_movie_keeps_multiply_without_reapplying_opacity_or_rotation() {
     let tr = movie.transform().unwrap();
     assert!((tr.get("opacity").unwrap().value.as_f64() - 100.0).abs() < 1e-6);
     assert!(tr.get("rotation").unwrap().value.as_f64().abs() < 1e-6);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_override_movie_belongs_to_its_document_even_if_another_write_fails() {
+    let mut f = overridden_timeline("override-movies");
+    let first = f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml")})).unwrap();
+    let movie = first["prerendered"][0].as_str().unwrap();
+    std::fs::write(movie, b"first render").unwrap();
+    f.s.execute("essential.set", json!({"control":"Fade","value":75})).unwrap();
+    let second = f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.otio")})).unwrap();
+    assert_ne!(first["prerendered"], second["prerendered"]);
+    assert_eq!(std::fs::read(movie).unwrap(), b"first render");
+    let next = second["prerendered"][0].as_str().unwrap();
+    assert!(std::path::Path::new(next).is_file());
+    std::fs::create_dir(f.path("Cut.fcpxml")).unwrap();
+    let entries = || std::fs::read_dir(&f.dir).unwrap().count();
+    let before = entries();
+    assert!(f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.fcpxml")})).is_err());
+    assert_eq!(std::fs::read(movie).unwrap(), b"first render");
+    assert_eq!(entries(), before, "a failed write left an unreferenced render");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_override_without_a_movie_cannot_silently_lose_its_picture() {
+    let mut f = overridden_timeline("override-unavailable");
+    f.s.exporter = None;
+    f.write("Cut.xml", b"earlier timeline");
+    let err = f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml")})).unwrap_err().to_string();
+    assert!(err.contains("Inner") && err.contains("not available"), "{err}");
+    assert_eq!(f.read("Cut.xml"), b"earlier timeline");
+    let fallback = f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml"),"prerender":"none"})).unwrap();
+    assert_eq!(fallback["sequences"], 2);
+    assert!(fallback["warnings"].to_string().contains("Essential Properties"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_override_outside_the_timeline_does_not_require_a_movie() {
+    let mut f = overridden_timeline("override-outside");
+    f.s.exporter = None;
+    let host = f.s.active_comp_id().unwrap();
+    let comp = std::sync::Arc::make_mut(&mut f.s.project).comp_mut(host).unwrap();
+    let layer = &mut comp.layers[0];
+    layer.in_point = comp.duration;
+    layer.out_point = comp.duration + comp.duration;
+    f.s.execute("layer.newSolid", json!({"color":"#00ff00"})).unwrap();
+    let out = f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml")})).unwrap();
+    assert_eq!(out["clips"], 1);
+    assert_eq!(out["prerendered"], json!([]));
+    assert_eq!(out["warnings"], json!([]));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -148,11 +246,379 @@ fn save_then_undo_movie_import(s: &mut Session, movie: &str) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, PartialEq)]
+enum MovieReference {
+    Live,
+    Saved,
+    Undo,
+    Redo,
+    Branch,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_or_cancelled_timeline_keeps_a_movie_adopted_by_the_live_or_saved_project() {
+    check_staged_movie(MovieReference::Live, true);
+    check_staged_movie(MovieReference::Saved, false);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn failed_timeline_preserves_a_staged_movie_in_redo() {
+    check_staged_movie(MovieReference::Redo, false);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cancelled_timeline_preserves_a_staged_movie_in_an_alternate_branch() {
+    check_staged_movie(MovieReference::Branch, true);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn failed_timeline_preserves_a_staged_movie_in_undo() {
+    check_staged_movie(MovieReference::Undo, false);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn check_staged_movie(state: MovieReference, cancel: bool) {
+    use crate::project::render_queue::OutputFormat;
+    use std::sync::{Arc, Mutex, mpsc};
+
+    struct FailSecond(Mutex<Option<mpsc::Sender<String>>>, Mutex<mpsc::Receiver<()>>);
+    impl crate::Exporter for FailSecond {
+        fn formats(&self) -> Vec<OutputFormat> {
+            vec![OutputFormat::ProRes]
+        }
+        fn export(&self, job: &crate::ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<crate::ExportResult, String> {
+            if let Some(tx) = self.0.lock().unwrap().take() {
+                std::fs::write(job.path, b"first movie").unwrap();
+                tx.send(job.path.into()).unwrap();
+                return Ok(crate::ExportResult { path: job.path.into(), ..Default::default() });
+            }
+            self.1.lock().unwrap().recv().unwrap();
+            Err("second movie failed".into())
+        }
+    }
+
+    let mut f = overridden_timeline(&format!("override-late-{state:?}"));
+    f.s.execute("layer.addItem", json!({"item":"Inner"})).unwrap();
+    f.s.execute("essential.set", json!({"control":"Fade","value":75})).unwrap();
+    let (ready, first) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    f.s.exporter = Some(Arc::new(FailSecond(Mutex::new(Some(ready)), Mutex::new(paused))));
+    let job = f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml"),"background":true})).unwrap();
+    let movie = first.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    let mut restore = None;
+    match state {
+        MovieReference::Live => {
+            f.footage(&movie);
+        }
+        MovieReference::Saved => save_then_undo_movie_import(&mut f.s, &movie),
+        _ => {
+            let id = import_movie(&mut f.s, &movie);
+            restore = Some((id, f.s.current_state_id()));
+            if state == MovieReference::Undo {
+                f.s.edit("Remove import", None, |project, _| {
+                    project.items.remove(&id);
+                    Ok(())
+                })
+                .unwrap();
+            } else {
+                assert!(f.s.undo());
+                if state == MovieReference::Branch {
+                    f.s.execute("layer.addItem", json!({"item":"Inner"})).unwrap();
+                    assert!(f.s.history.redo.is_empty());
+                }
+            }
+            assert!(f.s.project.item(id).is_none());
+            assert!(f.s.saved_project.item(id).is_none());
+        }
+    }
+    let adopted = f.read(&movie);
+    if cancel {
+        assert!(f.s.cancel_job(job["job"].as_str().unwrap()));
+    }
+    resume.send(()).unwrap();
+    f.s.wait_jobs();
+    let done = f.s.job_log.last().unwrap();
+    assert_eq!(done.status, if cancel { "cancelled" } else { "failed" });
+    if !cancel {
+        assert!(done.message.contains("second movie failed"), "{}", done.message);
+    }
+    if let Some((id, at)) = restore {
+        match state {
+            MovieReference::Undo => assert!(f.s.undo()),
+            MovieReference::Redo => assert!(f.s.redo()),
+            _ => assert!(f.s.goto_history(&at)),
+        }
+        assert!(f.s.project.item(id).is_some());
+    }
+    assert!(!f.path("Cut.xml").exists());
+    assert_eq!(std::fs::read(&movie).ok(), Some(adopted));
+    assert_eq!(std::fs::read_dir(&f.dir).unwrap().filter(|e| e.as_ref().unwrap().path().is_dir()).count(), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_disabled_override_picture_keeps_nested_sound_without_an_encoder() {
+    let mut f = overridden_timeline("override-sound");
+    f.s.exporter = None;
+    let host = f.s.active_comp_id().unwrap();
+    let audio = f.footage("music.wav");
+    let project = std::sync::Arc::make_mut(&mut f.s.project);
+    let ItemKind::Footage(sound) = &mut project.item_mut(audio).unwrap().kind else { panic!("footage") };
+    sound.kind = crate::project::FootageKind::Audio;
+    sound.has_video = false;
+    sound.has_audio = true;
+    let instance = &mut project.comp_mut(host).unwrap().layers[0];
+    instance.switches.video = false;
+    instance.switches.audio = true;
+    let LayerSource::Comp { item: inner } = instance.source else { panic!("precomp") };
+    f.s.execute("layer.addItem", json!({"comp":inner.0, "item":audio.0})).unwrap();
+    let out = f.s.execute("file.exportTimeline", json!({"comp":host.0,"path":f.text("Cut.xml")})).unwrap();
+    assert_eq!(out["prerendered"], json!([]));
+    assert_eq!(out["sequences"], 2);
+    assert_eq!(out["audioTracks"], 2);
+    assert_eq!(out["warnings"], json!([]));
+    let xml = String::from_utf8(f.read("Cut.xml")).unwrap();
+    assert!(xml.contains("music.wav"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_hidden_ancestor_keeps_nested_audio_and_a_visible_sibling_still_needs_the_movie() {
+    use effectcraft_interchange::{ExportOptions, plan_prerender};
+
+    let mut f = overridden_timeline("override-ancestor");
+    f.s.exporter = None;
+    let host = f.s.active_comp_id().unwrap();
+    let child = f.s.project.comp(host).unwrap().layers[0].id;
+    let audio = f.footage("theme.wav");
+    let project = std::sync::Arc::make_mut(&mut f.s.project);
+    let ItemKind::Footage(sound) = &mut project.item_mut(audio).unwrap().kind else { panic!("footage") };
+    sound.kind = crate::project::FootageKind::Audio;
+    sound.has_video = false;
+    sound.has_audio = true;
+    let LayerSource::Comp { item: inner } = project.comp(host).unwrap().layers[0].source else { panic!("precomp") };
+    f.s.execute("layer.addItem", json!({"comp":inner.0, "item":audio.0})).unwrap();
+    f.s.execute("essential.addProperty", json!({"comp":host.0,"layer":child.0,"path":"transform/opacity","name":"Outer Fade"})).unwrap();
+    f.comp("Outer");
+    let outer = f.s.active_comp_id().unwrap();
+    f.s.execute("layer.addItem", json!({"item":host.0})).unwrap();
+    f.s.execute("essential.set", json!({"control":"Outer Fade","value":50})).unwrap();
+    let parent = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[0];
+    parent.switches.video = false;
+    parent.switches.audio = true;
+    let out = f.s.execute("file.exportTimeline", json!({"path":f.text("Sound.xml")})).unwrap();
+    assert_eq!(out["prerendered"], json!([]));
+    assert_eq!(out["warnings"], json!([]));
+    assert_eq!(out["audioTracks"], 3);
+    assert!(String::from_utf8(f.read("Sound.xml")).unwrap().contains("theme.wav"));
+
+    f.s.execute("layer.addItem", json!({"item":host.0})).unwrap();
+    for _ in 0..2 {
+        assert_eq!(plan_prerender(&f.s.project, outer, &ExportOptions::default()), vec![(host, child)]);
+        std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers.reverse();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn nested_trims_require_only_movies_seen_through_at_least_one_instance() {
+    use effectcraft_interchange::{ExportOptions, plan_prerender};
+    use effectcraft_time::Tick;
+
+    let mut f = overridden_timeline("override-trim");
+    f.s.exporter = None;
+    let host = f.s.active_comp_id().unwrap();
+    let child = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(host).unwrap().layers[0];
+    let t = |frame| Tick::from_units(frame, 10);
+    child.in_point = t(2);
+    child.out_point = t(3);
+    let movie = (host, child.id);
+    f.comp("Outer");
+    let outer = f.s.active_comp_id().unwrap();
+    for _ in 0..2 {
+        f.s.execute("layer.addItem", json!({"item":host.0})).unwrap();
+    }
+    // The two instances show [0,2) and [3,5). Their gap is the only
+    // part of Host where the overridden child is active.
+    let layers = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers;
+    layers[0].out_point = t(2);
+    layers[1].start_time = -t(3);
+    layers[1].out_point = t(2);
+    let out = f.s.execute("file.exportTimeline", json!({"path":f.text("Trim.xml")})).unwrap();
+    assert_eq!(out["prerendered"], json!([]));
+    assert_eq!(out["warnings"], json!([]));
+    let plan = |s: &Session| plan_prerender(&s.project, outer, &ExportOptions::default());
+    assert!(plan(&f.s).is_empty());
+
+    // Move the second source in by a frame. It now needs the movie even
+    // when the writer encounters the trimmed instance first.
+    std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[1].start_time = -t(2);
+    assert_eq!(plan(&f.s), [movie]);
+    std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers.reverse();
+    assert_eq!(plan(&f.s), [movie]);
+    let error = f.s.execute("file.exportTimeline", json!({"path":f.text("Visible.xml")})).unwrap_err();
+    assert!(error.to_string().contains("cannot pre-render Essential Properties"));
+    // Two visible instances still share one movie.
+    std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[1].out_point = t(4);
+    assert_eq!(plan(&f.s), [movie]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn nested_trims_map_through_reversed_and_stretched_ancestors() {
+    use effectcraft_interchange::{ExportOptions, plan_prerender};
+    use effectcraft_time::Tick;
+
+    let mut f = overridden_timeline("override-stretched");
+    let host = f.s.active_comp_id().unwrap();
+    let t = |frame| Tick::from_units(frame, 10);
+    let child = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(host).unwrap().layers[0];
+    child.in_point = t(2);
+    child.out_point = t(3);
+    let movie = (host, child.id);
+    f.comp("Middle");
+    let middle = f.s.active_comp_id().unwrap();
+    f.s.execute("layer.addItem", json!({"item":host.0})).unwrap();
+    std::sync::Arc::make_mut(&mut f.s.project).comp_mut(middle).unwrap().layers[0].stretch = 200.0;
+    f.comp("Outer");
+    let outer = f.s.active_comp_id().unwrap();
+    f.s.execute("layer.addItem", json!({"item":middle.0})).unwrap();
+    let parent = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[0];
+    parent.start_time = t(5);
+    parent.stretch = -100.0;
+    parent.in_point = t(2);
+    // Starting at frame 2 samples frame 3 in Middle and 1.5 in Host.
+    // Starting at 1 instead reaches frame 4 and thus the first sample of the child.
+    assert!(plan_prerender(&f.s.project, outer, &ExportOptions::default()).is_empty());
+    std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[0].in_point = t(1);
+    assert_eq!(plan_prerender(&f.s.project, outer, &ExportOptions::default()), [movie]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn nested_trims_reverse_includes_the_first_sample_and_excludes_the_end() {
+    use effectcraft_interchange::{ExportOptions, plan_prerender};
+    use effectcraft_time::Tick;
+    let mut f = overridden_timeline("override-reverse");
+    let host = f.s.active_comp_id().unwrap();
+    let t = |frame| Tick::from_units(frame, 10);
+    let child = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(host).unwrap().layers[0];
+    child.in_point = t(2);
+    child.out_point = t(3);
+    let movie = (host, child.id);
+    f.comp("Outer");
+    let outer = f.s.active_comp_id().unwrap();
+    f.s.execute("layer.addItem", json!({"item":host.0})).unwrap();
+    let parent = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[0];
+    parent.start_time = t(3);
+    parent.stretch = -100.0;
+    parent.in_point = t(1);
+    parent.out_point = t(2);
+    assert_eq!(plan_prerender(&f.s.project, outer, &ExportOptions::default()), [movie]);
+    let rendered = effectcraft_interchange::Prerendered {
+        path: "trim.mov".into(),
+        width: 16,
+        height: 16,
+        frame_rate: f.s.project.comp(host).unwrap().frame_rate,
+        duration: t(1),
+    };
+    let out = effectcraft_interchange::export(&f.s.project, outer, &ExportOptions::default(), &std::collections::HashMap::from([(movie, rendered)])).unwrap();
+    assert!(out.warnings.iter().any(|warning| warning.contains("outside the parent trims")));
+    let child = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(host).unwrap().layers[0];
+    child.in_point = t(1);
+    child.out_point = t(1) + Tick(1);
+    assert!(plan_prerender(&f.s.project, outer, &ExportOptions::default()).is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn nested_trims_follow_the_preserved_frame_through_a_stretched_child() {
+    use effectcraft_interchange::{ExportOptions, plan_prerender};
+    use effectcraft_time::Tick;
+
+    let mut f = overridden_timeline("override-preserved");
+    let host = f.s.active_comp_id().unwrap();
+    let t = |hundredths| Tick::from_units(hundredths, 100);
+    let child = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(host).unwrap().layers[0];
+    child.in_point = t(10);
+    child.out_point = t(11);
+    let movie = (host, child.id);
+    f.comp("Middle");
+    let middle = f.s.active_comp_id().unwrap();
+    f.s.execute("layer.addItem", json!({"item":host.0})).unwrap();
+    std::sync::Arc::make_mut(&mut f.s.project).comp_mut(middle).unwrap().layers[0].stretch = 200.0;
+    f.comp("Outer");
+    let outer = f.s.active_comp_id().unwrap();
+    f.s.execute("layer.addItem", json!({"item":middle.0})).unwrap();
+    let parent = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[0];
+    parent.start_time = -t(25);
+    parent.out_point = t(1);
+    let plan = |s: &Session| plan_prerender(&s.project, outer, &ExportOptions::default());
+    assert!(plan(&f.s).is_empty());
+    // Middle holds 0.20 at 10 fps, so the stretched child samples 0.10.
+    std::sync::Arc::make_mut(&mut f.s.project).comp_mut(middle).unwrap().preserve_frame_rate = true;
+    assert_eq!(plan(&f.s), [movie]);
+    // A movie visible only between two held frames is not needed.
+    let project = std::sync::Arc::make_mut(&mut f.s.project);
+    project.comp_mut(outer).unwrap().layers[0].out_point = t(10);
+    let child = &mut project.comp_mut(host).unwrap().layers[0];
+    child.in_point = t(12);
+    child.out_point = t(14);
+    assert!(plan(&f.s).is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn nested_trims_warn_in_the_finished_background_job() {
+    use effectcraft_time::Tick;
+    let mut f = overridden_timeline("override-sharing");
+    let host = f.s.active_comp_id().unwrap();
+    f.comp("Outer");
+    f.s.execute("layer.addItem", json!({"item":host.0})).unwrap();
+    let outer = f.s.active_comp_id().unwrap();
+    std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[0].out_point = Tick::from_units(2, 10);
+    f.s.execute("file.exportTimeline", json!({"path":f.text("Share.xml"), "background":true})).unwrap();
+    f.s.wait_jobs();
+    let done = f.s.job_log.last().unwrap();
+    assert_eq!(done.status, "done");
+    assert!(done.result["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("outside the parent trims")));
+    assert!(done.message.contains("outside the parent trims"), "{}", done.message);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn nested_trims_keep_a_long_preserved_sequence_compact() {
+    use effectcraft_interchange::{ExportOptions, try_plan_prerender};
+    let mut f = overridden_timeline("override-long");
+    let host = f.s.active_comp_id().unwrap();
+    f.comp("Outer");
+    f.s.execute("layer.addItem", json!({"item":host.0})).unwrap();
+    let outer = f.s.active_comp_id().unwrap();
+    let project = std::sync::Arc::make_mut(&mut f.s.project);
+    let comp = project.comp_mut(host).unwrap();
+    comp.preserve_frame_rate = true;
+    let end = comp.frame_rate.tick_of(1_000_001);
+    comp.duration = end;
+    let layer = &mut comp.layers[0];
+    let movie = (host, layer.id);
+    layer.in_point = end - comp.frame_rate.frame_duration();
+    layer.out_point = end;
+    let parent = project.comp_mut(outer).unwrap();
+    parent.duration = end;
+    parent.layers[0].out_point = end;
+    assert_eq!(try_plan_prerender(project, outer, &ExportOptions::default()).unwrap(), [movie]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn dropping_a_session_keeps_movies_another_project_could_have_adopted() {
     for state in ["unused", "imported", "undone", "resaved"] {
         let mut f = overridden_timeline(&format!("discard-timeline-{state}"));
-        f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml"),"background":true,"precomps":"prerender"})).unwrap();
+        f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml"),"background":true})).unwrap();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while f.s.jobs().iter().any(|j| j.running) {
             assert!(std::time::Instant::now() < until, "pre-render did not finish");
@@ -207,7 +673,7 @@ fn desktop_exit_waits_for_cancellation_and_preserves_the_last_file() {
     let mut f = overridden_timeline("timeline-on-exit");
     let (tx, rx) = mpsc::channel();
     f.s.exporter = Some(Arc::new(Encoding(tx)));
-    f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml"),"background":true,"precomps":"prerender"})).unwrap();
+    f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml"),"background":true})).unwrap();
     let movie = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
     f.s.discard_timeline_exports();
     assert!(f.s.tasks.is_empty());
