@@ -190,6 +190,13 @@ fn the_composition_header_menu_leaves_view_options_disabled_without_a_comp() {
     let menu = format!("panel.menu.{}", PanelKind::Composition.id());
     click(&mut h, &menu);
     let status = h.state().ui.status.clone();
+    let viewers = h.state().ui.viewers.len();
+    click(&mut h, &format!("{menu}.newViewer"));
+    assert_eq!(h.state().ui.viewers.len(), viewers, "a disabled row does not add a viewer");
+    assert!(!h.state().ui.dock.is_docked(PanelKind::Viewer(1)), "nor docks one");
+    assert_eq!(h.state().ui.status, status, "the disabled New Viewer row does not invoke the command");
+    assert!(h.state().auto.find(&format!("{menu}.newViewer")).is_some(), "the disabled New Viewer row does not dismiss the menu");
+
     click(&mut h, &format!("{menu}.viewOptions"));
     assert!(h.state().dialog.is_none(), "a disabled row does not open View Options");
     assert_eq!(h.state().ui.status, status, "the disabled row does not invoke the command");

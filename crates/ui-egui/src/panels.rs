@@ -397,13 +397,15 @@ pub(crate) fn panel_menu_area(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
                             ui.separator();
                         }
                         let params = serde_json::json!({});
-                        for (key, command, label) in [
-                            ("newViewer", "view.newViewer", "New Viewer"),
-                            ("viewOptions", "view.options", "View Options…"),
-                            ("grid", "view.grid", "Show Grid"),
-                            ("safeMargins", "view.safeMargins", "Title/Action Safe"),
+                        // New Viewer and View Options… follow their registered commands' availability;
+                        // Show Grid and Title/Action Safe stay enabled as before.
+                        for (key, command, label, registered) in [
+                            ("newViewer", "view.newViewer", "New Viewer", true),
+                            ("viewOptions", "view.options", "View Options…", true),
+                            ("grid", "view.grid", "Show Grid", false),
+                            ("safeMargins", "view.safeMargins", "Title/Action Safe", false),
                         ] {
-                            let enabled = command != "view.options" || app.session.active_comp_id().is_some();
+                            let enabled = !registered || app.session.is_enabled(command);
                             let response = ui.add_enabled(enabled, egui::Button::new(crate::i18n::context_item(command, &params, label)));
                             app.auto.add(&format!("{scope}.{key}"), response.rect, label);
                             if response.clicked() {
