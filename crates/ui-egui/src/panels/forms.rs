@@ -1135,6 +1135,8 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         if previewing {
             super::live_preview::checkbox(ui, &mut app.auto, &mut preview_on, "form.preview");
         }
+        // Check the fields as this frame shows them, so the message and OK's state are not a frame behind.
+        f.error = f.check.and_then(|check| check(&app.session, &f.params()).err()).map(|e| e.to_string());
         if f.check.is_some() {
             let r = ui.colored_label(t.danger, f.error.as_deref().map(tr).unwrap_or_default());
             if let Some(error) = &f.error {
@@ -1186,6 +1188,10 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         }
     }
     let enter = !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+    if browse.is_some() {
+        // A picked path changed the fields after the dialog was drawn; draw the new check next frame.
+        ctx.request_repaint();
+    }
     f.error = f.check.and_then(|check| check(&app.session, &f.params()).err()).map(|e| e.to_string());
     valid &= f.error.is_none();
     let params = f.params();
@@ -1204,8 +1210,12 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 app.dialog_state.form.preview = None;
             }
             Err(e) if f.check.is_some() => {
+                // The check passed but the command refused: the status line keeps the reason, since the
+                // next frame's check no longer has an error to show.
+                app.ui.status = e.to_string();
                 app.dialog = Some(Dialog::Form);
                 app.dialog_state.form.error = Some(e.to_string());
+                ctx.request_repaint();
             }
             Err(e) => app.ui.status = e.to_string(),
         }
@@ -1411,6 +1421,63 @@ mod tests {
         assert_eq!(app.dialog_state.form.params()["value"], json!([42.0, 540.0]));
         frame(&mut app, vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
         assert!(app.dialog.is_none(), "one Enter confirms");
+    }
+
+    /// A Mask Shape form with a mask to reshape, for the tests below.
+    fn mask_shape_form(app: &mut EffectcraftApp, bounds: serde_json::Value) {
+        app.session.execute("comp.new", json!({"name": "Comp", "width": 640, "height": 360, "frameRate": 24, "duration": 1})).unwrap();
+        let layer = app.session.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+        let mask = app.session.execute("layer.addMask", json!({})).unwrap()["mask"].as_u64().unwrap();
+        let comp = app.session.active_comp_id().unwrap().0;
+        app.dialog_state.form = Form {
+            title: "Mask Shape".into(),
+            command: "layer.mask.shape".into(),
+            base: json!({"comp": comp, "layer": layer, "mask": mask, "bounds": bounds}),
+            fields: vec![],
+            preview: None,
+            check: Some(effectcraft_engine::commands::mask_shape_check),
+            error: None,
+        };
+        app.dialog = Some(Dialog::Form);
+    }
+
+    /// The check passes, but the command refuses (here a command gate). The refusal reaches the
+    /// status line, not only the dialog, which the next frame's check would clear.
+    #[test]
+    fn a_mask_shape_refused_after_its_check_says_why_on_the_status_line() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        mask_shape_form(&mut app, json!([0, 0, 40, 30]));
+        app.session.command_gate =
+            Some(std::sync::Arc::new(|_: &mut effectcraft_engine::Session, _: &str, _: &serde_json::Value| -> std::result::Result<(), String> {
+                Err("gate refused it".into())
+            }));
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let tokens = app.tokens;
+        ctx.run_ui(egui::RawInput { events: vec![enter], ..Default::default() }, |ui| show_form(&mut app, ui.ctx(), &tokens)).textures_delta.clear();
+        assert!(matches!(app.dialog, Some(Dialog::Form)), "the dialog stays open for a fix");
+        assert!(app.ui.status.contains("gate refused it"), "the status line says why: {:?}", app.ui.status);
+    }
+
+    /// The validation message and OK's state come from the fields this frame shows, so an invalid
+    /// box is reported on the frame it is drawn, not one frame later.
+    #[test]
+    fn a_mask_shape_form_reports_an_invalid_box_on_its_first_frame() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        mask_shape_form(&mut app, json!([50, 0, 40, 30]));
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        let tokens = app.tokens;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.auto.begin_frame();
+            show_form(&mut app, ui.ctx(), &tokens);
+        })
+        .textures_delta
+        .clear();
+        assert!(app.auto.elements.iter().any(|e| e.id == "form.error"), "the first frame already shows the message");
     }
 
     /// Go to Time shows the time as the project displays it, so with Frames numbered from 1 the

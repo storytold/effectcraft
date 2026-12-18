@@ -673,10 +673,28 @@ enum MaskShape {
 }
 
 fn mask_shape_box(c: &str, p: &Value) -> Result<[f64; 4]> {
-    let four = |k: &str| p.get(k).and_then(Value::as_array).filter(|a| a.len() == 4).map(|a| [0, 1, 2, 3].map(|i| a[i].as_f64().unwrap_or(f64::NAN)));
-    let b = match (four("bounds"), four("rect")) {
+    // A key that is present must hold four entries; an absent or null key counts as not given.
+    let four = |k: &str| -> Result<Option<[f64; 4]>> {
+        match p.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => {
+                let a = v.as_array().filter(|a| a.len() == 4).ok_or_else(|| bad(c, format!("`{k}` takes four numbers")))?;
+                Ok(Some([0, 1, 2, 3].map(|i| a[i].as_f64().unwrap_or(f64::NAN))))
+            }
+        }
+    };
+    let b = match (four("bounds")?, four("rect")?) {
         (Some(b), None) => b,
-        (None, Some(r)) => [r[0], r[1], r[0] + r[2], r[1] + r[3]],
+        (None, Some(r)) => {
+            if r.iter().any(|v| !v.is_finite()) {
+                return Err(bad(c, "the box needs four numbers"));
+            }
+            let b = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
+            if b.iter().any(|v| !v.is_finite()) {
+                return Err(bad(c, "the box is too large: its far edge leaves the range of numbers"));
+            }
+            b
+        }
         (Some(_), Some(_)) => return Err(bad(c, "give `bounds` or `rect`, not both")),
         (None, None) => return Err(bad(c, "missing `bounds` [left, top, right, bottom] or `rect` [left, top, width, height] (layer px)")),
     };
@@ -699,6 +717,10 @@ fn refuse_flat_box(c: &str, b: [f64; 4], need_length: [bool; 2]) -> Result<()> {
 }
 
 fn path_box(sp: &ShapePath) -> Option<[f64; 4]> {
+    // One vertex makes a path with no segment, which kurbo bounds as the empty box at 0,0.
+    if let [v] = sp.vertices.as_slice() {
+        return Some([v[0], v[1], v[0], v[1]]);
+    }
     let r = effectcraft_path::bounds(&[effectcraft_path::to_kurbo(sp)])?;
     Some([r.x0, r.y0, r.x1, r.y1])
 }
@@ -730,6 +752,10 @@ fn reshaped(c: &str, old: &ShapePath, b: [f64; 4], shape: MaskShape) -> Result<S
         MaskShape::Keep => {
             let from = path_box(old).ok_or_else(|| bad(c, "the mask has no shape to keep"))?;
             refuse_flat_box(c, b, [from[2] > from[0], from[3] > from[1]])?;
+            // fit_path divides by the source width and height; once those overflow it would collapse the axis.
+            if !(from[2] - from[0]).is_finite() || !(from[3] - from[1]).is_finite() {
+                return Err(bad(c, "the mask is too large to keep its shape: its width or height leaves the range of numbers"));
+            }
             return Ok(fit_path(old, from, b));
         }
         MaskShape::Rect => ShapePath::rect(centre, w, h),
@@ -771,11 +797,15 @@ fn mask_shape_plan(s: &Session, p: &Value) -> Result<MaskShapePlan> {
     }
     refuse_locked_masks(s, cid, &targets, c)?;
     let b = mask_shape_box(c, p)?;
-    let shape = match str_p(p, "shape") {
-        None | Some("rect") => MaskShape::Rect,
-        Some("ellipse") => MaskShape::Ellipse,
-        Some("keep") => MaskShape::Keep,
-        Some(other) => return Err(bad(c, format!("shape: rect|ellipse|keep, not `{other}`"))),
+    let shape = match p.get("shape") {
+        None | Some(Value::Null) => MaskShape::Rect,
+        Some(v) => match v.as_str() {
+            Some("rect") => MaskShape::Rect,
+            Some("ellipse") => MaskShape::Ellipse,
+            Some("keep") => MaskShape::Keep,
+            Some(other) => return Err(bad(c, format!("shape: rect|ellipse|keep, not `{other}`"))),
+            None => return Err(bad(c, "shape: rect|ellipse|keep, as text")),
+        },
     };
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let time = s.time_of(cid);

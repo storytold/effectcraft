@@ -6729,6 +6729,7 @@ fn mask_shape_link(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    widgets::focus_outline(ui, &resp, &app.tokens);
     app.auto.add(&format!("timeline.prop.{uid}.value"), r, &prop.name);
     if resp.clicked() {
         actions.push(("layer.mask.shape".into(), json!({"layer": layer.id.0, "mask": mask})));

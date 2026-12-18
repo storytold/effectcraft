@@ -655,6 +655,59 @@ fn mask_shape_names_what_is_wrong_with_the_box() {
 }
 
 #[test]
+fn mask_shape_refuses_a_malformed_box_or_shape_before_editing() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let m = s.execute("layer.addMask", json!({})).unwrap()["mask"].as_u64().unwrap();
+    let before = mask_path(&s, a, m);
+    let err = |s: &mut Session, p: Value| s.execute("layer.mask.shape", p).unwrap_err().to_string();
+    assert!(
+        err(&mut s, json!({"layer": a, "mask": m, "bounds": [0, 0, 40], "rect": [10, 20, 30, 40]})).contains("bounds"),
+        "a wrong-length `bounds` is not ignored"
+    );
+    assert!(err(&mut s, json!({"layer": a, "mask": m, "bounds": "0,0,40,30"})).contains("bounds"), "a `bounds` that is not a list");
+    assert!(err(&mut s, json!({"layer": a, "mask": m, "rect": [0, 0, 40, 30], "shape": 3})).contains("shape"), "a `shape` that is not text");
+    assert!(err(&mut s, json!({"layer": a, "mask": m, "rect": [0, 0, 40, 30], "shape": ["rect"]})).contains("shape"), "a `shape` that is a list");
+    assert_eq!(mask_path(&s, a, m), before, "nothing changes when the request is refused");
+}
+
+#[test]
+fn mask_shape_names_a_rect_whose_far_edge_overflows_as_too_large() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let m = s.execute("layer.addMask", json!({})).unwrap()["mask"].as_u64().unwrap();
+    let e = s.execute("layer.mask.shape", json!({"layer": a, "mask": m, "rect": [1e308, 0, 1e308, 1]})).unwrap_err().to_string();
+    assert!(!e.contains("four numbers"), "the four numbers are finite; only their sum overflows: {e}");
+    assert!(e.contains("too large"), "{e}");
+}
+
+#[test]
+fn mask_shape_keep_refuses_a_source_whose_width_overflows() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let m = s.execute("mask.new", json!({"layer": a, "vertices": [[-1e308, 0], [1e308, 50]], "closed": false})).unwrap()["mask"].as_u64().unwrap();
+    let before = mask_path(&s, a, m);
+    let r = s.execute("layer.mask.shape", json!({"layer": a, "mask": m, "bounds": [0, 0, 100, 50], "shape": "keep"}));
+    assert!(r.is_err(), "the source is too wide to scale without losing its shape");
+    assert_eq!(mask_path(&s, a, m), before);
+}
+
+#[test]
+fn a_single_vertex_mask_has_its_point_as_its_box_and_keep_places_the_point() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let m = s.execute("mask.new", json!({"layer": a, "vertices": [[30, 40]], "closed": false})).unwrap()["mask"].as_u64().unwrap();
+    assert_eq!(mask_bounds(&mut s, a, m), [30.0, 40.0, 30.0, 40.0], "its box is the point, not the origin");
+    let want = [100.0, 100.0, 200.0, 160.0];
+    s.execute("layer.mask.shape", json!({"layer": a, "mask": m, "bounds": want, "shape": "keep"})).unwrap();
+    let [x, y] = mask_path(&s, a, m).vertices[0];
+    let inside = x >= want[0] && x <= want[2] && y >= want[1] && y <= want[3];
+    assert!(inside, "the point lands inside the box: {x}, {y}");
+    let centre = [(want[0] + want[2]) / 2.0, (want[1] + want[3]) / 2.0];
+    assert!((x - centre[0]).abs() < 1e-9 && (y - centre[1]).abs() < 1e-9, "at the box centre, not shifted by it: {x}, {y}");
+}
+
+#[test]
 fn mask_shape_keep_moves_a_flat_mask_along_its_long_axis() {
     let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");

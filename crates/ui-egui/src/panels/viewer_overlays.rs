@@ -202,12 +202,16 @@ pub(crate) fn draw_form_preview(app: &mut EffectcraftApp, painter: &egui::Painte
     let col = Color32::from_rgb(color[0], color[1], color[2]);
     let line = flatten(&sp, &m, map);
     let area = line.iter().fold(Rect::NOTHING, |r, p| r.union(Rect::from_center_size(*p, vec2(1.0, 1.0))));
+    // flatten drops an outline whose box is beyond f32::MAX; then nothing is drawn, so nothing is registered.
+    let drawn = !line.is_empty();
     painter.add(egui::Shape::line(line, Stroke::new(2.0, col)));
     for v in &sp.vertices {
         let c = m.apply(gv2(v[0], v[1]));
         painter.circle_filled(map.to_screen([c.x, c.y]), 3.0, col);
     }
-    app.auto.add("viewer.maskShapePreview", area, "Mask Shape preview");
+    if drawn {
+        app.auto.add("viewer.maskShapePreview", area, "Mask Shape preview");
+    }
 }
 
 /// Draw the masks and (on shape layers) shape paths of a selected layer with their vertices;
