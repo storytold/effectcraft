@@ -329,11 +329,15 @@ impl Session {
         match (self.agent_footage.clone(), own) {
             (Some(wrap), own) => {
                 let own = own.unwrap_or_else(|| self.footage.clone());
-                self.footage = wrap(own.clone());
+                self.footage = (wrap.source)(own.clone());
+                self.project_recovery = Some(wrap.recovery);
                 self.unconfined_footage = Some(own);
             }
             (None, Some(own)) if agents_project_again => self.unconfined_footage = Some(own),
-            (None, Some(own)) => self.footage = own,
+            (None, Some(own)) => {
+                self.footage = own;
+                self.project_recovery = None;
+            }
             (None, None) => {}
         }
         self.project = Arc::new(p);
