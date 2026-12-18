@@ -343,6 +343,40 @@ fn resident_viewer_pass_matches_upload_and_keeps_cached_pixels() {
     slot.free(Some(&rs));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn passive_native_display_releases_the_previous_bake() {
+    use crate::frames::{FrameImage, FrameKey};
+    use crate::panels::viewers::{PassiveTexture, on_close, panel, set_texture};
+
+    let _g = DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(d) = device() else { return };
+    let rs = render_state(&d);
+    let mut app = crate::EffectcraftApp::new(Default::default());
+    app.wgpu = Some(rs.clone());
+    app.window_wgpu = Some(rs.clone());
+    let ctx = egui::Context::default();
+    let source = Source::Rgba8(Arc::new(egui::ColorImage::filled([4, 4], egui::Color32::RED)));
+    let gpu = app.display_gpu().expect("display pass on the test device");
+    let frame = Arc::new(effectcraft_gpu::DisplayFrame { texture: gpu.upload(&d.device, &d.queue, &source, 1, None), width: 4, height: 4 });
+    let key = FrameKey { revision: 1, content: 1, comp: 1, frame: 0, scale: 1000, view: 0, opts: 0 };
+    let registered = |id| rs.renderer.read().texture(&id).is_some();
+    for _ in 0..2 {
+        let dc = DisplayColor::from_lut(test_lut(0.9));
+        set_texture(&mut app, &ctx, 1, key, FrameImage::Gpu(frame.clone()), Some(dc), 1);
+        let PassiveTexture::Baked(bake) = &app.passive_tex[&1].1 else { panic!("missing passive conversion") };
+        let baked = bake.id().expect("registered conversion");
+        assert!(registered(baked));
+        set_texture(&mut app, &ctx, 1, key, FrameImage::Gpu(frame.clone()), None, 2);
+        assert!(!registered(baked), "native display left a baked texture behind");
+    }
+    let PassiveTexture::Gpu(native, _) = &app.passive_tex[&1].1 else { panic!("missing native registration") };
+    let native = *native;
+    assert!(registered(native));
+    on_close(&mut app, panel(1));
+    assert!(!registered(native));
+}
+
 /// The mips: each texel the rounded mean of the 2 × 2 texels above it, and at the edge of an
 /// odd-sized level above also of its last column / row, so no frame pixel is dropped.
 #[test]
