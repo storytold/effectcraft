@@ -2,11 +2,13 @@ use super::*;
 
 impl EffectcraftApp {
     /// Frame Render Time: how long the frame on screen in the active viewer took to render, in
-    /// milliseconds (`None` when it wasn't timed).
+    /// milliseconds (`None` when it wasn't timed). A frame read back from the disk cache is timed
+    /// as its read.
     pub fn frame_render_ms(&self) -> Option<f64> {
         let (_, shown) = self.viewer_shown.as_ref()?;
         let (key, took) = self.viewer_shown_render_time.as_ref()?;
-        (key == shown).then_some(took.as_secs_f64() * 1000.0)
+        let active = self.session.active_comp_id()?;
+        (key == shown && shown.comp == active.0).then_some(took.as_secs_f64() * 1000.0)
     }
 
     /// The frame number on screen in the active viewer.

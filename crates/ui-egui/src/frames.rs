@@ -824,7 +824,7 @@ pub struct Frames {
     /// the OS refused the threads: those frames then render on `pool` too.
     lanes: Arc<[rayon::ThreadPool]>,
     ctx: Option<egui::Context>,
-    /// Render time of the last viewer (urgent) frame in ms, for the Info panel / perf readout.
+    /// Render time of the last viewer (urgent) frame in ms, for ui.inspect's renderMs.
     pub last_ms: Arc<Mutex<f64>>,
     content_keys: ContentKeys,
     /// Size and content hash for paths with no native metadata (the browser's file table): to

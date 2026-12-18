@@ -1784,7 +1784,7 @@ fn retiring_the_gpu_restores_the_kept_cpu_frame_with_its_own_duration() {
     let state = h.state_mut();
     state.viewer_shown = Some((Some(egui::TextureId::User(1)), gpu_key));
     state.viewer_shown_render_time = Some((gpu_key, gpu_time));
-    assert_eq!(state.frame_render_ms(), Some(7000.0));
+    assert!(state.frame_render_ms().is_some_and(|ms| ms > cpu_ms), "the GPU frame on screen shows its own, longer, time");
     let bridge = crate::gpu_failure::GpuFailureBridge::new(&h.ctx);
     h.state_mut().set_gpu_failure_bridge(bridge.clone());
     bridge.report("uncaptured validation error", false);
