@@ -24,27 +24,83 @@ pub const DEFAULT_SEQUENCE_RATE: FrameRate = FrameRate::FPS_30;
 /// Probe one file. Image sequences are made by the engine, which groups numbered stills
 /// (`effectcraft_engine::sequence`) and probes their first frame here.
 pub fn probe(path: impl AsRef<Path>) -> Result<Footage> {
+    probe_with_origin(path, false)
+}
+
+/// Validate a moved picture-clock edit against just its candidate stream.
+/// Inferred locations must never invoke document import or load companion files.
+#[cfg(any(unix, windows))]
+pub fn probe_picture_clock(path: &str, file: std::fs::File) -> Result<Footage> {
+    let mut timing = crate::craft_source::MpegClock::new(true);
+    let source = crate::stream::probe_open_file(Path::new(path), file, &mut timing)
+        .ok_or_else(|| MediaError::Unsupported("cannot verify saved MPEG picture timing".into()))??;
+    picture_footage(path, source, timing)
+}
+
+/// Validate a browser-backed edit using the supplied bytes.
+pub fn probe_picture_clock_bytes(path: &str, bytes: Arc<[u8]>) -> Result<Footage> {
+    let mut timing = crate::craft_source::MpegClock::new(true);
+    let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+    let source = crate::stream::open_bytes_with_origin(name, bytes, &mut timing)?;
+    picture_footage(path, source, timing)
+}
+
+fn picture_footage(path: &str, source: crate::stream::MediaSource, timing: crate::craft_source::MpegClock) -> Result<Footage> {
+    timing.check_playback().map_err(|reason| MediaError::Unsupported(reason.into()))?;
+    let mut footage = footage_from_source(path, &source);
+    footage.mpeg_picture_clock = true;
+    Ok(footage)
+}
+
+/// Match an ordinary recursive relink candidate without reopening its path.
+/// Keep movie reads indexed, including when checking a legacy MPEG edit.
+/// Only compatibility metadata is needed. The saved item retains its markers.
+#[cfg(any(unix, windows))]
+pub fn probe_relink_file(path: &str, mut file: std::fs::File) -> Result<Footage> {
+    use std::io::Seek;
+    let hint = Path::new(path);
+    let io = |e: std::io::Error| MediaError::Io(format!("{path}: {e}"));
+    let mut timing = crate::craft_source::MpegClock::new(false);
+    if !crate::STILL_EXTENSIONS.contains(&ext_of(hint).as_str())
+        && let Some(src) = crate::stream::probe_open_file(hint, file.try_clone().map_err(io)?, &mut timing)
+    {
+        let mut f = footage_from_source(path, &src?);
+        apply_movie_header(&mut f, crate::stream::movie_header_file(file).as_deref());
+        return Ok(f);
+    }
+    // On Windows the cloned reader can move the shared file cursor.
+    file.rewind().map_err(io)?;
+    let (bytes, _) = crate::read_open_regular_file(hint, file).map_err(io)?;
+    probe_bytes_with_origin(path, bytes.into(), false)
+}
+
+fn apply_movie_header(f: &mut Footage, header: Option<&[u8]>) {
+    turn_footage(f, header.map_or(Orientation::NoTransforms, video_turn));
+    correct_rate(f, header.and_then(video_rate));
+    trim_to_edits(f, header.and_then(video_shown));
+}
+
+/// Probe a file with the MPEG clock used to play the existing edit.
+pub fn probe_with_origin(path: impl AsRef<Path>, mpeg_picture_clock: bool) -> Result<Footage> {
     let path = path.as_ref();
     // A movie is read in place (its index), not loaded whole.
-    if let Some(src) = crate::stream::probe_source(path) {
+    let mut timing = crate::craft_source::MpegClock::new(mpeg_picture_clock);
+    if let Some(src) = crate::stream::probe_source_with_origin(path, &mut timing) {
         let mut f = footage_from_source(&path.to_string_lossy(), &src?);
+        f.mpeg_picture_clock = timing.applied;
         if ext_of(path) == "wav"
             && let Ok(bytes) = crate::read_regular_file(path)
         {
             f.markers = crate::wav_markers::read(&bytes);
         }
-        let header = crate::stream::movie_header(path);
-        let turn = header.as_deref().map_or(Orientation::NoTransforms, video_turn);
-        turn_footage(&mut f, turn);
-        correct_rate(&mut f, header.as_deref().and_then(video_rate));
-        trim_to_edits(&mut f, header.as_deref().and_then(video_shown));
+        apply_movie_header(&mut f, crate::stream::movie_header(path).as_deref());
         return Ok(f);
     }
     let bytes = crate::read_regular_file(path).map_err(|e| MediaError::Io(format!("{}: {e}", path.display())))?;
     if crate::MODEL_EXTENSIONS.contains(&ext_of(path).as_str()) {
         return probe_model(&path.to_string_lossy(), &bytes, &side_file_reader(path));
     }
-    probe_bytes(&path.to_string_lossy(), bytes.into())
+    probe_bytes_with_origin(&path.to_string_lossy(), bytes.into(), mpeg_picture_clock)
 }
 
 /// Reads the files a model file names (buffers, textures, MTL files). Like the pool, it follows only
@@ -123,6 +179,10 @@ pub fn probe_model(path: &str, bytes: &[u8], resolve: &dyn Fn(&str) -> Option<Ve
 
 /// Probe in-memory file contents; `path` names the footage (and is stored as `Footage::path`).
 pub fn probe_bytes(path: &str, bytes: Arc<[u8]>) -> Result<Footage> {
+    probe_bytes_with_origin(path, bytes, false)
+}
+
+fn probe_bytes_with_origin(path: &str, bytes: Arc<[u8]>, mpeg_picture_clock: bool) -> Result<Footage> {
     // DPX / Cineon film scans (our own reader; `image` has none).
     if let Some(f) = crate::dpx::probe(path, &bytes)? {
         return Ok(f);
@@ -154,8 +214,10 @@ pub fn probe_bytes(path: &str, bytes: Arc<[u8]>) -> Result<Footage> {
     let shown = video_shown(&bytes);
     // A WAV's cue points and XMP markers become the footage's markers.
     let markers = crate::wav_markers::read(&bytes);
-    let src = crate::stream::open_bytes(&name, bytes)?;
+    let mut timing = crate::craft_source::MpegClock::new(mpeg_picture_clock);
+    let src = crate::stream::open_bytes_with_origin(&name, bytes, &mut timing)?;
     let mut f = footage_from_source(path, &src);
+    f.mpeg_picture_clock = timing.applied;
     f.markers = markers;
     turn_footage(&mut f, turn);
     correct_rate(&mut f, rate);
@@ -166,7 +228,12 @@ pub fn probe_bytes(path: &str, bytes: Arc<[u8]>) -> Result<Footage> {
 /// [`probe_bytes`], and what the import left out of the file (see [`probe_noting`]): for the
 /// importers that probe bytes, as the browser's does.
 pub fn probe_bytes_noting(path: &str, bytes: Arc<[u8]>) -> Result<(Footage, Option<String>)> {
-    collect_left_out(|| probe_bytes(path, bytes))
+    probe_bytes_noting_with_origin(path, bytes, false)
+}
+
+/// Like [`probe_bytes_noting`] with the MPEG clock of an existing edit.
+pub fn probe_bytes_noting_with_origin(path: &str, bytes: Arc<[u8]>, mpeg_picture_clock: bool) -> Result<(Footage, Option<String>)> {
+    collect_left_out(|| probe_bytes_with_origin(path, bytes, mpeg_picture_clock))
 }
 
 /// A movie lasts as long as its video edit list shows (#2592): the reader reports the media
