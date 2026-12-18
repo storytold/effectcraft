@@ -120,7 +120,7 @@ fn blend_beside_pixel(body_mode: BlendMode, ring_mode: BlendMode, d: [f32; 4], b
             }
         };
         let (fb, fr) = (full(body_mode, body), full(ring_mode, ring));
-        let partition = std::array::from_fn(|i| fb[i] + fr[i] - d[i]);
+        let partition: [f32; 4] = std::array::from_fn(|i| fb[i] + fr[i] - d[i]);
         let share = |a: f32, b: f32| if a >= 1.0 { 0.0 } else { (b / (1.0 - a)).clamp(0.0, 1.0) };
         let k = match (is_classic(body_mode), is_classic(ring_mode)) {
             (true, true) => share(body[3], ring[3]).max(share(ring[3], body[3])),
