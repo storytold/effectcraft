@@ -345,6 +345,35 @@ fn resident_viewer_pass_matches_upload_and_keeps_cached_pixels() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn passive_native_display_retries_monitor_conversion_when_pixels_arrive() {
+    use crate::frames::{FrameImage, FrameKey};
+    use crate::panels::viewers::{PassiveTexture, set_texture};
+
+    let _g = DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(d) = device() else { return };
+    let rs = render_state(&d);
+    let mut app = crate::EffectcraftApp::new(Default::default());
+    // Native registration is available, but the display pass and readback are not.
+    app.wgpu = Some(rs.clone());
+    let ctx = egui::Context::default();
+    let pixels = Arc::new(egui::ColorImage::filled([4, 4], egui::Color32::RED));
+    let texture = DisplayGpu::new(&d.device).upload(&d.device, &d.queue, &Source::Rgba8(pixels.clone()), 1, None);
+    let frame = FrameImage::Gpu(Arc::new(effectcraft_gpu::DisplayFrame { texture, width: 4, height: 4 }));
+    let key = FrameKey { revision: 1, content: 1, comp: 1, frame: 0, scale: 1000, view: 0, opts: 0 };
+    set_texture(&mut app, &ctx, 1, key, frame.clone(), None, 1);
+    let PassiveTexture::Gpu(native, _) = &app.passive_tex[&1].1 else { panic!("missing initial texture") };
+    let native = *native;
+
+    let lut = test_lut(0.9);
+    set_texture(&mut app, &ctx, 1, key, frame, Some(DisplayColor::from_lut(lut.clone())), 2);
+    assert!(rs.renderer.read().texture(&native).is_some(), "keep the old texture until pixels arrive");
+    set_texture(&mut app, &ctx, 1, key, FrameImage::Cpu(pixels), Some(DisplayColor::from_lut(lut)), 2);
+    assert!(matches!(app.passive_tex[&1].1, PassiveTexture::Cpu(_)), "retry the same display change on the same frame");
+    assert!(rs.renderer.read().texture(&native).is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn passive_native_display_releases_the_previous_bake() {
     use crate::frames::{FrameImage, FrameKey};
     use crate::panels::viewers::{PassiveTexture, on_close, panel, set_texture};

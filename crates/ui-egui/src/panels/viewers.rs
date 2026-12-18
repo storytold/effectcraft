@@ -169,7 +169,6 @@ pub(crate) fn set_texture(
         k.revision = key.revision;
         return;
     }
-    ctx.data_mut(|d| d.insert_temp(dc_id, dkey));
     let smooth = app.session.prefs.viewer_zoom_smooth();
     let opts = super::viewer::zoom_texture_options(smooth);
     let pass = |encoding| passive_pass(encoding, dc.as_ref());
@@ -270,6 +269,9 @@ pub(crate) fn set_texture(
         crate::display_gpu::note_egui_update(handle.size(), started);
     }
     app.passive_tex.insert(id, (key, tex));
+    // A failed readback leaves the previous texture in place. Keep its display
+    // key too, so the same frame can retry the new monitor conversion.
+    ctx.data_mut(|d| d.insert_temp(dc_id, dkey));
 }
 
 /// A passive viewer's display pass: the monitor conversion the active viewer applies (Use
