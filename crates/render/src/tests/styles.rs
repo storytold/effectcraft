@@ -725,7 +725,7 @@ fn dissolve_and_classic_seams_stay_in_range() {
             add(p, c, l, "stroke");
             set(l, "stroke/size", Value::Scalar(6.0));
             set(l, "stroke/blendMode", Value::Enum(stroke_mode));
-            set(l, "stroke/color", Value::Color([stroke[0] as f64, stroke[1] as f64, stroke[2] as f64, 1.0]));
+            set(l, "stroke/color", Value::Color([stroke[0], stroke[1], stroke[2], 1.0]));
         });
         let img = render(&p, cid);
         for y in 40..60 {
