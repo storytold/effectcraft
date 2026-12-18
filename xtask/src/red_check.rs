@@ -1303,7 +1303,7 @@ fn test_runs(workspace_allowed: bool, pkgs: &[Package], tests: &[(String, String
     if workspace_allowed && let Some((first, ..)) = targets.first() {
         plan.workspace = targets.iter().any(|(pkg, ..)| pkg.name != first.name)
             && targets.iter().any(|(_, _, sel, _)| sel.starts_with("--test "))
-            && !targets.iter().any(|(pkg, rel, sel, _)| unsplittable(*rel, *pkg, sel.as_str()));
+            && !targets.iter().any(|(pkg, rel, sel, _)| unsplittable(rel, pkg, sel.as_str()));
     }
     for (pkg, rel, sel, path) in targets {
         if plan.workspace && sel == "--bins" {
