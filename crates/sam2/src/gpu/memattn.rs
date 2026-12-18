@@ -31,6 +31,18 @@ fn slice_rows(queries: usize, keys: usize, len: usize) -> Option<usize> {
     }
 }
 
+/// What `alloc` gives for the first of ever smaller slices from `rows` queries that it has memory for: halved to a multiple
+/// of [`TILE`] while over one, then halved down to a single query. A budget error, which runs the frame's attention on the
+/// CPU, only when not even one query's scores fit.
+fn first_slice_that_fits<T>(mut rows: usize, mut alloc: impl FnMut(usize) -> Result<T>) -> Result<T> {
+    loop {
+        match alloc(rows) {
+            Err(Error::Budget(_)) if rows > 1 => rows = if rows > TILE { (rows / 2 / TILE).max(1) * TILE } else { rows / 2 },
+            r => return r,
+        }
+    }
+}
+
 struct GAttn {
     q: GLinear,
     k: GLinear,
@@ -118,14 +130,9 @@ impl GpuMemoryAttention {
     pub(super) fn scores(&self, m: usize) -> Result<Buf> {
         let queries = GRID * GRID;
         let keys = m.max(queries);
-        let mut rows = slice_rows(queries, keys, self.max_scores)
+        let rows = slice_rows(queries, keys, self.max_scores)
             .ok_or_else(|| Error::Budget(format!("one query's scores against {keys} keys are over this GPU's limit")))?;
-        loop {
-            match self.gpu.zeros_if_memory(rows * keys) {
-                Err(Error::Budget(_)) if rows > TILE => rows = (rows / 2 / TILE).max(1) * TILE,
-                r => return r,
-            }
-        }
+        first_slice_that_fits(rows, |rows| self.gpu.zeros_if_memory(rows * keys))
     }
 
     /// `softmax(q . k^T / 16) . v` for `[nq, 256]` queries and `[nk, 256]` keys and values, through `scores`; returns
@@ -305,5 +312,28 @@ mod tests {
         // a bank whose whole score count does not fit an index is sliced as well
         let huge = usize::MAX / queries + 1;
         assert!(slice_rows(queries, huge, usize::MAX).is_some_and(|rows| rows < queries && rows.checked_mul(huge).is_some()));
+    }
+
+    /// A GPU short of memory gets ever smaller slices, below a workgroup's tile too, before the frame goes to the CPU.
+    #[test]
+    fn a_gpu_short_of_memory_gets_smaller_slices_before_the_cpu() {
+        let queries = GRID * GRID;
+        for room in [queries, 1000, 64, 40, 1] {
+            let mut tried = Vec::new();
+            let got = first_slice_that_fits(queries, |rows| {
+                tried.push(rows);
+                if rows <= room { Ok(rows) } else { Err(Error::Budget("no memory left".into())) }
+            });
+            assert!(got.as_ref().is_ok_and(|rows| *rows <= room && 2 * rows > room.min(TILE)), "room for {room} rows: {got:?} after {tried:?}");
+            assert!(tried.windows(2).all(|w| w[1] < w[0]), "each try is smaller: {tried:?}");
+        }
+        let mut tried = Vec::new();
+        let none = first_slice_that_fits(queries, |rows| -> Result<usize> {
+            tried.push(rows);
+            Err(Error::Budget("no memory left".into()))
+        });
+        assert!(matches!(none, Err(Error::Budget(_))) && tried.last() == Some(&1), "the CPU only after one query: {tried:?}");
+        let other = first_slice_that_fits(queries, |_| -> Result<usize> { Err(Error::Input("not a memory error".into())) });
+        assert!(matches!(other, Err(Error::Input(_))), "other errors are not retried");
     }
 }
