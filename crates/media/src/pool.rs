@@ -1556,6 +1556,9 @@ impl Inner {
         let mut retries = 0;
         loop {
             if let Some((img, files)) = c.lru.get(&loc.key) {
+                if !c.vector_problems.is_empty() && effectcraft_render::is_vector_footage(footage) {
+                    c.vector_result(footage, generation, false, None);
+                }
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 drop(c);
                 reads::note_all(&files);
@@ -1577,6 +1580,9 @@ impl Inner {
             if !movie {
                 let whole = c.lru.get(&source.key).or_else(|| c.recent(&source.key).map(|(img, files)| (Pixels::F32(img), files)));
                 if let Some((whole, files)) = whole {
+                    if !c.vector_problems.is_empty() && effectcraft_render::is_vector_footage(footage) {
+                        c.vector_result(footage, generation, false, None);
+                    }
                     drop(c);
                     self.hits.fetch_add(1, Ordering::Relaxed);
                     reads::note_all(&files);
@@ -2872,6 +2878,34 @@ mod tests {
         pool.forget("/plate.exr");
         at((2, 1));
         assert_eq!(pool.stats().decodes, 2);
+    }
+
+    #[test]
+    fn a_cached_vector_picture_clears_the_requesting_selections_error() {
+        use effectcraft_render::FootageSource;
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("repaired.svg");
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"/>"#;
+        std::fs::write(&file, svg).unwrap();
+        let original = crate::probe(&file).unwrap();
+        let other = Footage { width: 80, height: 40, ..original.clone() };
+        for sized in [true, false] {
+            let pool = MediaPool::new();
+            std::fs::write(&file, b"invalid vector").unwrap();
+            assert!(pool.frame_at(&original, Tick::ZERO).is_err());
+            assert!(pool.problem(&original).is_some());
+            std::fs::write(&file, svg).unwrap();
+            assert!(pool.frame_at(&other, Tick::ZERO).is_ok());
+            let before = pool.stats().decodes;
+            if sized {
+                assert!(pool.frame_at_size(ItemId(1), &original, Tick::ZERO, 10, 5).is_some());
+            } else {
+                assert!(pool.frame_at(&original, Tick::ZERO).is_ok());
+            }
+            assert_eq!(pool.stats().decodes, before);
+            assert_eq!(pool.render_problem(&original, RenderRead::Ordinary), None);
+            assert_eq!(pool.problem(&original), None);
+        }
     }
 
     #[test]
