@@ -26,6 +26,8 @@
 //! playback, and prints the frames shown per second, the time stalled and the scale it played at.
 //! With `--gpu` the app composites on the GPU (Mercury Auto), otherwise on the CPU; `--res N`
 //! sets the comp's Resolution to every N-th pixel instead of Auto.
+//! Add `--uncapped` to `--play` to remove the harness sleep. UI steps can repeat a frame.
+//! The composition clock still determines when the next picture is due.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -343,6 +345,7 @@ fn play(session: effectcraft_engine::Session, cid: ItemId, secs: f64, gpu: bool)
         agent: None,
         deadline: None,
     });
+    let uncapped = std::env::args().any(|a| a == "--uncapped");
     let t0 = Instant::now();
     let (mut started, mut stalled, mut last, mut scales) = (None, 0.0, t0, std::collections::BTreeMap::<u32, u64>::new());
     // When each new frame went on screen (seconds since play was pressed): the cadence. The
@@ -366,12 +369,20 @@ fn play(session: effectcraft_engine::Session, cid: ItemId, secs: f64, gpu: bool)
         }
         *scales.entry(app.shown_series(cid).scale).or_default() += 1;
         last = now;
-        std::thread::sleep(Duration::from_millis(2));
+        if !uncapped {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let end = Instant::now();
+    if uncapped {
+        let steps = scales.values().sum::<u64>();
+        let elapsed = (end - t0).as_secs_f64();
+        println!("uncapped UI       {steps} steps in {elapsed:.3} s, {:.1} steps/s", steps as f64 / elapsed.max(1e-9));
     }
     let app = h.state();
     let inspection = effectcraft_ui_egui::control::inspect(app, &h.ctx);
     println!("gpuPreview        {}", inspection["gpuPreview"]);
-    let played = started.map_or(0.0, |t| t.elapsed().as_secs_f64());
+    let played = started.map_or(0.0, |t| (end - t).as_secs_f64());
     let shown = shown_at.len();
     let frame = fr.map_or(0, |fr| fr.frame_at(app.session.time()));
     println!(
