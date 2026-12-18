@@ -300,11 +300,34 @@ struct PicturePlan {
 impl PicturePlan {
     fn new(p: &Project, root: ItemId, opts: &ExportOptions, pre: Option<&Movies>) -> Result<Self> {
         let mut pictures = Self::default();
+        // OMF writes sound only. The writer traverses audio independently.
+        if opts.format == TimelineFormat::Omf {
+            // Let the writer report omitted root video tracks as before.
+            pictures.ranges.insert(root, Vec::new());
+            return Ok(pictures);
+        }
+        let order = picture_order(p, root);
+        // Only branches that can need a movie must distinguish gaps between
+        // held samples. Work from children to parents once, including shared
+        // sequences, and leave native clips editable across their whole trim.
+        let mut needs_samples = HashSet::new();
+        if opts.prerender != PrerenderMode::None && order.iter().any(|&id| id != root && p.comp(id).is_some_and(|c| c.preserve_frame_rate)) {
+            for &id in order.iter().rev() {
+                let Some(c) = p.comp(id) else { continue };
+                if c.layers.iter().any(|l| match plan(p, c, l, opts) {
+                    Plan::Render(_) => true,
+                    Plan::Nest if l.switches.video => matches!(l.source, LayerSource::Comp { item } if needs_samples.contains(&item)),
+                    _ => false,
+                }) {
+                    needs_samples.insert(id);
+                }
+            }
+        }
         let mut pending = HashMap::new();
         pending.insert(root, Vec::from_iter(std::iter::once(Tick::ZERO..Tick::MAX)));
         // Even after merging overlapping requests, disjoint trims can multiply.
         let mut budget = 1_000_000usize;
-        for cid in picture_order(p, root) {
+        for cid in order {
             let Some(mut spans) = pending.remove(&cid) else { continue };
             let Some(c) = p.comp(cid) else { continue };
             for r in &mut spans {
@@ -358,8 +381,8 @@ impl PicturePlan {
                     for r in visible.iter().take_while(|r| sample(r.start) < l.out_point) {
                         let start = sample(r.start).max(first);
                         let end = r.end.min(l.out_point);
-                        if let Some(rate) = preserved {
-                            // Only a further nest needs the individual samples.
+                        if let Some(rate) = preserved.filter(|_| needs_samples.contains(&item)) {
+                            // Only a further movie needs the individual samples.
                             // Passing a continuous span would fill the gaps
                             // between them after applying the child's stretch.
                             for frame in rate.frame_at(start)..=rate.frame_at(end - Tick(1)) {

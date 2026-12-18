@@ -949,3 +949,49 @@ fn shared_nested_trims_coalesce_before_expanding_children() {
     }
     assert_eq!(try_plan_prerender(&p, cid, &ExportOptions::default()).unwrap(), expected);
 }
+
+fn long_native_nest() -> (Project, ItemId) {
+    let mut p = Project::default();
+    let comp = || Comp::new(W, H, FrameRate::new(60, 1), t(3600.0));
+    let mut middle = comp();
+    middle.preserve_frame_rate = true;
+    let video = footage_item(&mut p, "/media/a.mov");
+    for _ in 0..5 {
+        let mut leaf = comp();
+        let clip = effectcraft_project::build::layer(&mut p, &leaf, "clip", LayerSource::Footage { item: video }, (W, H), None);
+        leaf.layers.push(clip);
+        let item = comp_item(&mut p, "Leaf", leaf);
+        let mut nested = effectcraft_project::build::layer(&mut p, &middle, "Leaf", LayerSource::Comp { item }, (W, H), None);
+        nested.out_point = middle.duration;
+        middle.layers.push(nested);
+    }
+    let item = comp_item(&mut p, "Preserved", middle);
+    let mut root = comp();
+    let mut nested = effectcraft_project::build::layer(&mut p, &root, "Preserved", LayerSource::Comp { item }, (W, H), None);
+    nested.out_point = root.duration;
+    root.layers.push(nested);
+    let audio = footage_item(&mut p, "/media/tone.wav");
+    let sound = effectcraft_project::build::layer(&mut p, &root, "tone", LayerSource::Footage { item: audio }, (0, 0), None);
+    root.layers.push(sound);
+    let id = comp_item(&mut p, "Root", root);
+    (p, id)
+}
+
+#[test]
+fn preserved_native_nests_keep_editable_tracks_without_spending_the_movie_budget() {
+    let (p, id) = long_native_nest();
+    let opts = ExportOptions::default();
+    assert!(try_plan_prerender(&p, id, &opts).unwrap().is_empty());
+    let out = export(&p, id, &opts, &HashMap::new()).unwrap();
+    assert_eq!((out.sequences, out.video_tracks, out.prerendered), (7, 11, 0));
+}
+
+#[test]
+fn preserved_native_nests_do_not_block_the_omf_soundtrack() {
+    let (p, id) = long_native_nest();
+    let opts = ExportOptions { format: TimelineFormat::Omf, prerender: PrerenderMode::All, ..Default::default() };
+    let out = export(&p, id, &opts, &HashMap::new()).unwrap();
+    assert_eq!((out.video_tracks, out.audio_tracks, out.clips), (0, 1, 1));
+    let (q, report) = import_doc(&out.bytes, "Music.omf", &mut probe);
+    assert_eq!(q.comp(report.comps[0]).unwrap().layers.len(), 1);
+}
