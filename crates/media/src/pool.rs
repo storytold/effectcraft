@@ -1168,14 +1168,6 @@ impl MediaPool {
     /// same however it is split into reads). FilmCraft's MP4 reader, asked for another rate,
     /// applied the edit list's priming offset twice and ramped the start of every read: AAC
     /// footage not at the mix rate stuttered in previews and exports (#274).
-    fn decode_audio(&self, footage: &Footage, start: Tick, frames: usize, rate: u32) -> Vec<f32> {
-        self.try_decode_audio(footage, start, frames, rate).unwrap_or_else(|e| {
-            log::warn!("media: audio of {}: {e}", footage.path);
-            vec![0.0; frames * 2]
-        })
-    }
-
-    /// [`MediaPool::decode_audio`], failing when the source can't be opened or read.
     fn try_decode_audio(&self, footage: &Footage, start: Tick, frames: usize, rate: u32) -> std::result::Result<Vec<f32>, String> {
         let path: Arc<str> = footage.path.as_str().into();
         let Opened { src, order, .. } = self.inner.opened(&path, footage.mpeg_picture_clock).ok_or("the file can't be opened")?;
@@ -2499,7 +2491,7 @@ mod tests {
         };
         let pool = MediaPool::new();
         // The file really is read, and resampled, at a normal rate...
-        let tone = pool.decode_audio(&footage, Tick::from_seconds_f64(0.1), 1024, 48_000);
+        let tone = pool.try_decode_audio(&footage, Tick::from_seconds_f64(0.1), 1024, 48_000).unwrap();
         assert!(tone.iter().any(|v| v.abs() > 0.05), "the tone is audible at 48 kHz");
         // ...and a mix rate of 0 (which `audio_samples` itself turns away) returns a read of the
         // requested length instead of dividing by it.
