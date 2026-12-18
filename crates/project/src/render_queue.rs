@@ -170,9 +170,11 @@ impl Pulldown {
     pub fn fields(self, k: u64) -> Option<(i64, i64)> {
         let r = self.rotation()?;
         let film = |f: i64| f.div_euclid(10) * 4 + CADENCE[f.rem_euclid(10) as usize];
-        let f0 = 2 * (k as i64 + r);
+        // Clamp an index past i64::MAX forward instead of wrapping it to a frame before the
+        // start (or overflowing the doubling); real indices are below `frame_count`.
+        let f0 = i64::try_from(k).unwrap_or(i64::MAX).saturating_add(r).saturating_mul(2);
         let base = film(2 * r);
-        Some((film(f0) - base, film(f0 + 1) - base))
+        Some((film(f0) - base, film(f0.saturating_add(1)) - base))
     }
     /// The W/S pattern of five consecutive output frames.
     pub fn pattern(self) -> String {
@@ -1980,7 +1982,8 @@ mod tests {
         assert_eq!(p.sample(&c, 3), FrameSample::Progressive(Tick::from_seconds_f64(0.12)));
     }
 
-    /// A huge frame rate override must not overflow frame arithmetic.
+    /// Frame-rate components too large to scale in i64 (an in-range ratio the rate cap keeps
+    /// unchanged), and an output index past i64::MAX, must not overflow frame arithmetic.
     #[test]
     fn huge_frame_rate_does_not_overflow() {
         let c = Comp::new(64, 48, FrameRate::new(25, 1), Tick::from_seconds_f64(2.0));
@@ -2039,6 +2042,13 @@ mod tests {
         // An index past i64::MAX clamps forward; it must not wrap to a frame before the start.
         let s = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
         assert!(s.frame_time(&c, u64::MAX) > s.frame_time(&c, 0));
+        // The pulldown branch clamps the same way, in `Pulldown::fields` and in `sample`.
+        assert!(Pulldown::Wssww.fields(u64::MAX).is_some_and(|(a, b)| a > 0 && b >= a));
+        let p = RenderSettings { field_render: FieldRender::UpperFirst, pulldown: Pulldown::Wssww, time_span: TimeSpan::LengthOfComp, ..Default::default() };
+        match p.sample(&c, u64::MAX) {
+            FrameSample::Fields { first, second, .. } => assert!(first > p.frame_time(&c, 0) && second >= first, "{first:?} {second:?}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// A saved Frame Rate override outside the supported rates is clamped, so a short comp cannot
