@@ -401,6 +401,15 @@ pub(crate) struct Followed {
     size: Option<[usize; 2]>,
     frames: BTreeMap<i64, TrackFrame>,
     objects: BTreeMap<u32, BTreeMap<i64, ObjectFrame>>,
+    /// The chain key each frame was followed under.
+    keys: BTreeMap<i64, u64>,
+}
+
+impl Followed {
+    /// Whether frame `f` was followed under chain key `key`: not when its strokes have changed since.
+    fn has(&self, f: i64, key: Option<&u64>) -> bool {
+        key.is_some() && self.keys.get(&f) == key
+    }
 }
 
 impl Chain {
@@ -426,8 +435,8 @@ impl Chain {
         self.saved_seg(f, scale).or_else(|| self.keys.get(&f).and_then(|k| cached(*k, scale)))
     }
 
-    /// Object `o`'s matte of frame `f` at this chain's scale (saved tracking, else this session's), when the instance
-    /// has several objects and the tracker followed them there; computes nothing.
+    /// Object `o`'s matte of frame `f` at this chain's scale (saved tracking, else this session's, also after the memory
+    /// cache dropped it), when the instance has several objects and the tracker followed them there; computes nothing.
     pub fn object_seg(&self, f: i64, o: u32) -> Option<Arc<FrameSeg>> {
         let sc = self.opts.scale;
         // A frame the saved tracking has is read from it, under the keys it was made with: the model chosen now
@@ -444,8 +453,15 @@ impl Chain {
         let full = match cached(ok, 1.0) {
             Some(s) => s,
             None => {
-                let (t, _) = saved?;
-                let s = Arc::new(decode_object(&t.cache, f, o)?);
+                let s = match saved {
+                    Some((t, _)) => decode_object(&t.cache, f, o)?,
+                    None => {
+                        let followed = self.followed.lock().unwrap_or_else(|e| e.into_inner());
+                        followed.has(f, Some(&k)).then_some(())?;
+                        decode_object_frame(followed.objects.get(&o)?.get(&f)?, followed.size?)?
+                    }
+                };
+                let s = Arc::new(s);
                 store(ok, 1.0, s.clone());
                 s
             }
@@ -474,7 +490,7 @@ impl Chain {
         let sc = self.opts.scale;
         let tracked = self.saved_seg(f, sc).or_else(|| {
             let key = tracked_key(*self.keys.get(&f)?);
-            cached(key, sc).or_else(|| cached(key, 1.0).map(|seg| Arc::new(downscale(&seg, sc))))
+            cached(key, sc).or_else(|| cached(key, 1.0).map(|seg| Arc::new(downscale(&seg, sc)))).or_else(|| self.followed_seg(f, sc))
         })?;
         Some(Arc::new(FrameSeg::empty(tracked.w, tracked.h)))
     }
@@ -520,6 +536,7 @@ impl Chain {
         let k = tracked_key(*self.keys.get(&f)?);
         let full = {
             let followed = self.followed.lock().unwrap_or_else(|e| e.into_inner());
+            followed.has(f, self.keys.get(&f)).then_some(())?;
             Arc::new(decode_frame(followed.frames.get(&f)?, followed.size?)?)
         };
         store(k, 1.0, full.clone());
@@ -840,6 +857,13 @@ impl Chain {
             // with several objects each keeps its own matte too (Show Object, the per-object overlay)
             let keep = self.opts.scale == 1.0;
             let mut followed = self.followed.lock().unwrap_or_else(|e| e.into_inner());
+            if keep {
+                // a frame followed again keeps only what this pass gives it
+                for m in followed.objects.values_mut() {
+                    m.remove(&g);
+                }
+                followed.keys.insert(g, key);
+            }
             let mut parts = Vec::with_capacity(segs.len());
             for (obj, seg) in segs {
                 if several {
@@ -1153,8 +1177,11 @@ fn decode_frame(fr: &TrackFrame, [w, h]: [usize; 2]) -> Option<FrameSeg> {
 
 /// Object `o`'s matte of a tracked frame of saved tracking (full resolution).
 fn decode_object(cache: &TrackCache, f: i64, o: u32) -> Option<FrameSeg> {
-    let fr = cache.objects.get(&o)?.get(&f)?;
-    let [w, h] = cache.size;
+    decode_object_frame(cache.objects.get(&o)?.get(&f)?, cache.size)
+}
+
+/// One object's matte of a tracked frame of `size` (full resolution).
+fn decode_object_frame(fr: &ObjectFrame, [w, h]: [usize; 2]) -> Option<FrameSeg> {
     let n = w.checked_mul(h)?;
     if n == 0 || n > rle::MAX_PLANE_BYTES {
         return None;
@@ -1175,7 +1202,7 @@ pub fn tracks_of(ch: &Chain) -> Option<TrackCache> {
     let mut size = followed.size.or(saved.map(|t| t.cache.size));
     let mut frames = BTreeMap::new();
     for (f, k) in &ch.keys {
-        if let Some(fr) = followed.frames.get(f) {
+        if let Some(fr) = followed.frames.get(f).filter(|_| followed.has(*f, Some(k))) {
             frames.insert(*f, fr.clone());
         } else if let (Some(seg), Some(t)) = (cached(tracked_key(*k), 1.0), trust(*k)) {
             size.get_or_insert([seg.w, seg.h]);
@@ -1195,7 +1222,7 @@ pub fn tracks_of(ch: &Chain) -> Option<TrackCache> {
                 continue;
             }
             for o in &ids {
-                if let Some(fr) = followed.objects.get(o).and_then(|m| m.get(f)) {
+                if let Some(fr) = followed.objects.get(o).and_then(|m| m.get(f)).filter(|_| followed.has(*f, Some(k))) {
                     objects.entry(*o).or_default().insert(*f, fr.clone());
                 } else if let Some(seg) = cached(object_key(*k, *o), 1.0) {
                     objects.entry(*o).or_default().insert(*f, ObjectFrame { m: rle::encode(&seg.matte), r: rle::encode(&seg.refine) });
@@ -2088,6 +2115,37 @@ mod tests {
         let saved = tracks_of(&chain).expect("the tracking is saved");
         assert_eq!(saved.frames.len(), tracked, "every frame the tracker followed is saved");
         assert_eq!(chain.ensure(20, &mut get, &|| false).unwrap().matte, shown.matte, "the tracked matte, not one the classic engine made");
+    }
+
+    /// Show Object after the memory cache dropped a tracked frame of two objects: each object's own matte, and nothing
+    /// for an object absent there, on the first lookup and on every one after it.
+    #[test]
+    fn show_object_keeps_each_followed_matte_after_the_memory_cache_drops_it() {
+        let mut d = RotoData::default();
+        d.add(Stroke { kind: StrokeKind::Fg, frame: 0, radius: 3.0, points: vec![[40.0, 40.0]], object: 0 }, 4, [0, 4]);
+        d.add(Stroke { kind: StrokeKind::Fg, frame: 0, radius: 3.0, points: vec![[15.0, 15.0]], object: 1 }, 4, [0, 4]);
+        let mut params = params_with(&d);
+        params.values.insert(INPUT_KEY.into(), Value::Str("show-object-after-the-memory-cache".into()));
+        let size = [100.0, 80.0];
+        let mut chain = Chain::new(&params, size, 25.0, 1.0);
+        chain.model = Some(Arc::new(TwoObjects(Default::default())));
+        chain.keys = d.chain_keys(seed_with(&params, size, 25.0, effectcraft_segment::SAM2_TINY.id));
+        let mut get = |f: i64| Some(Arc::new(frame(f as f64 / 25.0)));
+        assert_eq!(chain.track(&mut get, &|| false, &mut |_| {}).unwrap().unwrap().frames, 5);
+        // frame 0, where both objects are stroked: each has a matte of its own
+        let f = 0;
+        let own = [0, 1].map(|o| chain.object_seg(f, o).expect("each object keeps its matte").matte.clone());
+        assert!(own[0] != own[1] && own.iter().all(|m| m.iter().any(|v| *v > 0)), "two different objects");
+        let nothing = FrameSeg::empty(100, 80).matte;
+        // the selected objects, then one that is not on the frame
+        for (show, want) in [(1, &own[0]), (2, &own[1]), (8, &nothing)] {
+            // what the memory cache does to the oldest frames of a long shot
+            forget(chain.keys.values().flat_map(|k| [*k, object_key(*k, 0), object_key(*k, 1)]));
+            chain.show_object = show;
+            for lookup in ["first", "repeated"] {
+                assert_eq!(&chain.ensure(f, &mut get, &|| false).unwrap().matte, want, "Show Object {show}, {lookup} lookup");
+            }
+        }
     }
 
     #[test]
