@@ -263,15 +263,19 @@ impl Written {
                 // Backing up a long movie can outlast the final progress callback.
                 check_stop()?;
                 // Include this frame even if its first write fails partway.
-                undo.push((output, start..start + len));
+                undo.push((output, start..start + len, None));
                 overwrite(&mut dst, &mut spool, output.start..next).map_err(failed)?;
+                // From here on, other bytes at this path belong to another writer.
+                if let Some(entry) = undo.last_mut() {
+                    entry.2 = Some(output.start..next);
+                }
                 // Keep the journal until even a stop during the last copy can roll back.
                 check_stop()
             };
             if let Err(error) = publish() {
                 let mut failures = String::new();
-                for (prior, bytes) in undo.into_iter().rev() {
-                    let restore = prior.identity.open(&prior.path).and_then(|mut dst| overwrite(&mut dst, &mut spool, bytes.clone()));
+                for (prior, bytes, published) in undo.into_iter().rev() {
+                    let restore = prior.identity.open(&prior.path).and_then(|mut dst| restore(&mut dst, &mut spool, bytes.clone(), published));
                     if let Err(err) = restore {
                         failures.push_str(&format!("; cannot restore {}: {err} (offset {}, length {})", prior.path, bytes.start, bytes.end - bytes.start));
                     }
@@ -313,6 +317,40 @@ impl Written {
     }
 }
 
+/// Puts an original back unless its published replacement was changed since.
+/// `published` is None while our own write may be partial: undo it as is.
+fn restore(dst: &mut File, spool: &mut File, original: Range<u64>, published: Option<Range<u64>>) -> io::Result<()> {
+    if let Some(published) = published
+        && !unchanged(dst, spool, published)?
+    {
+        return Err(io::Error::other("changed after publication, left in place"));
+    }
+    overwrite(dst, spool, original)
+}
+
+fn unchanged(dst: &mut File, spool: &mut File, bytes: Range<u64>) -> io::Result<bool> {
+    let mut left = bytes.end - bytes.start;
+    if dst.metadata()?.len() != left {
+        return Ok(false);
+    }
+    spool.seek(SeekFrom::Start(bytes.start))?;
+    dst.rewind()?;
+    let (mut ours, mut theirs) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+    while left > 0 {
+        let n = left.min(ours.len() as u64) as usize;
+        spool.read_exact(&mut ours[..n])?;
+        match dst.read_exact(&mut theirs[..n]) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            read => read?,
+        }
+        if ours[..n] != theirs[..n] {
+            return Ok(false);
+        }
+        left -= n as u64;
+    }
+    Ok(true)
+}
+
 fn overwrite(dst: &mut File, spool: &mut File, bytes: Range<u64>) -> io::Result<()> {
     spool.seek(SeekFrom::Start(bytes.start))?;
     dst.rewind()?;
@@ -343,6 +381,50 @@ fn stop_between_replacements_restores_the_previous_frames() {
     assert!(matches!(result, Err(ExportError::Cancelled)));
     assert_eq!(fs::read(first).unwrap(), b"old frame");
     assert_eq!(fs::read(second).unwrap(), b"old frame");
+}
+
+#[test]
+fn rollback_keeps_an_in_place_edit_of_a_published_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ["first", "second", "third"].map(|name| dir.path().join(name));
+    let mut files = Written::default();
+    for path in &paths {
+        fs::write(path, b"old frame").unwrap();
+        assert!(files.frame(path.to_str().unwrap(), true, b"new").unwrap().is_none());
+    }
+    let stop = AtomicBool::new(false);
+    let result = files.publish_with(Some(&stop), |path| {
+        if path == paths[2].to_str().unwrap() {
+            // Same size and same file: only the content tells it apart.
+            fs::write(&paths[0], b"NEW").unwrap();
+            stop.store(true, Ordering::Relaxed);
+        }
+    });
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains(&format!("cannot restore {}: changed after publication", paths[0].display())), "{error}");
+    assert!(!error.contains(&format!("cannot restore {}", paths[1].display())), "{error}");
+    assert_eq!(fs::read(&paths[0]).unwrap(), b"NEW");
+    assert_eq!(fs::read(&paths[1]).unwrap(), b"old frame");
+    assert_eq!(fs::read(&paths[2]).unwrap(), b"old frame");
+    let offset: usize = error.split_once("(offset ").unwrap().1.split_once(',').unwrap().0.parse().unwrap();
+    let recovery = error.split_once("recovery file: ").unwrap().1;
+    let bytes = fs::read(recovery).unwrap();
+    fs::remove_file(recovery).unwrap();
+    assert_eq!(&bytes[offset..offset + 9], b"old frame");
+}
+
+#[test]
+fn rollback_undoes_a_partial_write_whatever_it_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut spool = tempfile::tempfile_in(dir.path()).unwrap();
+    spool.write_all(b"new frameold frame").unwrap();
+    let path = dir.path().join("frame");
+    fs::write(&path, b"newold frame").unwrap();
+    let mut dst = options().open(&path).unwrap();
+    assert!(restore(&mut dst, &mut spool, 9..18, Some(0..9)).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"newold frame");
+    restore(&mut dst, &mut spool, 9..18, None).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"old frame");
 }
 
 #[cfg(all(test, unix))]
