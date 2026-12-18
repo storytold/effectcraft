@@ -104,7 +104,9 @@ fails and the exporter removes the partial files for that output module. On disk
 strict exports reserve a private `.effectcraft-cleanup-*` directory in each
 folder before creating its first new output. Frames in that folder share the
 directory so cleanup need not create one after a disk fills up. If preparation
-fails, the exporter stops before creating the new file.
+fails, the exporter stops before creating the new file. On Unix, cleanup uses
+the open directory handle even if the directory moves. If it cannot take a
+frame without replacing a recovery file, it leaves the frame and reports it.
 Strict exports stage replacements privately until rendering succeeds, then
 write to the original files in place to preserve their permissions and ACLs.
 Existing outputs must be readable and writable regular files, not symbolic links.

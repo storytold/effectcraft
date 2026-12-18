@@ -28,7 +28,7 @@ pub(crate) struct Written {
 struct CleanupDir {
     path: PathBuf,
     #[cfg(unix)]
-    identity: Identity,
+    handle: File,
     #[cfg(not(any(unix, target_arch = "wasm32")))]
     identity: same_file::Handle,
 }
@@ -47,11 +47,18 @@ impl CleanupDir {
             builder.permissions(fs::Permissions::from_mode(0o700));
         }
         let dir = builder.prefix(".effectcraft-cleanup-").tempdir_in(parent)?;
+        // Disable recursive removal before doing anything fallible by name.
+        let path = dir.keep();
         #[cfg(unix)]
-        let identity = Identity::from_meta(&fs::symlink_metadata(dir.path())?);
+        {
+            use rustix::fs::{Mode, OFlags, open};
+            let handle = File::from(open(&path, OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::RDONLY, Mode::empty())?);
+            let reserved = Self { path, handle };
+            reserved.verify()?;
+            Ok(reserved)
+        }
         #[cfg(not(unix))]
-        let identity = same_file::Handle::from_path(dir.path())?;
-        Ok(Self { path: dir.keep(), identity })
+        Ok(Self { identity: same_file::Handle::from_path(&path)?, path })
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -62,7 +69,11 @@ impl CleanupDir {
     fn verify(&self) -> io::Result<()> {
         let meta = fs::symlink_metadata(&self.path)?;
         #[cfg(unix)]
-        let same = self.identity == Identity::from_meta(&meta);
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            let opened = self.handle.metadata()?;
+            opened.uid() == rustix::process::geteuid().as_raw() && opened.mode() & 0o077 == 0 && Identity::from_meta(&opened) == Identity::from_meta(&meta)
+        };
         #[cfg(not(any(unix, target_arch = "wasm32")))]
         let same = self.identity == same_file::Handle::from_path(&self.path)?;
         #[cfg(target_arch = "wasm32")]
@@ -71,6 +82,40 @@ impl CleanupDir {
             return Err(io::Error::other("cleanup directory changed during export"));
         }
         Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl CleanupDir {
+    // Never resolve the cleanup directory name again during the move,
+    // identity check, restoration or unlink.
+    fn take(&self, path: &Path, slot: &str, id: &Identity) -> io::Result<bool> {
+        use rustix::fs::{self as at, AtFlags, CWD, Mode, OFlags};
+        let dir = &self.handle;
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox"))]
+        at::renameat_with(CWD, path, dir, slot, at::RenameFlags::NOREPLACE)?;
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox")))]
+        {
+            // Other Unix targets lack an exclusive rename. Claim the name
+            // inside the owner-only directory before moving over our placeholder.
+            let flags = OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::WRONLY;
+            let _reservation = at::openat(dir, slot, flags, Mode::RUSR | Mode::WUSR)?;
+            if let Err(e) = at::renameat(CWD, path, dir, slot) {
+                let _ = at::unlinkat(dir, slot, AtFlags::empty());
+                return Err(e.into());
+            }
+        }
+        let finish = || -> io::Result<bool> {
+            // Treat an unreadable identity as a successor and put it back.
+            let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::WRONLY;
+            let ours = at::openat(dir, slot, flags, Mode::empty()).is_ok_and(|fd| Identity::capture(&File::from(fd)).is_ok_and(|actual| actual == *id));
+            if !ours {
+                at::linkat(dir, slot, CWD, path, AtFlags::empty())?;
+            }
+            at::unlinkat(dir, slot, AtFlags::empty())?;
+            Ok(ours)
+        };
+        finish().map_err(|e| io::Error::other(format!("check {}: {e}", self.path.join(slot).display())))
     }
 }
 
@@ -113,25 +158,29 @@ impl Direct {
             // the name into a private directory first, then check what moved.
             let dir = cleanup.ok_or_else(|| io::Error::other("missing cleanup directory"))?;
             dir.verify()?;
-            // A prior restore may have failed. Leave its recovery copy alone.
-            let held = dir.path.join(format!("frame-{index}"));
-            if !matches!(fs::symlink_metadata(&held), Err(e) if e.kind() == io::ErrorKind::NotFound) {
-                return Err(io::Error::other("cleanup name already occupied"));
-            }
             before_move();
-            fs::rename(path, &held)?;
-            let remove = || -> io::Result<bool> {
-                let ours = id.matches(&held)?;
-                if !ours {
-                    // Put a racing successor back without clobbering a newer one.
-                    fs::hard_link(&held, path)?;
+            #[cfg(unix)]
+            let ours = dir.take(path, &format!("frame-{index}"), &id)?;
+            #[cfg(not(unix))]
+            let ours = {
+                // A prior restore may have failed. Leave its recovery copy alone.
+                let held = dir.path.join(format!("frame-{index}"));
+                if !matches!(fs::symlink_metadata(&held), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+                    return Err(io::Error::other("cleanup name already occupied"));
                 }
-                #[cfg(not(unix))]
-                drop(id);
-                fs::remove_file(&held)?;
-                Ok(ours)
+                fs::rename(path, &held)?;
+                let remove = || -> io::Result<bool> {
+                    let ours = id.matches(&held)?;
+                    if !ours {
+                        // Put a racing successor back without clobbering a newer one.
+                        fs::hard_link(&held, path)?;
+                    }
+                    drop(id);
+                    fs::remove_file(&held)?;
+                    Ok(ours)
+                };
+                remove().map_err(|e| io::Error::other(format!("check {}: {e}", held.display())))?
             };
-            let ours = remove().map_err(|e| io::Error::other(format!("check {}: {e}", held.display())))?;
             if !ours {
                 return Err(changed());
             }
@@ -746,6 +795,39 @@ mod cleanup_tests {
         assert!(error.to_string().contains("cannot verify cleanup"));
         assert_eq!(fs::read(path).unwrap(), b"successor");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_uses_the_reserved_directory_after_a_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output");
+        let name = path.to_str().unwrap();
+        let mut files = Written::default();
+        files.stream(name, true).unwrap().finish().unwrap();
+        let (_, guard) = files.direct.pop().unwrap();
+        let reserved = &files.cleanup[dir.path()];
+        let moved = dir.path().join("moved");
+        guard.remove(name, Some(reserved), 0, || fs::rename(&reserved.path, &moved).unwrap()).unwrap();
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(moved).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_preserves_an_occupied_recovery_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output");
+        let name = path.to_str().unwrap();
+        let mut files = Written::default();
+        files.stream(name, true).unwrap().finish().unwrap();
+        let (_, guard) = files.direct.pop().unwrap();
+        let reserved = &files.cleanup[dir.path()];
+        let slot = reserved.path.join("frame-0");
+        let result = guard.remove(name, Some(reserved), 0, || fs::write(&slot, b"recovery").unwrap());
+        assert!(result.is_err());
+        assert_eq!(fs::read(slot).unwrap(), b"recovery");
+        assert!(path.is_file());
     }
 
     #[test]

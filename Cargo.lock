@@ -3049,6 +3049,7 @@ dependencies = [
  "image",
  "log",
  "rayon",
+ "rustix 1.1.6",
  "same-file",
  "tempfile",
  "thiserror 2.0.21",
