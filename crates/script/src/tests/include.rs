@@ -92,3 +92,24 @@ fn hostile_includes_are_bounded_and_gated() {
     assert_eq!(o.result, json!(7), "{:?}", o.error);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #5089: a script installed in a subfolder of the Scripts folder and run from File ▸ Scripts
+/// (by name) includes the files beside it, as it does when run by path.
+#[test]
+fn a_script_run_from_the_scripts_menu_includes_files_beside_it() {
+    use std::sync::Arc;
+
+    use effectcraft_engine::commands::scripts::SCRIPTS_DIR;
+    use effectcraft_engine::config::DirConfig;
+    let root = tmp("menu");
+    write(&root.join(SCRIPTS_DIR).join("Repro/helper.jsxinc"), "var helperValue = 41;");
+    write(&root.join(SCRIPTS_DIR).join("Repro/Include Repro.jsx"), "#include \"helper.jsxinc\"\nhelperValue + 1;");
+    let mut s = session();
+    s.config = Some(Arc::new(DirConfig::new(&root)));
+    let r = s.execute("file.runScript", json!({"name": "Repro/Include Repro.jsx"})).unwrap();
+    assert_eq!(r["result"], json!(42), "{r}");
+    // The menu remembers it by name, so Recent Script Files runs it the same way.
+    let r = s.execute("file.runScript", json!({"recent": 0})).unwrap();
+    assert_eq!(r["result"], json!(42), "{r}");
+    let _ = std::fs::remove_dir_all(&root);
+}
