@@ -123,7 +123,7 @@ impl CleanupDir {
 impl CleanupDir {
     // rmdir cannot condition removal on an inode. Never issue it against
     // the long-lived reservation name in a shared output directory.
-    fn retire(&self, before_move: impl FnOnce()) -> io::Result<()> {
+    fn retire(&self, before_move: impl FnOnce(), _before_restore: impl FnOnce()) -> io::Result<()> {
         use rustix::fs::{self as at, AtFlags, Mode, OFlags};
         use std::os::unix::fs::MetadataExt;
 
@@ -150,17 +150,17 @@ impl CleanupDir {
             // Prefer the system temporary folder on the same filesystem
             // rather than leaving anything in a shared project. On a separate
             // volume use one owner-only parent per user, never one per job.
-            let temp;
-            let base = if private(&folder)? {
-                &folder
-            } else {
-                temp = File::open(std::env::temp_dir()).ok();
-                let device = folder.metadata()?.dev();
-                temp.as_ref().filter(|f| f.metadata().is_ok_and(|m| m.is_dir() && m.dev() == device)).unwrap_or(&folder)
+            let output = std::path::absolute(parent(&self.path))?;
+            let temp = std::env::temp_dir();
+            let device = folder.metadata()?.dev();
+            let other = if private(&folder)? { None } else { File::open(&temp).ok().filter(|f| f.metadata().is_ok_and(|m| m.is_dir() && m.dev() == device)) };
+            let (base, base_path) = match other.as_ref() {
+                Some(dir) => (dir, std::path::absolute(temp)?),
+                None => (&folder, output),
             };
             let protected;
-            let dest = if private(base)? {
-                base
+            let (dest, dest_path) = if private(base)? {
+                (base, base_path)
             } else {
                 let root = format!(".effectcraft-cleanup-{}", rustix::process::geteuid().as_raw());
                 match at::mkdirat(base, root.as_str(), Mode::RWXU) {
@@ -171,7 +171,7 @@ impl CleanupDir {
                 if !private(&protected)? || protected.metadata()?.mode() & 0o077 != 0 {
                     return Ok(());
                 }
-                &protected
+                (&protected, base_path.join(root))
             };
             // Take the name exclusively, then check what actually moved.
             // The temporary name must never get tempfile's automatic unlink.
@@ -186,9 +186,10 @@ impl CleanupDir {
             if is_reservation(dest, slot) && at::unlinkat(dest, slot, AtFlags::REMOVEDIR).is_ok() {
                 return Ok(());
             }
+            _before_restore();
             // Put a successor back only if its original name is still free.
             if let Err(e) = at::renameat_with(dest, slot, &folder, name, at::RenameFlags::NOREPLACE) {
-                log::warn!("Could not return {slot:?} to {}: {e}", self.path.display());
+                return Err(io::Error::other(format!("could not restore {}: {e}; retained at {}", self.path.display(), dest_path.join(slot).display())));
             }
         }
         #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox")))]
@@ -202,13 +203,40 @@ impl CleanupDir {
     }
 }
 
+#[cfg(windows)]
+impl CleanupDir {
+    fn retire_windows(&self, before_remove: impl FnOnce()) -> io::Result<()> {
+        use std::os::windows::io::AsHandle;
+        use winx::file::{AccessMode, Flags, ShareMode, reopen_file};
+
+        self.verify()?;
+        if fs::read_dir(&self.path)?.next().transpose()?.is_some() {
+            return Ok(());
+        }
+        before_remove();
+        // ReOpenFile acts on the retained directory even if another entry
+        // has taken its name. Never fall back to deleting by path.
+        let _delete_on_close = reopen_file(
+            self.identity.as_file().as_handle(),
+            AccessMode::DELETE,
+            ShareMode::FILE_SHARE_READ | ShareMode::FILE_SHARE_WRITE | ShareMode::FILE_SHARE_DELETE,
+            Flags::FILE_FLAG_BACKUP_SEMANTICS | Flags::FILE_FLAG_DELETE_ON_CLOSE,
+        )?;
+        Ok(())
+    }
+}
+
 impl Drop for CleanupDir {
     fn drop(&mut self) {
         #[cfg(unix)]
-        if let Err(e) = self.retire(|| {}) {
-            log::debug!("Could not retire {}: {e}", self.path.display());
+        let result = self.retire(|| {}, || {});
+        #[cfg(windows)]
+        let result = self.retire_windows(|| {});
+        #[cfg(any(unix, windows))]
+        if let Err(e) = result {
+            log::warn!("Could not retire {}: {e}", self.path.display());
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         if self.verify().is_ok() {
             let _ = fs::remove_dir(&self.path);
         }
@@ -926,15 +954,44 @@ mod cleanup_tests {
         let original = dir.path().join("original");
         let name = reservation.path.clone();
         reservation
-            .retire(|| {
-                fs::rename(&name, &original).unwrap();
-                fs::create_dir(&name).unwrap();
-            })
+            .retire(
+                || {
+                    fs::rename(&name, &original).unwrap();
+                    fs::create_dir(&name).unwrap();
+                },
+                || {},
+            )
             .unwrap();
         drop(reservation);
         assert!(name.is_dir());
         assert!(original.is_dir());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox"))]
+    #[test]
+    fn failed_return_names_the_retained_successor_in_the_actual_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o770)).unwrap();
+        let reservation = CleanupDir::create(dir.path()).unwrap();
+        let name = &reservation.path;
+        let result = reservation.retire(
+            || {
+                fs::rename(name, dir.path().join("original")).unwrap();
+                fs::create_dir(name).unwrap();
+                fs::write(name.join("movie"), b"keep").unwrap();
+            },
+            || fs::create_dir(name).unwrap(),
+        );
+        let message = result.unwrap_err().to_string();
+        let retained = Path::new(message.split_once("retained at ").unwrap().1);
+        assert!(retained.is_absolute());
+        assert_ne!(retained.parent(), Some(dir.path()));
+        assert_eq!(fs::read(retained.join("movie")).unwrap(), b"keep");
+        assert!(name.is_dir());
+        fs::remove_file(retained.join("movie")).unwrap();
+        fs::remove_dir(retained).unwrap();
     }
 
     #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox"))]
@@ -950,6 +1007,32 @@ mod cleanup_tests {
             assert!(!name.exists());
         }
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn final_cleanup_on_windows_targets_the_original_handle_after_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let reservation = CleanupDir::create(dir.path()).unwrap();
+        let original = dir.path().join("original");
+        let name = reservation.path.clone();
+        let mut swapped = false;
+        reservation
+            .retire_windows(|| {
+                match fs::rename(&name, &original) {
+                    Ok(()) => {
+                        swapped = true;
+                        fs::create_dir(&name).unwrap();
+                    }
+                    // Some filesystems deny a rename while a directory is open.
+                    Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {}
+                    Err(e) => panic!("{e}"),
+                }
+            })
+            .unwrap();
+        drop(reservation);
+        assert!(!original.exists());
+        assert_eq!(name.is_dir(), swapped);
     }
 
     #[test]

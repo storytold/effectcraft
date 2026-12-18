@@ -99,6 +99,7 @@ exr = "1.74"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 rustix = { version = "1.1", features = ["fs", "process"] }
 same-file = "1.0"
+winx = "0.36.4"
 tempfile = "3.27"
 
 # codecs + containers shared by the Craft apps (crates/media, crates/export); keep all in sync, with

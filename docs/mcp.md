@@ -112,6 +112,10 @@ and verifies its identity again before removal. For shared output folders,
 it prefers the system temporary folder on the same filesystem. On a separate
 volume, one private directory per user can remain in the shared folder for
 reuse. If cleanup cannot safely move a reservation, it leaves it in place.
+If another entry took its name and cannot be put back, the warning gives
+the full path where that entry was retained. On Windows, final cleanup
+requests deletion through the original directory handle. A replacement
+at the same path is left alone.
 Strict exports stage replacements privately until rendering succeeds, then
 write to the original files in place to preserve their permissions and ACLs.
 Existing outputs must be readable and writable regular files, not symbolic links.
