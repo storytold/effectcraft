@@ -223,6 +223,11 @@ pub trait Importer: Send + Sync {
     fn probe_with_origin(&self, path: &str, _mpeg_picture_clock: bool) -> std::result::Result<effectcraft_project::Footage, String> {
         self.probe(path)
     }
+    /// Probe a recursive search result from the verified input on the legacy clock.
+    /// Reopening its pathname could select a different file with the same timestamp.
+    fn probe_relink(&self, _path: &str, _input: PictureInput) -> std::result::Result<effectcraft_project::Footage, String> {
+        Err("cannot verify the relink candidate".into())
+    }
     /// Check an inferred location using only the named stream, without loading side files.
     fn probe_picture_clock(&self, _path: &str, _input: PictureInput) -> std::result::Result<effectcraft_project::Footage, String> {
         Err("cannot verify saved MPEG picture timing".into())

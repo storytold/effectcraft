@@ -52,6 +52,34 @@ fn picture_footage(path: &str, source: crate::stream::MediaSource, timing: crate
     Ok(footage)
 }
 
+/// Match an ordinary recursive relink candidate without reopening its path.
+/// Keep movie reads indexed, including when checking a legacy MPEG edit.
+/// Only compatibility metadata is needed. The saved item retains its markers.
+#[cfg(any(unix, windows))]
+pub fn probe_relink_file(path: &str, mut file: std::fs::File) -> Result<Footage> {
+    use std::io::Seek;
+    let hint = Path::new(path);
+    let io = |e: std::io::Error| MediaError::Io(format!("{path}: {e}"));
+    let mut timing = crate::craft_source::MpegClock::new(false);
+    if !crate::STILL_EXTENSIONS.contains(&ext_of(hint).as_str())
+        && let Some(src) = crate::stream::probe_open_file(hint, file.try_clone().map_err(io)?, &mut timing)
+    {
+        let mut f = footage_from_source(path, &src?);
+        apply_movie_header(&mut f, crate::stream::movie_header_file(file).as_deref());
+        return Ok(f);
+    }
+    // On Windows the cloned reader can move the shared file cursor.
+    file.rewind().map_err(io)?;
+    let (bytes, _) = crate::read_open_regular_file(hint, file).map_err(io)?;
+    probe_bytes_with_origin(path, bytes.into(), false)
+}
+
+fn apply_movie_header(f: &mut Footage, header: Option<&[u8]>) {
+    turn_footage(f, header.map_or(Orientation::NoTransforms, video_turn));
+    correct_rate(f, header.and_then(video_rate));
+    trim_to_edits(f, header.and_then(video_shown));
+}
+
 /// Probe a file with the MPEG clock used to play the existing edit.
 pub fn probe_with_origin(path: impl AsRef<Path>, mpeg_picture_clock: bool) -> Result<Footage> {
     let path = path.as_ref();
@@ -65,11 +93,7 @@ pub fn probe_with_origin(path: impl AsRef<Path>, mpeg_picture_clock: bool) -> Re
         {
             f.markers = crate::wav_markers::read(&bytes);
         }
-        let header = crate::stream::movie_header(path);
-        let turn = header.as_deref().map_or(Orientation::NoTransforms, video_turn);
-        turn_footage(&mut f, turn);
-        correct_rate(&mut f, header.as_deref().and_then(video_rate));
-        trim_to_edits(&mut f, header.as_deref().and_then(video_shown));
+        apply_movie_header(&mut f, crate::stream::movie_header(path).as_deref());
         return Ok(f);
     }
     let bytes = crate::read_regular_file(path).map_err(|e| MediaError::Io(format!("{}: {e}", path.display())))?;

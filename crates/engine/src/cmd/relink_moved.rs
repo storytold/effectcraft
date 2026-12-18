@@ -158,23 +158,20 @@ pub(crate) struct Candidate {
 
 impl Candidate {
     pub(crate) fn probe(services: &dyn Services, importer: &dyn crate::Importer, path: &str, picture: bool) -> std::result::Result<Self, String> {
-        if !picture {
-            let before = services.stamp(path);
-            let footage = importer.probe_with_origin(path, false)?;
-            return Ok(Self { footage, stamp: before.map(|stamp| Version { stamp, identity: None }) });
-        }
-        let (input, version) = Self::open_picture(services, path).map_err(|e| e.to_string())?;
-        let footage = importer.probe_picture_clock(path, input)?;
+        let (input, version) =
+            Self::open_candidate(services, path).map_err(|e| e.to_string())?.ok_or_else(|| "file changed during search; run the search again".to_string())?;
+        let footage = if picture { importer.probe_picture_clock(path, input)? } else { importer.probe_relink(path, input)? };
         Ok(Self { footage, stamp: Some(version) })
     }
 
-    fn open_picture(services: &dyn Services, path: &str) -> io::Result<(crate::PictureInput, Version)> {
+    /// A concurrent write invalidates only this candidate. A refused open
+    /// must remain an error so it cannot promote a less preferred location.
+    fn open_candidate(services: &dyn Services, path: &str) -> io::Result<Option<(crate::PictureInput, Version)>> {
         let before = services.stamp(path);
         let input = services.picture_input(path)?;
-        let version = Version::of(&input)
-            .filter(|v| Some(v.stamp) == before)
-            .ok_or_else(|| io::Error::other("cannot verify the file version for MPEG picture timing"))?;
-        Ok((input, version))
+        let unavailable = || io::Error::other("cannot verify the file version for footage recovery");
+        let version = Version::of(&input).ok_or_else(unavailable)?;
+        Ok((version.stamp == before.ok_or_else(unavailable)?).then_some((input, version)))
     }
 
     /// Read a selected still from the same handle whose version we recheck at apply time.
@@ -203,7 +200,7 @@ impl Candidate {
     fn moved(services: &dyn Services, importer: Option<&dyn crate::Importer>, footage: Footage) -> io::Result<Option<Self>> {
         let stamp = if footage.mpeg_picture_clock {
             let Some(importer) = importer else { return Ok(None) };
-            let (input, version) = Self::open_picture(services, &footage.path)?;
+            let Some((input, version)) = Self::open_candidate(services, &footage.path)? else { return Ok(None) };
             if !importer.probe_picture_clock(&footage.path, input).is_ok_and(|f| f.mpeg_picture_clock) {
                 return Ok(None);
             }

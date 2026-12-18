@@ -289,9 +289,13 @@ pub(crate) fn file_reader(_path: &Path) -> Option<Box<dyn craft_media::ByteSourc
 /// reads. `None` when the file isn't ISO-BMFF or its `moov` is missing or implausibly large.
 #[cfg(any(unix, windows))]
 pub(crate) fn movie_header(path: &Path) -> Option<Vec<u8>> {
+    movie_header_file(std::fs::File::open(path).ok()?)
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn movie_header_file(mut f: std::fs::File) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     const MAX_MOOV: u64 = 64 << 20;
-    let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     let mut out = Vec::new();
     let mut pos = 0u64;

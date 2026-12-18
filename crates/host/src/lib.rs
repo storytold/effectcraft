@@ -24,6 +24,11 @@ impl Importer for MediaImporter {
         effectcraft_media::probe_with_origin(path, mpeg_picture_clock).map_err(|e| e.to_string())
     }
     #[cfg(any(unix, windows))]
+    fn probe_relink(&self, path: &str, input: effectcraft_engine::PictureInput) -> Result<Footage, String> {
+        let effectcraft_engine::PictureInput::File(file) = input else { return Err("expected a native media file".into()) };
+        effectcraft_media::probe_relink_file(path, file).map_err(|e| e.to_string())
+    }
+    #[cfg(any(unix, windows))]
     fn probe_picture_clock(&self, path: &str, input: effectcraft_engine::PictureInput) -> Result<Footage, String> {
         let effectcraft_engine::PictureInput::File(file) = input else { return Err("expected a native media file".into()) };
         effectcraft_media::probe_picture_clock(path, file).map_err(|e| e.to_string())

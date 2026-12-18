@@ -238,6 +238,13 @@ mod tests {
 
     struct Probe;
     impl crate::Importer for Probe {
+        fn probe_relink(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+            use std::io::Read;
+            let crate::PictureInput::File(mut file) = input else { return Err("expected native file".into()) };
+            let mut data = vec![];
+            file.read_to_end(&mut data).map_err(|e| e.to_string())?;
+            Self::from_bytes(path, false, &data)
+        }
         fn probe_picture_clock(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
             use std::io::Read;
             let crate::PictureInput::File(mut file) = input else { return Err("expected native file".into()) };
@@ -387,7 +394,10 @@ mod tests {
                 Ok(f)
             }
             fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
-                let f = Probe.probe_with_origin(path, false)?;
+                Probe.probe(path)
+            }
+            fn probe_relink(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+                let f = Probe.probe_relink(path, input)?;
                 if path.ends_with("clip.ts") {
                     std::fs::write(path, b"indexed").unwrap();
                 }
@@ -612,6 +622,9 @@ mod tests {
             fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
                 Err(std::io::ErrorKind::PermissionDenied.into())
             }
+            fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+                crate::FsServices.open_picture_file(path)
+            }
             fn exists(&self, path: &str) -> bool {
                 // The search sees the file, but the grant expires before publication.
                 crate::FsServices.exists(path) && (path != self.path || self.available.swap(false, Ordering::SeqCst))
@@ -772,6 +785,48 @@ mod tests {
             assert_eq!(repaired.mpeg_picture_clock, old.mpeg_picture_clock);
             assert_eq!(repaired.duration, old.duration);
         }
+    }
+
+    #[test]
+    fn ordinary_relink_rejects_a_same_stamp_replacement() {
+        use crate::Services;
+        let dir = Fixture::new();
+        let path = dir.file("new/plate.png", b"valid");
+        let other = dir.file("other.png", b"wrong");
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(&other).unwrap().set_modified(time).unwrap();
+        let candidate = Candidate::probe(&crate::FsServices, &Probe, &path, false).unwrap();
+        std::fs::rename(&path, dir.0.join("saved.png")).unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        assert_eq!(crate::FsServices.stamp(&path), crate::FsServices.stamp(dir.0.join("saved.png").to_str().unwrap()));
+        assert!(!candidate.current(&crate::FsServices));
+    }
+
+    #[test]
+    fn a_changed_preferred_open_allows_a_stable_sibling() {
+        struct Rewrite(String);
+        impl crate::Services for Rewrite {
+            fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+                if path == self.0 {
+                    std::fs::write(path, b"indexed")?;
+                }
+                crate::FsServices.open_picture_file(path)
+            }
+        }
+        let dir = Fixture::new();
+        let (mut s, id, _) = setup(&dir, "clip.ts");
+        let preferred = dir.file("new/old/clip.ts", b"valid");
+        let fallback = dir.file("new/clip.ts", b"valid");
+        s.path = Some(dir.0.join("new/test.ecproj").to_string_lossy().into_owned());
+        s.services = Arc::new(Rewrite(preferred));
+        s.execute("footage.check", json!({"wait":true})).unwrap();
+        assert_eq!(get(&s, id).path, fallback);
     }
 
     #[test]
@@ -1139,10 +1194,13 @@ mod tests {
     }
     impl crate::Importer for BlockingProbe {
         fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+            Probe.probe(path)
+        }
+        fn probe_relink(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.started.send(()).map_err(|e| e.to_string())?;
             self.release.lock().map_err(|e| e.to_string())?.recv_timeout(std::time::Duration::from_secs(10)).map_err(|e| e.to_string())?;
-            Probe.probe(path)
+            Probe.probe_relink(path, input)
         }
     }
 

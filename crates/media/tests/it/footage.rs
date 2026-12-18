@@ -264,6 +264,19 @@ fn t_of(rate: FrameRate, n: i64) -> Tick {
     rate.tick_of(n)
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn ordinary_relink_measures_the_open_still_instead_of_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original.png");
+    let other = dir.path().join("other.png");
+    image::RgbaImage::new(13, 7).save(&original).unwrap();
+    image::RgbaImage::new(4, 5).save(&other).unwrap();
+    let f = effectcraft_media::probe_relink_file(other.to_str().unwrap(), std::fs::File::open(original).unwrap()).unwrap();
+    assert_eq!((f.width, f.height), (13, 7));
+    assert_eq!(f.path, other.to_str().unwrap());
+}
+
 #[test]
 fn h264_mp4_probe_and_frames() {
     let Some(p) = h264_mp4() else { return };
@@ -957,6 +970,14 @@ fn mpeg2_picture_clock_keeps_saved_ts_edits_at_the_earliest_pts() {
     args.extend(["-map", "0:v", "-c:v", "mpeg2video", "-g", "10", "-bf", "0", "-map", "1:a", "-c:a", "mp2", "-b:a", "192k"]);
     let Some(path) = ffmpeg_fixture(name, &args) else { return };
     let bytes: Arc<[u8]> = std::fs::read(&path).unwrap().into();
+    #[cfg(any(unix, windows))]
+    {
+        let mut expected = effectcraft_media::probe_with_origin(&path, false).unwrap();
+        expected.path = "different-name.ts".into();
+        let by_handle = effectcraft_media::probe_relink_file(&expected.path, std::fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(by_handle, expected);
+        assert!(!by_handle.mpeg_picture_clock);
+    }
     let index = craft_media::mpegts::open(&*bytes).unwrap();
     let first = |i: usize| index.streams[i].pts_range().unwrap().0;
     assert_eq!(first(0) - first(1), 3600);
