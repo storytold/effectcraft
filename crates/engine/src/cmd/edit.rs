@@ -732,6 +732,7 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
         let mut next = proj.next_id;
         let comp = proj.comp_mut(cid).ok_or(crate::EngineError::NoComp)?;
         let mut created = vec![];
+        let mut map = vec![];
         for id in &ids {
             let Some(i) = comp.layers.iter().position(|l| l.id == *id) else { continue };
             if !(t > comp.layers[i].in_point && t < comp.layers[i].out_point) {
@@ -742,8 +743,12 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
             b.in_point = t;
             comp.layers[i].out_point = t;
             created.push(b.id);
+            map.push((*id, b.id));
             comp.layers.insert(if above { i } else { i + 1 }, b);
         }
+        // A second half whose matte or parent was split too follows that layer's second half,
+        // which is the one alive after the cut; links to layers not split stay as they were.
+        relink_copies(comp, &map);
         proj.next_id = next;
         st.selected_layers = created.clone();
         Ok(created)
