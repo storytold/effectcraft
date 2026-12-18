@@ -1154,6 +1154,29 @@ fn another_time_of_the_comp_retires_a_demoted_replacement() {
     assert!(!f.inflight.lock().unwrap().contains(&k), "and its key is forgotten");
 }
 
+#[test]
+fn immediate_eviction_does_not_consume_a_pending_replacement() {
+    let f = Frames::default();
+    f.set_budget(img().bytes() - 1);
+    let k = key(1, 0, 0);
+    f.inflight.lock().unwrap().insert(k);
+    {
+        let mut q = f.queue.lock().unwrap();
+        q.running.insert(k);
+        q.running_cancels.push(RunningCancel { key: k, cancel: Arc::new(AtomicBool::new(true)), urgent: false, background: true, remote: false });
+    }
+    f.request_urgent(&idle_source(), k, ItemId(k.comp), Tick::ZERO, RenderOpts::default());
+    assert!(f.queue.lock().unwrap().requeue.contains_key(&k));
+    // Keep the queued replacement observable without spinning up a worker.
+    let worker = f.worker();
+    #[cfg(not(target_arch = "wasm32"))]
+    worker.closing.store(true, Ordering::SeqCst);
+    worker.finish_key(k, false, false, img(), None, None, web_time::Instant::now());
+    assert!(!f.is_cached(&k));
+    assert!(f.queue.lock().unwrap().jobs.iter().any(|j| j.key == k && j.urgent));
+    assert!(f.inflight.lock().unwrap().contains(&k));
+}
+
 /// #4185: moving the viewer to an already-cached frame leaves a pending urgent replacement alone;
 /// when the cancelled render finishes, `release()` must queue and wake a worker for it itself so
 /// `urgent_pending` clears instead of blocking idle caching forever, and a suspended background
@@ -4196,6 +4219,7 @@ fn cache_before_playback_waits_for_slow_frames_but_never_for_evicted_gpu_capacit
 #[test]
 fn cache_before_playback_can_hold_a_gpu_picture_larger_than_the_gpu_budget_without_disk() {
     use effectcraft_engine::render::Backend;
+    let _guard = WORKER_GPU_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(gpu) = crate::gpu_test::require_gpu("cache_before_playback_can_hold_a_gpu_picture_larger_than_the_gpu_budget_without_disk", Gpu::try_headless())
     else {
         return;
@@ -4695,7 +4719,7 @@ fn gpu_worker_routes_admit_display_readback_and_auto_effects() {
 #[cfg(not(target_arch = "wasm32"))]
 impl GpuRenderSlots {
     fn acquire(&self, slots: usize) -> GpuRenderSlot<'_> {
-        self.wait_for_slot(slots.into(), || false).unwrap()
+        self.wait_for_slot(|| Some(slots.into()), || false).unwrap()
     }
 }
 
@@ -4713,11 +4737,14 @@ fn gpu_render_slots_cancel_waiting_lane_without_admitting_it() {
     let timeout = std::time::Duration::from_secs(2);
     let stopped = std::thread::scope(|scope| {
         scope.spawn(|| {
-            let slot = slots.for_render(request, || {
-                let stopped = cancel.load(Ordering::Relaxed);
-                started.send(()).unwrap();
-                stopped
-            });
+            let slot = slots.for_render(
+                || Some(request),
+                || {
+                    let stopped = cancel.load(Ordering::Relaxed);
+                    started.send(()).unwrap();
+                    stopped
+                },
+            );
             tx.send(slot.is_none()).unwrap();
         });
         ready.recv_timeout(timeout).unwrap();
@@ -4728,6 +4755,50 @@ fn gpu_render_slots_cancel_waiting_lane_without_admitting_it() {
     });
     assert_eq!(stopped, Ok(true), "cancellation must wake the lane before the live render ends");
     assert_eq!(slots.entered.load(Ordering::SeqCst), before, "a cancelled job must not reserve a slot");
+}
+
+/// A reduced allowance takes effect on wake. The two jobs already rendering
+/// must each be able to finish before the waiting job takes an exclusive slot.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_render_slots_refresh_limits_after_a_budget_cut() {
+    let slots = GpuRenderSlots::new();
+    let first = slots.acquire(2);
+    let second = slots.acquire(2);
+    let cut = AtomicBool::new(false);
+    let (observed, checks) = std::sync::mpsc::channel();
+    let timeout = std::time::Duration::from_secs(2);
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let sampled = std::cell::Cell::new(false);
+            let permit = slots.for_render(
+                || {
+                    sampled.set(cut.load(Ordering::SeqCst));
+                    Some(RenderRequest::from(if sampled.get() { 1 } else { 2 }))
+                },
+                || {
+                    observed.send(sampled.get()).unwrap();
+                    false
+                },
+            );
+            permit.is_some()
+        });
+        assert_eq!(checks.recv_timeout(timeout), Ok(false));
+        cut.store(true, Ordering::SeqCst);
+        drop(first);
+        let refreshed = loop {
+            match checks.recv_timeout(timeout) {
+                Ok(false) => continue,
+                result => break result,
+            }
+        };
+        // The check above runs under busy, so this observes its admission decision.
+        let active = slots.busy.lock().unwrap().len();
+        drop(second);
+        assert!(waiter.join().unwrap());
+        assert_eq!(refreshed, Ok(true));
+        assert_eq!(active, 1, "the remaining live job must now have exclusive use");
+    });
 }
 
 /// Early returns and unwinding release admission even before another render starts.
@@ -4762,7 +4833,7 @@ fn gpu_render_slots_never_block_rayon_helpers() {
     let declined = std::thread::scope(|scope| {
         scope.spawn(|| {
             pool.install(|| {
-                rayon::join(|| {}, || tx.send(slots.for_render(2, || false).is_none()).unwrap());
+                rayon::join(|| {}, || tx.send(slots.for_render(|| Some(2.into()), || false).is_none()).unwrap());
             });
         });
         let result = rx.recv_timeout(std::time::Duration::from_secs(2));
@@ -4793,14 +4864,14 @@ fn gpu_preview_lane_waits_for_admission_and_resets_its_marker() {
                 assert!(Draining::enter(None, &drains).is_none(), "a lane cannot start a nested drain");
                 assert!(DRAINING_LANE.get(), "nested rejection must not clear the lane marker");
                 started.send(()).unwrap();
-                tx.send(slots.for_render(2, || false).is_some()).unwrap();
+                tx.send(slots.for_render(|| Some(2.into()), || false).is_some()).unwrap();
             });
         });
         ready.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
         // Another thread of the same lane, while its drain thread waits: it declines.
         let (htx, hrx) = std::sync::mpsc::channel();
         let (pool, slots) = (&pool, &slots);
-        scope.spawn(move || pool.install(|| htx.send(slots.for_render(2, || false).is_none()).unwrap()));
+        scope.spawn(move || pool.install(|| htx.send(slots.for_render(|| Some(2.into()), || false).is_none()).unwrap()));
         let helper = hrx.recv_timeout(std::time::Duration::from_secs(2));
         let early = rx.recv_timeout(std::time::Duration::from_millis(100));
         drop((first, second));

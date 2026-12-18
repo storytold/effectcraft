@@ -171,8 +171,7 @@ impl GpuRenderSlots {
 
     /// A Rayon helper may be executing a nested frame while an admitted render waits for
     /// its work. Blocking that helper on a permit would deadlock the render (#3028).
-    fn for_render(&self, request: impl Into<RenderRequest>, cancelled: impl Fn() -> bool) -> Option<GpuRenderSlot<'_>> {
-        let request = request.into();
+    fn for_render(&self, request: impl Fn() -> Option<RenderRequest>, cancelled: impl Fn() -> bool) -> Option<GpuRenderSlot<'_>> {
         // Only a lane's drain thread waits: it renders one frame at a time, protected from
         // nested drains, and a lane runs one drain at a time (it is idle again, and can be
         // started anew, only once its drain found no job, so no frame of the lane is still
@@ -183,20 +182,25 @@ impl GpuRenderSlots {
         if DRAINING_LANE.get() {
             return self.wait_for_slot(request, cancelled);
         }
-        if rayon::current_thread_index().is_some() { self.try_acquire(request) } else { self.wait_for_slot(request, cancelled) }
+        if rayon::current_thread_index().is_some() { self.try_acquire(request()?) } else { self.wait_for_slot(request, cancelled) }
     }
 
     /// A superseded lane can pick up its next job even if a large frame
     /// keeps the only available slot for seconds. Never time out live work.
-    fn wait_for_slot(&self, request: RenderRequest, cancelled: impl Fn() -> bool) -> Option<GpuRenderSlot<'_>> {
-        let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
-        while !cancelled() {
+    fn wait_for_slot(&self, request: impl Fn() -> Option<RenderRequest>, cancelled: impl Fn() -> bool) -> Option<GpuRenderSlot<'_>> {
+        loop {
+            // A budget cut can invalidate both limits while this lane sleeps.
+            // Sample outside the permit mutex: cancellation takes queue then busy.
+            let request = request()?;
+            let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+            if cancelled() {
+                return None;
+            }
             if request.fits(&busy) {
                 return Some(self.reserve(&mut busy, request));
             }
-            busy = self.freed.wait(busy).unwrap_or_else(PoisonError::into_inner);
+            drop(self.freed.wait(busy).unwrap_or_else(PoisonError::into_inner));
         }
-        None
     }
 
     fn cancel(&self, flag: &AtomicBool) {
@@ -2701,7 +2705,9 @@ impl Worker {
                 }
                 if !retired || !rendered.img.is_gpu() {
                     c.insert_frame(key, rendered, files, since, Some(t0.elapsed()), pane);
-                    published = true;
+                    // Insertion enforces both budgets immediately. A frame
+                    // evicted there cannot satisfy a queued replacement.
+                    published = c.map.contains_key(&key);
                 }
             }
         }
@@ -2938,7 +2944,15 @@ impl Worker {
                     let size = [display.width as usize, display.height as usize];
                     let packed = size[0].checked_mul(size[1])?.checked_mul(4)?;
                     if cfg!(target_arch = "wasm32") || (job.src.disk.is_none() && self.cache.lock().is_ok_and(|c| packed <= c.gpu_budget)) {
-                        return Some((Rendered::from(FrameImage::Gpu(display)), wait));
+                        // Keep the reservation through the Auto timing fence.
+                        // Packed display reads below already wait for completion.
+                        if ticket.is_some() && !job.cancel.load(Ordering::Relaxed) {
+                            let started = web_time::Instant::now();
+                            wait();
+                            AUTO_DISPLAY_WAIT_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            AUTO_DISPLAY_WAITS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return Some(Rendered::from(FrameImage::Gpu(display)));
                     }
                     // The disk writer (if enabled) and RAM preview share one packed read.
                     let bytes = g.read_display(&display)?;
@@ -2946,21 +2960,13 @@ impl Worker {
                         return None;
                     }
                     let pixels = egui::ColorImage::from_rgba_premultiplied(size, &bytes);
-                    Some((Rendered { img: FrameImage::Cpu(Arc::new(pixels)), display: Some(display) }, wait))
+                    Some(Rendered { img: FrameImage::Cpu(Arc::new(pixels)), display: Some(display) })
                 }) {
-                    // Skip the timing fence and drop the Auto ticket unmeasured.
+                    // Drop the Auto ticket unmeasured, including cancellation during a wait.
                     Ok(_) if job.cancel.load(Ordering::Relaxed) => return None,
-                    Ok(Some((rendered, wait))) => {
+                    Ok(Some(rendered)) => {
                         self.gpu_succeeded();
                         if let Some(t) = ticket.take() {
-                            // The packed read already waited for this frame.
-                            // A GPU-only frame still needs its timing fence.
-                            if rendered.display.is_none() {
-                                let started = web_time::Instant::now();
-                                wait();
-                                AUTO_DISPLAY_WAIT_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                                AUTO_DISPLAY_WAITS.fetch_add(1, Ordering::Relaxed);
-                            }
                             if g.context().check_health().is_err() {
                                 drop(t);
                                 return self.render_job(job, false, files);
@@ -3062,8 +3068,10 @@ impl Worker {
     /// Release the permit before retrying on the CPU. Only smooth playback
     /// with three scheduled lanes may use the additional slot.
     fn gpu_attempt<T>(&self, gpu: &Gpu, job: &Job, render: impl FnOnce() -> T) -> Result<T, GpuAttemptError> {
-        let (limit, device) = self.queue.lock().map_or((1, None), |q| (q.render_slots(), q.device_canvas_budget));
-        let request = self.cache.lock().map(|c| job.render_request(limit, device, &c)).map_err(|_| GpuAttemptError::Busy)?;
+        let request = || {
+            let (limit, device) = self.queue.lock().map_or((1, None), |q| (q.render_slots(), q.device_canvas_budget));
+            self.cache.lock().ok().map(|c| job.render_request(limit, device, &c))
+        };
         let slot = GPU_RENDER_SLOTS.for_render(request, || job.cancel.load(Ordering::Relaxed));
         // The wait may outlive the request. Never cancel on elapsed time.
         if job.cancel.load(Ordering::Relaxed) {

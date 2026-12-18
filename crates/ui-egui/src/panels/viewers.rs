@@ -236,16 +236,25 @@ pub(crate) fn set_texture(
             PassiveTexture::Baked(bake)
         }
         (FrameImage::Gpu(f), old) => {
+            // A baked monitor conversion owns a separate registration.
+            // Free it before taking the renderer lock used by Bake::free.
+            let native = match old {
+                Some((_, PassiveTexture::Gpu(tid, _))) => Some(tid),
+                other => {
+                    free(app, other.map(|(_, t)| t));
+                    None
+                }
+            };
             let Some(rs) = &app.wgpu else { return };
             let view = f.texture.create_view(&Default::default());
             let sampler = || super::viewer::zoom_sampler(smooth);
             let mut ren = rs.renderer.write();
-            let tid = match old {
-                Some((_, PassiveTexture::Gpu(tid, _))) => {
+            let tid = match native {
+                Some(tid) => {
                     ren.update_egui_texture_from_wgpu_texture_with_sampler_options(&rs.device, &view, sampler(), tid);
                     tid
                 }
-                _ => ren.register_native_texture_with_sampler_options(&rs.device, &view, sampler()),
+                None => ren.register_native_texture_with_sampler_options(&rs.device, &view, sampler()),
             };
             PassiveTexture::Gpu(tid, f)
         }
