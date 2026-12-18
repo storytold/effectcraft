@@ -122,6 +122,11 @@ pub trait Exporter: Send + Sync {
     /// a cancelled export removes the files it opened for that output and returns `Err("cancelled")`.
     /// Completed earlier queue items and unrelated files must be preserved.
     fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String>;
+    /// Render a timeline movie privately, without publishing it to the browser's download queue.
+    #[cfg(target_arch = "wasm32")]
+    fn timeline_movie(&self, _job: &ExportJob, _progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(ExportResult, Vec<u8>), String> {
+        Err("this exporter cannot stage timeline movies".into())
+    }
     /// [`Exporter::export`] as a future: renders whose GPU readbacks are deferred (a browser
     /// job worker's WebGPU device) await the device between a frame's passes. The default runs
     /// the blocking export.
