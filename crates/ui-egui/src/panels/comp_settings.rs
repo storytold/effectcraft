@@ -307,7 +307,7 @@ fn tab_body(
                 ui.label(tr("Width:"));
                 ui.horizontal(|ui| {
                     let (ow, oh) = (d.width, d.height);
-                    let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.width).range(4..=30000).suffix(" px")));
+                    let r = ui.add(crate::widgets::drag_value_unit(egui::DragValue::new(&mut d.width).range(4..=30000), " px"));
                     auto.add("dialog.comp.width", r.rect, "Width");
                     let lbl = tr_args("Lock Aspect Ratio to {}", &[&(aspect_label(ow as f64, oh as f64))]);
                     let r = crate::widgets::labelled_checkbox(ui, &mut d.lock_aspect, lbl);
@@ -319,7 +319,7 @@ fn tab_body(
                 ui.end_row();
                 ui.label(tr("Height:"));
                 let (ow, oh) = (d.width, d.height);
-                let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.height).range(4..=30000).suffix(" px")));
+                let r = ui.add(crate::widgets::drag_value_unit(egui::DragValue::new(&mut d.height).range(4..=30000), " px"));
                 auto.add("dialog.comp.height", r.rect, "Height");
                 if d.lock_aspect && oh != d.height && oh > 0 {
                     d.width = ((d.height as f64) * ow as f64 / oh as f64).round().max(4.0) as u32;
@@ -436,11 +436,11 @@ fn tab_body(
                 ui.label(egui::RichText::new(tr("Motion Blur")).strong());
                 ui.end_row();
                 ui.label(tr("Shutter Angle:"));
-                let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.shutter_angle).range(0.0..=720.0).suffix("°")));
+                let r = ui.add(crate::widgets::drag_value_unit(egui::DragValue::new(&mut d.shutter_angle).range(0.0..=720.0), "°"));
                 auto.add("dialog.comp.shutterAngle", r.rect, "Shutter Angle");
                 ui.end_row();
                 ui.label(tr("Shutter Phase:"));
-                let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.shutter_phase).range(-360.0..=360.0).suffix("°")));
+                let r = ui.add(crate::widgets::drag_value_unit(egui::DragValue::new(&mut d.shutter_phase).range(-360.0..=360.0), "°"));
                 auto.add("dialog.comp.shutterPhase", r.rect, "Shutter Phase");
                 ui.end_row();
                 ui.label(tr("Samples Per Frame:"));
