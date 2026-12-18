@@ -508,6 +508,14 @@ fn phase_frame(app: &mut EffectcraftApp, v: &mut Vw<'_>) {
     let time = app.session.time();
     let frame = comp.frame_rate.frame_at(time);
     let key = app.frame_key(cid, frame, scale);
+    app.shown_series.push(key);
+    app.shown_series.extend(app.viewer_shown.as_ref().map(|(_, k)| *k));
+    // The scale the other of playing and paused uses stays live too, so starting or stopping
+    // playback never releases the shown comp's frames (#4669).
+    let other = app.viewer_scale_when(zoom, ppp, !app.playback.playing);
+    if other != scale {
+        app.shown_series.push(app.frame_series(cid, other));
+    }
     app.request_frame_urgent(cid, frame, scale);
     // The frame on screen. While a drag or a property scrub is rendering, the exact key changes
     // with every edit and its render is still in flight; the newest completed revision of the

@@ -86,6 +86,7 @@ pub(super) fn aux_views(
         let mut pic: PanePicture = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
         let drawn = pic.drawn.as_ref().map(|(k, _)| *k).filter(|k| k.comp == cid.0);
         let (key, got) = app.pane_frame(cid, comp.frame_rate.frame_at(t), scale, (comp.has_3d() && !through_active).then_some(cam), pos, drawn);
+        app.shown_series.extend([key].into_iter().chain(drawn));
         let mut changed = false;
         if let Some((k, img)) = got
             && pane_step(k, drawn, pic.failed) == PaneStep::Convert

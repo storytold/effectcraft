@@ -112,6 +112,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: u32, rect: Rect) {
             let scale = ((fit * ctx.pixels_per_point()) as f64 * 8.0).ceil().clamp(1.0, 8.0) / 8.0;
             let frame = c.frame_rate.frame_at(app.session.time_of(cid));
             let key = app.frame_key(cid, frame, scale);
+            app.shown_series.push(key);
             // A passive viewer keeps the frame it already shows: asking again every pass would
             // render it again as soon as the cache evicts it, in the background, and slow the
             // active comp's preview (#4185). While the active comp plays, an inactive comp's
@@ -126,6 +127,9 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: u32, rect: Rect) {
             }
             if let Some((key, img)) = app.frames.get_for_viewer(&key, app.passive_tex.get(&id).map(|(k, _)| k)) {
                 set_texture(app, &ctx, id, key, img, dc, dkey);
+            }
+            if let Some((k, _)) = app.passive_tex.get(&id).filter(|(k, _)| k.comp == cid.0) {
+                app.shown_series.push(*k);
             }
             match app.passive_tex.get(&id).filter(|(k, _)| k.comp == cid.0).and_then(|(_, tex)| Some((tex.id()?, tex.uv()))) {
                 Some((tex, uv)) => {
@@ -498,5 +502,45 @@ mod tests {
         assert!(!frames.is_cached(&gone_key), "the frames of a comp no viewer shows leave RAM");
         assert!(frames.is_cached(&active_key), "the active viewer's frame stays");
         assert!(frames.is_cached(&passive_key), "the passive viewer's frame stays");
+    }
+
+    /// #4669: the shown comp's frames at the scale playback uses stay in RAM while paused (and the
+    /// paused scale's while playing), so stopping and playing again renders nothing anew. Run it
+    /// alone, like the test above.
+    #[test]
+    fn paused_viewer_keeps_its_comps_frames_at_the_playback_scale() {
+        let mut s = effectcraft_engine::Session::default();
+        let c = comp(&mut s, "Shown", "#0000ff");
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .with_context_setup(crate::framework::install_headless)
+            .build_eframe(|_| EffectcraftApp::new(s));
+        let settle = |h: &mut egui_kittest::Harness<'_, EffectcraftApp>, key: FrameKey, what: &str| {
+            for _ in 0..400 {
+                h.step();
+                if h.state().frames.is_cached(&key) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("{what}");
+        };
+        let paused = h.state().frame_key(c, 0, 1.0);
+        settle(&mut h, paused, "the paused viewer's frame is cached");
+        assert_eq!(h.state().last_viewer_scale, Some(1.0), "the paused viewer draws at full scale");
+        // The preview plays at Half: a play cached its frames at that scale, then stopped.
+        h.state_mut().playback.res = Some(2);
+        h.state_mut().request_frame_urgent(c, 0, 0.5);
+        let played = h.state().frame_key(c, 0, 0.5);
+        settle(&mut h, played, "the playback-scale frame is cached");
+        // Idle, paused, past the grace.
+        let deadline = web_time::Instant::now() + crate::frames::STALE_GRACE + std::time::Duration::from_millis(1500);
+        while web_time::Instant::now() < deadline {
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let frames = &h.state().frames;
+        assert!(frames.is_cached(&played), "the frames playback would show stay while paused");
+        assert!(frames.is_cached(&paused), "the paused viewer's frame stays");
     }
 }

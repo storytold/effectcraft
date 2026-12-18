@@ -88,10 +88,13 @@ impl EffectcraftApp {
 
     /// The render scale used by the viewer right now.
     pub fn viewer_scale(&self, zoom: f32, ppp: f32) -> f64 {
+        self.viewer_scale_when(zoom, ppp, self.playback.playing)
+    }
+
+    /// The render scale the viewer uses while playing (`playing`) or paused.
+    pub fn viewer_scale_when(&self, zoom: f32, ppp: f32, playing: bool) -> f64 {
         // The preview's Resolution (when not Auto) while it plays.
-        if self.playback.playing
-            && let Some(f) = self.playback.res
-        {
+        if playing && let Some(f) = self.playback.res {
             return state::Resolution::from_factor(f.into()).scale(zoom, ppp);
         }
         // Auto follows the zoom alike while playing and paused, so frames cached while scrubbing
@@ -106,11 +109,11 @@ impl EffectcraftApp {
             }
             // The existing Fast Previews switch controls adaptive drags, including Off.
             let (_, factor) = self.session.state.viewer.fast_previews.render(editing);
-            let limit = viewer.cpu_preview.scale_limit(true, editing || self.playback.playing, editing && factor < 1.0);
+            let limit = viewer.cpu_preview.scale_limit(true, editing || playing, editing && factor < 1.0);
             if limit < 1.0 {
                 let reduced = full.min((full * limit).max(self.session.prefs.adaptive_limit()));
                 if viewer.cpu_preview == craft_preview_policy::Mode::Adaptive
-                    && self.playback.playing
+                    && playing
                     && let Some((scale, _)) = self.playback.adaptive
                 {
                     return reduced.min(scale);
@@ -119,7 +122,7 @@ impl EffectcraftApp {
             }
         }
         // A preview that couldn't keep up stepped down (`step_down`).
-        if self.playback.playing
+        if playing
             && res.is_auto()
             && let Some((s, _)) = self.playback.adaptive
         {
