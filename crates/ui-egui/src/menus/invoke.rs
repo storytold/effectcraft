@@ -179,6 +179,30 @@ pub(super) fn no_params(p: &Value) -> bool {
     p.as_object().is_none_or(|m| m.is_empty())
 }
 
+/// Whether EffectCraft's own clipboards are all empty: only then does Edit ▸ Paste take keyframe
+/// text from the system clipboard ([`invoke`]), since the app's own paste keeps easing and tangents.
+fn own_clipboard_empty(s: &effectcraft_engine::Session) -> bool {
+    let st = &s.state;
+    st.clipboard.is_empty()
+        && st.key_clipboard.is_empty()
+        && st.value_clipboard.is_empty()
+        && st.effect_clipboard.is_empty()
+        && st.contents_clipboard.is_empty()
+        && st.mask_clipboard.is_empty()
+        && st.link_clipboard.is_none()
+}
+
+/// Whether Edit ▸ Paste can reach the keyframe-text route in [`invoke`]: the host can read the
+/// system clipboard, no text edit is open, EffectCraft's own clipboard is empty and layers are
+/// selected to paste onto. The clipboard itself is not read here (the menu asks every frame); the
+/// paste reads it and checks that it holds keyframe text.
+pub(super) fn keyframe_text_paste_possible(app: &EffectcraftApp) -> bool {
+    app.hooks.clipboard_text.is_some()
+        && app.session.state.text_edit.is_none()
+        && own_clipboard_empty(&app.session)
+        && app.session.is_enabled("edit.pasteKeyframeText")
+}
+
 /// Add to Render Queue without parameters while the Project panel has focus queues the comps
 /// selected there, all of them, rather than the active comp (#3726).
 fn selected_comps(app: &EffectcraftApp, params: Value) -> Value {
@@ -306,15 +330,9 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
         }
         // Keyframe text copied in another app, when EffectCraft's own clipboard holds nothing
         // richer (its own paste keeps easing and tangents).
-        let st = &app.session.state;
-        let own_clip_empty = st.clipboard.is_empty()
-            && st.key_clipboard.is_empty()
-            && st.value_clipboard.is_empty()
-            && st.effect_clipboard.is_empty()
-            && st.contents_clipboard.is_empty()
-            && st.mask_clipboard.is_empty()
-            && st.link_clipboard.is_none();
-        if own_clip_empty && let Some(kf) = text.as_ref().filter(|t| effectcraft_engine::keyframe_text::is_keyframe_text(t)) {
+        if own_clipboard_empty(&app.session)
+            && let Some(kf) = text.as_ref().filter(|t| effectcraft_engine::keyframe_text::is_keyframe_text(t))
+        {
             return run_engine(app, ctx, "edit.pasteKeyframeText", json!({"text": kf}));
         }
     }
