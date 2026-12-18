@@ -280,6 +280,8 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
             let lt = l.layer_time(t);
             let was_three_d = per_char_on(l);
             if let Some(fx) = l.props.sub_mut("effects") {
+                // Only the preset's first effect of that kind takes its place; the rest are added.
+                let mut replace = replace;
                 for g in &effects {
                     let mut g = g.clone();
                     // Effects saved by an earlier version get the upgrade a project gets on open.
@@ -304,6 +306,7 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                             // Same effect, name, switch and label; the preset's values.
                             (g.uid, g.name, g.enabled, g.label) = (old.uid, old.name.clone(), old.enabled, old.label);
                             *old = g;
+                            replace = None;
                         }
                         _ => fx.children.push(Node::Group(g)),
                     }

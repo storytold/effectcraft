@@ -205,7 +205,8 @@ impl Server<'_> {
                     flat: vec![],
                     texts: vec![],
                     key_times: Default::default(),
-                    frame_rate: 0.0,
+                    // shortcut: a common rate, not the comp's (not part of `Changes`); 0 would divide by zero in a window's frame steps. Send the comp's rate if a window needs it exactly.
+                    frame_rate: 30.0,
                     frame_range: None,
                     params_static: false,
                     bit_depth: None,

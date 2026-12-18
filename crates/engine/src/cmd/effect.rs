@@ -409,12 +409,14 @@ fn fx_plugin(
     Ok((plugin, (1u64 << 32) | u64::from(uid as u32)))
 }
 
-/// Store what a plug-in set on its own parameters (one undo step; nothing when there is none).
+/// Store what a plug-in set on its own parameters (one undo step; nothing when there is none); an
+/// animated one gets a key at layer time `at`.
 fn store_plugin_changes(
     s: &mut Session,
     cid: effectcraft_project::ItemId,
     lid: LayerId,
     uid: Uid,
+    at: Tick,
     m: &effectcraft_effects::plugin::PluginManifest,
     changes: &[effectcraft_effects::plugin::ParamChange],
 ) -> Result<usize> {
@@ -445,9 +447,8 @@ fn store_plugin_changes(
         let g = layer_mut(proj, cid, lid)?.props.find_group_mut(uid).ok_or_else(|| bad("effect.pressButton", "the effect is gone"))?;
         let mut n = 0;
         for (id, v) in &vals {
-            // shortcut: sets the static value; a keyframed parameter keeps its keys (plug-ins write opaque data, which is never keyed).
             if let Some(pr) = g.prop_mut(id) {
-                pr.value = v.clone();
+                pr.set_value_at(at, v.clone());
                 n += 1;
             }
         }
@@ -491,7 +492,8 @@ fn press_button(s: &mut Session, p: &Value) -> Result<Value> {
     let lt = layer.layer_time(t).seconds();
     let pp = effectcraft_effects::plugin::PluginParams { manifest: &m, flat: &flat, texts: &texts };
     let changes = plugin.press(&param, &pp, lt, [f64::from(w), f64::from(h)], key).map_err(|e| bad(cmd, &e))?;
-    let stored = store_plugin_changes(s, cid, lid, uid, &m, &changes)?;
+    let at = layer.layer_time(t);
+    let stored = store_plugin_changes(s, cid, lid, uid, at, &m, &changes)?;
     let found = load_found(s, uid, &changes);
     Ok(json!({"effect": uid, "changed": stored, "found": found}))
 }
@@ -586,11 +588,12 @@ fn plugin_changes(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "effect.pluginChanges";
     let (cid, lid, uid) = find_fx(s, p, cmd)?;
     let (plugin, key) = fx_plugin(s, cid, lid, uid, cmd)?;
-    let changes = {
+    let (changes, at) = {
         let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
         let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
         let index = layer.effects().and_then(|fx| fx.groups().position(|g| g.uid == uid)).ok_or_else(|| bad(cmd, "no such effect"))?;
         let t = super::time_p(s, p, Some(comp));
+        let at = layer.layer_time(t);
         let mut changes = plugin.changes_with(key, &ButtonHost { s, cid, comp, layer, index, time: t });
         // A background job a press started has ended: its closing text.
         let mut jobs = plugin_jobs();
@@ -600,9 +603,9 @@ fn plugin_changes(s: &mut Session, p: &Value) -> Result<Value> {
         {
             changes.push(effectcraft_effects::plugin::ParamChange { id: param, values: vec![], text: Some(text) });
         }
-        changes
+        (changes, at)
     };
-    let stored = store_plugin_changes(s, cid, lid, uid, plugin.manifest(), &changes)?;
+    let stored = store_plugin_changes(s, cid, lid, uid, at, plugin.manifest(), &changes)?;
     Ok(json!({"effect": uid, "changed": stored}))
 }
 
