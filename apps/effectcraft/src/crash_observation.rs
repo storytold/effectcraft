@@ -47,6 +47,14 @@ pub struct Observation {
     exit: Receiver<Option<std::process::ExitStatus>>,
     status: Option<std::process::ExitStatus>,
     alive: Option<bool>,
+    /// Why the exit watcher could not start. The crash helper runs before any logger is
+    /// installed, so the failure is kept for the report.
+    exit_watcher_failure: Option<String>,
+}
+
+#[cfg(any(windows, test))]
+fn exit_watcher_failure<T>(spawned: io::Result<T>) -> Option<String> {
+    spawned.err().map(|e| e.to_string())
 }
 
 fn target_system(pid: Pid) -> System {
@@ -64,15 +72,15 @@ impl Observation {
         let birth = system.process(pid).map(|p| p.start_time());
         let (send, exit) = mpsc::sync_channel(1);
         #[cfg(windows)]
-        {
+        let exit_watcher_failure = {
             let waiting = target_system(pid);
-            if let Err(e) = std::thread::Builder::new().name("ec-exit-status".into()).spawn(move || {
+            exit_watcher_failure(std::thread::Builder::new().name("ec-exit-status".into()).spawn(move || {
                 let status = waiting.process(pid).and_then(|p| p.wait());
                 let _ = send.send(status);
-            }) {
-                log::warn!("crash observation: starting the exit watcher failed: {e}");
-            }
-        }
+            }))
+        };
+        #[cfg(not(windows))]
+        let exit_watcher_failure = None;
         #[cfg(not(windows))]
         drop(send);
         let now = Instant::now();
@@ -88,6 +96,7 @@ impl Observation {
             exit,
             status: None,
             alive: None,
+            exit_watcher_failure,
         };
         result.sample();
         result
@@ -159,6 +168,9 @@ impl Observation {
             }
             None => writeln!(report, "OS exit status: unavailable (not inferred from the control pipe)")?,
         }
+        if let Some(error) = &self.exit_watcher_failure {
+            writeln!(report, "Exit watcher: could not start ({error}); the OS exit status could not be observed")?;
+        }
         let memory = &self.memory;
         writeln!(report, "\nMemory evidence (1 s sampling; sampled maxima, not OS peaks):\nTarget-present sampling attempts: {}", memory.samples)?;
         if let Some(uptime) = memory.last_uptime_secs {
@@ -208,12 +220,11 @@ fn write_windows_status(report: &mut impl Write, code: u32) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn missing_target_without_exit_status_does_not_confirm_termination() {
+    fn finished_observation(exit_watcher_failure: Option<String>) -> Observation {
         let (send, exit) = mpsc::sync_channel(1);
         drop(send);
         let now = Instant::now();
-        let observation = Observation {
+        Observation {
             pid: Pid::from_u32(1),
             system: System::new(),
             birth: Some(1),
@@ -225,12 +236,31 @@ mod tests {
             exit,
             status: None,
             alive: Some(false),
-        };
+            exit_watcher_failure,
+        }
+    }
+
+    #[test]
+    fn missing_target_without_exit_status_does_not_confirm_termination() {
+        let observation = finished_observation(None);
         assert!(!observation.confirmed_exit());
         let mut report = Vec::new();
         observation.write(&mut report).unwrap();
         let report = String::from_utf8(report).unwrap();
         assert!(report.contains("not proof of termination"));
+        assert!(!report.contains("process termination observed"));
+        assert!(!report.contains("Exit watcher"));
+    }
+
+    /// The crash helper has no logger, so a failed exit-watcher spawn must reach the report.
+    #[test]
+    fn a_failed_exit_watcher_spawn_is_in_the_report() {
+        let spawned: io::Result<()> = Err(io::Error::other("fake spawn failure"));
+        let observation = finished_observation(exit_watcher_failure(spawned));
+        let mut report = Vec::new();
+        observation.write(&mut report).unwrap();
+        let report = String::from_utf8(report).unwrap();
+        assert!(report.contains("Exit watcher: could not start (fake spawn failure)"));
         assert!(!report.contains("process termination observed"));
     }
 

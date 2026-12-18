@@ -135,14 +135,14 @@ impl Launch {
         }
         let Some(dir) = dir else { return Launch::default() };
         let prefs_path = dir.join(PREFS_FILE);
-        let prefs = read_prefs(&prefs_path).prefs;
         let marker = dir.join(MARKER);
         let Some(lock) = acquire_guard(dir) else {
+            let prefs = read_prefs(&prefs_path).prefs;
             let backends = (prefs.startup.window_graphics == "gl").then_some(Backends::GL);
             let source = if backends.is_some() { BackendSource::SavedPreference } else { BackendSource::Default };
             return Launch { backends, source, ..Launch::default() };
         };
-        // Read again while owning the guard: another launch may have just changed preferences.
+        // Read only while owning the guard: another launch may have just changed preferences.
         let StoredPrefs { mut prefs, unreadable } = read_prefs(&prefs_path);
         let mut notice = None;
         if marker.exists() && prefs.startup.window_graphics == "auto" && cfg!(not(target_os = "macos")) {
