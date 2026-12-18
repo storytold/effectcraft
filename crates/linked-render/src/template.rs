@@ -142,7 +142,7 @@ impl Scene {
         let mut result = Vec::new();
         for group in self.layer.effects().ok_or("missing effects")?.groups().filter(|g| g.enabled) {
             let params = flatten_params(group, &mut |prop| prop.value_at(local));
-            result.push(match group.match_id.as_str() {
+            let setting = match group.match_id.as_str() {
                 INVERT if params.e("channel") == 0 => BufferEffect::InvertRgb { mix: 1. - params.f("blend") as f32 / 100. },
                 BRIGHT => BufferEffect::BrightnessContrast {
                     brightness: params.f("brightness") as f32,
@@ -150,7 +150,11 @@ impl Scene {
                     legacy: params.b("useLegacy"),
                 },
                 _ => return Err("unsupported effect or channel".into()),
-            });
+            };
+            if !setting.is_valid() {
+                return Err("evaluated EC effect settings exceed the linked renderer's range".into());
+            }
+            result.push(setting);
         }
         Ok(result)
     }
@@ -159,6 +163,24 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reject_invalid_settings_only_at_the_evaluated_tick() -> Result<()> {
+        use effectcraft_project::Keyframe;
+        for (effect, param, good, invalid) in [(INVERT, "blend", 100., 125.), (BRIGHT, "brightness", 150., 151.), (BRIGHT, "contrast", -100., -101.)] {
+            let (mut project, id) = base(320, 180, FrameRate::FPS_30, Tick::from_seconds_f64(2.));
+            let mut group =
+                effectcraft_effects::instantiate(find(effect).ok_or("missing effect")?, &mut build::Ids(&mut project.next_id), effect, [320., 180.]);
+            let next = FrameRate::FPS_30.frame_duration();
+            group.prop_mut(param).ok_or("missing parameter")?.keys =
+                vec![Keyframe::new(Tick::ZERO, Value::Scalar(good)), Keyframe::new(next, Value::Scalar(invalid))];
+            stack(input(&mut project, id)?)?.children.push(group.into());
+            let scene = Scene::parse(&project.to_json())?;
+            assert!(!scene.at(Tick::ZERO)?.is_empty());
+            assert!(scene.at(next).is_err(), "{param}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn placeholder_never_becomes_a_solid_after_an_unsupported_edit() -> Result<()> {
         let (mut project, id) = base(320, 180, FrameRate::FPS_30, Tick::from_seconds_f64(2.));

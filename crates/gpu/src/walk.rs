@@ -97,12 +97,35 @@ pub(crate) fn render<'g>(e: &mut Enc<'g>, r: &Renderer, comp_id: ItemId, t: Tick
     Some(canvas)
 }
 
+// The linked walk can dispatch effect kernels on its existing GpuFx target.
+// A CPU-prepared source must never create a second encoder or trigger a
+// standalone accelerator readback. Expose only the resident kernel catalogue.
+struct EncodedEffects;
+
+impl effectcraft_render::Accelerator for EncodedEffects {
+    fn name(&self) -> String {
+        "Linked composition".into()
+    }
+
+    fn supports_effect(&self, id: &str) -> bool {
+        crate::effects::supports(id)
+    }
+
+    fn comp_frame(&self, _: &Renderer, _: ItemId, _: Tick) -> Option<Image> {
+        None
+    }
+
+    fn effects(&self, _: &[effectcraft_render::FxStep], _: &Buf, _: Option<f32>) -> Option<Buf> {
+        None
+    }
+}
+
 /// The same top-level image as `render`, decoded to linear sRGB on this queue.
 /// The GPU walk owns the only encoder. CPU source preparation may upload a
 /// raster, but must not start a separate accelerated pass with its own readback
 /// outside the caller's `without_downloads` guard.
 pub(crate) fn finished(e: &mut Enc, r: &Renderer, comp: ItemId, t: Tick) -> Option<GpuImage> {
-    let source = r.with_accel(None);
+    let source = r.with_accel(Some(&EncodedEffects));
     let frame = render(e, &source, comp, t)?;
     let output = r.output_pipe().output_linear_space();
     Some(match Conversion::new(output, false, ColorSpace::Srgb, true) {
@@ -375,7 +398,7 @@ fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, can
         return None;
     }
     let unchanged = r.layer_is_static(ctx, layer);
-    if unchanged && e.g.static_fx.is_none() {
+    if unchanged && e.g.static_fx.is_none() && !e.requires_residency() {
         return None;
     }
     // Keep animated effects on the device through isolation, matte / Preserve Transparency
@@ -402,7 +425,7 @@ fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, can
             }
         }
     }
-    let candidate = if unchanged {
+    let candidate = if unchanged && e.g.static_fx.is_some() {
         let candidate = crate::static_fx::Candidate::new(e.g, r, ctx, layer)?;
         if let Some(out) = candidate.lookup(e.g) {
             e.g.note_static_fx(Some(out.bytes()));
@@ -444,7 +467,7 @@ fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, can
     }
     let origin = r.run_layer_effects_on(ctx, layer, &mut fx);
     let Some((mut img, mut offset, scale)) = fx.finish() else {
-        return if require_resident && e.g.check_health().is_ok() { None } else { Some(None) };
+        return if require_resident && !e.requires_residency() && e.g.check_health().is_ok() { None } else { Some(None) };
     };
     offset = [offset[0] - origin[0] * scale, offset[1] - origin[1] * scale];
     if img.width == 0 || img.height == 0 {

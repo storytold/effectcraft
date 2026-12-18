@@ -2562,6 +2562,10 @@ impl<'g> Enc<'g> {
         Some(Image { width: img.width, height: img.height, data })
     }
 
+    pub(crate) fn requires_residency(&self) -> bool {
+        self.resident_only
+    }
+
     pub fn without_downloads<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let previous = std::mem::replace(&mut self.resident_only, true);
         let result = f(self);

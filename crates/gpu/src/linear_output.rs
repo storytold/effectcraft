@@ -259,6 +259,50 @@ mod tests {
     }
 
     #[test]
+    fn finished_animated_blur_keeps_its_effect_input_on_the_device() -> Result<(), String> {
+        use effectcraft_project::Keyframe;
+
+        let Some(base) = gpu() else { return Ok(()) };
+        let g = Gpu::from_context(base.ctx.without_kernel("unused_in_linked_blur_test"));
+        let mut scene = Scene::new(BitDepth::Bpc32);
+        scene.p.settings.working_space = Some(ColorSpace::Srgb);
+        scene.p.settings.linearize = true;
+        let mut solid = scene.solid([0.72, 0.21, 0.05], 39, 27);
+        scene.effect(&mut solid, "ec.blur.gaussian", &[]);
+        let fx = solid.props.sub_mut("effects").and_then(|s| s.children.last_mut()).and_then(|n| n.as_group_mut()).ok_or("missing blur")?;
+        let t = scene.comp.frame_rate.frame_duration();
+        fx.prop_mut("blurriness").ok_or("missing blur amount")?.keys = vec![Keyframe::new(Tick::ZERO, n(0.)), Keyframe::new(t, n(5.))];
+        scene.push(solid);
+        let cpu = Renderer::new(&scene.p, &Pattern, opts());
+        let mut expected = cpu.comp_frame_cpu(scene.cid, t);
+        color::convert(&mut expected, &cpu.pipe().output_linear());
+        assert!(expected.data.iter().any(|p| p[3] > 0.1 && p[3] < 0.9));
+        let mut r = Renderer::new(&scene.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        r.accel = Some(&g);
+        let bytes = std::mem::size_of_val(expected.data.as_slice());
+        let buffer = |usage| g.device().create_buffer(&wgpu::BufferDescriptor { label: None, size: bytes as u64, usage, mapped_at_creation: false });
+        let output = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let before = g.ctx.transfer_stats();
+        assert_eq!(g.render_finished_into(&r, scene.cid, t, &output), Some((expected.width, expected.height)));
+        let after = g.ctx.transfer_stats();
+        assert_eq!(after.readbacks, before.readbacks);
+        assert_eq!(after.buffer_readbacks, before.buffer_readbacks);
+        // Only the independent pixel check below downloads the finished image.
+        let read = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let mut enc = g.device().create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&output, 0, &read, 0, bytes as u64);
+        g.ctx.queue.submit([enc.finish()]);
+        let result = g.ctx.read_buffer(&read, bytes, bytes, 1)?;
+        for (reference, actual) in expected.data.iter().zip(result.as_chunks::<16>().0) {
+            let rgba: [f32; 4] = bytemuck::pod_read_unaligned(actual);
+            for c in 0..4 {
+                assert!((rgba[c] - reference[c]).abs() < 1e-4, "{reference:?} became {rgba:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn linear_output_matches_cpu_working_pixels() -> Result<(), String> {
         let Some(base) = gpu() else { return Ok(()) };
         let g = Gpu::from_context(base.ctx.without_kernel("unused_in_linear_output_test"));

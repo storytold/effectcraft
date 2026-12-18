@@ -13,6 +13,16 @@ pub enum BufferEffect {
     BrightnessContrast { brightness: f32, contrast: f32, legacy: bool },
 }
 
+impl BufferEffect {
+    /// Validate the evaluated parameters before accepting or sending a frame.
+    pub fn is_valid(self) -> bool {
+        match self {
+            Self::InvertRgb { mix } => (0.0..=1.0).contains(&mix),
+            Self::BrightnessContrast { brightness, contrast, .. } => (-150.0..=150.0).contains(&brightness) && (-100.0..=100.0).contains(&contrast),
+        }
+    }
+}
+
 // Only the two live export lanes (or two monitor sizes) need to stay bound.
 // The exact byte span matters when a reduced picture reuses a full-size slot.
 struct ImageBinding {
@@ -99,14 +109,12 @@ impl BufferEffects {
         // The three remaining u32 vectors hold one mode per parameter vector. Brightness
         // uses 0..=2. RGB Invert keeps the compositor's operation number 6.
         for (i, effect) in effects.iter().copied().enumerate() {
+            if !effect.is_valid() {
+                return Err(format!("invalid buffer effect settings at index {i}"));
+            }
             let (mode, settings) = match effect {
-                BufferEffect::InvertRgb { mix } if (0.0..=1.0).contains(&mix) => (6, [mix, 0.0, 0.0, 0.0]),
-                BufferEffect::BrightnessContrast { brightness, contrast, legacy }
-                    if (-150.0..=150.0).contains(&brightness) && (-100.0..=100.0).contains(&contrast) =>
-                {
-                    brightness_contrast(brightness, contrast, legacy)
-                }
-                _ => return Err(format!("invalid buffer effect settings at index {i}")),
+                BufferEffect::InvertRgb { mix } => (6, [mix, 0.0, 0.0, 0.0]),
+                BufferEffect::BrightnessContrast { brightness, contrast, legacy } => brightness_contrast(brightness, contrast, legacy),
             };
             p.u[1 + i / 4][i % 4] = mode;
             p.f[i] = settings;
