@@ -512,14 +512,15 @@ fn phase_frame(app: &mut EffectcraftApp, v: &mut Vw<'_>) {
     // The frame on screen. While a drag or a property scrub is rendering, the exact key changes
     // with every edit and its render is still in flight; the newest completed revision of the
     // same frame keeps the picture following the pointer instead of freezing until it stops.
-    if let Some((k, img)) = app.frames.get_for_viewer(&key, app.viewer_shown.as_ref().map(|(_, s)| s)) {
+    if let Some(frame) = app.frames.viewer_frame(&key, app.viewer_shown.as_ref().map(|(_, s)| s)) {
+        let k = frame.key;
         let stale = app.viewer_shown.as_ref().is_none_or(|(_, s)| *s != k);
         // A CPU frame goes up again when the magnification calls for another factor.
         let minify = minify_factor(app.session.prefs.viewer_zoom_smooth(), scale, (zoom * ppp) as f64);
         // (Half-float frames have no such texture: the display pass makes mips.)
-        let refit = !app.viewer_on_gpu() && app.viewer_tex.as_ref().is_some_and(|(_, _, m)| *m != minify);
+        let refit = !app.viewer_on_gpu() && app.viewer_tex.as_ref().is_some_and(|t| t.minify != minify);
         if stale || refit {
-            show_frame(app, &ctx, k, img, minify);
+            show_frame(app, &ctx, frame, minify);
         } else if let Some((_, s)) = app.viewer_shown.as_mut() {
             // The same frame at a later revision (an edit elsewhere, an undo): it shows that one.
             s.revision = k.revision;
