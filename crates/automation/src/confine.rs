@@ -353,6 +353,31 @@ impl Confinement {
     /// Check engine command `id` with `params` before it runs. Returns what must still be looked
     /// up and passed to [`Confinement::check_lookup`] for commands that write implicitly.
     pub fn check_command(&self, id: &str, params: &Value) -> Result<Vec<Lookup>> {
+        self.check_command_for_target(id, params, false)
+    }
+
+    pub(crate) fn check_command_for_target(&self, id: &str, params: &Value, bridge: bool) -> Result<Vec<Lookup>> {
+        // The control channel carries explicit arguments, not this client's directory grants.
+        // Opening a project starts a desktop footage check. Relink and Replace can also probe
+        // companions, and reload reads stored paths. Only the owning session can guard those reads.
+        if bridge
+            && matches!(
+                id,
+                "file.open"
+                    | "file.openRecent"
+                    | "file.revert"
+                    | "footage.check"
+                    | "footage.relink"
+                    | "file.relinkFootage"
+                    | "file.replaceFootage"
+                    | "file.reloadFootage"
+                    | "footage.reloadChanged"
+            )
+        {
+            return Err(Error::BadArgs(format!(
+                "`{id}` can make the window read footage outside this client's automation roots. Use --headless with the same roots."
+            )));
+        }
         if REFUSED.contains(&id) || effectcraft_engine::commands::scripts::RUNS_SCRIPTS.contains(&id) {
             return Err(Error::BadArgs(format!("`{id}` is not available while file access is confined (--automation-read-root/--automation-write-root)")));
         }
@@ -381,7 +406,7 @@ impl Confinement {
                 if named.iter().chain(mixed).filter_map(|k| inner_params.get(*k)).any(has_reference) {
                     return Err(Error::BadArgs(format!("`{inner}` in a batch: file paths can't be `$N` references while file access is confined")));
                 }
-                if !self.check_command(inner, &inner_params)?.is_empty() {
+                if !self.check_command_for_target(inner, &inner_params, bridge)?.is_empty() {
                     return Err(Error::BadArgs(format!("`{inner}` writes to its project's or queue's files: run it on its own while file access is confined")));
                 }
             }
