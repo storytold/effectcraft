@@ -724,6 +724,74 @@ fn a_required_movie_that_never_samples_its_layer_is_refused() {
     assert!(!refused(export(&mut s, "SampledSource.xml")));
 }
 
+/// A parent movie must reach its overridden descendant, not only its own source.
+/// Mid shows an expression-remapped Host at 10 fps, and Host's overridden instance
+/// is active only from 0.05 to 0.09 s: every Host frame the movie bakes misses it.
+#[test]
+fn a_required_parent_movie_must_sample_its_overridden_descendant() {
+    use effectcraft_time::{FrameRate, Tick};
+    struct Time;
+    impl effectcraft_render::ExprHost for Time {
+        fn eval(
+            &self,
+            ctx: &effectcraft_render::EvalCtx,
+            _: &effectcraft_project::Layer,
+            prop: &effectcraft_project::Property,
+            value: &effectcraft_keyframe::Value,
+        ) -> Result<effectcraft_keyframe::Value, String> {
+            Ok(if prop.match_id == "timeRemap" { effectcraft_keyframe::Value::Scalar(ctx.time.seconds()) } else { value.clone() })
+        }
+    }
+
+    let mut s = Session { expr: Some(std::sync::Arc::new(Time)), ..Default::default() };
+    let comp = |s: &mut Session, name: &str, rate: i64| {
+        s.execute("comp.new", json!({"name": name, "width": 64, "height": 64, "frameRate": rate, "duration": 1})).unwrap();
+        s.active_comp_id().unwrap()
+    };
+    let inner = comp(&mut s, "Inner", 100);
+    let red = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].clone();
+    s.execute("essential.addProperty", json!({"layer": red, "path": "transform/opacity", "name": "Fade"})).unwrap();
+    let host = comp(&mut s, "Host", 100);
+    s.execute("layer.addItem", json!({"item": inner.0})).unwrap();
+    s.execute("essential.set", json!({"control": "Fade", "value": 25})).unwrap();
+    let l = &mut std::sync::Arc::make_mut(&mut s.project).comp_mut(host).unwrap().layers[0];
+    (l.start_time, l.in_point, l.out_point) = (Tick::from_seconds_f64(0.05), Tick::from_seconds_f64(0.05), Tick::from_seconds_f64(0.09));
+    let mid = comp(&mut s, "Mid", 10);
+    s.execute("layer.addItem", json!({"item": host.0})).unwrap();
+    let l = &mut std::sync::Arc::make_mut(&mut s.project).comp_mut(mid).unwrap().layers[0];
+    let mut remap = effectcraft_project::Property::new(9_000_000 + l.id.0, "timeRemap", "Time Remap", effectcraft_keyframe::Value::Scalar(0.0));
+    remap.expr = Some(effectcraft_project::Expression { text: "time".into(), enabled: true });
+    l.props.children.insert(0, effectcraft_project::Node::Prop(remap));
+    let parent = (mid, l.id);
+    let root = comp(&mut s, "Root", 100);
+    s.execute("layer.addItem", json!({"item": mid.0})).unwrap();
+
+    let plan = effectcraft_interchange::try_plan_prerender(&s.project, root, &effectcraft_interchange::ExportOptions::default()).unwrap();
+    assert_eq!(plan, vec![parent], "the parent movie replaces Host's own movie");
+    assert!(effectcraft_interchange::override_carriers(&s.project, root).contains(&parent));
+    let export = |s: &mut Session, name: &str| s.execute_checked("file.exportTimeline", json!({"comp": root.0, "path": tmp(name)}));
+    let refused = |r: crate::Result<serde_json::Value>| r.is_err_and(|e| e.to_string().contains("no frame at the composition's frame rate"));
+    // Host's own source covers every 10 fps bake time, but its override does not.
+    assert!(refused(export(&mut s, "MissedDescendant.xml")));
+    // At 100 fps the bake reaches Host at 0.05 to 0.08 s.
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(mid).unwrap().frame_rate = FrameRate::new(100, 1);
+    assert!(!refused(export(&mut s, "SampledDescendant.xml")));
+    // A remap that holds 0.06 reaches it even at 10 fps.
+    let c = std::sync::Arc::make_mut(&mut s.project).comp_mut(mid).unwrap();
+    c.frame_rate = FrameRate::new(10, 1);
+    let remap = c.layers[0].props.children.iter_mut().find_map(|n| match n {
+        effectcraft_project::Node::Prop(p) if p.match_id == "timeRemap" => Some(p),
+        _ => None,
+    });
+    let remap = remap.unwrap();
+    remap.expr = None;
+    remap.keys = vec![
+        effectcraft_keyframe::Keyframe::new(Tick::ZERO, effectcraft_keyframe::Value::Scalar(0.06)),
+        effectcraft_keyframe::Keyframe::new(Tick::from_seconds_f64(1.0), effectcraft_keyframe::Value::Scalar(0.07)),
+    ];
+    assert!(!refused(export(&mut s, "RemappedDescendant.xml")));
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_remapped_parent_movie_carries_its_descendant_override() {

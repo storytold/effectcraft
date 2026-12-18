@@ -126,28 +126,118 @@ fn movie_span(comp: &effectcraft_project::Comp, l: &effectcraft_project::Layer) 
     (start, l.out_point.min(comp.duration).max(start + comp.frame_duration()))
 }
 
-/// A bake frame must sample both the layer and its nested source. An instance
-/// can be active at frame zero while its source begins and ends between frames.
-fn movie_samples_layer(cx: &PrerenderCx, project: &Project, cid: ItemId, l: &effectcraft_project::Layer, ctl: &TaskCtl) -> bool {
-    let Some(comp) = project.comp(cid) else { return false };
-    let LayerSource::Comp { item } = l.source else { return false };
-    let Some(source) = project.comp(item) else { return false };
+/// Descendant instances one required movie's check may visit before it gives up.
+const COVERAGE_STEPS: usize = 1_000_000;
+
+/// Whether a required movie's bake frames show the override it carries.
+#[derive(Debug, PartialEq, Eq)]
+enum Coverage {
+    Reached,
+    Missed,
+    TooComplex,
+}
+
+/// A bake frame must sample the layer, its nested source and, for a parent movie,
+/// the overridden descendant. An instance can be active at frame zero while its
+/// source begins and ends between frames, and a source shown at every bake frame
+/// can still hold its overridden layer only between them.
+fn movie_samples_layer(
+    cx: &PrerenderCx,
+    project: &Project,
+    cid: ItemId,
+    l: &effectcraft_project::Layer,
+    carriers: &std::collections::HashSet<(ItemId, LayerId)>,
+    ctl: &TaskCtl,
+) -> Coverage {
+    let Some(comp) = project.comp(cid) else { return Coverage::Missed };
     let rate = comp.frame_rate;
     let (start, end) = movie_span(comp, l);
     let stop = end.min(comp.duration).min(l.out_point);
-    (rate.frame_at(start)..=rate.frame_at(stop)).any(|frame| {
+    let mut steps = COVERAGE_STEPS;
+    let mut path = vec![cid];
+    for frame in rate.frame_at(start)..=rate.frame_at(stop) {
         if ctl.cancelled() {
-            return true; // cancellation is handled by the caller
+            return Coverage::Reached; // cancellation is handled by the caller
         }
         let t = rate.tick_of(frame);
         if t >= stop || !l.is_active_at(t) {
-            return false;
+            continue;
         }
-        let mut eval = effectcraft_render::EvalCtx::new(project, cid, comp, t);
-        eval.expr = cx.expr.as_deref();
-        eval.footage = Some(cx.footage.as_ref());
-        source.covers(eval.nested_time(l))
-    })
+        match reaches_override(cx, project, cid, comp, l, t, carriers, &mut path, &mut steps) {
+            Some(true) => return Coverage::Reached,
+            Some(false) => {}
+            None => return Coverage::TooComplex,
+        }
+    }
+    Coverage::Missed
+}
+
+/// Whether instance `l` of comp `cid`, shown at comp time `t`, renders an overridden
+/// instance: itself, or a carrier below it at the nested times the renderer draws
+/// (remaps and expressions included). `None` once the step budget runs out.
+#[allow(clippy::too_many_arguments)]
+fn reaches_override(
+    cx: &PrerenderCx,
+    project: &Project,
+    cid: ItemId,
+    comp: &effectcraft_project::Comp,
+    l: &effectcraft_project::Layer,
+    t: effectcraft_time::Tick,
+    carriers: &std::collections::HashSet<(ItemId, LayerId)>,
+    path: &mut Vec<ItemId>,
+    steps: &mut usize,
+) -> Option<bool> {
+    let LayerSource::Comp { item } = l.source else { return Some(false) };
+    let Some(source) = project.comp(item) else { return Some(false) };
+    // The renderer draws nothing for a comp nested in itself. Stop on any cycle.
+    if path.contains(&item) {
+        return Some(false);
+    }
+    // The renderer stops drawing beyond sixteen nested levels.
+    if path.len() > 16 {
+        return None;
+    }
+    let mut eval = effectcraft_render::EvalCtx::new(project, cid, comp, t);
+    eval.expr = cx.expr.as_deref();
+    eval.footage = Some(cx.footage.as_ref());
+    let lt = eval.nested_time(l);
+    if !source.covers(lt) {
+        return Some(false);
+    }
+    if effectcraft_interchange::instance_overrides(project, l) {
+        return Some(true);
+    }
+    // Frame Mix and Pixel Motion draw the nested frames on both sides of the sample.
+    let mut samples = vec![lt];
+    if comp.enable_frame_blending && l.switches.frame_blend != effectcraft_project::FrameBlend::Off {
+        let (i, w) = effectcraft_render::frame_position(lt, source.frame_rate);
+        if w > 1e-6 {
+            samples = vec![source.frame_rate.tick_of(i), source.frame_rate.tick_of(i.saturating_add(1))];
+        }
+    }
+    path.push(item);
+    let mut found = Some(false);
+    'walk: for st in samples {
+        for child in &source.layers {
+            if !carriers.contains(&(item, child.id)) || !child.is_active_at(st) {
+                continue;
+            }
+            let Some(left) = steps.checked_sub(1) else {
+                found = None;
+                break 'walk;
+            };
+            *steps = left;
+            match reaches_override(cx, project, item, source, child, st, carriers, path, steps) {
+                Some(false) => {}
+                other => {
+                    found = other;
+                    break 'walk;
+                }
+            }
+        }
+    }
+    path.pop();
+    found
 }
 
 /// Render one layer to ProRes 4444 with alpha over its in–out span; `progress` as the exporter's.
@@ -338,13 +428,14 @@ fn export_timeline_work(
         let layer_name = &layer.name;
         let required = carriers.contains(&(c, l));
         // A staged movie without the overridden picture would pass as a successful bake.
-        if required && !movie_samples_layer(cx, project, c, layer, ctl) {
-            return Err(failure(
-                format!(
-                    "cannot pre-render Essential Properties for {comp_name} ▸ {layer_name}: no frame at the composition's frame rate samples both the layer and its source"
-                ),
-                &rendered,
-            ));
+        let coverage = if required { movie_samples_layer(cx, project, c, layer, &carriers, ctl) } else { Coverage::Reached };
+        if coverage != Coverage::Reached && !ctl.cancelled() {
+            let why = if coverage == Coverage::TooComplex {
+                "its nested compositions are too deep or fragmented to check that a frame shows the overridden layer"
+            } else {
+                "no frame at the composition's frame rate samples both the layer and its overridden source"
+            };
+            return Err(failure(format!("cannot pre-render Essential Properties for {comp_name} ▸ {layer_name}: {why}"), &rendered));
         }
         if ctl.cancelled() {
             return Err(crate::render_queue::CANCELLED.into());
