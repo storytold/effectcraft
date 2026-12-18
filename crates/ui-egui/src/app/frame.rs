@@ -626,7 +626,7 @@ impl EffectcraftApp {
             ui.disable();
             // A dialog that edits what is behind it live (Preview) leaves the window at full
             // brightness: clicks still don't reach it, but the canvas is not greyed out.
-            if self.dialog == Some(Dialog::GradientEditor) || panels::live_preview::active(self) {
+            if self.dialog == Some(Dialog::GradientEditor) || panels::live_preview::active(self) || panels::forms::previewing(self) {
                 ui.set_opacity(1.0);
             }
         }

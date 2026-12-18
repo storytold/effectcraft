@@ -127,6 +127,58 @@ pub struct Form {
     pub command: String,
     pub base: Value,
     pub fields: Vec<Field>,
+    pub preview: Option<FormPreview>,
+    pub check: Option<FormCheck>,
+    pub error: Option<String>,
+}
+
+pub type FormCheck = fn(&effectcraft_engine::Session, &Value) -> effectcraft_engine::Result<()>;
+
+pub type FormDraft = fn(&effectcraft_engine::Session, &Value) -> effectcraft_engine::Result<std::sync::Arc<effectcraft_engine::project::Project>>;
+
+#[derive(Clone, Debug)]
+pub struct FormPreview {
+    pub on: bool,
+    target: std::sync::Arc<effectcraft_engine::MaskTarget>,
+    pub draft: FormDraft,
+    shown: Option<(DraftBasis, std::sync::Arc<effectcraft_engine::project::Project>)>,
+}
+
+#[derive(Clone, Debug)]
+struct DraftBasis {
+    params: Value,
+    project: std::sync::Arc<effectcraft_engine::project::Project>,
+    time: effectcraft_engine::time::Tick,
+}
+
+impl DraftBasis {
+    fn of(s: &effectcraft_engine::Session, params: &Value) -> Self {
+        let time = params.get("comp").and_then(Value::as_u64).map_or_else(|| s.time(), |c| s.time_of(effectcraft_engine::project::ItemId(c)));
+        DraftBasis { params: params.clone(), project: s.project.clone(), time }
+    }
+
+    fn same(&self, other: &DraftBasis) -> bool {
+        self.params == other.params && self.time == other.time && std::sync::Arc::ptr_eq(&self.project, &other.project)
+    }
+}
+
+impl FormPreview {
+    fn new(target: std::sync::Arc<effectcraft_engine::MaskTarget>, draft: FormDraft) -> Self {
+        FormPreview { on: true, target, draft, shown: None }
+    }
+
+    fn follow(&mut self, s: &effectcraft_engine::Session, params: &Value, accepted: bool) -> bool {
+        if !(self.on && accepted) {
+            return self.shown.take().is_some();
+        }
+        let basis = DraftBasis::of(s, params);
+        if self.shown.as_ref().is_some_and(|(b, _)| b.same(&basis)) {
+            return false;
+        }
+        let was_visible = self.shown.is_some();
+        self.shown = (self.draft)(s, params).ok().map(|p| (basis, p));
+        was_visible || self.shown.is_some()
+    }
 }
 
 impl Form {
@@ -169,7 +221,7 @@ impl Form {
 
 /// Open a form dialog.
 pub fn form(app: &mut EffectcraftApp, title: &str, command: &str, base: Value, fields: Vec<Field>) {
-    app.dialog_state.form = Form { title: title.into(), command: command.into(), base, fields };
+    app.dialog_state.form = Form { title: title.into(), command: command.into(), base, fields, preview: None, check: None, error: None };
     app.dialog = Some(Dialog::Form);
 }
 
@@ -690,19 +742,7 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
             };
             (title.into(), vec![Field::num("value", label, first.unwrap_or(d))])
         }
-        "layer.mask.shape" if !has(p, &["rect"]) => {
-            let (w, h) = layer.map(|l| effectcraft_engine::render::source_size(&s.project, l)).unwrap_or((100, 100));
-            (
-                "Mask Shape".into(),
-                vec![
-                    Field::num("rect[0]", "Left", 0.0),
-                    Field::num("rect[1]", "Top", 0.0),
-                    Field::num("rect[2]", "Width", w as f64),
-                    Field::num("rect[3]", "Height", h as f64),
-                    Field::choice("shape", "Shape", &[("Rectangle", json!("rect")), ("Ellipse", json!("ellipse"))], 0),
-                ],
-            )
-        }
+        "layer.mask.shape" if !has(p, &["rect", "bounds"]) => return open_mask_shape(app, p),
         "layer.autoOrient" if !has(p, &["mode"]) => {
             let cur = layer.map(|l| l.auto_orient as usize).unwrap_or(0);
             (
@@ -910,6 +950,33 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
     true
 }
 
+fn open_mask_shape(app: &mut EffectcraftApp, p: &Value) -> bool {
+    let Ok((comp, layer, mask, b)) = effectcraft_engine::commands::mask_shape_target(&app.session, p) else { return false };
+    let fields = vec![
+        Field::num("bounds[1]", "Top (pixels)", b[1]),
+        Field::num("bounds[0]", "Left (pixels)", b[0]),
+        Field::num("bounds[2]", "Right (pixels)", b[2]),
+        Field::num("bounds[3]", "Bottom (pixels)", b[3]),
+        Field::choice("shape", "Shape", &[("Keep Shape", json!("keep")), ("Rectangle", json!("rect")), ("Ellipse", json!("ellipse"))], 0),
+    ];
+    form(app, "Mask Shape", "layer.mask.shape", json!({"comp": comp.0, "layer": layer.0, "mask": mask}), fields);
+    app.dialog_state.form.check = Some(effectcraft_engine::commands::mask_shape_check);
+    let target = app.session.track_mask_target(comp, layer, mask);
+    app.dialog_state.form.preview = Some(FormPreview::new(target, effectcraft_engine::commands::mask_shape_preview));
+    true
+}
+
+pub fn previewed(app: &EffectcraftApp) -> Option<&std::sync::Arc<effectcraft_engine::project::Project>> {
+    let form = &app.dialog_state.form;
+    let preview = form.preview.as_ref().filter(|p| app.dialog == Some(Dialog::Form) && app.session.tracks_mask(&p.target))?;
+    let (basis, draft) = preview.shown.as_ref()?;
+    basis.same(&DraftBasis::of(&app.session, &form.params())).then_some(draft)
+}
+
+pub fn previewing(app: &EffectcraftApp) -> bool {
+    app.dialog == Some(Dialog::Form) && app.dialog_state.form.preview.is_some()
+}
+
 /// Edit a list in the form draft. In particular, a comma or newline within a label is ordinary text.
 fn string_list(
     ui: &mut egui::Ui,
@@ -1067,6 +1134,15 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
 
 pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let mut f = app.dialog_state.form.clone();
+    if f.preview.as_ref().is_some_and(|p| !app.session.tracks_mask(&p.target)) {
+        app.dialog = None;
+        app.dialog_state.form = Form::default();
+        app.ui.status = tr("The original mask is no longer available. The dialog was closed without changes.").to_string();
+        return;
+    }
+    let previewing = f.preview.is_some();
+    let place = if previewing { super::live_preview::PLACE } else { super::dialogs::Placement::default() };
+    let mut preview_on = f.preview.as_ref().is_some_and(|p| p.on);
     let (mut ok, mut close) = (false, false);
     let mut valid = true;
     // Rows are 30 px; a note wraps at about 40 characters a line, so OK and Cancel stay in view.
@@ -1080,22 +1156,35 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             _ => 30.0,
         })
         .sum();
-    let h = 120.0 + rows;
+    let h = 120.0 + rows + if previewing { 30.0 } else { 0.0 } + if f.check.is_some() { 24.0 } else { 0.0 };
     let mut regs: Vec<(String, egui::Rect, String)> = vec![];
     let mut browse: Option<usize> = None;
     let mut focused = false;
     // Wide enough for a label column and a 240 px popup. Only the fields scroll, and only
     // vertically: OK and Cancel sit under the scroll area, so they are always in view (#978).
-    super::dialogs::modal_fit(ctx, &f.title.clone(), vec2(480.0, h), t, |ui, _| {
+    super::dialogs::modal_fit_placed(ctx, &f.title.clone(), vec2(480.0, h), t, place, |ui, _| {
         let footer = 14.0 + ui.spacing().interact_size.y + 2.0 * ui.spacing().item_spacing.y;
         let max_height = (super::dialogs::modal_space(ctx).y - 84.0 - footer).max(40.0);
         egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
             form_grid(ui, &mut f, &mut regs, &mut browse, &mut focused);
         });
-        valid = f.fields.iter().filter(|fl| f.shows(fl)).all(|field| match &field.kind {
-            FieldKind::StringList { items, .. } => !items.is_empty() && items.iter().all(|item| !item.text.is_empty()),
-            _ => true,
-        });
+        if previewing {
+            super::live_preview::checkbox(ui, &mut app.auto, &mut preview_on, "form.preview");
+        }
+        // Check the fields as this frame shows them, so the message and OK's state are not a frame behind.
+        f.error = f.check.and_then(|check| check(&app.session, &f.params()).err()).map(|e| e.to_string());
+        if f.check.is_some() {
+            let r = ui.colored_label(t.danger, f.error.as_deref().map(tr).unwrap_or_default());
+            if let Some(error) = &f.error {
+                regs.push(("form.error".into(), r.rect, error.clone()));
+            }
+        }
+        // A hidden field does not block OK: only the fields that show are checked.
+        valid = f.error.is_none()
+            && f.fields.iter().filter(|fl| f.shows(fl)).all(|field| match &field.kind {
+                FieldKind::StringList { items, .. } => !items.is_empty() && items.iter().all(|item| !item.text.is_empty()),
+                _ => true,
+            });
         ui.add_space(14.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let b = ui.add_enabled(valid, egui::Button::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
@@ -1136,18 +1225,42 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         }
     }
     let enter = !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+    if browse.is_some() {
+        // A picked path changed the fields after the dialog was drawn; draw the new check next frame.
+        ctx.request_repaint();
+    }
+    f.error = f.check.and_then(|check| check(&app.session, &f.params()).err()).map(|e| e.to_string());
+    valid &= f.error.is_none();
+    let params = f.params();
+    if let Some(p) = f.preview.as_mut() {
+        p.on = preview_on;
+        if p.follow(&app.session, &params, valid) {
+            ctx.request_repaint();
+        }
+    }
     app.dialog_state.form = f.clone();
     if valid && (ok || enter) {
         app.dialog = None;
-        let params = f.params();
         match app.session.execute(&f.command, params) {
-            Ok(r) => app.report_import_errors(&f.command, &r),
+            Ok(r) => {
+                app.report_import_errors(&f.command, &r);
+                app.dialog_state.form.preview = None;
+            }
+            Err(e) if f.check.is_some() => {
+                // The check passed but the command refused: the status line keeps the reason, since the
+                // next frame's check no longer has an error to show.
+                app.ui.status = e.to_string();
+                app.dialog = Some(Dialog::Form);
+                app.dialog_state.form.error = Some(e.to_string());
+                ctx.request_repaint();
+            }
             Err(e) => app.ui.status = e.to_string(),
         }
         return;
     }
     if close {
         app.dialog = None;
+        app.dialog_state.form.preview = None;
     }
 }
 
@@ -1270,6 +1383,9 @@ mod tests {
                 Field::num("value[1]", "Y", 20.0),
                 Field::choice("mode", "M", &[("A", json!("a")), ("B", json!("b"))], 1),
             ],
+            preview: None,
+            check: None,
+            error: None,
         };
         assert_eq!(f.params(), json!({"prop": "position", "value": [10.0, 20.0], "mode": "b"}));
     }
@@ -1290,6 +1406,9 @@ mod tests {
                 command: "file.import".into(),
                 base: json!({"paths": [path, path], "importAs": import_as, "background": background}),
                 fields: vec![],
+                preview: None,
+                check: None,
+                error: None,
             };
             app.dialog = Some(Dialog::Form);
             let raw = egui::RawInput {
@@ -1319,6 +1438,9 @@ mod tests {
             command: "layer.setTransform".into(),
             base: json!({"prop": "position"}),
             fields: vec![Field::num("value[0]", "X", 960.0), Field::num("value[1]", "Y", 540.0)],
+            preview: None,
+            check: None,
+            error: None,
         };
         app.dialog = Some(Dialog::Form);
         let frame = |app: &mut EffectcraftApp, events: Vec<egui::Event>| {
@@ -1336,6 +1458,63 @@ mod tests {
         assert_eq!(app.dialog_state.form.params()["value"], json!([42.0, 540.0]));
         frame(&mut app, vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
         assert!(app.dialog.is_none(), "one Enter confirms");
+    }
+
+    /// A Mask Shape form with a mask to reshape, for the tests below.
+    fn mask_shape_form(app: &mut EffectcraftApp, bounds: serde_json::Value) {
+        app.session.execute("comp.new", json!({"name": "Comp", "width": 640, "height": 360, "frameRate": 24, "duration": 1})).unwrap();
+        let layer = app.session.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+        let mask = app.session.execute("layer.addMask", json!({})).unwrap()["mask"].as_u64().unwrap();
+        let comp = app.session.active_comp_id().unwrap().0;
+        app.dialog_state.form = Form {
+            title: "Mask Shape".into(),
+            command: "layer.mask.shape".into(),
+            base: json!({"comp": comp, "layer": layer, "mask": mask, "bounds": bounds}),
+            fields: vec![],
+            preview: None,
+            check: Some(effectcraft_engine::commands::mask_shape_check),
+            error: None,
+        };
+        app.dialog = Some(Dialog::Form);
+    }
+
+    /// The check passes, but the command refuses (here a command gate). The refusal reaches the
+    /// status line, not only the dialog, which the next frame's check would clear.
+    #[test]
+    fn a_mask_shape_refused_after_its_check_says_why_on_the_status_line() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        mask_shape_form(&mut app, json!([0, 0, 40, 30]));
+        app.session.command_gate =
+            Some(std::sync::Arc::new(|_: &mut effectcraft_engine::Session, _: &str, _: &serde_json::Value| -> std::result::Result<(), String> {
+                Err("gate refused it".into())
+            }));
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let tokens = app.tokens;
+        ctx.run_ui(egui::RawInput { events: vec![enter], ..Default::default() }, |ui| show_form(&mut app, ui.ctx(), &tokens)).textures_delta.clear();
+        assert!(matches!(app.dialog, Some(Dialog::Form)), "the dialog stays open for a fix");
+        assert!(app.ui.status.contains("gate refused it"), "the status line says why: {:?}", app.ui.status);
+    }
+
+    /// The validation message and OK's state come from the fields this frame shows, so an invalid
+    /// box is reported on the frame it is drawn, not one frame later.
+    #[test]
+    fn a_mask_shape_form_reports_an_invalid_box_on_its_first_frame() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        mask_shape_form(&mut app, json!([50, 0, 40, 30]));
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        let tokens = app.tokens;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.auto.begin_frame();
+            show_form(&mut app, ui.ctx(), &tokens);
+        })
+        .textures_delta
+        .clear();
+        assert!(app.auto.elements.iter().any(|e| e.id == "form.error"), "the first frame already shows the message");
     }
 
     /// Go to Time shows the time as the project displays it, so with Frames numbered from 1 the
