@@ -56,10 +56,14 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
     // Events already queued belong to earlier invocations (`engine.execute` defers them).
     let queued = app.session.events.len();
     let before = home_mark(app);
+    let copies = app.session.copies;
     let mut r = app.session.execute(id, params).map_err(|e| e.to_string());
     if let Err(e) = &r {
         app.ui.status = e.clone();
-    } else if COPY_COMMANDS.contains(&id) && app.session.state.text_edit.is_none() {
+    }
+    // A Cut that copied and then refused still replaces the system clipboard: SVG left on it would
+    // win over what was just copied at the next Paste.
+    if COPY_COMMANDS.contains(&id) && app.session.state.text_edit.is_none() && (r.is_ok() || app.session.copies != copies) {
         ctx.copy_text(clipboard_text(&app.session));
     }
     if let Ok(result) = &r {
@@ -699,6 +703,11 @@ pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) ->
     {
         return None;
     }
+    // File ▸ Import ▸ File… and Multiple Files…: the import file browser, with the sequence
+    // options under its file list (`panels::import_dialog`), where the host has one.
+    if matches!(id, "file.import" | "file.importMultiple") && crate::panels::import_dialog::open(app, id, params) {
+        return Some(Ok(json!({"dialog": id})));
+    }
     // Importable files besides movies.
     const MEDIA: &[&str] = &[
         "png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "exr", "dpx", "cin", "wav", "aif", "aiff", "mp3", "flac", "ogg", "opus", "svg", "pdf", "ai",
@@ -832,6 +841,20 @@ fn show_result_errors_after_import(app: &mut EffectcraftApp, reported: bool, res
     {
         app.ui.status = crate::ErrorToast::bounded_text([app.ui.status.as_str()]);
         toast.restate(&app.ui.status);
+    }
+}
+
+/// The import file browser's Import (`panels::import_dialog`): run `file.import` or
+/// `file.importMultiple` (`id`) with `params` and the picked `paths`, as a pick in the system
+/// dialog does: After Effects projects first, Photoshop files asking how to import, the rest in
+/// the background. `params` carries the sequence options, so no second dialog asks about them.
+pub(crate) fn import_picked(app: &mut EffectcraftApp, id: &str, params: &Value, paths: Vec<String>) {
+    if paths.is_empty() {
+        return;
+    }
+    match run_with_picked(app, id, "paths", params, json!(paths)) {
+        Ok(result) => show_command_result_errors(app, id, &result),
+        Err(e) => app.ui.status = e,
     }
 }
 

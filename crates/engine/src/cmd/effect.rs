@@ -320,10 +320,17 @@ fn find_fx(s: &Session, p: &Value, cmd: &str) -> Result<(effectcraft_project::It
             let n = n.as_u64().unwrap_or(0);
             fx.groups().find(|g| g.uid == n).or_else(|| usize::try_from(n.saturating_sub(1)).ok().and_then(|i| fx.groups().nth(i)))
         }
-        Some(Value::String(name)) => fx.groups().find(|g| &g.name == name || g.match_id == *name),
+        // `"@uid"`: the effect with that uid and no other, never a place or a name.
+        Some(v @ Value::String(name)) => match super::id_ref(v) {
+            Some(r) => fx.groups().find(|g| Some(g.uid) == r.uid()),
+            None => fx.groups().find(|g| &g.name == name || g.match_id == *name),
+        },
         _ => s.state.selected_props.iter().find_map(|(l, u)| (*l == lid).then(|| fx.groups().find(|g| g.uid == *u)).flatten()),
     }
-    .ok_or_else(|| bad(cmd, "no such effect"))?;
+    .ok_or_else(|| match p.get("effect") {
+        Some(v) => bad(cmd, format!("no such effect {v}")),
+        None => bad(cmd, "no such effect"),
+    })?;
     Ok((cid, lid, g.uid))
 }
 
@@ -860,11 +867,12 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let label = if fx.len() == 1 { "Remove Effect" } else { "Remove Effects" };
     s.edit(label, None, |proj, st| {
         for (lid, uid) in &fx {
-            let l = layer_mut(proj, cid, *lid)?;
-            if let Some(fx) = l.props.sub_mut("effects") {
-                fx.children.retain(|c| c.uid() != *uid);
-            }
-            st.selected_props.retain(|(_, u)| u != uid);
+            super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, *lid)?, |l| {
+                if let Some(fx) = l.props.sub_mut("effects") {
+                    fx.children.retain(|c| c.uid() != *uid);
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     })?;
@@ -873,11 +881,14 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn remove_all(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
-    s.edit("Remove All Effects", None, |proj, _| {
+    s.edit("Remove All Effects", None, |proj, st| {
         for lid in &ids {
-            if let Some(fx) = layer_mut(proj, cid, *lid)?.props.sub_mut("effects") {
-                fx.children.clear();
-            }
+            super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, *lid)?, |l| {
+                if let Some(fx) = l.props.sub_mut("effects") {
+                    fx.children.clear();
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     })?;
@@ -962,7 +973,7 @@ pub(crate) fn selected_effects(s: &Session) -> Vec<(LayerId, Uid)> {
     out
 }
 
-/// Effects named by `effect` / `effects` (uids, names or 1-based indexes), else the selection.
+/// Effects named by `effect` / `effects` (uids, `"@uid"`, names or 1-based indexes), else the selection.
 fn effects_p(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(LayerId, Uid)>> {
     if p.get("effect").is_some() {
         let (_, lid, uid) = find_fx(s, p, cmd)?;
