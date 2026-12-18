@@ -445,14 +445,17 @@ fn a_picked_file_does_not_grant_what_is_inside_a_folder_at_its_path() {
     s.path = Some(dir.join("proj").join("p.ecproj").to_string_lossy().to_string());
     s.script_ui.answers_file_dialogs = true;
     let inside = serde_json::to_string(&item.join("private.txt").to_string_lossy()).unwrap();
+    let at_pick = serde_json::to_string(&item.to_string_lossy()).unwrap();
     let code = format!(
         r#"function peek(f) {{ try {{ f.open("r"); var t = f.read(); f.close(); return t; }} catch (e) {{ return "refused"; }} }}
-        File.openDialog("Pick"); peek(new File({inside}))"#
+        function list(p) {{ try {{ return String(new Folder(p).getFiles().length); }} catch (e) {{ return "refused"; }} }}
+        File.openDialog("Pick"); peek(new File({inside})) + " " + list({at_pick})"#
     );
     let o = run_code(&mut s, &code, "pick.jsx");
     assert!(o.waiting, "{o:?}");
     let r = s.execute("scriptui.fileDialog", json!({"paths": [item.to_string_lossy()]})).unwrap();
-    assert_eq!(r["result"], json!("refused"), "{r}");
+    // Neither reading inside the folder at the picked path nor listing it.
+    assert_eq!(r["result"], json!("refused refused"), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

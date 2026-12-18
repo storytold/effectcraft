@@ -397,6 +397,12 @@ pub(crate) const GATE: &str = "Preferences ▸ Scripting & Expressions ▸ Allow
 /// are always allowed; other reads, all writes and listing other folders need the Allow Scripts
 /// to Write Files preference. `host` is the script context asking.
 fn check_access(s: &Session, host: u32, path: &str, write: bool) -> Result<std::path::PathBuf, String> {
+    check_access_for(s, host, path, write, false)
+}
+
+/// [`check_access`], for listing a folder when `listing` is set: a file picked in an open dialog
+/// grants reading that path, not listing what a folder at that path holds.
+fn check_access_for(s: &Session, host: u32, path: &str, write: bool, listing: bool) -> Result<std::path::PathBuf, String> {
     let p = normalize(path);
     if s.prefs.scripting.allow_scripts_write_files {
         return Ok(p);
@@ -412,7 +418,7 @@ fn check_access(s: &Session, host: u32, path: &str, write: bool) -> Result<std::
     }
     // A picked file grants that path only (not what a folder put there later holds); a picked
     // folder grants what is inside it.
-    if s.script_ui.picked_paths.iter().any(|(h, picked, folder)| *h == host && (p == *picked || (*folder && p.starts_with(picked)))) {
+    if s.script_ui.picked_paths.iter().any(|(h, picked, folder)| *h == host && ((!listing && p == *picked) || (*folder && p.starts_with(picked)))) {
         return Ok(p);
     }
     Err(format!("Unable to access {path}: scripts can only read files in the project's folder or ones picked in a file dialog unless {GATE} is on"))
@@ -480,7 +486,7 @@ fn native_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
                 Ok(json!(true))
             }
             "list" => {
-                let p = check_access(s, host, &path, false)?;
+                let p = check_access_for(s, host, &path, false, true)?;
                 let mut names: Vec<String> = std::fs::read_dir(&p)
                     .map_err(|e| format!("Unable to list {path}: {e}"))?
                     .filter_map(|e| e.ok())
