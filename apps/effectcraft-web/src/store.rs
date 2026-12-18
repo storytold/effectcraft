@@ -35,10 +35,13 @@ pub const FILES: &str = "files";
 /// listed or registered as media) so a picture-clock edit still plays after a restart
 /// ([`crate::media_handoff`]).
 pub const PRIOR: &str = "prior";
-/// Prefix of the identity a kept prior revision was kept against (followed by the absolute
-/// path, `prior-against/clip.mpg`): the size and content hash of the table revision the
-/// prior sits beside, so a prior left behind by a superseded edit is not revived against
-/// a different replacement at restore time.
+/// Prefix of the identities a kept prior revision was kept against (followed by the
+/// absolute path, `prior-against/clip.mpg`): the size and content hash of each table
+/// revision the prior sits beside, so a prior left behind by a superseded edit is not
+/// revived against a different replacement at restore time. While a replacement is still
+/// held back the entry names both the table revision already in browser storage and the
+/// incoming one (a manifest, collapsed to the incoming one once it commits), so closing
+/// the page mid-replacement cannot strand the stored revision's prior.
 pub const PRIOR_AGAINST: &str = "prior-against";
 /// The session snapshot (project + editor state), written while the app runs and restored
 /// on the next visit.
@@ -245,6 +248,44 @@ impl Mirror {
     pub fn has_pending(&self) -> bool {
         !self.dirty.is_empty()
     }
+
+    /// Writes a flush can take now, as opposed to ones a prior gate holds back
+    /// ([`Mirror::held`]): a flush that drains these has stored everything it may, even
+    /// while held writes remain pending.
+    pub fn has_ready_pending(&self) -> bool {
+        self.dirty.iter().any(|key| !self.held(key))
+    }
+
+    /// The identities `path`'s kept prior revision is kept against ([`PRIOR_AGAINST`]).
+    fn prior_against(&self, path: &str) -> Option<Vec<(u64, u64)>> {
+        self.get(&prior_against_key(path)).and_then(|e| decode_identities(&e.data))
+    }
+
+    /// Collapse `path`'s prior-against manifest to `keep` alone once the replacement it
+    /// names has committed: no gate holds the file back, the table holds that revision,
+    /// and the file, prior and manifest writes have all flushed, so the collapsed entry
+    /// still names the table revision browser storage holds whenever it lands. Returns
+    /// whether it collapsed (a newer replacement, or one still in flight, keeps the
+    /// manifest whole for its own confirmer to collapse).
+    fn collapse_prior_against(&mut self, path: &str, keep: (u64, u64), now: f64) -> bool {
+        if self.prior_gates.contains_key(&canonical_path(path)) || self.get(&prior_key(path)).is_none() {
+            return false;
+        }
+        if !self.prior_against(path).is_some_and(|ids| ids.len() > 1 && ids.contains(&keep)) {
+            return false;
+        }
+        let keys = [file_key(path), prior_key(path), prior_against_key(path)];
+        if keys.iter().any(|key| self.dirty.iter().any(|k| k == key)) {
+            return false;
+        }
+        let Some(entry) = self.entries.get(&keys[0]) else { return false };
+        let identity = (entry.data.len() as u64, entry.hash.unwrap_or_else(|| content_hash(&entry.data)));
+        if identity != keep {
+            return false;
+        }
+        self.put(&prior_against_key(path), encode_identities(&[keep]), now, true);
+        true
+    }
 }
 
 /// The canonical spelling of a file-table path: `/a.mpg` and `a.mpg` are the same file
@@ -268,14 +309,34 @@ fn prior_against_key(path: &str) -> String {
     format!("{PRIOR_AGAINST}{}", canonical_path(path))
 }
 
-/// A revision identity ([`Store::file_identity`]) as stored beside a kept prior.
-fn encode_identity(identity: (u64, u64)) -> Arc<[u8]> {
-    format!("{}:{}", identity.0, identity.1).into_bytes().into()
+/// The revision identities ([`Store::file_identity`]) a kept prior is kept against, as
+/// stored beside it: `len:hash` per identity, `;`-separated, oldest first. Entries
+/// written before the manifest held a single identity, which decodes as a list of one.
+fn encode_identities(identities: &[(u64, u64)]) -> Arc<[u8]> {
+    identities.iter().map(|id| format!("{}:{}", id.0, id.1)).collect::<Vec<_>>().join(";").into_bytes().into()
 }
 
-fn decode_identity(data: &[u8]) -> Option<(u64, u64)> {
-    let (len, hash) = std::str::from_utf8(data).ok()?.split_once(':')?;
-    Some((len.parse().ok()?, hash.parse().ok()?))
+fn decode_identities(data: &[u8]) -> Option<Vec<(u64, u64)>> {
+    let ids: Option<Vec<(u64, u64)>> = std::str::from_utf8(data)
+        .ok()?
+        .split(';')
+        .map(|id| {
+            let (len, hash) = id.split_once(':')?;
+            Some((len.parse().ok()?, hash.parse().ok()?))
+        })
+        .collect();
+    ids.filter(|ids| !ids.is_empty())
+}
+
+/// `against` added to the identities a prior is already kept against, newest last: the
+/// manifest a replacement flushes ahead of itself, still naming the table revision
+/// browser storage holds until the replacement commits and the manifest collapses
+/// ([`Mirror::collapse_prior_against`]).
+fn extend_identities(ids: Option<Vec<(u64, u64)>>, against: (u64, u64)) -> Vec<(u64, u64)> {
+    let mut ids = ids.unwrap_or_default();
+    ids.retain(|id| *id != against);
+    ids.push(against);
+    ids
 }
 
 /// The path of a file-table key.
@@ -395,16 +456,20 @@ impl Store {
 
     /// Keep `data` as `path`'s prior revision in browser storage, kept against the table
     /// revision `against` identifies. The replacement itself is held back from flushing
-    /// until the prior bytes and then their identity are confirmed stored
+    /// until the prior bytes and then their identity manifest are confirmed stored
     /// ([`Store::confirm_prior`]): these are separate storage writes, not a transaction,
     /// so writing them in queue order would still persist the replacement after a failed
-    /// prior write and strand the source. A crash before confirmation leaves the old
-    /// table revision in storage, which the saved picture-clock edit still plays.
+    /// prior write and strand the source. The manifest keeps naming the table revision
+    /// already stored beside the incoming one until the replacement commits
+    /// ([`Store::collapse_prior_against`]), so a crash before then leaves the old table
+    /// revision in storage with a prior still kept against it, which the saved
+    /// picture-clock edit still plays.
     pub fn put_prior(&self, path: &str, data: Arc<[u8]>, against: (u64, u64)) {
         let now = self.now();
         let mut m = self.lock();
+        let ids = extend_identities(m.prior_against(path), against);
         m.put(&prior_key(path), data, now, true);
-        m.put(&prior_against_key(path), encode_identity(against), now, true);
+        m.put(&prior_against_key(path), encode_identities(&ids), now, true);
         let (prior, identity) = (m.get(&prior_key(path)).map_or(0, |e| e.version), m.get(&prior_against_key(path)).map_or(0, |e| e.version));
         m.gate_prior(path, prior, identity, PriorStage::Prior);
         drop(m);
@@ -412,13 +477,18 @@ impl Store {
     }
 
     /// Record that `path`'s stored prior revision is now kept against the table revision
-    /// `against` identifies, without rewriting the prior bytes themselves. The replacement
-    /// is held back until the identity is confirmed stored (and the prior bytes too, when
+    /// `against` identifies, without rewriting the prior bytes themselves. The identity
+    /// manifest keeps naming the table revision already stored beside the incoming one
+    /// until the replacement commits ([`Store::collapse_prior_against`]), so closing the
+    /// page (or the replacement's write failing) before then cannot leave the stored
+    /// revision's prior kept against a replacement storage does not hold. The replacement
+    /// is held back until the manifest is confirmed stored (and the prior bytes too, when
     /// they are still pending), as in [`Store::put_prior`].
     pub fn put_prior_against(&self, path: &str, against: (u64, u64)) {
         let now = self.now();
         let mut m = self.lock();
-        m.put(&prior_against_key(path), encode_identity(against), now, true);
+        let ids = extend_identities(m.prior_against(path), against);
+        m.put(&prior_against_key(path), encode_identities(&ids), now, true);
         let prior = m.get(&prior_key(path)).map_or(0, |e| e.version);
         let identity = m.get(&prior_against_key(path)).map_or(0, |e| e.version);
         // Prior bytes already stored (or in flight, whose failure the confirming flush
@@ -446,13 +516,26 @@ impl Store {
         confirm
     }
 
-    /// `path`'s kept prior revision and the identity it was kept against, when stored.
-    /// The identity is `None` for a prior stored without one (or with an unreadable one):
-    /// restore drops those rather than revive a revision it cannot place.
-    pub fn prior(&self, path: &str) -> Option<(Arc<[u8]>, Option<(u64, u64)>)> {
+    /// Collapse `path`'s prior-against manifest to `keep` alone once that replacement
+    /// has committed ([`Mirror::collapse_prior_against`]), waking the flusher for the
+    /// collapsed entry. Until it lands the whole manifest stays valid against the
+    /// committed revision, so a crash here loses nothing.
+    pub fn collapse_prior_against(&self, path: &str, keep: (u64, u64)) -> bool {
+        let now = self.now();
+        let collapsed = self.lock().collapse_prior_against(path, keep, now);
+        if collapsed {
+            self.changed();
+        }
+        collapsed
+    }
+
+    /// `path`'s kept prior revision and the identities it was kept against, when stored.
+    /// The identities are `None` for a prior stored without any (or with an unreadable
+    /// manifest): restore drops those rather than revive a revision it cannot place.
+    pub fn prior(&self, path: &str) -> Option<(Arc<[u8]>, Option<Vec<(u64, u64)>>)> {
         let m = self.lock();
         let data = m.get(&prior_key(path))?.data.clone();
-        let against = m.get(&prior_against_key(path)).and_then(|e| decode_identity(&e.data));
+        let against = m.prior_against(path);
         Some((data, against))
     }
 
@@ -468,14 +551,14 @@ impl Store {
         r || against
     }
 
-    /// Every kept prior revision: (path, bytes, identity it was kept against).
-    pub fn priors(&self) -> Vec<(String, Arc<[u8]>, Option<(u64, u64)>)> {
+    /// Every kept prior revision: (path, bytes, identities it was kept against).
+    pub fn priors(&self) -> Vec<(String, Arc<[u8]>, Option<Vec<(u64, u64)>>)> {
         let m = self.lock();
         m.list(&format!("{PRIOR}/"))
             .into_iter()
             .filter_map(|(k, ..)| {
                 let path = k.strip_prefix(PRIOR)?.to_string();
-                let against = m.get(&prior_against_key(&path)).and_then(|e| decode_identity(&e.data));
+                let against = m.prior_against(&path);
                 Some((path, m.get(&k)?.data.clone(), against))
             })
             .collect()
@@ -851,8 +934,8 @@ mod tests {
         s.put_file("/a.mpg", Arc::from(&b"indexed"[..]), true);
         let against = s.file_identity("/a.mpg").unwrap();
         s.put_prior("a.mpg", Arc::from(&b"picture clock"[..]), against);
-        assert_eq!(s.prior("/a.mpg"), Some((Arc::from(&b"picture clock"[..]), Some(against))));
-        assert_eq!(s.priors(), vec![("/a.mpg".to_string(), Arc::from(&b"picture clock"[..]), Some(against))]);
+        assert_eq!(s.prior("/a.mpg"), Some((Arc::from(&b"picture clock"[..]), Some(vec![against]))));
+        assert_eq!(s.priors(), vec![("/a.mpg".to_string(), Arc::from(&b"picture clock"[..]), Some(vec![against]))]);
         assert_eq!(s.files().len(), 1, "the prior is not a table file");
         assert_eq!(s.usage()["media"], serde_json::json!({"count": 2, "bytes": 20}));
         // The replacement and the identity are held back until the prior bytes are
@@ -866,9 +949,10 @@ mod tests {
         assert_eq!(s.confirm_prior("/a.mpg", prior_v, against_v), PriorConfirm::Complete);
         let keys: Vec<String> = s.lock().take_pending().into_iter().map(|p| p.key).collect();
         assert_eq!(keys, ["files/a.mpg"], "the replacement flushes last");
-        // Re-placing the same prior against a newer table revision rewrites only the identity.
+        // Re-placing the same prior against a newer table revision rewrites only the
+        // identity manifest, which keeps naming the stored revision beside the new one.
         s.put_prior_against("/a.mpg", (3, 4));
-        assert_eq!(s.prior("a.mpg").and_then(|(_, id)| id), Some((3, 4)));
+        assert_eq!(s.prior("a.mpg").and_then(|(_, ids)| ids), Some(vec![against, (3, 4)]));
         let (prior_v, against_v) = s.prior_gate_versions("/a.mpg").expect("held back for the new identity");
         let keys: Vec<String> = s.lock().take_pending().into_iter().map(|p| p.key).collect();
         assert_eq!(keys, ["prior-against/a.mpg"], "the stored prior bytes need no rewrite");
@@ -926,6 +1010,61 @@ mod tests {
         assert!(s.prior_gate_versions("/a.mpg").is_none());
         let keys = keys(&s);
         assert!(keys.contains(&"files/a.mpg".to_string()), "clearing the prior releases the replacement: {keys:?}");
+    }
+
+    /// Replacing an indexed-only revision that already has a kept prior must not
+    /// invalidate the stored association before the replacement commits: the identity
+    /// manifest names the stored revision beside the incoming one, so closing the page
+    /// (or the replacement's write failing) leaves a prior restore still accepts
+    /// against the revision storage holds. It collapses to the incoming identity only
+    /// once that revision has flushed.
+    #[test]
+    fn prior_manifest_keeps_the_stored_association_until_the_replacement_commits() {
+        let s = store();
+        let keys = |s: &Arc<Store>| s.lock().take_pending().into_iter().map(|p| p.key).collect::<Vec<_>>();
+        // Stored: indexed-only B in the table, picture-clock A kept against it.
+        let b: Arc<[u8]> = Arc::from(&b"indexed B"[..]);
+        let b_id = (b.len() as u64, content_hash(&b));
+        s.put_file("/a.mpg", b, true);
+        s.put_prior("/a.mpg", Arc::from(&b"picture clock A"[..]), b_id);
+        let (prior_v, against_v) = s.prior_gate_versions("/a.mpg").expect("held back");
+        assert_eq!(keys(&s), ["prior/a.mpg"]);
+        assert!(s.lock().has_pending() && !s.lock().has_ready_pending(), "only held writes remain");
+        assert_eq!(s.confirm_prior("/a.mpg", prior_v, against_v), PriorConfirm::Advanced);
+        assert_eq!(keys(&s), ["prior-against/a.mpg"]);
+        assert_eq!(s.confirm_prior("/a.mpg", prior_v, against_v), PriorConfirm::Complete);
+        assert_eq!(keys(&s), ["files/a.mpg"]);
+        assert!(!s.lock().has_pending());
+
+        // Add Files supplies C: A is retained, only its association is re-placed.
+        let c: Arc<[u8]> = Arc::from(&b"indexed C, longer"[..]);
+        let c_id = (c.len() as u64, content_hash(&c));
+        s.put_prior_against("/a.mpg", c_id);
+        s.put_file("/a.mpg", c, true);
+        assert_eq!(s.prior("/a.mpg").and_then(|(_, ids)| ids), Some(vec![b_id, c_id]), "B's association survives until C commits");
+        assert!(!s.collapse_prior_against("/a.mpg", c_id), "not while the gate holds C back");
+        let (prior_v, against_v) = s.prior_gate_versions("/a.mpg").expect("held back for C");
+        let pending = s.lock().take_pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].key, "prior-against/a.mpg", "the manifest flushes while C is held");
+        assert_eq!(decode_identities(pending[0].data.as_deref().unwrap()), Some(vec![b_id, c_id]));
+        assert!(s.lock().has_pending() && !s.lock().has_ready_pending(), "C alone remains, held");
+        assert_eq!(s.confirm_prior("/a.mpg", prior_v, against_v), PriorConfirm::Complete);
+        assert!(s.lock().has_ready_pending(), "C may flush now");
+        assert!(!s.collapse_prior_against("/a.mpg", c_id), "not before C itself has flushed");
+        assert_eq!(keys(&s), ["files/a.mpg"], "C commits");
+        assert!(s.collapse_prior_against("/a.mpg", c_id), "now the manifest collapses to C");
+        assert_eq!(s.prior("/a.mpg").and_then(|(_, ids)| ids), Some(vec![c_id]));
+        assert_eq!(keys(&s), ["prior-against/a.mpg"], "the collapsed manifest flushes");
+        assert!(!s.collapse_prior_against("/a.mpg", c_id), "already collapsed");
+
+        // A manifest written before manifests existed (one identity) still reads.
+        let mut m = Mirror::default();
+        m.load("prior/a.mpg", Arc::from(&b"picture clock A"[..]), 1.0);
+        m.load("prior-against/a.mpg", Arc::from(&b"9:42"[..]), 1.0);
+        assert_eq!(m.prior_against("/a.mpg"), Some(vec![(9, 42)]));
+        m.load("prior-against/a.mpg", Arc::from(&b"9:42;oops"[..]), 1.0);
+        assert_eq!(m.prior_against("/a.mpg"), None, "an unreadable manifest places nothing");
     }
 
     /// Scripts in a subfolder of the Scripts folder (`Tools/Hello.jsx`) are listed, as on the desktop.

@@ -5,6 +5,9 @@
 //! - Changes flush in the background ([`schedule_flush`], wired as the store's change hook):
 //!   one write per changed key, in order, with nothing written twice concurrently. A write that
 //!   fails (quota exceeded…) is kept and tried again, after 2 s, then longer, up to a minute.
+//!   Writes a prior gate holds back ([`crate::store`]) stay pending across flushes: the gate's
+//!   confirmer advances on the partial [`stage_flushed`] signal, while the public [`flushed`]
+//!   promise resolves only once the held writes have stored too (and rejects if they fail).
 //! - The session snapshot ([`snapshot`]) records the open project and editor state every second
 //!   or so while it changes, so a reload (or a crash) comes back to where the user was
 //!   ([`restore`]).
@@ -38,14 +41,21 @@ thread_local! {
     static FLUSHING: Cell<bool> = const { Cell::new(false) };
     static BACKEND: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     static LAST_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-    /// [`flushed`] promises waiting for the running flush: (resolve, reject).
-    static FLUSH_WAITERS: std::cell::RefCell<Vec<(js_sys::Function, js_sys::Function)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// [`flushed`] promises waiting for every pending write, held ones included:
+    /// (resolve, reject). They stay queued across flushes until nothing is pending.
+    static FLUSH_WAITERS: std::cell::RefCell<Waiters> = const { std::cell::RefCell::new(Vec::new()) };
+    /// [`stage_flushed`] promises waiting for one flush to drain the writes it may
+    /// take, held ones aside: (resolve, reject).
+    static STAGE_WAITERS: std::cell::RefCell<Waiters> = const { std::cell::RefCell::new(Vec::new()) };
     /// Delay before retrying failed writes (ms; doubles while they keep failing).
     static RETRY_MS: Cell<i32> = const { Cell::new(RETRY_FIRST_MS) };
     static RETRY_PENDING: Cell<bool> = const { Cell::new(false) };
     static SNAP: Cell<(u64, f64)> = const { Cell::new((u64::MAX, 0.0)) };
     static LAST_META: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
+
+/// Promise callbacks waiting on a flush: (resolve, reject).
+type Waiters = Vec<(js_sys::Function, js_sys::Function)>;
 
 const RETRY_FIRST_MS: i32 = 2_000;
 const RETRY_MAX_MS: i32 = 60_000;
@@ -129,19 +139,22 @@ pub fn schedule_flush() {
             }
         }
         FLUSHING.with(|f| f.set(false));
-        let waiters = FLUSH_WAITERS.with(|w| std::mem::take(&mut *w.borrow_mut()));
+        // The gate confirmer advances on this partial completion: everything a flush
+        // may take is stored, even while held writes remain for it to release. The
+        // public waiters are not told yet — resolving them here would report success
+        // with a held replacement still unstored, and a caller that reloads on that
+        // promise would lose it. They stay queued for the flush that stores the held
+        // writes, and hear of a failure in those later writes when it happens.
+        settle(STAGE_WAITERS.with(|w| std::mem::take(&mut *w.borrow_mut())), error.as_deref());
         match &error {
             None => {
                 RETRY_MS.with(|r| r.set(RETRY_FIRST_MS));
-                for (resolve, _) in waiters {
-                    let _ = resolve.call0(&JsValue::NULL);
+                if !STORE.lock().has_pending() {
+                    settle(FLUSH_WAITERS.with(|w| std::mem::take(&mut *w.borrow_mut())), None);
                 }
             }
             Some(msg) => {
-                let e: JsValue = js_sys::Error::new(msg).into();
-                for (_, reject) in waiters {
-                    let _ = reject.call1(&JsValue::NULL, &e);
-                }
+                settle(FLUSH_WAITERS.with(|w| std::mem::take(&mut *w.borrow_mut())), Some(msg));
                 retry_later();
             }
         }
@@ -168,14 +181,47 @@ fn retry_later() {
     }
 }
 
-/// A promise that resolves once every change so far is in the browser storage, and rejects
-/// when a write failed (the change stays pending and is tried again).
+/// Settle flush `waiters`: resolve them, or reject them all with `error`.
+fn settle(waiters: Waiters, error: Option<&str>) {
+    match error {
+        None => {
+            for (resolve, _) in waiters {
+                let _ = resolve.call0(&JsValue::NULL);
+            }
+        }
+        Some(msg) => {
+            let e: JsValue = js_sys::Error::new(msg).into();
+            for (_, reject) in waiters {
+                let _ = reject.call1(&JsValue::NULL, &e);
+            }
+        }
+    }
+}
+
+/// A promise that resolves once every change so far is in the browser storage — writes
+/// a prior gate holds back included, however many flushes releasing them takes — and
+/// rejects when a write failed (the change stays pending and is tried again).
 pub fn flushed() -> js_sys::Promise {
     js_sys::Promise::new(&mut |resolve, reject| {
         if !FLUSHING.with(|f| f.get()) && !STORE.lock().has_pending() {
             let _ = resolve.call0(&JsValue::NULL);
         } else {
             FLUSH_WAITERS.with(|w| w.borrow_mut().push((resolve, reject)));
+            schedule_flush();
+        }
+    })
+}
+
+/// A promise that resolves once a flush has stored everything it may take, writes a
+/// prior gate holds back aside, and rejects when a write failed. This partial
+/// completion is what advances prior gates ([`crate::files`]); it must never stand in
+/// for [`flushed`], whose waiters need the held writes stored too.
+pub(crate) fn stage_flushed() -> js_sys::Promise {
+    js_sys::Promise::new(&mut |resolve, reject| {
+        if !FLUSHING.with(|f| f.get()) && !STORE.lock().has_ready_pending() {
+            let _ = resolve.call0(&JsValue::NULL);
+        } else {
+            STAGE_WAITERS.with(|w| w.borrow_mut().push((resolve, reject)));
             schedule_flush();
         }
     })

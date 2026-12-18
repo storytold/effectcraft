@@ -14,7 +14,7 @@
 
 #[cfg(test)]
 use effectcraft_project::ItemKind;
-use effectcraft_project::{Footage, FootageKind, ItemId};
+use effectcraft_project::{AlphaMode, Footage, FootageKind, ItemId};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -227,10 +227,22 @@ fn repair(saved: &mut Footage, measured: Footage) {
     // Adopting the measured profile adopts how it was got: a profile detected in the
     // file must stay marked detected, or a later reload treats it as a user assignment
     // and retains it over a replacement's own profile. An assigned profile and its
-    // flag are preserved together.
+    // flag are preserved together. Taking the profile also takes what importing with
+    // it sets: Tone Map HDR to SDR on for Rec. 2100 HLG, as `tone_map_hdr_with` has
+    // it. Footage that already carried the HLG profile with the switch off (assigned,
+    // or saved before the switch existed) keeps it off.
     if saved.color_profile.is_none() && measured.color_profile.is_some() {
+        saved.tone_map_hdr = saved.tone_map_hdr_with(measured.color_profile);
         saved.color_profile = measured.color_profile;
         saved.color_profile_detected = measured.color_profile_detected;
+    }
+    // Alpha as the probe reads the file (Ignore with no alpha, Premultiplied for an
+    // OpenEXR) is part of the measurement an unmeasured item never got: adopt it while
+    // the saved mode is still the unmeasured default, as with the pixel aspect below.
+    // A mode set in Interpret Footage (Premultiplied with its matte colour, Ignore)
+    // is the saved interpretation and stays.
+    if saved.alpha == AlphaMode::Straight {
+        saved.alpha = measured.alpha;
     }
     if saved.pixel_aspect == 1.0 {
         saved.pixel_aspect = measured.pixel_aspect;
@@ -402,6 +414,33 @@ mod tests {
         assert_eq!(saved.dolby_vision, None);
         assert_eq!(saved.color_profile, Some(effectcraft_project::ColorSpace::Rec2020));
         assert!(!saved.color_profile_detected);
+    }
+
+    #[test]
+    fn repair_adopts_the_measured_alpha_and_tone_map_defaults() {
+        // Saved without metadata: an OpenEXR's premultiplied alpha and HLG's Tone Map
+        // HDR to SDR are what importing the file sets, so repair adopts both with the
+        // profile it takes from the measurement.
+        let measured = Footage {
+            width: 64,
+            height: 32,
+            has_video: true,
+            alpha: AlphaMode::Premultiplied,
+            color_profile: Some(effectcraft_project::ColorSpace::Rec2100Hlg),
+            tone_map_hdr: true,
+            ..Default::default()
+        };
+        let mut saved = Footage::default();
+        repair(&mut saved, measured.clone());
+        assert_eq!(saved.alpha, AlphaMode::Premultiplied);
+        assert!(saved.tone_map_hdr && saved.tone_map_hdr_applies());
+        // A saved interpretation stays: alpha set to Ignore, and the HLG profile
+        // already carried with Tone Map off, are not replaced by the measurement's.
+        let mut saved =
+            Footage { alpha: AlphaMode::Ignore, color_profile: Some(effectcraft_project::ColorSpace::Rec2100Hlg), tone_map_hdr: false, ..Default::default() };
+        repair(&mut saved, measured);
+        assert_eq!(saved.alpha, AlphaMode::Ignore);
+        assert!(!saved.tone_map_hdr);
     }
 
     #[test]

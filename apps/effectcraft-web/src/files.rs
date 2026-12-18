@@ -109,13 +109,16 @@ fn sync_prior_against(path: &str, table: Option<Arc<[u8]>>) {
             }
             match STORE.prior(path) {
                 Some((stored, identity)) if Arc::ptr_eq(&stored, &bytes) => {
-                    if identity != Some(against) {
+                    // The manifest already names this revision beside the stored one:
+                    // the association restore checks is in place (or flushing under
+                    // its gate), so there is nothing to re-place.
+                    if identity.is_none_or(|ids| !ids.contains(&against)) {
                         STORE.put_prior_against(path, against);
                     }
                 }
                 _ => STORE.put_prior(path, bytes, against),
             }
-            confirm_prior_flush(path);
+            confirm_prior_flush(path, against);
         }
         PriorSync::Clear => {
             STORE.remove_prior(path);
@@ -129,12 +132,15 @@ fn sync_prior_against(path: &str, table: Option<Arc<[u8]>>) {
 /// has not flushed yet.
 static PRIOR_CONFIRMERS: LazyLock<Mutex<HashSet<(String, u64, u64)>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
-/// Drive `path`'s prior gate ([`Store::confirm_prior`]): after each successful flush,
-/// release the identity, then the replacement the gate holds back. A failed flush
-/// (the prior write among them) releases nothing; the flusher retries the failed
-/// writes, and this waits with the same backoff before asking again, so the
-/// replacement reaches browser storage only once the prior it strands is stored.
-fn confirm_prior_flush(path: &str) {
+/// Drive `path`'s prior gate ([`Store::confirm_prior`]): after each flush drains the
+/// writes it may take ([`crate::persist::stage_flushed`], the partial signal kept
+/// separate from the public flush promise), release the identity manifest, then the
+/// replacement the gate holds back; once the replacement itself has stored, collapse
+/// the manifest to `against` alone. A failed flush (the prior write among them)
+/// releases nothing; the flusher retries the failed writes, and this waits with the
+/// same backoff before asking again, so the replacement reaches browser storage only
+/// once the prior it strands is stored.
+fn confirm_prior_flush(path: &str, against: (u64, u64)) {
     let Some((prior_v, against_v)) = STORE.prior_gate_versions(path) else { return };
     let key = (canonical_path(path), prior_v, against_v);
     if !PRIOR_CONFIRMERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key.clone()) {
@@ -147,9 +153,13 @@ fn confirm_prior_flush(path: &str) {
             if STORE.prior_gate_versions(&path) != Some((prior_v, against_v)) {
                 break; // superseded or cleared while waiting
             }
-            match wasm_bindgen_futures::JsFuture::from(crate::persist::flushed()).await {
+            match wasm_bindgen_futures::JsFuture::from(crate::persist::stage_flushed()).await {
                 Ok(_) => match STORE.confirm_prior(&path, prior_v, against_v) {
-                    PriorConfirm::Complete | PriorConfirm::Superseded => break,
+                    PriorConfirm::Complete => {
+                        collapse_prior_manifest(&path, against).await;
+                        break;
+                    }
+                    PriorConfirm::Superseded => break,
                     PriorConfirm::Advanced | PriorConfirm::Waiting => delay = 2_000,
                 },
                 Err(_) => {
@@ -160,6 +170,33 @@ fn confirm_prior_flush(path: &str) {
         }
         PRIOR_CONFIRMERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
     });
+}
+
+/// Once the replacement a completed gate released has itself stored, collapse its
+/// prior-against manifest to `against` alone ([`Store::collapse_prior_against`]
+/// refuses while anything is still in flight or a newer replacement owns the
+/// manifest, whose confirmer then collapses it). A failed write is retried by the
+/// flusher; wait with the confirmer's backoff and ask again, unless a newer
+/// replacement has taken the manifest over meanwhile.
+async fn collapse_prior_manifest(path: &str, against: (u64, u64)) {
+    let mut delay = 2_000;
+    loop {
+        match wasm_bindgen_futures::JsFuture::from(crate::persist::stage_flushed()).await {
+            Ok(_) => {
+                STORE.collapse_prior_against(path, against);
+                break;
+            }
+            Err(_) => {
+                let superseded =
+                    STORE.prior_gate_versions(path).is_some() || STORE.prior(path).and_then(|(_, ids)| ids).is_none_or(|ids| ids.last() != Some(&against));
+                if superseded {
+                    break;
+                }
+                sleep_ms(delay).await;
+                delay = (delay * 2).min(60_000);
+            }
+        }
+    }
 }
 
 /// Resolve after `ms` milliseconds (the confirmer's retry backoff).
@@ -178,9 +215,12 @@ async fn sleep_ms(ms: i32) {
 /// Re-attach persisted picture-clock revisions after a restart: for each stored prior
 /// kept against the table revision still in place, whose table file now only plays
 /// indexed, keep it beside the accepted replacement so [`reconcile_accepted`] can swap
-/// it in for a picture-clock edit. A prior the table file no longer needs (it keeps
-/// the picture clock itself, or is gone), or that was kept against a different table
-/// revision than the one now in place (a superseded prior a newer edit must not be
+/// it in for a picture-clock edit. The identity manifest may also name an incoming
+/// replacement that never committed (the page closed mid-replacement): the stored
+/// revision's association is the one that counts, and the manifest collapses to it
+/// once the prior is re-attached. A prior the table file no longer needs (it keeps
+/// the picture clock itself, or is gone), or that was kept against no table revision
+/// matching the one now in place (a superseded prior a newer edit must not be
 /// revived under), is dropped; one whose replacement cannot be read right now is
 /// left stored for the next visit.
 pub fn restore_priors() {
@@ -192,7 +232,8 @@ pub fn restore_priors() {
         if Arc::ptr_eq(&current, &prior) {
             continue;
         }
-        if against.is_none() || against != ACCEPTED.identity(&STORE, &path) {
+        let table_id = ACCEPTED.identity(&STORE, &path);
+        if against.is_none_or(|ids| table_id.is_none_or(|id| !ids.contains(&id))) {
             log::info!("footage {path}: dropped a stored picture-clock revision kept against a different replacement");
             STORE.remove_prior(&path);
             continue;
@@ -204,6 +245,12 @@ pub fn restore_priors() {
             Ok(_) if effectcraft_media::probe_picture_clock_bytes(&path, prior.clone()).is_ok() => {
                 if ACCEPTED.attach_prior(&path, prior) {
                     log::info!("footage {path}: kept the stored picture-clock revision beside its replacement");
+                }
+                // The table revision in place is committed (it was loaded from
+                // storage): a manifest still naming an uncommitted replacement
+                // collapses to it.
+                if let Some(id) = table_id {
+                    STORE.collapse_prior_against(&path, id);
                 }
             }
             Ok(_) => {

@@ -74,8 +74,46 @@ pub(crate) fn signature(p: &Project, comp: ItemId, layer: &Layer) -> String {
 pub(crate) fn signature_text(p: &Project, comp: ItemId, layer: &Layer) -> String {
     let mut t = Text::new();
     t.word(VERSION);
-    t.layer_frames(p, comp, layer);
+    t.layer_frames(p, comp, layer, false);
     t.0
+}
+
+/// The signature as the previous `frames/1` text wrote it, before a precomp's picture-clock
+/// descendants and Essential media overrides were named in it, when that text can still be
+/// taken for the layer's current frames: a precomp with an Essential media override, every
+/// footage it can draw (its descendants, and what its overrides name) still on indexed
+/// timing. `None` otherwise: with no override the previous text is today's, and once a
+/// descendant or an override moves to the picture clock (or an override's expression could
+/// name picture-clock footage) the previous text, which says nothing about either, is no
+/// longer taken for these frames. A key saved in that representation is kept rather than
+/// rewritten, as a [`legacy`] one is: frozen mattes and segmentations hash the saved key
+/// itself.
+fn previous_signature(p: &Project, comp: ItemId, layer: &Layer) -> Option<String> {
+    let item = layer.source.item()?;
+    if !matches!(p.item(item).map(|i| &i.kind), Some(ItemKind::Comp(_))) {
+        return None;
+    }
+    let picture_clock = |s: &LayerSource| s.item().is_some_and(|i| matches!(p.item(i).map(|x| &x.kind), Some(ItemKind::Footage(f)) if f.mpeg_picture_clock));
+    if p.comp_any_source(item, picture_clock) {
+        return None;
+    }
+    let mut media = Vec::new();
+    if Text::media_overrides(p, layer, item, &mut media) || media.is_empty() {
+        return None;
+    }
+    let mut t = Text::new();
+    t.word(VERSION);
+    t.layer_frames(p, comp, layer, true);
+    Some(hex(&t.0))
+}
+
+/// Whether a precomp layer has Essential media overrides in force (its own, or a precomp
+/// layer inside it at any depth): what [`legacy`] signatures cannot describe.
+pub(crate) fn has_media_overrides(p: &Project, layer: &Layer) -> bool {
+    let LayerSource::Comp { item } = layer.source else { return false };
+    let mut media = Vec::new();
+    Text::media_overrides(p, layer, item, &mut media);
+    !media.is_empty()
 }
 
 /// A Roto Brush's (or Object Matte's) Input Key: the layer's frames, its masks and the effects
@@ -145,9 +183,13 @@ pub(crate) fn analysis_key_matches(
 
 /// Whether `saved`, a key saved with an analysis of `layer`, is for the layer's current frames.
 /// `key` makes such a key from a signature of the given era. A key an earlier release saved for
-/// the same frames matches too: keep it rather than rewrite it (analysing writes today's).
+/// the same frames matches too: keep it rather than rewrite it (analysing writes today's). The
+/// previous `frames/1` representation ([`previous_signature`]) is made into a key as today's
+/// is: only its signature text is older.
 pub(crate) fn key_matches(p: &Project, comp: ItemId, layer: &Layer, saved: &str, key: impl Fn(String, Era) -> String) -> bool {
-    key(signature(p, comp, layer), Era::Current) == saved || legacy::signatures(p, comp, layer).into_iter().any(|s| key(s, Era::Legacy) == saved)
+    key(signature(p, comp, layer), Era::Current) == saved
+        || previous_signature(p, comp, layer).is_some_and(|s| key(s, Era::Current) == saved)
+        || legacy::signatures(p, comp, layer).into_iter().any(|s| key(s, Era::Legacy) == saved)
 }
 
 /// The text a key is hashed from. Fields are `name=value;`; strings are quoted and escaped, so
@@ -204,8 +246,11 @@ impl Text {
         let _ = write!(self.0, "{name}={num}/{den};");
     }
 
-    /// What a layer's frames are made of, before its masks and effects.
-    fn layer_frames(&mut self, p: &Project, comp: ItemId, layer: &Layer) {
+    /// What a layer's frames are made of, before its masks and effects. `previous` writes
+    /// the previous `frames/1` text ([`previous_signature`]): a precomp is its size, rate
+    /// and duration only, without its picture-clock descendants or Essential media
+    /// overrides.
+    fn layer_frames(&mut self, p: &Project, comp: ItemId, layer: &Layer, previous: bool) {
         self.layer_source(&layer.source);
         if let Some(item) = layer.source.item() {
             match p.item(item).map(|i| &i.kind) {
@@ -223,36 +268,38 @@ impl Text {
                     self.field("h", c.height);
                     self.rate("rate", c.frame_rate);
                     self.tick("duration", c.duration);
-                    // A descendant on the MPEG picture clock draws other pictures than the
-                    // indexed ones, however alike this comp's size, rate and duration stay:
-                    // name the picture-clock descendants, so a key made before one of them
-                    // changed clock (or after) is not taken for the other's frames. A precomp
-                    // whose descendants all use indexed timing keeps the text it always had.
-                    let mut picture_clock: Vec<u64> = Vec::new();
-                    p.comp_any_source(item, |s| {
-                        if let Some(i) = s.item()
-                            && matches!(p.item(i).map(|x| &x.kind), Some(ItemKind::Footage(f)) if f.mpeg_picture_clock)
-                            && !picture_clock.contains(&i.0)
-                        {
-                            picture_clock.push(i.0);
+                    if !previous {
+                        // A descendant on the MPEG picture clock draws other pictures than the
+                        // indexed ones, however alike this comp's size, rate and duration stay:
+                        // name the picture-clock descendants, so a key made before one of them
+                        // changed clock (or after) is not taken for the other's frames. A precomp
+                        // whose descendants all use indexed timing keeps the text it always had.
+                        let mut picture_clock: Vec<u64> = Vec::new();
+                        p.comp_any_source(item, |s| {
+                            if let Some(i) = s.item()
+                                && matches!(p.item(i).map(|x| &x.kind), Some(ItemKind::Footage(f)) if f.mpeg_picture_clock)
+                                && !picture_clock.contains(&i.0)
+                            {
+                                picture_clock.push(i.0);
+                            }
+                            false
+                        });
+                        if !picture_clock.is_empty() {
+                            picture_clock.sort_unstable();
+                            for i in picture_clock {
+                                self.field("nestedPictureClock", i);
+                            }
                         }
-                        false
-                    });
-                    if !picture_clock.is_empty() {
-                        picture_clock.sort_unstable();
-                        for i in picture_clock {
-                            self.field("nestedPictureClock", i);
+                        // Written only when an override is set, so keys of precomps without one
+                        // keep the text they always had. Sorted and deduplicated: the same comp
+                        // reached through several instances writes an override once.
+                        let mut media = Vec::new();
+                        Self::media_overrides(p, layer, item, &mut media);
+                        media.sort();
+                        media.dedup();
+                        for entry in media {
+                            self.word(&format!("essentialMedia{{{entry}}}"));
                         }
-                    }
-                    // Written only when an override is set, so keys of precomps without one
-                    // keep the text they always had. Sorted and deduplicated: the same comp
-                    // reached through several instances writes an override once.
-                    let mut media = Vec::new();
-                    Self::media_overrides(p, layer, item, &mut media);
-                    media.sort();
-                    media.dedup();
-                    for entry in media {
-                        self.word(&format!("essentialMedia{{{entry}}}"));
                     }
                 }
                 Some(ItemKind::Folder) | None => self.word("item=none"),
@@ -271,8 +318,10 @@ impl Text {
     /// once, so a cycle ends). Each entry is the control and the overriding property, with
     /// the picture clock of the footage it names: swapping the item, animating or
     /// expressing the choice, or the named footage changing clock all change the entry.
-    fn media_overrides(p: &Project, layer: &Layer, item: ItemId, out: &mut Vec<String>) {
-        Self::layer_media_overrides(p, layer, item, out);
+    /// Whether any override's choice cannot be shown to be indexed footage: it names
+    /// picture-clock footage, or an expression makes the choice.
+    fn media_overrides(p: &Project, layer: &Layer, item: ItemId, out: &mut Vec<String>) -> bool {
+        let mut unverified = Self::layer_media_overrides(p, layer, item, out);
         let mut seen = HashSet::new();
         let mut stack = vec![item];
         while let Some(id) = stack.pop() {
@@ -282,23 +331,27 @@ impl Text {
             let Some(c) = p.comp(id) else { continue };
             for l in &c.layers {
                 if let LayerSource::Comp { item: sub } = l.source {
-                    Self::layer_media_overrides(p, l, sub, out);
+                    unverified |= Self::layer_media_overrides(p, l, sub, out);
                     if !seen.contains(&sub) {
                         stack.push(sub);
                     }
                 }
             }
         }
+        unverified
     }
 
     /// One precomp layer's overridden Essential media controls, against the comp it nests.
-    fn layer_media_overrides(p: &Project, layer: &Layer, item: ItemId, out: &mut Vec<String>) {
-        let Some(controls) = p.comp(item).and_then(|c| c.essential.as_ref()) else { return };
-        let Some(group) = essential::group(layer) else { return };
+    /// Whether any of them cannot be shown to choose indexed footage, as
+    /// [`Self::media_overrides`] says.
+    fn layer_media_overrides(p: &Project, layer: &Layer, item: ItemId, out: &mut Vec<String>) -> bool {
+        let Some(controls) = p.comp(item).and_then(|c| c.essential.as_ref()) else { return false };
+        let Some(group) = essential::group(layer) else { return false };
         let overridden = essential::overridden(layer);
         if overridden.is_empty() {
-            return;
+            return false;
         }
+        let mut unverified = false;
         group.walk("", &mut |_, prop| {
             if !overridden.contains(&prop.uid) {
                 return;
@@ -324,8 +377,16 @@ impl Text {
             for id in named {
                 t.field("pictureClock", id);
             }
+            // The choice as it is applied reads the value's first component, whatever
+            // shape a damaged file saved it in; an expression's choice cannot be read here.
+            unverified |= prop.expr.is_some()
+                || std::iter::once(&prop.value).chain(prop.keys.iter().map(|k| &k.value)).any(|v| {
+                    let id = ItemId(v.as_f64().max(0.0) as u64);
+                    matches!(p.item(id).map(|i| &i.kind), Some(ItemKind::Footage(f)) if f.mpeg_picture_clock)
+                });
             out.push(t.0);
         });
+        unverified
     }
 
     fn layer_source(&mut self, s: &LayerSource) {
@@ -956,7 +1017,10 @@ mod tests {
     /// the nested clip: the override is set on the layer, so setting it (or the swapped-in
     /// footage changing to the picture clock) must change the signature and the Input Key,
     /// or a matte made from the original clip is kept for the replacement's frames. With
-    /// no override set, the text is what it always was.
+    /// no override set, the text is what it always was. A key the previous `frames/1` text
+    /// saved with the override already in force (that text named no override, so it is the
+    /// plain signature here) is kept while the replacement stays on indexed timing, and
+    /// stops matching once it moves to the picture clock.
     #[test]
     fn a_precomp_signature_names_its_essential_media_overrides() {
         use serde_json::json;
@@ -989,12 +1053,25 @@ mod tests {
         assert!(signature_text(&s.project, outer, &layer(&s)).contains("essentialMedia"), "{}", signature_text(&s.project, outer, &layer(&s)));
         assert_ne!(signature(&s.project, outer, &layer(&s)), plain);
         assert_ne!(input_key(&s.project, outer, &layer(&s), 1), plain_input);
-        assert!(!key_matches(&s.project, outer, &layer(&s), &plain, |sig, _| sig), "a key made from the original clip matched the replacement");
-        // The swapped-in footage changing clock changes the frames again.
+        // The previous representation is preserved for the unchanged indexed override:
+        // the saved key itself (and an Input Key made from it) still matches, so an
+        // unrelated edit does not replace it and clear a frozen matte.
+        assert!(key_matches(&s.project, outer, &layer(&s), &plain, |sig, _| sig), "a previous frames/1 key was dropped for an unchanged indexed override");
+        let layer_now = layer(&s);
+        assert!(
+            key_matches(&s.project, outer, &layer_now, &plain_input, |sig, era| match era {
+                Era::Current => input_key_of(sig, &layer_now, 1),
+                Era::Legacy => sig,
+            }),
+            "a previous frames/1 Input Key was dropped for an unchanged indexed override"
+        );
+        // The swapped-in footage changing clock changes the frames again, and neither
+        // today's key nor the preserved previous one is taken for them.
         let swapped = signature(&s.project, outer, &layer(&s));
         let ItemKind::Footage(f) = &mut std::sync::Arc::make_mut(&mut s.project).item_mut(replacement).unwrap().kind else { panic!("footage") };
         f.mpeg_picture_clock = true;
         assert_ne!(signature(&s.project, outer, &layer(&s)), swapped);
         assert!(!key_matches(&s.project, outer, &layer(&s), &swapped, |sig, _| sig));
+        assert!(!key_matches(&s.project, outer, &layer(&s), &plain, |sig, _| sig), "a previous frames/1 key matched picture-clock frames");
     }
 }
