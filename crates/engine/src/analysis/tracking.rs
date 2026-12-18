@@ -338,7 +338,7 @@ impl Session {
             return self.offload_analysis(crate::offload::WorkerJob::Track { comp, layer, tracker, direction, settings, points, times });
         }
         let levels = self.prefs.general.undo_levels as usize;
-        self.history.record("Analyze Track", self.project.clone(), levels);
+        self.history.record_current("Analyze Track", &mut self.project, levels);
         let job = TrackJob::new(work.comp, work.layer, TrackInfo { tracker, direction });
         self.track_job = Some(job.start("track-analyze", wait, |sh| async move { run_work(work, &sh).await })?);
         self.poll_track();

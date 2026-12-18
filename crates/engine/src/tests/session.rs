@@ -9,6 +9,13 @@ fn demo() -> Session {
 }
 
 #[test]
+fn capabilities_summary_matches_the_registered_effect_count() {
+    let info = Session::default().execute("app.capabilities", json!({})).unwrap();
+    let count = info["effects"]["total"].as_u64().unwrap();
+    assert!(info["parity"]["summary"].as_str().unwrap().contains(&format!("({count} registered)")));
+}
+
+#[test]
 fn demo_opens_at_the_first_frame_and_renders() {
     let s = demo();
     assert_eq!(s.time(), effectcraft_time::Tick::ZERO);
@@ -684,7 +691,7 @@ fn execute_checked_rejects_unknown_params() {
     // Aliases and always-accepted keys.
     s.execute_checked("layer.select", json!({"layer": "#1", "comp": s.active_comp_id().unwrap().0})).unwrap();
     s.execute_checked("time.set", json!({"frame": 3})).unwrap();
-    assert!(s.execute_checked("edit.undo", json!({"steps": 2})).is_err());
+    assert!(s.execute_checked("edit.undo", json!({"count": 2})).is_err());
     // Non-object params are not validated; the unchecked path stays lenient.
     s.execute("layer.select", json!({"layers": ["#1"], "index": 2})).unwrap();
 }
