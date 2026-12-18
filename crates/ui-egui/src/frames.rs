@@ -1325,14 +1325,16 @@ impl Frames {
 
     /// Assigned GPU lanes can still be checking disk or waiting for a render
     /// permit. Preserve their high-water mark across playback stops.
-    pub(crate) fn preview_admission(&self) -> serde_json::Value {
+    pub fn preview_admission(&self) -> serde_json::Value {
         let Ok(q) = self.queue.try_lock() else { return serde_json::Value::Null };
         let reserved = GPU_RENDER_SLOTS.busy.try_lock().ok().map(|active| active.iter().fold(0u64, |sum, r| sum.saturating_add(r.canvas)));
         serde_json::json!({
             "capacity": q.gpu_capacity,
-            "limit": q.gpu_limit.max(1).min(q.gpu_capacity.unwrap_or(MAX_GPU_RENDERS)).min(q.lanes),
+            "limit": q.lane_limit().min(q.lanes),
+            "idleOverlap": q.idle_headroom().is_some(),
             "activeLanes": q.gpu_lanes,
             "peakLanes": q.gpu_peak_lanes,
+            "peakProcessPermits": GPU_RENDER_SLOTS.peak.load(Ordering::Relaxed),
             "activeCanvasBytes": reserved,
             "deviceCanvasBudgetBytes": q.device_canvas_budget,
             "autoDisplayWaits": AUTO_DISPLAY_WAITS.load(Ordering::Relaxed),
@@ -1881,6 +1883,9 @@ impl Frames {
         // or a higher resolution can afford the extra worker.
         if q.gpu_capacity.is_some_and(|n| n > MAX_GPU_RENDERS) && q.playhead.zip(playhead).is_none_or(|(a, b)| !a.series.same_series(&b.series)) {
             q.set_gpu_capacity(MAX_GPU_RENDERS);
+        }
+        if playhead.is_some() {
+            q.idle_series = None;
         }
         q.playhead = playhead;
         // (called once per frame of the window while a preview plays)
@@ -2591,8 +2596,11 @@ impl Worker {
         // The GPU's part is done; storing it on disk is the CPU's.
         let sampled_lane = slot.is_some();
         drop(slot);
-        if sampled_lane && let Some(g) = &job.src.gpu {
-            self.sample_preview_memory(g, job.key, ci.size());
+        if sampled_lane
+            && !disk_hit
+            && let Some(g) = &job.src.gpu
+        {
+            self.sample_preview_memory(g, &job, ci.size());
         }
         if !disk_hit
             && let Some((dc, k, since)) = &disk
@@ -2747,7 +2755,7 @@ impl Worker {
 
     /// Sample only between lane renders. Allocator reports list every allocation:
     /// keep them off the UI thread and outside the queue and cache locks.
-    fn sample_preview_memory(&self, gpu: &Gpu, key: FrameKey, size: [usize; 2]) {
+    fn sample_preview_memory(&self, gpu: &Gpu, job: &Job, size: [usize; 2]) {
         let now = web_time::Instant::now();
         {
             let Ok(mut q) = self.queue.lock() else { return };
@@ -2768,8 +2776,14 @@ impl Worker {
                 let canvas = (size[0] as u64).saturating_mul(size[1] as u64).saturating_mul(16);
                 m.budget.saturating_sub(m.peak).saturating_sub(m.reserve).saturating_add(canvas)
             });
-            let current = q.playhead.is_some_and(|p| p.series.same_series(&key));
+            let current = q.playhead.is_some_and(|p| p.series.same_series(&job.key));
             q.set_gpu_capacity(if current { capacity } else { capacity.min(MAX_GPU_RENDERS) });
+            q.idle_series =
+                (job.background && q.playhead.is_none() && sample.is_some() && capacity > 1 && !job.cancel.load(Ordering::Relaxed)).then_some(job.key);
+            #[cfg(not(target_arch = "wasm32"))]
+            if q.idle_series.is_some() && q.gpu_lanes == 0 && q.jobs.len() > 1 {
+                self.start_lanes(&mut q, 1);
+            }
         }
     }
 
@@ -3137,6 +3151,9 @@ struct Queue {
     gpu_capacity: Option<usize>,
     device_canvas_budget: Option<u64>,
     gpu_sampled: Option<web_time::Instant>,
+    /// Only a measured idle fill of the same composition and resolution may
+    /// overlap two frames without waiting for playback's UI cadence.
+    idle_series: Option<FrameKey>,
     /// The limit that last stalled the window: tried again only after [`GPU_LANE_RETRY`].
     gpu_stalled_at: usize,
     /// While a preview plays: the window's last frame, and since when it has been smooth.
@@ -3169,6 +3186,7 @@ impl Default for Queue {
             gpu_capacity: None,
             device_canvas_budget: None,
             gpu_sampled: None,
+            idle_series: None,
             gpu_stalled_at: 0,
             ui_last: None,
             ui_smooth_since: None,
@@ -3245,6 +3263,9 @@ fn drop_jobs(q: &mut Queue, inflight: &mut HashSet<FrameKey>, gone: impl Fn(&Job
 
 impl Queue {
     fn set_gpu_capacity(&mut self, n: usize) {
+        if n <= 1 {
+            self.idle_series = None;
+        }
         self.gpu_capacity = Some(n);
         // Existing frames finish, however long they take. Grow back only
         // through the smooth-window policy when pressure subsides.
@@ -3260,11 +3281,25 @@ impl Queue {
         self.lanes > 0 && !j.urgent && (j.background || self.playhead.is_some())
     }
 
-    /// The job a lane (`lane`) or the pool renders next: the [`Queue::best`] of its own. `gpu`:
-    /// the GPU composites (a lane's frames), so a lane takes no GPU frame while
-    /// [`Queue::gpu_limit`] lanes are compositing.
+    // A previous playback's smooth UI says nothing about a new idle fill.
+    fn lane_limit(&self) -> usize {
+        if self.playhead.is_none() { 1 } else { self.gpu_limit.max(1).min(self.gpu_capacity.unwrap_or(MAX_GPU_RENDERS)) }
+    }
+
+    fn idle_headroom(&self) -> Option<FrameKey> {
+        self.idle_series.filter(|s| {
+            self.playhead.is_none()
+                && self.gpu_stalled_at == 0
+                && self.gpu_capacity.is_some_and(|n| n > 1)
+                && self.gpu_sampled.is_some_and(|at| at.elapsed() < GPU_LANE_RETRY)
+                && self.running_cancels.iter().all(|r| r.background && r.key.same_series(s))
+        })
+    }
+
+    /// Only a matching background job can use spare capacity outside playback.
     fn next(&self, lane: bool, gpu: bool) -> Option<usize> {
-        let gpu_full = gpu && self.gpu_lanes >= self.gpu_limit.max(1).min(self.gpu_capacity.unwrap_or(MAX_GPU_RENDERS));
+        let gpu_full = gpu && self.gpu_lanes >= self.lane_limit();
+        let idle = if gpu_full && self.gpu_lanes == 1 { self.idle_headroom() } else { None };
         self.best_of(|j| {
             if self.on_lane(j) != lane {
                 return false;
@@ -3272,9 +3307,12 @@ impl Queue {
             if !gpu || !self.gpu_job(j) {
                 return true;
             }
+            if gpu_full {
+                return j.background && idle.is_some_and(|s| s.same_series(&j.key));
+            }
             // Extra headroom belongs to the measured preview, never a side
             // pane or a different composition being cached in the background.
-            !gpu_full && (self.gpu_lanes < MAX_GPU_RENDERS || self.playhead.is_some_and(|p| p.series.same_series(&j.key)))
+            self.gpu_lanes < MAX_GPU_RENDERS || self.playhead.is_some_and(|p| p.series.same_series(&j.key))
         })
     }
 

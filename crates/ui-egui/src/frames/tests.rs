@@ -1662,6 +1662,40 @@ fn a_higher_preview_resolution_has_to_earn_the_extra_gpu_lane_again() {
     assert!(frames.queue.lock().unwrap().next(true, true).is_none(), "new resolution starts within the fallback limit");
 }
 
+#[test]
+fn idle_fill_overlaps_only_with_measured_headroom_for_the_same_series() {
+    let mut frames = Frames::default();
+    frames.set_remote(Some(Arc::new(Idle)));
+    let series = key(1, 0, 0);
+    let larger = FrameKey { scale: series.scale * 2, ..series };
+    let opts = RenderOpts { backend: effectcraft_render::Backend::Gpu, ..Default::default() };
+    for k in [larger, series] {
+        frames.request_background(&idle_source(), k, ItemId(1), Tick::ZERO, opts);
+    }
+    let mut q = frames.queue.lock().unwrap();
+    q.fake_gpu = true;
+    q.lanes = MEASURED_GPU_RENDERS;
+    q.gpu_limit = 1;
+    q.gpu_lanes = 1;
+    q.set_gpu_capacity(MAX_GPU_RENDERS);
+    q.gpu_limit = MAX_GPU_RENDERS;
+    assert!(q.next(true, true).is_none(), "prior playback cannot lift the idle limit");
+    q.gpu_limit = 1;
+    assert!(q.next(true, true).is_none());
+    q.idle_series = Some(series);
+    q.gpu_sampled = Some(web_time::Instant::now());
+    let i = q.next(true, true).expect("idle worker can overlap without a UI tick");
+    assert!(q.jobs[i].key.same_series(&series));
+    q.gpu_lanes += 1;
+    assert!(q.next(true, true).is_none());
+    q.gpu_lanes -= 1;
+    q.playhead = Some(Playhead { series, cur: 0, start: 0, end: 100, step: 1, looping: false });
+    assert!(q.next(true, true).is_none(), "playback controls its own ramp");
+    q.playhead = None;
+    q.set_gpu_capacity(1);
+    assert!(q.next(true, true).is_none(), "pressure revokes idle concurrency");
+}
+
 /// A GPU that keeps up with the window gets every lane, one more each half second the window
 /// stays smooth with every allowed lane compositing.
 #[test]
@@ -4290,11 +4324,17 @@ fn gpu_renders_in_flight_stay_within_the_cap() {
     assert!(slots.busy.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
 }
 
+// The worker route test checks changes to the process-wide permit count.
+// Other tests that render through the same pool must not increment it mid-assertion.
+#[cfg(not(target_arch = "wasm32"))]
+static WORKER_GPU_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A RAM preview reads one RGBA8 row per scanline, stripping staging padding.
 /// Compare against the old float readback on the same device, including partial alpha.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn gpu_ram_preview_packs_only_sdr_frames_and_respects_auto() {
+    let _guard = WORKER_GPU_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use effectcraft_engine::project::{BitDepth, HdrMode};
     use effectcraft_engine::render::Backend;
     use serde_json::json;
@@ -4351,6 +4391,7 @@ fn gpu_ram_preview_packs_only_sdr_frames_and_respects_auto() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn gpu_disk_preview_keeps_pixels_for_late_persistence() {
+    let _guard = WORKER_GPU_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use effectcraft_engine::render::Backend;
     let Some(gpu) = crate::gpu_test::require_gpu("gpu_disk_preview_keeps_pixels_for_late_persistence", Gpu::try_headless()) else { return };
     let dir = tempfile::tempdir().unwrap();
@@ -4412,6 +4453,7 @@ fn gpu_disk_preview_keeps_pixels_for_late_persistence() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn gpu_worker_routes_admit_display_readback_and_auto_effects() {
+    let _guard = WORKER_GPU_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use effectcraft_engine::render::{Accelerator, Backend};
     let Some(gpu) = crate::gpu_test::require_gpu("gpu_worker_routes_admit_display_readback_and_auto_effects", Gpu::try_headless()) else { return };
     let (frames, mut src, key, _, _, _) = disk_fixture(&[]);

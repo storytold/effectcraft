@@ -220,6 +220,7 @@ fn main() {
     }
     let gop = effectcraft_media::gop_stats();
     let cached = frames.cached_frames(&series).len();
+    println!("GPU scheduling    {}", frames.preview_admission());
     println!("frames cached     {cached}/{n} in {secs:.2} s: {:.1} frames/s, {:.1} ms each", cached as f64 / secs, secs * 1000.0 / cached.max(1) as f64);
     println!(
         "video decoding    {:.2} s in decoders, {} samples decoded, {} seeks, {} cache hits",
