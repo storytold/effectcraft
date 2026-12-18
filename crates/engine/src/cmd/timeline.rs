@@ -108,6 +108,8 @@ fn isolate(project: &Project, cid: ItemId, lid: LayerId) -> Option<Project> {
 
 /// What a pre-render needs from the session, so it can run on a background thread.
 struct PrerenderCx {
+    #[cfg(target_arch = "wasm32")]
+    services: Arc<dyn crate::Services>,
     protected: crate::output_guard::Protected,
     exporter: Option<Arc<dyn Exporter>>,
     footage: Arc<dyn effectcraft_render::FootageSource>,
@@ -195,6 +197,8 @@ fn export_timeline(s: &mut Session, p: &Value) -> Result<Value> {
     let opts = ExportOptions { format, prerender: prerender_mode, precomps, relative_to };
     let project = s.project.clone();
     let cx = PrerenderCx {
+        #[cfg(target_arch = "wasm32")]
+        services: s.services.clone(),
         protected: crate::output_guard::Protected::of(s),
         exporter: s.exporter.clone(),
         footage: s.footage.clone(),
@@ -251,6 +255,13 @@ fn export_timeline_work(
         let required = effectcraft_interchange::instance_overrides(project, layer);
         ctl.message(format!("Pre-render {layer_name}"));
         let file = dir.join(format!("{stem}_{}_{}_{}.mov", safe(&comp_name), safe(layer_name), l.0)).to_string_lossy().to_string();
+        #[cfg(target_arch = "wasm32")]
+        let file = if required {
+            let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default();
+            staging::browser_instance_path(&file, now.as_millis(), |p| cx.services.exists(p))?
+        } else {
+            file
+        };
         let movie = staging::Movie::new(&file, required)?;
         let file = if required { movie.path.clone() } else { file };
         // The movies are outputs too: never over footage, a proxy or the project file.

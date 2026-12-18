@@ -6,6 +6,31 @@ use crate::Session;
 
 pub(super) const MAX_MOVIES: usize = 4096;
 
+/// Browser rendering publishes each movie into the page's file table before
+/// the document is ready. Use a fresh leaf name even for another format with
+/// the same stem. A later failed export must leave existing references intact.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(super) fn browser_instance_path(path: &str, millis: u128, exists: impl Fn(&str) -> bool) -> Result<String, String> {
+    let stem = path.strip_suffix(".mov").unwrap_or(path);
+    (0..MAX_MOVIES)
+        .map(|i| format!("{stem}_{millis}_{i}.mov"))
+        .find(|candidate| !exists(candidate))
+        .ok_or_else(|| format!("cannot find an unused pre-render name for {path}"))
+}
+
+#[test]
+fn browser_instance_movies_survive_same_stem_exports_in_one_tick() {
+    let base = "/Cut_Host_Inner_9.mov";
+    let mut files = std::collections::HashMap::from([(base.to_owned(), "legacy")]);
+    let first = browser_instance_path(base, 100, |p| files.contains_key(p)).unwrap();
+    files.insert(first.clone(), "published");
+    let next = browser_instance_path(base, 100, |p| files.contains_key(p)).unwrap();
+    files.insert(next, "aborted");
+    assert_eq!(files[base], "legacy");
+    assert_eq!(files[&first], "published");
+    assert!(browser_instance_path(base, 100, |_| true).is_err());
+}
+
 pub(super) struct Movie {
     pub path: String,
     #[cfg(not(target_arch = "wasm32"))]
