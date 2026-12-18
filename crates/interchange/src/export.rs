@@ -148,8 +148,19 @@ fn unsupported(project: &Project, comp: &Comp, l: &Layer, format: TimelineFormat
     if l.styles_change_pixels() {
         return Some("layer styles".into());
     }
-    if l.props.get("timeRemap").is_some_and(|p| p.is_animated()) {
+    // The planner can only bound a constant hold; an expression is evaluated per frame.
+    let remap = l.props.get("timeRemap");
+    if remap.is_some_and(|p| p.is_animated() || p.has_expression()) {
         return Some("time remapping".into());
+    }
+    // Responsive Design keeps protected regions at 1x inside a stretched precomp, which the
+    // uniform stretch used for planning can't map. Time Remap takes precedence.
+    if remap.is_none()
+        && let LayerSource::Comp { item } = l.source
+        && (l.stretch - 100.0).abs() > 1e-9
+        && project.comp(item).is_some_and(|c| c.markers.iter().any(|m| m.protected && m.duration > Tick::ZERO))
+    {
+        return Some("Responsive Design time".into());
     }
     let mut expr = false;
     if let Some(t) = l.transform() {
@@ -241,7 +252,9 @@ pub fn prerender_reason(project: &Project, comp: ItemId, layer: LayerId, opts: &
 }
 
 /// The layers the caller must pre-render before [`export`]: `(comp, layer)` pairs, nested
-/// precomps included when they are exported as nested sequences.
+/// precomps included when they are exported as nested sequences. Returns an empty
+/// list if the trim budget is exceeded. Use [`try_plan_prerender`] to distinguish
+/// that error from a timeline with no movies to render.
 pub fn plan_prerender(project: &Project, comp: ItemId, opts: &ExportOptions) -> Vec<(ItemId, LayerId)> {
     try_plan_prerender(project, comp, opts).unwrap_or_default()
 }
@@ -278,9 +291,13 @@ fn picture_order(p: &Project, root: ItemId) -> Vec<ItemId> {
     order
 }
 
+/// The source tick a constant Time Remap holds (animated or expression-driven remaps vary).
+fn static_hold(l: &Layer) -> Option<Tick> {
+    l.props.get("timeRemap").filter(|p| !p.is_animated() && !p.has_expression()).map(|h| Tick::from_seconds_f64(h.value.as_f64()))
+}
+
 fn source_span(l: &Layer, start: Tick, end: Tick) -> Range<Tick> {
-    if let Some(h) = l.props.get("timeRemap").filter(|p| !p.is_animated()) {
-        let held = Tick::from_seconds_f64(h.value.as_f64());
+    if let Some(held) = static_hold(l) {
         return held..held + Tick(1);
     }
     // Map the first and last included ticks. A reversed instance samples
@@ -363,6 +380,12 @@ impl PicturePlan {
                 if first >= l.out_point || visible.first().is_none_or(|r| sample(r.start) >= l.out_point) {
                     continue;
                 }
+                // A constant hold outside its source comp shows no picture.
+                if let (LayerSource::Comp { item }, Some(held)) = (&l.source, static_hold(l))
+                    && p.comp(*item).is_some_and(|c| held < Tick::ZERO || held >= c.duration)
+                {
+                    continue;
+                }
                 let key = (cid, l.id);
                 pictures.visible.insert(key);
                 match plan(p, c, l, opts) {
@@ -381,7 +404,8 @@ impl PicturePlan {
                     for r in visible.iter().take_while(|r| sample(r.start) < l.out_point) {
                         let start = sample(r.start).max(first);
                         let end = r.end.min(l.out_point);
-                        if let Some(rate) = preserved.filter(|_| needs_samples.contains(&item)) {
+                        // A constant hold maps every sample to the same tick.
+                        if let Some(rate) = preserved.filter(|_| needs_samples.contains(&item) && static_hold(l).is_none()) {
                             // Only a further movie needs the individual samples.
                             // Passing a continuous span would fill the gaps
                             // between them after applying the child's stretch.
@@ -650,20 +674,18 @@ impl Exporter<'_> {
                 Plan::AudioOnly => None,
                 Plan::Render(why) => match self.pre.get(&(cid, l.id)).cloned() {
                     Some(r) => {
-                        if instance_overrides(self.p, l)
-                            && !self.pictures.ranges[&cid].iter().any(|span| span.start <= tm.start && span.end >= tm.start + tm.duration)
-                        {
-                            self.out.has_trimmed_media = true;
-                            self.warn(format!(
-                                "Layer \"{}\": the editable movie includes frames outside the parent trims. Check the full movie before sharing.",
-                                l.name
-                            ));
-                        }
                         let item = self.prerendered_item(&format!("{} (pre-rendered)", l.name), &r);
                         self.track_item(item, &l.name, fp::TrackKind::Video, &tm, rate).map(|mut ti| {
                             ti.source_in = filmcraft_time::Tick::ZERO;
                             ti.speed = 1.0;
                             ti.reverse = false;
+                            if !self.pictures.ranges[&cid].iter().any(|span| span.start <= tm.start && span.end >= tm.start + tm.duration) {
+                                self.out.has_trimmed_media = true;
+                                self.warn(format!(
+                                    "Layer \"{}\": the editable movie includes frames outside the parent trims. Check the full movie before sharing.",
+                                    l.name
+                                ));
+                            }
                             self.out.prerendered += 1;
                             ti
                         })
