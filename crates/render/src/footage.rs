@@ -161,6 +161,11 @@ pub trait FootageSource: Send + Sync {
         reads.mark_incomplete();
         f()
     }
+    /// Check the stored movie clock before strict export, including when only sound
+    /// is needed. Unlike the passive status query this may open a source.
+    fn clock_problem(&self, _footage: &Footage) -> Option<String> {
+        None
+    }
     /// Why `footage` shows no picture although its file is there: a read of it failed because
     /// no decoder handles its codec, profile, chroma format or bit depth, or the stream is damaged
     /// (e.g. "H.264 (High 4:2:2) isn't supported by the built-in decoder: ..."). `None` while it
@@ -291,6 +296,9 @@ impl FootageSource for CancellableFootage<'_> {
     /// Runs `f` with the inner source, collecting the files it reads into `reads`.
     fn recording(&self, reads: &ReadLog, f: &mut dyn FnMut()) {
         self.inner.recording(reads, f)
+    }
+    fn clock_problem(&self, footage: &Footage) -> Option<String> {
+        self.inner.clock_problem(footage)
     }
     fn problem(&self, footage: &Footage) -> Option<String> {
         self.inner.problem(footage)
