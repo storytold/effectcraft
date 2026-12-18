@@ -165,7 +165,8 @@ impl Version {
 #[derive(Debug)]
 pub(crate) struct ProbeError {
     pub(crate) why: String,
-    pub(crate) failed: Option<(String, Version)>,
+    // Keep the uncommon failed-file identity out of the successful Result's inline size.
+    pub(crate) failed: Option<Box<(String, Version)>>,
 }
 
 impl ProbeError {
@@ -175,7 +176,7 @@ impl ProbeError {
 
     /// Whether the file that failed is still the file at its path.
     pub(crate) fn confirmed(&self, services: &dyn Services) -> bool {
-        self.failed.as_ref().is_some_and(|(path, version)| version.current(services, path))
+        self.failed.as_deref().is_some_and(|(path, version)| version.current(services, path))
     }
 }
 
@@ -191,7 +192,7 @@ impl Candidate {
         let (input, version) =
             Self::open_candidate(services, path).map_err(|e| ProbeError::plain(e.to_string()))?.ok_or_else(|| ProbeError::plain(CHANGED.into()))?;
         let footage = if picture { importer.probe_picture_clock(path, input) } else { importer.probe_relink(path, input) }
-            .map_err(|why| ProbeError { why, failed: Some((path.to_string(), version)) })?;
+            .map_err(|why| ProbeError { why, failed: Some(Box::new((path.to_string(), version))) })?;
         Ok(Self { footage, stamp: Some(version) })
     }
 
@@ -218,7 +219,7 @@ impl Candidate {
             // not be published as a measurement.
             Err(e) => return Err(ProbeError::plain(e.to_string())),
         };
-        let footage = probe(path).map_err(|why| ProbeError { why, failed: stamp.map(|version| (path.to_string(), version)) })?;
+        let footage = probe(path).map_err(|why| ProbeError { why, failed: stamp.map(|version| Box::new((path.to_string(), version))) })?;
         Ok(Self { footage, stamp })
     }
 
@@ -239,7 +240,7 @@ impl Candidate {
                 if let crate::PictureInput::File(file) = input
                     && let Some(footage) = importer.probe_native_indexed_video(path, file)
                 {
-                    let footage = footage.map_err(|why| ProbeError { why, failed: Some((path.to_string(), version)) })?;
+                    let footage = footage.map_err(|why| ProbeError { why, failed: Some(Box::new((path.to_string(), version))) })?;
                     return Ok(Self { footage, stamp: Some(version) });
                 }
                 Some(version)
@@ -248,7 +249,8 @@ impl Candidate {
             Err(e) if e.kind() == io::ErrorKind::Unsupported => services.stamp(path).map(|stamp| Version { stamp, identity: None }),
             Err(e) => return Err(ProbeError::plain(e.to_string())),
         };
-        let footage = importer.probe_with_origin(path, false).map_err(|why| ProbeError { why, failed: stamp.map(|version| (path.to_string(), version)) })?;
+        let footage =
+            importer.probe_with_origin(path, false).map_err(|why| ProbeError { why, failed: stamp.map(|version| Box::new((path.to_string(), version))) })?;
         Ok(Self { footage, stamp })
     }
 
