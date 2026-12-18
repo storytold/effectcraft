@@ -506,6 +506,14 @@ pub(crate) fn draw_frame(app: &mut EffectcraftApp, ctx: &egui::Context, painter:
     let dc = vw::DisplayColor::of(&app.session);
     let region = shown_region(ctx, [ectx.comp.width as f32, ectx.comp.height as f32]);
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    // A pane that just became active: until its own frame is shown, its side-pane picture stands
+    // in for the frame on screen, which is the previously active pane's (another view).
+    if !snap && let Some(stand_in) = super::viewer::stand_in(app, ctx, cid) {
+        if let Some(tex) = stand_in {
+            painter.image(tex, comp_rect, uv, Color32::WHITE);
+        }
+        return;
+    }
     if snap {
         let Some(s) = app.session.snapshot.clone() else { return };
         let pass = display_pass(app, s.encoding, dc.as_ref());
@@ -558,10 +566,11 @@ pub(crate) fn draw_frame(app: &mut EffectcraftApp, ctx: &egui::Context, painter:
         }
         comp_rect
     } else {
-        let Some((tex, k, minify)) = app.viewer_tex.clone() else { return };
-        if k.comp != cid.0 {
+        let Some(shown) = app.viewer_tex.as_ref() else { return };
+        if shown.key.comp != cid.0 {
             return;
         }
+        let (tex, minify) = (shown.handle.clone(), shown.minify);
         let rect = roi_rect();
         if plain {
             let uv = app.viewer_image.as_ref().map_or(uv, |src| fitted_uv(ctx, src.size, minify));
@@ -808,6 +817,38 @@ fn exposure_field(app: &mut EffectcraftApp, ui: &mut egui::Ui, er: Rect, stops: 
     }
 }
 
+fn fast_preview_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, fr: Rect, fp: FastPreviews) {
+    let mut items: Vec<(String, bool)> = FastPreviews::ALL.iter().map(|m| (m.label().to_string(), fp == *m)).collect();
+    items.push(("-".into(), false));
+    let offset = items.len();
+    let modes = craft_preview_policy::Mode::ALL;
+    items.extend(modes.map(|mode| {
+        let label = if mode == craft_preview_policy::Mode::Adaptive && !app.session.prefs.previews.adaptive_playback {
+            "Adaptive (playback scaling off in Preferences)"
+        } else {
+            mode.label()
+        };
+        (format!("CPU preview - {label}"), mode == app.ui.viewer.cpu_preview)
+    }));
+    let direct = items.len();
+    if cfg!(not(target_arch = "wasm32")) {
+        items.push(("Direct GPU preview (8 bpc)".into(), app.ui.viewer.direct_gpu));
+    }
+    if let Some(i) = popup(app, ui, "vw-fast-pop", fr, &items, "fastPreviewsItem") {
+        if i == direct {
+            app.ui.viewer.direct_gpu = !app.ui.viewer.direct_gpu;
+            ui.ctx().request_repaint();
+        }
+        if let Some(preview) = FastPreviews::ALL.get(i) {
+            let _ = app.session.execute("view.fastPreviewMode", json!({"mode": preview.id()}));
+        } else if let Some(mode) = i.checked_sub(offset).and_then(|index| modes.get(index)) {
+            app.ui.viewer.cpu_preview = *mode;
+            app.playback.adaptive = None;
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
 /// Lay out the viewer's control row from `bar.min.x`: magnification, resolution, Fast Previews,
 /// transparency, mask, ROI, grid/guide, channel/colour management, exposure, snapshot, 3D
 /// renderer/view and Extended Viewer, timecode and render-time indicators, running commands or
@@ -872,10 +913,7 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
     if clicked {
         toggle_popup(ui, "vw-fast-pop");
     }
-    let items: Vec<(String, bool)> = FastPreviews::ALL.iter().map(|m| (m.label().to_string(), fp == *m)).collect();
-    if let Some(i) = popup(app, ui, "vw-fast-pop", fr, &items, "fastPreviewsItem") {
-        let _ = app.session.execute("view.fastPreviewMode", json!({"mode": FastPreviews::ALL[i].id()}));
-    }
+    fast_preview_menu(app, ui, fr, fp);
     if tog(ui, &mut app.auto, &mut x, Icon::Checker, app.ui.viewer.transparency_grid, "transparency", "Toggle Transparency Grid").0 {
         app.ui.viewer.transparency_grid = !app.ui.viewer.transparency_grid;
     }
@@ -1017,8 +1055,9 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
     crate::panels::toggle_time_display(app, &resp);
     go_to_time_on_click(app, &resp);
     // Right: render time.
-    let ms = app.frames.last_ms.lock().map(|v| *v).unwrap_or(0.0);
-    if tr.max.x + 50.0 < bar.max.x {
+    if let Some(ms) = app.frame_render_ms()
+        && tr.max.x + 50.0 < bar.max.x
+    {
         p.text(pos2(bar.max.x - 10.0, cy), Align2::RIGHT_CENTER, format!("{ms:.0} ms"), Tokens::ui(11.0), t.text_faint);
     }
     (tr.right() + 8.0 - bar.left()).max(bar.width())
