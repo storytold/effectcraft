@@ -233,7 +233,7 @@ fn apply(s: &mut Session, label: &str, found: Vec<(ItemId, Footage)>) -> Result<
 /// and by Replace Footage on a missing item.
 pub(crate) fn moved_with(s: &Session, item: ItemId, old_path: &str, new_path: &str) -> Vec<(ItemId, Footage)> {
     let Some((old_root, new_root)) = moved_root(old_path, new_path) else { return vec![] };
-    let services = s.services.clone();
+    let services = s.recovery_services();
     let new_dir = project_dir(new_path);
     let mut found = vec![];
     for (id, f) in missing_items(s) {
@@ -267,7 +267,8 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let item = p.get("item").and_then(Value::as_u64).map(ItemId).ok_or_else(|| bad(CMD, "missing `item` (a footage item id)"))?;
     let Some(ItemKind::Footage(old)) = s.project.item(item).map(|i| &i.kind) else { return Err(bad(CMD, "`item` is not a footage item")) };
     let old = old.clone();
-    if !s.services.exists(&path) {
+    let services = s.recovery_services();
+    if !services.exists(&path) {
         return Err(bad(CMD, format!("there is no file at {path}")));
     }
     let (old_root, new_root) = moved_root(&old.path, &path).ok_or_else(|| bad(CMD, "cannot compare the old and new paths"))?;
@@ -276,10 +277,10 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         moved_footage(&old, |q| if q == old.path { Some(path.clone()) } else { remap(q, &old_root, &new_root) }).ok_or_else(|| bad(CMD, "cannot relink"))?;
     // Probe the selected item first so no slow probe follows the final
     // companion stamp checks. Recheck the selected file after the search.
-    let main = Candidate::moved(s.services.as_ref(), s.importer.as_deref(), main)
+    let main = Candidate::moved(services.as_ref(), s.importer.as_deref(), main)
         .ok_or_else(|| bad(CMD, "cannot verify saved MPEG picture timing; use Replace Footage to change timing"))?;
     let mut found = moved_with(s, item, &old.path, &path);
-    if !main.current(s.services.as_ref()) {
+    if !main.current(services.as_ref()) {
         return Err(bad(CMD, "footage changed during relink; try again"));
     }
     found.insert(0, (item, main.footage));

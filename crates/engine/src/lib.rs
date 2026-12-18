@@ -321,13 +321,39 @@ pub struct Session {
     pub agent_footage: Option<FootageWrap>,
     /// The footage source from before an agent's project wrapped it ([`Session::agent_footage`]).
     pub unconfined_footage: Option<Arc<dyn FootageSource>>,
+    /// Recovery follows the same project lifetime as the wrapped footage source.
+    pub project_recovery: Option<ReadWrap<dyn Services>>,
     /// Set while `file.revert` reopens the open project from its own file (also the reload after
     /// it changed on disk): an agent's project keeps the agent's footage limits then.
     pub reverting: bool,
 }
 
-/// Wraps the session's footage source for a project an agent opened ([`Session::agent_footage`]).
-pub type FootageWrap = Arc<dyn Fn(Arc<dyn FootageSource>) -> Arc<dyn FootageSource> + Send + Sync>;
+/// Apply a folder policy to a host resource.
+pub type ReadWrap<T> = Arc<dyn Fn(Arc<T>) -> Arc<T> + Send + Sync>;
+
+/// Keep the playback and recovery policies together for requests and queued input.
+#[derive(Clone)]
+pub struct FootageWrap {
+    pub source: ReadWrap<dyn FootageSource>,
+    pub recovery: ReadWrap<dyn Services>,
+}
+
+impl Session {
+    /// Capture both the project's policy and that of the request starting a
+    /// recovery job. The job may finish after the request leaves the window.
+    pub(crate) fn recovery_services(&self) -> Arc<dyn Services> {
+        let mut services = self.services.clone();
+        if let Some(project) = &self.project_recovery {
+            services = project(services);
+        }
+        if let Some(scope) = &self.agent_footage
+            && !self.project_recovery.as_ref().is_some_and(|p| Arc::ptr_eq(p, &scope.recovery))
+        {
+            services = (scope.recovery)(services);
+        }
+        services
+    }
+}
 
 /// A check run before a command (id, params), with the session to look things up in: `Err` refuses
 /// the command with that reason. While it runs, the session has no gate, so the commands it runs
@@ -471,6 +497,7 @@ impl Default for Session {
             command_gate: None,
             agent_footage: None,
             unconfined_footage: None,
+            project_recovery: None,
             reverting: false,
         }
     }

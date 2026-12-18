@@ -34,7 +34,7 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
     if jobs.is_empty() {
         return Ok(json!({"checked": 0, "missing": 0, "probed": 0}));
     }
-    let services = s.services.clone();
+    let services = s.recovery_services();
     let importer = s.importer.clone();
     let rate = s.sequence_rate();
     let stored = s.stored_paths.clone();
@@ -96,14 +96,14 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
             }
         }
         ctl.progress(total, total);
-        let apply: crate::jobs::Apply = Box::new(move |s: &mut Session| Ok(apply(s, found)));
+        let apply: crate::jobs::Apply = Box::new(move |s: &mut Session| Ok(apply(s, found, services.as_ref())));
         Ok(apply)
     })
 }
 
 /// Write the findings into the project. Not an undo step: it records the state of the disk,
 /// not an edit (the same as After Effects marking footage missing at open).
-fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>) -> Value {
+fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, services: &dyn crate::Services) -> Value {
     let checked = found.len();
     let (mut missing, mut probed, mut moved, mut changed) = (0, 0, 0, false);
     for (source, f) in found {
@@ -117,7 +117,7 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>) -> V
                 continue;
             }
             Found::Moved(locations) => {
-                if let Some(nf) = locations.current(s.services.as_ref()) {
+                if let Some(nf) = locations.current(services) {
                     moved += 1;
                     *cur = nf;
                     changed = true;
@@ -280,7 +280,8 @@ mod tests {
         assert!(observed.apply(&mut s));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if f.missing));
         let locations = crate::commands::relink_moved::Locations::check(s.services.as_ref(), None, [recovered]).unwrap();
-        let result = apply(&mut s, vec![(source, Found::Moved(locations))]);
+        let services = s.recovery_services();
+        let result = apply(&mut s, vec![(source, Found::Moved(locations))], services.as_ref());
         assert_eq!(result, json!({"checked": 1, "missing": 0, "probed": 0, "relinked": 1}));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if !f.missing && f.path == "/new/project/plate.png"));
         assert!(!s.is_dirty());

@@ -83,7 +83,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(COMMAND, "folder must be a directory"));
     }
     let importer = s.importer.clone().ok_or_else(|| bad(COMMAND, "media import is not available in this build"))?;
-    let services = s.services.clone();
+    let services = s.recovery_services();
     let stored = s.stored_paths.clone();
     let missing: Vec<(ItemId, Footage)> = s
         .project
@@ -375,6 +375,48 @@ mod tests {
         assert_eq!(result["stillMissing"], 1);
         assert!(s.execute("footage.relink", json!({"item": bad.0, "path": wrong})).is_err());
         assert_eq!(get(&s, bad), original);
+    }
+
+    #[test]
+    fn window_recovery_uses_the_request_folders_for_companions() {
+        struct SelectedOnly(String);
+        impl crate::Services for SelectedOnly {
+            fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn stamp(&self, path: &str) -> Option<(u64, u128)> {
+                if self.0 == path { crate::FsServices.stamp(path) } else { None }
+            }
+        }
+        let dir = Fixture::new();
+        let (mut s, id, _) = setup(&dir, "plate.png");
+        let old = dir.file("old/shots/clip.ts", b"valid");
+        let clip = ItemId(s.execute("file.import", json!({"paths": [old]})).unwrap()["items"][0].as_u64().unwrap());
+        std::fs::remove_file(&old).unwrap();
+        let plate = dir.file("new/plate.png", b"valid");
+        let moved = dir.file("new/shots/clip.ts", b"valid");
+        let allowed = plate.clone();
+        s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| Arc::new(SelectedOnly(allowed.clone()))) });
+        let replace = json!({"items": [id.0], "path": plate});
+        let relink = json!({"item": id.0, "path": plate});
+        for (command, params) in [("file.replaceFootage", replace), ("footage.relink", relink.clone())] {
+            s.execute(command, params).unwrap();
+            assert_eq!(get(&s, id).path, plate);
+            assert_eq!(get(&s, clip).path, old);
+            s.execute("edit.undo", json!({})).unwrap();
+        }
+        // The project check runs after the window has finished the request.
+        s.path = Some(dir.0.join("new/project.ecproj").to_string_lossy().into_owned());
+        s.execute("footage.check", json!({"items": [clip.0]})).unwrap();
+        s.agent_footage = None;
+        s.execute("jobs.wait", json!({})).unwrap();
+        assert_eq!(get(&s, clip).path, old);
+        assert!(get(&s, clip).missing);
+        s.execute("footage.relink", relink).unwrap();
+        assert_eq!(get(&s, clip).path, moved);
     }
 
     #[test]
