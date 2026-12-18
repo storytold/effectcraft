@@ -70,9 +70,7 @@ pub fn page_tree(file: &File) -> PageTree {
                         }
                         // Charge the visit even for an empty branch, but avoid copying
                         // either resource dictionary when there can be no child page.
-                        if file.get(d, "Type").and_then(Obj::name) != Some("Page")
-                            && file.get(d, "Kids").and_then(Obj::array).is_some_and(<[Obj]>::is_empty)
-                        {
+                        if file.get(d, "Type").and_then(Obj::name) != Some("Page") && file.get(d, "Kids").and_then(Obj::array).is_some_and(<[Obj]>::is_empty) {
                             continue;
                         }
                         walk(file, d, (res.clone(), media.clone(), crop.clone(), rot), out, depth + 1, remaining)?;
