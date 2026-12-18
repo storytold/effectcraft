@@ -129,22 +129,23 @@ used, and layers that ran to the end of the footage keep doing so.
 | **Start Timecode** | *Use Source File Timecode* (0:00:00:00), or *Override Start*: the timecode the footage's first frame shows in the Footage panel. It relabels source time only; the frames stay the same. For a 1001–1250 render at 24 fps, Override Start 0:00:41:17 (frame 1001) makes source time count from the render's own frame numbers. |
 | Fields, pixel aspect, loop | As in After Effects. |
 | **Assign Profile**, **Interpret As Linear Light** | The colour profile the file's values are in (the working space converts from it), and whether they are linear light. |
-| **Preserve RGB** | The file's values enter the composition unconverted: no colour profile, linear light or working-space conversion, and float files (OpenEXR, float TIFF) keep their linear values instead of being sRGB-encoded. Use it to convert chosen layers yourself with an OCIO effect, or to read data passes (depth, mist, normals) as numbers. |
+| **Tone Map HDR to SDR** (Rec. 2100 HLG footage) | HLG video, as phones record HDR, is shown as an SDR display shows it: the BT.2100 OOTF for a 100 cd/m² display, with HLG 100% at SDR white and BT.2020 converted to the project's primaries, which is the SDR display rendering BT.2100 defines for HLG video. With Preserve RGB also on it doesn't apply: the file's values enter unconverted. Otherwise, without a working space it always applies, into the Working Gamma's encoding: nothing converts to the output space then, so the output space has no effect. With a working space it applies while the working and output spaces are SDR; a Rec. 2100 PQ or HLG working or output space keeps HLG as scene light. Importing HLG footage turns it on, and so does assigning Rec. 2100 HLG to footage with another profile, in the dialog or with `file.interpretFootage` unless the call gives `toneMapHdr`. Off, HLG footage reads as before: its values as they are without a working space, and with one the BT.2408 reference white (75% HLG) at working-space white, which suits broadcast HLG and EffectCraft's own HLG renders. Footage saved before this setting existed reads with it off and keeps its look, with one exception: 9- to 16-bit RGB footage tagged HLG or PQ (DNxHR 444 RGB, for example) in a project with a working space. That footage used to be decoded twice, once to light when it was read and again by its colour profile, so HLG looked too dark and PQ clipped to white above the middle of its range. It is now decoded once, by its profile, so it looks different from before, with the setting on or off and with an SDR or HDR output. Warp Stabilizer, 3D Camera Tracker and Roto Brush analyses of the footage are cleared when the conversion changes, also when, with a working space, only the output space changes between SDR and HDR. |
+| **Preserve RGB** | The file's values enter the composition unconverted: no colour profile, linear light, HDR tone mapping or working-space conversion, and float files (OpenEXR, float TIFF) keep their linear values instead of being sRGB-encoded. Use it to convert chosen layers yourself with an OCIO effect, or to read data passes (depth, mist, normals) as numbers. |
 | **Cineon Settings** (DPX and Cineon files) | With *Logarithmic Conversion* on, the file's log code values are converted to the *Current Gamma* (1.7 by default; 1 gives linear light): the *10 Bit Black Point* (95) becomes the *Converted Black Point* (0), and with *Highlight Rolloff* at 0 the *10 Bit White Point* (685) becomes the *Converted White Point* (1023). *Highlight Rolloff* (20) bends the top 20% of the converted range into a curve, as the Cineon Converter effect does: the white point then converts to a level below the Converted White Point, and brighter code values stay below it. At 0, a 32 bpc project keeps over-range values. *Units* shows the converted points as 10-bit, 8-bit or float values. With Logarithmic Conversion off (the default), the code values are shown as stored. |
 
 Settings ▸ Import ▸ **Report Missing Frames** (on by default) lists the missing frame numbers
 when a sequence imports; Interpret Footage lists them too.
 
 **File ▸ Interpret Footage ▸ Remember Interpretation / Apply Interpretation** copy the alpha,
-fields, pixel aspect, loop and colour settings (Preserve RGB too, and Cineon Settings between
-DPX and Cineon files) to other footage.
+fields, pixel aspect, loop and colour settings (Preserve RGB and Tone Map HDR to SDR too, and
+Cineon Settings between DPX and Cineon files) to other footage.
 
 Agents: `file.interpretFootage {"items": [id], "frameRate": 24, "alpha": "premultiplied",
 "startTimecode": 1001, "preserveRgb": true}` (timecode or a frame number; `"overrideStart":
-false` goes back to Use Source File Timecode). Cineon Settings: `{"logConversion": true,
-"tenBitBlack": 95, "tenBitWhite": 685, "currentGamma": 1.7, "highlightRolloff": 20,
-"cineonUnits": "8bit", "convertedBlack": 0, "convertedWhite": 255}` (converted points in
-`cineonUnits`, else the footage's Units).
+false` goes back to Use Source File Timecode; `"toneMapHdr": false` turns Tone Map HDR to SDR
+off). Cineon Settings: `{"logConversion": true, "tenBitBlack": 95, "tenBitWhite": 685,
+"currentGamma": 1.7, "highlightRolloff": 20, "cineonUnits": "8bit", "convertedBlack": 0,
+"convertedWhite": 255}` (converted points in `cineonUnits`, else the footage's Units).
 
 ## Multi-layer OpenEXR
 
@@ -201,6 +202,40 @@ several layers of one kind (`A.CryptoObject`, `B.CryptoObject`) the first keeps 
 value; the others, like any other layers, are stored as 3 and up in the file's name order (so a value of 3 reads another layer in
 another file). The popup lists them in Effect Controls and the timeline; scripts and
 `prop.get` still see the three standard options.
+
+## Dolby Vision movies
+
+Phones record HDR video as a Dolby Vision layer over an HEVC stream an ordinary player can show
+(on an iPhone, an HLG one). EffectCraft shows that base layer, in `hvc1`, `dvh1` and `dvhe`
+tracks alike and in Matroska files, which keep the configuration in the video track's block
+addition mapping, and leaves the Dolby Vision metadata out. The Project panel's details, Interpret
+Footage and the Metadata panel name the configuration a movie carries, for example
+`Dolby Vision 8.4 (HLG base layer)`: profile 8, with a base layer compatible with HLG (the second
+number: 1 HDR10, 2 SDR, 4 HLG, 6 Ultra HD Blu-ray). An HLG base layer imports as any HLG video
+does, with Tone Map HDR to SDR on.
+
+A Dolby Vision stream without such a base layer (profile 5), or with one whose compatibility ID
+Dolby hasn't published (the reserved 3, 5, 7 and 15, and 8 to 14), has no picture EffectCraft can
+show without the metadata, and File ▸ Import refuses it with a message naming the configuration. What is
+read is the video track that plays: a track a fragmented movie declares but never fills is
+passed over.
+
+One colour profile serves a whole clip, so a movie whose frames change Dolby Vision profile or
+kind of base layer partway, or stop or start being Dolby Vision (clips joined without encoding
+them again), is refused as well, with a message saying the configuration changes. Frames that
+differ only in the Dolby Vision level play as one clip.
+
+Footage can also come to name such a movie without File ▸ Import reading it: Relink Footage
+(`footage.relink`) and the check after a moved project opens point items at files they don't
+read, and a file can be written over after its import. A movie import would refuse is refused
+again when it is opened to be read, with the same message: nothing of it shows or plays, and the
+Project panel, the viewer and `project.summary` (the item's `problem`) say why. A project saved
+before EffectCraft refused these movies shows that reason in place of the movie in wrong colours.
+
+Agents: `item.metadata` and `mediaBrowser.fileInfo` report it as `dolbyVision`, and the saved
+footage keeps `dolby_vision` (left out when a movie has none, so older projects open and save
+unchanged). `file.import` lists a refused file in `errors`, and so does `footage.check` when a
+project saved without its footage's metadata points at one.
 
 ## Replacing and reloading
 

@@ -45,9 +45,11 @@ fn colour_bars(w: u32, h: u32) -> Image {
 struct Key {
     path: Arc<str>,
     frame: i64,
-    /// The alpha interpretation (bits 0–1), how float values are encoded (bits 2–3: sRGB, as
-    /// stored, a 2.4 power curve) and a placed PDF / Illustrator page's framing (bit 4,
-    /// [`Footage::placed_page`]) and MPEG picture clock (bit 5): they change the decoded pixels.
+    /// The alpha interpretation (bits 0–1), how float values are encoded (bits 2–4: sRGB, as
+    /// stored, a 2.4 power curve, or an HLG or PQ picture's signal with either curve for other
+    /// float footage), a placed PDF / Illustrator page's framing (bit 5,
+    /// [`Footage::placed_page`]) and the MPEG picture clock (bit 6): they change the decoded
+    /// pixels.
     interp: u8,
     matte: [u32; 3],
     /// A movie frame made at this size for a reduced-resolution render ((0, 0): as decoded).
@@ -122,8 +124,11 @@ struct Entry {
 /// Conformed audio files written by builds before this version are ignored (and written again):
 /// version 1 files of sources longer than about 12:36 at 48 kHz were silent from there on (#172);
 /// version 2 files were written silent where the source failed to decode, and kept the footage
-/// silent from then on (#324).
-const CONFORM_VERSION: u32 = 3;
+/// silent from then on (#324); version 3 files were written from movies the pool now refuses when
+/// they open (Dolby Vision profile 5), whose sound they went on playing. A file is written only
+/// from a source the pool opened, and so admitted, from the file it is named after: a build that
+/// refuses more sources bumps this again.
+const CONFORM_VERSION: u32 = 4;
 
 /// Footage longer than this (24 hours) is read from its decoder rather than conformed: its
 /// duration comes from the file's header, and a damaged one claiming days of audio had the
@@ -519,23 +524,104 @@ enum Waited {
 
 /// At most this many movie/audio files are kept open ([`Sources`]): the least recently used one
 /// nobody is using is closed beyond it (it opens again when asked for; a project that cycles
-/// through more files than this opens them again each time).
+/// through more files than this opens them again each time). What was found of it is kept
+/// ([`Findings`]). Slots never opened go first: vector footage has one only to publish its
+/// problems against.
 /// Still images and image sequences keep no file open (an OpenEXR file is opened for one decode).
 const MAX_OPEN_SOURCES: usize = 256;
 
-/// The opened movie/audio sources by path, with when each was last asked for.
+/// The opened movie/audio sources by path, with when each was last asked for, and what work on
+/// them found. A path's slot stands for its file as the pool has it, until the path is forgotten:
+/// work that started on a slot (an open, a decode, a conform) can end after that, so it publishes
+/// what it found only through [`Sources::findings_of`], which keeps nothing of a forgotten slot.
 #[derive(Default)]
 struct Sources {
-    /// Open and decode failures, split by the same requested clock as [`Source::opened`].
-    /// A stale picture clock can fail while an indexed edit of the same file still plays.
-    problems: [HashMap<Arc<str>, String>; 2],
     map: HashMap<Arc<str>, (SourceSlot, u64)>,
     clock: u64,
+    findings: Findings,
+    /// Conformed files being written right now.
+    #[cfg(not(target_arch = "wasm32"))]
+    conforming: HashSet<std::path::PathBuf>,
+}
+
+/// What work on the sources found, by path ([`Sources::findings`]). Kept until the path is
+/// forgotten, past a slot closed beyond [`MAX_OPEN_SOURCES`]: Render Queue refuses footage by what
+/// is kept here, and closing a slot finds nothing new of the file. A new slot's open stands for the
+/// file as it is then ([`Problem::open`]).
+#[derive(Default)]
+struct Findings {
+    /// Movies that failed to open or decode, and vector footage a render budget refused (see
+    /// [`FootageSource::problem`]), split by the requested clock as [`Source::opened`] is: a
+    /// stale picture clock can fail while an indexed edit of the same file still plays, and
+    /// neither's findings stand for the other. The first failure of each kind is logged, later
+    /// ones are not.
+    problems: [HashMap<Arc<str>, Problem>; 2],
+    /// Conformed files that failed to write (the source didn't decode) this session, with the
+    /// footage path each is of: their audio is read from the decoder instead of trying again on
+    /// every read. One kept past its path's forget would outlive the source it failed from, and
+    /// File ▸ Reload Footage wouldn't try the file again: once the conformed audio folder is put
+    /// right, or for a file put in its place at the same size and time, which has the same
+    /// conformed name.
+    conform_failed: HashMap<std::path::PathBuf, Arc<str>>,
+}
+
+/// What was found wrong with a file (readable reasons), by the work that found it, as each lasts
+/// differently.
+#[derive(Default)]
+struct Problem {
+    /// Why its last open refused it or failed (vector footage: why a render budget refused its last
+    /// rasterising). Replaced by what the next open finds, a success clearing it: the file can be
+    /// replaced with nothing forgetting its path (at the same size and modification time, which the
+    /// footage watcher doesn't see), and an unchanged file is refused again.
+    open: Option<String>,
+    /// Why one of its frames didn't decode. Kept until the path is forgotten: an open that succeeds
+    /// says nothing of that frame.
+    decode: Option<String>,
+}
+
+/// The work that found a [`Problem`].
+#[derive(Clone, Copy)]
+enum Work {
+    /// An open of the file (vector footage: a rasterising, which reads the whole file as an open
+    /// does).
+    Open,
+    /// A frame's decode.
+    Decode,
+}
+
+impl Findings {
+    /// Keeps why `work` on `path` failed. True when that wasn't known yet (to log it once).
+    fn failed(&mut self, path: &Arc<str>, work: Work, mpeg_picture_clock: bool, reason: String) -> bool {
+        let problem = self.problems[usize::from(mpeg_picture_clock)].entry(path.clone()).or_default();
+        let kept = match work {
+            Work::Open => &mut problem.open,
+            Work::Decode => &mut problem.decode,
+        };
+        kept.replace(reason).is_none()
+    }
+
+    /// An open of `path` on the requested clock succeeded: what an earlier open on that clock
+    /// found goes, a decode's stays, and the other clock's findings are untouched.
+    fn opened(&mut self, path: &str, mpeg_picture_clock: bool) {
+        let problems = &mut self.problems[usize::from(mpeg_picture_clock)];
+        if let Some(problem) = problems.get_mut(path) {
+            problem.open = None;
+            if problem.decode.is_none() {
+                problems.remove(path);
+            }
+        }
+    }
+
+    /// Why the footage at `path` can't be shown: what its last open found first, as that is of the
+    /// file as it is now.
+    fn problem(&self, path: &str, mpeg_picture_clock: bool) -> Option<String> {
+        self.problems[usize::from(mpeg_picture_clock)].get(path).and_then(|p| p.open.clone().or_else(|| p.decode.clone()))
+    }
 }
 
 impl Sources {
     /// The slot of `path` (new when there is none), as just used; the least recently used slot
-    /// beyond [`MAX_OPEN_SOURCES`] is dropped.
+    /// beyond [`MAX_OPEN_SOURCES`] is dropped, and what was found of its path kept.
     fn slot(&mut self, path: &Arc<str>) -> SourceSlot {
         self.clock = self.clock.wrapping_add(1);
         let clock = self.clock;
@@ -544,13 +630,40 @@ impl Sources {
             e.1 = clock;
             e.0.clone()
         };
-        // (only a slot nobody is using or opening: an open in progress isn't started twice)
+        // (only a slot nobody is using or opening: an open in progress isn't started twice; one
+        // never opened first, as closing it frees nothing and it costs nothing to make again. A
+        // movie that failed to open would be opened and refused again when next asked for.)
         if self.map.len() > MAX_OPEN_SOURCES
-            && let Some(oldest) = self.map.iter().filter(|(_, (s, _))| Arc::strong_count(s) == 1).min_by_key(|(_, (_, used))| *used).map(|(p, _)| p.clone())
+            && let Some(oldest) = self
+                .map
+                .iter()
+                .filter(|(_, (s, _))| Arc::strong_count(s) == 1)
+                .min_by_key(|(_, (s, used))| (s.opened.iter().any(|cell| lock(cell).get().is_some()), *used))
+                .map(|(p, _)| p.clone())
         {
             self.map.remove(&oldest);
         }
         slot
+    }
+
+    /// The findings that work started on `slot` publishes about `path` to, while `slot` is still
+    /// the path's. `None` once the path was forgotten (or every path let go of) since that work
+    /// started: what it found was of the file the forget let go of, and would otherwise stand for
+    /// the path's next file (a movie put in place of a refused one, as File ▸ Reload Footage
+    /// opens it, would keep the refusal). Checked and written under the lock `forget` takes. (A
+    /// slot closed beyond [`MAX_OPEN_SOURCES`] had no work left on it.)
+    fn findings_of(&mut self, path: &str, slot: &SourceSlot) -> Option<&mut Findings> {
+        let current = self.map.get(path).is_some_and(|(s, _)| Arc::ptr_eq(s, slot));
+        current.then_some(&mut self.findings)
+    }
+
+    /// Let go of `path`: its source, and what was found of it.
+    fn forget(&mut self, path: &str) {
+        self.map.remove(path);
+        for problems in &mut self.findings.problems {
+            problems.remove(path);
+        }
+        self.findings.conform_failed.retain(|_, of| &**of != path);
     }
 }
 
@@ -658,7 +771,8 @@ fn channel_order(src: &MediaSource, header: Option<&[u8]>, file: Option<&dyn cra
 type GifSlot = Arc<OnceLock<(std::result::Result<Arc<Anim>, String>, ReadFile)>>;
 
 struct Inner {
-    /// Opened movie/audio sources by path, at most [`MAX_OPEN_SOURCES`].
+    /// Opened movie/audio sources by path, at most [`MAX_OPEN_SOURCES`], and what work on them
+    /// found.
     sources: Mutex<Sources>,
     /// Files opened into `sources` (see [`PoolStats::opened`]).
     opened: AtomicU64,
@@ -684,16 +798,16 @@ struct Inner {
     /// Runs before each decode; `Some` answers in its place (tests).
     #[cfg(test)]
     gate: Mutex<Option<Gate>>,
+    /// Runs in work on a path's source once it has the source, before it publishes what it found,
+    /// and in a conform again just before it renames its file into place (tests: one holds it
+    /// there to forget the path meanwhile, or as a rename on a stalled share would). Behind its
+    /// own lock, not `sources`: run by work holding that lock, it shows that lock held instead of
+    /// deadlocking.
+    #[cfg(test)]
+    hold: Mutex<Option<Hold>>,
     /// Settings ▸ Disk ▸ Conformed Audio Folder: decoded audio tracks written once per file and
     /// rate, read back instead of decoding again (`None` = off).
     conform: Mutex<Option<std::path::PathBuf>>,
-    /// Conformed files being written right now.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    conforming: Mutex<HashSet<std::path::PathBuf>>,
-    /// Conformed files that failed to write (the source didn't decode) this session: their
-    /// audio is read from the decoder instead of trying again on every read.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    conform_failed: Mutex<HashSet<std::path::PathBuf>>,
     /// OpenEXR footage (by path) whose channels effects read (EXtractoR, Cryptomatte, the 3D
     /// Channel effects): its pictures come from the same cached decode (#474).
     aux_footage: Mutex<AuxFootage>,
@@ -702,6 +816,10 @@ struct Inner {
 /// [`Inner::gate`].
 #[cfg(test)]
 type Gate = Arc<dyn Fn() -> Option<Result<Image>> + Send + Sync>;
+
+/// The hook in [`Inner`]'s `hold` (tests).
+#[cfg(test)]
+type Hold = Arc<dyn Fn() + Send + Sync>;
 
 /// Footage whose channels effects read ([`Inner::aux_footage`]), by [`Footage::path`].
 #[derive(Default)]
@@ -854,10 +972,10 @@ impl MediaPool {
                 waiting: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 gate: Mutex::default(),
+                #[cfg(test)]
+                hold: Mutex::default(),
                 opened: AtomicU64::new(0),
                 conform: Mutex::default(),
-                conforming: Mutex::default(),
-                conform_failed: Mutex::default(),
                 aux_footage: Mutex::default(),
             }),
         }
@@ -933,27 +1051,20 @@ impl MediaPool {
         lock(&self.inner.gifs).clear();
     }
 
-    /// Drop every cached frame and decoder.
+    /// Drop every cached frame and decoder, and what was found of them.
     pub fn clear(&self) {
         self.clear_frames();
         let mut sources = lock(&self.inner.sources);
         sources.map.clear();
-        for problems in &mut sources.problems {
-            problems.clear();
-        }
+        sources.findings = Findings::default();
     }
 
     /// Forget a file (after it changed on disk or its project closed, or to retry a file that
-    /// failed to open). A decode of any file in flight meanwhile keeps nothing (see
-    /// [`CacheState::forgets`]).
+    /// failed to open or conform). A decode of any file in flight meanwhile keeps nothing (see
+    /// [`CacheState::forgets`]), and work on its source publishes nothing (see
+    /// [`Sources::findings_of`]).
     pub fn forget(&self, path: &str) {
-        {
-            let mut sources = lock(&self.inner.sources);
-            sources.map.remove(path);
-            for problems in &mut sources.problems {
-                problems.remove(path);
-            }
-        }
+        lock(&self.inner.sources).forget(path);
         lock(&self.inner.models).remove(path);
         lock(&self.inner.gifs).remove(path);
         let mut c = lock(&self.inner.cache);
@@ -1016,7 +1127,7 @@ impl MediaPool {
             Err(MediaError::Cancelled) => None,
             // (a movie's failure is logged once per file and clock, when it is recorded)
             Err(e) => {
-                if !lock(&self.inner.sources).problems[usize::from(footage.mpeg_picture_clock)].contains_key(footage.path.as_str()) {
+                if !lock(&self.inner.sources).findings.problems[usize::from(footage.mpeg_picture_clock)].contains_key(footage.path.as_str()) {
                     log::warn!("media: frame of {} at {:?}: {e}", footage.path, t);
                 }
                 None
@@ -1035,26 +1146,30 @@ impl MediaPool {
     /// modification time, so an edited file conforms again, and of `CONFORM_VERSION`). Notes
     /// `path` as read with that identity (see [`crate::reads`]): its samples come from it.
     pub fn conformed_path(&self, path: &str, rate: u32) -> Option<std::path::PathBuf> {
-        self.conformed_path_with_origin(path, rate, false)
+        self.conform_file(CONFORM_VERSION, path, rate, false).map(|(file, _)| file)
     }
 
     /// Conformed sound for a specific edit, including its saved MPEG timing.
     pub fn conformed_path_for(&self, footage: &Footage, rate: u32) -> Option<std::path::PathBuf> {
-        self.conformed_path_with_origin(&footage.path, rate, footage.mpeg_picture_clock)
+        self.conform_file(CONFORM_VERSION, &footage.path, rate, footage.mpeg_picture_clock).map(|(file, _)| file)
     }
 
-    fn conformed_path_with_origin(&self, path: &str, rate: u32, mpeg_picture_clock: bool) -> Option<std::path::PathBuf> {
+    /// [`MediaPool::conformed_path`] as builds writing conformed files of `version` name it, and
+    /// the identity of the file it is named after. Sound conformed on the MPEG picture clock is
+    /// named apart, so the two clocks' conformed files never stand for each other.
+    fn conform_file(&self, version: u32, path: &str, rate: u32, mpeg_picture_clock: bool) -> Option<(std::path::PathBuf, FileStamp)> {
         use std::hash::{Hash, Hasher};
         let folder = lock(&self.inner.conform).clone()?;
         let meta = std::fs::metadata(path).ok()?;
-        reads::note(ReadFile::new(path, FileStamp::of_metadata(&meta)));
+        let stamp = FileStamp::of_metadata(&meta);
+        reads::note(ReadFile::new(path, stamp));
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (CONFORM_VERSION, path, meta.len(), meta.modified().ok()).hash(&mut h);
+        (version, path, meta.len(), meta.modified().ok()).hash(&mut h);
         // Preserve pre-upgrade conformed sound for edits using the original origin.
         if mpeg_picture_clock {
             "mpeg-picture-clock".hash(&mut h);
         }
-        Some(folder.join(format!("{:016x}_{rate}.ecaf", h.finish())))
+        Some((folder.join(format!("{:016x}_{rate}.ecaf", h.finish())), stamp))
     }
 
     /// Samples from a conformed file: `Some` when it exists and covers the request.
@@ -1082,46 +1197,80 @@ impl MediaPool {
         Some(out)
     }
 
-    /// Conform `frames` sample frames of `footage`'s audio at `rate` into `file` on a worker
-    /// thread (once).
+    /// Conform `frames` sample frames of `footage`'s audio at `rate` into `file`, named after the
+    /// file at `stamp`, on a worker thread (once), from the pool's source of it. Nothing starts
+    /// while that source is of another file: a source is kept until its path is forgotten, so it can
+    /// still be of the file before a change, whose sound would then play for the changed file, even
+    /// one the pool refuses. That is no failure of the file's own: it conforms once its path is
+    /// forgotten and opened again.
     #[cfg(not(target_arch = "wasm32"))]
-    fn conform(&self, footage: &Footage, file: std::path::PathBuf, frames: usize, rate: u32) {
-        if lock(&self.inner.conform_failed).contains(&file) || !lock(&self.inner.conforming).insert(file.clone()) {
+    fn conform(&self, footage: &Footage, file: std::path::PathBuf, stamp: FileStamp, frames: usize, rate: u32) {
+        let path: Arc<str> = footage.path.as_str().into();
+        let slot = {
+            let mut sources = lock(&self.inner.sources);
+            if sources.findings.conform_failed.contains_key(&file) {
+                return;
+            }
+            sources.slot(&path)
+        };
+        // (opened by the asking read, which decodes from the same source next)
+        let (opened, opened_as) = self.inner.opened_in(&path, &slot, footage.mpeg_picture_clock);
+        if opened_as != stamp || !lock(&self.inner.sources).conforming.insert(file.clone()) {
             return;
         }
-        let (pool, f) = (self.clone(), footage.clone());
+        let pool = self.clone();
         let spawned = std::thread::Builder::new().name("ec-conform-audio".into()).spawn(move || {
+            pool.inner.hold();
             let tmp = file.with_extension("tmp");
             let written = match file.parent().map(std::fs::create_dir_all) {
-                Some(Ok(())) => pool.write_conformed(&f, &tmp, frames, rate).and_then(|()| std::fs::rename(&tmp, &file)),
+                Some(Ok(())) => Self::write_conformed(opened, &tmp, frames, rate),
                 Some(Err(e)) => Err(e),
                 None => Err(std::io::Error::other("no folder")),
             };
+            // Renamed with no lock held: the folder can be on a network share, where a rename can
+            // stall, and every footage's frames and problems wait for the lock `forget` takes. Put
+            // in place even when the path was forgotten meanwhile, as on main: it is the sound of
+            // the file it is named after.
+            let written = written.and_then(|()| {
+                pool.inner.hold();
+                std::fs::rename(&tmp, &file)
+            });
             // A failed decode leaves no file: one written silent would keep the footage silent
             // in every later session (#324).
-            if let Err(e) = written {
+            if let Err(e) = &written {
                 let _ = std::fs::remove_file(&tmp);
-                log::warn!("media: could not write conformed audio {} of {}: {e}", file.display(), f.path);
-                lock(&pool.inner.conform_failed).insert(file.clone());
+                log::warn!("media: could not write conformed audio {} of {path}: {e}", file.display());
             }
-            lock(&pool.inner.conforming).remove(&file);
+            // Being written until the `.tmp` is gone, as a conform started meanwhile would write the
+            // same `.tmp`; then no longer being written in the same step as its failure is kept, so
+            // a read between them neither starts the conform again nor misses it. The failure is
+            // kept only while the slot is still the path's (`Findings::conform_failed`).
+            let mut sources = lock(&pool.inner.sources);
+            sources.conforming.remove(&file);
+            if written.is_err()
+                && let Some(findings) = sources.findings_of(&path, &slot)
+            {
+                findings.conform_failed.insert(file, path);
+            }
         });
         if spawned.is_err() {
-            lock(&self.inner.conforming).clear();
+            lock(&self.inner.sources).conforming.clear();
         }
     }
 
-    /// Write `frames` sample frames of `footage`'s audio at `rate` to `path` (raw interleaved
-    /// stereo `f32`) a chunk at a time: the whole track was held in memory before it was written.
-    /// Fails when any chunk doesn't decode.
+    /// Write `frames` sample frames of the audio of `opened` (a footage's source, `None` when it
+    /// can't be opened) at `rate` to `path` (raw interleaved stereo `f32`) a chunk at a time: the
+    /// whole track was held in memory before it was written. Fails when there is no source or any
+    /// chunk doesn't decode.
     #[cfg(not(target_arch = "wasm32"))]
-    fn write_conformed(&self, footage: &Footage, path: &std::path::Path, frames: usize, rate: u32) -> std::io::Result<()> {
+    fn write_conformed(opened: Option<Opened>, path: &std::path::Path, frames: usize, rate: u32) -> std::io::Result<()> {
         use std::io::Write;
+        let opened = opened.ok_or_else(|| std::io::Error::other("the file can't be opened"))?;
         let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
         let mut at = 0usize;
         while at < frames {
             let n = (frames - at).min(1 << 16);
-            for v in self.try_decode_audio(footage, sample_time(at, rate), n, rate).map_err(std::io::Error::other)? {
+            for v in Self::read_audio(opened.clone(), sample_time(at, rate), n, rate).map_err(std::io::Error::other)? {
                 out.write_all(&v.to_le_bytes())?;
             }
             at += n;
@@ -1148,10 +1297,17 @@ impl MediaPool {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(conform) = conform_frames(footage, rate)
-            && let Some(file) = self.conformed_path_for(footage, rate)
+            && let Some((file, stamp)) = self.conform_file(CONFORM_VERSION, &footage.path, rate, footage.mpeg_picture_clock)
         {
             let s0 = start.to_units_floor(rate as i64);
-            if file.exists() && !lock(&self.inner.conforming).contains(&file) {
+            if file.exists() && !lock(&self.inner.sources).conforming.contains(&file) {
+                // The file is the sound of a source the pool admits. A movie the pool refuses that
+                // was saved over the one it was conformed from (same size and time, so the same
+                // name) plays none of it: the source is checked first, once per open, as the frames are.
+                let path: Arc<str> = footage.path.as_str().into();
+                if self.inner.opened(&path, footage.mpeg_picture_clock).0.is_none() {
+                    return Ok(vec![0.0; frames * 2]);
+                }
                 let skip = (-s0).max(0) as usize;
                 if skip >= frames {
                     return Ok(vec![0.0; frames * 2]);
@@ -1162,7 +1318,7 @@ impl MediaPool {
                     return Ok(out);
                 }
             }
-            self.conform(footage, file, conform, rate);
+            self.conform(footage, file, stamp, conform, rate);
         }
         self.try_decode_audio(footage, start, frames, rate)
     }
@@ -1174,7 +1330,12 @@ impl MediaPool {
     /// footage not at the mix rate stuttered in previews and exports (#274).
     fn try_decode_audio(&self, footage: &Footage, start: Tick, frames: usize, rate: u32) -> std::result::Result<Vec<f32>, String> {
         let path: Arc<str> = footage.path.as_str().into();
-        let Opened { src, order, .. } = self.inner.opened(&path, footage.mpeg_picture_clock).ok_or("the file can't be opened")?;
+        let (opened, _) = self.inner.opened(&path, footage.mpeg_picture_clock);
+        Self::read_audio(opened.ok_or("the file can't be opened")?, start, frames, rate)
+    }
+
+    /// [`MediaPool::try_decode_audio`] from the source `opened`.
+    fn read_audio(Opened { src, order, .. }: Opened, start: Tick, frames: usize, rate: u32) -> std::result::Result<Vec<f32>, String> {
         let s0 = start.to_units_floor(rate as i64);
         let native = src.primary_audio().map_or(rate, |(sr, _, _)| sr);
         // The header's rate scales the samples read: 0xFFFFFFFF Hz made one conform chunk about
@@ -1298,13 +1459,16 @@ impl Inner {
     /// files are decoded whole); callers asking for the same file meanwhile wait for that instead
     /// of opening it again: a preview's frame workers, audio feeder, conform and waveform threads
     /// each decoded a long FLAC in full at once (#408).
-    /// Each call notes the file as read (see [`crate::reads`]), with its identity as opened.
-    fn opened(&self, path: &Arc<str>, mpeg_picture_clock: bool) -> Option<Opened> {
+    /// Each requested clock opens separately (a saved edit's MPEG picture clock and a new
+    /// import's indexed timing of one path are different sources). Each call notes the file as
+    /// read (see [`crate::reads`]), with its identity as opened, which it returns too: the
+    /// source is kept until the path is forgotten, so it can be of the file before a change.
+    fn opened(&self, path: &Arc<str>, mpeg_picture_clock: bool) -> (Option<Opened>, FileStamp) {
         let slot = lock(&self.sources).slot(path);
         self.opened_in(path, &slot, mpeg_picture_clock)
     }
 
-    fn opened_in(&self, path: &Arc<str>, slot: &SourceSlot, mpeg_picture_clock: bool) -> Option<Opened> {
+    fn opened_in(&self, path: &Arc<str>, slot: &SourceSlot, mpeg_picture_clock: bool) -> (Option<Opened>, FileStamp) {
         let clock = &slot.opened[usize::from(mpeg_picture_clock)];
         let cell = lock(clock).clone();
         let (opened, file, transient) = cell.get_or_init(|| self.open(path, slot, mpeg_picture_clock));
@@ -1316,10 +1480,12 @@ impl Inner {
                 *current = OpenCell::default();
             }
         }
-        opened.clone()
+        (opened.clone(), file.stamp)
     }
 
-    /// Open the movie/audio file at `path` (see [`Inner::opened`]), with its identity as opened.
+    /// Open the movie/audio file at `path` into `slot` on the requested clock (see
+    /// [`Inner::opened`]), with its identity as opened and whether its failure was transient
+    /// (an I/O error: the next request on this clock reopens it).
     fn open(&self, path: &Arc<str>, slot: &SourceSlot, mpeg_picture_clock: bool) -> (Option<Opened>, ReadFile, bool) {
         self.opened.fetch_add(1, Ordering::Relaxed);
         // Files on disk are read in place (the index, then samples on demand) rather than
@@ -1341,48 +1507,70 @@ impl Inner {
             });
             (opened, read)
         });
-        match opened {
+        // Footage can name a file no probe has read (relinked, found where a moved project's files
+        // went, or written over since it was imported): it is refused here as the probe refuses it.
+        match opened.and_then(|o| crate::probe::check_dolby_vision(&o.src).map(|()| o)) {
             Ok(s) => match timing.check_playback() {
-                Ok(()) => (Some(s), read, false),
+                Ok(()) => {
+                    self.note_opened(path, slot, mpeg_picture_clock);
+                    (Some(s), read, false)
+                }
                 Err(reason) => {
                     // The reader succeeded. The edit needs a reload, not a different decoder.
-                    self.remember_problem(path, Some(slot), mpeg_picture_clock, reason.into());
+                    self.remember_problem(path, slot, Work::Open, mpeg_picture_clock, reason.into());
                     (None, read, false)
                 }
             },
             Err(e) => {
-                self.note_problem(path, Some(slot), mpeg_picture_clock, "", &e);
+                self.note_problem(path, slot, Work::Open, mpeg_picture_clock, "", &e);
                 // An unreadable or missing file may come back: let the next request reopen it.
                 (None, read, matches!(e, MediaError::Io(_) | MediaError::Cancelled))
             }
         }
     }
 
-    /// Remember why the movie at `path` cannot be shown (`codec` is the footage's, when known)
-    /// and log it the first time. I/O errors (missing or unreadable file) are not decoder
-    /// problems and are left to the missing-footage handling.
-    fn note_problem(&self, path: &Arc<str>, slot: Option<&SourceSlot>, requested: bool, codec: &str, e: &MediaError) {
+    /// Remember why `work` on the requested clock, started on `slot`, finds the footage at
+    /// `path` cannot be shown (`codec` is the footage's, when known), and log it the first time.
+    /// Nothing is kept once the path was forgotten since ([`Sources::findings_of`]), and the
+    /// other clock's findings are untouched. I/O errors (missing or unreadable file) are not
+    /// decoder problems and are left to the missing-footage handling.
+    fn note_problem(&self, path: &Arc<str>, slot: &SourceSlot, work: Work, mpeg_picture_clock: bool, codec: &str, e: &MediaError) {
         // A decode called off for a newer frame (#329) says nothing about the file either.
         if matches!(e, MediaError::Io(_) | MediaError::Cancelled) {
             return;
         }
-        self.remember_problem(path, slot, requested, describe_problem(codec, e));
+        self.remember_problem(path, slot, work, mpeg_picture_clock, describe_problem(codec, e));
     }
 
-    fn remember_problem(&self, path: &Arc<str>, slot: Option<&SourceSlot>, requested: bool, reason: String) {
-        // A queued movie open or decode can finish after forget, even after
-        // another caller has reopened this path. Check and publish under the
-        // same lock that removes the slot and its problems. Vectors have no slot.
-        let mut sources = lock(&self.sources);
-        if let Some(slot) = slot
-            && sources.map.get(path).is_none_or(|(current, _)| !Arc::ptr_eq(slot, current))
-        {
-            return;
-        }
-        let first = sources.problems[usize::from(requested)].insert(path.clone(), reason.clone()).is_none();
-        drop(sources);
+    /// [`Inner::note_problem`] with the reason already worded (a saved MPEG picture clock the
+    /// file's timing no longer fits). A queued open or decode can finish after a forget, even
+    /// after another caller has reopened this path: checked and published under the lock
+    /// `forget` takes, through [`Sources::findings_of`].
+    fn remember_problem(&self, path: &Arc<str>, slot: &SourceSlot, work: Work, mpeg_picture_clock: bool, reason: String) {
+        self.hold();
+        let first = lock(&self.sources).findings_of(path, slot).is_some_and(|f| f.failed(path, work, mpeg_picture_clock, reason.clone()));
         if first {
             log::warn!("media: {path}: {reason}");
+        }
+    }
+
+    /// An open of `path` started on `slot` succeeded ([`Findings::opened`]); nothing changes once
+    /// the path was forgotten since ([`Sources::findings_of`]).
+    fn note_opened(&self, path: &Arc<str>, slot: &SourceSlot, mpeg_picture_clock: bool) {
+        if let Some(findings) = lock(&self.sources).findings_of(path, slot) {
+            findings.opened(path, mpeg_picture_clock);
+        }
+    }
+
+    /// Runs the hook a test set in `hold` (none otherwise).
+    fn hold(&self) {
+        #[cfg(test)]
+        {
+            // (not holding its lock while it runs)
+            let hold = lock(&self.hold).clone();
+            if let Some(hold) = hold {
+                hold();
+            }
         }
     }
 
@@ -1410,9 +1598,13 @@ impl Inner {
         rate.frame_at(t).clamp(0, total - 1) % n
     }
 
-    /// Number of frames in `d` at `rate` (rounded).
+    /// Number of frames in `d` at `rate` (rounded); 0 when `rate.den` is 0, a guard for footage that
+    /// did not go through project limits.
     fn frame_count(rate: FrameRate, d: Tick) -> i64 {
         let den = TICKS_PER_SECOND as i128 * rate.den as i128;
+        if den == 0 {
+            return 0;
+        }
         ((d.0 as i128 * rate.num as i128 + den / 2) / den) as i64
     }
 
@@ -1430,9 +1622,10 @@ impl Inner {
                 FloatCurve::Srgb => 0,
                 FloatCurve::Linear => 1,
                 FloatCurve::Gamma24 => 2,
+                FloatCurve::Signal { gamma24 } => 3 + u8::from(gamma24),
             } << 2)
-            | (u8::from(footage.placed_page) << 4)
-            | (u8::from(footage.mpeg_picture_clock) << 5);
+            | (u8::from(footage.placed_page) << 5)
+            | (u8::from(footage.mpeg_picture_clock) << 6);
         let matte = if footage.alpha == AlphaMode::Premultiplied { footage.premul_color.map(f32::to_bits) } else { [0; 3] };
         let key = |path: &str, frame| Key { path: path.into(), frame, interp, matte, size: (0, 0), nominal: (0, 0), rows: None, q8: false };
         match footage.kind {
@@ -1931,15 +2124,8 @@ impl Inner {
                 Ok(f32(dynamic_to_image(frame, op)))
             }
             Some(mt) => {
-                let fallback;
-                let slot = match source {
-                    Some(slot) => slot,
-                    None => {
-                        fallback = lock(&self.sources).slot(path);
-                        &fallback
-                    }
-                };
-                let opened = self.opened_in(path, slot, footage.mpeg_picture_clock);
+                let slot = source.cloned().unwrap_or_else(|| lock(&self.sources).slot(path));
+                let (opened, _) = self.opened_in(path, &slot, footage.mpeg_picture_clock);
                 let Opened { src, turn, .. } = opened.ok_or_else(|| MediaError::Io(format!("{path}: cannot open")))?;
                 // A movie shown turned a quarter (a phone held upright): the footage's size and
                 // the render's are the turned picture's, the decoded frame's are the file's.
@@ -1952,7 +2138,8 @@ impl Inner {
                 } else {
                     1.0
                 };
-                let vf = src.video_frame(mt, scale).inspect_err(|e| self.note_problem(path, Some(slot), footage.mpeg_picture_clock, &footage.codec, e))?;
+                let vf =
+                    src.video_frame(mt, scale).inspect_err(|e| self.note_problem(path, &slot, Work::Decode, footage.mpeg_picture_clock, &footage.codec, e))?;
                 if w > 0 && (vf.width(), vf.height()) == side((footage.width, footage.height)) {
                     // (8-bit levels of the float frame at that size, to the bit, #4782)
                     if loc.key.q8
@@ -1974,7 +2161,10 @@ impl Inner {
                     return Ok(Pixels::Q8(Arc::new(f)));
                 }
                 let buf = lock(&self.cache).lru.take_spare(vf.width() as usize * vf.height() as usize);
-                Ok(f32(turned(frame_to_image_in(&vf, op, buf)?, turn)))
+                // a frame whose pixels cannot be made is as much a problem with the movie as one that cannot be decoded
+                let img = frame_to_image_in(&vf, op, buf)
+                    .inspect_err(|e| self.note_problem(path, &slot, Work::Decode, footage.mpeg_picture_clock, &footage.codec, e))?;
+                Ok(f32(turned(img, turn)))
             }
         }
     }
@@ -2107,11 +2297,11 @@ impl FootageSource for MediaPool {
         }
         let path: Arc<str> = footage.path.as_str().into();
         let slot = lock(&self.inner.sources).slot(&path);
-        if self.inner.opened_in(&path, &slot, true).is_some() {
+        if self.inner.opened_in(&path, &slot, true).0.is_some() {
             return None;
         }
-        if let Some(problem) = lock(&self.inner.sources).problems[1].get(&path) {
-            return Some(problem.clone());
+        if let Some(problem) = lock(&self.inner.sources).findings.problem(&path, true) {
+            return Some(problem);
         }
         // An I/O failure has no decoder diagnostic. `opened_in` already reset just this
         // clock's open, so a retry reopens it while an indexed decoder keeps playing.
@@ -2122,24 +2312,27 @@ impl FootageSource for MediaPool {
         if footage.missing || (footage.kind != FootageKind::Video && !effectcraft_render::is_vector_footage(footage)) {
             return None;
         }
-        lock(&self.inner.sources).problems[usize::from(footage.mpeg_picture_clock)].get(footage.path.as_str()).cloned()
+        lock(&self.inner.sources).findings.problem(&footage.path, footage.mpeg_picture_clock)
     }
 
     fn vector_frame(&self, _item: ItemId, footage: &Footage, scale: f64) -> Option<Arc<Image>> {
         if footage.missing || !effectcraft_render::is_vector_footage(footage) {
             return None;
         }
-        let bytes = self.inner.read(&footage.path).ok()?;
         let path: Arc<str> = footage.path.as_str().into();
+        // (what this finds of the file is published against the path's slot as the file is read;
+        // nothing is opened in it)
+        let slot = lock(&self.inner.sources).slot(&path);
+        let bytes = self.inner.read(&footage.path).ok()?;
         match crate::layered::rasterize_vector(&footage.path, &bytes, footage, scale)? {
             Ok(img) => {
-                lock(&self.inner.sources).problems[usize::from(footage.mpeg_picture_clock)].remove(&path);
+                self.inner.note_opened(&path, &slot, footage.mpeg_picture_clock);
                 Some(Arc::new(img))
             }
             // Refused by a render budget (a layer scaled too far): no frame, with the reason
             // reported through `problem` rather than showing a partial image as complete.
             Err(e) => {
-                self.inner.note_problem(&path, None, footage.mpeg_picture_clock, "", &e);
+                self.inner.note_problem(&path, &slot, Work::Open, footage.mpeg_picture_clock, "", &e);
                 None
             }
         }
@@ -2300,12 +2493,12 @@ mod tests {
         let key: Arc<str> = path.to_string_lossy().into();
         let indexed = Footage { path: key.to_string(), kind: FootageKind::Video, ..Default::default() };
         let picture = Footage { mpeg_picture_clock: true, ..indexed.clone() };
-        assert!(pool.inner.opened(&key, false).is_some());
+        assert!(pool.inner.opened(&key, false).0.is_some());
         std::fs::remove_file(&path).unwrap();
         assert!(pool.clock_problem(&picture).unwrap().contains("Check the source"));
         assert_eq!(pool.stats().opened, 2);
         // The working indexed open survives the failed preflight and is not reopened.
-        assert!(pool.inner.opened(&key, false).is_some());
+        assert!(pool.inner.opened(&key, false).0.is_some());
         assert_eq!(pool.stats().opened, 2);
         assert_eq!(pool.problem(&indexed), None);
         // Only the failed clock is retried once the file returns.
@@ -2339,18 +2532,18 @@ mod tests {
         let old = lock(&pool.inner.sources).slot(&path);
         pool.add_bytes(&path, bytes);
         // Finish a previously queued open after a new caller has acquired a different slot.
-        assert!(pool.inner.opened(&path, false).is_some());
-        assert!(pool.inner.opened_in(&path, &old, true).is_none());
+        assert!(pool.inner.opened(&path, false).0.is_some());
+        assert!(pool.inner.opened_in(&path, &old, true).0.is_none());
         assert_eq!(pool.problem(&picture), None);
-        assert!(pool.inner.opened(&path, true).is_none());
-        pool.inner.note_problem(&path, Some(&old), true, "MPEG-2", &MediaError::Decode("late decode".into()));
+        assert!(pool.inner.opened(&path, true).0.is_none());
+        pool.inner.note_problem(&path, &old, Work::Decode, true, "MPEG-2", &MediaError::Decode("late decode".into()));
         assert!(pool.problem(&picture).unwrap().contains("Reload"));
         pool.add_bytes(&path, b"invalid video".as_slice().into());
         let old = lock(&pool.inner.sources).slot(&path);
         pool.clear();
-        assert!(pool.inner.opened_in(&path, &old, false).is_none());
+        assert!(pool.inner.opened_in(&path, &old, false).0.is_none());
         assert_eq!(pool.problem(&legacy), None);
-        assert!(pool.inner.opened(&path, false).is_none());
+        assert!(pool.inner.opened(&path, false).0.is_none());
         assert!(pool.problem(&legacy).is_some());
     }
 
@@ -2362,9 +2555,9 @@ mod tests {
         let picture = Footage { mpeg_picture_clock: true, ..legacy.clone() };
         for clear_all in [false, true] {
             let slot = lock(&pool.inner.sources).slot(&path);
-            pool.inner.note_problem(&path, Some(&slot), false, "MPEG-2", &MediaError::Decode("indexed failure".into()));
+            pool.inner.note_problem(&path, &slot, Work::Decode, false, "MPEG-2", &MediaError::Decode("indexed failure".into()));
             assert_eq!(pool.problem(&picture), None);
-            pool.inner.note_problem(&path, Some(&slot), true, "", &MediaError::Unsupported("picture timing changed".into()));
+            pool.inner.note_problem(&path, &slot, Work::Decode, true, "", &MediaError::Unsupported("picture timing changed".into()));
             assert!(pool.problem(&legacy).unwrap().contains("indexed failure"));
             assert!(pool.problem(&picture).unwrap().contains("picture timing changed"));
             if clear_all {
@@ -2450,7 +2643,7 @@ mod tests {
         let s = pool.audio_samples(&footage, Tick::from_seconds_f64(3600.0), 1024, 48_000);
         assert_eq!(s.len(), 2048);
         assert!(s.iter().all(|v| *v == 0.0));
-        assert!(lock(&pool.inner.conforming).is_empty(), "no conform thread started");
+        assert!(lock(&pool.inner.sources).conforming.is_empty(), "no conform thread started");
         assert!(!conformed.exists(), "nothing was written");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2477,19 +2670,319 @@ mod tests {
         pool.set_conform_folder(Some(conformed.clone()));
         let file = pool.conformed_path(&footage.path, 48_000).unwrap();
         assert!(pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000).iter().all(|v| *v == 0.0));
+        conforms_finish(&pool);
+        assert!(!file.exists() && !file.with_extension("tmp").exists(), "no conformed file was left");
+        assert!(lock(&pool.inner.sources).findings.conform_failed.contains_key(&file));
+        // Later reads go to the decoder without trying again.
+        pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000);
+        assert!(lock(&pool.inner.sources).conforming.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Waits for `pool`'s conform threads to finish (failing after 5 s).
+    fn conforms_finish(pool: &MediaPool) {
         for _ in 0..500 {
-            if lock(&pool.inner.conforming).is_empty() {
+            if lock(&pool.inner.sources).conforming.is_empty() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(lock(&pool.inner.conforming).is_empty(), "the conform thread finished");
-        assert!(!file.exists() && !file.with_extension("tmp").exists(), "no conformed file was left");
-        assert!(lock(&pool.inner.conform_failed).contains(&file));
-        // Later reads go to the decoder without trying again.
+        assert!(lock(&pool.inner.sources).conforming.is_empty(), "the conform thread finished");
+    }
+
+    /// A movie with sound whose Dolby Vision record is of `profile` and `compatibility`.
+    fn movie(profile: u8, compatibility: u8) -> Arc<[u8]> {
+        let record = craft_media::isobmff::DolbyVisionConfig::new(profile, 4, true, false, true, compatibility).unwrap();
+        crate::craft_source::dolby_vision_tests::movie_with_sound(&record)
+    }
+
+    /// Writes `bytes` to the file at `path`, modified at `modified`.
+    fn write_dated(path: &std::path::Path, bytes: &[u8], modified: std::time::SystemTime) {
+        std::fs::write(path, bytes).unwrap();
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(modified).unwrap();
+    }
+
+    /// Saves `bytes` over the file at `path` as apps save: a new file renamed into place, a
+    /// moment later.
+    fn save_over(path: &std::path::Path, bytes: &[u8]) {
+        let saving = path.with_extension("saving");
+        let later = std::fs::metadata(path).unwrap().modified().unwrap() + std::time::Duration::from_secs(2);
+        write_dated(&saving, bytes, later);
+        std::fs::rename(&saving, path).unwrap();
+    }
+
+    /// A movie the pool refuses when it opens (Dolby Vision profile 5) plays no conformed sound:
+    /// neither a file a build that played it conformed, nor one conformed while a session still had
+    /// the path's earlier movie open, which held that movie's sound under the refused file's name.
+    #[test]
+    fn a_refused_movie_plays_no_conformed_sound() {
+        let (shown, refused) = (movie(8, 4), movie(5, 0));
+        let dir = tempfile::tempdir().unwrap();
+        let conformed = dir.path().join("conformed");
+        let session = || {
+            let pool = MediaPool::new();
+            pool.set_conform_folder(Some(conformed.clone()));
+            pool
+        };
+        let (rate, frames) = (48_000, 1024);
+        let sound = |pool: &MediaPool, footage: &Footage| pool.audio_samples(footage, Tick::ZERO, frames, rate);
+        // The item the movie was imported as, from the same movie with a configuration that plays.
+        let item = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &shown).unwrap();
+            crate::probe::probe(&path).unwrap()
+        };
+        let refused_without_sound = |pool: &MediaPool, footage: &Footage, what: &str| {
+            assert!(sound(pool, footage).iter().all(|v| *v == 0.0), "{what}: the refused movie played");
+            let problem = FootageSource::problem(pool, footage).unwrap_or_default();
+            assert!(problem.contains("Dolby Vision profile 5"), "{what}: {problem}");
+        };
+
+        // A build before the refusal conformed it (version 3 files) and played that.
+        let earlier = item("earlier.mkv");
+        std::fs::write(&earlier.path, &refused).unwrap();
+        let pool = session();
+        let (file, _) = pool.conform_file(3, &earlier.path, rate, false).unwrap();
+        std::fs::create_dir_all(&conformed).unwrap();
+        std::fs::write(&file, vec![0.25f32; frames * 2].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        refused_without_sound(&pool, &earlier, "conformed by an earlier build");
+
+        // Saved over while a session had the earlier movie open: the pool keeps that source until
+        // the path is forgotten, and the watcher doesn't forget a file it can't import.
+        let over = item("over.mkv");
+        let pool = MediaPool::new();
+        assert!(sound(&pool, &over).iter().any(|v| *v != 0.0), "the earlier movie plays");
+        save_over(std::path::Path::new(&over.path), &refused);
+        pool.set_conform_folder(Some(conformed.clone()));
+        sound(&pool, &over);
+        conforms_finish(&pool);
+        refused_without_sound(&session(), &over, "conformed from the earlier movie");
+    }
+
+    /// A file saved over one the pool has open conforms once its path is forgotten, as the footage
+    /// watcher forgets a changed file it imports again. Until then the pool's source is of the
+    /// earlier file, whose sound mustn't be filed under the new file's name: a read then starts no
+    /// conform, and keeps no failure that would leave the new file decoding all session.
+    #[test]
+    fn a_file_saved_over_an_open_one_conforms_once_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saved.mkv");
+        let saved = movie(8, 4);
+        std::fs::write(&path, &saved).unwrap();
+        let footage = crate::probe::probe(&path).unwrap();
+        let pool = MediaPool::new();
+        let sound = || pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000);
+        assert!(sound().iter().any(|v| *v != 0.0), "the earlier file plays");
+        save_over(&path, &saved);
+        let conformed = dir.path().join("conformed");
+        pool.set_conform_folder(Some(conformed.clone()));
+        let file = pool.conformed_path(&footage.path, 48_000).unwrap();
+        for _ in 0..3 {
+            sound();
+        }
+        conforms_finish(&pool);
+        // (a conform makes its folder first)
+        let started = conformed.exists();
+        pool.forget(&footage.path);
+        assert!(sound().iter().any(|v| *v != 0.0), "the saved file plays");
+        conforms_finish(&pool);
+        assert!(file.exists(), "the saved file conformed once its path was forgotten");
+        assert!(!started, "a conform started while the earlier file was open");
+    }
+
+    /// A movie that replaces one the pool refuses, at the same size and modification time,
+    /// conforms once its path is forgotten, as File ▸ Reload Footage forgets it: the refused movie's
+    /// conform failure goes with its source. Until then neither is tried again.
+    #[test]
+    fn a_movie_replacing_a_refused_one_conforms_once_forgotten() {
+        let (shown, refused) = (movie(8, 4), movie(5, 0));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replaced.mkv");
+        // (the item it was imported as, from the movie that replaces it)
+        std::fs::write(&path, &shown).unwrap();
+        let footage = crate::probe::probe(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        write_dated(&path, &refused, modified);
+        let pool = MediaPool::new();
+        pool.set_conform_folder(Some(dir.path().join("conformed")));
+        let file = pool.conformed_path(&footage.path, 48_000).unwrap();
+        let sound = || pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000);
+        assert!(sound().iter().all(|v| *v == 0.0), "the refused movie played");
+        let opens = pool.stats().opened;
+        for _ in 0..3 {
+            sound();
+        }
+        conforms_finish(&pool);
+        assert_eq!(pool.stats().opened, opens, "the refused movie was opened again");
+        write_dated(&path, &shown, modified);
+        assert_eq!(pool.conformed_path(&footage.path, 48_000), Some(file.clone()), "the replacement has the refused movie's identity");
+        pool.forget(&footage.path);
+        assert!(sound().iter().any(|v| *v != 0.0), "the replacement plays");
+        conforms_finish(&pool);
+        assert!(file.exists(), "the replacement conformed once its path was forgotten");
+    }
+
+    /// A conformed file (of the current version, from a movie the pool admitted) plays no sound once
+    /// a movie the pool refuses takes its place at the same size and time: it keeps the same name,
+    /// so a later session would otherwise read the admitted movie's sound for the refused one.
+    #[test]
+    fn a_conformed_file_plays_nothing_for_a_movie_now_refused() {
+        let (shown, refused) = (movie(8, 4), movie(5, 0));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapped.mkv");
+        std::fs::write(&path, &shown).unwrap();
+        let footage = crate::probe::probe(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let conformed = dir.path().join("conformed");
+        let (rate, frames) = (48_000, 1024);
+
+        // An earlier session admits the movie and conforms its sound (version 4).
+        let earlier = MediaPool::new();
+        earlier.set_conform_folder(Some(conformed.clone()));
+        assert!(earlier.audio_samples(&footage, Tick::ZERO, frames, rate).iter().any(|v| *v != 0.0), "the movie plays");
+        conforms_finish(&earlier);
+        let file = earlier.conformed_path(&footage.path, rate).unwrap();
+        assert!(file.exists(), "the movie was conformed");
+
+        // Replaced by the refused movie at the same size and time: the same conformed file.
+        write_dated(&path, &refused, modified);
+        let later = MediaPool::new();
+        later.set_conform_folder(Some(conformed.clone()));
+        assert_eq!(later.conformed_path(&footage.path, rate), Some(file), "the replacement has the same identity");
+        assert!(later.audio_samples(&footage, Tick::ZERO, frames, rate).iter().all(|v| *v == 0.0), "the refused movie played its conformed sound");
+        let problem = FootageSource::problem(&later, &footage).unwrap_or_default();
+        assert!(problem.contains("Dolby Vision profile 5"), "{problem}");
+    }
+
+    /// A conform that fails after its path is forgotten keeps no failure, as a failure kept before
+    /// the forget goes with it: the conformed audio folder fails while a conform runs, is put
+    /// right, and File ▸ Reload Footage forgets the path before the conform gives up. The file
+    /// then conforms instead of decoding for the rest of the session.
+    #[test]
+    fn a_conform_failing_after_its_path_is_forgotten_keeps_no_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let conformed = dir.path().join("conformed");
+        // (a file where the folder goes: the conform can't make it)
+        let (pool, footage, file) = conform_outliving_a_forget(dir.path(), || std::fs::write(&conformed, b"in the way").unwrap());
+        std::fs::remove_file(&conformed).unwrap();
         pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000);
-        assert!(lock(&pool.inner.conforming).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
+        conforms_finish(&pool);
+        assert!(file.exists(), "the file conformed once the folder was put right");
+    }
+
+    /// A conform's rename holds up no other footage: the conformed audio folder can be on a network
+    /// share, where a rename can stall, and every footage's frames and problems wait for the lock
+    /// a conform checks its slot under. The conform is held as it renames its file into place
+    /// while another movie's frame is read.
+    #[test]
+    fn a_stalled_conform_rename_holds_up_no_other_footage() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other.mkv");
+        std::fs::write(&other, movie(8, 4)).unwrap();
+        let other = crate::probe::probe(&other).unwrap();
+        let HeldConform { pool, file, holding, let_go, .. } = held_conform(dir.path());
+        let_go.send(()).unwrap();
+        holding.recv_timeout(std::time::Duration::from_secs(10)).expect("the conform wrote its sound");
+        assert!(pool.frame(ItemId(1), &other, Tick::ZERO).is_some(), "the other movie shows");
+        assert!(!file.exists(), "the other movie's frame waited for the conform's rename");
+        *lock(&pool.inner.hold) = None;
+        let_go.send(()).unwrap();
+        conforms_finish(&pool);
+        assert!(file.exists(), "the conform put its file in place");
+    }
+
+    /// A conform held once it has its source ([`held_conform`]).
+    struct HeldConform {
+        pool: MediaPool,
+        footage: Footage,
+        /// The footage's conformed file.
+        file: std::path::PathBuf,
+        /// [`hold_work`]'s receiver and sender.
+        holding: std::sync::mpsc::Receiver<()>,
+        let_go: std::sync::mpsc::Sender<()>,
+    }
+
+    /// Starts the conform of a movie with sound (at `dir`/reloaded.mkv, into `dir`/conformed) and
+    /// holds it once it has its source ([`hold_work`]).
+    fn held_conform(dir: &std::path::Path) -> HeldConform {
+        let path = dir.join("reloaded.mkv");
+        std::fs::write(&path, movie(8, 4)).unwrap();
+        let footage = crate::probe::probe(&path).unwrap();
+        let pool = MediaPool::new();
+        pool.set_conform_folder(Some(dir.join("conformed")));
+        let file = pool.conformed_path(&footage.path, 48_000).unwrap();
+        let (holding, let_go) = hold_work(&pool);
+        pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000);
+        holding.recv_timeout(std::time::Duration::from_secs(10)).expect("a conform started");
+        HeldConform { pool, footage, file, holding, let_go }
+    }
+
+    /// A pool whose conform of a movie with sound ([`held_conform`]) ends after the movie's path is
+    /// forgotten, as File ▸ Reload Footage forgets it: the conform is held once it has its source
+    /// while `meanwhile` runs and the path is forgotten, then let go and waited for. The footage,
+    /// and its conformed file.
+    fn conform_outliving_a_forget(dir: &std::path::Path, meanwhile: impl FnOnce()) -> (MediaPool, Footage, std::path::PathBuf) {
+        let HeldConform { pool, footage, file, let_go, .. } = held_conform(dir);
+        meanwhile();
+        pool.forget(&footage.path);
+        *lock(&pool.inner.hold) = None;
+        let_go.send(()).unwrap();
+        conforms_finish(&pool);
+        (pool, footage, file)
+    }
+
+    /// Holds `pool`'s work on a source once it has the source, and a conform again as it renames
+    /// its file into place (`Inner`'s `hold`): the receiver hears each time it is held, the
+    /// sender lets it go (it goes after 10 s anyway).
+    fn hold_work(pool: &MediaPool) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (held, holding) = std::sync::mpsc::channel();
+        let (let_go, go) = std::sync::mpsc::channel::<()>();
+        let go = Mutex::new(go);
+        *lock(&pool.inner.hold) = Some(Arc::new(move || {
+            let _ = held.send(());
+            let _ = lock(&go).recv_timeout(std::time::Duration::from_secs(10));
+        }));
+        (holding, let_go)
+    }
+
+    /// A refusal published after its path was forgotten isn't kept for the movie put in its place:
+    /// a read in the background has the refused movie (Dolby Vision profile 5) when File ▸ Reload
+    /// Footage forgets the path, and the movie that replaces it opens before that read publishes.
+    /// Render Queue's preflight refuses footage with a problem, so the new movie would be refused
+    /// until the next reload.
+    #[test]
+    fn a_refusal_published_after_its_path_is_forgotten_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replaced.mkv");
+        // (the item it was imported as, from the movie that replaces the refused one)
+        let shown = movie(8, 4);
+        std::fs::write(&path, &shown).unwrap();
+        let footage = crate::probe::probe(&path).unwrap();
+        std::fs::write(&path, movie(5, 0)).unwrap();
+        let pool = MediaPool::new();
+        let (holding, let_go) = hold_work(&pool);
+        let frame = || pool.frame(ItemId(1), &footage, Tick::ZERO);
+        std::thread::scope(|s| {
+            let refusing = s.spawn(frame);
+            holding.recv_timeout(std::time::Duration::from_secs(10)).expect("the read refused the movie");
+            *lock(&pool.inner.hold) = None;
+            pool.forget(&footage.path);
+            std::fs::write(&path, &shown).unwrap();
+            assert!(frame().is_some(), "the new movie shows");
+            let_go.send(()).unwrap();
+            assert!(refusing.join().unwrap().is_none(), "the refused movie showed");
+        });
+        let item = effectcraft_project::Item {
+            id: ItemId(1),
+            name: "replaced.mkv".into(),
+            label: effectcraft_color::Label::None,
+            comment: String::new(),
+            parent: None,
+            kind: effectcraft_project::ItemKind::Footage(footage.clone()),
+            proxy: None,
+        };
+        assert_eq!(FootageSource::problem(&pool, &footage), None, "the old movie's refusal was kept");
+        assert_eq!(FootageSource::item_problem(&pool, &item), None);
     }
 
     // Regression test for #382 (#274): resampling footage audio divided by the requested mix
@@ -2585,6 +3078,13 @@ mod tests {
         assert_eq!(Inner::frame_index(r, r.tick_of(25), 10, 3), 5);
         assert_eq!(Inner::frame_index(r, r.tick_of(45), 10, 3), 9);
         assert_eq!(Inner::frame_count(r, Tick(2 * TICKS_PER_SECOND)), 60);
+    }
+
+    #[test]
+    fn frame_count_tolerates_zero_denominator() {
+        let r = FrameRate { num: 30, den: 0 };
+        assert_eq!(Inner::frame_count(r, Tick(2 * TICKS_PER_SECOND)), 0);
+        assert_eq!(Inner::frame_index(r, Tick(0), 0, 1), 0);
     }
 
     #[test]
@@ -2786,7 +3286,9 @@ mod tests {
 
     /// #750: float footage is handed over as the renderer asks: sRGB-encoded, with Working
     /// Gamma 2.4's pure power curve, or as stored (Interpret As Linear Light encodes it then);
-    /// Preserve RGB reads it as stored whatever is asked. Each decodes and caches apart.
+    /// Preserve RGB reads it as stored whatever is asked. Each decodes and caches apart. An
+    /// OpenEXR has no HLG signal to hand back, so where the tone map decodes the Rec. 2100 HLG
+    /// profile it is assigned, it is handed over as with the tone map off, at either Working Gamma.
     #[test]
     fn float_exr_is_encoded_with_the_requested_curve() {
         use exr::prelude::*;
@@ -2813,6 +3315,27 @@ mod tests {
         // Each curve is cached apart: asking again returns the same pixels.
         assert_eq!(px(&f, FloatCurve::Srgb), srgb);
         assert_eq!(px(&f, FloatCurve::Gamma24), g24);
+        let hlg = Footage { color_profile: Some(effectcraft_color::ColorSpace::Rec2100Hlg), tone_map_hdr: true, ..f.clone() };
+        let off = Footage { tone_map_hdr: false, ..hlg.clone() };
+        for gamma in [2.2, 2.4] {
+            let pipe =
+                effectcraft_render::color::Pipe::of(&effectcraft_project::ProjectSettings { working_space: None, working_gamma: gamma, ..Default::default() });
+            assert!(pipe.hlg_to_sdr(&hlg).is_some(), "the tone map converts at {gamma}");
+            assert_eq!(px(&hlg, pipe.float_curve(&hlg)), px(&off, pipe.float_curve(&off)), "Working Gamma {gamma}");
+        }
+        // With a working space the pipeline asks float footage assigned a Rec. 2100 profile for
+        // its signal, which a float file doesn't carry: it is read with the sRGB curve, as it was
+        // before the request existed, so its pixels, and what its analysis keys stand for, stay.
+        let managed = effectcraft_render::color::Pipe::of(&effectcraft_project::ProjectSettings {
+            working_space: Some(effectcraft_color::ColorSpace::Srgb),
+            ..Default::default()
+        });
+        let pq = Footage { color_profile: Some(effectcraft_color::ColorSpace::Rec2100Pq), tone_map_hdr: false, ..f.clone() };
+        for footage in [&hlg, &off, &pq] {
+            let float = managed.float_curve(footage);
+            assert!(matches!(float, FloatCurve::Signal { .. }), "{:?}: {float:?}", footage.color_profile);
+            assert_eq!(px(footage, float), srgb, "{:?}, tone map {}, in a managed project", footage.color_profile, footage.tone_map_hdr);
+        }
     }
 
     /// A model's material library is read beside it; one named by a path to another computer is
@@ -3340,5 +3863,93 @@ mod tests {
         assert!(s.map.contains_key(&path(0)), "used lately: kept");
         assert!(!s.map.contains_key(&path(1)), "the least recently used went");
         assert!(Arc::ptr_eq(&first, &s.slot(&path(0))), "a kept slot is the same slot");
+    }
+
+    /// Slots never opened (vector footage's, there to publish its problems against) go before a
+    /// movie's beyond [`MAX_OPEN_SOURCES`], open or refused: a project's vector files neither close
+    /// its movies nor have a refused one opened again.
+    #[test]
+    fn slots_never_opened_go_before_movies() {
+        let pool = MediaPool::new();
+        let (clip, refused): (Arc<str>, Arc<str>) = ("/clip.mkv".into(), "/refused.mkv".into());
+        pool.add_bytes(&clip, movie(8, 4));
+        pool.add_bytes(&refused, movie(5, 0));
+        assert!(pool.inner.opened(&clip, false).0.is_some(), "the movie opens");
+        assert!(pool.inner.opened(&refused, false).0.is_none(), "the refused movie doesn't open");
+        let mut s = lock(&pool.inner.sources);
+        for i in 0..MAX_OPEN_SOURCES + 40 {
+            s.slot(&format!("/art/{i}.svg").into());
+        }
+        assert_eq!(s.map.len(), MAX_OPEN_SOURCES);
+        assert!(s.map.contains_key(&clip), "the open movie, least recently used, stayed open");
+        drop(s);
+        let opens = pool.stats().opened;
+        pool.inner.opened(&refused, false);
+        assert_eq!(pool.stats().opened, opens, "the refused movie was opened again");
+    }
+
+    /// A refused movie stays refused when its slot is closed beyond [`MAX_OPEN_SOURCES`]: Render
+    /// Queue refuses footage with a problem, and closing the slot found nothing new of the file.
+    /// Opened again, it is refused again.
+    #[test]
+    fn a_refused_movie_stays_refused_when_its_slot_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, footage, refusal) = found_wrong(dir.path(), &movie(5, 0));
+        close_slot(&pool, &footage);
+        assert_eq!(FootageSource::problem(&pool, &footage), Some(refusal.clone()), "the refusal went with the closed slot");
+        assert!(pool.frame(ItemId(1), &footage, Tick::ZERO).is_none(), "profile 5 showed");
+        assert_eq!(FootageSource::problem(&pool, &footage), Some(refusal), "the movie opened again wasn't refused");
+    }
+
+    /// A refused movie written over with one that shows, with nothing forgetting its path (a
+    /// watcher that sees the same size and time), opens in a new slot once the refused one is
+    /// closed beyond [`MAX_OPEN_SOURCES`], and that open's success clears the refusal: it doesn't
+    /// stay behind for Render Queue to refuse the movie with.
+    #[test]
+    fn a_movie_opening_in_place_of_a_refused_one_clears_the_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, footage, _) = found_wrong(dir.path(), &movie(5, 0));
+        std::fs::write(&footage.path, movie(8, 4)).unwrap();
+        close_slot(&pool, &footage);
+        assert!(pool.frame(ItemId(1), &footage, Tick::ZERO).is_some(), "the movie in its place doesn't show");
+        assert_eq!(FootageSource::problem(&pool, &footage), None, "the closed slot's refusal was kept");
+    }
+
+    /// A movie whose frame doesn't decode keeps that failure when its slot is closed beyond
+    /// [`MAX_OPEN_SOURCES`] and it opens again: an open that succeeds says nothing of the frame.
+    #[test]
+    fn a_decode_failure_stays_when_the_movie_opens_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let damaged = crate::craft_source::dolby_vision_tests::with_damaged_picture(&movie(8, 4));
+        let (pool, footage, failure) = found_wrong(dir.path(), &damaged);
+        close_slot(&pool, &footage);
+        let opens = pool.stats().opened;
+        assert!(pool.audio_samples(&footage, Tick::ZERO, 1024, 48_000).iter().any(|v| *v != 0.0), "the movie's sound doesn't play");
+        assert!(pool.stats().opened > opens, "the movie wasn't opened again");
+        assert_eq!(FootageSource::problem(&pool, &footage), Some(failure), "the decode failure went when the movie opened again");
+    }
+
+    /// A pool that found something wrong with the movie at `dir`/found.mkv when asked for its
+    /// frame: `bytes`, written over the movie that shows it was probed from. The footage, and what
+    /// was found.
+    fn found_wrong(dir: &std::path::Path, bytes: &[u8]) -> (MediaPool, Footage, String) {
+        let path = dir.join("found.mkv");
+        // (the item it was imported as, from a movie that shows)
+        std::fs::write(&path, movie(8, 4)).unwrap();
+        let footage = crate::probe::probe(&path).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let pool = MediaPool::new();
+        assert!(pool.frame(ItemId(1), &footage, Tick::ZERO).is_none(), "the frame showed");
+        let found = FootageSource::problem(&pool, &footage).expect("nothing was found wrong");
+        (pool, footage, found)
+    }
+
+    /// Closes the slot of `footage` beyond [`MAX_OPEN_SOURCES`], with nothing forgetting its path:
+    /// as many movies are asked for since (a missing file's slot is opened, to nothing).
+    fn close_slot(pool: &MediaPool, footage: &Footage) {
+        for i in 0..MAX_OPEN_SOURCES {
+            pool.inner.opened(&format!("/clips/{i}.mov").into(), false);
+        }
+        assert!(!lock(&pool.inner.sources).map.contains_key(footage.path.as_str()), "the movie, least recently used, stayed open");
     }
 }

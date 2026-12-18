@@ -121,6 +121,16 @@ impl Default for TextStyle {
 }
 
 impl TextStyle {
+    /// The space tracking adds after a character, in pixels.
+    pub fn tracking_step(&self) -> f32 {
+        self.tracking * self.size / 1000.0
+    }
+
+    /// The manual kern before a character, in pixels (0 without manual kerning).
+    pub fn manual_kern_step(&self) -> f32 {
+        self.manual_kern.map_or(0.0, |m| m * self.size / 1000.0)
+    }
+
     /// The size glyphs are drawn at (superscript / subscript are smaller).
     pub fn glyph_size(&self) -> f32 {
         match self.script {
@@ -240,6 +250,9 @@ pub struct Glyph {
     /// The run's variable font axis values, interned ([`crate::variable::coords`]; 0 = the
     /// default instance): outlines are drawn there.
     pub variations: u32,
+    /// The space the layout puts before the glyph (kerning): the glyph before it has its
+    /// advance taken to this glyph's origin, so the advance includes this space.
+    pub space_before: f32,
 }
 
 /// One laid-out line.
@@ -584,8 +597,8 @@ fn space_item(glyphs: &mut [ShapedGlyph], style: &TextStyle, text: &str, para_st
             }
         }
     }
-    if let Some(m) = style.manual_kern {
-        let k = m * style.size / 1000.0;
+    if style.manual_kern.is_some() {
+        let k = style.manual_kern_step();
         for i in 0..glyphs.len() {
             let first_of_cluster = i == 0 || glyphs[i - 1].cluster != glyphs[i].cluster;
             if first_of_cluster && !(para_start && glyphs[i].cluster == 0) {
@@ -593,7 +606,7 @@ fn space_item(glyphs: &mut [ShapedGlyph], style: &TextStyle, text: &str, para_st
             }
         }
     }
-    let tracking = style.tracking * style.size / 1000.0;
+    let tracking = style.tracking_step();
     for k in 0..glyphs.len() {
         if k + 1 == glyphs.len() || glyphs[k + 1].cluster != glyphs[k].cluster {
             glyphs[k].tracking = Some(tracking);
@@ -1157,6 +1170,7 @@ impl<'a> Para<'a> {
                         v_scale: st.v_scale,
                         run: g.run,
                         variations: self.variation_ids[g.run],
+                        space_before: g.pre,
                     });
                     let tracking = if visual_tail == Some(g.cluster) { 0.0 } else { g.tracking.unwrap_or_default() };
                     pen += g.adv + tracking;

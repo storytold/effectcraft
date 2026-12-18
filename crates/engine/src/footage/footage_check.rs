@@ -22,7 +22,9 @@ use crate::commands::relink_moved::Candidate;
 
 /// What the check found for one item.
 enum Found {
-    Missing(bool),
+    /// Whether the file is missing, and, for one that is there but was saved without metadata and
+    /// can't be probed, why: the item isn't missing, yet nothing could be read of it.
+    Missing(bool, Option<String>),
     /// Measured from a recorded file version, rechecked before the repair.
     Verified(Box<Candidate>),
     /// Found again under the project's new folder (the project was moved with its footage).
@@ -30,7 +32,8 @@ enum Found {
 }
 
 /// Start the check (all footage, or `items`). `wait` runs it to completion first (always on
-/// wasm32); the result is then `{checked, missing, probed}`.
+/// wasm32); the result is then `{checked, missing, probed}`, with `errors` listing the files that
+/// are there but saved without metadata the probe couldn't read.
 pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::Result<Value> {
     let jobs: Vec<_> = super::availability::sources(s).into_iter().filter(|j| items.as_ref().is_none_or(|v| v.contains(&j.id))).collect();
     if jobs.is_empty() {
@@ -64,9 +67,11 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
             }
             // A failed probe says nothing about the file: look again, since it can
             // vanish while being read. One that is still there keeps its saved metadata.
-            let after_failure = || {
+            // `why` is the probe's refusal, kept only while the file is still there: one that
+            // vanished while being read is missing, not unreadable.
+            let after_failure = |why: Option<String>| {
                 let gone = !available(&stored, services.as_ref(), f);
-                (!gone || !hidden()).then_some(Found::Missing(gone))
+                (!gone || !hidden()).then_some(Found::Missing(gone, why.filter(|_| !gone)))
             };
             // Moved with the project: the same place under the project's folder.
             if !present
@@ -84,14 +89,19 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
                 && (f.mpeg_picture_clock || selected)
                 && let Some(imp) = importer.as_deref()
             {
-                let candidate = if f.mpeg_picture_clock {
-                    Candidate::probe(services.as_ref(), imp, &f.path, true).ok().filter(|c| c.footage.mpeg_picture_clock)
+                let (candidate, why) = if f.mpeg_picture_clock {
+                    match Candidate::probe(services.as_ref(), imp, &f.path, true) {
+                        Ok(c) if c.footage.mpeg_picture_clock => (Some(c), None),
+                        // Readable, but not on the saved clock: not an unreadable file.
+                        Ok(_) => (None, None),
+                        Err(e) => (None, Some(format!("{}: {e}", f.path))),
+                    }
                 } else {
-                    Candidate::selected_still(services.as_ref(), f, |bytes| measure_still(f, bytes))
+                    (Candidate::selected_still(services.as_ref(), f, |bytes| measure_still(f, bytes)), None)
                 };
                 if let Some(candidate) = candidate {
                     found.push((j, Found::Verified(Box::new(candidate))));
-                } else if let Some(missing) = after_failure() {
+                } else if let Some(missing) = after_failure(why) {
                     // Keep its original interpretation when we cannot
                     // recover matching metadata.
                     found.push((j, missing));
@@ -131,12 +141,20 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
                 Some(Ok(candidate)) if candidate.footage.mpeg_picture_clock == f.mpeg_picture_clock => {
                     found.push((j, Found::Verified(Box::new(candidate))));
                 }
-                Some(_) => {
-                    if let Some(missing) = after_failure() {
+                // The probe's refusal is kept, so a file that couldn't be read is told apart from
+                // one that is there and needed nothing. A readable file on the wrong clock is
+                // neither: its saved metadata is kept, with no error said.
+                Some(Err(e)) => {
+                    if let Some(missing) = after_failure(Some(format!("{}: {e}", f.path))) {
                         found.push((j, missing));
                     }
                 }
-                None => found.push((j, Found::Missing(!present))),
+                Some(Ok(_)) => {
+                    if let Some(missing) = after_failure(None) {
+                        found.push((j, missing));
+                    }
+                }
+                None => found.push((j, Found::Missing(!present, None))),
             }
         }
         ctl.progress(total, total);
@@ -208,10 +226,14 @@ fn repair(saved: &mut Footage, measured: Footage) {
 fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, services: &dyn crate::Services) -> Value {
     let checked = found.len();
     let (mut missing, mut probed, mut moved, mut changed) = (0, 0, 0, false);
+    let mut unreadable = vec![];
     for (source, f) in found {
         let Some(cur) = source.current(std::sync::Arc::make_mut(&mut s.project)) else { continue };
         let unavailable = match f {
-            Found::Missing(m) => m,
+            Found::Missing(m, why) => {
+                unreadable.extend(why);
+                m
+            }
             Found::Verified(candidate) => {
                 if candidate.current(services) {
                     repair(cur, candidate.footage);
@@ -257,9 +279,15 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
     if missing > 0 {
         s.toast(format!("{missing} footage item(s) missing (File ▸ Dependencies ▸ Relink Missing Footage…)"));
     }
+    if !unreadable.is_empty() {
+        s.toast(format!("{} footage item(s) can't be read:\n{}", unreadable.len(), unreadable.join("\n")));
+    }
     let mut out = json!({"checked": checked, "missing": missing, "probed": probed});
     if moved > 0 {
         out["relinked"] = json!(moved);
+    }
+    if !unreadable.is_empty() {
+        out["errors"] = json!(unreadable);
     }
     out
 }

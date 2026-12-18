@@ -205,6 +205,7 @@ fn refreshed(s: &Session, f: &Footage, probed: Footage) -> Footage {
     // Even a source with the same duration and frame rate can lose its picture clock.
     nf.mpeg_picture_clock = probed.mpeg_picture_clock;
     nf.codec = probed.codec;
+    nf.dolby_vision = probed.dolby_vision;
     nf.has_video = probed.has_video;
     nf.has_audio = probed.has_audio;
     // The markers the file carries now (a WAV's cue points), for Update Markers From Source.
@@ -298,18 +299,38 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool) -> crate::Result<(usi
             // A sequence is probed the way it imports by default, so its run is found again; any
             // other item is its one file, not the run a numbered still sits in (#2074). A path
             // that is not followed is not read.
+            // An ordinary import probe tries the picture clock, so it is the saved-clock probe
+            // only for an edit already on it; a legacy-clock video must be re-probed on its own
+            // clock, which returns no import note. Every other kind's clock is not in play, so
+            // its note (a model's textures left out, say) is kept.
             let probed = s.stored_paths.check(f).map_err(|(p, why)| crate::doc_path::refusal(&p, why)).and_then(|_| {
-                if f.kind == FootageKind::Sequence { s.probe_footage(&f.path) } else { importer.probe_with_origin(&f.path, f.mpeg_picture_clock) }
+                if f.kind == FootageKind::Sequence {
+                    s.probe_footage(&f.path).map(|p| (p, None))
+                } else if f.kind == FootageKind::Video && !f.mpeg_picture_clock {
+                    importer.probe_with_origin(&f.path, false).map(|p| (p, None))
+                } else {
+                    importer.probe_noting(&f.path)
+                }
             });
             let nf = match probed {
                 // A file still being written can probe successfully on a different
                 // clock. Keep the edit and its analyses until File ▸ Reload Footage.
-                Ok(p) if !undoable && p.mpeg_picture_clock != f.mpeg_picture_clock => {
+                Ok((p, _)) if !undoable && p.mpeg_picture_clock != f.mpeg_picture_clock => {
                     deferred.insert(f.path.clone());
                     continue;
                 }
-                Ok(p) => refreshed(s, f, p),
-                Err(_) if undoable => Footage { missing: true, ..f.clone() },
+                Ok((p, note)) => {
+                    if let Some(message) = note.filter(|_| undoable) {
+                        s.events.push(crate::Event::Toast { message, error: false });
+                    }
+                    refreshed(s, f, p)
+                }
+                Err(e) if undoable => {
+                    // Marked missing, the file is also refused (a Dolby Vision profile the probe
+                    // can't show, say): the reason is said too.
+                    s.events.push(crate::Event::Toast { message: format!("Reload Footage: {}: {e}", f.path), error: true });
+                    Footage { missing: true, ..f.clone() }
+                }
                 Err(_) => {
                     failed.insert(f.path.clone());
                     continue;
@@ -889,6 +910,41 @@ mod watcher_tests {
         assert_eq!(s.execute("footage.reloadChanged", json!({})).unwrap(), json!({"files": 1, "reloaded": 1}));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if f.data.as_deref() == Some("updated")));
         assert!(s.history.undo.is_empty());
+    }
+
+    /// An import turns Tone Map HDR to SDR on for HLG footage; a project saved before the setting
+    /// existed has it off. Reload Footage probes the file as an import does, and must refresh what
+    /// the file is without giving saved footage the new look.
+    #[test]
+    fn reload_footage_keeps_the_saved_tone_mapping_of_hlg_footage() {
+        use effectcraft_project::ColorSpace;
+        use effectcraft_time::Tick;
+
+        fn hlg(seconds: f64, tone_map_hdr: bool) -> Footage {
+            Footage {
+                path: "/clip.mov".into(),
+                kind: FootageKind::Video,
+                has_video: true,
+                duration: Tick::from_seconds_f64(seconds),
+                color_profile: Some(ColorSpace::Rec2100Hlg),
+                tone_map_hdr,
+                ..Default::default()
+            }
+        }
+        struct HlgProbe;
+        impl crate::Importer for HlgProbe {
+            fn probe(&self, _: &str) -> std::result::Result<Footage, String> {
+                Ok(hlg(2.0, true))
+            }
+        }
+        for saved in [false, true] {
+            let mut s = Session { importer: Some(Arc::new(HlgProbe)), ..Default::default() };
+            let id = Arc::make_mut(&mut s.project).add_item("Clip", Default::default(), None, ItemKind::Footage(hlg(1.0, saved)));
+            assert_eq!(s.execute("file.reloadFootage", json!({"items": [id.0]})).unwrap()["reloaded"], 1);
+            let ItemKind::Footage(f) = &s.project.item(id).unwrap().kind else { panic!("not footage") };
+            assert_eq!(f.duration, Tick::from_seconds_f64(2.0), "the file was probed again");
+            assert_eq!(f.tone_map_hdr_applies(), saved);
+        }
     }
 
     #[test]

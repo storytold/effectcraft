@@ -105,7 +105,15 @@ pub use services::windows_file_id;
 pub use services::{FsServices, Importer, PCRAFT_MAX_INPUT, PictureInput, Services, pcraft_too_large};
 pub use session::upgrade_effects;
 
+#[derive(Debug)]
+pub struct MaskTarget {
+    comp: ItemId,
+    layer: LayerId,
+    mask: Uid,
+}
+
 pub struct Session {
+    pub mask_target: std::sync::Weak<MaskTarget>,
     pub project: Arc<Project>,
     pub history: History,
     pub revision: u64,
@@ -441,6 +449,7 @@ impl Default for Session {
     fn default() -> Self {
         let project = Arc::new(Project::default());
         Session {
+            mask_target: Default::default(),
             saved_project: project.clone(),
             saved_baseline_generation: 0,
             project,
