@@ -1204,6 +1204,28 @@ fn frame_mix_demands_the_next_nested_frame() {
 }
 
 #[test]
+fn frame_mix_demands_the_previous_nested_frame() {
+    for mix in [false, true] {
+        let (p, root, _) = nest_one(
+            1.0,
+            |c| {
+                c.frame_rate = FrameRate::new(10, 1);
+                three_d(&mut c.layers[0]);
+                c.layers[0].out_point = t(0.03);
+            },
+            |l| {
+                l.in_point = t(0.05);
+                l.out_point = t(0.09);
+                if mix {
+                    l.switches.frame_blend = effectcraft_project::FrameBlend::FrameMix;
+                }
+            },
+        );
+        assert_eq!(try_plan_prerender(&p, root, &ExportOptions::default()).unwrap().len(), usize::from(mix), "frame mix {mix}");
+    }
+}
+
+#[test]
 fn the_sharing_warning_counts_movie_frames_outside_the_parent_trims() {
     let opts = ExportOptions::default();
     // A 10 fps preserved source shown for 0.05 s: its first frame (0 s) is all a parent sees.
@@ -1224,4 +1246,42 @@ fn the_sharing_warning_counts_movie_frames_outside_the_parent_trims() {
         assert_eq!(out.prerendered, 1);
         assert_eq!(out.has_trimmed_media, warned, "{frames} frames");
     }
+}
+
+/// Five unstretched per-frame instances of a 1-hour 60 fps leaf in a preserved parent,
+/// each starting `offset(i)` later.
+fn five_preserved_instances(offset: impl Fn(i64) -> Tick) -> (Project, ItemId) {
+    let mut p = Project::default();
+    let comp = || Comp::new(W, H, FrameRate::new(60, 1), t(3600.0));
+    let video = footage_item(&mut p, "/media/a.mov");
+    let mut leaf = comp();
+    let mut clip = effectcraft_project::build::layer(&mut p, &leaf, "clip", LayerSource::Footage { item: video }, (W, H), None);
+    clip.switches.three_d = true; // needs a movie, so the preserved parent needs samples
+    leaf.layers.push(clip);
+    let leaf = comp_item(&mut p, "Leaf", leaf);
+    let mut middle = comp();
+    middle.preserve_frame_rate = true;
+    for i in 0..5 {
+        let mut nested = effectcraft_project::build::layer(&mut p, &middle, "Leaf", LayerSource::Comp { item: leaf }, (W, H), None);
+        nested.start_time = offset(i);
+        nested.out_point = middle.duration;
+        middle.layers.push(nested);
+    }
+    let item = comp_item(&mut p, "Preserved", middle);
+    let mut root = comp();
+    let mut nested = effectcraft_project::build::layer(&mut p, &root, "Preserved", LayerSource::Comp { item }, (W, H), None);
+    nested.out_point = root.duration;
+    root.layers.push(nested);
+    let root = comp_item(&mut p, "Root", root);
+    (p, root)
+}
+
+#[test]
+fn identical_preserved_instances_charge_each_sample_once() {
+    // 216,000 samples per instance: charging all five would spend 1,080,000.
+    let (p, root) = five_preserved_instances(|_| Tick::ZERO);
+    assert_eq!(try_plan_prerender(&p, root, &ExportOptions::default()).unwrap().len(), 1);
+    // Genuinely distinct samples still count against the budget.
+    let (p, root) = five_preserved_instances(Tick);
+    assert!(matches!(try_plan_prerender(&p, root, &ExportOptions::default()), Err(Error::TooManyTrims)));
 }

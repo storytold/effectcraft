@@ -126,18 +126,28 @@ fn movie_span(comp: &effectcraft_project::Comp, l: &effectcraft_project::Layer) 
     (start, l.out_point.min(comp.duration).max(start + comp.frame_duration()))
 }
 
-/// Whether a frame of the layer's movie starts while the layer is active. A layer between two
-/// frames (its comp's rate changed after it was placed) bakes to a movie without its picture.
-fn movie_samples_layer(comp: &effectcraft_project::Comp, l: &effectcraft_project::Layer) -> bool {
+/// A bake frame must sample both the layer and its nested source. An instance
+/// can be active at frame zero while its source begins and ends between frames.
+fn movie_samples_layer(cx: &PrerenderCx, project: &Project, cid: ItemId, l: &effectcraft_project::Layer, ctl: &TaskCtl) -> bool {
+    let Some(comp) = project.comp(cid) else { return false };
+    let LayerSource::Comp { item } = l.source else { return false };
+    let Some(source) = project.comp(item) else { return false };
     let rate = comp.frame_rate;
     let (start, end) = movie_span(comp, l);
-    let from = l.in_point.max(start);
-    let mut frame = rate.frame_at(from);
-    if rate.tick_of(frame) < from {
-        frame = frame.saturating_add(1);
-    }
-    let t = rate.tick_of(frame);
-    t < end.min(comp.duration) && t < l.out_point
+    let stop = end.min(comp.duration).min(l.out_point);
+    (rate.frame_at(start)..=rate.frame_at(stop)).any(|frame| {
+        if ctl.cancelled() {
+            return true; // cancellation is handled by the caller
+        }
+        let t = rate.tick_of(frame);
+        if t >= stop || !l.is_active_at(t) {
+            return false;
+        }
+        let mut eval = effectcraft_render::EvalCtx::new(project, cid, comp, t);
+        eval.expr = cx.expr.as_deref();
+        eval.footage = Some(cx.footage.as_ref());
+        source.covers(eval.nested_time(l))
+    })
 }
 
 /// Render one layer to ProRes 4444 with alpha over its in–out span; `progress` as the exporter's.
@@ -328,13 +338,16 @@ fn export_timeline_work(
         let layer_name = &layer.name;
         let required = carriers.contains(&(c, l));
         // A staged movie without the overridden picture would pass as a successful bake.
-        if required && project.comp(c).is_some_and(|cc| !movie_samples_layer(cc, layer)) {
+        if required && !movie_samples_layer(cx, project, c, layer, ctl) {
             return Err(failure(
                 format!(
-                    "cannot pre-render Essential Properties for {comp_name} ▸ {layer_name}: no frame at the composition's frame rate falls inside the layer"
+                    "cannot pre-render Essential Properties for {comp_name} ▸ {layer_name}: no frame at the composition's frame rate samples both the layer and its source"
                 ),
                 &rendered,
             ));
+        }
+        if ctl.cancelled() {
+            return Err(crate::render_queue::CANCELLED.into());
         }
         ctl.message(format!("Pre-render {layer_name}"));
         let file = dir.join(format!("{stem}_{}_{}_{}.mov", safe(&comp_name), safe(layer_name), l.0)).to_string_lossy().to_string();

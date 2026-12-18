@@ -334,7 +334,18 @@ pub fn override_carriers(p: &Project, root: ItemId) -> HashSet<(ItemId, LayerId)
                 && !layer.switches.guide
                 && !layer.switches.adjustment
                 && clip_span(layer, comp).is_some()
-                && (sources.contains(&item) || instance_overrides(p, layer))
+                && (instance_overrides(p, layer)
+                    || (sources.contains(&item)
+                        && held_sample(p, layer).is_none_or(|t| {
+                            let Some(child) = p.comp(item) else { return false };
+                            let active = |at| child.layers.iter().any(|l| l.is_active_at(at) && carriers.contains(&(item, l.id)));
+                            if !comp.enable_frame_blending || layer.switches.frame_blend == FrameBlend::Off {
+                                return active(t);
+                            }
+                            let rate = child.frame_rate;
+                            let first = rate.snap(t);
+                            active(first) || ((t - first).seconds() * rate.as_f64() > 1e-6 && active(rate.tick_of(rate.frame_at(t).saturating_add(1))))
+                        })))
             {
                 sources.insert(id);
                 carriers.insert((id, layer.id));
@@ -344,9 +355,16 @@ pub fn override_carriers(p: &Project, root: ItemId) -> HashSet<(ItemId, LayerId)
     carriers
 }
 
-/// The source tick a constant Time Remap holds (animated or expression-driven remaps vary).
+/// Equal linear or hold keys are constant too. Bezier handles can move the
+/// value between equal keys, and an expression can change it at any time.
 fn static_hold(l: &Layer) -> Option<Tick> {
-    l.props.get("timeRemap").filter(|p| !p.is_animated() && !p.has_expression()).map(|h| Tick::from_seconds_f64(h.value.as_f64()))
+    let remap = l.props.get("timeRemap").filter(|p| !p.has_expression())?;
+    let mut keys = remap.keys.iter().filter(|k| !k.muted);
+    let Some(first) = keys.next() else { return Some(Tick::from_seconds_f64(remap.value.as_f64())) };
+    std::iter::once(first)
+        .chain(keys)
+        .all(|k| k.value == first.value && k.in_interp != Interp::Bezier && k.out_interp != Interp::Bezier)
+        .then(|| Tick::from_seconds_f64(first.value.as_f64()))
 }
 
 /// The nested comp time a constant hold shows: floored to the source comp's frames when it
@@ -407,6 +425,10 @@ impl PicturePlan {
         pending.insert(root, Vec::from_iter(std::iter::once(Tick::ZERO..Tick::MAX)));
         // Even after merging overlapping requests, disjoint trims can multiply.
         let mut budget = 1_000_000usize;
+        // Identical instances repeat the same child requests: charge each request
+        // once, while a looser step cap still bounds the work of visiting them.
+        let mut requested: HashSet<(ItemId, Range<Tick>)> = HashSet::new();
+        let mut steps = 16 * budget;
         for cid in order {
             let Some(mut spans) = pending.remove(&cid) else { continue };
             let Some(c) = p.comp(cid) else { continue };
@@ -480,7 +502,11 @@ impl PicturePlan {
                     let demand = |start, end| {
                         let mut s = source_span(p, l, start, end);
                         if let Some(rate) = blend {
-                            s.end = s.end.max(rate.tick_of(rate.frame_at(s.end - Tick(1)).saturating_add(1)) + Tick(1));
+                            s.start = rate.snap(s.start);
+                            let last = s.end - Tick(1);
+                            if (last - rate.snap(last)).seconds() * rate.as_f64() > 1e-6 {
+                                s.end = s.end.max(rate.tick_of(rate.frame_at(last).saturating_add(1)) + Tick(1));
+                            }
                         }
                         s
                     };
@@ -492,13 +518,21 @@ impl PicturePlan {
                             // Passing a continuous span would fill the gaps
                             // between them after applying the child's stretch.
                             for frame in rate.frame_at(start)..=rate.frame_at(end - Tick(1)) {
-                                budget = budget.checked_sub(1).ok_or(Error::TooManyTrims)?;
+                                steps = steps.checked_sub(1).ok_or(Error::TooManyTrims)?;
                                 let t = rate.tick_of(frame);
-                                child.push(demand(t, t + Tick(1)));
+                                let d = demand(t, t + Tick(1));
+                                if requested.insert((item, d.clone())) {
+                                    budget = budget.checked_sub(1).ok_or(Error::TooManyTrims)?;
+                                    child.push(d);
+                                }
                             }
                         } else {
-                            budget = budget.checked_sub(1).ok_or(Error::TooManyTrims)?;
-                            child.push(demand(start, end));
+                            steps = steps.checked_sub(1).ok_or(Error::TooManyTrims)?;
+                            let d = demand(start, end);
+                            if requested.insert((item, d.clone())) {
+                                budget = budget.checked_sub(1).ok_or(Error::TooManyTrims)?;
+                                child.push(d);
+                            }
                         }
                     }
                 }

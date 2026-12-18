@@ -527,7 +527,7 @@ fn nested_trims_reverse_includes_the_first_sample_and_excludes_the_end() {
         duration: t(1),
     };
     let out = effectcraft_interchange::export(&f.s.project, outer, &ExportOptions::default(), &std::collections::HashMap::from([(movie, rendered)])).unwrap();
-    assert!(out.warnings.iter().any(|warning| warning.contains("outside the parent trims")));
+    assert!(!out.warnings.iter().any(|warning| warning.contains("outside the parent trims")));
     let child = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(host).unwrap().layers[0];
     child.in_point = t(1);
     child.out_point = t(1) + Tick(1);
@@ -606,6 +606,7 @@ fn nested_trims_keep_a_long_preserved_sequence_compact() {
     let layer = &mut comp.layers[0];
     let movie = (host, layer.id);
     layer.in_point = end - comp.frame_rate.frame_duration();
+    layer.start_time = layer.in_point;
     layer.out_point = end;
     let parent = project.comp_mut(outer).unwrap();
     parent.duration = end;
@@ -714,6 +715,13 @@ fn a_required_movie_that_never_samples_its_layer_is_refused() {
     assert!(!refused(export(&mut s, "Sampled.xml")));
     place(&mut s, 10);
     assert!(refused(export(&mut s, "Between.xml")));
+    // The layer is active at zero but the source is only visible from 0.05 to 0.09 s.
+    let p = std::sync::Arc::make_mut(&mut s.project);
+    p.comp_mut(inner).unwrap().duration = Tick::from_seconds_f64(0.04);
+    p.comp_mut(mid).unwrap().layers[0].in_point = Tick::ZERO;
+    assert!(refused(export(&mut s, "BetweenSource.xml")));
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(mid).unwrap().frame_rate = FrameRate::new(100, 1);
+    assert!(!refused(export(&mut s, "SampledSource.xml")));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -733,4 +741,30 @@ fn a_remapped_parent_movie_carries_its_descendant_override() {
     let err = f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml")})).unwrap_err().to_string();
     assert!(err.contains("Host") && err.contains("not available"), "{err}");
     assert_eq!(f.read("Cut.xml"), b"earlier timeline");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_parent_holding_before_an_override_does_not_require_a_movie() {
+    use effectcraft_keyframe::{Keyframe, Value};
+    use effectcraft_time::Tick;
+    let mut f = overridden_timeline("held-parent");
+    let mid = f.s.active_comp_id().unwrap();
+    std::sync::Arc::make_mut(&mut f.s.project).comp_mut(mid).unwrap().layers[0].in_point = Tick::from_seconds_f64(0.2);
+    f.comp("Outer");
+    let outer = f.s.active_comp_id().unwrap();
+    f.s.execute("layer.addItem", json!({"item":mid.0})).unwrap();
+    for (secs, muted, needed) in [(0.0, false, false), (0.1, false, false), (0.15, false, true), (0.3, false, true), (0.0, true, true)] {
+        let layer = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[0];
+        layer.switches.frame_blend = effectcraft_project::FrameBlend::FrameMix;
+        let id = layer.id;
+        let mut remap = effectcraft_project::Property::new(9_000_000 + id.0, "timeRemap", "Time Remap", Value::Scalar(0.3));
+        remap.keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(secs)), Keyframe::new(Tick::from_seconds_f64(0.5), Value::Scalar(secs))];
+        for key in &mut remap.keys {
+            key.muted = muted;
+        }
+        layer.props.children.insert(0, effectcraft_project::Node::Prop(remap));
+        assert_eq!(effectcraft_interchange::override_carriers(&f.s.project, outer).contains(&(outer, id)), needed);
+        std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[0].props.children.remove(0);
+    }
 }
