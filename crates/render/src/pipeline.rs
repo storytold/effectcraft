@@ -930,13 +930,18 @@ impl<'a> Renderer<'a> {
             .filter(|(_, _, s)| !effectcraft_effects::audio_fx::is_audio_effect(s.id))
             .collect();
         let accel = self.active_accel();
+        let on_gpu = |s: &effectcraft_effects::EffectSpec| s.gpu && accel.is_some_and(|a| a.supports_effect(s.id));
         let mut k = 0;
         while k < stack.len() {
             let (i, g, spec) = stack[k];
+            // Expression controls (pass-through) right before a CPU effect stay here: on the
+            // accelerator they would upload the frame only to read it straight back.
+            let controls = stack[k..].iter().take_while(|(_, _, s)| s.id.starts_with("ec.control.")).count();
+            let controls_then_cpu = controls > 0 && stack.get(k + controls).is_some_and(|(_, _, s)| !on_gpu(s));
             // A run of GPU effects goes to the accelerator in one go.
             if let Some(a) = accel
-                && spec.gpu
-                && a.supports_effect(spec.id)
+                && on_gpu(spec)
+                && !controls_then_cpu
             {
                 let run: Vec<_> = stack[k..].iter().take_while(|(_, _, s)| s.gpu && a.supports_effect(s.id)).collect();
                 let params: Vec<Params> = run.iter().map(|(_, g, _)| self.effect_params(ctx, layer, g)).collect();
