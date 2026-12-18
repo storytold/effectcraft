@@ -1640,7 +1640,7 @@ pub fn frame_entry(width: u32, height: u32, rgba: &[u8], files: &ReadFiles, virt
 
 /// [`frame_entry`] for a half-float frame (a 32 bpc frame rendered without the HDR step).
 pub fn frame_entry_f16(width: u32, height: u32, rgba: &[u16], files: &ReadFiles, virtual_id: Option<VirtualFileId<'_>>) -> Option<Vec<u8>> {
-    if rgba.len() as u64 != width as u64 * height as u64 * 4 {
+    if rgba.len() as u64 != width as u64 * height as u64 * 4 || !frame_f16_fits(rgba.len() / 4) {
         return None;
     }
     let files = EntryFiles::of(files, virtual_id)?;
@@ -1834,6 +1834,12 @@ fn decode_frame(p: &[u8]) -> Option<Frame8> {
 /// may hold: a larger one could never be read back, so it is not compressed or written.
 fn layer_fits(pixels: usize) -> bool {
     pixels.checked_mul(16).is_some_and(|b| b <= MAX_ENTRY_BYTES)
+}
+
+/// Whether a half-float frame of `pixels` pixels (8 bytes each, as planes) is within what a cache
+/// entry may hold: a larger one could never be read back, so it is not compressed or written.
+fn frame_f16_fits(pixels: usize) -> bool {
+    pixels.checked_mul(8).is_some_and(|b| b <= MAX_ENTRY_BYTES)
 }
 
 /// Half floats with their low and high bytes in planes (per channel), then LZ4: the high bytes
@@ -2214,6 +2220,26 @@ mod tests {
         assert!(!layer_fits(MAX_ENTRY_BYTES / 16 + 1));
         assert!(!layer_fits(10_000 * 10_000));
         assert!(!layer_fits(usize::MAX));
+    }
+
+    #[test]
+    fn half_float_frames_too_big_to_read_back_are_not_written() {
+        assert!(frame_f16_fits(MAX_ENTRY_BYTES / 8));
+        assert!(!frame_f16_fits(MAX_ENTRY_BYTES / 8 + 1));
+        assert!(!frame_f16_fits(usize::MAX));
+    }
+
+    #[test]
+    fn an_entry_of_the_other_frame_format_is_a_miss() {
+        let files = ReadFiles::default();
+        let px = [0x3c00u16; 4 * 4];
+        let f16 = frame_entry_f16(2, 2, &px, &files, None).unwrap();
+        assert!(read_frame_entry(&f16, None).is_none());
+        assert_eq!(read_frame_entry_f16(&f16, None).unwrap().rgba, px);
+        let rgba = [7u8; 16];
+        let b = frame_entry(2, 2, &rgba, &files, None).unwrap();
+        assert!(read_frame_entry_f16(&b, None).is_none());
+        assert_eq!(read_frame_entry(&b, None).unwrap().rgba, rgba);
     }
 
     #[test]

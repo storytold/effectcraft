@@ -3,8 +3,8 @@
 //! **Page side** — [`WebFrames`], the frame cache's [`RemoteFrames`]: a few long-lived frame
 //! workers (`js/host.js` `frameWorkerStart`), each holding a replica of the project. Before a
 //! render, the worker gets the footage files it lacks and a sync (the whole project the first
-//! time, then diffs: [`Mirror`]); the frame comes back as premultiplied RGBA8 in a transferred
-//! buffer. One frame per worker at a time, so the page always decides what renders next (the
+//! time, then diffs: [`Mirror`]); the frame comes back as premultiplied RGBA8, or as half floats
+//! when the reply says `half`, in a transferred buffer. One frame per worker at a time, so the page always decides what renders next (the
 //! viewer's frame before prefetch). A worker that fails is dropped; with none left, frames render
 //! on the page's thread again (`Frames::pump`). With the disk cache on, a frame whose key is
 //! cached is read from the Origin Private File System instead ([`crate::diskcache`]); the
