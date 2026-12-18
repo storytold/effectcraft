@@ -8,7 +8,7 @@
 //! (`[#####]`) that becomes the zero-padded frame number. A relative result is resolved against the
 //! project's folder (or the working directory for unsaved projects).
 
-use effectcraft_time::{FrameRate, Tick};
+use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 use serde::{Deserialize, Serialize};
 
 use crate::{Comp, ItemId};
@@ -398,8 +398,8 @@ impl RenderSettings {
         let r = self.rate(comp);
         if let Some((a, b)) = self.pulldown.fields(i) {
             // Film frames at 4/5 of the output rate, from the first one starting in the span.
-            let film = pulldown_film_rate(r);
-            let f0 = Self::ceil_frame(film, self.span(comp).0);
+            let film = FilmGrid::new(r);
+            let f0 = film.ceil_frame(self.span(comp).0);
             return FrameSample::Fields { first: film.tick_of(f0.saturating_add(a)), second: film.tick_of(f0.saturating_add(b)), upper_first };
         }
         let f = self.first_frame(comp).saturating_add(i64::try_from(i).unwrap_or(i64::MAX));
@@ -512,26 +512,50 @@ impl RenderSettings {
     }
 }
 
-/// 4/5 of `r` in wider arithmetic so huge coprime components reduce without saturating.
-fn pulldown_film_rate(r: FrameRate) -> FrameRate {
-    let mut num = i128::from(r.num) * 4;
-    let mut den = i128::from(r.den) * 5;
-    let mut a = num.unsigned_abs();
-    let mut b = den.unsigned_abs();
-    while b != 0 {
-        (a, b) = (b, a % b);
+/// The pulldown film grid, 4/5 of the output rate `r`, kept as an exact ratio in wider arithmetic
+/// so huge coprime components select the same film frames as the exact rate would.
+struct FilmGrid {
+    /// Film frames per second is `num / den`, reduced, with `den > 0`.
+    num: i128,
+    den: i128,
+}
+
+impl FilmGrid {
+    fn new(r: FrameRate) -> Self {
+        let mut num = i128::from(r.num) * 4;
+        let mut den = i128::from(r.den) * 5;
+        if den < 0 {
+            (num, den) = (-num, -den);
+        }
+        let (mut a, mut b) = (num.unsigned_abs(), den.unsigned_abs());
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        let g = i128::try_from(a.max(1)).unwrap_or(1);
+        Self { num: num / g, den: (den / g).max(1) }
     }
-    let g = a.max(1) as i128;
-    num /= g;
-    den /= g;
-    let max = num.unsigned_abs().max(den.unsigned_abs());
-    let limit = i64::MAX as u128;
-    if max > limit {
-        let scale = max.div_ceil(limit) as i128;
-        num /= scale;
-        den = (den / scale).max(if r.den > 0 { 1 } else { 0 });
+    /// Film frame containing `t` (floored).
+    fn frame_at(&self, t: Tick) -> i64 {
+        let n = i128::from(t.0).saturating_mul(self.num);
+        clamp_i64(n.div_euclid(i128::from(TICKS_PER_SECOND).saturating_mul(self.den)))
     }
-    FrameRate::new(num as i64, den as i64)
+    /// First tick of film frame `f` (ceiling at a fractional tick boundary), as `FrameRate::tick_of`.
+    fn tick_of(&self, f: i64) -> Tick {
+        let n = i128::from(f).saturating_mul(i128::from(TICKS_PER_SECOND)).saturating_mul(self.den);
+        let d = if self.num == 0 { 1 } else { self.num };
+        let q = n.checked_div_euclid(d).unwrap_or(i128::MAX);
+        let r = n.checked_rem_euclid(d).unwrap_or(0);
+        Tick(clamp_i64(if d > 0 && r != 0 { q.saturating_add(1) } else { q }))
+    }
+    /// First film frame starting at or after `t`.
+    fn ceil_frame(&self, t: Tick) -> i64 {
+        let f = self.frame_at(t);
+        if self.tick_of(f) < t { f.saturating_add(1) } else { f }
+    }
+}
+
+fn clamp_i64(v: i128) -> i64 {
+    i64::try_from(v).unwrap_or(if v < 0 { i64::MIN } else { i64::MAX })
 }
 
 /// Output Module ▸ Format.
@@ -1998,6 +2022,20 @@ mod tests {
                 other => panic!("frame {frame}: {other:?}"),
             }
         }
+        // A reduced ratio still past i64 keeps the exact film grid: frame 2 starts one tick before
+        // the span, so sample 0 is film frame 3 in both fields.
+        let start = Tick(1_270_080_000_001);
+        let s = RenderSettings {
+            frame_rate: Some(FrameRate::new(4_000_000_000_000_000_001, 8_000_000_000_000_000_001)),
+            field_render: FieldRender::UpperFirst,
+            pulldown: Pulldown::Wssww,
+            time_span: TimeSpan::Custom { start, end: Tick::from_seconds_f64(10.0) },
+            ..Default::default()
+        };
+        let long = Comp::new(64, 48, FrameRate::new(25, 1), Tick::from_seconds_f64(10.0));
+        assert_eq!(s.rate(&long), FrameRate::new(4_000_000_000_000_000_001, 8_000_000_000_000_000_001));
+        let frame3 = Tick(1_905_120_000_000);
+        assert_eq!(s.sample(&long, 0), FrameSample::Fields { first: frame3, second: frame3, upper_first: true });
         // An index past i64::MAX clamps forward; it must not wrap to a frame before the start.
         let s = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
         assert!(s.frame_time(&c, u64::MAX) > s.frame_time(&c, 0));
