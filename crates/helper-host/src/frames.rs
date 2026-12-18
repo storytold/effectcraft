@@ -33,12 +33,11 @@ impl Exchange {
         // (the helper runs as the same user).
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        // FILE_FLAG_DELETE_ON_CLOSE: Windows removes the file when the last handle closes, also
-        // when EffectCraft or the helper is killed or crashes (`Drop` does not run then).
+        // Files left when EffectCraft or a helper was killed or crashed (`Drop` did not run then)
+        // are removed once per process. Not FILE_FLAG_DELETE_ON_CLOSE: a helper that opens the
+        // file without FILE_SHARE_DELETE could not open it then.
         #[cfg(windows)]
         {
-            use std::os::windows::fs::OpenOptionsExt;
-            opts.custom_flags(0x0400_0000);
             static SWEPT: std::sync::Once = std::sync::Once::new();
             let d = dir.clone();
             SWEPT.call_once(|| drop(std::thread::Builder::new().name("frames-sweep".into()).spawn(move || sweep(&d))));
@@ -104,8 +103,8 @@ impl Drop for Exchange {
     }
 }
 
-/// Remove exchange files in `dir` that no process has open: left by EffectCraft versions without
-/// delete-on-close that were killed or crashed. A file in use can't be opened without sharing.
+/// Remove exchange files in `dir` that no process has open: left when EffectCraft or a helper was
+/// killed or crashed. A file in use can't be opened without sharing.
 #[cfg(windows)]
 fn sweep(dir: &Path) {
     use std::os::windows::fs::OpenOptionsExt;
@@ -163,14 +162,10 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn the_file_goes_when_the_last_handle_closes() {
-        let mut a = Exchange::create().unwrap();
-        let p = a.path().to_path_buf();
-        let b = Exchange::open(&p).unwrap();
-        a.owned = false; // as if EffectCraft were killed: its handle closes, nothing removes the file
-        drop(a);
-        assert!(p.exists(), "still open by the helper");
-        drop(b);
-        assert!(!p.exists());
+    fn a_helper_can_open_the_file_without_delete_sharing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let a = Exchange::create().unwrap();
+        // FILE_SHARE_READ | FILE_SHARE_WRITE, as a helper in another language may open it.
+        assert!(OpenOptions::new().read(true).write(true).share_mode(3).open(a.path()).is_ok());
     }
 }
