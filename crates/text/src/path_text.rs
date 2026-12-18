@@ -167,11 +167,18 @@ pub fn arc_positions(xs: &[f64], visible: Range<usize>, line: [f64; 2], ends: [f
         let (pivot_span, edge_span) = (x1 - x0, ends[1] - ends[0]);
         let pivots_meet = pivot_span.abs() < 1e-9;
         let apart = fitted.iter().any(|x| (x - x0).abs() >= 1e-9);
-        let edges_usable = seam && apart && edge_span.abs() >= 1e-9 && (pivots_meet || edge_span.signum() == pivot_span.signum());
+        // The edges enclose every fitted pivot (their slots reach past the first and last), so an
+        // edge span narrower than the pivots' spread is not the line's extent: dividing by it
+        // would scatter the characters round the loop.
+        let (lo, hi) = fitted.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+        let edges_usable = seam && apart && edge_span.abs() >= (hi - lo).max(1e-9) && (pivots_meet || edge_span.signum() == pivot_span.signum());
         let (l0, l1) = match (edges_usable, pivots_meet) {
             (true, _) => (ends[0], ends[1]),
             (false, false) => (x0, x1),
-            (false, true) if seam => return xs.iter().map(|x| a + x - x0).collect(),
+            // The loop's content keeps its shape, translated onto the start, when its edges
+            // give a span (a single visible character's trailing white space keeps its place).
+            (false, true) if seam && edge_span.abs() >= 1e-9 => return xs.iter().map(|x| a + x - x0).collect(),
+            // The pivots coincide and the edges give no span: the characters collapse to the start.
             (false, true) => return vec![a; xs.len()],
         };
         return xs.iter().map(|x| a + (b - a) * (x - l0) / (l1 - l0)).collect();
@@ -279,6 +286,21 @@ mod tests {
         assert_eq!(arc_positions(&[-2.5, -7.5, -12.5], 0..3, [0.0, 0.0], [-7.5, -7.5], 0, &fit), vec![0.0, 50.0, 100.0]);
         assert_eq!(arc_positions(&[5.0, 5.0], 0..2, [0.0, 10.0], [0.0, 10.0], 0, &fit), vec![0.0, 0.0]);
         assert_eq!(arc_positions(&[5.0, 15.0, 5.0], 0..3, [0.0, 20.0], [0.0, 20.0], 0, &fit), vec![25.0, 75.0, 25.0]);
+    }
+
+    #[test]
+    fn a_narrow_edge_span_does_not_scatter_the_pivots_round_a_loop() {
+        let fit = PathFit { length: 100.0, closed: true, first_margin: 0.0, last_margin: 0.0, force: true };
+        let pos = arc_positions(&[5.0, 6.0, 7.0], 0..3, [0.0, 20.0], [0.0, 0.001], 0, &fit);
+        assert!(pos.iter().all(|p| (0.0..=100.0).contains(p)), "{pos:?}");
+        assert!(pos.windows(2).all(|w| w[1] > w[0]), "{pos:?}");
+    }
+
+    #[test]
+    fn a_loop_whose_pivots_and_edges_all_coincide_collapses_to_its_start() {
+        let fit = PathFit { length: 100.0, closed: true, first_margin: 30.0, last_margin: 0.0, force: true };
+        let pos = arc_positions(&[5.0, 15.0, 5.0], 0..3, [0.0, 20.0], [0.0, 0.0], 0, &fit);
+        assert!(pos.iter().all(|p| (p - 30.0).abs() < 1e-9), "{pos:?}");
     }
 
     #[test]

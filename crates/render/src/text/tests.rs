@@ -432,6 +432,9 @@ fn forced_text_on_a_partial_arc_of_a_loop_puts_its_end_pivots_on_the_margins() {
         let mut l = text_layer(&mut p, &comp, TextDoc { tracking, ..doc("AAAA", 30.0) });
         mask(&mut p, &mut l, &square, true);
         set(&mut l, "text/pathOptions/path", Value::Enum(1));
+        // A clockwise loop runs inside, counter-clockwise, unless Reverse Path flips it: this one
+        // is to run clockwise from its first vertex, so Reverse Path is on.
+        set(&mut l, "text/pathOptions/reversePath", Value::Bool(true));
         set(&mut l, "text/pathOptions/forceAlignment", Value::Bool(true));
         set(&mut l, "text/pathOptions/firstMargin", Value::Scalar(100.0));
         set(&mut l, "text/pathOptions/lastMargin", Value::Scalar(300.0));
@@ -455,6 +458,28 @@ fn forced_text_on_a_partial_arc_of_a_loop_puts_its_end_pivots_on_the_margins() {
             assert!(off.iter().all(|d| d.abs() < 3.0), "the middle pivots are off even spacing by {off:?}: {c:?}");
         }
     }
+}
+
+#[test]
+fn a_single_tracked_character_on_a_loop_stays_where_it_is() {
+    let square = [[100.0, 100.0], [300.0, 100.0], [300.0, 300.0], [100.0, 300.0]];
+    let centre_for = |tracking: f64| {
+        let (mut p, cid, comp) = setup(400, 400);
+        let mut l = text_layer(&mut p, &comp, TextDoc { tracking, ..doc("A", 30.0) });
+        mask(&mut p, &mut l, &square, true);
+        set(&mut l, "text/pathOptions/path", Value::Enum(1));
+        // Clockwise from its first vertex: Reverse Path on (see the partial arc test).
+        set(&mut l, "text/pathOptions/reversePath", Value::Bool(true));
+        set(&mut l, "text/pathOptions/forceAlignment", Value::Bool(true));
+        set(&mut l, "text/pathOptions/firstMargin", Value::Scalar(100.0));
+        p.comp_mut(cid).unwrap().layers.push(l);
+        let g = glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]);
+        assert_eq!(g.len(), 1);
+        effectcraft_path::bounds(std::slice::from_ref(&g[0].0)).unwrap().center()
+    };
+    // Tracking has no gap to fill round one character, so the glyph's centre does not move.
+    let (plain, tracked) = (centre_for(0.0), centre_for(300.0));
+    assert!((plain - tracked).hypot() < 1.0, "{plain:?} against {tracked:?}");
 }
 
 #[test]

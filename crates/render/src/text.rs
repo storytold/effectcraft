@@ -847,9 +847,14 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
         while li_end < n && lay.glyphs[li_end].line_index == line {
             li_end += 1;
         }
+        // A line of one visible character is not fitted (it stays on First Margin), so it has no
+        // closing gap to make up.
         if forced_loop {
-            let tail = line_content(&lay.glyphs, li_start..li_end).end - 1;
-            closing_tracking[tail] = lay.styles.get(lay.glyphs[tail].run).map_or(0.0, |st| f64::from(effectcraft_text::text_style(st).tracking_step()));
+            let content = line_content(&lay.glyphs, li_start..li_end);
+            if content.clone().filter(|&gi| !lay.glyphs[gi].is_space).count() > 1 {
+                let tail = content.end - 1;
+                closing_tracking[tail] = lay.styles.get(lay.glyphs[tail].run).map_or(0.0, |st| f64::from(effectcraft_text::text_style(st).tracking_step()));
+            }
         }
         let mut pen = 0.0;
         let justify = lay.layout.lines.get(line).and_then(|l| paras.get(l.para)).map_or(doc.justify, |p| p.justify);
@@ -950,10 +955,12 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
         let (outline, adv) = match subs[gi] {
             Some(c) => {
                 let (p, a) = substituted_glyph(ctx, st, c);
+                // The slot the pivot sits in includes the closing tracking of a loop's last character.
+                let slot = g.advance + closing_tracking[gi];
                 let dx = match x.char_align {
                     0 => 0.0,
-                    2 => g.advance - a,
-                    _ => (g.advance - a) / 2.0,
+                    2 => slot - a,
+                    _ => (slot - a) / 2.0,
                 };
                 (kurbo::Affine::translate((dx, 0.0)) * p, g.advance)
             }
