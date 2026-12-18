@@ -170,6 +170,8 @@ pub enum Dialog {
     GradientEditor,
     /// Delete a user template from Home? (`panels::templates`).
     DeleteTemplate,
+    /// File ▸ Import ▸ File… / Multiple Files…: the import file browser (`panels::import_dialog`).
+    ImportFile,
 }
 
 /// A non-blocking file dialog's answer for the command that asked (`menus::dialog_answered`).
@@ -346,6 +348,15 @@ impl ErrorToast {
     }
 }
 
+struct InputWaiter {
+    /// Original length of this request, excluding native Edit events between requests.
+    event_count: usize,
+    /// Events up to this request's end still queued in its own source.
+    /// Zero waits for the in-flight batch and a non-discarded pass.
+    remaining: usize,
+    reply: Sender<serde_json::Value>,
+}
+
 pub struct EffectcraftApp {
     pub session: Session,
     pub ui: UiState,
@@ -385,10 +396,16 @@ pub struct EffectcraftApp {
     want_paint: bool,
     /// The synthetic batch moved into raw input has not been applied by a UI pass yet.
     synthetic_in_flight: bool,
+    /// Modifiers held by a control drag from its runtime press through its release.
+    control_drag: Option<craft_keymap::Mods>,
+    /// The root pass carried this drag step, even if another viewport is still busy.
+    drag_step_applied: bool,
     /// The events of that batch while egui applies them (never fed to a second pass).
     synthetic_in_flight_events: Vec<egui::Event>,
     /// The viewer scale the last UI pass drew at: playback prefetches without a viewer pass.
     last_viewer_scale: Option<f64>,
+    /// Scale Auto measured before applying the CPU preview mode's resolution limit.
+    viewer_base_scale: Option<(effectcraft_engine::project::ItemId, f64)>,
     pub(crate) control_rx: Option<Receiver<ControlRequest>>,
     /// Agents in the open window through the ArtCraft Launcher's switch ([`agents::Agents`]).
     #[cfg(not(target_arch = "wasm32"))]
@@ -401,8 +418,10 @@ pub struct EffectcraftApp {
     pub(crate) agent_pending: usize,
     /// The batch handed to egui ([`Self::synthetic_in_flight`]) is the agent's.
     pub(crate) agent_in_flight: bool,
+    /// Last applied synthetic press or move, for release after withdrawal or revocation.
+    synthetic_pointer: Option<egui::Pos2>,
     /// The agent's `AfterInput` replies, answered once its own input was applied (or dropped).
-    pub(crate) agent_waiters: Vec<Sender<serde_json::Value>>,
+    agent_waiters: Vec<InputWaiter>,
     pub(crate) deferred: Vec<(ControlRequest, f64)>,
     /// Requests a tick left to the next one when it ran out of [`EffectcraftApp::control_budget`],
     /// in the order they came, with their retry deadline once they ran (#3328).
@@ -413,7 +432,7 @@ pub struct EffectcraftApp {
     pub(crate) synthetic: Vec<egui::Event>,
     /// Input from floating panels' own OS windows for the main window's next frame.
     pub(crate) forwarded: ForwardedInput,
-    pub(crate) input_waiters: Vec<Sender<serde_json::Value>>,
+    input_waiters: Vec<InputWaiter>,
     /// Control requests waiting for an offloaded job (`wait: true` in the browser).
     pub(crate) job_waiters: Vec<(control::JobWaiter, Sender<serde_json::Value>)>,
     pub(crate) script_waiters: Vec<(u32, Sender<serde_json::Value>)>,
@@ -435,6 +454,8 @@ pub struct EffectcraftApp {
     pub(crate) passive_tex: std::collections::HashMap<u32, (FrameKey, panels::viewers::PassiveTexture)>,
     /// The last GPU frame shown: its egui texture id (registered with egui-wgpu), key and texture.
     pub(crate) viewer_native: Option<(egui::TextureId, FrameKey, Arc<effectcraft_gpu::DisplayFrame>)>,
+    /// Dedicated binding for the last native frame actually shown by Video Preview.
+    pub(crate) video_native: Option<(egui::TextureId, FrameKey, [usize; 2])>,
     /// The texture the viewer draws and its frame key (CPU or GPU frame).
     /// (`None` texture: a half-float frame, drawn by the display pass.)
     pub(crate) viewer_shown: Option<(Option<egui::TextureId>, FrameKey)>,

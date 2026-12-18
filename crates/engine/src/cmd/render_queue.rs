@@ -541,9 +541,11 @@ fn module_mut(it: &mut RenderQueueItem, m: usize) -> &mut OutputModule {
     if m == 0 { &mut it.output } else { &mut it.extra_outputs[m - 1] }
 }
 
-/// A finished item that is edited goes back to Queued (AE re-queues on change).
+/// A finished item that is edited goes back to Queued (AE re-queues on change). A Done item has
+/// its Render box unticked by the render, so editing it ticks the box again.
 fn requeue(it: &mut RenderQueueItem) {
-    if it.render && !matches!(it.status, RenderStatus::Rendering) {
+    if (it.render || matches!(it.status, RenderStatus::Done)) && !matches!(it.status, RenderStatus::Rendering) {
+        it.render = true;
         it.status = RenderStatus::Queued;
     }
 }

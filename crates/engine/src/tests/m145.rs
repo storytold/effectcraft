@@ -53,6 +53,35 @@ fn split_layers_go_above_or_below_the_original() {
 }
 
 #[test]
+fn split_layers_keep_the_active_track_matte() {
+    for split_matte in [false, true] {
+        let mut s = session();
+        let fill = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+        let matte = solid(&mut s, "#ffffff");
+        s.execute("layer.setTrackMatte", json!({"layer": fill, "matte": matte, "kind": "alpha"})).unwrap();
+        let original = layer(&s, fill).track_matte.unwrap();
+        let comp = s.active_comp_id().unwrap();
+        let samples = |s: &Session, seconds| {
+            let img = s.render(comp, Tick::from_seconds_f64(seconds), RenderOpts::default());
+            [img.get(32, 24), img.get(4, 24)]
+        };
+        let uncut = samples(&s, 1.0);
+        assert!(uncut[0][3] > uncut[1][3]);
+
+        s.set_time(Tick::from_seconds_f64(1.0));
+        let layers = if split_matte { vec![fill, matte] } else { vec![fill] };
+        let split = s.execute("edit.splitLayer", json!({"layers": layers})).unwrap();
+        let new_fill = split[0].as_u64().unwrap();
+        let target = if split_matte { split[1].as_u64().unwrap() } else { matte };
+        assert_eq!(samples(&s, 0.9), uncut, "last frame before the cut");
+        assert_eq!(samples(&s, 1.0), uncut, "first frame after the cut, split_matte={split_matte}");
+        assert_eq!(layer(&s, fill).track_matte, Some(original));
+        let link = layer(&s, new_fill).track_matte.unwrap();
+        assert_eq!((link.layer, link.kind), (LayerId(target), original.kind));
+    }
+}
+
+#[test]
 fn new_masks_cycle_colours_only_when_asked() {
     let mut s = session();
     let a = solid(&mut s, "#ff0000");
@@ -612,6 +641,51 @@ fn compatibility_report_and_logging() {
     assert!(std::fs::read_to_string(&file).unwrap().contains("logging enabled"));
     s.execute("help.enableLogging", json!({"on": false})).unwrap();
     assert!(!crate::logging::is_enabled());
+}
+
+/// #4771: the report splits the memory into what each kind of cache holds, adding up to the
+/// caches' figure in use, and the process's own memory, of which the rest is not counted by the caches;
+/// the cache fields it had keep their meaning.
+#[test]
+fn the_report_splits_memory_into_the_caches_and_the_rest() {
+    use effectcraft_render::memory::{Accountant, Candidate, MemoryHolder};
+    struct Held;
+    impl MemoryHolder for Held {
+        fn name(&self) -> &'static str {
+            "report test holder"
+        }
+        fn bytes(&self) -> usize {
+            1234
+        }
+        fn oldest(&self) -> Option<Candidate> {
+            None
+        }
+        fn drop_oldest(&self) -> usize {
+            0
+        }
+    }
+    let held: std::sync::Arc<dyn MemoryHolder> = std::sync::Arc::new(Held);
+    Accountant::global().register(&held);
+    let mut s = session();
+    let r = s.execute("help.systemReport", json!({"quiet": true})).unwrap();
+    let c = &r["caches"];
+    assert!(c["budget"].is_string() && c["reduced"].is_boolean(), "{r}");
+    let in_use = c["inUseBytes"].as_u64().unwrap();
+    assert_eq!(c["inUse"], format!("{:.1} GB", in_use as f64 / (1u64 << 30) as f64).as_str(), "{r}");
+    let holders = c["holders"].as_array().unwrap();
+    assert_eq!(holders.iter().map(|h| h["bytes"].as_u64().unwrap()).sum::<u64>(), in_use, "{r}");
+    assert!(holders.iter().any(|h| h["holder"] == "report test holder" && h["bytes"] == 1234), "{r}");
+    let text = crate::commands::report_text_for_tests(&r);
+    assert!(text.contains("Cache memory by kind: ") && text.contains("report test holder"), "{text}");
+    match r["process"].as_object() {
+        Some(p) => {
+            let resident = p["residentBytes"].as_u64().unwrap();
+            assert_eq!(p["notInCachesBytes"].as_u64().unwrap(), resident.saturating_sub(in_use), "{r}");
+            assert!(text.contains("Process memory: ") && text.contains("not counted by the caches"), "{text}");
+        }
+        None => assert!(crate::sysinfo::process_memory().is_none() && text.contains("Process memory: unknown"), "{r}"),
+    }
+    drop(held);
 }
 
 // ---------------------------------------------------------------- VR

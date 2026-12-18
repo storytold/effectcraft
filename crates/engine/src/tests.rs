@@ -28,9 +28,11 @@ mod fidelity;
 mod frame_export;
 mod fuzz_open;
 mod history;
+mod id_refs;
 mod import_photocraft;
 mod import_project;
 mod instance3d;
+mod key_edit_comp;
 mod key_metadata_order;
 mod key_time;
 mod keyframe_text;
@@ -89,6 +91,13 @@ pub(super) fn out_dir(name: &str) -> std::path::PathBuf {
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
+}
+
+/// A path `name` in a folder of its own that is removed with the returned guard.
+pub(super) fn tmp(name: &str) -> (tempfile::TempDir, String) {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join(name).to_string_lossy().to_string();
+    (d, path)
 }
 
 pub(super) fn open(json: &str) -> Session {

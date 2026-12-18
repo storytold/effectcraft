@@ -49,15 +49,53 @@ fn has_selected_footage(s: &Session) -> std::result::Result<(), String> {
     if original_path(s).is_some() { Ok(()) } else { Err("select a footage item or layer".into()) }
 }
 
-fn undo(s: &mut Session, _: &Value) -> Result<Value> {
-    let label = s.history.undo.last().map(|u| u.0.clone());
-    s.undo();
-    Ok(json!({"undone": label}))
+/// The `expect` check of `edit.undo`, `edit.redo`, `edit.history` and `edit.history.goto`: when the
+/// params name a state id (as `edit.history.list` writes it), that state must be the current one,
+/// else the command refuses before it changes anything.
+pub(crate) fn check_expect(s: &Session, p: &Value, cmd: &str) -> Result<()> {
+    let Some(expected) = p.get("expect").filter(|v| !v.is_null()) else { return Ok(()) };
+    let Some(expected) = expected.as_str() else {
+        return Err(super::bad(cmd, "`expect` is a state id as `edit.history.list` writes it, for example \"s1f\""));
+    };
+    let current = s.current_state_id();
+    if expected != current {
+        return Err(super::bad(cmd, format!("expected state `{expected}` but the current state is `{current}`; nothing was changed")));
+    }
+    Ok(())
 }
-fn redo(s: &mut Session, _: &Value) -> Result<Value> {
+
+/// The `steps` of `edit.undo` and `edit.redo`: a whole number of at least 1, default 1.
+fn steps_param(p: &Value, cmd: &str) -> Result<u64> {
+    match p.get("steps").filter(|v| !v.is_null()) {
+        None => Ok(1),
+        Some(v) => v.as_u64().filter(|n| *n >= 1).ok_or_else(|| super::bad(cmd, "`steps` is a whole number of at least 1")),
+    }
+}
+
+/// `edit.undo`: takes back `steps` edits (default 1) as one command, so no other controller's edit
+/// can come between two of them. `expect` is checked once, before the first; a wrong one refuses
+/// the whole call. The steps stop early when the history runs out: `steps` in the answer is how
+/// many were taken back, `undone` the label of the first.
+fn undo(s: &mut Session, p: &Value) -> Result<Value> {
+    check_expect(s, p, "edit.undo")?;
+    let steps = steps_param(p, "edit.undo")?;
+    let label = s.history.undo.last().map(|u| u.0.clone());
+    let mut done = 0u64;
+    while done < steps && s.undo() {
+        done += 1;
+    }
+    Ok(json!({"undone": label.filter(|_| done > 0), "steps": done}))
+}
+/// `edit.redo`: [`undo`]'s counterpart, `redone` the label of the first step put back.
+fn redo(s: &mut Session, p: &Value) -> Result<Value> {
+    check_expect(s, p, "edit.redo")?;
+    let steps = steps_param(p, "edit.redo")?;
     let label = s.history.redo.last().map(|u| u.0.clone());
-    s.redo();
-    Ok(json!({"redone": label}))
+    let mut done = 0u64;
+    while done < steps && s.redo() {
+        done += 1;
+    }
+    Ok(json!({"redone": label.filter(|_| done > 0), "steps": done}))
 }
 
 fn select_all(s: &mut Session, _: &Value) -> Result<Value> {
@@ -240,14 +278,14 @@ fn delete_selection(s: &mut Session, p: &Value) -> Result<Option<Value>> {
     Ok(None)
 }
 
-/// Removes layers `ids` from comp `cid` in one undoable step, and clears what referred to them.
-fn clear_layers(s: &mut Session, cid: ItemId, ids: &[LayerId]) -> Result<()> {
-    // Children of deleted layers are unparented where they are (like After Effects).
-    let comp = s.project.comp(cid).ok_or(crate::EngineError::NoComp)?;
+/// Compute compensation while all parents still exist. Apply before cloning any split tails.
+fn prepare_removal<'a>(s: &Session, cid: ItemId, comp: &Comp, ids: &'a [LayerId]) -> impl FnOnce(&mut Comp) + use<'a> {
     let orphans: Vec<LayerId> = comp.layers.iter().filter(|l| !ids.contains(&l.id) && l.parent.is_some_and(|p| ids.contains(&p))).map(|l| l.id).collect();
     let fixes = super::layer::parent_fixes(s, cid, &orphans, None);
-    s.edit("Clear", None, |proj, st| {
-        let comp = proj.comp_mut(cid).ok_or(crate::EngineError::NoComp)?;
+    move |comp| {
+        if ids.is_empty() {
+            return;
+        }
         comp.layers.retain(|l| !ids.contains(&l.id));
         for l in &mut comp.layers {
             if l.parent.is_some_and(|p| ids.contains(&p)) {
@@ -275,6 +313,15 @@ fn clear_layers(s: &mut Session, cid: ItemId, ids: &[LayerId]) -> Result<()> {
                 }
             });
         }
+    }
+}
+
+/// Removes layers `ids` from comp `cid` in one undoable step, and clears what referred to them.
+fn clear_layers(s: &mut Session, cid: ItemId, ids: &[LayerId]) -> Result<()> {
+    let remove = prepare_removal(s, cid, s.project.comp(cid).ok_or(EngineError::NoComp)?, ids);
+    s.edit("Clear", None, |proj, st| {
+        let comp = proj.comp_mut(cid).ok_or(crate::EngineError::NoComp)?;
+        remove(comp);
         st.selected_layers.clear();
         st.selected_props.clear();
         st.selected_keys.clear();
@@ -776,6 +823,7 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
         let mut next = proj.next_id;
         let comp = proj.comp_mut(cid).ok_or(crate::EngineError::NoComp)?;
         let mut created = vec![];
+        let mut map = vec![];
         for id in &ids {
             let Some(i) = comp.layers.iter().position(|l| l.id == *id) else { continue };
             if !(t > comp.layers[i].in_point && t < comp.layers[i].out_point) {
@@ -786,8 +834,12 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
             b.in_point = t;
             comp.layers[i].out_point = t;
             created.push(b.id);
+            map.push((*id, b.id));
             comp.layers.insert(if above { i } else { i + 1 }, b);
         }
+        // A second half whose matte or parent was split too follows that layer's second half,
+        // which is the one alive after the cut; links to layers not split stay as they were.
+        relink_copies(comp, &map);
         proj.next_id = next;
         st.selected_layers = created.clone();
         Ok(created)
@@ -864,10 +916,18 @@ fn work_area_cut(s: &mut Session, p: &Value, extract: bool) -> Result<Value> {
         v if v.is_empty() => comp.layers.iter().map(|l| l.id).collect(),
         v => v,
     };
+    let removed: Vec<_> = comp
+        .layers
+        .iter()
+        .filter(|l| !l.switches.locked && l.out_point > a && l.in_point < b && l.in_point >= a && l.out_point <= b && ids.contains(&l.id))
+        .map(|l| l.id)
+        .collect();
+    let remove = prepare_removal(s, cid, comp, &removed);
     let gap = b - a;
     s.edit(if extract { "Extract Work Area" } else { "Lift Work Area" }, None, |proj, st| {
         let mut next = proj.next_id;
         let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
+        remove(c);
         let shift = |l: &mut Layer, d: Tick| {
             l.start_time += d;
             l.in_point += d;
@@ -887,8 +947,6 @@ fn work_area_cut(s: &mut Session, p: &Value, extract: bool) -> Result<Value> {
                     shift(&mut c.layers[i], Tick::ZERO - gap);
                 }
                 i += 1;
-            } else if lin >= a && lout <= b {
-                c.layers.remove(i);
             } else if lin < a && lout > b {
                 // Split around the work area: the layer keeps the head, a copy takes the tail.
                 let mut tail = c.layers[i].clone();
@@ -913,6 +971,8 @@ fn work_area_cut(s: &mut Session, p: &Value, extract: bool) -> Result<Value> {
         }
         let alive: Vec<LayerId> = c.layers.iter().map(|l| l.id).collect();
         st.selected_layers.retain(|l| alive.contains(l));
+        st.selected_props.retain(|(l, _)| !removed.contains(l));
+        st.selected_keys.retain(|k| !removed.contains(&k.layer));
         proj.next_id = next;
         Ok(())
     })?;
@@ -1044,8 +1104,24 @@ fn purge(s: &mut Session, _: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!("edit.undo", "Undo", ["Edit"], Some("Cmd+Z"), "{}", can_undo, undo),
-        cmd!("edit.redo", "Redo", ["Edit"], Some("Cmd+Shift+Z"), "{}", can_redo, redo),
+        cmd!(
+            "edit.undo",
+            "Undo",
+            ["Edit"],
+            Some("Cmd+Z"),
+            "{steps?: how many (default 1; stops early when the history runs out, the answer counts them), expect?: state id (from edit.history.list; refused, changing nothing, when it is not the current state)}",
+            can_undo,
+            undo
+        ),
+        cmd!(
+            "edit.redo",
+            "Redo",
+            ["Edit"],
+            Some("Cmd+Shift+Z"),
+            "{steps?: how many (default 1; stops early when nothing is left to redo, the answer counts them), expect?: state id (from edit.history.list; refused, changing nothing, when it is not the current state)}",
+            can_redo,
+            redo
+        ),
         cmd!(
             "edit.cut",
             "Cut",
@@ -1151,7 +1227,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Go to History State",
             [],
             None,
-            "{index? (from edit.history.list) | id? | steps? (negative = back along the line)}",
+            "{index? (from edit.history.list) | id? | steps? (negative = back along the line), expect?: state id (refused when it is not the current state)}",
             always,
             history_goto
         ),
@@ -1168,9 +1244,11 @@ fn history_list(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 /// `edit.history.goto`: jump to a state by `index` (from `edit.history.list`), `id`, or
-/// `steps` along the working line (negative = back, like Undo).
+/// `steps` along the working line (negative = back, like Undo). With `expect`, the jump is made
+/// only while that state is the current one.
 fn history_goto(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "edit.history.goto";
+    check_expect(s, p, c)?;
     if let Some(n) = p.get("steps").and_then(Value::as_i64) {
         for _ in 0..n.unsigned_abs() {
             let moved = if n < 0 { s.undo() } else { s.redo() };
