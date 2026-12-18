@@ -1005,9 +1005,19 @@ fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Optio
     };
     let mut extents: std::collections::HashMap<usize, [f64; 4]> = std::collections::HashMap::new();
     if grouping != 0 {
+        // A line's logically trailing white space is not part of its group, at either visual end:
+        // right-to-left text puts it before the content, where its origin would widen the group.
+        let mut last_content = vec![None; lay.lines];
+        for g in &lay.glyphs {
+            if !g.is_space
+                && let Some(slot) = last_content.get_mut(g.line_index)
+            {
+                *slot = Some(slot.map_or(g.char_index, |last: usize| last.max(g.char_index)));
+            }
+        }
         for gi in 0..n {
             let g = &lay.glyphs[gi];
-            if g.is_space && grouping == 1 {
+            if g.is_space && (grouping == 1 || last_content.get(g.line_index).copied().flatten().is_some_and(|last| g.char_index > last)) {
                 continue;
             }
             let o = origin(gi);

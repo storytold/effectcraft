@@ -84,8 +84,15 @@ impl TextPlacement {
                 && self.layout.line_of_char(k) == line
                 && self.cells.get(k).copied().flatten().is_some_and(|cell| edge_distance(&cell, base) < 0.5)
         };
-        let own = [Some(ci), ci.checked_sub(1)].into_iter().flatten().find(|&k| beside(k)).and_then(|k| self.frame(k));
-        let m = own.unwrap_or_else(|| self.frame_or_neighbour(ci.min(self.layout.chars.saturating_sub(1))));
+        // A neighbour scaled to nothing would collapse the caret to a point: take the other
+        // character beside it, and if every map collapses it (a 0% Scale on the whole text) stand
+        // the laid-out caret at the point it collapsed to.
+        let keeps_caret = |m: &Mat3| apply(m, top).distance(apply(m, bottom)) > 1e-9;
+        let own = [Some(ci), ci.checked_sub(1)].into_iter().flatten().filter(|&k| beside(k)).filter_map(|k| self.frame(k)).find(keeps_caret);
+        let neighbour = self.frame_or_neighbour(ci.min(self.layout.chars.saturating_sub(1)));
+        let m = own
+            .or_else(|| keeps_caret(&neighbour).then_some(neighbour))
+            .unwrap_or_else(|| Mat3::translate(vec2(apply(&neighbour, base).x - base.x, apply(&neighbour, base).y - base.y)));
         (apply(&m, top), apply(&m, bottom))
     }
 

@@ -1021,6 +1021,23 @@ fn a_caret_sits_on_one_character_beside_a_moved_neighbour() {
 }
 
 #[test]
+fn a_caret_beside_a_character_scaled_to_nothing_keeps_its_length() {
+    let d = doc("ABC", 30.0);
+    let layout = layout_doc(&d);
+    let collapsed = Mat3::scale(vec2(0.0, 0.0));
+    let frames = vec![Some(Mat3::IDENTITY), Some(collapsed), Some(Mat3::IDENTITY)];
+    let placed = TextPlacement::new(&d, Placed { frames, layout: layout.clone(), fallback: Mat3::IDENTITY, on_path: false });
+    // The character after boundary 1 is scaled to nothing; the one before it stands as laid out.
+    assert_eq!(placed.caret(1), layout.caret(1));
+    // With every character scaled to nothing the caret still stands, at the collapse point.
+    let frames = vec![Some(collapsed); layout.chars];
+    let placed = TextPlacement::new(&d, Placed { frames, layout: layout.clone(), fallback: Mat3::IDENTITY, on_path: false });
+    let (top, bottom) = placed.caret(1);
+    let (laid_top, laid_bottom) = layout.caret(1);
+    assert!((top.distance(bottom) - laid_top.distance(laid_bottom)).abs() < 1e-9, "{top:?}..{bottom:?}");
+}
+
+#[test]
 fn text_scaled_to_nothing_still_takes_clicks_where_it_lies() {
     let d = doc("HELLO", 30.0);
     let layout = layout_doc(&d);
@@ -1057,6 +1074,24 @@ fn a_trailing_space_does_not_move_the_anchor_group_of_straight_text() {
     };
     let alone = centres("AB");
     let with = centres("AB ");
+    assert_eq!(alone.len(), with.len());
+    for (a, b) in alone.iter().zip(&with) {
+        assert!(a.distance(*b) < 1e-6, "{alone:?} became {with:?}");
+    }
+    // Right-to-left, the trailing space lies before the letters: it widens no group there either.
+    let rtl_centres = |text: &str| {
+        let (mut p, cid, comp) = setup(400, 200);
+        let d = TextDoc { direction: effectcraft_keyframe::text_doc::Direction::Rtl, ..doc(text, 40.0) };
+        let mut l = text_layer(&mut p, &comp, d);
+        animator(&mut p, &mut l, &["rotation"], &["range"]);
+        set(&mut l, "text/animators/#1/properties/rotation", Value::Scalar(90.0));
+        set(&mut l, "text/moreOptions/anchorGrouping", Value::Enum(2));
+        p.comp_mut(cid).unwrap().layers.push(l);
+        let glyphs = glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]);
+        glyphs.iter().map(|g| effectcraft_path::bounds(std::slice::from_ref(&g.0)).unwrap().center()).collect::<Vec<_>>()
+    };
+    let alone = rtl_centres("\u{05D0}\u{05D1}");
+    let with = rtl_centres("\u{05D0}\u{05D1} ");
     assert_eq!(alone.len(), with.len());
     for (a, b) in alone.iter().zip(&with) {
         assert!(a.distance(*b) < 1e-6, "{alone:?} became {with:?}");
