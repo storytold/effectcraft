@@ -231,7 +231,11 @@ pub(crate) fn native_file_dialog(_: &JsValue, args: &[JsValue], ctx: &mut Contex
                 let _ = with_active(|a| {
                     let picked: Vec<_> =
                         paths.as_array().into_iter().flatten().filter_map(J::as_str).map(|p| (a.host, crate::runtime::normalize(p), folder)).collect();
-                    a.session.script_ui.picked_paths.extend(picked);
+                    for pick in picked {
+                        if !a.session.script_ui.picked_paths.contains(&pick) {
+                            a.session.script_ui.picked_paths.push(pick);
+                        }
+                    }
                     Ok(())
                 });
                 return Ok(js_str(&paths.to_string()));

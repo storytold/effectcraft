@@ -432,8 +432,8 @@ fn files_picked_in_a_file_dialog_can_be_read_by_their_script() {
 }
 
 /// #3241: a file picked in an open dialog grants that path only. When a folder stands at the
-/// picked path (the file was replaced after the pick), what is inside it stays refused; only a
-/// folder dialog's pick grants its contents.
+/// picked path (here a folder is picked in the open dialog), what is inside it stays refused;
+/// only a folder dialog's pick grants its contents.
 #[test]
 fn a_picked_file_does_not_grant_what_is_inside_a_folder_at_its_path() {
     let dir = std::env::temp_dir().join(format!("ec-script-picked-file-{}", std::process::id()));
@@ -454,6 +454,22 @@ fn a_picked_file_does_not_grant_what_is_inside_a_folder_at_its_path() {
     let r = s.execute("scriptui.fileDialog", json!({"paths": [item.to_string_lossy()]})).unwrap();
     assert_eq!(r["result"], json!("refused"), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #3241: a path the same script picks again is recorded once, so a long-lived script that keeps
+/// picking the same file doesn't grow the list (and the scan of it on every file operation).
+#[test]
+fn picking_the_same_path_again_is_recorded_once() {
+    let mut s = session();
+    s.script_ui.answers_file_dialogs = true;
+    let o = run_code(&mut s, r#"File.openDialog("a"); File.openDialog("b"); File.openDialog("c"); "done""#, "pick.jsx");
+    assert!(o.waiting, "{o:?}");
+    s.execute("scriptui.fileDialog", json!({"paths": ["/media/song.wav"]})).unwrap();
+    assert_eq!(s.script_ui.picked_paths.len(), 1);
+    // Same path again, still waiting on the third dialog.
+    s.execute("scriptui.fileDialog", json!({"paths": ["/media/song.wav"]})).unwrap();
+    assert_eq!(s.script_ui.picked_paths.len(), 1, "{:?}", s.script_ui.picked_paths);
+    s.execute("scriptui.fileDialog", json!({"paths": ["/media/other.wav"]})).unwrap();
 }
 
 /// A script can't answer or close another script's waiting file dialog (it would take the dialog
