@@ -430,7 +430,24 @@ fn a_rebound_layer_step_chord_in_effect_controls_still_selects_a_neighboring_lay
 
     h.state_mut().session.execute("layer.setSwitch", json!({"layers": [other], "switch": "locked", "value": true})).unwrap();
     select_effect(&mut h);
-    header_arrow_key(&mut h, egui::Key::F8, rebound);
+    // Observe input immediately after dispatch; a later frame discards it regardless.
+    let ctx = egui::Context::default();
+    effectcraft_ui_egui::framework::install_headless(&ctx);
+    let input = egui::RawInput {
+        events: vec![
+            egui::Event::ModifiersChanged(rebound),
+            egui::Event::Key { key: egui::Key::F8, physical_key: None, pressed: true, repeat: false, modifiers: rebound },
+        ],
+        ..Default::default()
+    };
+    ctx.run_ui(input, |ui| {
+        let ctx = ui.ctx();
+        assert!(ctx.input(|i| i.key_pressed(egui::Key::F8)), "the rebound event entered the pass");
+        effectcraft_ui_egui::menus::handle_shortcuts(h.state_mut(), ctx);
+        assert!(!ctx.input(|i| i.key_pressed(egui::Key::F8)), "the no-target chord must not reach a second handler");
+    })
+    .textures_delta
+    .clear();
     assert_eq!(h.state().session.state.selected_layers, vec![lid], "the layer above is locked");
     assert_eq!(h.state().session.state.selected_props, vec![(lid, effect)], "with nowhere to go the rebound chord keeps the effect selected");
 }

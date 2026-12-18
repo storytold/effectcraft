@@ -581,6 +581,7 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
                 && matches!(id.as_str(), "layer.selectNext" | "layer.selectPrevious")
                 && !app.session.has_layer_step_target(id == "layer.selectNext", params.get("add").and_then(Value::as_bool).unwrap_or(false))
             {
+                ctx.input_mut(|i| i.consume_key(mods, key));
                 continue;
             }
             if id == "edit.paste"
