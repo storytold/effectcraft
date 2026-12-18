@@ -717,10 +717,9 @@ impl Written {
                 for (prior, bytes, write) in undo.into_iter().rev() {
                     let restore = match write {
                         Undo::Partial(mut dst) => restore(&mut dst.0, &mut spool, bytes.clone(), None),
-                        Undo::Complete(published, held) => held.map_or_else(|| prior.identity.lock_output(&prior.path), Ok).and_then(|mut dst| {
-                            single_link(&dst.0)?;
-                            restore(&mut dst.0, &mut spool, bytes.clone(), Some(published))
-                        }),
+                        Undo::Complete(published, held) => held
+                            .map_or_else(|| prior.identity.lock_output(&prior.path), Ok)
+                            .and_then(|mut dst| restore(&mut dst.0, &mut spool, bytes.clone(), Some(published))),
                     };
                     if let Err(err) = restore {
                         failures.push_str(&format!("; cannot restore {}: {err} (offset {}, length {})", prior.path, bytes.start, bytes.end - bytes.start));
@@ -807,6 +806,9 @@ fn restore(dst: &mut File, spool: &mut File, original: Range<u64>, published: Op
     {
         return Err(io::Error::other("changed after publication, left in place"));
     }
+    // The file can acquire a second name even after a partial write.
+    // Keep the journal instead of restoring through either link.
+    single_link(dst)?;
     overwrite(dst, spool, original)
 }
 
@@ -1034,6 +1036,25 @@ fn publication_refuses_an_output_whose_name_moved() {
     fs::rename(&path, dir.path().join("moved")).unwrap();
     fs::write(&path, b"successor").unwrap();
     assert!(still_named(&identity, name).is_err());
+}
+
+#[test]
+#[cfg(any(unix, windows))]
+fn rollback_never_restores_through_a_hard_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame");
+    let alias = dir.path().join("alias");
+    fs::write(&path, b"new").unwrap();
+    fs::hard_link(&path, &alias).unwrap();
+    let mut spool = tempfile::tempfile_in(dir.path()).unwrap();
+    spool.write_all(b"newold").unwrap();
+    let mut dst = options().open(&path).unwrap();
+    for published in [None, Some(0..3)] {
+        let error = restore(&mut dst, &mut spool, 3..6, published).unwrap_err();
+        assert!(error.to_string().contains("hard links"), "{error}");
+    }
+    drop(dst);
+    assert_eq!(fs::read(&alias).unwrap(), b"new");
 }
 
 #[test]
@@ -1321,7 +1342,13 @@ mod cleanup_tests {
             Ok(()) => {}
             // Windows may refuse a link to a file this job holds open.
             #[cfg(windows)]
-            Err(e) if e.raw_os_error() == Some(32) => return,
+            Err(e) if e.raw_os_error() == Some(32) => {
+                assert!(!linked.exists());
+                files.publish(None).unwrap();
+                drop(files);
+                assert_eq!(fs::read(&third).unwrap(), b"new");
+                return;
+            }
             Err(e) => panic!("{e}"),
         }
         let error = files.publish(None).unwrap_err().to_string();
