@@ -9,9 +9,37 @@ pub fn pcraft_too_large() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, "PhotoCraft bundle exceeds the 512 MiB input limit")
 }
 
+/// The exact stream whose version the recovery job captured before
+/// probing. The importer must not resolve its name a second time.
+pub enum PictureInput {
+    File(std::fs::File),
+    Bytes { data: std::sync::Arc<[u8]>, version: u64 },
+}
+
+pub(crate) fn metadata_stamp(meta: &std::fs::Metadata) -> Option<crate::footage_reload::Stamp> {
+    let modified = match meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH) {
+        Ok(after) => after.as_nanos(),
+        Err(before) => before.duration().as_nanos().wrapping_neg(),
+    };
+    Some((meta.len(), modified))
+}
+
 /// Host services (file access) injected by the frontend.
 pub trait Services: Send + Sync {
     fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>>;
+    /// Open a recovery candidate under the host's read policy. The probe
+    /// must use this handle, even if another file takes its place.
+    fn open_picture_file(&self, _path: &str) -> std::io::Result<std::fs::File> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn picture_input(&self, path: &str) -> std::io::Result<PictureInput> {
+        self.open_picture_file(path).map(PictureInput::File)
+    }
+    /// Check an already opened recovery file against this service's own
+    /// policy before the caller reads it. Unknown backends cannot vouch for it.
+    fn verify_picture_file(&self, _path: &str, _file: &std::fs::File) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
     /// Content identity for media, independent of its stored path.
     fn file_fingerprint(&self, path: &str) -> std::io::Result<[u8; 32]> {
         Ok(Sha256::digest(self.read_file(path)?).into())
@@ -44,12 +72,10 @@ pub trait Services: Send + Sync {
     fn exists(&self, path: &str) -> bool {
         std::path::Path::new(path).exists()
     }
-    /// A file's size and modification time (nanoseconds since 1970), to notice that it changed
+    /// A file's size and modification time (signed Unix nanoseconds stored as u128), to notice that it changed
     /// on disk (Settings ▸ Import ▸ Reload Footage Changed on Disk); `None` when it can't be read.
     fn stamp(&self, path: &str) -> Option<(u64, u128)> {
-        let meta = std::fs::metadata(path).ok()?;
-        let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-        Some((meta.len(), modified.as_nanos()))
+        metadata_stamp(&std::fs::metadata(path).ok()?)
     }
     /// Keep a file the app made for itself (footage extracted from a template): like
     /// [`Services::write_file`], creating its folder, but never offered as a download (web: it
@@ -82,10 +108,37 @@ pub trait Services: Send + Sync {
     }
 }
 
+/// A snapshot of the opened Windows file or directory. Keeping the
+/// directory handle between recovery attempts would block folder renames.
+#[cfg(windows)]
+pub fn windows_file_id(file: &std::fs::File) -> std::io::Result<(u64, u64, Option<u64>)> {
+    let info = winapi_util::file::information(file)?;
+    Ok((info.volume_serial_number(), info.file_index(), info.creation_time()))
+}
+
 /// Native filesystem.
 pub struct FsServices;
 
 impl Services for FsServices {
+    // The native filesystem has no additional folder policy.
+    fn verify_picture_file(&self, _path: &str, _file: &std::fs::File) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // A named pipe must not wait for a writer before the type check.
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        }
+        let file = options.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        Ok(file)
+    }
     fn file_fingerprint(&self, path: &str) -> std::io::Result<[u8; 32]> {
         use std::io::{Error, ErrorKind, Read};
         if !std::fs::metadata(path)?.is_file() {
@@ -165,6 +218,20 @@ pub trait Importer: Send + Sync {
     /// Probe one file and return footage metadata. Image sequences are the engine's
     /// ([`sequence`]): it groups numbered stills and probes their first file here.
     fn probe(&self, path: &str) -> std::result::Result<effectcraft_project::Footage, String>;
+    /// Re-probe an existing edit using its saved MPEG-2 clock.
+    /// Importers without MPEG support can use the ordinary probe.
+    fn probe_with_origin(&self, path: &str, _mpeg_picture_clock: bool) -> std::result::Result<effectcraft_project::Footage, String> {
+        self.probe(path)
+    }
+    /// Probe a recursive search result from the verified input on the legacy clock.
+    /// Reopening its pathname could select a different file with the same timestamp.
+    fn probe_relink(&self, _path: &str, _input: PictureInput) -> std::result::Result<effectcraft_project::Footage, String> {
+        Err("cannot verify the relink candidate".into())
+    }
+    /// Check an inferred location using only the named stream, without loading side files.
+    fn probe_picture_clock(&self, _path: &str, _input: PictureInput) -> std::result::Result<effectcraft_project::Footage, String> {
+        Err("cannot verify saved MPEG picture timing".into())
+    }
     /// [`probe`](Self::probe), and what the import left out of the file (a 3D model's textures
     /// over the limits), which the import shows the user.
     fn probe_noting(&self, path: &str) -> std::result::Result<(effectcraft_project::Footage, Option<String>), String> {
@@ -187,6 +254,7 @@ mod tests {
     fn fs_services_read_only_regular_files() {
         let dir = std::env::temp_dir();
         assert!(FsServices.read_file(&dir.to_string_lossy()).is_err());
+        assert!(FsServices.open_picture_file(&dir.to_string_lossy()).is_err());
         #[cfg(unix)]
         assert!(FsServices.read_file("/dev/zero").is_err());
         let f = dir.join(format!("ec-services-read-{}.txt", std::process::id()));
