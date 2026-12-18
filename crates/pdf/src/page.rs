@@ -44,7 +44,7 @@ pub fn page_tree(file: &File) -> PageTree {
     /// Collects the pages under `node`, passing on the attributes pages inherit (resources,
     /// MediaBox, CropBox, /Rotate); bounded in depth and page count.
     fn walk(file: &File, node: &Dict, inherited: (Option<Dict>, Option<Vec<f64>>, Option<Vec<f64>>, i32), out: &mut Vec<Page>, depth: usize) -> Option<()> {
-        if depth > 32 || out.len() > 10_000 {
+        if depth > 32 {
             return None;
         }
         let res = file.get_dict(node, "Resources").cloned().or(inherited.0);
@@ -69,6 +69,10 @@ pub fn page_tree(file: &File) -> PageTree {
             // entry so only an absent or explicit null Kids can mean a leaf.
             None if kind != Some("Page") && !matches!(node.get("Kids"), None | Some(Obj::Null)) => return None,
             _ => {
+                // Only a further leaf drops a page. An empty sibling branch is still complete.
+                if out.len() > 10_000 {
+                    return None;
+                }
                 let b = crop.or(media).unwrap_or_else(|| vec![0.0, 0.0, 612.0, 792.0]);
                 let bbox = normalized(&b).unwrap_or([0.0, 0.0, 612.0, 792.0]);
                 // The ArtBox is the page's own (not inherited), clipped to the crop box.

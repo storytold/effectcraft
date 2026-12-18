@@ -298,3 +298,15 @@ fn a_trailer_string_in_a_stream_does_not_refuse_a_later_encrypt_name() {
         assert_eq!(parse(&document("", &[stream])).as_ref(), Ok(&plain), "{open}");
     }
 }
+
+#[test]
+fn an_empty_branch_after_the_page_limit_drops_no_page() {
+    let prefix = "3 0 R ".repeat(10_001);
+    for (last, truncated) in [("6 0 R", false), ("3 0 R", true)] {
+        let bytes = document_with_kids("", &format!("[{prefix}{last}]"), &[(6, 0, "<< /Type /Pages /Kids [] /Count 0 >>".into())]);
+        let file = crate::read::open(&bytes).unwrap();
+        let tree = crate::page::page_tree(&file);
+        assert_eq!(tree.pages.len(), 10_001);
+        assert_eq!(tree.truncated, truncated, "{last}");
+    }
+}
