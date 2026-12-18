@@ -43,6 +43,23 @@ fn first_slice_that_fits<T>(mut rows: usize, mut alloc: impl FnMut(usize) -> Res
     }
 }
 
+/// Test only, with the `slice-rows` feature: at most `EFFECTCRAFT_SAM2_SLICE_ROWS` queries a slice, so a real run can use
+/// slices smaller than any GPU needs. Each slice size used is printed once.
+#[cfg(feature = "slice-rows")]
+fn forced_rows(rows: usize, nq: usize) -> usize {
+    use std::sync::{Mutex, OnceLock, PoisonError};
+    static CAP: OnceLock<Option<usize>> = OnceLock::new();
+    static SEEN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+    let cap = *CAP.get_or_init(|| std::env::var("EFFECTCRAFT_SAM2_SLICE_ROWS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|r| *r > 0));
+    let rows = cap.map_or(rows, |cap| cap.min(rows));
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if !seen.contains(&(rows, nq)) {
+        seen.push((rows, nq));
+        eprintln!("sam2 attention: {nq} queries in slices of {rows}");
+    }
+    rows
+}
+
 struct GAttn {
     q: GLinear,
     k: GLinear,
@@ -142,6 +159,8 @@ impl GpuMemoryAttention {
     fn attention(&self, q: &Buf, k: &Buf, v: &Buf, nq: usize, nk: usize, scores: &Buf) -> Result<Buf> {
         let g = &self.gpu;
         let rows = slice_rows(nq, nk, scores.len).ok_or_else(|| Error::Budget(format!("the score buffer does not hold one query's {nk} scores")))?;
+        #[cfg(feature = "slice-rows")]
+        let rows = forced_rows(rows, nq);
         let out = g.zeros(nq * DIM)?;
         for first in (0..nq).step_by(rows) {
             let m = rows.min(nq - first);

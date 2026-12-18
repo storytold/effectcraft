@@ -783,8 +783,14 @@ fn memory_attention_in_slices_matches_it_in_one_go() {
     assert_eq!(att.scores(rows).unwrap().len, n * rows, "this bank fits in one slice");
     let whole = values(&run(&att).unwrap());
     // one score too few for every query (an uneven last slice), an uneven last slice after several, and slices of fewer rows
-    // than a workgroup's tile
-    for (limit, what) in [(n * rows - 1, "one query over"), (1000 * rows, "several slices"), (40 * rows, "small slices")] {
+    // than a workgroup's tile, down to one query
+    for (limit, what) in [
+        (n * rows - 1, "one query over"),
+        (1000 * rows, "several slices"),
+        (40 * rows, "small slices"),
+        (16 * rows, "sixteen-row slices"),
+        (rows, "one query at a time"),
+    ] {
         att.max_scores = limit;
         assert!(att.scores(rows).unwrap().len <= limit, "{what}: the score buffer is over the limit");
         assert_close(&values(&run(&att).unwrap()), &whole, 2e-5, what);
