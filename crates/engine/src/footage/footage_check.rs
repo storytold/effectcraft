@@ -91,6 +91,10 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
                     candidate.footage.alpha = f.alpha;
                     candidate.footage.loop_count = f.loop_count;
                     found.push((j, Found::Picture(Box::new(candidate))));
+                } else {
+                    // The file is back at its saved path. Keep its original
+                    // interpretation when we cannot recover matching metadata.
+                    found.push((j, Found::Missing(false)));
                 }
                 continue;
             }

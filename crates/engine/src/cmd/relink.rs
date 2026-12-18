@@ -632,6 +632,22 @@ mod tests {
     }
 
     #[test]
+    fn a_returned_picture_source_clears_missing_even_when_metadata_repair_fails() {
+        for bytes in [b"invalid", b"indexed"] {
+            let dir = Fixture::new();
+            let (mut s, id, old) = setup(&dir, "clip.ts");
+            dir.file("old/clip.ts", bytes);
+            let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
+            (f.width, f.height, f.missing) = (0, 0, true);
+            s.mark_saved();
+            let result = s.execute("footage.check", json!({"wait":true})).unwrap();
+            assert_eq!(result, json!({"checked":1, "missing":0, "probed":0}));
+            assert_eq!(get(&s, id), Footage { width: 0, height: 0, missing: false, ..old });
+            assert!(!s.is_dirty());
+        }
+    }
+
+    #[test]
     fn metadata_repair_keeps_the_saved_video_clock() {
         for legacy in [true, false] {
             let dir = Fixture::new();
