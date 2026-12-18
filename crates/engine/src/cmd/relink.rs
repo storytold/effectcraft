@@ -163,6 +163,15 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         ctl.progress(missing.len() as u64, missing.len() as u64);
         let apply: crate::jobs::Apply = Box::new(move |s| {
             // A background search must not overwrite edits made while it was running.
+            // A grant lost during the search hides its paths from every row.
+            for row in rows.iter_mut().filter(|r| r["status"] == "ambiguous" || r["status"] == "incompatible") {
+                if let Some(list) = row["candidates"].as_array_mut() {
+                    list.retain(|c| c["path"].as_str().is_some_and(|p| services.exists(p)));
+                    if list.is_empty() {
+                        row["status"] = json!("notFound");
+                    }
+                }
+            }
             let expected_matches = updates.len();
             let mut stable = Vec::with_capacity(expected_matches);
             let mut rewritten = 0;
@@ -184,7 +193,14 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 // A rewritten file invalidates its own metadata, not the
                 // other matches. A matched row has exactly one candidate.
-                if !candidate.current(services.as_ref()) {
+                let recheck = candidate.recheck(services.as_ref());
+                // Inaccessible media is notFound, not a changed file.
+                if recheck.as_ref().is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound)) {
+                    rows[row]["status"] = json!("notFound");
+                    rows[row]["candidates"] = json!([]);
+                    continue;
+                }
+                if !recheck.unwrap_or(false) {
                     rewritten += 1;
                     rows[row]["status"] = json!("incompatible");
                     rows[row]["candidates"][0]["confidence"] = json!("low");
@@ -546,6 +562,66 @@ mod tests {
             assert_eq!(get(&s, companion).path, other);
             s.execute("edit.undo", json!({})).unwrap();
         }
+    }
+
+    #[test]
+    fn agent_replacement_checks_every_selected_frame_before_probing() {
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "clip.png");
+        let first = dir.file("new/shot_0001.png", b"valid");
+        dir.file("new/shot_0002.png", b"valid");
+        for (allowed, sequence) in [(String::new(), false), (first.clone(), true)] {
+            s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| Arc::new(SelectedOnly(allowed.clone()))) });
+            let error = s.execute("file.replaceFootage", json!({"items": [id.0], "path": first, "sequence": sequence})).unwrap_err().to_string();
+            assert!(error.contains("outside the project folders") && !error.contains(&*dir.0.to_string_lossy()), "{error}");
+            assert_eq!(get(&s, id), old);
+        }
+    }
+
+    #[test]
+    fn a_grant_lost_before_apply_hides_ambiguous_candidates() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        static REVOKED: AtomicBool = AtomicBool::new(false);
+        static PROBES: AtomicUsize = AtomicUsize::new(0);
+        struct Revocable;
+        impl crate::Services for Revocable {
+            fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+                crate::FsServices.read_file(path)
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+                crate::FsServices.open_picture_file(path)
+            }
+            fn exists(&self, path: &str) -> bool {
+                !REVOKED.load(Ordering::Relaxed) && crate::FsServices.exists(path)
+            }
+        }
+        struct RevokeAfterTwo;
+        impl crate::Importer for RevokeAfterTwo {
+            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+                Probe.probe(path)
+            }
+            fn probe_relink(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+                if PROBES.fetch_add(1, Ordering::Relaxed) == 1 {
+                    REVOKED.store(true, Ordering::Relaxed);
+                }
+                Probe.probe_relink(path, input)
+            }
+        }
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "clip.png");
+        dir.file("new/a/clip.png", b"valid");
+        dir.file("new/b/clip.png", b"valid");
+        s.importer = Some(Arc::new(RevokeAfterTwo));
+        s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(|_| Arc::new(Revocable)) });
+        let report = search(&mut s, &dir, true);
+        assert_eq!(PROBES.load(Ordering::Relaxed), 2);
+        let row = report["items"].as_array().unwrap().iter().find(|r| r["item"] == id.0).unwrap();
+        assert_eq!(row["status"], "notFound");
+        assert_eq!(row["candidates"], json!([]));
+        assert_eq!(get(&s, id), old);
     }
 
     /// A path can still exist after a grant stops covering the directory

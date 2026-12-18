@@ -354,7 +354,7 @@ impl Session {
     pub(crate) fn check_selected_playback(&self, f: &effectcraft_project::Footage) -> Result<()> {
         if self.agent_footage.is_none()
             && self.project_recovery.is_some()
-            && !self.recovery_services().exists(&f.path)
+            && !self.selected_inside_project(f)
             && let Some(reason) = self.footage.problem(f)
         {
             return Err(EngineError::Other(format!(
@@ -362,6 +362,12 @@ impl Session {
             )));
         }
         Ok(())
+    }
+
+    /// Whether the project's policy allows the footage's path and every sequence frame.
+    fn selected_inside_project(&self, f: &effectcraft_project::Footage) -> bool {
+        let services = self.recovery_services();
+        services.exists(&f.path) && f.sequence.iter().all(|p| services.exists(p))
     }
 
     /// Capture both the project's policy and that of the request starting a

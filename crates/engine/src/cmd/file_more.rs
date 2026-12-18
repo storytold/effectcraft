@@ -1143,6 +1143,17 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         crate::sequence::Source::File(file) => services.stamp(file),
         _ => None,
     };
+    // An agent request may select only footage both its own and the project's
+    // policy allow, every sequence frame included. Name no path in the error.
+    if s.agent_footage.is_some() {
+        let frames: Vec<&str> = match &src {
+            crate::sequence::Source::File(file) => vec![file.as_str()],
+            crate::sequence::Source::Sequence { files, .. } => files.iter().map(String::as_str).collect(),
+        };
+        if frames.is_empty() || frames.iter().any(|p| !services.exists(p)) {
+            return Err(bad("file.replaceFootage", "selected footage is outside the project folders"));
+        }
+    }
     // Replace also locates moved media. Existing MPEG-2 edits address the source on their saved clock.
     let mut f = match (&src, existing) {
         (crate::sequence::Source::File(path), Some(ItemKind::Footage(old)))
