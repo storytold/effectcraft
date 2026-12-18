@@ -13,6 +13,7 @@ This product bundles third-party material under its own licenses, listed below. 
 list (author, source, license) is in ATTRIBUTION.md.
 
 rustix 1.1.6 (MIT)
+Copyrights in the `rustix` project are retained by their contributors.
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated

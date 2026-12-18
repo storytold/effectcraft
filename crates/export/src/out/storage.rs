@@ -119,8 +119,96 @@ impl CleanupDir {
     }
 }
 
+#[cfg(unix)]
+impl CleanupDir {
+    // rmdir cannot condition removal on an inode. Never issue it against
+    // the long-lived reservation name in a shared output directory.
+    fn retire(&self, before_move: impl FnOnce()) -> io::Result<()> {
+        use rustix::fs::{self as at, AtFlags, Mode, OFlags};
+        use std::os::unix::fs::MetadataExt;
+
+        self.verify()?;
+        // Never relocate a recovery copy named in an error.
+        for entry in at::Dir::read_from(&self.handle)? {
+            if !matches!(entry?.file_name().to_bytes(), b"." | b"..") {
+                return Ok(());
+            }
+        }
+        let flags = OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::RDONLY;
+        let folder = File::from(at::openat(&self.handle, "..", flags, Mode::empty())?);
+        let name = self.path.file_name().ok_or_else(|| io::Error::other("missing cleanup name"))?;
+        let expected = Identity::capture(&self.handle)?;
+        let is_reservation = |dir: &File, leaf: &std::ffi::OsStr| {
+            at::openat(dir, leaf, flags, Mode::empty()).is_ok_and(|fd| Identity::capture(&File::from(fd)).is_ok_and(|id| id == expected))
+        };
+        let private = |dir: &File| -> io::Result<bool> {
+            let meta = dir.metadata()?;
+            Ok(meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o022 == 0)
+        };
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox"))]
+        {
+            // Prefer the system temporary folder on the same filesystem
+            // rather than leaving anything in a shared project. On a separate
+            // volume use one owner-only parent per user, never one per job.
+            let temp;
+            let base = if private(&folder)? {
+                &folder
+            } else {
+                temp = File::open(std::env::temp_dir()).ok();
+                let device = folder.metadata()?.dev();
+                temp.as_ref().filter(|f| f.metadata().is_ok_and(|m| m.is_dir() && m.dev() == device)).unwrap_or(&folder)
+            };
+            let protected;
+            let dest = if private(base)? {
+                base
+            } else {
+                let root = format!(".effectcraft-cleanup-{}", rustix::process::geteuid().as_raw());
+                match at::mkdirat(base, root.as_str(), Mode::RWXU) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                protected = File::from(at::openat(base, root.as_str(), flags, Mode::empty())?);
+                if !private(&protected)? || protected.metadata()?.mode() & 0o077 != 0 {
+                    return Ok(());
+                }
+                &protected
+            };
+            // Take the name exclusively, then check what actually moved.
+            // The temporary name must never get tempfile's automatic unlink.
+            before_move();
+            let held =
+                tempfile::Builder::new().prefix(".effectcraft-retire-").rand_bytes(16).disable_cleanup(true).make_in(parent(&self.path), |candidate| {
+                    let slot = candidate.file_name().ok_or_else(|| io::Error::other("missing retirement name"))?;
+                    at::renameat_with(&folder, name, dest, slot, at::RenameFlags::NOREPLACE)?;
+                    Ok(slot.to_owned())
+                })?;
+            let slot = held.as_file().as_os_str();
+            if is_reservation(dest, slot) && at::unlinkat(dest, slot, AtFlags::REMOVEDIR).is_ok() {
+                return Ok(());
+            }
+            // Put a successor back only if its original name is still free.
+            if let Err(e) = at::renameat_with(dest, slot, &folder, name, at::RenameFlags::NOREPLACE) {
+                log::warn!("Could not return {slot:?} to {}: {e}", self.path.display());
+            }
+        }
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox")))]
+        {
+            before_move();
+            if private(&folder)? && is_reservation(&folder, name) {
+                at::unlinkat(&folder, name, AtFlags::REMOVEDIR)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Drop for CleanupDir {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Err(e) = self.retire(|| {}) {
+            log::debug!("Could not retire {}: {e}", self.path.display());
+        }
+        #[cfg(not(unix))]
         if self.verify().is_ok() {
             let _ = fs::remove_dir(&self.path);
         }
@@ -828,6 +916,50 @@ mod cleanup_tests {
         assert!(result.is_err());
         assert_eq!(fs::read(slot).unwrap(), b"recovery");
         assert!(path.is_file());
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox"))]
+    #[test]
+    fn final_cleanup_preserves_an_empty_successor_after_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let reservation = CleanupDir::create(dir.path()).unwrap();
+        let original = dir.path().join("original");
+        let name = reservation.path.clone();
+        reservation
+            .retire(|| {
+                fs::rename(&name, &original).unwrap();
+                fs::create_dir(&name).unwrap();
+            })
+            .unwrap();
+        drop(reservation);
+        assert!(name.is_dir());
+        assert!(original.is_dir());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox"))]
+    #[test]
+    fn final_cleanup_leaves_no_reservations_in_shared_outputs_on_the_temp_volume() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o770)).unwrap();
+        for _ in 0..2 {
+            let reservation = CleanupDir::create(dir.path()).unwrap();
+            let name = reservation.path.clone();
+            drop(reservation);
+            assert!(!name.exists());
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn final_cleanup_keeps_recovery_data_at_the_reported_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let reservation = CleanupDir::create(dir.path()).unwrap();
+        let slot = reservation.path.join("frame-1");
+        fs::write(&slot, b"saved").unwrap();
+        drop(reservation);
+        assert_eq!(fs::read(slot).unwrap(), b"saved");
     }
 
     #[test]

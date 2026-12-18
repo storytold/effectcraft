@@ -107,6 +107,11 @@ directory so cleanup need not create one after a disk fills up. If preparation
 fails, the exporter stops before creating the new file. On Unix, cleanup uses
 the open directory handle even if the directory moves. If it cannot take a
 frame without replacing a recovery file, it leaves the frame and reports it.
+On macOS and Linux, final cleanup moves an empty reservation to a fresh name
+and verifies its identity again before removal. For shared output folders,
+it prefers the system temporary folder on the same filesystem. On a separate
+volume, one private directory per user can remain in the shared folder for
+reuse. If cleanup cannot safely move a reservation, it leaves it in place.
 Strict exports stage replacements privately until rendering succeeds, then
 write to the original files in place to preserve their permissions and ACLs.
 Existing outputs must be readable and writable regular files, not symbolic links.
