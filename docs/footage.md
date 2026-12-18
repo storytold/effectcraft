@@ -19,7 +19,9 @@ Agents: `file.import {"paths": ["/shots/plate.mov", "/shots/logo.psd"]}`. `media
 ## MPEG-2 timing in older projects
 
 On import, EffectCraft checks for a single progressive MPEG-2 video track with regular
-picture timing. The file can also have one playable audio track. For these files, EffectCraft
+picture timing. The file can also have one playable audio track. The interval between
+pictures must be a whole number of ticks on the 90 kHz clock, so 23.976 and 59.94 fps
+keep their indexed timestamps. For eligible files, EffectCraft
 can reconstruct missing timestamps in program streams and start transport streams at the
 first picture. If a later sequence changes rate or cannot confirm the same progressive
 rate, a new import keeps the indexed timestamps. Transport streams with two playable
