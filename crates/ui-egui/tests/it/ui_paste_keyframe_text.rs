@@ -119,3 +119,27 @@ fn edit_paste_prefers_what_was_copied_in_effectcraft() {
         assert!(opacity_keys(&h, id).is_empty(), "no key from the keyframe text");
     }
 }
+
+#[test]
+fn edit_paste_reports_unmatched_keyframe_properties() {
+    for partial in [false, true] {
+        let (mut h, layer) = harness();
+        select(&mut h, &[layer]);
+        let text = if partial {
+            KEYFRAME_TEXT.replace(
+                "End of Keyframe Data",
+                "Unknown\tThing\n\tFrame\tpercent\t\n\t12\t25\t\n\nEnd of Keyframe Data",
+            )
+        } else {
+            KEYFRAME_TEXT.replace("Transform\tOpacity", "Unknown\tThing")
+        };
+        h.state_mut().hooks.clipboard_text = Some(Box::new(move || Some(text.clone())));
+
+        let (at, drawn_enabled) = open_paste_row(&mut h);
+        assert!(drawn_enabled);
+        click_at(&mut h, at);
+
+        assert_eq!(opacity_keys(&h, layer).len(), usize::from(partial), "valid keys still paste");
+        assert!(h.state().ui.status.contains("Unknown Thing"), "{}", h.state().ui.status);
+    }
+}

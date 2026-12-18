@@ -342,7 +342,23 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
         if own_clipboard_empty(&app.session)
             && let Some(kf) = text.as_ref().filter(|t| effectcraft_engine::keyframe_text::is_keyframe_text(t))
         {
-            return run_engine(app, ctx, "edit.pasteKeyframeText", json!({"text": kf}));
+            let result = run_engine(app, ctx, "edit.pasteKeyframeText", json!({"text": kf}));
+            if let Ok(outcome) = &result
+                && let Some(unmatched) = outcome["unmatched"].as_array().filter(|items| !items.is_empty())
+            {
+                // Clipboard headers are arbitrary. Keep the status on one line and bounded.
+                let mut names: Vec<String> = unmatched
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .take(3)
+                    .map(|name| name.chars().take(80).map(|ch| if ch.is_control() { ' ' } else { ch }).collect())
+                    .collect();
+                if unmatched.len() > names.len() {
+                    names.push("…".into());
+                }
+                app.ui.status = trf("Keyframe properties not pasted: {properties}", &[("properties", &names.join(", "))]);
+            }
+            return result;
         }
     }
     // Clear follows panel focus, including the Edit menu and keyboard shortcut. An open text
