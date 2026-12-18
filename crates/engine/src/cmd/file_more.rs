@@ -1102,7 +1102,10 @@ fn apply_interpretation(s: &mut Session, p: &Value) -> Result<Value> {
                 f.linear_light = src.linear_light;
                 f.preserve_rgb = src.preserve_rgb;
                 f.color_profile = src.color_profile;
-                f.color_profile_detected = src.color_profile_detected;
+                // The mark travels only to the kind of file the probe tags (OpenEXR): any other
+                // footage gets the profile as an assignment, which a reload must not clear.
+                let exr = std::path::Path::new(&f.path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exr"));
+                f.color_profile_detected = src.color_profile_detected && exr;
                 if f.is_cineon_file() && src.is_cineon_file() {
                     f.cineon = src.cineon;
                 }

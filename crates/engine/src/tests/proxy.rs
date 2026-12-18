@@ -583,6 +583,32 @@ fn reload_rereads_a_detected_profile_and_keeps_an_assigned_one() {
     assert_eq!(profile(&s, assigned), (Some(ColorSpace::Aces2065), false), "the assigned profile stays");
 }
 
+/// Apply Interpretation copies a profile read from the file with its mark only onto OpenEXR
+/// footage, which Reload Footage reads again; on other footage the profile is an assignment, so a
+/// reload keeps it.
+#[test]
+fn apply_interpretation_marks_a_copied_profile_only_on_exr_footage() {
+    use effectcraft_project::ColorSpace;
+    let mut s = session();
+    let source = import(&mut s, "/m/plate.exr");
+    let exr = import(&mut s, "/m/other.exr");
+    let png = import(&mut s, "/m/red16.png");
+    if let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(source).unwrap().kind {
+        (f.color_profile, f.color_profile_detected) = (Some(ColorSpace::AcesCg), true);
+    }
+    let profile = |s: &Session, i: ItemId| match &s.project.item(i).unwrap().kind {
+        ItemKind::Footage(f) => (f.color_profile, f.color_profile_detected),
+        _ => panic!("not footage"),
+    };
+    s.state.project_selection = vec![source];
+    s.execute("file.rememberInterpretation", json!({"item": source.0})).unwrap();
+    s.execute("file.applyInterpretation", json!({"items": [exr.0, png.0]})).unwrap();
+    assert_eq!(profile(&s, exr), (Some(ColorSpace::AcesCg), true));
+    assert_eq!(profile(&s, png), (Some(ColorSpace::AcesCg), false));
+    s.execute("file.reloadFootage", json!({"items": [exr.0, png.0]})).unwrap();
+    assert_eq!(profile(&s, png), (Some(ColorSpace::AcesCg), false), "the applied profile stays");
+}
+
 /// Color ▸ Cineon Settings: Logarithmic Conversion turns a DPX file's log code values into the
 /// Current Gamma between the converted points (off, they show as stored); the converted points
 /// are read and reported in the chosen Units; out-of-range values and footage that is not DPX

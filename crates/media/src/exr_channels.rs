@@ -37,12 +37,13 @@ pub(crate) fn part_name(part: &PartInfo) -> Option<String> {
 /// ACES spaces: AP0 primaries are ACES2065-1, AP1 ACEScg, both with the ACES white (renders and
 /// deliveries from Nuke, Resolve, Maya and Houdini tag them so). Their values are linear, as
 /// those spaces are. `None` for every other file, so it keeps the default interpretation: no
-/// attribute (Rec. 709 primaries by the OpenEXR convention), other primaries, or a file whose
-/// header the single-part reader doesn't take (multi-part, tiled, deep).
+/// attribute (Rec. 709 primaries by the OpenEXR convention), other primaries, or a file that is
+/// not a single flat scanline part (multi-part, tiled, deep). The header is read with the
+/// importer's own limits, so a single-part render with many AOV channels or a very wide window
+/// is tagged like any other.
 pub(crate) fn aces_profile(bytes: &[u8]) -> Option<effectcraft_project::ColorSpace> {
     use effectcraft_project::ColorSpace;
-    let decoder = craft_exr::stream::Decoder::new(std::io::Cursor::new(bytes), &|| false).ok()?;
-    let c = decoder.info().chromaticities?;
+    let c = crate::exr_index::single_part_chromaticities(bytes)?.as_flattened().to_vec();
     // The file stores f32; allow for its rounding of the published values.
     let names = |space: ColorSpace| space.exr_chromaticities().as_flattened().iter().zip(&c).all(|(a, b)| (a - b).abs() < 1e-3);
     [ColorSpace::Aces2065, ColorSpace::AcesCg].into_iter().find(|s| names(*s))
