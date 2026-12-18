@@ -146,6 +146,42 @@ fn resolution_preserves_branches_on_goto() {
     });
 }
 
+fn check_queue_at_fork(refuse: bool) {
+    let mut s = Session { exporter: Some(Arc::new(crate::rq_tests::MockExporter { log: Default::default() })), ..Default::default() };
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 2})).unwrap();
+    let output = crate::tests::stubs::tmp_out("history/branch.mp4");
+    s.execute("renderQueue.add", json!({"output": output})).unwrap();
+    if refuse {
+        s.path = Some(output); // The queue must not replace the project.
+    }
+    solid(&mut s, "Alternate");
+    let alternate = current_id(&mut s);
+    assert!(s.undo());
+    solid(&mut s, "Other");
+    assert!(s.undo());
+    let before = ids(&mut s);
+    let fork = current_id(&mut s);
+
+    let rendered = s.start_render(true);
+    assert_eq!(rendered.is_err(), refuse, "{rendered:?}");
+    assert_eq!(s.project.render_queue[0].status.label(), if refuse { "Failed" } else { "Done" });
+    assert_eq!(current_id(&mut s), fork);
+    assert_eq!(ids(&mut s), before);
+    solid(&mut s, "Next");
+    s.execute("edit.history.goto", json!({"id": alternate})).unwrap();
+    assert_eq!(names(&s), ["Alternate"]);
+}
+
+#[test]
+fn queue_preserves_branches_after_render() {
+    check_queue_at_fork(false);
+}
+
+#[test]
+fn queue_preserves_branches_after_refusal() {
+    check_queue_at_fork(true);
+}
+
 #[test]
 fn branches_of_branches_and_purge() {
     let mut s = Session::default();

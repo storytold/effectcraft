@@ -140,7 +140,7 @@ impl Session {
         if self.project.comp(comp).ok_or(EngineError::NoComp)?.resolution == r {
             return Ok(());
         }
-        self.edit_view_settings(|p| -> Result<()> {
+        self.edit_without_undo(|p| -> Result<()> {
             p.comp_mut(comp).ok_or(EngineError::NoComp)?.resolution = r;
             Ok(())
         })?;
@@ -156,7 +156,7 @@ impl Session {
         if keep.is_empty() {
             return;
         }
-        self.edit_view_settings(|p| {
+        self.edit_without_undo(|p| {
             for (id, r) in keep {
                 if let Some(c) = p.comp_mut(id) {
                     c.resolution = r;
@@ -166,7 +166,7 @@ impl Session {
     }
 
     /// Keep a fork attached across copy-on-write without equating the edit to a saved snapshot.
-    fn edit_view_settings<T>(&mut self, edit: impl FnOnce(&mut Project) -> T) -> T {
+    pub(crate) fn edit_without_undo<T>(&mut self, edit: impl FnOnce(&mut Project) -> T) -> T {
         let fork = self.history.branches.iter().find(|b| Arc::ptr_eq(&b.parent, &self.project)).map(|b| b.parent.clone());
         let result = edit(Arc::make_mut(&mut self.project));
         if let Some(before) = fork {
