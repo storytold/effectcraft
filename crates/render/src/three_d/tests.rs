@@ -979,3 +979,17 @@ fn the_point_under_the_cursor_is_on_the_layer_it_hits() {
     assert!((c - vec3(50.0, 25.0, 10.0)).length() < 1e-12);
     assert!(super::camera::bounds_center(&[]).is_none());
 }
+
+#[test]
+fn front_left_and_right_look_at_the_centre_from_45_degrees_at_eye_level() {
+    let (w, h) = (640.0, 360.0);
+    for (v, left) in [(View3D::FrontLeft, true), (View3D::FrontRight, false)] {
+        let c = default_view_cam(v, w, h);
+        assert_eq!(c.poi, [w / 2.0, h / 2.0, 0.0], "{v:?} looks at the comp centre");
+        assert!((c.eye[1] - h / 2.0).abs() < 1e-9, "{v:?}: eye level");
+        let (dx, dz) = (c.eye[0] - w / 2.0, c.eye[2]);
+        assert!(dz < 0.0 && (dx.abs() - dz.abs()).abs() < 1e-6, "{v:?}: 45° in front: {dx} {dz}");
+        assert_eq!(dx < 0.0, left, "{v:?}: eye on its side");
+        assert!(!c.ortho);
+    }
+}

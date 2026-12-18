@@ -37,6 +37,8 @@ pub(crate) fn view3d_label(v: View3D) -> &'static str {
         View3D::Custom1 => "view.3d.custom1",
         View3D::Custom2 => "view.3d.custom2",
         View3D::Custom3 => "view.3d.custom3",
+        View3D::FrontLeft => "view.3d.frontLeft",
+        View3D::FrontRight => "view.3d.frontRight",
     };
     crate::i18n::command_label(id, v.label())
 }
