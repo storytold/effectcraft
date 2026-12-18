@@ -1,7 +1,7 @@
 //! Use the same decoders and font resolver as EC. The project is data only.
 //! Its footage stays below the project directory, even when reloaded.
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-use effectcraft_automation::confine::{Access, ConfinedFootage, Confinement};
+use effectcraft_automation::confine::{Access, Confinement};
 use effectcraft_engine::{
     Session,
     raster::{AuxChannels, Image},
@@ -9,15 +9,59 @@ use effectcraft_engine::{
 use effectcraft_project::{Footage, FootageKind, GroupKind, ItemId, ItemKind, ParamUi, Project};
 use effectcraft_render::{FloatCurve, FootageSource};
 use effectcraft_time::Tick;
+use std::fs::File;
+use std::io;
 use std::path::{Component, Path, Prefix};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 
-pub(super) fn load(mut project: Project, comp: ItemId, path: &Path) -> Result<Session> {
+/// Keep the same directory capability for the project, reloadable pictures
+/// and on-demand movie reads. Absolute names are cache keys, never authority.
+#[derive(Debug)]
+pub(super) struct ProjectRoot {
+    paths: Confinement,
+    dir: File,
+}
+
+impl ProjectRoot {
+    pub(super) fn new(path: &Path) -> Result<Self> {
+        let paths = Confinement::new(&[project_dir(path)?.to_owned()], &[]).map_err(|_| "unavailable project directory")?;
+        let root = paths.read_roots().first().ok_or("no project directory")?;
+        let dir = cap_primitives::fs::open_ambient_dir(root, cap_primitives::ambient_authority())?;
+        Ok(Self { paths, dir })
+    }
+
+    pub(super) fn project_file(&self, path: &Path) -> Result<File> {
+        Ok(self.open_relative(Path::new(path.file_name().ok_or("missing project filename")?))?)
+    }
+
+    fn open_relative(&self, relative: &Path) -> io::Result<File> {
+        use cap_primitives::fs::{FollowSymlinks, OpenOptions, open, stat};
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "expected a regular linked file");
+        if !stat(&self.dir, relative, FollowSymlinks::Yes)?.is_file() {
+            return Err(invalid());
+        }
+        let file = open(&self.dir, relative, OpenOptions::new().read(true))?;
+        if !file.metadata()?.is_file() {
+            return Err(invalid());
+        }
+        Ok(file)
+    }
+}
+
+impl effectcraft_media::SourceOpener for ProjectRoot {
+    fn open(&self, path: &Path) -> io::Result<File> {
+        let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "media outside linked project");
+        let root = self.paths.read_roots().first().ok_or_else(denied)?;
+        self.open_relative(path.strip_prefix(root).map_err(|_| denied())?)
+    }
+}
+
+pub(super) fn load(mut project: Project, comp: ItemId, root: ProjectRoot) -> Result<Session> {
     let reach = project.pixel_reach(comp, &project.heard_layers());
-    let mut roots = None;
+    let mut has_media = false;
     for (id, item) in &mut project.items {
         if reach.items.as_ref().is_some_and(|ids| !ids.contains(id)) {
             continue;
@@ -62,13 +106,9 @@ pub(super) fn load(mut project: Project, comp: ItemId, path: &Path) -> Result<Se
             if f.missing || f.kind == FootageKind::Model || (f.kind == FootageKind::Sequence && f.sequence.is_empty()) {
                 return Err("missing or unsupported linked footage".into());
             }
-            if roots.is_none() {
-                let dir = project_dir(path)?;
-                roots = Some(Confinement::new(&[dir.to_owned()], &[]).map_err(|_| "unavailable project directory")?);
-            }
-            let root = roots.as_ref().ok_or("missing footage root")?;
+            has_media = true;
             for file in std::iter::once(&mut f.path).chain(&mut f.sequence) {
-                *file = local_file(root, file)?;
+                *file = local_file(&root.paths, file)?;
             }
         }
     }
@@ -76,15 +116,11 @@ pub(super) fn load(mut project: Project, comp: ItemId, path: &Path) -> Result<Se
     // EC resolves bundled fonts first, scanning the system on demand. No
     // project-supplied font files, plug-in paths or script callbacks are installed.
     let mut session = Session {
-        footage: Arc::new(effectcraft_media::MediaPool::new()),
+        footage: if has_media { Arc::new(effectcraft_media::MediaPool::with_opener(Arc::new(root))) } else { Arc::new(effectcraft_render::NoFootage) },
         footage_cap: Some(usize::try_from(effectcraft_engine::prefs::HEADLESS_MEDIA_CACHE)?),
         ..Default::default()
     };
     session.apply_cache_budgets();
-    session.footage = match roots {
-        Some(roots) => Arc::new(ConfinedFootage::new(session.footage, roots)),
-        None => Arc::new(effectcraft_render::NoFootage),
-    };
     session.replace_project(project, None);
     Ok(session)
 }
@@ -174,6 +210,32 @@ mod tests {
     }
 
     #[test]
+    fn project_and_media_are_opened_through_their_original_directory() -> Result<()> {
+        use effectcraft_media::SourceOpener;
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().join("scene");
+        std::fs::create_dir(&folder)?;
+        let path = folder.join("linked.ecproj");
+        std::fs::write(&path, b"project")?;
+        std::fs::write(folder.join("plate.png"), b"plate")?;
+        let root = ProjectRoot::new(&path)?;
+        root.project_file(&path)?;
+        let plate = local_file(&root.paths, "plate.png")?;
+        root.open(Path::new(&plate))?;
+        let outside = temp.path().join("other.png");
+        std::fs::write(&outside, b"other")?;
+        assert!(root.open(&outside.canonicalize()?).is_err());
+        assert!(local_file(&root.paths, "../other.png").is_err());
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&plate)?;
+            std::os::unix::fs::symlink(&outside, &plate)?;
+            assert!(root.open(Path::new(&plate)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn audio_visualizers_must_be_disabled_in_a_silent_host() -> Result<()> {
         use effectcraft_project::build::Ids;
         for id in ["ec.generate.audiospectrum", "ec.generate.audiowaveform"] {
@@ -183,9 +245,9 @@ mod tests {
             let layer = &mut project.comp_mut(comp).ok_or("missing composition")?.layers[0];
             layer.props.sub_mut("effects").ok_or("missing effects")?.children.push(group.into());
             let path = Path::new("visual.ecproj");
-            assert!(matches!(load(project.clone(), comp, path), Err(e) if e.to_string().contains("visualizers")));
+            assert!(matches!(load(project.clone(), comp, ProjectRoot::new(path)?), Err(e) if e.to_string().contains("visualizers")));
             project.comp_mut(comp).ok_or("missing composition")?.layers[0].switches.effects = false;
-            load(project, comp, path)?;
+            load(project, comp, ProjectRoot::new(path)?)?;
         }
         Ok(())
     }

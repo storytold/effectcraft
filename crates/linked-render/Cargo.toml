@@ -10,6 +10,8 @@ rust-version.workspace = true
 workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Open linked sources relative to a pinned project directory (MIT).
+cap-primitives = "4.0.3"
 effectcraft-automation = { workspace = true }
 effectcraft-color = { workspace = true }
 effectcraft-effects = { workspace = true }

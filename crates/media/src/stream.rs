@@ -166,6 +166,10 @@ impl FileReader {
         #[cfg(test)]
         crate::count_open(path);
         let file = std::fs::File::open(path)?;
+        Self::from_file(path, file)
+    }
+
+    pub(crate) fn from_file(path: &Path, file: std::fs::File) -> std::io::Result<Self> {
         let m = file.metadata()?;
         if !m.is_file() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a file", path.display())));
@@ -239,6 +243,11 @@ fn name_of(path: &Path) -> String {
 #[cfg(any(unix, windows))]
 pub(crate) fn open_source(path: &Path) -> Option<(Result<MediaSource>, FileStamp)> {
     let reader = Arc::new(FileReader::open(path).ok()?);
+    Some(open_reader(path, reader))
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn open_reader(path: &Path, reader: Arc<FileReader>) -> (Result<MediaSource>, FileStamp) {
     let stamp = reader.stamp;
     let name = name_of(path);
     let craft_reader: craft_media_source::SharedBytes = reader.clone();
@@ -248,9 +257,9 @@ pub(crate) fn open_source(path: &Path) -> Option<(Result<MediaSource>, FileStamp
     if let Ok(head) = craft_media_source::read_range(&*craft_reader, 0, crate::craft_source::NATIVE_SNIFF_HEAD_LEN)
         && let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader, &mut note)
     {
-        return Some((res.map(|craft| preferring_film_for_vorbis(craft, || film().ok())).map_err(MediaError::from), stamp));
+        return (res.map(|craft| preferring_film_for_vorbis(craft, || film().ok())).map_err(MediaError::from), stamp);
     }
-    Some((film().map_err(MediaError::from).and_then(|source| film_fallback(source, note)), stamp))
+    (film().map_err(MediaError::from).and_then(|source| film_fallback(source, note)), stamp)
 }
 
 /// Without a native file system there is no in-place source: always `None`.
@@ -275,9 +284,13 @@ pub(crate) fn file_reader(_path: &Path) -> Option<Box<dyn craft_media::ByteSourc
 /// reads. `None` when the file isn't ISO-BMFF or its `moov` is missing or implausibly large.
 #[cfg(any(unix, windows))]
 pub(crate) fn movie_header(path: &Path) -> Option<Vec<u8>> {
+    movie_header_from(&std::fs::File::open(path).ok()?)
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn movie_header_from(mut f: &std::fs::File) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     const MAX_MOOV: u64 = 64 << 20;
-    let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     let mut out = Vec::new();
     let mut pos = 0u64;

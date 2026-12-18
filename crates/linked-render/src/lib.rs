@@ -82,10 +82,8 @@ struct Scene {
 impl Scene {
     fn load(path: &Path, selected: Option<ItemId>, limits: &wgpu::Limits) -> Result<Self, String> {
         const MAX: u64 = 16 * 1024 * 1024;
-        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-            return Err("expected a regular EC project file".into());
-        }
+        let root = media::ProjectRoot::new(path).map_err(|e| e.to_string())?;
+        let file = root.project_file(path).map_err(|e| e.to_string())?;
         let mut text = String::new();
         file.take(MAX + 1).read_to_string(&mut text).map_err(|e| e.to_string())?;
         if text.len() as u64 > MAX {
@@ -111,7 +109,7 @@ impl Scene {
             return Err("invalid linked composition time base".into());
         }
         let extent = [comp.width, comp.height];
-        let session = media::load(project, id, path).map_err(|e| e.to_string())?;
+        let session = media::load(project, id, root).map_err(|e| e.to_string())?;
         Ok(Self { id, extent, session })
     }
 }
