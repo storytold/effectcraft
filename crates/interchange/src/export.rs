@@ -171,7 +171,7 @@ fn unsupported(project: &Project, comp: &Comp, l: &Layer, format: TimelineFormat
 /// by every instance of the comp and shows the master values, so an override only survives as a
 /// pre-render. Controls merely exposed on the master, and overrides whose control has gone (the
 /// renderer ignores them), keep the layer nested.
-fn instance_overrides(project: &Project, l: &Layer) -> bool {
+pub fn instance_overrides(project: &Project, l: &Layer) -> bool {
     use effectcraft_project::essential;
     let LayerSource::Comp { item } = l.source else { return false };
     let over = essential::overridden(l);
@@ -468,8 +468,14 @@ impl Exporter<'_> {
         let mut video: Vec<fp::Track> = vec![];
         let mut audio: Vec<fp::Track> = vec![];
         for l in comp.layers.iter().rev() {
-            let pl = plan(self.p, &comp, l, self.opts);
             let Some(tm) = timing(l, &comp) else { continue };
+            let mut pl = plan(self.p, &comp, l, self.opts);
+            // A caller supplying only some of the planned movies can still
+            // preserve the editable master instead of leaving a gap.
+            if matches!(pl, Plan::Render(_)) && !self.pre.contains_key(&(cid, l.id)) && instance_overrides(self.p, l) {
+                self.warn(format!("layer \"{}\": pre-render unavailable, using the nested composition without Essential Properties overrides", l.name));
+                pl = Plan::Nest;
+            }
             let link = self.fp.alloc_id();
             let mut has_video_clip = false;
             let clip = match &pl {

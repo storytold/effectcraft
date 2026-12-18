@@ -105,10 +105,62 @@ fn an_overridden_template_instance_is_prerendered_and_its_sibling_stays_nested()
     s.execute("essential.set", json!({"comp": host.0, "layer": first, "control": fade, "value": 25})).unwrap();
     assert_eq!(plan_prerender(&s.project, host, &opts), vec![(host, LayerId(first))]);
     assert_eq!(override_warnings(&s), 1);
+    // A direct writer without the movie warns and keeps both instances.
+    let fallback = export(&s.project, host, &opts, &HashMap::new()).unwrap();
+    assert_eq!(fallback.clips, 3, "both instances plus the master's solid");
+    assert!(fallback.warnings.iter().any(|w| w.contains("Essential Properties")));
     // OMF writes no picture: the override changes nothing there.
     assert!(plan_prerender(&s.project, host, &ExportOptions { format: TimelineFormat::Omf, ..Default::default() }).is_empty());
 
     s.execute("essential.revert", json!({"comp": host.0, "layer": first})).unwrap();
     assert!(plan_prerender(&s.project, host, &opts).is_empty());
     assert_eq!(override_warnings(&s), 0);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn overridden_timeline(name: &str) -> super::render_overwrite::Fixture {
+    let mut f = super::render_overwrite::Fixture::new(name);
+    f.comp("Inner");
+    let inner = f.s.active_comp_id().unwrap();
+    let red = f.s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].clone();
+    f.s.execute("essential.addProperty", json!({"layer": red, "path": "transform/opacity", "name":"Fade"})).unwrap();
+    f.comp("Host");
+    f.s.execute("layer.addItem", json!({"item":inner.0})).unwrap();
+    f.s.execute("essential.set", json!({"control":"Fade","value":25})).unwrap();
+    f
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_override_movie_belongs_to_its_document_even_if_another_write_fails() {
+    let mut f = overridden_timeline("override-movies");
+    let first = f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml")})).unwrap();
+    let movie = first["prerendered"][0].as_str().unwrap();
+    std::fs::write(movie, b"first render").unwrap();
+    f.s.execute("essential.set", json!({"control":"Fade","value":75})).unwrap();
+    let second = f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.otio")})).unwrap();
+    assert_ne!(first["prerendered"], second["prerendered"]);
+    assert_eq!(std::fs::read(movie).unwrap(), b"first render");
+    let next = second["prerendered"][0].as_str().unwrap();
+    assert!(std::path::Path::new(next).is_file());
+    std::fs::create_dir(f.path("Cut.fcpxml")).unwrap();
+    let entries = || std::fs::read_dir(&f.dir).unwrap().count();
+    let before = entries();
+    assert!(f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.fcpxml")})).is_err());
+    assert_eq!(std::fs::read(movie).unwrap(), b"first render");
+    assert_eq!(entries(), before, "a failed write left an unreferenced render");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_override_without_a_movie_cannot_silently_lose_its_picture() {
+    let mut f = overridden_timeline("override-unavailable");
+    f.s.exporter = None;
+    f.write("Cut.xml", b"earlier timeline");
+    let err = f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml")})).unwrap_err().to_string();
+    assert!(err.contains("Inner") && err.contains("not available"), "{err}");
+    assert_eq!(f.read("Cut.xml"), b"earlier timeline");
+    let fallback = f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml"),"prerender":"none"})).unwrap();
+    assert_eq!(fallback["sequences"], 2);
+    assert!(fallback["warnings"].to_string().contains("Essential Properties"));
 }

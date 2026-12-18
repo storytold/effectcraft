@@ -218,8 +218,7 @@ fn export_timeline(s: &mut Session, p: &Value) -> Result<Value> {
         });
         Ok(Box::new(move |s: &mut Session| {
             s.refuse_export(&path)?;
-            staging::commit(staged, s)?;
-            s.write_output(&path, &bytes)?;
+            staging::commit(staged, s, || s.write_output(&path, &bytes))?;
             Ok(result)
         }))
     })
@@ -247,17 +246,24 @@ fn export_timeline_work(
     let n = plan.len() as u64;
     for (i, (c, l)) in (0u64..).zip(plan) {
         let comp_name = project.item(c).map(|it| it.name.clone()).unwrap_or_default();
-        let layer_name = project.comp(c).and_then(|cc| cc.layer(l)).map(|x| x.name.clone()).unwrap_or_default();
+        let layer = project.comp(c).and_then(|cc| cc.layer(l)).ok_or("missing pre-render layer")?;
+        let layer_name = &layer.name;
+        let required = effectcraft_interchange::instance_overrides(project, layer);
         ctl.message(format!("Pre-render {layer_name}"));
-        let file = dir.join(format!("{stem}_{}_{}_{}.mov", safe(&comp_name), safe(&layer_name), l.0)).to_string_lossy().to_string();
+        let file = dir.join(format!("{stem}_{}_{}_{}.mov", safe(&comp_name), safe(layer_name), l.0)).to_string_lossy().to_string();
+        let movie = staging::Movie::new(&file, required)?;
+        let file = if required { movie.path.clone() } else { file };
         // The movies are outputs too: never over footage, a proxy or the project file.
         if let Some(source) = cx.protected.find(std::path::Path::new(&file)) {
-            errors.push(format!("{comp_name} ▸ {layer_name}: {}", source.refusal(&file, crate::output_guard::Use::Export)));
+            let reason = format!("{comp_name} ▸ {layer_name}: {}", source.refusal(&file, crate::output_guard::Use::Export));
+            if required {
+                return Err(reason);
+            }
+            errors.push(reason);
             continue;
         }
         // Progress over all the layers, each one's frames a share of it.
         let mut progress = |done: u64, total: u64| ctl.progress(i * 1000 + done.saturating_mul(1000) / total.max(1), n * 1000);
-        let movie = staging::Movie::new(&file)?;
         match prerender(cx, project, c, l, &movie.path, &mut progress) {
             Ok(mut r) => {
                 r.path = file;
@@ -266,6 +272,7 @@ fn export_timeline_work(
                 staged.push(movie);
             }
             Err(_) if ctl.cancelled() => return Err(crate::render_queue::CANCELLED.into()),
+            Err(e) if required => return Err(format!("cannot pre-render Essential Properties for {comp_name} ▸ {layer_name}: {e}")),
             Err(e) => errors.push(format!("{comp_name} ▸ {layer_name}: {e}")),
         }
     }

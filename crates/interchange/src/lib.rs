@@ -36,7 +36,7 @@ mod import;
 #[cfg(test)]
 mod tests;
 
-pub use export::{ExportOptions, ExportOutput, PrecompMode, PrerenderMode, Prerendered, export, plan_prerender, prerender_reason};
+pub use export::{ExportOptions, ExportOutput, PrecompMode, PrerenderMode, Prerendered, export, instance_overrides, plan_prerender, prerender_reason};
 pub use import::{ImportOptions, ImportResult, import};
 
 pub use filmcraft_geom as fc_geom;
