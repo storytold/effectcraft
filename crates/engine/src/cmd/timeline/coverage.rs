@@ -19,12 +19,14 @@ struct Child {
 /// Index once, not once per frame. A carrier may occur through several
 /// instances of its parent, each with its own trim and time remap.
 struct Scan<'a> {
-    cx: &'a PrerenderCx,
+    expr: Option<&'a dyn effectcraft_render::ExprHost>,
+    footage: &'a dyn effectcraft_render::FootageSource,
     ctl: &'a TaskCtl,
     children: HashMap<ItemId, Vec<Child>>,
     steps: usize,
 }
 
+/// Visits charged for one export: the root scan and every movie scan share it.
 const STEPS: usize = 1_000_000;
 
 impl Scan<'_> {
@@ -44,8 +46,8 @@ impl Scan<'_> {
         }
         let Some(comp) = project.comp(cid) else { return Ok(()) };
         let mut eval = effectcraft_render::EvalCtx::new(project, cid, comp, t);
-        eval.expr = self.cx.expr.as_deref();
-        eval.footage = Some(self.cx.footage.as_ref());
+        eval.expr = self.expr;
+        eval.footage = Some(self.footage);
         for i in 0..self.children.get(&cid).map_or(0, Vec::len) {
             self.charge()?;
             let child = &self.children[&cid][i];
@@ -90,6 +92,12 @@ impl Scan<'_> {
 /// Check before creating any movies. Below the first movie on a path, the
 /// same source reached through a different layer is a different obligation.
 pub(super) fn required(cx: &PrerenderCx, project: &Project, root: ItemId, plan: &[Instance], ctl: &TaskCtl) -> Result<HashSet<Instance>, String> {
+    let scan = Scan { expr: cx.expr.as_deref(), footage: cx.footage.as_ref(), ctl, children: HashMap::new(), steps: STEPS };
+    required_within(scan, project, root, plan)
+}
+
+/// [`required`] with `scan.steps` visits for the root scan and all movie scans together.
+fn required_within(mut scan: Scan<'_>, project: &Project, root: ItemId, plan: &[Instance]) -> Result<HashSet<Instance>, String> {
     if plan.is_empty() {
         return Ok(HashSet::new());
     }
@@ -98,7 +106,6 @@ pub(super) fn required(cx: &PrerenderCx, project: &Project, root: ItemId, plan: 
     if movies.is_empty() {
         return Ok(movies);
     }
-    let mut scan = Scan { cx, ctl, children: HashMap::new(), steps: STEPS };
     let mut cycles = HashMap::new();
     for (&cid, comp) in project.comps() {
         let solo = comp.any_solo();
@@ -139,7 +146,6 @@ pub(super) fn required(cx: &PrerenderCx, project: &Project, root: ItemId, plan: 
         let layer = comp.layer(lid).ok_or("missing pre-render layer")?;
         let (start, end) = movie_span(comp, layer);
         let rate = comp.frame_rate;
-        scan.steps = STEPS;
         for frame in rate.frame_at(start)..=rate.frame_at(end) {
             scan.charge()?;
             let t = rate.tick_of(frame);
@@ -162,4 +168,35 @@ pub(super) fn required(cx: &PrerenderCx, project: &Project, root: ItemId, plan: 
         }
     }
     Ok(needed.into_keys().collect())
+}
+
+/// The movie scans continue the root scan's budget instead of starting a
+/// fresh one each: a budget that just covers one movie cannot cover two.
+#[test]
+fn movie_scans_continue_the_root_scan_budget() {
+    use serde_json::json;
+
+    let mut s = crate::Session::default();
+    s.execute("comp.new", json!({"name": "Inner", "width": 16, "height": 16, "frameRate": 10, "duration": 1})).unwrap();
+    let inner = s.active_comp_id().unwrap();
+    let red = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].clone();
+    let fade = s.execute("essential.addProperty", json!({"layer": red, "path": "transform/opacity", "name": "Fade"})).unwrap()["controls"][0].clone();
+    s.execute("comp.new", json!({"name": "Host", "width": 16, "height": 16, "frameRate": 10, "duration": 1})).unwrap();
+    let host = s.active_comp_id().unwrap();
+    let mut both = vec![];
+    for value in [25, 75] {
+        let id = s.execute("layer.addItem", json!({"item": inner.0, "time": 0})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("essential.set", json!({"comp": host.0, "layer": id, "control": fade, "value": value})).unwrap();
+        both.push((host, LayerId(id)));
+    }
+    let ctl = TaskCtl::default();
+    let check = |plan: &[Instance], steps| {
+        let scan = Scan { expr: s.expr.as_deref(), footage: s.footage.as_ref(), ctl: &ctl, children: HashMap::new(), steps };
+        required_within(scan, &s.project, host, plan)
+    };
+
+    assert_eq!(check(&both, STEPS), Ok(both.iter().copied().collect()), "both instances need their movies");
+    let one = (1..=1000).find(|&b| check(&both[..1], b).is_ok()).expect("a tiny scan fits a small budget");
+    let err = check(&both, one).unwrap_err();
+    assert!(err.contains("too many timeline samples"), "{err}");
 }
