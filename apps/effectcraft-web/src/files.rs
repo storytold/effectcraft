@@ -6,10 +6,10 @@
 //! The table is the persistent [`Store`]'s file namespace: imported media, saved projects and
 //! auto-saves survive reloads ([`crate::persist`]); render outputs don't (they download).
 
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use effectcraft_engine::Services;
-use effectcraft_engine::project::Footage;
+use effectcraft_engine::project::{Footage, ItemKind, Project};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
@@ -54,6 +54,59 @@ pub fn get_for_worker(path: &str) -> Option<(Arc<[u8]>, u64)> {
 pub fn add_to_pool(pool: &effectcraft_media::MediaPool, path: &str, bytes: Arc<[u8]>) {
     pool.add_bytes(path, bytes.clone());
     ACCEPTED.record(&STORE, path, bytes);
+}
+
+/// The page pool [`reconcile_accepted`] installs restored revisions into (the session's pool
+/// is only reachable as a `dyn FootageSource` from the app).
+static POOL: Mutex<Option<Weak<effectcraft_media::MediaPool>>> = Mutex::new(None);
+
+/// Remember the page's media pool for [`reconcile_accepted`].
+pub fn note_pool(pool: &Arc<effectcraft_media::MediaPool>) {
+    *POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(pool));
+}
+
+/// Size and content hash of the source disk-cache entries for `path` are checked against:
+/// the accepted revision the workers decode (and named when they stored the entry), not a
+/// deferred replacement sitting in the table; the table's identity for unrecorded paths.
+pub fn source_identity(path: &str) -> Option<(u64, u64)> {
+    ACCEPTED.identity(&STORE, path)
+}
+
+/// Remove a stored file and forget its accepted revision with it, so a later job is not sent
+/// retained bytes browser storage no longer holds. Returns whether either existed.
+pub fn remove_stored(path: &str) -> bool {
+    let table = STORE.remove_file(path);
+    let accepted = ACCEPTED.remove(path);
+    table || accepted
+}
+
+/// Forget `path`'s accepted revision (its stored file was cleared by kind).
+pub fn forget_accepted(path: &str) {
+    ACCEPTED.remove(path);
+}
+
+/// Put back, per path, the accepted revision the project's strictest timing clock can play
+/// ([`Accepted::reconcile`]): after an undoable reload moved an edit off the MPEG picture
+/// clock, Undo (or a sibling edit still on that clock) needs the prior bytes the importer
+/// replaced before the engine committed the edit; Redo needs the replacement again. Called
+/// every frame and before a frame render; a no-op unless a kept revision must swap.
+pub fn reconcile_accepted(project: &Project) {
+    let swaps = ACCEPTED.reconcile(|path| {
+        project.items.values().any(|item| {
+            matches!(&item.kind, ItemKind::Footage(f) if f.path == path && f.mpeg_picture_clock)
+                || item.proxy.as_ref().is_some_and(|p| p.enabled && p.footage.path == path && p.footage.mpeg_picture_clock)
+        })
+    });
+    if swaps.is_empty() {
+        return;
+    }
+    let pool = POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().and_then(Weak::upgrade);
+    for (path, bytes) in swaps {
+        log::info!("footage {path}: restored the accepted revision the project's timing clock can play");
+        if let Some(pool) = &pool {
+            pool.add_bytes(&path, bytes);
+        }
+    }
 }
 
 /// `(path, size)` of every file in the table.
@@ -212,8 +265,9 @@ impl effectcraft_engine::Importer for WebImporter {
         // A readable mismatch lets recovery try another copy without publishing rejected bytes.
         let footage = effectcraft_media::probe_picture_clock_bytes_outcome(path, bytes.clone()).map_err(|e| e.to_string())?;
         if footage.mpeg_picture_clock {
+            note_pool(&self.pool);
             self.pool.add_bytes(path, bytes.clone());
-            ACCEPTED.record_versioned(path, bytes, version);
+            ACCEPTED.record_probed(path, bytes, version, Some(true));
         }
         Ok(footage)
     }
@@ -235,9 +289,33 @@ impl WebImporter {
         let (bytes, version) = get_versioned(path).ok_or_else(|| format!("{path}: not loaded (import it with File ▸ Import or drop it on the page)"))?;
         // What the file left out (streams nothing can play, textures over the limits) comes back
         // as the import's warning, the same as through a file-based importer. Refused bytes never
-        // reach the pool, so items sharing the path keep playing what they had.
+        // reach the pool, so items sharing the path keep playing what they had. The install
+        // happens here, before the engine commits any undoable edit the probe feeds; when it
+        // loses the picture clock the registry keeps the prior revision so Undo can restore
+        // it ([`reconcile_accepted`]).
         let probed = self.pool.probe_and_add_bytes(path, bytes.clone(), mpeg_picture_clock).map_err(|e| e.to_string())?;
-        ACCEPTED.record_versioned(path, bytes, version);
+        note_pool(&self.pool);
+        let picture = if mpeg_picture_clock {
+            Some(probed.0.mpeg_picture_clock)
+        } else if ACCEPTED.recorded(path) {
+            // A legacy-clock probe doesn't measure picture-clock support; when it replaces a
+            // recorded revision, measure whether the replacement keeps it, so the prior
+            // revision is kept if a sibling edit (or Undo) still needs it.
+            Some(effectcraft_media::probe_picture_clock_bytes(path, bytes.clone()).is_ok())
+        } else {
+            None
+        };
+        if picture == Some(false) && !ACCEPTED.current_picture(path) {
+            // The revision being replaced was recorded unmeasured (restored media): measure
+            // it now, while it is still the accepted one, so it is kept if it had the clock.
+            if let Some((current, current_version)) = ACCEPTED.for_worker(&STORE, path)
+                && !Arc::ptr_eq(&current, &bytes)
+                && effectcraft_media::probe_picture_clock_bytes(path, current.clone()).is_ok()
+            {
+                ACCEPTED.record_probed(path, current, current_version, Some(true));
+            }
+        }
+        ACCEPTED.record_probed(path, bytes, version, picture);
         Ok(probed)
     }
 }

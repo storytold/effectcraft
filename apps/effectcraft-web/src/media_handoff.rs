@@ -3,50 +3,183 @@
 //! The file table can hold newer bytes for a path than the pool plays: a replacement that a
 //! saved picture-clock edit cannot use is deferred, and a refused probe never reaches the pool.
 //! Frame and job workers must decode what the page plays, so they are sent the pool's accepted
-//! revision ([`Accepted::for_worker`]), not the table's latest. Portable, so it is unit-tested
-//! natively; the wasm glue (`files`, `frames`, `worker`) records and reads it.
+//! revision ([`Accepted::for_worker`]), not the table's latest, and disk-cache entries are
+//! validated against that revision's identity ([`Accepted::identity`]), the one the worker that
+//! stored them named. Portable, so it is unit-tested natively; the wasm glue (`files`, `frames`,
+//! `worker`) records and reads it.
+//!
+//! One revision per path is shared by every edit of that path, but the edits need not agree on
+//! timing: an undoable reload can move one edit off the MPEG picture clock (installing bytes
+//! that only play indexed) while a sibling edit, or the same edit after Undo, still needs the
+//! picture clock. The importer installs the replacement before the engine commits the edit and
+//! nothing tells it about Undo, so when an install loses picture-clock support the previous
+//! revision is kept beside the new one and [`Accepted::reconcile`] swaps whichever of the two
+//! the project's strictest clock can play back in. The kept revision goes when a
+//! picture-capable install supersedes it or the file is removed from storage
+//! ([`Accepted::remove`]).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::store::Store;
+use crate::store::{Store, content_hash};
 
 /// Versions for accepted bytes the table doesn't hold: above every table version, so a worker
 /// never mistakes them for a table revision it already has.
 // Keep the counter exactly representable when sent to a job worker as a JavaScript number.
 const OWN_VERSIONS: u64 = 1 << 52;
 
+/// One accepted revision of a path.
+#[derive(Clone)]
+struct Entry {
+    bytes: Arc<[u8]>,
+    version: u64,
+    /// FNV-1a of `bytes` (the store's identity hash), filled the first time a disk-cache
+    /// validation asks for it.
+    hash: Option<u64>,
+    /// Whether these bytes keep the MPEG picture clock, when a probe measured it. `None`:
+    /// installed without a picture-clock probe (a still, a sequence frame, a legacy-clock
+    /// probe), so nothing is known either way.
+    picture: Option<bool>,
+}
+
+/// The revision the pool plays, and the picture-capable one it replaced when the replacement
+/// only plays indexed (see the module docs).
+struct Slot {
+    current: Entry,
+    prior: Option<Entry>,
+}
+
 /// The bytes (and version) the page's media pool plays for each path it was given.
 #[derive(Default)]
 pub struct Accepted {
-    map: Mutex<HashMap<String, (Arc<[u8]>, u64)>>,
+    map: Mutex<HashMap<String, Slot>>,
     own: AtomicU64,
 }
 
 impl Accepted {
+    fn own_version(&self) -> u64 {
+        OWN_VERSIONS | self.own.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// `bytes` now back `path` in the pool. Bytes that are the table's current entry keep its
     /// version; anything else gets one of its own.
     pub fn record(&self, store: &Store, path: &str, bytes: Arc<[u8]>) {
         let version = match store.file_versioned(path) {
             Some((data, version)) if Arc::ptr_eq(&data, &bytes) => version,
-            _ => OWN_VERSIONS | self.own.fetch_add(1, Ordering::Relaxed),
+            _ => self.own_version(),
         };
-        self.record_versioned(path, bytes, version);
+        self.record_entry(path, Entry { bytes, version, hash: None, picture: None });
     }
 
-    /// `bytes`, table version `version`, now back `path` in the pool.
-    pub fn record_versioned(&self, path: &str, bytes: Arc<[u8]>, version: u64) {
-        self.map.lock().unwrap_or_else(PoisonError::into_inner).insert(path.to_string(), (bytes, version));
+    /// `bytes`, table version `version`, now back `path` in the pool; `picture` is what the
+    /// probe that accepted them measured of their picture-clock support.
+    pub fn record_probed(&self, path: &str, bytes: Arc<[u8]>, version: u64, picture: Option<bool>) {
+        self.record_entry(path, Entry { bytes, version, hash: None, picture });
+    }
+
+    fn record_entry(&self, path: &str, entry: Entry) {
+        let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        match map.get_mut(path) {
+            None => {
+                map.insert(path.to_string(), Slot { current: entry, prior: None });
+            }
+            Some(slot) if Arc::ptr_eq(&slot.current.bytes, &entry.bytes) => {
+                // The same bytes recorded again (a worker file its importer then probes):
+                // keep what was measured of them and any revision kept for Undo.
+                slot.current = Entry { hash: slot.current.hash, picture: entry.picture.or(slot.current.picture), ..entry };
+            }
+            Some(slot) => {
+                // The kept revision installed again unmeasured keeps its measured clock.
+                let mut entry = entry;
+                if entry.picture.is_none() && slot.prior.as_ref().is_some_and(|p| Arc::ptr_eq(&p.bytes, &entry.bytes)) {
+                    entry.picture = slot.prior.as_ref().and_then(|p| p.picture);
+                    entry.hash = slot.prior.as_ref().and_then(|p| p.hash);
+                }
+                slot.prior = match entry.picture {
+                    // Picture-capable bytes serve every edit of the path; nothing to keep.
+                    Some(true) => None,
+                    // The replacement only plays indexed: keep the revision a picture-clock
+                    // edit (a sibling, or this one after Undo) can still play.
+                    Some(false) if slot.current.picture == Some(true) => Some(slot.current.clone()),
+                    _ => slot.prior.take().filter(|p| !Arc::ptr_eq(&p.bytes, &entry.bytes)),
+                };
+                slot.current = entry;
+            }
+        }
     }
 
     /// What a worker must decode for `path`: the pool's accepted revision, or the table's entry
     /// for a file the page never gave its pool (projects, image-sequence frames not yet probed).
     pub fn for_worker(&self, store: &Store, path: &str) -> Option<(Arc<[u8]>, u64)> {
-        if let Some(entry) = self.map.lock().unwrap_or_else(PoisonError::into_inner).get(path) {
-            return Some(entry.clone());
+        if let Some(slot) = self.map.lock().unwrap_or_else(PoisonError::into_inner).get(path) {
+            return Some((slot.current.bytes.clone(), slot.current.version));
         }
         store.file_versioned(path)
+    }
+
+    /// Size and content hash of the source a disk-cache entry for `path` must be checked
+    /// against: the accepted revision's (what the storing worker named), falling back to the
+    /// table's identity for a path the pool was never given.
+    pub fn identity(&self, store: &Store, path: &str) -> Option<(u64, u64)> {
+        let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        match map.get_mut(path) {
+            Some(slot) => {
+                let hash = match slot.current.hash {
+                    Some(hash) => hash,
+                    None => {
+                        let hash = content_hash(&slot.current.bytes);
+                        slot.current.hash = Some(hash);
+                        hash
+                    }
+                };
+                Some((slot.current.bytes.len() as u64, hash))
+            }
+            None => {
+                drop(map);
+                store.file_identity(path)
+            }
+        }
+    }
+
+    /// A revision of `path` is recorded (measured or not).
+    pub fn recorded(&self, path: &str) -> bool {
+        self.map.lock().unwrap_or_else(PoisonError::into_inner).contains_key(path)
+    }
+
+    /// The accepted revision of `path` is known to keep the picture clock.
+    pub fn current_picture(&self, path: &str) -> bool {
+        self.map.lock().unwrap_or_else(PoisonError::into_inner).get(path).is_some_and(|s| s.current.picture == Some(true))
+    }
+
+    /// Forget `path` entirely (its table entry was deleted from browser storage): a later job
+    /// must not be sent retained bytes the storage no longer holds. Jobs already started keep
+    /// the copy they were sent. Returns whether anything was recorded.
+    pub fn remove(&self, path: &str) -> bool {
+        self.map.lock().unwrap_or_else(PoisonError::into_inner).remove(path).is_some()
+    }
+
+    /// Swap in, per path with a kept revision, the one of the two revisions the project's
+    /// clock can play: `wants_picture(path)` says some edit of the path needs the picture
+    /// clock. Returns the `(path, bytes)` to install in the pool; each swap gets a fresh
+    /// version so workers are sent the restored bytes again. Stable for a fixed
+    /// `wants_picture`: reconciling twice swaps at most once.
+    pub fn reconcile(&self, wants_picture: impl Fn(&str) -> bool) -> Vec<(String, Arc<[u8]>)> {
+        let mut out = Vec::new();
+        for (path, slot) in self.map.lock().unwrap_or_else(PoisonError::into_inner).iter_mut() {
+            let Some(prior) = &slot.prior else { continue };
+            let swap = if wants_picture(path) {
+                slot.current.picture == Some(false) && prior.picture == Some(true)
+            } else {
+                slot.current.picture == Some(true) && prior.picture == Some(false)
+            };
+            if swap && let Some(prior) = slot.prior.take() {
+                slot.prior = Some(std::mem::replace(&mut slot.current, prior));
+                slot.current.version = self.own_version();
+                out.push((path.clone(), slot.current.bytes.clone()));
+            }
+        }
+        out
     }
 }
 
@@ -92,5 +225,91 @@ mod tests {
         let (bytes, version) = accepted.for_worker(&s, "/b.mp4").unwrap();
         assert_eq!(&bytes[..], b"template");
         assert!(version >= OWN_VERSIONS);
+    }
+
+    /// Disk-cache validation names the accepted source, not a deferred table replacement;
+    /// an unrecorded path falls back to the table's identity.
+    #[test]
+    fn identity_is_the_accepted_source_with_table_fallback() {
+        let (s, accepted) = (store(), Accepted::default());
+        let old: Arc<[u8]> = Arc::from(&b"picture clock"[..]);
+        s.put_file("/a.mpg", old.clone(), true);
+        accepted.record(&s, "/a.mpg", old.clone());
+        assert_eq!(accepted.identity(&s, "/a.mpg"), s.file_identity("/a.mpg"), "accepted table bytes agree");
+
+        s.put_file("/a.mpg", Arc::from(&b"indexed only, longer"[..]), true);
+        assert_eq!(accepted.identity(&s, "/a.mpg"), Some((old.len() as u64, content_hash(&old))), "the deferred replacement is not named");
+        assert_ne!(accepted.identity(&s, "/a.mpg"), s.file_identity("/a.mpg"));
+
+        s.put_file("/seq/frame1.png", Arc::from(&b"px"[..]), true);
+        assert_eq!(accepted.identity(&s, "/seq/frame1.png"), s.file_identity("/seq/frame1.png"), "unrecorded: the table's identity");
+        assert_eq!(accepted.identity(&s, "/none"), None);
+    }
+
+    /// Deleting the stored file forgets the retained bytes too, so a later job in a fresh
+    /// worker is not sent what storage no longer holds.
+    #[test]
+    fn remove_forgets_the_retained_revision() {
+        let (s, accepted) = (store(), Accepted::default());
+        s.put_file("/a.mp4", Arc::from(&b"clip"[..]), true);
+        let bytes = s.file("/a.mp4").unwrap();
+        accepted.record_probed("/a.mp4", bytes, 1, Some(true));
+        assert!(accepted.for_worker(&s, "/a.mp4").is_some());
+
+        s.remove_file("/a.mp4");
+        assert!(accepted.remove("/a.mp4"));
+        assert_eq!(accepted.for_worker(&s, "/a.mp4"), None, "no retained bytes after deletion");
+        assert_eq!(accepted.identity(&s, "/a.mp4"), None);
+        assert!(!accepted.remove("/a.mp4"), "already forgotten");
+    }
+
+    /// A reload that loses the picture clock keeps the prior revision; Undo (the project
+    /// wants the picture clock again) swaps it back in, Redo swaps the replacement in, each
+    /// time under a fresh version so workers are resent it.
+    #[test]
+    fn reconcile_restores_the_picture_revision_for_undo_and_back_for_redo() {
+        let (s, accepted) = (store(), Accepted::default());
+        let old: Arc<[u8]> = Arc::from(&b"picture clock"[..]);
+        let new: Arc<[u8]> = Arc::from(&b"indexed only"[..]);
+        accepted.record_probed("/a.mpg", old.clone(), 1, Some(true));
+        accepted.record_probed("/a.mpg", new.clone(), 2, Some(false));
+        let (bytes, v) = accepted.for_worker(&s, "/a.mpg").unwrap();
+        assert!(Arc::ptr_eq(&bytes, &new) && v == 2);
+        assert!(accepted.reconcile(|_| false).is_empty(), "the reloaded edit plays indexed: nothing to swap");
+
+        let swaps = accepted.reconcile(|p| p == "/a.mpg");
+        assert_eq!(swaps.len(), 1, "Undo wants the picture clock again");
+        assert!(Arc::ptr_eq(&swaps[0].1, &old));
+        let (bytes, v) = accepted.for_worker(&s, "/a.mpg").unwrap();
+        assert!(Arc::ptr_eq(&bytes, &old) && v > 2, "restored under a fresh version");
+        assert_eq!(accepted.identity(&s, "/a.mpg"), Some((old.len() as u64, content_hash(&old))));
+        assert!(accepted.reconcile(|_| true).is_empty(), "stable: no second swap");
+
+        let swaps = accepted.reconcile(|_| false);
+        assert_eq!(swaps.len(), 1, "Redo wants the replacement again");
+        assert!(Arc::ptr_eq(&swaps[0].1, &new));
+        let (bytes, v2) = accepted.for_worker(&s, "/a.mpg").unwrap();
+        assert!(Arc::ptr_eq(&bytes, &new) && v2 > v, "and back under another fresh version");
+
+        // A picture-capable install supersedes the kept revision.
+        accepted.record_probed("/a.mpg", Arc::from(&b"picture again"[..]), 3, Some(true));
+        assert!(accepted.reconcile(|_| true).is_empty() && accepted.reconcile(|_| false).is_empty());
+        // Deletion forgets both revisions.
+        assert!(accepted.remove("/a.mpg"));
+        assert_eq!(accepted.for_worker(&s, "/a.mpg"), None);
+    }
+
+    /// An install whose clock was not measured neither snapshots nor drops a kept revision,
+    /// and re-recording the same bytes keeps what a probe measured of them.
+    #[test]
+    fn unmeasured_installs_keep_the_kept_revision() {
+        let (s, accepted) = (store(), Accepted::default());
+        let old: Arc<[u8]> = Arc::from(&b"picture clock"[..]);
+        accepted.record_probed("/a.mpg", old.clone(), 1, Some(true));
+        accepted.record_probed("/a.mpg", Arc::from(&b"indexed only"[..]), 2, Some(false));
+        accepted.record(&s, "/a.mpg", Arc::from(&b"unmeasured"[..]));
+        assert!(accepted.reconcile(|_| true).is_empty(), "unmeasured bytes are not swapped out");
+        accepted.record_probed("/a.mpg", old.clone(), 4, None);
+        assert!(accepted.current_picture("/a.mpg"), "the same bytes keep their measured clock");
     }
 }

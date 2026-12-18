@@ -22,9 +22,13 @@ use crate::commands::relink_moved::Candidate;
 
 /// What the check found for one item.
 enum Found {
-    /// Whether the file is missing, and, for one that is there but was saved without metadata and
-    /// can't be probed, why: the item isn't missing, yet nothing could be read of it.
-    Missing(bool, Option<String>),
+    /// No measurement to publish. Whether the file is missing is refreshed
+    /// when the result is applied, not frozen when the worker looked: a
+    /// result can sit in the job queue while the file returns or vanishes.
+    /// The reason is for a file that was there but saved without metadata
+    /// and couldn't be probed; it is reported only if the file is still
+    /// there at apply time.
+    Missing(Option<String>),
     /// Measured from a recorded file version, rechecked before the repair.
     Verified(Box<Candidate>),
     /// Found again under the project's new folder (the project was moved with its footage).
@@ -71,7 +75,7 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
             // vanished while being read is missing, not unreadable.
             let after_failure = |why: Option<String>| {
                 let gone = !available(&stored, services.as_ref(), f);
-                (!gone || !hidden()).then_some(Found::Missing(gone, why.filter(|_| !gone)))
+                (!gone || !hidden()).then_some(Found::Missing(why.filter(|_| !gone)))
             };
             // Moved with the project: the same place under the project's folder.
             if !present
@@ -154,7 +158,7 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
                         found.push((j, missing));
                     }
                 }
-                None => found.push((j, Found::Missing(!present, None))),
+                None => found.push((j, Found::Missing(None))),
             }
         }
         ctl.progress(total, total);
@@ -230,9 +234,19 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
     for (source, f) in found {
         let Some(cur) = source.current(std::sync::Arc::make_mut(&mut s.project)) else { continue };
         let unavailable = match f {
-            Found::Missing(m, why) => {
-                unreadable.extend(why);
-                m
+            Found::Missing(why) => {
+                // Refresh availability now, sequence-aware (`available`: any
+                // frame there is enough) and against the project's own
+                // services, so a narrower request that could not see the
+                // file cannot mark a project-visible file missing, and a
+                // file that returned or vanished while the result waited
+                // is reported as it is now. A probe refusal is only kept
+                // while the file is still there to be unreadable.
+                let unavailable = !available(&s.stored_paths, s.services.as_ref(), cur);
+                if !unavailable {
+                    unreadable.extend(why);
+                }
+                unavailable
             }
             Found::Verified(candidate) => {
                 if candidate.current(services) {
@@ -600,6 +614,57 @@ mod tests {
         let r = s.execute("footage.check", json!({"wait":true})).unwrap();
         assert_eq!(r, json!({"checked":1,"missing":1,"probed":0}));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if f.missing));
+    }
+
+    #[test]
+    fn a_failed_probe_result_refreshes_availability_at_apply() {
+        // The worker's result can wait in the job queue: availability is
+        // decided when it is applied, sequence-aware, against the
+        // project's own services.
+        let dir = tempfile::tempdir().unwrap();
+        // Returned while waiting: not missing, whatever the worker saw.
+        let returned = dir.path().join("returned.png");
+        let mut s = session_with(&[returned.to_str().unwrap()]);
+        let source = super::super::availability::sources(&s).pop().unwrap();
+        let id = source.id;
+        std::fs::write(&returned, b"plate").unwrap();
+        let services = s.recovery_services();
+        let result = apply(&mut s, vec![(source, Found::Missing(None))], services.as_ref());
+        assert_eq!(result, json!({"checked":1,"missing":0,"probed":0}));
+        assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if !f.missing));
+        // Vanished while waiting: missing, and the probe refusal that
+        // described the file while it was there is no longer reported.
+        let vanished = dir.path().join("vanished.png");
+        std::fs::write(&vanished, b"plate").unwrap();
+        let mut s = session_with(&[vanished.to_str().unwrap()]);
+        let source = super::super::availability::sources(&s).pop().unwrap();
+        let id = source.id;
+        std::fs::remove_file(&vanished).unwrap();
+        let services = s.recovery_services();
+        let result = apply(&mut s, vec![(source, Found::Missing(Some("unreadable".into())))], services.as_ref());
+        assert_eq!(result, json!({"checked":1,"missing":1,"probed":0}));
+        assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if f.missing));
+        // A sequence with a surviving frame is there, even when its first
+        // frame is the one that vanished.
+        let first = dir.path().join("plate_001.png").to_string_lossy().into_owned();
+        let second = dir.path().join("plate_002.png").to_string_lossy().into_owned();
+        std::fs::write(&second, b"plate").unwrap();
+        let mut s = Session::default();
+        let f = Footage {
+            path: first.clone(),
+            kind: FootageKind::Sequence,
+            sequence: vec![first, second],
+            width: 64,
+            height: 48,
+            has_video: true,
+            ..Default::default()
+        };
+        let id = std::sync::Arc::make_mut(&mut s.project).add_item("seq", crate::color::Label::None, None, ItemKind::Footage(f));
+        let source = super::super::availability::sources(&s).pop().unwrap();
+        let services = s.recovery_services();
+        let result = apply(&mut s, vec![(source, Found::Missing(Some("unreadable".into())))], services.as_ref());
+        assert_eq!(result, json!({"checked":1,"missing":0,"probed":0,"errors":["unreadable"]}));
+        assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if !f.missing));
     }
 
     #[test]

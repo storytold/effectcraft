@@ -102,6 +102,13 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         // The verified-input probe returns no import note, so a matched file's left-out streams
         // cannot be reported here without reopening its pathname (see `Candidate::probe`).
         let mut probes = HashMap::new();
+        // Candidate visibility is checked once per filename, capped at the
+        // candidates a row can list: many missing items sharing a name with
+        // many duplicates must not re-stat every path for every item. The
+        // full duplicate count still comes from the index, and the apply
+        // step rechecks visibility, so access lost during the search still
+        // hides a candidate and its path.
+        let mut visible: HashMap<String, Vec<String>> = HashMap::new();
         let mut rows = vec![];
         let mut updates = vec![];
         for (n, (id, old)) in missing.iter().enumerate() {
@@ -112,20 +119,30 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 && old.layer.is_none() && old.page == 0;
             let name = Path::new(&old.path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("");
             let paths = index.get(name).map_or(&[][..], Vec::as_slice);
+            // Past a few candidates the item is ambiguous anyway: list no more of them.
+            // Count duplicate names from the directory listing (`paths.len()`
+            // below). Never probe excluded files or expose their paths.
+            if !visible.contains_key(name) {
+                let mut shown = vec![];
+                for path in paths {
+                    if shown.len() >= MAX_CANDIDATES {
+                        break;
+                    }
+                    if ctl.cancelled() {
+                        return Err(crate::render_queue::CANCELLED.into());
+                    }
+                    if services.exists(path) {
+                        shown.push(path.clone());
+                    }
+                }
+                visible.insert(name.to_string(), shown);
+            }
+            let shown = visible.get(name).cloned().unwrap_or_default();
             let mut candidates = vec![];
             let mut accepted = vec![];
-            // Past a few candidates the item is ambiguous anyway: list no more of them.
-            for path in paths {
-                if candidates.len() >= MAX_CANDIDATES {
-                    break;
-                }
+            for path in &shown {
                 if ctl.cancelled() {
                     return Err(crate::render_queue::CANCELLED.into());
-                }
-                // Count duplicate names from the directory listing. Never probe
-                // excluded files or expose their paths in the report.
-                if !services.exists(path) {
-                    continue;
                 }
                 let mut reason = "source type requires manual replacement".to_string();
                 let mut confidence = "low";
@@ -1646,6 +1663,79 @@ mod tests {
         assert_eq!((replaced.path.as_str(), replaced.codec.as_str(), replaced.mpeg_picture_clock), (selected.as_str(), "PNG", false));
     }
 
+    #[test]
+    fn scoped_replacement_refuses_mpeg_after_a_failed_picture_read() {
+        // The picture-clock read fails (a transient decode error, say), but
+        // the general probe can still read the file on indexed timing.
+        // That must not switch the saved picture-clock edit to indexed
+        // timing; only a confirmed non-MPEG file may take the fallback.
+        struct PictureFails;
+        impl crate::Importer for PictureFails {
+            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+                CheckedOnly.probe(path)
+            }
+            fn probe_relink(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+                Probe.probe_relink(path, input)
+            }
+            fn probe_picture_clock(&self, _: &str, _: crate::PictureInput) -> std::result::Result<Footage, String> {
+                Err("cannot verify saved MPEG picture timing".into())
+            }
+        }
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "clip.ts");
+        assert!(old.mpeg_picture_clock);
+        s.importer = Some(Arc::new(PictureFails));
+        let selected = dir.file("new/clip.ts", b"valid");
+        let allowed = selected.clone();
+        s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| Arc::new(SelectedOnly(allowed.clone()))) });
+        let history = s.history.undo.len();
+        let error = s.execute("file.replaceFootage", json!({"items": [id.0], "path": selected})).unwrap_err().to_string();
+        assert!(error.contains("cannot verify MPEG picture timing"), "{error}");
+        assert_eq!(get(&s, id), old);
+        assert_eq!(s.history.undo.len(), history);
+        // A confirmed still still takes the checked fallback.
+        let plate = dir.file("new/plate.png", b"valid");
+        let allowed = plate.clone();
+        s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| Arc::new(SelectedOnly(allowed.clone()))) });
+        s.execute("file.replaceFootage", json!({"items": [id.0], "path": plate})).unwrap();
+        let replaced = get(&s, id);
+        assert_eq!((replaced.path.as_str(), replaced.codec.as_str(), replaced.mpeg_picture_clock), (plate.as_str(), "PNG", false));
+    }
+
+    #[test]
+    fn replacement_probes_the_versioned_input_not_the_pathname() {
+        // A person's replacement of a picture-clock, legacy indexed and
+        // ordinary item with an MPEG file: where a handle probe has the
+        // same semantics, the metadata must come from that input, never
+        // from reopening the pathname (which a swap could redirect).
+        struct HandleOnly;
+        impl crate::Importer for HandleOnly {
+            fn probe(&self, _: &str) -> std::result::Result<Footage, String> {
+                panic!("replacement must probe the versioned input, not the pathname")
+            }
+            fn probe_with_origin(&self, _: &str, _: bool) -> std::result::Result<Footage, String> {
+                panic!("replacement must probe the versioned input, not the pathname")
+            }
+            fn probe_relink(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+                Probe.probe_relink(path, input)
+            }
+            fn probe_picture_clock(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+                Probe.probe_picture_clock(path, input)
+            }
+        }
+        for (name, legacy) in [("clip.ts", false), ("clip.ts", true), ("plate.png", false)] {
+            let dir = Fixture::new();
+            let (mut s, id, _) = if legacy { legacy_ts(&dir) } else { setup(&dir, name) };
+            let selected = dir.file("new/clip.ts", b"valid");
+            s.importer = Some(Arc::new(HandleOnly));
+            s.execute("file.replaceFootage", json!({"items": [id.0], "path": selected})).unwrap();
+            let replaced = get(&s, id);
+            assert_eq!(replaced.path, selected, "{name} legacy={legacy}");
+            assert_eq!(replaced.mpeg_picture_clock, !legacy, "{name} legacy={legacy}");
+            assert_eq!(replaced.duration, replaced.frame_rate.tick_of(if legacy { 24 } else { 25 }), "{name} legacy={legacy}");
+        }
+    }
+
     /// Runs `then` once a companion `other.ts` is probed on the picture clock.
     struct OnCompanion(Box<dyn Fn() + Send + Sync>);
     impl crate::Importer for OnCompanion {
@@ -1788,6 +1878,149 @@ mod tests {
         assert!(error.contains("outside the project folders"), "{error}");
         assert_eq!(get(&s, id), old);
         assert_eq!(get(&s, other).path, companion);
+    }
+
+    #[test]
+    fn selection_rechecks_project_playback_limits_after_companions() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // The project was opened by an agent, so its playback limits apply
+        // to a person's selection. The limit appears while a companion is
+        // probed: the final footage must be rechecked before the edit, in
+        // both commands, not only as first seen.
+        struct Restricted(Arc<AtomicBool>);
+        impl effectcraft_render::FootageSource for Restricted {
+            fn frame(&self, _: ItemId, _: &Footage, _: crate::time::Tick) -> Option<Arc<effectcraft_raster::Image>> {
+                None
+            }
+            fn problem(&self, _: &Footage) -> Option<String> {
+                self.0.load(Ordering::Relaxed).then(|| "Outside project folders".into())
+            }
+        }
+        struct RevokeMain {
+            main: String,
+            revoked: Arc<AtomicBool>,
+        }
+        impl crate::Services for RevokeMain {
+            fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+                crate::FsServices.read_file(path)
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+                crate::FsServices.open_picture_file(path)
+            }
+            fn exists(&self, path: &str) -> bool {
+                crate::FsServices.exists(path) && !(path == self.main && self.revoked.load(Ordering::Relaxed))
+            }
+        }
+        for command in ["file.replaceFootage", "footage.relink"] {
+            let dir = Fixture::new();
+            let (mut s, id, old) = setup(&dir, "plate.png");
+            let (other, companion) = moved_companion(&mut s, &dir);
+            let selected = dir.file("new/plate.png", b"valid");
+            let revoked = Arc::new(AtomicBool::new(false));
+            let services = Arc::new(RevokeMain { main: selected.clone(), revoked: revoked.clone() });
+            s.project_recovery = Some(Arc::new(move |_| services.clone()));
+            s.footage = Arc::new(Restricted(revoked.clone()));
+            let flip = revoked.clone();
+            s.importer = Some(Arc::new(OnCompanion(Box::new(move || flip.store(true, Ordering::Relaxed)))));
+            let history = s.history.undo.len();
+            let error = s.execute(command, json!({"item": id.0, "items": [id.0], "path": selected})).unwrap_err().to_string();
+            assert!(error.contains("Outside project folders") && error.contains("Reopen"), "{command}: {error}");
+            assert_eq!(get(&s, id), old, "{command}");
+            assert_eq!(get(&s, other).path, companion, "{command}");
+            assert_eq!(s.history.undo.len(), history, "{command}");
+        }
+    }
+
+    #[test]
+    fn an_uninspectable_preferred_copy_stops_the_search() {
+        use super::super::relink_moved::find_moved;
+        // The preferred copy cannot be inspected: `exists` says no, but
+        // opening it is refused, so its absence is not confirmed and the
+        // shorter suffix must not be promoted over it. A confirmed absence
+        // still falls back.
+        struct InspectionFails(String);
+        impl crate::Services for InspectionFails {
+            fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn exists(&self, path: &str) -> bool {
+                path != self.0 && crate::FsServices.exists(path)
+            }
+            fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+                if path == self.0 && crate::FsServices.exists(path) {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                crate::FsServices.open_picture_file(path)
+            }
+        }
+        let dir = Fixture::new();
+        let preferred = dir.file("new/old/clip.png", b"valid");
+        let fallback = dir.file("new/clip.png", b"valid");
+        let project = dir.0.join("new").to_string_lossy().into_owned();
+        let f = Footage { path: dir.0.join("old/clip.png").to_string_lossy().into_owned(), ..Default::default() };
+        let inventory = InspectionFails(preferred.clone());
+        assert!(find_moved(&inventory, &crate::FsServices, None, &project, &f).is_none());
+        std::fs::remove_file(&preferred).unwrap();
+        let found = find_moved(&inventory, &crate::FsServices, None, &project, &f).and_then(|l| l.current(&crate::FsServices));
+        assert_eq!(found.unwrap().path, fallback);
+
+        // Companions: an uninspectable same-place copy stops the search
+        // instead of promoting the same-folder copy.
+        let dir = Fixture::new();
+        let (mut s, id, _) = setup(&dir, "clip.png");
+        let path = dir.file("old/sub/other.png", b"valid");
+        let other = ItemId(s.execute("file.import", json!({"paths": [path]})).unwrap()["items"][0].as_u64().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        let preferred = dir.file("new/sub/other.png", b"valid");
+        dir.file("new/other.png", b"valid");
+        let selected = dir.file("new/clip.png", b"valid");
+        s.services = Arc::new(InspectionFails(preferred));
+        let result = s.execute("footage.relink", json!({"item": id.0, "path": selected})).unwrap();
+        assert_eq!(result["relinked"], json!([id.0]));
+        assert_eq!(get(&s, other).path, path);
+    }
+
+    #[test]
+    fn candidate_visibility_is_checked_once_per_filename() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountExists(Arc<AtomicUsize>);
+        impl crate::Services for CountExists {
+            fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn exists(&self, _: &str) -> bool {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+        let dir = Fixture::new();
+        let (mut s, _, _) = setup(&dir, "clip.png");
+        let second = dir.file("old2/clip.png", b"valid");
+        s.execute("file.import", json!({"paths": [second]})).unwrap();
+        std::fs::remove_file(&second).unwrap();
+        // More duplicates than a row lists, none of them visible.
+        let duplicates = MAX_CANDIDATES + 8;
+        for i in 0..duplicates {
+            dir.file(&format!("new/a{i}/clip.png"), b"valid");
+        }
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = count.clone();
+        s.project_recovery = Some(Arc::new(move |_| Arc::new(CountExists(counter.clone()))));
+        let report = search(&mut s, &dir, true);
+        assert_eq!(report["items"].as_array().unwrap().len(), 2);
+        assert!(report["items"].as_array().unwrap().iter().all(|r| r["status"] == "notFound" && r["candidates"] == json!([])), "{report}");
+        // Each distinct candidate path is checked once, however many
+        // missing items share its filename.
+        assert_eq!(count.load(Ordering::Relaxed), duplicates);
     }
 
     #[test]

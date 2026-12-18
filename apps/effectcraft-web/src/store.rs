@@ -170,7 +170,7 @@ pub fn typed_save_name(default: &str, typed: Option<String>) -> Option<String> {
 }
 
 /// FNV-1a 64. Computed when a disk-cache key first needs the file, not on every write.
-fn content_hash(data: &[u8]) -> u64 {
+pub(crate) fn content_hash(data: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in data {
         h ^= u64::from(b);

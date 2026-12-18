@@ -1130,6 +1130,13 @@ fn apply_interpretation(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"items": items.len()}))
 }
 
+/// Whether a general probe confirms `f` is not an MPEG stream whose saved
+/// picture timing a failed picture-clock read left unverified. A movie or
+/// audio file with no codec named could still be one, so it does not count.
+fn confirmed_non_mpeg(f: &Footage) -> bool {
+    f.codec != "MPEG-2" && !(matches!(f.kind, FootageKind::Video | FootageKind::Audio) && f.codec.is_empty())
+}
+
 fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     use super::relink_moved::Candidate;
     let path = str_p(p, "path").ok_or_else(|| bad("file.replaceFootage", "missing `path`"))?.to_string();
@@ -1184,16 +1191,51 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     let first = src.path();
     let (svc, imp) = (services.as_ref(), importer.as_ref());
     // The stream-only picture-clock probe has no stream for a still. An
-    // explicit replacement may change the media type, so it falls back to the
-    // checked general probe; the strict check below still guards a picture clock.
-    let (selected, picture_checked) = match origin {
-        Some(true) if scoped => match Candidate::probe(svc, imp, first, true) {
-            Ok(candidate) => (Ok(candidate), true),
-            Err(_) => (Candidate::probe(svc, imp, first, false), false),
-        },
-        Some(clock) if scoped => (Candidate::probe(svc, imp, first, clock), false),
-        Some(clock) => (Candidate::measure(svc, imp, first, false, |p| imp.probe_with_origin(p, clock)), false),
-        None => (Candidate::measure(svc, imp, first, scoped, |p| imp.probe(p)), false),
+    // explicit replacement may change the media type, so a failed picture
+    // read falls back to the checked general probe only when that probe
+    // confirms a non-MPEG file (a PNG still, say). A general probe that
+    // finds MPEG-2 on indexed timing proves nothing about the saved clock:
+    // the failed read may be transient, so the edit is refused rather than
+    // switched to indexed timing. A picture probe that succeeds without
+    // the clock is the proven mismatch an explicit replacement may accept.
+    // A person's replacement first tries the handle probe whose semantics
+    // match, so the metadata comes from the same input whose version is
+    // recorded: the picture probe for a picture-eligible file, the indexed
+    // probe for a legacy MPEG-2 edit. The pathname probe remains where no
+    // handle probe describes the file identically (WAV markers and model
+    // side files, movie-header corrections after a proven mismatch, an
+    // importer without handle probes); the version recorded before it and
+    // rechecked below still refuse a file that changed and stayed changed.
+    let pathname_only = std::path::Path::new(first)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|ext| ["wav", "gltf", "glb", "obj", "stl", "fbx"].iter().any(|e| ext.eq_ignore_ascii_case(*e)));
+    let (selected, picture_checked) = if scoped {
+        match origin {
+            Some(true) => match Candidate::probe(svc, imp, first, true) {
+                Ok(candidate) => (Ok(candidate), true),
+                Err(why) => match Candidate::probe(svc, imp, first, false) {
+                    Ok(candidate) if confirmed_non_mpeg(&candidate.footage) => (Ok(candidate), false),
+                    Ok(_) => (Err(format!("cannot verify MPEG picture timing: {why}")), false),
+                    Err(e) => (Err(e), false),
+                },
+            },
+            Some(clock) => (Candidate::probe(svc, imp, first, clock), false),
+            None => (Candidate::measure(svc, imp, first, true, |p| imp.probe(p)), false),
+        }
+    } else {
+        let handle = match origin {
+            Some(false) if !pathname_only => Candidate::probe(svc, imp, first, false).ok().map(|c| (c, false)),
+            Some(false) => None,
+            _ => Candidate::probe(svc, imp, first, true).ok().filter(|c| c.footage.mpeg_picture_clock).map(|c| (c, true)),
+        };
+        match handle {
+            Some((candidate, checked)) => (Ok(candidate), checked),
+            None => match origin {
+                Some(clock) => (Candidate::measure(svc, imp, first, false, |p| imp.probe_with_origin(p, clock)), false),
+                None => (Candidate::measure(svc, imp, first, false, |p| imp.probe(p)), false),
+            },
+        }
     };
     let mut selected = selected.map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let mut f = crate::sequence::as_source(importer.as_ref(), &src, s.sequence_rate(), selected.footage.clone());
@@ -1235,6 +1277,11 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     if !selected.recheck(services.as_ref()).unwrap_or(false) || (scoped && !frames_selectable()) {
         return Err(bad("file.replaceFootage", "footage changed or could not be verified during replacement; try again"));
     }
+    // The project's playback limits can change while companions are probed
+    // too: recheck the final footage, not just the selection as first seen.
+    // A permitted missing sequence frame still plays as a placeholder; a
+    // refused one is what `check_selected_playback` reports.
+    s.check_selected_playback(&f)?;
     let relinked: Vec<u64> = moved.iter().map(|(id, _)| id.0).collect();
     for nf in std::iter::once(&f).chain(moved.iter().map(|(_, nf)| nf)) {
         s.stored_paths.allow(nf);

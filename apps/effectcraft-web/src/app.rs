@@ -121,6 +121,9 @@ impl eframe::App for WebApp {
             f(&mut self.app);
         }
         self.app.tick(ctx, frame);
+        // Undo/Redo (or a sibling edit) may need the prior accepted revision of a path whose
+        // reload replaced it before the edit committed; swap it back before anything renders.
+        files::reconcile_accepted(&self.app.session.project);
         // eframe on the web ignores `ViewportCommand::Title`: the tab title follows the open document here.
         if self.app.window_title() != self.document_title {
             self.document_title = self.app.window_title().to_owned();
@@ -177,6 +180,7 @@ fn query_value(name: &str) -> Option<String> {
 /// Queue export to downloads, settings in browser storage, renders and analyses in workers.
 pub fn session() -> Session {
     let pool = Arc::new(effectcraft_media::MediaPool::new());
+    files::note_pool(&pool);
     persist::register_media(&pool);
     Session {
         services: Arc::new(files::WebServices),
@@ -331,7 +335,9 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
                 if n > 0 {
                     app.frames.set_remote(Some(Arc::new(frames::WebFrames::start(n, !query_flag("nogpuworkers")))));
                 }
-                app.frames.set_virtual_id(Arc::new(|path| files::STORE.file_identity(path)));
+                // Disk-cache entries name the accepted source the workers decoded, not a
+                // deferred replacement in the table.
+                app.frames.set_virtual_id(Arc::new(|path| files::source_identity(path)));
                 let (tx, rx) = std::sync::mpsc::channel();
                 api::set_sender(tx);
                 app = app.with_control(rx);

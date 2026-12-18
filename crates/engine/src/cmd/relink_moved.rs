@@ -346,6 +346,41 @@ impl Locations {
     }
 }
 
+/// Whether a candidate location is there, as far as `services` can tell.
+/// `exists` alone cannot tell a confirmed absence from a file that is there
+/// but cannot be inspected (a folder without execute permission, a refused
+/// open): skipping the latter would promote a less preferred location over
+/// a better match that may exist. Opening the checked input distinguishes
+/// them by error kind; the handle is dropped, never decoded here, and
+/// [`Locations::check`] still opens the candidate it publishes. A backend
+/// without versioned input has no fallible presence to offer, so its
+/// `exists` answer stands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Presence {
+    Present,
+    Absent,
+    /// A policy refusal or an inspection error: not proof of absence.
+    Blocked,
+}
+
+fn presence(services: &dyn Services, path: &str) -> Presence {
+    if !services.allows(path) {
+        return Presence::Blocked;
+    }
+    match services.picture_input(path) {
+        Ok(_) => Presence::Present,
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => Presence::Absent,
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            if services.exists(path) {
+                Presence::Present
+            } else {
+                Presence::Absent
+            }
+        }
+        Err(_) => Presence::Blocked,
+    }
+}
+
 /// A missing item found again under a moved project's folder ([`moved_candidates`]), with its
 /// sequence frames moved alongside.
 pub(crate) fn find_moved(
@@ -357,16 +392,26 @@ pub(crate) fn find_moved(
 ) -> Option<Locations> {
     // A restricted check must not prefer a shorter suffix just because
     // it cannot inspect a better match available to the project. Only a
-    // confirmed absence is skipped: a refused path stops the search.
-    let allowed = |c: &String| inventory.allows(c) && services.allows(c);
-    let paths = moved_candidates(project_dir, &f.path)
-        .into_iter()
-        .filter(|c| !allowed(c) || inventory.exists(c))
-        .take_while(|c| allowed(c) && services.exists(c))
-        .filter_map(|hit| {
-            let (old_root, new_root) = moved_root(&f.path, &hit)?;
-            moved_footage(f, |q| if q == f.path { Some(hit.clone()) } else { remap(q, &old_root, &new_root) })
-        });
+    // confirmed absence is skipped: a refused or uninspectable path stops
+    // the search, as does a copy the project can see but this request cannot.
+    let mut paths = vec![];
+    for hit in moved_candidates(project_dir, &f.path) {
+        if !inventory.allows(&hit) || !services.allows(&hit) {
+            break;
+        }
+        match presence(inventory, &hit) {
+            Presence::Absent => continue,
+            Presence::Blocked => break,
+            Presence::Present => {}
+        }
+        if presence(services, &hit) != Presence::Present {
+            break;
+        }
+        let Some((old_root, new_root)) = moved_root(&f.path, &hit) else { continue };
+        if let Some(nf) = moved_footage(f, |q| if q == f.path { Some(hit.clone()) } else { remap(q, &old_root, &new_root) }) {
+            paths.push(nf);
+        }
+    }
     Locations::check(services, importer, paths)
 }
 
@@ -434,13 +479,29 @@ pub(crate) fn moved_with(s: &Session, item: ItemId, old_path: &str, new_path: &s
                 Some(&nf.path) != relative.as_ref() && parts(&nf.path).len() == dir_parts.len() + 1
             })
         };
-        // Skip a confirmed absence; a refused location stops the search.
-        let allowed = |nf: &Footage| s.services.allows(&nf.path) && services.allows(&nf.path);
-        let paths = same_place
-            .into_iter()
-            .chain(std::iter::once_with(same_folder).flatten())
-            .filter(|nf| !allowed(nf) || present(s.services.as_ref(), &s.stored_paths, nf))
-            .take_while(|nf| allowed(nf) && present(services.as_ref(), &s.stored_paths, nf));
+        // Skip a confirmed absence; a refused or uninspectable location
+        // stops the search, so the same-folder copy is never promoted over
+        // a same-place copy that may be there but cannot be inspected.
+        let mut paths = vec![];
+        for nf in same_place.into_iter().chain(std::iter::once_with(same_folder).flatten()) {
+            if !s.services.allows(&nf.path) || !services.allows(&nf.path) {
+                break;
+            }
+            // A path the document policy does not follow is a refusal, not
+            // an absence. Presence is checked at the followed path, as
+            // `present` did.
+            let Ok(followed) = s.stored_paths.follow(&nf.path) else { break };
+            let Some(followed) = followed.to_str() else { break };
+            match presence(s.services.as_ref(), followed) {
+                Presence::Absent => continue,
+                Presence::Blocked => break,
+                Presence::Present => {}
+            }
+            if presence(services.as_ref(), followed) != Presence::Present {
+                break;
+            }
+            paths.push(nf);
+        }
         if let Some(locations) = Locations::check(services.as_ref(), s.importer.as_deref(), paths) {
             found.push((id, locations));
         }
@@ -494,6 +555,9 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     if s.agent_footage.is_some() && !main.authorized(services.as_ref()) {
         return Err(bad(CMD, "selected footage is outside the project folders"));
     }
+    // The project's playback limits can change while companions are probed
+    // too: recheck the final footage, not just the selection as first seen.
+    s.check_selected_playback(&main.footage)?;
     found.insert(0, (item, main.footage));
     apply(s, "Relink Footage", found)
 }

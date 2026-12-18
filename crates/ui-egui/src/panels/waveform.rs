@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use effectcraft_engine::media_cache;
 use effectcraft_engine::project::{Footage, ItemId, ItemKind, Layer, LayerSource, Project, Property};
+use effectcraft_engine::render::FootageSource;
 use effectcraft_engine::render::audio::{self, db_to_gain};
+use effectcraft_engine::render::reads::{FileStamp, ReadLog};
 use effectcraft_engine::time::Tick;
 use egui::{Color32, Painter, Rect, Stroke, pos2};
 use web_time::Instant;
@@ -225,15 +227,27 @@ struct DiskRequest {
     source: Arc<OnceLock<media_cache::Source>>,
 }
 
+/// The identity of version `source` of `path`, for checking what a decoder actually read
+/// against the version peaks are stored for ([`decode_peaks`]). `None` when the file can't be
+/// inspected, or changed while it was: then the read can't be checked against `source`, and
+/// [`DiskRequest::store`] still refuses to store peaks for a version that has moved on.
+fn stamp_of(path: &str, source: Option<media_cache::Source>) -> Option<FileStamp> {
+    let source = source?;
+    let stamp = FileStamp::native(path)?;
+    (media_cache::source(path) == Some(source)).then_some(stamp)
+}
+
 impl DiskRequest {
-    /// The clip's peaks: from disk, or from `decode` (`None` when the read failed).
-    fn peaks(&self, cache: Option<&Path>, key: PeakKey, path: &str, decode: impl FnOnce() -> Option<Vec<[f32; 4]>>) -> Vec<[f32; 4]> {
+    /// The clip's peaks: from disk, or from `decode` (`None` when the read failed). `decode`
+    /// is given the identity of the version captured here, so it can refuse samples a decoder
+    /// read from another version of the file ([`decode_peaks`]).
+    fn peaks(&self, cache: Option<&Path>, key: PeakKey, path: &str, decode: impl FnOnce(Option<FileStamp>) -> Option<Vec<[f32; 4]>>) -> Vec<[f32; 4]> {
         let source = media_cache::source(path);
         if let Some(source) = source {
             let _ = self.source.set(source);
         }
         let Some((dir, source)) = cache.zip(source) else {
-            return decode().unwrap_or_else(|| self.decode_failed(None));
+            return decode(stamp_of(path, source)).unwrap_or_else(|| self.decode_failed(None));
         };
         let file = key.file_of(dir, path, source);
         let generation = generation(&file);
@@ -247,7 +261,7 @@ impl DiskRequest {
         {
             return peaks;
         }
-        let Some(peaks) = decode() else { return self.decode_failed(Some(&file)) };
+        let Some(peaks) = decode(stamp_of(path, Some(source))) else { return self.decode_failed(Some(&file)) };
         self.store(Repair { file, source, generation, sequence, after: Instant::now() }, dir, key, path, &peaks);
         peaks
     }
@@ -278,7 +292,18 @@ impl DiskRequest {
 
     fn store(&self, mut repair: Repair, dir: &Path, key: PeakKey, path: &str, peaks: &[[f32; 4]]) {
         let mut current = repair.generation.lock().unwrap_or_else(|e| e.into_inner());
-        if self.result.strong_count() == 0 || key.file(dir, path).as_ref() != Some(&repair.file) {
+        if self.result.strong_count() == 0 {
+            return;
+        }
+        if key.file(dir, path).as_ref() != Some(&repair.file) {
+            // The source changed (or went missing) while it was decoded: these peaks are the
+            // old version's, so they must not be stored for the new one — and the request is
+            // still live, so read the new version again instead of serving the stale peaks
+            // until some later edit happens to retire the request.
+            drop(current);
+            if let Ok(mut retry) = self.retry.lock() {
+                *retry = Some(Retry::Decode(Instant::now()));
+            }
             return;
         }
         if current.repaired < repair.sequence {
@@ -299,6 +324,49 @@ impl DiskRequest {
         if let Some(pending) = &self.recovering {
             pending.store(false, Ordering::Relaxed);
         }
+    }
+}
+
+/// `item`'s peaks decoded from `footage`, checked against `expected`, the identity of the
+/// version of `f.path` they will be stored and served for. A decoder is kept until its path is
+/// forgotten, so a file replaced at the same path (with auto-reload off, nothing forgets it)
+/// can still be summarised from the previous version's samples; the reads a decode notes
+/// ([`FootageSource::recording`]) name the version actually read. On a mismatch the stale
+/// decoder is forgotten and the file read again; samples still read from another version are
+/// refused (`None`, as a failed read) rather than stored for `expected`. A source that notes
+/// nothing of what it reads, or reads bytes held in memory, can't be checked and is taken as
+/// it is. A recovery (`recover`) fails where the source can't be read, so a failed read is not
+/// mistaken for silence.
+fn decode_peaks(footage: &dyn FootageSource, item: ItemId, f: &Footage, recover: bool, expected: Option<FileStamp>) -> Option<Vec<[f32; 4]>> {
+    let read = || {
+        let reads = ReadLog::new();
+        let mut peaks = None;
+        footage.recording(&reads, &mut || {
+            peaks = Some(if recover {
+                audio::try_footage_peaks(footage, item, f, f.duration, BINS_PER_SEC).inspect_err(|e| log::warn!("waveform: audio of {}: {e}", f.path)).ok()
+            } else {
+                Some(audio::footage_peaks(footage, item, f, f.duration, BINS_PER_SEC))
+            });
+        });
+        (peaks.unwrap_or_default(), reads.into_files())
+    };
+    let (peaks, files) = read();
+    let Some(expected) = expected else { return peaks };
+    // An incomplete list naming `expected` read the path with two identities (the conformed
+    // file is named for the current version while the decoder still reads the previous one),
+    // which is as stale as naming another version outright.
+    let stale = match files.get(&f.path) {
+        Some(read) => (read != expected && read != FileStamp::Virtual) || !files.is_complete(),
+        None => false,
+    };
+    if !stale {
+        return peaks;
+    }
+    footage.forget(&f.path);
+    let (peaks, files) = read();
+    match files.get(&f.path) {
+        Some(read) if read != expected && read != FileStamp::Virtual => None,
+        _ => peaks,
     }
 }
 
@@ -359,14 +427,7 @@ pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Optio
     std::thread::Builder::new()
         .name("ec-waveform".into())
         .spawn(move || {
-            let peaks = request.peaks(cache.as_deref(), key, &f.path, || {
-                if !recover {
-                    return Some(audio::footage_peaks(footage.as_ref(), item, &f, f.duration, BINS_PER_SEC));
-                }
-                audio::try_footage_peaks(footage.as_ref(), item, &f, f.duration, BINS_PER_SEC)
-                    .inspect_err(|e| log::warn!("waveform: audio of {}: {e}", f.path))
-                    .ok()
-            });
+            let peaks = request.peaks(cache.as_deref(), key, &f.path, |expected| decode_peaks(footage.as_ref(), item, &f, recover, expected));
             let Some(result) = request.result.upgrade() else { return };
             let _ = result.set(Arc::new(Summary { bins_per_sec: BINS_PER_SEC, peaks }));
             ctx.request_repaint();
@@ -521,10 +582,10 @@ mod tests {
         let retry =
             DiskRequest { retry: Arc::default(), source: Arc::default(), recovering: Some(Arc::new(AtomicBool::new(true))), result: Arc::downgrade(&fresh) };
         // Pause the first worker in decode while its slot is retired and the clip returns.
-        late.peaks(Some(dir.path()), key, path, || {
+        late.peaks(Some(dir.path()), key, path, |_| {
             drop(old);
             media_cache::store_peaks(&file, &silence).unwrap();
-            assert_eq!(retry.peaks(Some(dir.path()), key, path, || Some(sound.clone())), sound);
+            assert_eq!(retry.peaks(Some(dir.path()), key, path, |_| Some(sound.clone())), sound);
             Some(silence)
         });
         assert_eq!(media_cache::load_peaks(&file).unwrap(), sound);
@@ -563,8 +624,8 @@ mod tests {
             DiskRequest { retry: Arc::default(), source: Arc::default(), recovering: Some(Arc::new(AtomicBool::new(true))), result: Arc::downgrade(&fresh) };
         let sound = vec![[-0.5, 0.5, -0.25, 0.25]];
         // Both slots remain live, so checking only the old slot cannot fence this write.
-        late.peaks(Some(dir.path()), key, path, || {
-            recovery.peaks(Some(dir.path()), duplicate, path, || Some(sound.clone()));
+        late.peaks(Some(dir.path()), key, path, |_| {
+            recovery.peaks(Some(dir.path()), duplicate, path, |_| Some(sound.clone()));
             Some(vec![[0.0; 4]])
         });
         assert_eq!(media_cache::load_peaks(&key.file(dir.path(), path).unwrap()).unwrap(), sound);
@@ -583,7 +644,7 @@ mod tests {
         let result = Arc::default();
         let pending = Arc::new(AtomicBool::new(true));
         let request = DiskRequest { retry: Arc::default(), source: Arc::default(), recovering: Some(pending.clone()), result: Arc::downgrade(&result) };
-        let sound = request.peaks(Some(dir.path()), key, path, || Some(vec![[-0.5, 0.5, -0.25, 0.25]]));
+        let sound = request.peaks(Some(dir.path()), key, path, |_| Some(vec![[-0.5, 0.5, -0.25, 0.25]]));
         assert!(pending.load(Ordering::Relaxed));
         std::fs::remove_dir(&file).unwrap();
         media_cache::store_peaks(&file, &[[0.0; 4]]).unwrap();
@@ -606,13 +667,13 @@ mod tests {
         let result = Arc::default();
         let pending = Arc::new(AtomicBool::new(true));
         let request = DiskRequest { retry: Arc::default(), source: Arc::default(), recovering: Some(pending.clone()), result: Arc::downgrade(&result) };
-        assert_eq!(request.peaks(Some(dir.path()), key, path, || None), sound);
+        assert_eq!(request.peaks(Some(dir.path()), key, path, |_| None), sound);
         assert!(pending.load(Ordering::Relaxed), "a failed read finished the recovery");
         assert_eq!(media_cache::load_peaks(&file).unwrap(), sound);
         assert!(matches!(request.retry.lock().unwrap().take(), Some(Retry::Decode(_))));
         // Audio that really is silent still replaces the old peaks.
         let silence = vec![[0.0; 4]];
-        assert_eq!(request.peaks(Some(dir.path()), key, path, || Some(silence.clone())), silence);
+        assert_eq!(request.peaks(Some(dir.path()), key, path, |_| Some(silence.clone())), silence);
         assert!(!pending.load(Ordering::Relaxed));
         assert_eq!(media_cache::load_peaks(&file).unwrap(), silence);
     }
@@ -630,7 +691,7 @@ mod tests {
         let result = Arc::default();
         let pending = Arc::new(AtomicBool::new(true));
         let request = DiskRequest { retry: Arc::default(), source: Arc::default(), recovering: Some(pending.clone()), result: Arc::downgrade(&result) };
-        let sound = request.peaks(Some(&old), key, path, || Some(vec![[-0.5, 0.5, -0.25, 0.25]]));
+        let sound = request.peaks(Some(&old), key, path, |_| Some(vec![[-0.5, 0.5, -0.25, 0.25]]));
         let Some(Retry::Store(repair)) = request.retry.lock().unwrap().take() else { panic!("no pending write") };
         request.retry_store(repair, &new, key, path, &sound);
         assert!(!pending.load(Ordering::Relaxed));
@@ -650,13 +711,112 @@ mod tests {
         let result = Arc::default();
         let pending = Arc::new(AtomicBool::new(true));
         let request = DiskRequest { retry: Arc::default(), source: Arc::default(), recovering: Some(pending.clone()), result: Arc::downgrade(&result) };
-        let sound = request.peaks(Some(&old), key, path, || Some(vec![[-0.5, 0.5, -0.25, 0.25]]));
+        let sound = request.peaks(Some(&old), key, path, |_| Some(vec![[-0.5, 0.5, -0.25, 0.25]]));
         let Some(Retry::Store(repair)) = request.retry.lock().unwrap().take() else { panic!("no pending write") };
         std::fs::write(&src, b"replaced at the same path").unwrap();
         request.retry_store(repair, &new, key, path, &sound);
         assert!(matches!(request.retry.lock().unwrap().take(), Some(Retry::Decode(_))), "the new version was not read again");
         assert!(pending.load(Ordering::Relaxed));
         assert!(media_cache::load_peaks(&key.file(&new, path).unwrap()).is_none(), "the old version's peaks were stored for the new one");
+    }
+
+    /// A decoder kept from the file's previous version: it reads 0.25 audio and notes the
+    /// stale identity until forgotten, then (when `refresh_works`) reads the current file's
+    /// 0.5 audio and notes its identity.
+    struct StaleDecoder {
+        path: String,
+        current: FileStamp,
+        stale: FileStamp,
+        forgotten: AtomicBool,
+        refresh_works: bool,
+    }
+
+    impl FootageSource for StaleDecoder {
+        fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<Image>> {
+            None
+        }
+        fn audio(&self, _: ItemId, _: &Footage, _: Tick, frames: usize, _: u32) -> Option<Vec<f32>> {
+            let refreshed = self.forgotten.load(Ordering::Relaxed) && self.refresh_works;
+            Some(vec![if refreshed { 0.5 } else { 0.25 }; frames * 2])
+        }
+        fn forget(&self, _: &str) {
+            self.forgotten.store(true, Ordering::Relaxed);
+        }
+        fn recording(&self, reads: &ReadLog, f: &mut dyn FnMut()) {
+            let refreshed = self.forgotten.load(Ordering::Relaxed) && self.refresh_works;
+            reads.note(effectcraft_engine::render::reads::ReadFile::new(self.path.clone(), if refreshed { self.current } else { self.stale }));
+            f();
+        }
+    }
+
+    #[test]
+    fn stale_decoder_is_refreshed_before_peaks_are_stored_for_the_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clip.mpg");
+        std::fs::write(&src, b"the replacement").unwrap();
+        let path = src.to_str().unwrap();
+        let f = Footage { path: path.into(), has_audio: true, duration: Tick::from_seconds_f64(1.0), ..Default::default() };
+        let item = ItemId(1);
+        let key = PeakKey::new(item, &f);
+        let stale = FileStamp::Native { len: 3, modified: Some(1) };
+        for refresh_works in [true, false] {
+            let pool = StaleDecoder { path: path.into(), current: FileStamp::native(path).unwrap(), stale, forgotten: AtomicBool::new(false), refresh_works };
+            let result = Arc::default();
+            let pending = Arc::new(AtomicBool::new(true));
+            let request = DiskRequest { retry: Arc::default(), source: Arc::default(), recovering: Some(pending.clone()), result: Arc::downgrade(&result) };
+            let peaks = request.peaks(Some(dir.path()), key, path, |expected| decode_peaks(&pool, item, &f, true, expected));
+            assert!(pool.forgotten.load(Ordering::Relaxed), "the stale decoder was not forgotten");
+            let stored = media_cache::load_peaks(&key.file(dir.path(), path).unwrap());
+            if refresh_works {
+                assert!(!peaks.is_empty() && peaks.iter().all(|p| p[1] == 0.5), "the previous version's peaks were served for the replacement: {peaks:?}");
+                assert_eq!(stored.unwrap(), peaks, "the replacement's peaks were not stored");
+                assert!(!pending.load(Ordering::Relaxed));
+                std::fs::remove_file(key.file(dir.path(), path).unwrap()).unwrap();
+            } else {
+                assert!(peaks.is_empty(), "still-stale peaks were served for the replacement: {peaks:?}");
+                assert!(stored.is_none(), "the previous version's peaks were stored for the replacement");
+                assert!(pending.load(Ordering::Relaxed), "a refused stale read finished the recovery");
+                assert!(matches!(request.retry.lock().unwrap().take(), Some(Retry::Decode(_))), "no retry after refusing stale peaks");
+            }
+        }
+    }
+
+    #[test]
+    fn source_changed_during_a_recovery_decode_schedules_a_retry() {
+        for live in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("clip.mpg");
+            std::fs::write(&src, b"one").unwrap();
+            let path = src.to_str().unwrap();
+            let key = PeakKey::new(ItemId(1), &Footage::default());
+            let mut slot = Some(Arc::default());
+            let pending = Arc::new(AtomicBool::new(true));
+            let request = DiskRequest {
+                retry: Arc::default(),
+                source: Arc::default(),
+                recovering: Some(pending.clone()),
+                result: Arc::downgrade(slot.as_ref().unwrap()),
+            };
+            let sound = vec![[-0.5, 0.5, -0.25, 0.25]];
+            // The file is replaced while it is decoded; a retired request (`live: false`)
+            // loses its slot meanwhile too.
+            let peaks = request.peaks(Some(dir.path()), key, path, |_| {
+                std::fs::write(&src, b"replaced at the same path").unwrap();
+                if !live {
+                    slot.take();
+                }
+                Some(sound.clone())
+            });
+            assert_eq!(peaks, sound);
+            assert!(pending.load(Ordering::Relaxed), "the recovery finished on the old version's peaks");
+            assert!(media_cache::load_peaks(&key.file(dir.path(), path).unwrap()).is_none(), "the old version's peaks were stored for the new one");
+            let retry = request.retry.lock().unwrap().take();
+            if live {
+                assert!(matches!(retry, Some(Retry::Decode(_))), "a live request kept serving the old version's peaks");
+            } else {
+                assert!(retry.is_none(), "a retired request scheduled a retry");
+            }
+        }
     }
 
     #[test]

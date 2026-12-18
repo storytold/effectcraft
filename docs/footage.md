@@ -284,11 +284,21 @@ for missing source files on the desktop. It relinks unique exact filenames whose
 dimensions, codec and audio/video flags agree with the saved footage (movies and audio also
 require matching native frame rate and frame count). MPEG-2 footage must support the saved
 timing. If a matched file changes size or modification time during the search, it stays
-unresolved. If no matching file is visible, the item appears as not found. If the first frame
-matches but another saved frame is missing or outside the allowed folders, the sequence
-stays unresolved and the report says it is incomplete. The search checks path visibility and presence for every frame. It opens
-the candidate for metadata, so a later frame can still fail when playback reads it. Other stable matches can still relink. Run the search again after restoring
-access or finishing changes to the file. The Progress panel reports completion. Each candidate gets a confidence rating and
+unresolved. If no matching file is visible, the item appears as not found (`notFound` in the
+command report, with no candidates listed, so no excluded path is exposed). Access lost
+during the search is treated the same way: a match whose file, or one of whose sequence
+frames, is no longer visible when the result is applied becomes `notFound` with its
+candidates cleared, while other stable matches can still relink. That differs from a
+sequence whose first frame is visible and matches but another saved frame is missing or
+outside the allowed folders: the sequence stays unresolved, the candidate stays listed at
+low confidence, and its reason in the command report (`items[].candidates[].reason`, in the
+`wait: true` result or the job report from `jobs.wait` / `jobs.list`) says the sequence is
+incomplete. The Progress panel only reports the search's progress and completion, not that
+per-item reason. If access to the first frame itself is lost during the search, the item
+becomes `notFound` instead and the incomplete-sequence reason goes with the cleared
+candidate. The search checks path visibility and presence for every frame. It opens
+the candidate for metadata, so a later frame can still fail when playback reads it. Run the search again after restoring
+access or finishing changes to the file. Each candidate gets a confidence rating and
 a reason based on metadata. Matching metadata does not guarantee identical contents. Duplicate
 filenames remain unresolved even if only one copy can be accessed or decoded. Use Replace Footage to
 choose them manually.
