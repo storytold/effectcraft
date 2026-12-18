@@ -14,10 +14,18 @@ pub(super) const MAX_MOVIES: usize = 4096;
 
 /// A new browser timeline must not replace an earlier document's movie.
 #[cfg(any(target_arch = "wasm32", test))]
-pub(super) fn browser_instance_path(path: &str, millis: u128, exists: impl Fn(&str) -> bool) -> Result<String, String> {
+pub(super) fn browser_instance_path(path: &str, bytes: &[u8], exists: impl Fn(&str) -> bool) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    // Other tabs can publish into the same store without seeing each other's
+    // pending files. Bind the name to the movie, including when clocks agree.
     let stem = path.strip_suffix(".mov").unwrap_or(path);
+    let (dir, name) = stem.split_at(stem.rfind('/').map_or(0, |i| i + 1));
+    let digest = Sha256::new().chain_update(name).chain_update([0]).chain_update(bytes).finalize();
+    let key = format!("{digest:x}");
+    // Leave space in the ZIP entry for the digest, collision index and extension.
+    let label = &name[..name.floor_char_boundary(210)];
     (0..MAX_MOVIES)
-        .map(|i| format!("{stem}_{millis}_{i}.mov"))
+        .map(|i| format!("{dir}{label}_{}_{i}.mov", &key[..32]))
         .find(|candidate| !exists(candidate))
         .ok_or_else(|| format!("cannot find an unused pre-render name for {path}"))
 }
@@ -26,13 +34,30 @@ pub(super) fn browser_instance_path(path: &str, millis: u128, exists: impl Fn(&s
 fn browser_instance_movies_survive_same_stem_exports_in_one_tick() {
     let base = "/Cut_Host_Inner_9.mov";
     let mut files = std::collections::HashMap::from([(base.to_owned(), "legacy")]);
-    let first = browser_instance_path(base, 100, |p| files.contains_key(p)).unwrap();
+    let first = browser_instance_path(base, b"same movie", |p| files.contains_key(p)).unwrap();
     files.insert(first.clone(), "published");
-    let next = browser_instance_path(base, 100, |p| files.contains_key(p)).unwrap();
+    let next = browser_instance_path(base, b"same movie", |p| files.contains_key(p)).unwrap();
     files.insert(next, "aborted");
     assert_eq!(files[base], "legacy");
     assert_eq!(files[&first], "published");
-    assert!(browser_instance_path(base, 100, |_| true).is_err());
+    assert!(browser_instance_path(base, b"same movie", |_| true).is_err());
+}
+
+#[test]
+fn browser_instance_movies_from_two_tabs_cannot_swap_pictures() {
+    // Independent tabs see empty local stores even when they share a backing database.
+    let base = "/edit/Cut_Host_Inner_9.mov";
+    let name = |bytes: &[u8]| browser_instance_path(base, bytes, |_| false).unwrap();
+    let first = name(b"opacity 25");
+    let second = name(b"opacity 75");
+    // Both movies arrive before the first tab finishes writing its timeline.
+    let stored = std::collections::HashMap::from([(first.clone(), "25%"), (second, "75%")]);
+    assert_eq!(stored[&first], "25%");
+    // Truncating a long display name must not drop the layer identity.
+    let long = "/edit/".to_owned() + &"映".repeat(100);
+    let movie = |id| browser_instance_path(&format!("{long}_{id}.mov"), b"same", |_| false).unwrap();
+    assert_ne!(movie(1), movie(2));
+    assert!(movie(1).strip_prefix("/edit/").unwrap().len() <= 255);
 }
 
 pub(super) struct Movie {

@@ -267,16 +267,13 @@ fn export_timeline_work(
         let required = effectcraft_interchange::instance_overrides(project, layer);
         ctl.message(format!("Pre-render {layer_name}"));
         let file = dir.join(format!("{stem}_{}_{}_{}.mov", safe(&comp_name), safe(layer_name), l.0)).to_string_lossy().to_string();
-        #[cfg(target_arch = "wasm32")]
-        let file = {
-            let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default();
-            staging::browser_instance_path(&file, now.as_millis(), |p| cx.services.exists(p))?
-        };
         let mut movie = staging::Movie::new(&file, ctl)?;
-        let file = movie.path.clone();
-        // The movies are outputs too: never over footage, a proxy or the project file.
-        if let Some(source) = cx.protected.find(std::path::Path::new(&file)) {
-            let reason = format!("{comp_name} ▸ {layer_name}: {}", source.refusal(&file, crate::output_guard::Use::Export));
+        // The native encoder writes to the staged path. The browser only
+        // encodes to memory and checks its final name below.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(source) = cx.protected.find(std::path::Path::new(&movie.path)) {
+            let file = &movie.path;
+            let reason = format!("{comp_name} ▸ {layer_name}: {}", source.refusal(file, crate::output_guard::Use::Export));
             if required {
                 return Err(reason);
             }
@@ -293,7 +290,11 @@ fn export_timeline_work(
                     if total > 256 << 20 {
                         return Err("timeline movies exceed 256 MiB. Export a shorter composition or use the desktop app".into());
                     }
+                    movie.path = staging::browser_instance_path(&movie.path, &movie.bytes, |p| {
+                        cx.services.exists(p) || cx.protected.find(std::path::Path::new(p)).is_some()
+                    })?;
                 }
+                let file = movie.path.clone();
                 // A downloaded archive has no browser storage prefix. The
                 // document resolves its siblings relative to its own location.
                 r.path = if cfg!(target_arch = "wasm32") { file.rsplit('/').next().unwrap_or(&file).to_owned() } else { file.clone() };
