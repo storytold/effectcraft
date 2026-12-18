@@ -375,7 +375,7 @@ impl Confinement {
             )
         {
             return Err(Error::BadArgs(format!(
-                "`{id}` can make the window read footage outside this client's automation roots. Use --headless with the same roots."
+                "`{id}` can make the window read footage outside this client's automation roots. Start a separate session with --headless and the same roots. Omit --bridge if present."
             )));
         }
         if REFUSED.contains(&id) || effectcraft_engine::commands::scripts::RUNS_SCRIPTS.contains(&id) {

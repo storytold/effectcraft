@@ -159,7 +159,7 @@ pub(crate) struct Candidate {
 impl Candidate {
     pub(crate) fn probe(services: &dyn Services, importer: &dyn crate::Importer, path: &str, picture: bool) -> std::result::Result<Self, String> {
         let (input, version) =
-            Self::open_candidate(services, path).map_err(|e| e.to_string())?.ok_or_else(|| "file changed during search; run the search again".to_string())?;
+            Self::open_candidate(services, path).map_err(|e| e.to_string())?.ok_or_else(|| "file changed while opening it; try again".to_string())?;
         let footage = if picture { importer.probe_picture_clock(path, input)? } else { importer.probe_relink(path, input)? };
         Ok(Self { footage, stamp: Some(version) })
     }
@@ -371,12 +371,19 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     s.check_selected_playback(&main)?;
     // Probe the selected item first so no slow probe follows the final
     // companion stamp checks. Recheck the selected file after the search.
-    let main = Candidate::moved(services.as_ref(), s.importer.as_deref(), main)
-        .ok()
-        .flatten()
-        .ok_or_else(|| bad(CMD, "cannot verify saved MPEG picture timing; use Replace Footage to change timing"))?;
+    let stamp = if main.mpeg_picture_clock {
+        let importer = s.importer.as_deref().ok_or_else(|| bad(CMD, "no footage importer is available"))?;
+        let probe = Candidate::probe(services.as_ref(), importer, &main.path, true).map_err(|reason| bad(CMD, reason))?;
+        if !probe.footage.mpeg_picture_clock {
+            return Err(bad(CMD, "this file does not support the saved MPEG picture timing; use Replace Footage to change timing"));
+        }
+        probe.stamp
+    } else {
+        None
+    };
+    let main = Candidate { footage: main, stamp };
     let mut found = moved_with(s, item, &old.path, &path);
-    if !main.current(services.as_ref()) {
+    if !main.check_version(services.as_ref()).map_err(|e| bad(CMD, e.to_string()))? {
         return Err(bad(CMD, "footage changed during relink; try again"));
     }
     found.insert(0, (item, main.footage));

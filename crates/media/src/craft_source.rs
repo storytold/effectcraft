@@ -1897,6 +1897,12 @@ fn open_mpeg(
     let audio_candidates: Vec<(usize, usize, CodecParams, u64)> =
         file.streams.iter().enumerate().filter(|(_, s)| plays(s, mpegts::Kind::Audio)).map(|(idx, s)| (idx, s.units.len(), s.codec_params(), 0)).collect();
 
+    if video_idx.is_none() && audio_candidates.is_empty() {
+        // FilmCraft's reader would open such a file as a picture of no size or as silence.
+        let unplayed = file.streams.iter().find(|s| unplayed_mpeg_codec(&s.codec))?;
+        return Some(Err(MediaError::Unsupported(format!("{} in {}", unplayed.codec.name(), fmt.name()))));
+    }
+
     // Keep multiple tracks and omission reporting on their existing paths.
     // Legacy edits and their saved analyses refer to the old indexed pictures.
     // Do not reinterpret even an unchanged file on reopen or reload.
@@ -1915,12 +1921,6 @@ fn open_mpeg(
         return None;
     }
     let origin_pts = clock.map_or(origin_pts, |(start, _, _)| start);
-
-    if video_idx.is_none() && audio_candidates.is_empty() {
-        // FilmCraft's reader would open such a file as a picture of no size or as silence.
-        let unplayed = file.streams.iter().find(|s| unplayed_mpeg_codec(&s.codec))?;
-        return Some(Err(MediaError::Unsupported(format!("{} in {}", unplayed.codec.name(), fmt.name()))));
-    }
 
     let (video, duration) = if let Some(v_idx) = video_idx {
         let video_stream = &file.streams[v_idx];

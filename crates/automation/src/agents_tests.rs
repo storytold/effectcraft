@@ -226,7 +226,7 @@ fn client_roots_block_inferred_footage_reads_only_when_bridged() {
         ("engine.batch", json!({"atomic": false, "steps": [{"command": "project.summary"}, {"id": "footage.check"}]})),
     ] {
         let error = b.exec(id, params).unwrap_err().to_string();
-        assert!(error.contains("--headless"), "{id}: {error}");
+        assert!(error.contains("--headless") && error.contains("--bridge"), "{id}: {error}");
     }
     assert!(seen.lock().unwrap().is_empty());
     let query = json!({"steps": [{"command": "footage.missing"}]});

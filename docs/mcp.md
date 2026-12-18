@@ -35,8 +35,8 @@ without roots leaves file access to the app it drives.
 When you supply automation roots and MCP reaches a desktop window (including via `--bridge`),
 the window cannot enforce those extra roots on footage paths it discovers itself. Use
 `--headless` with the same roots to open or revert a project, check, relink, replace or reload
-footage. The bridge refuses these commands even inside a batch. Opening a project counts because
-the desktop checks its footage automatically.
+footage. Remove `--bridge PORT` if present. The bridge refuses these commands even inside a batch.
+Opening a project counts because the desktop checks its footage automatically.
 
 `--headless` starts a separate session. Changes there do not update the open window.
 Save any unsaved desktop edits first. Open the saved project in the headless session

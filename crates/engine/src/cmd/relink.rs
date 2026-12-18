@@ -482,7 +482,8 @@ mod tests {
         let result = s.execute("footage.relink", json!({"item": id.0, "path": plate})).unwrap();
         assert_eq!(result["relinked"], json!([id.0, good.0]));
         assert_eq!(result["stillMissing"], 1);
-        assert!(s.execute("footage.relink", json!({"item": bad.0, "path": wrong})).is_err());
+        let error = s.execute("footage.relink", json!({"item": bad.0, "path": wrong})).unwrap_err().to_string();
+        assert!(error.contains("Replace Footage"), "{error}");
         assert_eq!(get(&s, bad), original);
     }
 
@@ -577,6 +578,10 @@ mod tests {
         let services = Arc::new(RefusePreferred { path: preferred.clone(), first_open: AtomicBool::new(allow_first_open) });
         s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| services.clone()) });
         s.execute("footage.check", json!({"wait":true})).unwrap();
+        assert_eq!(get(&s, id).path, old.path);
+        let error = s.execute("footage.relink", json!({"item": id.0, "path": preferred})).unwrap_err().to_string();
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string();
+        assert!(error.contains(&denied) && !error.contains("Replace Footage"), "{error}");
         assert_eq!(get(&s, id).path, old.path);
         s.agent_footage = None;
         s.execute("footage.check", json!({"wait":true})).unwrap();
@@ -964,8 +969,13 @@ mod tests {
         let dir = Fixture::new();
         let (mut s, id, old) = setup(&dir, "clip.ts");
         let path = dir.file("new/clip.ts", b"valid");
+        s.importer = None;
+        let params = json!({"item": id.0, "path": path});
+        let error = s.execute("footage.relink", params.clone()).unwrap_err().to_string();
+        assert!(error.contains("importer") && !error.contains("Replace Footage"), "{error}");
         s.importer = Some(Arc::new(Ordinary));
-        assert!(s.execute("footage.relink", json!({"item": id.0, "path": path})).is_err());
+        let error = s.execute("footage.relink", params).unwrap_err().to_string();
+        assert!(error.contains("cannot verify saved MPEG") && !error.contains("Replace Footage"), "{error}");
         assert_eq!(get(&s, id), old);
     }
 
