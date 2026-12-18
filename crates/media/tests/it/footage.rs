@@ -850,7 +850,10 @@ fn mpeg2_picture_clock_preserves_sparse_ps_and_regular_ts() {
         let checked_memory = effectcraft_media::probe_picture_clock_bytes(name, bytes.clone());
         if tracks == 2 {
             assert_eq!(disk.codec, "MPEG-2", "{name} must stay on the shared reader");
-            assert!(checked_disk.is_err() && checked_memory.is_err());
+            for result in [checked_disk, checked_memory] {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("Replace Footage"), "{error}");
+            }
             continue;
         }
         let memory = probe_bytes(name, bytes.clone()).expect("probe bytes");

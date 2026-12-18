@@ -201,7 +201,10 @@ impl Candidate {
         let stamp = if footage.mpeg_picture_clock {
             let Some(importer) = importer else { return Ok(None) };
             let Some((input, version)) = Self::open_candidate(services, &footage.path)? else { return Ok(None) };
-            if !importer.probe_picture_clock(&footage.path, input).is_ok_and(|f| f.mpeg_picture_clock) {
+            // A failed read cannot establish incompatibility. Leave this choice
+            // to the user instead of silently promoting a shorter suffix.
+            let measured = importer.probe_picture_clock(&footage.path, input).map_err(io::Error::other)?;
+            if !measured.mpeg_picture_clock {
                 return Ok(None);
             }
             Some(version)
@@ -218,6 +221,12 @@ impl Candidate {
             return Ok(Version::of(&services.picture_input(path)?) == Some(version));
         }
         Ok(services.stamp(path) == Some(version.stamp))
+    }
+
+    /// Like [`Self::current`], but keeps the error so callers can tell an
+    /// access refusal from a changed file.
+    pub(crate) fn recheck(&self, services: &dyn Services) -> io::Result<bool> {
+        self.check_version(services)
     }
 
     pub(crate) fn current(&self, services: &dyn Services) -> bool {

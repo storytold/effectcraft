@@ -47,6 +47,12 @@ fn directory_identity(dir: cap_std::fs::Dir) -> std::io::Result<DirectoryIdentit
     effectcraft_engine::windows_file_id(&file)
 }
 
+fn needs_headless(id: &str) -> Error {
+    Error::BadArgs(format!(
+        "`{id}` can make the window read footage outside this client's automation roots. Start a separate session with --headless and omit --bridge. Grant only folders allowed by both the client and desktop agent settings. Headless does not inherit desktop restrictions."
+    ))
+}
+
 /// The folders an agent may read and write.
 #[derive(Clone, Debug)]
 pub struct Confinement {
@@ -109,7 +115,7 @@ const READS: &[(&str, &[&str])] = &[
     ("file.open", &["path"]),
     ("file.openRecent", &["path"]),
     ("file.import", &["path", "paths"]),
-    ("file.importMultiple", &["paths"]),
+    ("file.importMultiple", &["path", "paths"]),
     ("file.importRecent", &["path"]),
     ("file.importLottie", &["path"]),
     ("file.importAep", &["path"]),
@@ -134,7 +140,7 @@ const READS: &[(&str, &[&str])] = &[
     ("layer.newModel", &["path"]),
     ("mediaBrowser.fileInfo", &["path"]),
     ("mediaBrowser.list", &["path"]),
-    ("mediaBrowser.import", &["paths"]),
+    ("mediaBrowser.import", &["path", "paths"]),
     ("mediaBrowser.removeFavorite", &["path"]),
     ("face.model.install", &["path"]),
     ("roto.model.install", &["path"]),
@@ -205,16 +211,22 @@ impl Confinement {
         let read = read.iter().map(real).collect::<Result<Vec<_>>>()?;
         let write = write.iter().map(real).collect::<Result<Vec<_>>>()?;
         #[cfg(any(unix, windows))]
-        let directories = read
-            .iter()
-            .chain(&write)
-            .map(|root| {
-                cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())
-                    .and_then(directory_identity)
-                    .map(|identity| (root.clone(), identity))
-                    .map_err(|e| Error::BadArgs(format!("automation root {}: {e}", root.display())))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let directories = {
+            let mut directories = Vec::new();
+            for root in read.iter().chain(&write) {
+                let dir = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority());
+                // Some Unix systems require read permission to open a directory. Keep
+                // searchable roots for normal operations, but never recover pictures
+                // through a grant whose directory identity we could not pin.
+                #[cfg(unix)]
+                if matches!(&dir, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied) {
+                    continue;
+                }
+                let identity = dir.and_then(directory_identity).map_err(|e| Error::BadArgs(format!("automation root {}: {e}", root.display())))?;
+                directories.push((root.clone(), identity));
+            }
+            directories
+        };
         Ok(Self {
             read,
             write,
@@ -366,6 +378,8 @@ impl Confinement {
                 "file.open"
                     | "file.openRecent"
                     | "file.revert"
+                    | "file.importProject"
+                    | "file.importAep"
                     | "footage.check"
                     | "footage.relink"
                     | "file.relinkFootage"
@@ -374,9 +388,7 @@ impl Confinement {
                     | "footage.reloadChanged"
             )
         {
-            return Err(Error::BadArgs(format!(
-                "`{id}` can make the window read footage outside this client's automation roots. Start a separate session with --headless and the same roots. Omit --bridge if present."
-            )));
+            return Err(needs_headless(id));
         }
         if REFUSED.contains(&id) || effectcraft_engine::commands::scripts::RUNS_SCRIPTS.contains(&id) {
             return Err(Error::BadArgs(format!("`{id}` is not available while file access is confined (--automation-read-root/--automation-write-root)")));
@@ -435,6 +447,14 @@ impl Confinement {
                 match p.as_str() {
                     Some(s) if matches!(id, "render.preRender" | "file.createProxy") && !looks_like_path(s) => {}
                     Some(s) => {
+                        // These commands can delegate to prepare_import, which merges
+                        // project files before probing the remaining footage.
+                        if bridge
+                            && matches!(id, "file.import" | "file.importMultiple" | "file.importRecent" | "mediaBrowser.import" | "layer.newModel")
+                            && (effectcraft_engine::commands::is_project_path(s) || effectcraft_engine::commands::is_aep_path(s))
+                        {
+                            return Err(needs_headless(id));
+                        }
                         gave_a_file |= v.is_string();
                         self.check(s, access)?;
                         if QUEUES_AN_OUTPUT.contains(&id) || id.starts_with("renderQueue.") {
@@ -461,7 +481,7 @@ impl Confinement {
             self.check(&s, access)?;
         }
         // An entry of a recent list by index is a path the agent didn't give.
-        if matches!(id, "file.openRecent" | "file.importRecent" | "anim.applyRecentPreset") && !given {
+        if (id == "file.importRecent" && !gave_a_file) || (matches!(id, "file.openRecent" | "anim.applyRecentPreset") && !given) {
             return Err(Error::BadArgs(format!("`{id}`: give `path` while file access is confined")));
         }
         // The default repro destination is the settings store, not an automation write root.
@@ -644,6 +664,12 @@ impl FootageSource for ConfinedFootage {
     /// The rasterised vector footage at `scale`, or `None` when the footage lies outside the allowed roots.
     fn vector_frame(&self, item: ItemId, footage: &Footage, scale: f64) -> Option<Arc<Image>> {
         self.readable(footage).then(|| self.inner.vector_frame(item, footage, scale)).flatten()
+    }
+    fn clock_problem(&self, footage: &Footage) -> Option<String> {
+        if !self.readable(footage) {
+            return Some("Movie outside the automation read roots".into());
+        }
+        self.inner.clock_problem(footage)
     }
     /// Says why footage outside the roots shows nothing, so the agent can act on it.
     fn problem(&self, footage: &Footage) -> Option<String> {
@@ -1238,11 +1264,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let write = base.join("out");
         std::fs::create_dir_all(&write).unwrap();
-        let c = Confinement::new(&[], std::slice::from_ref(&write)).unwrap();
         let template = write.join("frames_[#####].png").to_string_lossy().into_owned();
         let add = serde_json::json!({"output": template});
         // Writable and searchable but not listable: a link in it could not be seen.
         std::fs::set_permissions(&write, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let c = Confinement::new(&[], std::slice::from_ref(&write)).unwrap();
+        assert!(c.check_command("file.saveAs", &serde_json::json!({"path": write.join("cut.ecproj")})).is_ok());
         // A user who can list it anyway (root) sees no difference to test.
         if std::fs::read_dir(&write).is_err() {
             assert!(c.check_command("renderQueue.add", &add).is_err());

@@ -216,7 +216,9 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
                     changed = true;
                     continue;
                 }
-                true
+                // The original may have returned while the worker's proposed move
+                // was waiting. A stale candidate says nothing about its availability.
+                !s.stored_paths.exists(s.services.as_ref(), &cur.path)
             }
         };
         missing += usize::from(unavailable);
@@ -453,6 +455,24 @@ mod tests {
         let layer = effectcraft_project::SourceLayer { name: "Plate".into(), layer_size: true, ..Default::default() };
         let f = measure_selection(&path, Footage { layer: Some(layer), ..Default::default() });
         assert_eq!((f.width, f.height), (33, 21));
+    }
+
+    #[test]
+    fn a_stale_move_does_not_hide_a_returned_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.png");
+        let moved = dir.path().join("moved.png");
+        std::fs::write(&moved, b"plate").unwrap();
+        let mut s = session_with(&[original.to_str().unwrap()]);
+        let source = super::super::availability::sources(&s).pop().unwrap();
+        let id = source.id;
+        let recovered = Footage { path: moved.to_string_lossy().into_owned(), ..source.footage.clone() };
+        let services = s.recovery_services();
+        let locations = crate::commands::relink_moved::Locations::check(services.as_ref(), None, [recovered]).unwrap();
+        std::fs::rename(moved, &original).unwrap();
+        let result = apply(&mut s, vec![(source, Found::Moved(locations))], services.as_ref());
+        assert_eq!(result, json!({"checked":1,"missing":0,"probed":0}));
+        assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if !f.missing && f.path == original.to_string_lossy()));
     }
 
     #[test]

@@ -46,7 +46,10 @@ pub fn probe_picture_clock_bytes(path: &str, bytes: Arc<[u8]>) -> Result<Footage
 }
 
 fn picture_footage(path: &str, source: crate::stream::MediaSource, timing: crate::craft_source::MpegClock) -> Result<Footage> {
-    timing.check_playback().map_err(|reason| MediaError::Unsupported(reason.into()))?;
+    // Opening succeeded. A source that only supports indexed playback cannot replace a picture-clock edit in place.
+    timing
+        .check_playback()
+        .map_err(|_| MediaError::Unsupported("this file does not support the saved MPEG picture timing. Use Replace Footage to change timing.".into()))?;
     let mut footage = footage_from_source(path, &source);
     footage.mpeg_picture_clock = true;
     Ok(footage)

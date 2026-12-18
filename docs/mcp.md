@@ -33,15 +33,30 @@ in a batch, and the bridge's UI-driving tools (`ui_click`, `ui_key`, `ui_type`, 
 without roots leaves file access to the app it drives.
 
 When you supply automation roots and MCP reaches a desktop window (including via `--bridge`),
-the window cannot enforce those extra roots on footage paths it discovers itself. Use
-`--headless` with the same roots to open or revert a project, check, relink, replace or reload
-footage. Remove `--bridge PORT` if present. The bridge refuses these commands even inside a batch.
-Opening a project counts because the desktop checks its footage automatically.
+the window cannot enforce those extra roots on footage paths it discovers itself.
+Use `--headless` to open, import or revert a project, or to check, relink, replace or
+reload footage. Remove `--bridge PORT` if present. The bridge refuses these commands
+even inside a batch. Importing an EffectCraft or After Effects project checks its
+references, so a single project in a mixed `file.import` request blocks the whole
+request. You can still import ordinary footage separately.
 
-`--headless` starts a separate session. Changes there do not update the open window.
-Save any unsaved desktop edits first. Open the saved project in the headless session
-from an allowed folder, make your changes, and use `file.saveAs` to save a new copy
-under a write root. Open that copy in the desktop window to continue editing.
+Save desktop edits first. A new headless session works on a separate copy of the
+project state and enforces only its launch roots. It does not inherit the desktop's
+agent folders. For plain MCP, compare both policies and grant only the access
+allowed by both, checking reads and writes separately. A write root also permits
+reads. Open the saved project there and use `file.saveAs` with a new, unused path
+under an allowed write root. Later desktop edits will not merge into that copy.
+
+Check import losses and missing media before reopening the copy on the desktop.
+Saving preserves media references, even ones the headless session could not read.
+The copy carries no automation roots, and the desktop can probe those files with
+your account's permissions. Remove or relink untrusted references while confined.
+If you cannot verify them, keep the copy in the confined session.
+
+On Unix, a writable, searchable folder can still accept ordinary saves when it
+cannot be listed. Sequence renders require a folder check, and picture recovery
+needs a directory handle. If the system denies that handle at startup, grant the
+folder again in a new session after restoring access to enable recovery.
 
 These core tools follow the same conventions as FilmCraft #28. Call `tools/list` for
 the full catalog exposed by your current session, including any bridge-only tools:
