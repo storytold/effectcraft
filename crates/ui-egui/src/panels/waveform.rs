@@ -44,8 +44,12 @@ impl PeakKey {
     }
 
     fn file(self, folder: &Path, path: &str) -> Option<PathBuf> {
-        let file = media_cache::peaks_path_with_origin(folder, path, BINS_PER_SEC, self.picture_origin)?;
-        Some(file.with_extension(format!("{}.ecpk", self.duration.0)))
+        Some(self.file_of(folder, path, media_cache::source(path)?))
+    }
+
+    fn file_of(self, folder: &Path, path: &str, source: media_cache::Source) -> PathBuf {
+        let file = media_cache::peaks_path_of(folder, path, BINS_PER_SEC, self.picture_origin, source);
+        file.with_extension(format!("{}.ecpk", self.duration.0))
     }
 }
 
@@ -54,6 +58,8 @@ struct Entry {
     path: String,
     result: Arc<OnceLock<Arc<Summary>>>,
     retry: Arc<Mutex<Option<Retry>>>,
+    /// The file version the worker read.
+    source: Arc<OnceLock<media_cache::Source>>,
 }
 
 /// Keep only the latest request for each footage item. A worker finishing
@@ -96,6 +102,11 @@ impl Cache {
                 mark_missing(&mut m, &mut offline, item.id);
             }
         }
+        // A file replaced at the same path within one tick is never seen missing above.
+        m.retain(|id, entry| match (entry.source.get(), project.item(*id).map(|i| &i.kind)) {
+            (Some(read), Some(ItemKind::Footage(f))) if f.path == entry.path => media_cache::source(&f.path).is_none_or(|now| now == *read),
+            _ => true,
+        });
     }
 }
 
@@ -167,6 +178,8 @@ fn generation(file: &Path) -> Arc<Mutex<Generation>> {
 #[derive(Clone)]
 struct Repair {
     file: PathBuf,
+    /// The file version the pending peaks were decoded from.
+    source: media_cache::Source,
     generation: Arc<Mutex<Generation>>,
     sequence: u64,
     after: Instant,
@@ -174,9 +187,14 @@ struct Repair {
 
 impl Repair {
     /// Point the pending write at `dir`'s file when the cache folder has moved since it failed.
-    /// `false` when `dir` has no file for the clip.
-    fn rebind(&mut self, dir: &Path, key: PeakKey, path: &str) -> bool {
-        let Some(file) = key.file(dir, path) else { return false };
+    /// `None` when the clip can't be inspected, `Some(false)` when it changed since its peaks
+    /// were decoded. Takes the destination's generation lock, so never call it on the UI thread.
+    fn rebind(&mut self, dir: &Path, key: PeakKey, path: &str) -> Option<bool> {
+        let source = media_cache::source(path)?;
+        if source != self.source {
+            return Some(false);
+        }
+        let file = key.file_of(dir, path, source);
         if file != self.file {
             let generation = generation(&file);
             self.sequence = {
@@ -186,7 +204,7 @@ impl Repair {
             };
             (self.file, self.generation) = (file, generation);
         }
-        true
+        Some(true)
     }
 }
 
@@ -204,14 +222,20 @@ struct DiskRequest {
     recovering: Option<Arc<AtomicBool>>,
     result: Weak<OnceLock<Arc<Summary>>>,
     retry: Arc<Mutex<Option<Retry>>>,
+    source: Arc<OnceLock<media_cache::Source>>,
 }
 
 impl DiskRequest {
     /// The clip's peaks: from disk, or from `decode` (`None` when the read failed).
     fn peaks(&self, cache: Option<&Path>, key: PeakKey, path: &str, decode: impl FnOnce() -> Option<Vec<[f32; 4]>>) -> Vec<[f32; 4]> {
-        let Some((dir, file)) = cache.and_then(|dir| Some((dir, key.file(dir, path)?))) else {
+        let source = media_cache::source(path);
+        if let Some(source) = source {
+            let _ = self.source.set(source);
+        }
+        let Some((dir, source)) = cache.zip(source) else {
             return decode().unwrap_or_else(|| self.decode_failed(None));
         };
+        let file = key.file_of(dir, path, source);
         let generation = generation(&file);
         let sequence = {
             let mut current = generation.lock().unwrap_or_else(|e| e.into_inner());
@@ -224,7 +248,7 @@ impl DiskRequest {
             return peaks;
         }
         let Some(peaks) = decode() else { return self.decode_failed(Some(&file)) };
-        self.store(Repair { file, generation, sequence, after: Instant::now() }, dir, key, path, &peaks);
+        self.store(Repair { file, source, generation, sequence, after: Instant::now() }, dir, key, path, &peaks);
         peaks
     }
 
@@ -234,6 +258,22 @@ impl DiskRequest {
             *retry = Some(Retry::Decode(Instant::now() + RETRY_DELAY));
         }
         file.and_then(media_cache::load_peaks).unwrap_or_default()
+    }
+
+    /// Retry a failed write: follow a moved cache folder with the same peaks, but read a
+    /// changed source again rather than store its old peaks under its new name.
+    fn retry_store(&self, mut repair: Repair, dir: &Path, key: PeakKey, path: &str, peaks: &[[f32; 4]]) {
+        let retry = match repair.rebind(dir, key, path) {
+            Some(true) => return self.store(repair, dir, key, path, peaks),
+            Some(false) => Retry::Decode(Instant::now()),
+            None => {
+                repair.after = Instant::now() + RETRY_DELAY;
+                Retry::Store(repair)
+            }
+        };
+        if let Ok(mut pending) = self.retry.lock() {
+            *pending = Some(retry);
+        }
     }
 
     fn store(&self, mut repair: Repair, dir: &Path, key: PeakKey, path: &str, peaks: &[[f32; 4]]) {
@@ -290,16 +330,14 @@ pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Optio
             // Replace the request below with a fresh read.
             Some(Retry::Decode(_)) => {}
             Some(Retry::Store(repair)) => {
-                if let Some(dir) = app.session.media_cache_folder()
-                    && repair.rebind(&dir, key, &entry.path)
-                {
+                if let Some(dir) = app.session.media_cache_folder() {
                     let ctx = ctx.clone();
-                    let request = DiskRequest { recovering, result: Arc::downgrade(&entry.result), retry: entry.retry.clone() };
+                    let request = DiskRequest { recovering, result: Arc::downgrade(&entry.result), retry: entry.retry.clone(), source: entry.source.clone() };
                     let (repair, path, summary) = (repair.clone(), entry.path.clone(), result.clone());
                     if std::thread::Builder::new()
                         .name("ec-waveform-repair".into())
                         .spawn(move || {
-                            request.store(repair, &dir, key, &path, &summary.peaks);
+                            request.retry_store(repair, &dir, key, &path, &summary.peaks);
                             ctx.request_repaint();
                         })
                         .is_ok()
@@ -311,10 +349,10 @@ pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Optio
             }
         }
     }
-    let entry = Entry { key, path: f.path.clone(), result: Arc::default(), retry: Arc::default() };
+    let entry = Entry { key, path: f.path.clone(), result: Arc::default(), retry: Arc::default(), source: Arc::default() };
     // A recovery must not mistake a failed read for silence, or it would replace the disk peaks with it.
     let recover = recovering.is_some();
-    let request = DiskRequest { recovering, result: Arc::downgrade(&entry.result), retry: entry.retry.clone() };
+    let request = DiskRequest { recovering, result: Arc::downgrade(&entry.result), retry: entry.retry.clone(), source: entry.source.clone() };
     let (f, footage, ctx) = (f.clone(), app.session.footage.clone(), ctx.clone());
     // Settings ▸ Disk ▸ Database and Cache Folder: summaries are kept on disk between sessions.
     let cache = app.session.media_cache_folder();
@@ -478,9 +516,10 @@ mod tests {
         let silence = vec![[0.0; 4]];
         let sound = vec![[-0.5, 0.5, -0.25, 0.25]];
         let old = Arc::default();
-        let late = DiskRequest { retry: Arc::default(), recovering: None, result: Arc::downgrade(&old) };
+        let late = DiskRequest { retry: Arc::default(), source: Arc::default(), recovering: None, result: Arc::downgrade(&old) };
         let fresh = Arc::default();
-        let retry = DiskRequest { retry: Arc::default(), recovering: Some(Arc::new(AtomicBool::new(true))), result: Arc::downgrade(&fresh) };
+        let retry =
+            DiskRequest { retry: Arc::default(), source: Arc::default(), recovering: Some(Arc::new(AtomicBool::new(true))), result: Arc::downgrade(&fresh) };
         // Pause the first worker in decode while its slot is retired and the clip returns.
         late.peaks(Some(dir.path()), key, path, || {
             drop(old);
@@ -518,9 +557,10 @@ mod tests {
         let key = PeakKey::new(ItemId(1), &Footage::default());
         let duplicate = PeakKey { item: ItemId(2), ..key };
         let old = Arc::default();
-        let late = DiskRequest { retry: Arc::default(), recovering: None, result: Arc::downgrade(&old) };
+        let late = DiskRequest { retry: Arc::default(), source: Arc::default(), recovering: None, result: Arc::downgrade(&old) };
         let fresh = Arc::default();
-        let recovery = DiskRequest { retry: Arc::default(), recovering: Some(Arc::new(AtomicBool::new(true))), result: Arc::downgrade(&fresh) };
+        let recovery =
+            DiskRequest { retry: Arc::default(), source: Arc::default(), recovering: Some(Arc::new(AtomicBool::new(true))), result: Arc::downgrade(&fresh) };
         let sound = vec![[-0.5, 0.5, -0.25, 0.25]];
         // Both slots remain live, so checking only the old slot cannot fence this write.
         late.peaks(Some(dir.path()), key, path, || {
@@ -542,7 +582,7 @@ mod tests {
         std::fs::create_dir_all(&file).unwrap();
         let result = Arc::default();
         let pending = Arc::new(AtomicBool::new(true));
-        let request = DiskRequest { retry: Arc::default(), recovering: Some(pending.clone()), result: Arc::downgrade(&result) };
+        let request = DiskRequest { retry: Arc::default(), source: Arc::default(), recovering: Some(pending.clone()), result: Arc::downgrade(&result) };
         let sound = request.peaks(Some(dir.path()), key, path, || Some(vec![[-0.5, 0.5, -0.25, 0.25]]));
         assert!(pending.load(Ordering::Relaxed));
         std::fs::remove_dir(&file).unwrap();
@@ -565,7 +605,7 @@ mod tests {
         media_cache::store_peaks(&file, &sound).unwrap();
         let result = Arc::default();
         let pending = Arc::new(AtomicBool::new(true));
-        let request = DiskRequest { retry: Arc::default(), recovering: Some(pending.clone()), result: Arc::downgrade(&result) };
+        let request = DiskRequest { retry: Arc::default(), source: Arc::default(), recovering: Some(pending.clone()), result: Arc::downgrade(&result) };
         assert_eq!(request.peaks(Some(dir.path()), key, path, || None), sound);
         assert!(pending.load(Ordering::Relaxed), "a failed read finished the recovery");
         assert_eq!(media_cache::load_peaks(&file).unwrap(), sound);
@@ -589,13 +629,62 @@ mod tests {
         std::fs::create_dir_all(key.file(&old, path).unwrap()).unwrap();
         let result = Arc::default();
         let pending = Arc::new(AtomicBool::new(true));
-        let request = DiskRequest { retry: Arc::default(), recovering: Some(pending.clone()), result: Arc::downgrade(&result) };
+        let request = DiskRequest { retry: Arc::default(), source: Arc::default(), recovering: Some(pending.clone()), result: Arc::downgrade(&result) };
         let sound = request.peaks(Some(&old), key, path, || Some(vec![[-0.5, 0.5, -0.25, 0.25]]));
-        let Some(Retry::Store(mut repair)) = request.retry.lock().unwrap().take() else { panic!("no pending write") };
-        assert!(repair.rebind(&new, key, path));
-        request.store(repair, &new, key, path, &sound);
+        let Some(Retry::Store(repair)) = request.retry.lock().unwrap().take() else { panic!("no pending write") };
+        request.retry_store(repair, &new, key, path, &sound);
         assert!(!pending.load(Ordering::Relaxed));
         assert_eq!(media_cache::load_peaks(&key.file(&new, path).unwrap()).unwrap(), sound);
+    }
+
+    #[test]
+    fn failed_waveform_repair_reads_a_changed_source_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clip.mpg");
+        std::fs::write(&src, b"unchanged").unwrap();
+        let path = src.to_str().unwrap();
+        let (old, new) = (dir.path().join("a"), dir.path().join("b"));
+        let key = PeakKey::new(ItemId(1), &Footage::default());
+        // A directory at the destination makes rename fail even when running as root.
+        std::fs::create_dir_all(key.file(&old, path).unwrap()).unwrap();
+        let result = Arc::default();
+        let pending = Arc::new(AtomicBool::new(true));
+        let request = DiskRequest { retry: Arc::default(), source: Arc::default(), recovering: Some(pending.clone()), result: Arc::downgrade(&result) };
+        let sound = request.peaks(Some(&old), key, path, || Some(vec![[-0.5, 0.5, -0.25, 0.25]]));
+        let Some(Retry::Store(repair)) = request.retry.lock().unwrap().take() else { panic!("no pending write") };
+        std::fs::write(&src, b"replaced at the same path").unwrap();
+        request.retry_store(repair, &new, key, path, &sound);
+        assert!(matches!(request.retry.lock().unwrap().take(), Some(Retry::Decode(_))), "the new version was not read again");
+        assert!(pending.load(Ordering::Relaxed));
+        assert!(media_cache::load_peaks(&key.file(&new, path).unwrap()).is_none(), "the old version's peaks were stored for the new one");
+    }
+
+    #[test]
+    fn same_path_replacement_within_one_tick_starts_a_fresh_waveform() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clip.mpg");
+        std::fs::write(&src, b"one").unwrap();
+        let path = src.to_str().unwrap().to_owned();
+        let mut app = EffectcraftApp::new(Default::default());
+        let f = Footage { path: path.clone(), has_audio: true, ..Default::default() };
+        let key = PeakKey::new(ItemId(0), &f);
+        let item = Arc::make_mut(&mut app.session.project).add_item("clip", Label::None, None, ItemKind::Footage(f));
+        let key = PeakKey { item, ..key };
+        // The request as its worker left it, without starting a decode.
+        let source = Arc::new(OnceLock::from(media_cache::source(&path).unwrap()));
+        let entry = Entry { key, path: path.clone(), result: Arc::default(), retry: Arc::default(), source };
+        app.waveforms.map.lock().unwrap().insert(item, entry);
+        let edit = |app: &mut EffectcraftApp| {
+            let _ = Arc::make_mut(&mut app.session.project);
+            app.waveforms.observe(&app.session.project);
+        };
+        app.waveforms.observe(&app.session.project);
+        edit(&mut app);
+        assert!(app.waveforms.map.lock().unwrap().contains_key(&item), "an unchanged file lost its waveform");
+        // Missing and back within one tick: observe only sees the new version.
+        std::fs::write(&src, b"replaced").unwrap();
+        edit(&mut app);
+        assert!(!app.waveforms.map.lock().unwrap().contains_key(&item), "a replaced file kept the old waveform");
     }
 
     #[test]
