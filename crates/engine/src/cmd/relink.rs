@@ -237,7 +237,7 @@ mod tests {
             if data != b"valid" && !indexed {
                 return Err("invalid media".into());
             }
-            if path.ends_with(".ts") {
+            if path.ends_with(".ts") || path.ends_with(".mp4") {
                 let frame_rate = crate::time::FrameRate::from_f64(25.0);
                 return Ok(Footage {
                     path: path.into(),
@@ -337,6 +337,21 @@ mod tests {
         let (_, _, fresh) = setup(&dir, "clip.ts");
         let indexed = Footage { mpeg_picture_clock: false, ..fresh.clone() };
         assert!(!compatible(&fresh, &indexed));
+    }
+
+    #[test]
+    fn replace_footage_verifies_the_file_selected_inside_a_folder() {
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "clip.ts");
+        let clip = dir.file("new/clip.mp4", b"valid");
+        for path in [dir.0.join("new"), std::path::PathBuf::from(&clip)] {
+            s.execute("file.replaceFootage", json!({"items": [id.0], "path": path})).unwrap();
+            let replaced = get(&s, id);
+            assert_eq!(replaced.path, clip);
+            assert!(replaced.mpeg_picture_clock);
+            s.execute("edit.undo", json!({})).unwrap();
+            assert_eq!(get(&s, id), old);
+        }
     }
 
     #[test]

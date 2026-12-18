@@ -1166,7 +1166,7 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     // The general importer also handles stills, models and documents.
     // For a picture clock, publish only metadata read from a versioned stream.
     let verified = if f.mpeg_picture_clock {
-        let candidate = super::relink_moved::Candidate::probe(services.as_ref(), importer.as_ref(), &path, true)
+        let candidate = super::relink_moved::Candidate::probe(services.as_ref(), importer.as_ref(), src.path(), true)
             .map_err(|why| bad("file.replaceFootage", format!("cannot verify MPEG picture timing: {why}")))?;
         if !candidate.footage.mpeg_picture_clock {
             return Err(bad("file.replaceFootage", "footage changed during replacement; try again"));
