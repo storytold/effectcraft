@@ -72,8 +72,9 @@ All time is an integer `Tick`, 254 016 000 000 per second, the least common mult
 broadcast frame rate (×1001) and audio sample rate, so frame and sample positions are exact.
 Keyframe times are in **layer time**; `layer_time = (comp_time - start_time) / stretch`, and a
 Time Remap property overrides the source time. Commands snap layer times, keyframe times and
-comp durations to whole frames, as After Effects does, except Quick Offset (`layer.quickOffset`,
-`keys.quickOffset`), which staggers layers and keys onto subframes, as After Effects 25.4 does.
+comp durations to whole frames by default. Quick Offset (`layer.quickOffset`, `keys.quickOffset`)
+can stagger layers and keys onto subframes. Scripted property methods use `prop.addKey` with
+`snapToFrame: false` to preserve subframe key times.
 Timecode is only a display.
 
 ## 3. Document model
@@ -734,7 +735,7 @@ into a thread-local the natives borrow (nothing borrowed enters the JS heap); th
 targets is made active for that command only. `app.beginUndoGroup`/`endUndoGroup` fold the undo
 steps in between into one named step. Match names (`ADBE Transform Group`, `ADBE Position`,
 `ADBE Gaussian Blur 2`, `ADBE Vector Shape - Rect`…) come from a table in `matchnames.rs`; effect
-parameters are `<effect match name>-0001…`. `File` reads are limited to the project's folder, and
+parameters are `<effect match name>-0001…`. `File` reads are limited to the project's folder and what the user picked in the script's file dialogs, and
 writes and the network are refused, unless Preferences ▸ Scripting & Expressions ▸ Allow Scripts
 to Write Files and Access Network is on. Entry points: the `script.run` command
 (`Session::script`, set by the host), File ▸ Scripts ▸ Run Script File… (`.jsx`/`.js`; `.json`
