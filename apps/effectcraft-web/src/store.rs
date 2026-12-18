@@ -231,17 +231,13 @@ impl Store {
         download: impl FnOnce(&str, &[u8]) -> std::io::Result<()>,
     ) -> std::io::Result<(String, Option<String>)> {
         let (document, _) = files.last().ok_or_else(|| std::io::Error::other("missing timeline document"))?;
-        // Preserve the existing conflict errors for files visible in this tab.
+        // A download does not install the document, so it can reuse a saved
+        // document name. Keep generated movie names distinct from tab files.
         {
             let mirror = self.lock();
-            for (index, (path, _)) in files.iter().enumerate() {
-                if let Some(entry) = mirror.get(&file_key(path)) {
-                    if index + 1 < files.len() {
-                        return Err(std::io::Error::other(format!("timeline movie already exists: {path}")));
-                    }
-                    if entry.persist {
-                        return Err(std::io::Error::other(format!("{path} is saved in browser storage. Choose a different timeline name")));
-                    }
+            for (path, _) in &files[..files.len() - 1] {
+                if mirror.get(&file_key(path)).is_some() {
+                    return Err(std::io::Error::other(format!("timeline movie already exists: {path}")));
                 }
             }
         }
@@ -626,15 +622,18 @@ mod tests {
         s.put_file("/edit/Cut.xml", Arc::from(&b"original"[..]), true);
         s.lock().take_pending();
         let files = vec![("/edit/a.mov".into(), Arc::from(&b"first"[..])), ("/edit/Cut.xml".into(), Arc::from(&b"timeline"[..]))];
-        let mut offered = false;
-        assert!(
-            s.publish_timeline(files, |_, _| {
-                offered = true;
+        let (archive, warning) = s
+            .publish_timeline(files, |name, data| {
+                assert_eq!(name, "Cut.xml.zip");
+                let mut zip = craft_zip::Archive::open(data, craft_zip::Limits { max_entries: 2, max_total_bytes: 64 }).unwrap();
+                assert_eq!(zip.read("Cut.xml", 64).unwrap().as_deref(), Some(&b"timeline"[..]));
+                assert_eq!(zip.read("a.mov", 64).unwrap().as_deref(), Some(&b"first"[..]));
                 Ok(())
             })
-            .is_err()
-        );
-        assert!(!offered && !s.lock().has_pending());
+            .unwrap();
+        assert_eq!(archive, "Cut.xml.zip");
+        assert!(warning.is_some() && !s.lock().has_pending());
+        assert!(s.file("/edit/a.mov").is_none());
         assert_eq!(s.file("/edit/Cut.xml").as_deref(), Some(&b"original"[..]));
     }
 
