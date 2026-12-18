@@ -182,7 +182,13 @@ impl EffectcraftApp {
         if let Some(r) = roi {
             r.map(f64::to_bits).hash(&mut h);
         }
-        let Some(cam) = self.session.view_camera(comp) else { return if roi.is_some() { h.finish() | 1 } else { 0 } };
+        // A picked camera layer is hashed by its id, not by the camera as it is at the playhead:
+        // the frames of the series look through it at their own times.
+        let picked = self.session.view_camera_layer(comp);
+        if let Some(id) = picked {
+            id.0.hash(&mut h);
+        }
+        let Some(cam) = self.session.view_override(comp) else { return if roi.is_some() || picked.is_some() { h.finish() | 1 } else { 0 } };
         for row in cam.view.0 {
             for v in row {
                 v.to_bits().hash(&mut h);
@@ -227,7 +233,10 @@ impl EffectcraftApp {
             motion_blur: true,
             guides: true,
             draft: self.ui.viewer.fast_preview || draft,
-            view: self.session.view_camera(comp),
+            // A picked camera layer is not evaluated here: the renderer does it at each frame's
+            // own time, and the key stays the same for every frame of the series.
+            view: self.session.view_override(comp),
+            camera: self.session.view_camera_layer(comp),
             roi,
             backend: effectcraft_engine::render::Backend::Auto,
             nested_switches: self.session.prefs.general.switches_affect_nested_comps,

@@ -326,6 +326,33 @@ impl Session {
         views.override_camera(c.width as f64, c.height as f64)
     }
 
+    /// The 3D view override of a comp's viewer that does not depend on time: a custom view's
+    /// camera (None = the comp's own camera, or a picked camera layer: see
+    /// [`Session::view_camera_layer`]).
+    pub fn view_override(&self, comp: ItemId) -> Option<effectcraft_render::three_d::CameraState> {
+        let c = self.project.comp(comp)?;
+        if !c.has_3d() {
+            return None;
+        }
+        self.state.views3d.get(&comp)?.override_camera(c.width as f64, c.height as f64)
+    }
+
+    /// The camera layer the main view of a comp's viewer looks through when it was picked by name
+    /// in the 3D View menu. It is evaluated at each frame's own time by the renderer
+    /// ([`effectcraft_render::RenderOpts::camera`]), so frames of other times use the camera as
+    /// it is then.
+    pub fn view_camera_layer(&self, comp: ItemId) -> Option<effectcraft_project::LayerId> {
+        let c = self.project.comp(comp)?;
+        if !c.has_3d() {
+            return None;
+        }
+        let views = self.state.views3d.get(&comp)?;
+        if views.pane_view(0) != effectcraft_render::three_d::View3D::ActiveCamera {
+            return None;
+        }
+        views.picked_camera(c, 0).map(|l| l.id)
+    }
+
     /// Resolve a comp reference (item id number or name; `None`/null = the active comp).
     pub fn resolve_comp(&self, comp: Option<&Value>) -> Result<ItemId> {
         let p = match comp {

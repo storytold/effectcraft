@@ -23,7 +23,7 @@ use effectcraft_raster::{Image, Px, hash_noise};
 use effectcraft_time::Tick;
 use rayon::prelude::*;
 
-use super::camera::{CameraState, NEAR, active_camera};
+use super::camera::{CameraState, NEAR, active_camera, layer_camera};
 use super::light::{LightState, Material, lights_at, shade};
 use crate::{EvalCtx, Renderer};
 
@@ -174,7 +174,10 @@ pub(crate) fn camera_for(r: &Renderer, ctx: &EvalCtx) -> CameraState {
     }
     match r.opts.view {
         Some(v) if r.depth == 0 => v,
-        _ => active_camera(ctx),
+        _ => match r.opts.camera.and_then(|id| ctx.comp.layer(id)).filter(|l| l.is_camera() && r.depth == 0) {
+            Some(l) => layer_camera(ctx, l),
+            None => active_camera(ctx),
+        },
     }
 }
 

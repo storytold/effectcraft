@@ -333,8 +333,18 @@ fn camera_layer_p(s: &Session, cid: ItemId, p: &Value, v: View3D, cmd: &str) -> 
         return Err(bad(cmd, "`layer` picks a camera layer for the activeCamera view"));
     }
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let id = super::resolve_layer(comp, l).filter(|id| comp.layer(*id).is_some_and(Layer::is_camera));
-    id.map(Some).ok_or_else(|| bad(cmd, format!("`{l}` is not a camera layer of the comp")))
+    resolve_camera_layer(comp, l).map(Some).ok_or_else(|| bad(cmd, format!("`{l}` is not a camera layer of the comp")))
+}
+
+/// Resolve a camera layer reference (id, `#n` or name). A name picks the first camera layer of
+/// that name, so a layer of another kind with the same name above it does not hide the camera.
+fn resolve_camera_layer(comp: &Comp, v: &Value) -> Option<LayerId> {
+    if let Value::String(name) = v
+        && let Some(l) = comp.layers.iter().find(|l| l.is_camera() && &l.name == name)
+    {
+        return Some(l.id);
+    }
+    super::resolve_layer(comp, v).filter(|id| comp.layer(*id).is_some_and(Layer::is_camera))
 }
 
 fn set_3d_view(s: &mut Session, p: &Value) -> Result<Value> {
@@ -602,7 +612,7 @@ fn tool_pivot(s: &Session, cid: ItemId, p: &Value, mode: ToolMode, cam: &camera:
     Some(camera::point_under(cam, w, h, px, &layer_quads(s, cid, &ids, t), poi))
 }
 
-/// Applies one orbit, pan or dolly step to the active camera, or to the current custom view, about the pivot its mode picks.
+/// Applies one orbit, pan or dolly step to the camera layer named by `layer`, else the one the main view looks through (the picked camera, or the active camera), or to the current custom view, about the pivot its mode picks.
 /// A step that would leave a non-finite camera is dropped; returns the layer and the view it came from.
 fn camera_tool(s: &mut Session, p: &Value, op: ToolOp, cmd: &str, label: &str) -> Result<Value> {
     let cid = comp_id(s, p)?;
@@ -640,7 +650,7 @@ fn camera_tool(s: &mut Session, p: &Value, op: ToolOp, cmd: &str, label: &str) -
         return Ok(json!({"view": cur.id(), "eye": nc.eye, "poi": nc.poi, "zoom": nc.zoom, "pivot": pivot_json(pivot)}));
     }
     let cam = match p.get("layer") {
-        Some(v) => super::resolve_layer(&comp, v).filter(|id| comp.layer(*id).is_some_and(|l| l.is_camera())),
+        Some(v) => resolve_camera_layer(&comp, v),
         None => s.state.views3d.get(&cid).cloned().unwrap_or_default().through_camera(&comp, t, 0).map(|l| l.id),
     }
     .ok_or_else(|| bad(cmd, "the comp has no active camera layer (Layer ▸ New ▸ Camera), or switch to a custom 3D view"))?;

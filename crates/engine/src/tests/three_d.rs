@@ -343,6 +343,74 @@ fn camera_layers_are_listed_and_picked_by_name() {
     assert!(s.execute("view.set3DView", json!({"view": "front", "layer": wide})).is_err());
 }
 
+/// #3273: a camera named by `layer` is found even when a layer of another kind above it has the
+/// same name.
+#[test]
+fn a_camera_name_is_not_hidden_by_another_kind_of_layer() {
+    let mut s = session();
+    let wide = s.execute("layer.newCamera", json!({"name": "Wide"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.newCamera", json!({"name": "Tele"})).unwrap();
+    let solid = s.execute("layer.newSolid", json!({"name": "Wide", "width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let comp = s.active_comp().unwrap();
+    assert!(comp.layers.iter().position(|l| l.id.0 == solid) < comp.layers.iter().position(|l| l.id.0 == wide), "the solid is above the camera");
+    s.execute("view.set3DView", json!({"view": "activeCamera", "layer": "Wide"})).unwrap();
+    let comp = s.active_comp().unwrap();
+    assert_eq!(s.state.views3d[&cid].through_camera(comp, s.time_of(cid), 0).map(|l| l.id.0), Some(wide));
+    // The camera tools take a camera by name the same way.
+    let before = prop(&s, wide, "transform/position").as_vec3();
+    s.execute("camera.orbit", json!({"yaw": 20, "layer": "Wide"})).unwrap();
+    assert_ne!(prop(&s, wide, "transform/position").as_vec3(), before);
+    // A name only a solid has is still no camera.
+    assert!(s.execute("view.set3DView", json!({"view": "activeCamera", "layer": solid})).is_err());
+}
+
+/// #3273: a locked viewer split off a main view that looks through a picked camera keeps that
+/// camera; one split from another view, or from the active camera, has none.
+#[test]
+fn a_locked_viewer_keeps_the_picked_camera() {
+    let mut s = session();
+    let wide = s.execute("layer.newCamera", json!({"name": "Wide"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.newCamera", json!({"name": "Tele"})).unwrap();
+    s.execute("view.set3DView", json!({"view": "activeCamera", "layer": "Wide"})).unwrap();
+    let r = s.execute("view.splitLockedViewer", json!({})).unwrap();
+    assert_eq!(r["camera"], wide);
+    assert_eq!(s.state.locked_viewer.unwrap().camera.map(|l| l.0), Some(wide));
+    s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    s.execute("view.splitLockedViewer", json!({})).unwrap();
+    assert_eq!(s.state.locked_viewer.unwrap().camera, None);
+    s.execute("view.3d.activeCamera", json!({})).unwrap();
+    s.execute("view.splitLockedViewer", json!({})).unwrap();
+    assert_eq!(s.state.locked_viewer.unwrap().camera, None);
+}
+
+/// #3273: frames of other times look through a picked camera as it is at their own time: the
+/// renderer evaluates the camera layer per frame, not once at the playhead.
+#[test]
+fn a_picked_camera_is_evaluated_at_each_frames_own_time() {
+    let mut s = session();
+    let solid = s.execute("layer.newSolid", json!({"width": 100, "height": 100, "color": [1, 1, 1]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
+    let wide = s.execute("layer.newCamera", json!({"name": "Wide", "position": [320, 180, -500], "poi": [320, 180, 0]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.newCamera", json!({"name": "Tele", "position": [320, 180, -800], "poi": [320, 180, 0]})).unwrap();
+    // Wide backs away over the first second.
+    for (time, z) in [(0.0, -500), (1.0, -5000)] {
+        s.execute("prop.addKey", json!({"layer": wide, "path": "transform/position", "time": time, "value": [320, 180, z]})).unwrap();
+    }
+    let cid = s.active_comp_id().unwrap();
+    s.execute("view.set3DView", json!({"view": "activeCamera", "layer": "Wide"})).unwrap();
+    assert_eq!(s.view_camera_layer(cid).map(|l| l.0), Some(wide));
+    let (t0, t1) = (effectcraft_time::Tick::ZERO, effectcraft_time::Tick::from_seconds_f64(1.0));
+    // A pixel left of the solid's far-away image, inside its near one.
+    let covered = |t, opts| s.render(cid, t, opts).get(340, 180)[0] > 0.5;
+    let picked = effectcraft_render::RenderOpts { camera: s.view_camera_layer(cid), ..Default::default() };
+    assert!(covered(t0, picked), "near the solid at the first frame");
+    assert!(!covered(t1, picked), "far from the solid at the last frame");
+    // The camera as it is at the playhead, used for a frame of another time, would show the first frame's picture.
+    let at_playhead = effectcraft_render::RenderOpts { view: s.view_camera(cid), ..Default::default() };
+    assert!(covered(t1, at_playhead));
+}
+
 /// #3273: undoing a picked camera's creation lets go of the pick, so the next camera, which gets
 /// the same layer id, is not looked through as if it had been picked; and a history jump to the
 /// other branch, where that id is the first camera again, lets go of the second one's pick.

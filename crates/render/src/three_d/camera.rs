@@ -576,8 +576,8 @@ pub struct ViewChoice {
     pub camera: Option<(LayerId, String)>,
 }
 
-/// The rows of a 3D View menu for `comp`, as After Effects lists them: Active Camera, then every
-/// camera layer of the comp by name (top of the stack first), then the other views.
+/// The rows of a 3D View menu for `comp`: Active Camera, then every camera layer of the comp by
+/// name (top of the stack first), then the other views. The order is this app's choice.
 pub fn view_choices(comp: &Comp) -> Vec<ViewChoice> {
     let mut rows = vec![ViewChoice { view: View3D::ActiveCamera, camera: None }];
     rows.extend(comp.layers.iter().filter(|l| l.is_camera()).map(|l| ViewChoice { view: View3D::ActiveCamera, camera: Some((l.id, l.name.clone())) }));
@@ -627,7 +627,7 @@ impl Views3D {
         self.picked_camera(comp, pane).or_else(|| comp.active_camera(t))
     }
     /// The camera layer picked by name for `pane`, if it is still a camera layer of `comp`.
-    fn picked_camera<'a>(&self, comp: &'a Comp, pane: usize) -> Option<&'a Layer> {
+    pub fn picked_camera<'a>(&self, comp: &'a Comp, pane: usize) -> Option<&'a Layer> {
         self.cameras.get(&pane).and_then(|id| comp.layer(*id)).filter(|l| l.is_camera())
     }
     /// Whether `choice` is the view pane `pane` shows now.

@@ -102,6 +102,10 @@ impl Default for ViewOptions {
 pub struct LockedViewer {
     pub comp: effectcraft_project::ItemId,
     pub view: effectcraft_render::three_d::View3D,
+    /// The camera layer picked in the main view when the viewer was split, for the Active Camera
+    /// view: the locked viewer looks through it instead of the comp's active camera.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<effectcraft_project::LayerId>,
 }
 
 fn snapping(s: &mut Session, p: &Value) -> Result<Value> {
@@ -461,9 +465,11 @@ fn split_locked(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => effectcraft_render::three_d::View3D::from_id(v).ok_or_else(|| bad("view.splitLockedViewer", format!("unknown view `{v}`")))?,
         None => s.state.views3d.get(&cid).map(|v| v.current).unwrap_or_default(),
     };
-    s.state.locked_viewer = Some(LockedViewer { comp: cid, view });
+    // Split from a main view that looks through a picked camera, the locked viewer keeps that camera.
+    let camera = if view == effectcraft_render::three_d::View3D::ActiveCamera { s.view_camera_layer(cid) } else { None };
+    s.state.locked_viewer = Some(LockedViewer { comp: cid, view, camera });
     s.events.push(crate::Event::ProjectChanged { revision: s.revision });
-    Ok(json!({"comp": cid.0, "view": view.id()}))
+    Ok(json!({"comp": cid.0, "view": view.id(), "camera": camera.map(|l| l.0)}))
 }
 
 fn close_locked(s: &mut Session, _: &Value) -> Result<Value> {
@@ -486,7 +492,7 @@ fn display_color_state(s: &mut Session, _: &Value) -> Result<Value> {
         "display": s.prefs.previews.display_profile,
         "workingSpace": s.project.settings.working_space.map(|w| w.id()),
         "active": crate::viewer::DisplayColor::of(s).is_some(),
-        "lockedViewer": s.state.locked_viewer.map(|l| json!({"comp": l.comp.0, "view": l.view.id()})),
+        "lockedViewer": s.state.locked_viewer.map(|l| json!({"comp": l.comp.0, "view": l.view.id(), "camera": l.camera.map(|c| c.0)})),
     }))
 }
 
