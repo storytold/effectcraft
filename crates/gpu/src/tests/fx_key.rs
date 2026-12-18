@@ -22,7 +22,8 @@ fn off() -> Value {
 
 /// [`effect_case`] for hard thresholds (8-bit quantisation, bitwise operators): the composited
 /// renders may flip a few pixels sitting on the threshold after the layer transform's float
-/// rounding, so up to 0.1 % of them may differ by any amount.
+/// rounding, so up to 0.1 % of them may differ by any amount. As in [`effect_case`], half scale is
+/// checked on the effect alone (`effect_direct`), not composited.
 fn discontinuous_case(id: &str, vals: &[(&str, Value)]) {
     crate::tests::effect_direct(id, vals, false);
     crate::tests::effect_direct(id, vals, true);
@@ -35,7 +36,6 @@ fn discontinuous_case(id: &str, vals: &[(&str, Value)]) {
         set(&mut l, "transform/rotation", Value::Scalar(8.0));
         s.push(l);
         check(&format!("{id} {vals:?} {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.001);
-        check(&format!("{id} {vals:?} {depth:?} half"), compare_at(&s, RenderOpts { scale: 0.5, ..opts() }, Tick::ZERO), 0.001);
     }
 }
 

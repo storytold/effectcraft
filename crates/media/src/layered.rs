@@ -104,7 +104,7 @@ pub(crate) fn decode(path: &str, bytes: &[u8], footage: &Footage, op: AlphaOp) -
             {
                 let bb = so.placed_bounds(px.width as f64, px.height as f64);
                 let k = footage.width as f64 / (bb[2] - bb[0]).max(1e-9);
-                if let Some((baked, _)) = so.render_placed(&px, k, Some((footage.width, footage.height))) {
+                if let Some((baked, _)) = effectcraft_psd::placed::render_placed(so, &px, k, Some((footage.width, footage.height))) {
                     return Ok(Some(straight_to_image(baked.width, baked.height, &baked.data, op)));
                 }
             }

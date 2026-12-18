@@ -547,6 +547,15 @@ impl Helper {
             layer_size: frame.layer_size,
             flat: params.flat.to_vec(),
             texts: params.texts.to_vec(),
+            key_times: params
+                .manifest
+                .params
+                .iter()
+                .filter_map(|p| {
+                    let times = host.param_key_times(&p.id);
+                    (!times.is_empty()).then(|| (p.id.clone(), times))
+                })
+                .collect(),
             frame_rate: host.frame_rate(),
             frame_range: host.frame_range(),
         });

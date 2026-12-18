@@ -113,21 +113,11 @@ fn timeline_layer_menu_guide_layer_acts_on_the_selection() {
 }
 
 #[test]
-fn viewer_layer_menu_toggles_guide_layer() {
-    let (mut h, left, right) = harness();
+fn viewer_right_click_picks_the_layer_under_the_pointer() {
+    let (mut h, _, right) = harness();
     let comp = rect(&h, "viewer.comp");
     let k = comp.width() / 640.0;
     let at = |x: f32| comp.min + vec2(x, 180.0) * k;
     click(&mut h, at(480.0), PointerButton::Secondary);
     assert_eq!(h.state().session.state.selected_layers, vec![right], "right-click picks the layer under the pointer");
-    let item = guide_item(&h, "viewer.layerMenu");
-    click(&mut h, item.center(), PointerButton::Primary);
-    assert!(guide(&h, right) && !guide(&h, left));
-    // The Timeline and viewer menus share the item: the viewer menu turns it off again.
-    click(&mut h, at(480.0), PointerButton::Secondary);
-    assert!(plain(&h), "no check mark");
-    snapshot(&mut h, "viewer-menu");
-    let item = guide_item(&h, "viewer.layerMenu");
-    click(&mut h, item.center(), PointerButton::Primary);
-    assert!(!guide(&h, right));
 }

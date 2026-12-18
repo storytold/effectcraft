@@ -1,5 +1,5 @@
-//! Premiere Pro interop (`effectcraft-interchange`): File ▸ Import ▸ Adobe Premiere Pro Project /
-//! Timeline Interchange… and File ▸ Export ▸ Adobe Premiere Pro Project…, through the public
+//! Premiere Pro interop (`effectcraft-interchange`): File ▸ Import ▸ Timeline Interchange File…
+//! and File ▸ Export ▸ Adobe Premiere Pro Project…, through the public
 //! interchange formats Premiere reads and writes. Export writes Final Cut Pro XML (`.xml`) by
 //! default, which Premiere Pro imports (File ▸ Import); FCPXML, OpenTimelineIO and EDL on request.
 //! The native `.prproj` format has no public specification and is not read or written.
@@ -51,13 +51,20 @@ fn import_timeline(s: &mut Session, p: &Value) -> Result<Value> {
         }
         crate::sequence::probe_path(importer.as_deref()?, services.as_ref(), m, rate).ok()
     };
-    let res = s.edit("Import Timeline", None, |proj, st| {
+    let mut res = s.edit("Import Timeline", None, |proj, st| {
         let r = effectcraft_interchange::import(proj, &bytes, format, &opts, &mut probe).map_err(|e| EngineError::Other(e.to_string()))?;
         st.project_selection = r.comps.clone();
         Ok(r)
     })?;
     if let Some(c) = res.comps.first() {
         s.open_comp(*c);
+    }
+    if res.format == Some(TimelineFormat::Edl) {
+        for warning in &mut res.warnings {
+            if warning.starts_with("EDL has no frame rate") {
+                *warning = warning.replace("ImportOptions::edl_frame_rate", "edlFrameRate");
+            }
+        }
     }
     let n = res.missing.len();
     s.toast(match n {
@@ -292,7 +299,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
             "file.importTimeline",
-            "Adobe Premiere Pro Project...",
+            "Timeline Interchange File...",
             ["File", "Import"],
             None,
             "{path (.xml Final Cut Pro XML from Premiere Pro or .fcpxml .otio .edl .aaf .omf), format?: auto|xml|fcpxml|otio|edl|aaf|omf, edlFrameRate?: number}",

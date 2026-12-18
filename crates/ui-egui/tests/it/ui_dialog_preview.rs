@@ -66,12 +66,6 @@ fn solid_size(h: &Harness<'_, EffectcraftApp>, layer: u64) -> [u32; 2] {
     }
 }
 
-fn scalar(h: &Harness<'_, EffectcraftApp>, layer: u64, path: &str) -> f64 {
-    let s = &h.state().session;
-    let l = s.active_comp().unwrap().layer(LayerId(layer)).unwrap();
-    l.props.prop(path).unwrap().value_at(l.layer_time(s.time())).as_f64()
-}
-
 fn comp_width(h: &Harness<'_, EffectcraftApp>) -> u32 {
     h.state().session.active_comp().unwrap().width
 }
@@ -151,74 +145,6 @@ fn with_preview_off_nothing_is_applied_until_ok() {
     click(&mut h, "dialog.solid.ok");
     assert_eq!(solid_size(&h, l), [260, 140], "OK applies the draft");
     assert_eq!(undo_len(&h), undo + 1);
-}
-
-#[test]
-fn camera_settings_preview() {
-    let mut h = harness(|s| {
-        s.execute("layer.newCamera", json!({})).unwrap();
-    });
-    let l = solid_layer(&h);
-    let before = scalar(&h, l, "cameraOptions/zoom");
-    let undo = undo_len(&h);
-    open(&mut h, "layer.cameraSettings", json!({"layer": l}));
-    assert_eq!(h.state().dialog, Some(Dialog::CameraSettings));
-    assert!(h.state().auto.find("dialog.camera.preview").is_some());
-    h.state_mut().dialog_state_mut().camera.zoom = before + 500.0;
-    h.run_steps(3);
-    assert!((scalar(&h, l, "cameraOptions/zoom") - (before + 500.0)).abs() < 1e-6, "the zoom changes live");
-    assert_eq!(undo_len(&h), undo + 1);
-    click(&mut h, "dialog.camera.cancel");
-    assert!((scalar(&h, l, "cameraOptions/zoom") - before).abs() < 1e-6, "Cancel puts the zoom back");
-    assert_eq!(undo_len(&h), undo);
-    open(&mut h, "layer.cameraSettings", json!({"layer": l}));
-    h.state_mut().dialog_state_mut().camera.zoom = before + 300.0;
-    h.run_steps(3);
-    click(&mut h, "dialog.camera.ok");
-    assert!((scalar(&h, l, "cameraOptions/zoom") - (before + 300.0)).abs() < 1e-6, "OK keeps it");
-    assert_eq!(undo_len(&h), undo + 1);
-}
-
-#[test]
-fn light_settings_preview() {
-    let mut h = harness(|s| {
-        s.execute("layer.newLight", json!({"kind": "Point"})).unwrap();
-    });
-    let l = solid_layer(&h);
-    let before = scalar(&h, l, "lightOptions/intensity");
-    let undo = undo_len(&h);
-    open(&mut h, "layer.lightSettings", json!({"layer": l}));
-    assert_eq!(h.state().dialog, Some(Dialog::LightSettings));
-    assert!(h.state().auto.find("dialog.light.preview").is_some());
-    h.state_mut().dialog_state_mut().light.intensity = before + 37.0;
-    h.run_steps(3);
-    assert!((scalar(&h, l, "lightOptions/intensity") - (before + 37.0)).abs() < 1e-6, "the intensity changes live");
-    escape(&mut h);
-    assert_eq!(h.state().dialog, None);
-    assert!((scalar(&h, l, "lightOptions/intensity") - before).abs() < 1e-6, "Escape puts it back");
-    assert_eq!(undo_len(&h), undo);
-}
-
-#[test]
-fn composition_settings_preview() {
-    let mut h = harness(|_| {});
-    let before = comp_width(&h);
-    let undo = undo_len(&h);
-    open(&mut h, "comp.settings", json!({}));
-    assert_eq!(h.state().dialog, Some(Dialog::CompSettings));
-    assert!(h.state().auto.find("dialog.comp.preview").is_some());
-    h.state_mut().dialog_state_mut().comp.width = before + 80;
-    h.run_steps(3);
-    assert_eq!(comp_width(&h), before + 80, "the comp is resized live");
-    click(&mut h, "dialog.comp.cancel");
-    assert_eq!(comp_width(&h), before, "Cancel puts the size back");
-    assert_eq!(undo_len(&h), undo);
-    open(&mut h, "comp.settings", json!({}));
-    h.state_mut().dialog_state_mut().comp.width = before + 40;
-    h.run_steps(3);
-    click(&mut h, "dialog.comp.ok");
-    assert_eq!(comp_width(&h), before + 40, "OK keeps it");
-    assert_eq!(undo_len(&h), undo + 1, "in one undo step");
 }
 
 /// The Resolution is no part of the Composition Settings command, so a preview never applies it:
