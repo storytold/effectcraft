@@ -209,9 +209,12 @@ Use MCP `execute_command` for engine commands `prop.set`, `prop.addKey`, `keys.s
 `keys.select` with `timeBase: "layer" | "comp"`; omitted means `layer`. The convenience tools
 `set_property` and `add_keyframe` take the same `timeBase` (layer time when omitted). The input base applies to
 both `keys.set.time` and `newTime`, and to every `keys.select.keys[].time`.
-Omitted `prop.set` or `prop.addKey` times use the target comp's CTI. Supplied write times snap
+Omitted `prop.set` or `prop.addKey` times use the target comp's CTI. By default, supplied write times snap
 to its nearest comp frame before conversion to stored layer time, including stretched or
-reversed layers; existing `keys.set` neighbor constraints and roving adjustment still apply.
+reversed layers. For subframe keys, use `execute_command` with `prop.addKey` and
+`snapToFrame: false`. With that option and an explicit `timeBase`, the command also returns the
+zero-based `index` of the inserted or replaced key. Existing `keys.set` neighbor constraints and
+roving adjustment still apply.
 
 Explicit bases add timing metadata to mutation replies; `keys.select` reports timing in
 `keys[]` for the resulting selection. Returned key `time` and `layerTime` are layer seconds;
@@ -220,6 +223,11 @@ their existing JSON value/count replies even outside the active range. Timing me
 carries outside-range warnings; the existing objects from `keys.set` and `prop.get.keys[]`
 also report both bases and warnings. `prop.get.time` is comp seconds. Separated Position
 `prop.set` retains per-axis replies; for these commands, `path` or `prop` identifies a property, not a group.
+
+On a stretched layer, `compTime` and a script's `keyTime(i)` are approximate when no comp
+tick maps to the stored layer tick. Adjacent keys can then share a comp time. To edit one
+key, pass its `layerTime` as `time` to `keys.set` with `timeBase: "layer"`. In a script,
+use `setValueAtKey(i, value)` with the key's one-based index.
 
 Set offsets with `layer.timing {layer, start: 10.5}`; `in`, `out` and `delta` also use comp seconds; `inDelta` / `outDelta` trim each layer from its own in/out point.
 For an unstretched layer starting at 10.5 s in a 30 fps comp,
@@ -269,7 +277,8 @@ Things that tripped up a long agent-driven session (a multi-scene 3D piece built
 - **Layer time vs comp time.** `add_keyframe` and `set_property` with `time` take layer time;
   `get_property` and `render_frame` take comp time. Those tools and the engine keyframe commands
   default to layer time; pass `timeBase: "comp"` to supply comp seconds on offset or
-  stretched layers. `run_script`'s `setValueAtTime` and `keyTime` also use comp time. Without an
+  stretched layers. In `run_script`, `setValueAtTime`, `setValuesAtTimes` and `addKey` keep
+  subframe times in comp seconds, the same time base that `keyTime` returns. Without an
   explicit engine time base, subtract the layer's start time before keying an unstretched layer
   ([#257](https://github.com/storytold/effectcraft/issues/257)).
 - **Moving a layer in time.** `execute_command layer.timing {"layers":["Scene 2"],"start":5.1}` sets
@@ -917,6 +926,8 @@ effectcraft-cli exec file.exportLottie '{"comp":"Main","path":"main.json","inclu
 effectcraft-cli exec file.importLottie '{"path":"anim.json"}' main.ecproj --save
 effectcraft-cli render main.ecproj --comp Main --out main.mov --format prores --progress   # progress lines on stderr for a program that reads them
 effectcraft-cli render main.ecproj --comp Main --out 'main_[#####].exr' --exr-compression piz --exr-depth half   # half-float PIZ OpenEXR frames
+EFFECTCRAFT_HELPERS=1 effectcraft-cli render main.ecproj --comp Main --out main.mov   # starts the external effect helpers first
+effectcraft-cli render main.ecproj --comp Main --out main.mov --allow-missing-effects   # renders although an effect is not installed
 ```
 
 Runs that save over the project they opened (`--save`, or `--save-as` the same file) take turns, so
@@ -926,6 +937,17 @@ the first one saved. A crash releases the lock, and the empty file left behind i
 CLI runs take the lock: the desktop app, `mcp`, and a `file.save` step in a run without `--save`
 don't. OS locks can also be unreliable over network shares and synced folders. If the lock can't be
 taken, the run warns on stderr and saves anyway.
+
+`render` exits 1 when a queued composition, or a composition nested in it, uses an enabled effect that is
+not installed, naming it, instead of leaving it out of the picture. Effects that are turned off, on layers whose
+Effects switch is off (after the render item's Effects setting, All On or All Off, is applied), or on layers that are
+never inside their composition's time are not reported, and neither are effects in compositions that are not
+rendered. Effects from an external effect helper need `EFFECTCRAFT_HELPERS=1` so the helpers are started first
+(`docs/external-helpers.md`). An effect that an After Effects import could not convert counts as not installed when the
+import kept it as a placeholder. `render` needs `--allow-missing-effects` only when it reports such a placeholder (one
+in an unrendered composition does not); an effect the import did not keep at all (see the import report) is not
+reported by `render`. `--allow-missing-effects` renders anyway and warns on stderr.
+Only `render` checks this; `render-frame`, `exec renderQueue.render` and `mcp` do not.
 
 A long `run` doesn't fit on a command line (Windows caps it at 32 767 characters, Linux one
 argument at 128 KiB). `run --args-file F` reads the same `<id> <json>` arguments one per line;

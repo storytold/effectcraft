@@ -547,10 +547,12 @@ fn remove_pin(s: &mut Session, p: &Value) -> Result<Value> {
     let label = if pins.len() == 1 { "Delete Puppet Pin" } else { "Delete Puppet Pins" };
     s.edit(label, None, |proj, st| {
         for (cid, lid, uid) in &pins {
-            let l = layer_mut(proj, *cid, *lid)?;
-            if let Some(parent) = l.props.parent_of_mut(*uid) {
-                parent.children.retain(|c| c.uid() != *uid);
-            }
+            super::prop_groups::remove_and_deselect(st, layer_mut(proj, *cid, *lid)?, |l| {
+                if let Some(parent) = l.props.parent_of_mut(*uid) {
+                    parent.children.retain(|c| c.uid() != *uid);
+                }
+                Ok(())
+            })?;
             st.selected_props.retain(|(_, u)| u != uid);
         }
         Ok(())

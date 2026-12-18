@@ -357,6 +357,41 @@ fn two_page_pdf() -> Vec<u8> {
 }
 
 #[test]
+fn vector_batch_checks_every_source_before_editing() {
+    let svg = tmp("batch.svg");
+    let pdf = tmp("batch.pdf");
+    std::fs::write(&svg, SVG).unwrap();
+    for bad_first in [false, true] {
+        std::fs::write(&pdf, layered_pdf()).unwrap();
+        let mut s = effectcraft_host::session();
+        s.execute("comp.new", json!({"name": "V", "width": 120, "height": 80, "frameRate": 30, "duration": 1})).unwrap();
+        let [good, bad] = [&svg, &pdf].map(|path| {
+            let item = s.execute_checked("file.import", json!({"paths": [path]})).unwrap()["items"][0].as_u64().unwrap();
+            s.execute_checked("layer.addItem", json!({"item": item})).unwrap()["layer"].as_u64().unwrap()
+        });
+        // A saved edit can refer to a PDF that no longer has a readable page tree.
+        std::fs::write(&pdf, b"%PDF-1.5\n%%EOF").unwrap();
+        let layers = if bad_first { [bad, good] } else { [good, bad] };
+        let params = json!({"op": "shapesFromVector", "layers": layers});
+        let before = s.state.selected_layers.clone();
+        let err = s.execute_checked("layer.create", params.clone()).unwrap_err();
+        assert!(err.to_string().contains("batch.pdf"), "{err}");
+        assert_eq!(s.state.selected_layers, before);
+        let comp = s.active_comp().unwrap();
+        assert_eq!(comp.layers.len(), 2);
+        assert!(comp.layers.iter().all(|layer| layer.switches.video));
+
+        // After repair the caller can safely retry the original selection.
+        std::fs::write(&pdf, layered_pdf()).unwrap();
+        let result = s.execute_checked("layer.create", params).unwrap();
+        let comp = s.active_comp().unwrap();
+        assert_eq!(result["layers"].as_array().unwrap().len(), 2);
+        assert_eq!(comp.layers.len(), 4);
+        assert!(layers.iter().all(|&id| !comp.layer(effectcraft_project::LayerId(id)).unwrap().switches.video));
+    }
+}
+
+#[test]
 fn pdf_pages_text_and_clips_to_masks() {
     let bytes = two_page_pdf();
     let path = tmp("pages.pdf");

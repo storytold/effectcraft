@@ -13,7 +13,7 @@ use effectcraft_segment::{ClipFrame, ObjectTracker, TrackRequest, TrackedFrame};
 
 use crate::mask::{Sam2Mask, preprocess, validate_frame_size};
 use crate::prompt::{INPUT_SIZE, Prompt};
-use crate::resize::{bilinear_resize_map, mask_to_model};
+use crate::resize::mask_to_model;
 use crate::session::{Cancel, Direction, FrameMask, FrameSource, ObjectId, VideoTracker};
 use crate::{Error, Result};
 
@@ -80,12 +80,15 @@ impl FrameSource for Source<'_> {
     }
 }
 
-fn to_frame(m: &FrameMask, size: (usize, usize)) -> Result<TrackedFrame> {
+/// Mask logits `[256 * 256]` as the probability of every pixel of a `w x h` frame: [`crate::session::VideoModel::probability`].
+type Probability<'a> = &'a dyn Fn(&[f32], usize, usize) -> Result<Vec<f32>>;
+
+fn to_frame(probability: Probability<'_>, m: &FrameMask, size: (usize, usize)) -> Result<TrackedFrame> {
     let (w, h) = size;
     if m.logits.len() != 256 * 256 || w == 0 || h == 0 {
         return Err(Error::Compute(format!("cannot turn {} logits into a {w} x {h} mask", m.logits.len())));
     }
-    let prob = bilinear_resize_map(&m.logits, 1, (256, 256), (h, w), |_, v| ((-v).exp() + 1.0).recip());
+    let prob = probability(&m.logits, w, h)?;
     let presence = 1.0 / (1.0 + (-m.object_score).exp());
     Ok(TrackedFrame { prob, w, h, confidence: (presence * m.iou.clamp(0.0, 1.0)).clamp(0.0, 1.0), occluded: m.occluded })
 }
@@ -98,7 +101,7 @@ fn to_frame(m: &FrameMask, size: (usize, usize)) -> Result<TrackedFrame> {
 fn emit_frame(
     m: FrameMask,
     first: i64,
-    size: (usize, usize),
+    convert: &dyn Fn(&FrameMask) -> Result<TrackedFrame>,
     host_cancelled: &dyn Fn() -> bool,
     flag: &Cancel,
     failure: &mut Option<Error>,
@@ -109,7 +112,7 @@ fn emit_frame(
         return;
     }
     let oi = (m.object.0 as usize).saturating_sub(1);
-    match to_frame(&m, size) {
+    match convert(&m) {
         Ok(_) if host_cancelled() => flag.cancel(),
         Ok(t) => out(oi, first + m.frame as i64, t),
         Err(e) => {
@@ -135,8 +138,13 @@ const MAX_OBJECTS: usize = 32;
 /// checking each prompt frame and recording its size in `source`. Frame order keeps the tracker's
 /// two-frame feature cache useful: all objects prompted on a frame are encoded together, so each
 /// prompt frame is encoded once however many objects there are. Objects do not influence each
-/// other, so the order of prompts across objects does not change any result.
-fn gather_prompts<'r>(req: &'r TrackRequest, source: &Source<'_>) -> Result<Vec<(usize, usize, &'r effectcraft_segment::Prompt)>> {
+/// other, so the order of prompts across objects does not change any result. `checked` gets the number of prompts
+/// checked so far: reading their frames can take as long as prompting on them.
+fn gather_prompts<'r>(
+    req: &'r TrackRequest,
+    source: &Source<'_>,
+    checked: &mut dyn FnMut(usize),
+) -> Result<Vec<(usize, usize, &'r effectcraft_segment::Prompt)>> {
     // Prompt coordinates are in the frame's pixels and the model works at 1024 x 1024, so the
     // prompted frames' sizes are needed first.
     let mut prompt_frames = vec![];
@@ -154,6 +162,7 @@ fn gather_prompts<'r>(req: &'r TrackRequest, source: &Source<'_>) -> Result<Vec<
                 source.held.borrow_mut().keep(idx, &f);
             }
             prompt_frames.push((oi, idx, p));
+            checked(prompt_frames.len());
         }
     }
     // stable: prompts of one object on one frame keep their order
@@ -162,7 +171,14 @@ fn gather_prompts<'r>(req: &'r TrackRequest, source: &Source<'_>) -> Result<Vec<
 }
 
 impl Sam2Mask {
-    fn run_track(&self, req: &TrackRequest, frames: Frames<'_>, cancel: &dyn Fn() -> bool, out: &mut dyn FnMut(usize, i64, TrackedFrame)) -> Result<()> {
+    fn run_track(
+        &self,
+        req: &TrackRequest,
+        frames: Frames<'_>,
+        cancel: &dyn Fn() -> bool,
+        preparing: &mut dyn FnMut(usize, usize),
+        out: &mut dyn FnMut(usize, i64, TrackedFrame),
+    ) -> Result<()> {
         if req.count == 0 || req.count > MAX_CLIP {
             return Err(Error::Input(format!("a tracking request needs 1 to {MAX_CLIP} frames, got {}", req.count)));
         }
@@ -172,12 +188,14 @@ impl Sam2Mask {
         }
         let sizes = Rc::new(RefCell::new(HashMap::new()));
         let source = Source { first: req.first, count: req.count, fetch: RefCell::new(frames), sizes: sizes.clone(), held: RefCell::default() };
-        let prompt_frames = gather_prompts(req, &source)?;
+        // every prompt is gone through twice: its frame checked, then the model prompted
+        let prompts: usize = req.objects.iter().map(Vec::len).sum();
+        let prompt_frames = gather_prompts(req, &source, &mut |n| preparing(n, 2 * prompts))?;
         let mut tracker = VideoTracker::new(self.video_model().clone(), Box::new(source))?;
         let object_id = |oi: usize| ObjectId(oi as u32 + 1);
         // each object's first prompted frame: its pass starts there, forwards and backwards
         let mut first_of: HashMap<usize, usize> = HashMap::new();
-        for (oi, idx, p) in prompt_frames {
+        for (i, (oi, idx, p)) in prompt_frames.into_iter().enumerate() {
             if cancel() {
                 return Err(Error::Cancelled);
             }
@@ -189,26 +207,26 @@ impl Sam2Mask {
                 }
                 let binary: Vec<u8> = m.iter().map(|v| u8::from(*v >= 0.5)).collect();
                 tracker.prompt_mask(idx, object_id(oi), &mask_to_model(&binary, w, h)?)?;
-                let e = first_of.entry(oi).or_insert(idx);
-                *e = (*e).min(idx);
-                continue;
+            } else {
+                let (sx, sy) = (INPUT_SIZE as f32 / w as f32, INPUT_SIZE as f32 / h as f32);
+                let prompt = Prompt {
+                    points: p.points.iter().map(|(c, fg)| ([c[0] * sx, c[1] * sy], *fg)).collect(),
+                    bbox: p.bbox.map(|b| [b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy]),
+                };
+                tracker.prompt(idx, object_id(oi), &prompt)?;
             }
-            let (sx, sy) = (INPUT_SIZE as f32 / w as f32, INPUT_SIZE as f32 / h as f32);
-            let prompt = Prompt {
-                points: p.points.iter().map(|(c, fg)| ([c[0] * sx, c[1] * sy], *fg)).collect(),
-                bbox: p.bbox.map(|b| [b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy]),
-            };
-            tracker.prompt(idx, object_id(oi), &prompt)?;
             let e = first_of.entry(oi).or_insert(idx);
             *e = (*e).min(idx);
+            preparing(prompts + i + 1, 2 * prompts);
         }
         let mut starts: Vec<(ObjectId, usize)> = first_of.into_iter().map(|(oi, idx)| (object_id(oi), idx)).collect();
         starts.sort_by_key(|(id, _)| id.0);
         let flag = Cancel::new();
         let mut failure: Option<Error> = None;
+        let resize = |logits: &[f32], w: usize, h: usize| self.video_model().probability(logits, w, h);
         let mut emit = |m: FrameMask| {
             let size = sizes.borrow().get(&m.frame).copied().unwrap_or((0, 0));
-            emit_frame(m, req.first, size, cancel, &flag, &mut failure, out);
+            emit_frame(m, req.first, &|m| to_frame(&resize, m, size), cancel, &flag, &mut failure, out);
         };
         // One pass each way over all the objects, frame by frame, so the host can finish a frame (and
         // let go of its masks) as soon as every object has it, however far apart the prompts are.
@@ -234,8 +252,19 @@ impl ObjectTracker for Sam2Mask {
         cancel: &dyn Fn() -> bool,
         out: &mut dyn FnMut(usize, i64, TrackedFrame),
     ) -> effectcraft_segment::Result<()> {
+        self.track_reporting(req, frames, cancel, &mut |_, _| {}, out)
+    }
+
+    fn track_reporting(
+        &self,
+        req: &TrackRequest,
+        frames: &mut dyn FnMut(i64) -> Option<Arc<ClipFrame>>,
+        cancel: &dyn Fn() -> bool,
+        preparing: &mut dyn FnMut(usize, usize),
+        out: &mut dyn FnMut(usize, i64, TrackedFrame),
+    ) -> effectcraft_segment::Result<()> {
         self.touch();
-        let r = self.run_track(req, frames, cancel, out).map_err(|e| e.to_string());
+        let r = self.run_track(req, frames, cancel, preparing, out).map_err(|e| e.to_string());
         self.touch();
         r
     }
@@ -244,6 +273,7 @@ impl ObjectTracker for Sam2Mask {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::probability_cpu;
 
     #[test]
     fn source_rejects_overflowing_and_out_of_range_indices_before_fetching() {
@@ -261,6 +291,38 @@ mod tests {
         effectcraft_segment::Prompt { points: vec![([1.0, 1.0], true)], bbox: None, mask: None }
     }
 
+    /// What a run on two prompted frames tells the host, in order: `Ok` how far the prompts are, `Err` a frame that is
+    /// finished. The run is cancelled once `stop(done, total)`.
+    fn reports(model: &Sam2Mask, stop: impl Fn(usize, usize) -> bool) -> (Vec<std::result::Result<(usize, usize), i64>>, bool) {
+        let req = TrackRequest { first: 0, count: 2, objects: vec![vec![(0, point_prompt()), (1, point_prompt())]] };
+        let (seen, stopped) = (RefCell::new(vec![]), std::cell::Cell::new(false));
+        let mut preparing = |done, total| {
+            seen.borrow_mut().push(Ok((done, total)));
+            stopped.set(stopped.get() || stop(done, total));
+        };
+        let r = model.track_reporting(&req, &mut |_| Some(clip_frame(8, 6)), &|| stopped.get(), &mut preparing, &mut |_, f, _| seen.borrow_mut().push(Err(f)));
+        (seen.into_inner(), r.is_ok())
+    }
+
+    /// The host shows the preparation as a percentage: it is complete before the first frame is finished, and only when
+    /// every prompt has been taken, so not when the run is cancelled on the way.
+    #[test]
+    fn preparing_is_complete_once_every_prompt_is_taken_and_not_before() {
+        let weights = crate::weights::Weights::from_map_unchecked(crate::session::tests::tiny_weights());
+        let model = Sam2Mask::new(Arc::new(crate::session::VideoModel::load_with(&weights, crate::session::Backend::Cpu).unwrap()));
+        let complete = |seen: &[std::result::Result<(usize, usize), i64>]| seen.iter().position(|e| matches!(e, Ok((done, total)) if done == total));
+
+        let (seen, ok) = reports(&model, |_, _| false);
+        let first_frame = seen.iter().position(|e| e.is_err()).expect("a frame is finished");
+        assert!(ok && complete(&seen).is_some_and(|c| c + 1 == first_frame), "complete right before the first frame: {seen:?}");
+        let steps: Vec<usize> = seen.iter().filter_map(|e| e.ok().map(|(done, _)| done)).collect();
+        assert!(steps.windows(2).all(|w| w[0] < w[1]), "every report is a step on: {seen:?}");
+
+        // cancelled when the first of the two prompts has been taken
+        let (seen, ok) = reports(&model, |done, total| done > total / 2);
+        assert!(!ok && complete(&seen).is_none() && seen.iter().all(|e| e.is_ok()), "cancelled: {seen:?}");
+    }
+
     /// Several objects prompted on the same frames: prompts come out frame by frame (so the
     /// two-frame feature cache holds each prompt frame for all of its objects), and each prompt
     /// frame is fetched from the host once, size check and encoding together.
@@ -274,7 +336,7 @@ mod tests {
             Some(clip_frame(4, 3))
         };
         let source = Source { first: req.first, count: req.count, fetch: RefCell::new(&mut fetch), sizes: Default::default(), held: RefCell::default() };
-        let order: Vec<(usize, usize)> = gather_prompts(&req, &source).unwrap().into_iter().map(|(oi, idx, _)| (idx, oi)).collect();
+        let order: Vec<(usize, usize)> = gather_prompts(&req, &source, &mut |_| {}).unwrap().into_iter().map(|(oi, idx, _)| (idx, oi)).collect();
         let expected: Vec<(usize, usize)> = [0usize, 3, 6].iter().flat_map(|f| (0..4).map(move |o| (*f, o))).collect();
         assert_eq!(order, expected);
         assert_eq!(*fetched.borrow(), vec![10, 13, 16], "one size-check fetch per distinct prompt frame");
@@ -286,6 +348,10 @@ mod tests {
         // a held frame is handed over once; a second look fetches again
         source.frame(0).unwrap();
         assert_eq!(*fetched.borrow(), vec![10, 13, 16, 10]);
+    }
+
+    fn on_cpu(size: (usize, usize)) -> impl Fn(&FrameMask) -> Result<TrackedFrame> {
+        move |m| to_frame(&probability_cpu, m, size)
     }
 
     fn finished(frame: usize) -> FrameMask {
@@ -300,11 +366,11 @@ mod tests {
         for (w, h) in [(300usize, 170usize), (101, 77), (256, 256)] {
             let logits = Tensor::from_slice(&m.logits, (1, 1, 256, 256), &candle_core::Device::Cpu).unwrap();
             let want = candle_nn::ops::sigmoid(&logits.upsample_bilinear2d(h, w, false).unwrap()).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
-            let got = to_frame(&m, (w, h)).unwrap().prob;
+            let got = on_cpu((w, h))(&m).unwrap().prob;
             assert_eq!(got.len(), want.len(), "{w}x{h}");
             assert!(want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()), "{w}x{h}");
         }
-        assert!(to_frame(&m, (0, 0)).is_err());
+        assert!(on_cpu((0, 0))(&m).is_err());
     }
 
     /// Once the host has cancelled, the frame just finished is not delivered and the tracker is told to stop.
@@ -312,9 +378,9 @@ mod tests {
     fn a_frame_finished_after_the_host_cancelled_is_not_delivered() {
         let (flag, mut failure, mut delivered) = (Cancel::new(), None, vec![]);
         let mut out = |o: usize, f: i64, _t: TrackedFrame| delivered.push((o, f));
-        emit_frame(finished(3), 10, (8, 6), &|| false, &flag, &mut failure, &mut out);
+        emit_frame(finished(3), 10, &on_cpu((8, 6)), &|| false, &flag, &mut failure, &mut out);
         assert!(!flag.is_cancelled());
-        emit_frame(finished(4), 10, (8, 6), &|| true, &flag, &mut failure, &mut out);
+        emit_frame(finished(4), 10, &on_cpu((8, 6)), &|| true, &flag, &mut failure, &mut out);
         assert!(flag.is_cancelled() && failure.is_none());
         assert_eq!(delivered, vec![(1, 13)], "only the frame finished before the cancel reaches the host");
         // the passes ended normally right after that undelivered frame: the run is still reported as cancelled
@@ -333,7 +399,7 @@ mod tests {
             asked.get() > 1
         };
         let mut out = |o: usize, f: i64, _t: TrackedFrame| delivered.push((o, f));
-        emit_frame(finished(5), 10, (8, 6), &cancel_after_the_first_question, &flag, &mut failure, &mut out);
+        emit_frame(finished(5), 10, &on_cpu((8, 6)), &cancel_after_the_first_question, &flag, &mut failure, &mut out);
         assert_eq!(asked.get(), 2, "asked before the conversion and again right before delivery");
         assert!(delivered.is_empty(), "the last frame must not reach a host that cancelled during its conversion");
         assert!(flag.is_cancelled() && failure.is_none());
@@ -351,7 +417,7 @@ mod tests {
             asked.get() > 1
         };
         let mut out = |_: usize, _: i64, _: TrackedFrame| panic!("a frame that failed to convert must not be delivered");
-        emit_frame(finished(6), 10, (0, 0), &host_cancelled, &flag, &mut failure, &mut out);
+        emit_frame(finished(6), 10, &on_cpu((0, 0)), &host_cancelled, &flag, &mut failure, &mut out);
         assert_eq!(asked.get(), 1, "the failed conversion ends the frame before any delivery check");
         assert!(flag.is_cancelled(), "the tracker is told to stop");
         assert!(matches!(run_result(failure, Ok(()), &flag), Err(Error::Compute(_))));
@@ -365,7 +431,7 @@ mod tests {
         let req = TrackRequest { first: 0, count: 3, objects: vec![vec![(2, a.clone()), (1, point_prompt()), (2, b.clone())]] };
         let mut fetch = |_| Some(clip_frame(2, 2));
         let source = Source { first: 0, count: 3, fetch: RefCell::new(&mut fetch), sizes: Default::default(), held: RefCell::default() };
-        let got = gather_prompts(&req, &source).unwrap();
+        let got = gather_prompts(&req, &source, &mut |_| {}).unwrap();
         assert_eq!(got.iter().map(|(_, i, _)| *i).collect::<Vec<_>>(), vec![1, 2, 2]);
         assert_eq!(got[1].2.points, a.points);
         assert_eq!(got[2].2.points, b.points);

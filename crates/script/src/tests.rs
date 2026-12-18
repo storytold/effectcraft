@@ -555,6 +555,103 @@ fn wiggle_transform_by_match_name() {
 }
 
 #[test]
+fn subframe_keys_survive_inserting_and_editing_their_midpoint() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("Close keys", 100, 100, 1, 3, 25);
+        var p = c.layers.addNull().transform.rotation;
+        p.setValuesAtTimes([1.005, 1.015], [20, 80]);
+        var i = p.addKey(1.01);
+        var sampled = p.keyValue(i);
+        p.setValueAtKey(i, 35);
+        var keys = [];
+        for (var k = 1; k <= p.numKeys; k++) keys.push([p.keyTime(k), p.keyValue(k)]);
+        [sampled, keys]
+        "#,
+    );
+    // All three times round to the same frame. addKey samples the original linear segment.
+    assert_eq!(o.result[1], json!([[1.005, 20], [1.01, 35], [1.015, 80]]));
+    assert!((o.result[0].as_f64().unwrap() - 50.0).abs() < 1e-9, "midpoint was {}", o.result[0]);
+}
+
+#[test]
+fn subframe_add_key_returns_the_inserted_index_on_a_stretched_layer() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        &format!(
+            r#"
+            var c = app.project.items.addComp("Adjacent keys", 100, 100, 1, 3, 25);
+            var l = c.layers.addNull();
+            l.stretch = 400;
+            var p = l.transform.rotation;
+            var tick = {};
+            p.setValueAtTime(4 * tick, 17);
+            var i = p.addKey(3 * tick);
+            p.setValueAtKey(i, 99);
+            [p.valueAtTime(3 * tick, true), p.valueAtTime(4 * tick, true)]
+            "#,
+            effectcraft_engine::time::Tick(1).seconds()
+        ),
+    );
+    // Comp tick 3 maps to layer tick 0, even though the next key is closer in comp time.
+    assert_eq!(o.result, json!([99, 17]));
+}
+
+#[test]
+fn subframe_edit_at_reported_time_replaces_the_key_after_rounding_up() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("Long offset", 100, 100, 1, 10800, 25);
+        var l = c.layers.addNull();
+        l.startTime = -7200;
+        l.stretch = 99;
+        l.outPoint = c.duration;
+        var p = l.transform.rotation;
+        var t = 10799.996;
+        p.setValueAtTime(t, 17);
+        p.setValueAtTime(p.keyTime(1), 38);
+        [p.numKeys, p.valueAtTime(t, true)]
+        "#,
+    );
+    // This long offset rounds the first comp-time estimate one tick past the key.
+    assert_eq!(o.result, json!([1, 38]));
+}
+
+#[test]
+fn subframe_hold_changes_at_the_requested_comp_time_on_a_stretched_layer() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("Stretch", 100, 100, 1, 3, 25);
+        var l = c.layers.addNull();
+        l.startTime = 0.4;
+        l.stretch = 130;
+        var p = l.transform.opacity;
+        p.setValueAtTime(0.4, 10);
+        p.setValueAtTime(0.503, 90);
+        p.setInterpolationTypeAtKey(1, KeyframeInterpolationType.HOLD);
+        var before = p.valueAtTime(0.502, true);
+        var at = p.valueAtTime(0.503, true);
+        var reported = app.run("prop.get", {layer: l.id, path: "transform/opacity"}).keys[1].compTime;
+        var atReportedTime = p.valueAtTime(reported, true);
+        p.setSelectedAtKey(2, true);
+        var selected = app.run("keys.info", {})[0].compTime;
+        var atSelectedTime = p.valueAtTime(selected, true);
+        p.setValueAtTime(p.keyTime(2), 75);
+        [before, at, atReportedTime, atSelectedTime, p.numKeys, p.valueAtTime(0.503, true)]
+        "#,
+    );
+    // Converting seconds to layer time before rounding to ticks can put the key one tick late.
+    assert_eq!(o.result, json!([10, 90, 90, 90, 2, 75]));
+}
+
+#[test]
 fn keyframes_eases_and_interpolation() {
     let mut s = session();
     let o = ok(
