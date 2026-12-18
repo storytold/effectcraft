@@ -87,7 +87,7 @@ impl Dependencies<'_> {
         hash_debug(self.h, layer);
         // An overridden clip plays on the layer clock and a keyed one from its key: the same
         // selection at the same time can pose differently.
-        super::hash_overrides(self.h, ctx, layer.id);
+        super::hash_overrides(self.h, ctx, layer);
         hash_values(self.h, ctx, layer, &layer.props);
         hash_debug(self.h, &ctx.world_matrix(layer));
         if let Some(item) = layer.source.item() {
@@ -101,13 +101,20 @@ impl Dependencies<'_> {
         hash_debug(self.h, &crate::three_d::light::lights_at(ctx));
         hash_debug(self.h, &ctx.comp.draft_3d);
         hash_debug(self.h, &ctx.comp.renderer);
+        // An owner that reads other times (Texture Time ▸ Birth) sees the scene as it was then.
+        if self.other_times {
+            self.scene_animation(ctx, layer)?;
+        }
         // An Environment light's image lights Advanced 3D models (its source can be any
         // layer's render, or any environment layer) — too open-ended to hash: while one is
         // on (and lighting: Draft 3D lights nothing), don't cache the read.
         if ctx.comp.renderer == effectcraft_project::Renderer::Advanced3D
             && !ctx.comp.draft_3d
             && ctx.comp.layers.iter().any(|l| {
-                l.is_light() && l.switches.video && l.is_active_at(ctx.time) && matches!(l.source, LayerSource::Light { kind: LightKind::Environment })
+                l.is_light()
+                    && l.switches.video
+                    && (self.other_times || l.is_active_at(ctx.time))
+                    && matches!(l.source, LayerSource::Light { kind: LightKind::Environment })
             })
         {
             return None;
@@ -121,6 +128,25 @@ impl Dependencies<'_> {
         // Outside the layer's in/out range the read is transparent: fold the gate in, so a
         // static model renders once inside it and again when it leaves.
         layer.is_active_at(ctx.time).hash(self.h);
+        Some(())
+    }
+
+    /// What places a solo 3D render at other times: the comp's camera and light layers (with their
+    /// keyframes, in/out ranges and stacking order) and the parents of those and of `layer`.
+    /// Returns `None` when one has an expression: its values at those times can't be keyed.
+    fn scene_animation(&mut self, ctx: &EvalCtx, layer: &Layer) -> Option<()> {
+        let scene = ctx.comp.layers.iter().filter(|l| l.is_camera() || l.is_light());
+        for placed in std::iter::once(layer).chain(scene) {
+            let parents = std::iter::successors(Some(placed), |l| l.parent.and_then(|id| ctx.comp.layer(id)));
+            // Bounded as `EvalCtx::world_matrix` is.
+            for l in parents.take(65) {
+                if super::has_expression(&l.props) {
+                    return None;
+                }
+                hash_debug(self.h, l);
+                super::hash_overrides(self.h, ctx, l);
+            }
+        }
         Some(())
     }
 
@@ -148,7 +174,7 @@ impl Dependencies<'_> {
         hash_debug(self.h, layer);
         // A referenced layer's static values can be overridden by the collapsed instance without
         // editing it (`hash_values` only sees animated ones), so the owner's key needs them too.
-        super::hash_overrides(self.h, ctx, layer.id);
+        super::hash_overrides(self.h, ctx, layer);
         hash_values(self.h, ctx, layer, &layer.props);
         hash_debug(self.h, &ctx.world_matrix(layer));
         // A cached owner never runs this layer's effects, so the comp camera and lights its

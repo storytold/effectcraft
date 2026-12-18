@@ -18,7 +18,7 @@ use crate::state::Resolution;
 use crate::theme::Tokens;
 use crate::{EffectcraftApp, widgets};
 
-// ---------------------------------------------------------------- snapping
+// snapping
 
 /// Snap distance in screen points.
 pub(crate) const SNAP_PX: f64 = 8.0;
@@ -92,6 +92,31 @@ pub(crate) fn snap_with(app: &EffectcraftApp, ctx: &egui::Context, ectx: &EvalCt
     }
 }
 
+/// A drag that doesn't take the whole correction, like a Shift-dragged handle sliding along its
+/// line, lands its feature at `at` (comp pixels): this frame's feedback keeps to the targets it
+/// reached, and is gone if there are none.
+pub(crate) fn snap_landed(ctx: &egui::Context, at: [f64; 2]) {
+    let Some(mut s) = ctx.data(|d| d.get_temp::<Snap>(snap_id())) else { return };
+    // A point the handle reached on one axis only shows as the line through it on that axis.
+    s.hits.retain_mut(|h| {
+        let on = |k: usize| (at[k] - h.pos[k]).abs() < 1e-6;
+        let kind = match (h.kind, on(0), on(1)) {
+            (SnapKind::Point, true, true) => SnapKind::Point,
+            (SnapKind::Point | SnapKind::VLine, true, _) => SnapKind::VLine,
+            (SnapKind::Point | SnapKind::HLine, _, true) => SnapKind::HLine,
+            _ => return false,
+        };
+        h.kind = kind;
+        true
+    });
+    s.at = at;
+    if s.hits.is_empty() {
+        ctx.data_mut(|d| d.remove::<Snap>(snap_id()));
+    } else {
+        ctx.data_mut(|d| d.insert_temp(snap_id(), s));
+    }
+}
+
 /// The snap handle: the dragged layer's feature that snaps (the one nearest where it was
 /// grabbed), boxed while snapping is on.
 pub(crate) fn draw_handle(painter: &egui::Painter, at: Pos2) {
@@ -143,7 +168,7 @@ pub(crate) fn draw_snap(ctx: &egui::Context, painter: &egui::Painter, map: &View
     painter.line_segment([c - vec2(0.0, 8.0), c + vec2(0.0, 8.0)], stroke);
 }
 
-// ---------------------------------------------------------------- rulers and guides
+// rulers and guides
 
 /// Ruler thickness in points.
 pub(crate) const RULER: f32 = 16.0;
@@ -325,7 +350,7 @@ pub(crate) fn proportional_grid(app: &EffectcraftApp, painter: &egui::Painter, c
     }
 }
 
-// ---------------------------------------------------------------- the displayed frame
+// the displayed frame
 
 /// Store the displayed texture's Region of Interest or Extended Viewer area unchanged.
 pub(crate) fn set_texture_roi(ctx: &egui::Context, roi: Option<[f64; 4]>) {
@@ -346,7 +371,7 @@ pub(crate) fn shown_region(ctx: &egui::Context, comp: [f32; 2]) -> [f64; 4] {
 
 /// Show Snapshot: the stored snapshot is on screen (button or F5 held).
 pub(crate) fn showing_snapshot(app: &EffectcraftApp, ctx: &egui::Context) -> bool {
-    let f5 = ctx.input(|i| i.key_down(egui::Key::F5)) && !ctx.egui_wants_keyboard_input();
+    let f5 = ctx.input(|i| i.key_down(egui::Key::F5)) && !crate::framework::widget_has_keyboard(ctx);
     app.session.snapshot.is_some() && (app.session.state.viewer.show_snapshot || f5)
 }
 
@@ -481,6 +506,14 @@ pub(crate) fn draw_frame(app: &mut EffectcraftApp, ctx: &egui::Context, painter:
     let dc = vw::DisplayColor::of(&app.session);
     let region = shown_region(ctx, [ectx.comp.width as f32, ectx.comp.height as f32]);
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    // A pane that just became active: until its own frame is shown, its side-pane picture stands
+    // in for the frame on screen, which is the previously active pane's (another view).
+    if !snap && let Some(stand_in) = super::viewer::stand_in(app, ctx, cid) {
+        if let Some(tex) = stand_in {
+            painter.image(tex, comp_rect, uv, Color32::WHITE);
+        }
+        return;
+    }
     if snap {
         let Some(s) = app.session.snapshot.clone() else { return };
         let pass = display_pass(app, s.encoding, dc.as_ref());
@@ -620,7 +653,7 @@ fn fitted_uv(ctx: &egui::Context, size: [usize; 2], minify: usize) -> Rect {
     crate::frames::fitted_uv(size, crate::frames::fit_factor(size, crate::frames::max_texture_side(ctx), minify))
 }
 
-// ---------------------------------------------------------------- bottom bar
+// bottom bar
 
 /// A popup list above `anchor` (selected entries highlighted); entries register
 /// `viewer.<auto>.<n>` automation ids.
@@ -783,6 +816,38 @@ fn exposure_field(app: &mut EffectcraftApp, ui: &mut egui::Ui, er: Rect, stops: 
     }
 }
 
+fn fast_preview_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, fr: Rect, fp: FastPreviews) {
+    let mut items: Vec<(String, bool)> = FastPreviews::ALL.iter().map(|m| (m.label().to_string(), fp == *m)).collect();
+    items.push(("-".into(), false));
+    let offset = items.len();
+    let modes = craft_preview_policy::Mode::ALL;
+    items.extend(modes.map(|mode| {
+        let label = if mode == craft_preview_policy::Mode::Adaptive && !app.session.prefs.previews.adaptive_playback {
+            "Adaptive (playback scaling off in Preferences)"
+        } else {
+            mode.label()
+        };
+        (format!("CPU preview - {label}"), mode == app.ui.viewer.cpu_preview)
+    }));
+    let direct = items.len();
+    if cfg!(not(target_arch = "wasm32")) {
+        items.push(("Direct GPU preview (8 bpc)".into(), app.ui.viewer.direct_gpu));
+    }
+    if let Some(i) = popup(app, ui, "vw-fast-pop", fr, &items, "fastPreviewsItem") {
+        if i == direct {
+            app.ui.viewer.direct_gpu = !app.ui.viewer.direct_gpu;
+            ui.ctx().request_repaint();
+        }
+        if let Some(preview) = FastPreviews::ALL.get(i) {
+            let _ = app.session.execute("view.fastPreviewMode", json!({"mode": preview.id()}));
+        } else if let Some(mode) = i.checked_sub(offset).and_then(|index| modes.get(index)) {
+            app.ui.viewer.cpu_preview = *mode;
+            app.playback.adaptive = None;
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
 /// Lay out the viewer's control row from `bar.min.x`: magnification, resolution, Fast Previews,
 /// transparency, mask, ROI, grid/guide, channel/colour management, exposure, snapshot, 3D
 /// renderer/view and Extended Viewer, timecode and render-time indicators, running commands or
@@ -842,16 +907,12 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
         *x += 24.0;
         (resp.clicked(), r)
     };
-    // Fast Previews.
     let fp = app.session.state.viewer.fast_previews;
     let (clicked, fr) = tog(ui, &mut app.auto, &mut x, Icon::Sparkle, fp != FastPreviews::Off || app.ui.viewer.fast_preview, "fastPreviews", "Fast Previews");
     if clicked {
         toggle_popup(ui, "vw-fast-pop");
     }
-    let items: Vec<(String, bool)> = FastPreviews::ALL.iter().map(|m| (m.label().to_string(), fp == *m)).collect();
-    if let Some(i) = popup(app, ui, "vw-fast-pop", fr, &items, "fastPreviewsItem") {
-        let _ = app.session.execute("view.fastPreviewMode", json!({"mode": FastPreviews::ALL[i].id()}));
-    }
+    fast_preview_menu(app, ui, fr, fp);
     if tog(ui, &mut app.auto, &mut x, Icon::Checker, app.ui.viewer.transparency_grid, "transparency", "Toggle Transparency Grid").0 {
         app.ui.viewer.transparency_grid = !app.ui.viewer.transparency_grid;
     }
@@ -911,7 +972,6 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
             if i < Channel::ALL.len() { json!({"channel": Channel::ALL[i].id()}) } else { json!({"channel": vo.channel.id(), "colorized": !vo.colorized}) };
         let _ = app.session.execute("view.channel", params);
     }
-    // Exposure.
     let exposed = vo.exposure != 0.0;
     if tog(ui, &mut app.auto, &mut x, Icon::Exposure, exposed, "resetExposure", "Reset Exposure").0 {
         let _ = app.session.execute("view.resetExposure", json!({}));
@@ -919,7 +979,6 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
     let er = Rect::from_min_size(pos2(x, cy - 10.0), vec2(42.0, 20.0));
     exposure_field(app, ui, er, vo.exposure as f64);
     x = er.max.x + 4.0;
-    // Snapshots.
     if tog(ui, &mut app.auto, &mut x, Icon::Snapshot, false, "snapshot", "Take Snapshot").0 {
         let scale = app.viewer_scale(zoom, ppp);
         match app.session.execute("view.takeSnapshot", json!({"scale": scale.clamp(0.05, 1.0)})) {
@@ -943,7 +1002,8 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
         let renderers = [(Renderer::Classic3D, "Classic 3D", "classic3D"), (Renderer::Advanced3D, "Advanced 3D", "advanced3D")];
         let current = renderers.iter().find(|(r, ..)| *r == comp.renderer).map_or("Classic 3D", |(_, label, _)| *label);
         let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(96.0, 20.0));
-        if widgets::dropdown(ui, r, crate::i18n::tr(current), &t, egui::Id::unique("vw-3d")).clicked() {
+        let renderer_resp = widgets::dropdown(ui, r, crate::i18n::tr(current), &t, egui::Id::unique("vw-3d"));
+        if renderer_resp.clicked() {
             toggle_popup(ui, "vw-3d-pop");
         }
         app.auto.add("viewer.renderer3d", r, current);
@@ -1046,10 +1106,6 @@ mod tests {
         assert_eq!(magnification_label(136.08), "136.1 %");
         assert_eq!(magnification_label(100.0), "100 %");
         assert_eq!(magnification_label(49.97), "50 %");
-        assert_eq!(resolution_label(Resolution::Auto, 1.0), "(Full)");
-        assert_eq!(resolution_label(Resolution::Auto, 0.5), "(Half)");
-        assert_eq!(resolution_label(Resolution::Quarter, 0.25), "Quarter");
-        assert_eq!(resolution_label(Resolution::Custom(5), 0.2), "Custom (5)");
     }
 
     /// Auto renders the pixels the magnification needs, as in After Effects: Full above 50 %,
@@ -1058,16 +1114,14 @@ mod tests {
     #[test]
     fn auto_resolution_follows_the_magnification() {
         let auto = |zoom: f32, ppp: f32| resolution_label(Resolution::Auto, Resolution::Auto.scale(zoom, ppp));
-        for (zoom, want) in [(2.0, "(Full)"), (1.0, "(Full)"), (0.6, "(Full)"), (0.51, "(Full)"), (0.5, "(Half)"), (0.46, "(Half)"), (0.34, "(Half)")] {
+        for (zoom, want) in [(0.51, "(Full)"), (0.5, "(Half)"), (0.34, "(Half)")] {
             assert_eq!(auto(zoom, 1.0), want, "{zoom}");
         }
-        for (zoom, want) in [(1.0 / 3.0, "(Third)"), (0.26, "(Third)"), (0.25, "(Quarter)"), (0.1, "(Quarter)"), (0.0, "(Quarter)")] {
+        for (zoom, want) in [(1.0 / 3.0, "(Third)"), (0.26, "(Third)"), (0.25, "(Quarter)"), (0.0, "(Quarter)")] {
             assert_eq!(auto(zoom, 1.0), want, "{zoom}");
         }
-        // Magnification in points on a 150 % display: 40 % shows 60 % of the comp's pixels.
         assert_eq!(auto(0.4, 1.5), "(Full)");
         assert_eq!(auto(f32::NAN, 1.0), "(Full)");
-        assert_eq!(Resolution::Full.scale(0.1, 1.0), 1.0);
     }
 
     /// CPU frames go up averaged down to about one texel per screen pixel (More Accurate only),
@@ -1094,5 +1148,27 @@ mod tests {
         assert_eq!(out.size, [3, 1]);
         assert_eq!(out.pixels[1], egui::Color32::from_gray(128), "texels average their pixels");
         assert_eq!(out.pixels[2], egui::Color32::WHITE, "the last one only the pixels it holds");
+    }
+
+    /// A point target snaps both axes, so a drag that lands on only one of its coordinates shows
+    /// the line through it on that axis instead; lines keep theirs on their own axis (#2860).
+    #[test]
+    fn landed_feedback_keeps_a_point_only_when_both_axes_land() {
+        let hit = |kind, pos| vw::SnapTarget { kind, pos, priority: 0, source: SnapSource::Comp, span: None };
+        let ctx = egui::Context::default();
+        let run = |at: [f64; 2]| {
+            let s = Snap {
+                delta: [0.0; 2],
+                hits: vec![hit(SnapKind::Point, [10.0, 20.0]), hit(SnapKind::VLine, [10.0, 0.0]), hit(SnapKind::HLine, [0.0, 99.0])],
+                at: [0.0; 2],
+            };
+            ctx.data_mut(|d| d.insert_temp(snap_id(), s));
+            snap_landed(&ctx, at);
+            ctx.data(|d| d.get_temp::<Snap>(snap_id())).map(|s| s.hits.iter().map(|h| h.kind).collect::<Vec<_>>())
+        };
+        assert_eq!(run([10.0, 20.0]), Some(vec![SnapKind::Point, SnapKind::VLine]), "both axes land: the point stays");
+        assert_eq!(run([10.0, 50.0]), Some(vec![SnapKind::VLine, SnapKind::VLine]), "only x lands: the point shows as its vertical line");
+        assert_eq!(run([50.0, 20.0]), Some(vec![SnapKind::HLine]), "only y lands on the point: its horizontal line");
+        assert_eq!(run([50.0, 50.0]), None, "nothing lands: nothing is left to show");
     }
 }

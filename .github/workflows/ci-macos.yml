@@ -4,8 +4,10 @@ name: CI (macOS)
 # workflow. The Linux gate (ci.yml) has no real GPU and runs on x86, so GPU tests on Metal and
 # results that depend on the platform's math library first ran on a contributor's Mac.
 #
-# On pushes to main, not on every pull request: macOS runners are scarce. A newer push cancels the
-# older run, so main is checked at its latest commit. Pull requests that change this file run it.
+# On pushes to main, not on every pull request: macOS runners are scarce. On main the shared gate's
+# turn (main-ci-interval-minutes) runs one check at a time and never cancels it: when it ends, the
+# newest tip starts, at least two hours after the previous start, and runs for older commits end
+# superseded. Pull requests that change this file run it.
 on:
   push:
     branches: [main]
@@ -16,9 +18,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to a PR branch cancels its older run; on main the gate's turn decides (above), so a
+# newer push no longer kills a macOS check 15-45 minutes in.
 concurrency:
-  group: ci-macos-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-macos-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   gate:
@@ -26,3 +30,15 @@ jobs:
     with:
       os: '["macos-15"]'
       timeout-minutes: 120
+      main-ci-interval-minutes: 120
+      # As in ci.yml: test binaries without debug info or symbols, and the dev-profile workspace
+      # crates without line tables, so the build directory and this leg's cache entry stay small.
+      dev-strip: true
+      dev-debug: "0"
+      # The After Effects corpus, as in ci.yml (same pinned cache entry, shared across OSes).
+      # Required: without it the corpus tests skip, so the macOS leg ran none of them.
+      setup-command: cargo xtask aep-corpus && echo "EFFECTCRAFT_AEP_FIXTURES=$PWD/corpus/aep" >> "$GITHUB_ENV"
+      cache-paths: corpus/aep
+      cache-key: aep-corpus
+      cache-key-files: crates/aep/tests/fixtures/corpus.lock
+      env: EFFECTCRAFT_AEP_FIXTURES_REQUIRED=1

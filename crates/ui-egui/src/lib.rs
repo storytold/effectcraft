@@ -18,17 +18,23 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
     ..craft_update::suite::EFFECTCRAFT
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agents;
 pub mod audio;
 pub mod automation;
 pub mod bench;
+pub(crate) mod capture;
+pub mod channel;
 pub mod color_picker;
 pub mod control;
 pub mod credits;
 pub mod display_gpu;
 pub mod dock;
+pub mod dock_command;
 pub mod dock_ui;
 mod expression_diagnostics;
 pub mod frames;
+pub mod framework;
 pub mod gpu_failure;
 pub mod header;
 pub mod i18n;
@@ -40,6 +46,7 @@ pub mod num_math;
 pub mod panels;
 mod pointer_wrap;
 pub mod prefs_live;
+mod property_display;
 pub mod state;
 pub mod theme;
 pub mod updates_ui;
@@ -103,7 +110,7 @@ struct PendingShot {
     /// The geometry epoch bound to the issued capture command, if it was issued.
     issued: Option<DrawGeometry>,
     /// The shared completion slot; dropping it cancels a late callback.
-    slot: Option<craft_ui::capture::CaptureSlot>,
+    slot: Option<crate::capture::CaptureSlot>,
     /// Bytes reserved against [`EffectcraftApp::shot_bytes`].
     reserved_bytes: usize,
     /// Geometry retries used.
@@ -163,6 +170,8 @@ pub enum Dialog {
     GradientEditor,
     /// Delete a user template from Home? (`panels::templates`).
     DeleteTemplate,
+    /// File ▸ Import ▸ File… / Multiple Files…: the import file browser (`panels::import_dialog`).
+    ImportFile,
 }
 
 /// A non-blocking file dialog's answer for the command that asked (`menus::dialog_answered`).
@@ -339,6 +348,15 @@ impl ErrorToast {
     }
 }
 
+struct InputWaiter {
+    /// Original length of this request, excluding native Edit events between requests.
+    event_count: usize,
+    /// Events up to this request's end still queued in its own source.
+    /// Zero waits for the in-flight batch and a non-discarded pass.
+    remaining: usize,
+    reply: Sender<serde_json::Value>,
+}
+
 pub struct EffectcraftApp {
     pub session: Session,
     pub ui: UiState,
@@ -347,6 +365,8 @@ pub struct EffectcraftApp {
     pub auto: automation::Registry,
     pub frames: Frames,
     pub playback: Playback,
+    /// Identifies one preview for UI snapshots; clock corrections do not start a new one.
+    preview_ui_generation: u64,
     pub dialog: Option<Dialog>,
     pub hooks: Hooks,
     pub fps: f32,
@@ -376,16 +396,45 @@ pub struct EffectcraftApp {
     want_paint: bool,
     /// The synthetic batch moved into raw input has not been applied by a UI pass yet.
     synthetic_in_flight: bool,
+    /// Modifiers held by a control drag from its runtime press through its release.
+    control_drag: Option<craft_keymap::Mods>,
+    /// The root pass carried this drag step, even if another viewport is still busy.
+    drag_step_applied: bool,
     /// The events of that batch while egui applies them (never fed to a second pass).
     synthetic_in_flight_events: Vec<egui::Event>,
     /// The viewer scale the last UI pass drew at: playback prefetches without a viewer pass.
     last_viewer_scale: Option<f64>,
+    /// The active composition the frame cache was last focused on (`Frames::focus_comp`).
+    last_active_comp: Option<ItemId>,
+    /// Scale Auto measured before applying the CPU preview mode's resolution limit.
+    viewer_base_scale: Option<(effectcraft_engine::project::ItemId, f64)>,
     pub(crate) control_rx: Option<Receiver<ControlRequest>>,
+    /// Agents in the open window through the ArtCraft Launcher's switch ([`agents::Agents`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) agents: Option<agents::Agents>,
+    /// The gate and footage wrapper of the agent whose queued input is still being applied: the
+    /// commands that input runs are the agent's, and stay inside its agent folders.
+    pub(crate) agent_input: Option<std::sync::Arc<control::AgentScope>>,
+    /// How many events at the front of [`Self::synthetic`] the agent of [`Self::agent_input`]
+    /// queued; the person's queued input follows them and never runs under the agent's gate.
+    pub(crate) agent_pending: usize,
+    /// The batch handed to egui ([`Self::synthetic_in_flight`]) is the agent's.
+    pub(crate) agent_in_flight: bool,
+    /// Last applied synthetic press or move, for release after withdrawal or revocation.
+    synthetic_pointer: Option<egui::Pos2>,
+    /// The agent's `AfterInput` replies, answered once its own input was applied (or dropped).
+    agent_waiters: Vec<InputWaiter>,
     pub(crate) deferred: Vec<(ControlRequest, f64)>,
+    /// Requests a tick left to the next one when it ran out of [`EffectcraftApp::control_budget`],
+    /// in the order they came, with their retry deadline once they ran (#3328).
+    pub(crate) control_backlog: Vec<(ControlRequest, Option<f64>)>,
+    /// How long one tick runs control requests before it leaves the rest to the next tick (the
+    /// window paints in between). It always runs one.
+    pub(crate) control_budget: std::time::Duration,
     pub(crate) synthetic: Vec<egui::Event>,
     /// Input from floating panels' own OS windows for the main window's next frame.
     pub(crate) forwarded: ForwardedInput,
-    pub(crate) input_waiters: Vec<Sender<serde_json::Value>>,
+    input_waiters: Vec<InputWaiter>,
     /// Control requests waiting for an offloaded job (`wait: true` in the browser).
     pub(crate) job_waiters: Vec<(control::JobWaiter, Sender<serde_json::Value>)>,
     pub(crate) script_waiters: Vec<(u32, Sender<serde_json::Value>)>,
@@ -407,6 +456,8 @@ pub struct EffectcraftApp {
     pub(crate) passive_tex: std::collections::HashMap<u32, (FrameKey, panels::viewers::PassiveTexture)>,
     /// The last GPU frame shown: its egui texture id (registered with egui-wgpu), key and texture.
     pub(crate) viewer_native: Option<(egui::TextureId, FrameKey, Arc<effectcraft_gpu::DisplayFrame>)>,
+    /// Dedicated binding for the last native frame actually shown by Video Preview.
+    pub(crate) video_native: Option<(egui::TextureId, FrameKey, [usize; 2])>,
     /// The texture the viewer draws and its frame key (CPU or GPU frame).
     /// (`None` texture: a half-float frame, drawn by the display pass.)
     pub(crate) viewer_shown: Option<(Option<egui::TextureId>, FrameKey)>,
@@ -448,6 +499,10 @@ pub struct EffectcraftApp {
     footage_watcher: Option<effectcraft_engine::footage_reload::Watcher>,
     /// The project revision and preference the watched set was last computed for.
     footage_watch_key: Option<(u64, String, bool)>,
+    /// The worker that stamps the open project file ([`Self::tick_project_reload`]).
+    project_watcher: Option<effectcraft_engine::project_reload::Watcher>,
+    /// An external project change held until the session is clean and idle.
+    project_reload_pending: Option<(String, effectcraft_engine::project_reload::Stamp, Option<effectcraft_engine::project_reload::Stamp>)>,
     /// The worker that stamps the LUT files in use ([`Self::tick_lut_files`], #3493).
     lut_watcher: Option<effectcraft_engine::lut_reload::Watcher>,
     /// The LUT generation the frames kept were rendered at ([`effectcraft_engine::lut_reload::generation`]).
@@ -472,6 +527,10 @@ pub struct EffectcraftApp {
     /// Audio scrubbing's open output (Ctrl/Cmd-drag the current time, `playback.scrubAudio`).
     pub scrub: Option<audio::AudioScrub>,
     pub(crate) updates_rt: updates_ui::Runtime,
+    /// The framework dialogs (the update dialogs), run once per pass after EffectCraft's own UI.
+    pub framework_dialogs: craft_ui::dialog::DialogHost,
+    /// Who EffectCraft is to the framework's dialogs.
+    pub(crate) framework_host: std::sync::Arc<craft_host::Host>,
     /// Audio panel VU meters.
     pub meter: audio::Meter,
     /// Waveform peak summaries per footage item (see `panels::waveform`).
@@ -487,6 +546,12 @@ pub struct EffectcraftApp {
     /// Panels drawn last frame, docked and floating: (panel, body rect). `~` maximizes the one
     /// under the pointer; Effect Controls' arrow keys work only while it is on screen.
     pub(crate) dock_rects: Vec<(PanelKind, egui::Rect)>,
+    /// Key presses the Composition Mini-Flowchart held back from the window runtime and egui in
+    /// `raw_input_hook`; the next pass gets them first (`menus::return_held_keys`).
+    pub(crate) held_keys: Vec<egui::Event>,
+    /// Tab or Shift+Tab has been moving the keyboard focus since the last pointer press: Tab stays
+    /// traversal, not the Mini-Flowchart.
+    pub(crate) tab_traversal: bool,
     /// The floating panels' OS windows that drew a panel last frame; one that is gone releases
     /// its IME state.
     pub(crate) native_viewports: Vec<egui::ViewportId>,
@@ -494,6 +559,8 @@ pub struct EffectcraftApp {
     pub(crate) unpublished_viewports: Vec<egui::ViewportId>,
     /// A floating panel shown by a command: its window comes to the front next frame.
     pub(crate) pending_panel_raise: Option<PanelKind>,
+    /// What the dock area keeps between frames.
+    pub(crate) live_dock: dock_ui::LiveDock,
     /// Home screen: recent-project thumbnail textures by path (None = no thumbnail).
     pub(crate) home_thumbs: std::collections::HashMap<String, Option<egui::TextureHandle>>,
     /// The (project path, saved revision) whose thumbnail was stored last.
@@ -538,6 +605,11 @@ impl FileDialogsUp {
         self.count = self.count.saturating_add(1);
     }
 
+    /// Whether one is up.
+    pub(crate) fn any(&self) -> bool {
+        self.count > 0
+    }
+
     pub(crate) fn answered(&mut self) {
         self.count = self.count.saturating_sub(1);
     }
@@ -567,6 +639,9 @@ impl FileDialogsUp {
 #[derive(Default)]
 pub(crate) struct ForwardedInput {
     pub(crate) events: Vec<egui::Event>,
+    /// Copy, Cut and Paste the runtime took from a window with no canvas ([`crate::framework`]), for the
+    /// next pass of the shortcuts to read after that pass's own events.
+    pub(crate) clips: Vec<egui::Event>,
     pub(crate) files: Vec<egui::DroppedFileHandle>,
     /// Files handed over by a floating window whose panel under the pointer was the Timeline. The
     /// paths lose the window they came from, so this keeps the one thing the import still needs
@@ -582,5 +657,7 @@ pub(crate) fn note_viewer_scale(app: &mut EffectcraftApp, scale: f64) {
     app.last_viewer_scale = Some(scale);
 }
 
+#[cfg(test)]
+mod gpu_test;
 #[cfg(test)]
 mod lifecycle_tests;

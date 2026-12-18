@@ -69,6 +69,7 @@ impl Exporter for FileExporter {
                     renderer: job.renderer,
                     gpu_frames: job.gpu_frames,
                     free_memory: Some(&free_memory),
+                    cache_budget: job.cache_budget,
                 },
                 nested_switches: job.nested_switches,
             };
@@ -83,6 +84,7 @@ impl Exporter for FileExporter {
                     audio: r.audio,
                     log: r.log,
                     overflow: r.overflow,
+                    timing: Some(r.timing),
                 }),
                 Err(effectcraft_export::ExportError::Cancelled) => Err(effectcraft_engine::render_queue::CANCELLED.into()),
                 Err(e) => Err(e.to_string()),
@@ -113,7 +115,37 @@ pub fn session() -> Session {
         ..Default::default()
     };
     effectcraft_script::install(&mut s);
+    // The caches' common budget from the start (#3298): the CLI and the MCP server never load
+    // the settings, and the caches have no limits of their own below it. Without a memory
+    // reading yet, the budget for unknown RAM ([`headless_session`] takes one).
+    s.apply_cache_budgets();
+    // A session without a memory reading: a request for a file's planes over the fixed limit
+    // asks for it once (#3749).
+    effectcraft_engine::render::memory::set_decode_limit_source(Some(installed_memory_budget));
     s
+}
+
+/// [`session`] for a frontend without a window (the CLI, its MCP server, scripts and replays):
+/// reads the system's memory once (#3941), so the caches share the budget of the installed RAM
+/// as in the desktop app instead of the budget for unknown RAM. The desktop app reads it in the
+/// background every few seconds instead (`Session::memory_tick`); this waits for the reading
+/// (about a second on Windows). A session that can't read it keeps the budget for unknown RAM.
+/// Its footage frames keep at most [`effectcraft_engine::prefs::HEADLESS_MEDIA_CACHE`] (#4157): a
+/// render reads each frame about once, and frames kept up to the whole budget ran a render under
+/// a container's memory limit out of memory.
+pub fn headless_session() -> Session {
+    let mut s = session();
+    s.footage_cap = Some(usize::try_from(effectcraft_engine::prefs::HEADLESS_MEDIA_CACHE).unwrap_or(usize::MAX));
+    s.apply_cache_budgets();
+    s.take_memory_reading(effectcraft_engine::sysinfo::memory());
+    s
+}
+
+/// The memory budget of the installed RAM with the default settings: what one file's decoded
+/// planes may take when a request is over the fixed limit and the session read no memory.
+fn installed_memory_budget() -> Option<usize> {
+    let memory = effectcraft_engine::sysinfo::memory()?;
+    Some(effectcraft_engine::prefs::Prefs::default().memory_budget(Some(memory), false).bytes)
 }
 
 /// External effect helpers run as child processes: native builds only.
@@ -135,6 +167,24 @@ fn helper_hooks() -> Option<effectcraft_engine::HelperHooks> {
     None
 }
 
+/// Start the external effect helpers now when the user opted in with `EFFECTCRAFT_HELPERS=1`.
+/// Helpers are native programs, so only an environment variable, which writing to the settings
+/// folder can't set, starts them without a request (`docs/external-helpers.md`). The desktop app
+/// and the CLI share this. Returns what the scan reported as errors.
+pub fn start_helpers_if_opted_in(s: &mut Session) -> Vec<String> {
+    start_helpers_when(s, std::env::var_os("EFFECTCRAFT_HELPERS").is_some_and(|v| v == "1"))
+}
+
+fn start_helpers_when(s: &mut Session, opted_in: bool) -> Vec<String> {
+    if !opted_in || s.helpers.is_none() {
+        return Vec::new();
+    }
+    match s.execute("effect.helpers.scan", serde_json::json!({})) {
+        Ok(r) => r["errors"].as_array().into_iter().flatten().map(|e| e.as_str().unwrap_or("error").to_string()).collect(),
+        Err(e) => vec![e.to_string()],
+    }
+}
+
 /// Stop the external effect helpers (when the app quits).
 pub fn stop_helpers() {
     #[cfg(not(target_arch = "wasm32"))]
@@ -144,7 +194,8 @@ pub fn stop_helpers() {
 /// The platform config directory for EffectCraft (`EFFECTCRAFT_CONFIG_DIR` overrides):
 /// `~/Library/Application Support/EffectCraft` (macOS), `%APPDATA%\EffectCraft` (Windows),
 /// `$XDG_CONFIG_HOME/effectcraft` or `~/.config/effectcraft` (Linux and others). A `portable.txt`
-/// beside the executable puts it in `EffectCraftData` there instead ([`app_dirs`]).
+/// beside the executable puts it in `EffectCraftData` there instead ([`app_dirs`]). A Nightly launch
+/// uses the private profile root its launcher selected (`app_dirs::set_profile_root`).
 pub fn config_dir() -> Option<std::path::PathBuf> {
     app_dirs::current().dir.clone()
 }

@@ -240,15 +240,49 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
             if let effectcraft_project::ItemKind::Comp(comp) = &mut kind {
                 let comp = std::sync::Arc::make_mut(comp);
                 let mut map = std::collections::HashMap::new();
+                let mut uids = std::collections::HashMap::new();
                 for l in &mut comp.layers {
                     let new = effectcraft_project::LayerId(proj.alloc());
                     map.insert(l.id, new);
                     l.id = new;
+                    let track = comp.essential.is_some() || l.props.sub(effectcraft_project::essential::GROUP).is_some();
+                    let before = track.then(|| tree_uids(&l.props));
                     let mut next = proj.next_id;
                     l.props.reassign_uids(&mut next);
                     proj.next_id = next + 1;
+                    if let Some(before) = before {
+                        uids.extend(before.into_iter().zip(tree_uids(&l.props)));
+                    }
+                    // An instance's overridden master properties are its own (renumbered) children.
+                    if let Some(g) = l.props.sub_mut(effectcraft_project::essential::GROUP)
+                        && let effectcraft_project::GroupKind::Essential { overridden } = &mut g.kind
+                    {
+                        for u in overridden {
+                            *u = uids.get(u).copied().unwrap_or(*u);
+                        }
+                    }
+                }
+                // Essential Graphics controls name the copied layers and properties (#5066).
+                // Control ids stay: instances match their groups by `eg<id>` per comp.
+                if let Some(eg) = &mut comp.essential {
+                    remap_controls(&mut eg.controls, &map, &uids);
                 }
                 for l in &mut comp.layers {
+                    // Layer controls and animated layer pickers refer to the copied layers too.
+                    l.props.walk_mut(&mut |property| {
+                        let remap = |value: &mut effectcraft_keyframe::Value| {
+                            if let effectcraft_keyframe::Value::Layer(Some(id)) = value {
+                                if *id == effectcraft_project::NO_LAYER {
+                                    return;
+                                }
+                                *value = effectcraft_keyframe::Value::Layer(map.get(&effectcraft_project::LayerId(*id)).map(|id| id.0));
+                            }
+                        };
+                        remap(&mut property.value);
+                        for key in &mut property.keys {
+                            remap(&mut key.value);
+                        }
+                    });
                     l.parent = l.parent.and_then(|p| map.get(&p).copied());
                     if let Some(m) = &mut l.track_matte {
                         m.layer = map.get(&m.layer).copied().unwrap_or(m.layer);
@@ -262,6 +296,50 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     Ok(json!({"items": created.iter().map(|i| i.0).collect::<Vec<_>>()}))
+}
+
+/// Every uid of a property tree in the order [`effectcraft_project::PropGroup::reassign_uids`]
+/// assigns them, so zipping the lists before and after gives old → new.
+fn tree_uids(g: &effectcraft_project::PropGroup) -> Vec<effectcraft_project::Uid> {
+    fn go(g: &effectcraft_project::PropGroup, out: &mut Vec<effectcraft_project::Uid>) {
+        out.push(g.uid);
+        for c in &g.children {
+            match c {
+                effectcraft_project::Node::Prop(p) => out.push(p.uid),
+                effectcraft_project::Node::Group(sub) => go(sub, out),
+            }
+        }
+    }
+    let mut out = vec![];
+    go(g, &mut out);
+    out
+}
+
+/// Point a duplicated comp's Essential Graphics controls (and their links, media and groups) at
+/// the copy's layers and property uids.
+fn remap_controls(
+    controls: &mut [effectcraft_project::essential::EgControl],
+    layers: &std::collections::HashMap<effectcraft_project::LayerId, effectcraft_project::LayerId>,
+    uids: &std::collections::HashMap<effectcraft_project::Uid, effectcraft_project::Uid>,
+) {
+    use effectcraft_project::essential::EgKind;
+    let layer = |l: &mut effectcraft_project::LayerId| *l = layers.get(l).copied().unwrap_or(*l);
+    let uid = |u: &mut effectcraft_project::Uid| *u = uids.get(u).copied().unwrap_or(*u);
+    for c in controls {
+        match &mut c.kind {
+            EgKind::Property { layer: l, prop, links } => {
+                layer(l);
+                uid(prop);
+                for k in links {
+                    layer(&mut k.layer);
+                    uid(&mut k.prop);
+                }
+            }
+            EgKind::Media { layer: l } => layer(l),
+            EgKind::Group { children } => remap_controls(children, layers, uids),
+            EgKind::Mirror { .. } | EgKind::Comment { .. } => {}
+        }
+    }
 }
 
 pub fn specs() -> Vec<CommandSpec> {
