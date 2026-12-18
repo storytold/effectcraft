@@ -991,7 +991,8 @@ effectcraft-cli exec file.exportTimeline '{"comp":"Main","path":"Main.otio","pre
 layers are rendered to ProRes 4444 movies next to the document. OMF is audio-only and
 skips all picture pre-renders. For video formats, by default a nested composition
 with Essential Properties overrides needs its own movie if video is enabled and it
-overlaps the exported interval. With video off, its sound can still export without a movie.
+overlaps the exported interval through at least one visible instance. If every parent clip
+trims it out or has video off, its sound can still export without a movie.
 If it cannot be rendered, export fails. With `prerender: "none"`, the timeline uses the master values and reports a warning.
 On desktop, each pre-render gets a fresh `EffectCraft-Media-*` folder beside the
 timeline. Move those folders with the document. Older exports can also have loose movies

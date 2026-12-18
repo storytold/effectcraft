@@ -337,3 +337,77 @@ fn a_hidden_ancestor_keeps_nested_audio_and_a_visible_sibling_still_needs_the_mo
         std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers.reverse();
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn nested_trims_require_only_movies_seen_through_at_least_one_instance() {
+    use effectcraft_interchange::{ExportOptions, plan_prerender};
+    use effectcraft_time::Tick;
+
+    let mut f = overridden_timeline("override-trim");
+    f.s.exporter = None;
+    let host = f.s.active_comp_id().unwrap();
+    let child = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(host).unwrap().layers[0];
+    let t = |frame| Tick::from_units(frame, 10);
+    child.in_point = t(2);
+    child.out_point = t(3);
+    let movie = (host, child.id);
+    f.comp("Outer");
+    let outer = f.s.active_comp_id().unwrap();
+    for _ in 0..2 {
+        f.s.execute("layer.addItem", json!({"item":host.0})).unwrap();
+    }
+    // The two instances show [0,2) and [3,5). Their gap is the only
+    // part of Host where the overridden child is active.
+    let layers = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers;
+    layers[0].out_point = t(2);
+    layers[1].start_time = -t(3);
+    layers[1].out_point = t(2);
+    let out = f.s.execute("file.exportTimeline", json!({"path":f.text("Trim.xml")})).unwrap();
+    assert_eq!(out["prerendered"], json!([]));
+    assert_eq!(out["warnings"], json!([]));
+    let plan = |s: &Session| plan_prerender(&s.project, outer, &ExportOptions::default());
+    assert!(plan(&f.s).is_empty());
+
+    // Move the second source in by a frame. It now needs the movie even
+    // when the writer encounters the trimmed instance first.
+    std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[1].start_time = -t(2);
+    assert_eq!(plan(&f.s), [movie]);
+    std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers.reverse();
+    assert_eq!(plan(&f.s), [movie]);
+    let error = f.s.execute("file.exportTimeline", json!({"path":f.text("Visible.xml")})).unwrap_err();
+    assert!(error.to_string().contains("cannot pre-render Essential Properties"));
+    // Two visible instances still share one movie.
+    std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[1].out_point = t(4);
+    assert_eq!(plan(&f.s), [movie]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn nested_trims_map_through_reversed_and_stretched_ancestors() {
+    use effectcraft_interchange::{ExportOptions, plan_prerender};
+    use effectcraft_time::Tick;
+
+    let mut f = overridden_timeline("override-stretched");
+    let host = f.s.active_comp_id().unwrap();
+    let t = |frame| Tick::from_units(frame, 10);
+    let child = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(host).unwrap().layers[0];
+    child.in_point = t(2);
+    child.out_point = t(3);
+    let movie = (host, child.id);
+    f.comp("Middle");
+    let middle = f.s.active_comp_id().unwrap();
+    f.s.execute("layer.addItem", json!({"item":host.0})).unwrap();
+    std::sync::Arc::make_mut(&mut f.s.project).comp_mut(middle).unwrap().layers[0].stretch = 200.0;
+    f.comp("Outer");
+    let outer = f.s.active_comp_id().unwrap();
+    f.s.execute("layer.addItem", json!({"item":middle.0})).unwrap();
+    let parent = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[0];
+    parent.start_time = t(5);
+    parent.stretch = -100.0;
+    parent.in_point = t(1);
+    // [1,5) in Outer maps to [0,4) in Middle, then [0,2) in Host.
+    assert!(plan_prerender(&f.s.project, outer, &ExportOptions::default()).is_empty());
+    std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[0].in_point = Tick::ZERO;
+    assert_eq!(plan_prerender(&f.s.project, outer, &ExportOptions::default()), [movie]);
+}

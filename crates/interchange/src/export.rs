@@ -2,6 +2,7 @@
 //! Final Cut Pro XML that Premiere Pro imports; FCPXML, OTIO and EDL on request).
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use effectcraft_keyframe::{Interp, Value};
 use effectcraft_project::{Comp, Footage, FootageKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Project, Property};
@@ -239,42 +240,83 @@ pub fn prerender_reason(project: &Project, comp: ItemId, layer: LayerId, opts: &
 /// The layers the caller must pre-render before [`export`]: `(comp, layer)` pairs, nested
 /// precomps included when they are exported as nested sequences.
 pub fn plan_prerender(project: &Project, comp: ItemId, opts: &ExportOptions) -> Vec<(ItemId, LayerId)> {
-    let mut out = vec![];
-    picture_comps(project, comp, opts, &mut |cid, l| {
-        out.push((cid, l.id));
-        true
-    });
-    out
+    PicturePlan::new(project, comp, opts, None).movies
 }
 
-/// Only follow visible picture edges. A sequence shared by hidden and visible
-/// instances needs its movies regardless of which instance the writer sees first.
-/// The writer also visits nested sound, which must not introduce picture demand.
-fn picture_comps(project: &Project, comp: ItemId, opts: &ExportOptions, movie: &mut dyn FnMut(ItemId, &Layer) -> bool) -> HashSet<ItemId> {
-    fn walk(p: &Project, cid: ItemId, opts: &ExportOptions, movie: &mut dyn FnMut(ItemId, &Layer) -> bool, seen: &mut HashSet<ItemId>) {
-        if !seen.insert(cid) {
+type Movies = HashMap<(ItemId, LayerId), Prerendered>;
+
+/// Each nested sequence is written once. Follow the union of the source
+/// intervals shown by all its visible instances, keeping gaps between trims.
+#[derive(Default)]
+struct PicturePlan {
+    ranges: HashMap<ItemId, Vec<Range<Tick>>>,
+    active: HashSet<ItemId>,
+    visible: HashSet<(ItemId, LayerId)>,
+    movies: Vec<(ItemId, LayerId)>,
+}
+
+impl PicturePlan {
+    fn new(p: &Project, root: ItemId, opts: &ExportOptions, pre: Option<&Movies>) -> Self {
+        let mut pictures = Self::default();
+        pictures.walk(p, root, Tick::ZERO..Tick::MAX, opts, pre);
+        pictures
+    }
+
+    fn walk(&mut self, p: &Project, cid: ItemId, range: Range<Tick>, opts: &ExportOptions, pre: Option<&Movies>) {
+        let Some(c) = p.comp(cid) else { return };
+        let range = range.start.max(Tick::ZERO)..range.end.min(c.duration);
+        if range.is_empty() || self.active.contains(&cid) {
             return;
         }
-        let Some(c) = p.comp(cid) else { return };
+        let spans = self.ranges.entry(cid).or_default();
+        let i = spans.partition_point(|s| s.end < range.start);
+        if spans.get(i).is_some_and(|s| s.start <= range.start && range.end <= s.end) {
+            return;
+        }
+        let mut merged = range.clone();
+        let mut j = i;
+        while let Some(s) = spans.get(j).filter(|s| s.start <= range.end) {
+            merged = merged.start.min(s.start)..merged.end.max(s.end);
+            j += 1;
+        }
+        spans.splice(i..j, [merged]);
+
+        self.active.insert(cid);
         for l in &c.layers {
+            let start = range.start.max(l.in_point);
+            let end = range.end.min(l.out_point);
+            if start >= end {
+                continue;
+            }
+            let key = (cid, l.id);
+            let first = self.visible.insert(key);
             match plan(p, c, l, opts) {
                 Plan::Nest if l.switches.video => {}
                 Plan::Render(_) => {
-                    // A missing override movie falls back to the editable master.
-                    if movie(cid, l) || !instance_overrides(p, l) {
+                    if first {
+                        self.movies.push(key);
+                    }
+                    // When writing a partial export, a missing override movie
+                    // falls back to the editable master for this same interval.
+                    if pre.is_none_or(|m| m.contains_key(&key)) || !instance_overrides(p, l) {
                         continue;
                     }
                 }
                 _ => continue,
             }
             if let LayerSource::Comp { item } = l.source {
-                walk(p, item, opts, movie, seen);
+                let source = if let Some(h) = l.props.get("timeRemap").filter(|p| !p.is_animated()) {
+                    let held = Tick::from_seconds_f64(h.value.as_f64());
+                    held..held + Tick(1)
+                } else {
+                    let (a, b) = (l.layer_time(start), l.layer_time(end));
+                    a.min(b)..a.max(b).max(a.min(b) + Tick(1))
+                };
+                self.walk(p, item, source, opts, pre);
             }
         }
+        self.active.remove(&cid);
     }
-    let mut seen = HashSet::new();
-    walk(project, comp, opts, movie, &mut seen);
-    seen
 }
 
 /// Export composition `comp` (with the precomps it nests) as a timeline document.
@@ -290,7 +332,7 @@ pub fn export(project: &Project, comp: ItemId, opts: &ExportOptions, prerendered
         p: project,
         opts,
         pre: prerendered,
-        pictures: picture_comps(project, comp, opts, &mut |cid, l| prerendered.contains_key(&(cid, l.id))),
+        pictures: PicturePlan::new(project, comp, opts, Some(prerendered)),
         fp: fp::Project::new(&name),
         out: ExportOutput::default(),
         seqs: HashMap::new(),
@@ -324,7 +366,7 @@ struct Exporter<'a> {
     pre: &'a HashMap<(ItemId, LayerId), Prerendered>,
     fp: fp::Project,
     out: ExportOutput,
-    pictures: HashSet<ItemId>,
+    pictures: PicturePlan,
     seqs: HashMap<ItemId, fp::ItemId>,
     /// Media items by (path or solid key).
     media: HashMap<String, fp::ItemId>,
@@ -499,7 +541,11 @@ impl Exporter<'_> {
         for l in comp.layers.iter().rev() {
             let Some(tm) = timing(l, &comp) else { continue };
             let mut pl = plan(self.p, &comp, l, self.opts);
-            if !self.pictures.contains(&cid) && !matches!(pl, Plan::Skip(_)) {
+            // Keep native clips editable outside the shown trims. A sequence
+            // reached only for sound still needs no picture tracks at all.
+            if (!self.pictures.ranges.contains_key(&cid) && !matches!(pl, Plan::Skip(_)))
+                || (matches!(pl, Plan::Render(_)) && !self.pictures.visible.contains(&(cid, l.id)))
+            {
                 pl = Plan::AudioOnly;
             }
             // A caller supplying only some of the planned movies can still
@@ -864,7 +910,7 @@ mod tests {
             p: &p,
             opts: &opts,
             pre: &pre,
-            pictures: HashSet::new(),
+            pictures: PicturePlan::default(),
             fp: fp::Project::new("x"),
             out: ExportOutput::default(),
             seqs: HashMap::new(),
