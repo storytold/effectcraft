@@ -26,7 +26,7 @@ use effectcraft_track::stabilize::{AnalyzeOpts, Analyzer, WarpAnalysis};
 use serde::Serialize;
 
 use crate::analysis::frames_key;
-use crate::tracking::lock;
+use crate::tracking::{FrameError, lock};
 use crate::{Event, Session};
 
 /// Live analysis progress (serde for agents / the control channel).
@@ -151,15 +151,14 @@ pub(crate) fn invalidate(before: &Project, after: &mut Project) -> Vec<(ItemId, 
 }
 
 /// The layer's input to effect `effect_index` at comp time `t`, in layer pixels at 100 %.
-fn input_frame(r: &Renderer, ctx: &EvalCtx, layer: &Layer, effect_index: usize) -> Option<(Arc<Image>, [f64; 2])> {
-    let buf = r.layer_input(ctx, layer, effect_index)?;
+fn input_frame(r: &Renderer, ctx: &EvalCtx, layer: &Layer, effect_index: usize) -> Result<(Arc<Image>, [f64; 2]), FrameError> {
+    let buf = r.layer_input(ctx, layer, effect_index).ok_or(FrameError::Missing)?;
     if (buf.scale - 1.0).abs() > 1e-9 && buf.scale > 0.0 {
-        let w = (buf.img.width as f64 / buf.scale).round().max(1.0) as u32;
-        let h = (buf.img.height as f64 / buf.scale).round().max(1.0) as u32;
+        let (w, h) = crate::tracking::layer_pixels(&buf.img, buf.scale)?;
         let off = [buf.offset[0] / buf.scale, buf.offset[1] / buf.scale];
-        return Some((Arc::new(effectcraft_raster::resample(&buf.img, w, h)), off));
+        return Ok((Arc::new(effectcraft_raster::resample(&buf.img, w, h)), off));
     }
-    Some((Arc::new(buf.img.clone()), buf.offset))
+    Ok((Arc::new(buf.img.clone()), buf.offset))
 }
 
 async fn run_work(w: WarpWork, shared: &WarpShared) {
@@ -196,11 +195,15 @@ async fn run_work(w: WarpWork, shared: &WarpShared) {
             s.finished = true;
             return;
         }
-        let Some(cur) = next.take() else { return fail(&format!("no frame at {:.3} s", w.times[k].seconds())) };
+        let cur = match std::mem::replace(&mut next, Err(FrameError::Missing)) {
+            Ok(cur) => cur,
+            Err(FrameError::Missing) => return fail(&format!("no frame at {:.3} s", w.times[k].seconds())),
+            Err(e) => return fail(&format!("{e} (at {:.3} s)", w.times[k].seconds())),
+        };
         let ((), nf) = crate::offload::join_fetch(
             accel.is_some(),
             || an.push(&effectcraft_track::Frame { img: &cur.0, offset: cur.1 }),
-            || async { if k + 1 < w.times.len() { frame_at(w.times[k + 1]).await } else { None } },
+            || async { if k + 1 < w.times.len() { frame_at(w.times[k + 1]).await } else { Err(FrameError::Missing) } },
         )
         .await;
         next = nf;
@@ -243,14 +246,14 @@ pub(crate) fn analysis_times(comp: &effectcraft_project::Comp, layer: &Layer, li
     v
 }
 
-/// Whether `times` (from [`analysis_times`]) stopped at the cap with layer frames left over, so
-/// the analysis would cover only the start of the layer.
 /// Why an analysis of a layer past [`MAX_ANALYSIS_FRAMES`] does not start: a queued automatic
 /// re-analysis reports it too (see `poll_warp`).
 pub(crate) fn too_long_error() -> String {
     format!("the layer is longer than {MAX_ANALYSIS_FRAMES} frames: trim it before analysing")
 }
 
+/// Whether `times` (from [`analysis_times`]) stopped at the cap with layer frames left over, so
+/// the analysis would cover only the start of the layer.
 pub(crate) fn analysis_truncated(comp: &effectcraft_project::Comp, layer: &Layer, times: &[Tick]) -> bool {
     times.len() >= MAX_ANALYSIS_FRAMES && times.last().is_some_and(|&t| t + comp.frame_duration() < layer.out_point.min(comp.duration))
 }

@@ -28,7 +28,7 @@ use serde::Serialize;
 
 use crate::analysis::frames_key;
 use crate::offload::JobKind;
-use crate::tracking::lock;
+use crate::tracking::{FrameError, lock};
 use crate::warp::{analysis_times, analysis_truncated};
 use crate::{Event, Session};
 
@@ -197,15 +197,14 @@ pub(crate) fn invalidate(before: &Project, after: &mut Project) -> Vec<(ItemId, 
     todo
 }
 
-fn input_frame(r: &Renderer, ctx: &EvalCtx, layer: &Layer, effect_index: usize) -> Option<(Arc<effectcraft_raster::Image>, [f64; 2])> {
-    let buf = r.layer_input(ctx, layer, effect_index)?;
+fn input_frame(r: &Renderer, ctx: &EvalCtx, layer: &Layer, effect_index: usize) -> Result<(Arc<effectcraft_raster::Image>, [f64; 2]), FrameError> {
+    let buf = r.layer_input(ctx, layer, effect_index).ok_or(FrameError::Missing)?;
     if (buf.scale - 1.0).abs() > 1e-9 && buf.scale > 0.0 {
-        let w = (buf.img.width as f64 / buf.scale).round().max(1.0) as u32;
-        let h = (buf.img.height as f64 / buf.scale).round().max(1.0) as u32;
+        let (w, h) = crate::tracking::layer_pixels(&buf.img, buf.scale)?;
         let off = [buf.offset[0] / buf.scale, buf.offset[1] / buf.scale];
-        return Some((Arc::new(effectcraft_raster::resample(&buf.img, w, h)), off));
+        return Ok((Arc::new(effectcraft_raster::resample(&buf.img, w, h)), off));
     }
-    Some((Arc::new(buf.img.clone()), buf.offset))
+    Ok((Arc::new(buf.img.clone()), buf.offset))
 }
 
 async fn run_work(w: CamWork, shared: &CameraShared) {
@@ -249,11 +248,15 @@ async fn run_work(w: CamWork, shared: &CameraShared) {
                 if shared.cancel.load(Ordering::Relaxed) {
                     return cancelled();
                 }
-                let Some(cur) = next.take() else { return fail(&format!("no frame at {:.3} s", w.times[k].seconds())) };
+                let cur = match std::mem::replace(&mut next, Err(FrameError::Missing)) {
+                    Ok(cur) => cur,
+                    Err(FrameError::Missing) => return fail(&format!("no frame at {:.3} s", w.times[k].seconds())),
+                    Err(e) => return fail(&format!("{e} (at {:.3} s)", w.times[k].seconds())),
+                };
                 let ((), nf) = crate::offload::join_fetch(
                     accel.is_some(),
                     || an.push(&effectcraft_track::Frame { img: &cur.0, offset: cur.1 }),
-                    || async { if k + 1 < w.times.len() { frame_at(w.times[k + 1]).await } else { None } },
+                    || async { if k + 1 < w.times.len() { frame_at(w.times[k + 1]).await } else { Err(FrameError::Missing) } },
                 )
                 .await;
                 next = nf;

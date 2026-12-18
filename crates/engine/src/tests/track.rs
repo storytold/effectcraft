@@ -221,6 +221,22 @@ fn stabilize_keeps_the_feature_fixed() {
     assert!(worst < 0.25, "feature drifts by {worst} px");
 }
 
+#[test]
+fn analysis_reports_a_region_it_tracks_bounded() {
+    let (mut s, _, _) = setup(patch_frames(translate_pose));
+    s.execute("track.motion", json!({})).unwrap();
+    s.execute("track.setPoint", json!({"point": 1, "center": translate_pose(0).0, "featureSize": [36, 36], "searchSize": [80, 80]})).unwrap();
+    s.execute("time.set", json!({"time": 0})).unwrap();
+    let ordinary = s.execute("track.analyze", json!({"wait": true, "end": 2.0 / FPS as f64})).unwrap();
+    assert_eq!(ordinary["regionsLimited"], false);
+    s.execute("track.setPoint", json!({"point": 1, "searchSize": [5000, 80]})).unwrap();
+    s.execute("time.set", json!({"time": 0})).unwrap();
+    s.drain_events();
+    let limited = s.execute("track.analyze", json!({"wait": true, "end": 2.0 / FPS as f64})).unwrap();
+    assert_eq!(limited["regionsLimited"], true);
+    assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::Toast { message, .. } if message.contains("search region"))));
+}
+
 pub(crate) fn rotating_pose(f: u32) -> ([f64; 2], f64, f64) {
     let t = f as f64;
     ([160.0 + 1.2 * t, 120.0 - 0.7 * t], 1.5 * t, 1.0 + 0.008 * t)
