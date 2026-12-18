@@ -828,7 +828,16 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
     // a line grows from where its paragraph's alignment pins it (left, centre or right).
     let paras = doc.paras();
     let on_path = text_path(ctx, layer, text);
-    let forced_loop = on_path.as_ref().is_some_and(|(pm, _, force, ..)| pm.closed && *force);
+    let path_fit = on_path.as_ref().map(|(pm, _, force, fm, lm)| path_text::PathFit {
+        length: pm.length(),
+        closed: pm.closed,
+        first_margin: *fm,
+        last_margin: *lm,
+        force: *force,
+    });
+    // Only a line spread round the whole loop closes it with tracking; on a partial arc the last
+    // visible pivot sits on Last Margin, as on an open path.
+    let forced_loop = path_fit.is_some_and(|fit| fit.spans_loop());
     let mut closing_tracking = vec![0.0f64; n];
     let mut shift = vec![0.0f64; n];
     let mut li_start = 0;
@@ -899,7 +908,7 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
     let align = align_index(doc.justify);
     let first_baseline = lay.line_boxes.first().map(|b| b[1]).unwrap_or(0.0);
     let mut arc = vec![0.0f64; n];
-    if let Some((pm, _, force, fm, lm)) = &on_path {
+    if let Some(fit) = &path_fit {
         let mut i = 0;
         while i < n {
             let line = lay.glyphs[i].line_index;
@@ -913,8 +922,7 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
             let xs: Vec<f64> = (i..j).map(|gi| origin(gi)[0] + slot(gi) / 2.0).collect();
             let ends = [origin(first)[0] - xfs[first].track_before, origin(last)[0] + slot(last) + xfs[last].track_after];
             let lb = lay.line_boxes.get(line).copied().unwrap_or([0.0; 4]);
-            let fit = path_text::PathFit { length: pm.length(), closed: pm.closed, first_margin: *fm, last_margin: *lm, force: *force };
-            let pos = path_text::arc_positions(&xs, first - i..last + 1 - i, [lb[0], lb[0] + lb[2]], ends, align, &fit);
+            let pos = path_text::arc_positions(&xs, first - i..last + 1 - i, [lb[0], lb[0] + lb[2]], ends, align, fit);
             arc[i..j].copy_from_slice(&pos);
             i = j;
         }

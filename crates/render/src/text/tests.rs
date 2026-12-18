@@ -423,6 +423,41 @@ fn forced_tracked_text_on_a_closed_path_closes_with_the_same_gap() {
 }
 
 #[test]
+fn forced_text_on_a_partial_arc_of_a_loop_puts_its_end_pivots_on_the_margins() {
+    // A closed square, 200 a side, from (100, 100) clockwise: 800 long. First Margin 100 is
+    // (200, 100) on the top side; Last Margin 300 is 500 along, (200, 300) on the bottom side.
+    let square = [[100.0, 100.0], [300.0, 100.0], [300.0, 300.0], [100.0, 300.0]];
+    for tracking in [0.0, 300.0] {
+        let (mut p, cid, comp) = setup(400, 400);
+        let mut l = text_layer(&mut p, &comp, TextDoc { tracking, ..doc("AAAA", 30.0) });
+        mask(&mut p, &mut l, &square, true);
+        set(&mut l, "text/pathOptions/path", Value::Enum(1));
+        set(&mut l, "text/pathOptions/forceAlignment", Value::Bool(true));
+        set(&mut l, "text/pathOptions/firstMargin", Value::Scalar(100.0));
+        set(&mut l, "text/pathOptions/lastMargin", Value::Scalar(300.0));
+        p.comp_mut(cid).unwrap().layers.push(l);
+        let g = glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]);
+        assert_eq!(g.len(), 4);
+        let c: Vec<kurbo::Point> = g.iter().map(|x| effectcraft_path::bounds(std::slice::from_ref(&x.0)).unwrap().center()).collect();
+        // The first character stands on the top side, the last on the bottom side.
+        assert!(c[0].y < 100.0 && c[3].y > 300.0, "tracking {tracking}: {c:?}");
+        // The first character's slot is its advance and the tracking after it (in 1/1000 em), so
+        // its ink is half a tracking step before its pivot; the line's last character has no
+        // tracking after it, so its ink is centred on its pivot.
+        let half_step = tracking / 1000.0 * 30.0 / 2.0;
+        let off = [c[0].x + half_step - 200.0, c[3].x - 200.0];
+        assert!(off.iter().all(|d| d.abs() < 3.0), "tracking {tracking}: first and last pivots off the margins by {off:?}: {c:?}");
+        if tracking == 0.0 {
+            // Four evenly spaced pivots go 400 / 3 apart: the middle two at 100 + 400 / 3 and
+            // 100 + 800 / 3 along, (300, 100 + 100 / 3) and (300, 100 + 500 / 3) on the right side.
+            let off = [c[1].y - (100.0 + 100.0 / 3.0), c[2].y - (100.0 + 500.0 / 3.0)];
+            assert!(c[1].x > 300.0 && c[2].x > 300.0, "{c:?}");
+            assert!(off.iter().all(|d| d.abs() < 3.0), "the middle pivots are off even spacing by {off:?}: {c:?}");
+        }
+    }
+}
+
+#[test]
 fn trailing_spaces_leave_forced_text_on_a_loop_where_it_was() {
     use effectcraft_keyframe::text_doc::Direction;
     let drawn = |text: &str, direction: Direction, tracking: f64, space_tracking: Option<f64>| -> Vec<kurbo::Point> {
