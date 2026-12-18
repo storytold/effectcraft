@@ -42,6 +42,36 @@ fn add_to_render_queue(s: &mut Session) {
 }
 
 #[test]
+fn saved_analysis_keys_distinguish_mpeg_picture_clocks() {
+    use crate::analysis::frames_key;
+    use effectcraft_project::ItemKind;
+
+    let mut project = Project::from_json(ANALYSED_0_24).unwrap();
+    let set_clock = |p: &mut Project, enabled| {
+        let ItemKind::Footage(f) = &mut p.item_mut(ItemId(1)).unwrap().kind else { panic!("expected footage") };
+        f.path = "clip.mpg".into();
+        f.codec = "MPEG-2".into();
+        f.mpeg_picture_clock = enabled;
+    };
+    set_clock(&mut project, false);
+    let keys = |p: &Project| {
+        let layer = p.comp(COMP).unwrap().layer(CLIP).unwrap();
+        (frames_key::analysis_key(p, COMP, layer, WARP), frames_key::legacy::signatures(p, COMP, layer))
+    };
+    let old = open(&project.to_json());
+    let (indexed, legacy) = keys(&old.project);
+    assert!(!legacy.is_empty());
+    let reopened = open(&old.project.to_json());
+    assert_eq!(keys(&reopened.project).0, indexed);
+
+    set_clock(&mut project, true);
+    let reopened = open(&project.to_json());
+    let (reconstructed, legacy) = keys(&reopened.project);
+    assert_ne!(reconstructed, indexed);
+    assert!(legacy.is_empty());
+}
+
+#[test]
 fn analyses_saved_by_0_24_survive_edits_that_keep_their_frames() {
     let mut s = open(ANALYSED_0_24);
     let before = saved(&s);

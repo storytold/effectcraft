@@ -2044,7 +2044,7 @@ fn decode_layer(p: &[u8]) -> Option<Buf> {
 // ---------------------------------------------------------------- content keys
 
 /// Bump when rendering changes in a way that makes old disk entries wrong.
-const RENDER_VERSION: &str = "effectcraft-render-7";
+const RENDER_VERSION: &str = "effectcraft-render-8";
 
 /// Feeds the `Debug` form of `v` into the hash, followed by a separator byte.
 fn hash_debug(h: &mut Hash128, v: &impl std::fmt::Debug) {
@@ -2824,6 +2824,26 @@ mod tests {
         assert!((0..300).all(|k| dc.contains(Kind::Frame, k)), "every frame written");
     }
 
+    // Renderer 7 could store a blend of the wrong pictures for a sparse MPEG
+    // program stream. The file stamp and the requested indices have not changed.
+    #[test]
+    fn old_mpeg_blends_are_not_reused_after_restart() {
+        let blend = 42;
+        let mut old = Hash128::default();
+        old.write(LAYER_ENTRY_VERSION);
+        old.write(b"effectcraft-render-7");
+        old.write_u64(blend);
+        let previous_key = old.finish();
+        let dir = tmpdir("previous-mpeg-blend");
+        {
+            let cache = DiskCache::open(&dir, 1 << 30).unwrap();
+            cache.put_layer_now(previous_key, &buf(1, 8, 8), &ReadFiles::default());
+        }
+        let cache = DiskCache::open(&dir, 1 << 30).unwrap();
+        assert!(cache.get_layer(previous_key, None).is_some());
+        assert!(cache.get_layer(layer_disk_key(blend), None).is_none());
+    }
+
     #[test]
     fn previous_renderer_frames_are_not_reused() {
         use effectcraft_project::{Comp, ItemKind, Project};
@@ -2833,7 +2853,7 @@ mod tests {
         let comp = Comp::new(2, 2, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
         let id = project.add_item("Cached composition", effectcraft_color::Label::None, None, ItemKind::Comp(comp.into()));
         let key = frame_key(comp_content_key(&project, id), 0, 1000, 0);
-        let previous_key = frame_key(comp_content_key_for_renderer(&project, id, "effectcraft-render-5"), 0, 1000, 0);
+        let previous_key = frame_key(comp_content_key_for_renderer(&project, id, "effectcraft-render-7"), 0, 1000, 0);
         let dir = tmpdir("previous-renderer");
         {
             let cache = DiskCache::open(&dir, 1 << 30).unwrap();
