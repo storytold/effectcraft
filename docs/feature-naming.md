@@ -117,3 +117,18 @@ The entry reads Final Cut Pro XML, FCPXML, OpenTimelineIO, EDL, AAF and OMF file
 so it is named by what it imports (2026-12-06). The import error for a `.prproj` file still names
 Premiere Pro as a factual compatibility message. File ▸ Export ▸ Adobe Premiere Pro Project… is
 unchanged here.
+
+## Name checks
+
+### Settings ▸ 3D ▸ Navigation (2026-12-03)
+
+Labels: **Navigation**, with the choices **Camera tools only** and **Held keys and mouse
+buttons**: plain descriptions of what each choice does. Stored values: `effectcraft` and
+`heldKeys`.
+
+- Owner lists: Adobe's trademark list (dated 21 May 2026) has no mark with "Navigation",
+  "Held", "Mouse" or "Tools"; its only "Camera" marks are Camera Raw and Camera to Cloud. The
+  Blender Foundation's trademark page refused automated access and was not read.
+- Descriptive use: "Navigation" names the viewport navigation settings in Blender, Cinema 4D and
+  Shapr3D.
+- Not run: the USPTO, EUIPO/TMview and WIPO Global Brand Database searches.

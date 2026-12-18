@@ -215,11 +215,17 @@ pub fn viewer_hook(
         return;
     }
     // Interaction over the image.
-    // While Space (Hand tool) is held the overlay only hovers, so the viewer underneath gets the pan drag.
-    let sense = if super::space_hand(&ctx) { Sense::hover() } else { Sense::click_and_drag() };
+    // While Space (Hand tool) or, with held-key navigation, Z (Zoom tool) is held the overlay only
+    // hovers, so the viewer underneath gets the pan or dolly drag.
+    let sense = if super::viewer::navigate::nav_key_held(app, &ctx) { Sense::hover() } else { Sense::click_and_drag() };
     let resp = ui.interact(map.area, egui::Id::unique("viewer-camera-tracker"), sense);
     app.auto.add("viewer.cameraTracker", map.area, "3D Camera Tracker points");
-    // The overlay is on top of the viewer, so a middle-button drag lands here: pan the viewer like the Hand tool.
+    // The overlay is on top of the viewer, so a middle-button drag lands here. With held-key
+    // navigation it pans the 3D view and Alt + right-drag dollies it, as on the bare viewer.
+    if super::viewer::navigate::overlay_drag(app, ui, &resp, ectx.comp_id, map) {
+        return;
+    }
+    // Otherwise: pan the viewer like the Hand tool.
     if resp.dragged_by(egui::PointerButton::Middle) {
         let pid = egui::Id::unique("viewer-camera-tracker-pan");
         if resp.drag_started() {
