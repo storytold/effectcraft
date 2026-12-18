@@ -127,8 +127,10 @@ pub trait Exporter: Send + Sync {
     /// Completed earlier queue items and unrelated files must be preserved.
     fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String>;
     /// Render a timeline movie privately, without publishing it to the browser's download queue.
+    /// Its memory may grow to `budget` bytes, what the timeline's earlier movies left: a write
+    /// past it fails before memory grows, with [`TIMELINE_MOVIES_TOO_LARGE`].
     #[cfg(target_arch = "wasm32")]
-    fn timeline_movie(&self, _job: &ExportJob, _progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(ExportResult, Vec<u8>), String> {
+    fn timeline_movie(&self, _job: &ExportJob, _budget: u64, _progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(ExportResult, Vec<u8>), String> {
         Err("this exporter cannot stage timeline movies".into())
     }
     /// [`Exporter::export`] as a future: renders whose GPU readbacks are deferred (a browser
@@ -144,6 +146,13 @@ pub type LocalFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output =
 
 /// The error string an [`Exporter`] returns when cancelled.
 pub const CANCELLED: &str = "cancelled";
+
+/// Most bytes a browser timeline export's pre-rendered movies may hold, all together: the
+/// archive, the transfer and the download blob need memory too.
+pub const TIMELINE_MOVIES_BUDGET: u64 = 256 << 20;
+
+/// The error of a timeline movie that would pass [`TIMELINE_MOVIES_BUDGET`].
+pub const TIMELINE_MOVIES_TOO_LARGE: &str = "timeline movies exceed 256 MiB. Export a shorter composition or use the desktop app";
 
 /// Live progress of a render job (serde for agents / the control channel).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

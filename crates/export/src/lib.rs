@@ -53,7 +53,7 @@ use effectcraft_render::{ExprHost, FootageSource};
 
 pub use effectcraft_project::render_queue;
 pub use effectcraft_project::render_queue::StorageQuota;
-pub use out::Sink;
+pub use out::{Sink, SinkBudget};
 pub(crate) use pipeline::Cx;
 pub use pipeline::{CACHE_BUDGET, GPU_INFLIGHT_MAX, RENDERER_ENV, auto_gpu_frames, pick_renderer};
 
@@ -153,6 +153,10 @@ pub struct JobOptions<'a> {
     /// in the memory accountant's common budget, so together with the other caches they stay
     /// within it. `None`: [`CACHE_BUDGET`].
     pub cache_budget: Option<usize>,
+    /// Memory the job's [`Sink`] files may grow to, shared with any other job given the same
+    /// budget (`None`: no limit). A write past it fails the job and nothing over budget is
+    /// delivered. File-system jobs ignore it.
+    pub sink_budget: Option<&'a SinkBudget>,
 }
 
 /// The layer caches of a Render Queue run (see [`JobOptions::caches`]): one per compositor,

@@ -128,12 +128,14 @@ fn movie_span(comp: &effectcraft_project::Comp, l: &effectcraft_project::Layer) 
 }
 
 /// Render one layer to ProRes 4444 with alpha over its in–out span; `progress` as the exporter's.
+/// The browser holds the movie in memory, at most `budget` bytes of it.
 fn prerender(
     cx: &PrerenderCx,
     project: &Project,
     cid: ItemId,
     lid: LayerId,
     movie: &mut staging::Movie,
+    #[cfg(target_arch = "wasm32")] budget: u64,
     progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> std::result::Result<Prerendered, String> {
     let exporter = cx.exporter.as_ref().ok_or("export is not available in this build")?;
@@ -173,7 +175,7 @@ fn prerender(
     let r = exporter.export(&job, progress)?;
     #[cfg(target_arch = "wasm32")]
     let r = {
-        let (result, bytes) = exporter.timeline_movie(&job, progress)?;
+        let (result, bytes) = exporter.timeline_movie(&job, budget, progress)?;
         movie.bytes = bytes;
         result
     };
@@ -288,7 +290,7 @@ fn export_timeline_work(
     let mut errors = vec![];
     let mut staged = vec![];
     #[cfg(target_arch = "wasm32")]
-    let mut total = 0usize;
+    let mut total = 0u64;
     let plan = effectcraft_interchange::try_plan_prerender(project, cid, opts).map_err(|e| e.to_string())?;
     if plan.len() > staging::MAX_MOVIES {
         return Err(format!("too many pre-render movies (limit {})", staging::MAX_MOVIES));
@@ -331,13 +333,25 @@ fn export_timeline_work(
         }
         // Progress over all the layers, each one's frames a share of it.
         let mut progress = |done: u64, total: u64| ctl.progress(i * 1000 + done.saturating_mul(1000) / total.max(1), n * 1000);
-        match prerender(cx, project, c, l, &mut movie, &mut progress) {
+        // The browser's movies share one budget: each may use what the earlier ones left.
+        #[cfg(target_arch = "wasm32")]
+        let budget = crate::render_queue::TIMELINE_MOVIES_BUDGET.saturating_sub(total);
+        match prerender(
+            cx,
+            project,
+            c,
+            l,
+            &mut movie,
+            #[cfg(target_arch = "wasm32")]
+            budget,
+            &mut progress,
+        ) {
             Ok(mut r) => {
                 #[cfg(target_arch = "wasm32")]
                 {
-                    total = total.saturating_add(movie.bytes.len());
-                    if total > 256 << 20 {
-                        return Err("timeline movies exceed 256 MiB. Export a shorter composition or use the desktop app".into());
+                    total = total.saturating_add(movie.bytes.len() as u64);
+                    if total > crate::render_queue::TIMELINE_MOVIES_BUDGET {
+                        return Err(crate::render_queue::TIMELINE_MOVIES_TOO_LARGE.into());
                     }
                     movie.path = staging::browser_instance_path(&movie.path, &movie.bytes, |p| {
                         cx.services.exists(p) || cx.protected.find(std::path::Path::new(p)).is_some()
@@ -352,6 +366,8 @@ fn export_timeline_work(
                 staged.push(movie);
             }
             Err(_) if ctl.cancelled() => return Err(crate::render_queue::CANCELLED.into()),
+            // Every later movie would fail too, and a timeline without the movie is no fallback.
+            Err(e) if e == crate::render_queue::TIMELINE_MOVIES_TOO_LARGE => return Err(e),
             Err(e) if required => return Err(failure(format!("cannot pre-render Essential Properties for {comp_name} ▸ {layer_name}: {e}"), &rendered)),
             Err(e) => errors.push(format!("{comp_name} ▸ {layer_name}: {e}")),
         }

@@ -1032,6 +1032,8 @@ file or no file. Read the extracted ZIP for the exported bytes. An existing time
 at the same path stays intact when you download a new ZIP.
 To use a movie in a saved project, import the extracted file.
 The document and movies together can contain up to 256 MiB before packaging.
+Each movie can use only the space left by earlier movies. If a write would
+exceed that limit, encoding stops and the browser offers no partial ZIP.
 For larger exports use the desktop app.
 
 The command returns `{path, format,
