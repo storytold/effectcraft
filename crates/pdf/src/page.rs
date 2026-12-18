@@ -31,8 +31,14 @@ pub struct Page {
 
 /// The pages whose indices are known. Stop at the first gap: the pages
 /// before it are still usable, but later siblings could select different art.
-pub fn pages(file: &File) -> Vec<Page> {
-    let mut out = vec![];
+#[derive(Default)]
+pub struct PageTree {
+    pub pages: Vec<Page>,
+    pub truncated: bool,
+}
+
+pub fn page_tree(file: &File) -> PageTree {
+    let mut out = PageTree::default();
     let Some(cat) = file.catalog() else { return out };
     let Some(root) = file.get_dict(cat, "Pages") else { return out };
     /// Collects the pages under `node`, passing on the attributes pages inherit (resources,
@@ -61,7 +67,7 @@ pub fn pages(file: &File) -> Vec<Page> {
             None if kind == Some("Pages") => return None,
             // A missing reference resolves to null too. Inspect the original
             // entry so only an absent or explicit null Kids can mean a leaf.
-            None if kind.is_none() && !matches!(node.get("Kids"), None | Some(Obj::Null)) => return None,
+            None if kind != Some("Page") && !matches!(node.get("Kids"), None | Some(Obj::Null)) => return None,
             _ => {
                 let b = crop.or(media).unwrap_or_else(|| vec![0.0, 0.0, 612.0, 792.0]);
                 let bbox = normalized(&b).unwrap_or([0.0, 0.0, 612.0, 792.0]);
@@ -78,7 +84,7 @@ pub fn pages(file: &File) -> Vec<Page> {
         }
         Some(())
     }
-    let _ = walk(file, root, (None, None, None, 0), &mut out, 0);
+    out.truncated = walk(file, root, (None, None, None, 0), &mut out.pages, 0).is_none();
     out
 }
 

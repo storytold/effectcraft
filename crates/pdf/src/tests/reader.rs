@@ -111,6 +111,7 @@ fn a_page_tree_cutoff_preserves_only_the_known_prefix() {
     assert_eq!(crate::page_count(&bytes), 1);
     for framing in [crate::Framing::Viewer, crate::Framing::Placed] {
         let first = crate::parse_page_framed(&bytes, 0, framing).unwrap();
+        assert!(first.skipped.iter().any(|warning| warning.contains("page tree")), "{:?}", first.skipped);
         assert_eq!(effectcraft_svg::rasterize(&first, 20, 10, 1.0).get(10, 5), [1.0, 0.0, 0.0, 1.0]);
         for index in [1, 2] {
             assert_eq!(crate::parse_page_framed(&bytes, index, framing), Err(Error::PageOutOfRange(index)));
@@ -119,9 +120,17 @@ fn a_page_tree_cutoff_preserves_only_the_known_prefix() {
 }
 
 #[test]
-fn an_untyped_branch_with_unreadable_kids_never_becomes_a_blank_page() {
+fn a_branch_with_unreadable_kids_never_becomes_a_blank_page() {
     let deep = format!("{}0{}", "[".repeat(80), "]".repeat(80));
-    for entry in ["/Count 2 /Kids 99 0 R", "/Kids 5 7 R", "/Kids 5", &format!("/Count 2 /Kids {deep}"), &format!("/K#69ds % children\n {deep}")] {
+    for entry in [
+        "/Count 2 /Kids 99 0 R",
+        "/Kids 5 7 R",
+        "/Kids 5",
+        "/Type /Foo /Kids 5",
+        &format!("/Type /Foo /Kids {deep}"),
+        &format!("/Count 2 /Kids {deep}"),
+        &format!("/K#69ds % children\n {deep}"),
+    ] {
         let branch = [(6, 0, format!("<< /Parent 2 0 R {entry} >>"))];
         let before = document_with_kids("", "[6 0 R 3 0 R]", &branch);
         assert_eq!(crate::page_count(&before), 0, "{entry}");
