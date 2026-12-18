@@ -58,6 +58,8 @@ impl Pending {
 pub(crate) enum Delivery<'a> {
     Now(&'a Sink),
     AfterSuccess(&'a Pending),
+    // Some encoders finish a trailer in Drop and cannot propagate its write failure.
+    Refused(String),
 }
 
 /// One output file being written.
@@ -114,6 +116,7 @@ impl Out<'_> {
                 match delivery {
                     Delivery::Now(sink) => sink(&path, data),
                     Delivery::AfterSuccess(pending) => pending.hold(path, data),
+                    Delivery::Refused(reason) => return Err(io(reason)),
                 }
                 Ok(n)
             }
@@ -129,7 +132,12 @@ impl Write for Out<'_> {
                 // Stop a strict file growing past the budget while it is being encoded.
                 if let Delivery::AfterSuccess(pending) = delivery {
                     let end = cur.position().saturating_add(buf.len() as u64);
-                    pending.reserve(end.saturating_sub(cur.get_ref().len() as u64))?;
+                    if let Err(error) = pending.reserve(end.saturating_sub(cur.get_ref().len() as u64)) {
+                        *delivery = Delivery::Refused(error.to_string());
+                        return Err(error);
+                    }
+                } else if let Delivery::Refused(reason) = delivery {
+                    return Err(std::io::Error::other(reason.clone()));
                 }
                 cur.write(buf)
             }
@@ -165,6 +173,6 @@ fn strict_sink_budget_counts_unfinished_files_and_only_charges_growth() {
     assert!(second.write_all(b"x").is_err());
     first.finish().unwrap();
     assert!(second.write_all(b"y").is_err());
-    second.finish().unwrap();
-    assert_eq!(pending.take(), [("a".to_owned(), b"abc".to_vec()), ("b".to_owned(), b"456".to_vec())]);
+    assert!(second.finish().is_err());
+    assert_eq!(pending.take(), [("a".to_owned(), b"abc".to_vec())]);
 }
