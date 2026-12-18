@@ -278,7 +278,7 @@ pub(crate) struct Cx<'a> {
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
     /// Files written to an overflow folder.
     pub overflowed: Mutex<Vec<String>>,
-    written: Mutex<Vec<out::Written>>,
+    written: Mutex<out::Written>,
     /// Busy time per stage, for the log's timing line (#3713).
     phases: Phases,
 }
@@ -413,7 +413,7 @@ impl<'a> Cx<'a> {
             cpu_frames: Mutex::new(None),
             frame_times,
             overflowed: Mutex::new(vec![]),
-            written: Mutex::new(vec![]),
+            written: Mutex::default(),
             phases: Phases::default(),
         };
         if let Some(c) = cx.fixed_choice(std::env::var(RENDERER_ENV).ok().as_deref()) {
@@ -1012,35 +1012,34 @@ impl<'a> Cx<'a> {
         if self.sink.is_some() {
             return out::create(self.sink, path);
         }
-        let (file, written) = out::Written::open(path, self.job.options.strict_footage)?;
-        self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(written);
-        Ok(file)
+        self.written().stream(path, self.job.options.strict_footage)
+    }
+
+    fn written(&self) -> std::sync::MutexGuard<'_, out::Written> {
+        self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn write_frame(&self, path: &str, data: &[u8]) -> crate::Result<u64> {
+        use std::io::Write;
+        let mut file = if self.sink.is_some() {
+            out::create(self.sink, path)?
+        } else {
+            match self.written().frame(path, self.job.options.strict_footage, data)? {
+                Some(file) => file,
+                None => return Ok(data.len() as u64),
+            }
+        };
+        file.write_all(data).map_err(crate::io)?;
+        file.finish()
     }
 
     /// All writers have closed and even the last frame passed strict checks.
     pub fn publish_replacements(&self) -> crate::Result<()> {
-        for file in self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
-            if let Some(path) = &file.replace {
-                std::fs::rename(&file.path, path).map_err(|e| crate::io(format!("{path}: {e}")))?;
-            }
-        }
-        Ok(())
+        self.written().publish()
     }
 
-    /// Remove every file [`Cx::create`] opened: an export that did not finish leaves none of
-    /// them behind (a file already gone is fine). Returns the first file that could not be
-    /// removed, with why (`"<path>: <error>"`).
     pub fn remove_written_outputs(&self) -> Option<String> {
-        let mut failure = None;
-        for file in self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
-            let path = &file.path;
-            if let Err(e) = std::fs::remove_file(path)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                failure.get_or_insert_with(|| format!("{path}: {e}"));
-            }
-        }
-        failure
+        self.written().remove()
     }
 
     /// Whether Skip Existing finds `path` already written: at its own place or, with Use Storage

@@ -414,8 +414,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         let ks: Vec<u64> = (i..end).filter(|k| !(cx.settings.skip_existing && cx.frame_exists(&sequence_path(cx.path, f0 + *k as i64)))).collect();
         let written: Vec<Result<u64>> = cx
             .frames(comp, ks, |k, img| {
-                // Sequence frames are published independently, before the
-                // batch reports progress. Do not open a file for a failed draw.
+                // Do not open a file for a failed draw.
                 check_vector_draw(&cx.vector_failure)?;
                 let path = sequence_path(cx.path, f0 + k as i64);
                 // Encode in memory first: the storage hook decides where it fits.
@@ -423,9 +422,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 write_still(cx, &mut buf, &img, comp, StillOutput { format: fmt, channels, size: (w, h), quality: cx.output.quality })?;
                 let data = buf.into_inner();
                 let path = cx.place(&path, data.len() as u64);
-                let mut f = cx.create(&path)?;
-                std::io::Write::write_all(&mut f, &data).map_err(io)?;
-                f.finish()
+                cx.write_frame(&path, &data)
             })
             .await;
         for r in written {

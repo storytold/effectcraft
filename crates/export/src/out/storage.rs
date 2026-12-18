@@ -1,0 +1,321 @@
+//! The files owned by one output module. New files are written directly. For
+//! replacements, append encoded frames to one anonymous file, then append the
+//! originals as an undo journal during publication. A movie uses the same spool
+//! as its seekable encoder output and is always the module's only file.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
+
+use super::Out;
+use crate::{Result, io as export_io};
+
+#[derive(Default)]
+pub(crate) struct Written {
+    direct: Vec<(String, Option<Identity>)>,
+    replacements: Vec<Replacement>,
+    spool: Option<File>,
+}
+
+struct Replacement {
+    path: String,
+    identity: Identity,
+    start: u64,
+}
+
+// Unix sequences can easily outnumber the descriptor limit. Compare the
+// opened descriptor (never just a path check) with the original device/inode.
+// On Windows keep the original handle and deny delete sharing until close.
+#[cfg(unix)]
+#[derive(PartialEq)]
+struct Identity(u64, u64, Option<std::time::SystemTime>);
+
+#[cfg(unix)]
+impl Identity {
+    fn from_meta(meta: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self(meta.dev(), meta.ino(), meta.created().ok())
+    }
+
+    fn capture(file: &File) -> io::Result<Self> {
+        file.metadata().map(|m| Self::from_meta(&m))
+    }
+
+    fn matches(&self, path: &str) -> io::Result<bool> {
+        Ok(*self == Self::from_meta(&fs::symlink_metadata(path)?))
+    }
+
+    fn open(&self, path: &str) -> io::Result<File> {
+        if self.matches(path)? {
+            let file = open_regular(path)?;
+            if *self == Self::capture(&file)? {
+                return Ok(file);
+            }
+        }
+        Err(io::Error::other("output changed during export"))
+    }
+}
+
+#[cfg(not(unix))]
+struct Identity(File);
+
+#[cfg(not(unix))]
+impl Identity {
+    fn capture(file: &File) -> io::Result<Self> {
+        file.try_clone().map(Self)
+    }
+
+    fn matches(&self, _path: &str) -> io::Result<bool> {
+        Ok(true)
+    }
+
+    fn open(&self, _path: &str) -> io::Result<File> {
+        self.0.try_clone()
+    }
+}
+
+fn options() -> OpenOptions {
+    let mut opts = OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(3); // FILE_SHARE_READ | FILE_SHARE_WRITE
+    }
+    opts.read(true).write(true);
+    opts
+}
+
+fn open_regular(path: &str) -> io::Result<File> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::Error::other(format!("cannot replace a non-regular file: {path}")));
+    }
+    let file = options().open(path)?;
+    #[cfg(unix)]
+    if Identity::from_meta(&meta) != Identity::capture(&file)? {
+        return Err(io::Error::other("output changed while opening"));
+    }
+    Ok(file)
+}
+
+fn temporary() -> io::Result<File> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tempfile::tempfile()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Err(io::Error::other("file replacement requires native storage"))
+    }
+}
+
+impl Written {
+    /// None means the writer should use the spool. No descriptor for the
+    /// spool escapes the lock except for a single-output seekable encoder.
+    fn open(&mut self, path: &str, strict: bool) -> Result<Option<Out<'static>>> {
+        if !strict {
+            let out = super::create(None, path)?;
+            self.direct.push((path.to_owned(), None));
+            return Ok(Some(out));
+        }
+        if let Some(dir) = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
+            fs::create_dir_all(dir).map_err(export_io)?;
+        }
+        match options().create_new(true).open(path) {
+            Ok(file) => {
+                let id = Identity::capture(&file).map_err(export_io)?;
+                self.direct.push((path.to_owned(), Some(id)));
+                Ok(Some(Out::File(BufWriter::new(file))))
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let original = open_regular(path).map_err(|e| export_io(format!("{path}: {e}")))?;
+                let identity = Identity::capture(&original).map_err(export_io)?;
+                let start = self.spool()?.stream_position().map_err(export_io)?;
+                self.replacements.push(Replacement { path: path.to_owned(), identity, start });
+                Ok(None)
+            }
+            Err(e) => Err(export_io(e)),
+        }
+    }
+
+    fn spool(&mut self) -> Result<&mut File> {
+        match self.spool {
+            Some(ref mut file) => Ok(file),
+            None => Ok(self.spool.insert(temporary().map_err(export_io)?)),
+        }
+    }
+
+    pub fn stream(&mut self, path: &str, strict: bool) -> Result<Out<'static>> {
+        match self.open(path, strict)? {
+            Some(out) => Ok(out),
+            None => Ok(Out::File(BufWriter::new(self.spool()?.try_clone().map_err(export_io)?))),
+        }
+    }
+
+    pub fn frame(&mut self, path: &str, strict: bool, data: &[u8]) -> Result<Option<Out<'static>>> {
+        let direct = self.open(path, strict)?;
+        if direct.is_none() {
+            self.spool()?.write_all(data).map_err(export_io)?;
+        }
+        Ok(direct)
+    }
+
+    pub fn publish(&mut self) -> Result<()> {
+        self.publish_with(|_| {})
+    }
+
+    fn publish_with(&mut self, mut before_write: impl FnMut(&str)) -> Result<()> {
+        let Some(mut spool) = self.spool.take() else { return Ok(()) };
+        let end = spool.metadata().map_err(export_io)?.len();
+        let mut undo = Vec::with_capacity(self.replacements.len());
+        for (i, output) in self.replacements.iter().enumerate() {
+            let next = self.replacements.get(i + 1).map_or(end, |r| r.start);
+            before_write(&output.path);
+            let mut publish = || -> io::Result<()> {
+                let mut dst = output.identity.open(&output.path)?;
+                let start = spool.seek(SeekFrom::End(0))?;
+                let len = io::copy(&mut dst, &mut spool)?;
+                // Include this frame even if its first write fails partway.
+                undo.push((output, start..start + len));
+                overwrite(&mut dst, &mut spool, output.start..next)
+            };
+            if let Err(e) = publish() {
+                let mut reason = format!("cannot publish {}: {e}", output.path);
+                for (prior, bytes) in undo.into_iter().rev() {
+                    let restore = prior.identity.open(&prior.path).and_then(|mut dst| overwrite(&mut dst, &mut spool, bytes));
+                    if let Err(err) = restore {
+                        reason.push_str(&format!("; cannot restore {}: {err}", prior.path));
+                    }
+                }
+                return Err(export_io(reason));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn remove(&mut self) -> Option<String> {
+        self.spool = None;
+        self.replacements.clear();
+        let mut failure = None;
+        for (path, identity) in self.direct.drain(..) {
+            let remove = || {
+                if let Some(id) = identity
+                    && !id.matches(&path)?
+                {
+                    return Ok(());
+                }
+                fs::remove_file(&path)
+            };
+            if let Err(e) = remove()
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                failure.get_or_insert_with(|| format!("{path}: {e}"));
+            }
+        }
+        failure
+    }
+}
+
+fn overwrite(dst: &mut File, spool: &mut File, bytes: Range<u64>) -> io::Result<()> {
+    spool.seek(SeekFrom::Start(bytes.start))?;
+    dst.rewind()?;
+    let len = bytes.end - bytes.start;
+    if io::copy(&mut spool.take(len), dst)? != len {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short export spool"));
+    }
+    dst.set_len(len)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn later_successor_rolls_back_an_already_published_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let moved = dir.path().join("moved");
+        let new = dir.path().join("new");
+        let mut files = Written::default();
+        for path in [&first, &second] {
+            fs::write(path, b"old frame").unwrap();
+            assert!(files.frame(path.to_str().unwrap(), true, b"new").unwrap().is_none());
+        }
+        files.stream(new.to_str().unwrap(), true).unwrap().finish().unwrap();
+        let mut observed = false;
+        let result = files.publish_with(|path| {
+            if path == second.to_str().unwrap() {
+                assert_eq!(fs::read(&first).unwrap(), b"new");
+                observed = true;
+                fs::rename(&second, &moved).unwrap();
+                fs::write(&second, b"successor").unwrap();
+            }
+        });
+        assert!(observed);
+        assert!(result.unwrap_err().to_string().contains("output changed"));
+        assert_eq!(files.remove(), None);
+        assert_eq!(fs::read(first).unwrap(), b"old frame");
+        assert_eq!(fs::read(moved).unwrap(), b"old frame");
+        assert_eq!(fs::read(second).unwrap(), b"successor");
+        assert!(!new.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn rollback_reports_a_changed_destination_and_keeps_its_successor() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let mut files = Written::default();
+        for path in [&first, &second] {
+            fs::write(path, b"prior").unwrap();
+            assert!(files.frame(path.to_str().unwrap(), true, b"updated").unwrap().is_none());
+        }
+        let result = files.publish_with(|path| {
+            if path == second.to_str().unwrap() {
+                fs::rename(&first, dir.path().join("moved")).unwrap();
+                fs::write(&first, b"successor").unwrap();
+                fs::remove_file(&second).unwrap();
+            }
+        });
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(&format!("cannot restore {}", first.display())), "{error}");
+        assert_eq!(fs::read(first).unwrap(), b"successor");
+    }
+
+    #[test]
+    fn replacement_preserves_inode_and_permissions_even_for_group_writable_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("movie");
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        let prior = path.metadata().unwrap();
+        let mut files = Written::default();
+        let mut stream = files.stream(path.to_str().unwrap(), true).unwrap();
+        stream.write_all(b"xxx movie").unwrap();
+        stream.rewind().unwrap();
+        stream.write_all(b"new").unwrap();
+        stream.finish().unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        files.publish().unwrap();
+        let after = path.metadata().unwrap();
+        assert_eq!(after.ino(), prior.ino());
+        assert_eq!(after.mode(), prior.mode());
+        assert_eq!(fs::read(path).unwrap(), b"new movie");
+    }
+
+    #[test]
+    fn cancellation_leaves_a_successor_of_a_new_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new");
+        let mut files = Written::default();
+        files.stream(path.to_str().unwrap(), true).unwrap().finish().unwrap();
+        fs::rename(&path, dir.path().join("moved")).unwrap();
+        fs::write(&path, b"successor").unwrap();
+        assert_eq!(files.remove(), None);
+        assert_eq!(fs::read(path).unwrap(), b"successor");
+    }
+}

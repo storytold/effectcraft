@@ -28,58 +28,8 @@ pub(crate) fn create<'a>(sink: Option<&'a Sink>, path: &str) -> Result<Out<'a>> 
     }
 }
 
-/// A file the exporter owns. During a strict render we own the temporary
-/// replacement, never the earlier deliverable that is still at its destination.
-pub(crate) struct Written {
-    pub path: String,
-    pub replace: Option<String>,
-}
-
-impl Written {
-    pub fn open(path: &str, strict: bool) -> Result<(Out<'static>, Self)> {
-        let direct = || Self { path: path.to_owned(), replace: None };
-        if !strict {
-            return Ok((create(None, path)?, direct()));
-        }
-        let dst = std::path::Path::new(path);
-        if let Some(dir) = dst.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).map_err(io)?;
-        }
-        match std::fs::File::create_new(dst) {
-            Ok(file) => return Ok((Out::File(BufWriter::new(file)), direct())),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(io(e)),
-        }
-        // Replacement needs permission to write the file itself, even on a
-        // system where a writable directory alone would allow the rename.
-        let meta = dst.symlink_metadata().map_err(io)?;
-        if !meta.is_file() {
-            return Err(io(format!("cannot replace a non-regular file: {path}")));
-        }
-        std::fs::OpenOptions::new().write(true).open(dst).map_err(io)?;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            options.mode(meta.permissions().mode() & 0o777);
-        }
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        for _ in 0..32 {
-            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let tmp = dst.with_file_name(format!(".effectcraft-render-{}-{n}.tmp", std::process::id()));
-            match options.open(&tmp) {
-                Ok(file) => {
-                    let staged = Self { path: tmp.to_string_lossy().into_owned(), replace: Some(path.to_owned()) };
-                    return Ok((Out::File(BufWriter::new(file)), staged));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(io(e)),
-            }
-        }
-        Err(io(format!("cannot create a temporary output beside {path}")))
-    }
-}
+mod storage;
+pub(crate) use storage::Written;
 
 /// Whether `path` already exists (never for a sink: it has no memory of earlier jobs).
 pub(crate) fn exists(sink: Option<&Sink>, path: &str) -> bool {

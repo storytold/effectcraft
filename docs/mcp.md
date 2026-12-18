@@ -101,10 +101,12 @@ For nested, parented, 3D or animated transforms, it leaves the scale check to th
 renderer. A document parse error alone still permits the ordinary fallback. During
 a strict export, if a continuous vector draw and its fallback both fail, the item
 fails and the exporter removes the partial files for that output module. On disk,
-strict exports stage replacements beside existing files until rendering succeeds.
-This needs space for both versions and write access to the containing folder.
-Choose regular output files for replacements. A strict render refuses to replace a
-symbolic link.
+strict exports stage replacements privately until rendering succeeds, then
+write to the original files in place to preserve their permissions and ACLs.
+Existing outputs must be readable and writable regular files, not symbolic links.
+Allow temporary space for both the replacements and the original contents.
+Readers can see updates in progress. If publication fails, the exporter tries to
+restore earlier writes and reports any files it could not restore.
 
 If two items share an output path, a strict render first excludes an item whose
 continuous draw has an unknown scale and whose selected proxy has already failed
