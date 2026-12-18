@@ -32,6 +32,7 @@ pub enum Error {
     Encrypted,
     NoPages,
     PageOutOfRange(usize),
+    IncompletePageTree(usize),
     NoBoundingBox,
     /// A VectorCraft document saved without Create PDF-Compatible File.
     NoCarriedPdf,
@@ -44,6 +45,7 @@ impl std::fmt::Display for Error {
             Error::NotVector => write!(f, "not a PDF, Illustrator or EPS file"),
             Error::Encrypted => write!(f, "encrypted PDF files are not supported"),
             Error::NoPages => write!(f, "the PDF has no pages"),
+            Error::IncompletePageTree(n) => write!(f, "cannot verify page {} because the PDF page tree is incomplete", n.saturating_add(1)),
             Error::PageOutOfRange(n) => write!(f, "the PDF has no page {}", n.saturating_add(1)),
             Error::NoBoundingBox => write!(f, "the EPS file has no %%BoundingBox"),
             Error::NoCarriedPdf => {
@@ -129,7 +131,8 @@ pub fn parse_page_framed(bytes: &[u8], index: usize, framing: Framing) -> Result
     }
 }
 
-/// Number of pages (1 for EPS).
+/// Number of selectable pages (1 for EPS). A damaged or excessive tree returns only
+/// the prefix with known page numbers. Selecting beyond it reports [`Error::IncompletePageTree`].
 pub fn page_count(bytes: &[u8]) -> usize {
     let pdf_pages = |bytes: &[u8]| object::File::parse(bytes).map(|file| page::page_tree(&file).pages.len()).unwrap_or(0);
     match sniff(bytes) {
@@ -210,6 +213,9 @@ fn finish(nodes: Vec<Node>, flags: Vec<bool>, skipped: Vec<String>, width: f64, 
 fn parse_pdf(bytes: &[u8], index: usize, framing: Framing) -> Result<Doc, Error> {
     let file = object::File::parse(bytes)?;
     let page::PageTree { pages, truncated } = page::page_tree(&file);
+    if truncated && index >= pages.len() {
+        return Err(Error::IncompletePageTree(index));
+    }
     if pages.is_empty() {
         return Err(Error::NoPages);
     }
