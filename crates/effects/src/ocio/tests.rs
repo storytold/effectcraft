@@ -125,7 +125,7 @@ fn spi1d_inverse_does_not_copy_the_table_per_pixel() {
 }
 
 /// A non-monotone 1D table (accepted for forward use) inverts as it always did: the lookup is the
-/// slice's own `partition_point`, on tables built once.
+/// slice's own `partition_point`, read in place.
 #[test]
 fn spi1d_inverse_of_a_nonmonotone_table_is_unchanged() {
     let x = parse_file("Version 1\nFrom 0 1\nLength 5\nComponents 1\n{\n0\n0\n0\n1\n0\n}\n", "spi1d").unwrap();
