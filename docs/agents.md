@@ -988,7 +988,8 @@ effectcraft-cli exec file.exportTimeline '{"comp":"Main","path":"Main.otio","pre
 (`missing` lists media imported as placeholders). `file.exportTimeline` writes Final Cut Pro XML
 (`.xml`, which Premiere Pro opens with File ▸ Import) unless `format` or the extension says
 `fcpxml`, `otio`, `edl`, `aaf` or `omf`; `prerender` (`unsupported` by default, `all`, `none`) controls which
-layers are rendered to ProRes 4444 movies next to the document. By default, a nested composition
+layers are rendered to ProRes 4444 movies next to the document. OMF is audio-only and
+skips all picture pre-renders. For video formats, by default a nested composition
 with Essential Properties overrides needs its own movie if it overlaps the exported interval.
 If it cannot be rendered, export fails. With `prerender: "none"`, the timeline uses the master values and reports a warning.
 On desktop, each pre-render gets a fresh `EffectCraft-Media-*` folder beside the
@@ -997,7 +998,8 @@ beside the timeline. Formats with absolute paths may require you to relink the m
 Automation needs write access to the document and its containing folder.
 
 In the browser, a timeline with pre-renders downloads as one ZIP after all required
-movies succeed. Extract the files together. The document and its movies also share the
+movies succeed. Extract the files together. Keep the original source media separately.
+The ZIP includes the timeline and its pre-rendered movies only. The document and its movies share the
 browser's storage policy. Keep the ZIP as a backup in case storage fills up or is cleared.
 The document and movies together can contain up to 256 MiB before packaging.
 For larger exports use the desktop app.
