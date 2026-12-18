@@ -325,6 +325,52 @@ fn anchor_grouping_line_rotates_around_line_centre() {
     assert!(cy.windows(2).all(|w| w[1] > w[0] + 10.0), "{cy:?}");
 }
 
+#[test]
+fn text_runs_inside_a_closed_path_of_either_winding_until_reversed() {
+    let centre = kurbo::Point::new(200.0, 200.0);
+    for turn in [1.0, -1.0] {
+        let ring: Vec<[f64; 2]> = (0..32)
+            .map(|k| {
+                let a = turn * k as f64 * std::f64::consts::TAU / 32.0;
+                [centre.x + 120.0 * a.sin(), centre.y - 120.0 * a.cos()]
+            })
+            .collect();
+        for reverse in [false, true] {
+            let (mut p, cid, comp) = setup(400, 400);
+            let mut l = text_layer(&mut p, &comp, doc("PATH", 30.0));
+            mask(&mut p, &mut l, &ring, true);
+            set(&mut l, "text/pathOptions/path", Value::Enum(1));
+            set(&mut l, "text/pathOptions/reversePath", Value::Bool(reverse));
+            p.comp_mut(cid).unwrap().layers.push(l);
+            let g = glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]);
+            let c: Vec<kurbo::Vec2> = g.iter().take(2).map(|x| effectcraft_path::bounds(std::slice::from_ref(&x.0)).unwrap().center() - centre).collect();
+            let (a, b) = (c[0], c[1]);
+            let case = format!("winding {turn}, reverse {reverse}: {a:?} then {b:?}");
+            assert!(a.y < -60.0 && a.x.abs() < 60.0, "starts at the first vertex, the top: {case}");
+            if reverse {
+                assert!(a.hypot() > 120.0 && a.cross(b) > 0.0, "outside, clockwise: {case}");
+            } else {
+                assert!(a.hypot() < 120.0 && a.cross(b) < 0.0, "inside, counter-clockwise: {case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn text_on_a_closed_path_with_no_inside_runs_the_way_it_was_drawn() {
+    for rounding in [0.0, 0.1, 0.2, 0.3, 0.7] {
+        let (mut p, cid, comp) = setup(400, 400);
+        let mut l = text_layer(&mut p, &comp, doc("PATH", 30.0));
+        let bowtie = [[100.0, 100.0], [300.0, 300.0], [300.0, 100.0], [100.0, 300.0]].map(|[x, y]| [x + rounding, y + rounding]);
+        mask(&mut p, &mut l, &bowtie, true);
+        set(&mut l, "text/pathOptions/path", Value::Enum(1));
+        p.comp_mut(cid).unwrap().layers.push(l);
+        let g = glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]);
+        let c: Vec<kurbo::Point> = g.iter().take(2).map(|x| effectcraft_path::bounds(std::slice::from_ref(&x.0)).unwrap().center()).collect();
+        assert!(c[1].x > c[0].x && c[1].y > c[0].y, "along the first edge, down and to the right, moved by {rounding}: {c:?}");
+    }
+}
+
 fn mask(p: &mut Project, l: &mut Layer, pts: &[[f64; 2]], closed: bool) {
     let mut next = p.next_id;
     let mut ids = Ids(&mut next);
@@ -809,7 +855,8 @@ fn turned_text_picks_the_character_under_the_pointer_in_any_layout() {
     let turned = Mat3::rotate_deg(30.0);
     let rtl = TextDoc { direction: effectcraft_keyframe::text_doc::Direction::Rtl, ..doc("\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}", 30.0) };
     let wrapped = TextDoc { box_size: Some([90.0, 200.0]), ..doc("one two three four", 30.0) };
-    for d in [doc("ab\rcd", 30.0), doc("Offline", 30.0), rtl, wrapped] {
+    let mixed = doc("abc\u{05D0}\u{05D1}\u{05D2}", 30.0);
+    for d in [doc("ab\rcd", 30.0), doc("Offline", 30.0), rtl, wrapped, mixed] {
         let layout = layout_doc(&d);
         let chars = layout.chars;
         let placed = TextPlacement::new(&d, Placed { frames: vec![Some(turned); chars], layout: layout.clone(), fallback: turned, on_path: true });
@@ -827,7 +874,8 @@ fn turned_text_picks_the_character_under_the_pointer_in_any_layout() {
 fn every_character_cell_is_its_own_selection_in_any_layout() {
     let rtl = TextDoc { direction: effectcraft_keyframe::text_doc::Direction::Rtl, ..doc("\u{0645}\u{0631}\u{062D}\u{0628}\u{0627} ab", 30.0) };
     let wrapped = TextDoc { box_size: Some([90.0, 200.0]), ..doc("one two three four", 30.0) };
-    for d in [doc("ab\rcd\r", 30.0), doc("Offline", 30.0), doc("", 30.0), rtl, wrapped] {
+    let mixed = doc("abc\u{05D0}\u{05D1}\u{05D2}", 30.0);
+    for d in [doc("ab\rcd\r", 30.0), doc("Offline", 30.0), doc("", 30.0), rtl, wrapped, mixed] {
         let layout = layout_doc(&d);
         let cells = placement::layout_cells(&layout);
         assert_eq!(cells.len(), layout.chars);
@@ -837,25 +885,120 @@ fn every_character_cell_is_its_own_selection_in_any_layout() {
     }
 }
 
+/// The layout queries a path text's selection makes: a character with its own cell makes none, a
+/// line break (which has no cell) one each. Counted, not timed, so a loaded runner cannot fail it.
 #[test]
-fn placing_text_for_the_pointer_takes_time_in_step_with_its_length() {
+fn selections_on_path_text_ask_the_layout_only_about_line_breaks() {
     let turned = Mat3::rotate_deg(10.0);
-    let cost = |n: usize| {
-        let d = doc(&"ab ".repeat(n / 3), 30.0);
+    let queries = |text: &str| {
+        let d = doc(text, 30.0);
         let layout = layout_doc(&d);
-        (0..5)
-            .map(|_| {
-                let placed = Placed { frames: vec![Some(turned); layout.chars], layout: layout.clone(), fallback: turned, on_path: true };
-                let start = std::time::Instant::now();
-                let p = TextPlacement::new(&d, placed);
-                std::hint::black_box((p.hit(kurbo::Point::new(1.0, 1.0)), p.contains(kurbo::Point::new(1.0, 1.0))));
-                start.elapsed()
-            })
-            .min()
-            .unwrap()
+        let chars = layout.chars;
+        let placed = TextPlacement::new(&d, Placed { frames: vec![Some(turned); chars], layout, fallback: turned, on_path: true });
+        placement::LAYOUT_QUERIES.with(|c| c.set(0));
+        std::hint::black_box(placed.selection_quads(0, chars));
+        placement::LAYOUT_QUERIES.with(|c| c.get())
     };
-    let (short, long) = (cost(600), cost(4800));
-    assert!(long < short * 24, "eight times the text took {long:?} against {short:?}: the work per character grows with the text");
+    for n in [200, 800] {
+        assert_eq!(queries(&"ab ".repeat(n)), 0, "{n} words with a cell per character");
+        assert_eq!(queries(&"ab\r".repeat(n)), n, "{n} line breaks, one query each");
+    }
+}
+
+#[test]
+fn a_caret_on_a_blank_line_of_path_text_stays_by_the_path() {
+    let (p, cid) = on_a_circle("AB\r\rCD");
+    let placed = text_placement(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]).unwrap();
+    let centre = kurbo::Point::new(200.0, 200.0);
+    let radius = |ci: usize| {
+        let (top, bottom) = placed.caret(ci);
+        top.midpoint(bottom).distance(centre)
+    };
+    // The caret after the first break (on the blank line) is as near the path as the one before it;
+    // laid out straight it is 150 px further out.
+    assert!((radius(3) - radius(2)).abs() < 80.0, "caret 3 at {} against caret 2 at {}", radius(3), radius(2));
+}
+
+#[test]
+fn a_caret_sits_on_one_character_beside_a_moved_neighbour() {
+    let d = doc("ABCDE", 30.0);
+    let layout = layout_doc(&d);
+    let moved = Mat3::translate(vec2(0.0, 200.0));
+    let frames = (0..layout.chars).map(|ci| Some(if ci == 2 || ci == 3 { moved } else { Mat3::IDENTITY })).collect();
+    let placed = TextPlacement::new(&d, Placed { frames, layout: layout.clone(), fallback: Mat3::IDENTITY, on_path: false });
+    let (top, _) = placed.caret(2);
+    let dy = top.y - layout.caret(2).0.y;
+    assert!(dy.abs() < 1e-6 || (dy - 200.0).abs() < 1e-6, "caret 2 moved by {dy}, between its neighbours");
+}
+
+#[test]
+fn text_scaled_to_nothing_still_takes_clicks_where_it_lies() {
+    let d = doc("HELLO", 30.0);
+    let layout = layout_doc(&d);
+    let collapsed = vec![Some(Mat3::scale(vec2(0.0, 0.0))); layout.chars];
+    let placed = TextPlacement::new(&d, Placed { frames: collapsed, layout: layout.clone(), fallback: Mat3::IDENTITY, on_path: false });
+    let (top, bottom) = layout.caret(2);
+    assert!(placed.contains(top.midpoint(bottom)), "a click on the laid-out text edits it");
+}
+
+#[test]
+fn pick_padding_is_measured_where_the_character_is_drawn() {
+    let d = doc("A", 30.0);
+    let layout = layout_doc(&d);
+    let enlarged = Mat3::scale(vec2(10.0, 10.0));
+    let placed = TextPlacement::new(&d, Placed { frames: vec![Some(enlarged)], layout, fallback: enlarged, on_path: false });
+    let drawn = placed.selection_quads(0, 1)[0];
+    let right = drawn.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+    let mid_y = drawn.iter().map(|p| p.y).sum::<f64>() / 4.0;
+    assert!(placed.contains(kurbo::Point::new(right + 3.0, mid_y)), "3 px beyond the drawn character");
+    assert!(!placed.contains(kurbo::Point::new(right + 10.0, mid_y)), "10 px beyond it, past the 6 px pad");
+}
+
+#[test]
+fn a_trailing_space_does_not_move_the_anchor_group_of_straight_text() {
+    let centres = |text: &str| {
+        let (mut p, cid, comp) = setup(400, 200);
+        let mut l = text_layer(&mut p, &comp, doc(text, 40.0));
+        animator(&mut p, &mut l, &["rotation"], &["range"]);
+        set(&mut l, "text/animators/#1/properties/rotation", Value::Scalar(90.0));
+        set(&mut l, "text/moreOptions/anchorGrouping", Value::Enum(2));
+        p.comp_mut(cid).unwrap().layers.push(l);
+        let glyphs = glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]);
+        glyphs.iter().map(|g| effectcraft_path::bounds(std::slice::from_ref(&g.0)).unwrap().center()).collect::<Vec<_>>()
+    };
+    let alone = centres("AB");
+    let with = centres("AB ");
+    assert_eq!(alone.len(), with.len());
+    for (a, b) in alone.iter().zip(&with) {
+        assert!(a.distance(*b) < 1e-6, "{alone:?} became {with:?}");
+    }
+}
+
+#[test]
+fn a_trailing_space_does_not_change_the_fit_of_text_on_an_open_path() {
+    let drawn = |text: &str| -> Vec<kurbo::Point> {
+        let (mut p, cid, comp) = setup(400, 400);
+        let mut l = text_layer(&mut p, &comp, doc(text, 30.0));
+        let arc: Vec<[f64; 2]> = (0..64)
+            .map(|k| {
+                let a = k as f64 * std::f64::consts::PI / 63.0;
+                [200.0 + 120.0 * a.sin(), 200.0 - 120.0 * a.cos()]
+            })
+            .collect();
+        mask(&mut p, &mut l, &arc, false);
+        set(&mut l, "text/pathOptions/path", Value::Enum(1));
+        set(&mut l, "text/pathOptions/forceAlignment", Value::Bool(true));
+        p.comp_mut(cid).unwrap().layers.push(l);
+        let g = glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]);
+        g.iter().map(|x| effectcraft_path::bounds(std::slice::from_ref(&x.0)).unwrap().center()).collect()
+    };
+    let alone = drawn("ABC");
+    assert_eq!(alone.len(), 3);
+    let with = drawn("ABC ");
+    assert_eq!(alone.len(), with.len());
+    for (a, b) in alone.iter().zip(&with) {
+        assert!(a.distance(*b) < 1e-6, "{alone:?} became {with:?}");
+    }
 }
 
 #[test]

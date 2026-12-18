@@ -261,6 +261,10 @@ pub struct Line {
     pub glyphs: Range<usize>,
     /// Caret stops `(byte offset, x)` for every character boundary in the line, by byte offset.
     pub carets: Vec<(usize, f32)>,
+    /// Each character's own visual span `(byte offset, left, right)` in the line, from its two
+    /// edges. Unlike the carets, a character at a left-to-right / right-to-left boundary is not
+    /// stretched over the other run.
+    pub cells: Vec<(usize, f32, f32)>,
     /// Paragraph index.
     pub para: usize,
     /// The line ends its paragraph.
@@ -335,7 +339,12 @@ impl Layout {
             if s > e || (s == e && !(a < l.range.start && b > l.range.end)) {
                 continue;
             }
-            let xs: Vec<f32> = l.carets.iter().filter(|(p, _)| *p >= s && *p <= e).map(|c| c.1).collect();
+            // The characters' own edges, so a character beside a run of the other direction keeps its
+            // span; the carets bound an empty selection.
+            let mut xs: Vec<f32> = l.cells.iter().filter(|(p, _, _)| *p >= s && *p < e).flat_map(|&(_, lo, hi)| [lo, hi]).collect();
+            if xs.is_empty() {
+                xs = l.carets.iter().filter(|(p, _)| *p >= s && *p <= e).map(|c| c.1).collect();
+            }
             if xs.len() < 2 && b <= l.range.end {
                 continue;
             }
@@ -638,8 +647,8 @@ struct ParaLine {
     range: Range<usize>,
     glyphs: Vec<Glyph>,
     carets: Vec<(usize, f32)>,
+    cells: Vec<(usize, f32, f32)>,
     content: f32,
-    left_trim: f32,
     /// Hanging punctuation widths at the left / right edge.
     hang: (f32, f32),
     ascent: f32,
@@ -1057,7 +1066,7 @@ impl<'a> Para<'a> {
     fn place_line(&self, li: usize, r: Range<usize>, last: bool) -> ParaLine {
         let align = align_for(self.para, self.base_rtl, self.width, last);
         let avail = avail_for(self.para, self.base_rtl, self.width, li == 0);
-        let (ce, tw) = self.trailing_ws(&r);
+        let (ce, _) = self.trailing_ws(&r);
         let hang = self.hang_of(&r, ce);
         let visual = self.visual_line(&r);
         let tail = (!self.tracking_before.is_empty()).then(|| self.visual_end(&visual, ce)).flatten();
@@ -1072,16 +1081,16 @@ impl<'a> Para<'a> {
                 space_extra = ((maxw - (content - hang.0 - hang.1)) / spaces as f32).max(0.0);
             }
         }
-        let placed = self.place_glyphs(&visual, space_extra, ce, tail.map(|(cluster, _)| cluster));
-        let carets = self.carets(&r, &placed.extents, placed.pen);
+        let placed = self.place_glyphs(&visual, space_extra, ce, tail.map(|(cluster, _)| cluster), self.base_rtl);
+        let (carets, cells) = self.carets(&r, &placed.extents, placed.pen);
         let (asc, desc, adv, first) = self.line_metrics(&r, &placed.glyphs);
         let content_w = if space_extra > 0.0 { avail.map_or(content, |a| a + hang.0 + hang.1) } else { content };
         ParaLine {
             range: self.base + r.start..self.base + r.end,
             glyphs: placed.glyphs,
             carets,
+            cells,
             content: content_w,
-            left_trim: if self.base_rtl { tw } else { 0.0 },
             hang,
             ascent: asc,
             descent: desc,
@@ -1135,9 +1144,11 @@ impl<'a> Para<'a> {
         })
     }
 
-    fn place_glyphs(&self, visual: &VisualLine, space_extra: f32, ce: usize, visual_tail: Option<usize>) -> Placed {
+    /// `lead_ws`: the line's trailing white space lies at its visual start (a right-to-left line).
+    fn place_glyphs(&self, visual: &VisualLine, space_extra: f32, ce: usize, visual_tail: Option<usize>, lead_ws: bool) -> Placed {
         let mut pen = 0.0f32;
-        let mut glyphs = Vec::new();
+        let mut leading = lead_ws;
+        let mut glyphs: Vec<Glyph> = Vec::new();
         let mut extents: HashMap<usize, (f32, f32, bool)> = HashMap::new();
         let mut underline: Option<(f32, f32)> = None;
         for run in &visual.runs {
@@ -1147,6 +1158,22 @@ impl<'a> Para<'a> {
                 let item = &items[if rtl { items.len() - 1 - k } else { k }];
                 for g in item.glyphs_in(run) {
                     let st = &self.runs[g.run].1;
+                    if leading && g.cluster < ce {
+                        // The content starts after those spaces, so it is measured from its own start,
+                        // as it would be without them: the spaces go to negative positions. Otherwise
+                        // the content's positions round differently with the spaces' width, in the last
+                        // place of an f32.
+                        let lead = pen;
+                        for p in &mut glyphs {
+                            p.x -= lead;
+                        }
+                        for e in extents.values_mut() {
+                            e.0 -= lead;
+                            e.1 -= lead;
+                        }
+                        pen = 0.0;
+                        leading = false;
+                    }
                     let x0 = pen;
                     pen += g.pre;
                     glyphs.push(Glyph {
@@ -1179,12 +1206,25 @@ impl<'a> Para<'a> {
                 }
             }
         }
+        if leading {
+            // A line of white space alone: with no content to start after, it lies before the start.
+            for p in &mut glyphs {
+                p.x -= pen;
+            }
+            for e in extents.values_mut() {
+                e.0 -= pen;
+                e.1 -= pen;
+            }
+        }
         Placed { glyphs, pen, extents, underline }
     }
 
     /// Caret stops at each char boundary of the line, and at its end.
-    fn carets(&self, r: &Range<usize>, extents: &HashMap<usize, (f32, f32, bool)>, pen: f32) -> Vec<(usize, f32)> {
+    /// The caret stops (by byte) and each character's visual cell `(byte, left, right)`: the
+    /// span between its own two edges, which a right-to-left run puts the other way round.
+    fn carets(&self, r: &Range<usize>, extents: &HashMap<usize, (f32, f32, bool)>, pen: f32) -> (Vec<(usize, f32)>, Vec<(usize, f32, f32)>) {
         let mut carets = Vec::new();
+        let mut cells = Vec::new();
         let mut cluster_starts: Vec<usize> = extents.keys().copied().collect();
         cluster_starts.sort_unstable();
         let char_bytes: Vec<usize> = self.text[r.clone()].char_indices().map(|(b, _)| r.start + b).collect();
@@ -1200,10 +1240,19 @@ impl<'a> Para<'a> {
                 char_index += 1;
             }
             let count = (char_index - begin).max(1) as f32;
-            for (mi, b) in char_bytes[begin..char_index].iter().enumerate() {
+            // The stop after the `mi`-th character of the cluster; the cluster's own edge at its end.
+            let stop = |mi: usize| -> f32 {
+                if mi >= count as usize {
+                    return if rtl { x0 } else { x1 };
+                }
                 let f = mi as f32 / count;
-                let x = if rtl { x1 - (x1 - x0) * f } else { x0 + (x1 - x0) * f };
+                if rtl { x1 - (x1 - x0) * f } else { x0 + (x1 - x0) * f }
+            };
+            for (mi, b) in char_bytes[begin..char_index].iter().enumerate() {
+                let x = stop(mi);
                 carets.push((self.base + b, x));
+                let (a, z) = (x, stop(mi + 1));
+                cells.push((self.base + b, a.min(z), a.max(z)));
             }
         }
         // end of line caret
@@ -1227,7 +1276,7 @@ impl<'a> Para<'a> {
         carets.push((self.base + r.end, end_x));
         carets.sort_by_key(|c| c.0);
         carets.dedup_by_key(|c| c.0);
-        carets
+        (carets, cells)
     }
 
     /// Ascent, descent and advance of the line: the tallest face and the largest leading on it.
@@ -1329,8 +1378,8 @@ fn paragraph(text: &str, base: usize, runs: Runs, primaries: &[Resolved], variat
             range: base..base,
             glyphs: vec![],
             carets: vec![(base, 0.0)],
+            cells: vec![],
             content: 0.0,
-            left_trim: 0.0,
             hang: (0.0, 0.0),
             ascent: pm.ascent,
             descent: pm.descent,
@@ -1430,7 +1479,7 @@ pub fn layout_rich_uncached(text: &str, runs: &[(Range<usize>, TextStyle)], para
             g.y += baseline;
             g
         }));
-        let x = shift + pl.left_trim;
+        let x = shift;
         if let Some((u0, u1)) = pl.underline {
             let si = run_at(runs, ordered, pl.range.start);
             let pm = fonts::face(primaries[si].face).metrics(runs[si].1.size);
@@ -1445,6 +1494,7 @@ pub fn layout_rich_uncached(text: &str, runs: &[(Range<usize>, TextStyle)], para
             descent: pl.descent,
             glyphs: g0..lay.glyphs.len(),
             carets: pl.carets.into_iter().map(|(b, cx)| (b, cx + shift)).collect(),
+            cells: pl.cells.into_iter().map(|(b, lo, hi)| (b, lo + shift, hi + shift)).collect(),
             para: pi,
             para_end: false,
         });
@@ -1468,7 +1518,7 @@ fn line_shift(pl: &ParaLine) -> f32 {
         (Some(a), Align::Center) => ml + (a - shown) / 2.0,
         (Some(a), Align::Right) => ml + a - shown,
     };
-    shift - pl.left_trim - pl.hang.0
+    shift - pl.hang.0
 }
 
 /// The layout's bounds: the lines' horizontal extent (and the wrap width), and their vertical extent.

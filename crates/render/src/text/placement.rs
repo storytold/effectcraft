@@ -27,6 +27,18 @@ pub struct TextPlacement {
 
 const POINT_TEXT_PAD: f64 = 6.0;
 
+#[cfg(test)]
+thread_local! {
+    /// Single-character queries of the layout's selection made by [`TextPlacement::selection_quads`],
+    /// which a character with its own cell does not make.
+    pub(super) static LAYOUT_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn note_layout_query() {
+    #[cfg(test)]
+    LAYOUT_QUERIES.with(|c| c.set(c.get() + 1));
+}
+
 impl TextPlacement {
     pub(super) fn new(doc: &TextDoc, placed: Placed) -> Self {
         let Placed { layout, frames, fallback, on_path } = placed;
@@ -57,7 +69,9 @@ impl TextPlacement {
         self.shared_frames.get(ci).copied().unwrap_or(self.fallback)
     }
 
-    /// The caret at character boundary `ci` as (top, bottom), on the characters either side of it.
+    /// The caret at character boundary `ci` as (top, bottom): the map of one character on its line,
+    /// so the caret sits on that character. It is the character after the boundary if that is drawn
+    /// beside it, else the one before it.
     pub fn caret(&self, ci: usize) -> (Point, Point) {
         let (top, bottom) = self.layout.caret(ci);
         if self.straight {
@@ -65,38 +79,35 @@ impl TextPlacement {
         }
         let line = self.layout.line_of_char(ci);
         let base = top.midpoint(bottom);
-        let touching: Vec<Mat3> = [ci.checked_sub(1), Some(ci)]
-            .into_iter()
-            .flatten()
-            .filter(|&k| k < self.layout.chars && self.layout.line_of_char(k) == line)
-            .filter_map(|k| Some((self.frame(k)?, self.cells.get(k).copied().flatten()?)))
-            .filter(|(_, cell)| edge_distance(cell, base) < 0.5)
-            .map(|(m, _)| m)
-            .collect();
-        let maps = if touching.is_empty() { vec![self.frame_or_neighbour(ci.min(self.layout.chars.saturating_sub(1)))] } else { touching };
-        let mean = |p: Point| {
-            let sum = maps.iter().map(|m| m.apply(vec2(p.x, p.y))).fold(vec2(0.0, 0.0), |a, q| vec2(a.x + q.x, a.y + q.y));
-            Point::new(sum.x / maps.len() as f64, sum.y / maps.len() as f64)
+        let beside = |k: usize| {
+            k < self.layout.chars
+                && self.layout.line_of_char(k) == line
+                && self.cells.get(k).copied().flatten().is_some_and(|cell| edge_distance(&cell, base) < 0.5)
         };
-        (mean(top), mean(bottom))
+        let own = [Some(ci), ci.checked_sub(1)].into_iter().flatten().find(|&k| beside(k)).and_then(|k| self.frame(k));
+        let m = own.unwrap_or_else(|| self.frame_or_neighbour(ci.min(self.layout.chars.saturating_sub(1))));
+        (apply(&m, top), apply(&m, bottom))
     }
 
-    /// Selection highlight quads (layer space) for characters `a..b`, each turned with its characters.
+    /// Selection highlight quads (layer space) for characters `a..b`, each turned with its character.
+    /// A character's cell is its own, so a selection costs one pass over the characters rather than
+    /// a pass over the lines for each.
     pub fn selection_quads(&self, a: usize, b: usize) -> Vec<[Point; 4]> {
         if self.straight {
             return self.layout.selection_quads(a, b);
         }
         let (a, b) = (a.min(b), a.max(b).min(self.layout.chars));
         let mut out = Vec::new();
-        let mut start = a;
-        while start < b {
-            let m = self.frame_or_neighbour(start);
-            let mut end = start + 1;
-            while end < b && self.frame_or_neighbour(end) == m {
-                end += 1;
+        for ci in a..b {
+            let m = self.frame_or_neighbour(ci);
+            match self.cells.get(ci).copied().flatten() {
+                Some(cell) => out.push(cell.map(|p| apply(&m, p))),
+                // A character with no cell (a line break at the end of a line) has the layout's own quad.
+                None => {
+                    note_layout_query();
+                    out.extend(self.layout.selection_quads(ci, ci + 1).into_iter().map(|q| q.map(|p| apply(&m, p))));
+                }
             }
-            out.extend(self.layout.selection_quads(start, end).into_iter().map(|q| q.map(|p| apply(&m, p))));
-            start = end;
         }
         out
     }
@@ -106,11 +117,13 @@ impl TextPlacement {
         if self.straight {
             return self.layout.hit(p);
         }
+        // Distances are measured on the drawn cells, so a character's animated scale does not
+        // change how far from it a click still picks it.
         let nearest = self
             .placed_cells()
             .filter_map(|(ci, m, cell)| {
                 let q = apply(&m.inverse()?, p);
-                Some((ci, q, cell_distance(&cell, q)))
+                Some((ci, q, cell_distance(&cell.map(|c| apply(&m, c)), p)))
             })
             .min_by(|a, b| a.2.total_cmp(&b.2));
         let Some((ci, q, _)) = nearest else { return self.layout.hit(p) };
@@ -139,7 +152,12 @@ impl TextPlacement {
             let (t, b) = self.caret(0);
             return segment_distance(t, b, p) <= POINT_TEXT_PAD;
         }
-        self.placed_cells().any(|(_, m, cell)| m.inverse().is_some_and(|inv| cell_distance(&cell, apply(&inv, p)) <= POINT_TEXT_PAD))
+        // Every character is scaled to nothing (a 0% Scale): nothing is drawn to point at, so the
+        // laid-out text stands for it, as it did before animators were followed.
+        if self.placed_cells().all(|(_, m, _)| m.inverse().is_none()) {
+            return inside_rect(self.static_bounds(), p);
+        }
+        self.placed_cells().any(|(_, m, cell)| cell_distance(&cell.map(|c| apply(&m, c)), p) <= POINT_TEXT_PAD)
     }
 
     /// The text's region (layer space) as `[x0, y0, x1, y1]`: the paragraph box or the laid-out
@@ -188,7 +206,8 @@ impl TextPlacement {
 }
 
 /// Each character's own map, else the nearest earlier then later character's on its line (a
-/// ligature's later characters, a line's newline), else `fallback`: two passes over the text.
+/// ligature's later characters, a line's newline), else the nearest earlier then later drawn map
+/// anywhere (a blank line's line break, which has no glyph), else `fallback`.
 fn shared_frames(layout: &TextLayout, frames: &[Option<Mat3>], fallback: Mat3) -> Vec<Mat3> {
     let lines: Vec<usize> = (0..layout.chars).map(|ci| layout.line_of_char(ci)).collect();
     let own = |ci: usize| frames.get(ci).copied().flatten().map(|m| (lines[ci], m));
@@ -203,20 +222,28 @@ fn shared_frames(layout: &TextLayout, frames: &[Option<Mat3>], fallback: Mat3) -
         after = own(ci).or(after);
         shared[ci] = shared[ci].or(after.filter(|(line, _)| *line == lines[ci]).map(|(_, m)| m));
     }
+    let mut earlier = None;
+    for ci in 0..layout.chars {
+        earlier = frames.get(ci).copied().flatten().or(earlier);
+        shared[ci] = shared[ci].or(earlier);
+    }
+    let mut later = None;
+    for ci in (0..layout.chars).rev() {
+        later = frames.get(ci).copied().flatten().or(later);
+        shared[ci] = shared[ci].or(later);
+    }
     shared.into_iter().map(|m| m.unwrap_or(fallback)).collect()
 }
 
-/// Each character's cell in the layout (layer space): its line's height between the carets
-/// either side of it, as [`TextLayout::selection_quads`] gives it, in one pass over the lines.
+/// Each character's cell in the layout (layer space): its line's height across its own span, as
+/// [`TextLayout::selection_quads`] gives it, in one pass over the lines.
 pub(super) fn layout_cells(layout: &TextLayout) -> Vec<Option<[Point; 4]>> {
     let mut cells = vec![None; layout.chars];
     let at = |x: f32, y: f32| layout.to_layer * Point::new(f64::from(x), f64::from(y));
     for line in &layout.layout.lines {
         let (top, bottom) = (line.baseline - line.ascent, line.baseline + line.descent);
-        for pair in line.carets.windows(2) {
-            let ((byte, xa), (_, xb)) = (pair[0], pair[1]);
+        for &(byte, x0, x1) in &line.cells {
             if let Some(cell) = cells.get_mut(layout.char_of_byte(byte)) {
-                let (x0, x1) = (xa.min(xb), xa.max(xb));
                 *cell = Some([at(x0, top), at(x1, top), at(x1, bottom), at(x0, bottom)]);
             }
         }

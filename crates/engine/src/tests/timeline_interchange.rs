@@ -13,6 +13,18 @@ fn tmp(name: &str) -> String {
 }
 
 #[test]
+fn edl_import_advisory_names_the_command_parameter() {
+    let mut s = Session::default();
+    let path = tmp("rate.edl");
+    std::fs::write(&path, "TITLE: CUT\nFCM: NON-DROP FRAME\n\n001  AX V C 00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00\n").unwrap();
+    let r = s.execute_checked("file.importTimeline", json!({"path": path})).unwrap();
+    let warnings = r["warnings"].to_string();
+    assert!(warnings.contains("edlFrameRate") && !warnings.contains("edl_frame_rate"), "{warnings}");
+    let r = s.execute_checked("file.importTimeline", json!({"path": path, "edlFrameRate": 25})).unwrap();
+    assert!(!r["warnings"].to_string().contains("EDL has no frame rate"), "{r}");
+}
+
+#[test]
 fn export_and_reimport_timeline_commands() {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "Main", "width": 320, "height": 180, "frameRate": 25, "duration": 2})).unwrap();

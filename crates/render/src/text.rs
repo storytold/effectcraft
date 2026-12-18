@@ -663,6 +663,13 @@ fn adjust_color(base: [f32; 4], rgb: Option<[f32; 4]>, k: f32, hsb: [f64; 3], op
     c
 }
 
+/// Whether `path` encloses more area clockwise than counter-clockwise. A path with no inside (a
+/// symmetric figure-eight) does not, whatever rounding leaves of its area.
+fn runs_clockwise(path: &BezPath) -> bool {
+    let bounds = kurbo::Shape::bounding_box(path);
+    kurbo::Shape::area(path) > bounds.area() * 1e-9
+}
+
 /// The mask path chosen in Path Options (layer space), measured.
 fn text_path(ctx: &EvalCtx, layer: &Layer, text: &PropGroup) -> Option<(PathMeasure, bool, bool, f64, f64)> {
     let po = text.sub("pathOptions")?;
@@ -673,7 +680,8 @@ fn text_path(ctx: &EvalCtx, layer: &Layer, text: &PropGroup) -> Option<(PathMeas
     let mask = layer.masks()?.groups().nth(k - 1)?;
     let Some(Value::Path(sp)) = ctx.group_value(layer, mask, "path") else { return None };
     let bp = effectcraft_path::to_kurbo(&sp);
-    let pm = PathMeasure::new(&bp, ctx.b(layer, po, "reversePath"));
+    let clockwise_loop = sp.closed && runs_clockwise(&bp);
+    let pm = PathMeasure::new(&bp, ctx.b(layer, po, "reversePath") != clockwise_loop);
     if pm.is_empty() {
         return None;
     }
@@ -849,6 +857,13 @@ fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Optio
         })
         .collect();
     let advance = |gi: usize| lay.glyphs[gi].advance + vadv[gi];
+    // A line's last glyph reaches past the content when it is a trailing space (layout_doc gives it
+    // its own width, for its place on a path). Anchor grouping reads it only up to the content's end,
+    // as it did before, so a group's pivot does not move with the trailing white space.
+    let grouping_advance = |gi: usize| match (lay.layout.glyphs.get(gi), lay.layout.lines.get(lay.glyphs[gi].line_index)) {
+        (Some(lg), Some(line)) if gi + 1 == line.glyphs.end => lay.glyphs[gi].advance.min(f64::from(line.x + line.width - lg.x)) + vadv[gi],
+        _ => advance(gi),
+    };
     // Tracking (before / after each character) and Line Anchor, per line. Without a Line Anchor
     // a line grows from where its paragraph's alignment pins it (left, centre or right).
     let paras = doc.paras();
@@ -914,7 +929,7 @@ fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Optio
             let o = origin(gi);
             let e = extents.entry(group_key(g)).or_insert([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY]);
             e[0] = e[0].min(o[0]);
-            e[2] = e[2].max(o[0] + advance(gi));
+            e[2] = e[2].max(o[0] + grouping_advance(gi));
             e[1] = e[1].min(o[1]);
             e[3] = e[3].max(o[1]);
         }

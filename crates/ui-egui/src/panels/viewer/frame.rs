@@ -185,6 +185,7 @@ pub(super) fn show_frame(app: &mut EffectcraftApp, ctx: &egui::Context, key: cra
                 None => ren.register_native_texture_with_sampler_options(&rs.device, &view, zoom_sampler(smooth)),
             };
             drop(ren);
+            vt::set_texture_roi(ctx, None);
             app.viewer_native = Some((id, key, f));
             app.viewer_shown = Some((Some(id), key));
             // Pixels are read back on demand (viewer_pixels).
