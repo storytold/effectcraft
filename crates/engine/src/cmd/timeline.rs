@@ -230,6 +230,12 @@ fn export_timeline(s: &mut Session, p: &Value) -> Result<Value> {
             TimelineFormat::Fcp7Xml => format!("Exported {path} (Final Cut Pro XML; import it in Premiere Pro with File ▸ Import)"),
             _ => format!("Exported {path} ({})", format.label()),
         });
+        #[cfg(target_arch = "wasm32")]
+        if !staged.is_empty() {
+            let name = path.rsplit(['/', '\\']).next().unwrap_or(&path);
+            result["toast"] = json!(format!("Keep {name}.zip. The timeline and movies are available only in this tab until reload."));
+            result["archive"] = json!(format!("{name}.zip"));
+        }
         Ok(Box::new(move |s: &mut Session| {
             s.refuse_export(&path)?;
             staging::commit(staged, s, &path, &bytes)?;

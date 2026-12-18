@@ -999,8 +999,12 @@ Automation needs write access to the document and its containing folder.
 
 In the browser, a timeline with pre-renders downloads as one ZIP after all required
 movies succeed. Extract the files together. Keep the original source media separately.
-The ZIP includes the timeline and its pre-rendered movies only. The document and its movies share the
-browser's storage policy. Keep the ZIP as a backup in case storage fills up or is cleared.
+The ZIP includes the timeline and its pre-rendered movies only. Keep the ZIP as
+the saved copy. The command returns its download name in `archive`. The individual
+files are available to `effectcraft.readFile` in the exporting tab until reload.
+They do not use browser storage reserved for projects and recovery. Choose a new
+name if the timeline already exists in browser storage. To use a movie in a saved
+project, import the extracted file so it persists across visits.
 The document and movies together can contain up to 256 MiB before packaging.
 For larger exports use the desktop app.
 

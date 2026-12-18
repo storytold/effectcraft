@@ -14,7 +14,7 @@
 //! | `config/<name>` | settings (`prefs.json`), shortcut presets, the recovery sentinel, the session snapshot |
 //! | `files<path>` | the virtual file table: imported media, saved projects, auto-saves (`/EffectCraft Auto-Save/…`) |
 //!
-//! Render Queue outputs download without persisting. Timeline movies persist with the document.
+//! Render Queue outputs and timeline packages download without persisting in browser storage.
 //!
 //! This module is plain Rust (no browser APIs) so it is unit-tested natively.
 
@@ -222,20 +222,32 @@ impl Store {
         }
     }
 
-    /// Offer one complete archive, then queue its media and finally the document for persistence.
-    /// The document is last. A rejected download leaves the previous timeline untouched.
+    /// The ZIP is the saved copy. Keep its files together in this tab for readFile and import.
+    /// Never queue a document and its movies as independent writes to shared project storage.
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn publish_timeline(&self, files: Vec<(String, Arc<[u8]>)>, download: impl FnOnce(&[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
+        let validate = |mirror: &Mirror| {
+            for (index, (path, _)) in files.iter().enumerate() {
+                if let Some(entry) = mirror.get(&file_key(path)) {
+                    if index + 1 < files.len() {
+                        return Err(std::io::Error::other(format!("timeline movie already exists: {path}")));
+                    }
+                    // Replacing a persisted entry with a temporary one would queue a delete.
+                    if entry.persist {
+                        return Err(std::io::Error::other(format!("{path} is saved in browser storage. Choose a different timeline name")));
+                    }
+                }
+            }
+            Ok(())
+        };
+        validate(&self.lock())?;
         let mut names = std::collections::HashSet::new();
         let mut zip = craft_zip::Writer::new();
         let mut total = 0usize;
-        for (index, (path, bytes)) in files.iter().enumerate() {
+        for (path, bytes) in &files {
             let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
             if name.is_empty() || name.len() > 255 || matches!(name, "." | "..") || !names.insert(name.to_lowercase()) {
                 return Err(std::io::Error::other("timeline archive needs distinct file names of at most 255 bytes"));
-            }
-            if index + 1 < files.len() && self.file(path).is_some() {
-                return Err(std::io::Error::other(format!("timeline movie already exists: {path}")));
             }
             total = total.saturating_add(bytes.len());
             if total > 256 << 20 {
@@ -246,17 +258,12 @@ impl Store {
         download(&zip.finish().map_err(std::io::Error::other)?)?;
         let now = self.now();
         let mut mirror = self.lock();
-        // A second export can replace a still-pending document. Its old
-        // position would put the latest bytes ahead of the new movies.
-        if let Some((document, _)) = files.last() {
-            let key = file_key(document);
-            mirror.dirty.retain(|pending| pending != &key);
-        }
+        // Browser callbacks can reenter the app. Validate again under the same
+        // lock as the insertions, without holding it across the download.
+        validate(&mirror)?;
         for (path, data) in files {
-            mirror.put(&file_key(&path), data, now, true);
+            mirror.put(&file_key(&path), data, now, false);
         }
-        drop(mirror);
-        self.changed();
         Ok(())
     }
 
@@ -521,26 +528,85 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_timeline_write_places_the_latest_document_after_its_movies() {
+    fn repeated_timeline_exports_leave_space_for_project_and_recovery_writes() {
         let s = store();
+        s.put_file("/Edit.ecproj", Arc::from(&b"saved"[..]), true);
+        let snapshot = format!("{CONFIG}{SNAPSHOT}");
+        s.lock().put(&snapshot, Arc::from(&b"autosaved"[..]), 1.0, true);
         for (movie, body) in [("one.mov", b"one"), ("two.mov", b"two")] {
             s.publish_timeline(vec![(format!("/edit/{movie}"), Arc::from(&body[..])), ("/edit/Cut.xml".into(), Arc::from(&body[..]))], |_| Ok(())).unwrap();
         }
         let writes = s.lock().take_pending();
-        let order: Vec<_> = writes.iter().map(|p| p.key.clone()).collect();
-        assert_eq!(order, ["one.mov", "two.mov", "Cut.xml"].map(|name| file_key(&format!("/edit/{name}"))));
-        assert_eq!(writes.last().unwrap().data.as_deref(), Some(&b"two"[..]));
+        let keys: Vec<_> = writes.iter().map(|p| p.key.clone()).collect();
+        assert_eq!(keys, [file_key("/Edit.ecproj"), snapshot]);
+        assert_eq!(s.file("/edit/Cut.xml").as_deref(), Some(&b"two"[..]));
+        assert_eq!(s.file("/edit/two.mov").as_deref(), Some(&b"two"[..]));
     }
 
     #[test]
-    fn timeline_movies_download_together_and_survive_reload() {
+    fn a_delayed_delete_in_another_tab_cannot_orphan_a_stored_timeline() {
+        let older = store();
+        let key = file_key("/edit/a.mov");
+        older.lock().load(&key, Arc::from(&b"same"[..]), 1.0);
+        older.remove_file("/edit/a.mov");
+        let deletes = older.lock().take_pending();
+        let newer = store();
+        let files = vec![("/edit/a.mov".into(), Arc::from(&b"same"[..])), ("/edit/Cut.xml".into(), Arc::from(&b"a.mov"[..]))];
+        newer.publish_timeline(files, |_| Ok(())).unwrap();
+        let mut database = BTreeMap::new();
+        for change in newer.lock().take_pending().into_iter().chain(deletes) {
+            if let Some(data) = change.data {
+                database.insert(change.key, data);
+            } else {
+                database.remove(&change.key);
+            }
+        }
+        assert!(!database.contains_key(&file_key("/edit/Cut.xml")) || database.contains_key(&key));
+        assert_eq!(newer.file("/edit/a.mov").as_deref(), Some(&b"same"[..]));
+    }
+
+    #[test]
+    fn a_timeline_package_does_not_shadow_or_delete_a_saved_document() {
+        let s = store();
+        s.put_file("/edit/Cut.xml", Arc::from(&b"original"[..]), true);
+        s.lock().take_pending();
+        let files = vec![("/edit/a.mov".into(), Arc::from(&b"first"[..])), ("/edit/Cut.xml".into(), Arc::from(&b"timeline"[..]))];
+        let mut offered = false;
+        assert!(
+            s.publish_timeline(files, |_| {
+                offered = true;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(!offered && !s.lock().has_pending());
+        assert_eq!(s.file("/edit/Cut.xml").as_deref(), Some(&b"original"[..]));
+    }
+
+    #[test]
+    fn a_save_during_the_download_is_not_replaced_with_a_temporary_file() {
+        let s = store();
+        let files = vec![("/edit/a.mov".into(), Arc::from(&b"first"[..])), ("/edit/Cut.xml".into(), Arc::from(&b"timeline"[..]))];
+        let result = s.publish_timeline(files, |_| {
+            s.put_file("/edit/Cut.xml", Arc::from(&b"saved"[..]), true);
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(s.file("/edit/a.mov").is_none());
+        let pending = s.lock().take_pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].data.as_deref(), Some(&b"saved"[..]));
+    }
+
+    #[test]
+    fn timeline_movies_download_together_and_stay_in_the_exporting_tab() {
         let s = store();
         let files = vec![
             ("/edit/a.mov".to_owned(), Arc::from(&b"first"[..])),
             ("/edit/b.mov".to_owned(), Arc::from(&b"second"[..])),
             ("/edit/Cut.xml".to_owned(), Arc::from(&b"timeline"[..])),
         ];
-        s.put_file("/edit/Cut.xml", Arc::from(&b"original"[..]), true);
+        s.put_file("/edit/Cut.xml", Arc::from(&b"original"[..]), false);
         s.lock().take_pending();
         assert!(s.publish_timeline(files.clone(), |_| Err(std::io::Error::other("failed"))).is_err());
         assert!(s.file("/edit/a.mov").is_none() && !s.lock().has_pending());
@@ -554,16 +620,11 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let restored = store();
-        let writes = s.lock().take_pending();
-        assert_eq!(writes.last().unwrap().key, file_key("/edit/Cut.xml"));
-        for write in writes {
-            restored.lock().load(&write.key, write.data.unwrap(), write.modified);
-        }
+        assert!(!s.lock().has_pending());
         for (path, bytes) in &files {
-            assert_eq!(restored.file(path).as_ref(), Some(bytes));
+            assert_eq!(s.file(path).as_ref(), Some(bytes));
         }
-        assert!(restored.publish_timeline(files, |_| Ok(())).is_err());
+        assert!(s.publish_timeline(files, |_| Ok(())).is_err());
     }
 
     #[test]
