@@ -972,6 +972,14 @@ impl MediaPool {
         self.forget(path);
     }
 
+    /// Probe `bytes` and only then provide them for `path`: a candidate the probe refuses leaves
+    /// the bytes other items of `path` play from (and their decoders) as they were.
+    pub fn probe_and_add_bytes(&self, path: &str, bytes: Arc<[u8]>, mpeg_picture_clock: bool) -> Result<(Footage, Option<String>)> {
+        let probed = crate::probe::probe_bytes_noting_with_origin(path, bytes.clone(), mpeg_picture_clock)?;
+        self.add_bytes(path, bytes);
+        Ok(probed)
+    }
+
     /// Decode (or fetch from cache) the frame of `footage` at source time `t`.
     pub fn frame_at(&self, footage: &Footage, t: Tick) -> Result<Arc<Image>> {
         Inner::frame_at(&self.inner, footage, t, true, None, FloatCurve::Srgb)
