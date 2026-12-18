@@ -995,3 +995,118 @@ fn preserved_native_nests_do_not_block_the_omf_soundtrack() {
     let (q, report) = import_doc(&out.bytes, "Music.omf", &mut probe);
     assert_eq!(q.comp(report.comps[0]).unwrap().layers.len(), 1);
 }
+
+/// Gives `l` a keyless Time Remap holding `secs`, optionally driven by an expression.
+fn hold(l: &mut Layer, secs: f64, expr: Option<&str>) {
+    let mut remap = effectcraft_project::Property::new(9_000_000 + l.id.0, "timeRemap", "Time Remap", Value::Scalar(secs));
+    remap.expr = expr.map(|text| effectcraft_project::Expression { text: text.into(), enabled: true });
+    l.props.children.insert(0, effectcraft_project::Node::Prop(remap));
+}
+
+/// A root comp nesting a `secs`-long precomp of one clip, as the root's only layer (edited by `f`).
+fn nest_one(secs: f64, inner: impl FnOnce(&mut Comp), f: impl FnOnce(&mut Layer)) -> (Project, ItemId, effectcraft_project::LayerId) {
+    let mut p = Project::default();
+    let a = footage_item(&mut p, "/media/a.mov");
+    let mut leaf = Comp::new(W, H, FrameRate::new(25, 1), t(secs));
+    let clip = effectcraft_project::build::layer(&mut p, &leaf, "clip", LayerSource::Footage { item: a }, (W, H), None);
+    leaf.layers.push(clip);
+    inner(&mut leaf);
+    let item = comp_item(&mut p, "Leaf", leaf);
+    let mut root = Comp::new(W, H, FrameRate::new(25, 1), t(4.0));
+    let mut nested = effectcraft_project::build::layer(&mut p, &root, "Leaf", LayerSource::Comp { item }, (W, H), None);
+    nested.out_point = root.duration;
+    f(&mut nested);
+    let id = nested.id;
+    root.layers.push(nested);
+    let root = comp_item(&mut p, "Root", root);
+    (p, root, id)
+}
+
+#[test]
+fn expression_driven_time_remap_needs_a_movie() {
+    let (p, root, id) = nest_one(1.0, |_| {}, |l| hold(l, 0.0, Some("time")));
+    assert_eq!(try_plan_prerender(&p, root, &ExportOptions::default()).unwrap(), [(root, id)]);
+    let (p, root, _) = nest_one(1.0, |_| {}, |l| hold(l, 0.0, None));
+    assert!(try_plan_prerender(&p, root, &ExportOptions::default()).unwrap().is_empty(), "a constant hold stays nested");
+}
+
+#[test]
+fn stretched_responsive_precomp_needs_a_movie() {
+    let protect = |c: &mut Comp| c.markers.push(effectcraft_project::Marker { time: Tick::ZERO, duration: t(1.0), protected: true, ..Default::default() });
+    let (p, root, id) = nest_one(4.0, protect, |l| l.stretch = 200.0);
+    assert_eq!(try_plan_prerender(&p, root, &ExportOptions::default()).unwrap(), [(root, id)]);
+    let (p, root, _) = nest_one(4.0, protect, |l| {
+        l.stretch = 200.0;
+        hold(l, 0.5, None);
+    });
+    assert!(try_plan_prerender(&p, root, &ExportOptions::default()).unwrap().is_empty(), "a hold bypasses protected timing");
+    let (p, root, _) = nest_one(4.0, protect, |_| {});
+    assert!(try_plan_prerender(&p, root, &ExportOptions::default()).unwrap().is_empty(), "unstretched keeps its timing");
+}
+
+#[test]
+fn nested_time_remap_warns_only_for_exported_movies_beyond_parent_trims() {
+    let opts = ExportOptions::default();
+    for trimmed in [true, false] {
+        let (p, root, _) = nest_one(
+            4.0,
+            |c| hold(&mut c.layers[0], 0.0, Some("time")),
+            |l| {
+                if trimmed {
+                    l.out_point = t(2.0);
+                }
+            },
+        );
+        let plan = try_plan_prerender(&p, root, &opts).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_ne!(plan[0].0, root);
+        let missing = export(&p, root, &opts, &HashMap::new()).unwrap();
+        assert!(!missing.has_trimmed_media);
+        let movie = Prerendered { path: "/render/clip.mov".into(), width: W, height: H, frame_rate: FrameRate::new(25, 1), duration: t(4.0) };
+        let out = export(&p, root, &opts, &HashMap::from([(plan[0], movie)])).unwrap();
+        assert_eq!(out.prerendered, 1);
+        assert_eq!(out.has_trimmed_media, trimmed);
+        assert_eq!(out.warnings.iter().any(|w| w.contains("outside the parent trims")), trimmed);
+    }
+}
+
+#[test]
+fn a_hold_outside_its_source_needs_no_movie() {
+    // A 3D layer requires a movie; the hold past the 1 s source shows no picture.
+    let held_3d = |l: &mut Layer, secs| {
+        l.switches.three_d = true;
+        hold(l, secs, None);
+    };
+    let (p, root, id) = nest_one(1.0, |_| {}, |l| held_3d(l, 0.0));
+    assert_eq!(try_plan_prerender(&p, root, &ExportOptions::default()).unwrap(), [(root, id)]);
+    let (p, root, _) = nest_one(1.0, |_| {}, |l| held_3d(l, 2.0));
+    assert!(try_plan_prerender(&p, root, &ExportOptions::default()).unwrap().is_empty());
+}
+
+#[test]
+fn static_holds_in_preserved_nests_charge_the_budget_once() {
+    let mut p = Project::default();
+    let comp = || Comp::new(W, H, FrameRate::new(60, 1), t(3600.0));
+    let video = footage_item(&mut p, "/media/a.mov");
+    let mut leaf = comp();
+    let mut clip = effectcraft_project::build::layer(&mut p, &leaf, "clip", LayerSource::Footage { item: video }, (W, H), None);
+    clip.switches.three_d = true; // needs a movie, so the preserved parent needs samples
+    leaf.layers.push(clip);
+    let leaf = comp_item(&mut p, "Leaf", leaf);
+    let mut middle = comp();
+    middle.preserve_frame_rate = true;
+    // 216,000 frames per layer: five per-frame layers would spend 1,080,000.
+    for _ in 0..5 {
+        let mut nested = effectcraft_project::build::layer(&mut p, &middle, "Leaf", LayerSource::Comp { item: leaf }, (W, H), None);
+        nested.out_point = middle.duration;
+        hold(&mut nested, 0.0, None);
+        middle.layers.push(nested);
+    }
+    let item = comp_item(&mut p, "Preserved", middle);
+    let mut root = comp();
+    let mut nested = effectcraft_project::build::layer(&mut p, &root, "Preserved", LayerSource::Comp { item }, (W, H), None);
+    nested.out_point = root.duration;
+    root.layers.push(nested);
+    let root = comp_item(&mut p, "Root", root);
+    assert_eq!(try_plan_prerender(&p, root, &ExportOptions::default()).unwrap().len(), 1);
+}
