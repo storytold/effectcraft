@@ -461,8 +461,14 @@ fn a_called_off_vector_draw_latches_no_failure() {
     use std::sync::atomic::AtomicBool;
     for cancelled in [false, true] {
         let (mut p, cid) = setup_rated(FrameBlend::Off, (16, 8), FrameRate::FPS_30, None);
-        let LayerSource::Footage { item } = p.comp(cid).unwrap().layers[0].source else { unreachable!() };
-        let Some(ItemKind::Footage(f)) = p.item_mut(item).map(|it| &mut it.kind) else { unreachable!() };
+        let f = p
+            .items
+            .values_mut()
+            .find_map(|it| match &mut it.kind {
+                ItemKind::Footage(f) => Some(f),
+                _ => None,
+            })
+            .unwrap();
         (f.path, f.codec, f.kind) = ("art.svg".into(), "SVG".into(), FootageKind::Still);
         p.comp_mut(cid).unwrap().layers[0].switches.collapse = true;
         let src = crate::CancellableFootage { inner: &crate::NoFootage, cancel: Arc::new(AtomicBool::new(cancelled)) };
