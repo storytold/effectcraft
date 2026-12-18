@@ -313,7 +313,39 @@ impl Direct {
 struct Replacement {
     path: String,
     identity: Identity,
+    version: OutputVersion,
     start: u64,
+}
+
+/// A lock protects publication, but not the render that precedes it. Also compare
+/// the bytes in case an editor preserved the length and modification time.
+#[derive(PartialEq)]
+struct OutputVersion {
+    len: u64,
+    modified: std::time::SystemTime,
+    fingerprint: u64,
+}
+
+fn snapshot(file: &mut File, mut backup: impl Write) -> io::Result<OutputVersion> {
+    use std::hash::{DefaultHasher, Hasher};
+    let before = file.metadata()?;
+    let modified = before.modified()?;
+    let mut left = before.len();
+    let mut hash = DefaultHasher::new();
+    let mut buf = vec![0; 64 * 1024];
+    file.rewind()?;
+    while left > 0 {
+        let n = left.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..n])?;
+        hash.write(&buf[..n]);
+        backup.write_all(&buf[..n])?;
+        left -= n as u64;
+    }
+    let after = file.metadata()?;
+    if before.len() != after.len() || modified != after.modified()? {
+        return Err(io::Error::other("output changed while being read"));
+    }
+    Ok(OutputVersion { len: before.len(), modified, fingerprint: hash.finish() })
 }
 
 // Unix sequences can easily outnumber the descriptor limit. Compare the
@@ -464,10 +496,11 @@ impl Written {
     }
 
     fn replace(&mut self, path: &str) -> Result<Option<Out<'static>>> {
-        let original = open_regular(path).map_err(|e| export_io(format!("{path}: {e}")))?;
+        let mut original = open_regular(path).map_err(|e| export_io(format!("{path}: {e}")))?;
         let identity = Identity::capture(&original).map_err(export_io)?;
+        let version = snapshot(&mut original, io::sink()).map_err(|e| export_io(format!("{path}: {e}")))?;
         let start = self.spool()?.stream_position().map_err(export_io)?;
-        self.replacements.push(Replacement { path: path.to_owned(), identity, start });
+        self.replacements.push(Replacement { path: path.to_owned(), identity, version, start });
         Ok(None)
     }
 
@@ -533,11 +566,18 @@ impl Written {
                 let mut output_file = output.identity.lock_output(&output.path).map_err(failed)?;
                 let dst = &mut output_file.0;
                 let start = spool.seek(SeekFrom::End(0)).map_err(failed)?;
-                let len = io::copy(dst, &mut spool).map_err(failed)?;
+                let saved = snapshot(dst, &mut spool).map_err(failed)?;
+                if saved != output.version {
+                    return Err(failed(io::Error::other("output changed since staging, left in place")));
+                }
+                let len = saved.len;
                 // Backing up a long movie can outlast the final progress callback.
                 check_stop()?;
                 let original = start..start + len;
-                if let Err(error) = overwrite(dst, &mut spool, output.start..next) {
+                // Another process can rename the locked file during the backup.
+                // Never write into a displaced output or report it published.
+                still_named(&output.identity, &output.path).map_err(failed)?;
+                if let Err(error) = overwrite(dst, &mut spool, output.start..next).and_then(|()| still_named(&output.identity, &output.path)) {
                     undo.push((output, original, Undo::Partial(output_file)));
                     return Err(failed(error));
                 }
@@ -596,8 +636,22 @@ impl Written {
     }
 }
 
+/// Fails unless `path` still names the file `identity` was captured from.
+fn still_named(identity: &Identity, path: &str) -> io::Result<()> {
+    #[cfg(target_arch = "wasm32")]
+    let _ = (identity, path);
+    #[cfg(not(target_arch = "wasm32"))]
+    if !identity.matches(path.as_ref())? {
+        return Err(io::Error::other("output moved during publication"));
+    }
+    Ok(())
+}
+
 /// Puts an original back unless its published replacement was changed since.
 /// `published` is None while our own write may be partial: undo it as is.
+/// The byte check protects only edits made before it: Unix locks are
+/// advisory, so a writer that ignores the lock and edits between the check
+/// and the overwrite loses that edit. Only cooperating writers are safe.
 fn restore(dst: &mut File, spool: &mut File, original: Range<u64>, published: Option<Range<u64>>) -> io::Result<()> {
     if let Some(published) = published
         && !unchanged(dst, spool, published)?
@@ -694,6 +748,25 @@ fn rollback_retains_the_original_when_a_writer_holds_the_frame_lock() {
 }
 
 #[test]
+fn publication_keeps_an_in_place_edit_made_while_rendering() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    let mut files = Written::default();
+    for path in [&first, &second] {
+        fs::write(path, b"original").unwrap();
+        files.frame(path.to_str().unwrap(), true, b"new").unwrap();
+    }
+    let modified = fs::metadata(&second).unwrap().modified().unwrap();
+    fs::write(&second, b"my edits").unwrap();
+    options().open(&second).unwrap().set_modified(modified).unwrap();
+    let error = files.publish(None).unwrap_err().to_string();
+    assert!(error.contains("changed since staging"), "{error}");
+    assert_eq!(fs::read(first).unwrap(), b"original");
+    assert_eq!(fs::read(second).unwrap(), b"my edits");
+}
+
+#[test]
 fn publication_leaves_a_locked_file_alone() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("movie");
@@ -736,6 +809,21 @@ fn rollback_keeps_an_in_place_edit_of_a_published_frame() {
     let bytes = fs::read(recovery).unwrap();
     fs::remove_file(recovery).unwrap();
     assert_eq!(&bytes[offset..offset + 9], b"old frame");
+}
+
+// Windows outputs deny delete sharing, so only Unix can move one mid-publish.
+#[cfg(unix)]
+#[test]
+fn publication_refuses_an_output_whose_name_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("movie");
+    fs::write(&path, b"original").unwrap();
+    let identity = Identity::capture(&File::open(&path).unwrap()).unwrap();
+    let name = path.to_str().unwrap();
+    still_named(&identity, name).unwrap();
+    fs::rename(&path, dir.path().join("moved")).unwrap();
+    fs::write(&path, b"successor").unwrap();
+    assert!(still_named(&identity, name).is_err());
 }
 
 #[test]
