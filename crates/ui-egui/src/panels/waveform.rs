@@ -105,8 +105,13 @@ fn column_bins<'a>(layer: &Layer, s: &'a Summary, ta: f64, tb: f64, mirror: bool
 /// The summary for `item`, starting its computation on first request.
 pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Option<Arc<Summary>> {
     let ItemKind::Footage(f) = &app.session.project.item(item)?.kind else { return None };
-    let key = PeakKey::new(item, f);
     let mut m = app.waveforms.map.lock().ok()?;
+    if f.missing {
+        // A same-path relink must start a fresh request, even if the old worker is still running.
+        m.remove(&item);
+        return None;
+    }
+    let key = PeakKey::new(item, f);
     if let Some(entry) = m.get(&item)
         && entry.key == key
         && entry.path == f.path
@@ -120,7 +125,7 @@ pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Optio
     std::thread::Builder::new()
         .name("ec-waveform".into())
         .spawn(move || {
-            let file = cache.filter(|_| !f.missing).and_then(|d| key.file(&d, &f.path));
+            let file = cache.and_then(|d| key.file(&d, &f.path));
             let peaks = match file.as_deref().and_then(media_cache::load_peaks) {
                 Some(p) => p,
                 None => {
@@ -213,6 +218,27 @@ mod tests {
             let slot = entries[&item].result.clone();
             if let Some(old) = previous.replace(slot.clone()) {
                 assert!(!Arc::ptr_eq(&old, &slot));
+            }
+        }
+    }
+
+    #[test]
+    fn same_path_relink_starts_a_fresh_waveform() {
+        let mut app = EffectcraftApp::new(Default::default());
+        let ctx = egui::Context::default();
+        let f = Footage { path: "clip.mpg".into(), has_audio: true, ..Default::default() };
+        let item = Arc::make_mut(&mut app.session.project).add_item("clip", Label::None, None, ItemKind::Footage(f));
+        assert!(summary(&app, &ctx, item).is_none());
+        let old = app.waveforms.map.lock().unwrap()[&item].result.clone();
+        for missing in [true, false] {
+            let ItemKind::Footage(f) = &mut Arc::make_mut(&mut app.session.project).item_mut(item).unwrap().kind else { panic!() };
+            f.missing = missing;
+            assert!(summary(&app, &ctx, item).is_none());
+            let entries = app.waveforms.map.lock().unwrap();
+            if missing {
+                assert!(!entries.contains_key(&item));
+            } else {
+                assert!(!Arc::ptr_eq(&old, &entries[&item].result));
             }
         }
     }
