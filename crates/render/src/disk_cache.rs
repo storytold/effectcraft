@@ -893,7 +893,8 @@ fn sync_dir(dir: &Path) {
 /// deleted.
 fn write_pending(dir: &Path, kind: Kind) -> std::io::Result<Pending> {
     let path = dir.join(pending_name(kind));
-    let file = std::fs::OpenOptions::new().write(true).create(true).open(&path)?;
+    // An existing record stands as it is: its content is never read, so it is not truncated.
+    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&path)?;
     file.try_lock().map_err(std::io::Error::from)?;
     file.sync_all()?;
     sync_dir(dir);
