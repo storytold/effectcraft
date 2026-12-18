@@ -190,6 +190,36 @@ pub(crate) fn flatten(sp: &ShapePath, m: &Mat3, map: &ViewerMap) -> Vec<Pos2> {
     pts
 }
 
+fn previewed_mask(app: &EffectcraftApp, comp: effectcraft_engine::project::ItemId) -> Option<(u64, u64)> {
+    super::forms::previewed(app)?;
+    let base = &app.dialog_state.form.base;
+    let id = |k: &str| base.get(k).and_then(serde_json::Value::as_u64);
+    (id("comp")? == comp.0).then_some((id("layer")?, id("mask")?))
+}
+
+pub(crate) fn draw_form_preview(app: &mut EffectcraftApp, painter: &egui::Painter, map: &ViewerMap, ectx: &EvalCtx) {
+    let Some((layer, mask)) = previewed_mask(app, ectx.comp_id) else { return };
+    let Some(shown) = super::forms::previewed(app).cloned() else { return };
+    let Some(l) = shown.comp(ectx.comp_id).and_then(|c| c.layer(LayerId(layer))) else { return };
+    let Some(g) = l.masks().and_then(|m| m.find_group(mask)) else { return };
+    let GroupKind::Mask { color, .. } = g.kind else { return };
+    let Some(sp) = g.get("path").map(|pr| ectx.value(l, pr)).and_then(|v| v.as_path().cloned()) else { return };
+    let (m, _) = super::viewer::l2c(ectx, l);
+    let col = Color32::from_rgb(color[0], color[1], color[2]);
+    let line = flatten(&sp, &m, map);
+    let area = line.iter().fold(Rect::NOTHING, |r, p| r.union(Rect::from_center_size(*p, vec2(1.0, 1.0))));
+    // flatten drops an outline whose box is beyond f32::MAX; then nothing is drawn, so nothing is registered.
+    let drawn = !line.is_empty();
+    painter.add(egui::Shape::line(line, Stroke::new(2.0, col)));
+    for v in &sp.vertices {
+        let c = m.apply(gv2(v[0], v[1]));
+        painter.circle_filled(map.to_screen([c.x, c.y]), 3.0, col);
+    }
+    if drawn {
+        app.auto.add("viewer.maskShapePreview", area, "Mask Shape preview");
+    }
+}
+
 /// Draw the masks and (on shape layers) shape paths of a selected layer with their vertices;
 /// selected vertices show their tangent handles. Collects vertex hits and paths.
 #[allow(clippy::too_many_arguments)]
@@ -209,8 +239,9 @@ pub(crate) fn draw_paths(
 ) {
     let (m, _) = super::viewer::l2c(ectx, l);
     let mut list: Vec<(u64, String, ShapePath, Mat3, Color32, bool, bool)> = vec![];
+    let previewed = previewed_mask(app, ectx.comp_id).filter(|(layer, _)| *layer == l.id.0).map(|(_, mask)| mask);
     if let Some(masks) = l.masks() {
-        for g in masks.groups() {
+        for g in masks.groups().filter(|g| Some(g.uid) != previewed) {
             let GroupKind::Mask { color, locked, .. } = g.kind else { continue };
             if locked && app.session.state.hide_locked_masks {
                 continue;

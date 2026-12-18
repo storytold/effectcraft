@@ -304,6 +304,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     phase_guides(app, &ectx, &mut v);
     phase_layers(app, ui, &ectx, &mut v);
     phase_scene(app, &ectx, &mut v);
+    ov::draw_form_preview(app, &v.painter, &v.map, &ectx);
     phase_rigs(app, ui, &ectx, &mut v);
     let resp = phase_menu(app, ui, &ectx, &mut v);
     phase_hover(app, ui, &ectx, &resp, &mut v);
@@ -512,14 +513,15 @@ fn phase_frame(app: &mut EffectcraftApp, v: &mut Vw<'_>) {
     // The frame on screen. While a drag or a property scrub is rendering, the exact key changes
     // with every edit and its render is still in flight; the newest completed revision of the
     // same frame keeps the picture following the pointer instead of freezing until it stops.
-    if let Some((k, img)) = app.frames.get_for_viewer(&key, app.viewer_shown.as_ref().map(|(_, s)| s)) {
+    if let Some(frame) = app.frames.viewer_frame(&key, app.viewer_shown.as_ref().map(|(_, s)| s)) {
+        let k = frame.key;
         let stale = app.viewer_shown.as_ref().is_none_or(|(_, s)| *s != k);
         // A CPU frame goes up again when the magnification calls for another factor.
         let minify = minify_factor(app.session.prefs.viewer_zoom_smooth(), scale, (zoom * ppp) as f64);
         // (Half-float frames have no such texture: the display pass makes mips.)
-        let refit = !app.viewer_on_gpu() && app.viewer_tex.as_ref().is_some_and(|(_, _, m)| *m != minify);
+        let refit = !app.viewer_on_gpu() && app.viewer_tex.as_ref().is_some_and(|t| t.minify != minify);
         if stale || refit {
-            show_frame(app, &ctx, k, img, minify);
+            show_frame(app, &ctx, frame, minify);
         } else if let Some((_, s)) = app.viewer_shown.as_mut() {
             // The same frame at a later revision (an edit elsewhere, an undo): it shows that one.
             s.revision = k.revision;
@@ -1609,7 +1611,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     super::tracker::begin_drag(layer, tu, time, &m, hit, map.to_comp(press)).map(|drag| Gesture::Track { layer: tl, tracker: tu, drag })
                 })
             }
-            Tool::Selection if vertex_at(press, true).is_some() => vertex_at(press, true).and_then(|h| tangent_drag(&h)),
+            Tool::Selection if vertex_at(press, true).is_some() => vertex_at(press, true).and_then(|h| tangent_drag(&h, false)),
             Tool::Selection if vertex_at(press, false).is_some() => vertex_at(press, false).and_then(|h| begin_vertex_drag(app, &map, &h, press, mods)),
             // Everything starts where the button went down: by the time the pointer has moved
             // far enough to count as a drag it may have left a small handle.

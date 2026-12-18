@@ -432,7 +432,7 @@ fn the_pen_picks_the_nearest_point_and_the_topmost_on_a_tie() {
 #[test]
 fn a_point_of_a_layer_scaled_to_nothing_has_no_tangent_to_drag() {
     let point = |l2c: Mat3| VertexHit { layer: LayerId(1), mask: 1, index: 0, pos: Pos2::ZERO, tangent: Some(true), vertex: [10.0, 20.0], l2c };
-    let drags = |l2c: Mat3| [tangent_drag(&point(l2c)).is_some(), pull_tangents(&point(l2c), Pos2::ZERO).is_some()];
+    let drags = |l2c: Mat3| [tangent_drag(&point(l2c), false).is_some(), pull_tangents(&point(l2c), Pos2::ZERO).is_some()];
     assert_eq!(drags(Mat3::IDENTITY), [true, true]);
     assert_eq!(drags(Mat3::scale(gv2(0.0, 1.0))), [false, false], "no pointer position maps back to the path");
 }
