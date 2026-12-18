@@ -1086,6 +1086,8 @@ pub(crate) struct SavedTracking {
     keys: BTreeMap<i64, u64>,
     /// The instance's objects now ([`frame_stamp`]).
     objects: Vec<u32>,
+    /// Whether the frames carry their own keys ([`per_frame`]), decided once when the chain loads them.
+    per_frame: bool,
 }
 
 impl SavedTracking {
@@ -1094,7 +1096,7 @@ impl SavedTracking {
     fn frame(&self, f: i64) -> Option<&TrackFrame> {
         let fr = self.cache.frames.get(&f)?;
         let now = *self.keys.get(&f)?;
-        (!per_frame(&self.cache) || fr.k == Some(frame_stamp(now, &self.objects))).then_some(fr)
+        (!self.per_frame || fr.k == Some(frame_stamp(now, &self.objects))).then_some(fr)
     }
 }
 
@@ -1114,8 +1116,11 @@ fn frame_stamp(key: u64, objects: &[u32]) -> u64 {
     h
 }
 
-/// Whether saved tracking carries each frame's key ([`TrackFrame::k`]).
+/// Whether saved tracking carries each frame's key ([`TrackFrame::k`]). It looks at every frame of tracking saved
+/// without them, so it is decided once per load or save, never per frame.
 fn per_frame(cache: &TrackCache) -> bool {
+    #[cfg(test)]
+    tests::KEY_MODE_SCANS.with(|n| n.set(n.get() + cache.frames.len()));
     cache.frames.values().any(|fr| fr.k.is_some())
 }
 
@@ -1125,10 +1130,9 @@ fn per_frame(cache: &TrackCache) -> bool {
 fn saved_for(params: &Params, data: &RotoData, layer_size: [f64; 2], fps: f64) -> Option<SavedTracking> {
     let cache = saved_tracks(params)?;
     let keys = data.chain_keys(seed_with(params, layer_size, fps, &cache.model));
-    let saved = SavedTracking { cache, keys, objects: data.objects() };
+    let saved = SavedTracking { per_frame: per_frame(&cache), cache, keys, objects: data.objects() };
     // Only while one of its frames applies: the others were made for another grid, objects or inputs.
-    let applies =
-        if per_frame(&saved.cache) { saved.cache.frames.keys().any(|f| saved.frame(*f).is_some()) } else { tracks_key(&saved.keys) == saved.cache.key };
+    let applies = if saved.per_frame { saved.cache.frames.keys().any(|f| saved.frame(*f).is_some()) } else { tracks_key(&saved.keys) == saved.cache.key };
     applies.then_some(saved)
 }
 
@@ -2139,6 +2143,36 @@ mod tests {
         }
         let kept = still_current(saved.clone(), &params, [100.0, 80.0], 25.0);
         assert!(kept.frames.keys().all(|f| !changed.contains(f)) && kept.frames.len() + changed.len() == saved.frames.len());
+    }
+
+    thread_local! {
+        /// How many saved frames [`per_frame`] has looked at on this thread.
+        pub(super) static KEY_MODE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Reading every frame of long tracking saved without per-frame keys, twice, decides the key mode a bounded
+    /// number of times: the work per frame does not grow with the length of the tracking.
+    #[test]
+    fn reading_long_saved_tracking_without_frame_keys_stays_linear() {
+        let last = 1999;
+        let mut d = RotoData::default();
+        d.add(Stroke { kind: StrokeKind::Fg, frame: 0, radius: 3.0, points: vec![[35.0, 40.0]], object: 0 }, last, [0, last]);
+        let mut params = params_with(&d);
+        params.values.insert(INPUT_KEY.into(), Value::Str("long-legacy-saved-tracking".into()));
+        let (size, model) = ([100.0, 80.0], effectcraft_segment::SAM2_TINY.id);
+        let keys = d.chain_keys(seed_with(&params, size, 25.0, model));
+        let empty = rle::encode(&vec![0; 100 * 80]);
+        let frames = keys.keys().map(|f| (*f, TrackFrame { m: empty.clone(), r: empty.clone(), c: 0.9, ..Default::default() }));
+        let saved = TrackCache { key: tracks_key(&keys), model: model.into(), size: [100, 80], frames: frames.collect(), ..Default::default() };
+        params.values.insert(TRACKED.into(), Value::Str(saved.to_json()));
+        let n = saved.frames.len();
+        KEY_MODE_SCANS.with(|c| c.set(0));
+        let chain = Chain::new(&params, size, 25.0, 1.0);
+        for _ in 0..2 {
+            assert!(saved.frames.keys().all(|f| chain.saved_has(*f)), "the saved tracking applies as a whole");
+        }
+        let scanned = KEY_MODE_SCANS.with(|c| c.get());
+        assert!(scanned <= 2 * n, "{scanned} saved frames looked at to read {n} frames twice");
     }
 
     #[test]
