@@ -2078,6 +2078,16 @@ impl FootageSource for MediaPool {
         self.frame8_of(footage, t, size, float)
     }
 
+    fn clock_problem(&self, footage: &Footage) -> Option<String> {
+        if !footage.mpeg_picture_clock || footage.missing || footage.kind != FootageKind::Video {
+            return None;
+        }
+        self.inner
+            .opened(&footage.path.as_str().into(), true)
+            .is_none()
+            .then(|| self.problem(footage).unwrap_or_else(|| "Cannot open the movie with its saved picture timing. Reload Footage to check the source.".into()))
+    }
+
     fn problem(&self, footage: &Footage) -> Option<String> {
         if footage.missing || (footage.kind != FootageKind::Video && !effectcraft_render::is_vector_footage(footage)) {
             return None;
@@ -2229,6 +2239,20 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_picture_clock_preflight_refuses_an_indexed_only_audio_source() {
+        let pool = MediaPool::new();
+        let path = "edit.ts";
+        let bytes: Arc<[u8]> = b"YUV4MPEG2 W2 H2 F25:1 Ip A1:1 C420jpeg\nFRAME\n123456".as_slice().into();
+        pool.add_bytes(path, bytes);
+        let mut saved = Footage { path: path.into(), kind: FootageKind::Video, has_audio: true, mpeg_picture_clock: true, ..Default::default() };
+        assert_eq!(pool.problem(&saved), None);
+        assert!(pool.clock_problem(&saved).unwrap().contains("Reload"));
+        saved.mpeg_picture_clock = false;
+        assert_eq!(pool.clock_problem(&saved), None);
+        assert_eq!(pool.problem(&saved), None);
+    }
 
     #[test]
     fn invalidated_opens_cannot_restore_playback_problems() {

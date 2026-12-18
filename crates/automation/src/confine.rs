@@ -665,6 +665,12 @@ impl FootageSource for ConfinedFootage {
     fn vector_frame(&self, item: ItemId, footage: &Footage, scale: f64) -> Option<Arc<Image>> {
         self.readable(footage).then(|| self.inner.vector_frame(item, footage, scale)).flatten()
     }
+    fn clock_problem(&self, footage: &Footage) -> Option<String> {
+        if !self.readable(footage) {
+            return Some("Movie outside the automation read roots".into());
+        }
+        self.inner.clock_problem(footage)
+    }
     /// Says why footage outside the roots shows nothing, so the agent can act on it.
     fn problem(&self, footage: &Footage) -> Option<String> {
         if !self.inside(footage) {
