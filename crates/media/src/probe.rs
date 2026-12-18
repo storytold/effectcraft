@@ -31,10 +31,19 @@ pub fn probe(path: impl AsRef<Path>) -> Result<Footage> {
 /// Inferred locations must never invoke document import or load companion files.
 #[cfg(any(unix, windows))]
 pub fn probe_picture_clock(path: &str, file: std::fs::File) -> Result<Footage> {
+    picture_clock_kept(probe_picture_clock_outcome(path, file)?)
+}
+
+/// Like [`probe_picture_clock`], but a stream the decoder opened and proved
+/// unable to keep the saved clock comes back `Ok` with `mpeg_picture_clock`
+/// false, so a search can try another copy. A refused open or a failed decode
+/// stays an error: it proves nothing about the file's clock.
+#[cfg(any(unix, windows))]
+pub fn probe_picture_clock_outcome(path: &str, file: std::fs::File) -> Result<Footage> {
     let mut timing = crate::craft_source::MpegClock::new(true);
     let source = crate::stream::probe_open_file(Path::new(path), file, &mut timing)
         .ok_or_else(|| MediaError::Unsupported("cannot verify saved MPEG picture timing".into()))??;
-    picture_footage(path, source, timing)
+    Ok(picture_outcome(path, &source, &timing))
 }
 
 /// Validate a browser-backed edit using the supplied bytes.
@@ -42,16 +51,21 @@ pub fn probe_picture_clock_bytes(path: &str, bytes: Arc<[u8]>) -> Result<Footage
     let mut timing = crate::craft_source::MpegClock::new(true);
     let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
     let source = crate::stream::open_bytes_with_origin(name, bytes, &mut timing)?;
-    picture_footage(path, source, timing)
+    picture_clock_kept(picture_outcome(path, &source, &timing))
 }
 
-fn picture_footage(path: &str, source: crate::stream::MediaSource, timing: crate::craft_source::MpegClock) -> Result<Footage> {
-    // Opening succeeded. A source that only supports indexed playback cannot replace a picture-clock edit in place.
-    timing
-        .check_playback()
-        .map_err(|_| MediaError::Unsupported("this file does not support the saved MPEG picture timing. Use Replace Footage to change timing.".into()))?;
-    let mut footage = footage_from_source(path, &source);
-    footage.mpeg_picture_clock = true;
+/// Opening succeeded. `mpeg_picture_clock` says whether the source keeps the saved clock;
+/// one that only supports indexed playback cannot replace a picture-clock edit in place.
+fn picture_outcome(path: &str, source: &crate::stream::MediaSource, timing: &crate::craft_source::MpegClock) -> Footage {
+    let mut footage = footage_from_source(path, source);
+    footage.mpeg_picture_clock = timing.check_playback().is_ok();
+    footage
+}
+
+fn picture_clock_kept(footage: Footage) -> Result<Footage> {
+    if !footage.mpeg_picture_clock {
+        return Err(MediaError::Unsupported("this file does not support the saved MPEG picture timing. Use Replace Footage to change timing.".into()));
+    }
     Ok(footage)
 }
 

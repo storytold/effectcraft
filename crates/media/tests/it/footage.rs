@@ -854,8 +854,13 @@ fn mpeg2_picture_clock_preserves_sparse_ps_and_regular_ts() {
                 let error = result.unwrap_err().to_string();
                 assert!(error.contains("Replace Footage"), "{error}");
             }
+            // The decoder opened it: an unsupported clock is a result, not a failed read.
+            let outcome = effectcraft_media::probe_picture_clock_outcome(&disk.path, std::fs::File::open(&path).unwrap()).unwrap();
+            assert!(!outcome.mpeg_picture_clock, "{name}");
             continue;
         }
+        let kept = effectcraft_media::probe_picture_clock_outcome(&disk.path, std::fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(kept, disk, "{name}");
         let memory = probe_bytes(name, bytes.clone()).expect("probe bytes");
         assert_eq!(checked_disk.unwrap(), disk, "{name}");
         // A path is just the recorded name. A decoder must not need it to exist.
@@ -1107,6 +1112,15 @@ fn mpeg2_picture_clock_falls_back_to_the_index_for_inconsistent_sequences() {
             assert!(MediaPool::new().frame_at(&fresh, Tick::ZERO).is_ok());
             // A saved picture-clock edit cannot silently change clocks.
             assert!(effectcraft_media::probe_picture_clock_bytes(name, data).is_err());
+            let checked = effectcraft_media::probe_picture_clock(path.to_str().unwrap(), std::fs::File::open(&path).unwrap());
+            assert!(checked.is_err(), "{name} at {offset}");
+            // Recovery tells this proven mismatch from a failed read and tries other copies.
+            let outcome = effectcraft_media::probe_picture_clock_outcome(path.to_str().unwrap(), std::fs::File::open(&path).unwrap()).unwrap();
+            assert!(!outcome.mpeg_picture_clock, "{name} at {offset}");
+            // A file the decoder cannot open stays an error.
+            let junk = dir.path().join("junk.ts");
+            std::fs::write(&junk, b"not media").unwrap();
+            assert!(effectcraft_media::probe_picture_clock_outcome(junk.to_str().unwrap(), std::fs::File::open(&junk).unwrap()).is_err());
             bytes[offset] = original;
         }
     }

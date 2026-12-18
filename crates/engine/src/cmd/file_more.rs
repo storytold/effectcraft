@@ -1122,6 +1122,7 @@ fn apply_interpretation(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
+    use super::relink_moved::Candidate;
     let path = str_p(p, "path").ok_or_else(|| bad("file.replaceFootage", "missing `path`"))?.to_string();
     let item = *items_p(s, p).first().ok_or_else(|| bad("file.replaceFootage", "select footage"))?;
     let importer = s.importer.clone().ok_or_else(|| EngineError::Other("media import is not available in this build".into()))?;
@@ -1144,12 +1145,8 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let src = crate::sequence::source_of(s.services.as_ref(), &path, opts);
     // Companion checks may take long enough for the selected file to
-    // change. A picture clock is only valid for the version we probed.
+    // change. Metadata is only valid for the version we probed.
     let services = s.selected_services();
-    let before = match &src {
-        crate::sequence::Source::File(file) => services.stamp(file),
-        _ => None,
-    };
     // An agent request may select only footage both its own and the project's
     // policy allow, every sequence frame included. Name no path in the error.
     if s.agent_footage.is_some() {
@@ -1162,15 +1159,28 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // Replace also locates moved media. Existing MPEG-2 edits address the source on their saved clock.
-    let mut f = match (&src, existing) {
-        (crate::sequence::Source::File(path), Some(ItemKind::Footage(old)))
+    let origin = match (&src, existing) {
+        (crate::sequence::Source::File(_), Some(ItemKind::Footage(old)))
             if old.codec == "MPEG-2" || (old.kind == FootageKind::Video && old.codec.is_empty()) =>
         {
-            importer.probe_with_origin(path, old.mpeg_picture_clock)
+            Some(old.mpeg_picture_clock)
         }
-        _ => crate::sequence::probe(importer.as_ref(), &src, s.sequence_rate()),
+        _ => None,
+    };
+    // An agent's request decodes only the handle its policy opened, so a target
+    // swapped after the folder check is never read. Every first probe records
+    // the version it read, and the edit is refused if that file changes.
+    let scoped = s.agent_footage.is_some();
+    let first = src.path();
+    let (svc, imp) = (services.as_ref(), importer.as_ref());
+    let mut selected = match origin {
+        Some(clock) if scoped => Candidate::probe(svc, imp, first, clock),
+        Some(clock) => Candidate::measure(svc, imp, first, false, |p| imp.probe_with_origin(p, clock)),
+        None => Candidate::measure(svc, imp, first, scoped, |p| imp.probe(p)),
     }
     .map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let picture_checked = scoped && origin == Some(true);
+    let mut f = crate::sequence::as_source(importer.as_ref(), &src, s.sequence_rate(), selected.footage.clone());
     // A single-file source comes back as a still; an inherited sequence kind keeps it a
     // one-frame sequence, so a later default replacement still brings numbered runs (#2073).
     if inherited && previous.0 && matches!(src, crate::sequence::Source::File(_)) && f.kind == FootageKind::Still {
@@ -1183,17 +1193,16 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The general importer also handles stills, models and documents.
     // For a picture clock, publish only metadata read from a versioned stream.
-    let verified = if f.mpeg_picture_clock {
-        let candidate = super::relink_moved::Candidate::probe(services.as_ref(), importer.as_ref(), src.path(), true)
-            .map_err(|why| bad("file.replaceFootage", format!("cannot verify MPEG picture timing: {why}")))?;
-        if !candidate.footage.mpeg_picture_clock {
+    if f.mpeg_picture_clock && !picture_checked {
+        let candidate =
+            Candidate::probe(svc, imp, first, true).map_err(|why| bad("file.replaceFootage", format!("cannot verify MPEG picture timing: {why}")))?;
+        // The stream must also be the file the first probe measured.
+        if !candidate.footage.mpeg_picture_clock || !selected.same_version(&candidate) {
             return Err(bad("file.replaceFootage", "footage changed during replacement; try again"));
         }
         f = candidate.footage.clone();
-        Some(candidate)
-    } else {
-        None
-    };
+        selected = candidate;
+    }
     s.check_selected_playback(&f)?;
     let name = src.name();
     // Replacing a missing file relinks the other missing files that moved with it (as After Effects
@@ -1204,9 +1213,9 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => vec![],
     };
-    if let Some(candidate) = verified
-        && (before.is_none() || services.stamp(&f.path) != before || !candidate.current(services.as_ref()))
-    {
+    // The picture-clock requirement above is separate: any selection that
+    // changed or disappeared while companions were probed is refused.
+    if !selected.recheck(services.as_ref()).unwrap_or(false) {
         return Err(bad("file.replaceFootage", "footage changed or could not be verified during replacement; try again"));
     }
     let relinked: Vec<u64> = moved.iter().map(|(id, _)| id.0).collect();

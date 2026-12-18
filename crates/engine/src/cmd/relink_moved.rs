@@ -158,10 +158,68 @@ pub(crate) struct Candidate {
 
 impl Candidate {
     pub(crate) fn probe(services: &dyn Services, importer: &dyn crate::Importer, path: &str, picture: bool) -> std::result::Result<Self, String> {
-        let (input, version) =
-            Self::open_candidate(services, path).map_err(|e| e.to_string())?.ok_or_else(|| "file changed while opening it; try again".to_string())?;
+        let (input, version) = Self::open_candidate(services, path).map_err(|e| e.to_string())?.ok_or_else(|| CHANGED.to_string())?;
         let footage = if picture { importer.probe_picture_clock(path, input)? } else { importer.probe_relink(path, input)? };
         Ok(Self { footage, stamp: Some(version) })
+    }
+
+    /// Measure `path` for an edit and keep the version it had before the read.
+    /// A `checked` (scoped) request decodes only the handle its policy opened,
+    /// on the indexed clock, so a target swapped after the folder check is never
+    /// read. Otherwise `probe` reads the path, and the version recorded before it
+    /// lets the apply step refuse a file changed or removed in the meantime.
+    pub(crate) fn measure(
+        services: &dyn Services,
+        importer: &dyn crate::Importer,
+        path: &str,
+        checked: bool,
+        probe: impl FnOnce(&str) -> std::result::Result<Footage, String>,
+    ) -> std::result::Result<Self, String> {
+        if checked {
+            return Self::probe(services, importer, path, false);
+        }
+        let stamp = match Self::observe(services, path) {
+            Ok(Some(version)) => version,
+            Ok(None) => return Err(CHANGED.into()),
+            // The importer reports what it cannot read.
+            Err(_) => None,
+        };
+        Ok(Self { footage: probe(path)?, stamp })
+    }
+
+    /// An ordinary file's version, read without decoding it. `Ok(None)` when it
+    /// changed while opening. Backends without recovery handles keep the size and
+    /// time check, and existence alone when they have no stamps either.
+    fn observe(services: &dyn Services, path: &str) -> io::Result<Option<Option<Version>>> {
+        match Self::open_candidate(services, path) {
+            Ok(found) => Ok(found.map(|(_, version)| Some(version))),
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(Some(services.stamp(path).map(|stamp| Version { stamp, identity: None }))),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// An ordinary location with the version it was found at, so a file replaced
+    /// at the same pathname or removed before the apply step is not relinked.
+    pub(crate) fn ordinary(services: &dyn Services, footage: Footage) -> io::Result<Option<Self>> {
+        Ok(Self::observe(services, &footage.path)?.map(|stamp| Self { footage, stamp }))
+    }
+
+    /// Whether `other` read the same file version as this candidate. Without
+    /// identities on both sides, only the size and time can be compared.
+    pub(crate) fn same_version(&self, other: &Self) -> bool {
+        match (self.stamp, other.stamp) {
+            (Some(a), Some(b)) if a.identity.is_some() && b.identity.is_some() => a == b,
+            (Some(a), Some(b)) => a.stamp == b.stamp,
+            (None, _) => true,
+            (Some(_), None) => false,
+        }
+    }
+
+    /// Whether the policy permits the file and every saved sequence frame. Kept
+    /// apart from existence: a permitted missing frame renders as a placeholder,
+    /// a refused one stops the whole sequence from rendering.
+    pub(crate) fn authorized(&self, services: &dyn Services) -> bool {
+        authorized(services, &self.footage)
     }
 
     /// A concurrent write invalidates only this candidate. A refused open
@@ -197,21 +255,25 @@ impl Candidate {
 
     // Location-based recovery keeps the saved metadata. Only picture-clock
     // edits require a probe, since playback refuses an indexed-only source.
+    // Ordinary locations record their version without decoding.
     fn moved(services: &dyn Services, importer: Option<&dyn crate::Importer>, footage: Footage) -> io::Result<Option<Self>> {
-        let stamp = if footage.mpeg_picture_clock {
-            let Some(importer) = importer else { return Ok(None) };
-            let Some((input, version)) = Self::open_candidate(services, &footage.path)? else { return Ok(None) };
-            // A failed read cannot establish incompatibility. Leave this choice
-            // to the user instead of silently promoting a shorter suffix.
-            let measured = importer.probe_picture_clock(&footage.path, input).map_err(io::Error::other)?;
-            if !measured.mpeg_picture_clock {
-                return Ok(None);
-            }
-            Some(version)
-        } else {
-            None
-        };
-        Ok(Some(Self { footage, stamp }))
+        if !authorized(services, &footage) {
+            return Ok(None);
+        }
+        if !footage.mpeg_picture_clock {
+            return Self::ordinary(services, footage);
+        }
+        let Some(importer) = importer else { return Ok(None) };
+        let Some((input, version)) = Self::open_candidate(services, &footage.path)? else { return Ok(None) };
+        // A failed read cannot establish incompatibility. Leave this choice
+        // to the user instead of silently promoting a shorter suffix. A decoder
+        // that opened the file and proved the saved clock unsupported returns
+        // `Ok` without the clock, which lets the search go on.
+        let measured = importer.probe_picture_clock(&footage.path, input).map_err(io::Error::other)?;
+        if !measured.mpeg_picture_clock {
+            return Ok(None);
+        }
+        Ok(Some(Self { footage, stamp: Some(version) }))
     }
 
     fn check_version(&self, services: &dyn Services) -> io::Result<bool> {
@@ -232,6 +294,14 @@ impl Candidate {
     pub(crate) fn current(&self, services: &dyn Services) -> bool {
         self.check_version(services).unwrap_or(false)
     }
+}
+
+const CHANGED: &str = "file changed while opening it; try again";
+
+/// Whether `services`' policy permits `f`'s file and every saved sequence frame,
+/// whether or not each is there now.
+pub(crate) fn authorized(services: &dyn Services, f: &Footage) -> bool {
+    std::iter::once(&f.path).chain(&f.sequence).filter(|p| !p.is_empty()).all(|p| services.allows(p))
 }
 
 /// Keep compatible alternatives in preference order until the edit is applied.
@@ -257,6 +327,9 @@ impl Locations {
     pub(crate) fn current(self, services: &dyn Services) -> Option<Footage> {
         for candidate in self.0 {
             // The grant can also change after the worker finishes.
+            if !candidate.authorized(services) {
+                continue;
+            }
             match candidate.check_version(services) {
                 Ok(true) if candidate.stamp.is_some() || services.exists(&candidate.footage.path) => return Some(candidate.footage),
                 Ok(_) => continue,
@@ -377,22 +450,30 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // The item itself: its file is `path`; its sequence frames move with it.
     let main =
         moved_footage(&old, |q| if q == old.path { Some(path.clone()) } else { remap(q, &old_root, &new_root) }).ok_or_else(|| bad(CMD, "cannot relink"))?;
+    // An agent's selection must stay inside both its own and the project's
+    // folders, every remapped frame included, or the sequence cannot render.
+    if s.agent_footage.is_some() && !authorized(services.as_ref(), &main) {
+        return Err(bad(CMD, "selected footage is outside the project folders"));
+    }
     s.check_selected_playback(&main)?;
     // Probe the selected item first so no slow probe follows the final
     // companion stamp checks. Recheck the selected file after the search.
-    let stamp = if main.mpeg_picture_clock {
+    let main = if main.mpeg_picture_clock {
         let importer = s.importer.as_deref().ok_or_else(|| bad(CMD, "no footage importer is available"))?;
         let probe = Candidate::probe(services.as_ref(), importer, &main.path, true).map_err(|reason| bad(CMD, reason))?;
         if !probe.footage.mpeg_picture_clock {
             return Err(bad(CMD, "this file does not support the saved MPEG picture timing; use Replace Footage to change timing"));
         }
-        probe.stamp
+        Candidate { footage: main, stamp: probe.stamp }
     } else {
-        None
+        // Record the ordinary file's version too, so a selection removed or
+        // replaced while companions are probed is not relinked.
+        Candidate::ordinary(services.as_ref(), main)
+            .map_err(|e| bad(CMD, e.to_string()))?
+            .ok_or_else(|| bad(CMD, "footage changed during relink; try again"))?
     };
-    let main = Candidate { footage: main, stamp };
     let mut found = moved_with(s, item, &old.path, &path);
-    if !main.check_version(services.as_ref()).map_err(|e| bad(CMD, e.to_string()))? {
+    if !main.check_version(services.as_ref()).map_err(|e| bad(CMD, e.to_string()))? || (main.stamp.is_none() && !services.exists(&main.footage.path)) {
         return Err(bad(CMD, "footage changed during relink; try again"));
     }
     found.insert(0, (item, main.footage));

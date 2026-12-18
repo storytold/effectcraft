@@ -23,7 +23,7 @@ use crate::commands::relink_moved::Candidate;
 /// What the check found for one item.
 enum Found {
     Missing(bool),
-    Probed(Box<Footage>),
+    /// Measured from a recorded file version, rechecked before the repair.
     Verified(Box<Candidate>),
     /// Found again under the project's new folder (the project was moved with its footage).
     Moved(crate::commands::relink_moved::Locations),
@@ -101,26 +101,39 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
                 }
                 continue;
             }
-            let probed = importer.as_ref().filter(|_| needs_probe).map(|imp| match f.kind {
-                // A sequence keeps its files; its first one gives the metadata.
-                FootageKind::Sequence if !f.sequence.is_empty() => imp.probe(&f.path).map(|one| {
-                    let mut nf = Footage {
-                        width: one.width,
-                        height: one.height,
-                        pixel_aspect: one.pixel_aspect,
-                        has_video: one.has_video,
-                        codec: one.codec,
-                        ..f.clone()
-                    };
-                    nf.sync_sequence_duration();
-                    nf
-                }),
-                FootageKind::Video => imp.probe_with_origin(&f.path, f.mpeg_picture_clock),
-                _ => crate::sequence::probe_path(imp.as_ref(), services.as_ref(), &f.path, rate),
+            // A narrower request decodes only the handle its policy opened. Every
+            // measurement keeps the version it read, rechecked before the repair.
+            let scoped = !std::sync::Arc::ptr_eq(&services, &inventory);
+            let probed = importer.as_deref().filter(|_| needs_probe).map(|imp| -> Result<Candidate, String> {
+                let measure = |path: &str, probe: &dyn Fn(&str) -> Result<Footage, String>| Candidate::measure(services.as_ref(), imp, path, scoped, probe);
+                match f.kind {
+                    // A sequence keeps its files; its first one gives the metadata.
+                    FootageKind::Sequence if !f.sequence.is_empty() => {
+                        let mut one = measure(&f.path, &|p| imp.probe(p))?;
+                        let measured = std::mem::take(&mut one.footage);
+                        one.footage = Footage {
+                            width: measured.width,
+                            height: measured.height,
+                            pixel_aspect: measured.pixel_aspect,
+                            has_video: measured.has_video,
+                            codec: measured.codec,
+                            ..f.clone()
+                        };
+                        one.footage.sync_sequence_duration();
+                        Ok(one)
+                    }
+                    FootageKind::Video => measure(&f.path, &|p| imp.probe_with_origin(p, f.mpeg_picture_clock)),
+                    _ => {
+                        let src = crate::sequence::source_of(services.as_ref(), &f.path, crate::sequence::SequenceOptions::default());
+                        let mut first = measure(src.path(), &|p| imp.probe(p))?;
+                        first.footage = crate::sequence::as_source(imp, &src, rate, std::mem::take(&mut first.footage));
+                        Ok(first)
+                    }
+                }
             });
             match probed {
-                Some(Ok(nf)) if nf.mpeg_picture_clock == f.mpeg_picture_clock => {
-                    found.push((j, Found::Probed(Box::new(nf))));
+                Some(Ok(candidate)) if candidate.footage.mpeg_picture_clock == f.mpeg_picture_clock => {
+                    found.push((j, Found::Verified(Box::new(candidate))));
                 }
                 _ => found.push((j, Found::Missing(!present))),
             }
@@ -202,12 +215,6 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
                 // Discard stale measurements. A different file can still be
                 // present, and a narrower request cannot mark it missing.
                 !s.stored_paths.exists(s.services.as_ref(), &cur.path)
-            }
-            Found::Probed(nf) => {
-                probed += 1;
-                repair(cur, *nf);
-                changed = true;
-                continue;
             }
             Found::Moved(locations) => {
                 if let Some(nf) = locations.current(services) {

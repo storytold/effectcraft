@@ -63,7 +63,7 @@ pub use probe::{
     probe_with_origin,
 };
 #[cfg(any(unix, windows))]
-pub use probe::{probe_picture_clock, probe_relink_file};
+pub use probe::{probe_picture_clock, probe_picture_clock_outcome, probe_relink_file};
 
 /// Errors from probing or decoding footage.
 #[derive(Clone, Debug, thiserror::Error)]

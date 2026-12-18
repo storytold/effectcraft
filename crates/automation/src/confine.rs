@@ -803,6 +803,9 @@ impl Services for ConfinedServices {
     fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
         self.inner.write_file(path, data)
     }
+    fn allows(&self, path: &str) -> bool {
+        self.inside(path) && self.inner.allows(path)
+    }
     fn exists(&self, path: &str) -> bool {
         self.inside(path) && self.inner.exists(path)
     }

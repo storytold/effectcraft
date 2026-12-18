@@ -68,6 +68,11 @@ pub trait Services: Send + Sync {
         Ok(bytes)
     }
     fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()>;
+    /// Whether this service's read policy permits `path`, whether or not a file
+    /// is there now. Hosts without a folder policy permit every path.
+    fn allows(&self, _path: &str) -> bool {
+        true
+    }
     /// Whether a file exists (the background footage check after open).
     fn exists(&self, path: &str) -> bool {
         std::path::Path::new(path).exists()
