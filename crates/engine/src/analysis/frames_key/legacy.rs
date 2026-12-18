@@ -17,14 +17,14 @@ pub(crate) fn signatures(p: &Project, comp: ItemId, layer: &Layer) -> Vec<String
     let tone_mapped = |item: ItemId| matches!(p.item(item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if pipe.hlg_to_sdr(f).is_some());
     let src = match &layer.source {
         LayerSource::Footage { item } | LayerSource::Solid { item } | LayerSource::Comp { item } => match p.item(*item).map(|i| &i.kind) {
+            // Earlier releases never marked a profile as read from the file (only an ACES
+            // OpenEXR gets one), so no key of theirs is for frames decoded with one.
+            Some(ItemKind::Footage(f)) if f.color_profile_detected => return vec![],
             // Those releases had no Tone Map HDR to SDR. While it converts HLG footage for SDR,
             // as the layer's source or in its precomp at any depth, the frames are other than
             // theirs, so none of their keys is kept.
             Some(ItemKind::Footage(_)) if tone_mapped(*item) => return Vec::new(),
             Some(ItemKind::Comp(_)) if p.comp_any_source(*item, |s| s.item().is_some_and(tone_mapped)) => return Vec::new(),
-            // Earlier releases never marked a profile as read from the file (only an ACES
-            // OpenEXR gets one), so no key of theirs is for frames decoded with one.
-            Some(ItemKind::Footage(f)) if f.color_profile_detected => return vec![],
             Some(ItemKind::Footage(f)) => {
                 let mut out = Vec::with_capacity(4);
                 for missing in [false, true] {

@@ -1188,6 +1188,7 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 regs.push(("form.error".into(), r.rect, error.clone()));
             }
         }
+        // A hidden field does not block OK: only the fields that show are checked.
         valid = f.error.is_none()
             && f.fields.iter().filter(|fl| f.shows(fl)).all(|field| match &field.kind {
                 FieldKind::StringList { items, .. } => !items.is_empty() && items.iter().all(|item| !item.text.is_empty()),
@@ -1270,6 +1271,12 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         app.dialog = None;
         app.dialog_state.form.preview = None;
     }
+}
+
+/// Whether `dialog` opens over Settings (GPU Information, Purge). It closes back to Settings only
+/// when Settings was open when it opened; a Purge from the menu closes to no dialog.
+pub(crate) fn opens_over_settings(dialog: Option<Dialog>) -> bool {
+    matches!(dialog, Some(Dialog::Info | Dialog::PurgeCaches))
 }
 
 /// Close the information dialog without abandoning a pending Settings transaction.

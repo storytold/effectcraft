@@ -984,7 +984,9 @@ impl Session {
     /// while it tracked; then nothing is saved and it returns what changed. No undo step: the
     /// frames are a cache of the strokes and the span (a stale copy is ignored).
     fn save_tracks(&mut self, cid: ItemId, lid: LayerId, uid: Uid, started: &Started, json: String) -> Option<&'static str> {
-        if let Some(what) = self.project.comp(cid).and_then(|c| c.layer(lid)).and_then(|l| changed_during_job(l, uid, started)) {
+        let layer = self.project.comp(cid)?.layer(lid)?;
+        layer.props.find_group(uid)?;
+        if let Some(what) = changed_during_job(layer, uid, started) {
             return Some(what);
         }
         self.edit_without_undo(|p| {

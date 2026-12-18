@@ -280,6 +280,161 @@ fn layer_style_controls_stay_reachable_in_a_small_window() {
     }
 }
 
+fn drop_shadow_angle(h: &Harness<'_, EffectcraftApp>) -> (bool, Option<f64>, String) {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let r = rect(h, "dialog.layerStyle.value.dropShadow/angle").expand(1.0);
+    let node = h
+        .query_all_by_role(Role::SpinButton)
+        .find(|n| n.accesskit_node().bounding_box().is_some_and(|b| r.contains(pos2((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0))))
+        .expect("the Angle control");
+    let a = node.accesskit_node();
+    (a.is_disabled(), a.numeric_value(), a.description().unwrap_or_default().to_string())
+}
+
+#[test]
+fn layer_style_angle_says_when_global_light_sets_it() {
+    let mut h = harness(1400.0);
+    h.state_mut().session.prefs.general.language = "en".into();
+    let lid = open_drop_shadow(&mut h, 100);
+    let set = |h: &mut Harness<'_, EffectcraftApp>, path: &str, value: serde_json::Value| {
+        h.state_mut().session.execute("prop.set", json!({"layer": lid, "path": format!("layerStyles/dropShadow/{path}"), "value": value})).unwrap();
+        h.run_steps(3);
+    };
+    set(&mut h, "angle", json!(45));
+    let (disabled, value, _) = drop_shadow_angle(&h);
+    assert!(!disabled && value == Some(45.0), "a new style's own Angle: {disabled} {value:?}");
+
+    set(&mut h, "useGlobalLight", json!(true));
+    let (disabled, value, why) = drop_shadow_angle(&h);
+    assert!(disabled, "Global Light sets the Angle");
+    assert_eq!(value, Some(120.0), "the global angle is shown");
+    assert!(why.contains("Global Light"), "{why}");
+    let at = in_view(&h, "dialog.layerStyle.value.dropShadow/angle");
+    drag(&mut h, at, at + vec2(60.0, 0.0));
+    assert_eq!(style_value(&mut h, lid, "angle"), 45.0, "dragging it changes nothing");
+
+    set(&mut h, "useGlobalLight", json!(false));
+    let (disabled, value, _) = drop_shadow_angle(&h);
+    assert!(!disabled && value == Some(45.0), "the own Angle is back: {disabled} {value:?}");
+}
+
+#[test]
+fn layer_style_angle_follows_expressions_on_global_light() {
+    use effectcraft_engine::keyframe::Value;
+    use effectcraft_engine::project::{Layer, Property};
+    use effectcraft_engine::render::{EvalCtx, ExprHost};
+
+    struct Literal;
+    impl ExprHost for Literal {
+        fn eval(&self, _: &EvalCtx<'_>, _: &Layer, prop: &Property, value: &Value) -> Result<Value, String> {
+            let text = &prop.expr.as_ref().ok_or("no expression")?.text;
+            let json = serde_json::from_str(text).map_err(|e| e.to_string())?;
+            value.coerce_json(&json).ok_or_else(|| text.clone())
+        }
+    }
+
+    let mut h = harness(1400.0);
+    h.state_mut().session.prefs.general.language = "en".into();
+    let lid = open_drop_shadow(&mut h, 100);
+    h.state_mut().session.expr = Some(std::sync::Arc::new(Literal));
+    let run = |h: &mut Harness<'_, EffectcraftApp>, command: &str, path: &str, key: &str, value: serde_json::Value| {
+        h.state_mut().session.execute(command, json!({"layer": lid, "path": format!("layerStyles/{path}"), key: value})).unwrap();
+        h.run_steps(3);
+    };
+    run(&mut h, "prop.set", "dropShadow/angle", "value", json!(45));
+
+    run(&mut h, "prop.setExpression", "dropShadow/useGlobalLight", "expression", json!("true"));
+    assert!(drop_shadow_switch_checked(&h), "the expression turns Use Global Light on, and its box shows it");
+    run(&mut h, "prop.setExpression", "blendingOptions/globalLightAngle", "expression", json!("70"));
+    let (disabled, value, _) = drop_shadow_angle(&h);
+    assert!(disabled && value == Some(70.0), "the expressions link the Angle and set it: {disabled} {value:?}");
+
+    run(&mut h, "prop.set", "dropShadow/useGlobalLight", "value", json!(true));
+    run(&mut h, "prop.setExpression", "dropShadow/useGlobalLight", "expression", json!("false"));
+    let (disabled, value, _) = drop_shadow_angle(&h);
+    assert!(!disabled && value == Some(45.0), "the expression unlinks the Angle: {disabled} {value:?}");
+    assert!(!drop_shadow_switch_checked(&h), "and its box is unchecked");
+}
+
+/// Whether the Use Global Light check box of Drop Shadow is checked.
+fn drop_shadow_switch_checked(h: &Harness<'_, EffectcraftApp>) -> bool {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let r = rect(h, "dialog.layerStyle.value.dropShadow/useGlobalLight").expand(1.0);
+    let node = h
+        .query_all_by_role(Role::CheckBox)
+        .find(|n| n.accesskit_node().bounding_box().is_some_and(|b| r.contains(pos2((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0))))
+        .expect("the Use Global Light check box");
+    matches!(node.accesskit_node().toggled(), Some(Toggled::True))
+}
+
+/// The colour of a layer style's row is read from its colour well, even though the row names it.
+#[test]
+fn layer_style_colour_well_says_its_colour() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let mut h = harness(1400.0);
+    h.state_mut().session.prefs.general.language = "en".into();
+    open_drop_shadow(&mut h, 100);
+    let r = rect(&h, "dialog.layerStyle.value.dropShadow/color").expand(1.0);
+    let value = h
+        .query_all_by_role(Role::ColorWell)
+        .find(|n| n.accesskit_node().bounding_box().is_some_and(|b| r.contains(pos2((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0))))
+        .expect("the Color well")
+        .accesskit_node()
+        .value();
+    assert!(value.as_deref().is_some_and(|v| v.len() == 7 && v.starts_with('#')), "the colour is read from the well: {value:?}");
+}
+
+fn style_number(h: &mut Harness<'_, EffectcraftApp>, lid: u64, path: &str) -> f64 {
+    h.state_mut().session.execute("prop.get", json!({"layer": lid, "path": format!("layerStyles/{path}")})).unwrap()["value"].as_f64().unwrap()
+}
+
+/// The Timeline's linked Angle is disabled, as the dialog's is: dragging its degrees or its
+/// revolutions changes neither the hidden own Angle nor the Global Light. Unlinked, the same drags
+/// change the own Angle, so they do reach it.
+#[test]
+fn timeline_linked_angle_ignores_drags() {
+    let mut h = harness(1400.0);
+    h.state_mut().session.prefs.general.language = "en".into();
+    let (lid, [styles, drop_group, angle]) = {
+        let s = &mut h.state_mut().session;
+        let l = s.active_comp().unwrap().layers[0].id.0;
+        s.execute("layer.style.add", json!({"layers": [l], "style": "dropShadow"})).unwrap();
+        s.execute("prop.set", json!({"layer": l, "path": "layerStyles/dropShadow/angle", "value": 45})).unwrap();
+        let comp = s.active_comp().unwrap();
+        let ls = comp.layers[0].layer_styles().unwrap();
+        let ds = ls.sub("dropShadow").unwrap();
+        (l, [ls.uid, ds.uid, ds.get("angle").unwrap().uid])
+    };
+    h.state_mut().ui.timeline.open_layers.insert(lid);
+    h.state_mut().ui.timeline.open_groups.insert(styles);
+    h.state_mut().ui.timeline.open_groups.insert(drop_group);
+    h.run_steps(3);
+    let deg = |h: &Harness<'_, EffectcraftApp>| rect(h, &format!("timeline.prop.{angle}.value")).center();
+    let rev = |h: &Harness<'_, EffectcraftApp>| rect(h, &format!("timeline.prop.{angle}.revolutions")).center();
+
+    let from = deg(&h);
+    drag(&mut h, from, from + vec2(40.0, 0.0));
+    let unlinked = style_number(&mut h, lid, "dropShadow/angle");
+    assert!(unlinked != 45.0, "unlinked, the Angle drags: {unlinked}");
+
+    h.state_mut().session.execute("prop.set", json!({"layer": lid, "path": "layerStyles/dropShadow/angle", "value": 45})).unwrap();
+    h.state_mut().session.execute("prop.set", json!({"layer": lid, "path": "layerStyles/dropShadow/useGlobalLight", "value": true})).unwrap();
+    h.run_steps(3);
+    let global = style_number(&mut h, lid, "blendingOptions/globalLightAngle");
+    let from = deg(&h);
+    drag(&mut h, from, from + vec2(40.0, 0.0));
+    let from = rev(&h);
+    drag(&mut h, from, from + vec2(40.0, 0.0));
+    assert_eq!(style_number(&mut h, lid, "dropShadow/angle"), 45.0, "linked, the own Angle does not drag");
+    assert_eq!(style_number(&mut h, lid, "blendingOptions/globalLightAngle"), global, "nor does the Global Light");
+}
+
 /// #1389: on a layer with no styles, Blending Options shows its controls instead of an empty
 /// page. Opening the dialog adds nothing; the first change creates the Layer Styles group, and
 /// the group and the whole drag are one undo step.
@@ -1143,4 +1298,29 @@ fn timeline_moved_editor_stays_put_when_clicked_and_its_room_outlasts_its_row_in
     assert!(h.state().auto.find(&format!("timeline.prop.{position}.value.0")).is_none(), "the row is out of view");
     assert_eq!(h.state().ui.timeline.outline_scroll, scrolled, "the horizontal scroll stays");
     assert!(h.state().auto.find("timeline.outlineScroll").is_some(), "and so does the scroll bar");
+}
+
+/// #4894: the Layer Styles dialog's Slider controls (Drop Shadow's Distance) give each typed value
+/// its own undo step, as the other number fields do. The value box is at the right of the slider.
+#[test]
+fn typed_layer_style_slider_values_are_one_undo_step_each() {
+    let mut h = harness(1400.0);
+    let lid = open_drop_shadow(&mut h, 100);
+    let field = "dialog.layerStyle.value.dropShadow/distance";
+    let before = h.state().session.history.undo.len();
+    for v in ["30", "40"] {
+        let r = rect(&h, field);
+        click(&mut h, pos2(r.max.x - 6.0, r.center().y));
+        h.run_steps(2);
+        assert!(h.ctx.egui_wants_keyboard_input(), "{field} takes the keyboard");
+        let select_all = |pressed| Event::Key { key: egui::Key::A, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::COMMAND };
+        h.input_mut().events.extend([select_all(true), select_all(false), Event::Text(v.into())]);
+        h.step();
+        // Tab leaves the field (Enter may also press the dialog's OK).
+        let tab = |pressed| Event::Key { key: egui::Key::Tab, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        h.input_mut().events.extend([tab(true), tab(false)]);
+        h.run_steps(3);
+        assert_eq!(style_value(&mut h, lid, "distance"), v.parse::<f64>().unwrap(), "{field}: {v} is applied");
+    }
+    assert_eq!(h.state().session.history.undo.len(), before + 2, "one undo step for each typed value");
 }

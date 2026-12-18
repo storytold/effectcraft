@@ -85,7 +85,7 @@ impl Pipe {
 
     /// How float footage `f` (OpenEXR, float TIFF; linear light) is decoded: as stored when
     /// Interpret As Linear Light encodes it afterwards (once, with
-    /// [`Pipe::linear_footage_space`]) or when a managed project converts it from a linear colour
+    /// [`Pipe::linear_footage_space`]), or when a managed project converts it from a linear colour
     /// profile read from the file (ACEScg, ACES2065-1: its values already are that space's); back
     /// into its HLG or PQ signal when the pipeline decodes its Rec. 2100 profile (with a working
     /// space, or HLG the tone map converts), so the light is decoded once, with float footage
