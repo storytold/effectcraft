@@ -222,13 +222,15 @@ impl Session {
         read
     }
 
-    /// A failed ordinary read (of the original or its proxy) is optional only
-    /// while the continuous draw can still supply the frame. Check the original
+    /// A continuous draw falls back to an ordinary read (of the original or its
+    /// proxy), so the item is refused only when both fail. Check the original
     /// lazily so an ordinary proxy render never needs to touch it.
     fn read_problem(&self, key: Read, f: &Footage) -> Option<String> {
         let Draw::Continuous(bits) = key.draw else { return self.footage.render_problem(f, RenderRead::Ordinary) };
         let draw = |fallback_failed| RenderRead::Continuous { scale: bits.map(f64::from_bits), fallback_failed };
-        if let Some(problem) = self.footage.render_problem(f, if key.proxy { RenderRead::Fallback } else { draw(false) }) {
+        if key.proxy
+            && let Some(problem) = self.footage.render_problem(f, RenderRead::Fallback)
+        {
             return Some(problem);
         }
         let why = self.footage.render_problem(f, RenderRead::Ordinary)?;
