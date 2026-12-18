@@ -611,6 +611,19 @@ impl<'a> Renderer<'a> {
         Renderer { accel, ..*self }
     }
 
+    /// The layer's first video effect (expression controls aside) has no accelerator kernel:
+    /// a GPU-resident stack would upload the source only to read it straight back for it.
+    pub fn first_effect_on_cpu(&self, layer: &Layer) -> bool {
+        let Some(fx) = layer.effects() else { return false };
+        let first = fx.groups().filter(|g| g.enabled).find_map(|g| match &g.kind {
+            GroupKind::Effect { effect } => {
+                effectcraft_effects::find(effect).filter(|s| !effectcraft_effects::audio_fx::is_audio_effect(s.id) && !s.id.starts_with("ec.control."))
+            }
+            _ => None,
+        });
+        first.is_some_and(|s| !(s.gpu && self.active_accel().is_some_and(|a| a.supports_effect(s.id))))
+    }
+
     /// The accelerator to use for this render, if any (see [`Backend`]).
     pub fn active_accel(&self) -> Option<&'a dyn Accelerator> {
         let a = self.accel?;
@@ -917,13 +930,18 @@ impl<'a> Renderer<'a> {
             .filter(|(_, _, s)| !effectcraft_effects::audio_fx::is_audio_effect(s.id))
             .collect();
         let accel = self.active_accel();
+        let on_gpu = |s: &effectcraft_effects::EffectSpec| s.gpu && accel.is_some_and(|a| a.supports_effect(s.id));
         let mut k = 0;
         while k < stack.len() {
             let (i, g, spec) = stack[k];
+            // Expression controls (pass-through) right before a CPU effect stay here: on the
+            // accelerator they would upload the frame only to read it straight back.
+            let controls = stack[k..].iter().take_while(|(_, _, s)| s.id.starts_with("ec.control.")).count();
+            let controls_then_cpu = controls > 0 && stack.get(k + controls).is_some_and(|(_, _, s)| !on_gpu(s));
             // A run of GPU effects goes to the accelerator in one go.
             if let Some(a) = accel
-                && spec.gpu
-                && a.supports_effect(spec.id)
+                && on_gpu(spec)
+                && !controls_then_cpu
             {
                 let run: Vec<_> = stack[k..].iter().take_while(|(_, _, s)| s.gpu && a.supports_effect(s.id)).collect();
                 let params: Vec<Params> = run.iter().map(|(_, g, _)| self.effect_params(ctx, layer, g)).collect();
