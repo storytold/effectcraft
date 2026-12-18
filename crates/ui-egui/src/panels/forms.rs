@@ -1115,7 +1115,8 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     }
 }
 
-/// Whether `dialog` opens over Settings (GPU Information, Purge) and closes back to it.
+/// Whether `dialog` opens over Settings (GPU Information, Purge). It closes back to Settings only
+/// when Settings was open when it opened; a Purge from the menu closes to no dialog.
 pub(crate) fn opens_over_settings(dialog: Option<Dialog>) -> bool {
     matches!(dialog, Some(Dialog::Info | Dialog::PurgeCaches))
 }

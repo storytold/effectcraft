@@ -1,11 +1,13 @@
 //! #4895: Purge asks before it empties the caches, says what is lost, and keeps them on Cancel,
 //! the button focused when it opens, and on Escape. Agents running `edit.purge` are not asked.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use effectcraft_engine::Session;
 use effectcraft_engine::storage::StorageHost;
 use effectcraft_render::reads::ReadFiles;
+use effectcraft_ui_egui::theme::{ThemeKind, Tokens, contrast_ratio};
 use effectcraft_ui_egui::{Dialog, EffectcraftApp, menus};
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, pos2};
@@ -229,11 +231,23 @@ fn purge_asks_again_when_another_disk_cache_replaced_the_one_described() {
 
 struct BrowserStorage {
     cleared: Mutex<Vec<String>>,
+    enabled: AtomicBool,
+    bytes: AtomicU64,
+}
+
+impl BrowserStorage {
+    fn new(bytes: u64) -> Self {
+        Self { cleared: Mutex::default(), enabled: AtomicBool::new(true), bytes: AtomicU64::new(bytes) }
+    }
 }
 
 impl StorageHost for BrowserStorage {
     fn info(&self) -> Value {
-        json!({"diskCache": {"enabled": true, "entries": 1, "bytes": 4}})
+        // As the web app reports it: no size while the disk cache is off.
+        if !self.enabled.load(Ordering::SeqCst) {
+            return json!({"diskCache": {"enabled": false}});
+        }
+        json!({"diskCache": {"enabled": true, "entries": 1, "bytes": self.bytes.load(Ordering::SeqCst)}})
     }
     fn request_persist(&self) -> Value {
         json!({"requested": true})
@@ -250,8 +264,8 @@ impl StorageHost for BrowserStorage {
 fn web_purge_asks_again_when_another_browser_storage_replaced_the_one_described() {
     let mut h = harness("web");
     set_prefs(&mut h, json!({"disk.diskCacheEnabled": false}));
-    let first = Arc::new(BrowserStorage { cleared: Mutex::default() });
-    let second = Arc::new(BrowserStorage { cleared: Mutex::default() });
+    let first = Arc::new(BrowserStorage::new(4));
+    let second = Arc::new(BrowserStorage::new(4));
     h.state_mut().session.storage = Some(first.clone() as Arc<dyn StorageHost>);
     invoke(&mut h, "disk");
     assert!(h.query_by_label_contains("Delete the disk cache (4 bytes)").is_some(), "describes the browser's disk cache");
@@ -263,4 +277,97 @@ fn web_purge_asks_again_when_another_browser_storage_replaced_the_one_described(
     assert_eq!(h.state().dialog, None);
     assert!(first.cleared.lock().unwrap().is_empty());
     assert_eq!(*second.cleared.lock().unwrap(), vec!["diskCache".to_string()]);
+}
+
+/// A purge over GPU Information, or asked again while its prompt is open, still returns to
+/// Settings when the prompt closes: the Settings the user had open is not dropped.
+#[test]
+fn a_purge_over_gpu_information_or_its_open_prompt_returns_to_settings() {
+    let mut h = harness("over-settings");
+    cache_one_frame(&mut h);
+    let ctx = h.ctx.clone();
+    menus::invoke(h.state_mut(), &ctx, "app.settings", json!({"page": "disk"})).unwrap();
+    h.run_steps(4);
+    h.state_mut().dialog = Some(Dialog::Info);
+    h.run_steps(2);
+    invoke(&mut h, "disk");
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    assert_eq!((h.state().dialog, entries(&h)), (Some(Dialog::Settings), 1), "a purge over GPU Information goes back to Settings");
+
+    invoke(&mut h, "disk");
+    invoke(&mut h, "all");
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    assert_eq!((h.state().dialog, entries(&h)), (Some(Dialog::Settings), 1), "a second purge while the prompt is open still goes back to Settings");
+}
+
+/// A press held on Purge while another purge replaces the open prompt does not answer the new
+/// prompt on release: the press began on the prompt for the cache it described.
+#[test]
+fn a_held_press_on_purge_does_not_answer_a_purge_that_replaced_the_open_prompt() {
+    let mut h = harness("held-replace");
+    cache_one_frame(&mut h);
+    invoke(&mut h, "disk");
+    click_with_hold(&mut h, "dialog.purge.purge", |h| {
+        invoke(h, "all");
+    });
+    assert_eq!((h.state().dialog, entries(&h)), (Some(Dialog::PurgeCaches), 1), "the replacement asks again");
+    assert_eq!(focused(&h), Some((Role::Button, "Cancel".into())), "Cancel is focused");
+    click(&mut h, "dialog.purge.purge");
+    assert_eq!((h.state().dialog, entries(&h)), (None, 0), "a click on Purge after that answers the prompt");
+}
+
+/// The size the prompt names is read while it is open, so it follows the browser's disk cache.
+#[test]
+fn the_prompt_names_the_browser_disk_cache_size_as_it_is_while_open() {
+    let mut h = harness("web-size");
+    set_prefs(&mut h, json!({"disk.diskCacheEnabled": false}));
+    let storage = Arc::new(BrowserStorage::new(4));
+    h.state_mut().session.storage = Some(storage.clone() as Arc<dyn StorageHost>);
+    invoke(&mut h, "disk");
+    assert!(h.query_by_label_contains("Delete the disk cache (4 bytes)").is_some(), "describes the size when it opens");
+    storage.bytes.store(4096, Ordering::SeqCst);
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("Delete the disk cache (4 bytes)").is_none(), "the size grew while the prompt stayed open");
+    assert!(h.query_by_label_contains("Delete the disk cache (").is_some(), "still names a size");
+}
+
+/// A disk cache that is off has no size to name: the prompt leaves the disk clause out rather than
+/// offering to delete a cache of zero bytes.
+#[test]
+fn the_prompt_does_not_offer_to_delete_a_disk_cache_that_is_off() {
+    let mut h = harness("web-off");
+    set_prefs(&mut h, json!({"disk.diskCacheEnabled": false}));
+    let storage = Arc::new(BrowserStorage::new(4));
+    storage.enabled.store(false, Ordering::SeqCst);
+    h.state_mut().session.storage = Some(storage.clone() as Arc<dyn StorageHost>);
+    invoke(&mut h, "disk");
+    assert!(h.query_by_label_contains("Delete the disk cache").is_none(), "no delete offer");
+    assert!(h.query_by_label_contains("(0 bytes)").is_none(), "no zero size");
+    assert!(h.query_by_label_contains("The disk cache is off").is_some(), "says it is off");
+}
+
+/// In the web app, switching the disk cache on or off keeps the same browser storage, yet the open
+/// prompt asks again about it, and Purge clears nothing until it is answered again.
+#[test]
+fn web_purge_asks_again_when_the_browser_disk_cache_is_switched_off() {
+    let mut h = harness("web-toggle");
+    set_prefs(&mut h, json!({"disk.diskCacheEnabled": false}));
+    let storage = Arc::new(BrowserStorage::new(4));
+    h.state_mut().session.storage = Some(storage.clone() as Arc<dyn StorageHost>);
+    invoke(&mut h, "disk");
+    press_purge_after(&mut h, |_| storage.enabled.store(false, Ordering::SeqCst));
+    assert_eq!(h.state().dialog, Some(Dialog::PurgeCaches), "asks again once the cache is off");
+    assert!(storage.cleared.lock().unwrap().is_empty(), "nothing cleared");
+    press_purge_after(&mut h, |_| {});
+    assert_eq!(h.state().dialog, None);
+    assert_eq!(*storage.cleared.lock().unwrap(), vec!["diskCache".to_string()], "cleared once answered again");
+}
+
+/// The Purge label clears 4.5:1 on the danger fill in every theme.
+#[test]
+fn the_purge_label_clears_4_5_to_1_on_the_danger_fill() {
+    for kind in [ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light] {
+        let t = Tokens::for_kind(kind);
+        assert!(contrast_ratio(t.on_danger, t.danger) >= 4.5, "{kind:?}");
+    }
 }
