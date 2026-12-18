@@ -120,8 +120,10 @@ pub trait Exporter: Send + Sync {
     fn supports_skip_existing(&self, _settings: &effectcraft_project::render_queue::RenderSettings) -> bool {
         false
     }
-    /// Render and write one item (blocking). `progress(done, total)` returns `false` to cancel;
-    /// a cancelled export removes the files it opened for that output and returns `Err("cancelled")`.
+    /// Render and write one item (blocking). When `progress(done, total)` returns `false`,
+    /// return `Err("cancelled")` and clean up the output. For a staged timeline movie,
+    /// leave files in place because another project may already reference them.
+    /// The timeline owner removes only empty staging directories.
     /// Completed earlier queue items and unrelated files must be preserved.
     fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String>;
     /// Render a timeline movie privately, without publishing it to the browser's download queue.
