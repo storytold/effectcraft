@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use effectcraft_engine::media_cache;
 use effectcraft_engine::project::{Footage, ItemId, ItemKind, Layer, LayerSource, Project, Property};
@@ -46,12 +46,17 @@ impl PeakKey {
     }
 }
 
-type Summaries = HashMap<PeakKey, Option<Arc<Summary>>>;
+struct Entry {
+    key: PeakKey,
+    path: String,
+    result: Arc<OnceLock<Arc<Summary>>>,
+}
 
-/// Summaries by footage item, picture origin and duration (`None` while computing).
+/// Keep only the latest request for each footage item. A worker finishing
+/// after a relink can fill only its own slot, never the replacement's.
 #[derive(Default)]
 pub struct Cache {
-    map: Arc<Mutex<Summaries>>,
+    map: Mutex<HashMap<ItemId, Entry>>,
 }
 
 /// The footage item whose audio a layer plays, when it has audio.
@@ -102,11 +107,14 @@ pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Optio
     let ItemKind::Footage(f) = &app.session.project.item(item)?.kind else { return None };
     let key = PeakKey::new(item, f);
     let mut m = app.waveforms.map.lock().ok()?;
-    if let Some(s) = m.get(&key) {
-        return s.clone();
+    if let Some(entry) = m.get(&item)
+        && entry.key == key
+        && entry.path == f.path
+    {
+        return entry.result.get().cloned();
     }
-    m.insert(key, None);
-    let (f, footage, map, ctx) = (f.clone(), app.session.footage.clone(), app.waveforms.map.clone(), ctx.clone());
+    let entry = Entry { key, path: f.path.clone(), result: Arc::default() };
+    let (f, footage, result, ctx) = (f.clone(), app.session.footage.clone(), entry.result.clone(), ctx.clone());
     // Settings ▸ Disk ▸ Database and Cache Folder: summaries are kept on disk between sessions.
     let cache = app.session.media_cache_folder();
     std::thread::Builder::new()
@@ -125,12 +133,11 @@ pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Optio
                     p
                 }
             };
-            if let Ok(mut m) = map.lock() {
-                m.insert(key, Some(Arc::new(Summary { bins_per_sec: BINS_PER_SEC, peaks })));
-            }
+            let _ = result.set(Arc::new(Summary { bins_per_sec: BINS_PER_SEC, peaks }));
             ctx.request_repaint();
         })
         .ok()?;
+    m.insert(item, entry);
     None
 }
 
@@ -189,6 +196,28 @@ mod tests {
     use effectcraft_engine::time::FrameRate;
 
     #[test]
+    fn changing_a_clip_clock_or_duration_replaces_its_waveform() {
+        let mut app = EffectcraftApp::new(Default::default());
+        let ctx = egui::Context::default();
+        let f = Footage { path: "clip.mpg".into(), has_audio: true, ..Default::default() };
+        let item = Arc::make_mut(&mut app.session.project).add_item("clip", Label::None, None, ItemKind::Footage(f));
+        let mut previous = None;
+        for (path, picture, seconds) in [("clip.mpg", false, 1.0), ("clip.mpg", true, 1.0), ("clip.mpg", true, 2.0), ("new.mpg", true, 2.0)] {
+            let ItemKind::Footage(f) = &mut Arc::make_mut(&mut app.session.project).item_mut(item).unwrap().kind else { panic!() };
+            f.path = path.into();
+            f.mpeg_picture_clock = picture;
+            f.duration = Tick::from_seconds_f64(seconds);
+            assert!(summary(&app, &ctx, item).is_none());
+            let entries = app.waveforms.map.lock().unwrap();
+            assert_eq!(entries.len(), 1);
+            let slot = entries[&item].result.clone();
+            if let Some(old) = previous.replace(slot.clone()) {
+                assert!(!Arc::ptr_eq(&old, &slot));
+            }
+        }
+    }
+
+    #[test]
     fn longer_program_stream_does_not_reuse_short_waveform() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("clip.mpg");
@@ -196,8 +225,6 @@ mod tests {
         let mut f = Footage { path: src.to_str().unwrap().into(), duration: Tick::from_seconds_f64(1.0), ..Default::default() };
         let item = ItemId(1);
         let short = PeakKey::new(item, &f);
-        let mut summaries = Summaries::new();
-        summaries.insert(short, None); // The old worker is still running.
         let file = short.file(dir.path(), &f.path).unwrap();
         let peaks = audio::footage_peaks(&Half, item, &f, f.duration, BINS_PER_SEC);
         media_cache::store_peaks(&file, &peaks).unwrap();
@@ -205,7 +232,6 @@ mod tests {
 
         f.duration = Tick::from_seconds_f64(1.25);
         let full = PeakKey::new(item, &f);
-        assert!(!summaries.contains_key(&full));
         assert!(media_cache::load_peaks(&full.file(dir.path(), &f.path).unwrap()).is_none());
     }
 
