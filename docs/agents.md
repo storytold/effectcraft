@@ -991,12 +991,17 @@ effectcraft-cli exec file.exportTimeline '{"comp":"Main","path":"Main.otio","pre
 layers are rendered to ProRes 4444 movies next to the document. By default, a nested composition
 with Essential Properties overrides needs its own movie if it overlaps the exported interval.
 If it cannot be rendered, export fails. With `prerender: "none"`, the timeline uses the master values and reports a warning.
-On desktop, movies for overridden instances go into fresh `EffectCraft-Media-*` folders.
-Other pre-renders, such as text layers, are loose movies beside the document. Move both
-the folders and the loose movies with the timeline. Formats that store absolute paths
-may require you to relink the movies. Automation needs write access to the document and
-its containing folder. The browser gives each overridden instance a fresh movie name.
-A failed browser export can leave unreferenced movies in the page's file table.
+On desktop, each pre-render gets a fresh `EffectCraft-Media-*` folder beside the
+timeline. Move those folders with the document. Older exports can also have loose movies
+beside the timeline. Formats with absolute paths may require you to relink the movies.
+Automation needs write access to the document and its containing folder.
+
+In the browser, a timeline with pre-renders downloads as one ZIP after all required
+movies succeed. Extract the files together. The document and its movies also share the
+browser's storage policy. Keep the ZIP as a backup in case storage fills up or is cleared.
+The document and movies together can contain up to 256 MiB before packaging.
+For larger exports use the desktop app.
+
 The command returns `{path, format,
 sequences, videoTracks, audioTracks, clips, prerendered, warnings}`. Native `.prproj` files are
 not read or written.

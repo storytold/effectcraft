@@ -14,7 +14,7 @@
 //! | `config/<name>` | settings (`prefs.json`), shortcut presets, the recovery sentinel, the session snapshot |
 //! | `files<path>` | the virtual file table: imported media, saved projects, auto-saves (`/EffectCraft Auto-Save/…`) |
 //!
-//! Render outputs go into the file table unpersisted (they download instead).
+//! Render Queue outputs download without persisting. Timeline movies persist with the document.
 //!
 //! This module is plain Rust (no browser APIs) so it is unit-tested natively.
 
@@ -220,6 +220,38 @@ impl Store {
         if persist {
             self.changed();
         }
+    }
+
+    /// Offer one complete archive, then queue its media and finally the document for persistence.
+    /// The document is last. A rejected download leaves the previous timeline untouched.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn publish_timeline(&self, files: Vec<(String, Arc<[u8]>)>, download: impl FnOnce(&[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
+        let mut names = std::collections::HashSet::new();
+        let mut zip = craft_zip::Writer::new();
+        let mut total = 0usize;
+        for (index, (path, bytes)) in files.iter().enumerate() {
+            let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+            if name.is_empty() || name.len() > 255 || matches!(name, "." | "..") || !names.insert(name.to_lowercase()) {
+                return Err(std::io::Error::other("timeline archive needs distinct file names of at most 255 bytes"));
+            }
+            if index + 1 < files.len() && self.file(path).is_some() {
+                return Err(std::io::Error::other(format!("timeline movie already exists: {path}")));
+            }
+            total = total.saturating_add(bytes.len());
+            if total > 256 << 20 {
+                return Err(std::io::Error::other("timeline download exceeds 256 MiB. Export a shorter composition or use the desktop app"));
+            }
+            zip.add(name, bytes, craft_zip::Compression::Stored).map_err(std::io::Error::other)?;
+        }
+        download(&zip.finish().map_err(std::io::Error::other)?)?;
+        let now = self.now();
+        let mut mirror = self.lock();
+        for (path, data) in files {
+            mirror.put(&file_key(&path), data, now, true);
+        }
+        drop(mirror);
+        self.changed();
+        Ok(())
     }
 
     /// Size and content hash of the file under `path`. The hash is stored on the entry so a
@@ -480,6 +512,40 @@ mod tests {
         let s = Arc::new(Store::default());
         let _ = s.clock.set(|| 1_000.0);
         s
+    }
+
+    #[test]
+    fn timeline_movies_download_together_and_survive_reload() {
+        let s = store();
+        let files = vec![
+            ("/edit/a.mov".to_owned(), Arc::from(&b"first"[..])),
+            ("/edit/b.mov".to_owned(), Arc::from(&b"second"[..])),
+            ("/edit/Cut.xml".to_owned(), Arc::from(&b"timeline"[..])),
+        ];
+        s.put_file("/edit/Cut.xml", Arc::from(&b"original"[..]), true);
+        s.lock().take_pending();
+        assert!(s.publish_timeline(files.clone(), |_| Err(std::io::Error::other("failed"))).is_err());
+        assert!(s.file("/edit/a.mov").is_none() && !s.lock().has_pending());
+        assert_eq!(&*s.file("/edit/Cut.xml").unwrap(), b"original");
+        s.publish_timeline(files.clone(), |archive| {
+            let mut zip = craft_zip::Archive::open(archive, craft_zip::Limits { max_entries: 3, max_total_bytes: 64 }).unwrap();
+            for (name, data) in &files {
+                assert_eq!(zip.read(name.trim_start_matches("/edit/"), 64).unwrap().as_deref(), Some(data.as_ref()));
+            }
+            assert!(s.file("/edit/a.mov").is_none());
+            Ok(())
+        })
+        .unwrap();
+        let restored = store();
+        let writes = s.lock().take_pending();
+        assert_eq!(writes.last().unwrap().key, file_key("/edit/Cut.xml"));
+        for write in writes {
+            restored.lock().load(&write.key, write.data.unwrap(), write.modified);
+        }
+        for (path, bytes) in &files {
+            assert_eq!(restored.file(path).as_ref(), Some(bytes));
+        }
+        assert!(restored.publish_timeline(files, |_| Ok(())).is_err());
     }
 
     #[test]

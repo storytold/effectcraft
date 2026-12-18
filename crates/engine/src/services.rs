@@ -40,6 +40,11 @@ pub trait Services: Send + Sync {
         Ok(bytes)
     }
     fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()>;
+    /// Offer the timeline and its staged media together, after every required picture succeeded.
+    #[cfg(target_arch = "wasm32")]
+    fn write_timeline(&self, _path: &str, _data: &[u8], _movies: Vec<(String, Vec<u8>)>) -> std::io::Result<()> {
+        Err(std::io::Error::other("this host cannot publish timeline movies"))
+    }
     /// Whether a file exists (the background footage check after open).
     fn exists(&self, path: &str) -> bool {
         std::path::Path::new(path).exists()

@@ -1,14 +1,10 @@
-//! Native pre-render files stay private until the app can check the current project.
+//! Pre-rendered movies remain private until the timeline is ready to publish.
 
-#[cfg(not(target_arch = "wasm32"))]
-use crate::EngineError;
-use crate::Session;
+use crate::{EngineError, Session};
 
 pub(super) const MAX_MOVIES: usize = 4096;
 
-/// Browser rendering publishes each movie into the page's file table before
-/// the document is ready. Use a fresh leaf name even for another format with
-/// the same stem. A later failed export must leave existing references intact.
+/// A new browser timeline must not replace an earlier document's movie.
 #[cfg(any(target_arch = "wasm32", test))]
 pub(super) fn browser_instance_path(path: &str, millis: u128, exists: impl Fn(&str) -> bool) -> Result<String, String> {
     let stem = path.strip_suffix(".mov").unwrap_or(path);
@@ -33,6 +29,8 @@ fn browser_instance_movies_survive_same_stem_exports_in_one_tick() {
 
 pub(super) struct Movie {
     pub path: String,
+    #[cfg(target_arch = "wasm32")]
+    pub bytes: Vec<u8>,
     #[cfg(not(target_arch = "wasm32"))]
     directory: tempfile::TempDir,
 }
@@ -53,12 +51,12 @@ impl Movie {
         #[cfg(target_arch = "wasm32")]
         {
             // spawn_task is synchronous on WASM, so session mutations cannot interleave.
-            Ok(Self { path: path.to_string() })
+            Ok(Self { path: path.to_string(), bytes: Vec::new() })
         }
     }
 }
 
-pub(super) fn commit(movies: Vec<Movie>, session: &Session, write_document: impl FnOnce() -> crate::Result<()>) -> crate::Result<()> {
+pub(super) fn commit(movies: Vec<Movie>, session: &Session, path: &str, bytes: &[u8]) -> crate::Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         const FILES_PER_MOVIE: usize = 8;
@@ -101,12 +99,15 @@ pub(super) fn commit(movies: Vec<Movie>, session: &Session, write_document: impl
     }
     // Keep the guard until the document write succeeds. A failed write
     // drops only this export's private folders, leaving earlier movies intact.
-    write_document()?;
+    #[cfg(target_arch = "wasm32")]
+    if !movies.is_empty() {
+        let media = movies.into_iter().map(|movie| (movie.path, movie.bytes)).collect();
+        return session.services.write_timeline(path, bytes, media).map_err(|e| EngineError::Other(format!("cannot write {path}: {e}")));
+    }
+    session.write_output(path, bytes)?;
     #[cfg(not(target_arch = "wasm32"))]
     for movie in movies {
         let _ = movie.directory.keep();
     }
-    #[cfg(target_arch = "wasm32")]
-    let _ = (movies, session);
     Ok(())
 }

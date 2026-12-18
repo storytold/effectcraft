@@ -44,6 +44,18 @@ impl Exporter for FileExporter {
         effectcraft_engine::render::passes::block_on(self.export_async(job, progress))
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn timeline_movie(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(ExportResult, Vec<u8>), String> {
+        let files = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let output = files.clone();
+        let sink = move |path: &str, data| {
+            output.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(path.to_owned(), data);
+        };
+        let result = Self { sink: Some(Arc::new(sink)) }.export(job, progress)?;
+        let movie = files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&result.path).ok_or("missing timeline movie")?;
+        Ok((result, movie))
+    }
+
     fn export_async<'a>(
         &'a self,
         job: &'a ExportJob<'a>,
