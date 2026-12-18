@@ -12,6 +12,8 @@
 //! Paths are compared by their parts, split on `/` and `\`, so a project made on Windows relinks on
 //! macOS and the other way round.
 
+use std::io;
+
 use effectcraft_project::{Footage, FootageKind, ItemId, ItemKind, Project};
 use serde_json::{Value, json};
 
@@ -117,13 +119,162 @@ pub(crate) fn moved_candidates(project_dir: &str, path: &str) -> Vec<String> {
     (1..=MOVED_PARTS.min(p.len())).rev().filter_map(|k| p.get(p.len() - k..)).map(|tail| join(project_dir, tail)).collect()
 }
 
+/// File size and time alone cannot distinguish two files exchanged
+/// between the probe and publication. Browser writes have unique versions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Version {
+    stamp: crate::footage_reload::Stamp,
+    identity: Option<(u64, u64, Option<u64>)>,
+}
+
+impl Version {
+    fn of(input: &crate::PictureInput) -> Option<Self> {
+        match input {
+            crate::PictureInput::Bytes { data, version } => Some(Self { stamp: (data.len() as u64, u128::from(*version)), identity: None }),
+            #[cfg(any(unix, windows))]
+            crate::PictureInput::File(file) => {
+                let meta = file.metadata().ok()?;
+                #[cfg(unix)]
+                let id = {
+                    use std::os::unix::fs::MetadataExt;
+                    (meta.dev(), meta.ino(), None)
+                };
+                #[cfg(windows)]
+                let id = crate::windows_file_id(file).ok()?;
+                Some(Self { stamp: crate::services::metadata_stamp(&meta)?, identity: Some(id) })
+            }
+            #[cfg(not(any(unix, windows)))]
+            crate::PictureInput::File(_) => None,
+        }
+    }
+}
+
+/// Capture the version before probing. A background result can sit in the
+/// job queue while another application finishes writing the same path.
+pub(crate) struct Candidate {
+    pub footage: Footage,
+    pub(super) stamp: Option<Version>,
+}
+
+impl Candidate {
+    pub(crate) fn probe(services: &dyn Services, importer: &dyn crate::Importer, path: &str, picture: bool) -> std::result::Result<Self, String> {
+        let (input, version) =
+            Self::open_candidate(services, path).map_err(|e| e.to_string())?.ok_or_else(|| "file changed while opening it; try again".to_string())?;
+        let footage = if picture { importer.probe_picture_clock(path, input)? } else { importer.probe_relink(path, input)? };
+        Ok(Self { footage, stamp: Some(version) })
+    }
+
+    /// A concurrent write invalidates only this candidate. A refused open
+    /// must remain an error so it cannot promote a less preferred location.
+    fn open_candidate(services: &dyn Services, path: &str) -> io::Result<Option<(crate::PictureInput, Version)>> {
+        let before = services.stamp(path);
+        let input = services.picture_input(path)?;
+        let unavailable = || io::Error::other("cannot verify the file version for footage recovery");
+        let version = Version::of(&input).ok_or_else(unavailable)?;
+        Ok((version.stamp == before.ok_or_else(unavailable)?).then_some((input, version)))
+    }
+
+    /// Read a selected still from the same handle whose version we recheck at apply time.
+    pub(crate) fn selected_still(services: &dyn Services, saved: &Footage, measure: impl FnOnce(Vec<u8>) -> Option<Footage>) -> Option<Self> {
+        use std::io::Read;
+        let input = services.picture_input(&saved.path).ok()?;
+        let version = Version::of(&input)?;
+        let bytes = match input {
+            crate::PictureInput::Bytes { data, .. } => data.to_vec(),
+            crate::PictureInput::File(file) => {
+                let len = version.stamp.0;
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(usize::try_from(len).ok()?).ok()?;
+                file.take(len).read_to_end(&mut bytes).ok()?;
+                if bytes.len() as u64 != len {
+                    return None;
+                }
+                bytes
+            }
+        };
+        Some(Self { footage: measure(bytes)?, stamp: Some(version) })
+    }
+
+    // Location-based recovery keeps the saved metadata. Only picture-clock
+    // edits require a probe, since playback refuses an indexed-only source.
+    fn moved(services: &dyn Services, importer: Option<&dyn crate::Importer>, footage: Footage) -> io::Result<Option<Self>> {
+        let stamp = if footage.mpeg_picture_clock {
+            let Some(importer) = importer else { return Ok(None) };
+            let Some((input, version)) = Self::open_candidate(services, &footage.path)? else { return Ok(None) };
+            if !importer.probe_picture_clock(&footage.path, input).is_ok_and(|f| f.mpeg_picture_clock) {
+                return Ok(None);
+            }
+            Some(version)
+        } else {
+            None
+        };
+        Ok(Some(Self { footage, stamp }))
+    }
+
+    fn check_version(&self, services: &dyn Services) -> io::Result<bool> {
+        let Some(version) = self.stamp else { return Ok(true) };
+        let path = &self.footage.path;
+        if version.identity.is_some() {
+            return Ok(Version::of(&services.picture_input(path)?) == Some(version));
+        }
+        Ok(services.stamp(path) == Some(version.stamp))
+    }
+
+    pub(crate) fn current(&self, services: &dyn Services) -> bool {
+        self.check_version(services).unwrap_or(false)
+    }
+}
+
+/// Keep compatible alternatives in preference order until the edit is applied.
+/// Even an ordinary file can disappear while the result waits to be applied.
+pub(crate) struct Locations(Vec<Candidate>);
+
+impl Locations {
+    pub(crate) fn check(services: &dyn Services, importer: Option<&dyn crate::Importer>, paths: impl IntoIterator<Item = Footage>) -> Option<Self> {
+        let mut locations = Vec::new();
+        for f in paths {
+            // A visible path may still be refused by the retained directory
+            // grant. Only a missing or incompatible file permits a fallback.
+            match Candidate::moved(services, importer, f) {
+                Ok(Some(candidate)) => locations.push(candidate),
+                Ok(None) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => break,
+            }
+        }
+        (!locations.is_empty()).then_some(Self(locations))
+    }
+
+    pub(crate) fn current(self, services: &dyn Services) -> Option<Footage> {
+        for candidate in self.0 {
+            // The grant can also change after the worker finishes.
+            match candidate.check_version(services) {
+                Ok(true) if candidate.stamp.is_some() || services.exists(&candidate.footage.path) => return Some(candidate.footage),
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => break,
+            }
+        }
+        None
+    }
+}
+
 /// A missing item found again under a moved project's folder ([`moved_candidates`]), with its
 /// sequence frames moved alongside.
-pub(crate) fn find_moved(services: &dyn Services, project_dir: &str, f: &Footage) -> Option<Footage> {
-    moved_candidates(project_dir, &f.path).into_iter().filter(|c| services.exists(c)).find_map(|hit| {
+pub(crate) fn find_moved(
+    inventory: &dyn Services,
+    services: &dyn Services,
+    importer: Option<&dyn crate::Importer>,
+    project_dir: &str,
+    f: &Footage,
+) -> Option<Locations> {
+    // A restricted check must not prefer a shorter suffix just because
+    // it cannot inspect a better match available to the project.
+    let paths = moved_candidates(project_dir, &f.path).into_iter().filter(|c| inventory.exists(c)).take_while(|c| services.exists(c)).filter_map(|hit| {
         let (old_root, new_root) = moved_root(&f.path, &hit)?;
         moved_footage(f, |q| if q == f.path { Some(hit.clone()) } else { remap(q, &old_root, &new_root) })
-    })
+    });
+    Locations::check(services, importer, paths)
 }
 
 /// The folder a project file is in, with the path's own separator and its leading `/` or UNC `\\`.
@@ -171,14 +322,15 @@ fn apply(s: &mut Session, label: &str, found: Vec<(ItemId, Footage)>) -> Result<
 /// and by Replace Footage on a missing item.
 pub(crate) fn moved_with(s: &Session, item: ItemId, old_path: &str, new_path: &str) -> Vec<(ItemId, Footage)> {
     let Some((old_root, new_root)) = moved_root(old_path, new_path) else { return vec![] };
-    let services = s.services.clone();
+    let services = s.recovery_services();
     let new_dir = project_dir(new_path);
     let mut found = vec![];
     for (id, f) in missing_items(s) {
         if id == item {
             continue;
         }
-        let same_place = moved_footage(&f, |q| remap(q, &old_root, &new_root)).filter(|nf| present(services.as_ref(), &s.stored_paths, nf));
+        let same_place = moved_footage(&f, |q| remap(q, &old_root, &new_root));
+        let relative = same_place.as_ref().map(|nf| nf.path.clone());
         let same_folder = || {
             let dir = new_dir.as_deref()?;
             let dir_parts = parts(dir);
@@ -186,14 +338,19 @@ pub(crate) fn moved_with(s: &Session, item: ItemId, old_path: &str, new_path: &s
             let old_dir: Vec<&str> = parts(&f.path).get(..old_dir_len)?.to_vec();
             moved_footage(&f, |q| remap(q, &old_dir, dir).or_else(|| Some(join(dir, &[file_name(q)])))).filter(|nf| {
                 // Only frames in that one folder (a name match, not a guess deeper down).
-                present(services.as_ref(), &s.stored_paths, nf) && parts(&nf.path).len() == dir_parts.len() + 1
+                Some(&nf.path) != relative.as_ref() && parts(&nf.path).len() == dir_parts.len() + 1
             })
         };
-        if let Some(nf) = same_place.or_else(same_folder) {
-            found.push((id, nf));
+        let paths = same_place
+            .into_iter()
+            .chain(std::iter::once_with(same_folder).flatten())
+            .filter(|nf| present(s.services.as_ref(), &s.stored_paths, nf))
+            .take_while(|nf| present(services.as_ref(), &s.stored_paths, nf));
+        if let Some(locations) = Locations::check(services.as_ref(), s.importer.as_deref(), paths) {
+            found.push((id, locations));
         }
     }
-    found
+    found.into_iter().filter_map(|(id, locations)| locations.current(services.as_ref()).map(|nf| (id, nf))).collect()
 }
 
 /// `footage.relink {item, path}`
@@ -203,15 +360,33 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let item = p.get("item").and_then(Value::as_u64).map(ItemId).ok_or_else(|| bad(CMD, "missing `item` (a footage item id)"))?;
     let Some(ItemKind::Footage(old)) = s.project.item(item).map(|i| &i.kind) else { return Err(bad(CMD, "`item` is not a footage item")) };
     let old = old.clone();
-    if !s.services.exists(&path) {
+    let services = s.selected_services();
+    if !services.exists(&path) {
         return Err(bad(CMD, format!("there is no file at {path}")));
     }
     let (old_root, new_root) = moved_root(&old.path, &path).ok_or_else(|| bad(CMD, "cannot compare the old and new paths"))?;
     // The item itself: its file is `path`; its sequence frames move with it.
     let main =
         moved_footage(&old, |q| if q == old.path { Some(path.clone()) } else { remap(q, &old_root, &new_root) }).ok_or_else(|| bad(CMD, "cannot relink"))?;
-    let mut found = vec![(item, main)];
-    found.extend(moved_with(s, item, &old.path, &path));
+    s.check_selected_playback(&main)?;
+    // Probe the selected item first so no slow probe follows the final
+    // companion stamp checks. Recheck the selected file after the search.
+    let stamp = if main.mpeg_picture_clock {
+        let importer = s.importer.as_deref().ok_or_else(|| bad(CMD, "no footage importer is available"))?;
+        let probe = Candidate::probe(services.as_ref(), importer, &main.path, true).map_err(|reason| bad(CMD, reason))?;
+        if !probe.footage.mpeg_picture_clock {
+            return Err(bad(CMD, "this file does not support the saved MPEG picture timing; use Replace Footage to change timing"));
+        }
+        probe.stamp
+    } else {
+        None
+    };
+    let main = Candidate { footage: main, stamp };
+    let mut found = moved_with(s, item, &old.path, &path);
+    if !main.check_version(services.as_ref()).map_err(|e| bad(CMD, e.to_string()))? {
+        return Err(bad(CMD, "footage changed during relink; try again"));
+    }
+    found.insert(0, (item, main.footage));
     apply(s, "Relink Footage", found)
 }
 
