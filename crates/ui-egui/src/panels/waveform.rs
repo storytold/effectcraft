@@ -53,7 +53,7 @@ struct Entry {
     key: PeakKey,
     path: String,
     result: Arc<OnceLock<Arc<Summary>>>,
-    retry: Arc<Mutex<Option<Repair>>>,
+    retry: Arc<Mutex<Option<Retry>>>,
 }
 
 /// Keep only the latest request for each footage item. A worker finishing
@@ -172,16 +172,46 @@ struct Repair {
     after: Instant,
 }
 
+impl Repair {
+    /// Point the pending write at `dir`'s file when the cache folder has moved since it failed.
+    /// `false` when `dir` has no file for the clip.
+    fn rebind(&mut self, dir: &Path, key: PeakKey, path: &str) -> bool {
+        let Some(file) = key.file(dir, path) else { return false };
+        if file != self.file {
+            let generation = generation(&file);
+            self.sequence = {
+                let mut current = generation.lock().unwrap_or_else(|e| e.into_inner());
+                current.started += 1;
+                current.started
+            };
+            (self.file, self.generation) = (file, generation);
+        }
+        true
+    }
+}
+
+/// What a recovery left to do.
+enum Retry {
+    /// Write the recovered peaks, whose first write failed.
+    Store(Repair),
+    /// Read the recovered source again, whose decode failed.
+    Decode(Instant),
+}
+
+const RETRY_DELAY: Duration = Duration::from_secs(2);
+
 struct DiskRequest {
     recovering: Option<Arc<AtomicBool>>,
     result: Weak<OnceLock<Arc<Summary>>>,
-    retry: Arc<Mutex<Option<Repair>>>,
+    retry: Arc<Mutex<Option<Retry>>>,
 }
 
 impl DiskRequest {
-    fn peaks(&self, cache: Option<&Path>, key: PeakKey, path: &str, decode: impl FnOnce() -> Vec<[f32; 4]>) -> Vec<[f32; 4]> {
-        let Some(dir) = cache else { return decode() };
-        let Some(file) = key.file(dir, path) else { return decode() };
+    /// The clip's peaks: from disk, or from `decode` (`None` when the read failed).
+    fn peaks(&self, cache: Option<&Path>, key: PeakKey, path: &str, decode: impl FnOnce() -> Option<Vec<[f32; 4]>>) -> Vec<[f32; 4]> {
+        let Some((dir, file)) = cache.and_then(|dir| Some((dir, key.file(dir, path)?))) else {
+            return decode().unwrap_or_else(|| self.decode_failed(None));
+        };
         let generation = generation(&file);
         let sequence = {
             let mut current = generation.lock().unwrap_or_else(|e| e.into_inner());
@@ -193,9 +223,17 @@ impl DiskRequest {
         {
             return peaks;
         }
-        let peaks = decode();
+        let Some(peaks) = decode() else { return self.decode_failed(Some(&file)) };
         self.store(Repair { file, generation, sequence, after: Instant::now() }, dir, key, path, &peaks);
         peaks
+    }
+
+    /// A failed read is not the clip's audio: keep the disk peaks and the outage, and read again later.
+    fn decode_failed(&self, file: Option<&Path>) -> Vec<[f32; 4]> {
+        if let Ok(mut retry) = self.retry.lock() {
+            *retry = Some(Retry::Decode(Instant::now() + RETRY_DELAY));
+        }
+        file.and_then(media_cache::load_peaks).unwrap_or_default()
     }
 
     fn store(&self, mut repair: Repair, dir: &Path, key: PeakKey, path: &str, peaks: &[[f32; 4]]) {
@@ -210,14 +248,13 @@ impl DiskRequest {
                 if self.recovering.is_some()
                     && let Ok(mut retry) = self.retry.lock()
                 {
-                    repair.after = Instant::now() + Duration::from_secs(2);
-                    *retry = Some(repair);
+                    repair.after = Instant::now() + RETRY_DELAY;
+                    *retry = Some(Retry::Store(repair));
                 }
                 return;
             }
-            if self.recovering.is_some() {
-                current.repaired = repair.sequence;
-            }
+            // Any later read fences off an older pending write.
+            current.repaired = repair.sequence;
         }
         if let Some(pending) = &self.recovering {
             pending.store(false, Ordering::Relaxed);
@@ -242,32 +279,41 @@ pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Optio
         && entry.path == f.path
     {
         let result = entry.result.get()?.clone();
-        if let Ok(mut retry) = entry.retry.lock()
-            && let Some(repair) = retry.as_ref()
-            && let Some(dir) = app.session.media_cache_folder()
-        {
-            let now = Instant::now();
-            if repair.after > now {
-                ctx.request_repaint_after(repair.after - now);
+        let Ok(mut retry) = entry.retry.lock() else { return Some(result) };
+        let now = Instant::now();
+        match retry.as_mut() {
+            None => return Some(result),
+            Some(Retry::Decode(after) | Retry::Store(Repair { after, .. })) if *after > now => {
+                ctx.request_repaint_after(*after - now);
                 return Some(result);
             }
-            let ctx = ctx.clone();
-            let request = DiskRequest { recovering, result: Arc::downgrade(&entry.result), retry: entry.retry.clone() };
-            let (repair, path, summary) = (repair.clone(), entry.path.clone(), result.clone());
-            if std::thread::Builder::new()
-                .name("ec-waveform-repair".into())
-                .spawn(move || {
-                    request.store(repair, &dir, key, &path, &summary.peaks);
-                    ctx.request_repaint();
-                })
-                .is_ok()
-            {
-                *retry = None;
+            // Replace the request below with a fresh read.
+            Some(Retry::Decode(_)) => {}
+            Some(Retry::Store(repair)) => {
+                if let Some(dir) = app.session.media_cache_folder()
+                    && repair.rebind(&dir, key, &entry.path)
+                {
+                    let ctx = ctx.clone();
+                    let request = DiskRequest { recovering, result: Arc::downgrade(&entry.result), retry: entry.retry.clone() };
+                    let (repair, path, summary) = (repair.clone(), entry.path.clone(), result.clone());
+                    if std::thread::Builder::new()
+                        .name("ec-waveform-repair".into())
+                        .spawn(move || {
+                            request.store(repair, &dir, key, &path, &summary.peaks);
+                            ctx.request_repaint();
+                        })
+                        .is_ok()
+                    {
+                        *retry = None;
+                    }
+                }
+                return Some(result);
             }
         }
-        return Some(result);
     }
     let entry = Entry { key, path: f.path.clone(), result: Arc::default(), retry: Arc::default() };
+    // A recovery must not mistake a failed read for silence, or it would replace the disk peaks with it.
+    let recover = recovering.is_some();
     let request = DiskRequest { recovering, result: Arc::downgrade(&entry.result), retry: entry.retry.clone() };
     let (f, footage, ctx) = (f.clone(), app.session.footage.clone(), ctx.clone());
     // Settings ▸ Disk ▸ Database and Cache Folder: summaries are kept on disk between sessions.
@@ -276,7 +322,12 @@ pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Optio
         .name("ec-waveform".into())
         .spawn(move || {
             let peaks = request.peaks(cache.as_deref(), key, &f.path, || {
-                effectcraft_engine::render::audio::footage_peaks(footage.as_ref(), item, &f, f.duration, BINS_PER_SEC)
+                if !recover {
+                    return Some(audio::footage_peaks(footage.as_ref(), item, &f, f.duration, BINS_PER_SEC));
+                }
+                audio::try_footage_peaks(footage.as_ref(), item, &f, f.duration, BINS_PER_SEC)
+                    .inspect_err(|e| log::warn!("waveform: audio of {}: {e}", f.path))
+                    .ok()
             });
             let Some(result) = request.result.upgrade() else { return };
             let _ = result.set(Arc::new(Summary { bins_per_sec: BINS_PER_SEC, peaks }));
@@ -434,8 +485,8 @@ mod tests {
         late.peaks(Some(dir.path()), key, path, || {
             drop(old);
             media_cache::store_peaks(&file, &silence).unwrap();
-            assert_eq!(retry.peaks(Some(dir.path()), key, path, || sound.clone()), sound);
-            silence
+            assert_eq!(retry.peaks(Some(dir.path()), key, path, || Some(sound.clone())), sound);
+            Some(silence)
         });
         assert_eq!(media_cache::load_peaks(&file).unwrap(), sound);
     }
@@ -473,8 +524,8 @@ mod tests {
         let sound = vec![[-0.5, 0.5, -0.25, 0.25]];
         // Both slots remain live, so checking only the old slot cannot fence this write.
         late.peaks(Some(dir.path()), key, path, || {
-            recovery.peaks(Some(dir.path()), duplicate, path, || sound.clone());
-            vec![[0.0; 4]]
+            recovery.peaks(Some(dir.path()), duplicate, path, || Some(sound.clone()));
+            Some(vec![[0.0; 4]])
         });
         assert_eq!(media_cache::load_peaks(&key.file(dir.path(), path).unwrap()).unwrap(), sound);
     }
@@ -492,14 +543,59 @@ mod tests {
         let result = Arc::default();
         let pending = Arc::new(AtomicBool::new(true));
         let request = DiskRequest { retry: Arc::default(), recovering: Some(pending.clone()), result: Arc::downgrade(&result) };
-        let sound = request.peaks(Some(dir.path()), key, path, || vec![[-0.5, 0.5, -0.25, 0.25]]);
+        let sound = request.peaks(Some(dir.path()), key, path, || Some(vec![[-0.5, 0.5, -0.25, 0.25]]));
         assert!(pending.load(Ordering::Relaxed));
         std::fs::remove_dir(&file).unwrap();
         media_cache::store_peaks(&file, &[[0.0; 4]]).unwrap();
-        let repair = request.retry.lock().unwrap().take().unwrap();
+        let Some(Retry::Store(repair)) = request.retry.lock().unwrap().take() else { panic!("no pending write") };
         request.store(repair, dir.path(), key, path, &sound);
         assert!(!pending.load(Ordering::Relaxed));
         assert_eq!(media_cache::load_peaks(&file).unwrap(), sound);
+    }
+
+    #[test]
+    fn failed_recovery_read_keeps_disk_peaks_and_reads_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clip.mpg");
+        std::fs::write(&src, b"unchanged").unwrap();
+        let path = src.to_str().unwrap();
+        let key = PeakKey::new(ItemId(1), &Footage::default());
+        let file = key.file(dir.path(), path).unwrap();
+        let sound = vec![[-0.5, 0.5, -0.25, 0.25]];
+        media_cache::store_peaks(&file, &sound).unwrap();
+        let result = Arc::default();
+        let pending = Arc::new(AtomicBool::new(true));
+        let request = DiskRequest { retry: Arc::default(), recovering: Some(pending.clone()), result: Arc::downgrade(&result) };
+        assert_eq!(request.peaks(Some(dir.path()), key, path, || None), sound);
+        assert!(pending.load(Ordering::Relaxed), "a failed read finished the recovery");
+        assert_eq!(media_cache::load_peaks(&file).unwrap(), sound);
+        assert!(matches!(request.retry.lock().unwrap().take(), Some(Retry::Decode(_))));
+        // Audio that really is silent still replaces the old peaks.
+        let silence = vec![[0.0; 4]];
+        assert_eq!(request.peaks(Some(dir.path()), key, path, || Some(silence.clone())), silence);
+        assert!(!pending.load(Ordering::Relaxed));
+        assert_eq!(media_cache::load_peaks(&file).unwrap(), silence);
+    }
+
+    #[test]
+    fn failed_waveform_repair_follows_a_moved_cache_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clip.mpg");
+        std::fs::write(&src, b"unchanged").unwrap();
+        let path = src.to_str().unwrap();
+        let (old, new) = (dir.path().join("a"), dir.path().join("b"));
+        let key = PeakKey::new(ItemId(1), &Footage::default());
+        // A directory at the destination makes rename fail even when running as root.
+        std::fs::create_dir_all(key.file(&old, path).unwrap()).unwrap();
+        let result = Arc::default();
+        let pending = Arc::new(AtomicBool::new(true));
+        let request = DiskRequest { retry: Arc::default(), recovering: Some(pending.clone()), result: Arc::downgrade(&result) };
+        let sound = request.peaks(Some(&old), key, path, || Some(vec![[-0.5, 0.5, -0.25, 0.25]]));
+        let Some(Retry::Store(mut repair)) = request.retry.lock().unwrap().take() else { panic!("no pending write") };
+        assert!(repair.rebind(&new, key, path));
+        request.store(repair, &new, key, path, &sound);
+        assert!(!pending.load(Ordering::Relaxed));
+        assert_eq!(media_cache::load_peaks(&key.file(&new, path).unwrap()).unwrap(), sound);
     }
 
     #[test]

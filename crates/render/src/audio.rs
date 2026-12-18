@@ -422,6 +422,26 @@ pub fn peak_summary(samples: &[f32], bin: usize) -> Vec<[f32; 4]> {
 /// Peak summary of a footage item's audio from source time 0 over `duration`, `bins_per_sec`
 /// entries per second (rendered at a low internal rate, fetched in one-second chunks).
 pub fn footage_peaks(footage: &dyn FootageSource, item: ItemId, f: &effectcraft_project::Footage, duration: Tick, bins_per_sec: u32) -> Vec<[f32; 4]> {
+    let read = |t, n, rate| Ok::<_, std::convert::Infallible>(footage.audio(item, f, t, n, rate));
+    match peaks_from(read, duration, bins_per_sec) {
+        Ok(peaks) => peaks,
+        Err(never) => match never {},
+    }
+}
+
+/// [`footage_peaks`], failing where the source can't be read ([`FootageSource::try_audio`])
+/// instead of summarising the silence it would answer; silent audio still gives peaks.
+pub fn try_footage_peaks(
+    footage: &dyn FootageSource,
+    item: ItemId,
+    f: &effectcraft_project::Footage,
+    duration: Tick,
+    bins_per_sec: u32,
+) -> Result<Vec<[f32; 4]>, String> {
+    peaks_from(|t, n, rate| footage.try_audio(item, f, t, n, rate), duration, bins_per_sec)
+}
+
+fn peaks_from<E>(mut read: impl FnMut(Tick, usize, u32) -> Result<Option<Vec<f32>>, E>, duration: Tick, bins_per_sec: u32) -> Result<Vec<[f32; 4]>, E> {
     let bins_per_sec = bins_per_sec.max(1);
     // Enough samples per bin to catch peaks of audible content, without decoding at full rate.
     let bin = (64usize).max(4000 / bins_per_sec as usize);
@@ -434,11 +454,11 @@ pub fn footage_peaks(footage: &dyn FootageSource, item: ItemId, f: &effectcraft_
     let mut i = 0usize;
     while i < total {
         let n = chunk.min(total - i);
-        let Some(buf) = footage.audio(item, f, sample_tick(i as i64, rate), n, rate) else { break };
+        let Some(buf) = read(sample_tick(i as i64, rate), n, rate)? else { break };
         out.extend(peak_summary(&buf, bin));
         i += n;
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
