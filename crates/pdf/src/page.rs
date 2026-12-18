@@ -65,6 +65,16 @@ pub fn page_tree(file: &File) -> PageTree {
                     // Shared, empty branches can multiply the work without adding a leaf.
                     *remaining = remaining.checked_sub(1)?;
                     if let Some(d) = file.resolve(k).dict() {
+                        if depth >= 32 {
+                            return None;
+                        }
+                        // Charge the visit even for an empty branch, but avoid copying
+                        // either resource dictionary when there can be no child page.
+                        if file.get(d, "Type").and_then(Obj::name) != Some("Page")
+                            && file.get(d, "Kids").and_then(Obj::array).is_some_and(<[Obj]>::is_empty)
+                        {
+                            continue;
+                        }
                         walk(file, d, (res.clone(), media.clone(), crop.clone(), rot), out, depth + 1, remaining)?;
                     } else if matches!(k, Obj::Ref(..)) {
                         // A broken page reference can hide a page. Keep accepting
