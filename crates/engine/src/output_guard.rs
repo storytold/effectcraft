@@ -146,30 +146,40 @@ impl Protected {
     pub(crate) fn of(s: &Session) -> Protected {
         s.output_guards.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut found = Protected::default();
-        found.add_sources(s, &s.project);
+        found.add_sources(s, &s.project, |_| true);
         if let Some(path) = s.path.as_deref().filter(|p| !p.is_empty()) {
             found.add(PathBuf::from(path), Source::Project);
         }
         found
     }
 
-    fn add_sources(&mut self, s: &Session, project: &effectcraft_project::Project) {
+    fn add_sources<'p>(&mut self, s: &Session, project: &'p effectcraft_project::Project, mut include: impl FnMut(&'p str) -> bool) {
+        let mut add_footage = |f: &'p Footage, source: Source| {
+            for stored in std::iter::once(&f.path).chain(&f.sequence).filter(|p| !p.is_empty() && include(p)) {
+                // The file the media layer opens for the path the project stores.
+                let path = s.stored_path(stored).unwrap_or_else(|_| PathBuf::from(stored));
+                self.add(path, source.clone());
+            }
+        };
         for item in project.items.values() {
-            let name: Arc<str> = item.name.as_str().into();
             if let ItemKind::Footage(f) = &item.kind {
-                self.add_footage(s, f, &Source::Footage(name.clone()));
+                add_footage(f, Source::Footage(item.name.as_str().into()));
             }
             if let Some(proxy) = &item.proxy {
-                self.add_footage(s, &proxy.footage, &Source::Proxy(name));
+                add_footage(&proxy.footage, Source::Proxy(item.name.as_str().into()));
             }
         }
     }
 
-    fn add_footage(&mut self, s: &Session, f: &Footage, source: &Source) {
-        for stored in std::iter::once(&f.path).chain(&f.sequence).filter(|p| !p.is_empty()) {
-            // The file the media layer opens for the path the project stores.
-            let path = s.stored_path(stored).unwrap_or_else(|_| PathBuf::from(stored));
-            self.add(path, source.clone());
+    /// History survives a failed export, but not session teardown. Only walk it
+    /// at cleanup time, and resolve repeated paths across snapshots just once.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn add_history_sources(&mut self, s: &Session) {
+        let history = &s.history;
+        let branches = history.branches.iter().flat_map(|branch| &branch.steps);
+        let mut seen = HashSet::new();
+        for (_, project) in history.undo.iter().chain(&history.redo).chain(branches) {
+            self.add_sources(s, project, |path| seen.insert(path));
         }
     }
 
@@ -865,7 +875,7 @@ impl Session {
     pub(crate) fn timeline_sources(&self) -> Protected {
         let mut files = self.protected_files();
         if !Arc::ptr_eq(&self.project, &self.saved_project) {
-            files.add_sources(self, &self.saved_project);
+            files.add_sources(self, &self.saved_project, |_| true);
         }
         files
     }

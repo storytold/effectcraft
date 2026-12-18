@@ -21,7 +21,10 @@ use crate::tracking::lock;
 pub type Apply = Box<dyn FnOnce(&mut Session) -> crate::Result<Value> + Send>;
 
 #[cfg(not(target_arch = "wasm32"))]
-type Cleanup = Box<dyn FnOnce(&crate::output_guard::Protected) + Send>;
+pub(crate) type IsSource<'a> = dyn Fn(&std::path::Path) -> bool + 'a;
+
+#[cfg(not(target_arch = "wasm32"))]
+type Cleanup = Box<dyn FnOnce(&IsSource<'_>) + Send>;
 
 /// Progress reporting and cancellation for a running task.
 #[derive(Default)]
@@ -47,18 +50,24 @@ impl TaskCtl {
     /// their cleanup until the session can check its current sources, even
     /// when the task failed or was cancelled and its apply step never runs.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn defer_cleanup(&self, cleanup: impl FnOnce(&crate::output_guard::Protected) + Send + 'static) {
+    pub(crate) fn defer_cleanup(&self, cleanup: impl FnOnce(&IsSource<'_>) + Send + 'static) {
         lock(&self.cleanup).push(Box::new(cleanup));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn clean_up(&self, session: &Session) {
+    fn clean_up(&self, session: &Session, keep_history: bool) {
         let pending = std::mem::take(&mut *lock(&self.cleanup));
-        if !pending.is_empty() {
-            let protected = session.timeline_sources();
-            for cleanup in pending {
-                cleanup(&protected);
+        // Published movies never ask for a check. An optional movie can
+        // still need cleanup even when the timeline itself was published.
+        let protected = std::cell::LazyCell::new(|| {
+            let mut files = session.timeline_sources();
+            if keep_history {
+                files.add_history_sources(session);
             }
+            files
+        });
+        for cleanup in pending {
+            cleanup(&|path| protected.find(path).is_some());
         }
     }
 
@@ -108,7 +117,7 @@ impl Drop for Task {
         // Never apply the result or publish the document during teardown.
         let pending = std::mem::take(&mut *lock(&self.ctl.cleanup));
         for cleanup in pending {
-            cleanup(&protected);
+            cleanup(&|path| protected.find(path).is_some());
         }
     }
 }
@@ -265,7 +274,7 @@ impl Session {
             None => ("failed", "the task stopped".into(), Value::Null),
         };
         #[cfg(not(target_arch = "wasm32"))]
-        t.ctl.clean_up(self);
+        t.ctl.clean_up(self, t.teardown_sources.is_some());
         let rec = JobRecord {
             id: format!("task:{}", t.id),
             kind: t.kind.into(),
@@ -422,7 +431,7 @@ impl Session {
                 let _ = th.join();
             }
             #[cfg(not(target_arch = "wasm32"))]
-            t.ctl.clean_up(self);
+            t.ctl.clean_up(self, false);
         }
     }
 }

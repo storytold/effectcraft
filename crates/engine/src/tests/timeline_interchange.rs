@@ -226,15 +226,19 @@ fn an_optional_movie_survives_a_later_failed_timeline_write() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn save_then_undo_movie_import(s: &mut Session, movie: &str) {
+fn import_movie(s: &mut Session, movie: &str) -> ItemId {
     use crate::project::{Footage, FootageKind};
     use effectcraft_color::Label;
-    let id = s
-        .edit("Import staged movie", None, |project, _| {
-            let f = Footage { path: movie.into(), kind: FootageKind::Video, has_video: true, ..Default::default() };
-            Ok(project.add_item("Adopted", Label::None, None, ItemKind::Footage(f)))
-        })
-        .unwrap();
+    s.edit("Import staged movie", None, |project, _| {
+        let f = Footage { path: movie.into(), kind: FootageKind::Video, has_video: true, ..Default::default() };
+        Ok(project.add_item("Adopted", Label::None, None, ItemKind::Footage(f)))
+    })
+    .unwrap()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn save_then_undo_movie_import(s: &mut Session, movie: &str) {
+    let id = import_movie(s, movie);
     s.execute("file.save", json!({})).unwrap();
     s.execute("edit.undo", json!({})).unwrap();
     assert!(s.project.item(id).is_none());
@@ -242,8 +246,42 @@ fn save_then_undo_movie_import(s: &mut Session, movie: &str) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, PartialEq)]
+enum MovieReference {
+    Live,
+    Saved,
+    Undo,
+    Redo,
+    Branch,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_failed_or_cancelled_timeline_keeps_a_movie_adopted_by_the_live_or_saved_project() {
+    check_staged_movie(MovieReference::Live, true);
+    check_staged_movie(MovieReference::Saved, false);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn failed_timeline_preserves_a_staged_movie_in_redo() {
+    check_staged_movie(MovieReference::Redo, false);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cancelled_timeline_preserves_a_staged_movie_in_an_alternate_branch() {
+    check_staged_movie(MovieReference::Branch, true);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn failed_timeline_preserves_a_staged_movie_in_undo() {
+    check_staged_movie(MovieReference::Undo, false);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn check_staged_movie(state: MovieReference, cancel: bool) {
     use crate::project::render_queue::OutputFormat;
     use std::sync::{Arc, Mutex, mpsc};
 
@@ -263,35 +301,62 @@ fn a_failed_or_cancelled_timeline_keeps_a_movie_adopted_by_the_live_or_saved_pro
         }
     }
 
-    for cancel in [false, true] {
-        let mut f = overridden_timeline(&format!("override-late-{cancel}"));
-        f.s.execute("layer.addItem", json!({"item":"Inner"})).unwrap();
-        f.s.execute("essential.set", json!({"control":"Fade","value":75})).unwrap();
-        let (ready, first) = mpsc::channel();
-        let (resume, paused) = mpsc::channel();
-        f.s.exporter = Some(Arc::new(FailSecond(Mutex::new(Some(ready)), Mutex::new(paused))));
-        let job = f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml"),"background":true})).unwrap();
-        let movie = first.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
-        if cancel {
+    let mut f = overridden_timeline(&format!("override-late-{state:?}"));
+    f.s.execute("layer.addItem", json!({"item":"Inner"})).unwrap();
+    f.s.execute("essential.set", json!({"control":"Fade","value":75})).unwrap();
+    let (ready, first) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    f.s.exporter = Some(Arc::new(FailSecond(Mutex::new(Some(ready)), Mutex::new(paused))));
+    let job = f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml"),"background":true})).unwrap();
+    let movie = first.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    let mut restore = None;
+    match state {
+        MovieReference::Live => {
             f.footage(&movie);
-        } else {
-            save_then_undo_movie_import(&mut f.s, &movie);
         }
-        let adopted = f.read(&movie);
-        if cancel {
-            assert!(f.s.cancel_job(job["job"].as_str().unwrap()));
+        MovieReference::Saved => save_then_undo_movie_import(&mut f.s, &movie),
+        _ => {
+            let id = import_movie(&mut f.s, &movie);
+            restore = Some((id, f.s.current_state_id()));
+            if state == MovieReference::Undo {
+                f.s.edit("Remove import", None, |project, _| {
+                    project.items.remove(&id);
+                    Ok(())
+                })
+                .unwrap();
+            } else {
+                assert!(f.s.undo());
+                if state == MovieReference::Branch {
+                    f.s.execute("layer.addItem", json!({"item":"Inner"})).unwrap();
+                    assert!(f.s.history.redo.is_empty());
+                }
+            }
+            assert!(f.s.project.item(id).is_none());
+            assert!(f.s.saved_project.item(id).is_none());
         }
-        resume.send(()).unwrap();
-        f.s.wait_jobs();
-        let done = f.s.job_log.last().unwrap();
-        assert_eq!(done.status, if cancel { "cancelled" } else { "failed" });
-        if !cancel {
-            assert!(done.message.contains("second movie failed"), "{}", done.message);
-        }
-        assert!(!f.path("Cut.xml").exists());
-        assert_eq!(std::fs::read(&movie).ok(), Some(adopted));
-        assert_eq!(std::fs::read_dir(&f.dir).unwrap().filter(|e| e.as_ref().unwrap().path().is_dir()).count(), 1);
     }
+    let adopted = f.read(&movie);
+    if cancel {
+        assert!(f.s.cancel_job(job["job"].as_str().unwrap()));
+    }
+    resume.send(()).unwrap();
+    f.s.wait_jobs();
+    let done = f.s.job_log.last().unwrap();
+    assert_eq!(done.status, if cancel { "cancelled" } else { "failed" });
+    if !cancel {
+        assert!(done.message.contains("second movie failed"), "{}", done.message);
+    }
+    if let Some((id, at)) = restore {
+        match state {
+            MovieReference::Undo => assert!(f.s.undo()),
+            MovieReference::Redo => assert!(f.s.redo()),
+            _ => assert!(f.s.goto_history(&at)),
+        }
+        assert!(f.s.project.item(id).is_some());
+    }
+    assert!(!f.path("Cut.xml").exists());
+    assert_eq!(std::fs::read(&movie).ok(), Some(adopted));
+    assert_eq!(std::fs::read_dir(&f.dir).unwrap().filter(|e| e.as_ref().unwrap().path().is_dir()).count(), 1);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

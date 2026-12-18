@@ -111,12 +111,12 @@ impl Movie {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn can_discard(dir: &std::path::Path, protected: &crate::output_guard::Protected) -> bool {
+fn can_discard(dir: &std::path::Path, is_source: &crate::jobs::IsSource<'_>) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else { return false };
     entries
         .take(FILES_PER_MOVIE + 1)
         .enumerate()
-        .all(|(i, e)| i < FILES_PER_MOVIE && e.is_ok_and(|file| file.file_type().is_ok_and(|kind| kind.is_file()) && protected.find(&file.path()).is_none()))
+        .all(|(i, e)| i < FILES_PER_MOVIE && e.is_ok_and(|file| file.file_type().is_ok_and(|kind| kind.is_file()) && !is_source(&file.path())))
 }
 
 pub(super) fn commit(movies: Vec<Movie>, session: &Session, path: &str, bytes: &[u8]) -> crate::Result<()> {
