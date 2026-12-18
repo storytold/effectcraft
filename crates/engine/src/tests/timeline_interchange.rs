@@ -226,8 +226,24 @@ fn an_optional_movie_survives_a_later_failed_timeline_write() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn save_then_undo_movie_import(s: &mut Session, movie: &str) {
+    use crate::project::{Footage, FootageKind};
+    use effectcraft_color::Label;
+    let id = s
+        .edit("Import staged movie", None, |project, _| {
+            let f = Footage { path: movie.into(), kind: FootageKind::Video, has_video: true, ..Default::default() };
+            Ok(project.add_item("Adopted", Label::None, None, ItemKind::Footage(f)))
+        })
+        .unwrap();
+    s.execute("file.save", json!({})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(s.project.item(id).is_none());
+    assert!(s.saved_project.item(id).is_some());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn a_failed_or_cancelled_timeline_keeps_a_movie_adopted_by_the_live_project() {
+fn a_failed_or_cancelled_timeline_keeps_a_movie_adopted_by_the_live_or_saved_project() {
     use crate::project::render_queue::OutputFormat;
     use std::sync::{Arc, Mutex, mpsc};
 
@@ -256,7 +272,11 @@ fn a_failed_or_cancelled_timeline_keeps_a_movie_adopted_by_the_live_project() {
         f.s.exporter = Some(Arc::new(FailSecond(Mutex::new(Some(ready)), Mutex::new(paused))));
         let job = f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml"),"background":true})).unwrap();
         let movie = first.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
-        f.footage(&movie);
+        if cancel {
+            f.footage(&movie);
+        } else {
+            save_then_undo_movie_import(&mut f.s, &movie);
+        }
         let adopted = f.read(&movie);
         if cancel {
             assert!(f.s.cancel_job(job["job"].as_str().unwrap()));
@@ -531,8 +551,8 @@ fn nested_trims_keep_a_long_preserved_sequence_compact() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn dropping_a_session_discards_only_unpublished_unadopted_movies() {
-    for adopt in [false, true] {
-        let mut f = overridden_timeline(&format!("discard-timeline-{adopt}"));
+    for state in ["unused", "imported", "undone", "resaved"] {
+        let mut f = overridden_timeline(&format!("discard-timeline-{state}"));
         f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml"),"background":true})).unwrap();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while f.s.jobs().iter().any(|j| j.running) {
@@ -542,13 +562,19 @@ fn dropping_a_session_discards_only_unpublished_unadopted_movies() {
         let movie = f.exported()[0].clone();
         let folder = std::path::Path::new(&movie).parent().unwrap();
         assert!(folder.is_dir());
-        if adopt {
+        if state == "imported" {
             f.footage(&movie);
             f.s.execute("file.save", json!({})).unwrap();
+        } else if state != "unused" {
+            save_then_undo_movie_import(&mut f.s, &movie);
+            if state == "resaved" {
+                f.s.execute("file.save", json!({})).unwrap();
+            }
         }
+        let adopt = matches!(state, "imported" | "undone");
         drop(std::mem::take(&mut f.s));
         assert!(!f.path("Cut.xml").exists());
-        assert_eq!(folder.exists(), adopt);
+        assert_eq!(folder.exists(), adopt, "{state}");
         assert_eq!(std::path::Path::new(&movie).is_file(), adopt);
     }
 }

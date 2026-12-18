@@ -146,19 +146,23 @@ impl Protected {
     pub(crate) fn of(s: &Session) -> Protected {
         s.output_guards.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut found = Protected::default();
-        for item in s.project.items.values() {
-            let name: Arc<str> = item.name.as_str().into();
-            if let ItemKind::Footage(f) = &item.kind {
-                found.add_footage(s, f, &Source::Footage(name.clone()));
-            }
-            if let Some(proxy) = &item.proxy {
-                found.add_footage(s, &proxy.footage, &Source::Proxy(name));
-            }
-        }
+        found.add_sources(s, &s.project);
         if let Some(path) = s.path.as_deref().filter(|p| !p.is_empty()) {
             found.add(PathBuf::from(path), Source::Project);
         }
         found
+    }
+
+    fn add_sources(&mut self, s: &Session, project: &effectcraft_project::Project) {
+        for item in project.items.values() {
+            let name: Arc<str> = item.name.as_str().into();
+            if let ItemKind::Footage(f) = &item.kind {
+                self.add_footage(s, f, &Source::Footage(name.clone()));
+            }
+            if let Some(proxy) = &item.proxy {
+                self.add_footage(s, &proxy.footage, &Source::Proxy(name));
+            }
+        }
     }
 
     fn add_footage(&mut self, s: &Session, f: &Footage, source: &Source) {
@@ -853,6 +857,17 @@ impl Session {
     /// The files the project reads.
     pub(crate) fn protected_files(&self) -> Protected {
         Protected::of(self)
+    }
+
+    /// Undo can remove an imported pre-render from the live project while the
+    /// project on disk still needs it. Keep both sets until the next save.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn timeline_sources(&self) -> Protected {
+        let mut files = self.protected_files();
+        if !Arc::ptr_eq(&self.project, &self.saved_project) {
+            files.add_sources(self, &self.saved_project);
+        }
+        files
     }
 
     /// What reads the file at `path`, if the project does.

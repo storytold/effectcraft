@@ -150,7 +150,7 @@ pub(super) fn commit(movies: Vec<Movie>, session: &Session, path: &str, bytes: &
             }
         }
         // Cleanup will preserve any folder that now holds a project source.
-        let protected = session.protected_files();
+        let protected = session.timeline_sources();
         if let Some(source) = files.iter().find(|source| protected.find(source).is_some()) {
             let source = source.display().to_string();
             return Err(EngineError::Other(format!("staged pre-render {source} is now used by the project; its temporary folder was kept")));

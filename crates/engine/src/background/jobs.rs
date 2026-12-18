@@ -55,7 +55,7 @@ impl TaskCtl {
     fn clean_up(&self, session: &Session) {
         let pending = std::mem::take(&mut *lock(&self.cleanup));
         if !pending.is_empty() {
-            let protected = session.protected_files();
+            let protected = session.timeline_sources();
             for cleanup in pending {
                 cleanup(&protected);
             }
@@ -207,7 +207,7 @@ impl Session {
             result,
             thread,
             #[cfg(not(target_arch = "wasm32"))]
-            teardown_sources: (!wait && kind == "exportTimeline").then(|| Arc::new(self.protected_files())),
+            teardown_sources: (!wait && kind == "exportTimeline").then(|| Arc::new(self.timeline_sources())),
         });
         if wait {
             let rec = self.finish_task(self.tasks.len() - 1);
@@ -224,7 +224,7 @@ impl Session {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn refresh_timeline_sources(&mut self) {
         if self.tasks.iter().any(|t| t.teardown_sources.is_some()) {
-            let protected = Arc::new(self.protected_files());
+            let protected = Arc::new(self.timeline_sources());
             for guard in self.tasks.iter_mut().filter_map(|t| t.teardown_sources.as_mut()) {
                 *guard = protected.clone();
             }
