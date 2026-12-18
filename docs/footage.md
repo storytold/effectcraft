@@ -190,8 +190,9 @@ Footage and the Metadata panel name the configuration a movie carries, for examp
 number: 1 HDR10, 2 SDR, 4 HLG, 6 Ultra HD Blu-ray). An HLG base layer imports as any HLG video
 does, with Tone Map HDR to SDR on.
 
-A Dolby Vision stream without such a base layer (profile 5) has no picture EffectCraft can show
-without the metadata, and File ▸ Import refuses it with a message naming the profile. What is
+A Dolby Vision stream without such a base layer (profile 5), or with one whose compatibility ID
+Dolby hasn't published (the reserved 3, 5, 7 and 15, and 8 to 14), has no picture EffectCraft can
+show without the metadata, and File ▸ Import refuses it with a message naming the configuration. What is
 read is the video track that plays: a track a fragmented movie declares but never fills is
 passed over.
 

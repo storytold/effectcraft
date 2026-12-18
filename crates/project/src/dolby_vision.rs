@@ -4,7 +4,9 @@
 //! What the configuration says, what its base layer shows as and how it is labelled are
 //! craft-media's ([`DolbyVisionSummary`], [`DolbyVisionSummary::label`]); EffectCraft only puts
 //! the format's name before that label. Footage shows the stream's base layer and doesn't apply
-//! the Dolby Vision metadata, so the configuration never changes its pixels.
+//! the Dolby Vision metadata. The configuration doesn't change those pixels, except that a movie
+//! whose container states no colour in full takes its base layer's colour from it, so there it
+//! decides how the pixels are read.
 
 pub use craft_media::dolby_vision::{BaseLayer, DolbyVisionSummary};
 

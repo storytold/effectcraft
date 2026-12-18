@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use effectcraft_project::dolby_vision::{BaseLayer, captioned};
 use effectcraft_project::{AlphaMode, Footage, FootageKind};
 use effectcraft_time::{FrameRate, Tick};
 use image::metadata::Orientation;
@@ -246,9 +247,13 @@ pub(crate) fn check_dolby_vision(src: &crate::stream::MediaSource) -> Result<()>
         return Err(MediaError::Unsupported("Dolby Vision configuration changes partway through the video, so EffectCraft can't show it".into()));
     }
     match dolby_vision {
-        Some(dv) if !dv.base_layer_compatible() => {
-            Err(MediaError::Unsupported(format!("Dolby Vision profile {} has no HDR10, SDR or HLG base layer, so EffectCraft can't show it", dv.profile)))
-        }
+        Some(dv) if !dv.base_layer_compatible() => Err(MediaError::Unsupported(match dv.base_layer() {
+            // A reserved or unlisted ID isn't known not to show: Dolby hasn't published its meaning.
+            BaseLayer::Reserved(_) | BaseLayer::Unlisted(_) => {
+                format!("{}: Dolby hasn't published what that base layer shows as, so EffectCraft can't show it", captioned(&dv, String::from))
+            }
+            _ => format!("Dolby Vision profile {} has no HDR10, SDR, HLG or Ultra HD Blu-ray base layer, so EffectCraft can't show it", dv.profile),
+        })),
         _ => Ok(()),
     }
 }

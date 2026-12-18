@@ -1831,7 +1831,8 @@ fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes, fallback_note
 
     if video_idx.is_none() && audio_candidates.is_empty() {
         // FilmCraft's reader would open such a file as a picture of no size or as silence.
-        let unplayed = file.streams.iter().find(|s| unplayed_mpeg_codec(&s.codec))?;
+        // A stream with no packets is no picture or sound the file holds, so it names nothing.
+        let unplayed = file.streams.iter().find(|s| !s.units.is_empty() && unplayed_mpeg_codec(&s.codec))?;
         return Some(Err(MediaError::Unsupported(format!("{} in {}", unplayed.codec.name(), fmt.name()))));
     }
 
@@ -1928,7 +1929,7 @@ impl VideoState {
             emitted_max_pts: None,
             draft_change: None,
             flushed: false,
-            restart_after_failure: false,
+            failed_pts: None,
             decoded: Vec::new(),
             cached_bytes: 0,
         }))
@@ -1947,10 +1948,10 @@ struct PacketVideoState {
     /// changed the mode returned early (cancelled or failed).
     draft_change: Option<(usize, bool)>,
     flushed: bool,
-    /// The decoder gave up a picture whose conversion then failed, and will not give it again.
-    /// The next request restarts at a sync sample, so that asking for that picture again fails
-    /// again instead of returning a different one.
-    restart_after_failure: bool,
+    /// The picture whose conversion failed, which the decoder will not give again. A request for
+    /// it, or for an earlier picture, restarts at a sync sample, so that asking for that picture
+    /// again fails again instead of returning a later one; a request after it carries on.
+    failed_pts: Option<i64>,
     decoded: Vec<CachedFrame>,
     /// Decoded bytes held in `decoded`, kept beside the vector so the eviction loop updates
     /// the total without re-measuring every cached frame.
@@ -2199,7 +2200,8 @@ impl MediaSource for CraftMediaSource {
         // failed) and left those draft pictures in flight. A draft request accepts them.
         let mode_changed_in_flight =
             !want_draft && target_idx < state.next_decode_idx && state.draft_change.is_some_and(|(from, draft)| !draft && target_idx < from);
-        if state.restart_after_failure || mode_changed_in_flight || target_passed || before_gop || jump_ahead {
+        let failed_at_or_after = state.failed_pts.is_some_and(|failed| target_pts <= failed);
+        if failed_at_or_after || mode_changed_in_flight || target_passed || before_gop || jump_ahead {
             stats::seek();
             stats::evicted(state.decoded.len() as u64);
             state.decoder.reset().map_err(video_decode_error)?;
@@ -2210,7 +2212,7 @@ impl MediaSource for CraftMediaSource {
             state.emitted_max_pts = None;
             state.draft_change = None;
             state.flushed = false;
-            state.restart_after_failure = false;
+            state.failed_pts = None;
         }
 
         let sample_count = self.file.sample_count(video_idx);
@@ -2711,7 +2713,7 @@ fn push_decoded(
         let pts = vf.pts.unwrap_or(0);
         let pts_tick = file.pts_to_tick(track_idx, pts);
         let frame = Arc::new(to_craft_frame(vf, presentation, pts_tick).inspect_err(|_| {
-            state.restart_after_failure = true;
+            state.failed_pts = Some(pts);
         })?);
         state.emitted_max_pts = Some(state.emitted_max_pts.map_or(pts, |max| max.max(pts)));
         stats::frames(1);
@@ -3141,7 +3143,9 @@ fn mxf_picture_color(file: &MxfFile, source: &dyn ByteSource, track_idx: usize) 
         // A picture after the sync sample can use parameter sets that only an earlier sample of
         // the decoder's run carries. H.264 sets no minimum picture size: a P picture whose
         // macroblocks are all skipped takes a few bytes, and its slice header still names its PPS.
-        mxf::Codec::Avc { .. } => h264_color(&packets(true, 0)?),
+        // A picture the read bound or a failed read leaves out names no colour, and the descriptor
+        // still gives it one, as a VC-3 picture's does.
+        mxf::Codec::Avc { .. } => packets(true, 0).map_or(ColorTags::UNSPECIFIED, |run| h264_color(&run)),
         // A VC-3 header names a matrix at most: the descriptor alone says which transfer was used.
         mxf::Codec::Vc3 => ColorTags::UNSPECIFIED,
         _ => return None,

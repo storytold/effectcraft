@@ -86,6 +86,12 @@ fn track(entry: SampleEntry, frames: bool) -> (TrackConfig, Vec<WriteSample<'sta
 /// A movie of `tracks` (each a track and its frames), in that order: a MOV, or with `fragmented`
 /// an fMP4, whose header lists no samples.
 fn movie_of(tracks: Vec<(TrackConfig, Vec<WriteSample<'static>>)>, fragmented: bool) -> Vec<u8> {
+    movie_in(tracks, Brand::Mov, fragmented)
+}
+
+/// [`movie_of`] with `brand` for a movie that isn't fragmented: a MOV, or an MP4 of the `mp4`
+/// brand. A fragmented movie is always written with the `mp4` brand.
+fn movie_in(tracks: Vec<(TrackConfig, Vec<WriteSample<'static>>)>, brand: Brand, fragmented: bool) -> Vec<u8> {
     // Every track goes in before any frame (the fragmented muxer refuses a track after its first
     // fragment). The two muxers have the same calls but share no trait, hence a macro.
     macro_rules! mux {
@@ -104,7 +110,7 @@ fn movie_of(tracks: Vec<(TrackConfig, Vec<WriteSample<'static>>)>, fragmented: b
     if fragmented {
         mux!(FragmentedWriter::new(Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)))
     } else {
-        mux!(Mp4Writer::new(Cursor::new(Vec::new()), WriterOptions::new(Brand::Mov)).expect("writer"))
+        mux!(Mp4Writer::new(Cursor::new(Vec::new()), WriterOptions::new(brand)).expect("writer"))
     }
 }
 
@@ -171,20 +177,23 @@ fn movies(dv: fn() -> Option<DolbyVisionConfig>) -> Vec<(String, Vec<u8>)> {
 
 /// `movies` whose containers tag `color`, or nothing when it is None, around the HEVC stream with
 /// the configuration `hvcc`, which is all that can state a colour in the stream. FilmCraft's reader
-/// opens every movie tagged nothing.
+/// opens every movie tagged nothing. An untagged movie whose base layer is HDR goes to FilmCraft's
+/// reader whichever reader is named: the container doesn't state its colour in full
+/// (`leaves_color_to_dolby_vision`), so the `own` label holds only for the tagged ones. Which
+/// reader opened a movie isn't visible from here; the tests check only what it shows.
 fn movies_tagged(dv: fn() -> Option<DolbyVisionConfig>, color: Option<ColorInfo>, hvcc: &[u8]) -> Vec<(String, Vec<u8>)> {
     let mut movies = Vec::new();
     for (reader, filmcraft) in [("own", false), ("filmcraft", true)] {
         movies.push((format!("{reader}.mkv"), matroska(dv(), filmcraft, color.clone(), hvcc)));
         for format in [b"hvc1", b"dvh1", b"dvhe"] {
-            for fragmented in [false, true] {
+            for (layout, brand, fragmented) in [("mov", Brand::Mov, false), ("mp4", Brand::Mp4, false), ("fragmented", Brand::Mp4, true)] {
                 let mut video = entry(format, color.clone(), dv());
                 video.codec = CodecConfig::Hevc(HevcConfig::parse(hvcc).expect("hvcC"));
                 let mut tracks = vec![track(video, true)];
                 if filmcraft {
                     tracks.push(undecoded_sound());
                 }
-                movies.push((format!("{reader}-{}-{fragmented}.mov", String::from_utf8_lossy(format)), movie_of(tracks, fragmented)));
+                movies.push((format!("{reader}-{}-{layout}.mov", String::from_utf8_lossy(format)), movie_in(tracks, brand, fragmented)));
             }
         }
     }
@@ -523,7 +532,7 @@ fn a_movie_is_read_from_the_sample_description_its_frames_use() {
 /// import refuses it too.
 #[test]
 fn a_movie_that_changes_configuration_partway_is_refused_saying_so() {
-    let hdr10 = DolbyVisionConfig::new(8, 4, true, false, true, 1).ok();
+    let hdr10 = Some(DolbyVisionConfig::new(8, 4, true, false, true, 1).expect("fits"));
     let dir = folder();
     for (name, other) in
         [("profile-5", entry(b"dvh1", Some(HLG), profile_5())), ("hdr10", entry(b"hvc1", Some(PQ), hdr10)), ("none", entry(b"hvc1", Some(HLG), None))]
@@ -551,7 +560,7 @@ fn a_movie_whose_descriptions_agree_on_dolby_vision_shows_every_frame() {
     let (plain, _) = import(&dir, "plain.mov", &movie(b"hvc1", None, false));
     let shown = frames(&plain);
     for level in [4, 9] {
-        let other = movie(b"hvc1", DolbyVisionConfig::new(8, level, true, false, true, 4).ok(), false);
+        let other = movie(b"hvc1", Some(DolbyVisionConfig::new(8, level, true, false, true, 4).expect("fits")), false);
         let name = format!("level-{level}.mov");
         let (s, r) = import(&dir, &name, &with_a_description(movie(b"hvc1", iphone(), false), &other, false, [1, 1, 2, 2]));
         assert_eq!((&r["errors"], &r["warnings"]), (&json!([]), &json!([])), "{name}: {r}");
