@@ -889,13 +889,15 @@ impl Session {
         let unreadable = if allow_missing { Vec::new() } else { self.unreadable_footage(&items, &replacing) };
         let mut refused: Vec<crate::output_guard::Refused> = replacing.iter().chain(&unreadable).cloned().collect();
         let mut duplicates = self.duplicate_outputs(&items, &refused)?;
-        if !allow_missing && !duplicates.is_empty() {
+        while !allow_missing && !duplicates.is_empty() {
             let conflicts = self.deferred_conflicts(&items, &duplicates);
-            if !conflicts.is_empty() {
-                refused.extend(conflicts);
-                // Removing the first writer can reveal a different pair.
-                duplicates = self.duplicate_outputs(&items, &refused)?;
+            if conflicts.is_empty() {
+                break;
             }
+            // The guard reports only the first overlapping writer. Each
+            // pass removes at least one item and can expose another overlap.
+            refused.extend(conflicts);
+            duplicates = self.duplicate_outputs(&items, &refused)?;
         }
         // Two outputs of this job on one file: the render would replace its own output, so it is
         // refused before anything is written (the items refused above take no part).

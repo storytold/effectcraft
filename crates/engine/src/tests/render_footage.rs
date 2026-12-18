@@ -178,26 +178,54 @@ fn a_smaller_continuous_draw_can_retry_even_with_a_failed_proxy() {
     assert!(pool.problem(&art).is_some(), "the queue check must not clear the preview diagnostic");
 }
 
+fn deferred_writer(name: &str) -> Fixture {
+    use effectcraft_render::FootageSource;
+    let (mut f, clip, _) = continuous_with_proxy(name);
+    f.write("art.svg", br#"<svg xmlns="http://www.w3.org/2000/svg" width="30000" height="30000"/>"#);
+    let art = effectcraft_media::probe(f.path("art.svg")).unwrap();
+    f.write("proxy.mp4", b"invalid movie");
+    let proxy = Footage { path: f.text("proxy.mp4"), kind: FootageKind::Video, has_video: true, width: 64, height: 36, ..Default::default() };
+    let pool = Arc::new(effectcraft_media::MediaPool::new());
+    assert!(pool.frame_at(&proxy, effectcraft_time::Tick::ZERO).is_err());
+    assert!(pool.vector_frame(clip, &art, 1.0).is_none());
+    f.s.footage = pool;
+    let project = Arc::make_mut(&mut f.s.project);
+    let comp = project.render_queue[0].comp;
+    project.comp_mut(comp).unwrap().layers[0].props.prop_mut("transform/scale").unwrap().set_animated(true, effectcraft_time::Tick::ZERO);
+    let item = project.item_mut(clip).unwrap();
+    item.kind = ItemKind::Footage(art);
+    item.proxy.as_mut().unwrap().footage = proxy;
+    f.comp("Healthy");
+    f
+}
+
+#[test]
+fn a_healthy_sequence_can_overlap_more_than_one_deferred_writer() {
+    let mut f = deferred_writer("sequence-competitors");
+    let first = f.s.project.render_queue[0].id;
+    f.s.execute("renderQueue.setRender", json!({"item":first,"render":false})).unwrap();
+    // The two deferred ranges are disjoint. The healthy writer initially
+    // collides only with the first range reported by the output guard.
+    for (comp, start, end) in [("Main", 0.0, 0.2), ("Main", 0.2, 0.5), ("Healthy", 0.0, 0.5)] {
+        f.s.execute("renderQueue.add", json!({"comp":comp,"output":f.text("clip_[#####].png"),"format":"png","timeSpan":"custom","start":start,"end":end}))
+            .unwrap();
+        let id = f.s.project.render_queue.last().unwrap().id;
+        f.s.execute("renderQueue.setRenderSettings", json!({"item":id,"proxyUse":"all"})).unwrap();
+    }
+    f.s.execute("renderQueue.render", json!({"allowMissing":false})).unwrap();
+    assert!(failed_reason(&f, 1).contains("proxy.mp4"));
+    assert!(failed_reason(&f, 2).contains("proxy.mp4"));
+    assert_eq!(f.s.project.render_queue[3].status, RenderStatus::Done);
+    assert_eq!(f.exported().len(), 1);
+    for n in 0..5 {
+        assert!(f.path(&format!("clip_{n:05}.png")).exists());
+    }
+}
+
 #[test]
 fn a_deferred_draw_with_a_failed_proxy_does_not_reserve_a_shared_destination() {
-    use effectcraft_render::FootageSource;
     for reverse in [false, true] {
-        let (mut f, clip, _) = continuous_with_proxy(if reverse { "conflict-last" } else { "conflict-first" });
-        f.write("art.svg", br#"<svg xmlns="http://www.w3.org/2000/svg" width="30000" height="30000"/>"#);
-        let art = effectcraft_media::probe(f.path("art.svg")).unwrap();
-        f.write("proxy.mp4", b"invalid movie");
-        let proxy = Footage { path: f.text("proxy.mp4"), kind: FootageKind::Video, has_video: true, width: 64, height: 36, ..Default::default() };
-        let pool = Arc::new(effectcraft_media::MediaPool::new());
-        assert!(pool.frame_at(&proxy, effectcraft_time::Tick::ZERO).is_err());
-        assert!(pool.vector_frame(clip, &art, 1.0).is_none());
-        f.s.footage = pool;
-        let project = Arc::make_mut(&mut f.s.project);
-        let comp = project.render_queue[0].comp;
-        project.comp_mut(comp).unwrap().layers[0].props.prop_mut("transform/scale").unwrap().set_animated(true, effectcraft_time::Tick::ZERO);
-        let item = project.item_mut(clip).unwrap();
-        item.kind = ItemKind::Footage(art);
-        item.proxy.as_mut().unwrap().footage = proxy;
-        f.comp("Healthy");
+        let mut f = deferred_writer(if reverse { "conflict-last" } else { "conflict-first" });
         f.s.execute("renderQueue.add", json!({"comp":"Healthy","output":f.text("main.mp4")})).unwrap();
         if reverse {
             Arc::make_mut(&mut f.s.project).render_queue.reverse();
