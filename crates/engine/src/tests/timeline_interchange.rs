@@ -70,3 +70,45 @@ fn export_and_reimport_timeline_commands() {
     assert!(std::fs::read_to_string(&path).unwrap().contains("<xmeml"));
     assert!(s.execute_checked("file.importTimeline", json!({"path": "/nope/a.prproj"})).is_err());
 }
+
+/// Two instances of one template share a nested sequence, which shows the master values, so the
+/// instance that overrides an Essential Property is pre-rendered (#5077) while its untouched
+/// sibling stays nested. A control merely exposed on the master bakes nothing, Revert puts the
+/// instance back in its sequence, and with pre-rendering off the dropped override is named.
+#[test]
+fn an_overridden_template_instance_is_prerendered_and_its_sibling_stays_nested() {
+    use std::collections::HashMap;
+
+    use effectcraft_interchange::{ExportOptions, PrerenderMode, TimelineFormat, export, plan_prerender};
+
+    use crate::project::LayerId;
+
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Inner", "width": 64, "height": 64, "frameRate": 10, "duration": 1})).unwrap();
+    let inner = s.active_comp_id().unwrap();
+    let red = s.execute("layer.newSolid", json!({"name": "Red", "color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    let fade = s.execute("essential.addProperty", json!({"layer": red, "path": "transform/opacity", "name": "Fade"})).unwrap()["controls"][0].clone();
+    s.execute("comp.new", json!({"name": "Host", "width": 64, "height": 64, "frameRate": 10, "duration": 2})).unwrap();
+    let host = s.active_comp_id().unwrap();
+    let first = s.execute("layer.addItem", json!({"item": inner.0, "time": 0})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addItem", json!({"item": inner.0, "time": 1})).unwrap();
+    let opts = ExportOptions::default();
+    let off = ExportOptions { prerender: PrerenderMode::None, ..Default::default() };
+    let override_warnings = |s: &Session| {
+        let out = export(&s.project, host, &off, &HashMap::new()).unwrap();
+        assert_eq!(out.sequences, 2, "both instances stay nested when pre-rendering is off");
+        out.warnings.iter().filter(|w| w.contains("Essential Properties")).count()
+    };
+    assert!(plan_prerender(&s.project, host, &opts).is_empty(), "master-only controls keep both instances nested");
+    assert_eq!(override_warnings(&s), 0);
+
+    s.execute("essential.set", json!({"comp": host.0, "layer": first, "control": fade, "value": 25})).unwrap();
+    assert_eq!(plan_prerender(&s.project, host, &opts), vec![(host, LayerId(first))]);
+    assert_eq!(override_warnings(&s), 1);
+    // OMF writes no picture: the override changes nothing there.
+    assert!(plan_prerender(&s.project, host, &ExportOptions { format: TimelineFormat::Omf, ..Default::default() }).is_empty());
+
+    s.execute("essential.revert", json!({"comp": host.0, "layer": first})).unwrap();
+    assert!(plan_prerender(&s.project, host, &opts).is_empty());
+    assert_eq!(override_warnings(&s), 0);
+}

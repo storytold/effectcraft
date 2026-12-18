@@ -123,6 +123,9 @@ fn unsupported(project: &Project, comp: &Comp, l: &Layer, format: TimelineFormat
     if let Some(k) = kind {
         return Some(k.into());
     }
+    if instance_overrides(project, l) {
+        return Some("Essential Properties overrides".into());
+    }
     if l.effects().is_some_and(|e| !e.children.is_empty()) {
         return Some("effects".into());
     }
@@ -162,6 +165,24 @@ fn unsupported(project: &Project, comp: &Comp, l: &Layer, format: TimelineFormat
         return Some("preserve underlying transparency".into());
     }
     None
+}
+
+/// Whether a precomp layer overrides its comp's Essential Properties. A nested sequence is shared
+/// by every instance of the comp and shows the master values, so an override only survives as a
+/// pre-render. Controls merely exposed on the master, and overrides whose control has gone (the
+/// renderer ignores them), keep the layer nested.
+fn instance_overrides(project: &Project, l: &Layer) -> bool {
+    use effectcraft_project::essential;
+    let LayerSource::Comp { item } = l.source else { return false };
+    let over = essential::overridden(l);
+    let (Some(g), Some(eg)) = (essential::group(l).filter(|_| !over.is_empty()), project.comp(item).and_then(|c| c.essential.as_ref())) else {
+        return false;
+    };
+    let mut live = false;
+    g.walk("", &mut |_, p| {
+        live |= over.contains(&p.uid) && essential::control_of(&p.match_id).is_some_and(|id| eg.resolve(id).is_some());
+    });
+    live
 }
 
 fn plan(project: &Project, comp: &Comp, l: &Layer, opts: &ExportOptions) -> Plan {
