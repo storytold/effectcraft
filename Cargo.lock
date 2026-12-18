@@ -1556,6 +1556,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-dds"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=96d844229469f2d40ee567162f3179991e3bcd5c#96d844229469f2d40ee567162f3179991e3bcd5c"
+dependencies = [
+ "rayon",
+]
+
+[[package]]
 name = "craft-doc"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=96d844229469f2d40ee567162f3179991e3bcd5c#96d844229469f2d40ee567162f3179991e3bcd5c"
@@ -1725,6 +1733,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-image-codecs"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=96d844229469f2d40ee567162f3179991e3bcd5c#96d844229469f2d40ee567162f3179991e3bcd5c"
+dependencies = [
+ "bytemuck",
+ "craft-cms",
+ "craft-color",
+ "craft-color-transform",
+ "craft-dds",
+ "craft-jpeg",
+ "craft-metadata",
+ "craft-tiff",
+ "crc32fast",
+ "flate2",
+ "half",
+ "image",
+ "jpeg-encoder",
+ "png 0.18.1",
+ "rayon",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tiff",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "craft-jpeg"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=96d844229469f2d40ee567162f3179991e3bcd5c#96d844229469f2d40ee567162f3179991e3bcd5c"
@@ -1800,6 +1836,18 @@ dependencies = [
  "rayon",
  "serde_json",
  "zlib-rs",
+]
+
+[[package]]
+name = "craft-metadata"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=96d844229469f2d40ee567162f3179991e3bcd5c#96d844229469f2d40ee567162f3179991e3bcd5c"
+dependencies = [
+ "brotli-decompressor",
+ "chrono",
+ "craft-tiff",
+ "quick-xml 0.41.0",
+ "serde",
 ]
 
 [[package]]
@@ -2039,6 +2087,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=96d844229469f2d40ee567
 dependencies = [
  "serde",
  "thiserror 2.0.21",
+ "tiff",
 ]
 
 [[package]]
@@ -3068,8 +3117,10 @@ dependencies = [
 name = "effectcraft-host"
 version = "0.26.0"
 dependencies = [
+ "craft-media",
  "craft-time",
  "craft-vectorcraft-format",
+ "craft-video",
  "effectcraft-engine",
  "effectcraft-export",
  "effectcraft-expr",
@@ -3244,6 +3295,7 @@ name = "effectcraft-project"
 version = "0.26.0"
 dependencies = [
  "craft-ecproj-format",
+ "craft-media",
  "craft-time",
  "effectcraft-color",
  "effectcraft-geom",
@@ -3906,7 +3958,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-bitstream"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "craft-media",
 ]
@@ -3914,7 +3966,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-cfb"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "craft-cfb",
 ]
@@ -3922,7 +3974,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-codecs"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "craft-audio",
  "craft-jpeg",
@@ -3946,7 +3998,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-color"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "craft-color",
  "craft-color-transform",
@@ -3956,7 +4008,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-dng"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "craft-raw",
  "craft-tiff",
@@ -3969,7 +4021,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-frame"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "filmcraft-color",
  "filmcraft-time",
@@ -3980,7 +4032,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-geom"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "serde",
 ]
@@ -3988,7 +4040,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-interchange"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "craft-aaf",
  "craft-audio",
@@ -4009,7 +4061,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-isobmff"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "craft-media",
 ]
@@ -4017,7 +4069,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-matroska"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "craft-media",
 ]
@@ -4025,12 +4077,15 @@ dependencies = [
 [[package]]
 name = "filmcraft-media"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "craft-audio",
+ "craft-cms",
+ "craft-doc",
  "craft-dpx",
  "craft-exr",
  "craft-hdr",
+ "craft-image-codecs",
  "craft-media",
  "craft-media-source",
  "craft-psd",
@@ -4051,7 +4106,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-project"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "filmcraft-color",
  "filmcraft-geom",
@@ -4066,7 +4121,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-time"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "craft-time",
  "craft-timeline",
@@ -5148,6 +5203,7 @@ dependencies = [
  "moxcms",
  "num-traits",
  "png 0.18.1",
+ "qoi",
  "tiff",
  "zune-core",
  "zune-jpeg",
@@ -5325,6 +5381,12 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
 ]
+
+[[package]]
+name = "jpeg-encoder"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
 
 [[package]]
 name = "js-sys"
@@ -7141,6 +7203,15 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
+
+[[package]]
+name = "qoi"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f6d64c71eb498fe9eae14ce4ec935c555749aef511cca85b5568910d6e48001"
+dependencies = [
+ "bytemuck",
+]
 
 [[package]]
 name = "quick-error"

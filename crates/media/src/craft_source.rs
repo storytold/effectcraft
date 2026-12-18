@@ -13,10 +13,14 @@
 //! sends the whole file to `filmcraft-codecs`. A file with `Vorbis` sound goes to `filmcraft-codecs`
 //! when that reader shows its picture ([`places_vorbis_by_container_time`] says why).
 //! - **ISO-BMFF (`MP4`/`MOV`/`M4A`)**: shared, plus strictly admitted video-only `Apv` MP4.
-//!   Fallback: `Mjpeg`, `Mpeg4Video`, other `Apv`, or declined audio.
+//!   Fallback: `Mjpeg`, `Mpeg4Video`, other `Apv`, declined audio, frames whose sample
+//!   descriptions state different Dolby Vision configurations ([`mixes_dolby_vision`]), or a
+//!   Dolby Vision HDR base layer whose colour the container leaves out
+//!   ([`leaves_color_to_dolby_vision`]).
 //! - **Matroska / WebM (`MKV`/`MKA`/`WebM`)**: shared, with `CodecDelay` + `SeekPreRoll` timing.
 //!   Fallback: `alpha_mode == 1` (`BlockAdditional` alpha), unreadable or compressed frame
-//!   encodings, `V_FFV1` without `CodecPrivate`, `Mjpeg`/`Theora`/`Apv`, or declined audio.
+//!   encodings, `V_FFV1` without `CodecPrivate`, `Mjpeg`/`Theora`/`Apv`, declined audio, or a
+//!   Dolby Vision colour left out as in MP4.
 //! - **MXF (OP1a/OP-Atom)**: shared, with sound `Pcm` and `Aes3` (D-10) read by
 //!   `MxfFile::read_pcm`. Fallback: compressed sound, video that needs reordering, or other codecs.
 //! - **AVI / MPEG-TS / MPEG-PS**: shared; AVI also accepts complete 24/32-bit `BI_RGB` streams.
@@ -37,6 +41,7 @@ use craft_color::{ColorInfo, Matrix, Primaries, Range, Transfer};
 use craft_frame::{Chroma, PixelData, Region, VideoFrame};
 use craft_media::avi::{self, AviFile};
 use craft_media::bitstream::unescape_rbsp;
+use craft_media::dolby_vision::DolbyVisionSummary;
 use craft_media::isobmff::{self, Mp4File};
 use craft_media::matroska::{self, MkvFile};
 use craft_media::mpegts;
@@ -49,6 +54,7 @@ use craft_media_source::{
 use craft_video::frame::{ColorFamily, ColorTags, Plane, Samples, Subsampling, VideoFrame as DecodedVideoFrame};
 use craft_video::{TrackDecoder, TrackDecoderOptions, VideoError, prores};
 use effectcraft_time::{FrameRate, Tick};
+use filmcraft_codecs::ColorCodes;
 
 mod raw_avi;
 use raw_avi::RawAvi;
@@ -1043,6 +1049,32 @@ fn open_isobmff(name: &str, source: SharedBytes) -> Option<Result<SharedSource>>
     open_isobmff_with_workers(name, source, worker_cap()).map(|result| result.map(|source| source as SharedSource))
 }
 
+/// Whether `track`'s frames use more than one sample description and those they name don't all
+/// state the same Dolby Vision configuration. FilmCraft's reader says whether that changes how the
+/// frames show (`VideoStreamInfo::dolby_vision_switches`, which the shared stream information
+/// lacks), so it gets such a movie: the question has one answer, for EffectCraft and FilmCraft
+/// alike. A description no frame names says nothing of how they show, so it sends no movie away
+/// from the reader that decodes it.
+fn mixes_dolby_vision(track: &isobmff::Track) -> bool {
+    let configuration = |e: Option<&isobmff::SampleEntry>| e.and_then(|e| e.video.as_ref()?.dolby_vision.as_ref()).map(isobmff::DolbyVisionConfig::summary);
+    // (a frame whose index names no description is read from the first, as `decoded_entry` reads
+    // the first frame's: leaving it out would hide a change behind it)
+    let named = |s: &isobmff::Sample| s.description_index.checked_sub(1).and_then(|i| track.entries.get(i as usize)).or(track.entries.first());
+    track.has_mixed_descriptions() && {
+        let decoded = configuration(track.decoded_entry());
+        track.samples.iter().any(|s| configuration(named(s)) != decoded)
+    }
+}
+
+/// Whether a Dolby Vision `record` names an HDR base layer whose colour the container's `codes` don't
+/// state in full. FilmCraft's reader gets such a movie: it ranks what the container, the stream and
+/// the record say, for the import and for the frames, so that too has one answer.
+fn leaves_color_to_dolby_vision(record: Option<DolbyVisionSummary>, codes: Option<ColorCodes>) -> bool {
+    let stated =
+        codes.is_some_and(|c| Matrix::from_code(c.matrix).is_some() && Transfer::from_code(c.transfer).is_some() && primaries_from_code(c.primaries).is_some());
+    !stated && record.and_then(filmcraft_codecs::base_layer_color).is_some()
+}
+
 /// [`open_isobmff`] with an explicit decoder worker cap. Tests select worker counts
 /// for threaded playback or deterministic reordering; production passes [`worker_cap`].
 fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) -> Option<Result<Arc<CraftMediaSource>>> {
@@ -1062,7 +1094,14 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
 
     let (video_info, video_state, presentation, duration) = if let Some(v_idx) = video_idx {
         let video_track = &file.tracks[v_idx];
+        if mixes_dolby_vision(video_track) {
+            return None;
+        }
         let video_params = video_track.codec_params();
+        // What the footage says of its picture is read from the sample description the decoder is
+        // handed, which is the one the frames name and not always the first the track lists.
+        let entry = video_track.decoded_entry();
+        let video = entry.and_then(|e| e.video.as_ref());
         let apv_profile = if video_params.codec == CodecId::Apv {
             Some(simple_mp4_apv_profile(&file, video_track)?)
         } else {
@@ -1071,10 +1110,23 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
             }
             None
         };
-        let mut container_color = video_track.video().and_then(|v| v.color.as_ref()).map(color_from_isobmff);
+        // The configuration of the track decoded, never of another the file lists: a fragmented
+        // movie can declare video tracks whose samples never come.
+        let dolby_vision = video.and_then(|v| v.dolby_vision.as_ref()).map(isobmff::DolbyVisionConfig::summary);
+        let colr = video.and_then(|v| v.color.as_ref());
+        let codes = colr.and_then(|c| match *c {
+            isobmff::ColorInfo::Nclx { primaries, transfer, matrix, .. } | isobmff::ColorInfo::Nclc { primaries, transfer, matrix } => {
+                Some(ColorCodes::from_wide(primaries.into(), transfer.into(), matrix.into(), None))
+            }
+            isobmff::ColorInfo::Icc { .. } => None,
+        });
+        if leaves_color_to_dolby_vision(dolby_vision, codes) {
+            return None;
+        }
+        let mut container_color = colr.map(color_from_isobmff);
         // Match FilmCraft's MP4 reader. An explicit full-range apvC overrides
         // limited nclx range without replacing the container's other tags.
-        if let Some(isobmff::CodecConfig::Apv(cfg)) = video_track.codec()
+        if let Some(isobmff::CodecConfig::Apv(cfg)) = entry.map(|e| &e.codec)
             && cfg.color_description_present
             && cfg.full_range
             && let Some(color) = &mut container_color
@@ -1082,21 +1134,18 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
             color.range = Range::Full;
         }
         let color = container_color.unwrap_or(ColorInfo::REC709);
-        let (mut width, mut height) = video_track
-            .video()
-            .map(|v| (u32::from(v.width), u32::from(v.height)))
-            .filter(|&(w, h)| w > 0 && h > 0)
-            .unwrap_or((video_track.width, video_track.height));
+        let (mut width, mut height) =
+            video.map(|v| (u32::from(v.width), u32::from(v.height))).filter(|&(w, h)| w > 0 && h > 0).unwrap_or((video_track.width, video_track.height));
         // Probe needs dimensions before decoding. Retain the original rational aperture separately
         // so frame conversion can use the actual visible size, even with in-band parameter sets.
-        let aperture = video_track.video().and_then(|v| v.clean_aperture);
+        let aperture = video.and_then(|v| v.clean_aperture);
         if let Some(clap) = aperture {
-            (width, height) = nal_visible_size_hint(&video_track.entries[0].codec).unwrap_or((width, height));
+            (width, height) = entry.and_then(|e| nal_visible_size_hint(&e.codec)).unwrap_or((width, height));
             if let Some(region) = clean_aperture_region(clap, (width, height)) {
                 (width, height) = (region.w as u32, region.h as u32);
             }
         }
-        let mut par = video_track.video().and_then(|v| v.pixel_aspect).filter(|&(n, d)| n > 0 && d > 0).unwrap_or((1, 1));
+        let mut par = video.and_then(|v| v.pixel_aspect).filter(|&(n, d)| n > 0 && d > 0).unwrap_or((1, 1));
         let rotation = video_track.display_rotation().unwrap_or(0) % 4;
         if rotation % 2 == 1 {
             std::mem::swap(&mut width, &mut height);
@@ -1109,7 +1158,7 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
         } else if let Some(profile) = apv_profile {
             profile.default_chroma().has_alpha()
         } else {
-            video_track.video().is_some_and(|v| v.depth == 32)
+            video.is_some_and(|v| v.depth == 32)
         };
         let frame_rate = estimate_isobmff_frame_rate(video_track);
         let duration = indexed_video_extension(&file, video_track, source.len())
@@ -1120,15 +1169,14 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
             let bitrate = (bytes * 8 * u128::from(video_track.timescale)).checked_div(u128::from(video_track.duration)).and_then(|b| u64::try_from(b).ok());
             (profile.name().into(), format.into(), bitrate)
         } else {
-            let bitrate = video_track.entries.first().and_then(|e| e.bitrate).map(|b| u64::from(b.avg_bitrate)).filter(|&b| b > 0);
+            let bitrate = entry.and_then(|e| e.bitrate).map(|b| u64::from(b.avg_bitrate)).filter(|&b| b > 0);
             (video_params.codec.name().to_string(), String::new(), bitrate)
         };
         let video_decoder = match TrackDecoder::with_options(&video_params, TrackDecoderOptions { threads: Some(workers), draft: false }) {
             Ok(d) => d,
             Err(e) => return Some(Err(MediaError::Decode(e.to_string()))),
         };
-        let v_info =
-            VideoStreamInfo { width, height, frame_rate, par, codec: codec_name, pixel_format, color, has_alpha, bitrate, hdr: None, dolby_vision: None };
+        let v_info = VideoStreamInfo { width, height, frame_rate, par, codec: codec_name, pixel_format, color, has_alpha, bitrate, hdr: None, dolby_vision };
         let v_state = VideoState::packet(video_decoder);
         (Some(v_info), Some(v_state), FramePresentation { container_color, par, rotation, aperture }, duration)
     } else {
@@ -1144,7 +1192,13 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
     };
 
     let start_timecode = video_idx.zip(video_info.as_ref()).and_then(|(idx, info)| isobmff_timecode_origin(&file, idx, info.frame_rate));
-    let apv_cache = video_idx.is_some_and(|idx| matches!(file.tracks[idx].codec(), Some(isobmff::CodecConfig::Apv(_)))).then(ApvFrameCache::default);
+    // The cache routes frames through the APV decode path, so it follows the sample description
+    // the decoder is handed, not the first the track lists: frames of another description must
+    // not be decoded as APV because an unused description at the front says so.
+    let apv_cache = video_idx
+        .and_then(|idx| file.tracks[idx].decoded_entry())
+        .is_some_and(|entry| matches!(entry.codec, isobmff::CodecConfig::Apv(_)))
+        .then(ApvFrameCache::default);
     let container = ContainerFile::Isobmff(file);
     let (audio_tracks, audio_infos) = open_audio_tracks(&container, &*source, audio_candidates)?;
     if video_info.is_none() && audio_tracks.is_empty() {
@@ -1210,7 +1264,16 @@ fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<SharedSource>
         if v_meta.is_some_and(|v| v.alpha_mode == 1) {
             return None;
         }
-        let container_color = v_meta.and_then(|v| v.color.as_ref()).map(color_from_matroska);
+        let element = v_meta.and_then(|v| v.color.as_ref());
+        let codes = element.map(|c| {
+            // H.273's 2 is "unspecified", as is an element left out
+            let [primaries, transfer, matrix] = [c.primaries, c.transfer_characteristics, c.matrix_coefficients].map(|code| code.unwrap_or(2));
+            ColorCodes::from_wide(primaries, transfer, matrix, None)
+        });
+        if leaves_color_to_dolby_vision(video_track.dolby_vision, codes) {
+            return None;
+        }
+        let container_color = element.map(color_from_matroska);
         let color = container_color.unwrap_or(ColorInfo::REC709);
         let (mut width, mut height) = v_meta.map_or((0, 0), |v| (v.pixel_width, v.pixel_height));
         let mut par = matroska_par(v_meta, width, height);
@@ -1248,7 +1311,8 @@ fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<SharedSource>
             has_alpha: coded_alpha,
             bitrate: None,
             hdr: None,
-            dolby_vision: None,
+            // the decoded track's own, from its block addition mapping
+            dolby_vision: video_track.dolby_vision,
         };
         let v_state = VideoState::packet(video_decoder);
         (Some(v_info), Some(v_state), container_color, par, rotation, duration)
@@ -1767,7 +1831,8 @@ fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes, fallback_note
 
     if video_idx.is_none() && audio_candidates.is_empty() {
         // FilmCraft's reader would open such a file as a picture of no size or as silence.
-        let unplayed = file.streams.iter().find(|s| unplayed_mpeg_codec(&s.codec))?;
+        // A stream with no packets is no picture or sound the file holds, so it names nothing.
+        let unplayed = file.streams.iter().find(|s| !s.units.is_empty() && unplayed_mpeg_codec(&s.codec))?;
         return Some(Err(MediaError::Unsupported(format!("{} in {}", unplayed.codec.name(), fmt.name()))));
     }
 
@@ -1864,7 +1929,7 @@ impl VideoState {
             emitted_max_pts: None,
             draft_change: None,
             flushed: false,
-            restart_after_failure: false,
+            failed_pts: None,
             decoded: Vec::new(),
             cached_bytes: 0,
         }))
@@ -1883,10 +1948,10 @@ struct PacketVideoState {
     /// changed the mode returned early (cancelled or failed).
     draft_change: Option<(usize, bool)>,
     flushed: bool,
-    /// The decoder gave up a picture whose conversion then failed, and will not give it again.
-    /// The next request restarts at a sync sample, so that asking for that picture again fails
-    /// again instead of returning a different one.
-    restart_after_failure: bool,
+    /// The picture whose conversion failed, which the decoder will not give again. A request for
+    /// it, or for an earlier picture, restarts at a sync sample, so that asking for that picture
+    /// again fails again instead of returning a later one; a request after it carries on.
+    failed_pts: Option<i64>,
     decoded: Vec<CachedFrame>,
     /// Decoded bytes held in `decoded`, kept beside the vector so the eviction loop updates
     /// the total without re-measuring every cached frame.
@@ -2135,7 +2200,8 @@ impl MediaSource for CraftMediaSource {
         // failed) and left those draft pictures in flight. A draft request accepts them.
         let mode_changed_in_flight =
             !want_draft && target_idx < state.next_decode_idx && state.draft_change.is_some_and(|(from, draft)| !draft && target_idx < from);
-        if state.restart_after_failure || mode_changed_in_flight || target_passed || before_gop || jump_ahead {
+        let failed_at_or_after = state.failed_pts.is_some_and(|failed| target_pts <= failed);
+        if failed_at_or_after || mode_changed_in_flight || target_passed || before_gop || jump_ahead {
             stats::seek();
             stats::evicted(state.decoded.len() as u64);
             state.decoder.reset().map_err(video_decode_error)?;
@@ -2146,7 +2212,7 @@ impl MediaSource for CraftMediaSource {
             state.emitted_max_pts = None;
             state.draft_change = None;
             state.flushed = false;
-            state.restart_after_failure = false;
+            state.failed_pts = None;
         }
 
         let sample_count = self.file.sample_count(video_idx);
@@ -2647,7 +2713,7 @@ fn push_decoded(
         let pts = vf.pts.unwrap_or(0);
         let pts_tick = file.pts_to_tick(track_idx, pts);
         let frame = Arc::new(to_craft_frame(vf, presentation, pts_tick).inspect_err(|_| {
-            state.restart_after_failure = true;
+            state.failed_pts = Some(pts);
         })?);
         state.emitted_max_pts = Some(state.emitted_max_pts.map_or(pts, |max| max.max(pts)));
         stats::frames(1);
@@ -3077,7 +3143,9 @@ fn mxf_picture_color(file: &MxfFile, source: &dyn ByteSource, track_idx: usize) 
         // A picture after the sync sample can use parameter sets that only an earlier sample of
         // the decoder's run carries. H.264 sets no minimum picture size: a P picture whose
         // macroblocks are all skipped takes a few bytes, and its slice header still names its PPS.
-        mxf::Codec::Avc { .. } => h264_color(&packets(true, 0)?),
+        // A picture the read bound or a failed read leaves out names no colour, and the descriptor
+        // still gives it one, as a VC-3 picture's does.
+        mxf::Codec::Avc { .. } => packets(true, 0).map_or(ColorTags::UNSPECIFIED, |run| h264_color(&run)),
         // A VC-3 header names a matrix at most: the descriptor alone says which transfer was used.
         mxf::Codec::Vc3 => ColorTags::UNSPECIFIED,
         _ => return None,
@@ -3085,7 +3153,7 @@ fn mxf_picture_color(file: &MxfFile, source: &dyn ByteSource, track_idx: usize) 
     let color = resolve_color(tags, descriptor);
     // Only opt in when the managed compositor can represent the resolved primaries/transfer.
     // The general profile mapper also approximates some other pairs for existing routes.
-    match crate::probe::profile_of_craft(&color) {
+    match crate::probe::profile_of(&color) {
         Some(ColorSpace::Rec2100Pq | ColorSpace::Rec2100Hlg) => Some((color, descriptor)),
         Some(ColorSpace::Rec709) if color.primaries == Primaries::Bt709 => Some((color, descriptor)),
         _ => None,
@@ -3297,6 +3365,8 @@ fn estimate_matroska_frame_rate(track: &matroska::Track) -> FrameRate {
     FrameRate::FPS_30
 }
 
+#[cfg(test)]
+pub(crate) mod dolby_vision_tests;
 #[cfg(all(test, any(unix, windows)))]
 mod flac_tracks_tests;
 #[cfg(all(test, any(unix, windows)))]

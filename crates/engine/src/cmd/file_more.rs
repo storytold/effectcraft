@@ -972,8 +972,8 @@ impl Interpretation {
             f.fields = x;
         }
         if let Some(c) = self.profile {
-            // (`toneMapHdr`, when given, decides below)
             // The form sends the profile on every OK: only a different one makes it assigned.
+            // (`toneMapHdr`, when given, decides below.)
             if f.color_profile != c {
                 f.tone_map_hdr = f.tone_map_hdr_with(c);
                 f.color_profile = c;
@@ -1324,7 +1324,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Check Footage",
             [],
             None,
-            "{items?: [id], wait?} — look for every footage file (in the background unless `wait`) and flag missing items",
+            "{items?: [id], wait?} — look for every footage file (in the background unless `wait`), flag missing items and probe those saved without metadata; `errors` lists files that are there but can't be read",
             has_items,
             crate::footage_check::command
         ),

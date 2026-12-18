@@ -116,15 +116,17 @@ craft-psd = { version = "0.1.0", git = "https://github.com/storytold/craft-libs"
 
 # footage decoding: FilmCraft's pure-Rust crates, pinned to a revision (plan/adr/0001).
 # Only `crates/media`, `crates/export` and `crates/interchange` may depend on these.
-filmcraft-codecs = { git = "https://github.com/storytold/filmcraft", rev = "e7c026a44cbfa7616359aa9b603728f8d13b7012" }
-filmcraft-media = { git = "https://github.com/storytold/filmcraft", rev = "e7c026a44cbfa7616359aa9b603728f8d13b7012" }
-filmcraft-frame = { git = "https://github.com/storytold/filmcraft", rev = "e7c026a44cbfa7616359aa9b603728f8d13b7012" }
-filmcraft-color = { git = "https://github.com/storytold/filmcraft", rev = "e7c026a44cbfa7616359aa9b603728f8d13b7012" }
-filmcraft-time = { git = "https://github.com/storytold/filmcraft", rev = "e7c026a44cbfa7616359aa9b603728f8d13b7012" }
+# At this rev, on FilmCraft's main, its reader gives an untagged Dolby Vision movie its base layer's
+# colour.
+filmcraft-codecs = { git = "https://github.com/storytold/filmcraft", rev = "be8743678f55eeeb817ca8b8e9d8d4e2e5204340" }
+filmcraft-media = { git = "https://github.com/storytold/filmcraft", rev = "be8743678f55eeeb817ca8b8e9d8d4e2e5204340" }
+filmcraft-frame = { git = "https://github.com/storytold/filmcraft", rev = "be8743678f55eeeb817ca8b8e9d8d4e2e5204340" }
+filmcraft-color = { git = "https://github.com/storytold/filmcraft", rev = "be8743678f55eeeb817ca8b8e9d8d4e2e5204340" }
+filmcraft-time = { git = "https://github.com/storytold/filmcraft", rev = "be8743678f55eeeb817ca8b8e9d8d4e2e5204340" }
 # timeline interchange (EDL, FCP7 XML, FCPXML, OTIO) for Premiere Pro interop (crates/interchange only)
-filmcraft-interchange = { git = "https://github.com/storytold/filmcraft", rev = "e7c026a44cbfa7616359aa9b603728f8d13b7012" }
-filmcraft-project = { git = "https://github.com/storytold/filmcraft", rev = "e7c026a44cbfa7616359aa9b603728f8d13b7012" }
-filmcraft-geom = { git = "https://github.com/storytold/filmcraft", rev = "e7c026a44cbfa7616359aa9b603728f8d13b7012" }
+filmcraft-interchange = { git = "https://github.com/storytold/filmcraft", rev = "be8743678f55eeeb817ca8b8e9d8d4e2e5204340" }
+filmcraft-project = { git = "https://github.com/storytold/filmcraft", rev = "be8743678f55eeeb817ca8b8e9d8d4e2e5204340" }
+filmcraft-geom = { git = "https://github.com/storytold/filmcraft", rev = "be8743678f55eeeb817ca8b8e9d8d4e2e5204340" }
 
 # gpu (the same wgpu eframe / egui-wgpu use)
 wgpu = { version = "30.0.1", features = ["fragile-send-sync-non-atomic-wasm"] }
