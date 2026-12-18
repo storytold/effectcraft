@@ -575,6 +575,30 @@ fn a_failed_tracker_is_not_reported_as_dropped_tracking() {
     assert!(!said.iter().any(|(m, _)| m.contains("changed while propagating")), "nothing was tracked, so nothing was dropped: {said:?}");
 }
 
+/// A correction painted while Propagate runs keeps the frames it leaves alone only when the input held: the
+/// frames' own keys do not cover the input, so a change of it as well still drops all of the tracking.
+#[test]
+fn a_correction_painted_while_the_input_changes_saves_no_tracking() {
+    hold_roto_cache_test_lock();
+    let (mut s, clip, uid) = painted(center, "disk-corrected-late-input.mov");
+    s.execute("roto.span", json!({"layer": clip.0, "end": 3})).unwrap();
+    as_hlg(&mut s, clip);
+    let gate = Gate::install(&mut s);
+    effectcraft_effects::roto::set_model(Some(Arc::new(Exact)));
+    s.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both"})).unwrap();
+    gate.wait_running();
+    tone_map_off(&mut s, clip);
+    correct(&mut s, clip, 3);
+    gate.release();
+    finish_job(&mut s);
+    effectcraft_effects::roto::set_model(None);
+    let said = toasts(&mut s);
+    assert!(said.iter().any(|(m, _)| m.contains("changed while propagating")), "the job did not say why it dropped its tracking: {said:?}");
+    assert!(!said.iter().any(|(m, _)| m.contains("tracked frame(s) kept")), "frames made from the superseded input were kept: {said:?}");
+    let g = s.active_comp().unwrap().layer(clip).unwrap().props.find_group(uid).unwrap();
+    assert!(crate::roto::str_of(g, effectcraft_effects::roto::TRACKED).is_empty(), "tracking made from the superseded input was saved");
+}
+
 #[test]
 fn propagation_is_deterministic_and_runs_in_background() {
     let (mut s, clip, uid) = painted(center, "disk-bg.mov");
