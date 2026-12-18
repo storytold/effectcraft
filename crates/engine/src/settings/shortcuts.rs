@@ -50,6 +50,20 @@ const SCOPES: &[(&str, &str)] = &[
     ("file.applyInterpretation", "Project"),
     ("project.deleteWithoutConfirmation", "Project"),
     ("renderQueue.duplicate", "RenderQueue"),
+    // The numeric-keypad layer steps share the Timeline's scope (and so the Composition panel's):
+    // there numpad − must win over the main-row `-` (Zoom Out Time), which it also reports.
+    ("layer.rotateClockwise", "Timeline"),
+    ("layer.rotateCounterclockwise", "Timeline"),
+    ("layer.rotateClockwise10", "Timeline"),
+    ("layer.rotateCounterclockwise10", "Timeline"),
+    ("layer.scaleUp", "Timeline"),
+    ("layer.scaleDown", "Timeline"),
+    ("layer.scaleUp10", "Timeline"),
+    ("layer.scaleDown10", "Timeline"),
+    ("layer.opacityUp", "Timeline"),
+    ("layer.opacityDown", "Timeline"),
+    ("layer.opacityUp10", "Timeline"),
+    ("layer.opacityDown10", "Timeline"),
 ];
 
 /// Scope of an engine command or menu entry from its binding key.

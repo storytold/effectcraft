@@ -265,3 +265,49 @@ fn casts_shadows_toggles_on_3d_layers_only() {
     assert_ne!(before["castsShadows"], after["castsShadows"]);
     assert_eq!(s.execute("layer.castsShadows", json!({"value": true})).unwrap()["castsShadows"], json!(true));
 }
+
+/// The numeric-keypad steps change Rotation, Scale and Opacity of the selected layers only, one
+/// undo step each; Opacity stays in 0–100, a flipped Scale axis grows away from zero too, and an
+/// animated value gets a keyframe at the current time.
+#[test]
+fn keypad_steps_rotate_scale_and_fade_the_selected_layers() {
+    let (mut s, ids) = session([(0.0, 10.0); 3]);
+    let get = |s: &Session, id: u64, path: &str| {
+        let c = s.active_comp().unwrap();
+        c.layers.iter().find(|l| l.id.0 == id).unwrap().props.prop(path).unwrap().value_at(s.time())
+    };
+    s.execute("layer.select", json!({"layers": [ids[0]]})).unwrap();
+    let (rot, other) = (get(&s, ids[0], "transform/rotation").as_f64(), get(&s, ids[1], "transform/rotation").as_f64());
+    let undo = s.history.undo.len();
+    s.execute("layer.rotateClockwise", json!({})).unwrap();
+    assert!(get(&s, ids[0], "transform/rotation").as_f64() > rot);
+    assert_eq!(get(&s, ids[1], "transform/rotation").as_f64(), other, "only the selected layer turns");
+    assert_eq!(s.history.undo.len(), undo + 1, "one undo step per press");
+    s.execute("layer.rotateCounterclockwise10", json!({})).unwrap();
+    assert!(get(&s, ids[0], "transform/rotation").as_f64() < rot);
+
+    s.execute("prop.set", json!({"layer": ids[0], "path": "transform/scale", "value": [-50.0, 50.0, 100.0]})).unwrap();
+    s.execute("layer.scaleUp10", json!({})).unwrap();
+    let sc = get(&s, ids[0], "transform/scale").as_vec3();
+    assert!(sc[0] < -50.0 && sc[1] > 50.0, "both axes grow away from zero: {sc:?}");
+    for _ in 0..10 {
+        s.execute("layer.scaleDown10", json!({})).unwrap();
+    }
+    let sc = get(&s, ids[0], "transform/scale").as_vec3();
+    assert!(sc[0] <= 0.0 && sc[1] >= 0.0, "an axis stops at zero instead of flipping: {sc:?}");
+
+    for _ in 0..3 {
+        s.execute("layer.opacityUp10", json!({})).unwrap();
+    }
+    assert!(get(&s, ids[0], "transform/opacity").as_f64() <= 100.0);
+    s.execute("layer.opacityDown", json!({})).unwrap();
+    assert!(get(&s, ids[0], "transform/opacity").as_f64() < 100.0);
+
+    // Animated: the step keys the current time.
+    s.execute("prop.addKey", json!({"layer": ids[0], "path": "transform/rotation", "time": 0.0, "value": 0.0})).unwrap();
+    s.execute("time.set", json!({"time": 2.0})).unwrap();
+    s.execute("layer.rotateClockwise", json!({})).unwrap();
+    let c = s.active_comp().unwrap();
+    let keys = c.layers.iter().find(|l| l.id.0 == ids[0]).unwrap().props.prop("transform/rotation").unwrap().keys.len();
+    assert!(keys > 1, "a keyframe was added at the current time");
+}
