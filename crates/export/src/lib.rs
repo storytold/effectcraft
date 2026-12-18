@@ -424,9 +424,19 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 // Do not open a file for a failed draw.
                 check_vector_draw(&cx.vector_failure)?;
                 let path = sequence_path(cx.path, f0 + k as i64);
+                let output = StillOutput { format: fmt, channels, size: (w, h), quality: cx.output.quality };
+                if cx.sink.is_some() && cx.options.strict_footage {
+                    // Charge parallel encoders as they grow, before holding a complete frame.
+                    let mut file = cx.create(&path)?;
+                    write_still(cx, &mut file, &img, comp, output)?;
+                    if let out::Out::Mem { path, cur, .. } = &mut file {
+                        *path = cx.place(path, cur.get_ref().len() as u64);
+                    }
+                    return file.finish();
+                }
                 // Encode in memory first: the storage hook decides where it fits.
                 let mut buf = std::io::Cursor::new(Vec::new());
-                write_still(cx, &mut buf, &img, comp, StillOutput { format: fmt, channels, size: (w, h), quality: cx.output.quality })?;
+                write_still(cx, &mut buf, &img, comp, output)?;
                 let data = buf.into_inner();
                 let path = cx.place(&path, data.len() as u64);
                 cx.write_frame(&path, &data)
