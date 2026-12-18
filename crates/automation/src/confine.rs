@@ -843,7 +843,7 @@ mod tests {
                 Some(Arc::new(Image::new(1, 1)))
             }
             fn render_problem(&self, _: &Footage, usage: RenderRead) -> Option<String> {
-                matches!(usage, RenderRead::Continuous | RenderRead::ContinuousOnly).then(|| "continuous draw failed".to_string())
+                matches!(usage, RenderRead::Continuous { .. }).then(|| "continuous draw failed".to_string())
             }
             /// Runs `f`, then reports every path noted meanwhile to `reads` as a file with a missing stamp.
             fn recording(&self, reads: &ReadLog, f: &mut dyn FnMut()) {
@@ -867,8 +867,11 @@ mod tests {
         let src = ConfinedFootage::new(Arc::new(Noting), c);
         let footage = |d: &std::path::Path| Footage { path: d.join("a.png").to_string_lossy().into_owned(), ..Default::default() };
         assert_eq!(src.render_problem(&footage(&inside), RenderRead::Ordinary), None);
-        assert_eq!(src.render_problem(&footage(&inside), RenderRead::Continuous).as_deref(), Some("continuous draw failed"));
-        for usage in [RenderRead::Ordinary, RenderRead::Continuous, RenderRead::ContinuousOnly, RenderRead::Fallback] {
+        assert_eq!(
+            src.render_problem(&footage(&inside), RenderRead::Continuous { scale: Some(1.0), fallback_failed: false }).as_deref(),
+            Some("continuous draw failed")
+        );
+        for usage in [RenderRead::Ordinary, RenderRead::Continuous { scale: None, fallback_failed: true }, RenderRead::Fallback] {
             assert!(src.render_problem(&footage(&outside), usage).unwrap().contains("outside the automation read roots"));
         }
         let read = |f: &Footage| {

@@ -18,12 +18,15 @@ pub enum FloatCurve {
 
 /// How a queued layer uses a file. A proxy selected for a continuously
 /// rasterized vector is only decoded if drawing the original fails.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum RenderRead {
     Ordinary,
-    Continuous,
-    /// The ordinary fallback already failed, so even a document parse error matters.
-    ContinuousOnly,
+    /// Only a known matching scale can reuse a drawing limit. A document parse
+    /// error matters at any scale when the ordinary fallback already failed.
+    Continuous {
+        scale: Option<f64>,
+        fallback_failed: bool,
+    },
     Fallback,
 }
 

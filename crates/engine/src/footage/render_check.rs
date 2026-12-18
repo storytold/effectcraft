@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use effectcraft_project::render_queue::AudioOutput;
 use effectcraft_project::render_queue::RenderQueueItem;
 use effectcraft_project::{Comp, Footage, FootageKind, Item, ItemId, ItemKind, Layer, LayerId, LayerSource, Value};
-use effectcraft_render::RenderRead;
+use effectcraft_render::{EvalCtx, RenderOpts, RenderRead};
 
 use super::availability;
 use crate::Session;
@@ -27,11 +27,18 @@ use crate::output_guard::Refused;
 struct Read {
     id: ItemId,
     proxy: bool,
-    usage: RenderRead,
+    draw: Draw,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Draw {
+    Ordinary,
+    /// The renderer's exact scale bits, when fixed for the queued draw.
+    Continuous(Option<u64>),
 }
 
 /// The file the renderer reads, or `None` for an item with no external file.
-fn read_from<'a>(queued: &RenderQueueItem, item: &'a Item, collapse: bool) -> Option<(Read, &'a Footage)> {
+fn read_from<'a>(queued: &RenderQueueItem, item: &'a Item, draw: Draw) -> Option<(Read, &'a Footage)> {
     let proxy = item
         .proxy
         .as_deref()
@@ -44,17 +51,7 @@ fn read_from<'a>(queued: &RenderQueueItem, item: &'a Item, collapse: bool) -> Op
         (None, ItemKind::Footage(f)) => (false, f),
         (None, _) => return None,
     };
-    let usage = match &item.kind {
-        ItemKind::Footage(original) if collapse && original.has_video && !original.missing && effectcraft_render::is_vector_footage(original) => {
-            if proxy {
-                RenderRead::Fallback
-            } else {
-                RenderRead::Continuous
-            }
-        }
-        _ => RenderRead::Ordinary,
-    };
-    (f.kind != FootageKind::Data && !f.path.is_empty()).then_some((Read { id: item.id, proxy, usage }, f))
+    (f.kind != FootageKind::Data && !f.path.is_empty()).then_some((Read { id: item.id, proxy, draw }, f))
 }
 
 fn missing_text(path: &str, proxy: bool) -> String {
@@ -137,17 +134,35 @@ impl Session {
         out
     }
 
+    fn footage_draw(&self, queued: &RenderQueueItem, id: ItemId, comp: &Comp, layer: &Layer, source: ItemId) -> Draw {
+        if !layer.switches.collapse {
+            return Draw::Ordinary;
+        }
+        let Some(ItemKind::Footage(f)) = self.project.item(source).map(|i| &i.kind) else { return Draw::Ordinary };
+        if !f.has_video || f.missing || !effectcraft_render::is_vector_footage(f) {
+            return Draw::Ordinary;
+        }
+        // Nested transforms, cameras and animation can change the scale per
+        // instance or frame. Never guess it from a previous preview.
+        let fixed = id == queued.comp && !layer.is_3d() && layer.parent.is_none() && !layer.transform().is_some_and(|t| t.any_animated());
+        Draw::Continuous(fixed.then(|| {
+            let ctx = EvalCtx::new(&self.project, id, comp, effectcraft_time::Tick::ZERO);
+            let renderer = self.renderer(RenderOpts { scale: queued.settings.effective_scale(comp), ..Default::default() });
+            renderer.raster_scale(&ctx, layer).to_bits()
+        }))
+    }
+
     /// Each footage `queued` reads for its picture, with its source and drawing mode: the
     /// footage of its composition and of the nested ones as the render draws them, where a
     /// composition whose proxy is in use stands in for what it contains and an instance's
     /// replacement media stands in for the footage it replaces.
     fn footage_read_by<'a>(&'a self, queued: &RenderQueueItem, expressions: &mut Option<bool>) -> Vec<(Read, &'a Footage)> {
-        let (mut seen, mut stack, mut read) = (BTreeSet::new(), vec![(queued.comp, Replaced::new(), false)], Vec::new());
-        while let Some((id, replaced, collapse)) = stack.pop() {
-            let Some(item) = self.project.item(id).filter(|_| seen.insert((id, replaced.clone(), collapse))) else { continue };
+        let (mut seen, mut stack, mut read) = (BTreeSet::new(), vec![(queued.comp, Replaced::new(), Draw::Ordinary)], Vec::new());
+        while let Some((id, replaced, draw)) = stack.pop() {
+            let Some(item) = self.project.item(id).filter(|_| seen.insert((id, replaced.clone(), draw))) else { continue };
             // The composition being rendered is drawn from its layers, whatever its proxy.
             if id != queued.comp
-                && let Some((key, f)) = read_from(queued, item, collapse)
+                && let Some((key, f)) = read_from(queued, item, draw)
             {
                 read.push((key, f));
                 if key.proxy {
@@ -163,7 +178,10 @@ impl Session {
                         LayerSource::Comp { item } => self.replaced_media(layer, item),
                         _ => Replaced::new(),
                     };
-                    stack.extend(source.map(|item| (item, inside, layer.switches.collapse)));
+                    if let Some(source) = source {
+                        let draw = self.footage_draw(queued, id, comp, layer, source);
+                        stack.push((source, inside, draw));
+                    }
                 }
             }
         }
@@ -208,13 +226,14 @@ impl Session {
     /// while the continuous draw can still supply the frame. Check the original
     /// lazily so an ordinary proxy render never needs to touch it.
     fn read_problem(&self, key: Read, f: &Footage) -> Option<String> {
-        let problem = self.footage.render_problem(f, key.usage);
-        if problem.is_some() || key.usage == RenderRead::Ordinary {
-            return problem;
+        let Draw::Continuous(bits) = key.draw else { return self.footage.render_problem(f, RenderRead::Ordinary) };
+        let draw = |fallback_failed| RenderRead::Continuous { scale: bits.map(f64::from_bits), fallback_failed };
+        if let Some(problem) = self.footage.render_problem(f, if key.proxy { RenderRead::Fallback } else { draw(false) }) {
+            return Some(problem);
         }
         let why = self.footage.render_problem(f, RenderRead::Ordinary)?;
         if let Some(ItemKind::Footage(original)) = self.project.item(key.id).map(|i| &i.kind)
-            && self.footage.render_problem(original, RenderRead::ContinuousOnly).is_none()
+            && self.footage.render_problem(original, draw(true)).is_none()
             && self.stored_paths.exists(self.services.as_ref(), &original.path)
         {
             return None;
@@ -234,7 +253,7 @@ impl Session {
             let mut read = self.footage_read_by(queued, &mut expressions);
             // Sound is mixed from the originals, whatever proxy the picture is drawn from.
             if modules.iter().any(|(module, _)| self.writes_audio(module)) {
-                read.extend(self.sound_read_by(queued.comp).into_iter().map(|(id, f)| (Read { id, proxy: false, usage: RenderRead::Ordinary }, f)));
+                read.extend(self.sound_read_by(queued.comp).into_iter().map(|(id, f)| (Read { id, proxy: false, draw: Draw::Ordinary }, f)));
             }
             let mut keys = Vec::new();
             for (key, f) in read {

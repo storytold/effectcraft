@@ -2110,19 +2110,20 @@ impl FootageSource for MediaPool {
     }
 
     fn render_problem(&self, footage: &Footage, usage: RenderRead) -> Option<String> {
-        if !effectcraft_render::is_vector_footage(footage) || footage.missing {
-            return self.problem(footage);
-        }
-        // A continuous draw may finish without ever decoding its proxy.
-        // The caller still checks the proxy's availability and read access.
+        // A continuous draw can finish without decoding any proxy, including a
+        // movie. The caller still checks the proxy's availability and access.
         if usage == RenderRead::Fallback {
             return None;
         }
-        let key = VectorSelection::new(footage, matches!(usage, RenderRead::Continuous | RenderRead::ContinuousOnly));
-        match lock(&self.inner.cache).vector_problems.get(&key)? {
-            VectorProblem::Refusal(why) => Some(why.clone()),
-            VectorProblem::Diagnostic(why) if usage == RenderRead::ContinuousOnly => Some(why.clone()),
-            VectorProblem::Diagnostic(_) => None,
+        if !effectcraft_render::is_vector_footage(footage) || footage.missing {
+            return self.problem(footage);
+        }
+        let key = VectorSelection::new(footage, matches!(usage, RenderRead::Continuous { .. }));
+        match (lock(&self.inner.cache).vector_problems.get(&key)?, usage) {
+            (VectorProblem::Refusal(why), RenderRead::Ordinary) => Some(why.clone()),
+            (VectorProblem::Diagnostic(why), RenderRead::Continuous { fallback_failed: true, .. }) => Some(why.clone()),
+            (VectorProblem::DrawingLimit(why, at), RenderRead::Continuous { scale: Some(scale), .. }) if *at == scale => Some(why.clone()),
+            _ => None,
         }
     }
 

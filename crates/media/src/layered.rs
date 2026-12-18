@@ -137,13 +137,15 @@ pub(crate) fn decode(path: &str, bytes: &[u8], footage: &Footage, op: AlphaOp) -
 const MAX_VECTOR_SIDE: u32 = 16384;
 
 /// A failed continuous document parse still permits the renderer to try
-/// ordinary decoding. A drawing limit is a refusal in the requested mode.
+/// ordinary decoding. A drawing limit applies to the scale tried.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum VectorProblem {
     #[error("{0}")]
     Diagnostic(String),
     #[error("{0}")]
     Refusal(String),
+    #[error("{0}")]
+    DrawingLimit(String, f64),
 }
 
 /// The vector footage `footage` (of the file `path` with these `bytes`) rasterised at `scale` ×
@@ -158,7 +160,7 @@ pub(crate) fn rasterize_vector(path: &str, bytes: &[u8], footage: &Footage, scal
     };
     let ((sw, sh), to_image) = fit(&doc, footage, scale);
     let drawn = effectcraft_svg::try_rasterize_with(&doc, sw.clamp(1, MAX_VECTOR_SIDE), sh.clamp(1, MAX_VECTOR_SIDE), to_image);
-    Some(drawn.map_err(|e| VectorProblem::Refusal(MediaError::Decode(format!("{path}: {e}")).to_string())))
+    Some(drawn.map_err(|e| VectorProblem::DrawingLimit(MediaError::Decode(format!("{path}: {e}")).to_string(), scale)))
 }
 
 /// The page framing of vector footage: as After Effects places it for footage from an After
@@ -216,7 +218,10 @@ mod tests {
         assert!(pool.frame_at(&footage, effectcraft_time::Tick::ZERO).is_ok());
         assert!(pool.problem(&footage).is_some(), "ordinary fallback does not retry the failed rasterization");
         assert_eq!(pool.render_problem(&footage, RenderRead::Ordinary), None);
-        assert_eq!(pool.render_problem(&footage, RenderRead::Continuous), pool.problem(&footage));
+        let draw = |scale| pool.render_problem(&footage, RenderRead::Continuous { scale, fallback_failed: false });
+        assert_eq!(draw(Some(1000.0)), pool.problem(&footage));
+        assert_eq!(draw(Some(1.0)), None);
+        assert_eq!(draw(None), None);
         assert!(pool.vector_frame(id, &footage, 1.0).is_some());
         assert_eq!(pool.problem(&footage), None);
     }
@@ -267,8 +272,12 @@ mod tests {
         assert_eq!(pool.problem(&later), None);
         assert!(pool.vector_frame(ItemId(2), &later, 1.0).is_none());
         assert!(pool.problem(&later).is_some());
-        assert_eq!(pool.render_problem(&later, RenderRead::ContinuousOnly), pool.problem(&later));
-        assert_eq!(pool.render_problem(&later, RenderRead::Continuous), None, "a document error still permits the ordinary fallback");
+        assert_eq!(pool.render_problem(&later, RenderRead::Continuous { scale: None, fallback_failed: true }), pool.problem(&later));
+        assert_eq!(
+            pool.render_problem(&later, RenderRead::Continuous { scale: None, fallback_failed: false }),
+            None,
+            "a document error still permits the ordinary fallback"
+        );
         assert!(pool.frame_at(&first, Tick::ZERO).is_ok());
         assert_eq!(pool.problem(&first), None);
         assert!(pool.problem(&later).is_some());
