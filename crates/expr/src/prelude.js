@@ -205,8 +205,11 @@ function __interp(shape, args) {
     t = args[0]; tMin = args[1]; tMax = args[2]; v1 = args[3]; v2 = args[4];
   }
   t = __v(t); v1 = __v(v1); v2 = __v(v2);
+  // As in After Effects, the two times are a range in either order: the smaller is where value1
+  // is, and equal times give value1 throughout (#5088).
+  if (tMin > tMax) { var lo = tMax; tMax = tMin; tMin = lo; }
   var u;
-  if (tMax === tMin) u = t >= tMax ? 1 : 0;
+  if (tMax === tMin) u = 0;
   else u = (t - tMin) / (tMax - tMin);
   u = Math.max(0, Math.min(1, u));
   u = shape(u);
