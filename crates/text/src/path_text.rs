@@ -132,10 +132,11 @@ pub struct PathFit {
 
 /// Arc-length positions for character pivots of one line, given each pivot's x along the
 /// line, the line's [x0, x1] extent, the [left, right] edges of its visible content and alignment
-/// (0 = left, 1 = centre, 2 = right). With Force Alignment only the pivots in `visible` (the line
-/// without its logically trailing white space, at either visual end) are fitted round the path,
-/// open or closed; the rest follow them by the same map, so trailing white space never moves the
-/// fit. The edges `ends` are used only on a closed path.
+/// (0 = left, 1 = centre, 2 = right). On a closed path with Force Alignment only the pivots in
+/// `visible` (the line without its logically trailing white space, at either visual end) are
+/// fitted round the loop; the rest follow them by the same map, so trailing white space never moves
+/// the fit. An open path fits every pivot, since a single visible pivot cannot span it. The edges
+/// `ends` are used only on a closed path.
 pub fn arc_positions(xs: &[f64], visible: Range<usize>, line: [f64; 2], ends: [f64; 2], align: u8, fit: &PathFit) -> Vec<f64> {
     if xs.is_empty() {
         return vec![];
@@ -144,7 +145,7 @@ pub fn arc_positions(xs: &[f64], visible: Range<usize>, line: [f64; 2], ends: [f
     if force {
         let (a, b) = (first_margin, length - last_margin);
         let fitted = match xs.get(visible) {
-            Some(v) if !v.is_empty() => v,
+            Some(v) if closed && !v.is_empty() => v,
             _ => xs,
         };
         let (x0, x1) = (fitted[0], fitted[fitted.len() - 1]);
