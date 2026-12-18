@@ -119,7 +119,11 @@ impl TextPlacement {
         out
     }
 
-    /// The character boundary nearest a layer-space point, on the character drawn under it.
+    /// The character boundary nearest a layer-space point. The point is found on the drawn character
+    /// nearest to it, taken back into that character's own space, and the layout's caret stops decide
+    /// the boundary there: so a boundary at a change of direction (the far end of a right-to-left run
+    /// beside left-to-right text) is picked where it is drawn, not only the two either side of the
+    /// character under the pointer.
     pub fn hit(&self, p: Point) -> usize {
         if self.straight {
             return self.layout.hit(p);
@@ -128,18 +132,15 @@ impl TextPlacement {
         // change how far from it a click still picks it.
         let nearest = self
             .placed_cells()
-            .filter_map(|(ci, m, cell)| {
+            .filter_map(|(_, m, cell)| {
                 let q = apply(&m.inverse()?, p);
-                Some((ci, q, cell_distance(&cell.map(|c| apply(&m, c)), p)))
+                Some((q, cell_distance(&cell.map(|c| apply(&m, c)), p)))
             })
-            .min_by(|a, b| a.2.total_cmp(&b.2));
-        let Some((ci, q, _)) = nearest else { return self.layout.hit(p) };
-        let along = |k: usize| {
-            let (t, b) = self.layout.caret(k);
-            segment_distance(t, b, q)
-        };
-        let next_on_line = self.layout.line_of_char(ci + 1) == self.layout.line_of_char(ci);
-        if next_on_line && along(ci + 1) < along(ci) { ci + 1 } else { ci }
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        match nearest {
+            Some((q, _)) => self.layout.hit(q),
+            None => self.layout.hit(p),
+        }
     }
 
     /// Whether a layer-space point is on the text: within `pad` of a drawn character, inside the

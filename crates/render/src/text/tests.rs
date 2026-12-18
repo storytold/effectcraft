@@ -939,6 +939,23 @@ fn every_character_of_a_ligature_on_a_path_takes_clicks() {
     }
 }
 
+/// A click on each caret's drawn place picks that boundary, also where a right-to-left run meets
+/// left-to-right text: the boundary at the junction is the run's far edge, not the character beside it.
+#[test]
+fn a_click_on_each_caret_picks_its_boundary_where_directions_meet() {
+    let moved = Mat3::translate(vec2(0.0, 40.0));
+    for text in ["abc\u{05D0}\u{05D1}\u{05D2}", "\u{05D0}\u{05D1}\u{05D2}abc"] {
+        let d = doc(text, 30.0);
+        let layout = layout_doc(&d);
+        let chars = layout.chars;
+        let placed = TextPlacement::new(&d, Placed { frames: vec![Some(moved); chars], layout, fallback: moved, on_path: false });
+        for k in 0..=chars {
+            let (top, bottom) = placed.caret(k);
+            assert_eq!(placed.hit(top.midpoint(bottom)), k, "{text:?}: a click on boundary {k}");
+        }
+    }
+}
+
 #[test]
 fn turned_text_picks_the_character_under_the_pointer_in_any_layout() {
     let turned = Mat3::rotate_deg(30.0);
