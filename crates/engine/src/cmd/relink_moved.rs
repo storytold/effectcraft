@@ -257,8 +257,10 @@ impl Candidate {
     // edits require a probe, since playback refuses an indexed-only source.
     // Ordinary locations record their version without decoding.
     fn moved(services: &dyn Services, importer: Option<&dyn crate::Importer>, footage: Footage) -> io::Result<Option<Self>> {
+        // A refused location is not proof of absence: an error stops the search
+        // so a less preferred, unrelated suffix is never promoted over it.
         if !authorized(services, &footage) {
-            return Ok(None);
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
         if !footage.mpeg_picture_clock {
             return Self::ordinary(services, footage);
@@ -326,9 +328,10 @@ impl Locations {
 
     pub(crate) fn current(self, services: &dyn Services) -> Option<Footage> {
         for candidate in self.0 {
-            // The grant can also change after the worker finishes.
+            // The grant can also change after the worker finishes. Losing access
+            // to a preferred match must not fall through to a shorter suffix.
             if !candidate.authorized(services) {
-                continue;
+                break;
             }
             match candidate.check_version(services) {
                 Ok(true) if candidate.stamp.is_some() || services.exists(&candidate.footage.path) => return Some(candidate.footage),

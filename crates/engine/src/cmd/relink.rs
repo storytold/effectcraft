@@ -1553,6 +1553,33 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_preferred_location_stops_the_fallback() {
+        use super::super::relink_moved::Locations;
+        let dir = Fixture::new();
+        let preferred = dir.file("new/shots/shot_0001.png", b"valid");
+        let fallback = dir.file("new/shot_0001.png", b"valid");
+        let outside = dir.0.join("outside").to_string_lossy().into_owned();
+        let deny = DenyUnder(outside.clone());
+        let refused = Footage {
+            path: preferred.clone(),
+            kind: FootageKind::Sequence,
+            sequence: vec![preferred.clone(), format!("{outside}/shot_0002.png")],
+            ..Default::default()
+        };
+        let permitted = Footage { path: fallback.clone(), ..Default::default() };
+        // Refused at discovery: the shorter suffix is not promoted.
+        assert!(Locations::check(&deny, None, [refused.clone(), permitted.clone()]).is_none());
+        // Refused at the apply step: the same.
+        let found = Locations::check(&crate::FsServices, None, [refused, permitted.clone()]).unwrap();
+        assert!(found.current(&deny).is_none());
+        // A permitted preferred match that disappears still falls back.
+        let ordinary = Footage { path: preferred.clone(), ..Default::default() };
+        let found = Locations::check(&deny, None, [ordinary, permitted]).unwrap();
+        std::fs::remove_file(&preferred).unwrap();
+        assert_eq!(found.current(&deny).unwrap().path, fallback);
+    }
+
+    #[test]
     fn agent_relink_checks_every_remapped_frame() {
         let dir = Fixture::new();
         let (mut s, id, mut old) = setup(&dir, "shot_0001.png");
