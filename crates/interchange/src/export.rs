@@ -181,7 +181,10 @@ fn plan(project: &Project, comp: &Comp, l: &Layer, opts: &ExportOptions) -> Plan
         return Plan::Skip("adjustment layer (its effects apply to the layers below)".into());
     }
     let why = unsupported(project, comp, l, opts.format);
-    match opts.prerender {
+    // OMF has no video tracks. Even "all" must not stage visual movies
+    // that the writer cannot use. Keep the source clips for their sound.
+    let prerender = if opts.format == TimelineFormat::Omf { PrerenderMode::None } else { opts.prerender };
+    match prerender {
         PrerenderMode::All => Plan::Render("pre-render all layers".into()),
         PrerenderMode::Unsupported => match (&l.source, why) {
             (_, Some(w)) => Plan::Render(w),
@@ -252,6 +255,15 @@ pub fn export(project: &Project, comp: ItemId, opts: &ExportOptions, prerendered
     let seq = ex.sequence(comp).ok_or(Error::NoComp(comp.0))?;
     let fc_opts = filmcraft_interchange::ExportOptions { relative_to: opts.relative_to.clone(), name: Some(name), ..Default::default() };
     let (bytes, report) = filmcraft_interchange::export(&ex.fp, seq, opts.format.fc(), &fc_opts)?;
+    if opts.format == TimelineFormat::Omf {
+        // FilmCraft writes only the root sound slots. Without a rendered mix, a
+        // nested sequence still gets a slot but its clip becomes a gap.
+        let root = ex.fp.sequence(seq).ok_or(Error::NoComp(comp.0))?;
+        ex.out.sequences = 1;
+        ex.out.video_tracks = 0;
+        ex.out.audio_tracks = root.audio_tracks.len();
+        ex.out.clips = root.audio_tracks.iter().flat_map(|t| &t.items).filter(|c| ex.fp.sequence(c.item).is_none()).count();
+    }
     for e in report.entries {
         let m = if e.count > 1 { format!("{} (×{})", e.message, e.count) } else { e.message };
         ex.warn(m);

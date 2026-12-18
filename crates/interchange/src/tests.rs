@@ -618,6 +618,37 @@ fn only_layer_styles_that_change_pixels_prerender() {
 }
 
 #[test]
+fn omf_counts_only_written_sound_tracks_and_clips() {
+    let (mut p, cid) = ae_project();
+    let opts = ExportOptions { format: TimelineFormat::Omf, ..Default::default() };
+    let mut outer = Comp::new(W, H, FrameRate::new(25, 1), t(5.0));
+    let nest = effectcraft_project::build::layer(&mut p, &outer, "Main", LayerSource::Comp { item: cid }, (W, H), None);
+    outer.layers.push(nest);
+    let outer_id = comp_item(&mut p, "Outer", outer);
+    let title = layer(p.comp(cid).unwrap(), "Title").id;
+    for prerender in [PrerenderMode::Unsupported, PrerenderMode::All] {
+        let omf = ExportOptions { format: TimelineFormat::Omf, prerender, ..Default::default() };
+        assert!(plan_prerender(&p, cid, &omf).is_empty());
+        assert!(plan_prerender(&p, outer_id, &omf).is_empty());
+        assert_eq!(prerender_reason(&p, cid, title, &omf), None);
+    }
+    let nested = export(&p, outer_id, &opts, &HashMap::new()).unwrap();
+    assert_eq!((nested.sequences, nested.video_tracks, nested.audio_tracks, nested.clips), (1, 0, 1, 0));
+    assert!(nested.warnings.iter().any(|w| w.contains("left as a gap")));
+
+    for sound in [true, false] {
+        if !sound {
+            p.comp_mut(cid).unwrap().layers.retain(|l| l.name != "tone");
+        }
+        let out = export(&p, cid, &opts, &HashMap::new()).unwrap();
+        assert!(out.warnings.iter().any(|w| w.contains("video tracks are not written")), "{:?}", out.warnings);
+        assert_eq!((out.video_tracks, out.audio_tracks, out.clips), (0, usize::from(sound), usize::from(sound)));
+        let (q, r) = import_doc(&out.bytes, "Main.omf", &mut probe);
+        assert_eq!(q.comp(r.comps[0]).unwrap().layers.len(), out.clips);
+    }
+}
+
+#[test]
 fn export_then_reimport_keeps_the_timeline() {
     let (p, cid) = ae_project();
     let c = p.comp(cid).unwrap();

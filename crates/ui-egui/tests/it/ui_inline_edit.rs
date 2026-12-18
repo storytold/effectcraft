@@ -932,10 +932,9 @@ fn clicking_the_viewer_time_display_opens_go_to_time() {
 }
 
 fn hooked_pass(h: &mut Harness<'_, EffectcraftApp>, events: Vec<Event>) {
-    let ctx = h.ctx.clone();
-    let mut raw = egui::RawInput { events, ..Default::default() };
-    eframe::App::raw_input_hook(h.state_mut(), &ctx, &mut raw);
-    h.input_mut().events.extend(raw.events);
+    // `step` runs `raw_input_hook` on the input it takes (kittest's `eframe` feature, which this
+    // crate's tests always build with), so the pass runs the hook once, as the window does.
+    h.input_mut().events.extend(events);
     h.step();
 }
 
@@ -1214,4 +1213,35 @@ fn committing_a_typed_value_during_a_scrub_does_not_split_the_scrub() {
     hooked_undo(&mut h);
     assert_eq!(value_of(&h, layer, "transform/scale")[0], was, "one Undo takes back the whole scrub");
     assert_eq!(value_of(&h, layer, "transform/rotation")[0], 30.0);
+}
+
+/// #4894: a typed value whose field is hidden while it still has the keyboard ends there, so the
+/// next typed value on the same control is its own undo step rather than part of the first.
+#[test]
+fn a_typed_value_whose_field_is_hidden_while_open_is_its_own_undo_step() {
+    let (mut h, _) = harness();
+    let (layer, rotation, bare) = {
+        let s = &mut h.state_mut().session;
+        let l = s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+        let rotation = s.execute("essential.addProperty", json!({"layer": l, "path": "transform/rotation"})).unwrap()["controls"][0].as_u64().unwrap();
+        let bare = s.execute("layer.newSolid", json!({"name": "Bare", "color": "#806040"})).unwrap()["layer"].as_u64().unwrap();
+        (l, rotation, bare)
+    };
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "window.panel", json!({"panel": "essentialGraphics"})).unwrap();
+    hooked_passes(&mut h, 3);
+    let field = format!("essential.control.{rotation}.value");
+    let before = undo_steps(&h);
+
+    hooked_type_over(&mut h, &field, "30");
+    // Another layer has no controls, so the field is not drawn while it still has the keyboard.
+    h.state_mut().session.execute("layer.select", json!({"layers": [bare]})).unwrap();
+    hooked_passes(&mut h, 3);
+    h.state_mut().session.execute("layer.select", json!({"layers": [layer]})).unwrap();
+    hooked_passes(&mut h, 3);
+
+    hooked_type_over(&mut h, &field, "40");
+    hooked_key(&mut h, Key::Enter);
+    assert_eq!(value_of(&h, layer, "transform/rotation")[0], 40.0, "{field}");
+    assert_eq!(undo_steps(&h), before + 2, "{field}: the value typed before the field was hidden is its own step");
 }
