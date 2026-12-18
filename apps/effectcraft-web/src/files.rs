@@ -13,6 +13,7 @@ use effectcraft_engine::project::Footage;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
+use crate::media_handoff::Accepted;
 use crate::store::Store;
 
 /// The page's store (each worker has its own, unpersisted).
@@ -21,6 +22,8 @@ pub static STORE: LazyLock<Arc<Store>> = LazyLock::new(|| {
     let _ = s.clock.set(js_sys::Date::now);
     s
 });
+/// The bytes the page's media pool plays per path, which its workers are sent.
+pub static ACCEPTED: LazyLock<Accepted> = LazyLock::new(Accepted::default);
 /// Render outputs written since the last [`flush_downloads`].
 static OUTPUTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Saves that write to browser storage only (no download): `api.saveToBrowser`.
@@ -39,6 +42,18 @@ pub fn get(path: &str) -> Option<Arc<[u8]>> {
 /// haven't seen).
 pub fn get_versioned(path: &str) -> Option<(Arc<[u8]>, u64)> {
     STORE.file_versioned(path)
+}
+
+/// What a worker must decode for `path`: the page pool's accepted bytes, which can be older than
+/// the table's when a replacement was deferred or refused ([`Accepted::for_worker`]).
+pub fn get_for_worker(path: &str) -> Option<(Arc<[u8]>, u64)> {
+    ACCEPTED.for_worker(&STORE, path)
+}
+
+/// Give `path`'s `bytes` to `pool` and remember them for the workers.
+pub fn add_to_pool(pool: &effectcraft_media::MediaPool, path: &str, bytes: Arc<[u8]>) {
+    pool.add_bytes(path, bytes.clone());
+    ACCEPTED.record(&STORE, path, bytes);
 }
 
 /// `(path, size)` of every file in the table.
@@ -193,19 +208,23 @@ impl effectcraft_engine::Importer for WebImporter {
     }
 
     fn probe_picture_clock(&self, path: &str, input: effectcraft_engine::PictureInput) -> Result<Footage, String> {
-        let effectcraft_engine::PictureInput::Bytes { data: bytes, .. } = input else { return Err("expected browser media".into()) };
-        let footage = effectcraft_media::probe_picture_clock_bytes(path, bytes.clone()).map_err(|e| e.to_string())?;
-        self.pool.add_bytes(path, bytes);
+        let effectcraft_engine::PictureInput::Bytes { data: bytes, version } = input else { return Err("expected browser media".into()) };
+        // A readable mismatch lets recovery try another copy without publishing rejected bytes.
+        let footage = effectcraft_media::probe_picture_clock_bytes_outcome(path, bytes.clone()).map_err(|e| e.to_string())?;
+        if footage.mpeg_picture_clock {
+            self.pool.add_bytes(path, bytes.clone());
+            ACCEPTED.record_versioned(path, bytes, version);
+        }
         Ok(footage)
     }
 
     fn register(&self, path: &str, data: &[u8]) {
-        self.pool.add_bytes(path, get(path).unwrap_or_else(|| data.into()));
+        add_to_pool(&self.pool, path, get(path).unwrap_or_else(|| data.into()));
     }
     fn add_frames(&self, paths: &[String]) {
         for p in paths {
             if let Some(bytes) = get(p) {
-                self.pool.add_bytes(p, bytes);
+                add_to_pool(&self.pool, p, bytes);
             }
         }
     }
@@ -213,11 +232,13 @@ impl effectcraft_engine::Importer for WebImporter {
 
 impl WebImporter {
     fn probe_bytes(&self, path: &str, mpeg_picture_clock: bool) -> Result<(Footage, Option<String>), String> {
-        let bytes = get(path).ok_or_else(|| format!("{path}: not loaded (import it with File ▸ Import or drop it on the page)"))?;
+        let (bytes, version) = get_versioned(path).ok_or_else(|| format!("{path}: not loaded (import it with File ▸ Import or drop it on the page)"))?;
         // What the file left out (streams nothing can play, textures over the limits) comes back
         // as the import's warning, the same as through a file-based importer. Refused bytes never
         // reach the pool, so items sharing the path keep playing what they had.
-        self.pool.probe_and_add_bytes(path, bytes, mpeg_picture_clock).map_err(|e| e.to_string())
+        let probed = self.pool.probe_and_add_bytes(path, bytes.clone(), mpeg_picture_clock).map_err(|e| e.to_string())?;
+        ACCEPTED.record_versioned(path, bytes, version);
+        Ok(probed)
     }
 }
 

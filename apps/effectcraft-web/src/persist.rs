@@ -244,7 +244,7 @@ pub fn register_media(pool: &effectcraft_media::MediaPool) -> usize {
             && !path.to_ascii_lowercase().ends_with(".ecproj")
             && let Some(d) = STORE.file(&path)
         {
-            pool.add_bytes(&path, d);
+            crate::files::add_to_pool(pool, &path, d);
             n += 1;
         }
     }

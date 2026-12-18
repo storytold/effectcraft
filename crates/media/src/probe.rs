@@ -48,10 +48,16 @@ pub fn probe_picture_clock_outcome(path: &str, file: std::fs::File) -> Result<Fo
 
 /// Validate a browser-backed edit using the supplied bytes.
 pub fn probe_picture_clock_bytes(path: &str, bytes: Arc<[u8]>) -> Result<Footage> {
+    picture_clock_kept(probe_picture_clock_bytes_outcome(path, bytes)?)
+}
+
+/// A browser-backed clock check that distinguishes a readable but incompatible source
+/// from a failed read, so recovery can try the next location only for a proven mismatch.
+pub fn probe_picture_clock_bytes_outcome(path: &str, bytes: Arc<[u8]>) -> Result<Footage> {
     let mut timing = crate::craft_source::MpegClock::new(true);
     let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
     let source = crate::stream::open_bytes_with_origin(name, bytes, &mut timing)?;
-    picture_clock_kept(picture_outcome(path, &source, &timing))
+    Ok(picture_outcome(path, &source, &timing))
 }
 
 /// Opening succeeded. `mpeg_picture_clock` says whether the source keeps the saved clock;

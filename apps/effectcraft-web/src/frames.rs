@@ -111,7 +111,8 @@ impl WebFrames {
             // Footage the worker hasn't got yet.
             let w = &mut s.workers[k];
             for p in footage_files(&job.project) {
-                let Some((d, version)) = crate::files::get_versioned(&p) else { continue };
+                // What the page plays: a deferred replacement in the table is not sent.
+                let Some((d, version)) = crate::files::get_for_worker(&p) else { continue };
                 if w.files.get(&p) == Some(&version) {
                     continue;
                 }

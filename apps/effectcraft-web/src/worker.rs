@@ -60,7 +60,8 @@ impl Offload for WorkerOffload {
         let id = req.id;
         let files = js_sys::Array::new();
         for p in &req.files {
-            if let Some((d, version)) = crate::files::get_versioned(p) {
+            // The page pool's accepted bytes, the ones preflight checked (not a deferred replacement).
+            if let Some((d, version)) = crate::files::get_for_worker(p) {
                 files.push(&js_sys::Array::of3(&JsValue::from_str(p), &js_sys::Uint8Array::from(&d[..]), &JsValue::from_f64(version as f64)));
             }
         }

@@ -1664,14 +1664,21 @@ fn open_avi(name: &str, source: SharedBytes) -> Option<Result<SharedSource>> {
 }
 
 /// The index flags sequence headers but does not retain their rates.
-fn mpeg2_sequence_rate<S: ByteSource + ?Sized>(file: &mut mpegts::File, source: &S, video_idx: usize, i: usize) -> Option<FrameRate> {
+/// A failed read is kept in `failed`: it proves nothing about the stream's timing.
+fn mpeg2_sequence_rate<S: ByteSource + ?Sized>(
+    file: &mut mpegts::File,
+    source: &S,
+    video_idx: usize,
+    i: usize,
+    failed: &mut Option<MediaError>,
+) -> Option<FrameRate> {
     let size = file.streams.get(video_idx)?.units.get(i)?.size;
     mpeg2_rate_from_prefix(size, |limit| {
         // read_unit uses the indexed size as its read limit. Restore it even on error.
         file.streams[video_idx].units[i].size = limit;
         let prefix = file.read_unit(source, video_idx, i);
         file.streams[video_idx].units[i].size = size;
-        prefix.ok()
+        prefix.map_err(|e| *failed = Some(MediaError::Io(e.to_string()))).ok()
     })
 }
 
@@ -1698,7 +1705,19 @@ fn mpeg2_rate_from_prefix(size: u32, mut read: impl FnMut(u32) -> Option<Vec<u8>
 
 /// Every available timestamp must agree with the coded cadence and every
 /// temporal reference with decode order before we count whole pictures.
-fn mpeg2_picture_clock<S: ByteSource + ?Sized>(file: &mut mpegts::File, source: &S, video_idx: usize) -> Option<(i64, FrameRate, Tick)> {
+/// `Ok(None)` means the stream was inspected and keeps indexed timing; a failed read is an error.
+fn mpeg2_picture_clock<S: ByteSource + ?Sized>(file: &mut mpegts::File, source: &S, video_idx: usize) -> Result<Option<(i64, FrameRate, Tick)>> {
+    let mut failed = None;
+    let clock = mpeg2_inspect_clock(file, source, video_idx, &mut failed);
+    failed.map_or(Ok(clock), Err)
+}
+
+fn mpeg2_inspect_clock<S: ByteSource + ?Sized>(
+    file: &mut mpegts::File,
+    source: &S,
+    video_idx: usize,
+    failed: &mut Option<MediaError>,
+) -> Option<(i64, FrameRate, Tick)> {
     use mpegts::{Codec, Format};
 
     let video = file.streams.get(video_idx)?;
@@ -1711,7 +1730,7 @@ fn mpeg2_picture_clock<S: ByteSource + ?Sized>(file: &mut mpegts::File, source: 
     if !first.key || video.units.len() < 2 {
         return None;
     }
-    let rate = mpeg2_sequence_rate(file, source, video_idx, 0)?;
+    let rate = mpeg2_sequence_rate(file, source, video_idx, 0, failed)?;
     let period = 90_000 * rate.den;
     let step = period.checked_div(rate.num)?;
     if step * rate.num != period || step <= 0 {
@@ -1745,7 +1764,14 @@ fn mpeg2_picture_clock<S: ByteSource + ?Sized>(file: &mut mpegts::File, source: 
     }
     match file.format {
         Format::Ps { .. } if stamps >= 2 && stamps < video.units.len() => {}
-        Format::Ts { .. } if stamps == video.units.len() && clean_ts_packet_index(file, source) => {}
+        Format::Ts { .. } if stamps == video.units.len() => match clean_ts_packet_index(file, source) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => {
+                *failed = Some(e);
+                return None;
+            }
+        },
         _ => return None,
     }
     let count = i64::try_from(video.units.len()).ok()?;
@@ -1753,7 +1779,8 @@ fn mpeg2_picture_clock<S: ByteSource + ?Sized>(file: &mut mpegts::File, source: 
     // Even with regular timestamps, a sparse tail can change cadence.
     // If any later sequence cannot confirm the clock, keep indexed timing.
     for i in 1..video.units.len() {
-        if file.streams[video_idx].units[i].picture.is_some_and(|p| p.sequence_header) && mpeg2_sequence_rate(file, source, video_idx, i) != Some(rate) {
+        if file.streams[video_idx].units[i].picture.is_some_and(|p| p.sequence_header) && mpeg2_sequence_rate(file, source, video_idx, i, failed) != Some(rate)
+        {
             return None;
         }
     }
@@ -1814,16 +1841,21 @@ fn regular_ts_picture_end(units: &[mpegts::Unit], origin_pts: i64, rate: FrameRa
     Some(Tick(i64::try_from(ticks).ok()?))
 }
 
-fn clean_ts_packet_index<S: ByteSource + ?Sized>(file: &mpegts::File, source: &S) -> bool {
-    let mpegts::Format::Ts { packet_size, sync_offset } = file.format else { return false };
+/// A failed read is an error, distinct from an index that is not clean.
+fn clean_ts_packet_index<S: ByteSource + ?Sized>(file: &mpegts::File, source: &S) -> Result<bool> {
+    let mpegts::Format::Ts { packet_size, sync_offset } = file.format else { return Ok(false) };
     if !file.warnings.is_empty() || !matches!(packet_size, 188 | 192 | 204) || sync_offset >= packet_size || !source.len().is_multiple_of(packet_size as u64) {
-        return false;
+        return Ok(false);
     }
     // Unlike the scanner's recovery path, require the five sync bytes it uses to
     // identify a TS to align from byte zero, with no ignored partial packet at EOF.
     let mut head = [0u8; 5 * 204];
-    let Some(prefix) = head.get_mut(..5 * packet_size) else { return false };
-    source.read_at(0, prefix).is_ok() && (0..5).all(|i| prefix.get(i * packet_size + sync_offset) == Some(&0x47))
+    let Some(prefix) = head.get_mut(..5 * packet_size) else { return Ok(false) };
+    if source.len() < prefix.len() as u64 {
+        return Ok(false);
+    }
+    source.read_at(0, prefix).map_err(|e| MediaError::Io(e.to_string()))?;
+    Ok((0..5).all(|i| prefix.get(i * packet_size + sync_offset) == Some(&0x47)))
 }
 
 /// Whether the demuxer names a stream that neither this route nor FilmCraft's reader plays. Nothing
@@ -1906,8 +1938,16 @@ fn open_mpeg(
     // Keep multiple tracks and omission reporting on their existing paths.
     // Legacy edits and their saved analyses refer to the old indexed pictures.
     // Do not reinterpret even an unchanged file on reopen or reload.
-    let clock = if timing.requested && audio_candidates.len() <= 1 && file.streams.len() == 1 + audio_candidates.len() {
-        video_idx.and_then(|idx| mpeg2_picture_clock(&mut file, &*source, idx))
+    let clock = if timing.requested
+        && audio_candidates.len() <= 1
+        && file.streams.len() == 1 + audio_candidates.len()
+        && let Some(idx) = video_idx
+    {
+        // A read failure is not evidence of indexed timing: report it instead of falling back.
+        match mpeg2_picture_clock(&mut file, &*source, idx) {
+            Ok(clock) => clock,
+            Err(e) => return Some(Err(e)),
+        }
     } else {
         None
     };
@@ -1950,7 +1990,11 @@ fn open_mpeg(
         let indexed_span = || video_stream.pts_range().map_or(Tick::ZERO, |(_, hi)| Tick::from_units(hi.saturating_sub(origin_pts), 90_000));
         let duration = if let Some((_, _, end)) = clock {
             end
-        } else if file.streams.len() == 1 && video_params.codec == CodecId::H264 && video_stream.skipped_bytes == 0 && clean_ts_packet_index(&file, &*source) {
+        } else if file.streams.len() == 1
+            && video_params.codec == CodecId::H264
+            && video_stream.skipped_bytes == 0
+            && matches!(clean_ts_packet_index(&file, &*source), Ok(true))
+        {
             regular_ts_picture_end(&video_stream.units, origin_pts, frame_rate).unwrap_or_else(indexed_span)
         } else {
             indexed_span()
@@ -5728,7 +5772,7 @@ mod tests {
         assert_eq!(parsed.streams.len(), 1);
         assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
         assert_eq!(parsed.streams[0].skipped_bytes, 0);
-        assert!(clean_ts_packet_index(&parsed, bytes.as_slice()));
+        assert!(clean_ts_packet_index(&parsed, bytes.as_slice()).unwrap());
         let units = &parsed.streams[0].units;
         assert_eq!(units.iter().map(|unit| unit.pts).collect::<Vec<_>>(), [Some(90_000), Some(93_600)]);
 
@@ -5753,6 +5797,30 @@ mod tests {
     }
 
     #[test]
+    fn mpeg2_clock_detection_reports_read_failures_apart_from_indexed_timing() {
+        struct Unreadable<'a>(&'a [u8]);
+        impl ByteSource for Unreadable<'_> {
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+                Err(std::io::Error::other("unreadable after indexing"))
+            }
+        }
+
+        let bytes = generated_two_frame_ts();
+        let mut parsed = mpegts::open(bytes.as_slice()).unwrap();
+        assert!(matches!(clean_ts_packet_index(&parsed, &Unreadable(&bytes)), Err(MediaError::Io(_))));
+        // Indexed as eligible MPEG-2. Its pictures are not, so a readable copy is inspected and refused.
+        parsed.streams[0].codec = mpegts::Codec::Mpeg2Video;
+        assert!(matches!(mpeg2_picture_clock(&mut parsed, bytes.as_slice(), 0), Ok(None)));
+        let failed = mpeg2_picture_clock(&mut parsed, &Unreadable(&bytes), 0);
+        assert!(matches!(&failed, Err(MediaError::Io(_))), "{failed:?}");
+        // The failed read restored the indexed unit size.
+        assert_eq!(parsed.streams[0].units, mpegts::open(bytes.as_slice()).unwrap().streams[0].units);
+    }
+
+    #[test]
     fn ts_damaged_or_partial_tail_keeps_the_earlier_indexed_duration() {
         let mut transport_error = [0xff; 188];
         // A dropped error-marked packet does not alter the two indexed pictures.
@@ -5764,7 +5832,7 @@ mod tests {
             assert_eq!(parsed.warnings.iter().any(|warning| warning.contains("transport error indicator")), warned);
             assert_eq!(parsed.streams[0].units.len(), 2);
             assert_eq!(regular_ts_picture_end(&parsed.streams[0].units, 90_000, FrameRate::FPS_25), Some(Tick(craft_time::TICKS_PER_SECOND * 2 / 25)));
-            assert!(!clean_ts_packet_index(&parsed, bytes.as_slice()));
+            assert!(!clean_ts_packet_index(&parsed, bytes.as_slice()).unwrap());
             // The same shared route still opens and retains its prior duration.
             let source = crate::stream::open_bytes("damaged-tail.ts", bytes.into()).unwrap();
             let crate::stream::MediaSource::Craft(source) = source else { panic!("existing shared route") };

@@ -555,14 +555,18 @@ impl Sources {
 }
 
 /// A movie/audio source by path ([`Opened`]), opened by the first caller while the others wait
-/// for it (`None`: failed to open; not retried until `forget`), with the file's identity as
-/// opened.
+/// for it (`None`: failed to open; not retried until `forget`, except after an I/O failure),
+/// with the file's identity as opened.
 type SourceSlot = Arc<Source>;
+
+/// One requested clock's open, with whether its failure was transient (I/O). Waiters share the
+/// result; afterwards a transient failure is replaced by a fresh cell so the next request reopens.
+type OpenCell = Arc<OnceLock<(Option<Opened>, ReadFile, bool)>>;
 
 #[derive(Default)]
 struct Source {
     // The same path can be used by both a saved edit and a new import.
-    opened: [OnceLock<(Option<Opened>, ReadFile)>; 2],
+    opened: [Mutex<OpenCell>; 2],
     #[cfg(not(target_arch = "wasm32"))]
     dispatch: Mutex<Dispatch>,
 }
@@ -1301,13 +1305,22 @@ impl Inner {
     }
 
     fn opened_in(&self, path: &Arc<str>, slot: &SourceSlot, mpeg_picture_clock: bool) -> Option<Opened> {
-        let (opened, file) = slot.opened[usize::from(mpeg_picture_clock)].get_or_init(|| self.open(path, slot, mpeg_picture_clock));
+        let clock = &slot.opened[usize::from(mpeg_picture_clock)];
+        let cell = lock(clock).clone();
+        let (opened, file, transient) = cell.get_or_init(|| self.open(path, slot, mpeg_picture_clock));
         reads::note(file.clone());
+        if *transient {
+            // Reset only this clock, and not a newer open another caller already started.
+            let mut current = lock(clock);
+            if Arc::ptr_eq(&current, &cell) {
+                *current = OpenCell::default();
+            }
+        }
         opened.clone()
     }
 
     /// Open the movie/audio file at `path` (see [`Inner::opened`]), with its identity as opened.
-    fn open(&self, path: &Arc<str>, slot: &SourceSlot, mpeg_picture_clock: bool) -> (Option<Opened>, ReadFile) {
+    fn open(&self, path: &Arc<str>, slot: &SourceSlot, mpeg_picture_clock: bool) -> (Option<Opened>, ReadFile, bool) {
         self.opened.fetch_add(1, Ordering::Relaxed);
         // Files on disk are read in place (the index, then samples on demand) rather than
         // whole; in-memory files (`add_bytes`) and wasm32 builds open from bytes.
@@ -1330,16 +1343,17 @@ impl Inner {
         });
         match opened {
             Ok(s) => match timing.check_playback() {
-                Ok(()) => (Some(s), read),
+                Ok(()) => (Some(s), read, false),
                 Err(reason) => {
                     // The reader succeeded. The edit needs a reload, not a different decoder.
                     self.remember_problem(path, Some(slot), mpeg_picture_clock, reason.into());
-                    (None, read)
+                    (None, read, false)
                 }
             },
             Err(e) => {
                 self.note_problem(path, Some(slot), mpeg_picture_clock, "", &e);
-                (None, read)
+                // An unreadable or missing file may come back: let the next request reopen it.
+                (None, read, matches!(e, MediaError::Io(_) | MediaError::Cancelled))
             }
         }
     }
@@ -2096,15 +2110,11 @@ impl FootageSource for MediaPool {
         if self.inner.opened_in(&path, &slot, true).is_some() {
             return None;
         }
-        let mut sources = lock(&self.inner.sources);
-        if let Some(problem) = sources.problems[1].get(&path) {
+        if let Some(problem) = lock(&self.inner.sources).problems[1].get(&path) {
             return Some(problem.clone());
         }
-        // An I/O failure has no decoder diagnostic. Do not pin it across retries or
-        // invalidate a newer open installed by a concurrent reload.
-        if sources.map.get(&path).is_some_and(|(current, _)| Arc::ptr_eq(current, &slot)) {
-            sources.map.remove(&path);
-        }
+        // An I/O failure has no decoder diagnostic. `opened_in` already reset just this
+        // clock's open, so a retry reopens it while an indexed decoder keeps playing.
         Some("Cannot open the movie with its saved picture timing. Check the source and retry.".into())
     }
 
@@ -2278,6 +2288,30 @@ mod tests {
         // This time the decoder reaches the real file and detects the incompatible clock.
         assert!(pool.clock_problem(&saved).unwrap().contains("Reload"));
         assert_eq!(pool.stats().opened, 2);
+    }
+
+    #[test]
+    fn failed_picture_clock_preflight_keeps_the_indexed_decoder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("indexed.y4m");
+        let y4m = b"YUV4MPEG2 W2 H2 F25:1 Ip A1:1 C420jpeg\nFRAME\n123456";
+        std::fs::write(&path, y4m).unwrap();
+        let pool = MediaPool::new();
+        let key: Arc<str> = path.to_string_lossy().into();
+        let indexed = Footage { path: key.to_string(), kind: FootageKind::Video, ..Default::default() };
+        let picture = Footage { mpeg_picture_clock: true, ..indexed.clone() };
+        assert!(pool.inner.opened(&key, false).is_some());
+        std::fs::remove_file(&path).unwrap();
+        assert!(pool.clock_problem(&picture).unwrap().contains("Check the source"));
+        assert_eq!(pool.stats().opened, 2);
+        // The working indexed open survives the failed preflight and is not reopened.
+        assert!(pool.inner.opened(&key, false).is_some());
+        assert_eq!(pool.stats().opened, 2);
+        assert_eq!(pool.problem(&indexed), None);
+        // Only the failed clock is retried once the file returns.
+        std::fs::write(&path, y4m).unwrap();
+        assert!(pool.clock_problem(&picture).unwrap().contains("Reload"));
+        assert_eq!(pool.stats().opened, 3);
     }
 
     #[test]
@@ -2498,6 +2532,35 @@ mod tests {
         let degenerate = pool.try_decode_audio(&footage, Tick::from_seconds_f64(0.1), 64, 0).unwrap();
         assert_eq!(degenerate.len(), 128);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A waveform retry after a temporary I/O failure must reopen the restored file.
+    #[test]
+    fn audio_read_reopens_a_file_after_a_transient_open_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("returning.wav");
+        let pcm: Vec<u8> = (0..4800i16).flat_map(|n| (if n % 2 == 0 { 8000i16 } else { -8000 }).to_le_bytes()).collect();
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + pcm.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend([1u16, 1].iter().flat_map(|v| v.to_le_bytes()));
+        wav.extend(48_000u32.to_le_bytes());
+        wav.extend(96_000u32.to_le_bytes());
+        wav.extend([2u16, 16].iter().flat_map(|v| v.to_le_bytes()));
+        wav.extend(b"data");
+        wav.extend((pcm.len() as u32).to_le_bytes());
+        wav.extend(&pcm);
+        let footage = Footage { path: path.to_string_lossy().into(), kind: FootageKind::Audio, has_audio: true, ..Default::default() };
+        let pool = MediaPool::new();
+        assert!(pool.try_decode_audio(&footage, Tick::ZERO, 256, 48_000).is_err());
+        std::fs::write(&path, &wav).unwrap();
+        let restored = pool.try_decode_audio(&footage, Tick::ZERO, 256, 48_000).unwrap();
+        assert!(restored.iter().any(|v| v.abs() > 0.1), "the restored file is read");
+        assert_eq!(pool.stats().opened, 2);
+        // A successful open stays cached.
+        pool.try_decode_audio(&footage, Tick::ZERO, 256, 48_000).unwrap();
+        assert_eq!(pool.stats().opened, 2);
     }
 
     // A waveform recovery must tell a failed read from silent audio, which `audio` can't.

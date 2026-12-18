@@ -848,6 +848,8 @@ fn mpeg2_picture_clock_preserves_sparse_ps_and_regular_ts() {
         let bytes: Arc<[u8]> = std::fs::read(&path).unwrap().into();
         let checked_disk = effectcraft_media::probe_picture_clock(&disk.path, std::fs::File::open(&path).unwrap());
         let checked_memory = effectcraft_media::probe_picture_clock_bytes(name, bytes.clone());
+        let browser = effectcraft_media::probe_picture_clock_bytes_outcome(name, bytes.clone()).unwrap();
+        assert_eq!(browser.mpeg_picture_clock, tracks != 2, "{name}");
         if tracks == 2 {
             assert_eq!(disk.codec, "MPEG-2", "{name} must stay on the shared reader");
             for result in [checked_disk, checked_memory] {
@@ -1111,6 +1113,7 @@ fn mpeg2_picture_clock_falls_back_to_the_index_for_inconsistent_sequences() {
             assert!(!fresh.mpeg_picture_clock && !memory.mpeg_picture_clock);
             assert!(MediaPool::new().frame_at(&fresh, Tick::ZERO).is_ok());
             // A saved picture-clock edit cannot silently change clocks.
+            assert!(!effectcraft_media::probe_picture_clock_bytes_outcome(name, data.clone()).unwrap().mpeg_picture_clock);
             assert!(effectcraft_media::probe_picture_clock_bytes(name, data).is_err());
             let checked = effectcraft_media::probe_picture_clock(path.to_str().unwrap(), std::fs::File::open(&path).unwrap());
             assert!(checked.is_err(), "{name} at {offset}");
