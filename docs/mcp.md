@@ -88,8 +88,67 @@ before anything is written, naming the files, and renders the rest of the queue.
 footage the item's composition uses, nested compositions included, as the render reads it (a
 proxy where Proxy Use selects it, the original for the sound of an output with audio, an
 instance's replacement media in place of the footage it replaces, every frame of an image
-sequence). A file that is there but cannot be opened or decoded is not refused. `allowMissing`
-must be true or false when given; MCP and the CLI treat a missing or `null` value as false, and a
+sequence).
+
+Preflight does not open and decode every file. During a strict export, if a
+continuous vector draw and its fallback both fail, the item
+fails and the exporter removes the partial files for that output module. On disk,
+strict exports reserve a private `.effectcraft-cleanup-*` directory in each
+folder before creating its first new output. Frames in that folder share the
+directory so cleanup need not create one after a disk fills up. If preparation
+fails, the exporter stops before creating the new file. On Unix, cleanup uses
+the open directory handle even if the directory moves. If it cannot take a
+frame without replacing a recovery file, it leaves the frame and reports it.
+On macOS and Linux, final cleanup moves an empty reservation to a fresh name
+and verifies its identity again before removal. For shared output folders,
+it prefers the system temporary folder on the same filesystem. On a separate
+volume, one private directory per user can remain in the shared folder for
+reuse. If cleanup cannot safely move a reservation, it leaves it in place.
+If another entry took its name and cannot be put back, the warning gives
+the full path where that entry was retained. On Windows, final cleanup
+requests deletion through the original directory handle. A replacement
+at the same path is left alone.
+Strict exports stage replacements privately until rendering succeeds, then
+write to the original files in place to preserve their permissions and ACLs.
+Existing outputs must be readable and writable regular files, not symbolic links.
+Allow temporary space for both the replacements and the original contents.
+Readers can see updates in progress. If publication fails or the queue detects
+a stop through the end of the last file copy, the exporter tries to restore
+earlier writes in that output module. A stop may take until the current copy
+finishes. The exporter takes an exclusive file lock for each replacement and
+again for each restore. If it cannot get the lock, it leaves that file alone
+and reports the conflict. Before restoring a fully published file it also
+checks that the contents still match what it wrote. Avoid editing destinations
+during export. On Unix, applications that ignore file locks can still write
+during a copy. The exporter reports each file it could not restore or remove.
+If restoration fails, the error gives a temporary recovery file and each
+original's byte offset and length. Copy those ranges to separate files before
+the system cleans the temporary folder. Verify the copies before deleting the
+recovery file.
+
+Check every reported path, including any moved output folder. Before retrying
+with **Skip Existing Files**, restore each damaged destination from its saved
+copy or remove the damaged file so the exporter recreates it. Otherwise the
+exporter can reuse a partial frame. First verify that the file belongs to this
+export. If another file now occupies that path or you are unsure, leave it
+alone and render to a new folder.
+When cleanup finds a different file under an output name, it leaves that file
+alone or puts it back and reports the original path as unverified. If it
+cannot put the other file back, the error names its saved copy.
+
+For jobs that deliver downloads, strict export holds all encoded files for one
+output module in memory until rendering succeeds and the final stop check passes.
+In the browser, each strict output module can contain up to 256 MiB of
+encoded media. If it exceeds that limit, the module fails without delivering
+media. Try a shorter range, a smaller frame size or stronger compression.
+A worker sends each completed module in one message. For large sequences,
+choose each ZIP part in [Render Downloads](web.md#render-downloads).
+Retry packaging or download setup failures before leaving the page. A completed
+render does not confirm that the browser saved the files. Stopping a worker
+discards undelivered modules, but leaves completed downloads alone.
+A failed or stopped render can still produce a diagnostic log.
+
+`allowMissing` must be true or false when given. MCP and the CLI treat a missing or `null` value as false, and a
 batch step must write its `renderQueue.render` params out rather than take them from a `$N`
 reference. `allowMissing: true` (`--allow-missing` for `render`) renders
 the item anyway. A failed item stays failed: queue it again with `renderQueue.setRender

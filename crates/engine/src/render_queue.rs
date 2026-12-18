@@ -24,6 +24,10 @@ use crate::{Event, Session};
 
 /// One export handed to the [`Exporter`].
 pub struct ExportJob<'a> {
+    /// Fail if a continuous vector and its fallback both fail during the draw.
+    pub strict_footage: bool,
+    /// Background Stop remains observable after the final frame callback.
+    pub stop: Option<&'a AtomicBool>,
     pub project: &'a Project,
     pub footage: &'a dyn FootageSource,
     pub expr: Option<&'a dyn ExprHost>,
@@ -216,6 +220,9 @@ pub struct JobShared {
     pub updates: Mutex<Vec<ItemUpdate>>,
     /// A waiting control request retains its own items across requeue/removal/project edits.
     reply: Mutex<Option<RenderReply>>,
+    /// Each item's latest terminal status for this run, in finishing order. Polls drain
+    /// `updates` before the job ends, so the completion message reads these instead.
+    outcomes: Mutex<Vec<(u64, RenderStatus)>>,
 }
 
 #[derive(Default)]
@@ -242,6 +249,22 @@ impl JobShared {
     /// Final items for this run, independent of the current project and any later render.
     pub fn completed_items(&self) -> Option<Vec<Value>> {
         lock(&self.reply).as_ref().filter(|reply| reply.finished).map(|reply| reply.items.clone())
+    }
+
+    fn record_outcomes(&self, updates: &[ItemUpdate]) {
+        let mut outcomes = lock(&self.outcomes);
+        for update in updates {
+            if let ItemUpdate::Finished { id, status, .. } = update {
+                outcomes.retain(|(seen, _)| seen != id);
+                outcomes.push((*id, status.clone()));
+            }
+        }
+    }
+
+    /// Items with a terminal update in this run, applied or still pending.
+    pub(crate) fn ended(&self, id: u64) -> bool {
+        let applied = lock(&self.outcomes).iter().any(|(seen, _)| *seen == id);
+        applied || lock(&self.updates).iter().any(|u| matches!(u, ItemUpdate::Finished { id: seen, .. } if *seen == id))
     }
 
     fn update_reply(&self, updates: &[ItemUpdate]) {
@@ -316,6 +339,7 @@ impl RenderJob {
 
 /// Everything the worker needs, detached from the session.
 struct Work {
+    strict_footage: bool,
     project: Arc<Project>,
     footage: Arc<dyn FootageSource>,
     expr: Option<Arc<dyn ExprHost>>,
@@ -412,12 +436,14 @@ pub(crate) fn unix_now() -> u64 {
 /// between its passes.
 pub(crate) async fn run_items(
     s: &Session,
+    strict_footage: bool,
     exporter: Arc<dyn Exporter>,
     items: Vec<Vec<(RenderQueueItem, String)>>,
     shared: &JobShared,
     notify: &mut dyn FnMut(&JobShared),
 ) {
     let work = Work {
+        strict_footage,
         project: s.project.clone(),
         footage: s.footage.clone(),
         expr: s.expr.clone(),
@@ -487,6 +513,8 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 notify(shared);
             }
             let job = ExportJob {
+                strict_footage: w.strict_footage,
+                stop: Some(&shared.cancel),
                 project: &w.project,
                 footage: w.footage.as_ref(),
                 expr: w.expr.as_deref(),
@@ -923,7 +951,7 @@ impl Session {
                 id,
                 project: self.project.to_json(),
                 files: crate::offload::footage_files(&self.project),
-                job: crate::offload::WorkerJob::Render { items },
+                job: crate::offload::WorkerJob::Render { items, strict_footage: !allow_missing },
             };
             off.start(req, inbox.clone())?;
             let shared = Arc::new(JobShared::default());
@@ -933,6 +961,7 @@ impl Session {
             return Ok(ids);
         }
         let work = Work {
+            strict_footage: !allow_missing,
             project: self.project.clone(),
             footage: self.footage.clone(),
             expr: self.expr.clone(),
@@ -1027,6 +1056,7 @@ impl Session {
         let finished = job.is_finished();
         let updates = std::mem::take(&mut *lock(&job.shared.updates));
         job.shared.update_reply(&updates);
+        job.shared.record_outcomes(&updates);
         let changed = !updates.is_empty();
         let mut post: Vec<(u64, String)> = vec![];
         if changed {
@@ -1074,12 +1104,12 @@ impl Session {
                 let _ = t.join();
             }
             let st = job.shared.snapshot();
-            let failures: Vec<&str> = updates
-                .iter()
-                .filter_map(|u| if let ItemUpdate::Finished { status: RenderStatus::Failed(e), .. } = u { Some(e.as_str()) } else { None })
-                .collect();
+            // Every outcome of the run, including those an earlier poll already applied.
+            let outcomes = std::mem::take(&mut *lock(&job.shared.outcomes));
+            let failures: Vec<&str> =
+                outcomes.iter().filter_map(|(_, status)| if let RenderStatus::Failed(e) = status { Some(e.as_str()) } else { None }).collect();
             let failed = failures.len();
-            let stopped = updates.iter().any(|u| matches!(u, ItemUpdate::Finished { status: RenderStatus::UserStopped, .. }));
+            let stopped = outcomes.iter().any(|(_, status)| matches!(status, RenderStatus::UserStopped));
             // The reason is otherwise only in the Status column's tooltip (#568).
             let msg = if let [only] = failures.as_slice() {
                 format!("Render finished with 1 failed item(s): {only}")

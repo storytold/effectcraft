@@ -1021,6 +1021,8 @@ fn save_current_preview(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other(refusal.reason.clone()));
     }
     let job = crate::ExportJob {
+        strict_footage: false,
+        stop: None,
         project: &s.project,
         footage: s.footage.as_ref(),
         expr: s.expr.as_deref(),

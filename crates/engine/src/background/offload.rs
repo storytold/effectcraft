@@ -67,6 +67,8 @@ pub enum WorkerJob {
     /// Render Queue: per item, one (item with that output module, resolved output path) per
     /// output module.
     Render {
+        #[serde(default)]
+        strict_footage: bool,
         items: Vec<Vec<(RenderQueueItem, String)>>,
     },
     Warp {
@@ -472,7 +474,7 @@ async fn run_job(s: &mut Session, job: WorkerJob, post: Post) -> Result<(), Stri
     let kind = job.kind();
     let target = job.target();
     match job {
-        WorkerJob::Render { items } => {
+        WorkerJob::Render { items, strict_footage } => {
             let exporter = s.exporter.clone().ok_or("export is not available in this build")?;
             let shared = JobShared::default();
             // Item updates and progress go out as they happen (progress at most every 100 ms).
@@ -487,7 +489,7 @@ async fn run_job(s: &mut Session, job: WorkerJob, post: Post) -> Result<(), Stri
                     post(WorkerReply::Render { state: sh.snapshot() });
                 }
             };
-            crate::render_queue::run_items(s, exporter, items, &shared, &mut |sh| notify(sh, false)).await;
+            crate::render_queue::run_items(s, strict_footage, exporter, items, &shared, &mut |sh| notify(sh, false)).await;
             notify(&shared, true);
             Ok(())
         }
@@ -906,8 +908,10 @@ impl Session {
                 WorkerReply::Item { update } => crate::render_queue::lock(&shared.updates).push(update),
                 WorkerReply::Failed { error } => {
                     log::warn!("render worker: {error}");
-                    let cur = crate::render_queue::lock(&shared.state).current;
-                    if let Some(id) = cur {
+                    // Items run in job order and each ends with one Finished reply, so the
+                    // failing item is the first without one. Throttled progress snapshots can
+                    // still name the previous item.
+                    if let Some(&id) = remote.ids.iter().find(|id| !shared.ended(**id)) {
                         crate::render_queue::lock(&shared.updates).push(ItemUpdate::Finished {
                             id,
                             status: RenderStatus::Failed(error),
