@@ -60,6 +60,8 @@ mod ui_large_project;
 mod ui_layer_panel_zoom;
 mod ui_layer_source_picker;
 mod ui_light_settings;
+mod ui_link_back;
+mod ui_link_open;
 mod ui_live_preview;
 mod ui_locked_color;
 mod ui_marker_names;

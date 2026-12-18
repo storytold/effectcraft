@@ -335,6 +335,7 @@ fn right_side(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, ri
     discord_button(app, ui, p, discord, (!compact).then_some(label));
     let rx = community_links(app, ui, if compact { end } else { discord.left() - 6.0 }, cy);
     let mut rx = appearance_button(app, ui, rx, cy);
+    rx = crate::link_ui::back_button(app, ui, p, rx, cy);
     rx -= 10.0;
     p.line_segment([pos2(rx, cy - 10.0), pos2(rx, cy + 10.0)], Stroke::new(1.0, t.separator));
     rx -= 10.0;
