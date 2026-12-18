@@ -1561,6 +1561,28 @@ fn scripts_start_effect_helpers_only_with_file_access() {
     assert!(s.execute_for_script("effect.helpers.scan", json!({})).is_ok());
 }
 
+/// A scan that starts no helper still waits for those already running: one may be opening
+/// plug-ins in the background, and the effects an agent applies next must be there.
+#[test]
+fn a_scan_waits_for_helpers_started_earlier() {
+    static LOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut s = Session {
+        helpers: Some(crate::HelperHooks {
+            scan: |_| json!({"paths": [], "helpers": [], "loaded": [], "errors": []}),
+            load: |_| {
+                LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(json!({"loaded": ["later"], "errors": []}))
+            },
+            list: || json!({"helpers": [{"program": "h"}], "blocked": []}),
+        }),
+        ..Default::default()
+    };
+    let r = s.execute("effect.helpers.scan", json!({})).unwrap();
+    assert_eq!(r["loaded"], json!(["later"]), "{r}");
+    s.execute("effect.helpers.scan", json!({"background": true})).unwrap();
+    assert_eq!(LOADS.load(std::sync::atomic::Ordering::SeqCst), 1, "background: no wait");
+}
+
 /// A helper plug-in in its newer version: Gain stays, Origin and Mode are new, Retired is gone.
 fn register_helper_plugin(id: &str) {
     use effectcraft_effects::plugin::{EffectPlugin, PluginFrame, PluginManifest, PluginParams, register_plugin};

@@ -258,7 +258,10 @@ fn helpers_scan(s: &mut Session, p: &Value) -> Result<Value> {
     // start) doesn't wait for them; everything else (a render, an agent, a script) does, so it
     // never runs without an effect the project uses.
     let mut r = r;
-    if r["helpers"].as_array().is_some_and(|v| !v.is_empty()) && !b_p(p, "background").unwrap_or(false) {
+    // Helpers started earlier count too: one may still be opening plug-ins in the background, and
+    // `load` waits for its turn.
+    let any = |v: &Value| v["helpers"].as_array().is_some_and(|v| !v.is_empty());
+    if !b_p(p, "background").unwrap_or(false) && (any(&r) || any(&(h.list)())) {
         match (h.load)("") {
             Ok(more) => {
                 let more = more["loaded"].as_array().cloned().unwrap_or_default();
