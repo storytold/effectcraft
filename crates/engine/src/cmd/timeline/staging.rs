@@ -1,6 +1,14 @@
 //! Pre-rendered movies remain private until the timeline is ready to publish.
 
 use crate::{EngineError, Session};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+const FILES_PER_MOVIE: usize = 8;
 
 pub(super) const MAX_MOVIES: usize = 4096;
 
@@ -32,34 +40,61 @@ pub(super) struct Movie {
     #[cfg(target_arch = "wasm32")]
     pub bytes: Vec<u8>,
     #[cfg(not(target_arch = "wasm32"))]
-    directory: tempfile::TempDir,
+    directory: std::path::PathBuf,
+    #[cfg(not(target_arch = "wasm32"))]
+    published: Arc<AtomicBool>,
 }
 
 impl Movie {
-    pub fn new(path: &str) -> Result<Self, String> {
+    pub fn new(path: &str, ctl: &crate::jobs::TaskCtl) -> Result<Self, String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let path = std::path::Path::new(path);
             let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
             std::fs::create_dir_all(parent).map_err(|e| format!("cannot create pre-render folder {}: {e}", parent.display()))?;
             let prefix = "EffectCraft-Media-";
-            let directory = tempfile::Builder::new().prefix(prefix).tempdir_in(parent).map_err(|e| format!("cannot stage pre-render: {e}"))?;
+            let mut directory = tempfile::Builder::new().prefix(prefix).tempdir_in(parent).map_err(|e| format!("cannot stage pre-render: {e}"))?;
             let name = path.file_name().ok_or_else(|| format!("pre-render has no file name: {}", path.display()))?;
             let staged = directory.path().join(name).to_string_lossy().into_owned();
-            Ok(Self { path: staged, directory })
+            let folder = directory.path().to_owned();
+            let published = Arc::new(AtomicBool::new(false));
+            let keep = published.clone();
+            // Dropping a session without finishing its jobs gives us no live
+            // sources to check. Only the checked callback may remove files.
+            directory.disable_cleanup(true);
+            ctl.defer_cleanup(move |protected| {
+                // Leave unreadable or unexpected contents alone. A movie or
+                // sidecar may have been imported after the worker started.
+                if !keep.load(Ordering::Acquire)
+                    && can_discard(directory.path(), protected)
+                    && let Err(error) = directory.close()
+                {
+                    log::warn!("cannot remove staged timeline movie: {error}");
+                }
+            });
+            Ok(Self { path: staged, directory: folder, published })
         }
         #[cfg(target_arch = "wasm32")]
         {
+            let _ = ctl;
             // spawn_task is synchronous on WASM, so session mutations cannot interleave.
             Ok(Self { path: path.to_string(), bytes: Vec::new() })
         }
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn can_discard(dir: &std::path::Path, protected: &crate::output_guard::Protected) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    entries
+        .take(FILES_PER_MOVIE + 1)
+        .enumerate()
+        .all(|(i, e)| i < FILES_PER_MOVIE && e.is_ok_and(|file| file.file_type().is_ok_and(|kind| kind.is_file()) && protected.find(&file.path()).is_none()))
+}
+
 pub(super) fn commit(movies: Vec<Movie>, session: &Session, path: &str, bytes: &[u8]) -> crate::Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        const FILES_PER_MOVIE: usize = 8;
         if movies.len() > MAX_MOVIES {
             return Err(EngineError::Other("too many staged pre-render movies".into()));
         }
@@ -69,7 +104,7 @@ pub(super) fn commit(movies: Vec<Movie>, session: &Session, path: &str, bytes: &
             if !std::path::Path::new(&movie.path).is_file() {
                 return Err(EngineError::Other(format!("missing pre-render {}", movie.path)));
             }
-            let entries = std::fs::read_dir(movie.directory.path()).map_err(|e| EngineError::Other(format!("cannot read staged pre-render: {e}")))?;
+            let entries = std::fs::read_dir(&movie.directory).map_err(|e| EngineError::Other(format!("cannot read staged pre-render: {e}")))?;
             for (index, entry) in entries.take(FILES_PER_MOVIE + 1).enumerate() {
                 if index == FILES_PER_MOVIE {
                     return Err(EngineError::Other("too many files in a staged pre-render".into()));
@@ -87,13 +122,10 @@ pub(super) fn commit(movies: Vec<Movie>, session: &Session, path: &str, bytes: &
                 files.push(source);
             }
         }
-        // If a user imported a private staging file, leave the staging folders intact.
+        // Cleanup will preserve any folder that now holds a project source.
         let protected = session.protected_files();
         if let Some(source) = files.iter().find(|source| protected.find(source).is_some()) {
             let source = source.display().to_string();
-            for movie in movies {
-                let _kept = movie.directory.keep();
-            }
             return Err(EngineError::Other(format!("staged pre-render {source} is now used by the project; its temporary folder was kept")));
         }
     }
@@ -107,7 +139,7 @@ pub(super) fn commit(movies: Vec<Movie>, session: &Session, path: &str, bytes: &
     session.write_output(path, bytes)?;
     #[cfg(not(target_arch = "wasm32"))]
     for movie in movies {
-        let _ = movie.directory.keep();
+        movie.published.store(true, Ordering::Release);
     }
     Ok(())
 }

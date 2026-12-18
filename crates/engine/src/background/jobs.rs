@@ -20,11 +20,16 @@ use crate::tracking::lock;
 /// Applied to the session when a task finishes successfully.
 pub type Apply = Box<dyn FnOnce(&mut Session) -> crate::Result<Value> + Send>;
 
+#[cfg(not(target_arch = "wasm32"))]
+type Cleanup = Box<dyn FnOnce(&crate::output_guard::Protected) + Send>;
+
 /// Progress reporting and cancellation for a running task.
 #[derive(Default)]
 pub struct TaskCtl {
     cancel: AtomicBool,
     state: Mutex<TaskState>,
+    #[cfg(not(target_arch = "wasm32"))]
+    cleanup: Mutex<Vec<Cleanup>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -38,6 +43,25 @@ struct TaskState {
 }
 
 impl TaskCtl {
+    /// Temporary outputs can become footage while a job is running. Defer
+    /// their cleanup until the session can check its current sources, even
+    /// when the task failed or was cancelled and its apply step never runs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn defer_cleanup(&self, cleanup: impl FnOnce(&crate::output_guard::Protected) + Send + 'static) {
+        lock(&self.cleanup).push(Box::new(cleanup));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn clean_up(&self, session: &Session) {
+        let pending = std::mem::take(&mut *lock(&self.cleanup));
+        if !pending.is_empty() {
+            let protected = session.protected_files();
+            for cleanup in pending {
+                cleanup(&protected);
+            }
+        }
+    }
+
     /// Report progress; returns `false` once the task was cancelled.
     pub fn progress(&self, done: u64, total: u64) -> bool {
         {
@@ -186,6 +210,8 @@ impl Session {
             Some(Err(e)) => ("failed", e, Value::Null),
             None => ("failed", "the task stopped".into(), Value::Null),
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        t.ctl.clean_up(self);
         let rec = JobRecord {
             id: format!("task:{}", t.id),
             kind: t.kind.into(),
@@ -341,6 +367,8 @@ impl Session {
             if let Some(th) = t.thread.take() {
                 let _ = th.join();
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            t.ctl.clean_up(self);
         }
     }
 }

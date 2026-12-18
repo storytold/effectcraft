@@ -224,3 +224,52 @@ fn an_optional_movie_survives_a_later_failed_timeline_write() {
     assert_ne!(first["prerendered"], later["prerendered"]);
     assert_eq!(std::fs::read(movie).unwrap(), b"first render");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_or_cancelled_timeline_keeps_a_movie_adopted_by_the_live_project() {
+    use crate::project::render_queue::OutputFormat;
+    use std::sync::{Arc, Mutex, mpsc};
+
+    struct FailSecond(Mutex<Option<mpsc::Sender<String>>>, Mutex<mpsc::Receiver<()>>);
+    impl crate::Exporter for FailSecond {
+        fn formats(&self) -> Vec<OutputFormat> {
+            vec![OutputFormat::ProRes]
+        }
+        fn export(&self, job: &crate::ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<crate::ExportResult, String> {
+            if let Some(tx) = self.0.lock().unwrap().take() {
+                std::fs::write(job.path, b"first movie").unwrap();
+                tx.send(job.path.into()).unwrap();
+                return Ok(crate::ExportResult { path: job.path.into(), ..Default::default() });
+            }
+            self.1.lock().unwrap().recv().unwrap();
+            Err("second movie failed".into())
+        }
+    }
+
+    for cancel in [false, true] {
+        let mut f = overridden_timeline(&format!("override-late-{cancel}"));
+        f.s.execute("layer.addItem", json!({"item":"Inner"})).unwrap();
+        f.s.execute("essential.set", json!({"control":"Fade","value":75})).unwrap();
+        let (ready, first) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        f.s.exporter = Some(Arc::new(FailSecond(Mutex::new(Some(ready)), Mutex::new(paused))));
+        let job = f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml"),"background":true})).unwrap();
+        let movie = first.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        f.footage(&movie);
+        let adopted = f.read(&movie);
+        if cancel {
+            assert!(f.s.cancel_job(job["job"].as_str().unwrap()));
+        }
+        resume.send(()).unwrap();
+        f.s.wait_jobs();
+        let done = f.s.job_log.last().unwrap();
+        assert_eq!(done.status, if cancel { "cancelled" } else { "failed" });
+        if !cancel {
+            assert!(done.message.contains("second movie failed"), "{}", done.message);
+        }
+        assert!(!f.path("Cut.xml").exists());
+        assert_eq!(std::fs::read(&movie).ok(), Some(adopted));
+        assert_eq!(std::fs::read_dir(&f.dir).unwrap().filter(|e| e.as_ref().unwrap().path().is_dir()).count(), 1);
+    }
+}
