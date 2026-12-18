@@ -134,6 +134,8 @@ pub fn hot_number_step_at(
                 .margin(egui::Margin::symmetric(2, 1))
                 .lock_focus(true),
         );
+        // The field that holds the keyboard while typed: a hidden one ends its typed value (#4894).
+        crate::pointer_wrap::track_typing(&r);
         let tab = r.has_focus().then(|| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab).then_some(i.modifiers.shift))).flatten();
         let (mut out, mut step) = (None, None);
         if r.lost_focus() || tab.is_some() {
@@ -147,6 +149,9 @@ pub fn hot_number_step_at(
                     crate::num_math::Typed::Step(s) => s.apply(value).inspect(|_| step = Some(s)),
                 };
                 out = v.map(|v| v.clamp(range.0, range.1));
+            }
+            if out.is_some() {
+                crate::pointer_wrap::end_typed_gesture(ui.ctx());
             }
             ui.data_mut(|d| d.remove::<String>(editing_id));
             if let Some(back) = tab {
@@ -255,11 +260,14 @@ pub fn hot_int_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: i64, s
 /// Standard numeric editors use the same continuous native scrubbing as hot text, and read typed
 /// arithmetic (`960/2`) too. They read their text on every keystroke, so a leading `*` or `/`
 /// (relative to the value) is left to hot text, where it would otherwise compound (#3195).
+/// Leaving the field after typing ends the numeric gesture, so each typed value is its own undo
+/// step (#4894).
 pub fn drag_value(value: egui::DragValue<'_>) -> impl egui::Widget {
     let value = value.custom_parser(|text| crate::num_math::calc(text, None));
     move |ui: &mut Ui| {
         let response = ui.add(value);
         crate::pointer_wrap::track(&response);
+        crate::pointer_wrap::track_typing(&response);
         response
     }
 }

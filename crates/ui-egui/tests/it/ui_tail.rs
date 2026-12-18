@@ -1144,3 +1144,28 @@ fn timeline_moved_editor_stays_put_when_clicked_and_its_room_outlasts_its_row_in
     assert_eq!(h.state().ui.timeline.outline_scroll, scrolled, "the horizontal scroll stays");
     assert!(h.state().auto.find("timeline.outlineScroll").is_some(), "and so does the scroll bar");
 }
+
+/// #4894: the Layer Styles dialog's Slider controls (Drop Shadow's Distance) give each typed value
+/// its own undo step, as the other number fields do. The value box is at the right of the slider.
+#[test]
+fn typed_layer_style_slider_values_are_one_undo_step_each() {
+    let mut h = harness(1400.0);
+    let lid = open_drop_shadow(&mut h, 100);
+    let field = "dialog.layerStyle.value.dropShadow/distance";
+    let before = h.state().session.history.undo.len();
+    for v in ["30", "40"] {
+        let r = rect(&h, field);
+        click(&mut h, pos2(r.max.x - 6.0, r.center().y));
+        h.run_steps(2);
+        assert!(h.ctx.egui_wants_keyboard_input(), "{field} takes the keyboard");
+        let select_all = |pressed| Event::Key { key: egui::Key::A, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::COMMAND };
+        h.input_mut().events.extend([select_all(true), select_all(false), Event::Text(v.into())]);
+        h.step();
+        // Tab leaves the field (Enter may also press the dialog's OK).
+        let tab = |pressed| Event::Key { key: egui::Key::Tab, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        h.input_mut().events.extend([tab(true), tab(false)]);
+        h.run_steps(3);
+        assert_eq!(style_value(&mut h, lid, "distance"), v.parse::<f64>().unwrap(), "{field}: {v} is applied");
+    }
+    assert_eq!(h.state().session.history.undo.len(), before + 2, "one undo step for each typed value");
+}
