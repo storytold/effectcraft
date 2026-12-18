@@ -27,6 +27,8 @@ pub struct ExportJob<'a> {
     pub project: &'a Project,
     pub footage: &'a dyn FootageSource,
     pub expr: Option<&'a dyn ExprHost>,
+    /// A private timeline folder can gain external references while the job runs.
+    pub staged_timeline: bool,
     pub item: &'a RenderQueueItem,
     /// GPU compositor to render with when the project's renderer is Mercury GPU Acceleration.
     pub accel: Option<&'a dyn effectcraft_render::Accelerator>,
@@ -495,6 +497,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 project: &w.project,
                 footage: w.footage.as_ref(),
                 expr: w.expr.as_deref(),
+                staged_timeline: false,
                 accel: w.accel.as_deref(),
                 item: mitem,
                 path,
