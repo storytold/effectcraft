@@ -282,6 +282,7 @@ impl Session {
         // Work still running for the closed project stops reading it (see `project_closed`).
         self.project_closed.store(true, std::sync::atomic::Ordering::SeqCst);
         self.project_closed = Arc::default();
+        self.mask_target = Default::default();
         if self.stop_render()
             && let Some(mut job) = self.render_job.take()
         {

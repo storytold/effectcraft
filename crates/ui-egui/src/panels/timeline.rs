@@ -6004,13 +6004,14 @@ fn footer_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw) -> Rect {
     if tresp.clicked() {
         app.ui.timeline.show_modes = !app.ui.timeline.show_modes;
     }
-    let ms = app.frames.last_ms.lock().map(|v| *v).unwrap_or(0.0);
-    let text = crate::i18n::tr_args("Frame Render Time  {}ms", &[&format!("{ms:.0}")]);
-    let galley = p.layout_no_wrap(text.to_string(), Tokens::ui(11.0), t.text_faint);
-    // Only where it clears the zoom controls: the zoom-in button reaches 24 points past the slider.
-    let clear = zoom_track(rect, graph_x0, row).max.x + 24.0 + 8.0;
-    if let Some(x) = render_time_x(graph_x1 - 6.0, galley.size().x, clear) {
-        p.galley(pos2(x, row.center().y - galley.size().y / 2.0), galley, t.text_faint);
+    if let Some(ms) = app.frame_render_ms() {
+        let text = crate::i18n::tr_args("Frame Render Time  {}ms", &[&format!("{ms:.0}")]);
+        let galley = p.layout_no_wrap(text.to_string(), Tokens::ui(11.0), t.text_faint);
+        // Only where it clears the zoom controls: the zoom-in button reaches 24 points past the slider.
+        let clear = zoom_track(rect, graph_x0, row).max.x + 24.0 + 8.0;
+        if let Some(x) = render_time_x(graph_x1 - 6.0, galley.size().x, clear) {
+            p.galley(pos2(x, row.center().y - galley.size().y / 2.0), galley, t.text_faint);
+        }
     }
     row
 }
@@ -7020,9 +7021,7 @@ fn value_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>,
         Value::Enum(_) => enum_editor(app, ui, ve, actions, value),
         Value::Layer(_) => layer_editor(app, ui, ve, actions, value),
         Value::Gradient(_) => gradient_editor(app, ui, ve, actions),
-        Value::Path(_) => {
-            ve.p.text(pos2(ve.at.x, ve.at.y), Align2::LEFT_CENTER, crate::i18n::tr("Shape…"), Tokens::ui(12.0), app.tokens.hot_text);
-        }
+        Value::Path(_) => mask_shape_link(app, ui, ve, actions),
         Value::Text(_) => {}
         Value::Str(s) => {
             ve.p.text(pos2(ve.at.x, ve.at.y), Align2::LEFT_CENTER, s.chars().take(30).collect::<String>(), Tokens::ui(12.0), app.tokens.text_dim);
@@ -7257,6 +7256,22 @@ fn layer_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>,
         ve.set_step(actions, chosen.map(|id| json!(id)).unwrap_or(serde_json::Value::Null));
     }
     app.auto.add(&format!("timeline.prop.{uid}.value"), r, &prop.name);
+}
+
+fn mask_shape_link(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>, actions: &mut Vec<(String, serde_json::Value)>) {
+    let (layer, prop, uid) = (ve.layer, ve.prop, ve.uid);
+    let r = ve.p.text(pos2(ve.at.x, ve.at.y), Align2::LEFT_CENTER, crate::i18n::tr("Shape…"), Tokens::ui(12.0), app.tokens.hot_text);
+    let Some(mask) = layer.masks().and_then(|m| m.groups().find(|g| g.get("path").is_some_and(|pr| pr.uid == uid))).map(|g| g.uid) else { return };
+    let resp = ui.interact(r.expand(2.0), egui::Id::unique(("mask-shape", uid)), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::i18n::tr("Shape…")));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    widgets::focus_outline(ui, &resp, &app.tokens);
+    app.auto.add(&format!("timeline.prop.{uid}.value"), r, &prop.name);
+    if resp.clicked() {
+        actions.push(("layer.mask.shape".into(), json!({"layer": layer.id.0, "mask": mask})));
+    }
 }
 
 /// Opens the Gradient Editor at the current time (#612).

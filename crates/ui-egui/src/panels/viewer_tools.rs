@@ -579,10 +579,11 @@ pub(crate) fn draw_frame(app: &mut EffectcraftApp, ctx: &egui::Context, painter:
         }
         comp_rect
     } else {
-        let Some((tex, k, minify)) = app.viewer_tex.clone() else { return };
-        if k.comp != cid.0 {
+        let Some(shown) = app.viewer_tex.as_ref() else { return };
+        if shown.key.comp != cid.0 {
             return;
         }
+        let (tex, minify) = (shown.handle.clone(), shown.minify);
         let rect = roi_rect();
         if plain {
             let uv = app.viewer_image.as_ref().map_or(uv, |src| fitted_uv(ctx, src.size, minify));
@@ -1067,8 +1068,9 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
     crate::panels::toggle_time_display(app, &resp);
     go_to_time_on_click(app, &resp);
     // Right: render time.
-    let ms = app.frames.last_ms.lock().map(|v| *v).unwrap_or(0.0);
-    if tr.max.x + 50.0 < bar.max.x {
+    if let Some(ms) = app.frame_render_ms()
+        && tr.max.x + 50.0 < bar.max.x
+    {
         p.text(pos2(bar.max.x - 10.0, cy), Align2::RIGHT_CENTER, format!("{ms:.0} ms"), Tokens::ui(11.0), t.text_faint);
     }
     (tr.right() + 8.0 - bar.left()).max(bar.width())
