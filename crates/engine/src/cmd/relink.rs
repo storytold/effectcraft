@@ -98,9 +98,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     s.spawn_task("relink", "Relinking missing footage", wait, move |ctl| {
         let index = files(&folder, ctl)?;
         // Each candidate file is probed once, however many missing items share its name.
-        let mut probes: HashMap<String, std::result::Result<Footage, String>> = HashMap::new();
+        let mut probes: HashMap<String, std::result::Result<(Footage, Option<String>), String>> = HashMap::new();
         let mut rows = vec![];
         let mut updates = vec![];
+        // What the import of a matched file left out, which the relink says.
+        let mut notes: Vec<String> = vec![];
         for (n, (id, old)) in missing.iter().enumerate() {
             if !ctl.progress(n as u64, missing.len() as u64) {
                 return Err(crate::render_queue::CANCELLED.into());
@@ -119,9 +121,9 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut reason = "source type requires manual replacement".to_string();
                 let mut confidence = "low";
                 if supported {
-                    let probed = probes.entry(path.clone()).or_insert_with(|| importer.probe(path));
+                    let probed = probes.entry(path.clone()).or_insert_with(|| importer.probe_noting(path));
                     match probed {
-                        Ok(f) if compatible(old, f) => {
+                        Ok((f, _)) if compatible(old, f) => {
                             if old.kind != FootageKind::Sequence || (!old.sequence.is_empty() && sequence_at(old, path).is_some()) {
                                 confidence = "high";
                                 reason = "exact filename and compatible source metadata".into();
@@ -145,8 +147,9 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 new.path = path.clone();
                 // The Dolby Vision configuration describes the file, not its interpretation, and
                 // matching doesn't compare it: the new file's is taken.
-                if let Some(Ok(probed)) = probes.get(path) {
+                if let Some(Ok((probed, note))) = probes.get(path) {
                     new.dolby_vision = probed.dolby_vision;
+                    notes.extend(note.clone());
                 }
                 if old.kind == FootageKind::Sequence {
                     new.sequence = sequence_at(old, path).ok_or_else(|| "sequence changed during search; run the search again".to_string())?;
@@ -158,6 +161,9 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         }
         ctl.progress(missing.len() as u64, missing.len() as u64);
         let apply: crate::jobs::Apply = Box::new(move |s| {
+            for message in notes {
+                s.events.push(crate::Event::Toast { message, error: false });
+            }
             // A background search must not overwrite edits made while it was running.
             for (id, old, new) in &updates {
                 if s.project.item(*id).is_none_or(|i| !matches!(&i.kind, ItemKind::Footage(f) if f == old))

@@ -984,11 +984,12 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
     egui::Grid::new("form-grid").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
         // A field that does not show gets no row at all: no label, no control, no automation id,
         // and no place in the keyboard order.
-        let shows: Vec<bool> = f.fields.iter().map(|fl| f.shows(fl)).collect();
-        for (i, fl) in f.fields.iter_mut().enumerate() {
-            if !shows[i] {
+        for i in 0..f.fields.len() {
+            // Read as the row is drawn: a choice drawn above can change which fields show.
+            if !f.shows(&f.fields[i]) {
                 continue;
             }
+            let fl = &mut f.fields[i];
             ui.label(tr(&fl.label));
             let r = match &mut fl.kind {
                 FieldKind::Number { value, speed } => {

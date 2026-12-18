@@ -275,10 +275,20 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool) -> crate::Result<(usi
                 .stored_paths
                 .check(f)
                 .map_err(|(p, why)| crate::doc_path::refusal(&p, why))
-                .and_then(|_| if f.kind == FootageKind::Sequence { s.probe_footage(&f.path) } else { importer.probe(&f.path) });
+                .and_then(|_| if f.kind == FootageKind::Sequence { s.probe_footage(&f.path).map(|p| (p, None)) } else { importer.probe_noting(&f.path) });
             let nf = match probed {
-                Ok(p) => refreshed(s, f, p),
-                Err(_) if undoable => Footage { missing: true, ..f.clone() },
+                Ok((p, note)) => {
+                    if let Some(message) = note.filter(|_| undoable) {
+                        s.events.push(crate::Event::Toast { message, error: false });
+                    }
+                    refreshed(s, f, p)
+                }
+                Err(e) if undoable => {
+                    // Marked missing, the file is also refused (a Dolby Vision profile the probe
+                    // can't show, say): the reason is said too.
+                    s.events.push(crate::Event::Toast { message: format!("Reload Footage: {}: {e}", f.path), error: true });
+                    Footage { missing: true, ..f.clone() }
+                }
                 Err(_) => {
                     failed.insert(f.path.clone());
                     continue;

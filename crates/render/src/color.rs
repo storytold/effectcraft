@@ -10,10 +10,10 @@
 //!   the working space to the sRGB display. Without a working space nothing is converted, but
 //!   HLG footage for SDR (below).
 //! * **HLG footage for SDR** (Interpret Footage ▸ Tone Map HDR to SDR, on for HLG imports):
-//!   Rec. 2100 HLG footage is converted as an SDR display shows it, with HLG 100% at SDR white
-//!   ([`Conversion::hlg_to_sdr`]), unless Preserve RGB passes its values through unconverted
-//!   ([`Footage::tone_map_hdr_applies`]). Otherwise, without a working space it always is,
-//!   into the Working Gamma's encoding (its values would otherwise be used as if they were
+//!   for an SDR output, Rec. 2100 HLG footage is converted as an SDR display shows it, with HLG
+//!   100% at SDR white ([`Conversion::hlg_to_sdr`]), unless Preserve RGB passes its values through
+//!   unconverted ([`Footage::tone_map_hdr_applies`]). Otherwise, without a working space it always
+//!   is, into the Working Gamma's encoding (its values would otherwise be used as if they were
 //!   sRGB): nothing converts to the output space then, so that has no effect. With one it is
 //!   converted into the working space while the working and output spaces are SDR; an HDR one
 //!   (Rec. 2100 PQ or HLG) keeps the scene-light conversion.

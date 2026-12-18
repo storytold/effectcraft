@@ -406,13 +406,24 @@ impl FootageSource for Gate {
     }
 }
 
-/// Wait for the running job and take its result.
+/// Wait for the running job and take its result: its worker is joined, then polled, as each frame
+/// would poll it.
 fn finish_job(s: &mut Session) {
     let t0 = std::time::Instant::now();
-    while s.roto_job.is_some() {
-        assert!(t0.elapsed().as_secs() < 300);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+    while let Some(job) = s.roto_job.as_mut() {
+        assert!(t0.elapsed().as_secs() < 300, "the running job never finished");
+        job.join_worker();
         s.poll_roto(false);
+    }
+}
+
+/// Clears the process-wide Roto model when dropped, so a test that panics doesn't leave its model
+/// behind for the next one.
+struct ClearModel;
+
+impl Drop for ClearModel {
+    fn drop(&mut self) {
+        effectcraft_effects::roto::set_model(None);
     }
 }
 
@@ -542,12 +553,12 @@ fn propagate_with_a_late_input(name: &str, model: Arc<dyn effectcraft_segment::M
     as_hlg(&mut s, clip);
     let gate = Gate::install(&mut s);
     effectcraft_effects::roto::set_model(Some(model));
+    let _model = ClearModel;
     s.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both"})).unwrap();
     gate.wait_running();
     tone_map_off(&mut s, clip);
     gate.release();
     finish_job(&mut s);
-    effectcraft_effects::roto::set_model(None);
     let said = toasts(&mut s);
     (s, clip, uid, said)
 }
@@ -573,6 +584,36 @@ fn a_failed_tracker_is_not_reported_as_dropped_tracking() {
     let (_, _, _, said) = propagate_with_a_late_input("disk-broken-late.mov", Arc::new(Broken));
     assert!(said.iter().any(|(m, _)| m.contains("propagated")), "the classic engine's frames were not reported: {said:?}");
     assert!(!said.iter().any(|(m, _)| m.contains("changed while propagating")), "nothing was tracked, so nothing was dropped: {said:?}");
+}
+
+/// An instance saved with strokes and no Input Key (an older release's, say): the first edit during
+/// the job fills the key in for the same frames, which must not drop the job's result.
+#[test]
+fn propagate_is_kept_when_an_edit_only_fills_in_an_empty_key() {
+    let (mut s, clip, uid) = painted(center, "disk-empty-key.mov");
+    s.execute("roto.span", json!({"layer": clip.0, "end": 3})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    s.edit("forget the input key", None, |p, _| {
+        let g = p.comp_mut(cid).unwrap().layer_mut(clip).unwrap().props.find_group_mut(uid).unwrap();
+        g.get_mut(effectcraft_effects::roto::INPUT_KEY).unwrap().value = effectcraft_keyframe::Value::Str(String::new());
+        Ok(())
+    })
+    .unwrap();
+    let gate = Gate::install(&mut s);
+    effectcraft_effects::roto::set_model(Some(Arc::new(Exact)));
+    let _model = ClearModel;
+    s.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both"})).unwrap();
+    gate.wait_running();
+    // An edit that leaves the frames as they are: the next sync saves the key they give.
+    s.edit("an unrelated edit", None, |_, _| Ok(())).unwrap();
+    gate.release();
+    finish_job(&mut s);
+    let said = toasts(&mut s);
+    assert!(!said.iter().any(|(m, _)| m.contains("changed while propagating")), "a job whose frames held was refused: {said:?}");
+    assert!(said.iter().any(|(m, _)| m.contains("propagated")), "the propagation did not report its result: {said:?}");
+    let g = s.active_comp().unwrap().layer(clip).unwrap().props.find_group(uid).unwrap();
+    let saved = crate::roto::str_of(g, effectcraft_effects::roto::INPUT_KEY);
+    assert_eq!(saved, crate::roto::input_key(&s.project, cid, s.active_comp().unwrap().layer(clip).unwrap(), uid), "the edit did not save the key");
 }
 
 #[test]
