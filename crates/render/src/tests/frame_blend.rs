@@ -403,3 +403,73 @@ fn strict_movie_read_latches_only_a_failure_that_persists() {
         }
     }
 }
+
+/// Frame `i` has red `i / 4` (0, 0.25, …); the frames in `flaky` fail their first read only.
+struct FlakyFrames {
+    flaky: std::sync::Mutex<Vec<i64>>,
+}
+
+impl FootageSource for FlakyFrames {
+    fn frame(&self, _: ItemId, f: &Footage, t: Tick) -> Option<Arc<Image>> {
+        let i = f.frame_rate.frame_at(t);
+        let mut flaky = self.flaky.lock().unwrap();
+        if let Some(at) = flaky.iter().position(|&j| j == i) {
+            flaky.remove(at);
+            return None;
+        }
+        Some(Arc::new(Image::filled(f.width, f.height, [i as f32 / 4.0, 0.0, 0.0, 1.0])))
+    }
+}
+
+/// #5137 review: a preview frame blend missing a picture shows what it has, but neither its
+/// layer input nor the comp's layer buffers keep it: the next render, its picture readable
+/// again, blends both neighbours (or every sample of a span).
+#[test]
+fn a_partial_preview_blend_is_not_kept_above_the_blend() {
+    // Comp frame 1 at 24 fps: 0.2·frame 0 + 0.8·frame 1 = 0.2, frame 1 failing once.
+    // Comp frame 0 at 120 fps: the mean of frames 0 … 3 = 0.375, frame 3 failing once.
+    for (rate, frame, flaky, want) in [(FrameRate::FPS_24, 1, 1, 0.2), (FrameRate::new(120, 1), 0, 3, 0.375)] {
+        let (p, cid) = setup_rated(FrameBlend::FrameMix, (16, 8), rate, None);
+        let time = FrameRate::FPS_30.tick_of(frame);
+        // Through the layer's input (what effects and the Layer panel read).
+        let cache = crate::LayerCache::default();
+        let src = FlakyFrames { flaky: std::sync::Mutex::new(vec![flaky]) };
+        let mut r = Renderer::new(&p, &src, RenderOpts::default());
+        r.cache = Some(&cache);
+        let ctx = crate::EvalCtx::new(&p, cid, p.comp(cid).unwrap(), time);
+        let layer = &ctx.comp.layers[0];
+        let partial = r.layer_input(&ctx, layer, 0).unwrap().img.get(4, 4)[0];
+        assert!((partial - want).abs() > 1e-3, "{rate:?}: the first read misses a picture ({partial})");
+        let again = r.layer_input(&ctx, layer, 0).unwrap().img.get(4, 4)[0];
+        assert!((again - want).abs() < 1e-5, "{rate:?}: input recovers, got {again}");
+        // Through the comp frame's layer buffers.
+        let cache = crate::LayerCache::default();
+        let src = FlakyFrames { flaky: std::sync::Mutex::new(vec![flaky]) };
+        let mut r = Renderer::new(&p, &src, RenderOpts::default());
+        r.cache = Some(&cache);
+        let partial = r.comp_frame(cid, time).get(4, 4)[0];
+        assert!((partial - want).abs() > 1e-3, "{rate:?}: the first frame misses a picture ({partial})");
+        let again = r.comp_frame(cid, time).get(4, 4)[0];
+        assert!((again - want).abs() < 1e-5, "{rate:?}: frame recovers, got {again}");
+    }
+}
+
+/// #5137 review: a strict render whose continuously rasterised vector draw (and its fallback
+/// picture) is called off does not latch a failure; one that is not called off does.
+#[test]
+fn a_called_off_vector_draw_latches_no_failure() {
+    use std::sync::atomic::AtomicBool;
+    for cancelled in [false, true] {
+        let (mut p, cid) = setup_rated(FrameBlend::Off, (16, 8), FrameRate::FPS_30, None);
+        let LayerSource::Footage { item } = p.comp(cid).unwrap().layers[0].source else { unreachable!() };
+        let Some(ItemKind::Footage(f)) = p.item_mut(item).map(|it| &mut it.kind) else { unreachable!() };
+        (f.path, f.codec, f.kind) = ("art.svg".into(), "SVG".into(), FootageKind::Still);
+        p.comp_mut(cid).unwrap().layers[0].switches.collapse = true;
+        let src = crate::CancellableFootage { inner: &crate::NoFootage, cancel: Arc::new(AtomicBool::new(cancelled)) };
+        let problem = std::sync::OnceLock::new();
+        let mut r = Renderer::new(&p, &src, RenderOpts::default());
+        r.vector_failure = Some(&problem);
+        let _ = r.comp_frame(cid, Tick::ZERO);
+        assert_eq!(problem.get().is_some(), !cancelled, "cancelled={cancelled}: {problem:?}");
+    }
+}

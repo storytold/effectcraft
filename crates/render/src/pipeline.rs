@@ -244,7 +244,9 @@ impl<'a> Renderer<'a> {
     /// too: its pixels are the ones this render uses (a file that changed between the two reads
     /// then has two identities, and the list is incomplete).
     pub(crate) fn keep(&self, key: Option<u64>, buf: Arc<Buf>, files: &Arc<ReadFiles>) -> (Arc<Buf>, Arc<ReadFiles>) {
-        let (Some(c), Some(k)) = (self.cache_to_keep(), key) else { return (buf, files.clone()) };
+        // (a buffer made without a picture it needs is shown, never kept: see
+        // `ReadFiles::is_partial`)
+        let (Some(c), Some(k)) = (self.cache_to_keep().filter(|_| !files.is_partial()), key) else { return (buf, files.clone()) };
         let (kept, kept_files) = c.insert(k, buf, files.clone());
         if !Arc::ptr_eq(&kept_files, files)
             && let Some(log) = self.reads
@@ -252,6 +254,15 @@ impl<'a> Renderer<'a> {
             log.note_all(&kept_files);
         }
         (kept, kept_files)
+    }
+
+    /// What this render reads lacks a picture it needs (a preview shows a frame blend's available
+    /// neighbour): noted in [`Renderer::reads`], so neither the buffer being made nor any buffer
+    /// made from it is kept ([`ReadFiles::is_partial`]).
+    fn note_partial(&self) {
+        if let Some(log) = self.reads {
+            log.mark_partial();
+        }
     }
 
     /// Run `make`, which makes a buffer to keep under `key` in the layer cache, on this renderer
@@ -1071,7 +1082,12 @@ impl<'a> Renderer<'a> {
                     return Some(buf);
                 }
                 let Some((img, pf)) = self.required(|| self.footage_picture_of(ctx, layer, item, f)) else {
-                    if continuous && let Some(failure) = self.vector_failure {
+                    // (a called-off read is no failure: it falls through to `note_movie_failure`,
+                    // which ignores it as well)
+                    if continuous
+                        && let Some(failure) = self.vector_failure
+                        && !self.footage.called_off()
+                    {
                         failure.get_or_init(|| match self.proxy_for(item) {
                             Some(proxy) => format!("Could not draw {} or decode its proxy {}", f.path, proxy.path),
                             None => format!("Could not draw or decode {}", f.path),
@@ -1433,9 +1449,12 @@ impl<'a> Renderer<'a> {
                     let _kept = self.keep(key, Arc::new(Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }), &files);
                     return Some(Arc::new(img));
                 }
-                // Preview can use either neighbour, but never cache it as a complete blend.
+                // Preview can use either neighbour, but never cache it as a complete blend, nor
+                // anything made from it (the layer's input, its buffers, a nested comp's): a
+                // later render retries the missing picture.
                 self.note_movie_failure(f);
                 if let Some(available) = a.or(b) {
+                    self.note_partial();
                     return Some(available);
                 }
             }
@@ -1508,9 +1527,12 @@ impl<'a> Renderer<'a> {
                 *c *= norm;
             }
         });
-        // A later strict render must retry every sample omitted from a preview.
+        // A later render (a strict one too) must retry every sample omitted from a preview: not
+        // kept here, nor in the buffers made from it.
         if complete {
             let _kept = self.keep(key, Arc::new(Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }), &files);
+        } else {
+            self.note_partial();
         }
         Some(Arc::new(img))
     }
