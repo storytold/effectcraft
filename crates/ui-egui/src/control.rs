@@ -862,6 +862,8 @@ fn quit(app: &mut EffectcraftApp, ctx: &egui::Context, p: &Value) -> Outcome {
 /// `render.frame {comp?, time?, max_side?, path?, base64?, write?}`: render a comp frame through the session
 /// (independent of the viewer zoom/resolution) and return it as PNG, written to `path` (default a
 /// temp file) or inline as base64 when `base64: true`. `write: true` with `base64: true` does both.
+/// The reply's `expressionErrors` lists the expressions that failed while drawing it, in every comp
+/// it draws, as the error bar's text (#3496).
 fn render_frame(app: &EffectcraftApp, p: &Value) -> Outcome {
     let s = &app.session;
     // A file the project reads is never the output (checked before rendering, and the write
@@ -879,11 +881,11 @@ fn render_frame(app: &EffectcraftApp, p: &Value) -> Outcome {
     let t = p.get("time").or(p.get("seconds")).and_then(Value::as_f64).map(effectcraft_time::Tick::from_seconds_f64).unwrap_or_else(|| s.time());
     let max_side = p.get("max_side").or(p.get("maxSide")).and_then(Value::as_u64).unwrap_or(0) as u32;
     let transparent = p.get("transparent").and_then(Value::as_bool).unwrap_or(false);
-    let (w, h, rgba) = match s.render_rgba8_alpha(cid, t, max_side, transparent) {
+    let (w, h, rgba, errors) = match s.render_rgba8_noting_errors(cid, t, max_side, transparent) {
         Ok(r) => r,
         Err(e) => return err(e),
     };
-    let mut out = json!({"comp": cid.0, "time": t.seconds(), "width": w, "height": h});
+    let mut out = json!({"comp": cid.0, "time": t.seconds(), "width": w, "height": h, "expressionErrors": errors});
     // (the web has no file system: inline unless a path is given)
     let inline = p.get("base64").and_then(Value::as_bool).unwrap_or(cfg!(target_arch = "wasm32") && p.get("path").is_none());
     // Inline, the PNG is compressed to fit in a reply; written and inline, the file holds the

@@ -978,6 +978,20 @@ project's folder and what the user picks in the script's own file dialogs, and m
 files or use the network unless the user turns on Preferences ▸ Scripting & Expressions ▸ Allow
 Scripts to Write Files and Access Network.
 
+A failing expression doesn't fail a render or a script: the frame just falls back to the
+property's value. `render-frame`, `render` and `script` print each failing expression on stderr as
+`warning: expression error: <text>`, in the words of the app's expression error bar (the text names
+the property, layer and comp); with `--json` the list is also in `expressionErrors`
+(`render`: per entry of `rendered`). The exit code stays 0. `render-frame` and `render` report every
+expression that failed while they rendered, in any comp they rendered (nested comps included, at
+the times they are drawn at), each once (`render`: on any frame it rendered), plus the syntax
+errors that disable an expression in the rendered comp (`render`: at its first frame). An
+expression that fails only where the render doesn't evaluate it (a layer it doesn't draw) isn't
+reported. In `render`, a failure in a frame served from the render cache isn't seen again. A
+successful `script` checks every comp at its current time. Over `--bridge`, an older app that
+doesn't name what `render-frame` hit gets the rendered comp's own check (not its nested comps); if
+the check can't run, the warning says `could not check expressions`.
+
 `file.exportLottie` returns `{path, bytes, warnings}`: the warnings list every feature Lottie
 cannot express (most effects, cameras and lights, layer styles, audio, video footage…), so an
 agent can check what a player will not show. A `.lottie` path writes a dotLottie archive.

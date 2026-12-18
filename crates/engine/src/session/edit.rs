@@ -291,6 +291,8 @@ impl Session {
         }
         self.render_job = None;
         self.last_render_item = None;
+        // The last render's failing expressions name the closed project's comps and queue items.
+        self.render_expr_errors.clear();
         self.stored_paths = Default::default();
         self.stop_track();
         self.track_job = None;

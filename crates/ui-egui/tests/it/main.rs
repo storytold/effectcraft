@@ -87,6 +87,7 @@ mod ui_project_rows;
 mod ui_purge_confirm;
 mod ui_quick_offset;
 mod ui_ram_preview;
+mod ui_render_frame_expr_errors;
 mod ui_render_queue;
 mod ui_render_queue_keyboard;
 mod ui_render_queue_selection;
