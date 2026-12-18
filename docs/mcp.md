@@ -169,6 +169,10 @@ the item anyway. A failed item stays failed: queue it again with `renderQueue.se
 placeholder, as After Effects does. `render_frame` and `render_preview` still return the frame
 with that footage left out.
 
+A strict render also fails when a movie needed for a visible picture cannot be
+opened or decoded. This includes a selected movie proxy. It leaves the previous
+output in place. Use `allowMissing` only if a missing picture is acceptable.
+
 ## Progress and cancellation
 
 Headless `command_run` / `execute_command` calls to `renderQueue.render` (unless `wait: false`)

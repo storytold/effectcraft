@@ -71,8 +71,9 @@ pub use pipeline::{Collapsed, FootagePicture, MediaOverride, PropertyOverride};
 pub const MAX_COLLAPSE_DEPTH: usize = 12;
 
 pub struct Renderer<'a> {
-    /// First failed vector draw with no usable fallback, shared by the frames
-    /// and nested renderers of a strict export. Preview leaves this unset.
+    /// First failed vector draw with no usable fallback, or required movie (footage, movie
+    /// proxy or composition proxy) that gave no frame, shared by the frames and nested
+    /// renderers of a strict export. Preview leaves this unset.
     pub vector_failure: Option<&'a std::sync::OnceLock<String>>,
     pub project: &'a Project,
     pub footage: &'a dyn FootageSource,
