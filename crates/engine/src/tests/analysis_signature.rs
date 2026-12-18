@@ -72,6 +72,68 @@ fn saved_analysis_keys_distinguish_mpeg_picture_clocks() {
 }
 
 #[test]
+fn automatic_reload_preserves_the_mpeg_picture_clock_until_an_undoable_reload() {
+    use effectcraft_project::{Footage, ItemKind};
+    use std::sync::Arc;
+
+    struct Probe(Footage);
+    impl crate::Importer for Probe {
+        fn probe(&self, _: &str) -> Result<Footage, String> {
+            Ok(self.0.clone())
+        }
+
+        fn probe_with_origin(&self, path: &str, requested: bool) -> Result<Footage, String> {
+            assert!(requested, "the saved edit still requests picture timing");
+            self.probe(path)
+        }
+    }
+
+    let mut s = open(ANALYSED_0_24);
+    let id = ItemId(1);
+    let p = Arc::make_mut(&mut s.project);
+    let ItemKind::Footage(f) = &mut p.item_mut(id).unwrap().kind else { panic!("expected footage") };
+    f.path = "clip.ts".into();
+    f.codec = "MPEG-2".into();
+    f.mpeg_picture_clock = true;
+    let indexed = Footage { mpeg_picture_clock: false, ..f.clone() };
+    let picture = f.clone();
+    let layer = p.comp(COMP).unwrap().layer(CLIP).unwrap();
+    let key = crate::analysis::frames_key::analysis_key(p, COMP, layer, WARP);
+    let layer = p.comp_mut(COMP).unwrap().layer_mut(CLIP).unwrap();
+    layer.props.find_group_mut(WARP).unwrap().get_mut(ANALYSIS_KEY).unwrap().value = Value::Str(key);
+    assert!(!saved(&s)[0].0.is_empty());
+    s.mark_saved();
+    let before = saved(&s);
+    let reloads = s.footage_reloads.load(std::sync::atomic::Ordering::Relaxed);
+    s.footage_stamps.insert(picture.path.clone(), (1, 1));
+    // A partially written file may still probe successfully with identical
+    // duration and rate. Neither the fallback nor its metadata should stick.
+    s.importer = Some(Arc::new(Probe(indexed.clone())));
+    let scan = |s: &mut Session, stamp| crate::footage_reload::apply_stamps(s, vec![(picture.path.clone(), Some(stamp))]).unwrap();
+    assert_eq!(scan(&mut s, (2, 1))["reloaded"], 0);
+    assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if *f == picture));
+    assert_eq!(saved(&s), before);
+    assert!(s.footage_reloads.load(std::sync::atomic::Ordering::Relaxed) > reloads);
+    assert!(!s.warp_pending.contains(&(COMP, CLIP, WARP)));
+
+    // Restoring the original bytes and stamp should resume the original edit.
+    s.importer = Some(Arc::new(Probe(picture.clone())));
+    assert_eq!(scan(&mut s, (1, 1))["reloaded"], 1);
+    assert_eq!(saved(&s), before);
+    assert!(!s.is_dirty());
+    assert!(s.history.undo.is_empty());
+
+    s.importer = Some(Arc::new(Probe(indexed.clone())));
+    crate::footage_reload::reload_items(&mut s, &[id]).unwrap();
+    assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if *f == indexed));
+    assert!(saved(&s)[0].0.is_empty());
+    assert!(s.warp_pending.contains(&(COMP, CLIP, WARP)));
+    s.execute_checked("edit.undo", json!({})).unwrap();
+    assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if *f == picture));
+    assert_eq!(saved(&s), before);
+}
+
+#[test]
 fn analyses_saved_by_0_24_survive_edits_that_keep_their_frames() {
     let mut s = open(ANALYSED_0_24);
     let before = saved(&s);
