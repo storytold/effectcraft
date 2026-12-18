@@ -984,7 +984,7 @@ pub fn text_geom(ctx: &EvalCtx, layer: &Layer) -> Option<TextGeom> {
     let first_baseline = lay.line_boxes.first().map(|b| b[1]).unwrap_or(0.0);
     let slot = |gi: usize| advance(gi) + gaps.fit(gi);
     let arc = match &path_fit {
-        Some(fit) => arc_offsets(&lay, &xfs, fit, align, &origin, &slot),
+        Some(fit) => arc_offsets(&lay, &xfs, fit, align, origin, slot),
         None => vec![0.0f64; n],
     };
 
