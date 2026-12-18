@@ -30,8 +30,8 @@ pub struct Page {
     pub rotate: i32,
 }
 
-/// The most page-tree nodes visited: a node listed many times at each of several levels would
-/// otherwise be walked exponentially often within the depth limit.
+/// The most page-tree `Kids` entries inspected: a node listed many times at each of several
+/// levels would otherwise be walked exponentially often within the depth limit.
 const MAX_PAGE_VISITS: usize = 100_000;
 
 /// The pages in order.
@@ -39,29 +39,36 @@ pub fn pages(file: &File) -> Vec<Page> {
     let mut out = vec![];
     let Some(cat) = file.catalog() else { return out };
     let Some(root) = file.get_dict(cat, "Pages") else { return out };
+    /// What the walk has spent: `Kids` entries inspected, and the `/Resources` dictionaries
+    /// copied so far (by address in the file), so a node reached again shares its copy.
+    struct Walk {
+        visits: usize,
+        resources: HashMap<*const Dict, Rc<Dict>>,
+    }
     /// Collects the pages under `node`, passing on the attributes pages inherit (resources,
-    /// MediaBox, CropBox, /Rotate); bounded in depth, page count and total visits.
-    fn walk(
-        file: &File,
-        node: &Dict,
-        inherited: (Option<Rc<Dict>>, Option<Vec<f64>>, Option<Vec<f64>>, i32),
-        out: &mut Vec<Page>,
-        depth: usize,
-        visits: &mut usize,
-    ) {
-        *visits += 1;
-        if depth > 32 || out.len() > 10_000 || *visits > MAX_PAGE_VISITS {
+    /// MediaBox, CropBox, /Rotate); bounded in depth, page count and `Kids` entries inspected.
+    fn walk(file: &File, node: &Dict, inherited: (Option<Rc<Dict>>, Option<Vec<f64>>, Option<Vec<f64>>, i32), out: &mut Vec<Page>, depth: usize, w: &mut Walk) {
+        if depth > 32 || out.len() > 10_000 || w.visits >= MAX_PAGE_VISITS {
             return;
         }
-        let res = file.get_dict(node, "Resources").map(|r| Rc::new(r.clone())).or(inherited.0);
+        let res = match file.get_dict(node, "Resources") {
+            Some(r) => Some(w.resources.entry(std::ptr::from_ref(r)).or_insert_with(|| Rc::new(r.clone())).clone()),
+            None => inherited.0,
+        };
         let media = file.get(node, "MediaBox").map(|m| file.nums(m)).filter(|v| is_area(v)).or(inherited.1);
         let crop = file.get(node, "CropBox").map(|m| file.nums(m)).filter(|v| is_area(v)).or(inherited.2);
         let rot = file.get_num(node, "Rotate").map(|r| r as i32).unwrap_or(inherited.3);
         match file.get(node, "Kids").and_then(Obj::array) {
             Some(kids) if file.get(node, "Type").and_then(Obj::name) != Some("Page") => {
                 for k in kids {
+                    // Every entry is charged before it is resolved, so a node with many entries
+                    // that are not dictionaries, reached many times, still spends the allowance.
+                    if w.visits >= MAX_PAGE_VISITS {
+                        return;
+                    }
+                    w.visits += 1;
                     if let Some(d) = file.resolve(k).dict() {
-                        walk(file, d, (res.clone(), media.clone(), crop.clone(), rot), out, depth + 1, visits);
+                        walk(file, d, (res.clone(), media.clone(), crop.clone(), rot), out, depth + 1, w);
                     }
                 }
             }
@@ -80,7 +87,7 @@ pub fn pages(file: &File) -> Vec<Page> {
             }
         }
     }
-    walk(file, root, (None, None, None, 0), &mut out, 0, &mut 0);
+    walk(file, root, (None, None, None, 0), &mut out, 0, &mut Walk { visits: 0, resources: HashMap::new() });
     out
 }
 
@@ -226,6 +233,8 @@ pub(crate) struct Interp<'a> {
     pub b: Builder,
     gs: GState,
     saved: Vec<(GState, usize)>,
+    /// `q`s past [`MAX_SAVED`] still open: their state is not kept, and their `Q`s restore nothing.
+    unsaved: usize,
     path: BezPath,
     cur: Option<Point>,
     start: Option<Point>,
@@ -325,6 +334,7 @@ impl<'a> Interp<'a> {
             b: Builder::new(),
             gs: GState::default(),
             saved: vec![],
+            unsaved: 0,
             path: BezPath::new(),
             cur: None,
             start: None,
@@ -374,14 +384,19 @@ impl<'a> Interp<'a> {
             let locked = self.gs.lock_color;
             match op.as_str() {
                 "q" => {
+                    // Past the limit the state is not copied: the stream goes on, and the
+                    // matching `Q` restores nothing.
                     if self.saved.len() >= MAX_SAVED {
                         self.b.skip("content (nesting limit)");
-                        return;
+                        self.unsaved = self.unsaved.saturating_add(1);
+                    } else {
+                        self.saved.push((self.gs.clone(), self.b.depth()))
                     }
-                    self.saved.push((self.gs.clone(), self.b.depth()))
                 }
                 "Q" => {
-                    if let Some((g, d)) = self.saved.pop() {
+                    if self.unsaved > 0 {
+                        self.unsaved -= 1;
+                    } else if let Some((g, d)) = self.saved.pop() {
                         self.gs = g;
                         self.close_to(d);
                     }
@@ -905,6 +920,7 @@ impl<'a> Interp<'a> {
         let saved_gs = std::mem::take(&mut self.gs);
         let saved_stack = std::mem::take(&mut self.saved);
         let saved_path = std::mem::take(&mut self.path);
+        let unsaved = std::mem::take(&mut self.unsaved);
         if let Some(c) = t.uncolored {
             self.gs.fill = Fill::Color(c);
             self.gs.stroke = Fill::Color(c);
@@ -914,6 +930,7 @@ impl<'a> Interp<'a> {
         let cell_b = std::mem::replace(&mut self.b, saved_b);
         self.gs = saved_gs;
         self.saved = saved_stack;
+        self.unsaved = unsaved;
         self.path = saved_path;
         let (cell, _, sk) = cell_b.finish();
         for s in sk {
@@ -1122,12 +1139,14 @@ impl<'a> Interp<'a> {
         let base = self.gs.ctm;
         let path = std::mem::take(&mut self.path);
         let (tm, tlm) = (self.tm, self.tlm);
+        let unsaved = std::mem::take(&mut self.unsaved);
         self.run(&content, &form_res, base, depth + 1);
+        self.unsaved = unsaved;
         self.path = path;
         self.tm = tm;
         self.tlm = tlm;
-        // The stream may have stopped at the `q` limit with states of its own still saved: they
-        // go, so the pop below restores this form's entry state.
+        // The stream may have left states of its own saved (a `q` without its `Q`): they go, so
+        // the pop below restores this form's entry state.
         self.saved.truncate(entry);
         if let Some((g, dd)) = self.saved.pop() {
             self.gs = g;
@@ -1164,11 +1183,21 @@ impl<'a> Interp<'a> {
         let decoded = match cache_key.as_ref().and_then(|k| self.images.get(k)) {
             Some(img) => img.clone(),
             None => {
-                // The declared size is charged before decoding, so repeated placements of
-                // distinct images stop at the page's pixel budget.
-                let w = self.file.get_num(d, "Width").unwrap_or(0.0).max(0.0) as usize;
-                let h = self.file.get_num(d, "Height").unwrap_or(0.0).max(0.0) as usize;
-                let Some(left) = w.checked_mul(h).and_then(|p| self.image_pixels.checked_sub(p)) else {
+                // The declared size, with that of the stencil or soft mask decoded with it, is
+                // charged before decoding, so repeated placements of distinct images (or of
+                // images sharing one large mask) stop at the page's pixel budget.
+                let f = self.file;
+                let size = |d: &Dict| {
+                    let w = f.get_num(d, "Width").unwrap_or(0.0).max(0.0) as usize;
+                    let h = f.get_num(d, "Height").unwrap_or(0.0).max(0.0) as usize;
+                    w.checked_mul(h)
+                };
+                let mask = |key: &str| match f.get(d, key) {
+                    Some(Obj::Stream(md, _)) => size(md),
+                    _ => Some(0),
+                };
+                let pixels = [size(d), mask("Mask"), mask("SMask")].into_iter().try_fold(0usize, |sum, p| sum.checked_add(p?));
+                let Some(left) = pixels.and_then(|p| self.image_pixels.checked_sub(p)) else {
                     self.b.skip("image (page pixel limit)");
                     return;
                 };
@@ -1248,7 +1277,10 @@ impl<'a> Interp<'a> {
                         let (w1y, vx, vy) = if font.vertical { font.vmetrics(code) } else { (0.0, 0.0, 0.0) };
                         let trm = if font.vertical { trm * Affine::translate((-vx, -vy)) } else { trm };
                         if let Some((proc_, t3res)) = font.type3_proc(code) {
-                            self.type3_glyph(proc_, t3res.unwrap_or(res), trm * font.matrix, pattern_base, depth);
+                            // Once the budget is spent the rest of the text is left out.
+                            if !self.type3_glyph(proc_, t3res.unwrap_or(res), trm * font.matrix, pattern_base, depth) {
+                                return;
+                            }
                         } else if let Some(g) = font.glyph(code) {
                             // Each outline element counts against the path limit and the budget
                             // before it is copied.
@@ -1297,29 +1329,39 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// Run a Type 3 glyph procedure with `m` (glyph space → user space).
-    fn type3_glyph(&mut self, content: &[u8], res: &Dict, m: Affine, pattern_base: Affine, depth: usize) {
+    /// Run a Type 3 glyph procedure with `m` (glyph space → user space); false when the operation
+    /// budget cannot pay for it (the procedure is then not read).
+    fn type3_glyph(&mut self, content: &[u8], res: &Dict, m: Affine, pattern_base: Affine, depth: usize) -> bool {
         if depth >= 8 {
-            return;
+            return true;
         }
         // The procedure is read again for every character: its bytes count as operations
-        // (one for sixteen), so a long procedure shown many times spends the budget.
-        self.budget = self.budget.saturating_sub(content.len() / 16);
+        // (one for sixteen), charged before it is read, so a long procedure shown many times
+        // stops at the budget instead of being scanned again.
+        let Some(left) = self.budget.checked_sub(content.len() / 16).filter(|l| *l > 0) else {
+            self.budget = 0;
+            self.b.skip("content (operation limit)");
+            return false;
+        };
+        self.budget = left;
         self.saved.push((self.gs.clone(), self.b.depth()));
         let entry = self.saved.len();
         self.gs.ctm *= m;
         let path = std::mem::take(&mut self.path);
         let (tm, tlm) = (self.tm, self.tlm);
+        let unsaved = std::mem::take(&mut self.unsaved);
         self.run(content, res, pattern_base, depth + 1);
+        self.unsaved = unsaved;
         self.path = path;
         self.tm = tm;
         self.tlm = tlm;
-        // (As in `form`: states the glyph procedure left saved at the `q` limit are dropped.)
+        // (As in `form`: states the glyph procedure left saved are dropped.)
         self.saved.truncate(entry);
         if let Some((g, d)) = self.saved.pop() {
             self.gs = g;
             self.close_to(d);
         }
+        true
     }
 }
 

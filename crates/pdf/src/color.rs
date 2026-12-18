@@ -134,12 +134,12 @@ pub fn names_resource(file: &File, o: &Obj, depth: usize) -> bool {
         Obj::Name(n) => !matches!(n.as_str(), "DeviceGray" | "DeviceRGB" | "DeviceCMYK" | "G" | "RGB" | "CMYK"),
         Obj::Array(a) => {
             let inner = match a.first().map(|h| file.resolve(h)).and_then(Obj::name).unwrap_or("") {
-                "Indexed" | "I" => a.get(1).cloned(),
-                "Separation" | "DeviceN" => a.get(2).cloned(),
-                "ICCBased" => a.get(1).map(|s| file.resolve(s)).and_then(Obj::dict).and_then(|d| file.get(d, "Alternate")).cloned(),
+                "Indexed" | "I" => a.get(1),
+                "Separation" | "DeviceN" => a.get(2),
+                "ICCBased" => a.get(1).map(|s| file.resolve(s)).and_then(Obj::dict).and_then(|d| file.get(d, "Alternate")),
                 _ => None,
             };
-            inner.is_some_and(|i| names_resource(file, &i, depth + 1))
+            inner.is_some_and(|i| names_resource(file, i, depth + 1))
         }
         _ => false,
     }

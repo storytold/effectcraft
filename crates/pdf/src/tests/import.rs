@@ -722,12 +722,77 @@ fn a_fanning_out_page_tree_is_walked_within_the_visit_budget() {
 }
 
 #[test]
-fn saved_states_stop_nesting_at_the_limit() {
-    // `q` nests at most 4,096 deep (each copy keeps the dash array): past it the stream stops,
-    // and the square painted before it stays.
-    let doc = parse(&page_pdf(&format!("0 0 10 10 re f [1 2] 0 d {}20 20 10 10 re f", "q ".repeat(5000)), "", vec![])).unwrap();
-    assert_eq!(doc.flatten().len(), 1, "{:?}", doc.skipped);
+fn saved_states_past_the_limit_are_not_kept() {
+    // `q` keeps at most 4,096 states (each copy keeps the dash array): past it the state is not
+    // saved (noted), the stream goes on, and the `Q`s of the states that were kept restore them.
+    let content = format!("[1 2] 0 d {}1 0 0 rg 20 20 10 10 re f {}40 40 10 10 re f", "q ".repeat(5000), "Q ".repeat(5000));
+    let doc = parse(&page_pdf(&content, "", vec![])).unwrap();
     assert_eq!(doc.skipped, ["content (nesting limit)"]);
+    let img = render(&doc);
+    assert!(img.get(25, 75)[0] > 0.99, "the square inside the states draws: {:?}", img.get(25, 75));
+    assert!(img.get(45, 55)[0] < 0.01 && img.get(45, 55)[3] > 0.99, "the outermost Q restores black: {:?}", img.get(45, 55));
+}
+
+#[test]
+fn a_page_tree_node_reached_twice_shares_its_resources() {
+    let objs = vec![
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into(), None),
+        (2, "<< /Type /Pages /Kids [3 0 R 3 0 R] /Count 2 >>".into(), None),
+        (3, "<< /Type /Pages /Kids [4 0 R] /Count 1 /Resources << /Font << >> >> >>".into(), None),
+        (4, "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 10 10] >>".into(), None),
+    ];
+    let file = crate::object::File::parse(&pdf(&objs, 1)).unwrap();
+    let pages = crate::page::pages(&file);
+    let [a, b] = pages.as_slice() else { panic!("two pages, got {}", pages.len()) };
+    assert!(std::rc::Rc::ptr_eq(&a.resources, &b.resources), "the resources are copied once");
+}
+
+#[test]
+fn page_tree_entries_that_are_not_nodes_spend_the_visit_budget() {
+    // After its one page the tree has sixteen levels each listing the next twice, down to a node
+    // of 60,000 number entries: billions of entries are inspected unless each one is charged.
+    let mut objs: Vec<(u32, String, Option<Vec<u8>>)> = vec![
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into(), None),
+        (2, "<< /Type /Pages /Kids [20 0 R 3 0 R] /Count 2 >>".into(), None),
+        (20, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".into(), None),
+    ];
+    for n in 3..19 {
+        objs.push((n, format!("<< /Type /Pages /Kids [{0} 0 R {0} 0 R] /Count 1 >>", n + 1), None));
+    }
+    objs.push((19, format!("<< /Type /Pages /Kids [{}] /Count 1 >>", "0 ".repeat(60_000)), None));
+    assert!(pdf_soon(pdf(&objs, 1)).is_ok());
+}
+
+#[test]
+fn image_masks_count_against_the_page_pixel_budget() {
+    // Five 1x1 images share an 8192x8192 soft mask: 320 Mi mask pixels pass the page's 256 Mi.
+    let mut objs =
+        vec![(20, "<< /Type /XObject /Subtype /Image /Width 8192 /Height 8192 /ColorSpace /DeviceGray /BitsPerComponent 8 >>".into(), Some(vec![255]))];
+    let mut names = String::new();
+    let mut content = String::new();
+    for i in 0..5u32 {
+        objs.push((
+            10 + i,
+            "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /SMask 20 0 R >>".into(),
+            Some(vec![0]),
+        ));
+        names.push_str(&format!("/Im{i} {} 0 R ", 10 + i));
+        content.push_str(&format!("/Im{i} Do "));
+    }
+    let doc = pdf_soon(page_pdf(&content, &format!("/XObject << {names}>>"), objs)).unwrap();
+    assert!(doc.skipped.iter().any(|s| s == "image (page pixel limit)"), "{:?}", doc.skipped);
+}
+
+#[test]
+fn a_type3_procedure_the_budget_cannot_pay_for_is_not_read() {
+    // A 64 KiB procedure shown 100,000 times would be 6.5 GB of scanning: the text stops once
+    // the operation budget cannot pay for the next glyph.
+    let mut proc_ = vec![b' '; 64 << 10];
+    proc_.extend_from_slice(b"100 0 d0 0 0 100 100 re f");
+    let font = "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] /FontMatrix [0.01 0 0 0.01 0 0] /CharProcs << /sq 11 0 R >> /Encoding << /Type /Encoding /Differences [65 /sq] >> /FirstChar 65 /LastChar 65 /Widths [100] >>";
+    let content = format!("BT /F1 1 Tf ({}) Tj ET", "A".repeat(100_000));
+    let doc = pdf_soon(page_pdf(&content, "/Font << /F1 10 0 R >>", vec![(10, font.into(), None), (11, "<< >>".into(), Some(proc_))])).unwrap();
+    assert!(doc.skipped.iter().any(|s| s == "content (operation limit)"), "{:?}", doc.skipped);
 }
 
 #[test]
