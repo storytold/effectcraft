@@ -255,6 +255,12 @@ impl Accelerator for Deferred {
 }
 
 #[test]
+fn blocking_exports_do_not_wait_for_deferred_readbacks() {
+    let acc = Deferred::default();
+    assert!(effectcraft_render::passes::for_blocking_export(Some(&acc)).is_none());
+}
+
+#[test]
 fn deferred_readbacks_render_in_passes() {
     let mut s = Session::default();
     s.execute("file.openDemoProject", json!({})).unwrap();
