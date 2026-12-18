@@ -91,7 +91,7 @@ packages.
 | Linux riscv64 | `effectcraft-<v>-linux-riscv64.tar.gz` | cross-compiled on `ubuntu-24.04` (CLI smoke-tested under QEMU) |
 | Linux AppImage updates | `effectcraft-<v>-linux-{x86_64,aarch64}.AppImage.zsync` | with the AppImages |
 | Flatpak x86_64, aarch64 | `effectcraft-<v>-linux-{x86_64,aarch64}.flatpak` (the Linux tarball, repackaged) | `ubuntu-24.04`, `ubuntu-24.04-arm` |
-| FreeBSD 15.1+ x86_64 | `effectcraft-<v>-freebsd-x86_64.tar.gz` | a FreeBSD 15.1 VM on `ubuntu-latest` |
+| FreeBSD 15.1 x86_64, aarch64 | `effectcraft-<v>-freebsd-{x86_64,aarch64}.{pkg,tar.gz}` | a FreeBSD 15.1 VM on `ubuntu-latest` (aarch64 cross-compiled there) |
 | Web | `effectcraft-web-<v>.zip` (a static site; see [web.md](web.md)) | `ubuntu-latest` |
 
 The ARM64 MSI is installed and run on ARM64 hardware by
@@ -151,7 +151,10 @@ lint keeps the runtime and sandbox permissions of the two identical.
 GitHub has no FreeBSD runners, so the job builds in a FreeBSD 15.1 VM
 (`step-security/freebsd-vm`, pinned by commit) with the packages
 [`freebsd.yml`](../.github/workflows/freebsd.yml) uses, and `packaging/freebsd/package.sh` makes a
-`/usr/local`-style tarball: `tar -xzf effectcraft-<v>-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local`.
+`/usr/local`-style tarball for each architecture: `tar -xzf effectcraft-<v>-freebsd-<arch>.tar.gz --strip-components 1 -C /usr/local`.
+The shared workflow then makes a native `.pkg` from each tarball in the same VM. FreeBSD 15.1 is the
+supported baseline for these downloads; the job builds and packages them but does not install or
+launch them on FreeBSD, and later FreeBSD releases are not each tested.
 
 ## Signing
 
