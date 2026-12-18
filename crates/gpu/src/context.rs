@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 
 use effectcraft_effects::Buf;
-use effectcraft_raster::Image;
+use effectcraft_raster::{AuxChannels, Image};
 
 /// Compute entry points in `kernels.wgsl` (one pipeline each).
 const ENTRIES: &[&str] = &[
@@ -1965,27 +1965,32 @@ impl GpuContext {
         // A texture from the pool's shared free list: no open encoder can still read it, and the
         // copy below runs before anything recorded after this call.
         let (g, _) = self.pooled(img.width, img.height, UPLOAD_OWNER);
+        let data = bytemuck::cast_slice(&img.data);
+        self.write_texture(&g.texture, data, img.width * 16);
+        self.note_upload(data.len(), started.elapsed());
+        source.add(data.len());
+        Some(g)
+    }
+
+    /// Write tightly packed rows to a 2D texture, reusing a staging buffer for large uploads.
+    pub(crate) fn write_texture(&self, texture: &wgpu::Texture, data: &[u8], bytes_per_row: u32) {
         // The copy's command buffer exists from finish until the submit right after it (#2746).
         let staged = {
             let _share = self.command_budget.take(0);
-            self.upload_staging.write(&self.device, &self.queue, img, &g.texture)
+            self.upload_staging.write(&self.device, &self.queue, texture, data, bytes_per_row)
         };
         if !staged {
             self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo { texture: &g.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                bytemuck::cast_slice(&img.data),
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(img.width * 16), rows_per_image: Some(img.height) },
-                wgpu::Extent3d { width: img.width, height: img.height, depth_or_array_layers: 1 },
+                texture.as_image_copy(),
+                data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(texture.height()) },
+                texture.size(),
             );
         } else {
-            let row = u64::from(img.width) * 16;
+            let row = u64::from(bytes_per_row);
             let stride = row.next_multiple_of(u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
-            self.transfers.add(|t| &t.upload_padding_bytes, (stride - row) * u64::from(img.height));
+            self.transfers.add(|t| &t.upload_padding_bytes, (stride - row) * u64::from(texture.height()));
         }
-        let bytes = std::mem::size_of_val(img.data.as_slice());
-        self.note_upload(bytes, started.elapsed());
-        source.add(bytes);
-        Some(g)
     }
 
     pub(crate) fn note_static_fx(&self, hit_bytes: Option<usize>) {
@@ -2005,7 +2010,7 @@ impl GpuContext {
         self.transfers.add(|t| &t.matte_upload_ns, elapsed.as_nanos() as u64);
     }
 
-    fn note_upload(&self, bytes: usize, elapsed: std::time::Duration) {
+    pub(crate) fn note_upload(&self, bytes: usize, elapsed: std::time::Duration) {
         self.transfers.count(true, bytes);
         self.transfers.add(|t| &t.upload_ns, elapsed.as_nanos() as u64);
     }
@@ -2167,6 +2172,9 @@ impl GpuContext {
 pub(crate) struct Enc<'g> {
     timing: crate::timing::Batch<'g>,
     pub g: &'g GpuContext,
+    /// Last source-resolution Z texture used in this render. The weak key identifies its
+    /// decoded frame without keeping the host's channels alive.
+    pub(crate) depth_source: Option<(Weak<AuxChannels>, GpuImage)>,
     /// The open command encoder and its id in the texture pool.
     enc: Option<(wgpu::CommandEncoder, u64)>,
     last_submit: Option<wgpu::SubmissionIndex>,
@@ -2213,6 +2221,7 @@ impl<'g> Enc<'g> {
         let owner = g.pool.lock().map(|mut p| p.register()).unwrap_or(0);
         Enc {
             g,
+            depth_source: None,
             timing: crate::timing::Batch::new(g.timing.as_ref()),
             enc: None,
             last_submit: None,
@@ -2235,6 +2244,7 @@ impl<'g> Enc<'g> {
         let owner = g.pool.lock().map(|mut p| p.lend()).unwrap_or(0);
         Enc {
             g,
+            depth_source: None,
             timing: crate::timing::Batch::new(g.timing.as_ref()),
             enc: None,
             last_submit: None,
@@ -2512,6 +2522,8 @@ impl<'g> Enc<'g> {
             let _ = self.g.memcap.should_wait(allocated, 0);
             return;
         }
+        // Release the reusable Z texture so the next submission can reclaim it too.
+        self.depth_source = None;
         let closing = self.enc.as_ref().map(|(_, id)| *id);
         let kept = self.g.kept_bytes(self.owner, closing);
         if !self.g.memcap.should_wait(allocated, kept) {
