@@ -2014,6 +2014,22 @@ fn duplicate_with_shape_items_selected_duplicates_them_in_place() {
     assert_eq!(s.active_comp().unwrap().layers.len(), n + 1);
 }
 
+#[test]
+fn duplicate_with_an_explicit_layer_ignores_selected_shape_items() {
+    let mut s = comp_640x360();
+    let source = s.execute("layer.newShape", json!({"kind": "rect", "name": "Unrelated shape"})).unwrap()["layer"].as_u64().unwrap();
+    let target = s.execute("layer.newShape", json!({"kind": "ellipse", "name": "Target shape"})).unwrap()["layer"].as_u64().unwrap();
+    let rect = contents_item(&s, source, "Rectangle 1");
+    s.execute("prop.select", json!({"layer": source, "prop": rect})).unwrap();
+    let original_contents = contents_names(&s, source);
+    let target_contents = contents_names(&s, target);
+    let result = s.execute("edit.duplicate", json!({"layer": target})).unwrap();
+    let copy = result[0].as_u64().expect("duplicate returns the id of the copied layer");
+    assert_ne!(copy, target);
+    assert_eq!(contents_names(&s, copy), target_contents);
+    assert_eq!(contents_names(&s, source), original_contents);
+}
+
 /// Looped video footage lasts its loops: a 2 s clip looped 3 times is a 6 s layer, and a layer
 /// that ran to the clip's end is re-timed when the loop count changes (#1045).
 #[test]
