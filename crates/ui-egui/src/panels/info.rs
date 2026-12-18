@@ -33,12 +33,18 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
         _ => None,
     };
-    if app.pointer_comp.is_some() && floats.is_none() {
-        // GPU frames: read the shown frame back for sampling.
+    // On desktop, sampling a native texture synchronously downloads the whole
+    // frame. Keep pointer coordinates live and resume sampling when motion ends.
+    let defer_sample = cfg!(not(target_arch = "wasm32"))
+        && app.pointer_comp.is_some()
+        && app.viewer_on_gpu()
+        && (app.playback.playing || app.ui.viewer.interacting || app.ui.viewer.property_interacting);
+    if app.pointer_comp.is_some() && floats.is_none() && !defer_sample {
         app.viewer_pixels();
     }
     let (rgba, xy) = match (app.pointer_comp, &app.viewer_image) {
         _ if floats.is_some() => (None, floats.map(|(_, xy)| xy)),
+        (Some([cx, cy]), _) if defer_sample => (None, Some((cx, cy))),
         (Some([cx, cy]), Some(img)) => (super::fx_widgets::frame_pixel(img, region(), [cx as f64, cy as f64]), Some((cx, cy))),
         _ => (None, None),
     };
@@ -57,6 +63,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     };
     let (texts, swatch): ([String; 4], Option<[u8; 4]>) = match floats {
         Some((p, _)) => (p.unwrap_or([0.0; 4]).map(|v| format!("{v:.4}")), p.map(|p| p.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8))),
+        None if defer_sample => (std::array::from_fn(|_| "—".to_owned()), None),
         None => {
             let px = rgba.map(unpre).unwrap_or([0, 0, 0, 0]);
             (px.map(|v| format!("{v}")), rgba.map(|_| px))

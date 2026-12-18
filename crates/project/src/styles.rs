@@ -153,6 +153,10 @@ fn glow_gradient() -> Gradient {
     Gradient { colors: vec![(0.0, c), (1.0, c)], opacities: vec![(0.0, 1.0), (1.0, 0.0)] }
 }
 
+fn overlay_gradient() -> Gradient {
+    Gradient { colors: vec![(0.0, [1.0, 1.0, 1.0, 1.0]), (1.0, [0.0, 0.0, 0.0, 1.0])], opacities: vec![(0.0, 1.0), (1.0, 1.0)] }
+}
+
 /// Global Light properties as they appear on a layer (copied from the comp's setting).
 fn global_props(ids: &mut Ids, gl: &GlobalLight) -> (Property, Property) {
     let mut a = gl.angle.clone();
@@ -273,7 +277,7 @@ pub fn style(ids: &mut Ids, id: &str) -> Option<PropGroup> {
         "gradientOverlay" => vec![
             mode(ids, "blendMode", "Blend Mode", BlendMode::Normal),
             pct(ids, "opacity", "Opacity", 100.0),
-            gradient(ids, Gradient { colors: vec![(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [1.0, 1.0, 1.0, 1.0])], opacities: vec![(0.0, 1.0), (1.0, 1.0)] }),
+            gradient(ids, overlay_gradient()),
             pct(ids, "gradientSmoothness", "Gradient Smoothness", 100.0),
             angle(ids, "angle", "Angle", 90.0),
             pop(ids, "style", "Style", 0, GRADIENT_STYLE),

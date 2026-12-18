@@ -68,13 +68,18 @@ impl EffectcraftApp {
             ui_pass_seq: 0,
             want_paint: false,
             synthetic_in_flight: false,
+            control_drag: None,
+            drag_step_applied: false,
             synthetic_in_flight_events: vec![],
             last_viewer_scale: None,
+            last_active_comp: None,
+            viewer_base_scale: None,
             control_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
             agent_input: None,
             agent_pending: 0,
+            synthetic_pointer: None,
             agent_in_flight: false,
             agent_waiters: vec![],
             deferred: vec![],
@@ -94,6 +99,7 @@ impl EffectcraftApp {
             viewer_tex: None,
             passive_tex: std::collections::HashMap::new(),
             viewer_native: None,
+            video_native: None,
             viewer_shown: None,
             viewer_shown_render_time: None,
             crypto_probe_busy: Default::default(),
@@ -212,7 +218,7 @@ impl eframe::App for EffectcraftApp {
         // installing) would consume a batch it could not put back — putting it back would apply
         // the click/key state twice. The queue waits here for the first pass that draws.
         if self.fonts_ready {
-            self.feed_synthetic(raw_input);
+            self.feed_input(raw_input, Some(ctx));
         }
         crate::menus::hold_mini_flowchart_keys(self, ctx, raw_input);
         if pointer_wrap::prepare_input(ctx, raw_input, injected) {

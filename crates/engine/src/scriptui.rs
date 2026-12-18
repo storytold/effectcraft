@@ -552,6 +552,12 @@ pub struct ScriptUi {
     /// waits on a dialog nobody shows.
     #[serde(skip)]
     pub answers_file_dialogs: bool,
+    /// The files and folders the user picked in a script's file dialogs, by script context
+    /// (#3241): that script may read them (a folder: what is inside) without Allow Scripts to
+    /// Write Files. The flag is set for a folder dialog's pick: only that grants what is inside,
+    /// a picked file grants its own path only. Paths are normalized by the scripting engine.
+    #[serde(skip)]
+    pub picked_paths: Vec<(u32, std::path::PathBuf, bool)>,
 }
 
 impl ScriptUi {
