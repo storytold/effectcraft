@@ -617,17 +617,16 @@ fn propagate_is_kept_when_an_edit_only_fills_in_an_empty_key() {
     let (mut s, clip, uid) = painted(center, "disk-empty-key.mov");
     s.execute("roto.span", json!({"layer": clip.0, "end": 3})).unwrap();
     let cid = s.active_comp_id().unwrap();
-    s.edit("forget the input key", None, |p, _| {
-        let g = p.comp_mut(cid).unwrap().layer_mut(clip).unwrap().props.find_group_mut(uid).unwrap();
-        g.get_mut(effectcraft_effects::roto::INPUT_KEY).unwrap().value = effectcraft_keyframe::Value::Str(String::new());
-        Ok(())
-    })
-    .unwrap();
+    // Not through an edit: an edit's sync would fill the key in again at once.
+    let g = Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(clip).unwrap().props.find_group_mut(uid).unwrap();
+    g.get_mut(effectcraft_effects::roto::INPUT_KEY).unwrap().value = effectcraft_keyframe::Value::Str(String::new());
     let gate = Gate::install(&mut s);
     effectcraft_effects::roto::set_model(Some(Arc::new(Exact)));
     let _model = ClearModel;
     s.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both"})).unwrap();
     gate.wait_running();
+    let g = s.active_comp().unwrap().layer(clip).unwrap().props.find_group(uid).unwrap();
+    assert!(crate::roto::str_of(g, effectcraft_effects::roto::INPUT_KEY).is_empty(), "the job did not start with an empty key");
     // An edit that leaves the frames as they are: the next sync saves the key they give.
     s.edit("an unrelated edit", None, |_, _| Ok(())).unwrap();
     gate.release();
