@@ -887,10 +887,19 @@ impl Session {
         let (mut items, mut problems) = self.queued_outputs(&formats);
         let replacing = self.check_outputs(&items);
         let unreadable = if allow_missing { Vec::new() } else { self.unreadable_footage(&items, &replacing) };
-        let refused: Vec<crate::output_guard::Refused> = replacing.iter().chain(&unreadable).cloned().collect();
+        let mut refused: Vec<crate::output_guard::Refused> = replacing.iter().chain(&unreadable).cloned().collect();
+        let mut duplicates = self.duplicate_outputs(&items, &refused)?;
+        if !allow_missing && !duplicates.is_empty() {
+            let conflicts = self.deferred_conflicts(&items, &duplicates);
+            if !conflicts.is_empty() {
+                refused.extend(conflicts);
+                // Removing the first writer can reveal a different pair.
+                duplicates = self.duplicate_outputs(&items, &refused)?;
+            }
+        }
         // Two outputs of this job on one file: the render would replace its own output, so it is
         // refused before anything is written (the items refused above take no part).
-        if let Some(refusal) = crate::output_guard::duplicate_refusal(&self.duplicate_outputs(&items, &refused)?) {
+        if let Some(refusal) = crate::output_guard::duplicate_refusal(&duplicates) {
             return Err(refusal);
         }
         items.retain(|modules| modules.first().is_none_or(|(it, _)| !refused.iter().any(|r| r.item == it.id)));
@@ -916,7 +925,9 @@ impl Session {
             return Err(match refused.as_slice() {
                 [] => "nothing is queued: add a composition (Composition ▸ Add to Render Queue) and tick Render".into(),
                 [only] => only.reason.clone(),
-                [first, ..] if unreadable.is_empty() => format!("{} items would replace files the project reads; first: {}", refused.len(), first.reason),
+                [first, ..] if refused.len() == replacing.len() => {
+                    format!("{} items would replace files the project reads; first: {}", refused.len(), first.reason)
+                }
                 [first, ..] => format!("{} items were not rendered; first: {}", refused.len(), first.reason),
             });
         }

@@ -106,6 +106,11 @@ This needs space for both versions and write access to the containing folder.
 Choose regular output files for replacements. A strict render refuses to replace a
 symbolic link.
 
+If two items share an output path, a strict render first excludes an item whose
+continuous draw has an unknown scale and whose selected proxy has already failed
+to decode. Give it a separate output path to try the draw. Duplicate destinations
+among the remaining items still stop the queue before it writes any output.
+
 `allowMissing` must be true or false when given. MCP and the CLI treat a missing or `null` value as false, and a
 batch step must write its `renderQueue.render` params out rather than take them from a `$N`
 reference. `allowMissing: true` (`--allow-missing` for `render`) renders

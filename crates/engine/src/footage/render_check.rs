@@ -241,6 +241,33 @@ impl Session {
         Some(why)
     }
 
+    /// A draw at an unknown scale can try a private destination even if its
+    /// fallback failed. It cannot claim another item's destination on the
+    /// assumption that the draw will succeed. Check only competing items.
+    pub(crate) fn deferred_conflicts(&self, items: &[Vec<(RenderQueueItem, String)>], duplicates: &[crate::output_guard::DuplicateOutput]) -> Vec<Refused> {
+        let competing: BTreeSet<_> = duplicates.iter().filter(|d| d.item != d.with).flat_map(|d| [d.item, d.with]).collect();
+        let mut expressions = None;
+        let mut refused = Vec::new();
+        for (queued, _) in items.iter().filter_map(|m| m.first()).filter(|(q, _)| competing.contains(&q.id)) {
+            for (key, f) in self.footage_read_by(queued, &mut expressions) {
+                if key.proxy
+                    && key.draw == Draw::Continuous(None)
+                    && let Some(why) = self.footage.render_problem(f, RenderRead::Ordinary)
+                {
+                    refused.push(Refused {
+                        item: queued.id,
+                        reason: format!(
+                            "Output shared with another item and the fallback proxy {} failed: {why}. Choose a separate Output To to try the continuous draw.",
+                            f.path
+                        ),
+                    });
+                    break;
+                }
+            }
+        }
+        refused
+    }
+
     /// The queued items of `items` (their [`Session::outputs_of`]) that use footage that cannot be
     /// read, each with why. Items in `skip` are already refused and are not looked at.
     pub(crate) fn unreadable_footage(&self, items: &[Vec<(RenderQueueItem, String)>], skip: &[Refused]) -> Vec<Refused> {

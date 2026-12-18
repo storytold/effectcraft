@@ -179,6 +179,47 @@ fn a_smaller_continuous_draw_can_retry_even_with_a_failed_proxy() {
 }
 
 #[test]
+fn a_deferred_draw_with_a_failed_proxy_does_not_reserve_a_shared_destination() {
+    use effectcraft_render::FootageSource;
+    for reverse in [false, true] {
+        let (mut f, clip, _) = continuous_with_proxy(if reverse { "conflict-last" } else { "conflict-first" });
+        f.write("art.svg", br#"<svg xmlns="http://www.w3.org/2000/svg" width="30000" height="30000"/>"#);
+        let art = effectcraft_media::probe(f.path("art.svg")).unwrap();
+        f.write("proxy.mp4", b"invalid movie");
+        let proxy = Footage { path: f.text("proxy.mp4"), kind: FootageKind::Video, has_video: true, width: 64, height: 36, ..Default::default() };
+        let pool = Arc::new(effectcraft_media::MediaPool::new());
+        assert!(pool.frame_at(&proxy, effectcraft_time::Tick::ZERO).is_err());
+        assert!(pool.vector_frame(clip, &art, 1.0).is_none());
+        f.s.footage = pool;
+        let project = Arc::make_mut(&mut f.s.project);
+        let comp = project.render_queue[0].comp;
+        project.comp_mut(comp).unwrap().layers[0].props.prop_mut("transform/scale").unwrap().set_animated(true, effectcraft_time::Tick::ZERO);
+        let item = project.item_mut(clip).unwrap();
+        item.kind = ItemKind::Footage(art);
+        item.proxy.as_mut().unwrap().footage = proxy;
+        f.comp("Healthy");
+        f.s.execute("renderQueue.add", json!({"comp":"Healthy","output":f.text("main.mp4")})).unwrap();
+        if reverse {
+            Arc::make_mut(&mut f.s.project).render_queue.reverse();
+        }
+        // Permissive jobs still admit both items, so the collision is fatal.
+        assert!(f.s.execute("renderQueue.render", json!({"allowMissing":true})).unwrap_err().to_string().contains("would both write"));
+        assert!(f.exported().is_empty());
+        // A third writer must not slip through when the first is excluded.
+        f.s.execute("renderQueue.add", json!({"comp":"Healthy","output":f.text("main.mp4")})).unwrap();
+        assert!(f.s.execute("renderQueue.render", json!({"allowMissing":false})).unwrap_err().to_string().contains("would both write"));
+        assert!(f.exported().is_empty());
+        let third = f.s.project.render_queue[2].id;
+        f.s.execute("renderQueue.setRender", json!({"item":third,"render":false})).unwrap();
+        f.s.execute("renderQueue.render", json!({"allowMissing":false})).unwrap();
+        let bad = usize::from(reverse);
+        assert!(failed_reason(&f, bad).contains("proxy.mp4"));
+        assert_eq!(f.s.project.render_queue[1 - bad].status, RenderStatus::Done);
+        assert_eq!(f.exported().len(), 1);
+    }
+}
+
+#[test]
 fn a_failed_movie_proxy_is_optional_only_while_the_vector_can_draw() {
     use effectcraft_render::FootageSource;
     let (mut f, clip, art) = continuous_with_proxy("continuous-movie");
