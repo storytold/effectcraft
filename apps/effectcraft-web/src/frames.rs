@@ -31,6 +31,8 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
+use crate::worker::obj;
+
 #[wasm_bindgen(module = "/js/host.js")]
 extern "C" {
     #[wasm_bindgen(js_name = frameWorkerStart)]
@@ -79,14 +81,6 @@ thread_local! {
     static SERVER: RefCell<Option<FrameServer>> = const { RefCell::new(None) };
     /// The worker's GPU device (worker side).
     static GPU: RefCell<Option<Gpu>> = const { RefCell::new(None) };
-}
-
-fn obj(pairs: &[(&str, JsValue)]) -> JsValue {
-    let o = js_sys::Object::new();
-    for (k, v) in pairs {
-        let _ = js_sys::Reflect::set(&o, &JsValue::from_str(k), v);
-    }
-    o.into()
 }
 
 /// The page's frame workers (see the module docs).
@@ -394,7 +388,7 @@ pub fn worker_frame_check(params: JsValue) -> js_sys::Promise {
     })
 }
 
-// ---------------------------------------------------------------- worker side
+// worker side
 
 fn post_reply(r: &FrameReply, px: Option<&[u8]>) {
     let scope: web_sys::DedicatedWorkerGlobalScope = js_sys::global().unchecked_into();
@@ -473,10 +467,13 @@ pub async fn worker_frame(json: String) {
         g.settled().await;
         replies = SERVER.with(|c| c.borrow_mut().as_mut().map(|s| s.resume()).unwrap_or_default());
     }
+    // The source files the frame read, kept with its entry (checked by the page before use); a
+    // frame whose files can't all be named is not stored (#3184).
+    let (files, virtual_id) = SERVER.with(|c| c.borrow_mut().as_mut().map(|s| (s.take_files(), s.virtual_id().cloned())).unwrap_or_default());
     for (r, px) in replies {
         post_reply(&r, px.as_deref());
-        if let (FrameReply::Frame { width, height, .. }, Some(px), Some(key)) = (&r, &px, &disk) {
-            let entry = effectcraft_engine::render::disk_cache::frame_entry(*width, *height, px);
+        if let (FrameReply::Frame { width, height, .. }, Some(px), Some(key), Some(files)) = (&r, &px, &disk, &files) {
+            let Some(entry) = effectcraft_engine::render::disk_cache::frame_entry(*width, *height, px, files, virtual_id.as_deref()) else { continue };
             let name = format!("{key}.ecc");
             match JsFuture::from(crate::diskcache::cache_write(&name, js_sys::Uint8Array::from(&entry[..]))).await {
                 Ok(n) => post_reply(&FrameReply::Stored { key: key.clone(), bytes: n.as_f64().unwrap_or(entry.len() as f64) as u64, layer: false }, None),
@@ -493,7 +490,13 @@ pub async fn worker_frame(json: String) {
 async fn prefetch_layers(keys: &[String]) {
     let Some(store) = SERVER.with(|c| c.borrow().as_ref().and_then(|s| s.layer_store().cloned())) else { return };
     for k in keys {
-        let Ok(key) = u128::from_str_radix(k, 16) else { continue };
+        let key = match u128::from_str_radix(k, 16) {
+            Ok(key) => key,
+            Err(e) => {
+                log::warn!("frame worker: bad layer key {k:?}: {e}");
+                continue;
+            }
+        };
         if store.has(key) {
             continue;
         }

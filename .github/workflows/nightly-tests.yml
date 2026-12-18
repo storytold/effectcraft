@@ -1,0 +1,69 @@
+name: Nightly tests
+
+# Tests the pull-request gate (ci.yml) skips because its runner lacks what they check against, run
+# nightly through the suite's shared gate workflow (docs/testing.md):
+#   - ffmpeg: the export and media round trips decoded by ffmpeg/ffprobe as an outside oracle. The
+#     tools are installed and EFFECTCRAFT_FFMPEG_REQUIRED is set, so a check that would skip fails.
+#   - windows: the cfg(windows) output-guard tests (drive letters, UNC and `\\?\` paths naming a
+#     source file), which no Linux or macOS leg compiles.
+# Scheduled runs only in storytold/effectcraft; a manual run works anywhere (forks included).
+on:
+  schedule:
+    - cron: '30 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-tests-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ffmpeg:
+    if: github.event_name != 'schedule' || github.repository == 'storytold/effectcraft'
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      command: cargo nextest run -p effectcraft-export -p effectcraft-media --locked --no-fail-fast
+      packages: >-
+        pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+        libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+        libgl1-mesa-dev libasound2-dev ffmpeg
+      env: EFFECTCRAFT_FFMPEG_REQUIRED=1
+      # Built like ci.yml's gate: no debug info, stripped test binaries (smaller and faster to link).
+      dev-strip: true
+      dev-debug: "0"
+      # Its own dependency-cache entry, so this smaller build never replaces the gate's.
+      cache-name: nightly-ffmpeg
+
+  windows:
+    if: github.event_name != 'schedule' || github.repository == 'storytold/effectcraft'
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["windows-latest"]'
+      command: cargo nextest run -p effectcraft-engine --lib --locked --no-fail-fast -E 'test(output_guard)'
+      # Built like ci.yml's gate: no debug info, stripped test binaries (smaller and faster to link).
+      dev-strip: true
+      dev-debug: "0"
+      cache-name: nightly-windows
+
+  # The shared gate saves on main and has no input to stop it. An entry used once a day is not
+  # worth its share of the repository's 10 GB cache budget, so each job's entry goes as soon as the
+  # job ends, and both jobs build without a saved cache.
+  drop-ffmpeg-cache:
+    needs: ffmpeg
+    if: always()
+    uses: ./.github/workflows/drop-caches.yml
+    permissions:
+      actions: write
+    with:
+      key-pattern: '-gate-nightly-ffmpeg-'
+
+  drop-windows-cache:
+    needs: windows
+    if: always()
+    uses: ./.github/workflows/drop-caches.yml
+    permissions:
+      actions: write
+    with:
+      key-pattern: '-gate-nightly-windows-'

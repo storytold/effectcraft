@@ -1,3 +1,7 @@
+use std::sync::Weak;
+
+use effectcraft_engine::project::Project;
+
 use super::{EffectcraftApp, LayerId, Mat3, Pos2, Rect, Tick, Tool, ViewerMap, ov, vec2};
 
 /// What a drag in the viewer is doing.
@@ -9,13 +13,28 @@ pub(super) enum Gesture {
         start: [f64; 2],
         /// The grabbed layer's feature nearest the pointer (comp px at the start): it snaps.
         snap_src: Option<[f64; 2]>,
+        /// Applied comp-space delta and the project snapshot that owns it, when moving the whole path.
+        applied_path: Option<([f64; 2], Weak<Project>)>,
+    },
+    /// A light source or its Point of Interest dragged in its camera-facing plane.
+    Light {
+        layer: LayerId,
+        path: &'static str,
+        start: [f64; 2],
+        initial: [f64; 3],
+        ax: [f64; 3],
+        ay: [f64; 3],
     },
     Camera {
         tool: Tool,
+        /// Where the drag began (comp pixels): the cursor variants' point is under it.
+        cursor: [f64; 2],
+        /// The world point the tool turns about / pans at / dollies towards, once resolved.
+        pivot: Option<[f64; 3]>,
     },
     /// A bounding-box handle: scales about the anchor point so the grabbed point follows the
-    /// pointer (corners both axes, edges one), relative to the layer as the drag began; the
-    /// handle snaps.
+    /// pointer (corners both axes, edges one, Shift keeps the proportions), relative to the layer
+    /// as the drag began; the handle snaps.
     Scale {
         layer: LayerId,
         start_scale: [f64; 3],
@@ -89,11 +108,15 @@ pub(super) enum Gesture {
         vertex: [f64; 2],
         inv: Mat3,
     },
-    /// Dragging a Puppet pin (comp → layer matrix inverse).
+    /// Dragging a Puppet pin (comp → layer matrix inverse). `place`: a Starch or Overlap pin this
+    /// drag placed, which goes on the mesh under the release point (as a click there would).
+    /// `made_mesh`: the mesh the press made for that pin, removed if the pin leaves it empty.
     PuppetPin {
         layer: LayerId,
         pin: u64,
         inv: Mat3,
+        place: bool,
+        made_mesh: Option<u64>,
     },
     /// Rotating an Advanced / Bend pin by its ring: the pin's screen centre, the pointer's last
     /// angle (radians) and the rotation so far (°, accumulated so it can pass a full turn).
@@ -170,6 +193,20 @@ const VERTEX_GRAB: f32 = 6.0;
 /// Vertices then win in the handle's whole zone, as in After Effects.
 pub(super) fn vertex_grab_radius(pos: Pos2, handles: impl IntoIterator<Item = Pos2>) -> f32 {
     if handles.into_iter().any(|h| h.distance(pos) < HANDLE + 2.0) { HANDLE + 2.0 } else { VERTEX_GRAB }
+}
+
+impl Gesture {
+    /// Whether the drag carries on when the pointer reaches the edge of the screen (the pointer
+    /// reappears on the opposite side). True only for the listed gestures: Move, Scale, Rotate,
+    /// Anchor, Pan and Camera. Every other gesture (a drawn shape, a marquee, a vertex, a pin, the
+    /// Pen, the puppet rotate and scale, and overlay drags such as free transform) keeps stopping
+    /// at the edge.
+    pub(super) fn follows_a_wrapped_pointer(&self) -> bool {
+        matches!(
+            self,
+            Gesture::Move { .. } | Gesture::Scale { .. } | Gesture::Rotate { .. } | Gesture::Anchor { .. } | Gesture::Pan { .. } | Gesture::Camera { .. }
+        )
+    }
 }
 
 /// Shown when a Roto Brush tool is used in the Composition panel (#753).

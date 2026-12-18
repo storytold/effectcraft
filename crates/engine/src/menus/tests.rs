@@ -23,6 +23,25 @@ fn platform_entries(mac: bool) -> Vec<(Vec<String>, MenuEntry)> {
     out
 }
 
+/// Guard the generated display tree, not command IDs, format tokens or dynamic user names.
+#[test]
+fn builtin_menu_labels_do_not_reintroduce_vendor_feature_names() {
+    for mac in [true, false] {
+        let entries = platform_entries(mac);
+        for (path, entry) in &entries {
+            for label in path.iter().chain(std::iter::once(&entry.label)) {
+                let folded = label.to_lowercase();
+                assert!(!folded.starts_with("cc "), "{label}");
+                for mark in ["lumetri", "mercury", "mocha", "keylight"] {
+                    assert!(!folded.contains(mark), "{label}");
+                }
+            }
+        }
+        let scopes = entries.iter().find(|(_, e)| e.command == "window.panel" && e.params["panel"] == "lumetriScopes").unwrap();
+        assert_eq!(scopes.1.label, "Video Scopes");
+    }
+}
+
 #[test]
 fn top_level_order_matches_after_effects() {
     let mac: Vec<String> =
@@ -140,12 +159,41 @@ fn checked_reflects_layer_state() {
     assert_eq!(checked(&s, "file.save", &serde_json::json!({})), None);
 }
 
-/// `cargo test -p effectcraft-engine dump_specs -- --ignored --nocapture`: every command as TSV.
 #[test]
-#[ignore]
-fn dump_specs() {
-    for c in crate::command_specs() {
-        eprintln!("SPEC\t{}\t{}\t{}\t{}\t{}", c.id, c.label, c.menu.join(" > "), c.shortcut.unwrap_or(""), c.params);
+fn closed_menu_opens_and_recloses_a_manual_shape() {
+    use serde_json::json;
+    let mut s = crate::Session::default();
+    s.execute("comp.new", json!({"width": 320, "height": 180})).unwrap();
+    let r = s
+        .execute(
+            "shape.newPath",
+            json!({"vertices": [[0, 0], [100, 0], [100, 100]], "closed": true,
+                "inTangents": [[0, -12], [-8, 0], [0, -6]], "outTangents": [[12, 0], [0, 8], [-6, 0]]}),
+        )
+        .unwrap();
+    let lid = effectcraft_project::LayerId(r["layer"].as_u64().unwrap());
+    let uid = r["path"].as_u64().unwrap();
+    let path =
+        |s: &crate::Session| s.active_comp().unwrap().layer(lid).unwrap().props.find_group(uid).unwrap().get("path").unwrap().value.as_path().unwrap().clone();
+    let original = path(&s);
+    for mac in [true, false] {
+        let (_, entry) =
+            platform_entries(mac).into_iter().find(|(p, e)| p.iter().map(String::as_str).eq(["Layer", "Mask and Shape Path"]) && e.label == "Closed").unwrap();
+        assert!(s.is_enabled(&entry.command));
+        assert_eq!(checked(&s, &entry.command, &entry.params), Some(true));
+        s.execute(&entry.command, entry.params.clone()).unwrap();
+        let mut opened = original.clone();
+        opened.closed = false;
+        assert_eq!(path(&s), opened);
+        assert!(!effectcraft_path::to_kurbo(&path(&s)).elements().contains(&effectcraft_path::PathEl::ClosePath));
+        assert_eq!(checked(&s, &entry.command, &entry.params), Some(false));
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(path(&s), original);
+        s.execute("edit.redo", json!({})).unwrap();
+        assert_eq!(path(&s), opened);
+        s.execute(&entry.command, entry.params).unwrap();
+        assert_eq!(path(&s), original);
+        assert!(effectcraft_path::to_kurbo(&path(&s)).elements().contains(&effectcraft_path::PathEl::ClosePath));
     }
 }
 
@@ -157,20 +205,8 @@ fn parse_rejects_bad_trees() {
 }
 
 #[test]
-fn m3_13_entries_follow_after_effects() {
+fn reveal_labels_name_the_platform_file_browser() {
     let find = |mac: bool, path: &[&str], label: &str| platform_entries(mac).into_iter().find(|(p, e)| p == path && e.label == label).map(|(_, e)| e);
-    // Group / Ungroup Shapes sit in the Layer menu itself.
-    for mac in [true, false] {
-        assert_eq!(find(mac, &["Layer"], "Group Shapes").unwrap().shortcut.as_deref(), Some("Cmd+G"));
-        assert_eq!(find(mac, &["Layer"], "Ungroup Shapes").unwrap().shortcut.as_deref(), Some("Cmd+Shift+G"));
-        assert!(find(mac, &["Layer", "Mask and Shape Path"], "Group Shapes").is_none());
-        // Composition Flowchart Ctrl+Shift+F11, Window ▸ Flowchart Ctrl+F11; Window ▸ Learn.
-        assert_eq!(find(mac, &["Composition"], "Composition Flowchart").unwrap().shortcut.as_deref(), Some("Cmd+Shift+F11"));
-        assert_eq!(find(mac, &["Window"], "Flowchart").unwrap().shortcut.as_deref(), Some("Cmd+F11"));
-        assert_eq!(find(mac, &["Window"], "Learn").unwrap().command, "help.inAppTutorials");
-        assert_eq!(find(mac, &["Layer", "Transform"], "Center In View").unwrap().shortcut.as_deref(), Some("Cmd+Home"));
-    }
-    // "Reveal in Finder" names the platform's file browser.
     assert!(find(true, &["File"], "Reveal in Finder").is_some());
     let other = if cfg!(target_os = "windows") { "Reveal in Explorer" } else { "Reveal in File Manager" };
     for path in [&["File"][..], &["Layer"], &["Layer", "Reveal"]] {

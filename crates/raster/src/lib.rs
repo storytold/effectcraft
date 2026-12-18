@@ -17,7 +17,10 @@ pub mod yuv;
 use effectcraft_color::{BlendMode, blend_pixel};
 use rayon::prelude::*;
 
-pub use blur::{box_blur, directional_blur, gaussian_blur, gaussian_blur_exact, gaussian_is_exact, radial_blur};
+pub use blur::{
+    RADIAL_BLUR_SAMPLES, box_blur, directional_blur, gaussian_blur, gaussian_blur_exact, gaussian_blur_unbounded, gaussian_blur_unbounded_at,
+    gaussian_is_exact, radial_blur, radial_blur_spin_degrees, radial_blur_zoom_scale,
+};
 pub use channels3d::AuxChannels;
 pub use warp::{Sampling, WarpOpts, accumulate_warp, composite_warp, composite_warp_changed, composite_warp_reference, resample};
 
@@ -31,15 +34,36 @@ pub const MAX_PADDED_SIDE: u32 = 30_000;
 /// Clamp (colour ≤ alpha ≤ 1, NaN → 0) and round half up to `levels` steps (`inv` = 1 / levels):
 /// one pixel of an 8/16 bpc buffer. Values are non-negative after the clamp, so the integer
 /// conversion rounds like `round()` and vectorises.
-#[allow(clippy::manual_clamp)] // max/min map NaN to 0; clamp would keep NaN
 #[inline(always)]
 pub fn quantize_px(p: &mut Px, levels: f32, inv: f32) {
-    let a = round_half_up(p[3].max(0.0).min(1.0) * levels) * inv;
+    *p = quantize_levels(*p, levels, inv).map(|n| n * inv);
+}
+
+/// [`quantize_px`]'s steps: the whole number of `levels` each channel rounds to (0..=levels).
+#[allow(clippy::manual_clamp)] // max/min map NaN to 0; clamp would keep NaN
+#[inline(always)]
+pub fn quantize_levels(p: Px, levels: f32, inv: f32) -> [f32; 4] {
+    let na = round_half_up(p[3].max(0.0).min(1.0) * levels);
+    let a = na * inv;
     let hi = [a, a, a, a];
+    let mut n = [0.0, 0.0, 0.0, na];
     for c in 0..3 {
-        p[c] = round_half_up(p[c].max(0.0).min(hi[c]) * levels) * inv;
+        n[c] = round_half_up(p[c].max(0.0).min(hi[c]) * levels);
     }
-    p[3] = a;
+    n
+}
+
+/// [`quantize_px`] at 8 bpc, as bytes: [`expand_u8`] gives back exactly the pixel
+/// [`quantize_px`] writes, so an 8 bpc buffer can be kept in a quarter of the memory.
+#[inline(always)]
+pub fn quantize_px_u8(p: Px) -> [u8; 4] {
+    quantize_levels(p, 255.0, 1.0 / 255.0).map(|n| n as u8)
+}
+
+/// The 8 bpc pixel of [`quantize_px_u8`]'s bytes.
+#[inline(always)]
+pub fn expand_u8(n: [u8; 4]) -> Px {
+    n.map(|v| f32::from(v) * (1.0 / 255.0))
 }
 
 /// `v` (0..=65 535) rounded half up. The same either way; the fastest on each target: x86-64's
@@ -293,10 +317,11 @@ impl Image {
         });
         out
     }
-    /// From straight-alpha 8-bit RGBA.
+    /// From straight-alpha 8-bit RGBA. If `rgba` is shorter than `width * height * 4`, the
+    /// missing pixels stay transparent; a trailing partial pixel is ignored.
     pub fn from_rgba8(width: u32, height: u32, rgba: &[u8]) -> Image {
         let mut img = Image::new(width, height);
-        img.data.par_iter_mut().zip(rgba.par_chunks(4)).for_each(|(p, s)| {
+        img.data.par_iter_mut().zip(rgba.par_chunks_exact(4)).for_each(|(p, s)| {
             let a = s[3] as f32 / 255.0;
             *p = [s[0] as f32 / 255.0 * a, s[1] as f32 / 255.0 * a, s[2] as f32 / 255.0 * a, a];
         });
@@ -403,6 +428,23 @@ impl Mask {
 mod tests {
     use super::*;
 
+    /// Pixels kept as `quantize_px_u8` bytes expand to the 8 bpc pixel `quantize_px` writes, bit
+    /// for bit: every level, exact halves, out-of-range, negative, NaN and premultiplied colour
+    /// brighter than its alpha.
+    #[test]
+    fn u8_levels_expand_to_the_quantised_pixel() {
+        let mut values: Vec<f32> = (0..=255 * 4).map(|i| i as f32 / (255.0 * 4.0)).collect();
+        values.extend([-0.0, -1.0, 1.0, 1.5, f32::NAN, f32::INFINITY, 0.5 / 255.0, 254.5 / 255.0]);
+        for &a in &[1.0, 0.5, 0.2, 0.0, 2.0, f32::NAN] {
+            for &v in &values {
+                let p = [v, 1.0 - v, v * 0.5, a];
+                let mut want = p;
+                quantize_px(&mut want, 255.0, 1.0 / 255.0);
+                assert_eq!(expand_u8(quantize_px_u8(p)).map(f32::to_bits), want.map(f32::to_bits), "{p:?}");
+            }
+        }
+    }
+
     #[test]
     fn dither_keeps_exact_codes_and_averages_the_rest() {
         // A value on an 8-bit code is that code at every position.
@@ -430,6 +472,15 @@ mod tests {
         let img = Image::from_rgba8(2, 2, &src);
         assert_eq!(img.to_rgba8_dithered(), img.to_rgba8());
         assert_eq!(img.to_rgba8_over_dithered([0.0; 3]), img.to_rgba8_over([0.0; 3]));
+    }
+
+    #[test]
+    fn from_rgba8_ignores_a_truncated_trailing_pixel() {
+        let img = Image::from_rgba8(1, 1, &[255, 0]);
+        assert_eq!(img.get(0, 0), [0.0; 4]);
+        let img = Image::from_rgba8(2, 1, &[255, 255, 255, 255, 9, 9]);
+        assert_eq!(img.get(0, 0), [1.0; 4]);
+        assert_eq!(img.get(1, 0), [0.0; 4]);
     }
 
     #[test]

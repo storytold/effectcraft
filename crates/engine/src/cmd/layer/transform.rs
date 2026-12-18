@@ -4,15 +4,17 @@ use super::{
     str_p, unlocked,
 };
 
-/// Move Position by `(dx, dy)`, including every key. Separated dimensions move X and Y as well
-/// as the combined property the channels were split from.
-pub(crate) fn offset_position(tr: &mut PropGroup, dx: f64, dy: f64) {
-    if dx == 0.0 && dy == 0.0 {
+/// Move Position and every key, keeping spatial handles relative to their key values.
+/// Separated channels and the combined property they came from move together.
+pub(crate) fn offset_position(tr: &mut PropGroup, [dx, dy, dz]: [f64; 3]) {
+    if dx == 0.0 && dy == 0.0 && dz == 0.0 {
         return;
     }
     if tr.get("positionX").is_some() {
-        for (name, d) in [("positionX", dx), ("positionY", dy)] {
-            if let Some(pr) = tr.get_mut(name) {
+        for (name, d) in [("positionX", dx), ("positionY", dy), ("positionZ", dz)] {
+            if d != 0.0
+                && let Some(pr) = tr.get_mut(name)
+            {
                 pr.value = KV::Scalar(pr.value.as_f64() + d);
                 for k in &mut pr.keys {
                     k.value = KV::Scalar(k.value.as_f64() + d);
@@ -25,7 +27,7 @@ pub(crate) fn offset_position(tr: &mut PropGroup, dx: f64, dy: f64) {
             KV::Vec2(a) => KV::Vec2([a[0] + dx, a[1] + dy]),
             other => {
                 let a = other.as_vec3();
-                KV::Vec3([a[0] + dx, a[1] + dy, a[2]])
+                KV::Vec3([a[0] + dx, a[1] + dy, a[2] + dz])
             }
         };
         pr.value = shift(&pr.value);
@@ -72,6 +74,22 @@ pub(super) fn transform_op(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let ids = unlocked(s, cid, ids, "layer.transform")?;
     let op = str_p(p, "op").unwrap_or("reset").to_string();
+    if op == "offsetPosition" {
+        let delta: [f64; 3] =
+            serde_json::from_value(p.get("delta").cloned().unwrap_or(Value::Null)).map_err(|_| bad("layer.transform", "delta must contain three numbers"))?;
+        if delta != [0.0; 3] {
+            s.edit("Move Motion Path", str_p(p, "merge"), |proj, _| {
+                let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
+                for layer in comp.layers.iter_mut_where(|layer| ids.contains(&layer.id)) {
+                    if let Some(transform) = layer.transform_mut() {
+                        offset_position(transform, delta);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        return Ok(Value::Null);
+    }
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let t = s.time();
     // A shape or text layer has no source item, so source_size is (0, 0): the fit ops size it by
@@ -157,7 +175,7 @@ pub(super) fn transform_op(s: &mut Session, p: &Value) -> Result<Value> {
 /// layers, which are solids) edit their Solid Settings. With `affectAll: false`, a solid other
 /// layers also use is copied into a new solid for this layer instead of being changed for all of
 /// them (After Effects' "Affect all layers that use this solid"). `name` renames the layer and
-/// its solid.
+/// its solid; an empty one makes a text layer's name follow its text again.
 pub(super) fn layer_settings(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid) = layer_p(s, p, "layer.settings")?;
     // Cameras and lights open their own settings (Camera Settings / Light Settings).
@@ -171,11 +189,18 @@ pub(super) fn layer_settings(s: &mut Session, p: &Value) -> Result<Value> {
     let h = p.get("height").and_then(Value::as_u64).map(limits::size);
     let pixel_aspect = pixel_aspect_p(p)?;
     let name = str_p(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+    // An empty name gives a text layer its text's name again, as `layer.rename` does (#3233);
+    // other layers keep theirs.
+    let follow_text = str_p(p, "name").is_some_and(|n| n.trim().is_empty());
     let affect_all = p.get("affectAll").and_then(Value::as_bool).unwrap_or(true);
+    let t = s.time();
     let solid = s.edit("Layer Settings", None, |proj, _| {
         let src = layer_mut(proj, cid, lid)?.source.clone();
         if let Some(n) = &name {
-            layer_mut(proj, cid, lid)?.name = n.clone();
+            // A user name: a text layer's name stops following its text (#3233).
+            super::switches::set_layer_name(layer_mut(proj, cid, lid)?, n, t);
+        } else if follow_text && matches!(src, LayerSource::Text) {
+            super::switches::set_layer_name(layer_mut(proj, cid, lid)?, "", t);
         }
         let LayerSource::Solid { item } = src else { return Ok(None) };
         let shared = proj.comps().flat_map(|(_, c)| &c.layers).filter(|l| l.source == src).count() > 1;
