@@ -40,6 +40,9 @@ pub(super) fn load(mut project: Project, comp: ItemId, path: &Path) -> Result<Se
                             .iter()
                             .find(|spec| spec.id == effect)
                             .ok_or("linked composition requires an unavailable or external effect")?;
+                        if matches!(spec.id, "ec.generate.audiospectrum" | "ec.generate.audiowaveform") {
+                            return Err("linked compositions do not supply audio for visualizers".into());
+                        }
                         if spec.id == "ec.obsolete.mochashape" || spec.params.iter().any(|p| matches!(p.ui, ParamUi::File { .. })) {
                             return Err("linked composition requires an external effect file".into());
                         }
@@ -60,7 +63,7 @@ pub(super) fn load(mut project: Project, comp: ItemId, path: &Path) -> Result<Se
                 return Err("missing or unsupported linked footage".into());
             }
             if roots.is_none() {
-                let dir = path.parent().ok_or("missing project directory")?;
+                let dir = project_dir(path)?;
                 roots = Some(Confinement::new(&[dir.to_owned()], &[]).map_err(|_| "unavailable project directory")?);
             }
             let root = roots.as_ref().ok_or("missing footage root")?;
@@ -79,11 +82,16 @@ pub(super) fn load(mut project: Project, comp: ItemId, path: &Path) -> Result<Se
     };
     session.apply_cache_budgets();
     session.footage = match roots {
-        Some(roots) => Arc::new(Checked { inner: ConfinedFootage::new(session.footage, roots), failed: AtomicBool::new(false) }),
+        Some(roots) => Arc::new(ConfinedFootage::new(session.footage, roots)),
         None => Arc::new(effectcraft_render::NoFootage),
     };
     session.replace_project(project, None);
     Ok(session)
+}
+
+fn project_dir(path: &Path) -> Result<&Path> {
+    let dir = path.parent().ok_or("missing project directory")?;
+    Ok(if dir.as_os_str().is_empty() { Path::new(".") } else { dir })
 }
 
 fn local_file(roots: &Confinement, name: &str) -> Result<String> {
@@ -109,12 +117,26 @@ fn local_file(roots: &Confinement, name: &str) -> Result<String> {
 
 // The ordinary viewer can substitute a placeholder after a failed decode.
 // A linked export must fail instead, including for a corrupt still image.
-struct Checked {
-    inner: ConfinedFootage,
+pub(super) struct Checked<'a> {
+    inner: &'a dyn FootageSource,
     failed: AtomicBool,
 }
 
-impl FootageSource for Checked {
+impl<'a> Checked<'a> {
+    // One latch per rendered frame, shared by its parallel layer reads.
+    pub(super) fn new(inner: &'a dyn FootageSource) -> Self {
+        Self { inner, failed: AtomicBool::new(false) }
+    }
+
+    pub(super) fn check(&self) -> Result<()> {
+        if self.called_off() {
+            return Err("could not decode linked footage".into());
+        }
+        Ok(())
+    }
+}
+
+impl FootageSource for Checked<'_> {
     fn frame(&self, item: ItemId, f: &Footage, t: Tick) -> Option<Arc<Image>> {
         self.frame_with(item, f, t, None, FloatCurve::Srgb)
     }
@@ -139,9 +161,54 @@ impl FootageSource for Checked {
     }
 }
 
-pub(super) fn check(session: &Session) -> Result<()> {
-    if session.footage.called_off() {
-        return Err("could not decode linked footage".into());
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use effectcraft_time::FrameRate;
+
+    #[test]
+    fn bare_and_explicit_current_directory_projects_have_the_same_root() -> Result<()> {
+        let root = |name: &str| -> Result<_> { Ok(project_dir(Path::new(name))?.canonicalize()?) };
+        assert_eq!(root("shot.ecproj")?, root("./shot.ecproj")?);
+        Ok(())
     }
-    Ok(())
+
+    #[test]
+    fn audio_visualizers_must_be_disabled_in_a_silent_host() -> Result<()> {
+        use effectcraft_project::build::Ids;
+        for id in ["ec.generate.audiospectrum", "ec.generate.audiowaveform"] {
+            let (mut project, comp) = crate::template::base(320, 180, FrameRate::FPS_30, Tick::from_seconds_f64(2.));
+            let spec = effectcraft_effects::find(id).ok_or("missing visualizer")?;
+            let group = effectcraft_effects::instantiate(spec, &mut Ids(&mut project.next_id), spec.name, [320., 180.]);
+            let layer = &mut project.comp_mut(comp).ok_or("missing composition")?.layers[0];
+            layer.props.sub_mut("effects").ok_or("missing effects")?.children.push(group.into());
+            let path = Path::new("visual.ecproj");
+            assert!(matches!(load(project.clone(), comp, path), Err(e) if e.to_string().contains("visualizers")));
+            project.comp_mut(comp).ok_or("missing composition")?.layers[0].switches.effects = false;
+            load(project, comp, path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_failed_layer_rejects_only_its_own_frame() -> Result<()> {
+        struct Source;
+        impl FootageSource for Source {
+            fn frame(&self, _: ItemId, _: &Footage, t: Tick) -> Option<Arc<Image>> {
+                (t != Tick(1)).then(|| Arc::new(Image::new(1, 1)))
+            }
+        }
+        let source = Source;
+        let read = |f: &Checked<'_>, t| f.frame(ItemId(1), &Footage::default(), Tick(t));
+        let first = Checked::new(&source);
+        assert!(read(&first, 0).is_some());
+        first.check()?;
+        let bad = Checked::new(&source);
+        assert!(read(&bad, 1).is_none());
+        assert!(read(&bad, 2).is_some());
+        assert!(bad.check().is_err());
+        let later = Checked::new(&source);
+        assert!(read(&later, 2).is_some());
+        later.check()
+    }
 }

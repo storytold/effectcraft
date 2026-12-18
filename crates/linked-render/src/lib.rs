@@ -283,12 +283,20 @@ impl Composition {
             return Err("outside linked composition duration".into());
         }
 
+        let footage = media::Checked::new(session.footage.as_ref());
         let mut renderer = session.renderer(RenderOpts { backend: Backend::Gpu, ..Default::default() });
+        renderer.footage = &footage;
         renderer.accel = Some(&self.gpu);
         let before = self.gpu.context().transfer_stats();
         let size = self.gpu.render_finished_into(&renderer, *id, t, out);
         self.gpu.frame_end();
         let after = self.gpu.context().transfer_stats();
+        if let Err(error) = footage.check() {
+            // A missing layer's placeholder cannot seed a later frame.
+            session.layer_cache.clear();
+            self.gpu.context().clear_uploads();
+            return Err(error.to_string());
+        }
         if after.readbacks != before.readbacks
             || after.buffer_readbacks != before.buffer_readbacks
             || after.readback_bytes != before.readback_bytes
@@ -296,7 +304,6 @@ impl Composition {
         {
             return Err("EffectCraft GPU readback detected during direct rendering".into());
         }
-        media::check(session).map_err(|e| e.to_string())?;
         if size != Some((extent[0], extent[1])) {
             return Err("EffectCraft could not finish this frame on the shared device".into());
         }
