@@ -440,6 +440,8 @@ const PROPERTY_WHIP_SIZE: f32 = 15.0;
 const PROPERTY_NAME_OFFSET: f32 = 12.0;
 const PROPERTY_NAME_MIN_WIDTH: f32 = 36.0;
 const PROPERTY_VALUE_GAP: f32 = 4.0;
+/// The space between the end of a property's name and the start of its value.
+const PROPERTY_NAME_VALUE_GAP: f32 = 6.0;
 const PROPERTY_POPUP_W: f32 = 150.0;
 const PROPERTY_VECTOR_LINK_W: f32 = 18.0;
 const PROPERTY_VECTOR_SEPARATOR_W: f32 = 8.0;
@@ -1225,6 +1227,7 @@ fn reveal_targets(kind: &str) -> Option<(&'static str, &'static [&'static str])>
         "maskOpacity" => ("masks", &["opacity"]),
         "levels" => ("audio", &["levels"]),
         "timeRemap" => ("", &["timeRemap"]),
+        "sourceText" => ("text", &["sourceText"]),
         "animated" | "expressions" => ("", &[]),
         _ => return None,
     })
@@ -5082,12 +5085,17 @@ fn prop_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCt
     let is_tr_rot = layer.transform().and_then(|t| t.get("rotation")).is_some_and(|r| r.uid == prop.uid);
     let base = if is_tr_rot && prop.name == "Rotation" && layer.is_3d() { "Z Rotation".to_string() } else { prop.name.clone() };
     let shown = if base == prop.name { shown_name(prop) } else { tr(&base) };
-    let pname = if prop.has_expression() { format!("{shown}  =") } else { shown.to_string() };
-    let name_right = navigator.map_or(cw.value_x - 2.0, |rect| (cw.value_x - 2.0).min(rect.min.x - PROPERTY_VALUE_GAP).max(name_x));
+    // The name ends 6 points before its value starts.
+    let name_end = prop_value_x(cw, indent) - PROPERTY_NAME_VALUE_GAP;
+    let name_right = navigator.map_or(name_end, |rect| name_end.min(rect.min.x - PROPERTY_VALUE_GAP)).max(name_x);
     let name_rect = Rect::from_min_max(pos2(name_x, r.min.y), pos2(name_right, r.max.y));
-    let name_painter = if navigator.is_some() { lp.with_clip_rect(name_rect) } else { lp };
+    let name_painter = lp.with_clip_rect(name_rect);
+    let (pname, cut) = fit_prop_name(&name_painter, shown, if prop.has_expression() { "  =" } else { "" }, name_right - name_x);
     name_painter.text(pos2(name_x, cy), Align2::LEFT_CENTER, &pname, Tokens::ui(12.0), if prop.has_expression() { t.expr_text } else { t.text });
-    let name_resp = ui.interact(name_rect, egui::Id::unique(("pname", uid)), Sense::click_and_drag());
+    let mut name_resp = ui.interact(name_rect, egui::Id::unique(("pname", uid)), Sense::click_and_drag());
+    if cut {
+        name_resp = name_resp.on_hover_text(shown);
+    }
     app.auto.add(&format!("timeline.prop.{uid}.name"), name_rect, &prop.name);
     if name_resp.drag_started() {
         // Drop on the Essential Graphics panel to expose the property.
@@ -5121,6 +5129,30 @@ fn prop_context_menu(
     }
 }
 
+/// `name` and then `mark` as they fit in `width`: a name too long is cut short with an ellipsis. Also says whether it
+/// was cut.
+fn fit_prop_name(p: &egui::Painter, name: &str, mark: &str, width: f32) -> (String, bool) {
+    let fits = |s: &str| p.layout_no_wrap(s.to_owned(), Tokens::ui(12.0), Color32::WHITE).size().x <= width;
+    let whole = format!("{name}{mark}");
+    if fits(&whole) {
+        return (whole, false);
+    }
+    let mut short = name.to_owned();
+    while short.pop().is_some() {
+        let cut = format!("{}…{mark}", short.trim_end());
+        if fits(&cut) {
+            return (cut, true);
+        }
+    }
+    (format!("…{mark}"), true)
+}
+
+/// Where the value of a property row indented by `indent` starts: right of the value column, and at least 120 points
+/// right of its name's start in a deeply nested row. The name ends before it.
+fn prop_value_x(cw: &Cols, indent: f32) -> f32 {
+    (cw.value_x + PROPERTY_VALUE_GAP).max(indent + PROPERTY_NAME_OFFSET + 120.0)
+}
+
 /// The value editors and the property pick whip.
 fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, ectx: &EvalCtx<'_>, prop: &Property, navigator: Option<Rect>) {
     let vis = g.tl.vis;
@@ -5133,7 +5165,7 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
     let uid = &prop.uid;
 
     let value = ectx.value(layer, prop);
-    let start_x = (cw.value_x + PROPERTY_VALUE_GAP).max(rc.indent + PROPERTY_NAME_OFFSET + 120.0);
+    let start_x = prop_value_x(cw, rc.indent);
     let mut vx = start_x;
     let whip = (vis.parent && !prop.static_only)
         .then(|| Rect::from_center_size(pos2(cw.parent + PROPERTY_WHIP_CENTER, cy), vec2(PROPERTY_WHIP_SIZE, PROPERTY_WHIP_SIZE)));

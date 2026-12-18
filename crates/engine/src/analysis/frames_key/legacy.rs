@@ -10,12 +10,16 @@ use super::fnv;
 
 /// The signatures a saved key of `layer` may have been made from. The footage's availability is
 /// tried both ways: those releases hashed it, though it isn't part of the footage (#3534). Before
-/// `Footage::placed_page` was added in 0.23, the footage text ended without that field.
+/// `Footage::placed_page` was added in 0.23, the footage text ended without that field. Footage
+/// whose colour profile was read from the file has none.
 pub(crate) fn signatures(p: &Project, comp: ItemId, layer: &Layer) -> Vec<String> {
     let pipe = Pipe::of(&p.settings);
     let tone_mapped = |item: ItemId| matches!(p.item(item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if pipe.hlg_to_sdr(f).is_some());
     let src = match &layer.source {
         LayerSource::Footage { item } | LayerSource::Solid { item } | LayerSource::Comp { item } => match p.item(*item).map(|i| &i.kind) {
+            // Earlier releases never marked a profile as read from the file (only an ACES
+            // OpenEXR gets one), so no key of theirs is for frames decoded with one.
+            Some(ItemKind::Footage(f)) if f.color_profile_detected => return vec![],
             // Those releases had no Tone Map HDR to SDR. While it converts HLG footage for SDR,
             // as the layer's source or in its precomp at any depth, the frames are other than
             // theirs, so none of their keys is kept.
@@ -393,6 +397,7 @@ impl std::fmt::Debug for FootageText<'_> {
             missing: _,
             sequence,
             color_profile,
+            color_profile_detected: _,
             layer,
             fields,
             invert_alpha,

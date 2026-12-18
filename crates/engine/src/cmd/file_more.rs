@@ -973,8 +973,12 @@ impl Interpretation {
         }
         if let Some(c) = self.profile {
             // (`toneMapHdr`, when given, decides below)
-            f.tone_map_hdr = f.tone_map_hdr_with(c);
-            f.color_profile = c;
+            // The form sends the profile on every OK: only a different one makes it assigned.
+            if f.color_profile != c {
+                f.tone_map_hdr = f.tone_map_hdr_with(c);
+                f.color_profile = c;
+                f.color_profile_detected = false;
+            }
         }
         if let Some(v) = self.linear {
             f.linear_light = v;
@@ -1107,6 +1111,9 @@ fn apply_interpretation(s: &mut Session, p: &Value) -> Result<Value> {
                 f.preserve_rgb = src.preserve_rgb;
                 f.tone_map_hdr = src.tone_map_hdr;
                 f.color_profile = src.color_profile;
+                // The copy is an assignment, whatever the source's profile was: the target's own
+                // file may carry no such profile, and a reload must not clear what was applied.
+                f.color_profile_detected = false;
                 if f.is_cineon_file() && src.is_cineon_file() {
                     f.cineon = src.cineon;
                 }
