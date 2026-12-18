@@ -221,6 +221,7 @@ impl eframe::App for EffectcraftApp {
         }
         crate::menus::hold_mini_flowchart_keys(self, ctx, raw_input);
         if pointer_wrap::prepare_input(ctx, raw_input, injected) {
+            eprintln!("DIAG4909 raw_input_hook clears merge_key={:?}", self.session.history.merge_key);
             self.session.history.merge_key = None;
         }
     }
