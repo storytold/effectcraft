@@ -71,6 +71,12 @@ pub struct Scene {
 impl Scene {
     /// Load the saved template without executing scripts or opening media.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_bytes(path).map(|(scene, _)| scene)
+    }
+
+    /// Return the exact bytes parsed by this worker so the export host can
+    /// check the committed snapshot without a second file read.
+    pub fn open_with_bytes(path: &Path) -> Result<(Self, Vec<u8>)> {
         const MAX: u64 = 4 * 1024 * 1024;
         let file = std::fs::File::open(path)?;
         if !file.metadata()?.is_file() {
@@ -81,7 +87,7 @@ impl Scene {
         if s.len() as u64 > MAX {
             return Err("EC link project exceeds 4 MiB".into());
         }
-        Self::parse(&s)
+        Ok((Self::parse(&s)?, s.into_bytes()))
     }
 
     fn parse(s: &str) -> Result<Self> {

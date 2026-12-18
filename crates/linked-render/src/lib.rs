@@ -81,6 +81,10 @@ struct Scene {
 
 impl Scene {
     fn load(path: &Path, selected: Option<ItemId>, limits: &wgpu::Limits) -> Result<Self, String> {
+        Self::load_checked(path, selected, limits, None)
+    }
+
+    fn load_checked(path: &Path, selected: Option<ItemId>, limits: &wgpu::Limits, expected: Option<&[u8]>) -> Result<Self, String> {
         const MAX: u64 = 16 * 1024 * 1024;
         let root = media::ProjectRoot::new(path).map_err(|e| e.to_string())?;
         let file = root.project_file(path).map_err(|e| e.to_string())?;
@@ -88,6 +92,10 @@ impl Scene {
         file.take(MAX + 1).read_to_string(&mut text).map_err(|e| e.to_string())?;
         if text.len() as u64 > MAX {
             return Err("EC link project exceeds 16 MiB".into());
+        }
+        // Compare the buffer that goes to the parser, not a second read of the path.
+        if expected.is_some_and(|bytes| bytes != text.as_bytes()) {
+            return Err("linked project changed before export".into());
         }
         let (project, repairs) = Project::from_json_repaired(&text).map_err(|e| e.to_string())?;
         if !repairs.is_empty() {
@@ -163,14 +171,21 @@ impl DeviceCache {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<FrameSource, String> {
-        let mut scene = self.open(path, selected, adapter, device, queue)?;
-        Ok((
-            scene.extent(),
-            Box::new(move |tick, revision, output| {
-                let uploads = scene.render_into(Tick(tick), revision, output)?;
-                Ok(uploads.rgba_bytes.saturating_add(uploads.matte_bytes))
-            }),
-        ))
+        Ok(self.open(path, selected, adapter, device, queue)?.into_source(false))
+    }
+
+    /// Open an export worker only if it parsed the exact project bytes supplied
+    /// by the host. This source accepts revision one only and never reloads.
+    pub fn open_verified_source(
+        self: &Arc<Self>,
+        path: &Path,
+        selected: Option<ItemId>,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        expected: &[u8],
+    ) -> Result<FrameSource, String> {
+        Ok(Composition::load(path, selected, adapter, device, queue, Some(self), Some(expected))?.into_source(true))
     }
 
     /// Reopen the project from disk, reusing compiled pipelines only on the
@@ -183,7 +198,7 @@ impl DeviceCache {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<Composition, String> {
-        Composition::load(path, selected, adapter, device, queue, Some(self))
+        Composition::load(path, selected, adapter, device, queue, Some(self), None)
     }
 }
 
@@ -215,7 +230,7 @@ impl Composition {
     /// Select the sole root when no item ID is supplied. The initial revision is one.
     /// The caller must pass the adapter that created the device and its matching queue.
     pub fn open(path: &Path, selected: Option<ItemId>, adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self, String> {
-        Self::load(path, selected, adapter, device, queue, None)
+        Self::load(path, selected, adapter, device, queue, None, None)
     }
 
     fn load(
@@ -225,8 +240,9 @@ impl Composition {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         cache: Option<&Arc<DeviceCache>>,
+        expected: Option<&[u8]>,
     ) -> Result<Self, String> {
-        let scene = Scene::load(path, selected, &device.limits())?;
+        let scene = Scene::load_checked(path, selected, &device.limits(), expected)?;
         let idle = cache.and_then(|c| {
             let mut contexts = c.idle.lock().ok()?;
             // A device replacement invalidates every cached pipeline, even
@@ -245,6 +261,19 @@ impl Composition {
             }
         };
         Ok(Self { path: path.to_owned(), selected, revision: 1, scene, gpu, cache: cache.map(Arc::downgrade) })
+    }
+
+    fn into_source(mut self, pinned: bool) -> FrameSource {
+        (
+            self.extent(),
+            Box::new(move |tick, revision, output| {
+                if pinned && revision != self.revision {
+                    return Err("a verified export cannot change project revision".into());
+                }
+                let uploads = self.render_into(Tick(tick), revision, output)?;
+                Ok(uploads.rgba_bytes.saturating_add(uploads.matte_bytes))
+            }),
+        )
     }
 
     /// Output dimensions in pixels.
@@ -322,6 +351,34 @@ mod tests {
 
     fn comp() -> Comp {
         Comp::new(192, 108, FrameRate::FPS_30, Tick::from_seconds_f64(1.))
+    }
+
+    #[test]
+    fn verified_export_rejects_same_length_replacement() -> Result<(), Box<dyn Error>> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("export.ecproj");
+        let mut project = Project::default();
+        project.add_item("Title", Label::Red, None, ItemKind::Comp(comp().into()));
+        let limits = wgpu::Limits::default();
+        let original = project.to_json();
+        std::fs::write(&path, &original)?;
+        Scene::load_checked(&path, None, &limits, Some(original.as_bytes()))?;
+        std::fs::write(&path, original.replace("Title", "Other"))?;
+        Scene::load(&path, None, &limits)?;
+        assert!(Scene::load_checked(&path, None, &limits, Some(original.as_bytes())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verified_template_returns_exact_input_including_whitespace() -> Result<(), Box<dyn Error>> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("input.ecproj");
+        let (template, _) = template::base(192, 108, FrameRate::FPS_30, Tick::from_seconds_f64(1.));
+        let original = format!("{} \r\n", template.to_json());
+        std::fs::write(&path, &original)?;
+        let (_, bytes) = template::Scene::open_with_bytes(&path)?;
+        assert_eq!(bytes, original.as_bytes());
+        Ok(())
     }
 
     #[test]
