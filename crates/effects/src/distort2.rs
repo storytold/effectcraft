@@ -187,6 +187,7 @@ fn displacement_map(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let layer = ctx.layer_param("displacementMapLayer", false);
     let behavior = ctx.params.e("displacementMapBehavior");
     let map_size = layer.as_ref().map(|o| o.size);
+    let footprint = layer.as_ref().and_then(|o| o.footprint.clone());
     let map = match layer {
         Some(o) => match behavior {
             1 => fit_layer(ctx, &b, &o, true),
@@ -204,7 +205,8 @@ fn displacement_map(ctx: &EffectCtx, mut b: Buf) -> Buf {
         },
         None => b.img.clone(),
     };
-    // Center Map: pixels outside the (smaller) map are not displaced.
+    // Center Map: pixels outside the (smaller) map are not displaced, nor, for a map moved to
+    // where it is in the comp, those off its footprint there.
     let (scale, offset) = (b.scale, b.offset);
     let outside = |x: usize, y: usize| -> bool {
         match map_size {
@@ -213,7 +215,10 @@ fn displacement_map(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 let ls = ctx.layer_size;
                 let qx = (x as f64 + 0.5 - offset[0]) * inv + (os[0] - ls[0]) * 0.5;
                 let qy = (y as f64 + 0.5 - offset[1]) * inv + (os[1] - ls[1]) * 0.5;
-                !(0.0..os[0]).contains(&qx) || !(0.0..os[1]).contains(&qy)
+                match &footprint {
+                    Some(f) => !f.covers([qx, qy]),
+                    None => !(0.0..os[0]).contains(&qx) || !(0.0..os[1]).contains(&qy),
+                }
             }
             _ => false,
         }
@@ -1286,7 +1291,7 @@ mod tests {
     struct FlatHost([f32; 4]);
     impl crate::EffectHost for FlatHost {
         fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
-            Some(crate::LayerPixels { buf: Buf { img: Image::filled(8, 8, self.0), offset: [0.0; 2], scale: 1.0 }, size: [8.0, 8.0] })
+            Some(crate::LayerPixels { buf: Buf { img: Image::filled(8, 8, self.0), offset: [0.0; 2], scale: 1.0 }, size: [8.0, 8.0], footprint: None })
         }
         fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
             None

@@ -39,7 +39,7 @@ fn map() -> Image {
 struct Host;
 impl EffectHost for Host {
     fn layer(&self, _: u64, _: bool) -> Option<LayerPixels> {
-        Some(LayerPixels { buf: Buf { img: map(), offset: [0.0; 2], scale: 1.0 }, size: [W as f64, H as f64] })
+        Some(LayerPixels { buf: Buf { img: map(), offset: [0.0; 2], scale: 1.0 }, size: [W as f64, H as f64], footprint: None })
     }
     fn audio(&self, _: u64, start: f64, frames: usize, rate: u32) -> Option<Vec<f32>> {
         // Two tones plus a chirp, stereo interleaved.

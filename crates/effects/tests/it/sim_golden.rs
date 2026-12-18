@@ -38,7 +38,7 @@ struct Host;
 impl EffectHost for Host {
     fn layer(&self, id: u64, _: bool) -> Option<LayerPixels> {
         let img = other(id);
-        Some(LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [W as f64, H as f64] })
+        Some(LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [W as f64, H as f64], footprint: None })
     }
     fn layer_at(&self, id: u64, _: f64, _: bool) -> Option<LayerPixels> {
         self.layer(id, true)

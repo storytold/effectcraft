@@ -70,7 +70,7 @@ impl EffectHost for Host {
                 m
             }
         };
-        Some(LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [W as f64, H as f64] })
+        Some(LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [W as f64, H as f64], footprint: None })
     }
 }
 

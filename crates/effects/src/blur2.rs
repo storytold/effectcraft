@@ -909,7 +909,7 @@ mod tests {
                         m.set(x, y, [1.0, 1.0, 1.0, 1.0]);
                     }
                 }
-                Some(LayerPixels { buf: Buf { img: m, offset: [0.0; 2], scale: 1.0 }, size: [20.0, 20.0] })
+                Some(LayerPixels { buf: Buf { img: m, offset: [0.0; 2], scale: 1.0 }, size: [20.0, 20.0], footprint: None })
             }
             fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
                 None
@@ -1017,7 +1017,7 @@ mod tests {
                         m.set(x, y, [1.0, 1.0, 1.0, 1.0]);
                     }
                 }
-                Some(LayerPixels { buf: Buf { img: m, offset: [0.0; 2], scale: 1.0 }, size: [40.0, 20.0] })
+                Some(LayerPixels { buf: Buf { img: m, offset: [0.0; 2], scale: 1.0 }, size: [40.0, 20.0], footprint: None })
             }
             fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
                 None

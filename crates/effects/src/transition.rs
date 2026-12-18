@@ -833,7 +833,11 @@ mod tests {
         struct Host(Image);
         impl crate::EffectHost for Host {
             fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
-                Some(crate::LayerPixels { buf: Buf { img: self.0.clone(), offset: [0.0; 2], scale: 1.0 }, size: [self.0.width as f64, self.0.height as f64] })
+                Some(crate::LayerPixels {
+                    buf: Buf { img: self.0.clone(), offset: [0.0; 2], scale: 1.0 },
+                    size: [self.0.width as f64, self.0.height as f64],
+                    footprint: None,
+                })
             }
             fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
                 None
@@ -888,7 +892,11 @@ mod tests {
         struct Green;
         impl crate::EffectHost for Green {
             fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
-                Some(crate::LayerPixels { buf: Buf { img: Image::filled(80, 40, [0.0, 1.0, 0.0, 1.0]), offset: [0.0; 2], scale: 1.0 }, size: [80.0, 40.0] })
+                Some(crate::LayerPixels {
+                    buf: Buf { img: Image::filled(80, 40, [0.0, 1.0, 0.0, 1.0]), offset: [0.0; 2], scale: 1.0 },
+                    size: [80.0, 40.0],
+                    footprint: None,
+                })
             }
             fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
                 None

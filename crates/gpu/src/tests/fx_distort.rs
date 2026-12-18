@@ -150,6 +150,41 @@ fn displacement_map_self() {
     );
 }
 
+/// Displacement Map reading its map in Comp space, moved and turned over part of the layer: Center
+/// Map leaves the pixels off the map's footprint alone on both paths.
+#[test]
+fn displacement_map_comp_space_footprint() {
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
+        let mut s = Scene::new(depth);
+        let bg = s.solid([0.15, 0.1, 0.2], 97, 61);
+        s.push(bg);
+        let mut map = s.footage(50, 36);
+        map.switches.video = false;
+        set(&mut map, "transform/position", Value::Vec3([70.0, 22.0, 0.0]));
+        set(&mut map, "transform/rotation", Value::Scalar(20.0));
+        let mid = s.push(map);
+        let mut l = s.footage(70, 44);
+        s.effect(
+            &mut l,
+            "ec.distort.displacementmap",
+            &[
+                ("displacementMapLayer", Value::Layer(Some(mid.0))),
+                ("displacementMapLayerSpace", e(1)),
+                ("displacementMapBehavior", e(0)),
+                ("useForHorizontal", e(0)),
+                ("useForVertical", e(3)),
+                ("maxHorizontal", n(9.0)),
+                ("maxVertical", n(6.0)),
+            ],
+        );
+        set(&mut l, "transform/rotation", Value::Scalar(8.0));
+        s.push(l);
+        let label = format!("displacement map comp footprint {depth:?}");
+        check(&label, compare_at(&s, opts(), Tick::ZERO), 0.0);
+        check(&format!("{label} half"), compare_at(&s, RenderOpts { scale: 0.5, ..opts() }, Tick::ZERO), 0.0);
+    }
+}
+
 /// Displacement Map reading another layer (Center / Stretch / Tile), composited.
 #[test]
 fn displacement_map_layer() {

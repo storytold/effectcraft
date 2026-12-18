@@ -307,7 +307,7 @@ fn levels_ic_stays_finite_over_the_whole_range() {
 struct ImgHost(Image);
 impl crate::EffectHost for ImgHost {
     fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
-        Some(crate::LayerPixels { buf: Buf { img: self.0.clone(), offset: [0.0; 2], scale: 1.0 }, size: [2.0, 2.0] })
+        Some(crate::LayerPixels { buf: Buf { img: self.0.clone(), offset: [0.0; 2], scale: 1.0 }, size: [2.0, 2.0], footprint: None })
     }
     fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
         None
