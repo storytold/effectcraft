@@ -588,6 +588,9 @@ fn interpolation_orders_reversed_times_and_equal_times_give_value1() {
         assert_close!(f.num(e, 0.0), want);
     }
     assert_eq!(f.pos("linear(0.25, 1, 0, [0, 0], [100, 40])", 0.0), [25.0, 10.0, 0.0]);
+    // Times given as strings are ordered as numbers, not as text ('2' sorts after '10').
+    assert_close!(f.num("linear(4, '2', '10', 0, 100)", 0.0), 25.0);
+    assert_close!(f.num("linear(4, '10', '2', 0, 100)", 0.0), 25.0);
 }
 
 #[test]
