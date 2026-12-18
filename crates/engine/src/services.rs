@@ -96,6 +96,14 @@ pub trait Services: Send + Sync {
     }
 }
 
+/// A snapshot of the opened Windows file or directory. Keeping the
+/// directory handle between recovery attempts would block folder renames.
+#[cfg(windows)]
+pub fn windows_file_id(file: &std::fs::File) -> std::io::Result<(u64, u64, Option<u64>)> {
+    let info = winapi_util::file::information(file)?;
+    Ok((info.volume_serial_number(), info.file_index(), info.creation_time()))
+}
+
 /// Native filesystem.
 pub struct FsServices;
 

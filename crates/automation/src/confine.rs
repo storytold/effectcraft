@@ -33,14 +33,29 @@ pub enum Access {
     Write,
 }
 
+#[cfg(unix)]
+type DirectoryIdentity = same_file::Handle;
+#[cfg(windows)]
+type DirectoryIdentity = (u64, u64, Option<u64>);
+
+#[cfg(any(unix, windows))]
+fn directory_identity(dir: cap_std::fs::Dir) -> std::io::Result<DirectoryIdentity> {
+    let file = dir.into_std_file();
+    #[cfg(unix)]
+    return same_file::Handle::from_file(file);
+    #[cfg(windows)]
+    effectcraft_engine::windows_file_id(&file)
+}
+
 /// The folders an agent may read and write.
 #[derive(Clone, Debug)]
 pub struct Confinement {
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
-    /// Pin the granted directories once. Recovery reads stay relative to them.
+    /// Remember each grant's identity. On Windows the non-share-delete
+    /// directory handle is held only while opening a candidate.
     #[cfg(any(unix, windows))]
-    directories: Arc<Vec<(PathBuf, cap_std::fs::Dir)>>,
+    directories: Arc<Vec<(PathBuf, DirectoryIdentity)>>,
 }
 
 /// Commands that run code, act outside the project or open other applications, besides the
@@ -195,7 +210,8 @@ impl Confinement {
             .chain(&write)
             .map(|root| {
                 cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())
-                    .map(|dir| (root.clone(), dir))
+                    .and_then(directory_identity)
+                    .map(|identity| (root.clone(), identity))
                     .map_err(|e| Error::BadArgs(format!("automation root {}: {e}", root.display())))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -664,7 +680,7 @@ impl ConfinedServices {
     /// The path used for a version check must still name the directory
     /// that grants the read. A replacement at the same path needs a new grant.
     #[cfg(any(unix, windows))]
-    fn recovery_dir<'a>(&self, resolved: &'a Path) -> std::io::Result<(&cap_std::fs::Dir, &'a Path)> {
+    fn recovery_dir<'a>(&self, resolved: &'a Path) -> std::io::Result<(cap_std::fs::Dir, &'a Path)> {
         // Nested grants are independent. A stale ancestor cannot invalidate
         // a directory which is still reachable under its own grant.
         self.confinement
@@ -673,9 +689,8 @@ impl ConfinedServices {
             .find_map(|(root, dir)| {
                 let relative = resolved.strip_prefix(root).ok()?;
                 let current = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority()).ok()?;
-                let retained = same_file::Handle::from_file(dir.try_clone().ok()?.into_std_file()).ok()?;
-                let now = same_file::Handle::from_file(current.into_std_file()).ok()?;
-                (retained == now).then_some((dir, relative))
+                let now = directory_identity(current.try_clone().ok()?).ok()?;
+                (*dir == now).then_some((current, relative))
             })
             .ok_or_else(|| std::io::ErrorKind::PermissionDenied.into())
     }
@@ -919,8 +934,8 @@ mod tests {
         std::fs::write(&clip, b"clip").unwrap();
         let scopes = [[parent.clone(), shots.clone()], [shots.clone(), parent.clone()]]
             .map(|roots| ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), Confinement::new(&roots, &[]).unwrap()));
-        // Move the child out first: Windows can refuse to rename a parent
-        // while a descendant has an open directory handle.
+        // Both grants must survive a move without locking either folder.
+        // Only the original nested directory returns to its old path.
         let held = tmp.path().join("held");
         std::fs::rename(&shots, &held).unwrap();
         std::fs::rename(&parent, &previous).unwrap();

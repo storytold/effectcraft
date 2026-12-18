@@ -172,6 +172,7 @@ under [`docs/brand/LICENSE-brand.txt`](docs/brand/LICENSE-brand.txt). Forks and 
 ## Native footage recovery
 
 The native recovery reader uses [libc](https://github.com/rust-lang/libc) on Unix.
+On Windows it checks file identity with [winapi-util](https://github.com/BurntSushi/winapi-util) (MIT).
 Confined automation opens files through [cap-std and cap-primitives](https://github.com/bytecodealliance/cap-std).
 Their dependencies include [ambient-authority](https://github.com/sunfishcode/ambient-authority),
 [fs-set-times](https://github.com/bytecodealliance/fs-set-times), [io-extras](https://github.com/sunfishcode/io-extras),
