@@ -240,6 +240,10 @@ impl EffectcraftApp {
                 }
                 effectcraft_engine::Event::PurgeCaches => {
                     self.frames.clear();
+                    // A reload can replace a clip's bytes without changing its metadata (or
+                    // the project), so no project observation would retire its waveform:
+                    // the purge that forgets its decoder retires the request too.
+                    self.waveforms.invalidate_all();
                     crate::panels::project::forget_thumbnails(ctx);
                     crate::property_display::forget(ctx);
                     // (frames made after it get keys of their own: see `Self::purge_stamp`)

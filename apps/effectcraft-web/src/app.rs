@@ -182,6 +182,9 @@ pub fn session() -> Session {
     let pool = Arc::new(effectcraft_media::MediaPool::new());
     files::note_pool(&pool);
     persist::register_media(&pool);
+    // Picture-clock revisions kept beside indexed replacements come back with the media,
+    // so a restored picture-clock edit is not stranded on bytes it cannot play.
+    files::restore_priors();
     Session {
         services: Arc::new(files::WebServices),
         footage: pool.clone(),
@@ -321,6 +324,11 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
                 api::set_info("restored", json!(restored));
                 // The ScriptUI panels open on the last visit open again.
                 let _ = session.execute("window.restoreScriptPanels", json!({}));
+                // Before the first tick can reload anything: which paths the restored
+                // project plays on the picture clock (the importer refuses indexed-only
+                // installs that would strand them), and the kept revision they need.
+                files::note_picture_paths(&session.project);
+                files::reconcile_accepted(&session.project);
                 let mut app = EffectcraftApp::new(session);
                 app.set_gpu_failure_bridge(gpu_failures);
                 app.ui.start_screen = home;

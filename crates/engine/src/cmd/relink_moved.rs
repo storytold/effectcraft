@@ -121,8 +121,8 @@ pub(crate) fn moved_candidates(project_dir: &str, path: &str) -> Vec<String> {
 
 /// File size and time alone cannot distinguish two files exchanged
 /// between the probe and publication. Browser writes have unique versions.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Version {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Version {
     stamp: crate::footage_reload::Stamp,
     identity: Option<(u64, u64, Option<u64>)>,
 }
@@ -147,6 +147,36 @@ impl Version {
             crate::PictureInput::File(_) => None,
         }
     }
+
+    /// Whether `path` still holds this version. A file replaced at the same
+    /// pathname is a different version, as is one that can no longer be opened.
+    fn current(&self, services: &dyn Services, path: &str) -> bool {
+        if self.identity.is_some() {
+            return services.picture_input(path).ok().and_then(|input| Self::of(&input)) == Some(*self);
+        }
+        services.stamp(path) == Some(self.stamp)
+    }
+}
+
+/// A failed probe, with the version it actually read when that is known.
+/// The diagnostic describes that version only: a caller reporting it later
+/// must first confirm the path still holds it, or a replacement file would
+/// be reported as unreadable on its predecessor's evidence.
+#[derive(Debug)]
+pub(crate) struct ProbeError {
+    pub(crate) why: String,
+    pub(crate) failed: Option<(String, Version)>,
+}
+
+impl ProbeError {
+    fn plain(why: String) -> Self {
+        Self { why, failed: None }
+    }
+
+    /// Whether the file that failed is still the file at its path.
+    pub(crate) fn confirmed(&self, services: &dyn Services) -> bool {
+        self.failed.as_ref().is_some_and(|(path, version)| version.current(services, path))
+    }
 }
 
 /// Capture the version before probing. A background result can sit in the
@@ -157,9 +187,11 @@ pub(crate) struct Candidate {
 }
 
 impl Candidate {
-    pub(crate) fn probe(services: &dyn Services, importer: &dyn crate::Importer, path: &str, picture: bool) -> std::result::Result<Self, String> {
-        let (input, version) = Self::open_candidate(services, path).map_err(|e| e.to_string())?.ok_or_else(|| CHANGED.to_string())?;
-        let footage = if picture { importer.probe_picture_clock(path, input)? } else { importer.probe_relink(path, input)? };
+    pub(crate) fn probe(services: &dyn Services, importer: &dyn crate::Importer, path: &str, picture: bool) -> std::result::Result<Self, ProbeError> {
+        let (input, version) =
+            Self::open_candidate(services, path).map_err(|e| ProbeError::plain(e.to_string()))?.ok_or_else(|| ProbeError::plain(CHANGED.into()))?;
+        let footage = if picture { importer.probe_picture_clock(path, input) } else { importer.probe_relink(path, input) }
+            .map_err(|why| ProbeError { why, failed: Some((path.to_string(), version)) })?;
         Ok(Self { footage, stamp: Some(version) })
     }
 
@@ -174,19 +206,20 @@ impl Candidate {
         path: &str,
         checked: bool,
         probe: impl FnOnce(&str) -> std::result::Result<Footage, String>,
-    ) -> std::result::Result<Self, String> {
+    ) -> std::result::Result<Self, ProbeError> {
         if checked {
             return Self::probe(services, importer, path, false);
         }
         let stamp = match Self::observe(services, path) {
             Ok(Some(version)) => version,
-            Ok(None) => return Err(CHANGED.into()),
+            Ok(None) => return Err(ProbeError::plain(CHANGED.into())),
             // `observe` already falls back for backends without versioned
             // input. Any other error leaves the probe unverified, so it must
             // not be published as a measurement.
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(ProbeError::plain(e.to_string())),
         };
-        Ok(Self { footage: probe(path)?, stamp })
+        let footage = probe(path).map_err(|why| ProbeError { why, failed: stamp.map(|version| (path.to_string(), version)) })?;
+        Ok(Self { footage, stamp })
     }
 
     /// An ordinary file's version, read without decoding it. `Ok(None)` when it
@@ -308,6 +341,13 @@ pub(crate) fn authorized(services: &dyn Services, f: &Footage) -> bool {
     std::iter::once(&f.path).chain(&f.sequence).filter(|p| !p.is_empty()).all(|p| services.allows(p))
 }
 
+/// A confirmed absence: the file is not there, including when a folder on
+/// its path has become a regular file. Permission and other inspection
+/// errors are not absence and must stop fallback.
+fn absent(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+}
+
 /// Keep compatible alternatives in preference order until the edit is applied.
 /// Even an ordinary file can disappear while the result waits to be applied.
 pub(crate) struct Locations(Vec<Candidate>);
@@ -321,7 +361,7 @@ impl Locations {
             match Candidate::moved(services, importer, f) {
                 Ok(Some(candidate)) => locations.push(candidate),
                 Ok(None) => continue,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) if absent(&e) => continue,
                 Err(_) => break,
             }
         }
@@ -338,7 +378,7 @@ impl Locations {
             match candidate.check_version(services) {
                 Ok(true) if candidate.stamp.is_some() || services.exists(&candidate.footage.path) => return Some(candidate.footage),
                 Ok(_) => continue,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) if absent(&e) => continue,
                 Err(_) => break,
             }
         }
@@ -369,7 +409,7 @@ fn presence(services: &dyn Services, path: &str) -> Presence {
     }
     match services.picture_input(path) {
         Ok(_) => Presence::Present,
-        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => Presence::Absent,
+        Err(e) if absent(&e) => Presence::Absent,
         Err(e) if e.kind() == io::ErrorKind::Unsupported => {
             if services.exists(path) {
                 Presence::Present
@@ -534,7 +574,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // companion stamp checks. Recheck the selected file after the search.
     let main = if main.mpeg_picture_clock {
         let importer = s.importer.as_deref().ok_or_else(|| bad(CMD, "no footage importer is available"))?;
-        let probe = Candidate::probe(services.as_ref(), importer, &main.path, true).map_err(|reason| bad(CMD, reason))?;
+        let probe = Candidate::probe(services.as_ref(), importer, &main.path, true).map_err(|e| bad(CMD, e.why))?;
         if !probe.footage.mpeg_picture_clock {
             return Err(bad(CMD, "this file does not support the saved MPEG picture timing; use Replace Footage to change timing"));
         }
@@ -669,6 +709,26 @@ mod tests {
         // Errors: no such file, not footage.
         assert!(s.execute("footage.relink", json!({"item": a.0, "path": "/nope/a.mov"})).is_err());
         assert!(s.execute("footage.relink", json!({"item": 999_999, "path": target})).is_err());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_folder_turned_file_is_absence_not_a_refusal() {
+        // `shots` becomes a regular file: reopening `shots/clip.png` is
+        // NotADirectory, a confirmed absence, so the checked fallback runs
+        // both when locations are gathered and when they are applied.
+        let d = temp("notadir");
+        std::fs::create_dir_all(d.join("shots")).unwrap();
+        std::fs::write(d.join("shots/clip.png"), b"preferred").unwrap();
+        std::fs::write(d.join("clip.png"), b"fallback").unwrap();
+        let at = |p: std::path::PathBuf| Footage { path: p.to_string_lossy().into_owned(), ..Default::default() };
+        let paths = || [at(d.join("shots/clip.png")), at(d.join("clip.png"))];
+        let found = Locations::check(&crate::FsServices, None, paths()).unwrap();
+        std::fs::remove_dir_all(d.join("shots")).unwrap();
+        std::fs::write(d.join("shots"), b"now a file").unwrap();
+        assert_eq!(found.current(&crate::FsServices).unwrap().path, d.join("clip.png").to_string_lossy());
+        let found = Locations::check(&crate::FsServices, None, paths()).unwrap();
+        assert_eq!(found.current(&crate::FsServices).unwrap().path, d.join("clip.png").to_string_lossy());
         let _ = std::fs::remove_dir_all(d);
     }
 }

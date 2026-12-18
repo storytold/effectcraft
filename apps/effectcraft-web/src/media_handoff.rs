@@ -16,13 +16,20 @@
 //! revision is kept beside the new one and [`Accepted::reconcile`] swaps whichever of the two
 //! the project's strictest clock can play back in. The kept revision goes when a
 //! picture-capable install supersedes it or the file is removed from storage
-//! ([`Accepted::remove`]).
+//! ([`Accepted::remove`]). A picture-capable kept revision is also persisted beside the file
+//! table ([`crate::store::PRIOR`]) and re-attached on the next visit
+//! ([`Accepted::attach_prior`]), so the picture-clock edit is not stranded by a restart; the
+//! importer refuses an indexed-only install that would strand a picture-clock sibling in the
+//! first place, since one shared revision cannot serve both clocks at once.
+//!
+//! Paths are keyed by their canonical spelling ([`crate::store::canonical_path`]): `/a.mpg`
+//! and `a.mpg` are one file in the table, so they are one accepted revision here too.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::store::{Store, content_hash};
+use crate::store::{Store, canonical_path, content_hash};
 
 /// Versions for accepted bytes the table doesn't hold: above every table version, so a worker
 /// never mistakes them for a table revision it already has.
@@ -79,10 +86,11 @@ impl Accepted {
     }
 
     fn record_entry(&self, path: &str, entry: Entry) {
+        let path = canonical_path(path);
         let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
-        match map.get_mut(path) {
+        match map.get_mut(&path) {
             None => {
-                map.insert(path.to_string(), Slot { current: entry, prior: None });
+                map.insert(path, Slot { current: entry, prior: None });
             }
             Some(slot) if Arc::ptr_eq(&slot.current.bytes, &entry.bytes) => {
                 // The same bytes recorded again (a worker file its importer then probes):
@@ -112,7 +120,7 @@ impl Accepted {
     /// What a worker must decode for `path`: the pool's accepted revision, or the table's entry
     /// for a file the page never gave its pool (projects, image-sequence frames not yet probed).
     pub fn for_worker(&self, store: &Store, path: &str) -> Option<(Arc<[u8]>, u64)> {
-        if let Some(slot) = self.map.lock().unwrap_or_else(PoisonError::into_inner).get(path) {
+        if let Some(slot) = self.map.lock().unwrap_or_else(PoisonError::into_inner).get(&canonical_path(path)) {
             return Some((slot.current.bytes.clone(), slot.current.version));
         }
         store.file_versioned(path)
@@ -123,7 +131,7 @@ impl Accepted {
     /// table's identity for a path the pool was never given.
     pub fn identity(&self, store: &Store, path: &str) -> Option<(u64, u64)> {
         let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
-        match map.get_mut(path) {
+        match map.get_mut(&canonical_path(path)) {
             Some(slot) => {
                 let hash = match slot.current.hash {
                     Some(hash) => hash,
@@ -144,19 +152,55 @@ impl Accepted {
 
     /// A revision of `path` is recorded (measured or not).
     pub fn recorded(&self, path: &str) -> bool {
-        self.map.lock().unwrap_or_else(PoisonError::into_inner).contains_key(path)
+        self.map.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&canonical_path(path))
     }
 
     /// The accepted revision of `path` is known to keep the picture clock.
     pub fn current_picture(&self, path: &str) -> bool {
-        self.map.lock().unwrap_or_else(PoisonError::into_inner).get(path).is_some_and(|s| s.current.picture == Some(true))
+        self.map.lock().unwrap_or_else(PoisonError::into_inner).get(&canonical_path(path)).is_some_and(|s| s.current.picture == Some(true))
+    }
+
+    /// A revision of `path` that keeps the picture clock is held, current or kept: an
+    /// indexed-only install would strand the edit that needs it.
+    pub fn kept_picture(&self, path: &str) -> bool {
+        self.map
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&canonical_path(path))
+            .is_some_and(|s| s.current.picture == Some(true) || s.prior.as_ref().is_some_and(|p| p.picture == Some(true)))
+    }
+
+    /// The kept prior revision of `path` when it keeps the picture clock: the bytes to
+    /// persist beside the table so they survive a restart.
+    pub fn picture_prior(&self, path: &str) -> Option<Arc<[u8]>> {
+        self.map
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&canonical_path(path))
+            .and_then(|s| s.prior.as_ref().filter(|p| p.picture == Some(true)).map(|p| p.bytes.clone()))
+    }
+
+    /// Re-attach a persisted picture-clock revision as `path`'s kept prior after a restart.
+    /// The caller has measured that `bytes` keep the picture clock and the current revision
+    /// does not; the current revision is marked indexed-only so [`Accepted::reconcile`] can
+    /// swap the prior back in for a picture-clock edit. Returns whether it was attached
+    /// (nothing recorded for the path, or a prior is already kept).
+    pub fn attach_prior(&self, path: &str, bytes: Arc<[u8]>) -> bool {
+        let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(slot) = map.get_mut(&canonical_path(path)) else { return false };
+        if slot.prior.is_some() || Arc::ptr_eq(&slot.current.bytes, &bytes) {
+            return false;
+        }
+        slot.current.picture = Some(false);
+        slot.prior = Some(Entry { bytes, version: self.own_version(), hash: None, picture: Some(true) });
+        true
     }
 
     /// Forget `path` entirely (its table entry was deleted from browser storage): a later job
     /// must not be sent retained bytes the storage no longer holds. Jobs already started keep
     /// the copy they were sent. Returns whether anything was recorded.
     pub fn remove(&self, path: &str) -> bool {
-        self.map.lock().unwrap_or_else(PoisonError::into_inner).remove(path).is_some()
+        self.map.lock().unwrap_or_else(PoisonError::into_inner).remove(&canonical_path(path)).is_some()
     }
 
     /// Swap in, per path with a kept revision, the one of the two revisions the project's
@@ -247,20 +291,47 @@ mod tests {
     }
 
     /// Deleting the stored file forgets the retained bytes too, so a later job in a fresh
-    /// worker is not sent what storage no longer holds.
+    /// worker is not sent what storage no longer holds. `/a.mpg` and `a.mpg` are one file
+    /// in the table, so recording, lookup and removal agree on either spelling.
     #[test]
     fn remove_forgets_the_retained_revision() {
         let (s, accepted) = (store(), Accepted::default());
         s.put_file("/a.mp4", Arc::from(&b"clip"[..]), true);
         let bytes = s.file("/a.mp4").unwrap();
-        accepted.record_probed("/a.mp4", bytes, 1, Some(true));
-        assert!(accepted.for_worker(&s, "/a.mp4").is_some());
+        accepted.record_probed("/a.mp4", bytes.clone(), 1, Some(true));
+        assert!(accepted.for_worker(&s, "a.mp4").is_some_and(|(b, _)| Arc::ptr_eq(&b, &bytes)), "lookup by the other spelling");
+        assert!(accepted.recorded("a.mp4") && accepted.current_picture("a.mp4"));
 
-        s.remove_file("/a.mp4");
-        assert!(accepted.remove("/a.mp4"));
+        s.remove_file("a.mp4");
+        assert!(accepted.remove("a.mp4"), "removal by the other spelling");
         assert_eq!(accepted.for_worker(&s, "/a.mp4"), None, "no retained bytes after deletion");
         assert_eq!(accepted.identity(&s, "/a.mp4"), None);
         assert!(!accepted.remove("/a.mp4"), "already forgotten");
+    }
+
+    /// A persisted picture-clock prior re-attached after a restart reconciles back in for a
+    /// picture-clock edit, and an indexed-only install is known to strand it meanwhile.
+    #[test]
+    fn attach_prior_restores_the_kept_revision_after_a_restart() {
+        let (s, accepted) = (store(), Accepted::default());
+        let old: Arc<[u8]> = Arc::from(&b"picture clock"[..]);
+        let new: Arc<[u8]> = Arc::from(&b"indexed only"[..]);
+        // The restart: only the table's replacement is registered, unmeasured.
+        s.put_file("/a.mpg", new.clone(), true);
+        accepted.record(&s, "/a.mpg", new.clone());
+        assert!(!accepted.kept_picture("/a.mpg") && accepted.picture_prior("/a.mpg").is_none());
+        assert!(accepted.attach_prior("a.mpg", old.clone()));
+        assert!(accepted.kept_picture("/a.mpg"));
+        assert!(accepted.picture_prior("/a.mpg").is_some_and(|b| Arc::ptr_eq(&b, &old)));
+        assert!(!accepted.attach_prior("/a.mpg", old.clone()), "already kept");
+        assert!(!accepted.attach_prior("/none.mpg", old.clone()), "nothing recorded");
+
+        let swaps = accepted.reconcile(|p| p == "/a.mpg");
+        assert_eq!(swaps.len(), 1, "the restored prior swaps in for the picture-clock edit");
+        assert!(Arc::ptr_eq(&swaps[0].1, &old));
+        let swaps = accepted.reconcile(|_| false);
+        assert_eq!(swaps.len(), 1, "and the replacement swaps back for indexed edits");
+        assert!(Arc::ptr_eq(&swaps[0].1, &new));
     }
 
     /// A reload that loses the picture clock keeps the prior revision; Undo (the project

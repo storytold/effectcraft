@@ -14,7 +14,7 @@ use effectcraft_engine::media_cache;
 use effectcraft_engine::project::{Footage, ItemId, ItemKind, Layer, LayerSource, Project, Property};
 use effectcraft_engine::render::FootageSource;
 use effectcraft_engine::render::audio::{self, db_to_gain};
-use effectcraft_engine::render::reads::{FileStamp, ReadLog};
+use effectcraft_engine::render::reads::{FileStamp, ReadFiles, ReadLog};
 use effectcraft_engine::time::Tick;
 use egui::{Color32, Painter, Rect, Stroke, pos2};
 use web_time::Instant;
@@ -68,12 +68,16 @@ struct Entry {
 /// after a relink can fill only its own slot, never the replacement's.
 #[derive(Default)]
 pub struct Cache {
-    map: Mutex<HashMap<ItemId, Entry>>,
+    map: Arc<Mutex<HashMap<ItemId, Entry>>>,
     // A worker clears its own outage only after replacing the stale file.
     offline: Mutex<HashMap<ItemId, Arc<AtomicBool>>>,
     /// The project [`Cache::observe`] last swept. Holding it weakly also makes copy-on-write
     /// edits move the project, so a changed project never keeps the old pointer.
     seen: Mutex<Weak<Project>>,
+    /// Source-version checks waiting for the checker thread ([`Cache::observe`]): checking
+    /// a cached waveform's file is file-system work, so it never runs on the UI thread.
+    pending_checks: Arc<Mutex<Vec<(ItemId, String, media_cache::Source)>>>,
+    checking: Arc<AtomicBool>,
 }
 
 fn mark_missing(map: &mut HashMap<ItemId, Entry>, offline: &mut HashMap<ItemId, Arc<AtomicBool>>, item: ItemId) {
@@ -96,19 +100,78 @@ impl Cache {
         }
         *seen = Arc::downgrade(project);
         drop(seen);
-        let Ok(mut m) = self.map.lock() else { return };
-        let Ok(mut offline) = self.offline.lock() else { return };
-        offline.retain(|item, pending| pending.load(Ordering::Relaxed) && project.item(*item).is_some());
-        for item in project.items.values() {
-            if matches!(&item.kind, ItemKind::Footage(f) if f.missing) {
-                mark_missing(&mut m, &mut offline, item.id);
+        let candidates = {
+            let Ok(mut m) = self.map.lock() else { return };
+            let Ok(mut offline) = self.offline.lock() else { return };
+            offline.retain(|item, pending| pending.load(Ordering::Relaxed) && project.item(*item).is_some());
+            for item in project.items.values() {
+                if matches!(&item.kind, ItemKind::Footage(f) if f.missing) {
+                    mark_missing(&mut m, &mut offline, item.id);
+                }
+            }
+            // A file replaced at the same path within one tick is never seen missing above.
+            // Its version is checked on the checker thread, not here: an unrelated edit must
+            // not wait on every cached clip's mount, visible or not.
+            m.iter()
+                .filter_map(|(id, entry)| match (entry.source.get(), project.item(*id).map(|i| &i.kind)) {
+                    (Some(read), Some(ItemKind::Footage(f))) if f.path == entry.path => Some((*id, entry.path.clone(), *read)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        if let Ok(mut pending) = self.pending_checks.lock() {
+            for candidate in candidates {
+                pending.retain(|(id, ..)| *id != candidate.0);
+                pending.push(candidate);
             }
         }
-        // A file replaced at the same path within one tick is never seen missing above.
-        m.retain(|id, entry| match (entry.source.get(), project.item(*id).map(|i| &i.kind)) {
-            (Some(read), Some(ItemKind::Footage(f))) if f.path == entry.path => media_cache::source(&f.path).is_none_or(|now| now == *read),
-            _ => true,
+        if self.checking.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (map, pending, checking) = (self.map.clone(), self.pending_checks.clone(), self.checking.clone());
+        let spawned = std::thread::Builder::new().name("ec-waveform-check".into()).spawn(move || {
+            loop {
+                let batch = pending.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
+                if batch.is_empty() {
+                    checking.store(false, Ordering::SeqCst);
+                    // An edit that queued checks while this thread was finishing still gets
+                    // them run, by this thread or the one that took over.
+                    if pending.lock().is_ok_and(|p| p.is_empty()) || checking.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                    continue;
+                }
+                // Inspect every source with no lock held, then retire the changed requests.
+                let changed: Vec<_> = batch.into_iter().filter(|(_, path, read)| media_cache::source(path).is_some_and(|now| now != *read)).collect();
+                if !changed.is_empty()
+                    && let Ok(mut m) = map.lock()
+                {
+                    for (id, path, read) in changed {
+                        // Only the request that read the old version goes; a fresher one stays.
+                        if m.get(&id).is_some_and(|entry| entry.path == path && entry.source.get() == Some(&read)) {
+                            m.remove(&id);
+                        }
+                    }
+                }
+            }
         });
+        if spawned.is_err() {
+            // The checks stay queued for the next edit; the UI thread never runs them.
+            self.checking.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Forget every request (the engine purged its caches: footage was reloaded, relinked
+    /// or replaced, possibly with identical metadata at the same path). The next
+    /// [`summary`] of each clip reads its file again; outage flags are kept, so a recovery
+    /// still bypasses its disk peaks. Workers in flight fill only their retired slots.
+    pub(crate) fn invalidate_all(&self) {
+        if let Ok(mut m) = self.map.lock() {
+            m.clear();
+        }
     }
 }
 
@@ -335,18 +398,17 @@ impl DiskRequest {
 /// decoder is forgotten and the file read again; samples still read from another version are
 /// refused (`None`, as a failed read) rather than stored for `expected`. A source that notes
 /// nothing of what it reads, or reads bytes held in memory, can't be checked and is taken as
-/// it is. A recovery (`recover`) fails where the source can't be read, so a failed read is not
-/// mistaken for silence.
-fn decode_peaks(footage: &dyn FootageSource, item: ItemId, f: &Footage, recover: bool, expected: Option<FileStamp>) -> Option<Vec<[f32; 4]>> {
+/// it is. Every read is fallible ([`audio::try_footage_peaks`]), recovery or not: a failed
+/// read is retryable, never mistaken for the silence a successful decode can cache. (The
+/// recovery flag only decides whether a disk hit may be served, in [`DiskRequest::peaks`].)
+fn decode_peaks(footage: &dyn FootageSource, item: ItemId, f: &Footage, expected: Option<FileStamp>) -> Option<Vec<[f32; 4]>> {
     let read = || {
         let reads = ReadLog::new();
         let mut peaks = None;
         footage.recording(&reads, &mut || {
-            peaks = Some(if recover {
-                audio::try_footage_peaks(footage, item, f, f.duration, BINS_PER_SEC).inspect_err(|e| log::warn!("waveform: audio of {}: {e}", f.path)).ok()
-            } else {
-                Some(audio::footage_peaks(footage, item, f, f.duration, BINS_PER_SEC))
-            });
+            peaks = Some(
+                audio::try_footage_peaks(footage, item, f, f.duration, BINS_PER_SEC).inspect_err(|e| log::warn!("waveform: audio of {}: {e}", f.path)).ok(),
+            );
         });
         (peaks.unwrap_or_default(), reads.into_files())
     };
@@ -354,20 +416,19 @@ fn decode_peaks(footage: &dyn FootageSource, item: ItemId, f: &Footage, recover:
     let Some(expected) = expected else { return peaks };
     // An incomplete list naming `expected` read the path with two identities (the conformed
     // file is named for the current version while the decoder still reads the previous one),
-    // which is as stale as naming another version outright.
-    let stale = match files.get(&f.path) {
+    // which is as stale as naming another version outright. Both reads are judged alike: a
+    // second read that still names two identities is refused even when the identity it
+    // kept is `expected`.
+    let stale = |files: &ReadFiles| match files.get(&f.path) {
         Some(read) => (read != expected && read != FileStamp::Virtual) || !files.is_complete(),
         None => false,
     };
-    if !stale {
+    if !stale(&files) {
         return peaks;
     }
     footage.forget(&f.path);
     let (peaks, files) = read();
-    match files.get(&f.path) {
-        Some(read) if read != expected && read != FileStamp::Virtual => None,
-        _ => peaks,
-    }
+    if stale(&files) { None } else { peaks }
 }
 
 /// The summary for `item`, starting its computation on first request.
@@ -418,8 +479,6 @@ pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Optio
         }
     }
     let entry = Entry { key, path: f.path.clone(), result: Arc::default(), retry: Arc::default(), source: Arc::default() };
-    // A recovery must not mistake a failed read for silence, or it would replace the disk peaks with it.
-    let recover = recovering.is_some();
     let request = DiskRequest { recovering, result: Arc::downgrade(&entry.result), retry: entry.retry.clone(), source: entry.source.clone() };
     let (f, footage, ctx) = (f.clone(), app.session.footage.clone(), ctx.clone());
     // Settings ▸ Disk ▸ Database and Cache Folder: summaries are kept on disk between sessions.
@@ -427,7 +486,7 @@ pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Optio
     std::thread::Builder::new()
         .name("ec-waveform".into())
         .spawn(move || {
-            let peaks = request.peaks(cache.as_deref(), key, &f.path, |expected| decode_peaks(footage.as_ref(), item, &f, recover, expected));
+            let peaks = request.peaks(cache.as_deref(), key, &f.path, |expected| decode_peaks(footage.as_ref(), item, &f, expected));
             let Some(result) = request.result.upgrade() else { return };
             let _ = result.set(Arc::new(Summary { bins_per_sec: BINS_PER_SEC, peaks }));
             ctx.request_repaint();
@@ -729,6 +788,9 @@ mod tests {
         stale: FileStamp,
         forgotten: AtomicBool,
         refresh_works: bool,
+        /// After forgetting, note both identities (the conform names the current version
+        /// while the decoder still reads the previous one).
+        conflict_after_forget: bool,
     }
 
     impl FootageSource for StaleDecoder {
@@ -745,6 +807,9 @@ mod tests {
         fn recording(&self, reads: &ReadLog, f: &mut dyn FnMut()) {
             let refreshed = self.forgotten.load(Ordering::Relaxed) && self.refresh_works;
             reads.note(effectcraft_engine::render::reads::ReadFile::new(self.path.clone(), if refreshed { self.current } else { self.stale }));
+            if refreshed && self.conflict_after_forget {
+                reads.note(effectcraft_engine::render::reads::ReadFile::new(self.path.clone(), self.stale));
+            }
             f();
         }
     }
@@ -760,11 +825,18 @@ mod tests {
         let key = PeakKey::new(item, &f);
         let stale = FileStamp::Native { len: 3, modified: Some(1) };
         for refresh_works in [true, false] {
-            let pool = StaleDecoder { path: path.into(), current: FileStamp::native(path).unwrap(), stale, forgotten: AtomicBool::new(false), refresh_works };
+            let pool = StaleDecoder {
+                path: path.into(),
+                current: FileStamp::native(path).unwrap(),
+                stale,
+                forgotten: AtomicBool::new(false),
+                refresh_works,
+                conflict_after_forget: false,
+            };
             let result = Arc::default();
             let pending = Arc::new(AtomicBool::new(true));
             let request = DiskRequest { retry: Arc::default(), source: Arc::default(), recovering: Some(pending.clone()), result: Arc::downgrade(&result) };
-            let peaks = request.peaks(Some(dir.path()), key, path, |expected| decode_peaks(&pool, item, &f, true, expected));
+            let peaks = request.peaks(Some(dir.path()), key, path, |expected| decode_peaks(&pool, item, &f, expected));
             assert!(pool.forgotten.load(Ordering::Relaxed), "the stale decoder was not forgotten");
             let stored = media_cache::load_peaks(&key.file(dir.path(), path).unwrap());
             if refresh_works {
@@ -779,6 +851,69 @@ mod tests {
                 assert!(matches!(request.retry.lock().unwrap().take(), Some(Retry::Decode(_))), "no retry after refusing stale peaks");
             }
         }
+    }
+
+    /// The second read is judged like the first: naming the expected identity alongside a
+    /// conflicting one (an incomplete list) is refused, not published unchecked.
+    #[test]
+    fn conflicting_stamps_after_the_second_decode_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clip.mpg");
+        std::fs::write(&src, b"the replacement").unwrap();
+        let path = src.to_str().unwrap();
+        let f = Footage { path: path.into(), has_audio: true, duration: Tick::from_seconds_f64(1.0), ..Default::default() };
+        let pool = StaleDecoder {
+            path: path.into(),
+            current: FileStamp::native(path).unwrap(),
+            stale: FileStamp::Native { len: 3, modified: Some(1) },
+            forgotten: AtomicBool::new(false),
+            refresh_works: true,
+            conflict_after_forget: true,
+        };
+        let expected = FileStamp::native(path);
+        assert_eq!(decode_peaks(&pool, ItemId(1), &f, expected), None, "conflicting stamps were published");
+        assert!(pool.forgotten.load(Ordering::Relaxed));
+    }
+
+    /// An ordinary request (never marked missing) whose read fails is retryable too: the
+    /// failure is not cached as silence, while a successful silent decode still is.
+    #[test]
+    fn failed_ordinary_read_is_retryable_not_silence() {
+        struct Unreadable;
+        impl FootageSource for Unreadable {
+            fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<Image>> {
+                None
+            }
+            fn audio(&self, _: ItemId, _: &Footage, _: Tick, frames: usize, _: u32) -> Option<Vec<f32>> {
+                Some(vec![0.0; frames * 2])
+            }
+            fn try_audio(&self, _: ItemId, _: &Footage, _: Tick, _: usize, _: u32) -> Result<Option<Vec<f32>>, String> {
+                Err("cannot read".into())
+            }
+        }
+        let f = Footage { path: "clip.mpg".into(), has_audio: true, duration: Tick::from_seconds_f64(1.0), ..Default::default() };
+        assert_eq!(decode_peaks(&Unreadable, ItemId(1), &f, None), None);
+        let result = Arc::default();
+        let request = DiskRequest { retry: Arc::default(), source: Arc::default(), recovering: None, result: Arc::downgrade(&result) };
+        let peaks = request.peaks(None, PeakKey::new(ItemId(1), &f), &f.path, |expected| decode_peaks(&Unreadable, ItemId(1), &f, expected));
+        assert!(peaks.is_empty());
+        assert!(matches!(request.retry.lock().unwrap().take(), Some(Retry::Decode(_))), "an ordinary failed read was not scheduled for retry");
+    }
+
+    /// A cache purge (a reload whose metadata did not change) retires every request, so
+    /// the next summary reads the replacement instead of serving the old peaks.
+    #[test]
+    fn purge_invalidation_retires_waveform_requests() {
+        let mut app = EffectcraftApp::new(Default::default());
+        let ctx = egui::Context::default();
+        let f = Footage { path: "clip.mpg".into(), has_audio: true, ..Default::default() };
+        let item = Arc::make_mut(&mut app.session.project).add_item("clip", Label::None, None, ItemKind::Footage(f));
+        assert!(summary(&app, &ctx, item).is_none());
+        assert!(app.waveforms.map.lock().unwrap().contains_key(&item));
+        app.waveforms.invalidate_all();
+        assert!(!app.waveforms.map.lock().unwrap().contains_key(&item), "the old request survived the purge");
+        assert!(summary(&app, &ctx, item).is_none(), "a fresh request starts for the replacement");
+        assert!(app.waveforms.map.lock().unwrap().contains_key(&item));
     }
 
     #[test]
@@ -840,11 +975,21 @@ mod tests {
         };
         app.waveforms.observe(&app.session.project);
         edit(&mut app);
-        assert!(app.waveforms.map.lock().unwrap().contains_key(&item), "an unchanged file lost its waveform");
+        // The version check runs off the UI thread; wait for it to settle either way.
+        let settled = |app: &EffectcraftApp, want: bool| {
+            for _ in 0..200 {
+                if app.waveforms.map.lock().unwrap().contains_key(&item) == want && !app.waveforms.checking.load(Ordering::Relaxed) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        };
+        assert!(settled(&app, true), "an unchanged file lost its waveform");
         // Missing and back within one tick: observe only sees the new version.
         std::fs::write(&src, b"replaced").unwrap();
         edit(&mut app);
-        assert!(!app.waveforms.map.lock().unwrap().contains_key(&item), "a replaced file kept the old waveform");
+        assert!(settled(&app, false), "a replaced file kept the old waveform");
     }
 
     #[test]

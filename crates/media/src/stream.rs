@@ -239,6 +239,21 @@ fn name_of(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
 }
 
+/// The sniffing head of a file read in place: `Some(Err(..))` when reading it failed while a
+/// saved MPEG picture clock is requested, `None` when it failed otherwise. Without the head
+/// nothing has sniffed the file, so a fallback reader opening it on a retry would report
+/// indexed timing as a confirmed clock mismatch (kept, in the pool, until the path is
+/// forgotten) instead of the read failure it was. An indexed edit loses nothing by the
+/// fallback, which is a genuine second attempt by another reader.
+#[cfg(any(unix, windows))]
+fn checked_head(head: std::io::Result<Vec<u8>>, name: &str, timing: &MpegClock) -> Option<Result<Vec<u8>>> {
+    match head {
+        Ok(head) => Some(Ok(head)),
+        Err(e) if timing.requested() => Some(Err(MediaError::Io(format!("{name}: {e}")))),
+        Err(_) => None,
+    }
+}
+
 /// Open a movie/audio file for the media pool, reading only what its container needs; files the
 /// reader openers don't handle are read whole and opened from memory, exactly as before. `None`
 /// when the file can't be opened in place (the caller reads it whole, which reports the error).
@@ -257,10 +272,14 @@ pub(crate) fn open_source_with_origin(path: &Path, timing: &mut MpegClock) -> Op
     let fc_reader: filmcraft_media::SharedReader = reader;
     let mut note = None;
     let film = || filmcraft_media::reader::open_reader(&name, fc_reader.clone(), &filmcraft_codecs::reader_openers(), &filmcraft_codecs::openers());
-    if let Ok(head) = craft_media_source::read_range(&*craft_reader, 0, crate::craft_source::NATIVE_SNIFF_HEAD_LEN)
-        && let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader, timing, &mut note)
-    {
-        return Some((res.map(|craft| preferring_film_for_vorbis(craft, || film().ok())).map_err(MediaError::from), stamp));
+    match checked_head(craft_media_source::read_range(&*craft_reader, 0, crate::craft_source::NATIVE_SNIFF_HEAD_LEN), &name, timing) {
+        Some(Err(e)) => return Some((Err(e), stamp)),
+        Some(Ok(head)) => {
+            if let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader, timing, &mut note) {
+                return Some((res.map(|craft| preferring_film_for_vorbis(craft, || film().ok())).map_err(MediaError::from), stamp));
+            }
+        }
+        None => {}
     }
     Some((film().map_err(MediaError::from).and_then(|source| film_fallback(source, note)), stamp))
 }
@@ -363,7 +382,10 @@ pub(crate) fn probe_open_file(path: &Path, file: std::fs::File, timing: &mut Mpe
 #[cfg(any(unix, windows))]
 fn probe_reader(path: &Path, reader: FileReader, timing: &mut MpegClock) -> Option<Result<MediaSource>> {
     let reader = Arc::new(reader);
-    let head = filmcraft_media::reader::read_range(&*reader, 0, crate::craft_source::NATIVE_SNIFF_HEAD_LEN).ok()?;
+    let head = match checked_head(filmcraft_media::reader::read_range(&*reader, 0, crate::craft_source::NATIVE_SNIFF_HEAD_LEN), &name_of(path), timing)? {
+        Ok(head) => head,
+        Err(e) => return Some(Err(e)),
+    };
     let legacy_head = &head[..head.len().min(filmcraft_media::reader::HEAD_LEN)];
     let name = path.to_string_lossy();
     if crate::layered::sniff(&name, legacy_head) || image::guess_format(legacy_head).is_ok() {
@@ -425,6 +447,14 @@ mod tests {
         .ok_or("legacy MJPEG decodes to RGBA8")?;
         assert_eq!(rgba.len(), usize::from(WIDTH) * usize::from(HEIGHT) * 4);
         Ok(rgba.clone())
+    }
+
+    #[test]
+    fn a_failed_head_read_is_an_error_only_on_the_picture_clock() {
+        let failed = || std::io::Result::Err(std::io::Error::other("unreadable head"));
+        assert!(matches!(checked_head(failed(), "clip.ts", &MpegClock::new(true)), Some(Err(MediaError::Io(_)))));
+        assert!(checked_head(failed(), "clip.ts", &MpegClock::new(false)).is_none(), "an indexed edit keeps the fallback reader");
+        assert!(matches!(checked_head(Ok(vec![0x47]), "clip.ts", &MpegClock::new(true)), Some(Ok(head)) if head == [0x47]));
     }
 
     #[test]

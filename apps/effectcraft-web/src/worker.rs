@@ -58,6 +58,13 @@ pub struct WorkerOffload;
 impl Offload for WorkerOffload {
     fn start(&self, req: WorkerRequest, inbox: Arc<Inbox>) -> Result<(), String> {
         let id = req.id;
+        // The revision this job's project can play, before any file is read for it: a job
+        // started in the same control drain as an Undo/Redo must not ship the pre-edit
+        // revision under the new project metadata (the per-frame reconcile runs only after
+        // the drain). An unparseable project fails in the worker as before.
+        if let Ok(project) = effectcraft_engine::project::Project::from_json(&req.project) {
+            crate::files::reconcile_accepted(&project);
+        }
         let files = js_sys::Array::new();
         for p in &req.files {
             // The page pool's accepted bytes, the ones preflight checked (not a deferred replacement).

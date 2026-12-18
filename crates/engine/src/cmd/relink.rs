@@ -159,7 +159,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                             }
                         }
                         Ok(_) => reason = "source metadata differs".into(),
-                        Err(e) => reason = format!("cannot decode candidate: {e}"),
+                        Err(e) => reason = format!("cannot decode candidate: {}", e.why),
                     }
                 }
                 if ctl.cancelled() {
@@ -220,7 +220,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 // other matches. A matched row has exactly one candidate.
                 let recheck = candidate.recheck(services.as_ref());
                 // Inaccessible media is notFound, not a changed file.
-                if recheck.as_ref().is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound)) {
+                if recheck.as_ref().is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)) {
                     rows[row]["status"] = json!("notFound");
                     rows[row]["candidates"] = json!([]);
                     continue;
@@ -839,7 +839,10 @@ mod tests {
 
     #[test]
     fn a_returned_picture_source_clears_missing_even_when_metadata_repair_fails() {
-        for bytes in [b"invalid", b"indexed"] {
+        // Unreadable bytes are reported; readable bytes on the wrong clock
+        // are not an error. Either way the returned file clears `missing`
+        // and the saved metadata stands.
+        for (bytes, unreadable) in [(b"invalid".as_slice(), true), (b"indexed".as_slice(), false)] {
             let dir = Fixture::new();
             let (mut s, id, old) = setup(&dir, "clip.ts");
             dir.file("old/clip.ts", bytes);
@@ -847,7 +850,11 @@ mod tests {
             (f.width, f.height, f.missing) = (0, 0, true);
             s.mark_saved();
             let result = s.execute("footage.check", json!({"wait":true})).unwrap();
-            assert_eq!(result, json!({"checked":1, "missing":0, "probed":0}));
+            let mut expected = json!({"checked":1, "missing":0, "probed":0});
+            if unreadable {
+                expected["errors"] = json!([format!("{}: invalid media", old.path)]);
+            }
+            assert_eq!(result, expected);
             assert_eq!(get(&s, id), Footage { width: 0, height: 0, missing: false, ..old });
             assert!(!s.is_dirty());
         }
@@ -1482,18 +1489,26 @@ mod tests {
 
     #[test]
     fn scoped_first_probes_read_the_checked_handle() {
-        // Ordinary, indexed (legacy MPEG-2) and picture-clock originals.
-        for (name, legacy) in [("plate.png", false), ("clip.ts", true), ("clip.ts", false)] {
+        // Ordinary, indexed (legacy MPEG-2) and picture-clock originals,
+        // plus a still replaced by an eligible MPEG: with no saved clock
+        // to preserve it takes picture timing, as a direct import would,
+        // while the legacy edit keeps indexed timing.
+        for (name, chosen, legacy) in
+            [("plate.png", "plate.png", false), ("clip.ts", "clip.ts", true), ("clip.ts", "clip.ts", false), ("plate.png", "clip.ts", false)]
+        {
             let dir = Fixture::new();
             let (mut s, id, _) = if legacy { legacy_ts(&dir) } else { setup(&dir, name) };
-            let selected = dir.file(&format!("new/{name}"), b"valid");
+            let selected = dir.file(&format!("new/{chosen}"), b"valid");
             s.importer = Some(Arc::new(CheckedOnly));
             let allowed = selected.clone();
             s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| Arc::new(SelectedOnly(allowed.clone()))) });
             s.execute("file.replaceFootage", json!({"items": [id.0], "path": selected})).unwrap();
             let replaced = get(&s, id);
-            assert_eq!(replaced.path, selected, "{name}");
-            assert!(!legacy || !replaced.mpeg_picture_clock, "{name}");
+            assert_eq!(replaced.path, selected, "{name} -> {chosen}");
+            assert_eq!(replaced.mpeg_picture_clock, chosen.ends_with(".ts") && !legacy, "{name} -> {chosen}");
+            if chosen.ends_with(".ts") {
+                assert_eq!(replaced.duration, replaced.frame_rate.tick_of(if legacy { 24 } else { 25 }), "{name} -> {chosen}");
+            }
         }
         // Metadata repair under a narrower request reads the checked handle too.
         let dir = Fixture::new();

@@ -673,7 +673,10 @@ impl Sources {
 type SourceSlot = Arc<Source>;
 
 /// One requested clock's open, with whether its failure was transient (I/O). Waiters share the
-/// result; afterwards a transient failure is replaced by a fresh cell so the next request reopens.
+/// result; the next request after a transient failure replaces it with a fresh cell and reopens.
+/// Until then the failure stays in the cell, so the slot still counts as opened when slots are
+/// closed beyond [`MAX_OPEN_SOURCES`] (a slot reset at once read as never opened, and missing
+/// files then churned each other instead of closing the least recently used movie).
 type OpenCell = Arc<OnceLock<(Option<Opened>, ReadFile, bool)>>;
 
 #[derive(Default)]
@@ -1214,8 +1217,11 @@ impl MediaPool {
             sources.slot(&path)
         };
         // (opened by the asking read, which decodes from the same source next)
-        let (opened, opened_as) = self.inner.opened_in(&path, &slot, footage.mpeg_picture_clock);
-        if opened_as != stamp || !lock(&self.inner.sources).conforming.insert(file.clone()) {
+        let (opened, opened_as, retryable) = self.inner.opened_in(&path, &slot, footage.mpeg_picture_clock);
+        // An open that will be retried (a read failure after the stamp was captured) starts no
+        // writer: one with no source would fail and keep that failure, leaving the file
+        // unconformed for the session even once it opens and plays.
+        if retryable || opened_as != stamp || !lock(&self.inner.sources).conforming.insert(file.clone()) {
             return;
         }
         let pool = self.clone();
@@ -1306,7 +1312,10 @@ impl MediaPool {
                 // name) plays none of it: the source is checked first, once per open, as the frames are.
                 let path: Arc<str> = footage.path.as_str().into();
                 if self.inner.opened(&path, footage.mpeg_picture_clock).0.is_none() {
-                    return Ok(vec![0.0; frames * 2]);
+                    // A failed open is an error here, as without a conform (`try_decode_audio`):
+                    // answering silence would let a waveform store it as the file's sound
+                    // instead of retrying. Playback's `audio_samples` still answers silence.
+                    return Err("the file can't be opened".into());
                 }
                 let skip = (-s0).max(0) as usize;
                 if skip >= frames {
@@ -1330,7 +1339,7 @@ impl MediaPool {
     /// footage not at the mix rate stuttered in previews and exports (#274).
     fn try_decode_audio(&self, footage: &Footage, start: Tick, frames: usize, rate: u32) -> std::result::Result<Vec<f32>, String> {
         let path: Arc<str> = footage.path.as_str().into();
-        let (opened, _) = self.inner.opened(&path, footage.mpeg_picture_clock);
+        let (opened, _, _) = self.inner.opened(&path, footage.mpeg_picture_clock);
         Self::read_audio(opened.ok_or("the file can't be opened")?, start, frames, rate)
     }
 
@@ -1463,24 +1472,28 @@ impl Inner {
     /// import's indexed timing of one path are different sources). Each call notes the file as
     /// read (see [`crate::reads`]), with its identity as opened, which it returns too: the
     /// source is kept until the path is forgotten, so it can be of the file before a change.
-    fn opened(&self, path: &Arc<str>, mpeg_picture_clock: bool) -> (Option<Opened>, FileStamp) {
+    /// The third result is whether the open failed transiently (I/O) and will be retried by the
+    /// next request on this clock.
+    fn opened(&self, path: &Arc<str>, mpeg_picture_clock: bool) -> (Option<Opened>, FileStamp, bool) {
         let slot = lock(&self.sources).slot(path);
         self.opened_in(path, &slot, mpeg_picture_clock)
     }
 
-    fn opened_in(&self, path: &Arc<str>, slot: &SourceSlot, mpeg_picture_clock: bool) -> (Option<Opened>, FileStamp) {
+    fn opened_in(&self, path: &Arc<str>, slot: &SourceSlot, mpeg_picture_clock: bool) -> (Option<Opened>, FileStamp, bool) {
         let clock = &slot.opened[usize::from(mpeg_picture_clock)];
-        let cell = lock(clock).clone();
-        let (opened, file, transient) = cell.get_or_init(|| self.open(path, slot, mpeg_picture_clock));
-        reads::note(file.clone());
-        if *transient {
-            // Reset only this clock, and not a newer open another caller already started.
+        let cell = {
             let mut current = lock(clock);
-            if Arc::ptr_eq(&current, &cell) {
+            // A transient failure is retried by this request, on this clock only: a caller that
+            // cloned the failed cell while it was opening still shares its result, and a caller
+            // arriving while the retry opens waits on the fresh cell.
+            if current.get().is_some_and(|(_, _, transient)| *transient) {
                 *current = OpenCell::default();
             }
-        }
-        (opened.clone(), file.stamp)
+            current.clone()
+        };
+        let (opened, file, transient) = cell.get_or_init(|| self.open(path, slot, mpeg_picture_clock));
+        reads::note(file.clone());
+        (opened.clone(), file.stamp, *transient)
     }
 
     /// Open the movie/audio file at `path` into `slot` on the requested clock (see
@@ -2125,7 +2138,7 @@ impl Inner {
             }
             Some(mt) => {
                 let slot = source.cloned().unwrap_or_else(|| lock(&self.sources).slot(path));
-                let (opened, _) = self.opened_in(path, &slot, footage.mpeg_picture_clock);
+                let (opened, _, _) = self.opened_in(path, &slot, footage.mpeg_picture_clock);
                 let Opened { src, turn, .. } = opened.ok_or_else(|| MediaError::Io(format!("{path}: cannot open")))?;
                 // A movie shown turned a quarter (a phone held upright): the footage's size and
                 // the render's are the turned picture's, the decoded frame's are the file's.
@@ -2303,8 +2316,8 @@ impl FootageSource for MediaPool {
         if let Some(problem) = lock(&self.inner.sources).findings.problem(&path, true) {
             return Some(problem);
         }
-        // An I/O failure has no decoder diagnostic. `opened_in` already reset just this
-        // clock's open, so a retry reopens it while an indexed decoder keeps playing.
+        // An I/O failure has no decoder diagnostic. The next request on this clock reopens
+        // it, while an indexed decoder keeps playing.
         Some("Cannot open the movie with its saved picture timing. Check the source and retry.".into())
     }
 
@@ -2679,6 +2692,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An open that fails transiently (the file unreadable when its conform was asked for, as a
+    /// clock read failing after the stamp was captured) records no conform failure: once the
+    /// file opens, a later read conforms it instead of decoding for the rest of the session.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_retryable_open_failure_records_no_conform_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("returning.mkv");
+        let footage = Footage { path: path.to_string_lossy().into(), has_audio: true, ..Default::default() };
+        let pool = MediaPool::new();
+        let file = dir.path().join("conformed").join("returning.ecaf");
+        pool.conform(&footage, file.clone(), FileStamp::Missing, 1024, 48_000);
+        conforms_finish(&pool);
+        assert!(!lock(&pool.inner.sources).findings.conform_failed.contains_key(&file), "a retryable open kept a conform failure");
+        assert!(!file.exists(), "a conform was written with no source");
+        std::fs::write(&path, movie(8, 4)).unwrap();
+        let footage = crate::probe::probe(&path).unwrap();
+        let stamp = FileStamp::of_metadata(&std::fs::metadata(&path).unwrap());
+        pool.conform(&footage, file.clone(), stamp, conform_frames(&footage, 48_000).unwrap(), 48_000);
+        conforms_finish(&pool);
+        assert!(file.exists(), "the file conformed once it opened");
+    }
+
     /// Waits for `pool`'s conform threads to finish (failing after 5 s).
     fn conforms_finish(pool: &MediaPool) {
         for _ in 0..500 {
@@ -2843,6 +2879,7 @@ mod tests {
         conforms_finish(&earlier);
         let file = earlier.conformed_path(&footage.path, rate).unwrap();
         assert!(file.exists(), "the movie was conformed");
+        assert!(earlier.try_audio_samples(&footage, Tick::ZERO, frames, rate).unwrap().iter().any(|v| *v != 0.0), "the conformed sound reads");
 
         // Replaced by the refused movie at the same size and time: the same conformed file.
         write_dated(&path, &refused, modified);
@@ -2850,6 +2887,8 @@ mod tests {
         later.set_conform_folder(Some(conformed.clone()));
         assert_eq!(later.conformed_path(&footage.path, rate), Some(file), "the replacement has the same identity");
         assert!(later.audio_samples(&footage, Tick::ZERO, frames, rate).iter().all(|v| *v == 0.0), "the refused movie played its conformed sound");
+        // The fallible read reports the failed open instead of silence a waveform could store.
+        assert!(later.try_audio_samples(&footage, Tick::ZERO, frames, rate).is_err(), "a conform-backed failed open read as silence");
         let problem = FootageSource::problem(&later, &footage).unwrap_or_default();
         assert!(problem.contains("Dolby Vision profile 5"), "{problem}");
     }

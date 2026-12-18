@@ -1209,19 +1209,31 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     let pathname_only = std::path::Path::new(first)
         .extension()
         .and_then(std::ffi::OsStr::to_str)
-        .is_some_and(|ext| ["wav", "gltf", "glb", "obj", "stl", "fbx"].iter().any(|e| ext.eq_ignore_ascii_case(*e)));
+        .is_some_and(|ext| ["wav", "gltf", "glb", "obj", "stl", "fbx"].iter().any(|e| ext.eq_ignore_ascii_case(e)));
     let (selected, picture_checked) = if scoped {
         match origin {
             Some(true) => match Candidate::probe(svc, imp, first, true) {
                 Ok(candidate) => (Ok(candidate), true),
                 Err(why) => match Candidate::probe(svc, imp, first, false) {
                     Ok(candidate) if confirmed_non_mpeg(&candidate.footage) => (Ok(candidate), false),
-                    Ok(_) => (Err(format!("cannot verify MPEG picture timing: {why}")), false),
-                    Err(e) => (Err(e), false),
+                    Ok(_) => (Err(format!("cannot verify MPEG picture timing: {}", why.why)), false),
+                    Err(e) => (Err(e.why), false),
                 },
             },
-            Some(clock) => (Candidate::probe(svc, imp, first, clock), false),
-            None => (Candidate::measure(svc, imp, first, true, |p| imp.probe(p)), false),
+            // A legacy indexed edit keeps indexed timing.
+            Some(clock) => (Candidate::probe(svc, imp, first, clock).map_err(|e| e.why), false),
+            // No saved clock to preserve: like a direct import, an eligible
+            // MPEG takes picture timing, so the picture-clock handle is
+            // tried first and taken only when it proves the clock.
+            // Anything else falls to the checked general probe, which is
+            // the relink probe on indexed timing. That probe is not the
+            // import probe — a WAV it opens as a stream comes back without
+            // its cue markers, which only a checked import probe in the
+            // importer could read from the same input.
+            None => match Candidate::probe(svc, imp, first, true) {
+                Ok(candidate) if candidate.footage.mpeg_picture_clock => (Ok(candidate), true),
+                _ => (Candidate::probe(svc, imp, first, false).map_err(|e| e.why), false),
+            },
         }
     } else {
         let handle = match origin {
@@ -1232,8 +1244,8 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         match handle {
             Some((candidate, checked)) => (Ok(candidate), checked),
             None => match origin {
-                Some(clock) => (Candidate::measure(svc, imp, first, false, |p| imp.probe_with_origin(p, clock)), false),
-                None => (Candidate::measure(svc, imp, first, false, |p| imp.probe(p)), false),
+                Some(clock) => (Candidate::measure(svc, imp, first, false, |p| imp.probe_with_origin(p, clock)).map_err(|e| e.why), false),
+                None => (Candidate::measure(svc, imp, first, false, |p| imp.probe(p)).map_err(|e| e.why), false),
             },
         }
     };
@@ -1253,7 +1265,7 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     // For a picture clock, publish only metadata read from a versioned stream.
     if f.mpeg_picture_clock && !picture_checked {
         let candidate =
-            Candidate::probe(svc, imp, first, true).map_err(|why| bad("file.replaceFootage", format!("cannot verify MPEG picture timing: {why}")))?;
+            Candidate::probe(svc, imp, first, true).map_err(|e| bad("file.replaceFootage", format!("cannot verify MPEG picture timing: {}", e.why)))?;
         // The stream must also be the file the first probe measured.
         if !candidate.footage.mpeg_picture_clock || !selected.same_version(&candidate) {
             return Err(bad("file.replaceFootage", "footage changed during replacement; try again"));

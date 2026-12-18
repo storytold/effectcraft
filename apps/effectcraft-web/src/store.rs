@@ -28,6 +28,11 @@ use effectcraft_engine::config::{ConfigStore, FileOps};
 pub const CONFIG: &str = "config/";
 /// Prefix of file-table entries (followed by the absolute path, `files/clip.mp4`).
 pub const FILES: &str = "files";
+/// Prefix of kept prior media revisions (followed by the absolute path, `prior/clip.mpg`):
+/// the picture-clock bytes a replacement superseded, kept beside the file table (never
+/// listed or registered as media) so a picture-clock edit still plays after a restart
+/// ([`crate::media_handoff`]).
+pub const PRIOR: &str = "prior";
 /// The session snapshot (project + editor state), written while the app runs and restored
 /// on the next visit.
 pub const SNAPSHOT: &str = "session.ecproj";
@@ -141,9 +146,20 @@ impl Mirror {
     }
 }
 
+/// The canonical spelling of a file-table path: `/a.mpg` and `a.mpg` are the same file
+/// ([`file_key`] maps both to one key), and this is the spelling that key names.
+pub fn canonical_path(path: &str) -> String {
+    if path.starts_with('/') { path.to_string() } else { format!("/{path}") }
+}
+
 /// The key of a file-table path (`/a/b.mov` → `files/a/b.mov`).
 pub fn file_key(path: &str) -> String {
-    if path.starts_with('/') { format!("{FILES}{path}") } else { format!("{FILES}/{path}") }
+    format!("{FILES}{}", canonical_path(path))
+}
+
+/// The key of a path's kept prior revision (`/a/b.mpg` → `prior/a/b.mpg`).
+fn prior_key(path: &str) -> String {
+    format!("{PRIOR}{}", canonical_path(path))
 }
 
 /// The path of a file-table key.
@@ -259,6 +275,35 @@ impl Store {
         r
     }
 
+    // ---- kept prior revisions (see [`PRIOR`])
+
+    /// Keep `data` as `path`'s prior revision in browser storage.
+    pub fn put_prior(&self, path: &str, data: Arc<[u8]>) {
+        let now = self.now();
+        self.lock().put(&prior_key(path), data, now, true);
+        self.changed();
+    }
+
+    /// `path`'s kept prior revision, when one is stored.
+    pub fn prior(&self, path: &str) -> Option<Arc<[u8]>> {
+        self.lock().get(&prior_key(path)).map(|e| e.data.clone())
+    }
+
+    /// Forget `path`'s kept prior revision. Returns whether one was stored.
+    pub fn remove_prior(&self, path: &str) -> bool {
+        let r = self.lock().remove(&prior_key(path));
+        if r {
+            self.changed();
+        }
+        r
+    }
+
+    /// Every kept prior revision: (path, bytes).
+    pub fn priors(&self) -> Vec<(String, Arc<[u8]>)> {
+        let m = self.lock();
+        m.list(&format!("{PRIOR}/")).into_iter().filter_map(|(k, ..)| Some((k.strip_prefix(PRIOR)?.to_string(), m.get(&k)?.data.clone()))).collect()
+    }
+
     /// Every file: (path, size, modified ms, persisted).
     pub fn files(&self) -> Vec<(String, usize, f64, bool)> {
         self.lock().list(FILES).into_iter().filter_map(|(k, n, m, p)| Some((key_path(&k)?.to_string(), n, m, p))).collect()
@@ -276,12 +321,20 @@ impl Store {
                     bytes += n as u64;
                 }
             }
+            if k == FileKind::Media {
+                // Kept prior revisions are media the storage holds too.
+                for (_, data) in self.priors() {
+                    count += 1;
+                    bytes += data.len() as u64;
+                }
+            }
             out.insert(k.name().into(), serde_json::json!({"count": count, "bytes": bytes}));
         }
         out.into()
     }
 
-    /// Delete every stored file of a kind; returns (files, bytes) removed.
+    /// Delete every stored file of a kind; returns (files, bytes) removed. Clearing media
+    /// also clears the kept prior revisions of media paths.
     pub fn clear_kind(&self, kind: FileKind) -> (u64, u64) {
         let (mut count, mut bytes) = (0u64, 0u64);
         for (path, n, _, persisted) in self.files() {
@@ -289,6 +342,13 @@ impl Store {
                 self.lock().remove(&file_key(&path));
                 count += 1;
                 bytes += n as u64;
+            }
+        }
+        if kind == FileKind::Media {
+            for (path, data) in self.priors() {
+                self.lock().remove(&prior_key(&path));
+                count += 1;
+                bytes += data.len() as u64;
             }
         }
         if count > 0 {
@@ -596,6 +656,26 @@ mod tests {
         let f = s.files();
         assert_eq!(f, vec![("/clip.mp4".to_string(), 3, 1000.0, true), ("/out.gif".to_string(), 1, 1000.0, false)]);
         assert_eq!(s.file("/clip.mp4").as_deref(), Some(&b"abc"[..]));
+    }
+
+    /// A kept prior revision persists beside the file table without joining it, counts as
+    /// media, and goes when media is cleared or it is removed by either path spelling.
+    #[test]
+    fn prior_revisions_persist_outside_the_file_table() {
+        let s = store();
+        s.put_file("/a.mpg", Arc::from(&b"indexed"[..]), true);
+        s.put_prior("a.mpg", Arc::from(&b"picture clock"[..]));
+        assert_eq!(s.prior("/a.mpg").as_deref(), Some(&b"picture clock"[..]));
+        assert_eq!(s.priors(), vec![("/a.mpg".to_string(), Arc::from(&b"picture clock"[..]))]);
+        assert_eq!(s.files().len(), 1, "the prior is not a table file");
+        assert_eq!(s.usage()["media"], serde_json::json!({"count": 2, "bytes": 20}));
+        let keys: Vec<String> = s.lock().take_pending().into_iter().map(|p| p.key).collect();
+        assert_eq!(keys, ["files/a.mpg", "prior/a.mpg"], "both flush to browser storage");
+        assert!(s.remove_prior("a.mpg") && s.prior("/a.mpg").is_none());
+
+        s.put_prior("/a.mpg", Arc::from(&b"picture clock"[..]));
+        assert_eq!(s.clear_kind(FileKind::Media), (2, 20));
+        assert!(s.priors().is_empty() && s.file("/a.mpg").is_none());
     }
 
     /// Scripts in a subfolder of the Scripts folder (`Tools/Hello.jsx`) are listed, as on the desktop.

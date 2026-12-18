@@ -1973,6 +1973,11 @@ impl MpegClock {
         Self { requested, applied: false }
     }
 
+    #[cfg(any(unix, windows))]
+    pub(crate) fn requested(&self) -> bool {
+        self.requested
+    }
+
     /// Playback cannot update a project's analysis keys. Only reload can accept a different clock.
     pub(crate) fn check_playback(&self) -> std::result::Result<(), &'static str> {
         if self.requested != self.applied {
@@ -1989,7 +1994,14 @@ fn open_mpeg(
     timing: &mut MpegClock,
     fallback_note: &mut Option<MpegOmission>,
 ) -> Option<Result<SharedSource>> {
-    let mut file = mpegts::open(&*source).ok()?;
+    // A read failure is not evidence the file isn't MPEG (or of indexed timing): report it
+    // instead of falling back to a reader that may open the same bytes on a retry. Only a
+    // file the demuxer itself refuses falls back.
+    let mut file = match mpegts::open(&*source) {
+        Ok(file) => file,
+        Err(mpegts::Error::Io(e)) => return Some(Err(MediaError::Io(e.to_string()))),
+        Err(_) => return None,
+    };
     let origin_pts = file.streams.iter().filter_map(|s| s.pts_range().map(|(lo, _)| lo)).min().unwrap_or(0);
     let plays = |s: &mpegts::Stream, kind| s.kind() == kind && !s.units.is_empty() && !unplayed_mpeg_codec(&s.codec);
     let video_idx = file.streams.iter().position(|s| plays(s, mpegts::Kind::Video));
@@ -6149,6 +6161,28 @@ mod tests {
         assert!(matches!(&failed, Err(MediaError::Io(_))), "{failed:?}");
         // The failed read restored the indexed unit size.
         assert_eq!(parsed.streams[0].units, mpegts::open(bytes.as_slice()).unwrap().streams[0].units);
+    }
+
+    #[test]
+    fn mpeg_open_reports_a_read_failure_instead_of_falling_back() {
+        struct Unreadable;
+        impl ByteSource for Unreadable {
+            fn len(&self) -> u64 {
+                188 * 8
+            }
+            fn read_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+                Err(std::io::Error::other("unreadable at open"))
+            }
+        }
+
+        let fmt = mpegts::Format::Ts { packet_size: 188, sync_offset: 0 };
+        let mut timing = MpegClock::new(true);
+        let failed = open_mpeg("clip.ts", fmt, Arc::new(Unreadable), &mut timing, &mut None);
+        assert!(matches!(failed, Some(Err(MediaError::Io(_)))), "a read failure fell back instead of reporting: {:?}", failed.map(|r| r.map(|_| ())));
+        assert!(!timing.applied, "a failed read applied a clock");
+        // Bytes the demuxer itself refuses still fall back to the other reader.
+        let refused = open_mpeg("clip.ts", fmt, Arc::new(vec![0u8; 188 * 8]), &mut MpegClock::new(true), &mut None);
+        assert!(refused.is_none(), "a refused file no longer falls back");
     }
 
     #[test]

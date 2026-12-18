@@ -6,6 +6,7 @@
 //! The table is the persistent [`Store`]'s file namespace: imported media, saved projects and
 //! auto-saves survive reloads ([`crate::persist`]); render outputs don't (they download).
 
+use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use effectcraft_engine::Services;
@@ -14,7 +15,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 use crate::media_handoff::Accepted;
-use crate::store::Store;
+use crate::store::{Store, canonical_path};
 
 /// The page's store (each worker has its own, unpersisted).
 pub static STORE: LazyLock<Arc<Store>> = LazyLock::new(|| {
@@ -54,6 +55,53 @@ pub fn get_for_worker(path: &str) -> Option<(Arc<[u8]>, u64)> {
 pub fn add_to_pool(pool: &effectcraft_media::MediaPool, path: &str, bytes: Arc<[u8]>) {
     pool.add_bytes(path, bytes.clone());
     ACCEPTED.record(&STORE, path, bytes);
+    sync_prior(path);
+}
+
+/// Persist `path`'s kept picture-clock revision beside the table ([`Store::put_prior`]), so
+/// a restart does not strand the edit that needs it. Only ever writes: a prior that stops
+/// being kept in memory is revalidated (and dropped) at restore time, because the table may
+/// still hold the indexed replacement the prior is needed against.
+fn sync_prior(path: &str) {
+    if crate::is_worker() {
+        return;
+    }
+    if let Some(bytes) = ACCEPTED.picture_prior(path)
+        && !STORE.prior(path).is_some_and(|stored| Arc::ptr_eq(&stored, &bytes))
+    {
+        STORE.put_prior(path, bytes);
+    }
+}
+
+/// Re-attach persisted picture-clock revisions after a restart: for each stored prior whose
+/// table file now only plays indexed, keep it beside the accepted replacement so
+/// [`reconcile_accepted`] can swap it in for a picture-clock edit. A prior the table file
+/// no longer needs (it keeps the picture clock itself, or is gone) is dropped; one whose
+/// replacement cannot be read right now is left stored for the next visit.
+pub fn restore_priors() {
+    for (path, prior) in STORE.priors() {
+        let Some((current, _)) = ACCEPTED.for_worker(&STORE, &path) else {
+            STORE.remove_prior(&path);
+            continue;
+        };
+        if Arc::ptr_eq(&current, &prior) {
+            continue;
+        }
+        match effectcraft_media::probe_picture_clock_bytes_outcome(&path, current) {
+            Ok(f) if f.mpeg_picture_clock => {
+                STORE.remove_prior(&path);
+            }
+            Ok(_) if effectcraft_media::probe_picture_clock_bytes(&path, prior.clone()).is_ok() => {
+                if ACCEPTED.attach_prior(&path, prior) {
+                    log::info!("footage {path}: kept the stored picture-clock revision beside its replacement");
+                }
+            }
+            Ok(_) => {
+                STORE.remove_prior(&path);
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 /// The page pool [`reconcile_accepted`] installs restored revisions into (the session's pool
@@ -73,16 +121,45 @@ pub fn source_identity(path: &str) -> Option<(u64, u64)> {
 }
 
 /// Remove a stored file and forget its accepted revision with it, so a later job is not sent
-/// retained bytes browser storage no longer holds. Returns whether either existed.
+/// retained bytes browser storage no longer holds. Returns whether any existed.
 pub fn remove_stored(path: &str) -> bool {
     let table = STORE.remove_file(path);
     let accepted = ACCEPTED.remove(path);
-    table || accepted
+    let prior = STORE.remove_prior(path);
+    table || accepted || prior
 }
 
 /// Forget `path`'s accepted revision (its stored file was cleared by kind).
 pub fn forget_accepted(path: &str) {
     ACCEPTED.remove(path);
+    STORE.remove_prior(path);
+}
+
+/// Canonical paths some edit of the current project plays on the MPEG picture clock, as of
+/// the last [`reconcile_accepted`] (or [`note_picture_paths`] at startup). The importer
+/// consults it before installing indexed-only bytes that would strand such an edit: it is
+/// not told which edit a probe feeds, only the path.
+static PICTURE_PATHS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// Remember which paths `project` plays on the picture clock (see [`PICTURE_PATHS`]).
+pub fn note_picture_paths(project: &Project) {
+    let paths = project
+        .items
+        .values()
+        .flat_map(|item| {
+            let own = match &item.kind {
+                ItemKind::Footage(f) if f.mpeg_picture_clock => Some(canonical_path(&f.path)),
+                _ => None,
+            };
+            let proxy = item.proxy.as_ref().filter(|p| p.enabled && p.footage.mpeg_picture_clock).map(|p| canonical_path(&p.footage.path));
+            [own, proxy].into_iter().flatten()
+        })
+        .collect();
+    *PICTURE_PATHS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(paths);
+}
+
+fn picture_sibling(path: &str) -> bool {
+    PICTURE_PATHS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|paths| paths.contains(&canonical_path(path)))
 }
 
 /// Put back, per path, the accepted revision the project's strictest timing clock can play
@@ -91,10 +168,11 @@ pub fn forget_accepted(path: &str) {
 /// replaced before the engine committed the edit; Redo needs the replacement again. Called
 /// every frame and before a frame render; a no-op unless a kept revision must swap.
 pub fn reconcile_accepted(project: &Project) {
+    note_picture_paths(project);
     let swaps = ACCEPTED.reconcile(|path| {
         project.items.values().any(|item| {
-            matches!(&item.kind, ItemKind::Footage(f) if f.path == path && f.mpeg_picture_clock)
-                || item.proxy.as_ref().is_some_and(|p| p.enabled && p.footage.path == path && p.footage.mpeg_picture_clock)
+            matches!(&item.kind, ItemKind::Footage(f) if canonical_path(&f.path) == path && f.mpeg_picture_clock)
+                || item.proxy.as_ref().is_some_and(|p| p.enabled && canonical_path(&p.footage.path) == path && p.footage.mpeg_picture_clock)
         })
     });
     if swaps.is_empty() {
@@ -104,7 +182,12 @@ pub fn reconcile_accepted(project: &Project) {
     for (path, bytes) in swaps {
         log::info!("footage {path}: restored the accepted revision the project's timing clock can play");
         if let Some(pool) = &pool {
-            pool.add_bytes(&path, bytes);
+            // The pool keys bytes by the raw path an edit spells; install under both
+            // spellings of the canonical path so either edit reads the restored revision.
+            pool.add_bytes(&path, bytes.clone());
+            if let Some(stripped) = path.strip_prefix('/') {
+                pool.add_bytes(stripped, bytes);
+            }
         }
     }
 }
@@ -287,6 +370,27 @@ impl effectcraft_engine::Importer for WebImporter {
 impl WebImporter {
     fn probe_bytes(&self, path: &str, mpeg_picture_clock: bool) -> Result<(Footage, Option<String>), String> {
         let (bytes, version) = get_versioned(path).ok_or_else(|| format!("{path}: not loaded (import it with File ▸ Import or drop it on the page)"))?;
+        if !mpeg_picture_clock && picture_sibling(path) {
+            // One accepted revision serves every edit of this path. Installing bytes that
+            // only play indexed would either strand the picture-clock sibling or, through
+            // [`reconcile_accepted`]'s precedence, silently restore the old bytes beneath
+            // this edit's reloaded metadata. Refuse before anything is installed or
+            // committed, so the reload reports the conflict instead; reloading (or
+            // removing) the picture-clock edit first lets this one through. Only a readable
+            // indexed-only replacement is refused this way: an unreadable one keeps the
+            // probe's own error, and bytes no picture revision is held against (the prior
+            // is already gone) change nothing for the sibling.
+            let indexed_only = matches!(effectcraft_media::probe_picture_clock_bytes_outcome(path, bytes.clone()), Ok(f) if !f.mpeg_picture_clock);
+            let held = ACCEPTED.kept_picture(path)
+                || ACCEPTED
+                    .for_worker(&STORE, path)
+                    .is_some_and(|(current, _)| !Arc::ptr_eq(&current, &bytes) && effectcraft_media::probe_picture_clock_bytes(path, current).is_ok());
+            if indexed_only && held {
+                return Err(format!(
+                    "{path}: another edit of this file uses the MPEG picture clock and the replacement does not keep it; reload refused so neither edit plays the wrong revision (reload or remove the picture-clock edit first)"
+                ));
+            }
+        }
         // What the file left out (streams nothing can play, textures over the limits) comes back
         // as the import's warning, the same as through a file-based importer. Refused bytes never
         // reach the pool, so items sharing the path keep playing what they had. The install
@@ -316,6 +420,7 @@ impl WebImporter {
             }
         }
         ACCEPTED.record_probed(path, bytes, version, picture);
+        sync_prior(path);
         Ok(probed)
     }
 }
