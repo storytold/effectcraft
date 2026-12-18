@@ -26,6 +26,8 @@ use crate::{Event, Session};
 pub struct ExportJob<'a> {
     /// Fail if a continuous vector and its fallback both fail during the draw.
     pub strict_footage: bool,
+    /// Background Stop remains observable after the final frame callback.
+    pub stop: Option<&'a AtomicBool>,
     pub project: &'a Project,
     pub footage: &'a dyn FootageSource,
     pub expr: Option<&'a dyn ExprHost>,
@@ -493,6 +495,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             }
             let job = ExportJob {
                 strict_footage: w.strict_footage,
+                stop: Some(&shared.cancel),
                 project: &w.project,
                 footage: w.footage.as_ref(),
                 expr: w.expr.as_deref(),

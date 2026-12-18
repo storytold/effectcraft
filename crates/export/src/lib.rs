@@ -120,6 +120,9 @@ pub struct Job<'a> {
 pub struct JobOptions<'a> {
     /// Stop when neither the continuous vector nor its fallback produced a frame.
     pub strict_footage: bool,
+    /// Render Queue stop requests can arrive after the last progress callback,
+    /// while a strict export is replacing existing files.
+    pub stop: Option<&'a std::sync::atomic::AtomicBool>,
     /// The render log written next to the output.
     pub log: RenderLog,
     /// What the log calls the job (e.g. "#2 Main Comp").

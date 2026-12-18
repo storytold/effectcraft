@@ -3,7 +3,7 @@
 //! and premultiplied output, the solo and guide-layer overrides, the render log, storage
 //! overflow, PCM audio formats and the compositor a job renders on.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use effectcraft_color::Label;
@@ -427,6 +427,7 @@ fn strict_export_publishes_replacements_only_after_the_last_draw() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(pattern);
         let prior = dir.path().join(first);
+        let stop = AtomicBool::new(false);
         std::fs::write(&prior, b"old").unwrap();
         let job = Job {
             project: &p,
@@ -439,7 +440,7 @@ fn strict_export_publishes_replacements_only_after_the_last_draw() {
             path: path.to_str().unwrap(),
             sink: None,
             nested_switches: true,
-            options: JobOptions { strict_footage: true, ..Default::default() },
+            options: JobOptions { strict_footage: true, stop: Some(&stop), ..Default::default() },
         };
         let result = export(&job, &mut |progress| {
             assert_eq!(std::fs::read(&prior).unwrap(), b"old");
@@ -448,6 +449,17 @@ fn strict_export_publishes_replacements_only_after_the_last_draw() {
         assert!(matches!(result, Err(effectcraft_export::ExportError::Cancelled)));
         assert_eq!(std::fs::read(&prior).unwrap(), b"old");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        // The final callback already accepted the batch when Stop arrives.
+        let result = export(&job, &mut |progress| {
+            if progress.done == progress.total {
+                stop.store(true, Ordering::Relaxed);
+            }
+            true
+        });
+        assert!(matches!(result, Err(effectcraft_export::ExportError::Cancelled)), "{result:?}");
+        assert_eq!(std::fs::read(&prior).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        stop.store(false, Ordering::Relaxed);
         let report = export(&job, &mut |_| true).unwrap();
         assert_eq!(report.frames, 3);
         assert!(std::fs::read(&prior).unwrap().starts_with(magic));

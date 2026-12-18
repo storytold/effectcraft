@@ -6,9 +6,10 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::Out;
-use crate::{Result, io as export_io};
+use crate::{ExportError, Result, io as export_io};
 
 #[derive(Default)]
 pub(crate) struct Written {
@@ -197,34 +198,48 @@ impl Written {
         Ok(direct)
     }
 
-    pub fn publish(&mut self) -> Result<()> {
-        self.publish_with(|_| {})
+    pub fn publish(&mut self, stop: Option<&AtomicBool>) -> Result<()> {
+        self.publish_with(stop, |_| {})
     }
 
-    fn publish_with(&mut self, mut before_write: impl FnMut(&str)) -> Result<()> {
+    fn publish_with(&mut self, stop: Option<&AtomicBool>, mut before_write: impl FnMut(&str)) -> Result<()> {
+        let check_stop = || {
+            if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) { Err(ExportError::Cancelled) } else { Ok(()) }
+        };
+        check_stop()?;
         let Some(mut spool) = self.spool.take() else { return Ok(()) };
         let end = spool.metadata().map_err(export_io)?.len();
         let mut undo = Vec::with_capacity(self.replacements.len());
         for (i, output) in self.replacements.iter().enumerate() {
             let next = self.replacements.get(i + 1).map_or(end, |r| r.start);
             before_write(&output.path);
-            let mut publish = || -> io::Result<()> {
-                let mut dst = output.identity.open(&output.path)?;
-                let start = spool.seek(SeekFrom::End(0))?;
-                let len = io::copy(&mut dst, &mut spool)?;
+            let mut publish = || -> Result<()> {
+                let failed = |e: io::Error| export_io(format!("cannot publish {}: {e}", output.path));
+                check_stop()?;
+                let mut dst = output.identity.open(&output.path).map_err(failed)?;
+                let start = spool.seek(SeekFrom::End(0)).map_err(failed)?;
+                let len = io::copy(&mut dst, &mut spool).map_err(failed)?;
+                // Backing up a long movie can outlast the final progress callback.
+                check_stop()?;
                 // Include this frame even if its first write fails partway.
                 undo.push((output, start..start + len));
-                overwrite(&mut dst, &mut spool, output.start..next)
+                overwrite(&mut dst, &mut spool, output.start..next).map_err(failed)?;
+                // Keep the journal until even a stop during the last copy can roll back.
+                check_stop()
             };
-            if let Err(e) = publish() {
-                let mut reason = format!("cannot publish {}: {e}", output.path);
+            if let Err(error) = publish() {
+                let mut failures = String::new();
                 for (prior, bytes) in undo.into_iter().rev() {
                     let restore = prior.identity.open(&prior.path).and_then(|mut dst| overwrite(&mut dst, &mut spool, bytes));
                     if let Err(err) = restore {
-                        reason.push_str(&format!("; cannot restore {}: {err}", prior.path));
+                        failures.push_str(&format!("; cannot restore {}: {err}", prior.path));
                     }
                 }
-                return Err(export_io(reason));
+                return Err(match error {
+                    ExportError::Io(reason) => export_io(format!("{reason}{failures}")),
+                    other if failures.is_empty() => other,
+                    other => export_io(format!("{other}{failures}")),
+                });
             }
         }
         Ok(())
@@ -256,6 +271,28 @@ fn overwrite(dst: &mut File, spool: &mut File, bytes: Range<u64>) -> io::Result<
     dst.set_len(len)
 }
 
+#[test]
+fn stop_between_replacements_restores_the_previous_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    let mut files = Written::default();
+    for path in [&first, &second] {
+        fs::write(path, b"old frame").unwrap();
+        assert!(files.frame(path.to_str().unwrap(), true, b"new").unwrap().is_none());
+    }
+    let stop = AtomicBool::new(false);
+    let result = files.publish_with(Some(&stop), |path| {
+        if path == second.to_str().unwrap() {
+            assert_eq!(fs::read(&first).unwrap(), b"new");
+            stop.store(true, Ordering::Relaxed);
+        }
+    });
+    assert!(matches!(result, Err(ExportError::Cancelled)));
+    assert_eq!(fs::read(first).unwrap(), b"old frame");
+    assert_eq!(fs::read(second).unwrap(), b"old frame");
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -275,7 +312,7 @@ mod tests {
         }
         files.stream(new.to_str().unwrap(), true).unwrap().finish().unwrap();
         let mut observed = false;
-        let result = files.publish_with(|path| {
+        let result = files.publish_with(None, |path| {
             if path == second.to_str().unwrap() {
                 assert_eq!(fs::read(&first).unwrap(), b"new");
                 observed = true;
@@ -303,7 +340,7 @@ mod tests {
             fs::write(path, b"prior").unwrap();
             assert!(files.frame(path.to_str().unwrap(), true, b"updated").unwrap().is_none());
         }
-        let result = files.publish_with(|path| {
+        let result = files.publish_with(None, |path| {
             if path == second.to_str().unwrap() {
                 fs::rename(&first, dir.path().join("moved")).unwrap();
                 fs::write(&first, b"successor").unwrap();
@@ -330,7 +367,7 @@ mod tests {
         stream.finish().unwrap();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         assert_eq!(fs::read(&path).unwrap(), b"old");
-        files.publish().unwrap();
+        files.publish(None).unwrap();
         let after = path.metadata().unwrap();
         assert_eq!(after.ino(), prior.ino());
         assert_eq!(after.mode(), prior.mode());

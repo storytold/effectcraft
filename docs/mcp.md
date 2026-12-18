@@ -105,8 +105,10 @@ strict exports stage replacements privately until rendering succeeds, then
 write to the original files in place to preserve their permissions and ACLs.
 Existing outputs must be readable and writable regular files, not symbolic links.
 Allow temporary space for both the replacements and the original contents.
-Readers can see updates in progress. If publication fails, the exporter tries to
-restore earlier writes. It reports each file it could not restore or remove.
+Readers can see updates in progress. If publication fails or the queue detects
+a stop through the end of the last file copy, the exporter tries to restore
+earlier writes in that output module. A stop may take until the current copy
+finishes. The exporter reports each file it could not restore or remove.
 If cleanup fails, check those files before retrying. **Skip Existing Files** can
 otherwise reuse a partial frame. The temporary backup lasts only for this export.
 

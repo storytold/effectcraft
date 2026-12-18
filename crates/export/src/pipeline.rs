@@ -1035,7 +1035,7 @@ impl<'a> Cx<'a> {
 
     /// All writers have closed and even the last frame passed strict checks.
     pub fn publish_replacements(&self) -> crate::Result<()> {
-        self.written().publish()
+        self.written().publish(self.job.options.stop)
     }
 
     pub fn remove_written_outputs(&self) -> Option<String> {
