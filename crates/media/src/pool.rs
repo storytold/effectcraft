@@ -712,12 +712,12 @@ impl Inner {
         rate.frame_at(t).clamp(0, total - 1) % n
     }
 
-    /// Number of frames in `d` at `rate` (rounded); 0 when `rate.den` is 0 (an invalid rate from a
-    /// project file).
+    /// Number of frames in `d` at `rate` (rounded); 0 when `rate.den` is 0, a guard for footage that
+    /// did not go through project limits.
     fn frame_count(rate: FrameRate, d: Tick) -> i64 {
         let den = TICKS_PER_SECOND as i128 * rate.den as i128;
         if den == 0 {
-            return 0; // a project file can carry a zero denominator
+            return 0;
         }
         ((d.0 as i128 * rate.num as i128 + den / 2) / den) as i64
     }
