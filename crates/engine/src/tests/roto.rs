@@ -1131,6 +1131,28 @@ fn a_correction_painted_while_propagate_runs_keeps_its_frames_with_an_animated_s
     assert!(told, "{:?}", s.events);
 }
 
+/// A second object prompted on frame 15 in the same session leaves the chain keys of the frames before it alone, but
+/// the tracker follows it on those frames too: Propagate tracks them again, not only the frames from 15 on.
+#[test]
+fn a_new_object_in_the_same_session_is_tracked_on_every_frame() {
+    let (mut s, clip, _) = painted(center, "disk-new-object.mov");
+    correct(&mut s, clip, 10);
+    effectcraft_effects::roto::set_model(Some(std::sync::Arc::new(Exact)));
+    let r = s.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both", "wait": true}));
+    effectcraft_effects::roto::set_model(None);
+    r.unwrap();
+    let c = center(15);
+    s.execute_checked("roto.stroke", json!({"layer": clip.0, "frame": 15, "object": 1, "points": line([c[0] - 5.0, c[1]], [c[0] + 5.0, c[1]]), "radius": 3}))
+        .unwrap();
+    let tracker = std::sync::Arc::new(Watched::default());
+    effectcraft_effects::roto::set_model(Some(tracker.clone() as std::sync::Arc<dyn effectcraft_segment::MaskModel>));
+    let r = s.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both", "wait": true}));
+    effectcraft_effects::roto::set_model(None);
+    r.unwrap();
+    let asked = tracker.asked.lock().unwrap().clone();
+    assert!(asked.contains(&0), "the frames before the new object's prompt are tracked again: {asked:?}");
+}
+
 /// A tracker that emits a completed frame before failing must leave only classic results behind.
 #[test]
 fn a_partially_failing_tracker_falls_back_to_the_classic_engine() {

@@ -305,6 +305,9 @@ pub struct FrameTrust {
     pub confidence: f32,
     /// The object is not in this frame (an empty matte).
     pub occluded: bool,
+    /// The instance's objects when it was tracked ([`objects_tag`]): the tracker follows each object on every frame,
+    /// so a frame tracked with other objects is tracked again.
+    pub(crate) objects: u64,
 }
 
 fn trust_cache() -> &'static Mutex<HashMap<u64, FrameTrust>> {
@@ -459,10 +462,15 @@ impl Chain {
         Some(Arc::new(FrameSeg::empty(tracked.w, tracked.h)))
     }
 
+    /// Whether this session's tracker followed the frame with chain key `k`, with the instance's objects as they are now.
+    fn tracked_now(&self, k: u64) -> bool {
+        cached(tracked_key(k), self.opts.scale).is_some() && trust(k).is_some_and(|t| t.objects == objects_tag(&self.data.objects()))
+    }
+
     /// The tracker's trust in frame `f`: from the saved tracking, else from this session's tracking.
     pub fn trust_at(&self, f: i64) -> Option<FrameTrust> {
         if let Some(fr) = self.saved.as_ref().and_then(|t| t.frame(f)) {
-            return Some(FrameTrust { confidence: fr.c, occluded: fr.o });
+            return Some(FrameTrust { confidence: fr.c, occluded: fr.o, objects: objects_tag(&self.data.objects()) });
         }
         trust(*self.keys.get(&f)?)
     }
@@ -709,7 +717,7 @@ impl Chain {
         let (lo_span, hi_span) = (self.data.span[0], self.data.span[1]);
         let needed: Vec<i64> = (lo_span..=hi_span)
             .filter(|f| wanted.is_none_or(|w| w.contains(f)))
-            .filter(|f| self.keys.get(f).is_some_and(|k| self.saved_seg(*f, self.opts.scale).is_none() && cached(tracked_key(*k), self.opts.scale).is_none()))
+            .filter(|f| self.keys.get(f).is_some_and(|k| self.saved_seg(*f, self.opts.scale).is_none() && !self.tracked_now(*k)))
             .collect();
         let (Some(&need_lo), Some(&need_hi)) = (needed.first(), needed.last()) else {
             return Ok(Some(TrackSummary::default()));
@@ -778,6 +786,7 @@ impl Chain {
         let mut summary = TrackSummary::default();
         // A frame is finished when every object has reported it (the objects' mattes are united).
         let mut pending = pending::PendingMasks::new(objects.len(), max_pending_bytes);
+        let tag = objects_tag(&self.data.objects());
         let finish = |g: i64, parts: Vec<Option<effectcraft_segment::TrackedFrame>>, summary: &mut TrackSummary, progress: &mut dyn FnMut(usize)| {
             if !wanted.is_none_or(|w| w.contains(&g)) {
                 return;
@@ -810,7 +819,7 @@ impl Chain {
                 parts.push(seg);
             }
             store(tracked_key(key), self.opts.scale, Arc::new(effectcraft_track::roto::FrameSeg::union(parts)));
-            trust_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(tracked_key(key), FrameTrust { confidence, occluded });
+            trust_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(tracked_key(key), FrameTrust { confidence, occluded, objects: tag });
             summary.frames += 1;
             summary.occluded += usize::from(occluded);
             summary.min_confidence = if summary.frames == 1 { confidence } else { summary.min_confidence.min(confidence) };
@@ -1089,9 +1098,14 @@ impl SavedTracking {
     }
 }
 
-/// What a saved frame of tracking was made from: its chain key, and every object of the instance. The tracker
-/// follows each object on every frame, also before that object's first prompt, so a new object can change frames
-/// whose chain key it leaves alone.
+/// The instance's objects, as [`FrameTrust::objects`] records them.
+fn objects_tag(objects: &[u32]) -> u64 {
+    frame_stamp(0, objects)
+}
+
+/// What a saved frame of tracking was made from ([`TrackFrame::k`]): its chain key, and every object of the instance.
+/// The tracker follows each object on every frame, also before that object's first prompt, so a new object can change
+/// frames whose chain key it leaves alone.
 fn frame_stamp(key: u64, objects: &[u32]) -> u64 {
     let mut h = key ^ 0x6f62_6a65_6374_7321;
     for o in objects {
@@ -1173,11 +1187,12 @@ pub fn tracks_of(ch: &Chain) -> Option<TrackCache> {
     // not track again stays (a project reopened and propagated with nothing new to track must keep its tracking).
     let saved = ch.saved.as_ref().filter(|t| t.cache.model == model);
     let ids = ch.data.objects();
+    let tag = objects_tag(&ids);
     // The grid of the frames saved now: a kept frame's key includes the layer size, so it shares the grid.
     let mut size = None;
     let mut frames = BTreeMap::new();
     for (f, k) in &ch.keys {
-        if let (Some(seg), Some(t)) = (cached(tracked_key(*k), 1.0), trust(*k)) {
+        if let (Some(seg), Some(t)) = (cached(tracked_key(*k), 1.0), trust(*k).filter(|t| t.objects == tag)) {
             size.get_or_insert([seg.w, seg.h]);
             frames.insert(
                 *f,
@@ -1968,7 +1983,7 @@ mod tests {
                 store(tracked_key(key), scale, seg.clone());
                 store(object_key(key, 1), scale, seg.clone());
             }
-            trust_cache().lock().unwrap().insert(tracked_key(key), FrameTrust { confidence: 0.9, occluded: false });
+            trust_cache().lock().unwrap().insert(tracked_key(key), FrameTrust { confidence: 0.9, occluded: false, objects: 0 });
         }
         chain.forget_tracking();
         assert!(chain.model.is_none());
@@ -2169,7 +2184,7 @@ mod tests {
         let seg = Arc::new(FrameSeg::empty(200, 160));
         for k in chain.keys.values() {
             store(tracked_key(*k), 1.0, seg.clone());
-            trust_cache().lock().unwrap().insert(tracked_key(*k), FrameTrust { confidence: 0.9, occluded: false });
+            trust_cache().lock().unwrap().insert(tracked_key(*k), FrameTrust { confidence: 0.9, occluded: false, objects: objects_tag(&objects) });
         }
         let made = tracks_of(&chain).expect("the frames tracked now");
         forget(chain.keys.values().copied());
