@@ -218,6 +218,11 @@ pub(crate) fn file_stamp(path: &str) -> FileStamp {
 /// after it was stamped has a newer stamp, and is read again next time).
 pub(crate) fn read(path: &str) -> std::io::Result<String> {
     note_file(path, file_stamp(path));
+    // Only a regular file: opening a FIFO (or a device) to read would wait for a writer, and a
+    // config or LUT path comes from a project file.
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
     std::fs::read_to_string(path)
 }
 

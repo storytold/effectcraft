@@ -586,6 +586,12 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
                 session.config = Some(std::sync::Arc::new(effectcraft_engine::config::DirConfig::new(dir)));
             }
             session.load_settings();
+            let project = files.iter().find(|f| is_project_file(f)).cloned();
+            // The untitled project gets Settings ▸ Project ▸ Default OCIO Config (or $OCIO's),
+            // unless a project or the demo replaces it: that one gives its own OCIO notice.
+            if project.is_none() && !demo {
+                session.seed_launch_project_color();
+            }
             // Fit the window to its monitor, or put it back where it was (still hidden).
             let saved_window = session.config.as_deref().and_then(window::load);
             let opened = cc.winit_window().map(|w| window::restore(w, saved_window));
@@ -593,10 +599,11 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
             // a toast).
             let _ = session.execute("file.runStartupScripts", json!({}));
             let recovery = if control_port.is_none() { session.begin_recovery() } else { None };
-            let project = files.iter().find(|f| is_project_file(f)).cloned();
             if let Some(p) = project {
                 if let Err(e) = session.execute("file.open", json!({"path": p})) {
                     log::warn!("{p}: {e}");
+                    // The untitled project stays.
+                    session.seed_launch_project_color();
                 }
             } else if demo {
                 let _ = session.execute("file.openDemoProject", json!({}));

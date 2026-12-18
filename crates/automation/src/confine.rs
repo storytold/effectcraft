@@ -124,6 +124,8 @@ const READS: &[(&str, &[&str])] = &[
     ("file.checkOutput", &["path"]),
     // Reads the template at `path`; what it writes is in `MIXED_WRITES`.
     ("templates.create", &["path"]),
+    // Reads the OCIO config it is given (a relative path would resolve outside the roots).
+    ("file.projectSettings", &["ocioConfig"]),
 ];
 
 /// Commands that read some parameters (listed in [`READS`]) and write others.
@@ -366,6 +368,10 @@ impl Confinement {
         let mut gave_a_file = false;
         for key in named {
             let Some(v) = params.get(*key).filter(|v| !v.is_null()) else { continue };
+            // An empty OCIO config clears it: no file.
+            if id == "file.projectSettings" && v.as_str().is_some_and(|s| s.trim().is_empty()) {
+                continue;
+            }
             given = true;
             let paths: Vec<&Value> = match v {
                 Value::Array(a) => a.iter().collect(),
@@ -377,6 +383,8 @@ impl Confinement {
                     Some(s) if matches!(id, "render.preRender" | "file.createProxy") && !looks_like_path(s) => {}
                     Some(s) => {
                         gave_a_file |= v.is_string();
+                        // The engine trims the OCIO config path before reading it: check that path.
+                        let s = if id == "file.projectSettings" { s.trim() } else { s };
                         self.check(s, access)?;
                         if QUEUES_AN_OUTPUT.contains(&id) || id.starts_with("renderQueue.") {
                             self.check_render_folder(s)?;
@@ -678,6 +686,12 @@ impl Services for ConfinedServices {
     fn full_path(&self, path: &str) -> Option<String> {
         self.inner.full_path(path)
     }
+    fn read_restricted(&self) -> bool {
+        true
+    }
+    fn may_read(&self, path: &str) -> bool {
+        self.inside(path)
+    }
 }
 
 /// Whether a `prefs.set` key reaches the Scripting page. `Prefs::set` turns the key into a JSON
@@ -903,12 +917,21 @@ mod tests {
             ("mediaBrowser.list", "path"),
             ("face.model.install", "path"),
             ("templates.create", "path"),
+            ("file.projectSettings", "ocioConfig"),
         ] {
             for bad in ["t.ectemplate".to_string(), "../elsewhere/t.ectemplate".to_string(), up.clone(), p(&outside, "t.ectemplate")] {
                 assert!(c.check_command(id, &serde_json::json!({key: bad})).is_err(), "{id} {key}={bad}");
             }
             assert!(c.check_command(id, &serde_json::json!({key: p(&read, "t.ectemplate")})).is_ok(), "{id} in a read root");
         }
+        // An empty OCIO config clears it: not a path to check.
+        assert!(c.check_command("file.projectSettings", &serde_json::json!({"ocioConfig": ""})).is_ok());
+        // Spaces around it are trimmed, as the engine does; outside the roots is still refused.
+        assert!(c.check_command("file.projectSettings", &serde_json::json!({"ocioConfig": format!("  {}  ", p(&read, "c.ocio"))})).is_ok());
+        assert!(c.check_command("file.projectSettings", &serde_json::json!({"ocioConfig": format!("  {}  ", p(&outside, "c.ocio"))})).is_err());
+        // What the engine checks an OCIO config's LUT files with before loading it.
+        let services = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), c.clone());
+        assert!(services.read_restricted() && services.may_read(&p(&read, "a.cube")) && !services.may_read(&p(&outside, "a.cube")));
         // Batched too.
         let steps = serde_json::json!({"steps": [{"command": "essential.templateInfo", "params": {"path": "t.ectemplate"}}]});
         assert!(c.check_command("engine.batch", &steps).is_err());

@@ -58,9 +58,10 @@ fn substitute(v: &Value, results: &[Value]) -> Result<Value> {
 ///
 /// `engine.batch`, `file.runScript` and `script.run` are refused inside a batch. Successful
 /// steps are folded into one undo step named `label` (default "Batch"). With the default
-/// `atomic: true`, a failing step restores the project, history and editor state, drops the
-/// events the batch published, sanitizes the editor against the failing intermediate state (so
-/// no pre-batch IME token is revived) and keeps the higher process IME revision; with
+/// `atomic: true`, a failing step restores the project, history and editor state (and the
+/// project's OCIO refusal and OCIO-variable notice state), drops the events the batch
+/// published, sanitizes the editor against the failing intermediate state (so no pre-batch IME
+/// token is revived) and keeps the higher process IME revision; with
 /// `atomic: false` the steps before the failure stay applied. Either way the error names the
 /// failing step and command.
 fn batch(s: &mut Session, p: &Value) -> Result<Value> {
@@ -68,6 +69,9 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let label = str_p(p, "label").unwrap_or("Batch").to_string();
     let atomic = p.get("atomic").and_then(Value::as_bool).unwrap_or(true);
     let (project, history, state) = (s.project.clone(), s.history.clone(), s.state.clone());
+    // The project's OCIO refusal, and whether the `OCIO` variable's notice was given: both go
+    // back with the project and the events.
+    let (ocio_refused, ocio_env_noticed) = (s.ocio_refused.clone(), s.ocio_env_noticed);
     let (saved, saved_generation) = (s.saved_project.clone(), s.saved_baseline_generation);
     // The state `fold` looks for in the undo stack: the one before the batch's first undo step. A
     // step that replaces the project without an undo step (a plug-in load upgrading the project's
@@ -120,6 +124,7 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     s.history = history;
                     s.state = state;
                     s.events.truncate(event_mark);
+                    (s.ocio_refused, s.ocio_env_noticed) = (ocio_refused.clone(), ocio_env_noticed);
                     s.sanitize_after_replacement(edited.as_ref());
                     s.ime_revision = s.ime_revision.max(interim_revision);
                     s.plugin_instances_stale();
