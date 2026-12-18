@@ -202,12 +202,13 @@ fn the_commands_folders_bind_calls_to_the_window_too() {
 
 #[test]
 fn client_roots_block_inferred_footage_reads_only_when_bridged() {
-    let dir = temp("recovery");
+    let dir = tempfile::tempdir().unwrap();
     let token = generate_token().unwrap();
     let (port, seen) = fake_window(token.clone());
-    publish(&dir, port, &token);
-    let root = temp("recovery-own").canonicalize().unwrap();
-    let mut cfg = config(&dir, allowed);
+    publish(dir.path(), port, &token);
+    let media = tempfile::tempdir().unwrap();
+    let root = media.path().canonicalize().unwrap();
+    let mut cfg = config(dir.path(), allowed);
     cfg.read_roots = vec![root.clone()];
     let mut b = live(cfg).unwrap();
     let path = root.join("selected.ts");
@@ -232,7 +233,7 @@ fn client_roots_block_inferred_footage_reads_only_when_bridged() {
     assert_eq!(b.exec("engine.batch", query).unwrap()["from"], "window");
 
     // With only the window's own folders, it can enforce the grant itself.
-    let mut window = live(config(&dir, allowed)).unwrap();
+    let mut window = live(config(dir.path(), allowed)).unwrap();
     assert_eq!(window.exec("footage.check", json!({})).unwrap()["from"], "window");
 
     let mut local = Backend::headless(Session::default());

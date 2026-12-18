@@ -38,6 +38,11 @@ the window cannot enforce those extra roots on footage paths it discovers itself
 footage. The bridge refuses these commands even inside a batch. Opening a project counts because
 the desktop checks its footage automatically.
 
+`--headless` starts a separate session. Changes there do not update the open window.
+Save any unsaved desktop edits first. Open the saved project in the headless session
+from an allowed folder, make your changes, and use `file.saveAs` to save a new copy
+under a write root. Open that copy in the desktop window to continue editing.
+
 These core tools follow the same conventions as FilmCraft #28. Call `tools/list` for
 the full catalog exposed by your current session, including any bridge-only tools:
 
