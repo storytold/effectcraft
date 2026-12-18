@@ -9,7 +9,14 @@ use effectcraft_time::Tick;
 use super::{PrerenderCx, TaskCtl, isolate, movie_span};
 
 type Instance = (ItemId, LayerId);
-type Paths = HashSet<Vec<Instance>>;
+type Paths = HashMap<Vec<Instance>, HashSet<i64>>;
+
+#[derive(Clone, Copy)]
+enum Playback {
+    Editable,
+    Movie { at: usize, frame: i64 },
+    Isolated,
+}
 
 struct Child {
     index: usize,
@@ -23,6 +30,7 @@ struct Scan<'a> {
     footage: &'a dyn effectcraft_render::FootageSource,
     ctl: &'a TaskCtl,
     children: HashMap<ItemId, Vec<Child>>,
+    movies: HashSet<Instance>,
     steps: usize,
 }
 
@@ -40,7 +48,15 @@ impl Scan<'_> {
 
     /// Walk one actual sample. A branch past the renderer's depth limit
     /// contributes no picture, but the rest of the layers still draw.
-    fn sample(&mut self, project: &Project, cid: ItemId, t: Tick, path: &mut Vec<Instance>, visit: &mut impl FnMut(&[Instance])) -> Result<(), String> {
+    fn sample(
+        &mut self,
+        project: &Project,
+        cid: ItemId,
+        t: Tick,
+        path: &mut Vec<Instance>,
+        playback: Playback,
+        visit: &mut impl FnMut(&[Instance], Playback),
+    ) -> Result<(), String> {
         if path.len() >= 16 {
             return Ok(());
         }
@@ -48,11 +64,14 @@ impl Scan<'_> {
         let mut eval = effectcraft_render::EvalCtx::new(project, cid, comp, t);
         eval.expr = self.expr;
         eval.footage = Some(self.footage);
+        // Solo is a renderer switch. Editable interchange sequences retain
+        // every enabled video clip until a movie replaces that subtree.
+        let solo = !matches!(playback, Playback::Editable) && comp.any_solo();
         for i in 0..self.children.get(&cid).map_or(0, Vec::len) {
             self.charge()?;
             let child = &self.children[&cid][i];
             let layer = &comp.layers[child.index];
-            if !layer.has_video() || !layer.is_active_at(t) {
+            if !layer.has_video() || !layer.is_active_at(t) || (solo && !layer.switches.solo) {
                 continue;
             }
             let LayerSource::Comp { item } = layer.source else { continue };
@@ -64,9 +83,20 @@ impl Scan<'_> {
             if !source.covers(lt) {
                 continue;
             }
-            path.push((cid, layer.id));
+            let instance = (cid, layer.id);
+            let playback = if matches!(playback, Playback::Editable) && self.movies.contains(&instance) {
+                // The editable clip starts at movie frame zero at its in point.
+                // The bake itself starts on the snapped composition frame.
+                let (bake_start, _) = movie_span(comp, layer);
+                let elapsed = t - layer.in_point.max(Tick::ZERO);
+                let frame = comp.frame_rate.frame_at(bake_start).saturating_add(comp.frame_rate.frame_at(elapsed));
+                Playback::Movie { at: path.len(), frame }
+            } else {
+                playback
+            };
+            path.push(instance);
             if child.overridden {
-                visit(path);
+                visit(path, playback);
             }
             if self.children.contains_key(&item) {
                 // Evaluate descendant time remaps with the same Essential
@@ -77,10 +107,10 @@ impl Scan<'_> {
                 let rate = source.frame_rate;
                 let (frame, weight) = effectcraft_render::frame_position(lt, rate);
                 if comp.enable_frame_blending && layer.switches.frame_blend != FrameBlend::Off && weight > 1e-6 {
-                    self.sample(p, item, rate.tick_of(frame), path, visit)?;
-                    self.sample(p, item, rate.tick_of(frame.saturating_add(1)), path, visit)?;
+                    self.sample(p, item, rate.tick_of(frame), path, playback, visit)?;
+                    self.sample(p, item, rate.tick_of(frame.saturating_add(1)), path, playback, visit)?;
                 } else {
-                    self.sample(p, item, lt, path, visit)?;
+                    self.sample(p, item, lt, path, playback, visit)?;
                 }
             }
             path.pop();
@@ -92,7 +122,7 @@ impl Scan<'_> {
 /// Check before creating any movies. Below the first movie on a path, the
 /// same source reached through a different layer is a different obligation.
 pub(super) fn required(cx: &PrerenderCx, project: &Project, root: ItemId, plan: &[Instance], ctl: &TaskCtl) -> Result<HashSet<Instance>, String> {
-    let scan = Scan { expr: cx.expr.as_deref(), footage: cx.footage.as_ref(), ctl, children: HashMap::new(), steps: STEPS };
+    let scan = Scan { expr: cx.expr.as_deref(), footage: cx.footage.as_ref(), ctl, children: HashMap::new(), movies: HashSet::new(), steps: STEPS };
     required_within(scan, project, root, plan)
 }
 
@@ -102,15 +132,14 @@ fn required_within(mut scan: Scan<'_>, project: &Project, root: ItemId, plan: &[
         return Ok(HashSet::new());
     }
     let carriers = effectcraft_interchange::override_carriers(project, root);
-    let movies: HashSet<_> = plan.iter().copied().filter(|k| carriers.contains(k)).collect();
-    if movies.is_empty() {
-        return Ok(movies);
+    scan.movies = plan.iter().copied().filter(|k| carriers.contains(k)).collect();
+    if scan.movies.is_empty() {
+        return Ok(scan.movies);
     }
     let mut cycles = HashMap::new();
     for (&cid, comp) in project.comps() {
-        let solo = comp.any_solo();
         for (index, layer) in comp.layers.iter().enumerate() {
-            if !carriers.contains(&(cid, layer.id)) || layer.environment || (solo && !layer.switches.solo) {
+            if !carriers.contains(&(cid, layer.id)) || layer.environment {
                 continue;
             }
             let LayerSource::Comp { item } = layer.source else { continue };
@@ -130,11 +159,14 @@ fn required_within(mut scan: Scan<'_>, project: &Project, root: ItemId, plan: &[
         if t >= comp.duration {
             break;
         }
-        scan.sample(project, root, t, &mut path, &mut |route| {
-            if let Some(i) = route.iter().position(|k| movies.contains(k)) {
-                let paths = needed.entry(route[i]).or_default();
-                if !paths.contains(&route[i..]) {
-                    paths.insert(route[i..].to_vec());
+        scan.sample(project, root, t, &mut path, Playback::Editable, &mut |route, playback| {
+            if let Playback::Movie { at, frame } = playback {
+                let paths = needed.entry(route[at]).or_default();
+                let suffix = &route[at..];
+                if let Some(frames) = paths.get_mut(suffix) {
+                    frames.insert(frame);
+                } else {
+                    paths.insert(suffix.to_vec(), HashSet::from([frame]));
                 }
             }
         })?;
@@ -152,8 +184,13 @@ fn required_within(mut scan: Scan<'_>, project: &Project, root: ItemId, plan: &[
             if t >= end || t >= comp.duration {
                 break;
             }
-            scan.sample(&isolated, cid, t, &mut path, &mut |route| {
-                missing.remove(route);
+            scan.sample(&isolated, cid, t, &mut path, Playback::Isolated, &mut |route, _| {
+                if let Some(frames) = missing.get_mut(route) {
+                    frames.remove(&frame);
+                    if frames.is_empty() {
+                        missing.remove(route);
+                    }
+                }
             })?;
             if missing.is_empty() {
                 break;
@@ -162,7 +199,7 @@ fn required_within(mut scan: Scan<'_>, project: &Project, root: ItemId, plan: &[
         if !missing.is_empty() {
             let name = project.item(cid).map_or("", |it| it.name.as_str());
             return Err(format!(
-                "cannot pre-render Essential Properties for {name} ▸ {}: no frame at the composition's frame rate samples a visible override",
+                "cannot pre-render Essential Properties for {name} ▸ {}: no frame at the composition's frame rate samples a visible override at the exported clip time",
                 layer.name
             ));
         }
@@ -191,7 +228,7 @@ fn movie_scans_continue_the_root_scan_budget() {
     }
     let ctl = TaskCtl::default();
     let check = |plan: &[Instance], steps| {
-        let scan = Scan { expr: s.expr.as_deref(), footage: s.footage.as_ref(), ctl: &ctl, children: HashMap::new(), steps };
+        let scan = Scan { expr: s.expr.as_deref(), footage: s.footage.as_ref(), ctl: &ctl, children: HashMap::new(), movies: HashSet::new(), steps };
         required_within(scan, &s.project, host, plan)
     };
 

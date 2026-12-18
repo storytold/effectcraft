@@ -537,6 +537,8 @@ pub struct EffectcraftApp {
     pub command_inbox: Option<Receiver<String>>,
     /// Pointer position in comp pixels (Info panel).
     pub(crate) pointer_comp: Option<[f32; 2]>,
+    /// The Type tool's text layouts while the pointer moves ([`panels::viewer_text`]).
+    pub(crate) text_hover: std::cell::RefCell<panels::viewer_text::HoverLayouts>,
     pub(crate) dialog_state: panels::dialogs::DialogState,
     pub integrated_titlebar: bool,
     /// Audio preview while playing (audio clock drives playback).

@@ -883,3 +883,60 @@ fn a_deep_branch_does_not_hide_a_shallow_override_in_the_same_movie() {
         std::sync::Arc::make_mut(&mut f.s.project).comp_mut(both).unwrap().layers.reverse();
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn editable_timeline_essential_clip_stays_required_beside_solo() {
+    let mut f = overridden_timeline("override-editable-solo");
+    let root = f.s.active_comp_id().unwrap();
+    let overridden = f.s.project.comp(root).unwrap().layers[0].id;
+    let other = f.s.execute("layer.newSolid", json!({"name": "Solo reference", "color": "#00ff00"})).unwrap()["layer"].as_u64().unwrap();
+    let comp = std::sync::Arc::make_mut(&mut f.s.project).comp_mut(root).unwrap();
+    comp.layer_mut(crate::project::LayerId(other)).unwrap().switches.solo = true;
+    assert!(!comp.layer(overridden).unwrap().switches.solo && comp.layer(overridden).unwrap().switches.video);
+    assert!(effectcraft_interchange::plan_prerender(&f.s.project, root, &Default::default()).contains(&(root, overridden)));
+
+    f.s.exporter = None;
+    f.write("Solo.xml", b"earlier timeline");
+    let err = f.s.execute("file.exportTimeline", json!({"path": f.text("Solo.xml")})).unwrap_err().to_string();
+    assert!(err.contains("Inner") && err.contains("export is not available in this build"), "{err}");
+    assert_eq!(f.read("Solo.xml"), b"earlier timeline");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn editable_timeline_essential_clip_requires_a_baked_frame_inside_its_trim() {
+    use effectcraft_time::{FrameRate, Tick};
+
+    let mut f = overridden_timeline("override-editable-bake-trim");
+    let movie_comp = f.s.active_comp_id().unwrap();
+    let t = |hundredths| Tick::from_units(hundredths, 100);
+    let movie = {
+        let comp = std::sync::Arc::make_mut(&mut f.s.project).comp_mut(movie_comp).unwrap();
+        let clip = &mut comp.layers[0];
+        // At movie frame 0 the nested picture has not started. At frame 1
+        // (0.10 s) it has, but the parent initially stops reading before it.
+        clip.start_time = t(5);
+        (movie_comp, clip.id)
+    };
+    f.comp("Editable parent");
+    let root = f.s.active_comp_id().unwrap();
+    f.s.execute("layer.addItem", json!({"item": movie_comp.0})).unwrap();
+    let comp = std::sync::Arc::make_mut(&mut f.s.project).comp_mut(root).unwrap();
+    comp.frame_rate = FrameRate::new(100, 1);
+    let parent = &mut comp.layers[0];
+    parent.start_time = -t(5);
+    parent.out_point = t(4);
+    assert_eq!(effectcraft_interchange::plan_prerender(&f.s.project, root, &Default::default()), [movie]);
+
+    f.write("Trim.xml", b"earlier timeline");
+    let err = f.s.execute("file.exportTimeline", json!({"path": f.text("Trim.xml")})).unwrap_err().to_string();
+    assert!(err.contains("no frame at the composition's frame rate"), "{err}");
+    assert_eq!(f.read("Trim.xml"), b"earlier timeline");
+    assert!(f.exported().is_empty(), "the out-of-trim frame cannot certify the bake");
+
+    // Move that parent to a trim that actually reads the matching movie frame.
+    std::sync::Arc::make_mut(&mut f.s.project).comp_mut(root).unwrap().layers[0].start_time = -t(10);
+    let result = f.s.execute("file.exportTimeline", json!({"path": f.text("Sampled.xml")})).unwrap();
+    assert_eq!(result["prerendered"].as_array().unwrap().len(), 1);
+}

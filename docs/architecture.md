@@ -368,9 +368,9 @@ switches that don't change pixels (Audio, Lock, Shy, Hide Shy Layers: `Switches:
 `Comp::same_pixels`), so toggling them keeps the cached frames.
 
 **Layer styles** (Layer ▸ Layer Styles; `crates/render/src/styles.rs`) render in layer space and
-may grow the layer's bounds. Drop Shadow and Outer Glow become separate passes composited below the
-layer with their own blend modes; the interior styles, Stroke and Bevel and Emboss are baked into
-the layer body. Interior styles are clipped to the layer: they blend onto its colour inside its
+may grow the layer's bounds. Drop Shadow, Outer Glow and the part of Stroke outside the layer (unless the Stroke and the layer
+are both Normal, or the layer is a stencil or silhouette, whose coverage includes the whole Stroke) become separate passes composited with their own blend modes, Drop Shadow and Outer Glow below the layer. The Stroke pass holds only the coverage the body leaves open, so the two share each pixel without overlap (bicubic ringing is scaled back to full coverage when the shares are resampled apart); at each motion blur sub-sample the compositor blends the stroke and the body against the same backdrop, each in its own mode, and combines the two shares, so the body never blends over its own stroke. A Dissolve body is averaged over the sub-samples and dissolved once, keeping its grain. Bevel and Emboss blends over that pass's pixels in its own modes, as it does over a Stroke in the body. The interior styles, the part
+of Stroke inside the layer and Bevel and Emboss are baked into the layer body. Interior styles are clipped to the layer: they blend onto its colour inside its
 shape and keep its alpha, so an anti-aliased edge mixes the style and the background only. Layer
 opacity fades the whole stack; Knockout and the R/G/B channel switches apply at composite time. Styled pixels are cached separately from the layer content, so editing a style
 reuses the cached source/masks/effects. Global Light is one setting per comp, mirrored into every

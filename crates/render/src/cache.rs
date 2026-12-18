@@ -1083,11 +1083,13 @@ fn reads_comp_scene(layer: &Layer) -> bool {
         })
 }
 
-/// Cache key for the styled layer (content key + the Layer Styles group: structure, eye
+/// Cache key for the styled layer (content key + the layer's blend mode, which decides whether
+/// the outside of a Stroke is in the body or a pass + the Layer Styles group: structure, eye
 /// switches, values, keyframes, expressions and their values at the context time — Global Light
 /// included, as every layer mirrors it in its Blending Options).
 pub fn styles_key(ctx: &EvalCtx, layer: &Layer, content_key: u64) -> u64 {
     let mut h = KeyHasher(content_key ^ 0x9e37_79b9_7f4a_7c15);
+    layer.blend_mode.hash(&mut h);
     if let Some(g) = layer.layer_styles() {
         hash_debug(&mut h, g);
         hash_values(&mut h, ctx, layer, g);
