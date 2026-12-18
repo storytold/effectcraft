@@ -230,14 +230,26 @@ fn export_timeline(s: &mut Session, p: &Value) -> Result<Value> {
             TimelineFormat::Fcp7Xml => format!("Exported {path} (Final Cut Pro XML; import it in Premiere Pro with File ▸ Import)"),
             _ => format!("Exported {path} ({})", format.label()),
         });
-        #[cfg(target_arch = "wasm32")]
-        if !staged.is_empty() {
-            let name = path.rsplit(['/', '\\']).next().unwrap_or(&path);
-            result["toast"] = json!(format!("Keep {name}.zip. The timeline and movies are available only in this tab until reload."));
-            result["archive"] = json!(format!("{name}.zip"));
-        }
         Ok(Box::new(move |s: &mut Session| {
             s.refuse_export(&path)?;
+            #[cfg(target_arch = "wasm32")]
+            if !staged.is_empty() {
+                let media = staged.into_iter().map(|movie| (movie.path, movie.bytes)).collect();
+                let (archive, warning) =
+                    s.services.write_timeline(&path, &bytes, media).map_err(|e| crate::EngineError::Other(format!("cannot write {path}: {e}")))?;
+                result["archive"] = json!(archive);
+                result["installedInTab"] = json!(warning.is_none());
+                result["toast"] = if let Some(reason) = warning {
+                    let message = format!("Keep {archive}. The ZIP was offered for download, but the files were not added to this tab. {reason}");
+                    if let Some(warnings) = result["warnings"].as_array_mut() {
+                        warnings.push(json!(message));
+                    }
+                    json!(message)
+                } else {
+                    json!(format!("Keep {archive}. The timeline and movies are available only in this tab until reload."))
+                };
+                return Ok(result);
+            }
             staging::commit(staged, s, &path, &bytes)?;
             Ok(result)
         }))

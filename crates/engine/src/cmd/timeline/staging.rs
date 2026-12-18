@@ -1,6 +1,8 @@
 //! Pre-rendered movies remain private until the timeline is ready to publish.
 
-use crate::{EngineError, Session};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::EngineError;
+use crate::Session;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{
     Arc,
@@ -157,10 +159,7 @@ pub(super) fn commit(movies: Vec<Movie>, session: &Session, path: &str, bytes: &
     // Keep the guard until the document write succeeds. A failed write
     // drops only this export's private folders, leaving earlier movies intact.
     #[cfg(target_arch = "wasm32")]
-    if !movies.is_empty() {
-        let media = movies.into_iter().map(|movie| (movie.path, movie.bytes)).collect();
-        return session.services.write_timeline(path, bytes, media).map_err(|e| EngineError::Other(format!("cannot write {path}: {e}")));
-    }
+    debug_assert!(movies.is_empty());
     session.write_output(path, bytes)?;
     #[cfg(not(target_arch = "wasm32"))]
     for movie in movies {

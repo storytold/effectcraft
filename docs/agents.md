@@ -990,7 +990,8 @@ effectcraft-cli exec file.exportTimeline '{"comp":"Main","path":"Main.otio","pre
 `fcpxml`, `otio`, `edl`, `aaf` or `omf`; `prerender` (`unsupported` by default, `all`, `none`) controls which
 layers are rendered to ProRes 4444 movies next to the document. OMF is audio-only and
 skips all picture pre-renders. For video formats, by default a nested composition
-with Essential Properties overrides needs its own movie if it overlaps the exported interval.
+with Essential Properties overrides needs its own movie if video is enabled and it
+overlaps the exported interval. With video off, its sound can still export without a movie.
 If it cannot be rendered, export fails. With `prerender: "none"`, the timeline uses the master values and reports a warning.
 On desktop, each pre-render gets a fresh `EffectCraft-Media-*` folder beside the
 timeline. Move those folders with the document. Older exports can also have loose movies
@@ -1000,9 +1001,13 @@ Automation needs write access to the document and its containing folder.
 In the browser, a timeline with pre-renders downloads as one ZIP after all required
 movies succeed. Extract the files together. Keep the original source media separately.
 The ZIP includes the timeline and its pre-rendered movies only. Keep the ZIP as
-the saved copy. The command returns its download name in `archive`. The individual
-files are available to `effectcraft.readFile` in the exporting tab until reload.
-They do not use browser storage reserved for projects and recovery. Choose a new
+the saved copy. The command returns the offered download name in `archive`.
+When `installedInTab` is true, the individual files are also available to
+`effectcraft.readFile` in the exporting tab until reload. The tab retains up to
+256 MiB and 4,097 files across timeline packages. If adding a package would
+exceed either limit or a file changes during download, `installedInTab` is false.
+Check `warnings` and use the ZIP. The previous files stay in place.
+These copies do not use storage reserved for projects and recovery. Choose a new
 name if the timeline already exists in browser storage. To use a movie in a saved
 project, import the extracted file so it persists across visits.
 The document and movies together can contain up to 256 MiB before packaging.

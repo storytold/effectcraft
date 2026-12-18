@@ -47,6 +47,9 @@ pub struct Entry {
     pub version: u64,
     /// FNV-1a of `data`, filled the first time a disk-cache key asks for it.
     hash: Option<u64>,
+    /// Temporary files from timeline ZIPs count against the tab's package budget.
+    #[cfg(any(target_arch = "wasm32", test))]
+    timeline: bool,
 }
 
 /// A queued write for the browser storage: `data` = `None` deletes the key.
@@ -71,13 +74,35 @@ impl Mirror {
     /// An entry read from the browser's storage at startup (nothing to flush).
     pub fn load(&mut self, key: &str, data: Arc<[u8]>, modified: f64) {
         let version = self.next_version();
-        self.entries.insert(key.to_string(), Entry { data, modified, persist: true, version, hash: None });
+        self.entries.insert(
+            key.to_string(),
+            Entry {
+                data,
+                modified,
+                persist: true,
+                version,
+                hash: None,
+                #[cfg(any(target_arch = "wasm32", test))]
+                timeline: false,
+            },
+        );
     }
 
     pub fn put(&mut self, key: &str, data: Arc<[u8]>, modified: f64, persist: bool) {
         let was_persisted = self.entries.get(key).is_some_and(|e| e.persist);
         let version = self.next_version();
-        self.entries.insert(key.to_string(), Entry { data, modified, persist, version, hash: None });
+        self.entries.insert(
+            key.to_string(),
+            Entry {
+                data,
+                modified,
+                persist,
+                version,
+                hash: None,
+                #[cfg(any(target_arch = "wasm32", test))]
+                timeline: false,
+            },
+        );
         if persist || was_persisted {
             self.touch(key);
         }
@@ -225,7 +250,23 @@ impl Store {
     /// The ZIP is the saved copy. Keep its files together in this tab for readFile and import.
     /// Never queue a document and its movies as independent writes to shared project storage.
     #[cfg(any(target_arch = "wasm32", test))]
-    pub(crate) fn publish_timeline(&self, files: Vec<(String, Arc<[u8]>)>, download: impl FnOnce(&[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
+    pub(crate) fn publish_timeline(
+        &self,
+        files: Vec<(String, Arc<[u8]>)>,
+        download: impl FnOnce(&str, &[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<(String, Option<String>)> {
+        self.publish_with_budget(files, download, 256 << 20)
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn publish_with_budget(
+        &self,
+        files: Vec<(String, Arc<[u8]>)>,
+        download: impl FnOnce(&str, &[u8]) -> std::io::Result<()>,
+        budget: usize,
+    ) -> std::io::Result<(String, Option<String>)> {
+        let (document, _) = files.last().ok_or_else(|| std::io::Error::other("missing timeline document"))?;
+        let key = file_key(document);
         let validate = |mirror: &Mirror| {
             for (index, (path, _)) in files.iter().enumerate() {
                 if let Some(entry) = mirror.get(&file_key(path)) {
@@ -240,7 +281,11 @@ impl Store {
             }
             Ok(())
         };
-        validate(&self.lock())?;
+        let previous = {
+            let mirror = self.lock();
+            validate(&mirror)?;
+            mirror.get(&key).map(|e| e.version)
+        };
         let mut names = std::collections::HashSet::new();
         let mut zip = craft_zip::Writer::new();
         let mut total = 0usize;
@@ -255,16 +300,38 @@ impl Store {
             }
             zip.add(name, bytes, craft_zip::Compression::Stored).map_err(std::io::Error::other)?;
         }
-        download(&zip.finish().map_err(std::io::Error::other)?)?;
+        let name = format!("{}.zip", document.rsplit(['/', '\\']).next().unwrap_or_default());
+        download(&name, &zip.finish().map_err(std::io::Error::other)?)?;
         let now = self.now();
         let mut mirror = self.lock();
         // Browser callbacks can reenter the app. Validate again under the same
         // lock as the insertions, without holding it across the download.
-        validate(&mirror)?;
-        for (path, data) in files {
-            mirror.put(&file_key(&path), data, now, false);
+        if let Err(error) = validate(&mirror) {
+            return Ok((name, Some(error.to_string())));
         }
-        Ok(())
+        if mirror.get(&key).map(|e| e.version) != previous {
+            return Ok((name, Some(format!("{document} changed during download"))));
+        }
+        // Do not evict an older movie: a live project may have imported it.
+        // Bound both payloads and keys, including many tiny exports.
+        let mut count = files.len();
+        for (existing, entry) in &mirror.entries {
+            if entry.timeline && existing != &key {
+                count += 1;
+                total = total.saturating_add(entry.data.len());
+            }
+        }
+        if total > budget || count > 4097 {
+            return Ok((name, Some("The tab has reached its timeline file limit. Extract the ZIP to use the files.".into())));
+        }
+        for (path, data) in files {
+            let key = file_key(&path);
+            mirror.put(&key, data, now, false);
+            if let Some(entry) = mirror.entries.get_mut(&key) {
+                entry.timeline = true;
+            }
+        }
+        Ok((name, None))
     }
 
     /// Size and content hash of the file under `path`. The hash is stored on the entry so a
@@ -534,13 +601,57 @@ mod tests {
         let snapshot = format!("{CONFIG}{SNAPSHOT}");
         s.lock().put(&snapshot, Arc::from(&b"autosaved"[..]), 1.0, true);
         for (movie, body) in [("one.mov", b"one"), ("two.mov", b"two")] {
-            s.publish_timeline(vec![(format!("/edit/{movie}"), Arc::from(&body[..])), ("/edit/Cut.xml".into(), Arc::from(&body[..]))], |_| Ok(())).unwrap();
+            s.publish_timeline(vec![(format!("/edit/{movie}"), Arc::from(&body[..])), ("/edit/Cut.xml".into(), Arc::from(&body[..]))], |_, _| Ok(())).unwrap();
         }
         let writes = s.lock().take_pending();
         let keys: Vec<_> = writes.iter().map(|p| p.key.clone()).collect();
         assert_eq!(keys, [file_key("/Edit.ecproj"), snapshot]);
         assert_eq!(s.file("/edit/Cut.xml").as_deref(), Some(&b"two"[..]));
         assert_eq!(s.file("/edit/two.mov").as_deref(), Some(&b"two"[..]));
+    }
+
+    #[test]
+    fn timeline_download_and_result_use_the_same_archive_name() {
+        for path in ["/edit/Cut.xml", r"edit\Cut.xml"] {
+            let files = vec![("a.mov".to_owned(), Arc::from(&b"movie"[..])), (path.to_owned(), Arc::from(&b"timeline"[..]))];
+            let (name, warning) = store()
+                .publish_timeline(files, |offered, _| {
+                    assert_eq!(offered, "Cut.xml.zip");
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(name, "Cut.xml.zip");
+            assert_eq!(warning, None);
+        }
+    }
+
+    #[test]
+    fn repeated_timeline_packages_bound_tab_memory_without_losing_the_download() {
+        let s = store();
+        let publish = |movie: &str| {
+            let files = vec![(movie.to_owned(), Arc::from(&b"xxx"[..])), ("Cut.xml".into(), Arc::from(movie.as_bytes()))];
+            s.publish_with_budget(
+                files,
+                |name, bytes| {
+                    assert_eq!(name, "Cut.xml.zip");
+                    let mut zip = craft_zip::Archive::open(bytes, craft_zip::Limits { max_entries: 2, max_total_bytes: 64 }).unwrap();
+                    assert_eq!(zip.read("Cut.xml", 64).unwrap().as_deref(), Some(movie.as_bytes()));
+                    Ok(())
+                },
+                11,
+            )
+            .unwrap()
+            .1
+        };
+        assert_eq!(publish("a.mov"), None);
+        assert_eq!(publish("b.mov"), None); // 2 movies and only the latest document
+        assert!(publish("c.mov").unwrap().contains("limit"));
+        assert_eq!(s.file("Cut.xml").as_deref(), Some(&b"b.mov"[..]));
+        assert_eq!(s.file("a.mov").as_deref(), Some(&b"xxx"[..]));
+        assert!(s.file("c.mov").is_none());
+        s.remove_file("a.mov");
+        assert_eq!(publish("c.mov"), None);
+        assert!(!s.lock().has_pending());
     }
 
     #[test]
@@ -552,7 +663,7 @@ mod tests {
         let deletes = older.lock().take_pending();
         let newer = store();
         let files = vec![("/edit/a.mov".into(), Arc::from(&b"same"[..])), ("/edit/Cut.xml".into(), Arc::from(&b"a.mov"[..]))];
-        newer.publish_timeline(files, |_| Ok(())).unwrap();
+        newer.publish_timeline(files, |_, _| Ok(())).unwrap();
         let mut database = BTreeMap::new();
         for change in newer.lock().take_pending().into_iter().chain(deletes) {
             if let Some(data) = change.data {
@@ -573,7 +684,7 @@ mod tests {
         let files = vec![("/edit/a.mov".into(), Arc::from(&b"first"[..])), ("/edit/Cut.xml".into(), Arc::from(&b"timeline"[..]))];
         let mut offered = false;
         assert!(
-            s.publish_timeline(files, |_| {
+            s.publish_timeline(files, |_, _| {
                 offered = true;
                 Ok(())
             })
@@ -587,11 +698,13 @@ mod tests {
     fn a_save_during_the_download_is_not_replaced_with_a_temporary_file() {
         let s = store();
         let files = vec![("/edit/a.mov".into(), Arc::from(&b"first"[..])), ("/edit/Cut.xml".into(), Arc::from(&b"timeline"[..]))];
-        let result = s.publish_timeline(files, |_| {
+        let result = s.publish_timeline(files, |_, _| {
             s.put_file("/edit/Cut.xml", Arc::from(&b"saved"[..]), true);
             Ok(())
         });
-        assert!(result.is_err());
+        let (archive, warning) = result.unwrap();
+        assert_eq!(archive, "Cut.xml.zip");
+        assert!(warning.unwrap().contains("saved in browser storage"));
         assert!(s.file("/edit/a.mov").is_none());
         let pending = s.lock().take_pending();
         assert_eq!(pending.len(), 1);
@@ -608,10 +721,10 @@ mod tests {
         ];
         s.put_file("/edit/Cut.xml", Arc::from(&b"original"[..]), false);
         s.lock().take_pending();
-        assert!(s.publish_timeline(files.clone(), |_| Err(std::io::Error::other("failed"))).is_err());
+        assert!(s.publish_timeline(files.clone(), |_, _| Err(std::io::Error::other("failed"))).is_err());
         assert!(s.file("/edit/a.mov").is_none() && !s.lock().has_pending());
         assert_eq!(&*s.file("/edit/Cut.xml").unwrap(), b"original");
-        s.publish_timeline(files.clone(), |archive| {
+        s.publish_timeline(files.clone(), |_, archive| {
             let mut zip = craft_zip::Archive::open(archive, craft_zip::Limits { max_entries: 3, max_total_bytes: 64 }).unwrap();
             for (name, data) in &files {
                 assert_eq!(zip.read(name.trim_start_matches("/edit/"), 64).unwrap().as_deref(), Some(data.as_ref()));
@@ -624,7 +737,7 @@ mod tests {
         for (path, bytes) in &files {
             assert_eq!(s.file(path).as_ref(), Some(bytes));
         }
-        assert!(s.publish_timeline(files, |_| Ok(())).is_err());
+        assert!(s.publish_timeline(files, |_, _| Ok(())).is_err());
     }
 
     #[test]
