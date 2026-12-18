@@ -66,6 +66,11 @@ pub trait FootageSource: Send + Sync {
     fn audio(&self, _item: ItemId, _footage: &Footage, _t: Tick, _frames: usize, _rate: u32) -> Option<Vec<f32>> {
         None
     }
+    /// [`FootageSource::audio`], failing where the source can't be read instead of answering
+    /// silence. Sources that can't fail keep the default.
+    fn try_audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Result<Option<Vec<f32>>, String> {
+        Ok(self.audio(item, footage, t, frames, rate))
+    }
     /// Auxiliary 3D channels of `item` at source time `t` (multi-layer OpenEXR: depth, IDs,
     /// Cryptomatte, any named channel), with `scale` relative to the file's pixels. `None` when
     /// the footage has none.
@@ -234,6 +239,9 @@ impl FootageSource for CancellableFootage<'_> {
     }
     fn audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Option<Vec<f32>> {
         self.inner.audio(item, footage, t, frames, rate)
+    }
+    fn try_audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Result<Option<Vec<f32>>, String> {
+        self.inner.try_audio(item, footage, t, frames, rate)
     }
     // (decoding channels is a read like a frame's: called off with the render, between batches)
     fn aux(&self, item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<effectcraft_raster::AuxChannels>> {

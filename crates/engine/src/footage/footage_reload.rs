@@ -188,6 +188,11 @@ fn vector_size(s: &Session, f: &Footage) -> Option<(u32, u32)> {
 fn refreshed(s: &Session, f: &Footage, probed: Footage) -> Footage {
     let mut nf = f.clone();
     nf.missing = false;
+    // A profile read from the file is read again (the file may now carry other primaries, or
+    // none); one assigned in Interpret Footage stays.
+    if f.color_profile_detected {
+        (nf.color_profile, nf.color_profile_detected) = (probed.color_profile, probed.color_profile_detected);
+    }
     // An image sequence picks up frames added to (or removed from) its run; its frame rate and
     // order are the interpretation's.
     if f.kind == FootageKind::Sequence {

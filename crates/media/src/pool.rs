@@ -1130,8 +1130,17 @@ impl MediaPool {
     /// sources are downmixed to stereo ([`crate::downmix`]). Silence where there is no audio (or before the media starts).
     /// With a conformed audio folder, reads come from the conformed file once it is written.
     pub fn audio_samples(&self, footage: &Footage, start: Tick, frames: usize, rate: u32) -> Vec<f32> {
+        self.try_audio_samples(footage, start, frames, rate).unwrap_or_else(|e| {
+            log::warn!("media: audio of {}: {e}", footage.path);
+            vec![0.0; frames * 2]
+        })
+    }
+
+    /// [`MediaPool::audio_samples`], failing where the decoder can't open or read the source
+    /// instead of answering silence, so a caller can tell silent audio from a failed read.
+    pub fn try_audio_samples(&self, footage: &Footage, start: Tick, frames: usize, rate: u32) -> std::result::Result<Vec<f32>, String> {
         if !footage.has_audio || footage.missing || rate == 0 || frames == 0 {
-            return vec![0.0; frames * 2];
+            return Ok(vec![0.0; frames * 2]);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(conform) = conform_frames(footage, rate)
@@ -1141,17 +1150,17 @@ impl MediaPool {
             if file.exists() && !lock(&self.inner.conforming).contains(&file) {
                 let skip = (-s0).max(0) as usize;
                 if skip >= frames {
-                    return vec![0.0; frames * 2];
+                    return Ok(vec![0.0; frames * 2]);
                 }
                 if let Some(v) = Self::read_conformed(&file, s0.max(0) as usize, frames - skip, conform) {
                     let mut out = vec![0.0; skip * 2];
                     out.extend(v);
-                    return out;
+                    return Ok(out);
                 }
             }
             self.conform(footage, file, conform, rate);
         }
-        self.decode_audio(footage, start, frames, rate)
+        self.try_decode_audio(footage, start, frames, rate)
     }
 
     /// [`MediaPool::audio_samples`] straight from the decoder. The source is read at its own
@@ -2187,6 +2196,12 @@ impl FootageSource for MediaPool {
         }
         Some(self.audio_samples(footage, t, frames, rate))
     }
+    fn try_audio(&self, _item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> std::result::Result<Option<Vec<f32>>, String> {
+        if !footage.has_audio || footage.missing {
+            return Ok(None);
+        }
+        self.try_audio_samples(footage, t, frames, rate).map(Some)
+    }
 }
 
 /// `frames` stereo sample frames (interleaved) of `src` from sample `s0` at `rate` Hz, which
@@ -2466,6 +2481,19 @@ mod tests {
         let degenerate = pool.try_decode_audio(&footage, Tick::from_seconds_f64(0.1), 64, 0).unwrap();
         assert_eq!(degenerate.len(), 128);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A waveform recovery must tell a failed read from silent audio, which `audio` can't.
+    #[test]
+    fn unreadable_audio_is_an_error_for_try_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.wav");
+        std::fs::write(&path, b"not audio").unwrap();
+        let footage = Footage { path: path.to_string_lossy().into(), kind: FootageKind::Audio, has_audio: true, ..Default::default() };
+        let pool = MediaPool::new();
+        let silence = FootageSource::audio(&pool, ItemId(1), &footage, Tick::ZERO, 64, 48_000).unwrap();
+        assert!(silence.iter().all(|v| *v == 0.0));
+        assert!(pool.try_audio(ItemId(1), &footage, Tick::ZERO, 64, 48_000).is_err());
     }
 
     #[test]
