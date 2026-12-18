@@ -51,6 +51,9 @@ struct Counts {
 
 static COUNTS: Mutex<Option<Counts>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);
+/// Held for a whole [`rebuild`]: two at once would both start from the same list and the later
+/// write would drop the other's folders.
+static REBUILD: Mutex<()> = Mutex::new(());
 
 /// Where the list is kept: the session's settings store, or for a session without one (the
 /// command-line tool, headless automation) memory, for as long as the process runs.
@@ -121,17 +124,19 @@ pub fn search(store: &dyn ConfigStore, query: &str) -> BTreeMap<String, Vec<Entr
     ix.effects
 }
 
-/// (modified, seconds since 1970; size): a file whose pair is unchanged is not read again.
+/// (modified, nanoseconds since 1970; size): a file whose pair is unchanged is not read again.
 fn stamp(p: &Path) -> (u64, u64) {
     std::fs::metadata(p).map_or((0, 0), |m| {
-        let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
         (t, m.len())
     })
 }
 
 /// Add `folders` to the preset folders and bring the list up to date now → the number of presets.
 pub fn rebuild(store: &dyn ConfigStore, add: &[String]) -> usize {
+    let _one = REBUILD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let old = read(store);
+    let old_total = old.effects.values().map(Vec::len).sum();
     let plugins = effectcraft_effects::plugin::plugins().len();
     // Which effect a preset belongs to depends on the effects loaded: when they changed, every
     // file is read again.
@@ -159,15 +164,27 @@ pub fn rebuild(store: &dyn ConfigStore, add: &[String]) -> usize {
             Some((was, presets)) if was == st => {
                 ix.files.insert(path, (st, presets));
             }
-            _ => todo.push((f, path, st)),
+            earlier => todo.push((path, st, earlier)),
         }
     }
     // New and changed files go to the helpers in batches (they read them).
     for chunk in todo.chunks(BATCH) {
-        let paths: Vec<String> = chunk.iter().map(|(_, path, _)| path.clone()).collect();
-        for ((_, path, st), found) in chunk.iter().zip((reader.targets)(&paths)) {
-            let presets = found.into_iter().map(|(id, name, pick)| (id, Entry { name, path: path.clone(), pick })).collect();
-            ix.files.insert(path.clone(), (*st, presets));
+        let paths: Vec<String> = chunk.iter().map(|(path, _, _)| path.clone()).collect();
+        let mut found = (reader.targets)(&paths).into_iter();
+        for (path, st, earlier) in chunk {
+            match found.next().flatten() {
+                Some(list) => {
+                    let presets = list.into_iter().map(|(id, name, pick)| (id, Entry { name, path: path.clone(), pick })).collect();
+                    ix.files.insert(path.clone(), (*st, presets));
+                }
+                // No answer: keep what the file held before, under its old stamp, so the next
+                // refresh asks again.
+                None => {
+                    if let Some(e) = earlier {
+                        ix.files.insert(path.clone(), e.clone());
+                    }
+                }
+            }
         }
     }
     // Newest file first, so of two copies of a preset (apps ship their own copies of other
@@ -184,22 +201,23 @@ pub fn rebuild(store: &dyn ConfigStore, add: &[String]) -> usize {
     }
     ix.folders = folders;
     let n = ix.effects.values().map(Vec::len).sum();
-    match serde_json::to_string(&ix) {
-        Ok(t) => {
-            if let Err(e) = store.write(FILE, &t) {
-                log::warn!("saving the plug-in preset list: {e}");
-            }
+    // Lists and searches read the saved file: the counts follow only what was saved.
+    match serde_json::to_string(&ix).map_err(|e| e.to_string()).and_then(|t| store.write(FILE, &t).map_err(|e| e.to_string())) {
+        Ok(()) => {
+            set_counts(&ix);
+            n
         }
-        Err(e) => log::warn!("saving the plug-in preset list: {e}"),
+        Err(e) => {
+            log::warn!("saving the plug-in preset list: {e}");
+            old_total
+        }
     }
-    set_counts(&ix);
-    n
 }
 
 /// Sorted by name; of presets with the same name (and pick) the first one is kept.
 fn dedup(v: &mut Vec<Entry>) {
-    // Stable: the first of equal names stays first.
-    v.sort_by_key(|e| e.name.to_lowercase());
+    // Stable on the whole key: the first of equal (name, pick) stays first, next to the others.
+    v.sort_by_key(|e| (e.name.to_lowercase(), e.pick.clone()));
     v.dedup_by(|b, a| a.name.eq_ignore_ascii_case(&b.name) && a.pick == b.pick);
 }
 
@@ -230,10 +248,12 @@ mod tests {
                 paths
                     .iter()
                     .map(|p| {
-                        std::fs::read_to_string(p)
-                            .ok()
-                            .and_then(|t| Some(vec![("x".into(), t.strip_prefix("fx:")?.trim().to_string(), None)]))
-                            .unwrap_or_default()
+                        // `fail:` stands for a helper that could not answer.
+                        let t = std::fs::read_to_string(p).unwrap_or_default();
+                        if t.starts_with("fail:") {
+                            return None;
+                        }
+                        Some(t.strip_prefix("fx:").map(|n| vec![("x".into(), n.trim().to_string(), None)]).unwrap_or_default())
                     })
                     .collect()
             },
@@ -290,6 +310,35 @@ mod tests {
         let mut v = vec![e("Glow", "new/a.tp"), e("Blur", "new/b.tp"), e("glow", "old/a.tp"), e("Aura", "old/c.tp")];
         dedup(&mut v);
         assert_eq!(v, vec![e("Aura", "old/c.tp"), e("Blur", "new/b.tp"), e("Glow", "new/a.tp")]);
+    }
+
+    #[test]
+    fn a_file_the_helper_failed_to_read_keeps_its_presets_and_is_asked_again() {
+        fake_helper();
+        let store = crate::config::MemoryConfig::default();
+        let dir = std::env::temp_dir().join(format!("ec-plugin-presets-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok();
+        let file = dir.join("a.tp");
+        std::fs::write(&file, "fail:").unwrap();
+        let (folder, path) = (dir.to_string_lossy().to_string(), file.to_string_lossy().to_string());
+        let kept = Entry { name: "Kept".into(), path: path.clone(), pick: None };
+        let mut ix = Index { folders: vec![folder], plugins: effectcraft_effects::plugin::plugins().len(), ..Index::default() };
+        ix.files.insert(path.clone(), ((1, 1), vec![("x".into(), kept.clone())]));
+        store.write(FILE, &serde_json::to_string(&ix).unwrap()).unwrap();
+        assert_eq!(rebuild(&store, &[]), 1, "no answer: the earlier presets stay");
+        assert_eq!(read(&store).files[&path].0, (1, 1), "under the old stamp");
+        std::fs::write(&file, "fx:Glow").unwrap();
+        assert_eq!(rebuild(&store, &[]), 1);
+        assert_eq!(list(&store, "x")[0].name, "Glow", "asked again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_same_preset_twice_among_others_of_its_name_is_listed_once() {
+        let e = |pick: &str| Entry { name: "Glow".into(), path: "a.tp".into(), pick: Some(pick.into()) };
+        let mut v = vec![e("A"), e("B"), e("A")];
+        dedup(&mut v);
+        assert_eq!(v, vec![e("A"), e("B")]);
     }
 
     #[test]

@@ -219,23 +219,35 @@ pub fn preset_extensions() -> Vec<String> {
 }
 
 /// For each of `paths`: (effect id, preset name, pick) for the presets it holds, from the helpers
-/// that read its extension.
-pub fn preset_targets(paths: &[String]) -> Vec<Vec<(String, String, Option<String>)>> {
-    let mut out = vec![vec![]; paths.len()];
+/// that read its extension; `None` when a helper that reads it failed to answer.
+pub fn preset_targets(paths: &[String]) -> Vec<Option<Vec<(String, String, Option<String>)>>> {
+    let mut out = vec![Some(vec![]); paths.len()];
     let ext = |p: &str| Path::new(p).extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
-    for h in lock(helpers()).clone() {
+    // A copy: the registry stays unlocked while the helpers answer.
+    let running = lock(helpers()).clone();
+    for h in running {
         let mine: Vec<usize> = (0..paths.len()).filter(|&i| h.reads_presets(&ext(&paths[i]))).collect();
         if mine.is_empty() {
             continue;
         }
         let asked: Vec<String> = mine.iter().map(|&i| paths[i].clone()).collect();
         match h.preset_targets(&asked) {
-            Ok(t) => {
-                for (i, list) in mine.into_iter().zip(t) {
-                    out[i].extend(list.into_iter().map(|t| (t.effect, t.name, t.pick)));
+            Ok(mut t) => {
+                t.truncate(mine.len());
+                for (k, i) in mine.into_iter().enumerate() {
+                    match (t.get_mut(k), &mut out[i]) {
+                        (Some(list), Some(o)) => o.extend(list.drain(..).map(|t| (t.effect, t.name, t.pick))),
+                        // A short answer: the files it left out are not known yet.
+                        _ => out[i] = None,
+                    }
                 }
             }
-            Err(e) => log::warn!("helper {}: listing presets: {e}", h.program().display()),
+            Err(e) => {
+                log::warn!("helper {}: listing presets: {e}", h.program().display());
+                for i in mine {
+                    out[i] = None;
+                }
+            }
         }
     }
     out

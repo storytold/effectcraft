@@ -18,8 +18,9 @@ pub type Values = (Vec<(String, Vec<(String, V)>)>, Vec<String>);
 pub struct PresetReader {
     /// Extensions of the preset files the running helpers read.
     pub extensions: fn() -> Vec<String>,
-    /// For each path: (effect id, preset name, which preset of a file holding several).
-    pub targets: fn(&[String]) -> Vec<Vec<(String, String, Option<String>)>>,
+    /// For each path: (effect id, preset name, which preset of a file holding several); `None`
+    /// when a helper failed to answer for it.
+    pub targets: fn(&[String]) -> Vec<Option<Vec<(String, String, Option<String>)>>>,
     /// The effects a preset file holds (`pick`: which preset; `size`: the layer size points
     /// scale to); `None` when no helper reads its kind of file.
     pub read: fn(&str, Option<&str>, [f64; 2]) -> Option<Result<Values, String>>,
