@@ -134,7 +134,10 @@ output module in memory until rendering succeeds and the final stop check passes
 In the browser, each strict output module can contain up to 256 MiB of
 encoded media. If it exceeds that limit, the module fails without delivering
 media. Try a shorter range, a smaller frame size or stronger compression.
-A worker sends each completed module in one message. Stopping a worker
+A worker sends each completed module in one message. For large sequences,
+choose each ZIP part in [Render Downloads](web.md#render-downloads).
+Retry packaging or download setup failures before leaving the page. A completed
+render does not confirm that the browser saved the files. Stopping a worker
 discards undelivered modules, but leaves completed downloads alone.
 A failed or stopped render can still produce a diagnostic log.
 

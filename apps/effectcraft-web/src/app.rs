@@ -151,6 +151,8 @@ impl eframe::App for WebApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.app.ui(ui, frame);
+        // Render parts to download or retry, over the app.
+        files::downloads_window(ui.ctx());
     }
 }
 
