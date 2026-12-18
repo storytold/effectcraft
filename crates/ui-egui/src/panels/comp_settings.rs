@@ -102,6 +102,8 @@ pub struct CompDraft {
     /// Timecode text being edited (start, duration).
     pub start_tc: Option<String>,
     pub dur_tc: Option<String>,
+    /// The project's Time Display Style is Frames: Duration is shown and typed as a frame count.
+    pub frames: bool,
     /// The name being typed for Save Preset (the name row shows while `Some`).
     pub preset_name: Option<String>,
 }
@@ -130,6 +132,7 @@ impl Default for CompDraft {
             tab: Tab::Basic,
             start_tc: None,
             dur_tc: None,
+            frames: false,
             preset_name: None,
         }
     }
@@ -161,23 +164,39 @@ fn ae_timecode(smpte: &str) -> String {
     format!("{}{rest}", if neg { "-" } else { "" })
 }
 
-fn timecode_field(ui: &mut egui::Ui, buf: &mut Option<String>, secs: &mut f64, rate: FrameRate, min_frames: i64) -> egui::Response {
+/// A length as the Duration field shows it: a plain frame count in Frames style, else timecode.
+fn field_text(frames: i64, rate: FrameRate, as_frames: bool) -> String {
+    if as_frames { frames.to_string() } else { ae_timecode(&format_timecode_frames(frames, rate, rate.supports_drop_frame())) }
+}
+
+/// The frame count typed into a field; in Frames style bare digits are a count of frames.
+fn parse_field(text: &str, rate: FrameRate, as_frames: bool) -> Option<i64> {
+    let t = text.trim();
+    if as_frames && !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
+        return t.parse().ok();
+    }
+    parse_timecode(t, rate, rate.supports_drop_frame(), 0).ok()
+}
+
+fn timecode_field(ui: &mut egui::Ui, buf: &mut Option<String>, secs: &mut f64, rate: FrameRate, min_frames: i64, as_frames: bool) -> egui::Response {
     let df = rate.supports_drop_frame();
     // Durations are whole frames in AE: 10 s at 29.97 fps is 0;00;10;00, not 9;29.
-    let shown = ae_timecode(&format_timecode_frames((*secs * rate.as_f64()).round() as i64, rate, df));
+    let n = (*secs * rate.as_f64()).round() as i64;
+    let shown = field_text(n, rate, as_frames);
     let mut text = buf.clone().unwrap_or_else(|| shown.clone());
     let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(96.0).font(Tokens::mono(12.0)));
     if r.changed() {
         *buf = Some(text.clone());
     }
     if r.lost_focus() {
-        if let Ok(f) = parse_timecode(&text, rate, df, 0) {
+        if let Some(f) = parse_field(&text, rate, as_frames) {
             *secs = rate.tick_of(f.max(min_frames)).seconds();
         }
         *buf = None;
     }
     let base = format!("Base {}{}", rate.timecode_base(), if df { "drop" } else { "" });
-    ui.label(egui::RichText::new(format!("is {shown}  {base}")).color(Color32::GRAY));
+    let tc = if as_frames { field_text(n, rate, false) } else { shown };
+    ui.label(egui::RichText::new(format!("is {tc}  {base}")).color(Color32::GRAY));
     r
 }
 
@@ -391,11 +410,11 @@ fn tab_body(
                 });
                 ui.end_row();
                 ui.label(tr("Start Timecode:"));
-                let r = ui.horizontal(|ui| timecode_field(ui, &mut d.start_tc, &mut d.start, rate, i64::MIN / 4)).inner;
+                let r = ui.horizontal(|ui| timecode_field(ui, &mut d.start_tc, &mut d.start, rate, i64::MIN / 4, false)).inner;
                 auto.add("dialog.comp.startTimecode", r.rect, "Start Timecode");
                 ui.end_row();
                 ui.label(tr("Duration:"));
-                let r = ui.horizontal(|ui| timecode_field(ui, &mut d.dur_tc, &mut d.duration, rate, 1)).inner;
+                let r = ui.horizontal(|ui| timecode_field(ui, &mut d.dur_tc, &mut d.duration, rate, 1, d.frames)).inner;
                 auto.add("dialog.comp.duration", r.rect, "Duration");
                 ui.end_row();
                 ui.label(tr("Background Color:"));
@@ -595,6 +614,19 @@ mod tests {
         assert_eq!(frame_at(1920, 1081, Resolution::Half), (960, 541));
         assert_eq!(frame_at(1920, 1080, Resolution::Full), (1920, 1080));
         assert_eq!(frame_at(1920, 1080, Resolution::Auto), (1920, 1080));
+    }
+
+    #[test]
+    fn duration_in_frames_style_reads_and_shows_a_frame_count() {
+        let rate = FrameRate::from_f64(25.0);
+        // 1446 frames at 25 fps is 57.84 s, 0:00:57:21.
+        assert_eq!(parse_field("1446", rate, true), Some(1446));
+        assert_eq!(field_text(1446, rate, true), "1446");
+        assert_eq!(field_text(1446, rate, false), "0:00:57:21");
+        // Timecode still works in Frames style, and bare digits stay HHMMSSFF otherwise.
+        assert_eq!(parse_field("0:00:57:21", rate, true), Some(1446));
+        assert_eq!(parse_field("1000", rate, false), Some(250));
+        assert_eq!(parse_field("1000", rate, true), Some(1000));
     }
 
     #[test]
