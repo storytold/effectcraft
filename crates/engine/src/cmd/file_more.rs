@@ -1163,6 +1163,19 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         f.native_rate = None;
         f.sync_sequence_duration();
     }
+    // The general importer also handles stills, models and documents.
+    // For a picture clock, publish only metadata read from a versioned stream.
+    let verified = if f.mpeg_picture_clock {
+        let candidate = super::relink_moved::Candidate::probe(services.as_ref(), importer.as_ref(), &path, true)
+            .map_err(|why| bad("file.replaceFootage", format!("cannot verify MPEG picture timing: {why}")))?;
+        if !candidate.footage.mpeg_picture_clock {
+            return Err(bad("file.replaceFootage", "footage changed during replacement; try again"));
+        }
+        f = candidate.footage.clone();
+        Some(candidate)
+    } else {
+        None
+    };
     s.check_selected_playback(&f)?;
     let name = src.name();
     // Replacing a missing file relinks the other missing files that moved with it (as After Effects
@@ -1173,7 +1186,9 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => vec![],
     };
-    if f.mpeg_picture_clock && (before.is_none() || services.stamp(&f.path) != before) {
+    if let Some(candidate) = verified
+        && (before.is_none() || services.stamp(&f.path) != before || !candidate.current(services.as_ref()))
+    {
         return Err(bad("file.replaceFootage", "footage changed or could not be verified during replacement; try again"));
     }
     let relinked: Vec<u64> = moved.iter().map(|(id, _)| id.0).collect();

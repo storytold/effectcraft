@@ -23,6 +23,7 @@ use crate::Session;
 enum Found {
     Missing(bool),
     Probed(Box<Footage>),
+    Picture(Box<crate::commands::relink_moved::Candidate>),
     /// Found again under the project's new folder (the project was moved with its footage).
     Moved(crate::commands::relink_moved::Locations),
 }
@@ -80,6 +81,19 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
             }
             // Saved without metadata (a hand-written or converted project): probe it now.
             let needs_probe = present && f.width == 0 && f.height == 0 && f.kind != FootageKind::Audio && exists(&f.path);
+            if needs_probe
+                && f.mpeg_picture_clock
+                && let Some(imp) = importer.as_deref()
+            {
+                if let Ok(mut candidate) = crate::commands::relink_moved::Candidate::probe(services.as_ref(), imp, &f.path, true)
+                    && candidate.footage.mpeg_picture_clock
+                {
+                    candidate.footage.alpha = f.alpha;
+                    candidate.footage.loop_count = f.loop_count;
+                    found.push((j, Found::Picture(Box::new(candidate))));
+                }
+                continue;
+            }
             let probed = importer.as_ref().filter(|_| needs_probe).map(|imp| match f.kind {
                 // A sequence keeps its files; its first one gives the metadata.
                 FootageKind::Sequence if !f.sequence.is_empty() => imp.probe(&f.path).map(|one| {
@@ -121,6 +135,14 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
         let Some(cur) = source.current(std::sync::Arc::make_mut(&mut s.project)) else { continue };
         let unavailable = match f {
             Found::Missing(m) => m,
+            Found::Picture(candidate) => {
+                if candidate.current(services) {
+                    *cur = candidate.footage;
+                    probed += 1;
+                    changed = true;
+                }
+                continue;
+            }
             Found::Probed(nf) => {
                 probed += 1;
                 *cur = *nf;

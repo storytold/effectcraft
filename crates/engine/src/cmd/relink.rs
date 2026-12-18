@@ -215,14 +215,24 @@ mod tests {
 
     struct Probe;
     impl crate::Importer for Probe {
-        fn probe_picture_clock(&self, path: &str, _: &dyn crate::Services) -> std::result::Result<Footage, String> {
-            self.probe(path)
+        fn probe_picture_clock(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+            use std::io::Read;
+            let crate::PictureInput::File(mut file) = input else { return Err("expected native file".into()) };
+            let mut data = vec![];
+            file.read_to_end(&mut data).map_err(|e| e.to_string())?;
+            Self::from_bytes(path, true, &data)
         }
         fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
             self.probe_with_origin(path, true)
         }
         fn probe_with_origin(&self, path: &str, mpeg_picture_clock: bool) -> std::result::Result<Footage, String> {
             let data = std::fs::read(path).map_err(|e| e.to_string())?;
+            Self::from_bytes(path, mpeg_picture_clock, &data)
+        }
+    }
+
+    impl Probe {
+        fn from_bytes(path: &str, mpeg_picture_clock: bool, data: &[u8]) -> std::result::Result<Footage, String> {
             let indexed = path.ends_with(".ts") && data == b"indexed";
             if data != b"valid" && !indexed {
                 return Err("invalid media".into());
@@ -333,7 +343,7 @@ mod tests {
     fn recursive_relink_rejects_a_rewritten_picture_clock_candidate() {
         struct Rewrite;
         impl crate::Importer for Rewrite {
-            fn probe_picture_clock(&self, path: &str, _: &dyn crate::Services) -> std::result::Result<Footage, String> {
+            fn probe_picture_clock(&self, path: &str, _: crate::PictureInput) -> std::result::Result<Footage, String> {
                 self.probe(path)
             }
             fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
@@ -395,6 +405,12 @@ mod tests {
         }
         fn exists(&self, path: &str) -> bool {
             self.0 == path && crate::FsServices.exists(path)
+        }
+        fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+            if self.0 != path {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            crate::FsServices.open_picture_file(path)
         }
         fn stamp(&self, path: &str) -> Option<(u64, u128)> {
             if self.0 == path { crate::FsServices.stamp(path) } else { None }
@@ -489,6 +505,53 @@ mod tests {
             assert_eq!((repaired.width, repaired.height), (64, 32));
             assert_eq!(repaired.mpeg_picture_clock, old.mpeg_picture_clock);
             assert_eq!(repaired.duration, old.duration);
+        }
+    }
+
+    #[test]
+    fn a_same_stamp_replacement_is_not_the_probed_picture_file() {
+        let dir = Fixture::new();
+        let path = dir.file("new/clip.ts", b"valid");
+        let other = dir.file("other.ts", b"valid");
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(&other).unwrap().set_modified(time).unwrap();
+        let candidate = Candidate::probe(&crate::FsServices, &Probe, &path, true).unwrap();
+        std::fs::rename(&path, dir.0.join("saved.ts")).unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        assert!(!candidate.current(&crate::FsServices));
+    }
+
+    #[test]
+    fn a_temporary_file_during_the_probe_cannot_supply_saved_picture_timing() {
+        // Simulate the path naming a second, same-stamp file just during
+        // the recovery open. All pathname observations see the original.
+        struct Switch(std::sync::Mutex<Option<String>>);
+        impl crate::Services for Switch {
+            fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+                let other = self.0.lock().unwrap().take();
+                crate::FsServices.open_picture_file(other.as_deref().unwrap_or(path))
+            }
+        }
+        for command in ["file.replaceFootage", "footage.relink"] {
+            let dir = Fixture::new();
+            let (mut s, id, old) = setup(&dir, "clip.ts");
+            let path = dir.file("new/clip.ts", b"valid");
+            let other = dir.file("other.ts", b"valid");
+            let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+            std::fs::File::options().write(true).open(&other).unwrap().set_modified(time).unwrap();
+            assert_eq!(s.services.stamp(&other), s.services.stamp(&path));
+            s.services = Arc::new(Switch(std::sync::Mutex::new(Some(other))));
+            let history = s.history.undo.len();
+            let result = s.execute(command, json!({"item":id.0,"items":[id.0],"path":path}));
+            assert!(result.unwrap_err().to_string().contains("changed"), "{command}");
+            assert_eq!(get(&s, id), old);
+            assert_eq!(s.history.undo.len(), history);
         }
     }
 
@@ -607,7 +670,7 @@ mod tests {
     fn companion_relink_uses_stable_fallback_after_preferred_file_changes() {
         struct Rewrite(String);
         impl crate::Importer for Rewrite {
-            fn probe_picture_clock(&self, path: &str, _: &dyn crate::Services) -> std::result::Result<Footage, String> {
+            fn probe_picture_clock(&self, path: &str, _: crate::PictureInput) -> std::result::Result<Footage, String> {
                 self.probe(path)
             }
             fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
@@ -647,7 +710,7 @@ mod tests {
             target: String,
         }
         impl crate::Importer for Rewrite {
-            fn probe_picture_clock(&self, path: &str, _: &dyn crate::Services) -> std::result::Result<Footage, String> {
+            fn probe_picture_clock(&self, path: &str, _: crate::PictureInput) -> std::result::Result<Footage, String> {
                 self.probe(path)
             }
             fn probe(&self, path: &str) -> std::result::Result<Footage, String> {

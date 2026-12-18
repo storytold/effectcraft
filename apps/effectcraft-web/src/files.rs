@@ -157,6 +157,10 @@ impl Services for WebServices {
     fn exists(&self, path: &str) -> bool {
         get(path).is_some()
     }
+    fn picture_input(&self, path: &str) -> std::io::Result<effectcraft_engine::PictureInput> {
+        let (data, version) = get_versioned(path).ok_or(std::io::ErrorKind::NotFound)?;
+        Ok(effectcraft_engine::PictureInput::Bytes { data, version })
+    }
     fn stamp(&self, path: &str) -> Option<(u64, u128)> {
         STORE.file_stamp(path)
     }
@@ -185,8 +189,8 @@ impl effectcraft_engine::Importer for WebImporter {
         self.probe_bytes(path, mpeg_picture_clock).map(|(footage, _)| footage)
     }
 
-    fn probe_picture_clock(&self, path: &str, _: &dyn effectcraft_engine::Services) -> Result<Footage, String> {
-        let bytes = get(path).ok_or_else(|| format!("{path}: not loaded"))?;
+    fn probe_picture_clock(&self, path: &str, input: effectcraft_engine::PictureInput) -> Result<Footage, String> {
+        let effectcraft_engine::PictureInput::Bytes { data: bytes, .. } = input else { return Err("expected browser media".into()) };
         let footage = effectcraft_media::probe_picture_clock_bytes(path, bytes.clone()).map_err(|e| e.to_string())?;
         self.pool.add_bytes(path, bytes);
         Ok(footage)

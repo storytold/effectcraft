@@ -102,7 +102,7 @@ pub use fonts::{FontRow, font_features, font_menu, font_preview, font_styles, te
 pub use output_guard::OutputGuard;
 #[cfg(windows)]
 pub use services::windows_file_id;
-pub use services::{FsServices, Importer, PCRAFT_MAX_INPUT, Services, pcraft_too_large};
+pub use services::{FsServices, Importer, PCRAFT_MAX_INPUT, PictureInput, Services, pcraft_too_large};
 pub use session::upgrade_effects;
 
 pub struct Session {

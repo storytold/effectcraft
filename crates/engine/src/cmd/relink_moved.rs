@@ -117,21 +117,54 @@ pub(crate) fn moved_candidates(project_dir: &str, path: &str) -> Vec<String> {
     (1..=MOVED_PARTS.min(p.len())).rev().filter_map(|k| p.get(p.len() - k..)).map(|tail| join(project_dir, tail)).collect()
 }
 
+/// File size and time alone cannot distinguish two files exchanged
+/// between the probe and publication. Browser writes have unique versions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Version {
+    stamp: crate::footage_reload::Stamp,
+    identity: Option<(u64, u64, Option<u64>)>,
+}
+
+impl Version {
+    fn of(input: &crate::PictureInput) -> Option<Self> {
+        match input {
+            crate::PictureInput::Bytes { data, version } => Some(Self { stamp: (data.len() as u64, u128::from(*version)), identity: None }),
+            #[cfg(any(unix, windows))]
+            crate::PictureInput::File(file) => {
+                let meta = file.metadata().ok()?;
+                #[cfg(unix)]
+                let id = {
+                    use std::os::unix::fs::MetadataExt;
+                    (meta.dev(), meta.ino(), None)
+                };
+                #[cfg(windows)]
+                let id = crate::windows_file_id(file).ok()?;
+                Some(Self { stamp: crate::services::metadata_stamp(&meta)?, identity: Some(id) })
+            }
+            #[cfg(not(any(unix, windows)))]
+            crate::PictureInput::File(_) => None,
+        }
+    }
+}
+
 /// Capture the version before probing. A background result can sit in the
 /// job queue while another application finishes writing the same path.
 pub(crate) struct Candidate {
     pub footage: Footage,
-    pub(super) stamp: Option<crate::footage_reload::Stamp>,
+    pub(super) stamp: Option<Version>,
 }
 
 impl Candidate {
-    pub(super) fn probe(services: &dyn Services, importer: &dyn crate::Importer, path: &str, picture: bool) -> std::result::Result<Self, String> {
-        let stamp = services.stamp(path);
-        if picture && stamp.is_none() {
-            return Err("cannot verify the file version for MPEG picture timing".into());
+    pub(crate) fn probe(services: &dyn Services, importer: &dyn crate::Importer, path: &str, picture: bool) -> std::result::Result<Self, String> {
+        let before = services.stamp(path);
+        if !picture {
+            let footage = importer.probe_with_origin(path, false)?;
+            return Ok(Self { footage, stamp: before.map(|stamp| Version { stamp, identity: None }) });
         }
-        let footage = if picture { importer.probe_picture_clock(path, services)? } else { importer.probe_with_origin(path, false)? };
-        Ok(Self { footage, stamp })
+        let input = services.picture_input(path).map_err(|e| e.to_string())?;
+        let version = Version::of(&input).filter(|v| Some(v.stamp) == before).ok_or("cannot verify the file version for MPEG picture timing")?;
+        let footage = importer.probe_picture_clock(path, input)?;
+        Ok(Self { footage, stamp: Some(version) })
     }
 
     // Location-based recovery keeps the saved metadata. Only picture-clock
@@ -150,7 +183,12 @@ impl Candidate {
     }
 
     pub(crate) fn current(&self, services: &dyn Services) -> bool {
-        self.stamp.is_none_or(|stamp| services.stamp(&self.footage.path) == Some(stamp))
+        let Some(version) = self.stamp else { return true };
+        let path = &self.footage.path;
+        if version.identity.is_some() {
+            return services.picture_input(path).ok().as_ref().and_then(Version::of) == Some(version);
+        }
+        services.stamp(path) == Some(version.stamp)
     }
 }
 

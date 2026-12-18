@@ -9,6 +9,21 @@ pub fn pcraft_too_large() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, "PhotoCraft bundle exceeds the 512 MiB input limit")
 }
 
+/// The exact stream whose version the recovery job captured before
+/// probing. The importer must not resolve its name a second time.
+pub enum PictureInput {
+    File(std::fs::File),
+    Bytes { data: std::sync::Arc<[u8]>, version: u64 },
+}
+
+pub(crate) fn metadata_stamp(meta: &std::fs::Metadata) -> Option<crate::footage_reload::Stamp> {
+    let modified = match meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH) {
+        Ok(after) => after.as_nanos(),
+        Err(before) => before.duration().as_nanos().wrapping_neg(),
+    };
+    Some((meta.len(), modified))
+}
+
 /// Host services (file access) injected by the frontend.
 pub trait Services: Send + Sync {
     fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>>;
@@ -16,6 +31,9 @@ pub trait Services: Send + Sync {
     /// must use this handle, even if another file takes its place.
     fn open_picture_file(&self, _path: &str) -> std::io::Result<std::fs::File> {
         Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn picture_input(&self, path: &str) -> std::io::Result<PictureInput> {
+        self.open_picture_file(path).map(PictureInput::File)
     }
     /// Check an already opened recovery file against this service's own
     /// policy before the caller reads it. Unknown backends cannot vouch for it.
@@ -57,13 +75,7 @@ pub trait Services: Send + Sync {
     /// A file's size and modification time (signed Unix nanoseconds stored as u128), to notice that it changed
     /// on disk (Settings ▸ Import ▸ Reload Footage Changed on Disk); `None` when it can't be read.
     fn stamp(&self, path: &str) -> Option<(u64, u128)> {
-        let meta = std::fs::metadata(path).ok()?;
-        // Preserve positive Unix times for callers that extract whole seconds.
-        let modified = match meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH) {
-            Ok(after) => after.as_nanos(),
-            Err(before) => before.duration().as_nanos().wrapping_neg(),
-        };
-        Some((meta.len(), modified))
+        metadata_stamp(&std::fs::metadata(path).ok()?)
     }
     /// Keep a file the app made for itself (footage extracted from a template): like
     /// [`Services::write_file`], creating its folder, but never offered as a download (web: it
@@ -212,7 +224,7 @@ pub trait Importer: Send + Sync {
         self.probe(path)
     }
     /// Check an inferred location using only the named stream, without loading side files.
-    fn probe_picture_clock(&self, _path: &str, _services: &dyn Services) -> std::result::Result<effectcraft_project::Footage, String> {
+    fn probe_picture_clock(&self, _path: &str, _input: PictureInput) -> std::result::Result<effectcraft_project::Footage, String> {
         Err("cannot verify saved MPEG picture timing".into())
     }
     /// [`probe`](Self::probe), and what the import left out of the file (a 3D model's textures
