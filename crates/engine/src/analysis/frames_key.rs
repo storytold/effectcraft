@@ -23,7 +23,7 @@ use std::fmt::Write as _;
 
 use effectcraft_keyframe::{Ease, FeatherPoint, Gradient, Interp, Keyframe, ShapePath, Value};
 use effectcraft_project::{
-    AlphaMode, CineonSettings, CineonUnits, Comp, Expression, FeatherFalloff, FieldOrder, Footage, FootageKind, GroupKind, ItemId, ItemKind, Layer,
+    AlphaMode, CineonSettings, CineonUnits, Comp, Expression, FeatherFalloff, FieldOrder, Footage, FootageKind, GroupKind, ItemId, ItemKind, Layer, LayerId,
     LayerSource, LightKind, Marker, MaskMode, MaskMotionBlur, Node, PrimitiveKind, Project, PropGroup, Property, Solid, SourceLayer, Switches, TrackMatte, Uid,
     essential, styles::GlobalLight,
 };
@@ -186,10 +186,52 @@ pub(crate) fn analysis_key_matches(
 /// the same frames matches too: keep it rather than rewrite it (analysing writes today's). The
 /// previous `frames/1` representation ([`previous_signature`]) is made into a key as today's
 /// is: only its signature text is older.
+///
+/// This judges one project state as it stands (a project opened, a layer pasted in): the
+/// saved key is taken to have been made from the frames that state draws. An edit is judged
+/// by [`key_matches_after_edit`] instead, which knows the state before it.
 pub(crate) fn key_matches(p: &Project, comp: ItemId, layer: &Layer, saved: &str, key: impl Fn(String, Era) -> String) -> bool {
     key(signature(p, comp, layer), Era::Current) == saved
         || previous_signature(p, comp, layer).is_some_and(|s| key(s, Era::Current) == saved)
         || legacy::signatures(p, comp, layer).into_iter().any(|s| key(s, Era::Legacy) == saved)
+}
+
+/// The Essential media overrides in force for `layer`, as [`Text::media_overrides`] writes
+/// them into a signature: sorted, each once.
+fn media_entries(p: &Project, layer: &Layer) -> Vec<String> {
+    let mut media = Vec::new();
+    if let Some(item) = layer.source.item()
+        && matches!(p.item(item).map(|i| &i.kind), Some(ItemKind::Comp(_)))
+    {
+        Text::media_overrides(p, layer, item, &mut media);
+        media.sort();
+        media.dedup();
+    }
+    media
+}
+
+/// [`key_matches`] for the edit from `before` to `after`, which holds `layer` in `comp`.
+///
+/// A key in the previous representation names no media override, so in one state it is
+/// ambiguous: it is the key of a precomp drawing its own footage, and the key an earlier
+/// release saved for the same precomp with an indexed override in force, drawing the
+/// replacement. Taken state by state, setting such an override (or reverting one, when
+/// today's plain signature is that same key again) would keep a matte made from the other
+/// clip. Across an edit the ambiguity is decidable: while the overrides in force are the
+/// ones they were, the saved key itself is kept, as [`key_matches`] keeps it (frozen mattes
+/// and segmentations hash it); once an edit changes them, only a key in today's
+/// representation, which names the overrides now in force, is taken for the new frames. A
+/// layer new in `after` (pasted, opened) has no state before the edit, and is judged as it
+/// stands.
+pub(crate) fn key_matches_after_edit(before: &Project, after: &Project, comp: ItemId, layer: &Layer, saved: &str, key: impl Fn(String, Era) -> String) -> bool {
+    let Some(old) = before.comp(comp).and_then(|c| c.layer(layer.id)) else {
+        return key_matches(after, comp, layer, saved, key);
+    };
+    let media = media_entries(after, layer);
+    if media_entries(before, old) == media {
+        return key_matches(after, comp, layer, saved, key);
+    }
+    !media.is_empty() && key(signature(after, comp, layer), Era::Current) == saved
 }
 
 /// The text a key is hashed from. Fields are `name=value;`; strings are quoted and escaped, so
@@ -292,7 +334,9 @@ impl Text {
                         }
                         // Written only when an override is set, so keys of precomps without one
                         // keep the text they always had. Sorted and deduplicated: the same comp
-                        // reached through several instances writes an override once.
+                        // reached through several instances writes an override once, while two
+                        // copies of a nested precomp carrying the same override write it twice,
+                        // once for each owning layer.
                         let mut media = Vec::new();
                         Self::media_overrides(p, layer, item, &mut media);
                         media.sort();
@@ -317,11 +361,17 @@ impl Text {
     /// `item`, and those of the precomp layers inside it at any depth (each comp walked
     /// once, so a cycle ends). Each entry is the control and the overriding property, with
     /// the picture clock of the footage it names: swapping the item, animating or
-    /// expressing the choice, or the named footage changing clock all change the entry.
+    /// expressing the choice, or the named footage changing clock all change the entry. A
+    /// nested layer's entry also names its owning comp and layer: two copies of the same
+    /// nested precomp carrying the same override are two swaps, and giving the second copy
+    /// the first's override changes the frames though no control or value is new. (Each
+    /// comp is still walked once, so the same nested layer reached through several
+    /// instances writes its entry once; the analysed layer's own entry needs no owner,
+    /// there being one of it, and stays the same when the layer is pasted elsewhere.)
     /// Whether any override's choice cannot be shown to be indexed footage: it names
     /// picture-clock footage, or an expression makes the choice.
     fn media_overrides(p: &Project, layer: &Layer, item: ItemId, out: &mut Vec<String>) -> bool {
-        let mut unverified = Self::layer_media_overrides(p, layer, item, out);
+        let mut unverified = Self::layer_media_overrides(p, layer, item, None, out);
         let mut seen = HashSet::new();
         let mut stack = vec![item];
         while let Some(id) = stack.pop() {
@@ -331,7 +381,7 @@ impl Text {
             let Some(c) = p.comp(id) else { continue };
             for l in &c.layers {
                 if let LayerSource::Comp { item: sub } = l.source {
-                    unverified |= Self::layer_media_overrides(p, l, sub, out);
+                    unverified |= Self::layer_media_overrides(p, l, sub, Some((id, l.id)), out);
                     if !seen.contains(&sub) {
                         stack.push(sub);
                     }
@@ -342,9 +392,10 @@ impl Text {
     }
 
     /// One precomp layer's overridden Essential media controls, against the comp it nests.
+    /// `owner` is the comp and layer a nested override sits on, written into its entry.
     /// Whether any of them cannot be shown to choose indexed footage, as
     /// [`Self::media_overrides`] says.
-    fn layer_media_overrides(p: &Project, layer: &Layer, item: ItemId, out: &mut Vec<String>) -> bool {
+    fn layer_media_overrides(p: &Project, layer: &Layer, item: ItemId, owner: Option<(ItemId, LayerId)>, out: &mut Vec<String>) -> bool {
         let Some(controls) = p.comp(item).and_then(|c| c.essential.as_ref()) else { return false };
         let Some(group) = essential::group(layer) else { return false };
         let overridden = essential::overridden(layer);
@@ -361,6 +412,10 @@ impl Text {
                 return;
             }
             let mut t = Text::new();
+            if let Some((comp, layer)) = owner {
+                t.field("ownerComp", comp.0);
+                t.field("ownerLayer", layer.0);
+            }
             t.field("control", control.id);
             t.property(prop);
             let mut named: Vec<u64> = std::iter::once(&prop.value)
@@ -1073,5 +1128,118 @@ mod tests {
         assert_ne!(signature(&s.project, outer, &layer(&s)), swapped);
         assert!(!key_matches(&s.project, outer, &layer(&s), &swapped, |sig, _| sig));
         assert!(!key_matches(&s.project, outer, &layer(&s), &plain, |sig, _| sig), "a previous frames/1 key matched picture-clock frames");
+    }
+
+    /// An Inner comp whose clip an Essential media control can replace, instanced in
+    /// Outer: the session, Outer, the instance layer, the control, and the original and
+    /// replacement footage.
+    fn essential_media_session() -> (crate::Session, ItemId, u64, u64, ItemId, ItemId) {
+        use serde_json::json;
+
+        use crate::Session;
+
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name": "Inner", "width": 16, "height": 16})).unwrap();
+        let inner = s.active_comp_id().unwrap();
+        let (original, replacement) = s
+            .edit("import media", None, |p, _| {
+                let mut add = |path: &str| {
+                    let f = Footage { path: path.into(), width: 16, height: 16, has_video: true, ..Default::default() };
+                    p.add_item(path, effectcraft_color::Label::None, None, ItemKind::Footage(f))
+                };
+                Ok((add("original.png"), add("replacement.png")))
+            })
+            .unwrap();
+        let child = s.execute("layer.addItem", json!({"item": original.0})).unwrap()["layer"].as_u64().unwrap();
+        let control = s.execute("essential.addMedia", json!({"layer": child})).unwrap()["control"].as_u64().unwrap();
+        s.execute("comp.new", json!({"name": "Outer", "width": 16, "height": 16})).unwrap();
+        let outer = s.active_comp_id().unwrap();
+        let instance = s.execute("layer.addItem", json!({"item": inner.0})).unwrap()["layer"].as_u64().unwrap();
+        (s, outer, instance, control, original, replacement)
+    }
+
+    /// The previous representation names no override, so a key saved in it cannot be
+    /// judged from the state after an edit alone: setting an indexed override, and
+    /// reverting one (when today's plain signature is that key again), both change the
+    /// frames it was made from and must not keep it, while an edit that leaves the
+    /// override in force keeps the saved key itself. Judged as a state that stands
+    /// (opened, pasted), the same key is still preserved.
+    #[test]
+    fn a_previous_key_is_kept_only_while_the_override_is_unchanged() {
+        use serde_json::json;
+
+        use crate::Session;
+
+        let (mut s, outer, instance, control, _original, replacement) = essential_media_session();
+        let layer = |s: &Session| s.project.comp(outer).unwrap().layer(LayerId(instance)).unwrap().clone();
+        let plain = signature(&s.project, outer, &layer(&s));
+        let plain_input = input_key(&s.project, outer, &layer(&s), 1);
+        let input_matches = |before: &Project, s: &Session, saved: &str| {
+            let l = layer(s);
+            key_matches_after_edit(before, &s.project, outer, &l, saved, |sig, era| match era {
+                Era::Current => input_key_of(sig, &l, 1),
+                Era::Legacy => sig,
+            })
+        };
+        // Setting the override: the plain key was made from the original clip.
+        let before = s.project.clone();
+        s.execute("essential.set", json!({"layer": instance, "control": control, "item": replacement.0})).unwrap();
+        assert!(!input_matches(&before, &s, &plain_input), "a matte from the original clip was kept for the replacement");
+        assert!(!key_matches_after_edit(&before, &s.project, outer, &layer(&s), &plain, |sig, _| sig));
+        // A key in today's representation names the override now in force, so the same
+        // transition keeps it; and the plain key is still preserved in a state judged
+        // as it stands, with the override already in force when it was saved.
+        let today_input = input_key(&s.project, outer, &layer(&s), 1);
+        assert!(input_matches(&before, &s, &today_input));
+        assert!(key_matches(&s.project, outer, &layer(&s), &plain, |sig, _| sig));
+        // An edit that leaves the override in force keeps the saved key itself.
+        let before = s.project.clone();
+        s.execute("essential.set", json!({"layer": instance, "control": control, "item": replacement.0})).unwrap();
+        assert!(input_matches(&before, &s, &plain_input), "an unchanged indexed override dropped its previous key");
+        // Reverting the override: today's signature is the plain key again, but the
+        // matte it kept was made from the replacement, not the original now drawn.
+        let before = s.project.clone();
+        s.execute("essential.revert", json!({"layer": instance, "control": control})).unwrap();
+        assert_eq!(signature(&s.project, outer, &layer(&s)), plain);
+        assert!(!input_matches(&before, &s, &plain_input), "a matte from the replacement was kept for the original clip");
+        assert!(!key_matches_after_edit(&before, &s.project, outer, &layer(&s), &plain, |sig, _| sig));
+    }
+
+    /// Two copies of the same nested precomp side by side, each given the same media
+    /// override: the second copy stops drawing the original clip, so the signature of
+    /// the comp holding them must change when its override is set, though the control
+    /// and value are already written for the first copy. Each nested entry names its
+    /// owning comp and layer, so deduplication keeps both.
+    #[test]
+    fn two_nested_copies_with_the_same_override_write_two_entries() {
+        use serde_json::json;
+
+        use crate::Session;
+
+        let (mut s, outer, first, control, _original, replacement) = essential_media_session();
+        // Outer already holds one Inner instance; give it a second, then instance
+        // Outer in Main and key that layer.
+        let inner = match s.project.comp(outer).unwrap().layer(LayerId(first)).unwrap().source {
+            LayerSource::Comp { item } => item,
+            _ => panic!("precomp layer"),
+        };
+        let second = s.execute("layer.addItem", json!({"item": inner.0})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("comp.new", json!({"name": "Main", "width": 16, "height": 16})).unwrap();
+        let main = s.active_comp_id().unwrap();
+        let instance = s.execute("layer.addItem", json!({"item": outer.0})).unwrap()["layer"].as_u64().unwrap();
+        let layer = |s: &Session| s.project.comp(main).unwrap().layer(LayerId(instance)).unwrap().clone();
+        s.execute("essential.set", json!({"comp": outer.0, "layer": first, "control": control, "item": replacement.0})).unwrap();
+        let one = signature(&s.project, main, &layer(&s));
+        let text = signature_text(&s.project, main, &layer(&s));
+        assert!(text.contains(&format!("ownerComp={};ownerLayer={first};", outer.0)), "{text}");
+        assert_eq!(text.matches("essentialMedia").count(), 1, "{text}");
+        s.execute("essential.set", json!({"comp": outer.0, "layer": second, "control": control, "item": replacement.0})).unwrap();
+        let text = signature_text(&s.project, main, &layer(&s));
+        assert!(text.contains(&format!("ownerLayer={second};")), "{text}");
+        assert_eq!(text.matches("essentialMedia").count(), 2, "{text}");
+        assert_ne!(signature(&s.project, main, &layer(&s)), one, "the second copy's override did not change the key");
+        // Reverting the second copy returns to the one-override frames and key.
+        s.execute("essential.revert", json!({"comp": outer.0, "layer": second, "control": control})).unwrap();
+        assert_eq!(signature(&s.project, main, &layer(&s)), one);
     }
 }

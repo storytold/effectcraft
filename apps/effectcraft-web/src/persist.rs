@@ -5,9 +5,11 @@
 //! - Changes flush in the background ([`schedule_flush`], wired as the store's change hook):
 //!   one write per changed key, in order, with nothing written twice concurrently. A write that
 //!   fails (quota exceeded…) is kept and tried again, after 2 s, then longer, up to a minute.
-//!   Writes a prior gate holds back ([`crate::store`]) stay pending across flushes: the gate's
-//!   confirmer advances on the partial [`stage_flushed`] signal, while the public [`flushed`]
-//!   promise resolves only once the held writes have stored too (and rejects if they fail).
+//!   Writes a prior gate holds back ([`crate::store`]) stay pending across flushes: each
+//!   stored write's exact key and version is recorded committed in the mirror, and the
+//!   gate's confirmer wakes on the partial [`stage_settled`] signal to advance from its
+//!   own write's result alone, while the public [`flushed`] promise resolves only once
+//!   the held writes have stored too (and rejects if any write fails).
 //! - The session snapshot ([`snapshot`]) records the open project and editor state every second
 //!   or so while it changes, so a reload (or a crash) comes back to where the user was
 //!   ([`restore`]).
@@ -44,8 +46,10 @@ thread_local! {
     /// [`flushed`] promises waiting for every pending write, held ones included:
     /// (resolve, reject). They stay queued across flushes until nothing is pending.
     static FLUSH_WAITERS: std::cell::RefCell<Waiters> = const { std::cell::RefCell::new(Vec::new()) };
-    /// [`stage_flushed`] promises waiting for one flush to drain the writes it may
-    /// take, held ones aside: (resolve, reject).
+    /// [`stage_settled`] promises waiting for one flush to drain the writes it may
+    /// take, held ones aside: (resolve, reject). They only ever resolve: the signal is
+    /// a wake-up, and each confirmer checks its own exact key and version's result in
+    /// the mirror, so an unrelated failure neither blocks nor releases it.
     static STAGE_WAITERS: std::cell::RefCell<Waiters> = const { std::cell::RefCell::new(Vec::new()) };
     /// Delay before retrying failed writes (ms; doubles while they keep failing).
     static RETRY_MS: Cell<i32> = const { Cell::new(RETRY_FIRST_MS) };
@@ -108,7 +112,8 @@ pub fn schedule_flush() {
         return; // the running flush picks the new changes up
     }
     wasm_bindgen_futures::spawn_local(async {
-        // Keys whose write failed in this flush, and the last failure.
+        // Writes stored in this flush, keys whose write failed, and the last failure.
+        let mut stored: Vec<crate::store::Pending> = vec![];
         let mut failed: Vec<String> = vec![];
         let mut error = None;
         loop {
@@ -121,31 +126,41 @@ pub fn schedule_flush() {
                     Some(d) => JsFuture::from(store_put(&p.key, js_sys::Uint8Array::from(&d[..]), p.modified)).await,
                     None => JsFuture::from(store_delete(&p.key)).await,
                 };
-                if let Err(e) = r {
-                    let msg = format!("saving {} to browser storage failed: {}", p.key, js_err(e));
-                    log::warn!("{msg}");
-                    LAST_ERROR.with(|l| *l.borrow_mut() = Some(msg.clone()));
-                    error = Some(msg);
-                    failed.push(p.key);
+                match r {
+                    Ok(_) => stored.push(p),
+                    Err(e) => {
+                        let msg = format!("saving {} to browser storage failed: {}", p.key, js_err(e));
+                        log::warn!("{msg}");
+                        LAST_ERROR.with(|l| *l.borrow_mut() = Some(msg.clone()));
+                        error = Some(msg);
+                        failed.push(p.key);
+                    }
                 }
             }
         }
-        // Failed writes stay pending (#215): flushed later, and the waiters hear of the failure
-        // instead of being told the changes are stored.
+        // Failed writes stay pending (#215): flushed later, and the public waiters hear
+        // of the failure instead of being told the changes are stored. Stored writes
+        // are recorded committed by exact key and version first, so a gate confirmer
+        // waking below advances from its own write's result even when another key in
+        // this flush failed — and a gate whose own write failed stays held however
+        // the rest went.
         {
             let mut m = STORE.lock();
+            for p in &stored {
+                m.mark_committed(p);
+            }
             for k in &failed {
                 m.retry(k);
             }
         }
         FLUSHING.with(|f| f.set(false));
-        // The gate confirmer advances on this partial completion: everything a flush
-        // may take is stored, even while held writes remain for it to release. The
-        // public waiters are not told yet — resolving them here would report success
-        // with a held replacement still unstored, and a caller that reloads on that
-        // promise would lose it. They stay queued for the flush that stores the held
-        // writes, and hear of a failure in those later writes when it happens.
-        settle(STAGE_WAITERS.with(|w| std::mem::take(&mut *w.borrow_mut())), error.as_deref());
+        // The gate confirmers wake on this partial completion: a flush has drained
+        // everything it may take, even while held writes remain for them to release.
+        // The public waiters are not told yet — resolving them here would report
+        // success with a held replacement still unstored, and a caller that reloads on
+        // that promise would lose it. They stay queued for the flush that stores the
+        // held writes, and hear of a failure in those later writes when it happens.
+        settle(STAGE_WAITERS.with(|w| std::mem::take(&mut *w.borrow_mut())), None);
         match &error {
             None => {
                 RETRY_MS.with(|r| r.set(RETRY_FIRST_MS));
@@ -212,11 +227,13 @@ pub fn flushed() -> js_sys::Promise {
     })
 }
 
-/// A promise that resolves once a flush has stored everything it may take, writes a
-/// prior gate holds back aside, and rejects when a write failed. This partial
-/// completion is what advances prior gates ([`crate::files`]); it must never stand in
-/// for [`flushed`], whose waiters need the held writes stored too.
-pub(crate) fn stage_flushed() -> js_sys::Promise {
+/// A promise that resolves once a flush has drained everything it may take, writes a
+/// prior gate holds back aside, whether or not some write in it failed. This partial
+/// completion only wakes the prior-gate confirmers ([`crate::files`]), which advance
+/// each gate from its own exact key and version's committed result in the mirror; it
+/// must never stand in for [`flushed`], whose waiters need the held writes stored too
+/// and hear of any failure.
+pub(crate) fn stage_settled() -> js_sys::Promise {
     js_sys::Promise::new(&mut |resolve, reject| {
         if !FLUSHING.with(|f| f.get()) && !STORE.lock().has_ready_pending() {
             let _ = resolve.call0(&JsValue::NULL);

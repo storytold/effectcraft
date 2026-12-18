@@ -15,7 +15,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 use crate::media_handoff::{Accepted, PriorSync};
-use crate::store::{PriorConfirm, Store, canonical_path, content_hash};
+use crate::store::{PriorClear, PriorClearConfirm, PriorCollapse, PriorConfirm, Store, canonical_path, content_hash};
 
 /// The page's store (each worker has its own, unpersisted).
 pub static STORE: LazyLock<Arc<Store>> = LazyLock::new(|| {
@@ -34,10 +34,16 @@ static QUIET: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// picture-clock revision it would strand ([`sync_prior_against`]), including a
 /// replacement that never reaches an accepting probe (Add Files, a drop): the replacement
 /// itself is held back from browser storage until that prior is confirmed stored
-/// ([`confirm_prior_flush`]), so a failed prior write cannot strand its source.
+/// ([`confirm_prior_flush`]), so a failed prior write cannot strand its source. When the
+/// incoming revision is itself picture-capable and supersedes a stored prior, the prior
+/// is deleted only once this exact table revision is confirmed stored
+/// ([`defer_prior_clear`]), so a failed table write cannot strand it either.
 pub fn put(path: &str, data: Arc<[u8]>) {
-    sync_prior_against(path, Some(data.clone()));
+    let clear_prior = sync_prior_against(path, Some(data.clone()));
     STORE.put_file(path, data, true);
+    if clear_prior {
+        defer_prior_clear(path);
+    }
 }
 
 pub fn get(path: &str) -> Option<Arc<[u8]>> {
@@ -56,9 +62,23 @@ pub fn get_for_worker(path: &str) -> Option<(Arc<[u8]>, u64)> {
     ACCEPTED.for_worker(&STORE, path)
 }
 
+/// Install `bytes` in `pool` under both spellings of `path`'s canonical form
+/// (`/clip.mpg` and `clip.mpg` are one file in the table and for the workers, but the
+/// pool keys bytes by the raw spelling an edit uses): installing only one spelling
+/// leaves an edit saved under the other decoding the older revision in the page while
+/// workers decode the new one. `add_bytes` forgets the spelling it installs, so both
+/// spellings' decoders are dropped with the old revision.
+fn install_in_pool(pool: &effectcraft_media::MediaPool, path: &str, bytes: Arc<[u8]>) {
+    let canonical = canonical_path(path);
+    pool.add_bytes(&canonical, bytes.clone());
+    if let Some(stripped) = canonical.strip_prefix('/') {
+        pool.add_bytes(stripped, bytes);
+    }
+}
+
 /// Give `path`'s `bytes` to `pool` and remember them for the workers.
 pub fn add_to_pool(pool: &effectcraft_media::MediaPool, path: &str, bytes: Arc<[u8]>) {
-    pool.add_bytes(path, bytes.clone());
+    install_in_pool(pool, path, bytes.clone());
     ACCEPTED.record(&STORE, path, bytes);
     sync_prior(path);
 }
@@ -68,15 +88,31 @@ pub fn add_to_pool(pool: &effectcraft_media::MediaPool, path: &str, bytes: Arc<[
 /// revision a restart would lose, against the table revision it sits beside, or clear
 /// a prior a picture-capable revision in the table has superseded.
 fn sync_prior(path: &str) {
-    sync_prior_against(path, STORE.file(path));
+    if sync_prior_against(path, STORE.file(path)) {
+        defer_prior_clear(path);
+    }
+}
+
+/// Schedule `path`'s stored prior for deletion once the picture-capable table revision
+/// now in place is confirmed stored ([`Store::defer_prior_clear`]), driving the
+/// confirmation when it is not stored yet. Until then the stored prior remains the
+/// playable copy of its picture-clock edit.
+fn defer_prior_clear(path: &str) {
+    if let PriorClear::Deferred { file_version, prior_version, against_version } = STORE.defer_prior_clear(path) {
+        confirm_prior_clear_flush(path, file_version, prior_version, against_version);
+    }
 }
 
 /// [`sync_prior`] against `table`, the revision the table holds or is about to hold
 /// (a replacement being put, so the prior is persisted before it supersedes the
-/// accepted source in the table and in the flush order).
-fn sync_prior_against(path: &str, table: Option<Arc<[u8]>>) {
+/// accepted source in the table and in the flush order). Returns whether a stored prior
+/// is superseded by the table revision and must be deleted once that exact revision is
+/// confirmed stored ([`defer_prior_clear`], bound by the caller once the revision is in
+/// the table): deleting it before then would strand its picture-clock edit if the table
+/// write fails and the page closes.
+fn sync_prior_against(path: &str, table: Option<Arc<[u8]>>) -> bool {
     if crate::is_worker() {
-        return;
+        return false;
     }
     // Measure an unmeasured accepted revision when the decision depends on its clock:
     // it diverges from the table (restored media a replacement is about to strand), or
@@ -93,7 +129,7 @@ fn sync_prior_against(path: &str, table: Option<Arc<[u8]>>) {
     }
     match ACCEPTED.prior_sync(path, table.as_ref(), picture_sibling(path)) {
         PriorSync::Persist(bytes) => {
-            let Some(table) = table else { return };
+            let Some(table) = table else { return false };
             // The identity the prior is kept against: the table entry's cached hash
             // when the table holds these bytes, else a hash of the incoming
             // replacement (the one case that walks the new bytes).
@@ -102,10 +138,12 @@ fn sync_prior_against(path: &str, table: Option<Arc<[u8]>>) {
                 _ => (table.len() as u64, content_hash(&table)),
             };
             if against.0 == bytes.len() as u64 && against.1 == content_hash(&bytes) {
-                // The table holds the same revision under a new allocation: no prior
-                // is needed beside it.
-                STORE.remove_prior(path);
-                return;
+                // The table holds (or is about to hold) the same picture-capable
+                // revision under a new allocation: no prior is needed beside it, but
+                // the stored prior is deleted only once that exact table revision is
+                // confirmed stored — an identical re-upload whose write fails must not
+                // leave storage holding the indexed replacement without either copy.
+                return true;
             }
             match STORE.prior(path) {
                 Some((stored, identity)) if Arc::ptr_eq(&stored, &bytes) => {
@@ -119,11 +157,15 @@ fn sync_prior_against(path: &str, table: Option<Arc<[u8]>>) {
                 _ => STORE.put_prior(path, bytes, against),
             }
             confirm_prior_flush(path, against);
+            false
         }
-        PriorSync::Clear => {
-            STORE.remove_prior(path);
-        }
-        PriorSync::Leave => {}
+        // A picture-capable revision in the table supersedes the stored prior, but the
+        // prior is deleted only once that exact revision is confirmed stored: while
+        // its write is still pending, the prior is the only playable copy if the write
+        // fails and the page closes. (Explicit file removal deletes at once, through
+        // [`remove_stored`]/[`forget_accepted`], not here.)
+        PriorSync::Clear => true,
+        PriorSync::Leave => false,
     }
 }
 
@@ -133,13 +175,15 @@ fn sync_prior_against(path: &str, table: Option<Arc<[u8]>>) {
 static PRIOR_CONFIRMERS: LazyLock<Mutex<HashSet<(String, u64, u64)>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// Drive `path`'s prior gate ([`Store::confirm_prior`]): after each flush drains the
-/// writes it may take ([`crate::persist::stage_flushed`], the partial signal kept
+/// writes it may take ([`crate::persist::stage_settled`], the partial wake-up kept
 /// separate from the public flush promise), release the identity manifest, then the
 /// replacement the gate holds back; once the replacement itself has stored, collapse
-/// the manifest to `against` alone. A failed flush (the prior write among them)
-/// releases nothing; the flusher retries the failed writes, and this waits with the
-/// same backoff before asking again, so the replacement reaches browser storage only
-/// once the prior it strands is stored.
+/// the manifest to `against` alone. Each stage advances from its own exact key and
+/// version's write result: an unrelated write failing in the same flush does not hold
+/// this gate, and this gate's own write failing holds its replacement however the rest
+/// went. While its own write is unstored the flusher retries it, and this waits with
+/// backoff before asking again, so the replacement reaches browser storage only once
+/// the prior it strands is stored.
 fn confirm_prior_flush(path: &str, against: (u64, u64)) {
     let Some((prior_v, against_v)) = STORE.prior_gate_versions(path) else { return };
     let key = (canonical_path(path), prior_v, against_v);
@@ -153,16 +197,15 @@ fn confirm_prior_flush(path: &str, against: (u64, u64)) {
             if STORE.prior_gate_versions(&path) != Some((prior_v, against_v)) {
                 break; // superseded or cleared while waiting
             }
-            match wasm_bindgen_futures::JsFuture::from(crate::persist::stage_flushed()).await {
-                Ok(_) => match STORE.confirm_prior(&path, prior_v, against_v) {
-                    PriorConfirm::Complete => {
-                        collapse_prior_manifest(&path, against).await;
-                        break;
-                    }
-                    PriorConfirm::Superseded => break,
-                    PriorConfirm::Advanced | PriorConfirm::Waiting => delay = 2_000,
-                },
-                Err(_) => {
+            let _ = wasm_bindgen_futures::JsFuture::from(crate::persist::stage_settled()).await;
+            match STORE.confirm_prior(&path, prior_v, against_v) {
+                PriorConfirm::Complete => {
+                    collapse_prior_manifest(&path, against).await;
+                    break;
+                }
+                PriorConfirm::Superseded => break,
+                PriorConfirm::Advanced => delay = 2_000,
+                PriorConfirm::Waiting => {
                     sleep_ms(delay).await;
                     delay = (delay * 2).min(60_000);
                 }
@@ -174,29 +217,55 @@ fn confirm_prior_flush(path: &str, against: (u64, u64)) {
 
 /// Once the replacement a completed gate released has itself stored, collapse its
 /// prior-against manifest to `against` alone ([`Store::collapse_prior_against`]
-/// refuses while anything is still in flight or a newer replacement owns the
-/// manifest, whose confirmer then collapses it). A failed write is retried by the
-/// flusher; wait with the confirmer's backoff and ask again, unless a newer
-/// replacement has taken the manifest over meanwhile.
+/// waits while the exact file, prior or manifest write is still unstored, and gives
+/// up when a newer replacement owns the manifest, whose confirmer then collapses it).
+/// An unrelated write's failure does not hold the collapse; the replacement's own
+/// failure is retried by the flusher, and this waits with the confirmer's backoff
+/// before asking again.
 async fn collapse_prior_manifest(path: &str, against: (u64, u64)) {
     let mut delay = 2_000;
     loop {
-        match wasm_bindgen_futures::JsFuture::from(crate::persist::stage_flushed()).await {
-            Ok(_) => {
-                STORE.collapse_prior_against(path, against);
-                break;
-            }
-            Err(_) => {
-                let superseded =
-                    STORE.prior_gate_versions(path).is_some() || STORE.prior(path).and_then(|(_, ids)| ids).is_none_or(|ids| ids.last() != Some(&against));
-                if superseded {
-                    break;
-                }
+        let _ = wasm_bindgen_futures::JsFuture::from(crate::persist::stage_settled()).await;
+        match STORE.collapse_prior_against(path, against) {
+            PriorCollapse::Collapsed | PriorCollapse::Superseded => break,
+            PriorCollapse::Waiting => {
                 sleep_ms(delay).await;
                 delay = (delay * 2).min(60_000);
             }
         }
     }
+}
+
+/// Prior deletions a confirmer is already driving, by (canonical path, table version,
+/// prior version, identity version), as [`PRIOR_CONFIRMERS`] for gates.
+static PRIOR_CLEAR_CONFIRMERS: LazyLock<Mutex<HashSet<(String, Option<u64>, u64, u64)>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Drive a deferred prior deletion ([`Store::confirm_prior_clear`]): after each flush
+/// drains the writes it may take, delete the stored prior once the exact
+/// picture-capable table revision that supersedes it is confirmed stored. That
+/// revision's own write failing keeps the prior (the flusher retries it; this waits
+/// with backoff), and an unrelated failure does not delay the deletion once it has
+/// stored.
+fn confirm_prior_clear_flush(path: &str, file_version: Option<u64>, prior_version: u64, against_version: u64) {
+    let key = (canonical_path(path), file_version, prior_version, against_version);
+    if !PRIOR_CLEAR_CONFIRMERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key.clone()) {
+        return;
+    }
+    let path = key.0.clone();
+    wasm_bindgen_futures::spawn_local(async move {
+        let mut delay = 2_000;
+        loop {
+            let _ = wasm_bindgen_futures::JsFuture::from(crate::persist::stage_settled()).await;
+            match STORE.confirm_prior_clear(&path, file_version, prior_version, against_version) {
+                PriorClearConfirm::Cleared | PriorClearConfirm::Superseded => break,
+                PriorClearConfirm::Waiting => {
+                    sleep_ms(delay).await;
+                    delay = (delay * 2).min(60_000);
+                }
+            }
+        }
+        PRIOR_CLEAR_CONFIRMERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
+    });
 }
 
 /// Resolve after `ms` milliseconds (the confirmer's retry backoff).
@@ -221,8 +290,9 @@ async fn sleep_ms(ms: i32) {
 /// once the prior is re-attached. A prior the table file no longer needs (it keeps
 /// the picture clock itself, or is gone), or that was kept against no table revision
 /// matching the one now in place (a superseded prior a newer edit must not be
-/// revived under), is dropped; one whose replacement cannot be read right now is
-/// left stored for the next visit.
+/// revived under), is dropped; one whose replacement or stored revision cannot be
+/// read right now is left stored for the next visit: a failed read proves no timing
+/// mismatch, so it never deletes the only playable source.
 pub fn restore_priors() {
     for (path, prior, against) in STORE.priors() {
         let Some((current, _)) = ACCEPTED.for_worker(&STORE, &path) else {
@@ -242,20 +312,25 @@ pub fn restore_priors() {
             Ok(f) if f.mpeg_picture_clock => {
                 STORE.remove_prior(&path);
             }
-            Ok(_) if effectcraft_media::probe_picture_clock_bytes(&path, prior.clone()).is_ok() => {
-                if ACCEPTED.attach_prior(&path, prior) {
-                    log::info!("footage {path}: kept the stored picture-clock revision beside its replacement");
+            // The replacement is readable and lacks the clock: the stored revision is
+            // dropped only when it is readable and lacks the clock too. A failed read
+            // of it keeps it stored for the next visit, exactly as a failed read of
+            // the replacement does.
+            Ok(_) => match effectcraft_media::probe_picture_clock_bytes_outcome(&path, prior.clone()) {
+                Ok(f) if f.mpeg_picture_clock => {
+                    if ACCEPTED.attach_prior(&path, prior) {
+                        log::info!("footage {path}: kept the stored picture-clock revision beside its replacement");
+                    }
+                    // The table revision in place is committed (it was loaded from
+                    // storage): a manifest still naming an uncommitted replacement
+                    // collapses to it.
+                    if let Some(id) = table_id {
+                        STORE.collapse_prior_against(&path, id);
+                    }
                 }
-                // The table revision in place is committed (it was loaded from
-                // storage): a manifest still naming an uncommitted replacement
-                // collapses to it.
-                if let Some(id) = table_id {
-                    STORE.collapse_prior_against(&path, id);
-                }
-            }
-            Ok(_) => {
-                STORE.remove_prior(&path);
-            }
+                Ok(_) => STORE.remove_prior(&path),
+                Err(_) => {}
+            },
             Err(_) => {}
         }
     }
@@ -339,12 +414,7 @@ pub fn reconcile_accepted(project: &Project) {
     for (path, bytes) in swaps {
         log::info!("footage {path}: restored the accepted revision the project's timing clock can play");
         if let Some(pool) = &pool {
-            // The pool keys bytes by the raw path an edit spells; install under both
-            // spellings of the canonical path so either edit reads the restored revision.
-            pool.add_bytes(&path, bytes.clone());
-            if let Some(stripped) = path.strip_prefix('/') {
-                pool.add_bytes(stripped, bytes);
-            }
+            install_in_pool(pool, &path, bytes);
         }
     }
 }
@@ -506,10 +576,11 @@ impl effectcraft_engine::Importer for WebImporter {
         let footage = effectcraft_media::probe_picture_clock_bytes_outcome(path, bytes.clone()).map_err(|e| e.to_string())?;
         if footage.mpeg_picture_clock {
             note_pool(&self.pool);
-            self.pool.add_bytes(path, bytes.clone());
+            install_in_pool(&self.pool, path, bytes.clone());
             ACCEPTED.record_probed(path, bytes, version, Some(true));
             // A picture-capable accept supersedes any kept prior in storage too, so
-            // it is not revived under this edit after a later deferred replacement.
+            // it is not revived under this edit after a later deferred replacement —
+            // deleted once this exact table revision is confirmed stored, not before.
             sync_prior(path);
         }
         Ok(footage)
@@ -559,6 +630,10 @@ impl WebImporter {
         // it ([`reconcile_accepted`]).
         let probed = self.pool.probe_and_add_bytes(path, bytes.clone(), mpeg_picture_clock).map_err(|e| e.to_string())?;
         note_pool(&self.pool);
+        // `probe_and_add_bytes` installed under the raw spelling alone; install under
+        // both spellings so an edit saved under the other one decodes this accepted
+        // revision in the page, as the workers do.
+        install_in_pool(&self.pool, path, bytes.clone());
         let picture = if mpeg_picture_clock {
             Some(probed.0.mpeg_picture_clock)
         } else if ACCEPTED.recorded(path) {

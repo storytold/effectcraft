@@ -67,7 +67,10 @@ pub enum PriorSync {
     /// Persist these bytes as the prior, against the table revision they sit beside.
     Persist(Arc<[u8]>),
     /// No prior is needed: a picture-capable revision is in the table itself (or the
-    /// table is gone), so a stored prior is superseded and must not be revived.
+    /// table is gone), so a stored prior is superseded and must not be revived. The
+    /// caller deletes it only once that exact table revision is confirmed stored
+    /// ([`crate::store::Store::defer_prior_clear`]): while the revision's write is
+    /// still pending, the stored prior is the only playable copy of its edit.
     Clear,
     /// Nothing is known that decides it (no revision recorded yet, or an unmeasured
     /// current with no kept prior): leave any stored prior for restore to revalidate,

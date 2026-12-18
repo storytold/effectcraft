@@ -13,8 +13,8 @@
 //! with `wait: true`.
 
 #[cfg(test)]
-use effectcraft_project::ItemKind;
-use effectcraft_project::{AlphaMode, Footage, FootageKind, ItemId};
+use effectcraft_project::{AlphaMode, ItemKind};
+use effectcraft_project::{Footage, FootageKind, ItemId};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -236,14 +236,14 @@ fn repair(saved: &mut Footage, measured: Footage) {
         saved.color_profile = measured.color_profile;
         saved.color_profile_detected = measured.color_profile_detected;
     }
-    // Alpha as the probe reads the file (Ignore with no alpha, Premultiplied for an
-    // OpenEXR) is part of the measurement an unmeasured item never got: adopt it while
-    // the saved mode is still the unmeasured default, as with the pixel aspect below.
-    // A mode set in Interpret Footage (Premultiplied with its matte colour, Ignore)
-    // is the saved interpretation and stays.
-    if saved.alpha == AlphaMode::Straight {
-        saved.alpha = measured.alpha;
-    }
+    // The saved alpha mode is the saved interpretation and stays, Straight included:
+    // `file.interpretFootage` can select Straight on an item saved without dimensions,
+    // and nothing in the saved item tells that choice from the unmeasured default, so
+    // adopting the measured mode (Premultiplied for an OpenEXR, Ignore with no alpha)
+    // would overwrite an explicit choice in a repair that is no undo step. Telling the
+    // two apart needs the project to record that alpha was set; until it does,
+    // preservation wins over adopting the import default for a truly unset item, as
+    // this repair always behaved.
     if saved.pixel_aspect == 1.0 {
         saved.pixel_aspect = measured.pixel_aspect;
     }
@@ -417,10 +417,9 @@ mod tests {
     }
 
     #[test]
-    fn repair_adopts_the_measured_alpha_and_tone_map_defaults() {
-        // Saved without metadata: an OpenEXR's premultiplied alpha and HLG's Tone Map
-        // HDR to SDR are what importing the file sets, so repair adopts both with the
-        // profile it takes from the measurement.
+    fn repair_preserves_the_saved_alpha_and_adopts_the_tone_map_default() {
+        // Saved without metadata: HLG's Tone Map HDR to SDR is what importing the file
+        // sets, so repair adopts it with the profile it takes from the measurement.
         let measured = Footage {
             width: 64,
             height: 32,
@@ -432,15 +431,24 @@ mod tests {
         };
         let mut saved = Footage::default();
         repair(&mut saved, measured.clone());
-        assert_eq!(saved.alpha, AlphaMode::Premultiplied);
         assert!(saved.tone_map_hdr && saved.tone_map_hdr_applies());
-        // A saved interpretation stays: alpha set to Ignore, and the HLG profile
-        // already carried with Tone Map off, are not replaced by the measurement's.
-        let mut saved =
-            Footage { alpha: AlphaMode::Ignore, color_profile: Some(effectcraft_project::ColorSpace::Rec2100Hlg), tone_map_hdr: false, ..Default::default() };
-        repair(&mut saved, measured);
-        assert_eq!(saved.alpha, AlphaMode::Ignore);
-        assert!(!saved.tone_map_hdr);
+        // The saved alpha mode stays, whatever the probe reads: Straight explicitly
+        // selected in Interpret Footage on a zero-dimension item is indistinguishable
+        // from the unmeasured default, and repair (no undo step) must not overwrite
+        // the choice with an OpenEXR's premultiplied default. Premultiplied and
+        // Ignore selections stay likewise, as does an HLG profile already carried
+        // with Tone Map off.
+        assert_eq!(saved.alpha, AlphaMode::Straight);
+        for alpha in [AlphaMode::Straight, AlphaMode::Premultiplied, AlphaMode::Ignore] {
+            let mut saved = Footage { alpha, color_profile: Some(effectcraft_project::ColorSpace::Rec2100Hlg), tone_map_hdr: false, ..Default::default() };
+            repair(&mut saved, measured.clone());
+            assert_eq!(saved.alpha, alpha);
+            assert!(!saved.tone_map_hdr);
+        }
+        // And a measured Straight or Ignore does not replace a saved Premultiplied.
+        let mut saved = Footage { alpha: AlphaMode::Premultiplied, ..Default::default() };
+        repair(&mut saved, Footage { alpha: AlphaMode::Ignore, ..measured });
+        assert_eq!(saved.alpha, AlphaMode::Premultiplied);
     }
 
     #[test]
