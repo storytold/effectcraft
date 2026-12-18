@@ -18,12 +18,13 @@ use effectcraft_project::{Footage, FootageKind, ItemId};
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::commands::relink_moved::Candidate;
 
 /// What the check found for one item.
 enum Found {
     Missing(bool),
     Probed(Box<Footage>),
-    Picture(Box<crate::commands::relink_moved::Candidate>),
+    Verified(Box<Candidate>),
     /// Found again under the project's new folder (the project was moved with its footage).
     Moved(crate::commands::relink_moved::Locations),
 }
@@ -81,14 +82,18 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
             }
             // Saved without metadata (a hand-written or converted project): probe it now.
             let needs_probe = present && f.width == 0 && f.height == 0 && f.kind != FootageKind::Audio && exists(&f.path);
+            let selected = f.kind == FootageKind::Still && (f.page != 0 || f.placed_page || f.layer.as_ref().is_some_and(|l| l.layer_size));
             if needs_probe
-                && f.mpeg_picture_clock
+                && (f.mpeg_picture_clock || selected)
                 && let Some(imp) = importer.as_deref()
             {
-                if let Ok(candidate) = crate::commands::relink_moved::Candidate::probe(services.as_ref(), imp, &f.path, true)
-                    && candidate.footage.mpeg_picture_clock
-                {
-                    found.push((j, Found::Picture(Box::new(candidate))));
+                let candidate = if f.mpeg_picture_clock {
+                    Candidate::probe(services.as_ref(), imp, &f.path, true).ok().filter(|c| c.footage.mpeg_picture_clock)
+                } else {
+                    Candidate::selected_still(services.as_ref(), f, |bytes| measure_still(f, bytes))
+                };
+                if let Some(candidate) = candidate {
+                    found.push((j, Found::Verified(Box::new(candidate))));
                 } else {
                     // The file is back at its saved path. Keep its original
                     // interpretation when we cannot recover matching metadata.
@@ -124,6 +129,24 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
         let apply: crate::jobs::Apply = Box::new(move |s: &mut Session| Ok(apply(s, found, services.as_ref())));
         Ok(apply)
     })
+}
+
+/// A whole-file probe would measure the first page or the Photoshop canvas.
+/// Use the same page framing and layer index that playback will draw.
+fn measure_still(f: &Footage, bytes: Vec<u8>) -> Option<Footage> {
+    let ((width, height), codec) = if effectcraft_psd::is_psd(&bytes) {
+        let layer = f.layer.as_ref()?;
+        // A smart object's embedded source has its own dimensions.
+        if layer.embedded.is_some() {
+            return None;
+        }
+        let psd = effectcraft_psd::Psd::parse(bytes).ok()?;
+        (psd.layer_size(layer.index as usize, !layer.layer_size)?, if psd.psb { "PSB" } else { "PSD" })
+    } else {
+        let doc = crate::vector::footage_doc(f, &bytes)?.ok()?;
+        (doc.pixel_size(), effectcraft_pdf::codec(&f.path, &bytes)?)
+    };
+    Some(Footage { width, height, codec: codec.into(), has_video: true, ..f.clone() })
 }
 
 /// Fill in the missing measurements without replacing the saved interpretation,
@@ -169,7 +192,7 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
         let Some(cur) = source.current(std::sync::Arc::make_mut(&mut s.project)) else { continue };
         let unavailable = match f {
             Found::Missing(m) => m,
-            Found::Picture(candidate) => {
+            Found::Verified(candidate) => {
                 if candidate.current(services) {
                     repair(cur, candidate.footage);
                     probed += 1;
@@ -381,6 +404,55 @@ mod tests {
         let result = apply(&mut s, vec![(source, Found::Moved(locations))], services.as_ref());
         assert_eq!(result, json!({"checked":1,"missing":0,"probed":0,"relinked":1}));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if !f.missing && f.path == fallback.to_string_lossy()));
+    }
+
+    fn measure_selection(path: &std::path::Path, selection: Footage) -> Footage {
+        struct Probe;
+        impl crate::Importer for Probe {
+            fn probe(&self, path: &str) -> Result<Footage, String> {
+                effectcraft_media::probe(path).map_err(|e| e.to_string())
+            }
+        }
+        let mut s = Session { importer: Some(std::sync::Arc::new(Probe)), ..Session::default() };
+        let saved = Footage { path: path.to_string_lossy().into_owned(), kind: FootageKind::Still, ..selection };
+        std::sync::Arc::make_mut(&mut s.project).add_item("selected", crate::color::Label::None, None, ItemKind::Footage(saved.clone()));
+        let r = s.execute("footage.check", json!({"wait":true})).unwrap();
+        assert_eq!(r, json!({"checked":1,"missing":0,"probed":1}));
+        let item = super::super::availability::sources(&s).pop().unwrap().footage;
+        assert_eq!(item.page, saved.page);
+        assert_eq!(item.layer, saved.layer);
+        item
+    }
+
+    #[test]
+    fn repair_measures_the_saved_pdf_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pages.pdf");
+        let pdf = effectcraft_pdf::write::pdf(
+            &[
+                (1, "<< /Type /Catalog /Pages 2 0 R >>".into(), None),
+                (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(), None),
+                (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 80] >>".into(), None),
+                (4, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 60] >>".into(), None),
+            ],
+            1,
+        );
+        std::fs::write(&path, pdf).unwrap();
+        let f = measure_selection(&path, Footage { page: 1, ..Default::default() });
+        assert_eq!((f.width, f.height), (100, 60));
+    }
+
+    #[test]
+    fn repair_measures_the_saved_psd_layer() {
+        use effectcraft_psd::write::{WDoc, WLayer, write};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plate.psd");
+        let mut doc = WDoc::new(120, 80);
+        doc.layers.push(WLayer::solid("Plate", effectcraft_psd::Rect::new(10, 12, 33, 21), [1.; 4]));
+        std::fs::write(&path, write(&doc)).unwrap();
+        let layer = effectcraft_project::SourceLayer { name: "Plate".into(), layer_size: true, ..Default::default() };
+        let f = measure_selection(&path, Footage { layer: Some(layer), ..Default::default() });
+        assert_eq!((f.width, f.height), (33, 21));
     }
 
     #[test]

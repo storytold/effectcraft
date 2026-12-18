@@ -167,6 +167,27 @@ impl Candidate {
         Ok(Self { footage, stamp: Some(version) })
     }
 
+    /// Read a selected still from the same handle whose version we recheck at apply time.
+    pub(crate) fn selected_still(services: &dyn Services, saved: &Footage, measure: impl FnOnce(Vec<u8>) -> Option<Footage>) -> Option<Self> {
+        use std::io::Read;
+        let input = services.picture_input(&saved.path).ok()?;
+        let version = Version::of(&input)?;
+        let bytes = match input {
+            crate::PictureInput::Bytes { data, .. } => data.to_vec(),
+            crate::PictureInput::File(file) => {
+                let len = version.stamp.0;
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(usize::try_from(len).ok()?).ok()?;
+                file.take(len).read_to_end(&mut bytes).ok()?;
+                if bytes.len() as u64 != len {
+                    return None;
+                }
+                bytes
+            }
+        };
+        Some(Self { footage: measure(bytes)?, stamp: Some(version) })
+    }
+
     // Location-based recovery keeps the saved metadata. Only picture-clock
     // edits require a probe, since playback refuses an indexed-only source.
     pub(crate) fn moved(services: &dyn Services, importer: Option<&dyn crate::Importer>, footage: Footage) -> Option<Self> {
