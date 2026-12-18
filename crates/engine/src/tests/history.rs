@@ -183,6 +183,32 @@ fn queue_preserves_branches_after_refusal() {
 }
 
 #[test]
+fn roto_propagate_preserves_branches_at_current_fork() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 1})).unwrap();
+    s.execute("layer.newSolid", json!({"name": "S", "color": "#ff0000", "width": 64, "height": 64})).unwrap();
+    s.execute("roto.stroke", json!({"layer": "S", "kind": "fg", "frame": 0, "radius": 3, "points": [[20, 20], [40, 40], [20, 40]]})).unwrap();
+    solid(&mut s, "Alternate");
+    let alternate = current_id(&mut s);
+    assert!(s.undo());
+    solid(&mut s, "Other");
+    assert!(s.undo());
+    s.mark_saved();
+    let before = ids(&mut s);
+    let fork = current_id(&mut s);
+
+    let result = s.execute("roto.propagate", json!({"layer": "S", "direction": "forward", "wait": true})).unwrap();
+    assert!(result["frames"].as_u64().unwrap() > 0, "{result}");
+    assert_eq!(result["running"], false);
+    assert!(s.is_dirty());
+    assert_eq!(current_id(&mut s), fork);
+    assert_eq!(ids(&mut s), before);
+    solid(&mut s, "Next"); // Prunes unreachable branches.
+    s.execute("edit.history.goto", json!({"id": alternate})).unwrap();
+    assert_eq!(names(&s), ["Alternate", "S"]);
+}
+
+#[test]
 fn branches_of_branches_and_purge() {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 2})).unwrap();

@@ -920,11 +920,13 @@ impl Session {
     /// Save the tracker's frames in the instance, unless its strokes changed while it tracked. No undo
     /// step: the frames are a cache of the strokes and the span (a stale copy is ignored).
     fn save_tracks(&mut self, cid: ItemId, lid: LayerId, uid: Uid, strokes: &str, json: String) {
-        let p = Arc::make_mut(&mut self.project);
-        if let Some(g) = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_group_mut(uid))
-            && guard_of(g) == strokes
-        {
-            set_str(g, TRACKED, json);
+        let group = self.project.comp(cid).and_then(|c| c.layer(lid)).and_then(|l| l.props.find_group(uid));
+        if group.is_some_and(|g| guard_of(g) == strokes) {
+            self.edit_without_undo(|p| {
+                if let Some(g) = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_group_mut(uid)) {
+                    set_str(g, TRACKED, json);
+                }
+            });
         }
     }
 
