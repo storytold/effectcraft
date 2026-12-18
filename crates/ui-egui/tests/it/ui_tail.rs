@@ -386,8 +386,7 @@ fn layer_style_colour_well_says_its_colour() {
         .find(|n| n.accesskit_node().bounding_box().is_some_and(|b| r.contains(pos2((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0))))
         .expect("the Color well")
         .accesskit_node()
-        .value()
-        .map(str::to_string);
+        .value();
     assert!(value.as_deref().is_some_and(|v| v.len() == 7 && v.starts_with('#')), "the colour is read from the well: {value:?}");
 }
 

@@ -108,7 +108,7 @@ pub fn hot_number_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: f64
 /// Angle): their hot numbers are disabled, and a typed edit that ends while disabled is dropped,
 /// not written to the hidden value. A disabled window (a dialog open over it) still commits.
 pub fn with_follows_other_value<R>(ctx: &egui::Context, f: impl FnOnce() -> R) -> R {
-    let key = egui::Id::new(FOLLOWS_OTHER_VALUE);
+    let key = egui::Id::unique(FOLLOWS_OTHER_VALUE);
     ctx.data_mut(|d| d.insert_temp(key, true));
     let out = f();
     ctx.data_mut(|d| d.remove::<bool>(key));
@@ -118,7 +118,7 @@ pub fn with_follows_other_value<R>(ctx: &egui::Context, f: impl FnOnce() -> R) -
 const FOLLOWS_OTHER_VALUE: &str = "hot-number-follows-other-value";
 
 fn follows_other_value(ui: &Ui) -> bool {
-    ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new(FOLLOWS_OTHER_VALUE))).unwrap_or(false)
+    ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique(FOLLOWS_OTHER_VALUE))).unwrap_or(false)
 }
 
 /// [`hot_number_at`], also returning the typed step (`*2`, `+50`) the new value came from, so
