@@ -240,82 +240,116 @@ pub fn prerender_reason(project: &Project, comp: ItemId, layer: LayerId, opts: &
 /// The layers the caller must pre-render before [`export`]: `(comp, layer)` pairs, nested
 /// precomps included when they are exported as nested sequences.
 pub fn plan_prerender(project: &Project, comp: ItemId, opts: &ExportOptions) -> Vec<(ItemId, LayerId)> {
-    PicturePlan::new(project, comp, opts, None).movies
+    try_plan_prerender(project, comp, opts).unwrap_or_default()
+}
+
+/// Like [`plan_prerender`], but report excessive fragmentation before staging any files.
+/// [`export`] also refuses such a timeline even when passed an empty movie list.
+pub fn try_plan_prerender(project: &Project, comp: ItemId, opts: &ExportOptions) -> Result<Vec<(ItemId, LayerId)>> {
+    Ok(PicturePlan::new(project, comp, opts, None)?.movies)
 }
 
 type Movies = HashMap<(ItemId, LayerId), Prerendered>;
 
-/// Each nested sequence is written once. Follow the union of the source
-/// intervals shown by all its visible instances, keeping gaps between trims.
+/// Visit every parent before its shared children. Reversing DFS finish
+/// order gives that order without expanding the paths through a diamond.
+fn picture_order(p: &Project, root: ItemId) -> Vec<ItemId> {
+    let mut seen = HashSet::new();
+    let mut stack = vec![(root, false)];
+    let mut order = vec![];
+    while let Some((id, done)) = stack.pop() {
+        if done {
+            order.push(id);
+        } else if seen.insert(id)
+            && let Some(comp) = p.comp(id)
+        {
+            stack.push((id, true));
+            for l in &comp.layers {
+                if let LayerSource::Comp { item } = l.source {
+                    stack.push((item, false));
+                }
+            }
+        }
+    }
+    order.reverse();
+    order
+}
+
+fn source_span(l: &Layer, start: Tick, end: Tick) -> Range<Tick> {
+    if let Some(h) = l.props.get("timeRemap").filter(|p| !p.is_animated()) {
+        let held = Tick::from_seconds_f64(h.value.as_f64());
+        return held..held + Tick(1);
+    }
+    // Map the first and last included ticks. A reversed instance samples
+    // its high endpoint, including after a further stretch in a child.
+    let first = l.layer_time(start);
+    let last = l.layer_time(end - Tick(1));
+    first.min(last)..first.max(last) + Tick(1)
+}
+
 #[derive(Default)]
 struct PicturePlan {
     ranges: HashMap<ItemId, Vec<Range<Tick>>>,
-    active: HashSet<ItemId>,
     visible: HashSet<(ItemId, LayerId)>,
     movies: Vec<(ItemId, LayerId)>,
 }
 
 impl PicturePlan {
-    fn new(p: &Project, root: ItemId, opts: &ExportOptions, pre: Option<&Movies>) -> Self {
+    fn new(p: &Project, root: ItemId, opts: &ExportOptions, pre: Option<&Movies>) -> Result<Self> {
         let mut pictures = Self::default();
-        pictures.walk(p, root, Tick::ZERO..Tick::MAX, opts, pre);
-        pictures
-    }
-
-    fn walk(&mut self, p: &Project, cid: ItemId, range: Range<Tick>, opts: &ExportOptions, pre: Option<&Movies>) {
-        let Some(c) = p.comp(cid) else { return };
-        let range = range.start.max(Tick::ZERO)..range.end.min(c.duration);
-        if range.is_empty() || self.active.contains(&cid) {
-            return;
-        }
-        let spans = self.ranges.entry(cid).or_default();
-        let i = spans.partition_point(|s| s.end < range.start);
-        if spans.get(i).is_some_and(|s| s.start <= range.start && range.end <= s.end) {
-            return;
-        }
-        let mut merged = range.clone();
-        let mut j = i;
-        while let Some(s) = spans.get(j).filter(|s| s.start <= range.end) {
-            merged = merged.start.min(s.start)..merged.end.max(s.end);
-            j += 1;
-        }
-        spans.splice(i..j, [merged]);
-
-        self.active.insert(cid);
-        for l in &c.layers {
-            let start = range.start.max(l.in_point);
-            let end = range.end.min(l.out_point);
-            if start >= end {
+        let mut pending = HashMap::new();
+        pending.insert(root, Vec::from_iter(std::iter::once(Tick::ZERO..Tick::MAX)));
+        // Even after merging overlapping requests, disjoint trims can multiply.
+        let mut budget = 1_000_000usize;
+        for cid in picture_order(p, root) {
+            let Some(mut spans) = pending.remove(&cid) else { continue };
+            let Some(c) = p.comp(cid) else { continue };
+            for r in &mut spans {
+                r.start = r.start.max(Tick::ZERO);
+                r.end = r.end.min(c.duration);
+            }
+            spans.retain(|r| !r.is_empty());
+            if spans.is_empty() {
                 continue;
             }
-            let key = (cid, l.id);
-            let first = self.visible.insert(key);
-            match plan(p, c, l, opts) {
-                Plan::Nest if l.switches.video => {}
-                Plan::Render(_) => {
-                    if first {
-                        self.movies.push(key);
+            spans.sort_unstable_by_key(|r| r.start);
+            spans.dedup_by(|next, prev| {
+                if next.start > prev.end {
+                    return false;
+                }
+                prev.end = prev.end.max(next.end);
+                true
+            });
+            for l in &c.layers {
+                let i = spans.partition_point(|r| r.end <= l.in_point);
+                let visible = &spans[i..];
+                if visible.first().is_none_or(|r| r.start >= l.out_point) {
+                    continue;
+                }
+                let key = (cid, l.id);
+                pictures.visible.insert(key);
+                match plan(p, c, l, opts) {
+                    Plan::Nest if l.switches.video => {}
+                    Plan::Render(_) => {
+                        pictures.movies.push(key);
+                        // A missing override movie falls back to its editable master.
+                        if pre.is_none_or(|m| m.contains_key(&key)) || !instance_overrides(p, l) {
+                            continue;
+                        }
                     }
-                    // When writing a partial export, a missing override movie
-                    // falls back to the editable master for this same interval.
-                    if pre.is_none_or(|m| m.contains_key(&key)) || !instance_overrides(p, l) {
-                        continue;
+                    _ => continue,
+                }
+                if let LayerSource::Comp { item } = l.source {
+                    let child = pending.entry(item).or_default();
+                    for r in visible.iter().take_while(|r| r.start < l.out_point) {
+                        budget = budget.checked_sub(1).ok_or(Error::TooManyTrims)?;
+                        child.push(source_span(l, r.start.max(l.in_point), r.end.min(l.out_point)));
                     }
                 }
-                _ => continue,
             }
-            if let LayerSource::Comp { item } = l.source {
-                let source = if let Some(h) = l.props.get("timeRemap").filter(|p| !p.is_animated()) {
-                    let held = Tick::from_seconds_f64(h.value.as_f64());
-                    held..held + Tick(1)
-                } else {
-                    let (a, b) = (l.layer_time(start), l.layer_time(end));
-                    a.min(b)..a.max(b).max(a.min(b) + Tick(1))
-                };
-                self.walk(p, item, source, opts, pre);
-            }
+            pictures.ranges.insert(cid, spans);
         }
-        self.active.remove(&cid);
+        Ok(pictures)
     }
 }
 
@@ -332,7 +366,7 @@ pub fn export(project: &Project, comp: ItemId, opts: &ExportOptions, prerendered
         p: project,
         opts,
         pre: prerendered,
-        pictures: PicturePlan::new(project, comp, opts, Some(prerendered)),
+        pictures: PicturePlan::new(project, comp, opts, Some(prerendered))?,
         fp: fp::Project::new(&name),
         out: ExportOutput::default(),
         seqs: HashMap::new(),
@@ -566,6 +600,14 @@ impl Exporter<'_> {
                 Plan::AudioOnly => None,
                 Plan::Render(why) => match self.pre.get(&(cid, l.id)).cloned() {
                     Some(r) => {
+                        if instance_overrides(self.p, l)
+                            && !self.pictures.ranges[&cid].iter().any(|span| span.start <= tm.start && span.end >= tm.start + tm.duration)
+                        {
+                            self.warn(format!(
+                                "Layer \"{}\": the editable movie includes frames outside the parent trims. Check the full movie before sharing.",
+                                l.name
+                            ));
+                        }
                         let item = self.prerendered_item(&format!("{} (pre-rendered)", l.name), &r);
                         self.track_item(item, &l.name, fp::TrackKind::Video, &tm, rate).map(|mut ti| {
                             ti.source_in = filmcraft_time::Tick::ZERO;

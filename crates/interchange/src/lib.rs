@@ -36,7 +36,9 @@ mod import;
 #[cfg(test)]
 mod tests;
 
-pub use export::{ExportOptions, ExportOutput, PrecompMode, PrerenderMode, Prerendered, export, instance_overrides, plan_prerender, prerender_reason};
+pub use export::{
+    ExportOptions, ExportOutput, PrecompMode, PrerenderMode, Prerendered, export, instance_overrides, plan_prerender, prerender_reason, try_plan_prerender,
+};
 pub use import::{ImportOptions, ImportResult, import};
 
 pub use filmcraft_geom as fc_geom;
@@ -161,6 +163,8 @@ pub enum Error {
     NoComp(u64),
     #[error("the timeline document nests more than {0} levels deep")]
     TooDeep(usize),
+    #[error("too many nested timeline trims, export a smaller composition")]
+    TooManyTrims,
     #[error("the timeline document declares XML entities, which timeline files don't use and which can expand without bound")]
     XmlEntities,
 }

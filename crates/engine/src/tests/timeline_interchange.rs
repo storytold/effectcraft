@@ -405,9 +405,46 @@ fn nested_trims_map_through_reversed_and_stretched_ancestors() {
     let parent = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[0];
     parent.start_time = t(5);
     parent.stretch = -100.0;
-    parent.in_point = t(1);
-    // [1,5) in Outer maps to [0,4) in Middle, then [0,2) in Host.
+    parent.in_point = t(2);
+    // Starting at frame 2 samples frame 3 in Middle and 1.5 in Host.
+    // Starting at 1 instead reaches frame 4 and thus the first sample of the child.
     assert!(plan_prerender(&f.s.project, outer, &ExportOptions::default()).is_empty());
-    std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[0].in_point = Tick::ZERO;
+    std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[0].in_point = t(1);
     assert_eq!(plan_prerender(&f.s.project, outer, &ExportOptions::default()), [movie]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn nested_trims_reverse_includes_the_first_sample_and_excludes_the_end() {
+    use effectcraft_interchange::{ExportOptions, plan_prerender};
+    use effectcraft_time::Tick;
+    let mut f = overridden_timeline("override-reverse");
+    let host = f.s.active_comp_id().unwrap();
+    let t = |frame| Tick::from_units(frame, 10);
+    let child = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(host).unwrap().layers[0];
+    child.in_point = t(2);
+    child.out_point = t(3);
+    let movie = (host, child.id);
+    f.comp("Outer");
+    let outer = f.s.active_comp_id().unwrap();
+    f.s.execute("layer.addItem", json!({"item":host.0})).unwrap();
+    let parent = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[0];
+    parent.start_time = t(3);
+    parent.stretch = -100.0;
+    parent.in_point = t(1);
+    parent.out_point = t(2);
+    assert_eq!(plan_prerender(&f.s.project, outer, &ExportOptions::default()), [movie]);
+    let rendered = effectcraft_interchange::Prerendered {
+        path: "trim.mov".into(),
+        width: 16,
+        height: 16,
+        frame_rate: f.s.project.comp(host).unwrap().frame_rate,
+        duration: t(1),
+    };
+    let out = effectcraft_interchange::export(&f.s.project, outer, &ExportOptions::default(), &std::collections::HashMap::from([(movie, rendered)])).unwrap();
+    assert!(out.warnings.iter().any(|warning| warning.contains("outside the parent trims")));
+    let child = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(host).unwrap().layers[0];
+    child.in_point = t(1);
+    child.out_point = t(1) + Tick(1);
+    assert!(plan_prerender(&f.s.project, outer, &ExportOptions::default()).is_empty());
 }

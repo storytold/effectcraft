@@ -929,3 +929,23 @@ fn edl_explicit_source_file_allows_the_same_path_as_an_outside_guess() {
     import(&mut p, edl, None, &opts, &mut probe_all).unwrap();
     assert_eq!(asked, ["/shared.mov"], "explicit SOURCE FILE permits the shared path, probed once");
 }
+
+#[test]
+fn shared_nested_trims_coalesce_before_expanding_children() {
+    let (mut p, mut cid) = ae_project();
+    let expected = plan_prerender(&p, cid, &ExportOptions::default());
+    assert_eq!(expected.len(), 1);
+    // Each pair of overlapping trims extends the demand to the left.
+    // Expanding every path separately would visit a trillion instances.
+    for depth in 0..40 {
+        let mut c = Comp::new(W, H, FrameRate::new(25, 1), t(30.0));
+        for offset in [Tick(1_i64 << depth), Tick::ZERO] {
+            let mut l = effectcraft_project::build::layer(&mut p, &c, "Nested", LayerSource::Comp { item: cid }, (W, H), None);
+            l.start_time = -offset;
+            l.out_point = c.duration;
+            c.layers.push(l);
+        }
+        cid = comp_item(&mut p, "Parent", c);
+    }
+    assert_eq!(try_plan_prerender(&p, cid, &ExportOptions::default()).unwrap(), expected);
+}

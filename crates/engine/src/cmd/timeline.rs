@@ -273,7 +273,7 @@ fn export_timeline_work(
     let mut staged = vec![];
     #[cfg(target_arch = "wasm32")]
     let mut total = 0usize;
-    let plan = effectcraft_interchange::plan_prerender(project, cid, opts);
+    let plan = effectcraft_interchange::try_plan_prerender(project, cid, opts).map_err(|e| e.to_string())?;
     if plan.len() > staging::MAX_MOVIES {
         return Err(format!("too many pre-render movies (limit {})", staging::MAX_MOVIES));
     }
