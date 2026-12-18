@@ -504,6 +504,8 @@ impl Exporter<'_> {
                 }
             };
             if let Some(mut ti) = clip {
+                // A solo movie already contains motion and opacity. Blending still needs the tracks below.
+                set_blend_mode(&mut ti, l);
                 ti.enabled = l.switches.video;
                 ti.link = Some(link);
                 let mut t = fp::Track::new(fp::TrackId(self.fp.alloc_id()), fp::TrackKind::Video, format!("Video {}", video.len() + 1));
@@ -631,11 +633,6 @@ impl Exporter<'_> {
             && let Some(mut o) = effect_or_new(ti, "opacity")
         {
             o.params.insert("opacity".into(), param_out(p, &to_clip, |v| fp::ParamValue::Float(v.as_f64())));
-            if l.blend_mode != effectcraft_color::BlendMode::Normal
-                && let Some(i) = fp::effect::BLEND_MODES.iter().position(|m| m.eq_ignore_ascii_case(l.blend_mode.label()))
-            {
-                o.params.insert("blend".into(), fp::Param::new(fp::ParamValue::Choice(i as u32)));
-            }
             set_effect(ti, o);
         }
     }
@@ -703,6 +700,16 @@ fn non_uniform_scale(p: &Property) -> bool {
 /// The clip's `id` effect, or a new instance of it (None if the registry has no such effect).
 fn effect_or_new(ti: &fp::TrackItem, id: &str) -> Option<fp::EffectInstance> {
     ti.effect(id).cloned().or_else(|| fp::find_effect(id).map(|e| e.instance()))
+}
+
+fn set_blend_mode(ti: &mut fp::TrackItem, l: &Layer) {
+    if l.blend_mode != effectcraft_color::BlendMode::Normal
+        && let Some(i) = fp::effect::BLEND_MODES.iter().position(|m| m.eq_ignore_ascii_case(l.blend_mode.label()))
+        && let Some(mut o) = effect_or_new(ti, "opacity")
+    {
+        o.params.insert("blend".into(), fp::Param::new(fp::ParamValue::Choice(i as u32)));
+        set_effect(ti, o);
+    }
 }
 
 fn set_effect(ti: &mut fp::TrackItem, e: fp::EffectInstance) {

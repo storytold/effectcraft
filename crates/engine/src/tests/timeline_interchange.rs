@@ -70,3 +70,39 @@ fn export_and_reimport_timeline_commands() {
     assert!(std::fs::read_to_string(&path).unwrap().contains("<xmeml"));
     assert!(s.execute_checked("file.importTimeline", json!({"path": "/nope/a.prproj"})).is_err());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn overridden_timeline(name: &str) -> super::render_overwrite::Fixture {
+    let mut f = super::render_overwrite::Fixture::new(name);
+    f.comp("Inner");
+    let inner = f.s.active_comp_id().unwrap();
+    let red = f.s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].clone();
+    f.s.execute("essential.addProperty", json!({"layer": red, "path": "transform/opacity", "name":"Fade"})).unwrap();
+    f.comp("Host");
+    f.s.execute("layer.addItem", json!({"item":inner.0})).unwrap();
+    f.s.execute("essential.set", json!({"control":"Fade","value":25})).unwrap();
+    f
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_prerendered_movie_keeps_multiply_without_reapplying_opacity_or_rotation() {
+    let mut f = overridden_timeline("override-blend");
+    let host = f.s.active_comp_id().unwrap();
+    let id = f.s.project.comp(host).unwrap().layers[0].id.0;
+    f.s.execute("layer.setBlendMode", json!({"layers": [id], "mode": "Multiply"})).unwrap();
+    f.s.execute("prop.set", json!({"layer": id, "path": "transform/opacity", "value": 40})).unwrap();
+    f.s.execute("prop.set", json!({"layer": id, "path": "transform/rotation", "value": 30})).unwrap();
+
+    let path = f.text("Blend.xml");
+    let out = f.s.execute("file.exportTimeline", json!({"path": path, "precomps":"prerender"})).unwrap();
+    assert_eq!(out["prerendered"].as_array().unwrap().len(), 1);
+    let imported = f.s.execute("file.importTimeline", json!({"path": path})).unwrap();
+    let comp = f.s.project.comp(ItemId(imported["comps"][0].as_u64().unwrap())).unwrap();
+    let movie = &comp.layers[0];
+    assert!(matches!(movie.source, LayerSource::Footage { .. }));
+    assert_eq!(movie.blend_mode, effectcraft_color::BlendMode::Multiply);
+    let tr = movie.transform().unwrap();
+    assert!((tr.get("opacity").unwrap().value.as_f64() - 100.0).abs() < 1e-6);
+    assert!(tr.get("rotation").unwrap().value.as_f64().abs() < 1e-6);
+}
