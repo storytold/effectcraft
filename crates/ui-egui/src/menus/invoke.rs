@@ -356,7 +356,7 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
                 if unmatched.len() > names.len() {
                     names.push("…".into());
                 }
-                app.ui.status = trf("Keyframe properties not pasted: {properties}", &[("properties", &names.join(", "))]);
+                app.ui.status = format!("Keyframe properties not pasted: {}", names.join(", "));
             }
             return result;
         }
