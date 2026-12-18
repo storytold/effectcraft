@@ -267,7 +267,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let item = p.get("item").and_then(Value::as_u64).map(ItemId).ok_or_else(|| bad(CMD, "missing `item` (a footage item id)"))?;
     let Some(ItemKind::Footage(old)) = s.project.item(item).map(|i| &i.kind) else { return Err(bad(CMD, "`item` is not a footage item")) };
     let old = old.clone();
-    let services = s.recovery_services();
+    let services = s.selected_services();
     if !services.exists(&path) {
         return Err(bad(CMD, format!("there is no file at {path}")));
     }
@@ -275,6 +275,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // The item itself: its file is `path`; its sequence frames move with it.
     let main =
         moved_footage(&old, |q| if q == old.path { Some(path.clone()) } else { remap(q, &old_root, &new_root) }).ok_or_else(|| bad(CMD, "cannot relink"))?;
+    s.check_selected_playback(&main)?;
     // Probe the selected item first so no slow probe follows the final
     // companion stamp checks. Recheck the selected file after the search.
     let main = Candidate::moved(services.as_ref(), s.importer.as_deref(), main)

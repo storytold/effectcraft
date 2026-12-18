@@ -34,6 +34,7 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
     if jobs.is_empty() {
         return Ok(json!({"checked": 0, "missing": 0, "probed": 0}));
     }
+    let inventory = s.services.clone();
     let services = s.recovery_services();
     let importer = s.importer.clone();
     let rate = s.sequence_rate();
@@ -59,6 +60,15 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
                     // placeholders, as in After Effects).
                     exists(&f.path) || f.sequence.iter().any(|p| exists(p))
                 };
+            // A narrower request cannot mark a project file missing or
+            // substitute another file for one it cannot see.
+            if !present
+                && followed
+                && !std::sync::Arc::ptr_eq(&services, &inventory)
+                && std::iter::once(&f.path).chain(&f.sequence).any(|p| stored.exists(inventory.as_ref(), p))
+            {
+                continue;
+            }
             // Moved with the project: the same place under the project's folder.
             if !present
                 && !j.proxy
@@ -69,7 +79,7 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
                 continue;
             }
             // Saved without metadata (a hand-written or converted project): probe it now.
-            let needs_probe = present && f.width == 0 && f.height == 0 && f.kind != FootageKind::Audio;
+            let needs_probe = present && f.width == 0 && f.height == 0 && f.kind != FootageKind::Audio && exists(&f.path);
             let probed = importer.as_ref().filter(|_| needs_probe).map(|imp| match f.kind {
                 // A sequence keeps its files; its first one gives the metadata.
                 FootageKind::Sequence if !f.sequence.is_empty() => imp.probe(&f.path).map(|one| {

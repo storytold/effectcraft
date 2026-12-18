@@ -1138,7 +1138,7 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     let src = crate::sequence::source_of(s.services.as_ref(), &path, opts);
     // Companion checks may take long enough for the selected file to
     // change. A picture clock is only valid for the version we probed.
-    let services = s.recovery_services();
+    let services = s.selected_services();
     let before = match &src {
         crate::sequence::Source::File(file) => services.stamp(file),
         _ => None,
@@ -1163,6 +1163,7 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         f.native_rate = None;
         f.sync_sequence_duration();
     }
+    s.check_selected_playback(&f)?;
     let name = src.name();
     // Replacing a missing file relinks the other missing files that moved with it (as After Effects
     // does when you locate one).

@@ -339,6 +339,27 @@ pub struct FootageWrap {
 }
 
 impl Session {
+    /// A person can choose a file directly even in a project opened by an
+    /// agent. Inferred companions always go through recovery_services.
+    pub(crate) fn selected_services(&self) -> Arc<dyn Services> {
+        if self.agent_footage.is_some() { self.recovery_services() } else { self.services.clone() }
+    }
+
+    /// A direct choice does not lift the project's existing playback limits.
+    pub(crate) fn check_selected_playback(&self, f: &effectcraft_project::Footage) -> Result<()> {
+        if f.mpeg_picture_clock
+            && self.agent_footage.is_none()
+            && self.project_recovery.is_some()
+            && !self.recovery_services().exists(&f.path)
+            && let Some(reason) = self.footage.problem(f)
+        {
+            return Err(EngineError::Other(format!(
+                "This project cannot play the selected footage. {reason}. Reopen the project directly and select the file again."
+            )));
+        }
+        Ok(())
+    }
+
     /// Capture both the project's policy and that of the request starting a
     /// recovery job. The job may finish after the request leaves the window.
     pub(crate) fn recovery_services(&self) -> Arc<dyn Services> {

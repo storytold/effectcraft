@@ -90,7 +90,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         .items
         .values()
         .filter_map(|item| match &item.kind {
-            ItemKind::Footage(f) if !f.path.is_empty() && !stored.exists(services.as_ref(), &f.path) => Some((item.id, f.clone())),
+            ItemKind::Footage(f) if !f.path.is_empty() && !stored.exists(s.services.as_ref(), &f.path) => Some((item.id, f.clone())),
             _ => None,
         })
         .collect();
@@ -158,7 +158,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             for (id, old, candidate) in &updates {
                 let new = &candidate.footage;
                 if s.project.item(*id).is_none_or(|i| !matches!(&i.kind, ItemKind::Footage(f) if f == old))
-                    || stored.exists(services.as_ref(), &old.path)
+                    || stored.exists(s.services.as_ref(), &old.path)
                     || !services.exists(&new.path)
                     || !candidate.current(services.as_ref())
                     || (new.kind == FootageKind::Sequence && new.sequence.iter().any(|p| !services.exists(p)))
@@ -377,20 +377,88 @@ mod tests {
         assert_eq!(get(&s, bad), original);
     }
 
+    struct SelectedOnly(String);
+    impl crate::Services for SelectedOnly {
+        fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }
+        fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }
+        fn exists(&self, path: &str) -> bool {
+            self.0 == path && crate::FsServices.exists(path)
+        }
+        fn stamp(&self, path: &str) -> Option<(u64, u128)> {
+            if self.0 == path { crate::FsServices.stamp(path) } else { None }
+        }
+    }
+
     #[test]
-    fn window_recovery_uses_the_request_folders_for_companions() {
-        struct SelectedOnly(String);
-        impl crate::Services for SelectedOnly {
-            fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
-                Err(std::io::ErrorKind::PermissionDenied.into())
+    fn limited_footage_check_does_not_mark_an_existing_audio_source_missing() {
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "sound.wav");
+        let path = dir.file("old/sound.wav", b"valid");
+        assert_eq!(old.path, path);
+        let ItemKind::Footage(audio) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
+        audio.kind = FootageKind::Audio;
+        audio.has_video = false;
+        audio.has_audio = true;
+        let before = get(&s, id);
+        s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(|_| Arc::new(SelectedOnly(String::new()))) });
+        s.execute("footage.check", json!({"wait": true})).unwrap();
+        assert_eq!(get(&s, id), before);
+        dir.file("new/sound.wav", b"valid");
+        assert_eq!(search(&mut s, &dir, false)["items"], json!([]));
+        assert_eq!(get(&s, id), before);
+    }
+
+    #[test]
+    fn explicit_replacement_uses_the_persons_file_version_but_keeps_companions_scoped() {
+        let dir = Fixture::new();
+        let (mut s, id, _) = setup(&dir, "clip.ts");
+        let other = dir.file("old/other.ts", b"valid");
+        let companion = ItemId(s.execute("file.import", json!({"paths": [other]})).unwrap()["items"][0].as_u64().unwrap());
+        std::fs::remove_file(&other).unwrap();
+        let selected = dir.file("new/clip.ts", b"valid");
+        dir.file("new/other.ts", b"valid");
+        s.project_recovery = Some(Arc::new(|_| Arc::new(SelectedOnly(String::new()))));
+        for (command, params) in
+            [("file.replaceFootage", json!({"items": [id.0], "path": selected})), ("footage.relink", json!({"item": id.0, "path": selected}))]
+        {
+            s.execute(command, params).unwrap();
+            assert_eq!(get(&s, id).path, selected);
+            assert_eq!(get(&s, companion).path, other);
+            s.execute("edit.undo", json!({})).unwrap();
+        }
+    }
+
+    #[test]
+    fn selection_explains_a_project_playback_limit_before_editing() {
+        struct Restricted;
+        impl effectcraft_render::FootageSource for Restricted {
+            fn frame(&self, _: ItemId, _: &Footage, _: crate::time::Tick) -> Option<Arc<effectcraft_raster::Image>> {
+                None
             }
-            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
-                Err(std::io::ErrorKind::PermissionDenied.into())
-            }
-            fn stamp(&self, path: &str) -> Option<(u64, u128)> {
-                if self.0 == path { crate::FsServices.stamp(path) } else { None }
+            fn problem(&self, _: &Footage) -> Option<String> {
+                Some("Outside project folders".into())
             }
         }
+        let dir = Fixture::new();
+        let (mut s, id, before) = setup(&dir, "clip.ts");
+        let selected = dir.file("new/clip.ts", b"valid");
+        s.project_recovery = Some(Arc::new(|_| Arc::new(SelectedOnly(String::new()))));
+        s.footage = Arc::new(Restricted);
+        for (command, params) in
+            [("file.replaceFootage", json!({"items": [id.0], "path": selected})), ("footage.relink", json!({"item": id.0, "path": selected}))]
+        {
+            let error = s.execute(command, params).unwrap_err().to_string();
+            assert!(error.contains("Outside project folders") && error.contains("Reopen"), "{error}");
+            assert_eq!(get(&s, id), before);
+        }
+    }
+
+    #[test]
+    fn window_recovery_uses_the_request_folders_for_companions() {
         let dir = Fixture::new();
         let (mut s, id, _) = setup(&dir, "plate.png");
         let old = dir.file("old/shots/clip.ts", b"valid");
