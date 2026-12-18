@@ -999,7 +999,7 @@ fn a_viewer_request_promotes_a_running_remote_frame() {
     // The remote render finishes: the frame is cached and the job released.
     let (job, done) = holding.jobs.lock().unwrap().pop().expect("dispatched");
     assert_eq!(job.comp, a);
-    done(Ok(RemoteFrame { width: 1, height: 1, rgba: vec![0, 0, 0, 255], ms: 1.0 }));
+    done(Ok(RemoteFrame { width: 1, height: 1, pixels: RemotePixels::Rgba8(vec![0, 0, 0, 255]), ms: 1.0 }));
     assert!(!f.urgent_pending());
     assert_eq!(f.inflight(), 0);
     assert!(f.is_cached(&k));

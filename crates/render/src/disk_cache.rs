@@ -1659,18 +1659,37 @@ pub fn frame_entry(width: u32, height: u32, rgba: &[u8], files: &ReadFiles, virt
     Some(seal_format(Kind::Frame, FORMAT_RGBA8_FILES, &with_files(&files, encode_frame(width, height, rgba))))
 }
 
+/// [`frame_entry`] for a half-float frame (a 32 bpc frame rendered without the HDR step).
+pub fn frame_entry_f16(width: u32, height: u32, rgba: &[u16], files: &ReadFiles, virtual_id: Option<VirtualFileId<'_>>) -> Option<Vec<u8>> {
+    if rgba.len() as u64 != width as u64 * height as u64 * 4 || !frame_f16_fits(rgba.len() / 4) {
+        return None;
+    }
+    let files = EntryFiles::of(files, virtual_id)?;
+    Some(seal_format(Kind::Frame, FORMAT_F16_FILES, &with_files(&files, encode_frame_f16(width, height, rgba))))
+}
+
 /// The frame of a sealed entry's bytes, if its source files are unchanged. `None` when damaged,
 /// of another format, or made of files that changed since: a miss, to be rendered again.
 pub fn read_frame_entry(data: &[u8], virtual_id: Option<VirtualFileId<'_>>) -> Option<Frame8> {
-    let payload = verify(data, Kind::Frame)?;
-    if data.get(5) != Some(&FORMAT_RGBA8_FILES) {
+    read_entry_of(data, FORMAT_RGBA8_FILES, virtual_id, decode_frame)
+}
+
+/// [`read_frame_entry`] for an entry of [`frame_entry_f16`].
+pub fn read_frame_entry_f16(data: &[u8], virtual_id: Option<VirtualFileId<'_>>) -> Option<FrameF16> {
+    read_entry_of(data, FORMAT_F16_FILES, virtual_id, decode_frame_f16)
+}
+
+fn read_entry_of<T>(data: &[u8], format: u8, virtual_id: Option<VirtualFileId<'_>>, decode: fn(&[u8]) -> Option<T>) -> Option<T> {
+    // (the format first: an entry of the other format is not checksummed for nothing)
+    if data.get(5) != Some(&format) {
         return None;
     }
+    let payload = verify(data, Kind::Frame)?;
     let (files, pixels) = EntryFiles::decode(payload)?;
     if !files.unchanged(virtual_id) {
         return None;
     }
-    decode_frame(pixels)
+    decode(pixels)
 }
 
 /// A sealed layer-buffer entry with the source files it was made of: what the browser's frame
@@ -1836,6 +1855,12 @@ fn decode_frame(p: &[u8]) -> Option<Frame8> {
 /// may hold: a larger one could never be read back, so it is not compressed or written.
 fn layer_fits(pixels: usize) -> bool {
     pixels.checked_mul(16).is_some_and(|b| b <= MAX_ENTRY_BYTES)
+}
+
+/// Whether a half-float frame of `pixels` pixels (8 bytes each, as planes) is within what a cache
+/// entry may hold: a larger one could never be read back, so it is not compressed or written.
+fn frame_f16_fits(pixels: usize) -> bool {
+    pixels.checked_mul(8).is_some_and(|b| b <= MAX_ENTRY_BYTES)
 }
 
 /// Half floats with their low and high bytes in planes (per channel), then LZ4: the high bytes
@@ -2220,6 +2245,26 @@ mod tests {
         assert!(!layer_fits(MAX_ENTRY_BYTES / 16 + 1));
         assert!(!layer_fits(10_000 * 10_000));
         assert!(!layer_fits(usize::MAX));
+    }
+
+    #[test]
+    fn half_float_frames_too_big_to_read_back_are_not_written() {
+        assert!(frame_f16_fits(MAX_ENTRY_BYTES / 8));
+        assert!(!frame_f16_fits(MAX_ENTRY_BYTES / 8 + 1));
+        assert!(!frame_f16_fits(usize::MAX));
+    }
+
+    #[test]
+    fn an_entry_of_the_other_frame_format_is_a_miss() {
+        let files = ReadFiles::default();
+        let px = [0x3c00u16; 4 * 4];
+        let f16 = frame_entry_f16(2, 2, &px, &files, None).unwrap();
+        assert!(read_frame_entry(&f16, None).is_none());
+        assert_eq!(read_frame_entry_f16(&f16, None).unwrap().rgba, px);
+        let rgba = [7u8; 16];
+        let b = frame_entry(2, 2, &rgba, &files, None).unwrap();
+        assert!(read_frame_entry_f16(&b, None).is_none());
+        assert_eq!(read_frame_entry(&b, None).unwrap().rgba, rgba);
     }
 
     #[test]
