@@ -24,10 +24,12 @@
 //! * rendering must be deterministic (same inputs, same output) and may run on several threads
 //!   at once.
 //!
-//! API 2 (native plug-ins; the WebAssembly ABI stays at 1) adds [`EffectPlugin::padding`] and
-//! [`EffectPlugin::render_v2`], which gets a [`PluginHost`] to read the effect's input or other
-//! layers at other times, and the extra parameter kinds. External effect helpers
-//! (`effectcraft-helper-host`) are built on it.
+//! API 2 (native plug-ins) adds [`EffectPlugin::padding`] and [`EffectPlugin::render_v2`], which
+//! gets a [`PluginHost`] to read the effect's input or other layers at other times, and the extra
+//! parameter kinds. External effect helpers (`effectcraft-helper-host`) are built on it.
+//!
+//! The WebAssembly ABI is versioned separately ([`WASM_API_VERSION`]): ABI 1 is `ec_render`;
+//! ABI 2 adds `ec_render2`, which receives the layer's previous and next frames.
 
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -39,9 +41,12 @@ use crate::{Buf, EffectCtx, EffectSpec, ParamSpec, Params, RenderFn};
 
 /// The plug-in API version this build implements (manifests with API 1 or 2 are accepted).
 pub const PLUGIN_API_VERSION: u32 = 2;
-/// The plug-in API a WebAssembly module implements (its `ec_api_version`). API 2 is for native
-/// and helper plug-ins; WebAssembly modules stay at 1.
-pub const WASM_API_VERSION: u32 = 1;
+/// The newest WebAssembly ABI this build implements (a module's `ec_api_version`). ABI 1 is
+/// `ec_render`; ABI 2 adds `ec_render2` and the layer's neighbouring frames. This is separate
+/// from the plug-in API version: a module's manifest `api` stays 1 or 2.
+pub const WASM_API_VERSION: u32 = 2;
+/// The oldest WebAssembly ABI this build still loads.
+pub const MIN_WASM_API_VERSION: u32 = 1;
 
 /// The most plug-in effects one process can register (commercial effect suites register a few hundred each).
 pub const MAX_PLUGINS: usize = 1024;
@@ -187,7 +192,7 @@ impl PluginManifest {
     /// Check the manifest against this API version.
     pub fn validate(&self) -> Result<(), String> {
         // API 2 effects from large third-party suites can declare far more parameters.
-        let max_params: usize = if self.api >= 2 { 1024 } else { 256 };
+        let max_params: usize = if self.api >= 2 { 4096 } else { 256 };
         // Opaque plug-in data can be large (some effects keep look-up tables of a few MB).
         const MAX_TEXT: usize = 64 << 20;
         if !(1..=PLUGIN_API_VERSION).contains(&self.api) {
@@ -269,6 +274,22 @@ impl PluginImage {
     fn from_buf(b: Buf) -> PluginImage {
         PluginImage { width: b.img.width, height: b.img.height, pixels: b.img.data, origin: b.offset, scale: b.scale }
     }
+
+    /// This image resampled onto a `width × height` buffer grid at `origin`/`scale` (the current
+    /// frame's); the pixels unchanged when the grids already match.
+    pub fn on_grid(&self, width: u32, height: u32, origin: [f64; 2], scale: f64) -> Vec<[f32; 4]> {
+        if self.width == width && self.height == height && self.origin == origin && self.scale == scale {
+            return self.pixels.clone();
+        }
+        let k = self.scale / scale.max(1e-9);
+        let src = crate::Image { width: self.width, height: self.height, data: self.pixels.clone() };
+        crate::util::gen_image(width, height, |x, y| {
+            let lx = (x as f64 + 0.5 - origin[0]) * k + self.origin[0];
+            let ly = (y as f64 + 0.5 - origin[1]) * k + self.origin[1];
+            src.sample_bilinear(lx, ly)
+        })
+        .data
+    }
 }
 
 /// Services available during an API 2 render ([`EffectPlugin::render_v2`]).
@@ -284,6 +305,10 @@ pub trait PluginHost {
     fn layer_input(&self, param_id: &str, layer_time: f64) -> Option<PluginImage>;
     /// All flattened parameter values (and texts) at another layer time.
     fn params_at(&self, layer_time: f64) -> Option<(Vec<f64>, Vec<String>)>;
+    /// Stored keyframe times of a declared parameter, in ascending layer-time seconds.
+    fn param_key_times(&self, _id: &str) -> Vec<f64> {
+        Vec::new()
+    }
     /// Composition frame rate (30 when unknown).
     fn frame_rate(&self) -> f64;
     /// Layer time of the current render, seconds.
@@ -388,6 +413,12 @@ pub trait EffectPlugin: Send + Sync {
     fn render_v2(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64, _host: &dyn PluginHost) -> Result<(), String> {
         self.render(frame, params, time)
     }
+    /// Whether rendering reads the layer at other times (its neighbouring frames). Default
+    /// false; the render cache keys a layer with such an effect on its layer time. WebAssembly
+    /// ABI 2 plug-ins return true.
+    fn reads_other_times(&self) -> bool {
+        false
+    }
 }
 
 static SLOTS: [OnceLock<Arc<dyn EffectPlugin>>; MAX_PLUGINS] = [const { OnceLock::new() }; MAX_PLUGINS];
@@ -401,6 +432,16 @@ fn plugin_specs() -> &'static RwLock<Vec<&'static EffectSpec>> {
 /// The registered plug-in effects.
 pub fn plugins() -> Vec<&'static EffectSpec> {
     plugin_specs().read().map(|v| v.clone()).unwrap_or_default()
+}
+
+pub(crate) fn find_spec(id: &str) -> Option<&'static EffectSpec> {
+    plugin_specs().read().ok()?.iter().copied().find(|spec| spec.id == id)
+}
+
+/// How many plug-in effects are registered. It only grows, so a changed count tells that effects
+/// were registered since it was last read (helpers and plug-ins load after a project opened).
+pub fn plugin_count() -> usize {
+    plugin_specs().read().map(|v| v.len()).unwrap_or(0)
 }
 
 /// The last render error of each plug-in effect (cleared by its next good render), so the UI can
@@ -430,6 +471,12 @@ fn set_plugin_error(id: &str, error: Option<String>) {
 /// The plug-in behind a registered effect id.
 pub fn plugin(id: &str) -> Option<Arc<dyn EffectPlugin>> {
     SLOTS.iter().filter_map(|s| s.get()).find(|p| p.manifest().id == id).cloned()
+}
+
+/// Whether the registered plug-in `id` reads the layer at other times (its neighbouring frames),
+/// so the render cache must key its layer on the layer time.
+pub fn reads_other_times(id: &str) -> bool {
+    SLOTS.iter().filter_map(|s| s.get()).any(|p| p.manifest().id == id && p.reads_other_times())
 }
 
 fn leak(s: &str) -> &'static str {
@@ -555,18 +602,22 @@ const TRAMPOLINES: [RenderFn; MAX_PLUGINS] = t1024!(0);
 
 /// Flatten an instance's evaluated parameters for the plug-in (points mapped to frame pixels).
 pub fn flatten(m: &PluginManifest, ctx: &EffectCtx, buf: &Buf) -> Vec<f64> {
-    flatten_params(m, ctx.params, buf.offset, buf.scale)
+    flatten_params(m, ctx.params, buf.offset, buf.scale, ctx.layer_size)
 }
 
 /// [`flatten`] for any evaluated parameters, with points mapped by buffer `offset` and `scale`.
-pub fn flatten_params(m: &PluginManifest, params: &Params, offset: [f64; 2], scale: f64) -> Vec<f64> {
+/// A parameter the instance doesn't have (saved before the plug-in gained it, and not upgraded
+/// yet, or restored by Undo) reads as its default in the manifest, not as 0; `layer_size` sizes a
+/// point default, which is a fraction of the layer.
+pub fn flatten_params(m: &PluginManifest, params: &Params, offset: [f64; 2], scale: f64, layer_size: [f64; 2]) -> Vec<f64> {
     let to_px = |q: [f64; 2]| (q[0] * scale + offset[0], q[1] * scale + offset[1]);
     let mut out = Vec::with_capacity(m.flat_len());
     for p in &m.params {
         let v = params.get(&p.id);
         match &p.kind {
-            PluginParamKind::Point { .. } => {
-                let (x, y) = to_px(v.map(Value::as_vec2).unwrap_or([0.0; 2]));
+            PluginParamKind::Point { default } => {
+                let q = v.map(Value::as_vec2).unwrap_or([default[0] * layer_size[0], default[1] * layer_size[1]]);
+                let (x, y) = to_px(q);
                 out.extend([x, y]);
             }
             PluginParamKind::Point3 { default } => {
@@ -574,15 +625,15 @@ pub fn flatten_params(m: &PluginManifest, params: &Params, offset: [f64; 2], sca
                 let (x, y) = to_px([q[0], q[1]]);
                 out.extend([x, y, q[2]]);
             }
-            PluginParamKind::Color { .. } => {
-                let c = v.map(Value::as_color).unwrap_or([1.0; 4]);
-                out.extend(c.iter().map(|x| *x as f64));
-            }
-            PluginParamKind::Checkbox { .. } => out.push(if v.map(Value::as_bool).unwrap_or(false) { 1.0 } else { 0.0 }),
-            PluginParamKind::Popup { .. } => out.push(v.map(Value::as_enum).unwrap_or(0) as f64),
+            PluginParamKind::Color { default } => match v {
+                Some(v) => out.extend(v.as_color().iter().map(|x| *x as f64)),
+                None => out.extend(default),
+            },
+            PluginParamKind::Checkbox { default } => out.push(if v.map(Value::as_bool).unwrap_or(*default) { 1.0 } else { 0.0 }),
+            PluginParamKind::Popup { default, .. } => out.push(v.map(Value::as_enum).unwrap_or(*default) as f64),
             PluginParamKind::Layer => out.push(v.and_then(Value::as_layer).map(|l| l as f64).unwrap_or(-1.0)),
             PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } => {}
-            _ => out.push(v.map(Value::as_f64).unwrap_or(0.0)),
+            PluginParamKind::Slider { default, .. } | PluginParamKind::Angle { default } => out.push(v.map(Value::as_f64).unwrap_or(*default)),
         }
     }
     out
@@ -642,7 +693,11 @@ impl PluginHost for RenderHost<'_, '_> {
 
     fn params_at(&self, layer_time: f64) -> Option<(Vec<f64>, Vec<String>)> {
         let p = self.ctx.env.host?.params_at(layer_time)?;
-        Some((flatten_params(self.manifest, &p, self.offset, self.scale), flatten_texts(self.manifest, &p)))
+        Some((flatten_params(self.manifest, &p, self.offset, self.scale, self.ctx.layer_size), flatten_texts(self.manifest, &p)))
+    }
+
+    fn param_key_times(&self, id: &str) -> Vec<f64> {
+        self.ctx.env.host.map_or_else(Vec::new, |host| host.param_key_times(id))
     }
 
     fn frame_rate(&self) -> f64 {

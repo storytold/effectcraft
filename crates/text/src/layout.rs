@@ -16,7 +16,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use harfrust::{Direction, Feature, Tag, UnicodeBuffer};
-use unicode_bidi::{BidiInfo, Level};
+use unicode_bidi::{BidiClass, BidiInfo, Level, ParagraphBidiInfo};
 
 use effectcraft_keyframe::{OpenType, text_doc::paragraph_ranges};
 
@@ -278,19 +278,26 @@ pub struct Layout {
 impl Layout {
     /// Line index for a caret at byte `pos`.
     pub fn line_of(&self, pos: usize) -> usize {
-        let mut li = 0;
-        for (i, l) in self.lines.iter().enumerate() {
-            if l.range.start <= pos {
-                li = i;
-            }
-        }
-        li
+        // Lines are in text order: the last one starting at or before `pos`.
+        self.lines.partition_point(|l| l.range.start <= pos).saturating_sub(1)
     }
     /// Caret position `(x, baseline, line)` for byte offset `pos`.
     pub fn caret(&self, pos: usize) -> (f32, f32, usize) {
         let li = self.line_of(pos);
         let Some(l) = self.lines.get(li) else { return (0.0, 0.0, 0) };
-        let x = l.carets.iter().min_by_key(|(b, _)| b.abs_diff(pos)).map_or(l.x, |c| c.1);
+        // Carets are sorted by byte offset and unique: the nearest is next to the insertion point (the lower on a tie).
+        let i = l.carets.partition_point(|c| c.0 < pos);
+        let x = match (i.checked_sub(1).and_then(|k| l.carets.get(k)), l.carets.get(i)) {
+            (Some(p), Some(n)) => {
+                if pos - p.0 <= n.0 - pos {
+                    p.1
+                } else {
+                    n.1
+                }
+            }
+            (Some(c), None) | (None, Some(c)) => c.1,
+            (None, None) => l.x,
+        };
         (x, l.baseline, li)
     }
     /// Nearest caret byte offset to point `(x, y)`.
@@ -357,6 +364,8 @@ struct ShapedGlyph {
     id: u32,
     cluster: usize,
     adv: f32,
+    /// Space after this cluster, stored on its last glyph.
+    tracking: Option<f32>,
     /// Space added before the glyph (manual / optical kerning).
     pre: f32,
     dx: f32,
@@ -371,6 +380,34 @@ struct Item {
     range: Range<usize>,
     rtl: bool,
     glyphs: Vec<ShapedGlyph>,
+    /// Whether the glyphs' clusters never decrease (`Some(true)`) or never increase
+    /// (`Some(false)`) along `glyphs`: the glyphs of a cluster range are then contiguous.
+    cluster_order: Option<bool>,
+}
+
+impl Item {
+    fn new(range: Range<usize>, rtl: bool, glyphs: Vec<ShapedGlyph>) -> Self {
+        let cluster_order = if glyphs.windows(2).all(|w| w[0].cluster <= w[1].cluster) {
+            Some(true)
+        } else if glyphs.windows(2).all(|w| w[0].cluster >= w[1].cluster) {
+            Some(false)
+        } else {
+            None
+        };
+        Self { range, rtl, glyphs, cluster_order }
+    }
+
+    /// The glyphs whose cluster lies in `run`, in glyph order, found by bisection when the clusters
+    /// are ordered (a line of a long paragraph otherwise scanned the whole item).
+    fn glyphs_in(&self, run: &Range<usize>) -> impl DoubleEndedIterator<Item = &ShapedGlyph> {
+        let g = &self.glyphs;
+        let (lo, hi) = match self.cluster_order {
+            Some(true) => (g.partition_point(|x| x.cluster < run.start), g.partition_point(|x| x.cluster < run.end)),
+            Some(false) => (g.partition_point(|x| x.cluster >= run.end), g.partition_point(|x| x.cluster >= run.start)),
+            None => (0, g.len()),
+        };
+        g[lo..hi].iter().filter(|x| run.contains(&x.cluster))
+    }
 }
 
 fn upper_single(c: char) -> char {
@@ -500,6 +537,7 @@ fn shape_item(chars: &[(usize, char, char)], rtl: bool, face: FaceId, size: f32,
             id: i.glyph_id,
             cluster: i.cluster as usize,
             adv: p.x_advance as f32 * k * hs,
+            tracking: None,
             pre: 0.0,
             dx: p.x_offset as f32 * k * hs,
             dy: p.y_offset as f32 * k,
@@ -555,12 +593,10 @@ fn space_item(glyphs: &mut [ShapedGlyph], style: &TextStyle, text: &str, para_st
             }
         }
     }
-    if style.tracking != 0.0 {
-        let t = style.tracking * style.size / 1000.0;
-        for k in 0..glyphs.len() {
-            if k + 1 == glyphs.len() || glyphs[k + 1].cluster != glyphs[k].cluster {
-                glyphs[k].adv += t;
-            }
+    let tracking = style.tracking * style.size / 1000.0;
+    for k in 0..glyphs.len() {
+        if k + 1 == glyphs.len() || glyphs[k + 1].cluster != glyphs[k].cluster {
+            glyphs[k].tracking = Some(tracking);
         }
     }
 }
@@ -621,9 +657,31 @@ fn is_hanging_open(c: char) -> bool {
     matches!(c, '"' | '\'' | '\u{2018}' | '\u{201c}' | '(' | '\u{ab}')
 }
 
+/// Whether no run is reversed and each starts at or after the end of the one before it (the runs
+/// of a document): the precondition of [`run_at`]'s bisection.
+fn runs_ordered(runs: &[(Range<usize>, TextStyle)]) -> bool {
+    runs.iter().all(|(r, _)| r.start <= r.end) && runs.windows(2).all(|w| w[0].0.end <= w[1].0.start)
+}
+
+/// Style runs with whether they are [`runs_ordered`].
+#[derive(Clone, Copy)]
+struct Runs<'a> {
+    list: &'a [(Range<usize>, TextStyle)],
+    ordered: bool,
+}
+
 /// The style run index covering global byte `b` (the run before it at a boundary, for empty
-/// paragraphs at the end).
-fn run_at(runs: &[(Range<usize>, TextStyle)], b: usize) -> usize {
+/// paragraphs at the end). `ordered` is [`runs_ordered`] of `runs`.
+fn run_at(runs: &[(Range<usize>, TextStyle)], ordered: bool, b: usize) -> usize {
+    // Ordered, non-overlapping runs: the last one starting at or before `b` is the only one that
+    // can hold it, found by bisection (a scan from the first run per character was quadratic).
+    // Anything else (a gap, overlapping or unordered runs) takes the scan, whose first match wins.
+    if ordered {
+        let i = runs.partition_point(|(r, _)| r.start <= b).saturating_sub(1);
+        if runs.get(i).is_some_and(|(r, _)| r.contains(&b)) {
+            return i;
+        }
+    }
     runs.iter().position(|(r, _)| b >= r.start && b < r.end).unwrap_or_else(|| runs.iter().rposition(|(r, _)| r.start <= b).unwrap_or(0))
 }
 
@@ -676,6 +734,75 @@ struct Placed {
     underline: Option<(f32, f32)>,
 }
 
+/// Resolved visual order for one line. The ranges use paragraph byte offsets.
+struct VisualLine {
+    start: usize,
+    levels: Vec<Level>,
+    runs: Vec<Range<usize>>,
+}
+
+impl VisualLine {
+    fn rtl(&self, run: &Range<usize>) -> bool {
+        self.levels[run.start - self.start].is_rtl()
+    }
+}
+
+/// Run boundaries for finding the visual right edge with the usual Latin/RTL/number levels.
+struct BidiTrackingEdges {
+    rtl_start: Vec<usize>,
+    nested_end: Vec<usize>,
+}
+
+impl BidiTrackingEdges {
+    fn new(bidi: &BidiInfo<'_>) -> Option<Self> {
+        use BidiClass::*;
+        // Trailing whitespace is trimmed before width measurement. Separators and explicit
+        // controls require additional line-dependent L1 changes; keep those on the full layout path.
+        if bidi.levels.iter().any(|level| level.number() > 2)
+            || bidi.original_classes.iter().any(|class| !matches!(class, L | R | AL | EN | ES | ET | AN | CS | NSM | ON | WS))
+        {
+            return None;
+        }
+        let mut start = 0;
+        let rtl_start = bidi
+            .levels
+            .iter()
+            .enumerate()
+            .map(|(i, level)| {
+                if level.number() == 0 {
+                    start = i + 1;
+                }
+                start
+            })
+            .collect();
+        let mut end = bidi.levels.len();
+        let mut nested_end = vec![end; end];
+        for (i, level) in bidi.levels.iter().enumerate().rev() {
+            if level.number() < 2 {
+                end = i;
+            }
+            nested_end[i] = end;
+        }
+        Some(Self { rtl_start, nested_end })
+    }
+
+    fn visual_end(&self, content: &Range<usize>, levels: &[Level]) -> usize {
+        let last = content.end - 1;
+        if levels[last].number() == 0 {
+            return last;
+        }
+        // L2 reverses the positive-level run. A level-2 run on its left edge reverses again.
+        let first = content.start.max(self.rtl_start[last]);
+        if levels[first].number() == 2 { content.end.min(self.nested_end[first]) - 1 } else { first }
+    }
+}
+
+enum BidiTracking {
+    Logical,
+    Visual(BidiTrackingEdges),
+    Conservative { smallest: f32, nonzero_levels: Vec<usize> },
+}
+
 /// A paragraph shaped and measured, ready to be broken into lines.
 struct Para<'a> {
     text: &'a str,
@@ -693,13 +820,16 @@ struct Para<'a> {
     char_adv: Vec<f32>,
     prefix_adv: Vec<f64>,
     previous_non_ws: Vec<usize>,
+    /// At each byte boundary, the preceding shaped cluster and its tracking. Empty when none is set.
+    tracking_before: Vec<(usize, f32)>,
+    bidi_tracking: BidiTracking,
 }
 
 impl<'a> Para<'a> {
     fn new(
         text: &'a str,
         base: usize,
-        runs: &'a [(Range<usize>, TextStyle)],
+        runs: Runs<'a>,
         primaries: &'a [Resolved],
         variation_ids: &'a [u32],
         para: &'a ParagraphStyle,
@@ -709,19 +839,36 @@ impl<'a> Para<'a> {
         let bidi = BidiInfo::new(text, default_level);
         let base_rtl = bidi.paragraphs[0].level.is_rtl();
         let chars = char_forms(text, base, runs, primaries, &bidi);
-        let items = build_items(text, &chars, runs);
+        let items = build_items(text, &chars, runs.list);
         // Prefix widths and the preceding non-whitespace boundary make candidate line widths O(1).
         // Every-line composition evaluates O(n²) candidate breaks; summing each candidate's bytes
         // or rescanning its trailing whitespace would otherwise add another factor of text length.
         let mut char_adv = vec![0.0f32; text.len() + 1];
+        let has_tracking = items.iter().flat_map(|it| &it.glyphs).any(|g| g.tracking.is_some_and(|step| step != 0.0));
+        let mut tracking_before = if has_tracking { vec![(usize::MAX, 0.0); text.len() + 1] } else { Vec::new() };
         for it in &items {
             for g in &it.glyphs {
                 char_adv[g.cluster.min(text.len())] += g.adv + g.pre;
+                if let Some(step) = g.tracking
+                    && let Some(boundary) = tracking_before.get_mut(g.cluster + 1)
+                {
+                    *boundary = (g.cluster, step);
+                }
             }
         }
         let mut prefix_adv = vec![0.0f64; text.len() + 1];
+        let mut previous = (usize::MAX, 0.0);
         for i in 0..text.len() {
-            prefix_adv[i + 1] = prefix_adv[i] + f64::from(char_adv[i]);
+            let mut tracking = 0.0;
+            if let Some(step) = tracking_before.get_mut(i + 1) {
+                if step.0 == usize::MAX {
+                    *step = previous;
+                } else {
+                    previous = *step;
+                    tracking = step.1;
+                }
+            }
+            prefix_adv[i + 1] = prefix_adv[i] + f64::from(char_adv[i]) + f64::from(tracking);
         }
         let mut previous_non_ws = vec![0usize; text.len() + 1];
         let mut non_ws_end = 0usize;
@@ -732,11 +879,49 @@ impl<'a> Para<'a> {
             }
             previous_non_ws[b + c.len_utf8()] = non_ws_end;
         }
-        Para { text, base, runs, primaries, variation_ids, para, width, bidi, base_rtl, chars, items, char_adv, prefix_adv, previous_non_ws }
+        let varying_bidi_tracking = has_tracking && bidi.has_rtl() && {
+            let mut steps = items.iter().flat_map(|it| &it.glyphs).filter_map(|g| g.tracking);
+            steps.next().is_some_and(|first| steps.any(|step| step != first))
+        };
+        let bidi_tracking = if !varying_bidi_tracking {
+            BidiTracking::Logical
+        } else if let Some(edges) = BidiTrackingEdges::new(&bidi) {
+            BidiTracking::Visual(edges)
+        } else {
+            // Removing the smallest possible tracking step is an upper bound on the width
+            // after placement removes the visual end's step, including with negative tracking.
+            let smallest = items.iter().flat_map(|it| &it.glyphs).map(|g| g.tracking.unwrap_or_default()).fold(0.0, f32::min);
+            let mut count = 0;
+            let nonzero_levels = std::iter::once(0)
+                .chain(bidi.levels.iter().map(|level| {
+                    count += usize::from(level.number() != 0);
+                    count
+                }))
+                .collect();
+            BidiTracking::Conservative { smallest, nonzero_levels }
+        };
+        Para {
+            text,
+            base,
+            runs: runs.list,
+            primaries,
+            variation_ids,
+            para,
+            width,
+            bidi,
+            base_rtl,
+            chars,
+            items,
+            char_adv,
+            prefix_adv,
+            previous_non_ws,
+            tracking_before,
+            bidi_tracking,
+        }
     }
 
-    fn range_w(&self, r: Range<usize>) -> f32 {
-        (self.prefix_adv[r.end] - self.prefix_adv[r.start]) as f32
+    fn content_w(&self, content: Range<usize>, trailing_tracking: f32) -> f32 {
+        (self.prefix_adv[content.end] - self.prefix_adv[content.start] - f64::from(trailing_tracking)) as f32
     }
 
     fn trailing_ws(&self, r: &Range<usize>) -> (usize, f32) {
@@ -757,7 +942,25 @@ impl<'a> Para<'a> {
     fn fits_w(&self, r: &Range<usize>) -> f32 {
         let (ce, _) = self.trailing_ws(r);
         let (hl, hr) = self.hang_of(r, ce);
-        self.range_w(r.start..ce) - hl - hr
+        let content = r.start..ce;
+        // Keep candidate widths O(1) even for bidi with separators or explicit levels.
+        let trailing = |edge| self.tracking_before.get(edge).copied().filter(|(cluster, _)| content.contains(cluster)).map_or(0.0, |(_, step)| step);
+        let step = if content.is_empty() {
+            0.0
+        } else {
+            match &self.bidi_tracking {
+                BidiTracking::Logical => trailing(ce),
+                BidiTracking::Visual(edges) => trailing(edges.visual_end(&content, &self.bidi.levels) + 1),
+                BidiTracking::Conservative { smallest, nonzero_levels } => {
+                    if nonzero_levels[ce] == nonzero_levels[content.start] {
+                        trailing(ce)
+                    } else {
+                        *smallest
+                    }
+                }
+            }
+        };
+        self.content_w(content, step) - hl - hr
     }
 
     fn line_avail(&self, line: usize) -> f32 {
@@ -851,7 +1054,9 @@ impl<'a> Para<'a> {
         let avail = avail_for(self.para, self.base_rtl, self.width, li == 0);
         let (ce, tw) = self.trailing_ws(&r);
         let hang = self.hang_of(&r, ce);
-        let content = self.range_w(r.start..ce);
+        let visual = self.visual_line(&r);
+        let tail = (!self.tracking_before.is_empty()).then(|| self.visual_end(&visual, ce)).flatten();
+        let content = self.content_w(r.start..ce, tail.map_or(0.0, |(_, step)| step));
         // justification
         let mut space_extra = 0.0;
         if align == Align::Justify
@@ -862,7 +1067,7 @@ impl<'a> Para<'a> {
                 space_extra = ((maxw - (content - hang.0 - hang.1)) / spaces as f32).max(0.0);
             }
         }
-        let placed = self.place_glyphs(&r, space_extra, ce);
+        let placed = self.place_glyphs(&visual, space_extra, ce, tail.map(|(cluster, _)| cluster));
         let carets = self.carets(&r, &placed.extents, placed.pen);
         let (asc, desc, adv, first) = self.line_metrics(&r, &placed.glyphs);
         let content_w = if space_extra > 0.0 { avail.map_or(content, |a| a + hang.0 + hang.1) } else { content };
@@ -884,23 +1089,58 @@ impl<'a> Para<'a> {
         }
     }
 
-    fn place_glyphs(&self, r: &Range<usize>, space_extra: f32, ce: usize) -> Placed {
-        let (levels, vruns) = self.bidi.visual_runs(&self.bidi.paragraphs[0], r.clone());
+    /// Items are ordered and disjoint: find the overlapping slice by bisection.
+    fn items_in(&self, run: &Range<usize>) -> &[Item] {
+        let last = self.items.partition_point(|item| item.range.start < run.end);
+        let first = self.items[..last].partition_point(|item| item.range.end <= run.start);
+        &self.items[first..last]
+    }
+
+    /// Resolve trailing whitespace and run order from the already-shaped paragraph levels.
+    /// Slice first so width checks copy only the candidate line's levels.
+    fn visual_line(&self, line: &Range<usize>) -> VisualLine {
+        let bidi = ParagraphBidiInfo {
+            text: &self.text[line.clone()],
+            original_classes: self.bidi.original_classes[line.clone()].to_vec(),
+            levels: self.bidi.levels[line.clone()].to_vec(),
+            paragraph_level: self.bidi.paragraphs[0].level,
+            is_pure_ltr: false,
+        };
+        let (levels, mut runs) = bidi.visual_runs(0..line.len());
+        for run in &mut runs {
+            run.start += line.start;
+            run.end += line.start;
+        }
+        VisualLine { start: line.start, levels, runs }
+    }
+
+    /// The rightmost cluster of the visible line, which can differ from its logical end in bidi text.
+    fn visual_end(&self, visual: &VisualLine, ce: usize) -> Option<(usize, f32)> {
+        visual.runs.iter().rev().find_map(|run| {
+            let content = run.start..run.end.min(ce);
+            if content.is_empty() {
+                return None;
+            }
+            let items = self.items_in(&content);
+            let rtl = visual.rtl(run);
+            (0..items.len()).find_map(|i| {
+                let item = &items[if rtl { i } else { items.len() - 1 - i }];
+                item.glyphs_in(&content).next_back().map(|g| (g.cluster, g.tracking.unwrap_or_default()))
+            })
+        })
+    }
+
+    fn place_glyphs(&self, visual: &VisualLine, space_extra: f32, ce: usize, visual_tail: Option<usize>) -> Placed {
         let mut pen = 0.0f32;
         let mut glyphs = Vec::new();
         let mut extents: HashMap<usize, (f32, f32, bool)> = HashMap::new();
         let mut underline: Option<(f32, f32)> = None;
-        for run in vruns {
-            let rtl = levels[run.start].is_rtl();
-            // Items are ordered and disjoint: binary-search both ends of the overlapping slice.
-            let run_limit = self.items.partition_point(|item| item.range.start < run.end);
-            let run_first = self.items[..run_limit].partition_point(|item| item.range.end <= run.start);
-            let mut idx: Vec<usize> = (run_first..run_limit).collect();
-            if rtl {
-                idx.reverse();
-            }
-            for k in idx {
-                for g in self.items[k].glyphs.iter().filter(|g| run.contains(&g.cluster)) {
+        for run in &visual.runs {
+            let rtl = visual.rtl(run);
+            let items = self.items_in(run);
+            for k in 0..items.len() {
+                let item = &items[if rtl { items.len() - 1 - k } else { k }];
+                for g in item.glyphs_in(run) {
                     let st = &self.runs[g.run].1;
                     let x0 = pen;
                     pen += g.pre;
@@ -918,7 +1158,8 @@ impl<'a> Para<'a> {
                         run: g.run,
                         variations: self.variation_ids[g.run],
                     });
-                    pen += g.adv;
+                    let tracking = if visual_tail == Some(g.cluster) { 0.0 } else { g.tracking.unwrap_or_default() };
+                    pen += g.adv + tracking;
                     if space_extra > 0.0 && self.text[g.cluster..].starts_with(' ') && g.cluster < ce {
                         pen += space_extra;
                     }
@@ -927,7 +1168,7 @@ impl<'a> Para<'a> {
                         u.0 = u.0.min(x0);
                         u.1 = u.1.max(pen);
                     }
-                    let e = extents.entry(g.cluster).or_insert((x0, pen, self.items[k].rtl));
+                    let e = extents.entry(g.cluster).or_insert((x0, pen, item.rtl));
                     e.0 = e.0.min(x0);
                     e.1 = e.1.max(pen);
                 }
@@ -961,9 +1202,10 @@ impl<'a> Para<'a> {
             }
         }
         // end of line caret
-        let end_x = match self.chars.iter().rev().find(|c| c.0 < r.end && c.0 >= r.start) {
+        let last_char = self.chars.partition_point(|c| c.0 < r.end).checked_sub(1).and_then(|i| self.chars.get(i)).filter(|c| c.0 >= r.start);
+        let end_x = match last_char {
             Some(c) => {
-                let cs = cluster_starts.iter().rev().find(|s| **s <= c.0).copied();
+                let cs = cluster_starts.partition_point(|s| *s <= c.0).checked_sub(1).and_then(|i| cluster_starts.get(i)).copied();
                 match cs.and_then(|s| extents.get(&s)) {
                     Some(&(x0, x1, rtl)) => {
                         if rtl {
@@ -1014,11 +1256,11 @@ impl<'a> Para<'a> {
 }
 
 /// Each char with its shaped form, face, direction and run.
-fn char_forms(text: &str, base: usize, runs: &[(Range<usize>, TextStyle)], primaries: &[Resolved], bidi: &BidiInfo) -> Vec<CharInfo> {
+fn char_forms(text: &str, base: usize, runs: Runs, primaries: &[Resolved], bidi: &BidiInfo) -> Vec<CharInfo> {
     text.char_indices()
         .map(|(b, c)| {
-            let si = run_at(runs, base + b);
-            let style = &runs[si].1;
+            let si = run_at(runs.list, runs.ordered, base + b);
+            let style = &runs.list[si].1;
             let primary = primaries[si].face;
             let face_of = |ch: char| if ch.is_whitespace() { primary } else { fonts::fallback_for(ch, primary) };
             let all_small = style.opentype.all_small_caps && style.caps != Caps::All;
@@ -1066,23 +1308,15 @@ fn build_items(text: &str, chars: &[CharInfo], runs: &[(Range<usize>, TextStyle)
         let mut glyphs = shape_item(&sub, rtl, face, size, style, si, form);
         space_item(&mut glyphs, style, text, true);
         let end = if j < chars.len() { chars[j].0 } else { text.len() };
-        items.push(Item { range: chars[i].0..end, rtl, glyphs });
+        items.push(Item::new(chars[i].0..end, rtl, glyphs));
         i = j;
     }
     items
 }
 
-fn paragraph(
-    text: &str,
-    base: usize,
-    runs: &[(Range<usize>, TextStyle)],
-    primaries: &[Resolved],
-    variation_ids: &[u32],
-    para: &ParagraphStyle,
-    width: Option<f32>,
-) -> Vec<ParaLine> {
+fn paragraph(text: &str, base: usize, runs: Runs, primaries: &[Resolved], variation_ids: &[u32], para: &ParagraphStyle, width: Option<f32>) -> Vec<ParaLine> {
     if text.is_empty() {
-        let si = run_at(runs, base);
+        let (runs, si) = (runs.list, run_at(runs.list, runs.ordered, base));
         let pm = style_metrics(primaries, runs, si);
         // No text to resolve a direction from: the explicit one.
         let rtl = para.rtl == Some(true);
@@ -1160,18 +1394,20 @@ pub fn layout_rich_uncached(text: &str, runs: &[(Range<usize>, TextStyle)], para
     });
     let runs = cleared.as_deref().unwrap_or(runs);
     let variation_ids: Vec<u32> = runs.iter().map(|(_, s)| crate::variable::intern(&s.variations)).collect();
+    let ordered = runs_ordered(runs);
     let mut lay = Layout { missing_font: primaries.iter().any(|p| p.missing), text_len: text.len(), ..Default::default() };
     let mut plines: Vec<(usize, ParaLine)> = Vec::new();
     for (pi, span) in paragraph_ranges(text).enumerate() {
         let p = text.get(span.bytes.clone()).unwrap_or_default();
-        plines.extend(paragraph(p, span.bytes.start, runs, &primaries, &variation_ids, para_at(pi), width).into_iter().map(|l| (pi, l)));
+        plines
+            .extend(paragraph(p, span.bytes.start, Runs { list: runs, ordered }, &primaries, &variation_ids, para_at(pi), width).into_iter().map(|l| (pi, l)));
     }
     let mut baseline = 0.0f32;
     for (i, (pi, pl)) in plines.into_iter().enumerate() {
         let para = para_at(pi);
         if i == 0 {
             // Vertical type keeps its first column at the font ascent (not measured in AE).
-            let vertical = runs.get(run_at(runs, pl.range.start)).is_some_and(|r| r.1.vertical)
+            let vertical = runs.get(run_at(runs, ordered, pl.range.start)).is_some_and(|r| r.1.vertical)
                 || runs.iter().any(|r| r.1.vertical && r.0.start < pl.range.end && r.0.end > pl.range.start);
             baseline = if width.is_some() { if vertical { pl.ascent } else { pl.first } } else { 0.0 };
         } else {
@@ -1191,7 +1427,7 @@ pub fn layout_rich_uncached(text: &str, runs: &[(Range<usize>, TextStyle)], para
         }));
         let x = shift + pl.left_trim;
         if let Some((u0, u1)) = pl.underline {
-            let si = run_at(runs, pl.range.start);
+            let si = run_at(runs, ordered, pl.range.start);
             let pm = fonts::face(primaries[si].face).metrics(runs[si].1.size);
             lay.underlines.push([u0 + shift, baseline + pm.underline_pos, u1 + shift, baseline + pm.underline_pos + pm.underline_thickness]);
         }

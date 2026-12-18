@@ -26,9 +26,10 @@ cargo xtask web --serve 8765    # build, then serve dist on http://127.0.0.1:876
 `audio-worklet.js`, `sw.js` (its precache list and version filled in by the build),
 `manifest.webmanifest`, `favicon.svg` and `icon-256.png` / `icon-512.png` (copied from
 `assets/app-icon`). `--serve` is a tiny localhost-only static server that sends
-`Cross-Origin-Opener-Policy` / `Cross-Origin-Embedder-Policy`, so the page is cross-origin
-isolated like a production deployment should be. Any static server works
-(`python3 -m http.server -d target/web/dist 8765`); it must serve `.wasm` as `application/wasm`.
+`Cross-Origin-Opener-Policy` / `Cross-Origin-Embedder-Policy` for cross-origin isolation
+during development. These headers are optional for the shipped build, which uses
+independent workers. Any static server works (`python3 -m http.server -d target/web/dist 8765`);
+serve `.wasm` as `application/wasm`. See [hosting requirements](../packaging/web/README.md).
 Service workers need a secure context: `https://`, or `http://localhost` / `127.0.0.1`.
 
 The release `.wasm` is about 58 MB before `wasm-opt` (v0.3.1; code: the effects, codecs, the
@@ -61,7 +62,7 @@ device of their own), `?nosw` (don't register the service worker).
 | config directory: settings, shortcut presets, recent projects, the recovery sentinel | `store::WebConfig` in browser storage |
 | auto-save folder | `/EffectCraft Auto-Save/` in browser storage (`ConfigStore::files`) |
 | media reads (`MediaPool`, `probe`) | `files::WebImporter`: bytes from the file table, handed to `MediaPool::add_bytes` / `probe_bytes` |
-| Memory & CPU cache budgets, scaled to the system's RAM | the page's memory, at most 4 GiB (wasm32), which the caches share with the decoders' own decoded frames (FilmCraft keeps up to 384 MB per open movie): the Layer Cache stays within 512 MB and the Footage Frame Cache within 256 MB (`Prefs::cache_budgets`) |
+| One cache budget from the system's RAM | the page's memory, at most 4 GiB (wasm32), which the caches share with the decoders' own decoded frames (FilmCraft keeps up to 384 MB per open movie): the installed RAM is unknown, so the caches share 3.5 GB, and within that the RAM preview stays within 3 GB, the layer cache within 512 MB and the footage frames within 256 MB (`Prefs::memory_budget`, `MemoryBudget::caps`) |
 | export writes (`effectcraft-export`) | the job's `sink` (`effectcraft_host::FileExporter { sink }`): files land in the table and download after the render; several files (an image sequence) download as one stored `.zip` |
 | rfd file dialogs | `<input type=file>` for File ▸ Open / Import; drop files anywhere on the page (`.ecproj` opens, everything else imports); "Save As" / "Output To" pick a download name |
 | Media Browser on the file system | browser storage and folders opened with the File System Access API (below) |
@@ -173,9 +174,9 @@ the same futures with `passes::block_on`; they never wait there).
 
 - **Render Queue**: `effectcraft_export::export_async` renders each frame in passes (frames
   with deferred readbacks render one by one instead of in parallel batches) and encodes as
-  before (`Exporter::export_async`). As on the desktop, a job renders every frame on the
-  project's renderer (the worker's GPU with Mercury GPU Acceleration), not on whichever
-  compositor measured faster, so runs don't differ by timing.
+  before (`Exporter::export_async`). Unlike the desktop, which times both compositors on a
+  job's first frames and keeps the faster, a job renders every frame on the project's renderer
+  (the worker's GPU with GPU Acceleration), so runs don't differ by timing.
 - **Analyses** (Warp Stabilizer, 3D Camera Tracker, Track Motion, mask and face tracking, Roto
   Brush freeze and propagation): their work functions are `async`; started with `wait` inside
   a job they are queued and awaited (`offload::run_or_queue`), and each input frame renders in
@@ -221,10 +222,9 @@ with their own memory: job workers (renders, analyses), frame workers (viewer fr
 its own GPU device) and the page. What crosses between them is explicit: project diffs, footage
 bytes, frames, Roto Brush segmentations, cache keys. The cost is memory per worker (a project
 replica, the footage it reads, a layer cache) and serial loops inside one frame (rayon's pool
-falls back to the calling thread). The page is still cross-origin isolated (`--serve` and the
-service worker send COOP / COEP), so a threaded build (`build-std` with `+atomics,+bulk-memory`,
-`wasm-bindgen-rayon`) could be added later without changing the deployment; it would parallelise
-the loops inside a frame, not replace the workers.
+falls back to the calling thread). A future shared-memory build could parallelise the loops
+inside a frame using `build-std` with `+atomics,+bulk-memory` and `wasm-bindgen-rayon`. It
+would require cross-origin isolation on every deployment that serves it.
 
 ### Media Browser
 
@@ -332,9 +332,13 @@ pixels.
 
 Settings ▸ Disk ▸ Disk Cache works in the browser, backed by the **Origin Private File System**
 (`src/diskcache.rs`): viewer frames are kept under `effectcraft-cache/v1/frames/<32 hex>.ecc`
-between visits, in the desktop cache's format (`disk_cache::frame_entry`: 8-bit premultiplied
-RGBA, LZ4, a checksum), keyed by the same content hash (the comp and everything it uses, frame,
-scale, view, render options).
+between visits, in the desktop cache's format (`disk_cache::frame_entry`: the source files the
+frame read with their size and content hash, then 8-bit premultiplied RGBA, LZ4, a checksum),
+keyed by the same content hash (from memory: the comp, everything it can draw and what its
+expressions can read, frame, scale, view, render options; see
+[architecture.md](architecture.md)). The page reads an entry only while the files it lists are
+unchanged; a frame whose files can't all be named is not stored. Reload Footage has nothing to
+drop here: the file table's identities are content hashes, so a replaced file never matches.
 
 - A render request to a frame worker carries the frame's disk key; the worker posts the frame,
   then writes the entry with a **synchronous access handle** into a temporary file moved into
@@ -352,8 +356,9 @@ scale, view, render options).
   Cache / `edit.purge {what: "disk"}` clears it. `effectcraft.info().diskCache` has the same.
 
 **Layer buffers (M13.30).** Slow layer buffers (≥ 20 ms to render) go to the disk cache too
-(`effectcraft-cache/v1/layers/<32 hex>.ecc`, `disk_cache::layer_entry`, keys salted per project
-and footage as on the desktop). A layer lookup happens in the middle of a synchronous render,
+(`effectcraft-cache/v1/layers/<32 hex>.ecc`, `disk_cache::layer_entry`, keyed as on the desktop:
+`disk_cache::layer_disk_key`; each entry keeps the source files its buffer was made of, with
+the file table's size and content hash, and is used only while they are unchanged). A layer lookup happens in the middle of a synchronous render,
 where the browser's file system can't be read, so it is made synchronous by fetching first:
 
 1. Each frame worker backs its layer cache with a `PrefetchStore` (`effectcraft_render::cache`):
@@ -392,8 +397,8 @@ and `.clear.<what>`.
 
 `manifest.webmanifest` (name, icons, standalone display) makes the app installable; `sw.js`
 precaches every file of the build into a cache named after the build's hash, serves them
-cache-first (the cached responses keep the server's COOP/COEP headers, so the page stays
-cross-origin isolated offline), and drops older caches when a new build activates. After the
+cache-first, and drops older caches when a new build activates. Cached responses preserve
+any isolation headers the server supplied. After the
 first visit the app loads without a network.
 
 ## `window.effectcraft`: the agent / test API

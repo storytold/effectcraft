@@ -1,6 +1,6 @@
 //! Blur & Sharpen, batch 2: edge-preserving blurs (Bilateral, Smart), per-channel and map-driven
 //! blurs (Channel, Compound, CC Vector), bokeh (Camera Lens Blur), radial streaks and small
-//! utilities (Reduce Interlace Flicker, CC Cross Blur).
+//! utilities (Reduce Interlace Flicker, Cross Blur).
 
 use effectcraft_color::luminance;
 use effectcraft_keyframe::Value;
@@ -8,10 +8,10 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px, gaussian_blur};
 use rayon::prelude::*;
 
-use crate::util::{Plane, gauss_plane, premul, unpremul};
+use crate::util::{Plane, dims_xy, gauss_plane, premul, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, num, p, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
+pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Blur & Sharpen", params, render, gpu: false, float: true }
 }
 
@@ -20,7 +20,6 @@ fn plum(p: Px) -> f32 {
     luminance(p[0], p[1], p[2])
 }
 
-// ---------------------------------------------------------------------------------------------
 // Bilateral / Smart Blur
 
 /// Edge-preserving neighbourhood average. `hard` = box spatial kernel + hard luminance range test
@@ -130,17 +129,6 @@ fn smart_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
-// Channel Blur
-
-fn dims_xy(dim: u32) -> (f64, f64) {
-    match dim {
-        1 => (1.0, 0.0),
-        2 => (0.0, 1.0),
-        _ => (1.0, 1.0),
-    }
-}
-
 fn channel_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let sig = ["redBlurriness", "greenBlurriness", "blueBlurriness", "alphaBlurriness"].map(|id| ctx.params.f(id).max(0.0) * 0.5 * b.scale);
     if sig.iter().all(|&s| s < 0.05) {
@@ -184,9 +172,6 @@ fn channel_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
-// Compound Blur
-
 fn compound_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let max_sigma = ctx.params.f("maximumBlur").max(0.0) * 0.5 * b.scale;
     if max_sigma < 0.05 {
@@ -225,11 +210,21 @@ fn compound_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
-// Camera Lens Blur
+/// Largest Camera Lens Blur radius in buffer pixels. Blur Radius goes to 500 in the UI; a project
+/// or expression value far beyond it would otherwise build an iris table of one row per pixel of
+/// radius (and sum that many rows per output pixel) before any image size check.
+pub const CAMERA_LENS_MAX_RADIUS: f64 = 2000.0;
 
-/// Half-open horizontal spans (dy, x_left, x_right) of a polygonal / round iris of radius `r`.
+/// Camera Lens Blur's iris radius in buffer pixels: Blur Radius at the buffer's `scale`, capped
+/// at [`CAMERA_LENS_MAX_RADIUS`]. Shared by the CPU and GPU paths.
+pub fn camera_lens_radius(ctx: &EffectCtx, scale: f64) -> f64 {
+    (ctx.params.f("blurRadius").max(0.0) * scale).clamp(0.0, CAMERA_LENS_MAX_RADIUS)
+}
+
+/// Half-open horizontal spans (dy, x_left, x_right) of a polygonal / round iris of radius `r`
+/// (capped at [`CAMERA_LENS_MAX_RADIUS`]).
 fn iris_spans(r: f64, sides: u32, rotation_deg: f64, roundness: f64) -> Vec<(i64, i64, i64)> {
+    let r = if r.is_nan() { 0.0 } else { r.clamp(0.0, CAMERA_LENS_MAX_RADIUS) };
     let ri = r.ceil() as i64;
     let rot = rotation_deg.to_radians();
     let verts: Vec<(f64, f64)> = (0..sides)
@@ -292,7 +287,8 @@ pub fn camera_lens_spans(ctx: &EffectCtx, r: f64) -> (Vec<(i64, i64, i64)>, f64)
             s.2 = (s.2 as f64 * aspect).round() as i64;
         }
     }
-    (spans, r * aspect.max(1.0))
+    // Same cap as iris_spans, so the reach matches the spans for unbounded radii.
+    (spans, r.clamp(0.0, CAMERA_LENS_MAX_RADIUS) * aspect.max(1.0))
 }
 
 /// Whether Camera Lens Blur needs more than plain iris spans (Diffraction Fringe or a Blur
@@ -302,7 +298,7 @@ pub fn camera_lens_plain(ctx: &EffectCtx) -> bool {
 }
 
 fn camera_lens_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let r = ctx.params.f("blurRadius").max(0.0) * b.scale;
+    let r = camera_lens_radius(ctx, b.scale);
     if r < 0.5 {
         return b;
     }
@@ -506,10 +502,7 @@ fn camera_lens_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
-// CC Radial Fast Blur
-
-/// Transparent pixels CC Radial Fast Blur adds on every side of a `w` × `h` buffer with Center
+/// Transparent pixels Fast Radial Blur adds on every side of a `w` × `h` buffer with Center
 /// at `c` (buffer pixels) and smear `s`: content `r` from Center streaks out to `r / (1 − s)`,
 /// so the farthest corner reaches `d · s / (1 − s)` past itself (at most 4096, as the other
 /// growing effects). Shared with the GPU path so both grow the same way.
@@ -561,9 +554,6 @@ fn radial_fast_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
-// CC Vector Blur
-
 fn vector_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let amount = ctx.params.f("amount").max(0.0) * b.scale;
     if amount < 0.5 {
@@ -572,15 +562,41 @@ fn vector_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let kind = ctx.params.e("type");
     let off = ctx.params.f("angleOffset").to_radians();
     let soft = ctx.params.f("mapSoftness").max(0.0) * 0.5 * b.scale;
-    let map = gauss_plane(&Plane::from_image(&b.img, plum), soft, soft);
+    // Vector Map: the layer whose Property drives the blur (none: this layer; Luminance as it
+    // always was, from the premultiplied pixels).
+    let prop = crate::util::src_at(ctx.params.e("property"));
+    let map_img = crate::util::layer_or_self(ctx, &b, "vectorMap", true, true);
+    let raw = Plane::from_image(&map_img, |px| {
+        if matches!(prop, crate::util::Src::Luminance) {
+            return plum(px);
+        }
+        let (c, a) = unpremul(px);
+        crate::util::pick(prop, c, a) * if matches!(prop, crate::util::Src::Alpha) { 1.0 } else { a }
+    });
+    let map = gauss_plane(&raw, soft, soft);
     let src = b.img.clone();
     let (w, h) = (map.w as i64, map.h as i64);
+    // The map's slope; Ridge Smoothness softens it so the blur direction changes gradually.
+    let mut gxp = Plane::new(map.w, map.h);
+    let mut gyp = Plane::new(map.w, map.h);
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) as usize;
+            gxp.data[i] = (map.get_clamped((x + 1).min(w - 1), y) - map.get_clamped((x - 1).max(0), y)) * 0.5;
+            gyp.data[i] = (map.get_clamped(x, (y + 1).min(h - 1)) - map.get_clamped(x, (y - 1).max(0))) * 0.5;
+        }
+    }
+    let ridge = ctx.params.f("ridgeSmoothness").max(0.0) * 0.5 * b.scale;
+    if ridge > 0.05 {
+        gxp = gauss_plane(&gxp, ridge, ridge);
+        gyp = gauss_plane(&gyp, ridge, ridge);
+    }
     b.img.rows_mut().for_each(|(y, row)| {
         let y = y as i64;
         for (x, o) in row.iter_mut().enumerate() {
             let x = x as i64;
-            let gx = (map.get_clamped((x + 1).min(w - 1), y) - map.get_clamped((x - 1).max(0), y)) * 0.5;
-            let gy = (map.get_clamped(x, (y + 1).min(h - 1)) - map.get_clamped(x, (y - 1).max(0))) * 0.5;
+            let gx = gxp.get_clamped(x, y);
+            let gy = gyp.get_clamped(x, y);
             let mag = (gx * gx + gy * gy).sqrt() as f64;
             let m = map.get_clamped(x, y) as f64;
             let (ang, len) = match kind {
@@ -615,8 +631,7 @@ fn vector_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
-// Reduce Interlace Flicker / CC Cross Blur
+// Reduce Interlace Flicker / Cross Blur
 
 fn reduce_flicker(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let s = ctx.params.f("softness").max(0.0) * b.scale;
@@ -633,10 +648,13 @@ fn cross_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if rx == 0 && ry == 0 {
         return b;
     }
-    if !ctx.adjustment {
+    // Repeat Edge Pixels extends the layer's edge pixels instead of letting the blur fade out
+    // (and so does not grow the layer).
+    let repeat_edge = ctx.params.b("repeatEdge");
+    if !ctx.adjustment && !repeat_edge {
         b.pad((rx.max(ry) * 3) as u32 + 1);
     }
-    let repeat = ctx.adjustment;
+    let repeat = ctx.adjustment || repeat_edge;
     let hz = effectcraft_raster::box_blur(&b.img, rx, 0, 3, repeat);
     let vt = effectcraft_raster::box_blur(&b.img, 0, ry, 3, repeat);
     let mode = ctx.params.e("transferMode");
@@ -735,7 +753,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.blur.ccradialfast",
-            "CC Radial Fast Blur",
+            "Fast Radial Blur",
             vec![
                 p("center", "Center", Value::Vec2([0.5, 0.5]), ParamUi::Point),
                 p("amount", "Amount", num(50.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
@@ -745,11 +763,14 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.blur.ccvector",
-            "CC Vector Blur",
+            "Vector Blur",
             vec![
                 p("type", "Type", Value::Enum(0), popup(&["Natural", "Constant Length", "Perpendicular", "Direction Center", "Direction Fading"])),
                 p("amount", "Amount", num(10.0), slider(0.0, 500.0, 0.0, 100.0, 1)),
                 p("angleOffset", "Angle Offset", num(0.0), ParamUi::Angle),
+                p("ridgeSmoothness", "Ridge Smoothness", num(0.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
+                p("vectorMap", "Vector Map", Value::Layer(None), ParamUi::Layer),
+                p("property", "Property", Value::Enum(4), popup(&crate::util::SRC_NAMES[..8])),
                 p("mapSoftness", "Map Softness", num(15.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
             ],
             vector_blur,
@@ -765,11 +786,12 @@ pub fn specs() -> Vec<EffectSpec> {
         },
         spec(
             "ec.blur.cccross",
-            "CC Cross Blur",
+            "Cross Blur",
             vec![
                 p("radiusX", "Radius X", num(10.0), slider(0.0, 500.0, 0.0, 100.0, 1)),
                 p("radiusY", "Radius Y", num(10.0), slider(0.0, 500.0, 0.0, 100.0, 1)),
                 p("transferMode", "Transfer Mode", Value::Enum(0), popup(&["Blend", "Add", "Screen", "Lighten"])),
+                p("repeatEdge", "Repeat Edge Pixels", Value::Bool(false), ParamUi::Checkbox),
             ],
             cross_blur,
         ),
@@ -908,6 +930,19 @@ mod tests {
         let (o, d) = (out.offset[0] as i64, out.offset[1] as i64);
         assert!((out.img.get(4 + o, 10 + d)[0] - 1.0).abs() < 1e-4, "dark map keeps the line sharp");
         assert!(out.img.get(15 + o, 10 + d)[0] < 0.9, "bright map blurs");
+    }
+
+    #[test]
+    fn iris_spans_cap_a_huge_radius() {
+        // A project's Blur Radius far beyond the UI's 500 builds a bounded table.
+        let max_rows = 2 * CAMERA_LENS_MAX_RADIUS as usize + 1;
+        assert!(iris_spans(1e12, 6, 0.0, 0.0).len() <= max_rows);
+        assert!(iris_spans(f64::INFINITY, 0, 0.0, 0.0).len() <= max_rows);
+        assert_eq!(iris_spans(f64::NAN, 0, 0.0, 0.0), vec![(0, 0, 0)]);
+        let params = Params { values: [("blurRadius".into(), num(1e15))].into_iter().collect() };
+        let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [4.0, 4.0], seed: 1, adjustment: false, env: Default::default() };
+        assert_eq!(camera_lens_radius(&ctx, 1.0), CAMERA_LENS_MAX_RADIUS);
+        assert!(camera_lens_spans(&ctx, camera_lens_radius(&ctx, 1.0)).0.len() <= max_rows);
     }
 
     #[test]

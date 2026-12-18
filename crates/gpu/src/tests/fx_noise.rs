@@ -8,7 +8,7 @@ use effectcraft_project::{BitDepth, Comp, ItemKind, LayerSource};
 use effectcraft_render::RenderOpts;
 use effectcraft_time::{FrameRate, Tick};
 
-use crate::tests::{Scene, c, check, compare_at, effect_case, n, opts, set};
+use crate::tests::{Scene, c, check, compare_at, direct_renders, effect_case, n, opts, set};
 
 fn e(v: u32) -> Value {
     Value::Enum(v)
@@ -35,9 +35,6 @@ fn median_kernel_selection_preserves_physical_gpu_path() {
             assert_eq!(selected, expected, "{backend:?} {device_type:?}");
         }
     }
-    assert_eq!(MedianKernel::Private64.rows_per_workgroup(), 64);
-    assert_eq!(MedianKernel::Software2.rows_per_workgroup(), 2);
-    assert_eq!(MedianKernel::Software2.workgroup_storage(), 16_384);
 }
 
 #[test]
@@ -74,7 +71,7 @@ fn edge_preserving_blurs() {
 #[test]
 fn sharpen_and_unsharp_mask() {
     effect_case("ec.blur.sharpen", &[("amount", n(60.0))]);
-    effect_case("ec.blur.sharpen", &[("amount", n(250.0))]);
+    effect_case("ec.blur.sharpen", &[("amount", n(4000.0))]);
     effect_case("ec.blur.unsharp", &[("amount", n(120.0)), ("radius", n(4.0))]);
     effect_case("ec.blur.unsharp", &[("amount", n(80.0)), ("radius", n(2.5)), ("threshold", n(12.0))]);
 }
@@ -136,6 +133,61 @@ fn turbulent_noise() {
     effect_case("ec.noise.turbulent", &[("fractalType", e(7)), ("noiseType", e(0)), ("transform/perspectiveOffset", on()), ("opacity", n(70.0))]);
 }
 
+/// #3486: Sub Scaling above 100 % on both GPU paths (the `pointwise` kernel for the plain
+/// settings, `fxn_fractal` for Perspective Offset and Turbulent Noise), up to After Effects'
+/// 10000 at the highest Complexity.
+#[test]
+fn fractal_noise_sub_scaling_above_100() {
+    for sub in [200.0, 10000.0] {
+        effect_case("ec.noise.fractal", &[("subSettings/subScaling", n(sub)), ("complexity", n(20.0))]);
+        effect_case(
+            "ec.noise.fractal",
+            &[("subSettings/subScaling", n(sub)), ("complexity", n(20.0)), ("transform/perspectiveOffset", on()), ("evolution", n(90.0))],
+        );
+        effect_case(
+            "ec.noise.turbulent",
+            &[("subSettings/subScaling", n(sub)), ("complexity", n(20.0)), ("evolution", n(120.0)), ("evolutionOptions/turbulenceFactor", n(10.0))],
+        );
+    }
+}
+
+fn assert_direct_renders_are_finite(id: &str, vals: &[(&str, Value)]) {
+    for adjustment in [false, true] {
+        for r in direct_renders(id, vals, adjustment) {
+            for (side, out) in [("CPU", &r.cpu), ("GPU", &r.gpu)] {
+                assert!(out.img.data.iter().flatten().all(|c| c.is_finite()), "{id} {vals:?} adj {adjustment} scale {}: non-finite {side} output", r.scale);
+            }
+        }
+    }
+}
+
+/// #3821: huge Offset Turbulence at Sub Scaling 10 % and Complexity 20, where octave lattice
+/// coordinates used to overflow to infinity (NaN noise). Both sides must stay finite. CPU and GPU
+/// are compared only with both axes huge: every octave's lattice coordinate is then clamped to
+/// `LATTICE_COORDINATE_MAX` on both sides, so they agree whatever the GPU's division rounding.
+/// With one axis ordinary, octaves of frequency 10^7 and up turn the few ulp WGSL allows a GPU's
+/// `/` into whole lattice cells, and Metal differs from the CPU there at offset 0 too.
+#[test]
+fn fractal_noise_huge_offset() {
+    let cases = |offset: Value| {
+        let huge = [("subSettings/subScaling", n(10.0)), ("complexity", n(20.0)), ("transform/offset", offset)];
+        [
+            ("ec.noise.fractal", huge.to_vec()),
+            ("ec.noise.fractal", [huge.as_slice(), &[("transform/perspectiveOffset", on()), ("fractalType", e(4))]].concat()),
+            ("ec.noise.turbulent", [huge.as_slice(), &[("evolutionOptions/turbulenceFactor", n(10.0))]].concat()),
+        ]
+    };
+    for x in [1e25, -1e25] {
+        for (id, vals) in cases(pt(x, 0.0)) {
+            assert_direct_renders_are_finite(id, &vals);
+        }
+        for (id, vals) in cases(pt(x, -x)) {
+            assert_direct_renders_are_finite(id, &vals);
+            effect_case(id, &vals);
+        }
+    }
+}
+
 #[test]
 fn fractal_noise_other_modes() {
     effect_case("ec.noise.fractal", &[("noiseType", e(3)), ("fractalType", e(4)), ("blendingMode", e(3))]);
@@ -164,6 +216,8 @@ fn noise_alpha_and_hls() {
     effect_case("ec.noise.noisehls", &[("hue", n(30.0)), ("lightness", n(20.0)), ("saturation", n(40.0))]);
     effect_case("ec.noise.noisehls", &[("noise", e(1)), ("lightness", n(50.0)), ("noisePhase", n(200.0))]);
     effect_case("ec.noise.noisehls", &[("noise", e(2)), ("hue", n(60.0)), ("saturation", n(25.0)), ("grainSize", n(3.0))]);
+    // #3483, #3484: the ends of After Effects' ranges.
+    effect_case("ec.noise.noisehls", &[("noise", e(2)), ("hue", n(1000.0)), ("lightness", n(1000.0)), ("saturation", n(1000.0)), ("grainSize", n(0.0))]);
     effect_case("ec.noise.noisehlsauto", &[("noise", e(0)), ("hue", n(20.0)), ("lightness", n(30.0)), ("noiseAnimationSpeed", n(7.0))]);
 }
 

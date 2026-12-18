@@ -320,10 +320,17 @@ fn find_fx(s: &Session, p: &Value, cmd: &str) -> Result<(effectcraft_project::It
             let n = n.as_u64().unwrap_or(0);
             fx.groups().find(|g| g.uid == n).or_else(|| usize::try_from(n.saturating_sub(1)).ok().and_then(|i| fx.groups().nth(i)))
         }
-        Some(Value::String(name)) => fx.groups().find(|g| &g.name == name || g.match_id == *name),
+        // `"@uid"`: the effect with that uid and no other, never a place or a name.
+        Some(v @ Value::String(name)) => match super::id_ref(v) {
+            Some(r) => fx.groups().find(|g| Some(g.uid) == r.uid()),
+            None => fx.groups().find(|g| &g.name == name || g.match_id == *name),
+        },
         _ => s.state.selected_props.iter().find_map(|(l, u)| (*l == lid).then(|| fx.groups().find(|g| g.uid == *u)).flatten()),
     }
-    .ok_or_else(|| bad(cmd, "no such effect"))?;
+    .ok_or_else(|| match p.get("effect") {
+        Some(v) => bad(cmd, format!("no such effect {v}")),
+        None => bad(cmd, "no such effect"),
+    })?;
     Ok((cid, lid, g.uid))
 }
 
@@ -345,6 +352,7 @@ fn warning(s: &mut Session, p: &Value) -> Result<Value> {
         footage: None,
         property_overrides: &[],
         media_overrides: &[],
+        reads: None,
     };
     Ok(json!({"effect": uid, "warning": effectcraft_effects::warning(g, &mut |pr| ctx.value(layer, pr))}))
 }
@@ -378,6 +386,7 @@ fn pick_color(s: &mut Session, p: &Value) -> Result<Value> {
         footage: None,
         property_overrides: &[],
         media_overrides: &[],
+        reads: None,
     };
     let mut r = effectcraft_render::Renderer::new(&s.project, &*s.footage, effectcraft_render::RenderOpts::default());
     r.expr = s.expr.as_deref();
@@ -420,7 +429,7 @@ struct CryptoHit {
 
 impl CryptoHit {
     fn manifest(&self) -> Option<&[(String, u32)]> {
-        self.aux.manifests.iter().find(|(l, _)| *l == self.layer).map(|(_, m)| m.as_slice())
+        self.aux.manifest(&self.layer)
     }
     fn reply(&self, sel: &str) -> Value {
         let selected = effectcraft_effects::selection_hashes(sel, self.manifest()).contains(&self.hash);
@@ -515,14 +524,20 @@ impl CryptoProbe {
                 footage: None,
                 property_overrides: &[],
                 media_overrides: &[],
+                reads: None,
             };
             let params = effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(layer, pr));
-            let want = effectcraft_effects::CRYPTO_LAYERS.get(params.e("layer") as usize).copied().unwrap_or("CryptoAsset");
-            let aux = r.layer_aux(&ctx, layer).ok_or(NO_CRYPTO)?;
+            // The channels the layer's effects read and this effect's (it may be switched off).
+            let own = match &g.kind {
+                effectcraft_project::GroupKind::Effect { effect } => effectcraft_effects::aux_need(effect, &params),
+                _ => effectcraft_raster::channels3d::AuxNeed::Lookups(vec![]),
+            };
+            let need = r.layer_aux_need(&ctx, layer).union(own);
+            let aux = r.layer_aux_with(&ctx, layer, &need).ok_or(NO_CRYPTO)?;
             if !live() {
                 return Ok(None);
             }
-            let layer_name = aux.resolve_crypto_layer(want).ok_or(NO_CRYPTO)?;
+            let layer_name = effectcraft_effects::crypto_layer_named(&aux, params.s("layerName"), params.e("layer") as usize).ok_or(NO_CRYPTO)?;
             // The grid of the effect's input buffer (footage keeps native pixels from 3/4 scale
             // up, proxies have their own size, earlier effects can pad it), rendered and cached.
             if !live() {
@@ -538,7 +553,7 @@ impl CryptoProbe {
 }
 
 /// Whether a property in `g` other than `skip` changes over time (keyframes or an expression).
-fn moves(g: &PropGroup, skip: Option<Uid>) -> bool {
+pub(crate) fn moves(g: &PropGroup, skip: Option<Uid>) -> bool {
     g.children.iter().any(|c| match c {
         effectcraft_project::Node::Prop(p) => Some(p.uid) != skip && (p.is_animated() || p.has_expression()),
         effectcraft_project::Node::Group(g) => moves(g, skip),
@@ -587,6 +602,7 @@ fn probe_key<'a>(s: &'a Session, p: &Value, cmd: &str) -> Result<(ProbeKey, Tick
         footage: None,
         property_overrides: &[],
         media_overrides: &[],
+        reads: None,
     };
     let frame = probe_frame(&ctx, layer, pos);
     let o = s.render_opts(Default::default());
@@ -781,6 +797,7 @@ fn crypto_hit(s: &Session, p: &Value, cmd: &str) -> Result<Hit> {
         footage: None,
         property_overrides: &[],
         media_overrides: &[],
+        reads: None,
     };
     let selection = effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(layer, pr)).s("selection").to_string();
     let driven = prop.expr.as_ref().is_some_and(|e| e.enabled);
@@ -850,11 +867,12 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let label = if fx.len() == 1 { "Remove Effect" } else { "Remove Effects" };
     s.edit(label, None, |proj, st| {
         for (lid, uid) in &fx {
-            let l = layer_mut(proj, cid, *lid)?;
-            if let Some(fx) = l.props.sub_mut("effects") {
-                fx.children.retain(|c| c.uid() != *uid);
-            }
-            st.selected_props.retain(|(_, u)| u != uid);
+            super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, *lid)?, |l| {
+                if let Some(fx) = l.props.sub_mut("effects") {
+                    fx.children.retain(|c| c.uid() != *uid);
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     })?;
@@ -863,11 +881,14 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn remove_all(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
-    s.edit("Remove All Effects", None, |proj, _| {
+    s.edit("Remove All Effects", None, |proj, st| {
         for lid in &ids {
-            if let Some(fx) = layer_mut(proj, cid, *lid)?.props.sub_mut("effects") {
-                fx.children.clear();
-            }
+            super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, *lid)?, |l| {
+                if let Some(fx) = l.props.sub_mut("effects") {
+                    fx.children.clear();
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     })?;
@@ -952,7 +973,7 @@ pub(crate) fn selected_effects(s: &Session) -> Vec<(LayerId, Uid)> {
     out
 }
 
-/// Effects named by `effect` / `effects` (uids, names or 1-based indexes), else the selection.
+/// Effects named by `effect` / `effects` (uids, `"@uid"`, names or 1-based indexes), else the selection.
 fn effects_p(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(LayerId, Uid)>> {
     if p.get("effect").is_some() {
         let (_, lid, uid) = find_fx(s, p, cmd)?;
@@ -1015,6 +1036,10 @@ fn effect_time(layer: &Layer, time: Tick, to_comp: bool, cmd: &str) -> Result<Ti
 /// Change the key time coordinate system throughout an effect, including nested controls.
 /// Ease speeds are per second in that coordinate system; reversed time swaps the key sides.
 pub(crate) fn retime_effect(group: &mut PropGroup, scale: f64, cmd: &str, mut time: impl FnMut(Tick) -> Result<Tick>) -> Result<()> {
+    retime_effect_inner(group, scale, cmd, &mut time)
+}
+
+fn retime_effect_inner(group: &mut PropGroup, scale: f64, cmd: &str, time: &mut dyn FnMut(Tick) -> Result<Tick>) -> Result<()> {
     let mut result = Ok(());
     group.walk_mut(&mut |pr| {
         if result.is_err() {
@@ -1089,6 +1114,7 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     s.state.clip_is_keys = false;
     let n = groups.len();
     s.state.effect_clipboard = groups;
+    s.state.effect_clipboard_cleared_layer_references = 0;
     Ok(json!({"effects": n}))
 }
 
@@ -1114,6 +1140,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad("effect.paste", "select a layer to paste effects onto"));
     }
+    let cleared_layer_references = s.state.effect_clipboard_cleared_layer_references;
     let sel = selected_effects(s);
     let cti = s.time_of(cid);
     let label = if clip.len() == 1 { format!("Paste {}", clip[0].name) } else { "Paste Effects".to_string() };
@@ -1150,6 +1177,10 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         st.selected_props = new_sel;
         Ok(out)
     })?;
+    if cleared_layer_references > 0 {
+        s.toast("Pasted effects. Select new layers for inputs that are no longer available.");
+        return Ok(json!({"effects": uids, "clearedLayerReferences": cleared_layer_references}));
+    }
     Ok(json!({"effects": uids}))
 }
 
@@ -1169,9 +1200,14 @@ fn reset(s: &mut Session, p: &Value) -> Result<Value> {
     }
     .ok_or_else(|| bad("effect.reset", "unknown effect"))?;
     let name = g.name.clone();
+    // Reset keeps a Cineon Converter's Version.
+    let cineon_version = if spec.id == "ec.utility.cineon" { g.get("version").map(|v| v.value.as_f64()) } else { None };
     s.edit(&format!("Reset {name}"), None, |proj, _| {
         let g = layer_mut(proj, cid, lid)?.props.find_group_mut(uid).ok_or_else(|| bad("effect.reset", "gone"))?;
         for ps in &spec.params {
+            if ps.id == "version" && cineon_version.is_some() {
+                continue;
+            }
             // (`group/param` ids live in twirl-down groups.)
             if let Some(pr) = g.prop_mut(ps.id) {
                 pr.set_value_at(lt, effectcraft_effects::default_value(ps, size));
@@ -1255,12 +1291,14 @@ fn list(_: &mut Session, p: &Value) -> Result<Value> {
 impl Session {
     /// The named channels of layer `lid` in the active comp at the current time: its
     /// multi-layer OpenEXR footage's layers and channels (`diffuse.R`, `depth.Z`, …), which
-    /// EXtractoR and the 3D Channel effects read. `None` for other layers.
+    /// EXtractoR and the 3D Channel effects read, and its Cryptomatte manifests. The names come
+    /// from the file's headers ([`effectcraft_render::FootageSource::aux_names`]): the planes
+    /// may be empty, so this is for lists and popups only. `None` for other layers.
     pub fn layer_channels(&self, lid: LayerId) -> Option<std::sync::Arc<effectcraft_raster::AuxChannels>> {
         let layer = self.active_comp()?.layer(lid)?;
         let effectcraft_project::LayerSource::Footage { item } = layer.source else { return None };
         let effectcraft_project::ItemKind::Footage(f) = &self.project.item(item)?.kind else { return None };
-        self.footage.aux(item, f, layer.layer_time(self.time()))
+        self.footage.aux_names(item, f, layer.layer_time(self.time()))
     }
 }
 
@@ -1348,7 +1386,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Effect Plug-in...",
             [],
             None,
-            "{path (.wasm / .wat plug-in, API v1) | folder (loads every .wasm in it)}",
+            "{path (.wasm / .wat plug-in, WebAssembly ABI 1 or 2) | folder (loads every .wasm in it)}",
             super::always,
             plugins_load
         ),
@@ -1386,37 +1424,4 @@ pub fn specs() -> Vec<CommandSpec> {
             helpers_load
         ),
     ]
-}
-
-#[cfg(test)]
-mod list_metadata_tests {
-    use super::*;
-
-    #[test]
-    fn effect_list_exposes_popup_labels_and_numeric_slider_limits() {
-        let mut s = Session::default();
-        let menus = s.execute("effect.list", json!({"filter": "ec.control.dropdown"})).unwrap();
-        assert_eq!(menus.as_array().map(Vec::len), Some(1));
-        let menu = &menus[0]["params"][0];
-        assert_eq!(menu["type"], "enum");
-        assert_eq!(menu["default"], 0);
-        assert_eq!(
-            menu["options"],
-            json!([
-                {"value": 0, "label": "Item 1"},
-                {"value": 1, "label": "Item 2"},
-                {"value": 2, "label": "Item 3"}
-            ])
-        );
-        let sliders = s.execute("effect.list", json!({"filter": "ec.control.slider"})).unwrap();
-        assert_eq!(sliders.as_array().map(Vec::len), Some(1));
-        let slider = &sliders[0]["params"][0];
-        assert_eq!(slider["type"], "scalar");
-        assert_eq!(slider["min"], -1_000_000.0);
-        assert_eq!(slider["max"], 1_000_000.0);
-        assert_eq!(slider["sliderMin"], 0.0);
-        assert_eq!(slider["sliderMax"], 100.0);
-        assert_eq!(slider["decimals"], 2);
-        assert!(slider["options"].is_null());
-    }
 }

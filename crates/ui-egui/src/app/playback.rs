@@ -11,6 +11,9 @@ impl EffectcraftApp {
     /// Start the preview of a Preview panel shortcut (its range, play-from, rate, skip,
     /// resolution, loop, caching, full screen and include options).
     pub fn play_with(&mut self, now: f64, sc: effectcraft_engine::preview::PreviewShortcut) {
+        // A comp switch since the last tick (a control batch that opens it and plays) must be
+        // followed before this preview starts, or the next tick takes it for the old comp's.
+        self.sync_active_comp();
         let Some(c) = self.session.active_comp_arc() else { return };
         let preset = self.session.prefs.preview.get(sc).clone();
         let plan = effectcraft_engine::preview::plan(&preset, &c, self.session.time());
@@ -23,6 +26,7 @@ impl EffectcraftApp {
         if preset.full_screen && self.ui.dock.is_docked(viewer) {
             self.ui.maximized = Some(viewer);
         }
+        self.preview_ui_generation = self.preview_ui_generation.wrapping_add(1);
         self.playback = Playback {
             playing: true,
             start_wall: now,
@@ -35,15 +39,20 @@ impl EffectcraftApp {
             plan: Some(plan),
             caching: plan.cache_first && plan.video,
             res: preset.resolution.factor(preset.custom_resolution),
+            adaptive: None,
             overlays: preset.include_overlays,
             layer_controls: preset.include_layer_controls,
             restore_max,
             audio_frame: (!plan.video).then_some(plan.first),
             audio_held: false,
+            silent_project: None,
             starting: false,
             starting_since: now,
             first_cached: None,
             shown_at: Default::default(),
+            pace: 0.0,
+            pace_acc: None,
+            paced_at: None,
         };
         if !self.playback.caching {
             if plan.video {
@@ -56,12 +65,10 @@ impl EffectcraftApp {
         }
     }
 
-    /// The preview includes audio at the comp's frame rate and the comp has something audible.
-    fn audio_plays(&self) -> bool {
+    /// The preview includes audio and the comp has something audible.
+    pub(super) fn audio_plays(&self) -> bool {
         let (Some(pl), Some(cid)) = (self.playback.plan, self.session.active_comp_id()) else { return false };
-        let Some(c) = self.session.project.comp(cid) else { return false };
-        // A preview at another frame rate plays slower or faster than real time: silent.
-        pl.audio && (pl.fps - c.frame_rate.as_f64()).abs() <= 0.01 && effectcraft_engine::render::audio::comp_has_audio(&self.session.project, cid)
+        pl.audio && effectcraft_engine::render::audio::comp_has_audio(&self.session.project, cid)
     }
 
     /// Start audio preview from comp time `t` when [`Self::audio_plays`] and an output device
@@ -75,7 +82,17 @@ impl EffectcraftApp {
         let Some(dev) = self.hooks.audio_device.as_ref().and_then(|f| f(&out)) else { return };
         let mix = self.session.prefs.audio.preview_sample_rate;
         let fr = c.frame_rate;
-        match audio::AudioPlayback::start(dev, self.render_source(), cid, t, fr.tick_of(pl.start), fr.tick_of(pl.end + 1), pl.looping, mix) {
+        match audio::AudioPlayback::start_at_speed(
+            dev,
+            self.render_source(),
+            cid,
+            t,
+            fr.tick_of(pl.start),
+            fr.tick_of(pl.end + 1),
+            pl.looping,
+            mix,
+            pl.fps / fr.as_f64(),
+        ) {
             Ok(a) => self.audio = Some(a),
             Err(e) => log::warn!("audio preview: {e}"),
         }
@@ -106,6 +123,13 @@ impl EffectcraftApp {
     }
 
     pub fn stop(&mut self) {
+        let active = self.session.active_comp_id();
+        self.stop_comp(active);
+    }
+
+    /// Stop the running preview and move `comp`'s current time according to its preset (`comp`
+    /// may already be inactive after a tab switch).
+    pub(super) fn stop_comp(&mut self, comp: Option<ItemId>) {
         let was = std::mem::replace(&mut self.playback.playing, false);
         self.audio = None;
         self.playback.caching = false;
@@ -116,15 +140,15 @@ impl EffectcraftApp {
         if let Some(m) = self.playback.restore_max.take() {
             self.ui.maximized = m;
         }
-        let Some(pl) = self.playback.plan else { return };
+        let (Some(pl), Some(cid)) = (self.playback.plan, comp) else { return };
         let move_time = self.session.prefs.preview.get(self.playback.shortcut).move_time_to_preview_time;
         if !move_time {
-            self.session.set_time(pl.origin);
+            self.session.set_time_of(cid, pl.origin);
         } else if let Some(f) = self.playback.audio_frame
-            && let Some(c) = self.session.active_comp()
+            && let Some(c) = self.session.project.comp(cid)
         {
             let t = c.frame_rate.tick_of(f);
-            self.session.set_time(t);
+            self.session.set_time_of(cid, t);
         }
     }
 

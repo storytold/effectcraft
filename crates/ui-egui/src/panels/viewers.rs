@@ -22,13 +22,25 @@ use crate::theme::Tokens;
 pub enum PassiveTexture {
     Cpu(egui::TextureHandle),
     Gpu(egui::TextureId, Arc<effectcraft_gpu::DisplayFrame>),
+    /// A half-float frame (32 bpc) through the display pass on egui-wgpu's device.
+    Baked(Box<crate::display_gpu::Bake>),
 }
 
 impl PassiveTexture {
-    fn id(&self) -> egui::TextureId {
+    /// The texture to draw (`None`: the display pass has not made one).
+    fn id(&self) -> Option<egui::TextureId> {
         match self {
-            PassiveTexture::Cpu(h) => h.id(),
-            PassiveTexture::Gpu(id, _) => *id,
+            PassiveTexture::Cpu(h) => Some(h.id()),
+            PassiveTexture::Gpu(id, _) => Some(*id),
+            PassiveTexture::Baked(b) => b.id(),
+        }
+    }
+
+    /// Where the frame is in the texture (a frame past the texture limit is averaged down).
+    fn uv(&self) -> Rect {
+        match self {
+            PassiveTexture::Baked(b) => b.uv(),
+            _ => Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
         }
     }
 }
@@ -99,16 +111,25 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: u32, rect: Rect) {
             // Render at the size it is drawn (eighths, so resizing reuses frames), at most 100%.
             let scale = ((fit * ctx.pixels_per_point()) as f64 * 8.0).ceil().clamp(1.0, 8.0) / 8.0;
             let frame = c.frame_rate.frame_at(app.session.time_of(cid));
-            app.request_frame(cid, frame, scale);
             let key = app.frame_key(cid, frame, scale);
+            // A passive viewer keeps the frame it already shows: asking again every pass would
+            // render it again as soon as the cache evicts it, in the background, and slow the
+            // active comp's preview (#4185). While the active comp plays, an inactive comp's
+            // viewer waits for the play to end (Only Cache Active Composition).
+            let dc = effectcraft_engine::viewer::DisplayColor::of(&app.session);
+            let dkey = display_hash(&super::viewer_tools::display_key(app, dc.is_some()));
+            let same_display = ctx.data(|d| d.get_temp::<u64>(egui::Id::unique(("passive-viewer-display", id)))) == Some(dkey);
+            let shown = app.passive_tex.get(&id).is_some_and(|(k, _)| *k == key) && same_display;
+            let playing_elsewhere = app.ui.only_cache_active_comp && app.playback.playing && app.session.active_comp_id() != Some(cid);
+            if !shown && !playing_elsewhere {
+                app.request_frame(cid, frame, scale);
+            }
             if let Some((key, img)) = app.frames.get_for_viewer(&key, app.passive_tex.get(&id).map(|(k, _)| k)) {
-                let dc = effectcraft_engine::viewer::DisplayColor::of(&app.session);
-                let dkey = display_hash(&super::viewer_tools::display_key(app, dc.is_some()));
                 set_texture(app, &ctx, id, key, img, dc, dkey);
             }
-            match app.passive_tex.get(&id).filter(|(k, _)| k.comp == cid.0) {
-                Some((_, tex)) => {
-                    p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            match app.passive_tex.get(&id).filter(|(k, _)| k.comp == cid.0).and_then(|(_, tex)| Some((tex.id()?, tex.uv()))) {
+                Some((tex, uv)) => {
+                    p.image(tex, r, uv, Color32::WHITE);
                 }
                 None => {
                     let bg = c.background;
@@ -128,7 +149,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: u32, rect: Rect) {
 }
 
 /// Keep the frame viewer `id` shows in its texture.
-fn set_texture(
+pub(crate) fn set_texture(
     app: &mut EffectcraftApp,
     ctx: &egui::Context,
     id: u32,
@@ -149,16 +170,19 @@ fn set_texture(
         return;
     }
     ctx.data_mut(|d| d.insert_temp(dc_id, dkey));
-    let opts = super::viewer::zoom_texture_options(app.session.prefs.viewer_zoom_smooth());
-    // The monitor conversion the active viewer applies (Use Display Color Management).
-    let img = match (img, &dc) {
-        (FrameImage::Cpu(img), Some(dc)) => {
-            let mut px: Vec<[u8; 4]> = img.pixels.iter().map(|c| c.to_array()).collect();
-            dc.apply(&mut px);
-            let pixels = px.into_iter().map(|a| Color32::from_rgba_premultiplied(a[0], a[1], a[2], a[3])).collect();
-            FrameImage::Cpu(Arc::new(egui::ColorImage::new(img.size, pixels)))
+    let smooth = app.session.prefs.viewer_zoom_smooth();
+    let opts = super::viewer::zoom_texture_options(smooth);
+    let pass = |encoding| passive_pass(encoding, dc.as_ref());
+    let gpu = app.display_gpu();
+    let img = match img {
+        // Frames past the display texture limit take the CPU pass (display conversion first, then
+        // the averaging down), which the GPU bake leaves out.
+        FrameImage::CpuF16(f)
+            if app.window_wgpu.is_some() && gpu.as_ref().is_some_and(|g| !crate::display_gpu::Source::F16(f.clone()).needs_cpu_pass(g.max_side())) =>
+        {
+            FrameImage::CpuF16(f)
         }
-        (img, _) => img,
+        img => cpu_passive_image(app, img, dc.as_ref()),
     };
     let tex = match (img, app.passive_tex.remove(&id)) {
         (FrameImage::Cpu(img), Some((_, PassiveTexture::Cpu(mut h))))
@@ -171,10 +195,23 @@ fn set_texture(
             free(app, old.map(|(_, t)| t));
             PassiveTexture::Cpu(crate::frames::load_fitted(ctx, format!("viewer-{id}"), (*img).clone(), opts))
         }
+        (FrameImage::CpuF16(f), old) => {
+            let Some(gpu) = gpu else { return };
+            let mut bake = match old {
+                Some((_, PassiveTexture::Baked(b))) => b,
+                old => {
+                    free(app, old.map(|(_, t)| t));
+                    Box::default()
+                }
+            };
+            let Some(rs) = &app.window_wgpu else { return };
+            bake.show(rs, &gpu, &crate::display_gpu::Source::F16(f.clone()), &pass(f.encoding), smooth);
+            PassiveTexture::Baked(bake)
+        }
         (FrameImage::Gpu(f), old) => {
             let Some(rs) = &app.wgpu else { return };
             let view = f.texture.create_view(&Default::default());
-            let sampler = || super::viewer::zoom_sampler(app.session.prefs.viewer_zoom_smooth());
+            let sampler = || super::viewer::zoom_sampler(smooth);
             let mut ren = rs.renderer.write();
             let tid = match old {
                 Some((_, PassiveTexture::Gpu(tid, _))) => {
@@ -189,6 +226,35 @@ fn set_texture(
     app.passive_tex.insert(id, (key, tex));
 }
 
+/// A passive viewer's display pass: the monitor conversion the active viewer applies (Use
+/// Display Color Management), with no channel or exposure of its own; for half-float frames
+/// also the HDR step.
+fn passive_pass(
+    encoding: effectcraft_engine::viewer::FrameEncoding,
+    dc: Option<&effectcraft_engine::viewer::DisplayColor>,
+) -> effectcraft_engine::viewer::DisplayPass {
+    effectcraft_engine::viewer::DisplayPass::new(effectcraft_engine::viewer::Channel::Rgb, false, 0.0, encoding, dc)
+}
+
+/// A frame as a passive viewer shows it without the display pass on the GPU: CPU frames through
+/// [`passive_pass`] (GPU frames unchanged).
+pub(crate) fn cpu_passive_image(app: &EffectcraftApp, img: FrameImage, dc: Option<&effectcraft_engine::viewer::DisplayColor>) -> FrameImage {
+    match img {
+        FrameImage::Cpu(img) => {
+            let pass = passive_pass(super::viewer_tools::rgba8_encoding(app), dc);
+            if pass.is_identity() {
+                return FrameImage::Cpu(img);
+            }
+            let mut px: Vec<[u8; 4]> = img.pixels.iter().map(|c| c.to_array()).collect();
+            pass.apply_rgba8(&mut px);
+            let pixels = px.into_iter().map(|a| Color32::from_rgba_premultiplied(a[0], a[1], a[2], a[3])).collect();
+            FrameImage::Cpu(Arc::new(egui::ColorImage::new(img.size, pixels)))
+        }
+        FrameImage::CpuF16(f) => FrameImage::Cpu(Arc::new(f.to_color_image(&passive_pass(f.encoding, dc)))),
+        img => img,
+    }
+}
+
 /// A hash of the display conversion's inputs (see `viewer_tools::display_key`).
 fn display_hash(key: &str) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -199,8 +265,10 @@ fn display_hash(key: &str) -> u64 {
 
 /// Give a passive viewer's texture back (GPU textures are registered with the renderer).
 fn free(app: &EffectcraftApp, tex: Option<PassiveTexture>) {
-    if let (Some(PassiveTexture::Gpu(id, _)), Some(rs)) = (tex, &app.wgpu) {
-        rs.renderer.write().free_texture(&id);
+    match (tex, &app.wgpu) {
+        (Some(PassiveTexture::Gpu(id, _)), Some(rs)) => rs.renderer.write().free_texture(&id),
+        (Some(PassiveTexture::Baked(mut b)), _) => b.free(app.window_wgpu.as_ref()),
+        _ => {}
     }
 }
 
@@ -268,7 +336,7 @@ fn add_viewer(app: &mut EffectcraftApp, near: u32) -> u32 {
     app.ui.viewers.insert(id, None);
     let p = panel(id);
     let anchor = [panel(near), PanelKind::Composition].into_iter().find(|q| app.ui.dock.is_open(*q));
-    let _ = app.ui.dock.apply(craft_ui::docking::Action::Open { panel: p, anchor }, crate::dock::permissions);
+    let _ = app.ui.dock.apply(craft_behavior::dock::Action::open(p, anchor), app.ui.dock_locked, crate::dock::permissions);
     id
 }
 
@@ -298,4 +366,73 @@ pub fn on_close(app: &mut EffectcraftApp, p: PanelKind) {
 pub fn title(app: &EffectcraftApp, id: u32) -> Option<String> {
     let c = comp_of(app, id)?;
     Some(format!("{} {}", crate::i18n::command_label("window.panel", "Composition"), app.session.project.item(c)?.name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn comp(s: &mut effectcraft_engine::Session, name: &str, color: &str) -> ItemId {
+        let id = ItemId(s.execute("comp.new", json!({"name": name, "width": 64, "height": 36, "duration": 2})).unwrap()["comp"].as_u64().unwrap());
+        s.execute("layer.newSolid", json!({"name": "Color", "color": color, "width": 64, "height": 36})).unwrap();
+        id
+    }
+
+    fn draw(app: &mut EffectcraftApp, ctx: &egui::Context, id: u32) {
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(256.0, 256.0))), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| show(app, ui, id, egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(128.0, 256.0))));
+        output.textures_delta.clear();
+    }
+
+    /// A passive viewer keeps the frame it shows: it is not rendered again every pass once the
+    /// cache drops it, and it waits while the active comp plays (Only Cache Active Composition,
+    /// #4185). Turning the setting off lets it render again during a play.
+    #[test]
+    fn a_passive_viewer_does_not_render_the_frame_it_already_shows() {
+        let mut s = effectcraft_engine::Session::default();
+        let a = comp(&mut s, "A", "#ff0000");
+        let b = comp(&mut s, "B", "#0000ff");
+        s.open_comp(b);
+        let mut app = EffectcraftApp::new(s);
+        app.ui.viewers.insert(1, Some(a.0));
+        let ctx = egui::Context::default();
+        for _ in 0..500 {
+            draw(&mut app, &ctx, 1);
+            if app.passive_tex.contains_key(&1) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let key = app.passive_tex.get(&1).expect("the passive viewer rendered its frame").0;
+        // The frame leaves the cache: the viewer still shows it, and does not render it again.
+        app.frames.clear();
+        // (a request leaves its key in flight until its render ends, so nothing in flight and
+        // nothing cached right after a pass means the pass asked for nothing)
+        for _ in 0..3 {
+            draw(&mut app, &ctx, 1);
+            assert!(app.frames.inflight() == 0 && !app.frames.is_cached(&key), "a shown frame is not rendered again in the background");
+        }
+        // Playing the active comp: a passive viewer on another comp waits.
+        app.playback.playing = true;
+        let later = key.frame + 5;
+        let tick = app.session.project.comp(a).unwrap().frame_rate.tick_of(later);
+        app.session.set_time_of(a, tick);
+        let later_key = FrameKey { frame: later, ..key };
+        for _ in 0..3 {
+            draw(&mut app, &ctx, 1);
+            assert!(app.frames.inflight() == 0 && !app.frames.is_cached(&later_key), "a passive viewer does not render while another comp plays");
+        }
+        // Off, it renders again during the play.
+        app.set_pref("previews.onlyCacheActiveComp", json!(false)).unwrap();
+        app.apply_prefs(&ctx);
+        for _ in 0..500 {
+            draw(&mut app, &ctx, 1);
+            if app.frames.is_cached(&later_key) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.frames.is_cached(&later_key), "the setting off lets the passive viewer render again");
+    }
 }

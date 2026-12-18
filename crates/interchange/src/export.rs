@@ -181,7 +181,10 @@ fn plan(project: &Project, comp: &Comp, l: &Layer, opts: &ExportOptions) -> Plan
         return Plan::Skip("adjustment layer (its effects apply to the layers below)".into());
     }
     let why = unsupported(project, comp, l, opts.format);
-    match opts.prerender {
+    // OMF has no video tracks. Even "all" must not stage visual movies
+    // that the writer cannot use. Keep the source clips for their sound.
+    let prerender = if opts.format == TimelineFormat::Omf { PrerenderMode::None } else { opts.prerender };
+    match prerender {
         PrerenderMode::All => Plan::Render("pre-render all layers".into()),
         PrerenderMode::Unsupported => match (&l.source, why) {
             (_, Some(w)) => Plan::Render(w),
@@ -252,6 +255,15 @@ pub fn export(project: &Project, comp: ItemId, opts: &ExportOptions, prerendered
     let seq = ex.sequence(comp).ok_or(Error::NoComp(comp.0))?;
     let fc_opts = filmcraft_interchange::ExportOptions { relative_to: opts.relative_to.clone(), name: Some(name), ..Default::default() };
     let (bytes, report) = filmcraft_interchange::export(&ex.fp, seq, opts.format.fc(), &fc_opts)?;
+    if opts.format == TimelineFormat::Omf {
+        // FilmCraft writes only the root sound slots. Without a rendered mix, a
+        // nested sequence still gets a slot but its clip becomes a gap.
+        let root = ex.fp.sequence(seq).ok_or(Error::NoComp(comp.0))?;
+        ex.out.sequences = 1;
+        ex.out.video_tracks = 0;
+        ex.out.audio_tracks = root.audio_tracks.len();
+        ex.out.clips = root.audio_tracks.iter().flat_map(|t| &t.items).filter(|c| ex.fp.sequence(c.item).is_none()).count();
+    }
     for e in report.entries {
         let m = if e.count > 1 { format!("{} (×{})", e.message, e.count) } else { e.message };
         ex.warn(m);
@@ -303,16 +315,41 @@ impl Exporter<'_> {
     }
 
     /// The bin mirroring a Project panel folder.
+    ///
+    /// Walks up the folder's parents without recursion: a damaged or hostile project can hold a
+    /// parent cycle (or a very long chain), which recursed until the stack ran out. A folder seen
+    /// twice in one walk ends it, and the cycle's topmost folder becomes a top-level bin.
     fn bin(&mut self, folder: Option<ItemId>) -> Option<fp::BinId> {
         let f = folder?;
-        if let Some(b) = self.bins.get(&f) {
-            return Some(*b);
+        // The uncached folders from `f` up, and the bin they hang from.
+        let mut chain: Vec<ItemId> = vec![];
+        let mut in_chain = std::collections::HashSet::new();
+        let mut parent = None;
+        let mut at = Some(f);
+        while let Some(id) = at {
+            if let Some(b) = self.bins.get(&id) {
+                parent = Some(*b);
+                break;
+            }
+            if !in_chain.insert(id) {
+                self.warn("a folder that contains itself was exported as a top-level bin");
+                break;
+            }
+            let Some(it) = self.p.item(id) else { break };
+            chain.push(id);
+            at = it.parent;
         }
-        let it = self.p.item(f)?;
-        let parent = self.bin(it.parent);
-        let b = self.fp.add_bin(&it.name, parent);
-        self.bins.insert(f, b);
-        Some(b)
+        if chain.is_empty() {
+            // `f` is cached already (`parent` is its bin), or is not an item (`None`).
+            return parent;
+        }
+        for id in chain.into_iter().rev() {
+            let name = self.p.item(id).map(|it| it.name.clone()).unwrap_or_default();
+            let b = self.fp.add_bin(&name, parent);
+            self.bins.insert(id, b);
+            parent = Some(b);
+        }
+        parent
     }
 
     fn footage_item(&mut self, item: ItemId, f: &Footage) -> fp::ItemId {
@@ -340,7 +377,7 @@ impl Exporter<'_> {
         let mut clip = media_clip(fp::MediaRef::File { path: path.clone() }, info);
         clip.offline = f.missing;
         let bin = self.bin(it.and_then(|i| i.parent));
-        let id = self.fp.add_item(&name, fp::Label::Iris, fp::ItemKind::Media(clip), bin);
+        let id = self.fp.add_item(&name, fp::Label::Iris, fp::ItemKind::Media(Box::new(clip)), bin);
         self.media.insert(path, id);
         id
     }
@@ -359,7 +396,7 @@ impl Exporter<'_> {
                 Some(b)
             }
         };
-        let id = self.fp.add_item(name, fp::Label::Violet, fp::ItemKind::Media(clip), bin);
+        let id = self.fp.add_item(name, fp::Label::Violet, fp::ItemKind::Media(Box::new(clip)), bin);
         self.media.insert(r.path.clone(), id);
         id
     }
@@ -380,7 +417,7 @@ impl Exporter<'_> {
         );
         let clip = media_clip(fp::MediaRef::Generator(Generator::ColorMatte { color: [color[0], color[1], color[2], 1.0] }), info);
         let bin = self.bin(it.and_then(|i| i.parent));
-        let id = self.fp.add_item(&name, fp::Label::Rose, fp::ItemKind::Media(clip), bin);
+        let id = self.fp.add_item(&name, fp::Label::Rose, fp::ItemKind::Media(Box::new(clip)), bin);
         self.media.insert(key, id);
         id
     }
@@ -515,6 +552,9 @@ impl Exporter<'_> {
                 comment: if m.chapter.is_empty() { String::new() } else { m.comment.clone() },
                 kind: if m.chapter.is_empty() { fp::MarkerKind::Comment } else { fp::MarkerKind::Chapter },
                 color: fp::Label::Green,
+                custom_color: None,
+                author: String::new(),
+                url: m.url.clone(),
             })
             .collect();
         if let Some(seq) = self.fp.sequence_mut(sid) {
@@ -615,12 +655,34 @@ impl Exporter<'_> {
     }
 }
 
+/// Whether `c` or a comp nested in it (at any depth) has a layer of footage with audio.
+///
+/// A walk with a stack and a visited set, as in `Project::comp_contains`: recursion never ended
+/// on a precomp cycle, and re-walked a comp shared by many layers once per path (exponential
+/// for a chain of comps that each use the next one twice).
 fn comp_has_audio(p: &Project, c: &Comp) -> bool {
-    c.layers.iter().any(|l| match &l.source {
-        LayerSource::Footage { item } => matches!(p.item(*item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if f.has_audio),
-        LayerSource::Comp { item } => p.comp(*item).is_some_and(|c| comp_has_audio(p, c)),
-        _ => false,
-    })
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![c];
+    while let Some(c) = stack.pop() {
+        for l in &c.layers {
+            match &l.source {
+                LayerSource::Footage { item } => {
+                    if matches!(p.item(*item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if f.has_audio) {
+                        return true;
+                    }
+                }
+                LayerSource::Comp { item } => {
+                    if seen.insert(*item)
+                        && let Some(nested) = p.comp(*item)
+                    {
+                        stack.push(nested);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 fn differs(v: &Value, def: [f64; 2]) -> bool {
@@ -686,9 +748,12 @@ fn media_info(name: &str, kind: MediaKind, duration: Tick, video: Option<VideoSp
             codec,
             pixel_format: String::new(),
             color: Default::default(),
+            color_assumed: None,
             has_alpha,
             bitrate: None,
             hdr: None,
+            dolby_vision: None,
+            dolby_vision_switches: false,
         }),
         audio_streams: audio
             .then(|| AudioStreamInfo { sample_rate: 48_000, channels: 2, codec: "pcm".into(), bits_per_sample: Some(16) })
@@ -696,10 +761,57 @@ fn media_info(name: &str, kind: MediaKind, duration: Tick, video: Option<VideoSp
             .collect(),
         container: String::new(),
         start_timecode: None,
+        drop_frame_timecode: false,
         file_size: None,
     }
 }
 
 fn media_clip(media: fp::MediaRef, info: MediaInfo) -> fp::MediaClip {
-    fp::MediaClip { media, info, interpret: Default::default(), mark_in: None, mark_out: None, markers: vec![], offline: false, proxy: None, identity: None }
+    fp::MediaClip {
+        media,
+        info,
+        interpret: Default::default(),
+        mark_in: None,
+        mark_out: None,
+        markers: vec![],
+        offline: false,
+        proxy: None,
+        identity: None,
+        last_read: None,
+        proxy_made_from: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder's bin is the same one each time it is asked for (a cached folder once answered
+    /// `None`, so a folder's second item went to the project root); a non-item has no bin.
+    #[test]
+    fn folder_bins_are_reused_once_cached() {
+        let mut p = Project::default();
+        let a = p.add_item("A", effectcraft_color::Label::None, None, ItemKind::Folder);
+        let b = p.add_item("B", effectcraft_color::Label::None, Some(a), ItemKind::Folder);
+        let (opts, pre) = (ExportOptions::default(), HashMap::new());
+        let mut ex = Exporter {
+            p: &p,
+            opts: &opts,
+            pre: &pre,
+            fp: fp::Project::new("x"),
+            out: ExportOutput::default(),
+            seqs: HashMap::new(),
+            media: HashMap::new(),
+            bins: HashMap::new(),
+            stack: vec![],
+        };
+        let bb = ex.bin(Some(b));
+        assert!(bb.is_some());
+        assert_eq!(ex.bin(Some(b)), bb);
+        let ba = ex.bin(Some(a));
+        assert!(ba.is_some() && ba != bb);
+        assert_eq!(ex.bin(Some(a)), ba);
+        assert_eq!(ex.bin(Some(ItemId(u64::MAX))), None);
+        assert_eq!(ex.bin(None), None);
+    }
 }
