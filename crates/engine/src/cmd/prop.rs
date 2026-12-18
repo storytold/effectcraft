@@ -1,7 +1,7 @@
 //! Properties, keyframes and expressions (Animation menu + timeline/Effect Controls gestures).
 
 use effectcraft_keyframe::{Ease, Interp, Keyframe, easy_ease, key_at, set_key};
-use effectcraft_project::{GroupKind, ItemId, Layer, LayerId, Property, Uid};
+use effectcraft_project::{GroupKind, ItemId, Layer, LayerId, MaskMode, Node, Property, Uid};
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
@@ -70,9 +70,12 @@ fn with_prop_inner(
     s.edit(label, merge, |proj, state| {
         let l = layer_mut(proj, cid, lid)?;
         let lt = l.layer_time(t);
+        // Only an edit of this layer's Text Path Options ▸ Path can choose a mask as the path.
+        let path_before = l.props.prop("text/pathOptions/path").filter(|p| p.uid == uid).map(|p| p.value.as_enum());
         let pr = l.props.find_mut(uid).ok_or_else(|| bad("prop", "property vanished"))?;
         let before: Vec<Tick> = pr.keys.iter().map(|k| k.time).collect();
         f(pr, lt)?;
+        let chosen_path = path_before.map(|_| pr.value.as_enum()).filter(|&after| Some(after) != path_before);
         // Settings ▸ General ▸ Default Spatial Interpolation to Linear: new keys of spatial
         // properties get straight motion paths instead of Auto Bezier.
         if linear && pr.spatial {
@@ -85,8 +88,22 @@ fn with_prop_inner(
         if pr.match_id == "type" {
             sync_polystar_property(proj, state, cid, lid, uid, t)?;
         }
+        if let Some(k) = chosen_path {
+            stop_clipping_with_text_path_mask(layer_mut(proj, cid, lid)?, k);
+        }
         Ok(())
     })
+}
+
+/// A mask newly chosen in Text Path Options ▸ Path (`k`, 1-based; 0 is None) no longer cuts
+/// the layer away: its mode becomes None, so the text running along it stays visible.
+fn stop_clipping_with_text_path_mask(layer: &mut Layer, k: u32) {
+    let Some(mask) = (k as usize).checked_sub(1).and_then(|i| layer.props.sub_mut("masks")?.children.iter_mut().filter_map(Node::as_group_mut).nth(i)) else {
+        return;
+    };
+    if let GroupKind::Mask { mode, .. } = &mut mask.kind {
+        *mode = MaskMode::None;
+    }
 }
 
 /// Keep Polystar controls and their selection references in the property's edit transaction.
