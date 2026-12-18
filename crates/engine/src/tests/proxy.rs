@@ -683,7 +683,7 @@ fn reload_rereads_a_detected_profile_and_keeps_an_assigned_one() {
         }
     }
     let tag = Arc::new(Mutex::new(Some(ColorSpace::AcesCg)));
-    let mut s = Session { footage: Arc::new(Synthetic), importer: Some(Arc::new(Tagged(tag.clone()))), ..Default::default() };
+    let mut s = Session { footage: Arc::new(Synthetic::default()), importer: Some(Arc::new(Tagged(tag.clone()))), ..Default::default() };
     let profile = |s: &Session, i: ItemId| match &s.project.item(i).unwrap().kind {
         ItemKind::Footage(f) => (f.color_profile, f.color_profile_detected),
         _ => panic!("not footage"),

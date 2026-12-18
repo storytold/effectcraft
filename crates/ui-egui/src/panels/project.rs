@@ -235,10 +235,8 @@ fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, it: &Item) -> Option<egu
     let slot: ThumbSlot = Arc::default();
     if cfg!(target_arch = "wasm32") {
         *slot.lock().ok()? = Some(job());
-    } else {
-        if !spawn_thumb_worker(ctx, job, slot.clone()) {
-            return tex;
-        }
+    } else if !spawn_thumb_worker(ctx, job, slot.clone()) {
+        return tex;
     }
     ctx.data_mut(|d| d.insert_temp(pkey, PendingThumb(rev, slot)));
     ctx.request_repaint();

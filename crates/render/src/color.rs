@@ -471,8 +471,8 @@ mod tests {
     fn linear_profile_float_footage_is_converted_from_its_linear_values() {
         let file = [0.8f32, 0.3, 0.1];
         let decode = |curve: crate::FloatCurve, v: f32| match curve {
-            crate::FloatCurve::Srgb => ColorSpace::Srgb.encode(v),
-            crate::FloatCurve::Gamma24 => v.powf(1.0 / 2.4),
+            crate::FloatCurve::Srgb | crate::FloatCurve::Signal { gamma24: false } => ColorSpace::Srgb.encode(v),
+            crate::FloatCurve::Gamma24 | crate::FloatCurve::Signal { gamma24: true } => v.powf(1.0 / 2.4),
             crate::FloatCurve::Linear => v,
         };
         for ws in [ColorSpace::Aces2065, ColorSpace::AcesCg, ColorSpace::Srgb] {
