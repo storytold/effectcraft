@@ -13,7 +13,7 @@ use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use effectcraft_effects::plugin::{EffectPlugin, PluginFrame, PluginHost, PluginImage, PluginManifest, PluginParams};
+use effectcraft_effects::plugin::{EffectPlugin, PluginFrame, PluginHost, PluginImage, PluginManifest, PluginParamKind, PluginParams};
 
 use crate::frames::Exchange;
 use crate::protocol::{ImageRef, MAX_LINE, PROTOCOL_VERSION, PresetEffect, PresetTarget, RemoteEffect, RenderRequest, Reply, Request, reply_line};
@@ -74,7 +74,8 @@ pub fn serve(provider: &mut dyn Provider) -> Result<(), String> {
 
 /// [`serve`] on any reader / writer.
 pub fn serve_io(provider: &mut dyn Provider, input: impl BufRead, output: impl Write) -> Result<(), String> {
-    let mut s = Server { provider, input: Box::new(input), output: Box::new(output), exchange: None, effects: HashMap::new(), order: vec![], depth: 0 };
+    let mut s =
+        Server { provider, input: Box::new(input), output: Box::new(output), exchange: None, buttons: false, effects: HashMap::new(), order: vec![], depth: 0 };
     loop {
         let Some(req) = s.next_request()? else { return Ok(()) };
         if matches!(req, Request::Shutdown) {
@@ -89,6 +90,8 @@ struct Server<'p> {
     input: Box<dyn BufRead + 'p>,
     output: Box<dyn Write + 'p>,
     exchange: Option<Exchange>,
+    /// The host's hello said it knows buttons (see [`Request::Hello`]).
+    buttons: bool,
     effects: HashMap<String, Arc<dyn EffectPlugin>>,
     /// Effect ids in the order they were described (presets of same-named effects go to the first).
     order: Vec<String>,
@@ -124,7 +127,12 @@ impl Server<'_> {
         let mut effects = vec![];
         for e in list {
             let manifest = e.manifest().clone();
-            effects.push(RemoteEffect { padding: self.provider.wants_padding(e.as_ref()), manifest: manifest.clone() });
+            let mut sent = manifest.clone();
+            if !self.buttons {
+                // A button holds no values, so the others keep their places in `flat` / `texts`.
+                sent.params.retain(|p| !matches!(p.kind, PluginParamKind::Button));
+            }
+            effects.push(RemoteEffect { padding: self.provider.wants_padding(e.as_ref()), manifest: sent });
             if self.effects.insert(manifest.id.clone(), e).is_none() {
                 self.order.push(manifest.id);
             }
@@ -135,7 +143,8 @@ impl Server<'_> {
     /// Answer one request (anything but `shutdown`).
     fn handle(&mut self, req: Request) -> Result<(), String> {
         match req {
-            Request::Hello { version, frames } => {
+            Request::Hello { version, frames, buttons } => {
+                self.buttons = buttons;
                 if version != PROTOCOL_VERSION {
                     return self.send(&Reply::Error { message: format!("this helper speaks protocol {PROTOCOL_VERSION}, not {version}") });
                 }
@@ -342,5 +351,52 @@ impl PluginHost for Callbacks<'_, '_> {
     }
     fn frame_range(&self) -> Option<(f64, f64)> {
         self.req.frame_range
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fx(PluginManifest);
+    impl EffectPlugin for Fx {
+        fn manifest(&self) -> &PluginManifest {
+            &self.0
+        }
+        fn render(&self, _frame: &mut PluginFrame, _params: &PluginParams, _time: f64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct WithButton;
+    impl Provider for WithButton {
+        fn name(&self) -> String {
+            "test".into()
+        }
+        fn effects(&mut self) -> (Vec<Arc<dyn EffectPlugin>>, Vec<String>) {
+            let params = serde_json::json!([{"id": "a", "name": "A", "type": "text"}, {"id": "go", "name": "Go", "type": "button"}, {"id": "b", "name": "B", "type": "text"}]);
+            let m = serde_json::json!({"api": 2, "id": "org.test.press", "name": "Press", "category": "Test", "params": params});
+            (vec![Arc::new(Fx(serde_json::from_value(m).unwrap()))], vec![])
+        }
+    }
+
+    /// The parameter ids the helper describes after a hello with or without `buttons`.
+    fn described(buttons: bool) -> Vec<String> {
+        let x = Exchange::create().unwrap();
+        let hello = Request::Hello { version: PROTOCOL_VERSION, frames: x.path().to_string_lossy().into(), buttons };
+        let input = crate::protocol::request_line(&hello).unwrap() + &crate::protocol::request_line(&Request::Describe).unwrap();
+        let mut out = vec![];
+        serve_io(&mut WithButton, input.as_bytes(), &mut out).unwrap();
+        let effects = String::from_utf8(out).unwrap().lines().find_map(|l| match crate::protocol::parse_reply(l) {
+            Some(Ok(Reply::Effects { effects, .. })) => Some(effects),
+            _ => None,
+        });
+        effects.unwrap()[0].manifest.params.iter().map(|p| p.id.clone()).collect()
+    }
+
+    #[test]
+    fn an_older_effectcraft_gets_the_effects_without_their_buttons() {
+        assert_eq!(described(false), ["a", "b"]);
+        assert_eq!(described(true), ["a", "go", "b"]);
     }
 }
