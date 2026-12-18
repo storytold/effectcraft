@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use effectcraft_project::render_queue::AudioOutput;
 use effectcraft_project::render_queue::RenderQueueItem;
 use effectcraft_project::{Comp, Footage, FootageKind, Item, ItemId, ItemKind, Layer, LayerId, LayerSource, Value};
+use effectcraft_render::RenderRead;
 
 use super::availability;
 use crate::Session;
@@ -26,7 +27,7 @@ use crate::output_guard::Refused;
 struct Read {
     id: ItemId,
     proxy: bool,
-    continuous: bool,
+    usage: RenderRead,
 }
 
 /// The file the renderer reads, or `None` for an item with no external file.
@@ -43,8 +44,17 @@ fn read_from<'a>(queued: &RenderQueueItem, item: &'a Item, collapse: bool) -> Op
         (None, ItemKind::Footage(f)) => (false, f),
         (None, _) => return None,
     };
-    let continuous = !proxy && collapse && f.has_video && effectcraft_render::is_vector_footage(f);
-    (f.kind != FootageKind::Data && !f.path.is_empty()).then_some((Read { id: item.id, proxy, continuous }, f))
+    let usage = match &item.kind {
+        ItemKind::Footage(original) if collapse && original.has_video && !original.missing && effectcraft_render::is_vector_footage(original) => {
+            if proxy {
+                RenderRead::Fallback
+            } else {
+                RenderRead::Continuous
+            }
+        }
+        _ => RenderRead::Ordinary,
+    };
+    (f.kind != FootageKind::Data && !f.path.is_empty()).then_some((Read { id: item.id, proxy, usage }, f))
 }
 
 fn missing_text(path: &str, proxy: bool) -> String {
@@ -194,6 +204,24 @@ impl Session {
         read
     }
 
+    /// A proxy with a known decode failure can be optional only while
+    /// the original is available to the continuous draw. Check it lazily
+    /// so an ordinary proxy render never needs to touch the original.
+    fn read_problem(&self, key: Read, f: &Footage) -> Option<String> {
+        let problem = self.footage.render_problem(f, key.usage);
+        if problem.is_some() || key.usage != RenderRead::Fallback {
+            return problem;
+        }
+        let why = self.footage.render_problem(f, RenderRead::Ordinary)?;
+        if let Some(ItemKind::Footage(original)) = self.project.item(key.id).map(|i| &i.kind)
+            && self.footage.render_problem(original, RenderRead::Continuous).is_none()
+            && self.stored_paths.exists(self.services.as_ref(), &original.path)
+        {
+            return None;
+        }
+        Some(why)
+    }
+
     /// The queued items of `items` (their [`Session::outputs_of`]) that use footage that cannot be
     /// read, each with why. Items in `skip` are already refused and are not looked at.
     pub(crate) fn unreadable_footage(&self, items: &[Vec<(RenderQueueItem, String)>], skip: &[Refused]) -> Vec<Refused> {
@@ -206,14 +234,13 @@ impl Session {
             let mut read = self.footage_read_by(queued, &mut expressions);
             // Sound is mixed from the originals, whatever proxy the picture is drawn from.
             if modules.iter().any(|(module, _)| self.writes_audio(module)) {
-                read.extend(self.sound_read_by(queued.comp).into_iter().map(|(id, f)| (Read { id, proxy: false, continuous: false }, f)));
+                read.extend(self.sound_read_by(queued.comp).into_iter().map(|(id, f)| (Read { id, proxy: false, usage: RenderRead::Ordinary }, f)));
             }
             let mut keys = Vec::new();
             for (key, f) in read {
                 files.entry(key).or_insert_with(|| {
                     // A footage flagged missing is not read either, whatever the disk says now.
-                    self.footage
-                        .render_problem(f, key.continuous)
+                    self.read_problem(key, f)
                         .map(|why| if why.contains(&f.path) { why } else { format!("{}: {why}", f.path) })
                         .or_else(|| f.missing.then(|| missing_text(&f.path, key.proxy)))
                 });

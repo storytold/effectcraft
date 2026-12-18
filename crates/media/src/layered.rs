@@ -136,19 +136,29 @@ pub(crate) fn decode(path: &str, bytes: &[u8], footage: &Footage, op: AlphaOp) -
 /// The largest side vector footage is drawn at, decoded or continuously rasterised.
 const MAX_VECTOR_SIDE: u32 = 16384;
 
+/// A failed continuous document parse still permits the renderer to try
+/// ordinary decoding. A drawing limit is a refusal in the requested mode.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum VectorProblem {
+    #[error("{0}")]
+    Diagnostic(String),
+    #[error("{0}")]
+    Refusal(String),
+}
+
 /// The vector footage `footage` (of the file `path` with these `bytes`) rasterised at `scale` ×
 /// its size as [`effectcraft_render::vector_fit`] draws it (Continuously Rasterize).
 ///
 /// `None` for other formats. Report a refused page or render budget to the caller so
 /// the affected footage item can explain why it could not be drawn.
-pub(crate) fn rasterize_vector(path: &str, bytes: &[u8], footage: &Footage, scale: f64) -> Option<Result<Image>> {
+pub(crate) fn rasterize_vector(path: &str, bytes: &[u8], footage: &Footage, scale: f64) -> Option<std::result::Result<Image, VectorProblem>> {
     let doc = match footage_doc(path, bytes, footage)? {
         Ok(doc) => doc,
-        Err(reason) => return Some(Err(MediaError::Decode(reason))),
+        Err(reason) => return Some(Err(VectorProblem::Diagnostic(MediaError::Decode(reason).to_string()))),
     };
     let ((sw, sh), to_image) = fit(&doc, footage, scale);
     let drawn = effectcraft_svg::try_rasterize_with(&doc, sw.clamp(1, MAX_VECTOR_SIDE), sh.clamp(1, MAX_VECTOR_SIDE), to_image);
-    Some(drawn.map_err(|e| MediaError::Decode(format!("{path}: {e}"))))
+    Some(drawn.map_err(|e| VectorProblem::Refusal(MediaError::Decode(format!("{path}: {e}")).to_string())))
 }
 
 /// The page framing of vector footage: as After Effects places it for footage from an After
@@ -171,6 +181,7 @@ fn fit(doc: &effectcraft_svg::Doc, footage: &Footage, scale: f64) -> ((u32, u32)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use effectcraft_render::RenderRead;
 
     /// #2136: an SVG that declares 30000×30000 asked for a 14 GB image and aborted the app; it
     /// is now an error, and a drawable size still decodes.
@@ -204,8 +215,8 @@ mod tests {
         assert!(pool.vector_frame(id, &footage, 1000.0).is_none());
         assert!(pool.frame_at(&footage, effectcraft_time::Tick::ZERO).is_ok());
         assert!(pool.problem(&footage).is_some(), "ordinary fallback does not retry the failed rasterization");
-        assert_eq!(pool.render_problem(&footage, false), None);
-        assert_eq!(pool.render_problem(&footage, true), pool.problem(&footage));
+        assert_eq!(pool.render_problem(&footage, RenderRead::Ordinary), None);
+        assert_eq!(pool.render_problem(&footage, RenderRead::Continuous), pool.problem(&footage));
         assert!(pool.vector_frame(id, &footage, 1.0).is_some());
         assert_eq!(pool.problem(&footage), None);
     }
@@ -256,6 +267,7 @@ mod tests {
         assert_eq!(pool.problem(&later), None);
         assert!(pool.vector_frame(ItemId(2), &later, 1.0).is_none());
         assert!(pool.problem(&later).is_some());
+        assert_eq!(pool.render_problem(&later, RenderRead::Continuous), None, "a document error still permits the ordinary fallback");
         assert!(pool.frame_at(&first, Tick::ZERO).is_ok());
         assert_eq!(pool.problem(&first), None);
         assert!(pool.problem(&later).is_some());

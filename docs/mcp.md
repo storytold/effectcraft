@@ -88,8 +88,17 @@ before anything is written, naming the files, and renders the rest of the queue.
 footage the item's composition uses, nested compositions included, as the render reads it (a
 proxy where Proxy Use selects it, the original for the sound of an output with audio, an
 instance's replacement media in place of the footage it replaces, every frame of an image
-sequence). A file that is there but cannot be opened or decoded is not refused. `allowMissing`
-must be true or false when given; MCP and the CLI treat a missing or `null` value as false, and a
+sequence).
+
+Preflight does not open and decode every file. It can still refuse a required vector image
+when the session has already failed to decode that page or layer in ordinary mode. A layer
+with Continuously Rasterize enabled can draw the original at a different size. A previous
+ordinary decode error on the original or its fallback proxy does not prevent that draw.
+The selected proxy must still be present and permitted. If the original is missing, the
+proxy is required. A continuous drawing limit can stop an export without a proxy, but
+a document parse error alone leaves the ordinary fallback available.
+
+`allowMissing` must be true or false when given. MCP and the CLI treat a missing or `null` value as false, and a
 batch step must write its `renderQueue.render` params out rather than take them from a `$N`
 reference. `allowMissing: true` (`--allow-missing` for `render`) renders
 the item anyway. A failed item stays failed: queue it again with `renderQueue.setRender

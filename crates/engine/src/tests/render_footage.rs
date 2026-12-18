@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use effectcraft_project::render_queue::RenderStatus;
 use effectcraft_project::{Footage, FootageKind, ItemId, ItemKind};
+use effectcraft_render::RenderRead;
 use serde_json::{Value, json};
 
 use super::render_overwrite::Fixture;
@@ -41,15 +42,22 @@ fn an_ordinary_vector_preview_error_does_not_block_a_smaller_continuous_draw() {
     assert!(pool.frame_at(&art, effectcraft_time::Tick::ZERO).is_err());
     assert!(pool.vector_frame(item, &art, 0.0625).is_some());
     assert!(pool.problem(&art).is_some());
-    assert!(pool.render_problem(&art, false).is_none());
+
     f.s.footage = pool;
     queue(&mut f, "Continuous", item, "continuous.mp4");
+    queue(&mut f, "Required", item, "required.mp4");
     let comp = f.s.project.render_queue[0].comp;
     let layer = &mut Arc::make_mut(&mut f.s.project).comp_mut(comp).unwrap().layers[0];
     layer.switches.collapse = true;
     layer.props.prop_mut("transform/scale").unwrap().value = effectcraft_keyframe::Value::Vec3([6.25, 6.25, 100.0]);
     f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
     assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Done);
+    assert!(failed_reason(&f, 1).contains("30000×30000"));
+    assert!(!f.path("required.mp4").exists());
+    let queued = f.s.project.render_queue[1].id;
+    f.s.execute("renderQueue.setRender", json!({"item": queued, "render": true})).unwrap();
+    f.s.execute("renderQueue.render", json!({"allowMissing": true})).unwrap();
+    assert_eq!(f.s.project.render_queue[1].status, RenderStatus::Done);
 }
 
 #[test]
@@ -60,8 +68,8 @@ fn vector_preflight_checks_each_layer_rasterization_mode() {
             Some(Arc::new(effectcraft_render::Image::new(16, 16)))
         }
 
-        fn render_problem(&self, _: &Footage, continuous: bool) -> Option<String> {
-            continuous.then(|| "continuous draw refused".into())
+        fn render_problem(&self, _: &Footage, usage: RenderRead) -> Option<String> {
+            (usage == RenderRead::Continuous).then(|| "continuous draw refused".into())
         }
     }
     let mut f = Fixture::new("vector-continuous-limit");
@@ -114,9 +122,44 @@ fn a_remembered_proxy_decode_error_does_not_veto_a_continuous_draw() {
     assert!(pool.frame_at(&proxy, effectcraft_time::Tick::ZERO).is_err());
     assert!(pool.vector_frame(clip, &art, 1.0).is_some());
     f.s.footage = pool.clone();
+    queue(&mut f, "Required", clip, "required.mp4");
+    let queued = f.s.project.render_queue[1].id;
+    f.s.execute("renderQueue.setRenderSettings", json!({"item": queued, "proxyUse": "all"})).unwrap();
     f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
     assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Done);
+    assert!(failed_reason(&f, 1).contains("proxy.svg"));
+    assert!(!f.path("required.mp4").exists());
     assert!(pool.problem(&proxy).is_some(), "preflight must preserve the proxy diagnostic");
+
+    // The original can disappear before the file watcher marks it missing.
+    // The proxy is now the only source, even for the continuous layer.
+    std::fs::remove_file(f.path("art.svg")).unwrap();
+    std::fs::remove_file(f.path("main.mp4")).unwrap();
+    let queued = f.s.project.render_queue[0].id;
+    f.s.execute("renderQueue.setRender", json!({"item": queued, "render": true})).unwrap();
+    f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap_err();
+    assert!(failed_reason(&f, 0).contains("proxy.svg"));
+    assert!(!f.path("main.mp4").exists());
+}
+
+#[test]
+fn continuous_document_diagnostics_do_not_change_queue_admission() {
+    use effectcraft_render::FootageSource;
+    let (mut f, clip, art) = continuous_with_proxy("continuous-document");
+    f.write("art.svg", b"unreadable vector");
+    let pool = Arc::new(effectcraft_media::MediaPool::new());
+    f.s.footage = pool.clone();
+    let queued = f.s.project.render_queue[0].id;
+    f.s.execute("renderQueue.setRenderSettings", json!({"item": queued, "proxyUse": "none"})).unwrap();
+    f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
+    assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Done);
+    std::fs::remove_file(f.path("main.mp4")).unwrap();
+    assert!(pool.vector_frame(clip, &art, 1.0).is_none());
+    let reason = pool.problem(&art).expect("the editor should explain the parse failure");
+    f.s.execute("renderQueue.setRender", json!({"item": queued, "render": true})).unwrap();
+    f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
+    assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Done);
+    assert_eq!(pool.problem(&art), Some(reason));
 }
 
 #[test]
@@ -151,7 +194,7 @@ fn continuous_vector_preflight_uses_the_proxy_after_a_failed_draw_or_missing_ori
     let proxy = &f.s.project.item(clip).unwrap().proxy.as_ref().unwrap().footage;
     assert!(pool.frame_at(proxy, effectcraft_time::Tick::ZERO).is_ok());
     assert!(pool.vector_frame(clip, &art, 1000.0).is_none());
-    assert!(pool.render_problem(&art, true).is_some());
+    assert!(pool.render_problem(&art, RenderRead::Continuous).is_some());
     f.s.footage = pool;
     f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
     assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Done);

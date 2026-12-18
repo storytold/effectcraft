@@ -16,6 +16,15 @@ pub enum FloatCurve {
     Linear,
 }
 
+/// How a queued layer uses a file. A proxy selected for a continuously
+/// rasterized vector is only decoded if drawing the original fails.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RenderRead {
+    Ordinary,
+    Continuous,
+    Fallback,
+}
+
 /// Supplies decoded footage frames (implemented by the media layer).
 pub trait FootageSource: Send + Sync {
     /// The frame of `item` at source time `t`, straight from the file (any size).
@@ -170,7 +179,7 @@ pub trait FootageSource: Send + Sync {
     }
     /// A failure relevant to this layer's draw. An ordinary frame can be a
     /// fallback for failed continuous rasterization, so the two can disagree.
-    fn render_problem(&self, footage: &Footage, _continuous: bool) -> Option<String> {
+    fn render_problem(&self, footage: &Footage, _usage: RenderRead) -> Option<String> {
         self.problem(footage)
     }
     /// Missing files and [`Self::problem`] of what `item` shows: its proxy's while Use Proxy shows the proxy
@@ -300,8 +309,8 @@ impl FootageSource for CancellableFootage<'_> {
     fn problem(&self, footage: &Footage) -> Option<String> {
         self.inner.problem(footage)
     }
-    fn render_problem(&self, footage: &Footage, continuous: bool) -> Option<String> {
-        self.inner.render_problem(footage, continuous)
+    fn render_problem(&self, footage: &Footage, usage: RenderRead) -> Option<String> {
+        self.inner.render_problem(footage, usage)
     }
     fn frame_with(&self, item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
         self.read(|| self.inner.frame_with(item, footage, t, size, float))

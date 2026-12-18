@@ -21,7 +21,7 @@ use std::sync::atomic::AtomicBool;
 use effectcraft_engine::Services;
 use effectcraft_engine::project::{Footage, ItemId};
 use effectcraft_engine::raster::{AuxChannels, Image};
-use effectcraft_engine::render::{FloatCurve, FootageSource};
+use effectcraft_engine::render::{FloatCurve, FootageSource, RenderRead};
 use effectcraft_engine::time::Tick;
 use serde_json::Value;
 
@@ -594,8 +594,8 @@ impl FootageSource for ConfinedFootage {
     fn problem(&self, footage: &Footage) -> Option<String> {
         self.access_problem(footage).or_else(|| self.inner.problem(footage))
     }
-    fn render_problem(&self, footage: &Footage, continuous: bool) -> Option<String> {
-        self.access_problem(footage).or_else(|| self.inner.render_problem(footage, continuous))
+    fn render_problem(&self, footage: &Footage, usage: RenderRead) -> Option<String> {
+        self.access_problem(footage).or_else(|| self.inner.render_problem(footage, usage))
     }
     fn set_cache_budget(&self, bytes: usize) {
         self.inner.set_cache_budget(bytes)
@@ -842,8 +842,8 @@ mod tests {
                 NOTED.with(|n| n.borrow_mut().push(f.path.clone()));
                 Some(Arc::new(Image::new(1, 1)))
             }
-            fn render_problem(&self, _: &Footage, continuous: bool) -> Option<String> {
-                continuous.then(|| "continuous draw failed".to_string())
+            fn render_problem(&self, _: &Footage, usage: RenderRead) -> Option<String> {
+                (usage == RenderRead::Continuous).then(|| "continuous draw failed".to_string())
             }
             /// Runs `f`, then reports every path noted meanwhile to `reads` as a file with a missing stamp.
             fn recording(&self, reads: &ReadLog, f: &mut dyn FnMut()) {
@@ -866,9 +866,11 @@ mod tests {
         let c = Confinement::new(std::slice::from_ref(&inside), &[]).unwrap();
         let src = ConfinedFootage::new(Arc::new(Noting), c);
         let footage = |d: &std::path::Path| Footage { path: d.join("a.png").to_string_lossy().into_owned(), ..Default::default() };
-        assert_eq!(src.render_problem(&footage(&inside), false), None);
-        assert_eq!(src.render_problem(&footage(&inside), true).as_deref(), Some("continuous draw failed"));
-        assert!(src.render_problem(&footage(&outside), true).unwrap().contains("outside the automation read roots"));
+        assert_eq!(src.render_problem(&footage(&inside), RenderRead::Ordinary), None);
+        assert_eq!(src.render_problem(&footage(&inside), RenderRead::Continuous).as_deref(), Some("continuous draw failed"));
+        for usage in [RenderRead::Ordinary, RenderRead::Continuous, RenderRead::Fallback] {
+            assert!(src.render_problem(&footage(&outside), usage).unwrap().contains("outside the automation read roots"));
+        }
         let read = |f: &Footage| {
             let log = ReadLog::new();
             let mut got = None;

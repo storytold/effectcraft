@@ -10,13 +10,14 @@ use effectcraft_raster::channels3d::AuxNeed;
 use effectcraft_raster::{Image, Px};
 use effectcraft_render::disk_cache::Frame8;
 use effectcraft_render::reads::{FileStamp, ReadFile, ReadFiles, ReadLog};
-use effectcraft_render::{FloatCurve, FootageSource};
+use effectcraft_render::{FloatCurve, FootageSource, RenderRead};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 use image::metadata::Orientation;
 
 use crate::convert::{AlphaOp, dynamic_to_image, frame_to_image_in, frame_to_image_scaled, frame_to_rgba8, frame_to_rgba8_scaled, turned};
 use crate::downmix::Order;
 use crate::gif_anim::{self, Anim};
+use crate::layered::VectorProblem;
 use crate::reads;
 use crate::stream::MediaSource;
 use crate::{MediaError, Result};
@@ -319,7 +320,7 @@ impl VectorSelection {
 #[derive(Default)]
 struct CacheState {
     lru: Lru,
-    vector_problems: HashMap<VectorSelection, String>,
+    vector_problems: HashMap<VectorSelection, VectorProblem>,
     /// Pictures being decoded right now, by what is decoded (a still's whole picture, a movie
     /// frame at its size): requests for them wait for that decode instead of decoding again.
     inflight: HashMap<Key, Arc<Flight>>,
@@ -373,18 +374,16 @@ impl CacheState {
         generation < self.stale_before || self.forgotten.get(path).is_some_and(|&at| at > generation)
     }
 
-    fn vector_result<T>(&mut self, f: &Footage, generation: u64, continuous: bool, result: &Result<T>) {
-        if self.stale(&f.path, generation) || matches!(result, Err(MediaError::Cancelled | MediaError::Io(_))) {
-            return;
-        }
-        if result.is_ok() && self.vector_problems.is_empty() {
+    fn vector_result(&mut self, f: &Footage, generation: u64, continuous: bool, problem: Option<VectorProblem>) {
+        if self.stale(&f.path, generation) || (problem.is_none() && self.vector_problems.is_empty()) {
             return;
         }
         let key = VectorSelection::new(f, continuous);
-        if let Err(e) = result {
-            if self.vector_problems.insert(key, e.to_string()).is_none() && continuous {
-                log::warn!("media: {e}");
+        if let Some(problem) = problem {
+            if continuous && !self.vector_problems.contains_key(&key) {
+                log::warn!("media: {problem}");
             }
+            self.vector_problems.insert(key, problem);
         } else {
             self.vector_problems.remove(&key);
         }
@@ -1540,7 +1539,12 @@ impl Inner {
         // outcome for the requesting selection even when another worker owns it.
         let record = |result: &Result<Pixels>| {
             if effectcraft_render::is_vector_footage(footage) {
-                lock(&self.cache).vector_result(footage, generation, false, result);
+                let problem = match result {
+                    Err(MediaError::Cancelled | MediaError::Io(_)) => return,
+                    Err(e) => Some(VectorProblem::Refusal(e.to_string())),
+                    Ok(_) => None,
+                };
+                lock(&self.cache).vector_result(footage, generation, false, problem);
             }
         };
         // sequential playback of a movie: read the next frame ahead
@@ -2097,7 +2101,7 @@ impl FootageSource for MediaPool {
                     key.continuous = true;
                     cache.vector_problems.get(&key)
                 })
-                .cloned();
+                .map(ToString::to_string);
         }
         if footage.kind != FootageKind::Video {
             return None;
@@ -2105,18 +2109,20 @@ impl FootageSource for MediaPool {
         lock(&self.inner.problems).get(footage.path.as_str()).cloned()
     }
 
-    fn render_problem(&self, footage: &Footage, continuous: bool) -> Option<String> {
+    fn render_problem(&self, footage: &Footage, usage: RenderRead) -> Option<String> {
         if !effectcraft_render::is_vector_footage(footage) || footage.missing {
             return self.problem(footage);
         }
-        // Ordinary vector decode failures are editor diagnostics. The file can
-        // be available to the queue even if a previous preview failed (and a
-        // selected proxy may never be needed). Preserve the existing refusal
-        // for a continuous rasterization problem only on a continuous draw.
-        if !continuous {
+        // A continuous draw may finish without ever decoding its proxy.
+        // The caller still checks the proxy's availability and read access.
+        if usage == RenderRead::Fallback {
             return None;
         }
-        lock(&self.inner.cache).vector_problems.get(&VectorSelection::new(footage, true)).cloned()
+        let key = VectorSelection::new(footage, usage == RenderRead::Continuous);
+        match lock(&self.inner.cache).vector_problems.get(&key)? {
+            VectorProblem::Refusal(why) => Some(why.clone()),
+            VectorProblem::Diagnostic(_) => None,
+        }
     }
 
     fn vector_frame(&self, _item: ItemId, footage: &Footage, scale: f64) -> Option<Arc<Image>> {
@@ -2126,8 +2132,12 @@ impl FootageSource for MediaPool {
         let generation = lock(&self.inner.cache).generation;
         let bytes = self.inner.read(&footage.path).ok()?;
         let result = crate::layered::rasterize_vector(&footage.path, &bytes, footage, scale)?;
-        lock(&self.inner.cache).vector_result(footage, generation, true, &result);
-        result.ok().map(Arc::new)
+        let (image, problem) = match result {
+            Ok(image) => (Some(Arc::new(image)), None),
+            Err(problem) => (None, Some(problem)),
+        };
+        lock(&self.inner.cache).vector_result(footage, generation, true, problem);
+        image
     }
 
     fn set_aux_footage(&self, paths: &[String]) {
