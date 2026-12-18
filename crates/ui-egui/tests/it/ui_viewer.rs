@@ -113,6 +113,78 @@ fn mouse_wheel_zooms_by_default_without_stepping_frames() {
     assert_ne!(h.state().ui.viewer.zoom, z0);
 }
 
+/// #4721: a row of open comps wider than the viewer scrolls instead of losing its end. The wheel
+/// over the row moves it without zooming the view, the › arrow brings the last comp into reach so
+/// it can be picked, and a clipped comp taking the keyboard focus is scrolled into view.
+#[test]
+fn an_overflowing_comp_row_scrolls_by_wheel_arrow_and_focus_without_zooming() {
+    use effectcraft_engine::project::ItemId;
+    let mut s = Session::default();
+    let comps: Vec<(u64, String)> = (1..=16)
+        .map(|i| {
+            let name = format!("Lower Third Variant {i:02}");
+            let id = s.execute("comp.new", json!({"name": name, "width": 320, "height": 180, "duration": 4})).unwrap()["comp"].as_u64().unwrap();
+            (id, name)
+        })
+        .collect();
+    s.state.open_comps = comps.iter().map(|(c, _)| ItemId(*c)).collect();
+    s.state.active_comp = Some(ItemId(comps[0].0));
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
+    h.run_steps(3);
+    // A comp button's rect is the part of it inside the row: empty (no width) while clipped.
+    let chip = |h: &Harness<'_, EffectcraftApp>, i: usize| rect(h, &format!("viewer.nav.{}", comps[i].0));
+    let (first, last) = (0, comps.len() - 1);
+    let (back, fwd) = (rect(&h, "viewer.nav.back"), rect(&h, "viewer.nav.forward"));
+    assert!(chip(&h, last).width() <= 0.0, "the row overflows: the last comp starts clipped");
+    // The wheel over the row moves it and leaves the view's zoom alone.
+    let z0 = h.state().ui.viewer.zoom;
+    let before = chip(&h, first);
+    h.input_mut().events.push(Event::PointerMoved(before.center()));
+    h.step();
+    h.input_mut().events.push(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, -3.0),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+    });
+    h.run_steps(20);
+    assert_eq!(h.state().ui.viewer.zoom, z0, "the wheel over the comp row must not zoom the view");
+    assert!(chip(&h, first).max.x < before.max.x, "the wheel moved the row");
+    // The › arrow scrolls until the row's end; the last comp is then in view and can be picked.
+    // The automation registry answers with the frame before the last one, and a click's scroll is
+    // drawn one frame after its release, so every click gets two more frames before the row is
+    // read again. A clipped comp ends at the arrow's edge; at the row's end the arrow is disabled
+    // and a further click changes nothing.
+    for _ in 0..comps.len() * 2 {
+        let r = chip(&h, last);
+        if r.width() > 0.0 && r.max.x < fwd.min.x - 0.5 {
+            break;
+        }
+        click(&mut h, fwd.center());
+        h.run_steps(2);
+    }
+    let end = chip(&h, last);
+    assert!(end.width() > 0.0 && end.max.x <= fwd.min.x + 0.5, "the last comp {end:?} is in view before the arrow {fwd:?}");
+    click(&mut h, end.center());
+    assert_eq!(h.state().session.state.active_comp, Some(ItemId(comps[last].0)));
+    // Keyboard focus on a clipped comp scrolls it into view.
+    assert!(chip(&h, first).width() <= 0.0, "at the row's end the first comp is clipped");
+    h.query_all_by_role_and_label(egui::accesskit::Role::Button, &comps[first].1)
+        .find(|n| {
+            // An overlap test: a clipped button reports a flipped rect, so its min and max are not reliable.
+            let r = n.rect();
+            r.max.x >= back.min.x - 0.5 && r.min.x <= fwd.max.x + 0.5 && fwd.y_range().contains(r.center().y)
+        })
+        .expect("the first comp's button in the viewer's row")
+        .focus();
+    h.run_steps(3);
+    assert!(chip(&h, first).width() > 0.0, "the focused comp was scrolled into view");
+}
+
 /// Comp pixel → screen point.
 fn screen(h: &Harness<'_, EffectcraftApp>, p: [f32; 2]) -> Pos2 {
     let c = rect(h, "viewer.comp");
@@ -2399,6 +2471,86 @@ fn pen_does_not_drag_a_selection_that_holds_locked_mask_points() {
     let from = rect(&h, &format!("viewer.mask.{unlocked}.vertex.1")).center();
     drag(&mut h, from, from + vec2(30.0, 30.0));
     assert_eq!(path_by_uid(&h, layer, locked), before, "the locked mask's selected point stays");
+}
+
+#[test]
+fn pen_refused_shift_press_adds_nothing_to_the_selection() {
+    let (mut h, layer, unlocked) = pen_target("mask", 300.0);
+    let locked = h.state_mut().session.execute("mask.new", json!({"layer": layer, "vertices": [[500, 150], [600, 150], [600, 300]], "closed": true})).unwrap()
+        ["mask"]
+        .as_u64()
+        .unwrap();
+    let s = &mut h.state_mut().session;
+    s.execute("layer.mask.lock", json!({"layer": layer, "mask": locked, "value": true})).unwrap();
+    s.execute("mask.selectVertices", json!({"vertices": [{"layer": layer, "mask": locked, "index": 0}]})).unwrap();
+    h.run_steps(3);
+    let before = h.state().session.state.selected_vertices.len();
+    let from = rect(&h, &format!("viewer.mask.{unlocked}.vertex.1")).center();
+    pen_gesture_with_an_edit(&mut h, from, from + vec2(30.0, 30.0), egui::Modifiers { shift: true, ..Default::default() }, 99, |_| {});
+    let selected = &h.state().session.state.selected_vertices;
+    assert_eq!(selected.len(), before, "the refused press leaves the selection as it was: {selected:?}");
+    assert!(!selected.iter().any(|v| v.mask == unlocked), "the pressed point is not added");
+}
+
+#[test]
+fn pen_point_drag_survives_a_revision_that_changes_nothing_in_the_comp() {
+    let (mut h, layer, uid) = pen_target("mask", 300.0);
+    let before = path_by_uid(&h, layer, uid);
+    let from = rect(&h, &format!("viewer.mask.{uid}.vertex.1")).center();
+    // Background jobs, footage reloads and render-queue updates move the revision like this.
+    pen_gesture_with_an_edit(&mut h, from, from + vec2(40.0, 40.0), egui::Modifiers::NONE, 4, |s| s.bump());
+    let after = path_by_uid(&h, layer, uid);
+    assert_ne!(after.vertices[1], before.vertices[1], "the drag went on past the revision: {after:?}");
+}
+
+#[test]
+fn pen_alt_released_mid_tangent_drag_keeps_the_one_sided_pull() {
+    let (mut h, layer, uid) = pen_target("mask", 300.0);
+    let s = &mut h.state_mut().session;
+    s.execute("mask.setVertex", json!({"layer": layer, "mask": uid, "index": 0, "out": [40, 0], "in": [-40, 0]})).unwrap();
+    s.execute("mask.selectVertices", json!({"vertices": [{"layer": layer, "mask": uid, "index": 0}]})).unwrap();
+    h.run_steps(2);
+    let z = rect(&h, "viewer.comp").width() / 640.0;
+    let from = rect(&h, &format!("viewer.mask.{uid}.vertex.0")).center() + vec2(40.0 * z, 0.0);
+    let to = from + vec2(0.0, 30.0);
+    let before = path_by_uid(&h, layer, uid);
+    let alt = egui::Modifiers { alt: true, ..Default::default() };
+    h.input_mut().events.push(Event::ModifiersChanged(alt));
+    h.input_mut().events.push(Event::PointerMoved(from));
+    h.step();
+    h.input_mut().events.push(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: alt });
+    h.step();
+    for i in 1..=8 {
+        // Alt is let go half way: the drag stays one-sided, as the pointer shown at the press said.
+        if i == 4 {
+            h.input_mut().events.push(Event::ModifiersChanged(egui::Modifiers::NONE));
+        }
+        h.input_mut().events.push(Event::PointerMoved(from + (to - from) * (i as f32 / 8.0)));
+        h.step();
+    }
+    h.input_mut().events.push(Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(2);
+    let after = path_by_uid(&h, layer, uid);
+    assert!(after.out_tangents[0][1] > before.out_tangents[0][1], "the handle followed: {after:?}");
+    assert_eq!(after.in_tangents[0], before.in_tangents[0], "the press was Alt: the other side stays");
+}
+
+#[test]
+fn pen_alt_shift_drag_on_a_separated_key_adds_nothing_to_the_selection() {
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 1.0);
+    h.state_mut().session.execute("prop.separateDimensions", json!({"layer": box_id.0, "value": true})).unwrap();
+    h.state_mut().ui.tool = Tool::Pen;
+    h.run_steps(3);
+    // A plain click on the last key selects its X and Y keys; the Alt+Shift press on the first key
+    // is a click too, so it replaces that selection, and its drag must not add to it.
+    let last = screen(&h, [500.0, 100.0]);
+    click(&mut h, last);
+    assert_eq!(h.state().session.state.selected_keys.len(), 2, "the click selects the key's X and Y");
+    let first = position_keys(&h, box_id, "transform/position")[0].1;
+    let (from, to) = (screen(&h, [first[0] as f32, first[1] as f32]), screen(&h, [first[0] as f32, first[1] as f32 + 100.0]));
+    let alt_shift = egui::Modifiers { alt: true, shift: true, ..Default::default() };
+    pen_gesture_with_an_edit(&mut h, from, to, alt_shift, 99, |_| {});
+    assert_eq!(h.state().session.state.selected_keys.len(), 2, "the drag replaces the selection as its click does");
 }
 
 #[test]

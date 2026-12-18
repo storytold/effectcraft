@@ -1,7 +1,9 @@
 use super::gesture::{pen_id, vertex_grab_radius};
 use super::{EvalCtx, LayerId, Pos2, VertexHit, ViewerMap, gv2, ov};
 use crate::icons::Icon;
+use effectcraft_engine::project::Comp;
 use effectcraft_engine::{KeyRef, Session, VertexRef};
+use std::sync::Arc;
 
 const CLOSE_REACH: f32 = 8.0;
 const RESUME_REACH: f32 = 8.0;
@@ -105,9 +107,12 @@ pub(super) fn action_id() -> egui::Id {
     egui::Id::unique("viewer-pen-action")
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub(super) struct PenGuard {
-    revision: u64,
+    /// The active comp, held so that an edit to it copies it (`Arc::make_mut`) and changes its
+    /// pointer. The project-wide revision is not used: background jobs, footage reloads and
+    /// render-queue updates move it without touching the comp the Pen edits.
+    comp: Option<Arc<Comp>>,
     layers: Vec<LayerId>,
     vertices: Vec<VertexRef>,
     keys: Vec<KeyRef>,
@@ -115,7 +120,23 @@ pub(super) struct PenGuard {
 
 impl PenGuard {
     fn of(s: &Session) -> Self {
-        Self { revision: s.revision, layers: s.state.selected_layers.clone(), vertices: s.state.selected_vertices.clone(), keys: s.state.selected_keys.clone() }
+        Self {
+            comp: s.active_comp_arc(),
+            layers: s.state.selected_layers.clone(),
+            vertices: s.state.selected_vertices.clone(),
+            keys: s.state.selected_keys.clone(),
+        }
+    }
+}
+
+impl PartialEq for PenGuard {
+    fn eq(&self, other: &Self) -> bool {
+        let same_comp = match (&self.comp, &other.comp) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        same_comp && self.layers == other.layers && self.vertices == other.vertices && self.keys == other.keys
     }
 }
 

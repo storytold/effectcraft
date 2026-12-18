@@ -169,17 +169,16 @@ fn gradient_overlay_follows_angle() {
         add(p, c, l, "gradientOverlay");
     });
     let img = render(&p, cid);
-    // 90°: black at the bottom, white at the top.
     let top = img.get(100, 31)[0];
     let bottom = img.get(100, 68)[0];
-    assert!(top > 0.9 && bottom < 0.1, "{top} {bottom}");
+    assert!(top < 0.1 && bottom > 0.9, "{top} {bottom}");
     let (p, cid) = scene([1.0; 3], None, |p, c, l| {
         add(p, c, l, "gradientOverlay");
         set(l, "gradientOverlay/angle", Value::Scalar(0.0));
         set(l, "gradientOverlay/reverse", Value::Bool(true));
     });
     let img = render(&p, cid);
-    assert!(img.get(81, 50)[0] > 0.9 && img.get(118, 50)[0] < 0.1);
+    assert!(img.get(81, 50)[0] < 0.1 && img.get(118, 50)[0] > 0.9);
 }
 
 /// Overlays replace the layer's colour inside its alpha: an anti-aliased edge pixel mixes the

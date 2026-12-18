@@ -340,6 +340,37 @@ fn every_pen_edit_shows_a_cursor_unlike_drawing() {
 }
 
 #[test]
+fn each_pen_edit_shows_its_own_glyph() {
+    use pen::{PenCursor, PenHit, PenMod, action};
+    let vertex = VertexHit { layer: LayerId(1), mask: 2, index: 0, pos: Pos2::ZERO, tangent: None, vertex: [0.0; 2], l2c: Mat3::IDENTITY };
+    let key = ov::KeyHit {
+        layer: LayerId(1),
+        prop: 3,
+        time: Tick::from_seconds_f64(1.0),
+        pos: Pos2::ZERO,
+        tangent: None,
+        value: [0.0; 3],
+        p2c: Mat3::IDENTITY,
+        axes: None,
+    };
+    let frame = ov::PathFrame { layer: LayerId(1), prop: 3, time: Tick::from_seconds_f64(0.5), pos: Pos2::ZERO, axes: None };
+    let glyph = |hit: PenHit, m: PenMod| match action(hit, false, m).cursor() {
+        PenCursor::Glyph(icon) => Some(icon),
+        PenCursor::System(_) => None,
+    };
+    let point = PenHit::Vertex { hit: vertex, open_end: false };
+    let handle = PenHit::Tangent(VertexHit { tangent: Some(true), ..vertex });
+    let segment = PenHit::Segment { layer: LayerId(1), mask: 2, segment: 0, t: 0.5 };
+    assert_eq!(glyph(point, PenMod::Alt), Some(crate::icons::Icon::PenConvert), "Alt on a point converts it");
+    assert_eq!(glyph(point, PenMod::Command), Some(crate::icons::Icon::PenDelete), "Ctrl/Cmd on a point deletes it");
+    assert_eq!(glyph(handle, PenMod::Alt), Some(crate::icons::Icon::PenConvert), "Alt on a handle breaks it");
+    assert_eq!(glyph(handle, PenMod::None), None, "a handle is dragged, not marked with a glyph");
+    assert_eq!(glyph(segment, PenMod::None), Some(crate::icons::Icon::PenAdd), "a press on a segment adds a point");
+    assert_eq!(glyph(PenHit::MotionKey(key), PenMod::Command), Some(crate::icons::Icon::PenDelete), "Ctrl/Cmd on a motion key deletes it");
+    assert_eq!(glyph(PenHit::MotionFrame(frame), PenMod::None), Some(crate::icons::Icon::PenAdd), "a press on a motion path adds a key");
+}
+
+#[test]
 fn alt_on_a_separated_motion_key_moves_it_as_without_alt() {
     use pen::{PenAction, PenCursor, PenHit, PenMod, action};
     let key = ov::KeyHit {
