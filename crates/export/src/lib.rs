@@ -118,7 +118,8 @@ pub struct Job<'a> {
 /// Job options beyond the Render Settings and Output Module.
 #[derive(Default)]
 pub struct JobOptions<'a> {
-    /// Stop when neither the continuous vector nor its fallback produced a frame.
+    /// Stop when neither the continuous vector nor its fallback produced a frame, or a
+    /// required movie (footage or proxy) could not be opened or decoded.
     pub strict_footage: bool,
     /// Render Queue stop requests can arrive after the last progress callback,
     /// while a strict export is replacing existing files.

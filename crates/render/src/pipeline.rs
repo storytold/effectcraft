@@ -4,7 +4,7 @@ std::thread_local! {
 }
 
 use super::accel::{Accelerator, Backend, CpuFx, FxStep, FxTarget};
-use super::footage::{FootageSource, is_vector_footage};
+use super::footage::{FootageSource, RenderRead, is_vector_footage};
 use super::frames::{blend_frames, cineon_frame, content_bounds, field_frame, frame_blend_mode, frame_position, frame_size, interpret_pixels, roi_inside};
 use super::fx_host::{FxHost, essential_overrides};
 use super::opts::{Collapse3d, LayerTiming, MAX_THROUGH, RenderOpts, Through};
@@ -1013,7 +1013,10 @@ impl<'a> Renderer<'a> {
                 if let Some(pf) = self.proxy_for(*item)
                     && let Some(nc) = self.project.comp(*item)
                 {
-                    let img = self.footage_frame(ctx, layer, *item, pf, lt, None)?;
+                    let Some(img) = self.footage_frame(ctx, layer, *item, pf, lt, None) else {
+                        self.note_movie_failure(pf);
+                        return None;
+                    };
                     return Some(self.footage_buf(&img, pf, nc.width, nc.height, false));
                 }
                 // Essential Properties overrides render the nested comp with this instance's
@@ -1073,6 +1076,8 @@ impl<'a> Renderer<'a> {
                             Some(proxy) => format!("Could not draw {} or decode its proxy {}", f.path, proxy.path),
                             None => format!("Could not draw or decode {}", f.path),
                         });
+                    } else {
+                        self.note_movie_failure(self.proxy_for(item).unwrap_or(f));
                     }
                     return None;
                 };
@@ -1098,6 +1103,21 @@ impl<'a> Renderer<'a> {
                 .map(|c| self.authored(shapes::render_in(ctx, layer, c, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer)))),
             _ => None,
         }
+    }
+
+    /// A strict render ([`Renderer::vector_failure`]) stops when movie `f`, the footage or proxy
+    /// a layer requires, gave no frame. The media source clamps every time to one of the
+    /// movie's frames, so only a failed open or decode comes back empty. A called-off read
+    /// returns no frame but is not a failure.
+    fn note_movie_failure(&self, f: &Footage) {
+        let Some(failure) = self.vector_failure else { return };
+        if f.kind != FootageKind::Video || !f.has_video || self.footage.called_off() {
+            return;
+        }
+        failure.get_or_init(|| match self.footage.render_problem(f, RenderRead::Ordinary) {
+            Some(why) => format!("Could not decode {}: {why}", f.path),
+            None => format!("Could not decode {}", f.path),
+        });
     }
 
     /// The proxy footage used for `item` under this render's Proxy Use, if any.
