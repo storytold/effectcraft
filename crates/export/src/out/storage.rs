@@ -6,6 +6,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::Out;
@@ -14,10 +15,71 @@ use crate::{ExportError, Result, io as export_io};
 #[derive(Default)]
 pub(crate) struct Written {
     direct: Vec<(String, Direct)>,
+    cleanup: std::collections::HashMap<PathBuf, CleanupDir>,
     replacements: Vec<Replacement>,
     spool: Option<File>,
     #[cfg(not(target_arch = "wasm32"))]
     journal: Option<tempfile::TempPath>,
+}
+
+// One private directory per output folder, reserved while there is still
+// space. Never recursively delete it: a failed restore can leave someone
+// else's frame inside.
+struct CleanupDir {
+    path: PathBuf,
+    #[cfg(unix)]
+    identity: Identity,
+    #[cfg(not(any(unix, target_arch = "wasm32")))]
+    identity: same_file::Handle,
+}
+
+fn parent(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
+}
+
+impl CleanupDir {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn create(parent: &Path) -> io::Result<Self> {
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.prefix(".effectcraft-cleanup-").tempdir_in(parent)?;
+        #[cfg(unix)]
+        let identity = Identity::from_meta(&fs::symlink_metadata(dir.path())?);
+        #[cfg(not(unix))]
+        let identity = same_file::Handle::from_path(dir.path())?;
+        Ok(Self { path: dir.keep(), identity })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn create(_: &Path) -> io::Result<Self> {
+        Err(io::Error::other("file cleanup requires native storage"))
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        let meta = fs::symlink_metadata(&self.path)?;
+        #[cfg(unix)]
+        let same = self.identity == Identity::from_meta(&meta);
+        #[cfg(not(any(unix, target_arch = "wasm32")))]
+        let same = self.identity == same_file::Handle::from_path(&self.path)?;
+        #[cfg(target_arch = "wasm32")]
+        let same = false;
+        if !meta.is_dir() || !same {
+            return Err(io::Error::other("cleanup directory changed during export"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CleanupDir {
+    fn drop(&mut self) {
+        if self.verify().is_ok() {
+            let _ = fs::remove_dir(&self.path);
+        }
+    }
 }
 
 enum Direct {
@@ -28,7 +90,7 @@ enum Direct {
 }
 
 impl Direct {
-    fn remove(self, path: &str, before_move: impl FnOnce()) -> io::Result<()> {
+    fn remove(self, path: &str, cleanup: Option<&CleanupDir>, index: usize, before_move: impl FnOnce()) -> io::Result<()> {
         let id = match self {
             Self::Plain => return fs::remove_file(path),
             Self::Owned(id) => id,
@@ -49,19 +111,15 @@ impl Direct {
             }
             // A check followed by unlink(path) could delete a successor. Take
             // the name into a private directory first, then check what moved.
-            let mut builder = tempfile::Builder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                builder.permissions(fs::Permissions::from_mode(0o700));
+            let dir = cleanup.ok_or_else(|| io::Error::other("missing cleanup directory"))?;
+            dir.verify()?;
+            // A prior restore may have failed. Leave its recovery copy alone.
+            let held = dir.path.join(format!("frame-{index}"));
+            if !matches!(fs::symlink_metadata(&held), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+                return Err(io::Error::other("cleanup name already occupied"));
             }
-            let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-            let dir = builder.prefix(".effectcraft-cleanup-").tempdir_in(parent)?;
-            let held = dir.path().join("frame");
             before_move();
             fs::rename(path, &held)?;
-            // Never recursively delete an unverified entry on error.
-            let dir = dir.keep();
             let remove = || -> io::Result<bool> {
                 let ours = id.matches(&held)?;
                 if !ours {
@@ -74,7 +132,6 @@ impl Direct {
                 Ok(ours)
             };
             let ours = remove().map_err(|e| io::Error::other(format!("check {}: {e}", held.display())))?;
-            fs::remove_dir(dir)?;
             if !ours {
                 return Err(changed());
             }
@@ -82,7 +139,7 @@ impl Direct {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (id, before_move);
+            let _ = (id, cleanup, index, before_move);
             Err(io::Error::other("file cleanup requires native storage"))
         }
     }
@@ -196,17 +253,33 @@ impl Written {
     /// None means the writer should use the spool. No descriptor for the
     /// spool escapes the lock except for a single-output seekable encoder.
     fn open(&mut self, path: &str, strict: bool) -> Result<Option<Out<'static>>> {
-        self.open_with(path, strict, Identity::capture)
+        self.open_with(path, strict, CleanupDir::create, Identity::capture)
     }
 
-    fn open_with(&mut self, path: &str, strict: bool, capture: impl FnOnce(&File) -> io::Result<Identity>) -> Result<Option<Out<'static>>> {
+    fn open_with(
+        &mut self,
+        path: &str,
+        strict: bool,
+        reserve: impl FnOnce(&Path) -> io::Result<CleanupDir>,
+        capture: impl FnOnce(&File) -> io::Result<Identity>,
+    ) -> Result<Option<Out<'static>>> {
         if !strict {
             let out = super::create(None, path)?;
             self.direct.push((path.to_owned(), Direct::Plain));
             return Ok(Some(out));
         }
-        if let Some(dir) = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
-            fs::create_dir_all(dir).map_err(export_io)?;
+        let folder = parent(Path::new(path));
+        fs::create_dir_all(folder).map_err(export_io)?;
+        match fs::symlink_metadata(path) {
+            Ok(_) => return self.replace(path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(export_io(e)),
+        }
+        let prepare = |e: io::Error| export_io(format!("cannot prepare cleanup for {path}: {e}"));
+        if let Some(dir) = self.cleanup.get(folder) {
+            dir.verify().map_err(prepare)?;
+        } else {
+            self.cleanup.insert(folder.to_owned(), reserve(folder).map_err(prepare)?);
         }
         match OpenOptions::new().read(true).write(true).create_new(true).open(path) {
             Ok(file) => {
@@ -220,15 +293,17 @@ impl Written {
                 self.direct.push((path.to_owned(), Direct::Owned(id)));
                 Ok(Some(Out::File(BufWriter::new(file))))
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let original = open_regular(path).map_err(|e| export_io(format!("{path}: {e}")))?;
-                let identity = Identity::capture(&original).map_err(export_io)?;
-                let start = self.spool()?.stream_position().map_err(export_io)?;
-                self.replacements.push(Replacement { path: path.to_owned(), identity, start });
-                Ok(None)
-            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => self.replace(path),
             Err(e) => Err(export_io(e)),
         }
+    }
+
+    fn replace(&mut self, path: &str) -> Result<Option<Out<'static>>> {
+        let original = open_regular(path).map_err(|e| export_io(format!("{path}: {e}")))?;
+        let identity = Identity::capture(&original).map_err(export_io)?;
+        let start = self.spool()?.stream_position().map_err(export_io)?;
+        self.replacements.push(Replacement { path: path.to_owned(), identity, start });
+        Ok(None)
     }
 
     fn spool(&mut self) -> Result<&mut File> {
@@ -341,16 +416,17 @@ impl Written {
         self.journal.take();
         self.replacements.clear();
         let mut failures = Vec::new();
-        for (path, guard) in self.direct.drain(..) {
+        for (index, (path, guard)) in self.direct.drain(..).enumerate() {
             // A missing name cannot confirm cleanup of a tracked frame:
             // its parent may have moved before strict publication failed.
             let tracked = !matches!(guard, Direct::Plain);
-            if let Err(e) = guard.remove(&path, || {})
+            if let Err(e) = guard.remove(&path, self.cleanup.get(parent(Path::new(&path))), index, || {})
                 && (tracked || e.kind() != io::ErrorKind::NotFound)
             {
                 failures.push(format!("{path}: {e}"));
             }
         }
+        self.cleanup.clear();
         (!failures.is_empty()).then(|| failures.join(", "))
     }
 }
@@ -646,7 +722,7 @@ mod cleanup_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frame.png");
         let mut files = Written::default();
-        let result = files.open_with(path.to_str().unwrap(), true, |_| Err(io::Error::other("capture failed")));
+        let result = files.open_with(path.to_str().unwrap(), true, CleanupDir::create, |_| Err(io::Error::other("capture failed")));
         assert!(matches!(result, Err(e) if e.to_string().contains("capture failed")));
         assert_eq!(files.remove(), None);
         assert!(!path.exists());
@@ -661,14 +737,80 @@ mod cleanup_tests {
         files.stream(name, true).unwrap().finish().unwrap();
         let (_, guard) = files.direct.pop().unwrap();
         let error = guard
-            .remove(name, || {
+            .remove(name, files.cleanup.get(dir.path()), 0, || {
                 fs::rename(&path, dir.path().join("moved")).unwrap();
                 fs::write(&path, b"successor").unwrap();
             })
             .unwrap_err();
+        drop(files);
         assert!(error.to_string().contains("cannot verify cleanup"));
         assert_eq!(fs::read(path).unwrap(), b"successor");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn cleanup_preparation_failure_prevents_frame_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame.png");
+        let mut files = Written::default();
+        let result = files.open_with(
+            path.to_str().unwrap(),
+            true,
+            |_| {
+                assert!(!path.exists());
+                Err(io::ErrorKind::StorageFull.into())
+            },
+            Identity::capture,
+        );
+        assert!(matches!(result, Err(e) if e.to_string().contains("cannot prepare cleanup")));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn replaced_cleanup_directory_is_never_reused_or_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let mut files = Written::default();
+        files.stream(first.to_str().unwrap(), true).unwrap().finish().unwrap();
+        // A retained directory handle can prevent renaming it on Windows.
+        // Point the recorded name at a different directory with the old identity.
+        let reserved = dir.path().join("replacement");
+        fs::create_dir(&reserved).unwrap();
+        files.cleanup.get_mut(dir.path()).unwrap().path = reserved.clone();
+        let result = files.stream(second.to_str().unwrap(), true);
+        assert!(matches!(result, Err(e) if e.to_string().contains("cannot prepare cleanup")));
+        assert!(!second.exists());
+        assert!(files.remove().is_some());
+        assert!(reserved.is_dir());
+    }
+
+    #[test]
+    fn new_frames_reuse_one_private_cleanup_directory_per_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = Written::default();
+        for folder in ["frames", "overflow"].map(|name| dir.path().join(name)) {
+            let mut reserved = None;
+            for name in ["first", "second"] {
+                let path = folder.join(name);
+                files.stream(path.to_str().unwrap(), true).unwrap().finish().unwrap();
+                let dirs: Vec<_> = fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().path()).filter(|p| p.is_dir()).collect();
+                assert_eq!(dirs.len(), 1);
+                if let Some(prior) = reserved.replace(dirs[0].clone()) {
+                    assert_eq!(dirs[0], prior);
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(dirs[0].metadata().unwrap().permissions().mode() & 0o077, 0);
+                }
+            }
+        }
+        files.publish(None).unwrap();
+        drop(files);
+        for folder in ["frames", "overflow"].map(|name| dir.path().join(name)) {
+            assert_eq!(fs::read_dir(folder).unwrap().count(), 2);
+        }
     }
 
     #[test]
@@ -732,7 +874,7 @@ mod cleanup_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frame.png");
         let mut files = Written::default();
-        let result = files.open_with(path.to_str().unwrap(), true, |_| {
+        let result = files.open_with(path.to_str().unwrap(), true, CleanupDir::create, |_| {
             fs::rename(&path, dir.path().join("original")).unwrap();
             fs::write(&path, b"successor").unwrap();
             Err(io::Error::other("capture failed"))
