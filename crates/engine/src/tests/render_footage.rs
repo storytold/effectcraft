@@ -239,6 +239,27 @@ fn a_healthy_sequence_can_overlap_more_than_one_deferred_writer() {
 }
 
 #[test]
+fn a_deferred_draw_with_a_failed_original_does_not_reserve_a_shared_destination() {
+    let (mut f, clip, _) = continuous_with_proxy("conflict-original");
+    f.write("art.svg", br#"<svg xmlns="http://www.w3.org/2000/svg" width="30000" height="30000"/>"#);
+    let art = effectcraft_media::probe(f.path("art.svg")).unwrap();
+    let pool = Arc::new(effectcraft_media::MediaPool::new());
+    assert!(pool.frame_at(&art, effectcraft_time::Tick::ZERO).is_err());
+    f.s.footage = pool;
+    let project = Arc::make_mut(&mut f.s.project);
+    let (id, comp) = (project.render_queue[0].id, project.render_queue[0].comp);
+    project.item_mut(clip).unwrap().kind = ItemKind::Footage(art);
+    project.comp_mut(comp).unwrap().layers[0].props.prop_mut("transform/scale").unwrap().set_animated(true, effectcraft_time::Tick::ZERO);
+    f.s.execute("renderQueue.setRenderSettings", json!({"item":id,"proxyUse":"none"})).unwrap();
+    f.comp("Healthy");
+    f.s.execute("renderQueue.add", json!({"comp":"Healthy","output":f.text("main.mp4")})).unwrap();
+    f.s.execute("renderQueue.render", json!({"allowMissing":false})).unwrap();
+    assert!(failed_reason(&f, 0).contains("fallback original"));
+    assert_eq!(f.s.project.render_queue[1].status, RenderStatus::Done);
+    assert_eq!(f.exported().len(), 1);
+}
+
+#[test]
 fn a_deferred_draw_with_a_failed_proxy_does_not_reserve_a_shared_destination() {
     for reverse in [false, true] {
         let mut f = deferred_writer(if reverse { "conflict-last" } else { "conflict-first" });

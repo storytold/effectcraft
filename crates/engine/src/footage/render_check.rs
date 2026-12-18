@@ -252,14 +252,14 @@ impl Session {
         let mut refused = Vec::new();
         for (queued, _) in items.iter().filter_map(|m| m.first()).filter(|(q, _)| competing.contains(&q.id)) {
             for (key, f) in self.footage_read_by(queued, &mut expressions) {
-                if key.proxy
-                    && key.draw == Draw::Continuous(None)
+                if key.draw == Draw::Continuous(None)
                     && let Some(why) = self.footage.render_problem(f, RenderRead::Ordinary)
                 {
+                    let source = if key.proxy { "proxy" } else { "original" };
                     refused.push(Refused {
                         item: queued.id,
                         reason: format!(
-                            "Output shared with another item and the fallback proxy {} failed: {why}. Choose a separate Output To to try the continuous draw.",
+                            "Output shared with another item and the fallback {source} {} failed: {why}. Choose a separate Output To to try the continuous draw.",
                             f.path
                         ),
                     });
