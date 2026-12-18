@@ -1,7 +1,7 @@
 //! Properties, keyframes and expressions (Animation menu + timeline/Effect Controls gestures).
 
 use effectcraft_keyframe::{Ease, Interp, Keyframe, easy_ease, key_at, set_key};
-use effectcraft_project::{GroupKind, ItemId, Layer, LayerId, Property, Uid};
+use effectcraft_project::{GroupKind, ItemId, Layer, LayerId, MaskMode, Node, Property, Uid};
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
@@ -70,9 +70,12 @@ fn with_prop_inner(
     s.edit(label, merge, |proj, state| {
         let l = layer_mut(proj, cid, lid)?;
         let lt = l.layer_time(t);
+        // Only an edit of this layer's Text Path Options ▸ Path can choose a mask as the path.
+        let path_before = l.props.prop("text/pathOptions/path").filter(|p| p.uid == uid).map(|p| p.value.as_enum());
         let pr = l.props.find_mut(uid).ok_or_else(|| bad("prop", "property vanished"))?;
         let before: Vec<Tick> = pr.keys.iter().map(|k| k.time).collect();
         f(pr, lt)?;
+        let chosen_path = path_before.map(|_| pr.value.as_enum()).filter(|&after| Some(after) != path_before);
         // Settings ▸ General ▸ Default Spatial Interpolation to Linear: new keys of spatial
         // properties get straight motion paths instead of Auto Bezier.
         if linear && pr.spatial {
@@ -85,8 +88,22 @@ fn with_prop_inner(
         if pr.match_id == "type" {
             sync_polystar_property(proj, state, cid, lid, uid, t)?;
         }
+        if let Some(k) = chosen_path {
+            stop_clipping_with_text_path_mask(layer_mut(proj, cid, lid)?, k);
+        }
         Ok(())
     })
+}
+
+/// A mask newly chosen in Text Path Options ▸ Path (`k`, 1-based; 0 is None) no longer cuts
+/// the layer away: its mode becomes None, so the text running along it stays visible.
+fn stop_clipping_with_text_path_mask(layer: &mut Layer, k: u32) {
+    let Some(mask) = (k as usize).checked_sub(1).and_then(|i| layer.props.sub_mut("masks")?.children.iter_mut().filter_map(Node::as_group_mut).nth(i)) else {
+        return;
+    };
+    if let GroupKind::Mask { mode, .. } = &mut mask.kind {
+        *mode = MaskMode::None;
+    }
 }
 
 /// Keep Polystar controls and their selection references in the property's edit transaction.
@@ -175,7 +192,7 @@ impl KeyTimeBase {
     }
 }
 
-/// Convert a supplied time to stored layer ticks, snapping writes in the comp's frame grid.
+/// Convert a supplied time to stored layer ticks, optionally snapping to the comp's frame grid.
 pub(crate) fn key_time(layer: &Layer, frame_rate: FrameRate, p: &Value, param: &str, base: KeyTimeBase, cmd: &str, snap: bool) -> Result<Option<Tick>> {
     let Some(value) = p.get(param) else { return Ok(None) };
     let seconds = value
@@ -218,8 +235,24 @@ pub(crate) fn key_time(layer: &Layer, frame_rate: FrameRate, p: &Value, param: &
     Ok(Some(if !snap && matches!(base, KeyTimeBase::Layer) { t } else { lt }))
 }
 
+/// Choose a comp tick that maps back to this key when one exists.
+/// Scaling can round past the key in either direction. Search toward the key
+/// from the sampled layer time, accounting for reversed playback.
+pub fn key_comp_time(layer: &Layer, time: Tick) -> Tick {
+    let t = layer.comp_time(time);
+    let sampled = layer.layer_time(t);
+    if sampled == time {
+        return t;
+    }
+    let stretch = layer.effective_stretch();
+    let step = (time - sampled).0.signum();
+    let direction = if stretch < 0.0 { -step } else { step };
+    let span = (stretch.abs() / 100.0).ceil() as i64;
+    (1..=span).map(|i| t + Tick(i * direction)).find(|&ct| layer.layer_time(ct) == time).unwrap_or(t)
+}
+
 pub(crate) fn key_timing(layer: &Layer, t: Tick) -> Value {
-    let ct = layer.comp_time(t);
+    let ct = key_comp_time(layer, t);
     let mut out = json!({"time": t.seconds(), "layerTime": t.seconds(), "compTime": ct.seconds()});
     // A key exactly on the out point ends a fade normally: it is outside the half-open visible
     // range, but it is not a caller mistake, so it does not warn (#2084).
@@ -244,11 +277,11 @@ fn key_reply(p: &Value, mut timing: Value, field: &str, result: Value) -> Value 
     }
 }
 
-fn snapped_key_time(s: &Session, cid: ItemId, lid: LayerId, p: &Value, cmd: &str) -> Result<Option<Tick>> {
+fn write_key_time(s: &Session, cid: ItemId, lid: LayerId, p: &Value, cmd: &str, snap: bool) -> Result<Option<Tick>> {
     let base = KeyTimeBase::from_params(p, cmd)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
-    key_time(layer, comp.frame_rate, p, "time", base, cmd, true)
+    key_time(layer, comp.frame_rate, p, "time", base, cmd, snap)
 }
 
 fn property_reply(p: &Value, layer: &Layer, pr: &Property, time: Tick, value: Value) -> Value {
@@ -405,7 +438,7 @@ fn set_selected(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Each layer's own value where `set` writes it (a `time` other than the CTI keys there).
     let typed = |s: &Session, q: &mut Value, olid: LayerId, ouid: Uid| {
-        let at = snapped_key_time(s, cid, olid, q, "prop.set").ok().flatten();
+        let at = write_key_time(s, cid, olid, q, "prop.set", true).ok().flatten();
         if scalar && let Some(v) = components_at(s, cid, olid, ouid, at).and_then(|c| c.first().copied()).and_then(own_step) {
             q["value"] = json!(v);
         }
@@ -564,7 +597,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!(out));
     }
     let v = p.get("value").ok_or_else(|| bad("prop.set", "missing `value`"))?.clone();
-    let at = snapped_key_time(s, cid, lid, p, "prop.set")?;
+    let at = write_key_time(s, cid, lid, p, "prop.set", true)?;
     let selected: Vec<Tick> = s.state.selected_keys.iter().filter(|k| k.layer == lid && k.prop == uid).map(|k| k.time).collect();
     let out = with_prop(s, "Change Property", merge_p(p), cid, lid, uid, |pr, lt| {
         let cur = pr.value_at(lt);
@@ -668,9 +701,14 @@ fn toggle_anim(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn add_key(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid, uid) = prop_ref(s, p, "prop.addKey")?;
-    let at = snapped_key_time(s, cid, lid, p, "prop.addKey")?;
+    let snap = match p.get("snapToFrame") {
+        None => true,
+        Some(Value::Bool(snap)) => *snap,
+        Some(_) => return Err(bad("prop.addKey", "`snapToFrame` must be a boolean")),
+    };
+    let at = write_key_time(s, cid, lid, p, "prop.addKey", snap)?;
     let value = p.get("value").cloned();
-    let count = with_prop(s, "Add Keyframe", None, cid, lid, uid, |pr, lt| {
+    let (count, index) = with_prop(s, "Add Keyframe", None, cid, lid, uid, |pr, lt| {
         if pr.static_only {
             return Err(bad("prop.addKey", "this property can't be animated"));
         }
@@ -684,14 +722,19 @@ fn add_key(s: &mut Session, p: &Value) -> Result<Value> {
         if pr.hold_only {
             k = k.hold();
         }
-        set_key(&mut pr.keys, k);
-        Ok(json!(pr.keys.len()))
+        let index = set_key(&mut pr.keys, k);
+        Ok((pr.keys.len(), index))
     })?;
     if p.get("timeBase").is_none() {
-        return Ok(count);
+        return Ok(json!(count));
     }
     let layer = s.project.comp(cid).and_then(|c| c.layer(lid)).ok_or(EngineError::NoComp)?;
-    Ok(key_reply(p, key_timing(layer, at.unwrap_or_else(|| layer.layer_time(s.time_of(cid)))), "count", count))
+    let mut timing = key_timing(layer, at.unwrap_or_else(|| layer.layer_time(s.time_of(cid))));
+    // On stretched layers the nearest comp time can belong to a different key.
+    if !snap {
+        timing["index"] = json!(index);
+    }
+    Ok(key_reply(p, timing, "count", json!(count)))
 }
 
 fn toggle_key(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1699,7 +1742,15 @@ pub fn specs() -> Vec<CommandSpec> {
             set_selected
         ),
         cmd!("prop.toggleAnimation", "Toggle Stopwatch", [], None, "{layer?, path|prop, value?, merge?, selected?}", has_layers, toggle_anim_selected),
-        cmd!("prop.addKey", "Add Keyframe", [], None, "{layer?, path|prop, time? (layer s by default), timeBase?: layer|comp, value?}", has_layers, add_key),
+        cmd!(
+            "prop.addKey",
+            "Add Keyframe",
+            [],
+            None,
+            "{layer?, path|prop, time? (layer s by default), timeBase?: layer|comp, snapToFrame?: bool (default true), value?}",
+            has_layers,
+            add_key
+        ),
         cmd!("prop.toggleKey", "Add or Remove Keyframe at Current Time", [], None, "{layer?, path|prop, selected?}", has_layers, toggle_key_selected),
         cmd!(
             "keys.toggleTransform",
