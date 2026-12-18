@@ -328,3 +328,36 @@ fn frame_position_survives_degenerate_rates() {
         assert_eq!(frame_position(Tick(1_000_000), rate), (0, 0.0));
     }
 }
+
+/// A readable first picture can hide the failure of a later picture needed by a blend.
+struct MissingSecond;
+
+impl FootageSource for MissingSecond {
+    fn frame(&self, _: ItemId, f: &Footage, t: Tick) -> Option<Arc<Image>> {
+        (t != f.frame_rate.tick_of(1)).then(|| Arc::new(Image::filled(f.width, f.height, [1.0, 0.0, 0.0, 1.0])))
+    }
+}
+
+fn check_failed_sample(rate: FrameRate, frame: i64) {
+    let (p, cid) = setup_rated(FrameBlend::FrameMix, (16, 8), rate, None);
+    let time = FrameRate::FPS_30.tick_of(frame);
+    let mut renderer = Renderer::new(&p, &MissingSecond, RenderOpts::default());
+    // Preview can still display the available picture.
+    assert_eq!(renderer.comp_frame(cid, time).get(4, 4)[0], 1.0);
+    let problem = std::sync::OnceLock::new();
+    renderer.vector_failure = Some(&problem);
+    let _ = renderer.comp_frame(cid, time);
+    assert!(problem.get().is_some_and(|message| message.contains("clip.mov")), "{problem:?}");
+}
+
+#[test]
+fn strict_movie_blend_needs_both_neighbours() {
+    check_failed_sample(FrameRate::FPS_24, 1);
+    // At 1.6 source frames the missing sample is the floor, not the ceiling.
+    check_failed_sample(FrameRate::FPS_24, 2);
+}
+
+#[test]
+fn strict_movie_blend_needs_every_sample_in_a_span() {
+    check_failed_sample(FrameRate::new(120, 1), 0);
+}
