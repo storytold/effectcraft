@@ -181,8 +181,10 @@ impl Candidate {
         let stamp = match Self::observe(services, path) {
             Ok(Some(version)) => version,
             Ok(None) => return Err(CHANGED.into()),
-            // The importer reports what it cannot read.
-            Err(_) => None,
+            // `observe` already falls back for backends without versioned
+            // input. Any other error leaves the probe unverified, so it must
+            // not be published as a measurement.
+            Err(e) => return Err(e.to_string()),
         };
         Ok(Self { footage: probe(path)?, stamp })
     }
@@ -354,11 +356,17 @@ pub(crate) fn find_moved(
     f: &Footage,
 ) -> Option<Locations> {
     // A restricted check must not prefer a shorter suffix just because
-    // it cannot inspect a better match available to the project.
-    let paths = moved_candidates(project_dir, &f.path).into_iter().filter(|c| inventory.exists(c)).take_while(|c| services.exists(c)).filter_map(|hit| {
-        let (old_root, new_root) = moved_root(&f.path, &hit)?;
-        moved_footage(f, |q| if q == f.path { Some(hit.clone()) } else { remap(q, &old_root, &new_root) })
-    });
+    // it cannot inspect a better match available to the project. Only a
+    // confirmed absence is skipped: a refused path stops the search.
+    let allowed = |c: &String| inventory.allows(c) && services.allows(c);
+    let paths = moved_candidates(project_dir, &f.path)
+        .into_iter()
+        .filter(|c| !allowed(c) || inventory.exists(c))
+        .take_while(|c| allowed(c) && services.exists(c))
+        .filter_map(|hit| {
+            let (old_root, new_root) = moved_root(&f.path, &hit)?;
+            moved_footage(f, |q| if q == f.path { Some(hit.clone()) } else { remap(q, &old_root, &new_root) })
+        });
     Locations::check(services, importer, paths)
 }
 
@@ -426,11 +434,13 @@ pub(crate) fn moved_with(s: &Session, item: ItemId, old_path: &str, new_path: &s
                 Some(&nf.path) != relative.as_ref() && parts(&nf.path).len() == dir_parts.len() + 1
             })
         };
+        // Skip a confirmed absence; a refused location stops the search.
+        let allowed = |nf: &Footage| s.services.allows(&nf.path) && services.allows(&nf.path);
         let paths = same_place
             .into_iter()
             .chain(std::iter::once_with(same_folder).flatten())
-            .filter(|nf| present(s.services.as_ref(), &s.stored_paths, nf))
-            .take_while(|nf| present(services.as_ref(), &s.stored_paths, nf));
+            .filter(|nf| !allowed(nf) || present(s.services.as_ref(), &s.stored_paths, nf))
+            .take_while(|nf| allowed(nf) && present(services.as_ref(), &s.stored_paths, nf));
         if let Some(locations) = Locations::check(services.as_ref(), s.importer.as_deref(), paths) {
             found.push((id, locations));
         }
@@ -478,6 +488,11 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let mut found = moved_with(s, item, &old.path, &path);
     if !main.check_version(services.as_ref()).map_err(|e| bad(CMD, e.to_string()))? || (main.stamp.is_none() && !services.exists(&main.footage.path)) {
         return Err(bad(CMD, "footage changed during relink; try again"));
+    }
+    // The grant can change while companions are probed; a refused frame
+    // stops the sequence from rendering. A permitted missing one does not.
+    if s.agent_footage.is_some() && !main.authorized(services.as_ref()) {
+        return Err(bad(CMD, "selected footage is outside the project folders"));
     }
     found.insert(0, (item, main.footage));
     apply(s, "Relink Footage", found)

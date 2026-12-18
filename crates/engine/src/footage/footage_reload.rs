@@ -271,13 +271,20 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool) -> crate::Result<(usi
     // A browser probe installs bytes shared by every edit of this path. Check the
     // most restrictive clock before even an indexed sibling can update the pool.
     if !undoable {
+        let own: Vec<&Footage> = ids
+            .iter()
+            .filter_map(|id| match s.project.item(*id).map(|i| &i.kind) {
+                Some(ItemKind::Footage(f)) => Some(f),
+                _ => None,
+            })
+            .collect();
+        let targets: BTreeSet<&str> = own.iter().map(|f| f.path.as_str()).collect();
+        // An enabled proxy of the same file decodes those shared bytes too.
+        let proxies =
+            s.project.items.values().filter_map(|i| i.proxy.as_deref().filter(|p| p.enabled && targets.contains(p.footage.path.as_str()))).map(|p| &p.footage);
         let mut checked = BTreeSet::new();
-        for id in ids {
-            if let Some(ItemKind::Footage(f)) = s.project.item(*id).map(|i| &i.kind)
-                && f.mpeg_picture_clock
-                && checked.insert(&f.path)
-                && (s.stored_paths.check(f).is_err() || !importer.can_refresh_picture_source(&f.path))
-            {
+        for f in own.iter().copied().chain(proxies) {
+            if f.mpeg_picture_clock && checked.insert(&f.path) && (s.stored_paths.check(f).is_err() || !importer.can_refresh_picture_source(&f.path)) {
                 failed.insert(f.path.clone());
             }
         }
@@ -684,6 +691,31 @@ mod watcher_tests {
             let f = Footage { path: path.clone(), kind: FootageKind::Video, mpeg_picture_clock, ..Default::default() };
             project.add_item("shared", Default::default(), None, ItemKind::Footage(f));
         }
+        s.footage_stamps.insert(path.clone(), (1, 1));
+        let result = apply_stamps(&mut s, vec![(path, Some((2, 1)))]).unwrap();
+        assert_eq!(result, json!({"files":0,"reloaded":0}));
+    }
+
+    #[test]
+    fn a_deferred_browser_source_cannot_be_replaced_under_an_enabled_picture_clock_proxy() {
+        struct Browser;
+        impl crate::Importer for Browser {
+            fn probe(&self, _: &str) -> Result<Footage, String> {
+                panic!("must not publish the candidate bytes")
+            }
+            fn can_refresh_picture_source(&self, _: &str) -> bool {
+                false
+            }
+        }
+        let mut s = Session { importer: Some(Arc::new(Browser)), ..Default::default() };
+        let path = "both.ts".to_string();
+        let f = Footage { path: path.clone(), kind: FootageKind::Video, ..Default::default() };
+        let project = Arc::make_mut(&mut s.project);
+        project.add_item("indexed", Default::default(), None, ItemKind::Footage(f.clone()));
+        let other = Footage { path: "original.mov".into(), ..f.clone() };
+        let id = project.add_item("proxied", Default::default(), None, ItemKind::Footage(other));
+        let proxy = effectcraft_project::Proxy { footage: Footage { mpeg_picture_clock: true, ..f }, enabled: true };
+        project.item_mut(id).unwrap().proxy = Some(Box::new(proxy));
         s.footage_stamps.insert(path.clone(), (1, 1));
         let result = apply_stamps(&mut s, vec![(path, Some((2, 1)))]).unwrap();
         assert_eq!(result, json!({"files":0,"reloaded":0}));

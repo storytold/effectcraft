@@ -1149,14 +1149,15 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     let services = s.selected_services();
     // An agent request may select only footage both its own and the project's
     // policy allow, every sequence frame included. Name no path in the error.
-    if s.agent_footage.is_some() {
+    let frames_selectable = || {
         let frames: Vec<&str> = match &src {
             crate::sequence::Source::File(file) => vec![file.as_str()],
             crate::sequence::Source::Sequence { files, .. } => files.iter().map(String::as_str).collect(),
         };
-        if frames.is_empty() || frames.iter().any(|p| !services.exists(p)) {
-            return Err(bad("file.replaceFootage", "selected footage is outside the project folders"));
-        }
+        !frames.is_empty() && frames.iter().all(|p| services.exists(p))
+    };
+    if s.agent_footage.is_some() && !frames_selectable() {
+        return Err(bad("file.replaceFootage", "selected footage is outside the project folders"));
     }
     // Replace also locates moved media. Existing MPEG-2 edits address the source on their saved clock.
     let origin = match (&src, existing) {
@@ -1173,13 +1174,19 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     let scoped = s.agent_footage.is_some();
     let first = src.path();
     let (svc, imp) = (services.as_ref(), importer.as_ref());
-    let mut selected = match origin {
-        Some(clock) if scoped => Candidate::probe(svc, imp, first, clock),
-        Some(clock) => Candidate::measure(svc, imp, first, false, |p| imp.probe_with_origin(p, clock)),
-        None => Candidate::measure(svc, imp, first, scoped, |p| imp.probe(p)),
-    }
-    .map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-    let picture_checked = scoped && origin == Some(true);
+    // The stream-only picture-clock probe has no stream for a still. An
+    // explicit replacement may change the media type, so it falls back to the
+    // checked general probe; the strict check below still guards a picture clock.
+    let (selected, picture_checked) = match origin {
+        Some(true) if scoped => match Candidate::probe(svc, imp, first, true) {
+            Ok(candidate) => (Ok(candidate), true),
+            Err(_) => (Candidate::probe(svc, imp, first, false), false),
+        },
+        Some(clock) if scoped => (Candidate::probe(svc, imp, first, clock), false),
+        Some(clock) => (Candidate::measure(svc, imp, first, false, |p| imp.probe_with_origin(p, clock)), false),
+        None => (Candidate::measure(svc, imp, first, scoped, |p| imp.probe(p)), false),
+    };
+    let mut selected = selected.map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let mut f = crate::sequence::as_source(importer.as_ref(), &src, s.sequence_rate(), selected.footage.clone());
     // A single-file source comes back as a still; an inherited sequence kind keeps it a
     // one-frame sequence, so a later default replacement still brings numbered runs (#2073).
@@ -1215,7 +1222,8 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // The picture-clock requirement above is separate: any selection that
     // changed or disappeared while companions were probed is refused.
-    if !selected.recheck(services.as_ref()).unwrap_or(false) {
+    // The version covers only the first frame; recheck every selected frame.
+    if !selected.recheck(services.as_ref()).unwrap_or(false) || (scoped && !frames_selectable()) {
         return Err(bad("file.replaceFootage", "footage changed or could not be verified during replacement; try again"));
     }
     let relinked: Vec<u64> = moved.iter().map(|(id, _)| id.0).collect();

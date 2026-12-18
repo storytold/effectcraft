@@ -54,23 +54,20 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
             // A path that is not followed is never looked for (the item stays missing).
             let followed = stored.check(f).is_ok();
             let exists = |p: &str| stored.exists(services.as_ref(), p);
-            let present = followed
-                && if f.sequence.is_empty() {
-                    exists(&f.path)
-                } else {
-                    // A sequence is there while any of its frames is (missing frames render as
-                    // placeholders, as in After Effects).
-                    exists(&f.path) || f.sequence.iter().any(|p| exists(p))
-                };
+            let present = available(&stored, services.as_ref(), f);
+            let scoped = !std::sync::Arc::ptr_eq(&services, &inventory);
             // A narrower request cannot mark a project file missing or
             // substitute another file for one it cannot see.
-            if !present
-                && followed
-                && !std::sync::Arc::ptr_eq(&services, &inventory)
-                && std::iter::once(&f.path).chain(&f.sequence).any(|p| stored.exists(inventory.as_ref(), p))
-            {
+            let hidden = || scoped && followed && std::iter::once(&f.path).chain(&f.sequence).any(|p| stored.exists(inventory.as_ref(), p));
+            if !present && hidden() {
                 continue;
             }
+            // A failed probe says nothing about the file: look again, since it can
+            // vanish while being read. One that is still there keeps its saved metadata.
+            let after_failure = || {
+                let gone = !available(&stored, services.as_ref(), f);
+                (!gone || !hidden()).then_some(Found::Missing(gone))
+            };
             // Moved with the project: the same place under the project's folder.
             if !present
                 && !j.proxy
@@ -94,16 +91,15 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
                 };
                 if let Some(candidate) = candidate {
                     found.push((j, Found::Verified(Box::new(candidate))));
-                } else {
-                    // The file is back at its saved path. Keep its original
-                    // interpretation when we cannot recover matching metadata.
-                    found.push((j, Found::Missing(false)));
+                } else if let Some(missing) = after_failure() {
+                    // Keep its original interpretation when we cannot
+                    // recover matching metadata.
+                    found.push((j, missing));
                 }
                 continue;
             }
             // A narrower request decodes only the handle its policy opened. Every
             // measurement keeps the version it read, rechecked before the repair.
-            let scoped = !std::sync::Arc::ptr_eq(&services, &inventory);
             let probed = importer.as_deref().filter(|_| needs_probe).map(|imp| -> Result<Candidate, String> {
                 let measure = |path: &str, probe: &dyn Fn(&str) -> Result<Footage, String>| Candidate::measure(services.as_ref(), imp, path, scoped, probe);
                 match f.kind {
@@ -135,13 +131,24 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
                 Some(Ok(candidate)) if candidate.footage.mpeg_picture_clock == f.mpeg_picture_clock => {
                     found.push((j, Found::Verified(Box::new(candidate))));
                 }
-                _ => found.push((j, Found::Missing(!present))),
+                Some(_) => {
+                    if let Some(missing) = after_failure() {
+                        found.push((j, missing));
+                    }
+                }
+                None => found.push((j, Found::Missing(!present))),
             }
         }
         ctl.progress(total, total);
         let apply: crate::jobs::Apply = Box::new(move |s: &mut Session| Ok(apply(s, found, services.as_ref())));
         Ok(apply)
     })
+}
+
+/// A sequence is there while any of its frames is (missing frames render as placeholders, as in
+/// After Effects). A path that is not followed is never looked for.
+fn available(stored: &crate::doc_path::StoredPaths, services: &dyn crate::Services, f: &Footage) -> bool {
+    stored.check(f).is_ok() && (stored.exists(services, &f.path) || f.sequence.iter().any(|p| stored.exists(services, p)))
 }
 
 /// A whole-file probe would measure the first page or the Photoshop canvas.
@@ -214,18 +221,19 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
                 }
                 // Discard stale measurements. A different file can still be
                 // present, and a narrower request cannot mark it missing.
-                !s.stored_paths.exists(s.services.as_ref(), &cur.path)
+                !available(&s.stored_paths, s.services.as_ref(), cur)
             }
             Found::Moved(locations) => {
-                if let Some(nf) = locations.current(services) {
+                // The original may have returned while the worker's proposed move
+                // was waiting: it wins over any copy.
+                let back = available(&s.stored_paths, s.services.as_ref(), cur);
+                if !back && let Some(nf) = locations.current(services) {
                     moved += 1;
                     *cur = nf;
                     changed = true;
                     continue;
                 }
-                // The original may have returned while the worker's proposed move
-                // was waiting. A stale candidate says nothing about its availability.
-                !s.stored_paths.exists(s.services.as_ref(), &cur.path)
+                !back
             }
         };
         missing += usize::from(unavailable);
@@ -497,6 +505,73 @@ mod tests {
         let result = apply(&mut s, vec![(source, Found::Moved(locations))], services.as_ref());
         assert_eq!(result, json!({"checked":1,"missing":1,"probed":0}));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if f.missing && f.path == "/old/project/plate.png"));
+    }
+
+    #[test]
+    fn a_returned_original_wins_over_a_still_valid_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.png");
+        let moved = dir.path().join("moved.png");
+        std::fs::write(&moved, b"plate").unwrap();
+        let mut s = session_with(&[original.to_str().unwrap()]);
+        let source = super::super::availability::sources(&s).pop().unwrap();
+        let id = source.id;
+        let recovered = Footage { path: moved.to_string_lossy().into_owned(), ..source.footage.clone() };
+        let services = s.recovery_services();
+        let locations = crate::commands::relink_moved::Locations::check(services.as_ref(), None, [recovered]).unwrap();
+        std::fs::write(&original, b"plate").unwrap();
+        let result = apply(&mut s, vec![(source, Found::Moved(locations))], services.as_ref());
+        assert_eq!(result, json!({"checked":1,"missing":0,"probed":0}));
+        assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if !f.missing && f.path == original.to_string_lossy()));
+    }
+
+    #[test]
+    fn a_stale_move_keeps_a_sequence_with_a_surviving_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("plate_001.png").to_string_lossy().into_owned();
+        let second = dir.path().join("plate_002.png").to_string_lossy().into_owned();
+        let moved = dir.path().join("moved.png");
+        std::fs::write(&second, b"plate").unwrap();
+        std::fs::write(&moved, b"plate").unwrap();
+        let mut s = Session::default();
+        let f = Footage {
+            path: first.clone(),
+            kind: FootageKind::Sequence,
+            sequence: vec![first, second],
+            width: 64,
+            height: 48,
+            has_video: true,
+            ..Default::default()
+        };
+        let id = std::sync::Arc::make_mut(&mut s.project).add_item("seq", crate::color::Label::None, None, ItemKind::Footage(f));
+        let source = super::super::availability::sources(&s).pop().unwrap();
+        let recovered = Footage { path: moved.to_string_lossy().into_owned(), sequence: vec![], ..source.footage.clone() };
+        let services = s.recovery_services();
+        let locations = crate::commands::relink_moved::Locations::check(services.as_ref(), None, [recovered]).unwrap();
+        std::fs::remove_file(moved).unwrap();
+        let result = apply(&mut s, vec![(source, Found::Moved(locations))], services.as_ref());
+        assert_eq!(result, json!({"checked":1,"missing":0,"probed":0}));
+        assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if !f.missing));
+    }
+
+    #[test]
+    fn a_file_that_vanishes_during_a_failed_probe_is_missing() {
+        struct Vanishing;
+        impl crate::Importer for Vanishing {
+            fn probe(&self, path: &str) -> Result<Footage, String> {
+                let _ = std::fs::remove_file(path);
+                Err("unreadable".into())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mov");
+        std::fs::write(&path, b"clip").unwrap();
+        let mut s = Session { importer: Some(std::sync::Arc::new(Vanishing)), ..Default::default() };
+        let f = Footage { path: path.to_string_lossy().into_owned(), kind: FootageKind::Video, ..Default::default() };
+        let id = std::sync::Arc::make_mut(&mut s.project).add_item("clip", crate::color::Label::None, None, ItemKind::Footage(f));
+        let r = s.execute("footage.check", json!({"wait":true})).unwrap();
+        assert_eq!(r, json!({"checked":1,"missing":1,"probed":0}));
+        assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if f.missing));
     }
 
     #[test]
