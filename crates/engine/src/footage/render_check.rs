@@ -205,6 +205,7 @@ impl Session {
                     let why = self
                         .footage
                         .problem(f)
+                        .or_else(|| f.mpeg_picture_clock.then(|| self.footage.clock_problem(f)).flatten())
                         .map(|why| if why.contains(&f.path) { why } else { format!("{}: {why}", f.path) })
                         .or_else(|| f.missing.then(|| missing_text(&f.path, proxy)));
                     (f.path.as_str(), why)

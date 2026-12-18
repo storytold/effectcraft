@@ -272,6 +272,8 @@ impl EffectcraftApp {
     /// `Context::request_discard` replays.
     pub fn tick(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         self.now = self.clock.now();
+        // A hidden waveform row never asks for its summary while its footage is offline.
+        self.waveforms.observe(&self.session.project);
         // Preview workers share the export's GPU, but are outside its in-flight limit.
         self.frames.suspend_background(self.session.is_rendering());
         // The compositor exists before the first paint and while hidden (device-loss handling
