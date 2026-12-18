@@ -201,7 +201,7 @@ fn blend_beside(@builtin(global_invocation_id) gid: vec3<u32>) {
         let body_classic = body_mode == 6u || body_mode == 13u || body_mode == 24u;
         let ring_classic = ring_mode == 6u || ring_mode == 13u || ring_mode == 24u;
         if (body_classic || ring_classic) {
-            let partition = beside_full(body_mode, d, body, noise) + beside_full(ring_mode, d, ring, 1.0 - noise) - d;
+            let beside_sum = beside_full(body_mode, d, body, noise) + beside_full(ring_mode, d, ring, 1.0 - noise) - d;
             var k = 0.0;
             if (body_classic && body.w < 1.0) {
                 k = max(k, clamp(ring.w / (1.0 - body.w), 0.0, 1.0));
@@ -209,7 +209,7 @@ fn blend_beside(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (ring_classic && ring.w < 1.0) {
                 k = max(k, clamp(body.w / (1.0 - ring.w), 0.0, 1.0));
             }
-            o = o + k * (partition - o);
+            o = o + k * (beside_sum - o);
         }
         o.w = min(o.w, 1.0);
     }
