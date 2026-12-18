@@ -109,11 +109,17 @@ Readers can see updates in progress. If publication fails or the queue detects
 a stop through the end of the last file copy, the exporter tries to restore
 earlier writes in that output module. A stop may take until the current copy
 finishes. The exporter reports each file it could not restore or remove.
-If cleanup fails, check those files before retrying. **Skip Existing Files** can
-otherwise reuse a partial frame. If restoration fails, the error gives a recovery
-file and each original's byte offset and length. Copy those ranges to separate
-files before retrying. The recovery file is in temporary storage, so recover it
-before the system cleans that folder. Delete it once the originals are safe.
+If restoration fails, the error gives a temporary recovery file and each
+original's byte offset and length. Copy those ranges to separate files before
+the system cleans the temporary folder. Verify the copies before deleting the
+recovery file.
+
+Check every reported path, including any moved output folder. Before retrying
+with **Skip Existing Files**, restore each damaged destination from its saved
+copy or remove the damaged file so the exporter recreates it. Otherwise the
+exporter can reuse a partial frame. First verify that the file belongs to this
+export. If another file now occupies that path or you are unsure, leave it
+alone and render to a new folder.
 When cleanup finds a different file under an output name, it leaves that file
 alone or puts it back. If it cannot put it back, the error names the saved copy.
 

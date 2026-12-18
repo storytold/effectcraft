@@ -300,9 +300,11 @@ impl Written {
         self.replacements.clear();
         let mut failures = Vec::new();
         for (path, guard) in self.direct.drain(..) {
-            let result = guard.remove(&path, || {});
-            if let Err(e) = result
-                && e.kind() != io::ErrorKind::NotFound
+            // A missing name cannot confirm cleanup of a tracked frame:
+            // its parent may have moved before strict publication failed.
+            let tracked = !matches!(guard, Direct::Plain);
+            if let Err(e) = guard.remove(&path, || {})
+                && (tracked || e.kind() != io::ErrorKind::NotFound)
             {
                 failures.push(format!("{path}: {e}"));
             }
@@ -512,6 +514,26 @@ mod cleanup_tests {
         }
         assert_eq!(files.remove(), None);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_publication_reports_new_frames_in_a_moved_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let frames = dir.path().join("frames");
+        fs::create_dir(&frames).unwrap();
+        let old = frames.join("existing.png");
+        let new = frames.join("new.png");
+        fs::write(&old, b"old").unwrap();
+        let mut files = Written::default();
+        files.stream(old.to_str().unwrap(), true).unwrap().finish().unwrap();
+        files.stream(new.to_str().unwrap(), true).unwrap().finish().unwrap();
+        let moved = dir.path().join("moved");
+        fs::rename(&frames, &moved).unwrap();
+        assert!(files.publish(None).is_err());
+        assert!(files.remove().is_some_and(|why| why.contains(new.to_str().unwrap())));
+        assert_eq!(fs::read(moved.join("existing.png")).unwrap(), b"old");
+        assert!(moved.join("new.png").exists());
     }
 
     #[cfg(unix)]
