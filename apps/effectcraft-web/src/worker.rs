@@ -21,10 +21,12 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use effectcraft_engine::Session;
 use effectcraft_engine::offload::{Inbox, Offload, WorkerReply, WorkerRequest};
+use effectcraft_engine::project::render_queue::OutputFormat;
+use effectcraft_engine::render_queue::LocalFuture;
+use effectcraft_engine::{ExportJob, ExportResult, Exporter, Session};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
@@ -148,6 +150,50 @@ pub(crate) fn post_store(path: &str, data: &[u8]) {
     post(&obj(&[("type", "store".into()), ("path", path.into()), ("bytes", buf.clone().into())]), Some(&js_sys::Array::of1(&buf)));
 }
 
+/// A worker can be terminated between any two messages. Transfer the
+/// completed strict module in a single post, independent of later modules.
+struct WorkerExporter(effectcraft_host::FileExporter);
+
+impl Exporter for WorkerExporter {
+    fn formats(&self) -> Vec<OutputFormat> {
+        self.0.formats()
+    }
+
+    fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+        effectcraft_engine::render::passes::block_on(self.export_async(job, progress))
+    }
+
+    fn export_async<'a>(&'a self, job: &'a ExportJob<'a>, progress: &'a mut dyn FnMut(u64, u64) -> bool) -> LocalFuture<'a, Result<ExportResult, String>> {
+        if !job.strict_footage {
+            return self.0.export_async(job, progress);
+        }
+        Box::pin(async move {
+            let pending = Arc::new(Mutex::new(Vec::new()));
+            let output = pending.clone();
+            let sink: Arc<effectcraft_export::Sink> = Arc::new(move |path: &str, data| {
+                output.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((path.to_owned(), data));
+            });
+            let result = effectcraft_host::FileExporter { sink: Some(sink) }.export_async(job, progress).await;
+            // On failure the strict exporter can deliver only a diagnostic log.
+            let files = js_sys::Array::new();
+            let transfer = js_sys::Array::new();
+            for (path, data) in std::mem::take(&mut *pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) {
+                let buf = js_sys::Uint8Array::from(&data[..]).buffer();
+                files.push(&js_sys::Array::of2(&path.into(), &buf));
+                transfer.push(&buf);
+            }
+            if files.length() != 0 {
+                let scope: web_sys::DedicatedWorkerGlobalScope = js_sys::global().unchecked_into();
+                let msg = obj(&[("type", "module".into()), ("files", files.into())]);
+                if let Err(e) = scope.post_message_with_transfer(&msg, &transfer) {
+                    return result.and(Err(format!("could not send render output: {e:?}")));
+                }
+            }
+            result
+        })
+    }
+}
+
 /// Set up the worker's engine session (called once by `web/worker.js`).
 #[wasm_bindgen(js_name = workerInit)]
 pub fn worker_init() {
@@ -167,7 +213,7 @@ pub fn worker_init() {
         importer: Some(Arc::new(crate::files::WebImporter { pool })),
         expr: Some(Arc::new(effectcraft_expr::Expressions)),
         expr_check: Some(effectcraft_expr::check_syntax),
-        exporter: Some(Arc::new(effectcraft_host::FileExporter { sink: Some(sink) })),
+        exporter: Some(Arc::new(WorkerExporter(effectcraft_host::FileExporter { sink: Some(sink) }))),
         ..Default::default()
     };
     SESSION.with(|c| *c.borrow_mut() = Some(s));

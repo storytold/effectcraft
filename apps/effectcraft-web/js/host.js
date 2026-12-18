@@ -363,7 +363,10 @@ export function workerRun(id, json, files, base, onMessage) {
   }
   running.set(id, w);
   w.ready.then(() => {
+    if (running.get(id) !== w) return;
     w.worker.onmessage = (e) => {
+      // Stop can race an already queued transfer or Done.
+      if (running.get(id) !== w) return;
       const m = e.data;
       if (m.type === "reply") {
         onMessage("reply", m.json, null, null);
@@ -371,6 +374,9 @@ export function workerRun(id, json, files, base, onMessage) {
           running.delete(id);
           idle.push(w);
         }
+      } else if (m.type === "module") {
+        // One event: neither Stop nor the next download flush can split a sequence.
+        for (const [path, bytes] of m.files) onMessage("file", null, path, new Uint8Array(bytes));
       } else if (m.type === "file") {
         onMessage("file", null, m.path, new Uint8Array(m.bytes));
       } else if (m.type === "store") {
@@ -380,7 +386,9 @@ export function workerRun(id, json, files, base, onMessage) {
         if (jobStats.length > 16) jobStats.shift();
       }
     };
-    w.worker.onerror = (e) => {
+    // A transfer the receiver cannot deserialize must fail the job before Done.
+    w.worker.onmessageerror = w.worker.onerror = (e) => {
+      if (running.get(id) !== w) return;
       running.delete(id);
       onMessage("error", String(e.message || "worker error"), null, null);
       w.worker.terminate();
@@ -394,6 +402,7 @@ export function workerRun(id, json, files, base, onMessage) {
     w.worker.postMessage({ type: "job", json });
   }, (e) => {
     // The worker didn't start (#216): the job fails and the worker goes.
+    if (running.get(id) !== w) return;
     running.delete(id);
     w.worker.terminate();
     onMessage("error", String(e.message || e), null, null);

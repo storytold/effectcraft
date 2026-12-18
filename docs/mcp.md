@@ -125,6 +125,8 @@ alone or puts it back. If it cannot put it back, the error names the saved copy.
 
 For jobs that deliver downloads, strict export holds all encoded files for one
 output module in memory until rendering succeeds and the final stop check passes.
+The browser receives each completed module in one message. Stopping a worker
+discards undelivered modules, but leaves completed downloads alone.
 A failed or stopped render can still produce a diagnostic log.
 
 If two items share an output path, a strict render first excludes an item whose
