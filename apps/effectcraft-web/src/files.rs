@@ -185,6 +185,9 @@ impl effectcraft_engine::Importer for WebImporter {
     fn probe_noting(&self, path: &str) -> Result<(Footage, Option<String>), String> {
         self.probe_bytes(path, true)
     }
+    fn can_refresh_picture_source(&self, path: &str) -> bool {
+        get(path).is_some_and(|bytes| effectcraft_media::probe_picture_clock_bytes(path, bytes).is_ok())
+    }
     fn probe_with_origin(&self, path: &str, mpeg_picture_clock: bool) -> Result<Footage, String> {
         self.probe_bytes(path, mpeg_picture_clock).map(|(footage, _)| footage)
     }

@@ -223,6 +223,12 @@ pub trait Importer: Send + Sync {
     /// Probe one file and return footage metadata. Image sequences are the engine's
     /// ([`sequence`]): it groups numbered stills and probes their first file here.
     fn probe(&self, path: &str) -> std::result::Result<effectcraft_project::Footage, String>;
+    /// Memory-backed importers share one byte source between all edits of a path.
+    /// Before replacing it in an automatic scan, check that picture-clock edits can
+    /// still use those bytes. On disk the replacement has already happened.
+    fn can_refresh_picture_source(&self, _path: &str) -> bool {
+        true
+    }
     /// Re-probe an existing edit using its saved MPEG-2 clock.
     /// Importers without MPEG support can use the ordinary probe.
     fn probe_with_origin(&self, path: &str, _mpeg_picture_clock: bool) -> std::result::Result<effectcraft_project::Footage, String> {
