@@ -908,8 +908,10 @@ impl Session {
                 WorkerReply::Item { update } => crate::render_queue::lock(&shared.updates).push(update),
                 WorkerReply::Failed { error } => {
                     log::warn!("render worker: {error}");
-                    let cur = crate::render_queue::lock(&shared.state).current;
-                    if let Some(id) = cur {
+                    // Items run in job order and each ends with one Finished reply, so the
+                    // failing item is the first without one. Throttled progress snapshots can
+                    // still name the previous item.
+                    if let Some(&id) = remote.ids.iter().find(|id| !shared.ended(**id)) {
                         crate::render_queue::lock(&shared.updates).push(ItemUpdate::Finished {
                             id,
                             status: RenderStatus::Failed(error),

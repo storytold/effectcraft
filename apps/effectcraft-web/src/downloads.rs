@@ -52,7 +52,8 @@ fn entry_names(files: &Outputs) -> Vec<String> {
     let numbered = names.iter().any(|name| {
         name.len() > u16::MAX as usize
             || craft_zip::has_traversal_component(name)
-            || name.split('/').any(|s| s.is_empty() || s == ".")
+            // Windows extractors drop a trailing dot or space: `clip.mp4.` would become `clip.mp4`.
+            || name.split('/').any(|s| s.is_empty() || s == "." || s.ends_with(['.', ' ']))
             || !seen.insert(name.to_lowercase())
     });
     // Check after collecting every name. Case folding can put the child
@@ -340,6 +341,15 @@ mod tests {
                 let leaf = path.rsplit('/').next().unwrap();
                 assert_eq!(zip.read(&format!("{i:08}/{leaf}"), 1).unwrap().as_deref(), Some(data.as_ref()));
             }
+        }
+    }
+
+    #[test]
+    fn a_folder_that_differs_only_by_a_trailing_dot_or_space_extracts_separately() {
+        for parent in ["shot.mp4.", "shot.mp4 "] {
+            let frames = Outputs::from([("/out/shot.mp4".to_owned(), Arc::from([1])), (format!("/out/{parent}/frame.mp4"), Arc::from([2]))]);
+            let bytes = archive(&frames);
+            assert_eq!(names(&bytes), ["00000000/shot.mp4", "00000001/frame.mp4"], "{parent:?}");
         }
     }
 

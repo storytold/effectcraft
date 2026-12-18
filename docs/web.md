@@ -102,11 +102,14 @@ session so you can import them. They do not persist across visits.
 
 ### Render downloads
 
-Strict renders hold each output module until it succeeds. The browser limits each
-such module to 256 MiB of encoded media, including all frames in a sequence. If a
-module is too large, it fails before sending any media. A diagnostic log can still
-download. Shorten the range, reduce the frame size or use a more compressed format.
-The worker sends each completed module separately.
+Strict renders hold each output segment until it succeeds. Without Segment
+Sequences or Segment Movie Files, the whole output module is one segment. The
+browser limits each segment to 256 MiB of encoded media, including all of its
+frames. If a segment is too large, it fails before sending any media, and earlier
+segments of the same item that already succeeded remain in **Render Downloads**.
+A diagnostic log can still download. Shorten the range, reduce the frame size, use
+a more compressed format or use a smaller segment size. The worker sends each
+completed segment separately, as its own download batch.
 
 A single file downloads directly. The page groups multiple files into a ZIP.
 When the estimated ZIP size exceeds 64 MiB, choose each numbered part from
@@ -119,8 +122,9 @@ Pending downloads can hold up to 512 MiB per tab, including files awaiting
 packaging. If a strict module would exceed that limit, the render item fails
 before the page accepts any of its files. With **Allow Missing**, files already
 accepted remain available. Download or dismiss earlier parts and retry.
-**Dismiss** discards a render’s pending parts. Reloading the page clears all of
-them. Once the page sends a part to the browser it cannot tell whether you
+**Dismiss** discards one batch's pending parts. Stop does not discard segments
+the page already received, even if the item then shows User Stopped: dismiss
+them in **Render Downloads**. Reloading the page clears all of them. Once the page sends a part to the browser it cannot tell whether you
 saved it. Check the browser’s downloads for blocked or cancelled transfers.
 
 ### Background jobs: Web Workers

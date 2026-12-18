@@ -76,6 +76,7 @@ host.workerRun(7, "{}", [], "http://localhost/", (kind, size, path, bytes) => {
   if (kind === "file") downloads.push([path, bytes[0]]);
   // The page downloads earlier outputs before taking a module, so it never holds two.
   if (kind === "module") downloads.push(["module", size]);
+  if (kind === "sealed") downloads.push(["sealed"]);
 });
 await Promise.resolve(); // reuse the idle worker before its automatic Done
 const active = workers[0];
@@ -83,11 +84,11 @@ const batch = structuredClone({ type: "module", files: [["one", red.buffer], ["t
   transfer: [red.buffer, blue.buffer],
 });
 active.onmessage({ data: batch });
-assert.deepEqual(downloads, [["module", 1024], ["one", 1], ["two", 2]]);
+assert.deepEqual(downloads, [["module", 1024], ["one", 1], ["two", 2], ["sealed"]]);
 host.workerCancel(7);
 active.onmessage({ data: batch });
 await tick();
-assert.equal(downloads.length, 3, "a late module was discarded");
+assert.equal(downloads.length, 4, "a late module was discarded");
 assert.equal(host.workerStats().idle, 0, "a terminated worker cannot return to the pool");
 
 // A failed transfer cannot be followed by a successful Done.
