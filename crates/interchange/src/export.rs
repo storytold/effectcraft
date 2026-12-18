@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use effectcraft_keyframe::{Interp, Value};
-use effectcraft_project::{Comp, Footage, FootageKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Project, Property};
+use effectcraft_project::{Comp, Footage, FootageKind, FrameBlend, ItemId, ItemKind, Layer, LayerId, LayerSource, Project, Property};
 use effectcraft_time::{FrameRate, Tick};
 use filmcraft_geom::Vec2;
 use filmcraft_media::{AudioStreamInfo, Generator, MediaInfo, MediaKind, VideoStreamInfo};
@@ -155,11 +155,7 @@ fn unsupported(project: &Project, comp: &Comp, l: &Layer, format: TimelineFormat
     }
     // Responsive Design keeps protected regions at 1x inside a stretched precomp, which the
     // uniform stretch used for planning can't map. Time Remap takes precedence.
-    if remap.is_none()
-        && let LayerSource::Comp { item } = l.source
-        && (l.stretch - 100.0).abs() > 1e-9
-        && project.comp(item).is_some_and(|c| c.markers.iter().any(|m| m.protected && m.duration > Tick::ZERO))
-    {
+    if remap.is_none() && responsive_time(project, l) {
         return Some("Responsive Design time".into());
     }
     let mut expr = false;
@@ -180,6 +176,39 @@ fn unsupported(project: &Project, comp: &Comp, l: &Layer, format: TimelineFormat
         return Some("preserve underlying transparency".into());
     }
     None
+}
+
+/// Whether the renderer plays this precomp with Responsive Design time (render's
+/// `responsive_source_time`): a positive stretch other than 100% that the unprotected parts can
+/// absorb. A reversed or too-short instance plays with the ordinary stretch.
+fn responsive_time(project: &Project, l: &Layer) -> bool {
+    let LayerSource::Comp { item } = l.source else { return false };
+    let Some(c) = project.comp(item) else { return false };
+    if (l.stretch - 100.0).abs() <= 1e-9 || l.stretch <= 0.0 {
+        return false;
+    }
+    let d = c.duration.seconds();
+    let mut regions: Vec<(f64, f64)> = c
+        .markers
+        .iter()
+        .filter(|m| m.protected && m.duration > Tick::ZERO)
+        .map(|m| (m.time.seconds().clamp(0.0, d), (m.time + m.duration).seconds().clamp(0.0, d)))
+        .filter(|(a, b)| b > a)
+        .collect();
+    if regions.is_empty() {
+        return false;
+    }
+    regions.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut protected, mut end) = (0.0, f64::NEG_INFINITY);
+    for (a, b) in regions {
+        let a = a.max(end);
+        if b > a {
+            protected += b - a;
+        }
+        end = end.max(b);
+    }
+    let unprotected = d - protected;
+    unprotected <= 1e-9 || (d * l.stretch / 100.0 - protected) / unprotected > 1e-9
 }
 
 /// Whether a precomp layer overrides its comp's Essential Properties. A nested sequence is shared
@@ -291,13 +320,47 @@ fn picture_order(p: &Project, root: ItemId) -> Vec<ItemId> {
     order
 }
 
+/// Layers whose movie would carry an Essential Properties override. A rendered parent
+/// replaces its entire subtree, so losing that movie can lose a descendant override too.
+/// Walk shared sources once. For non-linear timing we cannot rule out an active descendant.
+pub fn override_carriers(p: &Project, root: ItemId) -> HashSet<(ItemId, LayerId)> {
+    let mut sources = HashSet::new();
+    let mut carriers = HashSet::new();
+    for id in picture_order(p, root).into_iter().rev() {
+        let Some(comp) = p.comp(id) else { continue };
+        for layer in &comp.layers {
+            let LayerSource::Comp { item } = layer.source else { continue };
+            if layer.switches.video
+                && !layer.switches.guide
+                && !layer.switches.adjustment
+                && clip_span(layer, comp).is_some()
+                && (sources.contains(&item) || instance_overrides(p, layer))
+            {
+                sources.insert(id);
+                carriers.insert((id, layer.id));
+            }
+        }
+    }
+    carriers
+}
+
 /// The source tick a constant Time Remap holds (animated or expression-driven remaps vary).
 fn static_hold(l: &Layer) -> Option<Tick> {
     l.props.get("timeRemap").filter(|p| !p.is_animated() && !p.has_expression()).map(|h| Tick::from_seconds_f64(h.value.as_f64()))
 }
 
-fn source_span(l: &Layer, start: Tick, end: Tick) -> Range<Tick> {
-    if let Some(held) = static_hold(l) {
+/// The nested comp time a constant hold shows: floored to the source comp's frames when it
+/// preserves its frame rate, as the renderer's `nested_time` does.
+fn held_sample(p: &Project, l: &Layer) -> Option<Tick> {
+    let held = static_hold(l)?;
+    Some(match l.source {
+        LayerSource::Comp { item } => p.comp(item).filter(|c| c.preserve_frame_rate).map_or(held, |c| c.frame_rate.snap(held)),
+        _ => held,
+    })
+}
+
+fn source_span(p: &Project, l: &Layer, start: Tick, end: Tick) -> Range<Tick> {
+    if let Some(held) = held_sample(p, l) {
         return held..held + Tick(1);
     }
     // Map the first and last included ticks. A reversed instance samples
@@ -380,9 +443,21 @@ impl PicturePlan {
                 if first >= l.out_point || visible.first().is_none_or(|r| sample(r.start) >= l.out_point) {
                     continue;
                 }
-                // A constant hold outside its source comp shows no picture.
-                if let (LayerSource::Comp { item }, Some(held)) = (&l.source, static_hold(l))
-                    && p.comp(*item).is_some_and(|c| held < Tick::ZERO || held >= c.duration)
+                // The parent trims showing this layer, as layer-clipped (start, end) pairs.
+                let showing = |r: &&Range<Tick>| sample(r.start) < l.out_point;
+                let clip = |r: &Range<Tick>| (sample(r.start).max(first), r.end.min(l.out_point));
+                // A constant hold or ordinary playback whose source time misses the nested comp
+                // shows no picture (the renderer's `covers` check). An animated or expression
+                // remap and Responsive Design time are not mapped here, so they keep their plan.
+                if let LayerSource::Comp { item } = l.source
+                    && let Some(src) = p.comp(item)
+                    && (if l.props.get("timeRemap").is_some() { static_hold(l).is_some() } else { !responsive_time(p, l) })
+                    && !visible.iter().take_while(showing).map(clip).any(|(start, end)| {
+                        let s = source_span(p, l, start, end);
+                        let lo = s.start.max(Tick::ZERO);
+                        let lo = if src.preserve_frame_rate { src.frame_rate.snap(lo) } else { lo };
+                        s.end > Tick::ZERO && lo < src.duration
+                    })
                 {
                     continue;
                 }
@@ -400,10 +475,17 @@ impl PicturePlan {
                     _ => continue,
                 }
                 if let LayerSource::Comp { item } = l.source {
+                    // Frame Mix and Pixel Motion also show the nested frame after each sample.
+                    let blend = p.comp(item).filter(|_| c.enable_frame_blending && l.switches.frame_blend != FrameBlend::Off).map(|s| s.frame_rate);
+                    let demand = |start, end| {
+                        let mut s = source_span(p, l, start, end);
+                        if let Some(rate) = blend {
+                            s.end = s.end.max(rate.tick_of(rate.frame_at(s.end - Tick(1)).saturating_add(1)) + Tick(1));
+                        }
+                        s
+                    };
                     let child = pending.entry(item).or_default();
-                    for r in visible.iter().take_while(|r| sample(r.start) < l.out_point) {
-                        let start = sample(r.start).max(first);
-                        let end = r.end.min(l.out_point);
+                    for (start, end) in visible.iter().take_while(showing).map(clip) {
                         // A constant hold maps every sample to the same tick.
                         if let Some(rate) = preserved.filter(|_| needs_samples.contains(&item) && static_hold(l).is_none()) {
                             // Only a further movie needs the individual samples.
@@ -412,11 +494,11 @@ impl PicturePlan {
                             for frame in rate.frame_at(start)..=rate.frame_at(end - Tick(1)) {
                                 budget = budget.checked_sub(1).ok_or(Error::TooManyTrims)?;
                                 let t = rate.tick_of(frame);
-                                child.push(source_span(l, t, t + Tick(1)));
+                                child.push(demand(t, t + Tick(1)));
                             }
                         } else {
                             budget = budget.checked_sub(1).ok_or(Error::TooManyTrims)?;
-                            child.push(source_span(l, start, end));
+                            child.push(demand(start, end));
                         }
                     }
                 }
@@ -480,6 +562,29 @@ struct Exporter<'a> {
     media: HashMap<String, fp::ItemId>,
     bins: HashMap<ItemId, fp::BinId>,
     stack: Vec<ItemId>,
+}
+
+/// Whether the sorted, merged parent trims show part of every frame at `rate` in `[start, end)`:
+/// a movie frame outside them is editable media nobody saw in the parent.
+fn shows_every_frame(trims: &[Range<Tick>], rate: FrameRate, start: Tick, end: Tick) -> bool {
+    if end <= start {
+        return true;
+    }
+    let (mut next, last) = (rate.frame_at(start), rate.frame_at(end - Tick(1)));
+    for r in trims {
+        let (a, b) = (r.start.max(start), r.end.min(end));
+        if a >= b {
+            continue;
+        }
+        if rate.frame_at(a) > next {
+            return false;
+        }
+        next = next.max(rate.frame_at(b - Tick(1)).saturating_add(1));
+        if next > last {
+            return true;
+        }
+    }
+    false
 }
 
 /// Clip timing derived from a layer.
@@ -679,7 +784,7 @@ impl Exporter<'_> {
                             ti.source_in = filmcraft_time::Tick::ZERO;
                             ti.speed = 1.0;
                             ti.reverse = false;
-                            if !self.pictures.ranges[&cid].iter().any(|span| span.start <= tm.start && span.end >= tm.start + tm.duration) {
+                            if !shows_every_frame(&self.pictures.ranges[&cid], rate, tm.start, tm.start + tm.duration) {
                                 self.out.has_trimmed_media = true;
                                 self.warn(format!(
                                     "Layer \"{}\": the editable movie includes frames outside the parent trims. Check the full movie before sharing.",

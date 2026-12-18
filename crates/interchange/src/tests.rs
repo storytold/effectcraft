@@ -1110,3 +1110,118 @@ fn static_holds_in_preserved_nests_charge_the_budget_once() {
     let root = comp_item(&mut p, "Root", root);
     assert_eq!(try_plan_prerender(&p, root, &ExportOptions::default()).unwrap().len(), 1);
 }
+
+/// A 3D (rendered-only) layer that needs its own movie.
+fn three_d(l: &mut Layer) {
+    l.switches.three_d = true;
+}
+
+/// Makes the nested comp 10 fps and preserve that rate when nested.
+fn preserved_10(c: &mut Comp) {
+    c.frame_rate = FrameRate::new(10, 1);
+    c.preserve_frame_rate = true;
+}
+
+#[test]
+fn a_reversed_precomp_ignores_protected_timing_and_stays_nested() {
+    let protect = |c: &mut Comp| c.markers.push(effectcraft_project::Marker { time: Tick::ZERO, duration: t(1.0), protected: true, ..Default::default() });
+    // Source runs from 4 s back to 2 s, which the renderer plays with the ordinary stretch.
+    let (p, root, _) = nest_one(4.0, protect, |l| {
+        l.stretch = -200.0;
+        l.start_time = t(8.0);
+    });
+    assert!(try_plan_prerender(&p, root, &ExportOptions::default()).unwrap().is_empty());
+}
+
+#[test]
+fn ordinary_playback_past_its_source_needs_no_movie() {
+    // The nested layer starts 2 s into a 1 s source: every sample is past its end.
+    let (p, root, _) = nest_one(
+        1.0,
+        |_| {},
+        |l| {
+            three_d(l);
+            l.start_time = t(-2.0);
+        },
+    );
+    assert!(try_plan_prerender(&p, root, &ExportOptions::default()).unwrap().is_empty());
+    // Half a second of source still shows.
+    let (p, root, id) = nest_one(
+        1.0,
+        |_| {},
+        |l| {
+            three_d(l);
+            l.start_time = t(-0.5);
+        },
+    );
+    assert_eq!(try_plan_prerender(&p, root, &ExportOptions::default()).unwrap(), [(root, id)]);
+}
+
+#[test]
+fn a_hold_in_a_preserved_source_uses_its_sampled_frame() {
+    // 0.98 s is past the 0.96 s source, but the renderer floors it to the frame at 0.9 s.
+    let (p, root, id) = nest_one(0.96, preserved_10, |l| {
+        three_d(l);
+        hold(l, 0.98, None);
+    });
+    assert_eq!(try_plan_prerender(&p, root, &ExportOptions::default()).unwrap(), [(root, id)]);
+    // A nested hold passes that frame on to the source's own layers.
+    let (p, root, _) = nest_one(
+        0.96,
+        |c| {
+            preserved_10(c);
+            three_d(&mut c.layers[0]);
+        },
+        |l| hold(l, 0.98, None),
+    );
+    let plan = try_plan_prerender(&p, root, &ExportOptions::default()).unwrap();
+    assert_eq!(plan.len(), 1);
+    assert_ne!(plan[0].0, root);
+}
+
+#[test]
+fn frame_mix_demands_the_next_nested_frame() {
+    for mix in [false, true] {
+        // A 10 fps source at 200%: the parent's first 0.2 s shows source [0, 0.1 s), and Frame
+        // Mix blends in the source frame at 0.1 s, where the 3D layer starts.
+        let (p, root, _) = nest_one(
+            1.0,
+            |c| {
+                c.frame_rate = FrameRate::new(10, 1);
+                three_d(&mut c.layers[0]);
+                c.layers[0].in_point = t(0.1);
+            },
+            |l| {
+                l.stretch = 200.0;
+                l.out_point = t(0.2);
+                if mix {
+                    l.switches.frame_blend = effectcraft_project::FrameBlend::FrameMix;
+                }
+            },
+        );
+        assert_eq!(try_plan_prerender(&p, root, &ExportOptions::default()).unwrap().len(), usize::from(mix), "frame mix {mix}");
+    }
+}
+
+#[test]
+fn the_sharing_warning_counts_movie_frames_outside_the_parent_trims() {
+    let opts = ExportOptions::default();
+    // A 10 fps preserved source shown for 0.05 s: its first frame (0 s) is all a parent sees.
+    for (frames, warned) in [(1, false), (2, true)] {
+        let (p, root, _) = nest_one(
+            1.0,
+            |c| {
+                preserved_10(c);
+                three_d(&mut c.layers[0]);
+                c.layers[0].out_point = t(0.1 * frames as f64);
+            },
+            |l| l.out_point = t(0.05),
+        );
+        let plan = try_plan_prerender(&p, root, &opts).unwrap();
+        assert_eq!(plan.len(), 1);
+        let movie = Prerendered { path: "/render/clip.mov".into(), width: W, height: H, frame_rate: FrameRate::new(10, 1), duration: t(0.1 * frames as f64) };
+        let out = export(&p, root, &opts, &HashMap::from([(plan[0], movie)])).unwrap();
+        assert_eq!(out.prerendered, 1);
+        assert_eq!(out.has_trimmed_media, warned, "{frames} frames");
+    }
+}

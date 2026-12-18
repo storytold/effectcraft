@@ -680,3 +680,57 @@ fn desktop_exit_waits_for_cancellation_and_preserves_the_last_file() {
     assert!(!f.path("Cut.xml").exists());
     assert_eq!(std::fs::read(movie).unwrap(), b"encoder finished");
 }
+
+/// An overridden instance between two frames of its comp (the comp's rate was lowered after the
+/// layer was placed) still shows in a faster parent, but its movie would sample only before the
+/// layer starts: a staged file without the override picture. The export refuses it.
+#[test]
+fn a_required_movie_that_never_samples_its_layer_is_refused() {
+    use effectcraft_time::{FrameRate, Tick};
+
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Inner", "width": 64, "height": 64, "frameRate": 100, "duration": 1})).unwrap();
+    let inner = s.active_comp_id().unwrap();
+    let red = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].clone();
+    s.execute("essential.addProperty", json!({"layer": red, "path": "transform/opacity", "name": "Fade"})).unwrap();
+    s.execute("comp.new", json!({"name": "Mid", "width": 64, "height": 64, "frameRate": 100, "duration": 1})).unwrap();
+    let mid = s.active_comp_id().unwrap();
+    let id = s.execute("layer.addItem", json!({"item": inner.0})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("essential.set", json!({"control": "Fade", "value": 25})).unwrap();
+    s.execute("comp.new", json!({"name": "Host", "width": 64, "height": 64, "frameRate": 100, "duration": 1})).unwrap();
+    let host = s.active_comp_id().unwrap();
+    s.execute("layer.addItem", json!({"item": mid.0})).unwrap();
+    let export = |s: &mut Session, name: &str| s.execute_checked("file.exportTimeline", json!({"comp": host.0, "path": tmp(name)}));
+    let refused = |r: crate::Result<serde_json::Value>| r.is_err_and(|e| e.to_string().contains("no frame at the composition's frame rate"));
+    // Before the rate change the movie samples the layer; the build has no encoder, so it
+    // still fails, but not for this reason.
+    let place = |s: &mut Session, rate: i64| {
+        let c = std::sync::Arc::make_mut(&mut s.project).comp_mut(mid).unwrap();
+        c.frame_rate = FrameRate::new(rate, 1);
+        let l = c.layers.iter_mut().find(|l| l.id.0 == id).unwrap();
+        (l.start_time, l.in_point, l.out_point) = (Tick::from_seconds_f64(0.05), Tick::from_seconds_f64(0.05), Tick::from_seconds_f64(0.09));
+    };
+    place(&mut s, 100);
+    assert!(!refused(export(&mut s, "Sampled.xml")));
+    place(&mut s, 10);
+    assert!(refused(export(&mut s, "Between.xml")));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_remapped_parent_movie_carries_its_descendant_override() {
+    let mut f = overridden_timeline("override-parent-movie");
+    f.s.exporter = None;
+    let host = f.s.active_comp_id().unwrap();
+    f.comp("Outer");
+    let outer = f.s.active_comp_id().unwrap();
+    f.s.execute("layer.addItem", json!({"item":host.0})).unwrap();
+    let layer = &mut std::sync::Arc::make_mut(&mut f.s.project).comp_mut(outer).unwrap().layers[0];
+    let mut remap = effectcraft_project::Property::new(9_000_000 + layer.id.0, "timeRemap", "Time Remap", effectcraft_keyframe::Value::Scalar(0.0));
+    remap.expr = Some(effectcraft_project::Expression { text: "time".into(), enabled: true });
+    layer.props.children.insert(0, effectcraft_project::Node::Prop(remap));
+    f.write("Cut.xml", b"earlier timeline");
+    let err = f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml")})).unwrap_err().to_string();
+    assert!(err.contains("Host") && err.contains("not available"), "{err}");
+    assert_eq!(f.read("Cut.xml"), b"earlier timeline");
+}

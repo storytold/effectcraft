@@ -120,6 +120,26 @@ struct PrerenderCx {
     cache_budget: usize,
 }
 
+/// The comp span a layer's movie renders: whole frames from its in point, at least one frame.
+fn movie_span(comp: &effectcraft_project::Comp, l: &effectcraft_project::Layer) -> (effectcraft_time::Tick, effectcraft_time::Tick) {
+    let start = comp.frame_rate.snap(l.in_point.max(effectcraft_time::Tick::ZERO));
+    (start, l.out_point.min(comp.duration).max(start + comp.frame_duration()))
+}
+
+/// Whether a frame of the layer's movie starts while the layer is active. A layer between two
+/// frames (its comp's rate changed after it was placed) bakes to a movie without its picture.
+fn movie_samples_layer(comp: &effectcraft_project::Comp, l: &effectcraft_project::Layer) -> bool {
+    let rate = comp.frame_rate;
+    let (start, end) = movie_span(comp, l);
+    let from = l.in_point.max(start);
+    let mut frame = rate.frame_at(from);
+    if rate.tick_of(frame) < from {
+        frame = frame.saturating_add(1);
+    }
+    let t = rate.tick_of(frame);
+    t < end.min(comp.duration) && t < l.out_point
+}
+
 /// Render one layer to ProRes 4444 with alpha over its in–out span; `progress` as the exporter's.
 fn prerender(
     cx: &PrerenderCx,
@@ -135,9 +155,7 @@ fn prerender(
     }
     let comp = project.comp(cid).ok_or("no composition")?;
     let l = comp.layer(lid).ok_or("no layer")?;
-    let fd = comp.frame_duration();
-    let start = comp.frame_rate.snap(l.in_point.max(effectcraft_time::Tick::ZERO));
-    let end = l.out_point.min(comp.duration).max(start + fd);
+    let (start, end) = movie_span(comp, l);
     let q = isolate(project, cid, lid).ok_or("no composition")?;
     let mut item = RenderQueueItem::new(0, cid);
     item.settings.time_span = TimeSpan::Custom { start, end };
@@ -288,7 +306,19 @@ fn export_timeline_work(
     if plan.len() > staging::MAX_MOVIES {
         return Err(format!("too many pre-render movies (limit {})", staging::MAX_MOVIES));
     }
+    let carriers = if plan.is_empty() { Default::default() } else { effectcraft_interchange::override_carriers(project, cid) };
     let n = plan.len() as u64;
+    let failure = |reason: String, files: &[String]| {
+        if cfg!(target_arch = "wasm32") || files.is_empty() {
+            reason
+        } else {
+            format!(
+                "{reason}. Timeline not published. {} earlier pre-render(s) may remain, starting with {}. Check project references before deleting them",
+                files.len(),
+                files[0]
+            )
+        }
+    };
     for (i, (c, l)) in (0u64..).zip(plan) {
         if ctl.cancelled() {
             return Err(crate::render_queue::CANCELLED.into());
@@ -296,10 +326,19 @@ fn export_timeline_work(
         let comp_name = project.item(c).map(|it| it.name.clone()).unwrap_or_default();
         let layer = project.comp(c).and_then(|cc| cc.layer(l)).ok_or("missing pre-render layer")?;
         let layer_name = &layer.name;
-        let required = effectcraft_interchange::instance_overrides(project, layer);
+        let required = carriers.contains(&(c, l));
+        // A staged movie without the overridden picture would pass as a successful bake.
+        if required && project.comp(c).is_some_and(|cc| !movie_samples_layer(cc, layer)) {
+            return Err(failure(
+                format!(
+                    "cannot pre-render Essential Properties for {comp_name} ▸ {layer_name}: no frame at the composition's frame rate falls inside the layer"
+                ),
+                &rendered,
+            ));
+        }
         ctl.message(format!("Pre-render {layer_name}"));
         let file = dir.join(format!("{stem}_{}_{}_{}.mov", safe(&comp_name), safe(layer_name), l.0)).to_string_lossy().to_string();
-        let mut movie = staging::Movie::new(&file, ctl)?;
+        let mut movie = staging::Movie::new(&file, ctl).map_err(|e| failure(e, &rendered))?;
         // The native encoder writes to the staged path. The browser only
         // encodes to memory and checks its final name below.
         #[cfg(not(target_arch = "wasm32"))]
@@ -307,7 +346,7 @@ fn export_timeline_work(
             let file = &movie.path;
             let reason = format!("{comp_name} ▸ {layer_name}: {}", source.refusal(file, crate::output_guard::Use::Export));
             if required {
-                return Err(reason);
+                return Err(failure(reason, &rendered));
             }
             errors.push(reason);
             continue;
@@ -335,7 +374,7 @@ fn export_timeline_work(
                 staged.push(movie);
             }
             Err(_) if ctl.cancelled() => return Err(crate::render_queue::CANCELLED.into()),
-            Err(e) if required => return Err(format!("cannot pre-render Essential Properties for {comp_name} ▸ {layer_name}: {e}")),
+            Err(e) if required => return Err(failure(format!("cannot pre-render Essential Properties for {comp_name} ▸ {layer_name}: {e}"), &rendered)),
             Err(e) => errors.push(format!("{comp_name} ▸ {layer_name}: {e}")),
         }
     }

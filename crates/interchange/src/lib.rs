@@ -37,7 +37,8 @@ mod import;
 mod tests;
 
 pub use export::{
-    ExportOptions, ExportOutput, PrecompMode, PrerenderMode, Prerendered, export, instance_overrides, plan_prerender, prerender_reason, try_plan_prerender,
+    ExportOptions, ExportOutput, PrecompMode, PrerenderMode, Prerendered, export, instance_overrides, override_carriers, plan_prerender, prerender_reason,
+    try_plan_prerender,
 };
 pub use import::{ImportOptions, ImportResult, import};
 

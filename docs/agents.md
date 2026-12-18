@@ -1011,6 +1011,11 @@ If it cannot be rendered, export fails. With `prerender: "none"`, the timeline u
 On desktop, each pre-render gets a fresh `EffectCraft-Media-*` folder beside the
 timeline. Move those folders with the document. Older exports can also have loose movies
 beside the timeline. Formats with absolute paths may require you to relink the movies.
+On success, `prerendered` lists the movies for this export. A failed or cancelled
+export can leave unpublished movies in these folders because other projects may
+already refer to them. Check references before deleting any files. A parent movie
+that carries an overridden descendant is also required. If no frame samples a
+required layer, the command refuses to publish the timeline.
 Automation needs write access to the document and its containing folder.
 
 In the browser, a timeline with pre-renders downloads as one ZIP after all required
@@ -1020,8 +1025,8 @@ the saved copy. The command returns the offered download name in `archive`.
 The browser reports `installedInTab: false` and explains why in `warnings`.
 A tab cannot see every save made in another tab, so the export leaves the file
 table untouched. `effectcraft.readFile` at an export path may return an older
-file or no file. Read the extracted ZIP for the exported bytes. If this tab
-already sees a saved timeline at that path, choose a new name before exporting.
+file or no file. Read the extracted ZIP for the exported bytes. An existing timeline
+at the same path stays intact when you download a new ZIP.
 To use a movie in a saved project, import the extracted file.
 The document and movies together can contain up to 256 MiB before packaging.
 For larger exports use the desktop app.
