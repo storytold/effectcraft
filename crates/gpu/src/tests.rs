@@ -629,6 +629,30 @@ fn motion_blur_accumulates_like_the_cpu() {
         rot.keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.0)), Keyframe::new(Tick::from_seconds_f64(0.5), Value::Scalar(180.0))];
         s.push(l);
         check(&format!("motion blur {depth:?}"), compare_at(&s, opts(), Tick::from_seconds_f64(0.2)), 0.0);
+
+        for (layer_mode, preserve_transparency, knockout) in
+            [(BlendMode::Multiply, false, 0), (BlendMode::Multiply, false, 1), (BlendMode::Multiply, true, 0), (BlendMode::Dissolve, false, 0)]
+        {
+            let mut s = Scene::new(depth);
+            s.p.comp_mut(s.cid).unwrap().enable_motion_blur = true;
+            s.comp.enable_motion_blur = true;
+            let bg = s.footage(97, 61);
+            s.push(bg);
+            let mut l = s.solid([0.8, 0.3, 0.2], 30, 20);
+            let mut next = s.p.next_id;
+            effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "dropShadow", &s.comp.global_light, true).unwrap();
+            effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "stroke", &s.comp.global_light, true).unwrap();
+            s.p.next_id = next;
+            l.blend_mode = layer_mode;
+            l.preserve_transparency = preserve_transparency;
+            l.switches.motion_blur = true;
+            set(&mut l, "layerStyles/blendingOptions/advancedBlending/knockout", Value::Enum(knockout));
+            let pos = l.props.prop_mut("transform/position").unwrap();
+            pos.keys = vec![Keyframe::new(Tick::ZERO, v3(20.0, 25.0)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(80.0, 40.0))];
+            s.push(l);
+            let label = format!("styled motion blur {layer_mode:?} {preserve_transparency} {knockout} {depth:?}");
+            check(&label, compare_at(&s, opts(), Tick::from_seconds_f64(0.2)), 0.0);
+        }
     }
 }
 
@@ -650,19 +674,25 @@ fn colour_management_and_linear_blending() {
 #[test]
 fn layer_styles_collapsed_precomps_and_cpu_fallbacks() {
     for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
-        // Layer styles (drop shadow pass + stroke body).
-        let mut s = Scene::new(depth);
-        let bg = s.footage(97, 61);
-        s.push(bg);
-        let mut l = s.solid([0.8, 0.3, 0.2], 40, 30);
-        let mut next = s.p.next_id;
-        effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "dropShadow", &s.comp.global_light, true).unwrap();
-        effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "stroke", &s.comp.global_light, true).unwrap();
-        s.p.next_id = next;
-        l.blend_mode = BlendMode::Multiply;
-        set(&mut l, "transform/rotation", Value::Scalar(10.0));
-        s.push(l);
-        check(&format!("styles {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
+        // Layer styles (drop shadow and outside stroke passes + body): a Normal stroke outside a
+        // Multiply layer, a Screen stroke centred on a Normal layer, and a Normal stroke on a
+        // Normal layer, whose outside stays in the body.
+        for (layer_mode, stroke_mode, position) in [(BlendMode::Multiply, 0, 0), (BlendMode::Normal, 8, 2), (BlendMode::Normal, 0, 0)] {
+            let mut s = Scene::new(depth);
+            let bg = s.footage(97, 61);
+            s.push(bg);
+            let mut l = s.solid([0.8, 0.3, 0.2], 40, 30);
+            let mut next = s.p.next_id;
+            effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "dropShadow", &s.comp.global_light, true).unwrap();
+            effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "stroke", &s.comp.global_light, true).unwrap();
+            s.p.next_id = next;
+            l.blend_mode = layer_mode;
+            set(&mut l, "layerStyles/stroke/blendMode", Value::Enum(stroke_mode));
+            set(&mut l, "layerStyles/stroke/position", Value::Enum(position));
+            set(&mut l, "transform/rotation", Value::Scalar(10.0));
+            s.push(l);
+            check(&format!("styles {layer_mode:?} {stroke_mode} {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
+        }
 
         // A collapsed precomp (nested blend modes act on the parent) and an adjustment layer
         // (CPU fallback between GPU steps).
@@ -695,6 +725,182 @@ fn layer_styles_collapsed_precomps_and_cpu_fallbacks() {
         set(&mut adj, "transform/opacity", Value::Scalar(60.0));
         s.push(adj);
         check(&format!("collapse + adjustment {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
+    }
+}
+
+#[test]
+fn stroked_stencil_and_silhouette_layers_match_the_cpu() {
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for layer_mode in [
+            BlendMode::StencilAlpha,
+            BlendMode::StencilLuma,
+            BlendMode::SilhouetteAlpha,
+            BlendMode::SilhouetteLuma,
+            BlendMode::Multiply,
+            BlendMode::Dissolve,
+            BlendMode::ClassicColorBurn,
+        ] {
+            for stroke_mode in [0, 3] {
+                let mut s = Scene::new(depth);
+                let bg = s.footage(97, 61);
+                s.push(bg);
+                let mut l = s.solid([0.8, 0.3, 0.2], 40, 30);
+                let mut next = s.p.next_id;
+                effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "dropShadow", &s.comp.global_light, true).unwrap();
+                effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "stroke", &s.comp.global_light, true).unwrap();
+                s.p.next_id = next;
+                l.blend_mode = layer_mode;
+                set(&mut l, "layerStyles/stroke/blendMode", Value::Enum(stroke_mode));
+                set(&mut l, "layerStyles/stroke/color", Value::Color([0.9, 0.9, 0.2, 1.0]));
+                set(&mut l, "transform/rotation", Value::Scalar(10.0));
+                s.push(l);
+                check(&format!("stroked {layer_mode:?} {stroke_mode} {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_blended_stroke_and_its_translated_layer_cover_together_on_the_gpu() {
+    let Some(g) = gpu() else { return };
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for (layer_mode, motion_blur) in [(BlendMode::Normal, false), (BlendMode::Multiply, false), (BlendMode::Normal, true)] {
+            let mut s = Scene::new(depth);
+            let bg = s.solid([1.0; 3], 97, 61);
+            s.push(bg);
+            let mut l = s.solid([0.0; 3], 30, 20);
+            let mut next = s.p.next_id;
+            effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "stroke", &s.comp.global_light, true).unwrap();
+            s.p.next_id = next;
+            l.blend_mode = layer_mode;
+            set(&mut l, "layerStyles/stroke/size", Value::Scalar(4.0));
+            set(&mut l, "layerStyles/stroke/blendMode", Value::Enum(3));
+            set(&mut l, "layerStyles/stroke/color", Value::Color([0.0, 0.0, 0.0, 1.0]));
+            if motion_blur {
+                s.p.comp_mut(s.cid).unwrap().enable_motion_blur = true;
+                s.comp.enable_motion_blur = true;
+                l.switches.motion_blur = true;
+                l.props.prop_mut("transform/position").unwrap().keys =
+                    vec![Keyframe::new(Tick::ZERO, v3(48.5, 30.0)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(63.5, 30.0))];
+            } else {
+                set(&mut l, "transform/position", v3(48.5, 30.0));
+            }
+            s.push(l);
+            let label = format!("translated stroke {layer_mode:?} motion blur {motion_blur} {depth:?}");
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(g);
+            let img = g.render(&r, s.cid, Tick::ZERO).expect("the GPU renders the frame");
+            let seam: Vec<_> = (20..40).flat_map(|y| (30..67).map(move |x| (x, y))).filter(|&(x, y)| img.get(x, y)[0] > 0.02).collect();
+            assert!(seam.is_empty(), "{label}: the backdrop shows through at {:?}", &seam[..seam.len().min(5)]);
+            check(&label, compare_at(&s, opts(), Tick::ZERO), 0.0);
+        }
+    }
+}
+
+#[test]
+fn a_stroke_and_its_blended_layer_each_blend_with_the_backdrop_on_the_gpu() {
+    let Some(g) = gpu() else { return };
+    let (white, black, grey, red, green) = ([1.0; 3], [0.0; 3], [0.5; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let cases = [
+        ("white Multiply layer, black stroke, white backdrop", BlendMode::Multiply, white, (0, black), Some(white), false, [black, grey, white]),
+        ("white Multiply layer, black stroke, white backdrop, moving", BlendMode::Multiply, white, (0, black), Some(white), true, [black, grey, white]),
+        ("black Screen layer, black Multiply stroke, grey backdrop", BlendMode::Screen, black, (3, black), Some(grey), false, [black, [0.25; 3], grey]),
+        ("green Multiply layer, red Multiply stroke, white backdrop", BlendMode::Multiply, green, (3, red), Some(white), false, [red, [0.5, 0.5, 0.0], green]),
+        ("white Multiply layer, black stroke, no backdrop", BlendMode::Multiply, white, (0, black), None, false, [black, grey, white]),
+        (
+            "black Classic Color Burn layer, black stroke, grey backdrop",
+            BlendMode::ClassicColorBurn,
+            black,
+            (0, black),
+            Some(grey),
+            false,
+            [black, black, black],
+        ),
+    ];
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for (name, layer_mode, body, (stroke_mode, stroke), bg, moving, [ring, seam, inside]) in cases {
+            let mut s = Scene::new(depth);
+            if let Some(bg) = bg {
+                let bg = s.solid(bg, 97, 61);
+                s.push(bg);
+            }
+            let mut l = s.solid(body, 30, 20);
+            let mut next = s.p.next_id;
+            effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "stroke", &s.comp.global_light, true).unwrap();
+            s.p.next_id = next;
+            l.blend_mode = layer_mode;
+            set(&mut l, "layerStyles/stroke/size", Value::Scalar(4.0));
+            set(&mut l, "layerStyles/stroke/blendMode", Value::Enum(stroke_mode));
+            set(&mut l, "layerStyles/stroke/color", Value::Color([stroke[0] as f64, stroke[1] as f64, stroke[2] as f64, 1.0]));
+            if moving {
+                s.p.comp_mut(s.cid).unwrap().enable_motion_blur = true;
+                s.comp.enable_motion_blur = true;
+                l.switches.motion_blur = true;
+                l.props.prop_mut("transform/position").unwrap().keys =
+                    vec![Keyframe::new(Tick::ZERO, v3(48.5, 27.0)), Keyframe::new(FrameRate::FPS_30.tick_of(1), v3(48.5, 33.0))];
+            } else {
+                set(&mut l, "transform/position", v3(48.5, 30.0));
+            }
+            s.push(l);
+            let label = format!("{name} {depth:?}");
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(g);
+            let img = g.render(&r, s.cid, Tick::ZERO).expect("the GPU renders the frame");
+            let expected = |x: i64| match x {
+                30..=32 | 64..=66 => ring,
+                33 | 63 => seam,
+                _ => inside,
+            };
+            let wrong: Vec<_> = (24..34)
+                .flat_map(|y| (30..67).map(move |x| (x, y)))
+                .filter(|&(x, y)| (0..3).any(|c| (img.get(x, y)[c] - expected(x)[c]).abs() > 0.02) || (img.get(x, y)[3] - 1.0).abs() > 0.02)
+                .map(|(x, y)| (x, y, img.get(x, y)))
+                .collect();
+            assert!(wrong.is_empty(), "{label}: off the expected pixels at {:?}", &wrong[..wrong.len().min(4)]);
+            check(&label, compare_at(&s, opts(), Tick::ZERO), 0.0);
+        }
+    }
+}
+
+#[test]
+fn a_bevel_blends_over_a_blended_outside_stroke_on_the_gpu() {
+    let Some(g) = gpu() else { return };
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for style in [0, 2] {
+            let scene = |stroke_mode: u32| {
+                let mut s = Scene::new(depth);
+                let bg = s.solid([1.0; 3], 97, 61);
+                s.push(bg);
+                let mut l = s.solid([0.0, 1.0, 0.0], 30, 20);
+                let mut next = s.p.next_id;
+                for name in ["stroke", "bevelEmboss"] {
+                    effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), name, &s.comp.global_light, true).unwrap();
+                }
+                s.p.next_id = next;
+                set(&mut l, "transform/position", v3(48.5, 30.0));
+                set(&mut l, "layerStyles/stroke/size", Value::Scalar(4.0));
+                set(&mut l, "layerStyles/stroke/blendMode", Value::Enum(stroke_mode));
+                set(&mut l, "layerStyles/stroke/color", Value::Color([1.0, 0.0, 0.0, 1.0]));
+                set(&mut l, "layerStyles/bevelEmboss/style", Value::Enum(style));
+                set(&mut l, "layerStyles/bevelEmboss/size", Value::Scalar(6.0));
+                set(&mut l, "layerStyles/bevelEmboss/shadowColor", Value::Color([0.2, 0.6, 1.0, 1.0]));
+                set(&mut l, "layerStyles/bevelEmboss/shadowOpacity", Value::Scalar(100.0));
+                set(&mut l, "layerStyles/bevelEmboss/highlightColor", Value::Color([0.9, 0.3, 0.6, 1.0]));
+                set(&mut l, "layerStyles/bevelEmboss/highlightOpacity", Value::Scalar(100.0));
+                s.push(l);
+                s
+            };
+            let on_gpu = |s: &Scene| {
+                let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+                r.accel = Some(g);
+                g.render(&r, s.cid, Tick::ZERO).expect("the GPU renders the frame")
+            };
+            let label = format!("bevel style {style} over a Multiply stroke {depth:?}");
+            let blended = scene(3);
+            let d = diff(&on_gpu(&scene(0)), &on_gpu(&blended), 0.02);
+            assert!(d.over == 0, "{label}: differs from a Normal stroke over white by {} at {:?}", d.max, d.worst);
+            check(&label, compare_at(&blended, opts(), Tick::ZERO), 0.0);
+        }
     }
 }
 
