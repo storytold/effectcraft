@@ -16,6 +16,10 @@ Apache-2.0). It is optional: nothing changes until you install the model and cho
    whole span in both directions, using SAM 2's streaming memory, so it keeps tracking through occlusion and when the
    object leaves the frame and returns. Each frame's probability map is then refined by the same graph cut as every other
    Roto Brush frame: your strokes stay hard constraints and edges snap to colour.
+   Before the tracker starts, the classic engine carries the matte from the base frame out to the last stroked frame on
+   each side, to box the object on every stroked frame; then SAM 2 is prompted on each of them. Meanwhile the status
+   reads "Preparing Roto Brush (1 of 2): 45%", then "(2 of 2)", and `roto.status` reports `progress.preparing`
+   (`step`, `done` and `total`; `null` once tracking starts).
 4. `roto.status {frame}` reports `source` (`tracker`, `model` for a frame the model segmented on its own, or
    `classical`) and, for tracked frames, `tracker.frames[f]`: `confidence` (0–1, the model's object score times its
    predicted mask quality) and `occluded` (the object is not in the frame: an empty matte). `model` says what Settings

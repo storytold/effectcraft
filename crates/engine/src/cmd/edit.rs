@@ -2,7 +2,7 @@
 
 use effectcraft_color::Label;
 use effectcraft_keyframe::Value as KV;
-use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, LayerSource, TrackMatte};
+use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, LayerSource, TrackMatte, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
@@ -108,7 +108,8 @@ fn select_all(s: &mut Session, _: &Value) -> Result<Value> {
     }
     // Locked layers (and shy layers while they are hidden) can't be selected.
     if let Some(c) = s.active_comp() {
-        s.state.selected_layers = c.layers.iter().filter(|l| super::selectable(c, l)).map(|l| l.id).collect();
+        let all = c.layers.iter().filter(|l| super::selectable(c, l)).map(|l| l.id).collect();
+        super::layer::select_layers(&mut s.state, all);
     }
     Ok(json!(s.state.selected_layers.len()))
 }
@@ -206,7 +207,7 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         if editing {
             super::layer::select_only(st, created.clone());
         } else {
-            st.selected_layers = created.clone();
+            super::layer::set_layers(st, created.clone());
         }
         Ok(created)
     })?;
@@ -215,10 +216,14 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `edit.clear`: delegates to `text.delete` while editing text (deleting the selection or
 /// preceding character/word), then handles selected Time Remap (turning remapping off), keyframes, loose mask
-/// vertices, puppet pins, effects, masks/shape items/text animators/trackers, and finally the
-/// selected (or given) unlocked layers. Layer and selected-property-group paths return the number
-/// removed; text, Time Remap, keyframe, loose-vertex, puppet-pin and effect paths return their
-/// delegated command's result.
+/// vertices, puppet pins and selected property rows, and finally the selected (or given) unlocked
+/// layers. Without `layers` or `layer`, a selected property row never deletes its layer: each row removes
+/// what it stands for (an effect, mask, shape item, animator, selector, tracker or layer style;
+/// the Masks, Effects, Contents and Animators rows empty their lists; the Layer Styles row removes
+/// every style), all in one undo step, and when no selected row can be deleted the command fails
+/// and changes nothing. The layer path returns the number of layers removed and the property-row
+/// path the number of distinct rows it acted on; text, Time Remap, keyframe, loose-vertex and
+/// puppet-pin paths return their delegated command's result.
 ///
 /// Layer removal also unparents surviving children in place, clears track mattes that pointed
 /// at a removed layer and rewrites layer-reference values and keys to `None` in the same undo
@@ -228,7 +233,11 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(done);
     }
     let (cid, ids) = layers_p(s, p)?;
-    let ids = super::unlocked(s, cid, ids, "edit.clear")?;
+    delete_layers(s, cid, ids, "edit.clear")
+}
+
+fn delete_layers(s: &mut Session, cid: ItemId, ids: Vec<LayerId>, cmd: &str) -> Result<Value> {
+    let ids = super::unlocked(s, cid, ids, cmd)?;
     clear_layers(s, cid, &ids)?;
     // A removed layer may have been the edited one: end that session before another command
     // can reuse it. Undo restores a layer as a new editor, never by reviving the old IME session.
@@ -236,10 +245,16 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!(ids.len()))
 }
 
+/// Whether the command names its target layers (`layers`, or its alias `layer`): Delete, Cut and
+/// Copy then act on those, whatever else is selected.
+fn names_layers(p: &Value) -> bool {
+    p.get("layers").is_some() || p.get("layer").is_some_and(|v| !v.is_null())
+}
+
 /// Deletes the selected things that are not layers. `None` when the layers are deleted
 /// instead (nothing else is selected, or the command names its layers).
 fn delete_selection(s: &mut Session, p: &Value) -> Result<Option<Value>> {
-    let no_layers = p.get("layers").is_none();
+    let no_layers = !names_layers(p);
     if s.state.text_edit.is_some() && no_layers {
         return Ok(Some(s.execute("text.delete", json!({}))?));
     }
@@ -255,27 +270,26 @@ fn delete_selection(s: &mut Session, p: &Value) -> Result<Option<Value>> {
     if !s.state.selected_keys.is_empty() && no_layers {
         return Ok(Some(s.execute("keys.delete", json!({}))?));
     }
-    // (Points selected with their mask, which selecting a mask does: the mask goes, below.)
-    let comp = s.active_comp();
-    let loose = s.state.selected_vertices.iter().any(|v| {
-        !s.state.selected_props.contains(&(v.layer, v.mask)) && comp.and_then(|c| c.layer(v.layer)).is_some_and(|l| l.props.find_group(v.mask).is_some())
-    });
-    if loose && no_layers {
+    if no_layers && loose_vertices_selected(s) {
         return Ok(Some(s.execute("mask.deleteVertices", json!({}))?));
     }
     // Puppet pins selected → delete the pins (not their layer).
     if no_layers && !super::puppet::selected_pins(s).is_empty() {
         return Ok(Some(s.execute("puppet.removePin", json!({}))?));
     }
-    // Effects selected → remove them.
-    if no_layers && !super::effect::selected_effects(s).is_empty() {
-        return Ok(Some(s.execute("effect.remove", json!({}))?));
-    }
-    // Masks, shape items, text animators or trackers selected → remove them.
-    if no_layers && let Some(n) = super::prop_groups::remove_selected(s)? {
+    if no_layers && let Some(n) = super::prop_groups::delete_selected_props(s)? {
         return Ok(Some(n));
     }
     Ok(None)
+}
+
+/// Mask vertices are selected without their mask. (Selecting a mask selects its points too: then
+/// the mask goes, not the points.)
+fn loose_vertices_selected(s: &Session) -> bool {
+    let comp = s.active_comp();
+    s.state.selected_vertices.iter().any(|v| {
+        !s.state.selected_props.contains(&(v.layer, v.mask)) && comp.and_then(|c| c.layer(v.layer)).is_some_and(|l| l.props.find_group(v.mask).is_some())
+    })
 }
 
 /// Compute compensation while all parents still exist. Apply before cloning any split tails.
@@ -342,43 +356,66 @@ fn clear_clipboards(s: &mut Session) {
     s.state.clip_is_keys = false;
 }
 
+/// What Edit ▸ Copy put on the clipboard, so that Cut removes exactly that.
+enum Copied {
+    Text,
+    Properties,
+    Keys,
+    Rows(&'static str, Vec<(LayerId, Uid)>),
+    Layers(ItemId, Vec<LayerId>),
+}
+
 /// Edit ▸ Copy: selected properties copy their keyframes and values, selected keyframes go
 /// to the keyframe clipboard, else layers.
 fn copy(s: &mut Session, p: &Value) -> Result<Value> {
-    if s.state.text_edit.is_some() && p.get("layers").is_none() {
-        return super::text_edit::copy(s);
+    capture(s, p).map(|(_, copied)| copied)
+}
+
+/// [`capture_selection`], noting that the clipboard changed.
+fn capture(s: &mut Session, p: &Value) -> Result<(Copied, Value)> {
+    let captured = capture_selection(s, p)?;
+    s.copies = s.copies.wrapping_add(1);
+    Ok(captured)
+}
+
+fn capture_selection(s: &mut Session, p: &Value) -> Result<(Copied, Value)> {
+    let named = names_layers(p);
+    if s.state.text_edit.is_some() && !named {
+        return Ok((Copied::Text, super::text_edit::copy(s)?));
     }
-    if p.get("layers").is_none()
-        && let Some(r) = copy_properties(s)?
-    {
-        return Ok(r);
+    if !named && let Some(r) = copy_properties(s)? {
+        return Ok((Copied::Properties, r));
     }
     // Keyframes selected → copy keys (pasted at the CTI).
-    if !s.state.selected_keys.is_empty() && p.get("layers").is_none() {
+    if !s.state.selected_keys.is_empty() && !named {
         clear_clipboards(s);
-        return s.execute("keys.copy", json!({}));
+        return Ok((Copied::Keys, s.execute("keys.copy", json!({}))?));
     }
     // Effects selected (Effect Controls / timeline) → copy the effects.
-    if p.get("layers").is_none() && !super::effect::selected_effects(s).is_empty() {
-        return s.execute("effect.copy", json!({}));
+    let effects = super::effect::selected_effects(s);
+    if !named && !effects.is_empty() {
+        let r = s.execute("effect.copy", json!({}))?;
+        return Ok((Copied::Rows("effects", effects), r));
     }
     // Masks selected → copy them (not their layer), for Paste onto other layers (#2091), unless
     // a layer is named explicitly.
-    if p.get("layers").is_none() && p.get("layer").is_none_or(Value::is_null) {
+    if !named {
         let masks = super::prop_groups::copy_masks(s);
         if !masks.is_empty() {
             clear_clipboards(s);
             s.state.mask_clipboard = masks;
-            return Ok(json!({"masks": s.state.mask_clipboard.len()}));
+            let r = json!({"masks": s.state.mask_clipboard.len()});
+            return Ok((Copied::Rows("masks", super::prop_groups::selected_masks(s)), r));
         }
     }
     // Shape items selected in a shape layer's Contents → copy them (not their layer).
-    if p.get("layers").is_none() {
+    if !named {
         let items = super::prop_groups::copy_contents(s);
         if !items.is_empty() {
             clear_clipboards(s);
             s.state.contents_clipboard = items;
-            return Ok(json!({"contents": s.state.contents_clipboard.len()}));
+            let r = json!({"contents": s.state.contents_clipboard.len()});
+            return Ok((Copied::Rows("contents", super::prop_groups::selected_contents(s)), r));
         }
     }
     let (cid, ids) = layers_p(s, p)?;
@@ -395,7 +432,7 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     }
     clear_clipboards(s);
     s.state.clipboard = layers;
-    Ok(json!(s.state.clipboard.len()))
+    Ok((Copied::Layers(cid, ids), json!(s.state.clipboard.len())))
 }
 
 /// Edit ▸ Copy with properties selected (Position, or the Transform group), as in After
@@ -622,23 +659,23 @@ fn paste_links(s: &mut Session, clip: LinkClip) -> Result<Value> {
 }
 
 fn cut(s: &mut Session, p: &Value) -> Result<Value> {
-    if s.state.text_edit.is_some() && p.get("layers").is_none() {
+    let named = names_layers(p);
+    if s.state.text_edit.is_some() && !named {
         return super::text_edit::cut(s);
     }
-    if !s.state.selected_keys.is_empty() && p.get("layers").is_none() {
+    if !s.state.selected_keys.is_empty() && !named {
         s.execute("keys.copy", json!({}))?;
+        s.copies = s.copies.wrapping_add(1);
         return s.execute("keys.delete", json!({}));
     }
-    // Shape items selected → copied, then removed from their layers (Paste moves them).
-    if p.get("layers").is_none() && super::effect::selected_effects(s).is_empty() {
-        let items = super::prop_groups::selected_contents(s);
-        if !items.is_empty() {
-            copy(s, p)?;
-            return super::prop_groups::cut_contents(s, &items);
+    let cuts_layers = named || (super::prop_groups::selected_rows(s).is_empty() && !loose_vertices_selected(s));
+    match capture(s, p)?.0 {
+        Copied::Rows(kind, rows) => super::prop_groups::cut_rows(s, kind, &rows),
+        Copied::Layers(cid, ids) if cuts_layers => delete_layers(s, cid, ids, "edit.cut"),
+        Copied::Text | Copied::Properties | Copied::Keys | Copied::Layers(..) => {
+            Err(super::bad("edit.cut", "copied; only layers, effects, masks and shape items can be cut"))
         }
     }
-    copy(s, p)?;
-    delete(s, p)
 }
 
 fn paste(s: &mut Session, p: &Value) -> Result<Value> {
@@ -690,7 +727,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         relink_copies(comp, &map);
         proj.next_id = next;
-        st.selected_layers = created.clone();
+        super::layer::set_layers(st, created.clone());
         Ok(created)
     })?;
     Ok(json!(new.iter().map(|l| l.0).collect::<Vec<_>>()))
@@ -759,7 +796,7 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
         // which is the one alive after the cut; links to layers not split stay as they were.
         relink_copies(comp, &map);
         proj.next_id = next;
-        st.selected_layers = created.clone();
+        super::layer::set_layers(st, created.clone());
         Ok(created)
     })?;
     Ok(json!(new.iter().map(|l| l.0).collect::<Vec<_>>()))
@@ -913,7 +950,8 @@ fn select_label_group(s: &mut Session, _: &Value) -> Result<Value> {
         s.state.project_selection = s.project.items.values().filter(|i| items.contains(&i.label)).map(|i| i.id).collect();
         return Ok(json!({"items": s.state.project_selection.len()}));
     }
-    s.state.selected_layers = comp.layers.iter().filter(|l| labels.contains(&l.label)).map(|l| l.id).collect();
+    let group = comp.layers.iter().filter(|l| labels.contains(&l.label)).map(|l| l.id).collect();
+    super::layer::set_layers(&mut s.state, group);
     Ok(json!({"layers": s.state.selected_layers.len()}))
 }
 
