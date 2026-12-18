@@ -132,7 +132,7 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
                         one.footage.sync_sequence_duration();
                         Ok(one)
                     }
-                    FootageKind::Video => measure(&f.path, &|p| imp.probe_with_origin(p, f.mpeg_picture_clock)),
+                    FootageKind::Video => Candidate::measure_indexed_video(services.as_ref(), imp, &f.path, scoped),
                     _ => {
                         let src = crate::sequence::source_of(services.as_ref(), &f.path, crate::sequence::SequenceOptions::default());
                         let mut first = measure(src.path(), &|p| imp.probe(p))?;

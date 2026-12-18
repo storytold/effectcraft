@@ -222,6 +222,36 @@ impl Candidate {
         Ok(Self { footage, stamp })
     }
 
+    /// An unscoped native video can use the same handle its version came from.
+    /// Scoped requests, virtual files, and importers without this entry point keep
+    /// their existing probe. Picture-relative edits already use `probe`.
+    pub(crate) fn measure_indexed_video(
+        services: &dyn Services,
+        importer: &dyn crate::Importer,
+        path: &str,
+        checked: bool,
+    ) -> std::result::Result<Self, ProbeError> {
+        if checked {
+            return Self::probe(services, importer, path, false);
+        }
+        let stamp = match Self::open_candidate(services, path) {
+            Ok(Some((input, version))) => {
+                if let crate::PictureInput::File(file) = input
+                    && let Some(footage) = importer.probe_native_indexed_video(path, file)
+                {
+                    let footage = footage.map_err(|why| ProbeError { why, failed: Some((path.to_string(), version)) })?;
+                    return Ok(Self { footage, stamp: Some(version) });
+                }
+                Some(version)
+            }
+            Ok(None) => return Err(ProbeError::plain(CHANGED.into())),
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => services.stamp(path).map(|stamp| Version { stamp, identity: None }),
+            Err(e) => return Err(ProbeError::plain(e.to_string())),
+        };
+        let footage = importer.probe_with_origin(path, false).map_err(|why| ProbeError { why, failed: stamp.map(|version| (path.to_string(), version)) })?;
+        Ok(Self { footage, stamp })
+    }
+
     /// An ordinary file's version, read without decoding it. `Ok(None)` when it
     /// changed while opening. Backends without recovery handles keep the size and
     /// time check, and existence alone when they have no stamps either.
@@ -633,6 +663,36 @@ pub fn specs() -> Vec<CommandSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn indexed_video_measurement_uses_its_native_handle_and_rechecks_before_apply() {
+        use std::io::Read;
+
+        struct Probe;
+        impl crate::Importer for Probe {
+            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+                Ok(Footage { path: path.into(), kind: FootageKind::Video, width: 999, ..Footage::default() })
+            }
+
+            fn probe_native_indexed_video(&self, path: &str, mut file: std::fs::File) -> Option<std::result::Result<Footage, String>> {
+                let mut token = [0];
+                file.read_exact(&mut token).unwrap();
+                Some(Ok(Footage { path: path.into(), kind: FootageKind::Video, width: u32::from(token[0]), ..Footage::default() }))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mov");
+        // The fake reads a measurement token, not encoded media.
+        std::fs::write(&path, [42]).unwrap();
+        let native = crate::services::FsServices;
+        let candidate = Candidate::measure_indexed_video(&native, &Probe, path.to_str().unwrap(), false).unwrap();
+        assert_eq!(candidate.footage.width, 42, "the unrelated pathname probe must not supply the measurements");
+        assert!(candidate.current(&native));
+        std::fs::write(&path, [5, 0]).unwrap();
+        assert!(!candidate.current(&native), "applying the measurement to a changed file is not allowed");
+    }
 
     #[test]
     fn moved_roots_and_remaps() {

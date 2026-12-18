@@ -24,6 +24,14 @@ impl Importer for MediaImporter {
         effectcraft_media::probe_with_origin(path, mpeg_picture_clock).map_err(|e| e.to_string())
     }
     #[cfg(any(unix, windows))]
+    fn probe_native_indexed_video(&self, path: &str, file: std::fs::File) -> Option<Result<Footage, String>> {
+        let ext = std::path::Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+        if !effectcraft_media::VIDEO_EXTENSIONS.contains(&ext.as_str()) && !matches!(ext.as_str(), "mpg" | "mpeg" | "ts" | "m2ts") {
+            return None;
+        }
+        Some(effectcraft_media::probe_relink_file(path, file).map_err(|e| e.to_string()))
+    }
+    #[cfg(any(unix, windows))]
     fn probe_relink(&self, path: &str, input: effectcraft_engine::PictureInput) -> Result<Footage, String> {
         let effectcraft_engine::PictureInput::File(file) = input else { return Err("expected a native media file".into()) };
         effectcraft_media::probe_relink_file(path, file).map_err(|e| e.to_string())

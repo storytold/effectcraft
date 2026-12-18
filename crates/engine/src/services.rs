@@ -234,6 +234,11 @@ pub trait Importer: Send + Sync {
     fn probe_with_origin(&self, path: &str, _mpeg_picture_clock: bool) -> std::result::Result<effectcraft_project::Footage, String> {
         self.probe(path)
     }
+    /// Opt in to measuring a supported ordinary native video through its opened file.
+    /// Unknown importers and formats keep their existing path probe.
+    fn probe_native_indexed_video(&self, _path: &str, _file: std::fs::File) -> Option<std::result::Result<effectcraft_project::Footage, String>> {
+        None
+    }
     /// Probe a recursive search result from the verified input on the legacy clock.
     /// Reopening its pathname could select a different file with the same timestamp.
     fn probe_relink(&self, _path: &str, _input: PictureInput) -> std::result::Result<effectcraft_project::Footage, String> {
