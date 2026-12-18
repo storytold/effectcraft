@@ -719,6 +719,32 @@ fn hlg_encode(l: f32) -> f32 {
     return HLG_A * log(12.0 * e - HLG_B) + HLG_C;
 }
 
+// craft_color_transform::hlg's `finite` on each channel: NaN reads as 0 and ±inf as the largest
+// finite value of its sign. Tested by the bits: WGSL lets an implementation assume a float
+// operand is finite.
+fn finite3(v: vec3<f32>) -> vec3<f32> {
+    let bits = bitcast<vec3<u32>>(v);
+    let special = (bits & vec3<u32>(0x7f800000u)) == vec3<u32>(0x7f800000u);
+    let nan = special & ((bits & vec3<u32>(0x007fffffu)) != vec3<u32>(0u));
+    let saturated = select(vec3<f32>(F32_MAX), vec3<f32>(-F32_MAX), (bits & vec3<u32>(0x80000000u)) != vec3<u32>(0u));
+    return select(select(v, saturated, special), vec3<f32>(0.0), nan);
+}
+
+// The BT.2100 HLG OOTF (craft_color_transform::hlg::Ootf::apply, run by
+// effectcraft_color::Conversion): scene light as curve 4 decodes it (1.0 = the BT.2408 reference
+// white) → display light with HLG 100% at 1.0, Fd = E · Ys^exponent, with Ys = dot(weights, E) its
+// luminance. Light whose luminance isn't above 0 is black. The weights and the exponent are the
+// CPU's, passed in. As there, each channel is read as finite before the gain and kept finite
+// after it, so one NaN or infinite channel neither blacks out nor poisons the others.
+fn hlg_ootf(c: vec3<f32>, weights: vec3<f32>, exponent: f32) -> vec3<f32> {
+    let e = finite3(c * HLG_REF);
+    let ys = dot(weights, e);
+    if (!(ys > 0.0)) {
+        return vec3<f32>(0.0);
+    }
+    return finite3(e * pow(ys, exponent));
+}
+
 fn curve_decode(curve: u32, v: f32) -> f32 {
     let a = abs(v);
     var l = a;

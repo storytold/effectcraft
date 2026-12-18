@@ -15,7 +15,7 @@ cpal or muda. Everything in L0 to L4, the egui UI and the web app also build for
 
 | Layer | Crate (`effectcraft-…`) | Responsibility |
 |---|---|---|
-| L0 | `time` | `Tick` (254 016 000 000 per second), rational frame rates incl. NTSC, SMPTE and drop-frame timecode |
+| L0 | `time` (craft-libs `craft-time`, as `effectcraft_time`) | `Tick` (254 016 000 000 per second), rational frame rates incl. NTSC, SMPTE and drop-frame timecode |
 | L0 | `geom` | Vectors, matrices, quaternions, the layer transform (anchor, position, scale, orientation, rotation) |
 | L0 | `color` | sRGB and linear, HSL/HSV, luminance, the 38 blend modes, label colors |
 | L1 | `raster` | Premultiplied float images, sampling, affine and projective warps, blurs, compositing (parallel with rayon) |
@@ -256,7 +256,7 @@ instead of skipping pixels (Viewer Zoom Quality More Accurate): GPU frames carry
 sampled trilinearly, CPU frames go up averaged down by the whole factor that leaves about one
 texel per screen pixel.
 
-32 bpc projects keep **half-float frames** on the desktop (`frames::F16Frame`, 8 bytes a pixel:
+32 bpc projects keep **half-float frames** (`frames::F16Frame`, 8 bytes a pixel:
 the RAM preview holds half as many as of 8-bit frames). They are rendered without Project
 Settings ▸ HDR (`RenderOpts::skip_hdr_step`), so the values above 1.0 stay. The viewer's
 **display pass** (`engine::viewer::DisplayPass`; on the GPU `ui-egui/src/display_gpu.rs` +
@@ -273,7 +273,13 @@ stay 8-bit with the HDR step applied when rendered; they go through the same pas
 a channel view or a display conversion applies, else they are drawn as they are. Panels that
 read the viewer's pixels as 8-bit (Video Preview, keyers, thumbnails) get the half-float frame
 converted on demand with the HDR step and without the exposure; the Info panel shows the
-frame's float values. The browser keeps 8-bit frames for now (its frame workers send RGBA8).
+frame's float values. The browser keeps 8-bit frames while the viewer draws plainly (no
+exposure, channel view, region of interest or Extended Viewer;
+`EffectcraftApp::f16_viewer_frames`): its GPU compositor then keeps frames on the GPU, finished
+with the HDR step. Otherwise its frame workers
+send half floats (`FrameReply::Frame` `half`), the Origin Private File System keeps them as
+half-float entries, and the pass runs on the page's device (WebGPU or WebGL2: a render pass);
+its 8-bit frames keep the CPU pass, byte for byte as before.
 
 A persistent **disk cache** (`render::disk_cache`, Settings ▸ Media & Disk Cache) backs both
 the layer cache and the viewer's RAM preview: layer buffers that were slow to render, every
@@ -309,8 +315,33 @@ checksummed) and survive restarts. The design (#3184):
 
 Frame entries are 8-bit RGBA, or for 32 bpc viewer frames half floats with their bytes shuffled
 into planes before LZ4 (the entry header's format byte tells them apart; the render options in
-the key keep the two kinds apart). LRU eviction keeps the cache under the size limit; Edit ▸
-Purge empties it, `cache.diskStats` reports it, and the timeline draws disk-only frames in blue.
+the key keep the two kinds apart). LRU eviction keeps the cache under the size limit.
+`cache.diskStats` reports usage and the timeline draws disk-only frames in blue.
+
+Edit ▸ Purge clears the index and sets the entry folders aside. Window ▸ Progress tracks
+deletion across project changes. The cleanup job returns a report and cannot apply an edit
+to the next project. Cancel stops it between folders. When a folder can't be set aside (its
+rename, its ownership record or its inspection fails), the cache first writes a pending record
+`pending-<kind>` in the version folder, synced, then deletes the folder in place before allowing
+writes again. While the record stands the kind takes no writes and its entries are not indexed,
+so a deletion stopped half-way (the app quit) never serves a stale entry. The next open deletes
+what is left and removes the record once the folder is gone; a record that can't be read counts as
+standing. A folder whose record can't be written is not deleted in place: it stays, counted in
+`left`. Where a purge leaves files, the record stands until a later purge or open deletes them.
+The browser keeps no such folder, so it writes no records. A later purge or reopening the cache
+recovers unfinished folders using their ownership records. Before a rename, the cache creates a
+sibling `.owner` file containing the exact destination name and holds an exclusive lock on it
+through the rename. Recovery skips
+records still being written and folders that lack a matching record; it removes an empty record
+a crash left behind once it is old. The record is removed after deletion succeeds.
+
+A failed cleanup records `failed` and a nonzero `left` in the job log. A cancelled cleanup records
+`cancelled`, or `failed` with its `left` when files are already known to be left. The count
+includes unreadable folders when the exact number of files is unknown. On the desktop, both
+`edit.purge {wait: true}` and the script method `app.purge()` wait for deletion and raise an error
+on incomplete cleanup. In the browser the purge returns before the origin-private files are
+deleted: a failed deletion is logged, not raised.
+
 In the browser the frames live in the Origin Private File System: frame workers write them, the
 page keeps the index (`DiskIndex`) and reads hits ([web.md](web.md#disk-cache)).
 
@@ -501,7 +532,17 @@ after every effect, and the comp after every layer (16 bpc uses 0..32768), so ov
 (Add, Screen, Exposure…) only survive in 32 bpc; blend modes without HDR support clamp their
 inputs in 32 bpc. With a working space (sRGB, Rec. 709, Rec. 2020, Display P3; matrices derived
 from the published primaries), footage is converted from its colour profile (stream metadata or
-Interpret Footage, else sRGB) and the top-level comp is converted to the sRGB display. Linearize
+Interpret Footage, else sRGB) and the top-level comp is converted to the sRGB display. Rec. 2100
+HLG footage with Interpret Footage ▸ Tone Map HDR to SDR (on for HLG imports) is converted as an
+SDR display shows it (`Conversion::hlg_to_sdr`: craft-libs' BT.2100 OOTF for 100 cd/m²,
+`craft_color_transform::hlg::Ootf`, HLG 100% at SDR white; the GPU kernel takes its weights and
+exponent), unless Interpret Footage ▸ Preserve RGB is on too: that passes the file's values
+through unconverted and wins (`Footage::tone_map_hdr_applies`). Without Preserve RGB and without
+a working space it always is, into the Working Gamma's encoding: nothing converts to the output
+space then, so an HDR output space doesn't stop it. With one it is
+converted into the working space while the working and output spaces are both SDR; an HDR
+working or output space (Rec. 2100 PQ or HLG) keeps the BT.2408 scene-light mapping
+(`Pipe::hlg_to_sdr`). Linearize
 Working Space runs everything in linear light; Blend Colors Using 1.0 Gamma linearises only for
 blending. Layer cache keys include these settings. Project Settings ▸ HDR (compand / tone
 mapping) is the last top-level step, for standard-dynamic-range displays and outputs; OpenEXR
@@ -654,8 +695,10 @@ frame starting from the previous result warped along the flow; Surface carries o
 fill through the range; Edge Blend is the membrane fill alone. The frames are written as a PNG
 sequence and imported into a "Fill" layer above the source. It runs as a generic **background
 task** (`engine::jobs`: a closure with progress and cancel on a thread, inline on wasm32 or
-with `wait`, whose result is applied on the UI thread as one undo step); the Progress panel and
-`jobs.list` / `jobs.cancel` show these tasks together with the render queue and the analyses.
+with `wait`, whose result is applied on the UI thread as one undo step; a cache-scope task, such
+as the disk-cache purge, edits no project and makes no undo step, it returns only its report);
+the Progress panel and `jobs.list` / `jobs.cancel` show these tasks together with the render
+queue and the analyses.
 
 **Scene Edit Detection** (`raster::cuts`) compares consecutive frames by colour-histogram
 distance and motion-compensated (block-flow warped) luma error, takes their geometric mean and
@@ -719,7 +762,7 @@ into a thread-local the natives borrow (nothing borrowed enters the JS heap); th
 targets is made active for that command only. `app.beginUndoGroup`/`endUndoGroup` fold the undo
 steps in between into one named step. Match names (`ADBE Transform Group`, `ADBE Position`,
 `ADBE Gaussian Blur 2`, `ADBE Vector Shape - Rect`…) come from a table in `matchnames.rs`; effect
-parameters are `<effect match name>-0001…`. `File` reads are limited to the project's folder, and
+parameters are `<effect match name>-0001…`. `File` reads are limited to the project's folder and what the user picked in the script's file dialogs, and
 writes and the network are refused, unless Preferences ▸ Scripting & Expressions ▸ Allow Scripts
 to Write Files and Access Network is on. Entry points: the `script.run` command
 (`Session::script`, set by the host), File ▸ Scripts ▸ Run Script File… (`.jsx`/`.js`; `.json`

@@ -67,6 +67,13 @@ Commands (CLI, MCP, control channel):
   without input or edits, the viewer renders the work area into the RAM preview in the
   background, from the current time on, until it is cached or the budget is full. On by default,
   as in After Effects, so the first playback of a comp left alone for a second is already cached
+- `previews.onlyCacheActiveComp`: Only Cache Active Composition (on by default): background
+  caching and playback prefetch focus on the active composition, and passive viewers wait while
+  it plays. Switching tabs keeps the frames already cached, drops the previous tab's queued
+  non-urgent frames (background and look-ahead prefetch), and calls off its running non-urgent
+  local renders, so an inactive tab no longer slows the active preview. Off: switching tabs lets
+  already-queued frames finish rendering, keeps queued idle frames ahead of the playhead, and
+  lets passive viewers keep updating during playback
 - `previews.fastPreviews`: Fast Previews (Draft 3D, Faster Effects)
 - `previews.freezePropertyValuesDuringPlayback`: Freeze Property Values During Playback. Off
   by default. Holds the Timeline, Properties, Effect Controls and Essential Graphics readouts during preview;

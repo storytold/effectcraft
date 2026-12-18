@@ -104,6 +104,23 @@ pub fn hot_number_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: f64
     (rect, out, done)
 }
 
+/// Marks the controls drawn in `f` as showing a value another control sets (a linked Global Light
+/// Angle): their hot numbers are disabled, and a typed edit that ends while disabled is dropped,
+/// not written to the hidden value. A disabled window (a dialog open over it) still commits.
+pub fn with_follows_other_value<R>(ctx: &egui::Context, f: impl FnOnce() -> R) -> R {
+    let key = egui::Id::unique(FOLLOWS_OTHER_VALUE);
+    ctx.data_mut(|d| d.insert_temp(key, true));
+    let out = f();
+    ctx.data_mut(|d| d.remove::<bool>(key));
+    out
+}
+
+const FOLLOWS_OTHER_VALUE: &str = "hot-number-follows-other-value";
+
+fn follows_other_value(ui: &Ui) -> bool {
+    ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique(FOLLOWS_OTHER_VALUE))).unwrap_or(false)
+}
+
 /// [`hot_number_at`], also returning the typed step (`*2`, `+50`) the new value came from, so
 /// that other selected layers can take the same step from their own value (#3195).
 pub fn hot_number_step_at(
@@ -117,7 +134,7 @@ pub fn hot_number_step_at(
     let HotSpec { speed, range, decimals, suffix } = *spec;
     let editing_id = id.with("editing");
     let mut editing: Option<String> = ui.data(|d| d.get_temp(editing_id));
-    if tab_stop(ui, id) && editing.is_none() {
+    if ui.is_enabled() && tab_stop(ui, id) && editing.is_none() {
         editing = Some(format!("{value:.decimals$}"));
     }
     let galley = hot_number_text(ui, value, decimals, suffix, t.hot_text);
@@ -134,12 +151,15 @@ pub fn hot_number_step_at(
                 .margin(egui::Margin::symmetric(2, 1))
                 .lock_focus(true),
         );
+        // The field that holds the keyboard while typed: a hidden one ends its typed value (#4894).
+        crate::pointer_wrap::track_typing(&r);
         let tab = r.has_focus().then(|| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab).then_some(i.modifiers.shift))).flatten();
         let (mut out, mut step) = (None, None);
         if r.lost_focus() || tab.is_some() {
             // Typed arithmetic reads too (`960/2`), a leading `*`, `/` or `+` applied to the value
             // shown (#3195).
-            if !ui.input(|i| i.key_pressed(egui::Key::Escape))
+            if !follows_other_value(ui)
+                && !ui.input(|i| i.key_pressed(egui::Key::Escape))
                 && let Some(typed) = crate::num_math::read(buf.trim().trim_end_matches(suffix), true)
             {
                 let v = match typed {
@@ -147,6 +167,9 @@ pub fn hot_number_step_at(
                     crate::num_math::Typed::Step(s) => s.apply(value).inspect(|_| step = Some(s)),
                 };
                 out = v.map(|v| v.clamp(range.0, range.1));
+            }
+            if out.is_some() {
+                crate::pointer_wrap::end_typed_gesture(ui.ctx());
             }
             ui.data_mut(|d| d.remove::<String>(editing_id));
             if let Some(back) = tab {
@@ -255,11 +278,14 @@ pub fn hot_int_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: i64, s
 /// Standard numeric editors use the same continuous native scrubbing as hot text, and read typed
 /// arithmetic (`960/2`) too. They read their text on every keystroke, so a leading `*` or `/`
 /// (relative to the value) is left to hot text, where it would otherwise compound (#3195).
+/// Leaving the field after typing ends the numeric gesture, so each typed value is its own undo
+/// step (#4894).
 pub fn drag_value(value: egui::DragValue<'_>) -> impl egui::Widget {
     let value = value.custom_parser(|text| crate::num_math::calc(text, None));
     move |ui: &mut Ui| {
         let response = ui.add(value);
         crate::pointer_wrap::track(&response);
+        crate::pointer_wrap::track_typing(&response);
         response
     }
 }
@@ -1858,6 +1884,44 @@ mod tests {
         frame(&ctx, &mut text, &mut id);
         let r = range(&ctx, id).unwrap();
         assert_eq!((r.primary.index.min(r.secondary.index), r.primary.index.max(r.secondary.index)), (ix(0), ix(6)));
+    }
+
+    /// A typed edit that ends while its field is disabled. On a linked Angle (Global Light sets it)
+    /// the typed text is dropped; under a dialog that disables the whole window it is committed.
+    #[test]
+    fn a_hot_number_disabled_while_typing_follows_its_value_or_commits() {
+        // (enabled, follows the other value) at the commit.
+        for (enabled, follows) in [(true, false), (false, false), (false, true)] {
+            let ctx = egui::Context::default();
+            crate::framework::install_headless(&ctx);
+            let t = Tokens::for_kind(Default::default());
+            let id = egui::Id::unique("angle");
+            let editing = id.with("editing");
+            ctx.data_mut(|d| d.insert_temp(editing, "77".to_string()));
+            let frame = |enabled: bool, follows: bool, events: Vec<egui::Event>| {
+                let mut typed = None;
+                let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    let spec = HotSpec { speed: 1.0, range: (-360.0, 360.0), decimals: 1, suffix: "°" };
+                    let flag_ctx = ui.ctx().clone();
+                    let draw = |ui: &mut Ui| ui.add_enabled_ui(enabled, |ui| hot_number_at(ui, pos2(20.0, 20.0), id, 45.0, &spec, &t).1).inner;
+                    let got = if follows { with_follows_other_value(&flag_ctx, || draw(ui)) } else { draw(ui) };
+                    typed = typed.or(got);
+                });
+                out.textures_delta.clear();
+                typed
+            };
+            for _ in 0..3 {
+                assert_eq!(frame(true, false, vec![]), None);
+            }
+            assert!(ctx.memory(|m| m.has_focus(id.with("text"))), "the field is being typed in");
+            let mut typed = None;
+            for events in [vec![key(egui::Key::Enter, egui::Modifiers::NONE)], vec![], vec![]] {
+                typed = typed.or(frame(enabled, follows, events));
+            }
+            let case = format!("enabled: {enabled}, follows: {follows}");
+            assert_eq!(typed, (!follows).then_some(77.0), "{case}");
+            assert_eq!(ctx.data(|d| d.get_temp::<String>(editing)), None, "{case}: the edit ends");
+        }
     }
 
     /// #581: a field's text edit fills it, so its text and hint sit on the field's middle line

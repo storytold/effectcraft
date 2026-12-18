@@ -355,16 +355,17 @@ impl MaskModel for Sam {
     }
 }
 
-/// SHA-256 (FIPS 180-4), to verify downloaded weights.
+/// SHA-256 (FIPS 180-4), to verify downloaded weights. Uses the SHA instructions of x86 CPUs that have
+/// them: a model file is hundreds of MB and is hashed on every load.
 pub mod sha256 {
-    use sha2::Digest;
+    use sha2::{Digest, Sha256};
 
     pub fn digest(data: &[u8]) -> [u8; 32] {
-        sha2::Sha256::digest(data).into()
+        Sha256::digest(data).into()
     }
 
     pub fn hex(data: &[u8]) -> String {
-        digest(data).iter().map(|b| format!("{b:02x}")).collect()
+        format!("{:x}", Sha256::digest(data))
     }
 
     #[cfg(test)]
