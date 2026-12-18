@@ -31,7 +31,9 @@ and Roto Brush 1.0 never uses a model.
 Tracked frames are saved in the project with the instance, as Freeze's are, so a saved project renders the same when it
 reopens, in the app or with `effectcraft-cli`, without the model being loaded or chosen there. Each frame is saved with
 its chain key and applies while that key is unchanged: a correction stroke makes stale only the frames it changes (from
-the corrected frame away from the base), until the next Propagate tracks them again. Tracking saved before frames carried
+the corrected frame away from the base), until the next Propagate tracks them again. A new object, or one whose strokes
+are all removed, makes every saved frame stale: the tracker follows each object on every frame, also before its first
+prompt. A resized layer does too. Tracking saved before frames carried
 their keys applies only while no frame's key has changed. A stroke painted while Propagate runs keeps the tracked frames
 it leaves alone, and the message says how many.
 Choosing another model, or the classic engine, leaves them in place and `roto.status` says so. They retain the original
