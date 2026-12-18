@@ -294,7 +294,7 @@ pub fn source_of(services: &dyn Services, path: &str, opts: SequenceOptions) -> 
 impl crate::Session {
     /// Image sequences' frame rate on import: Settings ▸ Import ▸ Sequence Footage.
     pub fn sequence_rate(&self) -> FrameRate {
-        FrameRate::from_f64(self.prefs.import.sequence_fps)
+        effectcraft_project::limits::decimal_rate(self.prefs.import.sequence_fps)
     }
 
     /// Probe `path` as footage the way it imports by default ([`probe_path`]).

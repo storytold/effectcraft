@@ -36,7 +36,9 @@ craft-vectorcraft-format = { version = "0.1.0", git = "https://github.com/storyt
 craft-update = { git = "https://github.com/storytold/craft-libs", version = "=0.1.0", rev = "96d844229469f2d40ee567162f3179991e3bcd5c", features = ["ui"] }
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "96d844229469f2d40ee567162f3179991e3bcd5c" }
 # internal
-effectcraft-time = { path = "crates/time" }
+# Time is craft-libs' craft-time (storytold/effectcraft#4675), named `effectcraft_time` in code. Keep its rev with
+# craft-media-source, craft-frame and craft-timeline: their APIs take craft-time's `Tick`, and one rev makes it the same type.
+effectcraft-time = { package = "craft-time", version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "96d844229469f2d40ee567162f3179991e3bcd5c" }
 effectcraft-geom = { path = "crates/geom" }
 effectcraft-color = { path = "crates/color" }
 effectcraft-raster = { path = "crates/raster" }
@@ -106,7 +108,6 @@ craft-media-source = { version = "0.1.0", git = "https://github.com/storytold/cr
 craft-frame = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "96d844229469f2d40ee567162f3179991e3bcd5c" }
 craft-color = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "96d844229469f2d40ee567162f3179991e3bcd5c" }
 craft-color-transform = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "96d844229469f2d40ee567162f3179991e3bcd5c" }
-craft-time = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "96d844229469f2d40ee567162f3179991e3bcd5c" }
 craft-audio = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "96d844229469f2d40ee567162f3179991e3bcd5c", default-features = false, features = ["aac-decode", "aac-encode", "alac-decode", "opus-decode", "opus-encode", "ac3-decode", "mp3-decode", "mpa-decode"] }
 craft-video = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "96d844229469f2d40ee567162f3179991e3bcd5c", features = ["h264-decode", "h264-encode", "prores", "hevc-encode", "vp9-encode", "av1", "threads"] }
 # FilmCraft builds these too, at its rev: one build each.

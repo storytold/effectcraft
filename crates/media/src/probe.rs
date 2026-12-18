@@ -566,7 +566,7 @@ mod tests {
             let info = craft_media_source::MediaInfo {
                 name: "clip.mov".into(),
                 kind: craft_media_source::MediaKind::Movie,
-                duration: craft_time::Tick::ZERO,
+                duration: effectcraft_time::Tick::ZERO,
                 video: Some(video),
                 audio_streams: Vec::new(),
                 container: "mov".into(),
