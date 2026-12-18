@@ -1875,6 +1875,18 @@ fn confined_repro_export_requires_an_explicit_writable_path() {
 }
 
 #[test]
+fn a_confined_headless_session_checks_what_its_commands_load() {
+    use crate::confine::Confinement;
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = McpServer::new(Backend::headless(Session::default()));
+    s.backend().confine(Confinement::new(&[dir.path().to_path_buf()], &[]).unwrap());
+    // A plug-in button's found folders are loaded only if this check passes (`effect.pressButton`).
+    let session = s.backend().session().unwrap();
+    assert!(session.check_gate("effect.helpers.load", &json!({"path": dir.path()})).is_err());
+    assert!(session.check_gate("anim.pluginPresets", &json!({})).is_ok());
+}
+
+#[test]
 fn confined_plugin_preset_folders_stay_inside_the_read_roots() {
     use crate::confine::Confinement;
     let dir = tempfile::tempdir().unwrap();

@@ -530,9 +530,8 @@ fn load_found(s: &mut Session, uid: Uid, changes: &[effectcraft_effects::plugin:
     let done = text("ec.doneParam").zip(text("ec.doneText"));
     let mut errors = vec![];
     let mut load = vec![];
-    // As `effect.helpers.load` would be: refused for scripts without file access and for agents the
-    // desktop confines. shortcut: a headless confined session has no gate here; the folders are the
-    // helper's own finds (never a path the caller chose); pass confinement to the session if that matters.
+    // As `effect.helpers.load` would be: refused for scripts without file access and for confined
+    // agents (the desktop's and the headless backend's gate).
     if let Ok(h) = helper_hooks(s, "effect.helpers.load") {
         for f in &plugins {
             if let Err(e) = s.check_gate("effect.helpers.load", &json!({ "path": f })) {
