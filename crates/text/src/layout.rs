@@ -1238,6 +1238,8 @@ impl<'a> Para<'a> {
         cluster_starts.sort_unstable();
         let char_bytes: Vec<usize> = self.text[r.clone()].char_indices().map(|(b, _)| r.start + b).collect();
         let mut char_index = 0usize;
+        // The trailing edge of the right-to-left cluster just before the current one, if it is one.
+        let mut after_rtl: Option<f32> = None;
         for (ci, &cs) in cluster_starts.iter().enumerate() {
             let (x0, x1, rtl) = extents[&cs];
             let next = cluster_starts.get(ci + 1).copied().unwrap_or(r.end);
@@ -1258,11 +1260,18 @@ impl<'a> Para<'a> {
                 if rtl { x1 - (x1 - x0) * f } else { x0 + (x1 - x0) * f }
             };
             for (mi, b) in char_bytes[begin..char_index].iter().enumerate() {
-                let x = stop(mi);
+                // The caret after a right-to-left character sits on its trailing edge, as the caret at the
+                // end of a line does. Otherwise, where a right-to-left run starts at a junction, the
+                // caret after the run would share its stop with the caret before the run.
+                let x = match after_rtl {
+                    Some(trailing) if mi == 0 && !rtl => trailing,
+                    _ => stop(mi),
+                };
                 carets.push((self.base + b, x));
                 let (a, z) = (x, stop(mi + 1));
                 cells.push((self.base + b, a.min(z), a.max(z)));
             }
+            after_rtl = rtl.then_some(x0);
         }
         // end of line caret
         let last_char = self.chars.partition_point(|c| c.0 < r.end).checked_sub(1).and_then(|i| self.chars.get(i)).filter(|c| c.0 >= r.start);
