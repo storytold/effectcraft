@@ -1145,9 +1145,12 @@ impl<'a> Cx<'a> {
             }
         }
         // A diagnostic log is independent of the render, even on failure.
-        let mut f = out::create(self.sink, &path).ok()?;
-        std::io::Write::write_all(&mut f, s.as_bytes()).ok()?;
-        f.finish().ok()?;
+        // (a fresh file renamed into place: never written through an existing entry)
+        #[cfg(unix)]
+        if self.sink.is_none() && !self.written().reserve_log(&path, self.job.options.strict_footage) {
+            return None;
+        }
+        out::write_diagnostic(self.sink, &path, s.as_bytes()).ok()?;
         Some(path)
     }
 }

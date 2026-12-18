@@ -976,21 +976,26 @@ fn renderer_choice_follows_the_measurement() {
     assert_eq!(pick_renderer(None, Some(50.0)), JobRenderer::Cpu);
 }
 
-#[test]
-fn deferred_audio_chooses_storage_after_mixing() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    struct Room(AtomicBool);
-    impl StorageQuota for Room {
-        fn has_room(&self, path: &str, _: u64) -> bool {
-            path.contains("overflow") || !self.0.load(Ordering::Relaxed)
-        }
+/// Quota for the audio placement tests: the configured overflow folder always has room, the
+/// primary only until `full` is set.
+struct Room {
+    overflow: std::path::PathBuf,
+    full: AtomicBool,
+}
+impl StorageQuota for Room {
+    fn has_room(&self, path: &str, _: u64) -> bool {
+        // (match the folder by components: a temp root such as `overflow-parent` is not it)
+        std::path::Path::new(path).starts_with(&self.overflow) || !self.full.load(Ordering::Relaxed)
     }
+}
+
+/// Exports WAV to `primary` with Storage Overflow on; the quota fills once mixing reports progress.
+fn audio_filling_quota_during_mixing(strict: bool, root: &std::path::Path) -> (Report, std::path::PathBuf, std::path::PathBuf) {
     let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
     let settings = RenderSettings { storage_overflow: true, ..custom(0.0, 1.5) };
-    let dir = tempfile::tempdir().unwrap();
-    let primary = dir.path().join("audio.wav");
-    let overflow = dir.path().join("overflow");
-    let room = Room(AtomicBool::new(false));
+    let primary = root.join("audio.wav");
+    let overflow = root.join("overflow");
+    let room = Room { overflow: overflow.clone(), full: AtomicBool::new(false) };
     let output = OutputModule::for_format(OutputFormat::Wav);
     let job = Job {
         project: &p,
@@ -1003,16 +1008,38 @@ fn deferred_audio_chooses_storage_after_mixing() {
         path: primary.to_str().unwrap(),
         sink: None,
         nested_switches: true,
-        options: JobOptions { storage: Some(&room), overflow: vec![overflow.to_string_lossy().into_owned()], ..Default::default() },
+        options: JobOptions { storage: Some(&room), overflow: vec![overflow.to_string_lossy().into_owned()], strict_footage: strict, ..Default::default() },
     };
     let report = export(&job, &mut |progress| {
         if progress.done > 0 {
-            room.0.store(true, Ordering::Relaxed);
+            room.full.store(true, Ordering::Relaxed);
         }
         true
     })
     .unwrap();
+    (report, primary, overflow)
+}
+
+#[test]
+fn deferred_audio_chooses_storage_after_mixing() {
+    // (a temp root whose name contains "overflow" must not count as the overflow folder)
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().join("overflow-parent");
+    std::fs::create_dir(&root).unwrap();
+    let (report, primary, overflow) = audio_filling_quota_during_mixing(false, &root);
     assert!(!primary.exists());
     assert!(overflow.join("audio.wav").is_file());
     assert_eq!(report.overflow, [report.path]);
+}
+
+/// Strict audio streams into its file, so like a movie it chooses storage once, when the file is
+/// created: a quota that fills during mixing does not move it.
+#[test]
+fn strict_audio_chooses_storage_at_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (report, primary, overflow) = audio_filling_quota_during_mixing(true, dir.path());
+    assert!(primary.is_file());
+    assert!(!overflow.join("audio.wav").exists());
+    assert!(report.overflow.is_empty(), "{:?}", report.overflow);
+    assert_eq!(std::path::Path::new(&report.path), primary);
 }

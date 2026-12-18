@@ -1013,7 +1013,7 @@ impl<'a> Renderer<'a> {
                 if let Some(pf) = self.proxy_for(*item)
                     && let Some(nc) = self.project.comp(*item)
                 {
-                    let Some(img) = self.footage_frame(ctx, layer, *item, pf, lt, None) else {
+                    let Some(img) = self.required(|| self.footage_frame(ctx, layer, *item, pf, lt, None)) else {
                         self.note_movie_failure(pf);
                         return None;
                     };
@@ -1070,7 +1070,7 @@ impl<'a> Renderer<'a> {
                 if quantized && let Some(buf) = self.footage_buf8(ctx, layer, item, self.proxy_for(item).unwrap_or(f), f, ctx.source_time(layer)) {
                     return Some(buf);
                 }
-                let Some((img, pf)) = self.footage_picture_of(ctx, layer, item, f) else {
+                let Some((img, pf)) = self.required(|| self.footage_picture_of(ctx, layer, item, f)) else {
                     if continuous && let Some(failure) = self.vector_failure {
                         failure.get_or_init(|| match self.proxy_for(item) {
                             Some(proxy) => format!("Could not draw {} or decode its proxy {}", f.path, proxy.path),
@@ -1103,6 +1103,16 @@ impl<'a> Renderer<'a> {
                 .map(|c| self.authored(shapes::render_in(ctx, layer, c, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer)))),
             _ => None,
         }
+    }
+
+    /// `read`, a footage read a strict render ([`Renderer::vector_failure`]) requires, tried once
+    /// more when it comes back empty, before [`Renderer::note_movie_failure`] latches the job's
+    /// failure. The latch is shared by every renderer of the job, including probes whose frames
+    /// are discarded, so one transient failure (an I/O error any read can hit) must not fail an
+    /// export whose read succeeds; a picture that stays unreadable still fails it. A called-off
+    /// read is not retried.
+    fn required<R>(&self, read: impl Fn() -> Option<R>) -> Option<R> {
+        read().or_else(|| (self.vector_failure.is_some() && !self.footage.called_off()).then(&read).flatten())
     }
 
     /// A strict render ([`Renderer::vector_failure`]) stops when movie `f`, the footage or proxy
@@ -1415,7 +1425,7 @@ impl<'a> Renderer<'a> {
                 }
                 // Log scans are converted before they blend: the conversion is not linear.
                 let ((a, b), files) = self.recorded(key, |r| {
-                    let frame = |i| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(i), None, float)).map(|a| cineon_frame(a, f));
+                    let frame = |i| r.required(|| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(i), None, float))).map(|a| cineon_frame(a, f));
                     (frame(i), frame(i + 1))
                 });
                 if let (Some(a), Some(b)) = (&a, &b) {
@@ -1468,7 +1478,8 @@ impl<'a> Renderer<'a> {
             let mut total = 0.0;
             let mut complete = true;
             for (j, w) in frames {
-                let Some(img) = r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(j), size, float)).map(|a| cineon_frame(a, f)) else {
+                let Some(img) = r.required(|| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(j), size, float))).map(|a| cineon_frame(a, f))
+                else {
                     complete = false;
                     r.note_movie_failure(f);
                     continue;

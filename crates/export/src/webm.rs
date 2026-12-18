@@ -449,6 +449,9 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
     let data = frames * u64::from(channels * bytes_per_sample);
     let size = header.len() as u64 + data + data % 2;
     let streaming = job.sink.is_some() || job.options.strict_footage;
+    // A streamed file is opened before mixing, so like a movie it picks its storage once, at
+    // creation: the quota is not asked again during mixing. Buffering until after mixing would
+    // hold the whole PCM file in memory; only the deferred desktop branch below re-places it.
     let mut path = if streaming { job.place(job.path, size) } else { String::new() };
     // Sinks and strict file replacements are private until success. An
     // ordinary desktop export must not truncate an existing file on cancel.

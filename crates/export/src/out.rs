@@ -81,6 +81,29 @@ pub(crate) fn create<'a>(sink: Option<&'a Sink>, path: &str) -> Result<Out<'a>> 
     }
 }
 
+/// Write a diagnostic file such as the render log. A sink receives it now, outside any strict
+/// media budget. On disk the contents go to a new file that is then renamed over `path`, so an
+/// existing entry there is replaced, never opened: a link from it to earlier output (a movie,
+/// another log) leaves that output untouched. On failure the existing entry stays as it was.
+pub(crate) fn write_diagnostic(sink: Option<&Sink>, path: &str, data: &[u8]) -> Result<()> {
+    if let Some(sink) = sink {
+        sink(path, data.to_vec());
+        return Ok(());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let target = std::path::Path::new(path);
+        let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        std::fs::create_dir_all(dir).map_err(io)?;
+        let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
+        temp.write_all(data).map_err(io)?;
+        temp.persist(target).map_err(io)?;
+        Ok(())
+    }
+    #[cfg(target_arch = "wasm32")]
+    Err(io("browser diagnostics need an output sink"))
+}
+
 mod storage;
 pub(crate) use storage::Written;
 
@@ -175,4 +198,38 @@ fn strict_sink_budget_counts_unfinished_files_and_only_charges_growth() {
     assert!(second.write_all(b"y").is_err());
     assert!(second.finish().is_err());
     assert_eq!(pending.take(), [("a".to_owned(), b"abc".to_vec())]);
+}
+
+#[test]
+fn diagnostic_replaces_a_link_instead_of_writing_through_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let movie = dir.path().join("shot.mov");
+    let log = dir.path().join("shot_RenderLog.txt");
+    std::fs::write(&movie, b"movie").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&movie, &log).unwrap();
+    #[cfg(not(unix))]
+    std::fs::hard_link(&movie, &log).unwrap();
+    write_diagnostic(None, log.to_str().unwrap(), b"log").unwrap();
+    assert_eq!(std::fs::read(&movie).unwrap(), b"movie");
+    assert!(!std::fs::symlink_metadata(&log).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(&log).unwrap(), b"log");
+    // A diagnostic that cannot be published leaves the entry and no temporary file.
+    let blocked = dir.path().join("blocked");
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(blocked.join("keep"), b"keep").unwrap();
+    assert!(write_diagnostic(None, blocked.to_str().unwrap(), b"log").is_err());
+    assert_eq!(std::fs::read(blocked.join("keep")).unwrap(), b"keep");
+    let mut names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    names.sort();
+    assert_eq!(names, ["blocked", "shot.mov", "shot_RenderLog.txt"]);
+}
+
+#[test]
+fn diagnostic_goes_to_a_sink_outside_the_strict_budget() {
+    let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let output = got.clone();
+    let sink = move |path: &str, data: Vec<u8>| output.lock().unwrap().push((path.to_owned(), data));
+    write_diagnostic(Some(&sink), "x_RenderLog.txt", b"log").unwrap();
+    assert_eq!(*got.lock().unwrap(), [("x_RenderLog.txt".to_owned(), b"log".to_vec())]);
 }

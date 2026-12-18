@@ -71,7 +71,7 @@ fn excessive_inline_nesting_in_required_pages_returns_an_error_instead_of_partia
     assert_eq!(parse(&shallow).unwrap(), parse(&document("", &[])).unwrap());
     let bytes = fixture(80);
     assert_eq!(crate::page_count(&bytes), 0);
-    assert_eq!(parse(&bytes), Err(Error::NoPages));
+    assert_eq!(parse(&bytes), Err(Error::IncompletePageTree(0)));
 }
 
 #[test]

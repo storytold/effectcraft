@@ -30,6 +30,17 @@ pub(crate) fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).unwrap_or("effectcraft-output")
 }
 
+/// Whether Windows treats a path component as a device name (`CON`, `nul.txt`, `COM1.png`).
+/// Windows ignores the case, any extension and trailing spaces before it.
+fn windows_reserved(component: &str) -> bool {
+    let base = component.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
+    matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || base
+            .strip_prefix("COM")
+            .or_else(|| base.strip_prefix("LPT"))
+            .is_some_and(|n| matches!(n, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{B9}" | "\u{B2}" | "\u{B3}"))
+}
+
 /// ZIP entry names for the whole batch, in key order. Strip only the parent shared by every
 /// output. The first and last sorted paths bound the common prefix, including for paths
 /// containing non-ASCII text. Names are chosen for the whole batch before any split, so every
@@ -53,7 +64,7 @@ fn entry_names(files: &Outputs) -> Vec<String> {
         name.len() > u16::MAX as usize
             || craft_zip::has_traversal_component(name)
             // Windows extractors drop a trailing dot or space: `clip.mp4.` would become `clip.mp4`.
-            || name.split('/').any(|s| s.is_empty() || s == "." || s.ends_with(['.', ' ']))
+            || name.split('/').any(|s| s.is_empty() || s == "." || s.ends_with(['.', ' ']) || windows_reserved(s))
             || !seen.insert(name.to_lowercase())
     });
     // Check after collecting every name. Case folding can put the child
@@ -67,7 +78,8 @@ fn entry_names(files: &Outputs) -> Vec<String> {
         .enumerate()
         .map(|(i, name)| {
             let leaf = name.rsplit('/').next().and_then(craft_zip::sanitize_path).filter(|s| *s != "." && s.len() <= 255).unwrap_or("output");
-            format!("{i:08}/{leaf}")
+            // A device name cannot be a file on Windows either: `CON.png` becomes `_CON.png`.
+            if windows_reserved(leaf) { format!("{i:08}/_{leaf}") } else { format!("{i:08}/{leaf}") }
         })
         .collect()
 }
@@ -415,6 +427,21 @@ mod tests {
         }
         assert_eq!(joined, whole, "parts keep the single archive's names and order");
         assert!(d.batches().is_empty());
+    }
+
+    #[test]
+    fn windows_reserved_components_use_numbered_folders() {
+        let frames: Outputs = (1..=2u8).map(|i| (sequence_path("/out/[####]/CON/frame.png", i.into()), Arc::from([i]))).collect();
+        assert_eq!(names(&archive(&frames)), ["00000000/frame.png", "00000001/frame.png"]);
+        let leaves: Outputs =
+            [("/out/a/nul.txt", 1u8), ("/out/b/Com1.png", 2), ("/out/c/LPT3.log", 3)].into_iter().map(|(p, i)| (p.to_owned(), Arc::from([i]))).collect();
+        assert_eq!(names(&archive(&leaves)), ["00000000/_nul.txt", "00000001/_Com1.png", "00000002/_LPT3.log"]);
+        for ok in ["CONSOLE", "COM10", "LPT", "frame", "console.png", "com.png", "0001"] {
+            assert!(!windows_reserved(ok), "{ok}");
+        }
+        for bad in ["con", "CON.tar.gz", "aux .png", "COM0", "lpt9.txt", "lpt\u{B9}", "CONIN$"] {
+            assert!(windows_reserved(bad), "{bad}");
+        }
     }
 
     #[test]

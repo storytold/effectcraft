@@ -20,6 +20,8 @@ pub(crate) struct Written {
     spool: Option<File>,
     #[cfg(not(target_arch = "wasm32"))]
     journal: Option<tempfile::TempPath>,
+    #[cfg(unix)]
+    refused_folder: bool,
     // Declared last so the locks outlive cleanup. None: locking is
     // unsupported there and the job is not strict.
     #[cfg(unix)]
@@ -550,6 +552,13 @@ impl Written {
         }
     }
 
+    /// A failed contender must never replace the owner's render log, even
+    /// if the owner finishes and drops its lock before we report the error.
+    #[cfg(unix)]
+    pub(crate) fn reserve_log(&mut self, path: &str, strict: bool) -> bool {
+        !self.refused_folder && self.reserve_folder(parent(Path::new(path)), strict).is_ok()
+    }
+
     /// A strict job holds an exclusive lock on each output folder from its
     /// first claim there until the job ends; any other job holds a shared one.
     /// Cleanup and rollback can only check file identity and bytes, which
@@ -565,10 +574,22 @@ impl Written {
         let unsupported = |e: io::Error| -> Result<Option<File>> {
             if strict { Err(export_io(format!("cannot reserve {} for a strict export: {e}", folder.display()))) } else { Ok(None) }
         };
-        let held = match File::open(folder) {
+        let opened = File::open(folder);
+        // Another spelling (a symlink or `..`) of a folder this job already
+        // holds: share that lock through a duplicate of its descriptor.
+        // Locking it again would refuse our own job as a competing export.
+        if let Ok(dir) = &opened
+            && let Some(prior) = self.held_folder(dir)
+        {
+            let shared = prior.try_clone().map_err(export_io)?;
+            self.folders.insert(folder.to_owned(), Some(shared));
+            return Ok(());
+        }
+        let held = match opened {
             Ok(dir) => match if strict { dir.try_lock() } else { dir.try_lock_shared() } {
                 Ok(()) => Some(dir),
                 Err(fs::TryLockError::WouldBlock) => {
+                    self.refused_folder = true;
                     return Err(export_io(format!("another export is writing to {}; run these exports one at a time", folder.display())));
                 }
                 Err(fs::TryLockError::Error(e)) => unsupported(e)?,
@@ -577,6 +598,14 @@ impl Written {
         };
         self.folders.insert(folder.to_owned(), held);
         Ok(())
+    }
+
+    /// The held folder lock for the directory `dir` opens, matched by
+    /// device and inode rather than by the path spelling it was reached by.
+    #[cfg(unix)]
+    fn held_folder(&self, dir: &File) -> Option<&File> {
+        let id = Identity::capture(dir).ok()?;
+        self.folders.values().flatten().find(|held| Identity::capture(held).is_ok_and(|other| other == id))
     }
 
     fn replace(&mut self, path: &str) -> Result<Option<Out<'static>>> {
@@ -635,11 +664,16 @@ impl Written {
         #[cfg(not(target_arch = "wasm32"))]
         let journal = self.journal.take();
         let end = spool.metadata().map_err(export_io)?.len();
-        // Only a partial write keeps a descriptor. Do not release its lock
+        // On Unix only a partial write keeps a descriptor. Do not release its lock
         // and reopen a possibly changed file for an unconditional restore.
+        // Windows has no folder reservation, so a complete write keeps its
+        // (mandatory) lock until publication ends: identical bytes from
+        // another export cannot then be mistaken for ours and rolled back.
+        // Unix releases it: sequences can outnumber the descriptor limit,
+        // and the folder reservation already keeps cooperating exports out.
         enum Undo {
             Partial(LockedOutput),
-            Complete(Range<u64>),
+            Complete(Range<u64>, Option<LockedOutput>),
         }
         let mut undo = Vec::with_capacity(self.replacements.len());
         for (i, output) in self.replacements.iter().enumerate() {
@@ -667,7 +701,14 @@ impl Written {
                     undo.push((output, original, Undo::Partial(output_file)));
                     return Err(failed(error));
                 }
-                undo.push((output, original, Undo::Complete(output.start..next)));
+                #[cfg(windows)]
+                let held = Some(output_file);
+                #[cfg(not(windows))]
+                let held = {
+                    drop(output_file);
+                    None
+                };
+                undo.push((output, original, Undo::Complete(output.start..next, held)));
                 // Keep the journal until even a stop during the last copy can roll back.
                 check_stop()
             };
@@ -676,7 +717,7 @@ impl Written {
                 for (prior, bytes, write) in undo.into_iter().rev() {
                     let restore = match write {
                         Undo::Partial(mut dst) => restore(&mut dst.0, &mut spool, bytes.clone(), None),
-                        Undo::Complete(published) => prior.identity.lock_output(&prior.path).and_then(|mut dst| {
+                        Undo::Complete(published, held) => held.map_or_else(|| prior.identity.lock_output(&prior.path), Ok).and_then(|mut dst| {
                             single_link(&dst.0)?;
                             restore(&mut dst.0, &mut spool, bytes.clone(), Some(published))
                         }),
@@ -733,7 +774,13 @@ fn single_link(file: &File) -> io::Result<()> {
             return Err(io::Error::other("output has other hard links, left in place"));
         }
     }
-    #[cfg(not(unix))]
+    // Ask the opened handle, not the name: another link can be added at any
+    // time, so staging, publication and rollback each check again.
+    #[cfg(windows)]
+    if winx::winapi_util::file::information(file)?.number_of_links() > 1 {
+        return Err(io::Error::other("output has other hard links, left in place"));
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = file;
     Ok(())
 }
@@ -812,6 +859,8 @@ fn stop_between_replacements_restores_the_previous_frames() {
     let stop = AtomicBool::new(false);
     let result = files.publish_with(Some(&stop), |path| {
         if path == second.to_str().unwrap() {
+            // Windows keeps the published frame locked until publication ends.
+            #[cfg(not(windows))]
             assert_eq!(fs::read(&first).unwrap(), b"new");
             stop.store(true, Ordering::Relaxed);
         }
@@ -821,6 +870,29 @@ fn stop_between_replacements_restores_the_previous_frames() {
     assert_eq!(fs::read(second).unwrap(), b"old frame");
 }
 
+/// Removes a recovery file or directory that an export deliberately retained
+/// outside the test's TempDir, even when an assertion fails first.
+#[cfg(test)]
+struct Retained(PathBuf);
+
+#[cfg(test)]
+impl Retained {
+    /// The path that follows `marker` at the end of `message`, if any.
+    fn after(message: &str, marker: &str) -> Option<Self> {
+        message.split_once(marker).map(|(_, path)| Self(PathBuf::from(path)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for Retained {
+    fn drop(&mut self) {
+        let _ = if self.0.is_dir() { fs::remove_dir_all(&self.0) } else { fs::remove_file(&self.0) };
+    }
+}
+
+// On Unix another exporter can take the lock of a published frame, so
+// rollback leaves it alone and reports the recovery file.
+#[cfg(unix)]
 #[test]
 fn rollback_retains_the_original_when_a_writer_holds_the_frame_lock() {
     let dir = tempfile::tempdir().unwrap();
@@ -841,12 +913,46 @@ fn rollback_retains_the_original_when_a_writer_holds_the_frame_lock() {
     });
     writer.unlock().unwrap();
     let error = result.unwrap_err().to_string();
+    let recovery = Retained::after(&error, "recovery file: ");
     assert!(error.contains(&format!("cannot restore {}", first.display())), "{error}");
     assert_eq!(fs::read(first).unwrap(), b"new");
     assert_eq!(fs::read(second).unwrap(), b"original");
-    let recovery = error.split_once("recovery file: ").unwrap().1;
-    assert_eq!(&fs::read(recovery).unwrap()[6..14], b"original");
-    fs::remove_file(recovery).unwrap();
+    let recovery = recovery.expect("recovery file named");
+    assert_eq!(&fs::read(&recovery.0).unwrap()[6..14], b"original");
+}
+
+// Windows has no folder reservation, so publication keeps each written
+// output locked until it ends: no other export can write the bytes that a
+// rollback would mistake for its own.
+#[cfg(windows)]
+#[test]
+fn publication_keeps_published_outputs_locked_through_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    let mut files = Written::default();
+    for path in [&first, &second] {
+        fs::write(path, b"original").unwrap();
+        files.frame(path.to_str().unwrap(), true, b"new").unwrap();
+    }
+    let writer = options().open(&first).unwrap();
+    let stop = AtomicBool::new(false);
+    let mut refused = false;
+    let result = files.publish_with(Some(&stop), |path| {
+        if path == second.to_str().unwrap() {
+            refused = writer.try_lock().is_err();
+            stop.store(true, Ordering::Relaxed);
+        }
+    });
+    let error = result.unwrap_err();
+    let _recovery = Retained::after(&error.to_string(), "recovery file: ");
+    assert!(refused, "another writer locked a published output mid-publication");
+    assert!(matches!(error, ExportError::Cancelled), "{error}");
+    assert_eq!(fs::read(&first).unwrap(), b"original");
+    assert_eq!(fs::read(&second).unwrap(), b"original");
+    // The lock ends with publication.
+    writer.try_lock().unwrap();
+    writer.unlock().unwrap();
 }
 
 #[test]
@@ -883,6 +989,9 @@ fn publication_leaves_a_locked_file_alone() {
     assert_eq!(fs::read(path).unwrap(), b"original");
 }
 
+// Windows keeps a published frame locked until publication ends, so no
+// other writer can edit it in place before rollback.
+#[cfg(not(windows))]
 #[test]
 fn rollback_keeps_an_in_place_edit_of_a_published_frame() {
     let dir = tempfile::tempdir().unwrap();
@@ -901,15 +1010,14 @@ fn rollback_keeps_an_in_place_edit_of_a_published_frame() {
         }
     });
     let error = result.unwrap_err().to_string();
+    let recovery = Retained::after(&error, "recovery file: ");
     assert!(error.contains(&format!("cannot restore {}: changed after publication", paths[0].display())), "{error}");
     assert!(!error.contains(&format!("cannot restore {}", paths[1].display())), "{error}");
     assert_eq!(fs::read(&paths[0]).unwrap(), b"NEW");
     assert_eq!(fs::read(&paths[1]).unwrap(), b"old frame");
     assert_eq!(fs::read(&paths[2]).unwrap(), b"old frame");
     let offset: usize = error.split_once("(offset ").unwrap().1.split_once(',').unwrap().0.parse().unwrap();
-    let recovery = error.split_once("recovery file: ").unwrap().1;
-    let bytes = fs::read(recovery).unwrap();
-    fs::remove_file(recovery).unwrap();
+    let bytes = fs::read(&recovery.expect("recovery file named").0).unwrap();
     assert_eq!(&bytes[offset..offset + 9], b"old frame");
 }
 
@@ -997,11 +1105,11 @@ mod tests {
             }
         });
         let error = result.unwrap_err().to_string();
+        let recovery = Retained::after(&error, "recovery file: ");
         assert!(error.contains(&format!("cannot restore {}", first.display())), "{error}");
         assert_eq!(fs::read(first).unwrap(), b"successor");
-        let recovery = error.split_once("recovery file: ").unwrap().1;
-        assert_eq!(fs::metadata(recovery).unwrap().mode() & 0o077, 0);
-        fs::remove_file(recovery).unwrap();
+        let recovery = recovery.expect("recovery file named");
+        assert_eq!(fs::metadata(&recovery.0).unwrap().mode() & 0o077, 0);
     }
 
     #[test]
@@ -1022,14 +1130,13 @@ mod tests {
             }
         });
         let reason = result.unwrap_err().to_string();
+        let recovery = Retained::after(&reason, "recovery file: ");
         assert!(reason.contains("cannot publish") && reason.contains("cannot restore"), "{reason}");
         files.remove();
         drop(files);
         assert_eq!(fs::read(moved.join("one")).unwrap(), b"new");
         assert!(reason.contains("offset 6, length 14"), "{reason}");
-        let recovery = reason.split_once("recovery file: ").unwrap().1;
-        let bytes = fs::read(recovery).unwrap();
-        fs::remove_file(recovery).unwrap();
+        let bytes = fs::read(&recovery.expect("recovery file named").0).unwrap();
         assert_eq!(&bytes[6..20], b"original frame");
     }
 
@@ -1102,24 +1209,45 @@ mod tests {
     }
 
     #[test]
-    fn strict_replacement_refuses_hard_linked_outputs() {
+    fn a_refused_export_cannot_replace_the_owners_log() {
         let dir = tempfile::tempdir().unwrap();
-        let [first, second, third, linked] = ["first", "second", "third", "linked"].map(|name| dir.path().join(name));
-        fs::write(&first, b"original").unwrap();
-        fs::hard_link(&first, &second).unwrap();
-        let mut files = Written::default();
-        let staged = files.frame(first.to_str().unwrap(), true, b"new");
-        assert!(matches!(staged, Err(e) if e.to_string().contains("hard links")));
-        drop(files);
-        // A link made after staging is refused at publication.
-        fs::write(&third, b"third").unwrap();
-        let mut files = Written::default();
-        files.frame(third.to_str().unwrap(), true, b"new").unwrap();
-        fs::hard_link(&third, &linked).unwrap();
-        let error = files.publish(None).unwrap_err().to_string();
-        assert!(error.contains("hard links"), "{error}");
-        assert_eq!(fs::read(&second).unwrap(), b"original");
-        assert_eq!(fs::read(&linked).unwrap(), b"third");
+        let log = dir.path().join("shot_RenderLog.txt");
+        let path = log.to_str().unwrap();
+        let mut owner = Written::default();
+        let mut other = Written::default();
+        assert!(owner.reserve_log(path, true));
+        assert!(busy(other.frame(dir.path().join("shot.mov").to_str().unwrap(), true, b"x")));
+        assert!(owner.reserve_log(path, true));
+        assert!(!other.reserve_log(path, true));
+        drop(owner);
+        assert!(!other.reserve_log(path, true));
+        assert!(Written::default().reserve_log(path, true));
+    }
+
+    // A strict job reached through a symlink to its own folder must reuse
+    // its lock, while a genuinely different folder still takes its own.
+    #[test]
+    fn a_folder_alias_reuses_the_lock_the_job_already_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let frames = dir.path().join("frames");
+        let other = dir.path().join("other");
+        fs::create_dir(&frames).unwrap();
+        fs::create_dir(&other).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&frames, &alias).unwrap();
+        let mut strict = Written::default();
+        strict.stream(frames.join("one").to_str().unwrap(), true).unwrap().finish().unwrap();
+        strict.stream(alias.join("two").to_str().unwrap(), true).unwrap().finish().unwrap();
+        strict.stream(other.join("three").to_str().unwrap(), true).unwrap().finish().unwrap();
+        strict.publish(None).unwrap();
+        for folder in [&frames, &alias, &other] {
+            let mut later = Written::default();
+            assert!(busy(later.frame(folder.join("later").to_str().unwrap(), true, b"later")), "{}", folder.display());
+        }
+        drop(strict);
+        assert!(frames.join("two").is_file());
+        let mut later = Written::default();
+        later.stream(alias.join("four").to_str().unwrap(), true).unwrap().finish().unwrap();
     }
 
     #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox"))]
@@ -1170,6 +1298,36 @@ mod cleanup_tests {
         assert!(matches!(result, Err(e) if e.to_string().contains("capture failed")));
         assert_eq!(files.remove(), None);
         assert!(!path.exists());
+    }
+
+    // Overwriting in place would change every name of the file. Checked on
+    // the opened handle at staging and again at publication, on every OS.
+    #[test]
+    fn strict_replacement_refuses_hard_linked_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second, third, linked] = ["first", "second", "third", "linked"].map(|name| dir.path().join(name));
+        fs::write(&first, b"original").unwrap();
+        fs::hard_link(&first, &second).unwrap();
+        let mut files = Written::default();
+        let staged = files.frame(first.to_str().unwrap(), true, b"new");
+        assert!(matches!(staged, Err(e) if e.to_string().contains("hard links")));
+        drop(files);
+        assert_eq!(fs::read(&second).unwrap(), b"original");
+        // A link made after staging is refused at publication.
+        fs::write(&third, b"third").unwrap();
+        let mut files = Written::default();
+        files.frame(third.to_str().unwrap(), true, b"new").unwrap();
+        match fs::hard_link(&third, &linked) {
+            Ok(()) => {}
+            // Windows may refuse a link to a file this job holds open.
+            #[cfg(windows)]
+            Err(e) if e.raw_os_error() == Some(32) => return,
+            Err(e) => panic!("{e}"),
+        }
+        let error = files.publish(None).unwrap_err().to_string();
+        assert!(error.contains("hard links"), "{error}");
+        assert_eq!(fs::read(&third).unwrap(), b"third");
+        assert_eq!(fs::read(&linked).unwrap(), b"third");
     }
 
     #[test]
@@ -1279,13 +1437,12 @@ mod cleanup_tests {
             || fs::create_dir(name).unwrap(),
         );
         let message = result.unwrap_err().to_string();
-        let retained = Path::new(message.split_once("retained at ").unwrap().1);
+        let guard = Retained::after(&message, "retained at ").expect("retained path named");
+        let retained = guard.0.as_path();
         assert!(retained.is_absolute());
         assert_ne!(retained.parent(), Some(dir.path()));
         assert_eq!(fs::read(retained.join("movie")).unwrap(), b"keep");
         assert!(name.is_dir());
-        fs::remove_file(retained.join("movie")).unwrap();
-        fs::remove_dir(retained).unwrap();
     }
 
     #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox"))]

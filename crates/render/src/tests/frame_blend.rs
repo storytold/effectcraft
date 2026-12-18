@@ -361,3 +361,45 @@ fn strict_movie_blend_needs_both_neighbours() {
 fn strict_movie_blend_needs_every_sample_in_a_span() {
     check_failed_sample(FrameRate::new(120, 1), 0);
 }
+
+/// Fails the first `fails` reads it gets, then serves the picture: a transient read failure.
+struct FailsFirst {
+    fails: std::sync::Mutex<usize>,
+}
+
+impl FootageSource for FailsFirst {
+    fn frame(&self, _: ItemId, f: &Footage, _: Tick) -> Option<Arc<Image>> {
+        let mut fails = self.fails.lock().unwrap();
+        let failed = *fails > 0;
+        *fails = fails.saturating_sub(1);
+        (!failed).then(|| Arc::new(Image::filled(f.width, f.height, [1.0, 0.0, 0.0, 1.0])))
+    }
+}
+
+/// A discarded probe render and the retained render of one strict job share its failure
+/// latch: one transient failure (whichever render hits it) does not reject the job, a picture
+/// that stays unreadable does.
+#[test]
+fn strict_movie_read_latches_only_a_failure_that_persists() {
+    // A plain read, a blend of two neighbours, and a mix of a span of frames.
+    for (mode, rate, frame) in
+        [(FrameBlend::Off, FrameRate::FPS_30, 0), (FrameBlend::FrameMix, FrameRate::FPS_24, 1), (FrameBlend::FrameMix, FrameRate::new(120, 1), 0)]
+    {
+        for (fails, latched) in [(1, false), (2, true)] {
+            let (p, cid) = setup_rated(mode, (16, 8), rate, None);
+            let time = FrameRate::FPS_30.tick_of(frame);
+            let src = FailsFirst { fails: std::sync::Mutex::new(fails) };
+            let problem = std::sync::OnceLock::new();
+            // The probe hits the failures; its frame is thrown away.
+            let mut probe = Renderer::new(&p, &src, RenderOpts::default());
+            probe.vector_failure = Some(&problem);
+            let _ = probe.comp_frame(cid, time);
+            // The retained render reads the same picture again.
+            let mut retained = Renderer::new(&p, &src, RenderOpts::default());
+            retained.vector_failure = Some(&problem);
+            let kept = retained.comp_frame(cid, time);
+            assert_eq!(kept.get(4, 4)[0], 1.0, "{mode:?} {rate:?} fails={fails}");
+            assert_eq!(problem.get().is_some(), latched, "{mode:?} {rate:?} fails={fails}: {problem:?}");
+        }
+    }
+}
