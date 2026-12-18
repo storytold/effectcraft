@@ -102,10 +102,7 @@ impl Scene {
         // template elsewhere in the bin must not prevent rendering this composition.
         for item in reachable.keys() {
             let comp = project.comp(*item).ok_or("missing nested composition")?;
-            if comp.layers.iter().any(|layer| {
-                layer.name == "FilmCraft input"
-                    || matches!(layer.source, LayerSource::Solid { item } if project.item(item).is_some_and(|s| s.name == "FilmCraft input"))
-            }) {
+            if template::contains_input(&project, *item, comp) {
                 return Err("the FilmCraft input template is not a finished composition".into());
             }
         }
@@ -355,23 +352,62 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_layers_and_solids_can_share_the_template_display_name() -> Result<(), Box<dyn Error>> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("art.ecproj");
+        let mut p = Project::default();
+        let mut art = comp();
+        let solid = effectcraft_project::Solid { width: art.width, height: art.height, color: [0.; 3], pixel_aspect: 1. };
+        let item = p.add_item("FilmCraft input", Label::Red, None, ItemKind::Solid(solid));
+        for source in [LayerSource::Text, LayerSource::Shape, LayerSource::Solid { item }] {
+            let layer = build::layer(&mut p, &art, "FilmCraft input", source, (192, 108), None);
+            art.layers.push(layer);
+        }
+        let id = p.add_item("Linked effects", Label::Sandstone, None, ItemKind::Comp(art.into()));
+        std::fs::write(&path, p.to_json())?;
+        assert_eq!(Scene::load(&path, None, &wgpu::Limits::default())?.id, id);
+        Ok(())
+    }
+
+    #[test]
     fn selected_root_ignores_unrelated_templates_but_rejects_nested_placeholders() -> Result<(), Box<dyn Error>> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("two.ecproj");
-        let mut p = Project::default();
-        let mut template = comp();
-        let layer = build::layer(&mut p, &template, "FilmCraft input", LayerSource::Text, (192, 108), None);
-        template.layers.push(layer);
-        let other = p.add_item("Linked effects", Label::Red, None, ItemKind::Comp(template.into()));
+        let (mut p, other) = template::base(192, 108, FrameRate::FPS_30, Tick::from_seconds_f64(1.));
+        let limits = wgpu::Limits::default();
+        std::fs::write(&path, p.to_json())?;
+        assert!(matches!(Scene::load(&path, None, &limits), Err(e) if e.contains("input template")));
+        p.comp_mut(other).ok_or("missing template")?.layers[0].name = "Background".into();
+        for item in p.items.values_mut() {
+            item.name = "Artwork".into();
+        }
         let root = p.add_item("Title", Label::Red, None, ItemKind::Comp(comp().into()));
         std::fs::write(&path, p.to_json())?;
-        let limits = wgpu::Limits::default();
         assert!(Scene::load(&path, None, &limits).is_err());
         assert_eq!(Scene::load(&path, Some(root), &limits)?.id, root);
         let nested = build::layer(&mut p, &comp(), "Nested", LayerSource::Comp { item: other }, (192, 108), None);
         p.comp_mut(root).ok_or("missing root")?.layers.push(nested);
         std::fs::write(&path, p.to_json())?;
         assert!(matches!(Scene::load(&path, Some(root), &limits), Err(e) if e.contains("input template")));
+        Ok(())
+    }
+
+    #[test]
+    fn unmarked_generated_template_still_requires_the_template_worker() -> Result<(), Box<dyn Error>> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("legacy.ecproj");
+        let (mut p, _) = template::base(192, 108, FrameRate::FPS_30, Tick::from_seconds_f64(1.));
+        for item in p.items.values_mut() {
+            item.linked_input = false;
+        }
+        std::fs::write(&path, p.to_json())?;
+        assert!(template::Scene::open(&path)?.at(Tick::ZERO)?.is_empty());
+        assert!(matches!(Scene::load(&path, None, &wgpu::Limits::default()), Err(e) if e.contains("input template")));
+        // Even a single matching black solid, item IDs and names are
+        // insufficient without the historical generator's project settings.
+        p.settings.linearize = false;
+        std::fs::write(&path, p.to_json())?;
+        Scene::load(&path, None, &wgpu::Limits::default())?;
         Ok(())
     }
 

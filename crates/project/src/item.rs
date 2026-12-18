@@ -55,6 +55,10 @@ pub struct Item {
     #[serde(default)]
     pub parent: Option<ItemId>,
     pub kind: ItemKind,
+    /// Generated source whose pixels are supplied by the linked host. This
+    /// identity follows the item even when the user renames it or its layers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub linked_input: bool,
     /// The item's proxy (footage and compositions).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<Box<Proxy>>,
@@ -251,7 +255,7 @@ impl Project {
     pub fn add_item(&mut self, name: &str, label: Label, parent: Option<ItemId>, mut kind: ItemKind) -> ItemId {
         limits::repair_kind(name, &mut kind, &mut vec![]);
         let id = ItemId(self.alloc());
-        self.items.insert(id, Item { id, name: name.into(), label, comment: String::new(), parent, kind, proxy: None });
+        self.items.insert(id, Item { id, name: name.into(), label, comment: String::new(), parent, kind, linked_input: false, proxy: None });
         id
     }
     /// Children of a folder (None = root), folders first then by name.
@@ -465,6 +469,7 @@ mod availability_tests {
             comment: String::new(),
             parent: None,
             kind: ItemKind::Footage(footage.clone()),
+            linked_input: false,
             proxy: None,
         };
         assert!(!item.has_missing_footage());

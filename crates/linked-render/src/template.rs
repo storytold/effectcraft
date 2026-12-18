@@ -13,7 +13,7 @@ use std::path::Path;
 const INVERT: &str = "ec.channel.invert";
 const BRIGHT: &str = "ec.color.brightnesscontrast";
 
-fn base(width: u32, height: u32, rate: FrameRate, duration: Tick) -> (Project, ItemId) {
+pub(super) fn base(width: u32, height: u32, rate: FrameRate, duration: Tick) -> (Project, ItemId) {
     let mut p = Project::default();
     p.settings.bit_depth = BitDepth::Bpc32;
     p.settings.working_space = Some(ColorSpace::Srgb);
@@ -21,6 +21,9 @@ fn base(width: u32, height: u32, rate: FrameRate, duration: Tick) -> (Project, I
     let mut comp = Comp::new(width, height, rate, duration);
     let solid = Solid { color: [0.0; 3], width, height, pixel_aspect: 1.0 };
     let src = p.add_item("FilmCraft input", Label::Red, None, ItemKind::Solid(solid));
+    if let Some(item) = p.item_mut(src) {
+        item.linked_input = true;
+    }
     let layer = build::layer(&mut p, &comp, "FilmCraft input", LayerSource::Solid { item: src }, (width, height), None);
     comp.layers.push(layer);
     let id = p.add_item("Linked effects", Label::Sandstone, None, ItemKind::Comp(comp.into()));
@@ -32,6 +35,34 @@ fn input(p: &mut Project, id: ItemId) -> Result<&mut Layer> {
 fn stack(layer: &mut Layer) -> Result<&mut PropGroup> {
     layer.props.sub_mut("effects").ok_or_else(|| "missing effect stack".into())
 }
+
+// Before linked_input, the only identity available was the generator's exact
+// project settings and item pair. Match both, allowing only the editable stack
+// to differ. Never infer a placeholder from a layer or source name alone.
+fn template_layer<'a>(p: &Project, id: ItemId, comp: &'a Comp) -> Option<&'a Layer> {
+    let layer = comp.layers.first()?;
+    let LayerSource::Solid { item } = layer.source else { return None };
+    if comp.layers.len() != 1 || layer.name != "FilmCraft input" {
+        return None;
+    }
+    let (mut expected, generated) = base(comp.width, comp.height, comp.frame_rate, comp.duration);
+    if id != generated || p.settings != expected.settings {
+        return None;
+    }
+    let source = p.item(item)?;
+    expected.item_mut(item)?.linked_input = source.linked_input;
+    if expected.item(item)? != source {
+        return None;
+    }
+    stack(input(&mut expected, id).ok()?).ok()?.children.clone_from(&layer.effects()?.children);
+    (p.item(id)? == expected.item(id)?).then_some(layer)
+}
+
+pub(super) fn contains_input(p: &Project, id: ItemId, comp: &Comp) -> bool {
+    comp.layers.iter().any(|layer| matches!(layer.source, LayerSource::Solid { item } if p.item(item).is_some_and(|s| s.linked_input)))
+        || template_layer(p, id, comp).is_some()
+}
+
 /// Validated input template. Only the two supported point operations are evaluated.
 pub struct Scene {
     extent: [u32; 2],
@@ -54,23 +85,18 @@ impl Scene {
     }
 
     fn parse(s: &str) -> Result<Self> {
-        let (mut p, notes) = Project::from_json_repaired(s)?;
+        let (p, notes) = Project::from_json_repaired(s)?;
         if !notes.is_empty() {
             return Err("EC project needed repairs".into());
         }
         // Permit edits to the stack only. Reject any other render change instead of
         // silently ignoring layers, masks, transforms or project colour settings.
-        let (_, comp) = p.comps().next().ok_or("missing linked composition")?;
+        let (&id, comp) = p.comps().next().ok_or("missing linked composition")?;
         let extent = [comp.width, comp.height];
         if comp.duration <= Tick::ZERO || comp.frame_rate.num <= 0 || comp.frame_rate.den <= 0 {
             return Err("invalid linked composition time base".into());
         }
-        let (expected, id) = base(comp.width, comp.height, comp.frame_rate, comp.duration);
-        let layer = input(&mut p, id)?.clone();
-        stack(input(&mut p, id)?)?.children.clear();
-        if p.items != expected.items || p.settings != expected.settings {
-            return Err("only edits to the FilmCraft input effect stack are supported".into());
-        }
+        let layer = template_layer(&p, id, comp).filter(|_| p.items.len() == 2).ok_or("only edits to the FilmCraft input effect stack are supported")?;
         let effects = layer.effects().ok_or("missing effects")?;
         if effects.children.len() > 12 {
             return Err("at most 12 point effects supported".into());
@@ -100,7 +126,7 @@ impl Scene {
                 }
             }
         }
-        Ok(Self { layer, extent })
+        Ok(Self { layer: layer.clone(), extent })
     }
     /// Canvas size in pixels.
     pub fn extent(&self) -> [u32; 2] {
