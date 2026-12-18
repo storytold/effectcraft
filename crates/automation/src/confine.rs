@@ -101,6 +101,8 @@ const READS: &[(&str, &[&str])] = &[
     ("file.setProxy", &["path"]),
     ("anim.applyPreset", &["path"]),
     ("anim.applyRecentPreset", &["path"]),
+    // The folders it lists plug-in presets from (with their names and paths).
+    ("anim.refreshPluginPresets", &["folders"]),
     ("keys.rpfCameraImport", &["path"]),
     ("essential.importTemplate", &["path"]),
     ("view.importGuides", &["path"]),

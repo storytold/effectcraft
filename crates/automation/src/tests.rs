@@ -1874,6 +1874,19 @@ fn confined_repro_export_requires_an_explicit_writable_path() {
     assert!(store.list("Repros").is_empty());
 }
 
+#[test]
+fn confined_plugin_preset_folders_stay_inside_the_read_roots() {
+    use crate::confine::Confinement;
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = McpServer::new(Backend::headless(Session::default()));
+    s.backend().confine(Confinement::new(&[dir.path().to_path_buf()], &[]).unwrap());
+    for folders in [json!(["../private"]), json!(["private"]), json!([std::env::temp_dir()])] {
+        let (content, error) = call(&mut s, "execute_command", json!({"command": "anim.refreshPluginPresets", "params": {"folders": folders}}));
+        assert!(error, "{folders}: {content:?}");
+    }
+    call_json(&mut s, "execute_command", json!({"command": "anim.refreshPluginPresets", "params": {"folders": [dir.path()]}}));
+}
+
 // ------------------------------------------------------------------ contact sheets (#3593)
 
 /// A 64 × 64 comp with a white solid fading in from 0 s to 2 s: each time renders another grey.
