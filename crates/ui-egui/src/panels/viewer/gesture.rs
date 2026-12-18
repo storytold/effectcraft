@@ -185,7 +185,7 @@ pub(super) fn pen_id() -> egui::Id {
 pub(super) const HANDLE: f32 = 7.0;
 
 /// How close (screen points) the pointer must be to a path vertex or tangent handle to grab it.
-const VERTEX_GRAB: f32 = 6.0;
+pub(super) const VERTEX_GRAB: f32 = 6.0;
 
 /// The reach of a path vertex at `pos` (#1042): a vertex marker sitting under, or just beside, a
 /// bounding-box handle would lose the press to the handle (the handle reaches further than the
