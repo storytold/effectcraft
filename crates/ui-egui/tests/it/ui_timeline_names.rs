@@ -22,6 +22,11 @@ fn harness(commands: &[(&str, serde_json::Value)]) -> (Harness<'static, Effectcr
     for (id, params) in commands {
         s.execute(id, params.clone()).unwrap();
     }
+    open_harness(s)
+}
+
+/// The Timeline on the first layer of `s`, with all of its groups open, and the layer's properties.
+fn open_harness(mut s: Session) -> (Harness<'static, EffectcraftApp>, Vec<(u64, String)>) {
     let layer = s.active_comp().unwrap().layers[0].clone();
     let (mut groups, mut props) = (vec![], vec![]);
     uids(&layer.props, &mut groups, &mut props);
@@ -91,4 +96,27 @@ fn a_long_property_name_keeps_its_expression_mark() {
     assert!(assert_names_end_before_values(&h, &props) > 5);
     let shown = drawn_name(&h, rect(&h, &format!("timeline.prop.{uid}.name")).unwrap()).1;
     assert!(shown.contains('…') && shown.ends_with('='), "{shown}");
+}
+
+/// In a deeply nested row the name has the room up to its value, however far it is indented.
+#[test]
+fn a_name_in_a_deeply_nested_row_is_drawn() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"width": 320, "height": 180, "duration": 4})).unwrap();
+    let layer = s.execute("layer.newShape", json!({"kind": "rect"})).unwrap()["layer"].as_u64().unwrap();
+    let rect_group = {
+        let comp = s.active_comp().unwrap();
+        comp.layers[0].props.sub("contents").unwrap().groups().next().unwrap().uid
+    };
+    s.execute("path.groupShapes", json!({"layer": layer, "items": [rect_group]})).unwrap();
+    for _ in 0..8 {
+        s.execute("path.groupShapes", json!({"layer": layer})).unwrap();
+    }
+    let (h, props) = open_harness(s);
+    // The deepest "Position" is the one whose name starts furthest right.
+    let positions = props.iter().filter(|(_, name)| name == "Position");
+    let at = positions.filter_map(|(uid, _)| rect(&h, &format!("timeline.prop.{uid}.name"))).max_by(|a, b| a.min.x.total_cmp(&b.min.x)).unwrap();
+    assert!(at.width() > 100.0, "the name's place is {} wide", at.width());
+    assert_eq!(drawn_name(&h, at).1, "Position");
+    assert!(assert_names_end_before_values(&h, &props) > 5);
 }
