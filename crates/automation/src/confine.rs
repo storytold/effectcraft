@@ -366,6 +366,8 @@ impl Confinement {
                 "file.open"
                     | "file.openRecent"
                     | "file.revert"
+                    | "file.importProject"
+                    | "file.importAep"
                     | "footage.check"
                     | "footage.relink"
                     | "file.relinkFootage"

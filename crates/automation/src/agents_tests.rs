@@ -223,6 +223,9 @@ fn client_roots_block_inferred_footage_reads_only_when_bridged() {
         ("file.open", json!({"path": root.join("cut.ecproj")})),
         ("file.openRecent", json!({"path": root.join("cut.ecproj")})),
         ("file.revert", json!({})),
+        ("file.importProject", json!({"path": root.join("cut.ecproj")})),
+        ("file.importAep", json!({"path": root.join("cut.aep")})),
+        ("engine.batch", json!({"steps": [{"command": "file.importProject", "params": {"path": root.join("cut.ecproj")}}]})),
         ("engine.batch", json!({"atomic": false, "steps": [{"command": "project.summary"}, {"id": "footage.check"}]})),
     ] {
         let error = b.exec(id, params).unwrap_err().to_string();
