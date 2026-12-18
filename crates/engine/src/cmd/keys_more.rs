@@ -109,7 +109,7 @@ fn audio_to_keys(s: &mut Session, p: &Value) -> Result<Value> {
                 fx.children.push(g.into());
             }
             proj.next_id = next;
-            st.selected_layers = vec![lid];
+            super::layer::set_layers(st, vec![lid]);
             Ok(())
         })?;
         Ok(json!({"layer": nl, "frames": rows.len(), "peak": peak}))

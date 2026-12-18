@@ -39,13 +39,14 @@ pub(super) fn roto_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui:
     let running = app.session.roto_target().is_some_and(|(_, l, u, _)| l == layer.id && u == g.uid) && app.session.is_roto_running();
     let b1 = Rect::from_min_size(pos2(r.min.x + 24.0, r.min.y + 4.0), vec2(84.0, 22.0));
     let b2 = Rect::from_min_size(pos2(b1.max.x + 8.0, b1.min.y), vec2(84.0, 22.0));
-    let label = if frozen { "Unfreeze" } else { "Freeze" };
+    let label = crate::i18n::tr(if frozen { "Unfreeze" } else { "Freeze" });
     if widgets::text_button(ui, b1, label, frozen, &t, egui::Id::unique(("roto-freeze-ec", g.uid))).clicked() && !running {
         let id = if frozen { "roto.unfreeze" } else { "roto.freeze" };
         actions.push((id.into(), json!({"layer": layer.id.0, "effect": g.uid})));
     }
     app.auto.add(&format!("effectControls.roto.{}.freeze", g.uid), b1, label);
     let (l2, id2) = if running { ("Stop", "roto.cancel") } else { ("Propagate", "roto.propagate") };
+    let l2 = crate::i18n::tr(l2);
     if widgets::text_button(ui, b2, l2, false, &t, egui::Id::unique(("roto-prop-ec", g.uid))).clicked() && !frozen {
         actions.push((id2.into(), json!({"layer": layer.id.0, "effect": g.uid})));
     }
@@ -56,6 +57,29 @@ pub(super) fn roto_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui:
         (_, Some(b)) => format!("Base frame {b}, span {}–{}{}", d.span[0], d.span[1], if frozen { " (frozen)" } else { "" }),
     };
     p.text(pos2(r.min.x + 24.0, r.min.y + 38.0), Align2::LEFT_CENTER, status, Tokens::ui(11.5), t.text_dim);
+    if let Some(comp) = app.session.active_comp() {
+        let limits = effectcraft_engine::roto::frame_limits(comp, layer);
+        let outside = d.stroke_bounds().is_some_and(|[first, last]| first < limits[0] || last > limits[1]);
+        let can_extend = d.base.is_some() && !outside && d.span != limits && !frozen && !app.session.is_roto_running() && !layer.switches.locked;
+        let button = Rect::from_min_size(pos2(b1.min.x, r.min.y + 50.0), vec2((r.width() - 32.0).clamp(0.0, 164.0), 24.0));
+        let label = crate::i18n::tr("Use Full Layer Range");
+        let response = ui
+            .add_enabled_ui(can_extend, |ui| widgets::text_button(ui, button, label, false, &t, egui::Id::unique(("roto-full-span", g.uid))))
+            .inner
+            .on_hover_text(crate::i18n::tr("Set the segmentation span to the layer’s visible frames in this composition"));
+        crate::a11y::button(&response, label, response.enabled());
+        let response = if outside {
+            let reason = crate::i18n::tr("Restore the layer or composition timing, or clear the strokes outside the layer range");
+            response.ctx.accesskit_node_builder(response.id, |node| node.set_description(reason));
+            response.on_disabled_hover_text(reason)
+        } else {
+            response
+        };
+        app.auto.add_response(&format!("effectControls.roto.{}.fullSpan", g.uid), &response, label);
+        if response.clicked() {
+            actions.push(("roto.span".into(), json!({"layer": layer.id.0, "effect": g.uid, "start": limits[0], "end": limits[1]})));
+        }
+    }
 }
 
 /// Object Matte: Freeze / Unfreeze and Track / Stop buttons (the background job that computes
@@ -115,7 +139,8 @@ pub(super) fn editor_height(effect: &str, g: &PropGroup, width: f32) -> f32 {
         "ec.color.curves" => 34.0 + graph_size(width) + 26.0,
         effectcraft_engine::effects::warp_stab::ID => 50.0,
         effectcraft_engine::effects::camera_tracker::ID => crate::panels::camera_tracker_ui::editor_height(g),
-        effectcraft_engine::effects::roto::ID | effectcraft_engine::effects::object_matte::ID => 50.0,
+        effectcraft_engine::effects::roto::ID => 79.0,
+        effectcraft_engine::effects::object_matte::ID => 50.0,
         "ec.color.levels" | "ec.color.levelsic" => 34.0 + 80.0 + 58.0,
         "ec.color.autolevels" | "ec.color.autocontrast" | "ec.color.autocolor" => 24.0 + 80.0 + 12.0,
         _ => 0.0,

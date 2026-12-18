@@ -1015,6 +1015,7 @@ Layer
     Link Focus Distance to Layer | camera.linkFocusToLayer
     Set Focus Distance to Layer | camera.setFocusToLayer
     Camera Settings... | layer.cameraSettings
+    Reset Camera Pose at Current Time | layer.resetCameraPose
     Reset 3D View | view.reset3DView
   Light
     Create Lights from 3D Model | light.fromModel

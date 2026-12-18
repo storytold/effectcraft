@@ -69,6 +69,7 @@ impl RawAvi {
             has_alpha: false,
             bitrate: Some((bytes_per_slot * 8.0 * self.rate.as_f64()) as u64),
             hdr: None,
+            dolby_vision: None,
         }
     }
 

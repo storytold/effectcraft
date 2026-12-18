@@ -423,7 +423,7 @@ impl Importer<'_> {
                 self.warn("graphics (titles, shapes) are not imported");
                 None
             }
-            fp::ItemKind::Subclip { .. } => None,
+            fp::ItemKind::Subclip { .. } | fp::ItemKind::Script(_) => None,
         }
     }
 

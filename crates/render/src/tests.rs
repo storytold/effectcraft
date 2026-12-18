@@ -22,10 +22,12 @@ mod mask_feather;
 mod motion_tile;
 mod nested;
 mod paint;
+mod plugin_params;
 mod proxy_cache;
 mod raster_clip;
 mod remap;
 mod roi;
+mod shape_effects;
 mod stretch_limits;
 mod styles;
 mod time;
@@ -1623,6 +1625,97 @@ fn a_selected_layer_reading_the_comp_scene_invalidates_its_owner() {
     assert_same(&panned, &render_cached(&q, cid, t, None), "cached render after the camera moved");
     let (a, b) = (particles_x(&here), particles_x(&panned));
     assert!(b < a - 20.0, "the blended particles follow the camera: {a} -> {b}");
+}
+
+/// Water Ripples and Liquid Particles lit by Comp Lights: moving the light re-renders a layer the
+/// cache holds.
+#[test]
+fn moving_a_comp_light_invalidates_the_sim_effects_it_lights() {
+    let t = Tick::from_seconds_f64(1.0);
+    for id in ["ec.sim.ccdrizzle", "ec.sim.ccmrmercury"] {
+        let scene = |x: f64| {
+            let (mut p, cid, comp) = setup();
+            let mut l = solid(&mut p, &comp, [0.2, 0.4, 0.6], 200, 100);
+            add_effect_200(&mut p, &mut l, id, &[("light/using", Value::Enum(1))]);
+            let mut lamp = build::layer(&mut p, &comp, "Light", LayerSource::Light { kind: effectcraft_project::LightKind::Point }, (200, 100), None);
+            lamp.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, 50.0, -100.0]);
+            p.comp_mut(cid).unwrap().layers = vec![lamp, l].into();
+            (p, cid)
+        };
+        let ((p, cid), (q, _)) = (scene(20.0), scene(180.0));
+        let cache = crate::LayerCache::default();
+        let here = render_cached(&p, cid, t, Some(&cache));
+        let moved = render_cached(&q, cid, t, Some(&cache));
+        assert_same(&moved, &render_cached(&q, cid, t, None), &format!("{id}: cached render after the light moved"));
+        assert!(here.data != moved.data, "{id}: the light's place shows");
+    }
+}
+
+/// A Particle Emitter 3D layer whose Texture Time ▸ Birth squares show a plane primitive,
+/// under a camera keyed at 0 s (panned by `pan` px) and 1.4 s, with a light and a null parenting
+/// the plane.
+fn birth_model_scene(pan: f64) -> (Project, ItemId) {
+    let (mut p, cid, comp) = setup();
+    p.comp_mut(cid).unwrap().renderer = effectcraft_project::Renderer::Advanced3D;
+    let mut plane = build::layer(&mut p, &comp, "Plane", LayerSource::Primitive { kind: effectcraft_project::PrimitiveKind::Plane }, (200, 100), None);
+    plane.switches.video = false;
+    let null = build::layer(&mut p, &comp, "Null", LayerSource::Null, (200, 100), None);
+    plane.parent = Some(null.id);
+    // Small, in the middle of the frame (the null is there): a camera pan shows.
+    for (path, v) in [("geometryOptions/width", 60.0), ("geometryOptions/height", 60.0)] {
+        plane.props.prop_mut(path).unwrap().value = Value::Scalar(v);
+    }
+    plane.props.prop_mut("transform/position").unwrap().value = Value::Vec3([0.0; 3]);
+    let mut owner = solid(&mut p, &comp, [0.0, 0.0, 0.0], 200, 100);
+    let vals = [
+        ("birthRate", Value::Scalar(2.0)),
+        ("particle/particleType", Value::Enum(8)),
+        ("particle/birthSize", Value::Scalar(0.4)),
+        ("particle/texture/textureLayer", Value::Layer(Some(plane.id.0))),
+        ("particle/texture/textureTime", Value::Enum(1)),
+    ];
+    add_effect(&mut p, &mut owner, "ec.sim.ccparticleworld", [200.0, 100.0], &vals);
+    let light = build::layer(&mut p, &comp, "Light", LayerSource::Light { kind: effectcraft_project::LightKind::Point }, (200, 100), None);
+    let mut cam = build::layer(&mut p, &comp, "Camera", LayerSource::Camera, (200, 100), None);
+    for path in ["transform/position", "transform/poi"] {
+        let pr = cam.props.prop_mut(path).unwrap();
+        let Value::Vec3(v) = pr.value else { panic!("{path}: {:?}", pr.value) };
+        let key = |t: f64, x: f64| Keyframe::new(Tick::from_seconds_f64(t), Value::Vec3([x, v[1], v[2]]));
+        pr.keys = vec![key(0.0, v[0] + pan), key(1.4, v[0])];
+    }
+    p.comp_mut(cid).unwrap().layers = vec![cam, light, owner, plane, null].into();
+    (p, cid)
+}
+
+/// Birth textures of a model layer are its solo renders at past times: an earlier camera, light or
+/// parent keyframe changes the emitter's key though the scene is the same now.
+#[test]
+fn earlier_scene_keys_invalidate_birth_textures_of_a_model_layer() {
+    // Past the camera's last key: only its earlier one differs between the scenes.
+    let t = Tick::from_seconds_f64(1.5);
+    let (p, cid) = birth_model_scene(0.0);
+    let (q, _) = birth_model_scene(60.0);
+    let key = |p: &Project| {
+        let c = p.comp(cid).unwrap();
+        crate::cache::layer_key(&crate::EvalCtx::new(p, cid, c, t), &c.layers[2], 1.0, false, false)
+    };
+    let cache = crate::LayerCache::default();
+    let here = render_cached(&p, cid, t, Some(&cache));
+    let moved = render_cached(&q, cid, t, Some(&cache));
+    assert_same(&moved, &render_cached(&q, cid, t, None), "cached render after the camera's first key moved");
+    assert!(here.data != moved.data, "the earlier camera shows in the birth textures");
+    // The light (1) and the plane's parent (4), keyed away from where they are now.
+    for i in [1, 4] {
+        let mut r = p.clone();
+        let pr = r.comp_mut(cid).unwrap().layers[i].props.prop_mut("transform/position").unwrap();
+        let now = pr.value.clone();
+        pr.keys = vec![Keyframe::new(Tick::ZERO, Value::Vec3([0.0; 3])), Keyframe::new(Tick::from_seconds_f64(1.4), now)];
+        assert_ne!(key(&p), key(&r), "layer {i}: an earlier key changes the emitter's key");
+        // An expression's values at past times can't be keyed.
+        r.comp_mut(cid).unwrap().layers[i].props.prop_mut("transform/position").unwrap().expr =
+            Some(effectcraft_project::Expression { text: "value".into(), enabled: true });
+        assert!(key(&r).is_none(), "layer {i}: not cached with an expression");
+    }
 }
 
 /// #1812: preview workers that render a layer at once end up with one buffer (the one kept

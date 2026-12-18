@@ -119,13 +119,16 @@ jobs:
       # cache-prune.yml deletes the one it replaced. The nightly run restores nothing and builds
       # everything from source.
       cache-workspace-crates: true
-      # Caps the build units that entry keeps at 4.5 GB on disk before compression (default 15):
+      # Caps the build units that entry keeps at 6 GB on disk before compression (default 15):
       # over it, the saving leg drops recorded test executables, largest first, and keeps every
-      # library and build script, so the entry shrinks from about 2.25 GB to about 1.6 GB of the
-      # repository's 10 GB Actions cache. A pull request relinks the dropped test binaries (about
-      # 20-45 s with rust-lld). It takes effect once xtask records the build units (#4515); until then
-      # actions/cache-trim logs `no unit record` and trims nothing.
-      cache-max-size: "4.5"
+      # library and build script. The main build's units hold about 5.8 GB, so every test
+      # executable stays and a pull request leg rebuilds only what its change reaches. At 4.5 GB the
+      # trim dropped the 21 largest (1.34 GB: ui-egui, automation, host, cli, ...), and every leg of
+      # every pull request rebuilt them, 55-80 s each. The entry is about 2.25 GB compressed (1.85 GB
+      # at 4.5), within the repository's 10 GB Actions cache with the nightly FreeBSD entry
+      # (about 3.4 GB, drop-caches.yml). If the units outgrow the cap, the largest test executables
+      # drop again first.
+      cache-max-size: "6"
       cold-build: ${{ github.event_name == 'schedule' }}
       packages: >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev

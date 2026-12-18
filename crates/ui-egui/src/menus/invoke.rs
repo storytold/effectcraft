@@ -140,36 +140,39 @@ fn nudge(app: &mut EffectcraftApp, ctx: &egui::Context, dir: &str) -> Result<Val
     // Screen pixels per comp pixel.
     let zoom = (app.ui.viewer.zoom.unwrap_or_else(|| crate::panels::viewer::last_fit(ctx)) * ctx.pixels_per_point()) as f64;
     let k = if zoom.is_finite() && zoom > 1e-6 { 1.0 / zoom } else { 1.0 };
-    if let Some(layer) = st.selected_vertices.first().map(|v| v.layer) {
-        let d = vertex_delta(app, layer, [x * k, y * k]);
-        return run_engine(app, ctx, "mask.moveVertices", json!({"delta": d}));
+    if let Some(&v) = st.selected_vertices.first() {
+        return match vertex_delta(app, v, [x * k, y * k]) {
+            Some(d) => run_engine(app, ctx, "mask.moveVertices", json!({"delta": d})),
+            None => Ok(Value::Null),
+        };
     }
     run_engine(app, ctx, "layer.nudge", json!({"x": x * k, "y": y * k}))
 }
 
-/// A comp-space step `d` in the layer space of `layer`, where mask points live. Like a drag of
-/// the points in the viewer, every selected point takes the first one's layer space.
-fn vertex_delta(app: &EffectcraftApp, layer: effectcraft_engine::project::LayerId, d: [f64; 2]) -> [f64; 2] {
+/// Like a drag, every selected point takes the first one's local-space delta.
+fn vertex_delta(app: &EffectcraftApp, v: effectcraft_engine::VertexRef, d: [f64; 2]) -> Option<[f64; 2]> {
     use effectcraft_engine::geom::vec2;
+    use effectcraft_engine::render::{EvalCtx, three_d};
+
     let s = &app.session;
-    let (Some(cid), Some(comp)) = (s.active_comp_id(), s.active_comp()) else { return d };
-    let Some(l) = comp.layer(layer) else { return d };
-    let ectx = effectcraft_engine::render::EvalCtx {
-        project: &s.project,
-        comp_id: cid,
-        comp,
-        time: s.time(),
-        expr: s.expr.as_deref(),
-        footage: None,
-        property_overrides: &[],
-        media_overrides: &[],
-        reads: None,
+    let (cid, comp) = (s.active_comp_id()?, s.active_comp()?);
+    let layer = comp.layer(v.layer)?;
+    let ectx = EvalCtx { expr: s.expr.as_deref(), ..EvalCtx::new(&s.project, cid, comp, s.time()) };
+    let mut l2c = match s.view_camera(cid) {
+        Some(cam) if layer.is_3d() => three_d::layer_to_view(&ectx, layer, &cam),
+        _ => ectx.layer_to_comp(layer).0,
     };
-    let (l2c, _) = crate::panels::viewer::l2c(&ectx, l);
-    l2c.inverse().map_or(d, |inv| {
-        let v = inv.apply_vec(vec2(d[0], d[1]));
-        [v.x, v.y]
-    })
+    if l2c.is_affine() {
+        return crate::panels::viewer::path_vertex_delta(&l2c.inverse()?, [0.0; 2], d);
+    }
+    let path_group = layer.props.find_group(v.mask)?;
+    let value = ectx.value(layer, path_group.get("path")?);
+    let point = value.as_path()?.vertices.get(v.index)?;
+    if let Some(item) = effectcraft_engine::render::shapes::item_matrix(&ectx, layer, v.mask) {
+        l2c = l2c * item;
+    }
+    let position = l2c.apply(vec2(point[0], point[1]));
+    crate::panels::viewer::path_vertex_delta(&l2c.inverse()?, [position.x, position.y], d)
 }
 
 pub(super) fn no_params(p: &Value) -> bool {
@@ -216,6 +219,15 @@ fn agent_settings(app: &mut EffectcraftApp, params: &Value) -> Result<Value, Str
 /// until the user answers, `{"dialog": …}`).
 pub fn waits_on_dialog(result: &Value) -> bool {
     result.get("dialog").is_some()
+}
+
+/// A move command's `before`: the column to go before, or `None` (missing or null) for the end.
+fn before_param<'a>(params: &'a Value, command: &str) -> Result<Option<&'a str>, String> {
+    match params.get("before") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(b)) => Ok(Some(b.as_str())),
+        Some(_) => Err(format!("{command}: `before` must be a column name or null")),
+    }
 }
 
 /// Execute a UI or engine command by id.
@@ -462,6 +474,24 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
         if k == "animated" {
             return run_engine(app, ctx, "anim.reveal", json!({"kind": "keyframes"}));
         }
+        // Reveal Source Text In Timeline (the Type tool's text menu) shows it on the layers it names
+        // and never hides it again, and brings the Timeline up so the row is seen.
+        if k == "sourceText" {
+            let layers: Vec<u64> = match params.get("layers") {
+                None => reveal_targets(app),
+                Some(a) => a
+                    .as_array()
+                    .ok_or_else(|| "`layers` must be an array of layer ids".to_string())?
+                    .iter()
+                    .map(|v| v.as_u64().ok_or_else(|| format!("`layers` must hold integer layer ids, not {v}")))
+                    .collect::<Result<_, _>>()?,
+            };
+            app.ui.timeline.apply_reveal(&layers, vec!["sourceText".into()]);
+            app.show_panel(PanelKind::Timeline);
+            // The Timeline takes over from an open text edit, as a click in it does.
+            crate::panels::viewer_text::panel_clicked(app, ctx, PanelKind::Timeline);
+            return Ok(Value::Null);
+        }
         reveal(app, k, now, false);
         return Ok(Value::Null);
     }
@@ -689,6 +719,36 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
             let shown: Vec<&str> =
                 crate::panels::timeline::COLUMNS.iter().map(|c| c.0).filter(|c| crate::panels::timeline::column_visible(&app.ui.timeline, c)).collect();
             return Ok(json!({"columns": shown}));
+        }
+        "timeline.columnWidth" => {
+            let col = params.get("column").and_then(Value::as_str).ok_or("timeline.columnWidth: need `column`")?;
+            let width = match params.get("width") {
+                None | Some(Value::Null) => None,
+                Some(w) => Some(w.as_f64().ok_or("timeline.columnWidth: `width` must be a number")? as f32),
+            };
+            let width = crate::panels::timeline::set_column_width(&mut app.ui.timeline, col, width)?;
+            return Ok(json!({"column": col, "width": width}));
+        }
+        "timeline.moveColumn" => {
+            let col = params.get("column").and_then(Value::as_str).ok_or("timeline.moveColumn: need `column`")?;
+            let before = before_param(&params, "timeline.moveColumn")?;
+            crate::panels::timeline::move_column(&mut app.ui.timeline, col, before)?;
+            return Ok(json!({"order": crate::panels::timeline::column_order(&app.ui.timeline)}));
+        }
+        "project.columnWidth" => {
+            let col = params.get("column").and_then(Value::as_str).ok_or("project.columnWidth: need `column`")?;
+            let width = match params.get("width") {
+                None | Some(Value::Null) => None,
+                Some(w) => Some(w.as_f64().ok_or("project.columnWidth: `width` must be a number")? as f32),
+            };
+            let width = crate::panels::project::set_column_width(&mut app.ui, col, width)?;
+            return Ok(json!({"column": col, "width": width}));
+        }
+        "project.moveColumn" => {
+            let col = params.get("column").and_then(Value::as_str).ok_or("project.moveColumn: need `column`")?;
+            let before = before_param(&params, "project.moveColumn")?;
+            crate::panels::project::move_column(&mut app.ui.project_columns, col, before)?;
+            return Ok(json!({"order": app.ui.project_columns}));
         }
         "timeline.sourceName" => {
             let tl = &mut app.ui.timeline;
