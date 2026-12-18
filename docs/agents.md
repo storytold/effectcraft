@@ -264,7 +264,7 @@ Short recipes; every step is one tool call.
 | Inspect a layer | `get_layer {"layer":2,"flat":true}` (every property with its `path`, value, key count) |
 | Check the result | `render_frame {"time":1.5,"max_side":640}`; in bridge mode `screenshot {"panel":"Timeline"}` |
 | Undo a mistake | `undo {}`, or `history {}` then `history {"goto": n}` |
-| Missing media after opening | `execute_command footage.check {"wait":true}` → `{checked, missing, probed}`; then `file.findMissing {"what":"footage"}` |
+| Missing media after opening | `execute_command footage.check {"wait":true}` → `{checked, missing, probed}` (and `errors`: files that are there but can't be read); then `file.findMissing {"what":"footage"}` |
 | Save | `save_project {"path":"out.ecproj"}` |
 
 The desktop app checks footage in the background after every open (a "Checking footage" job in
@@ -420,7 +420,9 @@ build real projects through these interfaces; they are worked examples of everyt
   length). See [footage.md](footage.md).
 * **Colour of footage**: `file.interpretFootage {"items":[id], "preserveRgb":true}` is Interpret
   Footage ▸ Preserve RGB: the file's values unconverted (float EXRs stay linear), for a
-  per-layer OCIO conversion or data passes.
+  per-layer OCIO conversion or data passes. `"toneMapHdr"` is Tone Map HDR to SDR: Rec. 2100 HLG
+  footage (phone HDR video; on when it imports, and when `colorProfile` moves other footage to
+  `rec2100hlg` without it) shown as an SDR display shows it.
 * **OCIO effects**: with Configuration ▸ Custom, `configFile` is a `.ocio` path or the config's
   text; `effect.warning {layer, effect}` says what Effect Controls warns about (a config it
   can't read, a colour space it lacks, transforms that pass colours through) or `null`.

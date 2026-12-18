@@ -6,7 +6,7 @@ use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, La
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, has_comp, has_layers, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p};
+use super::{CommandSpec, always, b_p, has_comp, has_layers, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p};
 use crate::{EngineError, KeyRef, LinkClip, Result, Session, cmd};
 
 fn can_undo(s: &Session) -> std::result::Result<(), String> {
@@ -966,16 +966,6 @@ fn purge_caches(s: &mut Session, p: &Value) -> Result<Value> {
     if memory {
         s.layer_cache.clear();
         s.footage.purge();
-    }
-    let mut disk_entries = 0;
-    if disk && let Some(dc) = &s.disk_cache {
-        disk_entries = dc.stats().entries;
-        dc.clear();
-    } else if disk && let Some(h) = &s.storage {
-        // The browser's disk cache (Origin Private File System).
-        disk_entries = h.clear("diskCache").ok().and_then(|r| r["entries"].as_u64()).unwrap_or(0) as usize;
-    }
-    if matches!(what.as_str(), "all" | "image" | "memory" | "memoryAndDisk") {
         effectcraft_effects::roto::purge();
     }
     // The viewers' RAM preview goes with the memory purges (and the 3D one, whose renders it
@@ -983,8 +973,41 @@ fn purge_caches(s: &mut Session, p: &Value) -> Result<Value> {
     if memory || what == "3d" {
         s.events.push(crate::Event::PurgeCaches);
     }
+    if disk && let Some(dc) = &s.disk_cache {
+        let purged = dc.clear();
+        if memory {
+            s.toast("Cleared the memory cache");
+        }
+        let entries = purged.entries();
+        let wait = purged.is_empty() || b_p(p, "wait").unwrap_or(false);
+        let report = s.spawn_cache_task("diskPurge", "Emptying the disk cache", wait, move |ctl| {
+            ctl.message(format!("Deleting {} folders", purged.folder_count()));
+            match purged.delete_counted(|done, total| ctl.progress(done, total)) {
+                // Cancelled with nothing known to be left: a plain cancellation. Otherwise the
+                // files already known to be left are reported as an error, not dropped.
+                Err(0) => Err(crate::render_queue::CANCELLED.to_string()),
+                Ok(left) | Err(left) => Ok(disk_purge_report(left, memory)),
+            }
+        })?;
+        return Ok(match report.get("job") {
+            Some(job) => json!({"purged": what, "diskEntries": entries, "job": job}),
+            None => json!({"purged": what, "diskEntries": entries, "left": report["left"]}),
+        });
+    }
+    let disk_entries = if disk && let Some(h) = &s.storage { h.clear("diskCache").ok().and_then(|r| r["entries"].as_u64()).unwrap_or(0) } else { 0 };
     s.toast(format!("Purged {what} cache"));
     Ok(json!({"purged": what, "diskEntries": disk_entries}))
+}
+
+/// How emptying the disk cache's files went: the toast and `left`, the files that could not be
+/// deleted (also an error, so the toast shows as one).
+fn disk_purge_report(left: u64, memory_cleared: bool) -> Value {
+    if left == 0 {
+        let toast = if memory_cleared { "Cleared the memory and disk caches" } else { "Emptied the disk cache" };
+        return json!({"toast": toast, "left": 0});
+    }
+    let message = format!("{left} disk cache {} could not be deleted", if left == 1 { "file" } else { "files" });
+    json!({"toast": message, "left": left, "errors": [message]})
 }
 
 /// `cache.diskStats`: the disk cache's folder, limit and contents.
@@ -1160,7 +1183,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("edit.label", "Label", ["Edit", "Label"], None, "{label: Red|Yellow|Aqua|…, layers?, keys?, target?: layers}", always, label),
         cmd!("edit.selectLabelGroup", "Select Label Group", ["Edit", "Label"], None, "{}", has_props_or_layers_or_items, select_label_group),
         cmd!("edit.purgeUndo", "Undo", ["Edit", "Purge"], None, "{}", always, purge),
-        cmd!("edit.purge", "Purge", [], None, "{what?: all|memoryAndDisk|memory|disk|3d|image|snapshot}", always, purge_caches),
+        cmd!("edit.purge", "Purge", [], None, "{what?: all|memoryAndDisk|memory|disk|3d|image|snapshot, wait?: bool (until deleted)}", always, purge_caches),
         crate::query!("cache.diskStats", "Disk Cache Statistics", "{}", disk_stats),
         cmd!("edit.editOriginal", "Edit Original...", ["Edit"], Some("Cmd+E"), "{}", has_selected_footage, edit_original),
         crate::query!(

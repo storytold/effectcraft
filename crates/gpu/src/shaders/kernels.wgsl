@@ -12,7 +12,7 @@ fn out_dims() -> vec2<i32> {
 // Warp `src` by the inverse matrix (output pixel → source pixel) and blend over `aux`
 // (raster::composite_warp / accumulate_warp).
 // u[0] = (mode, sampling, seed, flags: 1 accumulate, 2 clear outside bounds)
-// f[0..3] = inverse rows; f[3] = (opacity, weight); f[4] = bounds (x0, y0, x1, y1)
+// f[0..3] = inverse rows; f[3] = (opacity, weight, levels, 1/levels); f[4] = bounds (x0, y0, x1, y1)
 @compute @workgroup_size(16, 16)
 fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
@@ -33,7 +33,7 @@ fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
         if ((flags & 2u) != 0u) {
             d = vec4<f32>(0.0);
         }
-        store_q(vec2<i32>(x, y), d, P.f[3].z, P.f[3].w);
+        store_warp(vec2<i32>(x, y), d);
         return;
     }
     let r0 = P.f[0];
@@ -52,19 +52,19 @@ fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (stencil && (flags & 1u) == 0u) {
             d = blend_pixel(mode, d, vec4<f32>(0.0), 0.5);
         }
-        store_q(vec2<i32>(x, y), d, P.f[3].z, P.f[3].w);
+        store_warp(vec2<i32>(x, y), d);
         return;
     }
     var s = sample(src, sampling, px, py);
     if ((flags & 1u) != 0u) {
-        if (s.w > 0.0) {
-            d = d + s * P.f[3].y;
-        }
-        store_q(vec2<i32>(x, y), d, P.f[3].z, P.f[3].w);
+        // A plain weighted sum, colour at zero alpha included (averaging sub-samples must not
+        // drop it).
+        d = d + s * P.f[3].y;
+        store_warp(vec2<i32>(x, y), d);
         return;
     }
     if (s.w <= 0.0 && !stencil) {
-        store_q(vec2<i32>(x, y), d, P.f[3].z, P.f[3].w);
+        store_warp(vec2<i32>(x, y), d);
         return;
     }
     let op = P.f[3].x;
@@ -75,11 +75,16 @@ fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (mode == 1u || mode == 2u) {
         n = hash_noise(u32(x), u32(y), seed);
     }
-    store_q(vec2<i32>(x, y), blend_pixel(mode, d, s, n), P.f[3].z, P.f[3].w);
+    store_warp(vec2<i32>(x, y), blend_pixel(mode, d, s, n));
 }
 
-// Blend `src` (same size) onto `aux` (Image::blend_from).
-// u[0] = (mode, _, seed); f[0].x = opacity
+// Store a warp_blend result, clamped and quantised to the levels in f[3].z/w when set.
+fn store_warp(p: vec2<i32>, v: vec4<f32>) {
+    store_q(p, v, P.f[3].z, P.f[3].w);
+}
+
+// Blend `src` (same size) onto `aux` (Image::blend_from), clamped and quantised to the
+// levels in f[0].y/z when set. u[0] = (mode, _, seed); f[0].x = opacity.
 @compute @workgroup_size(16, 16)
 fn blend_full(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
@@ -144,6 +149,71 @@ fn knockout(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let keep = 1.0 - clamp(textureLoad(aux, p, 0).w, 0.0, 1.0);
     textureStore(out, p, textureLoad(src, p, 0) * keep);
+}
+
+// One share at full strength over its fraction of the pixel (styles::blend_beside_pixel).
+fn beside_full(mode: u32, d: vec4<f32>, s: vec4<f32>, noise: f32) -> vec4<f32> {
+    if (s.w <= 0.0) {
+        return d;
+    }
+    let opaque = vec4<f32>(s.xyz / s.w, 1.0);
+    return d + s.w * (blend_pixel(mode, d, opaque, noise) - d);
+}
+
+// Body (`src`) and outside-Stroke ring (`aux`) shares over the backdrop in `data` rows,
+// each in its own mode (styles::blend_beside_body).
+// u[0] = (body mode, ring mode, seed, backdrop row stride in pixels)
+@compute @workgroup_size(16, 16)
+fn blend_beside(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dims = out_dims();
+    let p = vec2<i32>(gid.xy);
+    if (p.x >= dims.x || p.y >= dims.y) {
+        return;
+    }
+    let body_mode = P.u[0].x;
+    let ring_mode = P.u[0].y;
+    let i = (gid.y * P.u[0].w + gid.x) * 4u;
+    let d = vec4<f32>(data[i], data[i + 1u], data[i + 2u], data[i + 3u]);
+    let body = textureLoad(src, p, 0);
+    let ring = textureLoad(aux, p, 0);
+    if (body.w <= 0.0 && ring.w <= 0.0 && !is_stencil(body_mode)) {
+        textureStore(out, p, d);
+        return;
+    }
+    let noise = hash_noise(gid.x, gid.y, P.u[0].z);
+    var o: vec4<f32>;
+    if (body_mode == 1u || body_mode == 2u) {
+        if (body.w > 0.0 && noise < body.w) {
+            o = blend_pixel(body_mode, d, body, noise);
+        } else {
+            o = blend_pixel(ring_mode, d, ring, 1.0 - noise);
+        }
+    } else if (ring_mode == 1u || ring_mode == 2u) {
+        if (ring.w > 0.0 && 1.0 - noise < ring.w) {
+            o = blend_pixel(body_mode, blend_pixel(ring_mode, d, ring, 1.0 - noise), body, noise);
+        } else {
+            o = blend_pixel(body_mode, d, body, noise);
+        }
+    } else {
+        let over_body = blend_pixel(body_mode, d, body, noise);
+        let over_ring = blend_pixel(ring_mode, d, ring, 1.0 - noise);
+        o = over_body + over_ring - d;
+        let body_classic = body_mode == 6u || body_mode == 13u || body_mode == 24u;
+        let ring_classic = ring_mode == 6u || ring_mode == 13u || ring_mode == 24u;
+        if (body_classic || ring_classic) {
+            let beside_sum = beside_full(body_mode, d, body, noise) + beside_full(ring_mode, d, ring, 1.0 - noise) - d;
+            var k = 0.0;
+            if (body_classic && body.w < 1.0) {
+                k = max(k, clamp(ring.w / (1.0 - body.w), 0.0, 1.0));
+            }
+            if (ring_classic && ring.w < 1.0) {
+                k = max(k, clamp(body.w / (1.0 - ring.w), 0.0, 1.0));
+            }
+            o = o + k * (beside_sum - o);
+        }
+        o.w = min(o.w, 1.0);
+    }
+    textureStore(out, p, o);
 }
 
 // Styled layer finish: canvas `src` moves toward `aux` by the opacity, per enabled channel.
@@ -215,6 +285,7 @@ fn output_compand(v: f32) -> f32 {
 // Colour conversion on straight colour (render::color::convert and output_hdr).
 // u[0] = (decode curve, has matrix, encode curve, HDR mode).
 // f[0..3] = matrix rows, f[3].xy = optional levels and reciprocal.
+// u[1].x enables HLG OOTF with luminance weights and exponent in f[4].
 @compute @workgroup_size(16, 16)
 fn convert(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
@@ -228,10 +299,19 @@ fn convert(@builtin(global_invocation_id) gid: vec3<u32>) {
         store_q(p, s, P.f[3].x, P.f[3].y);
         return;
     }
-    var c = unpremul_rgb(s.xyz, a);
+    // Classify HLG NaNs before division and exponential decoding. Once
+    // either has run, the original NaN bits may no longer be recoverable.
+    var rgb = s.xyz;
+    if (P.u[1].x != 0u) {
+        rgb = finite3(rgb);
+    }
+    var c = unpremul_rgb(rgb, a);
     let dc = P.u[0].x;
     if (dc != 0u) {
         c = vec3<f32>(curve_decode(dc, c.x), curve_decode(dc, c.y), curve_decode(dc, c.z));
+    }
+    if (P.u[1].x != 0u) {
+        c = hlg_ootf(c, P.f[4].xyz, P.f[4].w);
     }
     if (P.u[0].y != 0u) {
         let m0 = P.f[0].xyz;

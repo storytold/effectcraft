@@ -186,10 +186,18 @@ impl Image {
                 }
             }
         }
-        // Keep premultiplied invariants after ringing.
-        o[3] = o[3].max(0.0);
-        for c in 0..3 {
-            o[c] = o[c].max(0.0);
+        // Ringing can push coverage above 1 at a hard edge (body and ring shares resampled
+        // apart would then cover more than the pixel). Scale the whole pixel back to full
+        // coverage, keeping its straight colour (which may legitimately exceed alpha in HDR);
+        // negative ringing clamps to zero as before.
+        if o[3] > 1.0 {
+            let k = 1.0 / o[3];
+            for c in o.iter_mut() {
+                *c *= k;
+            }
+        }
+        for c in o.iter_mut() {
+            *c = c.max(0.0);
         }
         o
     }

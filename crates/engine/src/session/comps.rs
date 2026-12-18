@@ -1,11 +1,9 @@
 use super::{Comp, CompSelection, Event, ItemId, LayerId, Result, Session, Tick, Value, commands};
 
-/// `t` as a current time of `comp`: a frame within its duration. The last frame is the last one
-/// that starts before the end, so a final partial frame (a duration off the frame grid after a
-/// frame-rate change) stays reachable; on the grid it is `duration - frame_duration`.
+/// `t` as a current time of `comp`: a frame within its duration, up to its last
+/// ([`Comp::last_frame_time`]), so a final partial frame stays reachable.
 fn comp_frame_at(comp: &Comp, t: Tick) -> Tick {
-    let last = comp.frame_rate.snap(comp.duration - Tick(1)).max(Tick::ZERO);
-    comp.frame_rate.snap_nearest(t.max(Tick::ZERO)).min(last)
+    comp.frame_rate.snap_nearest(t.max(Tick::ZERO)).min(comp.last_frame_time())
 }
 
 fn mask_exists(project: &crate::Project, comp: ItemId, layer: LayerId, mask: crate::Uid) -> bool {

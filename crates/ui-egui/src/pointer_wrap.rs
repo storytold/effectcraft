@@ -46,6 +46,48 @@ fn restore_id() -> Id {
     Id::unique("pointer-wrap-restore")
 }
 
+/// The temp-data id of the flag a typed commit sets until the next [`prepare_input`] takes it.
+fn typed_commit_id() -> Id {
+    Id::unique("numeric-typed-commit")
+}
+
+/// End the numeric gesture after a typed value is committed, as releasing a scrub does, so the
+/// next edit of the same property is its own undo step.
+pub(crate) fn end_typed_gesture(ctx: &Context) {
+    ctx.data_mut(|d| d.insert_temp(typed_commit_id(), true));
+}
+
+/// The temp-data id of the number field that has the keyboard for a typed value, until it loses it.
+fn typing_id() -> Id {
+    Id::unique("numeric-typing-field")
+}
+
+/// The temp-data id of the flag the typed field sets when it is drawn, until the next
+/// [`prepare_input`] takes it.
+fn typing_drawn_id() -> Id {
+    Id::unique("numeric-typing-drawn")
+}
+
+/// Track the typed value of a number field. Losing the focus ends it. A field that is no longer
+/// drawn ends it too, even while it keeps the focus: [`prepare_input`] sees that it was not drawn
+/// in the pass before.
+pub(crate) fn track_typing(response: &Response) {
+    let ctx = &response.ctx;
+    if response.lost_focus() {
+        ctx.data_mut(|d| {
+            if d.get_temp::<Id>(typing_id()) == Some(response.id) {
+                d.remove::<Id>(typing_id());
+            }
+        });
+        end_typed_gesture(ctx);
+    } else if response.has_focus() {
+        ctx.data_mut(|d| d.insert_temp(typing_id(), response.id));
+    }
+    if ctx.data(|d| d.get_temp::<Id>(typing_id())) == Some(response.id) {
+        ctx.data_mut(|d| d.insert_temp(typing_drawn_id(), true));
+    }
+}
+
 fn track_with(response: &Response, button: PointerButton, closes_undo: bool) {
     if response.dragged_by(button) {
         let pass = response.ctx.cumulative_pass_nr();
@@ -81,7 +123,8 @@ pub(crate) fn track_viewer(_response: &Response, _button: PointerButton) {}
 /// The button-up that ends a drag is moved onto the same line, so the drag's last step sees
 /// where the drawn result is, not where the wrapped pointer is; the next frame then moves egui's
 /// pointer back to the real one.
-/// Returns whether a numeric gesture ended, so the app can close its Undo group. `injected`:
+/// Returns whether a numeric gesture ended, so the app can close its Undo group: a scrub was
+/// released, or a typed value was committed while no scrub is running (#4894). `injected`:
 /// this frame carries pointer events from the control channel (an agent's `ui.drag`), whose
 /// gesture must never move the user's real cursor. It queues its own button-up, so an unfocused
 /// window does not release it either.
@@ -89,8 +132,18 @@ pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -
     let lost_focus = !raw.focused || raw.events.iter().any(|e| matches!(e, Event::WindowFocused(false)));
     let (primary_down, middle_down, last_pos, modifiers) =
         ctx.input(|i| (i.pointer.primary_down(), i.pointer.middle_down(), i.pointer.latest_pos(), i.modifiers));
+    // A typed field that no longer has the focus, or was not drawn in the pass before, has ended
+    // its typed value (#4894): a hidden field can keep the focus.
+    let typing = ctx.data(|d| d.get_temp::<Id>(typing_id()));
+    let typing_focused = typing.is_some_and(|id| ctx.memory(|m| m.has_focus(id)));
     ctx.data_mut(|d| {
         let restore = d.remove_temp::<Pos2>(restore_id());
+        let mut committed = d.remove_temp::<bool>(typed_commit_id()).unwrap_or(false);
+        let drawn = d.remove_temp::<bool>(typing_drawn_id()).unwrap_or(false);
+        if typing.is_some() && (!typing_focused || !drawn) {
+            d.remove::<Id>(typing_id());
+            committed = true;
+        }
         let state = d.get_temp_mut_or_default::<State>(state_id());
         let (button, was_active, closes_undo) = (state.button(), state.numeric.is_some(), state.closes_undo);
         let down = if state.middle { middle_down } else { primary_down };
@@ -175,7 +228,8 @@ pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -
             {
                 raw.events.insert(0, Event::PointerMoved(p));
             }
-            return false;
+            // A typed commit during a scrub leaves the scrub one step (#4894).
+            return committed && !was_active;
         }
         *state = State {
             #[cfg(any(not(target_arch = "wasm32"), test))]
@@ -185,7 +239,7 @@ pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -
         if let Some(p) = real_pos {
             d.insert_temp(restore_id(), p);
         }
-        was_active && closes_undo
+        (was_active && closes_undo) || committed
     })
 }
 
