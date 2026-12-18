@@ -77,7 +77,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                     c.layers.insert(0, l);
                     ids.push(id);
                 }
-                st.selected_layers = ids.clone();
+                super::layer::set_layers(st, ids.clone());
                 Ok(ids)
             })?;
             created.extend(ids.iter().map(|i| i.0));
@@ -86,6 +86,24 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad("layer.create", skipped.join("; ")));
         }
         return Ok(json!({"layers": created, "skipped": skipped}));
+    }
+    // Each conversion commits its own edit and may write embedded images. Read and
+    // parse every vector source first, so a later failure leaves the selection intact.
+    // Reuse each fitted document for every layer that refers to the same footage item.
+    let mut vectors = std::collections::HashMap::new();
+    if op == "shapesFromVector" {
+        let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+        for &lid in &lids {
+            let Some(item) = comp.layer(lid).and_then(|l| l.source.item()) else { continue };
+            let Some(ItemKind::Footage(f)) = s.project.item(item).map(|it| &it.kind) else { continue };
+            if !crate::vector::is_vector(f) || vectors.contains_key(&item) {
+                continue;
+            }
+            let bytes = s.services.read_file(&f.path).map_err(|e| EngineError::Other(format!("cannot read {}: {e}", f.path)))?;
+            let doc = crate::vector::footage_doc(f, &bytes).unwrap_or_else(|| Err(format!("{}: not a vector file", f.path))).map_err(EngineError::Other)?;
+            // A placed page fills the stored footage size (#3099).
+            vectors.insert(item, crate::vector::fitted_to_footage(doc, f));
+        }
     }
     for lid in lids {
         let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
@@ -96,20 +114,13 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         });
         match op {
             "shapesFromVector" => {
-                let Some(f) = footage.filter(crate::vector::is_vector) else {
+                let Some((f, doc)) = footage.zip(src.source.item().and_then(|item| vectors.get(&item))) else {
                     skipped.push(format!("{}: not a vector (SVG, PDF, AI or EPS) footage layer", src.name));
                     continue;
                 };
-                let bytes = s.services.read_file(&f.path).map_err(|e| EngineError::Other(format!("cannot read {}: {e}", f.path)))?;
-                // In the source layer's pixels, as the footage is drawn (a placed page of an After
-                // Effects project fills the stored size, #3099).
-                let doc = crate::vector::footage_doc(&f, &bytes)
-                    .unwrap_or_else(|| Err(format!("{}: not a vector file", f.path)))
-                    .map(|d| crate::vector::fitted_to_footage(d, &f))
-                    .map_err(EngineError::Other)?;
                 // Images become footage layers (PNG files written next to the source and
                 // imported), parented to the shape layer below it.
-                let (images, masks) = crate::vector::vector_images(&doc);
+                let (images, masks) = crate::vector::vector_images(doc);
                 if masks > 0 {
                     skipped.push(format!("{}: {masks} soft mask(s) not converted (shape layers have no soft masks)", src.name));
                 }
@@ -127,8 +138,8 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                 let ids = s.edit("Create Shapes from Vector Layer", None, |proj, st| {
                     // Without images: one shape layer. With images: the shapes between them
                     // in layers of their own, so the stack keeps the document's paint order.
-                    let segments = if image_items.is_empty() { vec![doc.clone()] } else { crate::vector::split_at_images(&doc) };
-                    let mut top = crate::vector::shapes_from_vector(proj, &comp, &src, segments.last().unwrap_or(&doc));
+                    let segments = if image_items.is_empty() { vec![doc.clone()] } else { crate::vector::split_at_images(doc) };
+                    let mut top = crate::vector::shapes_from_vector(proj, &comp, &src, segments.last().unwrap_or(doc));
                     // Top to bottom: the last segment, image n, segment n − 1, … image 1, segment 0.
                     let mut stack = vec![];
                     for k in (0..segments.len().saturating_sub(1)).rev() {
@@ -168,7 +179,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                     for l in stack {
                         insert_above(proj, cid, lid, l, true)?;
                     }
-                    st.selected_layers = vec![ids[0]];
+                    super::layer::set_layers(st, vec![ids[0]]);
                     Ok(ids)
                 })?;
                 skipped.extend(notes);
@@ -185,7 +196,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                         .ok_or_else(|| bad("layer.create", "the text layer has no glyphs"))?;
                     let id = l.id;
                     insert_above(proj, cid, lid, l, true)?;
-                    st.selected_layers = vec![id];
+                    super::layer::set_layers(st, vec![id]);
                     Ok(id)
                 })?;
                 created.push(id.0);
@@ -214,7 +225,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                     l.out_point = src.out_point;
                     let id = l.id;
                     insert_above(proj, cid, lid, l, true)?;
-                    st.selected_layers = vec![id];
+                    super::layer::set_layers(st, vec![id]);
                     Ok(id)
                 })?;
                 created.push(id.0);
@@ -233,7 +244,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                     let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
                     let at = c.layers.iter().position(|x| x.id == lid).ok_or(EngineError::NoComp)?;
                     c.layers[at] = l;
-                    st.selected_layers = vec![id];
+                    super::layer::set_layers(st, vec![id]);
                     Ok(id)
                 })?;
                 created.push(id.0);

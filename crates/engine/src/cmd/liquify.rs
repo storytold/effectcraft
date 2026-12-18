@@ -21,9 +21,27 @@ fn is_liquify(g: &PropGroup) -> bool {
     matches!(&g.kind, GroupKind::Effect { effect } if effect == ID)
 }
 
-fn liquify_effect(fx: &mut PropGroup, ids: &mut Ids, layer_size: [f64; 2], want: Option<Uid>) -> Result<Uid> {
+/// The `effect` param as a uid: a number, or an id-only `"@uid"`. `None` only when `effect` is
+/// omitted (or null), which keeps the default target; any other value that is not a uid, such as an
+/// `"@id"` past `u64`, is refused here, before any edit.
+fn want_uid(p: &Value, cmd: &str) -> Result<Option<Uid>> {
+    match p.get("effect") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().or_else(|| super::id_ref(v)?.uid()).map(Some).ok_or_else(|| no_effect(cmd, p)),
+    }
+}
+
+/// The refusal for an `effect` reference that names no Liquify effect; it quotes the reference.
+fn no_effect(cmd: &str, p: &Value) -> EngineError {
+    match p.get("effect") {
+        Some(v) => bad(cmd, format!("no Liquify effect {v} on this layer")),
+        None => bad(cmd, "no Liquify effect"),
+    }
+}
+
+fn liquify_effect(fx: &mut PropGroup, ids: &mut Ids, layer_size: [f64; 2], want: Option<Uid>, p: &Value) -> Result<Uid> {
     if let Some(u) = want {
-        return fx.groups().find(|g| g.uid == u && is_liquify(g)).map(|g| g.uid).ok_or_else(|| bad("liquify.stroke", "no such Liquify effect"));
+        return fx.groups().find(|g| g.uid == u && is_liquify(g)).map(|g| g.uid).ok_or_else(|| no_effect("liquify.stroke", p));
     }
     if let Some(g) = fx.groups().filter(|g| is_liquify(g)).last() {
         return Ok(g.uid);
@@ -67,13 +85,13 @@ fn stroke(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let lt = layer.layer_time(t);
     let size = effectcraft_render::effect_bounds(&s.project, comp, layer).0;
-    let want = p.get("effect").and_then(Value::as_u64);
+    let want = want_uid(p, cmd)?;
     let (fx_uid, count) = s.edit("Liquify Stroke", None, |proj, _st| {
         let mut next = proj.next_id;
         let l = layer_mut(proj, cid, lid)?;
         let fx = l.props.sub_mut("effects").ok_or_else(|| bad(cmd, "this layer has no effects"))?;
         let mut ids = Ids(&mut next);
-        let fx_uid = liquify_effect(fx, &mut ids, size, want)?;
+        let fx_uid = liquify_effect(fx, &mut ids, size, want, p)?;
         proj.next_id = next;
         let l = layer_mut(proj, cid, lid)?;
         let g = l.props.sub_mut("effects").and_then(|fx| fx.find_group_mut(fx_uid)).ok_or_else(|| bad(cmd, "Liquify effect gone"))?;
@@ -124,13 +142,12 @@ fn stroke(s: &mut Session, p: &Value) -> Result<Value> {
 fn clear(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "liquify.clear";
     let (cid, lid) = layer_p(s, p, cmd)?;
-    let want = p.get("effect").and_then(Value::as_u64);
+    let want = want_uid(p, cmd)?;
     s.edit("Clear Liquify Mesh", None, |proj, _| {
         let l = layer_mut(proj, cid, lid)?;
         let fx = l.props.sub_mut("effects").ok_or_else(|| bad(cmd, "no effects"))?;
-        let uid =
-            fx.groups().filter(|g| is_liquify(g) && want.is_none_or(|u| u == g.uid)).last().map(|g| g.uid).ok_or_else(|| bad(cmd, "no Liquify effect"))?;
-        let g = fx.find_group_mut(uid).ok_or_else(|| bad(cmd, "no Liquify effect"))?;
+        let uid = fx.groups().filter(|g| is_liquify(g) && want.is_none_or(|u| u == g.uid)).last().map(|g| g.uid).ok_or_else(|| no_effect(cmd, p))?;
+        let g = fx.find_group_mut(uid).ok_or_else(|| no_effect(cmd, p))?;
         let prop = g.get_mut("distortionMesh").ok_or_else(|| bad(cmd, "no Distortion Mesh"))?;
         prop.keys.clear();
         prop.value = KV::Str(String::new());
@@ -146,10 +163,10 @@ pub fn specs() -> Vec<CommandSpec> {
             "Liquify Stroke",
             [],
             None,
-            "{layer?, effect?: uid, tool?: warp|turbulence|twirlClockwise|twirlCounterclockwise|pucker|bloat|shiftPixels|reflection|clone|reconstruction|freeze|thaw, points: [[x,y],…] (effect space), size?, pressure? (1-100), jitter? (1-100), cloneOffset?: [dx,dy], time? (s) | frame?}",
+            "{layer?, effect?: uid|@uid, tool?: warp|turbulence|twirlClockwise|twirlCounterclockwise|pucker|bloat|shiftPixels|reflection|clone|reconstruction|freeze|thaw, points: [[x,y],…] (effect space), size?, pressure? (1-100), jitter? (1-100), cloneOffset?: [dx,dy], time? (s) | frame?}",
             has_comp,
             stroke
         ),
-        cmd!("liquify.clear", "Clear Liquify Mesh", [], None, "{layer?, effect?: uid}", has_comp, clear),
+        cmd!("liquify.clear", "Clear Liquify Mesh", [], None, "{layer?, effect?: uid|@uid}", has_comp, clear),
     ]
 }
