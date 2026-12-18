@@ -537,6 +537,52 @@ mod tests {
         }
     }
 
+    /// A path can still exist after a grant stops covering the directory
+    /// at that path. Refusal must not promote a shorter suffix.
+    fn check_refused_location(allowed_opens: usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct RefusePreferred {
+            path: String,
+            remaining: AtomicUsize,
+        }
+        impl crate::Services for RefusePreferred {
+            fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+                if path == self.path && self.remaining.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                crate::FsServices.open_picture_file(path)
+            }
+        }
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, "clip.ts");
+        let preferred = dir.file("new/old/clip.ts", b"valid");
+        dir.file("new/clip.ts", b"valid");
+        s.path = Some(dir.0.join("new/test.ecproj").to_string_lossy().into_owned());
+        let services = Arc::new(RefusePreferred { path: preferred.clone(), remaining: AtomicUsize::new(allowed_opens) });
+        s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| services.clone()) });
+        s.execute("footage.check", json!({"wait":true})).unwrap();
+        assert_eq!(get(&s, id).path, old.path);
+        s.agent_footage = None;
+        s.execute("footage.check", json!({"wait":true})).unwrap();
+        assert_eq!(get(&s, id).path, preferred);
+    }
+
+    #[test]
+    fn a_refused_preferred_open_does_not_promote_a_shorter_suffix() {
+        check_refused_location(0);
+    }
+
+    #[test]
+    fn a_refused_preferred_recheck_does_not_promote_a_shorter_suffix() {
+        check_refused_location(1);
+    }
+
     #[test]
     fn limited_check_defers_when_a_preferred_moved_copy_is_outside_the_request() {
         let dir = Fixture::new();

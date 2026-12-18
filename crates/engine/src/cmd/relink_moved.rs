@@ -12,6 +12,8 @@
 //! Paths are compared by their parts, split on `/` and `\`, so a project made on Windows relinks on
 //! macOS and the other way round.
 
+use std::io;
+
 use effectcraft_project::{Footage, FootageKind, ItemId, ItemKind, Project};
 use serde_json::{Value, json};
 
@@ -156,15 +158,23 @@ pub(crate) struct Candidate {
 
 impl Candidate {
     pub(crate) fn probe(services: &dyn Services, importer: &dyn crate::Importer, path: &str, picture: bool) -> std::result::Result<Self, String> {
-        let before = services.stamp(path);
         if !picture {
+            let before = services.stamp(path);
             let footage = importer.probe_with_origin(path, false)?;
             return Ok(Self { footage, stamp: before.map(|stamp| Version { stamp, identity: None }) });
         }
-        let input = services.picture_input(path).map_err(|e| e.to_string())?;
-        let version = Version::of(&input).filter(|v| Some(v.stamp) == before).ok_or("cannot verify the file version for MPEG picture timing")?;
+        let (input, version) = Self::open_picture(services, path).map_err(|e| e.to_string())?;
         let footage = importer.probe_picture_clock(path, input)?;
         Ok(Self { footage, stamp: Some(version) })
+    }
+
+    fn open_picture(services: &dyn Services, path: &str) -> io::Result<(crate::PictureInput, Version)> {
+        let before = services.stamp(path);
+        let input = services.picture_input(path)?;
+        let version = Version::of(&input)
+            .filter(|v| Some(v.stamp) == before)
+            .ok_or_else(|| io::Error::other("cannot verify the file version for MPEG picture timing"))?;
+        Ok((input, version))
     }
 
     /// Read a selected still from the same handle whose version we recheck at apply time.
@@ -190,26 +200,31 @@ impl Candidate {
 
     // Location-based recovery keeps the saved metadata. Only picture-clock
     // edits require a probe, since playback refuses an indexed-only source.
-    pub(crate) fn moved(services: &dyn Services, importer: Option<&dyn crate::Importer>, footage: Footage) -> Option<Self> {
+    fn moved(services: &dyn Services, importer: Option<&dyn crate::Importer>, footage: Footage) -> io::Result<Option<Self>> {
         let stamp = if footage.mpeg_picture_clock {
-            let checked = Self::probe(services, importer?, &footage.path, true).ok()?;
-            if !checked.footage.mpeg_picture_clock {
-                return None;
+            let Some(importer) = importer else { return Ok(None) };
+            let (input, version) = Self::open_picture(services, &footage.path)?;
+            if !importer.probe_picture_clock(&footage.path, input).is_ok_and(|f| f.mpeg_picture_clock) {
+                return Ok(None);
             }
-            checked.stamp
+            Some(version)
         } else {
             None
         };
-        Some(Self { footage, stamp })
+        Ok(Some(Self { footage, stamp }))
+    }
+
+    fn check_version(&self, services: &dyn Services) -> io::Result<bool> {
+        let Some(version) = self.stamp else { return Ok(true) };
+        let path = &self.footage.path;
+        if version.identity.is_some() {
+            return Ok(Version::of(&services.picture_input(path)?) == Some(version));
+        }
+        Ok(services.stamp(path) == Some(version.stamp))
     }
 
     pub(crate) fn current(&self, services: &dyn Services) -> bool {
-        let Some(version) = self.stamp else { return true };
-        let path = &self.footage.path;
-        if version.identity.is_some() {
-            return services.picture_input(path).ok().as_ref().and_then(Version::of) == Some(version);
-        }
-        services.stamp(path) == Some(version.stamp)
+        self.check_version(services).unwrap_or(false)
     }
 }
 
@@ -219,12 +234,31 @@ pub(crate) struct Locations(Vec<Candidate>);
 
 impl Locations {
     pub(crate) fn check(services: &dyn Services, importer: Option<&dyn crate::Importer>, paths: impl IntoIterator<Item = Footage>) -> Option<Self> {
-        let locations: Vec<_> = paths.into_iter().filter_map(|f| Candidate::moved(services, importer, f)).collect();
+        let mut locations = Vec::new();
+        for f in paths {
+            // A visible path may still be refused by the retained directory
+            // grant. Only a missing or incompatible file permits a fallback.
+            match Candidate::moved(services, importer, f) {
+                Ok(Some(candidate)) => locations.push(candidate),
+                Ok(None) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => break,
+            }
+        }
         (!locations.is_empty()).then_some(Self(locations))
     }
 
     pub(crate) fn current(self, services: &dyn Services) -> Option<Footage> {
-        self.0.into_iter().find(|c| if c.stamp.is_some() { c.current(services) } else { services.exists(&c.footage.path) }).map(|c| c.footage)
+        for candidate in self.0 {
+            // The grant can also change after the worker finishes.
+            match candidate.check_version(services) {
+                Ok(true) if candidate.stamp.is_some() || services.exists(&candidate.footage.path) => return Some(candidate.footage),
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => break,
+            }
+        }
+        None
     }
 }
 
@@ -341,6 +375,8 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // Probe the selected item first so no slow probe follows the final
     // companion stamp checks. Recheck the selected file after the search.
     let main = Candidate::moved(services.as_ref(), s.importer.as_deref(), main)
+        .ok()
+        .flatten()
         .ok_or_else(|| bad(CMD, "cannot verify saved MPEG picture timing; use Replace Footage to change timing"))?;
     let mut found = moved_with(s, item, &old.path, &path);
     if !main.current(services.as_ref()) {
