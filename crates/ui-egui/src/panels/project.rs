@@ -226,27 +226,38 @@ fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, it: &Item) -> Option<egu
         return tex;
     }
     let job = app.session.thumbnail_job(it.id, t, THUMB_SIDE)?;
-    let slot: Arc<Mutex<Option<Option<(u32, u32, Vec<u8>)>>>> = Arc::default();
+    let slot: ThumbSlot = Arc::default();
     if cfg!(target_arch = "wasm32") {
         *slot.lock().ok()? = Some(job());
     } else {
-        let s = slot.clone();
-        let wake = ctx.clone();
-        let viewport = ctx.viewport_id();
-        let spawned = std::thread::Builder::new().name("proj-thumb".into()).spawn(move || {
-            let r = job();
-            if let Ok(mut s) = s.lock() {
-                *s = Some(r);
-            }
-            wake.request_repaint_of(viewport);
-        });
-        if spawned.is_err() {
+        if !spawn_thumb_worker(ctx, job, slot.clone()) {
             return tex;
         }
     }
     ctx.data_mut(|d| d.insert_temp(pkey, PendingThumb(rev, slot)));
     ctx.request_repaint();
     tex
+}
+
+/// The result of a thumbnail render, shared between the worker thread and the panel.
+type ThumbSlot = Arc<Mutex<Option<Option<(u32, u32, Vec<u8>)>>>>;
+
+/// Run `job` on a `proj-thumb` thread, store its result in `slot` and then ask the viewport
+/// that started it to repaint, so the panel picks the result up without waiting for input or
+/// the next poll. `false` when the thread could not start.
+fn spawn_thumb_worker(ctx: &egui::Context, job: effectcraft_engine::ThumbnailJob, slot: ThumbSlot) -> bool {
+    let wake = ctx.clone();
+    let viewport = ctx.viewport_id();
+    std::thread::Builder::new()
+        .name("proj-thumb".into())
+        .spawn(move || {
+            let r = job();
+            if let Ok(mut s) = slot.lock() {
+                *s = Some(r);
+            }
+            wake.request_repaint_of(viewport);
+        })
+        .is_ok()
 }
 
 fn fit(r: Rect, w: f32, h: f32) -> Rect {
@@ -1574,6 +1585,46 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A background thumbnail render that ends wakes the viewport that started it at once, with
+    /// the result already in the slot, so a Project panel in a native window refreshes with no
+    /// input and without waiting for a poll tick. The render is held on a channel until the
+    /// test lets it go, so the order of the steps is fixed.
+    #[test]
+    fn a_finished_thumbnail_render_wakes_the_viewport_that_started_it() {
+        use std::sync::mpsc;
+        let ctx = egui::Context::default();
+        let (wake_tx, wake_rx) = mpsc::channel();
+        ctx.set_repaint_observer(move |info| {
+            let _ = wake_tx.send((info.viewport_id, info.delay));
+        });
+        let window = egui::ViewportId::from_hash_of("thumbnail test window");
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let mut job: Option<effectcraft_engine::ThumbnailJob> = Some(Box::new(move || {
+            go_rx.recv().ok()?;
+            Some((1, 1, vec![1, 2, 3, 4]))
+        }));
+        let slot = ThumbSlot::default();
+        let mut viewports = egui::ViewportIdMap::default();
+        viewports.insert(window, egui::ViewportInfo::default());
+        let raw = egui::RawInput { viewport_id: window, viewports, ..Default::default() };
+        let mut spawned = false;
+        let mut out = ctx.run_ui(raw, |ui| {
+            spawned = spawn_thumb_worker(ui.ctx(), job.take().unwrap(), slot.clone());
+        });
+        out.textures_delta.clear();
+        assert!(spawned);
+        // Still rendering: no result and no wake yet (drop the ones the pass itself made).
+        while wake_rx.try_recv().is_ok() {}
+        assert!(slot.lock().unwrap().is_none());
+
+        go_tx.send(()).unwrap();
+        // The recv only ends a hang; it is not a timing assertion.
+        let (viewport, delay) = wake_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the worker wakes the UI when it ends");
+        assert_eq!(viewport, window);
+        assert_eq!(delay, std::time::Duration::ZERO);
+        assert_eq!(slot.lock().unwrap().clone(), Some(Some((1, 1, vec![1, 2, 3, 4]))));
     }
 
     /// #2042: closing the project drops the Project panel's thumbnails (and renders in flight),
