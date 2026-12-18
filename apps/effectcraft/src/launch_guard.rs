@@ -22,17 +22,21 @@ use eframe::wgpu::Backends;
 /// Preferences read from the settings file, or the defaults when it is missing or unreadable.
 struct StoredPrefs {
     prefs: Prefs,
-    /// The settings file exists but couldn't be read (the kind of error): it must not be
-    /// replaced with `prefs`, which are only the defaults.
+    /// The settings file exists but couldn't be read or isn't JSON (the kind of error): it must
+    /// not be replaced with `prefs`, which are only the defaults.
     unreadable: Option<std::io::ErrorKind>,
 }
 
 fn read_prefs(path: &Path) -> StoredPrefs {
     match std::fs::read_to_string(path) {
+        // `Prefs::from_json` reads text that isn't JSON as the defaults, so check it here.
+        Ok(text) if serde_json::from_str::<serde_json::Value>(&text).is_err() => {
+            StoredPrefs { prefs: Prefs::default(), unreadable: Some(std::io::ErrorKind::InvalidData) }
+        }
         Ok(text) => StoredPrefs { prefs: Prefs::from_json(&text), unreadable: None },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => StoredPrefs { prefs: Prefs::default(), unreadable: None },
         Err(e) => {
-            log::warn!("reading {} failed: {e}", path.display());
+            log::warn!("reading the settings file failed ({})", e.kind());
             StoredPrefs { prefs: Prefs::default(), unreadable: Some(e.kind()) }
         }
     }
@@ -435,6 +439,32 @@ mod tests {
         let dir = fresh_dir("prefs-unreadable");
         // Not UTF-8, so it can't be read as text.
         let original: &[u8] = b"{\"startup\":{\"window_graphics\":\"\xff\xfe\"}}";
+        std::fs::write(dir.join(PREFS_FILE), original).unwrap();
+        std::fs::write(dir.join(MARKER), b"stale-marker").unwrap();
+        let l = Launch::begin(Some(&dir), false);
+        if cfg!(not(target_os = "macos")) {
+            assert_eq!(l.backends, Some(Backends::GL), "this launch still falls back to OpenGL");
+            assert!(l.notice.is_some());
+            assert_eq!(l.source, BackendSource::InterruptedStartup);
+        }
+        assert!(l.lock.is_some());
+        assert!(l.marker.is_some());
+        assert_eq!(std::fs::read(dir.join(PREFS_FILE)).unwrap(), original, "the OpenGL switch replaced the settings");
+        drop(l);
+        opengl_failed(Some(&dir));
+        assert_eq!(std::fs::read(dir.join(PREFS_FILE)).unwrap(), original, "the reset to Automatic replaced the settings");
+        assert!(!dir.join(MARKER).exists(), "failed OpenGL still removes the marker");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A settings file that isn't JSON keeps its bytes too: `Prefs::from_json` would read it as
+    /// the defaults, and a save would replace the user's text.
+    #[test]
+    fn an_invalid_json_settings_file_is_not_replaced_with_defaults() {
+        let _spawn_lock = crate::test_child_spawn_lock();
+        let dir = fresh_dir("prefs-invalid-json");
+        // Valid UTF-8, but cut off before the document ends.
+        let original: &[u8] = b"{\"startup\":{\"window_graphics\":\"auto\"";
         std::fs::write(dir.join(PREFS_FILE), original).unwrap();
         std::fs::write(dir.join(MARKER), b"stale-marker").unwrap();
         let l = Launch::begin(Some(&dir), false);
