@@ -91,7 +91,10 @@ pub fn blending(ctx: &EvalCtx, layer: &Layer) -> Blending {
 
 pub fn global_light_value(ctx: &EvalCtx, layer: &Layer, uid: Uid) -> Option<Value> {
     let link = st::global_light_link(layer, uid)?;
-    ctx.value(layer, link.switch).as_bool().then(|| ctx.value(layer, link.global))
+    ctx.value(layer, link.switch).as_bool().then(|| match link.global {
+        Some(global) => ctx.value(layer, global),
+        None => Value::Scalar(link.default),
+    })
 }
 
 /// Does the layer need the styled path (any style on, or non-default blending)?

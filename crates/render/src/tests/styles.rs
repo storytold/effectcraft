@@ -66,7 +66,7 @@ fn drop_shadow_offset_colour_and_opacity() {
         set(l, "dropShadow/blendMode", Value::Enum(NORMAL));
     });
     let img = render(&p, cid);
-    // Global light 120° → the shadow falls down-right by (5, 8.66).
+    // The style's own Angle 120° (Use Global Light is off by default) → the shadow falls down-right by (5, 8.66).
     assert!(near(img.get(123, 75)[0], 0.0, 0.02), "shadow: {:?}", img.get(123, 75));
     assert!(near(img.get(82, 75)[0], 0.5, 0.01), "left of the shadow stays grey");
     assert!(near(img.get(100, 50)[0], 1.0, 0.01), "layer on top");
@@ -169,17 +169,16 @@ fn gradient_overlay_follows_angle() {
         add(p, c, l, "gradientOverlay");
     });
     let img = render(&p, cid);
-    // 90°: black at the bottom, white at the top.
     let top = img.get(100, 31)[0];
     let bottom = img.get(100, 68)[0];
-    assert!(top > 0.9 && bottom < 0.1, "{top} {bottom}");
+    assert!(top < 0.1 && bottom > 0.9, "{top} {bottom}");
     let (p, cid) = scene([1.0; 3], None, |p, c, l| {
         add(p, c, l, "gradientOverlay");
         set(l, "gradientOverlay/angle", Value::Scalar(0.0));
         set(l, "gradientOverlay/reverse", Value::Bool(true));
     });
     let img = render(&p, cid);
-    assert!(img.get(81, 50)[0] > 0.9 && img.get(118, 50)[0] < 0.1);
+    assert!(img.get(81, 50)[0] < 0.1 && img.get(118, 50)[0] > 0.9);
 }
 
 /// Overlays replace the layer's colour inside its alpha: an anti-aliased edge pixel mixes the

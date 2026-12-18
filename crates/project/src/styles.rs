@@ -111,7 +111,11 @@ pub fn global_light_source(style: &str, prop: &str) -> Option<&'static str> {
 
 pub struct GlobalLightLink<'a> {
     pub switch: &'a Property,
-    pub global: &'a Property,
+    /// The Blending Options value. `None` when the layer lacks it: the renderer then still links the
+    /// style and uses [`Self::default`], so the UI must too.
+    pub global: Option<&'a Property>,
+    /// The value the renderer uses for the Global Light when [`Self::global`] is `None`.
+    pub default: f64,
 }
 
 pub fn global_light_link(layer: &Layer, uid: Uid) -> Option<GlobalLightLink<'_>> {
@@ -119,7 +123,8 @@ pub fn global_light_link(layer: &Layer, uid: Uid) -> Option<GlobalLightLink<'_>>
     let style = ls.groups().find(|g| g.props().any(|p| p.uid == uid))?;
     let prop = style.props().find(|p| p.uid == uid)?;
     let source = global_light_source(&style.match_id, &prop.match_id)?;
-    Some(GlobalLightLink { switch: style.get(USE_GLOBAL_LIGHT)?, global: ls.sub(BLENDING)?.get(source)? })
+    let default = if source == "globalLightAltitude" { DEFAULT_ALTITUDE } else { DEFAULT_ANGLE };
+    Some(GlobalLightLink { switch: style.get(USE_GLOBAL_LIGHT)?, global: ls.sub(BLENDING).and_then(|b| b.get(source)), default })
 }
 
 /// A composition's Global Light, mirrored into every layer's Blending Options.
@@ -177,6 +182,10 @@ fn gradient(ids: &mut Ids, g: Gradient) -> Property {
 fn glow_gradient() -> Gradient {
     let c = [1.0, 1.0, 190.0 / 255.0, 1.0];
     Gradient { colors: vec![(0.0, c), (1.0, c)], opacities: vec![(0.0, 1.0), (1.0, 0.0)] }
+}
+
+fn overlay_gradient() -> Gradient {
+    Gradient { colors: vec![(0.0, [1.0, 1.0, 1.0, 1.0]), (1.0, [0.0, 0.0, 0.0, 1.0])], opacities: vec![(0.0, 1.0), (1.0, 1.0)] }
 }
 
 /// Global Light properties as they appear on a layer (copied from the comp's setting).
@@ -299,7 +308,7 @@ pub fn style(ids: &mut Ids, id: &str) -> Option<PropGroup> {
         "gradientOverlay" => vec![
             mode(ids, "blendMode", "Blend Mode", BlendMode::Normal),
             pct(ids, "opacity", "Opacity", 100.0),
-            gradient(ids, Gradient { colors: vec![(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [1.0, 1.0, 1.0, 1.0])], opacities: vec![(0.0, 1.0), (1.0, 1.0)] }),
+            gradient(ids, overlay_gradient()),
             pct(ids, "gradientSmoothness", "Gradient Smoothness", 100.0),
             angle(ids, "angle", "Angle", 90.0),
             pop(ids, "style", "Style", 0, GRADIENT_STYLE),
@@ -504,6 +513,22 @@ mod tests {
             assert_eq!(g.name, *name);
             assert!(!g.children.is_empty());
         }
+    }
+
+    /// A style whose Blending Options is missing (project data written by hand) is still linked:
+    /// the renderer uses the default Global Light for it, so the UI shows the link too.
+    #[test]
+    fn a_style_linked_without_blending_options_stays_linked() {
+        let (mut p, comp, mut l) = setup();
+        let gl = comp.global_light.clone();
+        let mut ids = Ids(&mut p.next_id);
+        add_style(&mut l, &mut ids, "dropShadow", &gl, true).unwrap();
+        let angle = l.layer_styles().unwrap().sub("dropShadow").unwrap().get("angle").unwrap().uid;
+        assert!(global_light_link(&l, angle).is_some_and(|link| link.global.is_some()), "linked to Blending Options");
+        l.props.sub_mut(GROUP).unwrap().children.retain(|c| c.match_id() != BLENDING);
+        let link = global_light_link(&l, angle).expect("still linked to Global Light");
+        assert!(link.global.is_none());
+        assert_eq!(link.default, DEFAULT_ANGLE);
     }
 
     #[test]

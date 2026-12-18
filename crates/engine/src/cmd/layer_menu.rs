@@ -561,12 +561,19 @@ pub(crate) fn target_masks(s: &Session, p: &Value) -> Result<(ItemId, Vec<(Layer
                     let n = n.as_u64().unwrap_or(1);
                     masks.children.iter().find(|c| c.uid() == n).or_else(|| masks.children.get(n.saturating_sub(1) as usize))
                 }
-                Value::String(name) => masks.children.iter().find(|c| c.name() == name),
+                Value::String(name) => match super::id_ref(m) {
+                    Some(r) => masks.children.iter().find(|c| Some(c.uid()) == r.uid()),
+                    None => masks.children.iter().find(|c| c.name() == name),
+                },
                 _ => None,
             };
             if let Some(g) = g {
                 out.push((*lid, g.uid()));
             }
+        }
+        // A stale `"@uid"` is refused rather than answered with no masks.
+        if out.is_empty() && super::id_ref(m).is_some() {
+            return Err(bad("mask", format!("no mask {m} on the given layers")));
         }
         return Ok((cid, out));
     }
@@ -719,9 +726,12 @@ fn remove_masks(s: &mut Session, cid: ItemId, remove: Vec<(LayerId, Uid)>, label
     let n = remove.len();
     s.edit(label, None, |proj, st| {
         for (lid, uid) in &remove {
-            if let Some(m) = layer_mut(proj, cid, *lid)?.props.sub_mut("masks") {
-                m.children.retain(|c| c.uid() != *uid);
-            }
+            super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, *lid)?, |l| {
+                if let Some(m) = l.props.sub_mut("masks") {
+                    m.children.retain(|c| c.uid() != *uid);
+                }
+                Ok(())
+            })?;
         }
         st.selected_props.retain(|(l, u)| !remove.iter().any(|(rl, ru)| rl == l && ru == u));
         Ok(())

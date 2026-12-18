@@ -9,7 +9,7 @@ use effectcraft_engine::commands::expr_tools::eval_ctx;
 use effectcraft_engine::commands::text_edit::active_editor_snapshot;
 use effectcraft_engine::keyframe::Value as KV;
 use effectcraft_engine::project::build::Ids;
-use effectcraft_engine::project::styles::{BLENDING, GROUP, STYLES, blending_options};
+use effectcraft_engine::project::styles::{BLENDING, GROUP, STYLES, USE_GLOBAL_LIGHT, blending_options};
 use effectcraft_engine::project::{Layer, LayerId, ParamUi, Property};
 use effectcraft_engine::render::styles::global_light_value;
 use egui::vec2;
@@ -232,7 +232,10 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                                     return;
                                 }
                                 let lbl = ui.label(&p.name);
-                                let v = p.value_at(lt);
+                                // The Global Light switch and its Blending Options values are read where
+                                // the linked rows read them: an expression on them shows its result here
+                                // too, not the stored value.
+                                let v = if sel == BLENDING || p.match_id == USE_GLOBAL_LIGHT { ectx.value(&l, p) } else { p.value_at(lt) };
                                 if matches!(v, KV::Gradient(_)) {
                                     // The Gradient Editor, over this dialog (a style the dialog
                                     // only shows has no property to edit yet).

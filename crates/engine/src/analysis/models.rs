@@ -182,8 +182,19 @@ impl Session {
 
     /// Where `m` is installed, if it is (a file of the published size).
     pub fn model_path(&self, m: &ModelInfo) -> Option<PathBuf> {
-        let p = self.models_dir()?.join(m.file_name);
-        std::fs::metadata(&p).ok().filter(|md| md.len() == m.size).map(|_| p)
+        self.find_model(m).ok().flatten()
+    }
+
+    /// [`Self::model_path`], telling "not installed" (`Ok(None)`: no file, or not one of the published
+    /// size) from a file that could not be checked (its path and why, e.g. no permission).
+    pub fn find_model(&self, m: &ModelInfo) -> std::result::Result<Option<PathBuf>, (PathBuf, std::io::Error)> {
+        let Some(dir) = self.models_dir() else { return Ok(None) };
+        let p = dir.join(m.file_name);
+        match std::fs::metadata(&p) {
+            Ok(md) => Ok((md.len() == m.size).then_some(p)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err((p, e)),
+        }
     }
 
     /// The model chosen for `task` (Settings).
@@ -612,7 +623,7 @@ fn select(s: &mut Session, p: &Value, task: Task) -> Result<Value> {
     }
     s.save_prefs();
     s.prefs_changed();
-    Ok(json!({"model": id, "active": s.models.status(task).active}))
+    Ok(json!({"model": id, "active": s.models.status(task).active.as_deref().unwrap_or(seg::CLASSICAL)}))
 }
 
 fn install(s: &mut Session, p: &Value, task: Task) -> Result<Value> {
@@ -755,6 +766,27 @@ pub fn specs() -> Vec<CommandSpec> {
 #[cfg(test)]
 mod availability_tests {
     use super::*;
+
+    #[test]
+    fn classical_selection_reports_the_active_model_consistently() {
+        crate::tests::roto::hold_roto_cache_test_lock();
+        for wait in [false, true] {
+            let mut session = Session::default();
+            session.choose_model(Task::Mask, "mobilesam");
+            set(session.models.lane(Task::Mask), |status| status.active = Some("mobilesam".into()));
+
+            let selected = session.execute("roto.model.select", json!({"id": seg::CLASSICAL, "wait": wait})).unwrap();
+            assert_eq!(selected["model"], seg::CLASSICAL);
+            assert_eq!(selected["active"], seg::CLASSICAL);
+            assert!(session.models.status(Task::Mask).active.is_none());
+            let listed = session.execute("roto.models", json!({})).unwrap();
+            let models = listed["models"].as_array().unwrap();
+            let classical = models.iter().find(|row| row["id"] == selected["active"]).unwrap();
+            assert_eq!(classical["active"], true);
+            assert_eq!(classical["selected"], true);
+            assert_eq!(models.iter().filter(|row| row["active"] == true).count(), 1);
+        }
+    }
 
     /// SAM 2 cannot start a network operation; file installation still verifies the published hash.
     #[cfg(not(target_arch = "wasm32"))]
