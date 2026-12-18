@@ -128,6 +128,30 @@ fn compressed_layers_preserve_the_first_tick_after_start() {
 }
 
 #[test]
+fn layer_time_distinguishes_adjacent_keys_with_the_same_comp_time() {
+    let (mut s, layer) = offset_layer(11.0, 50.0);
+    let path = "transform/opacity";
+    let key = |time: Tick, value: i32| {
+        json!({
+            "layer": layer, "path": path, "time": time.seconds(), "timeBase": "layer", "snapToFrame": false, "value": value
+        })
+    };
+    let first = s.execute_checked("prop.addKey", key(Tick::ZERO, 20)).unwrap();
+    let second = s.execute_checked("prop.addKey", key(Tick(1), 40)).unwrap();
+    // At 50% stretch the first comp tick after the start samples layer tick 2.
+    assert_eq!(first["compTime"], second["compTime"]);
+
+    let edit = json!({"layer": layer, "path": path, "timeBase": "layer", "time": second["layerTime"], "value": 80});
+    s.execute_checked("keys.set", edit).unwrap();
+    let read = s.execute_checked("prop.get", json!({"layer": layer, "path": path, "time": second["compTime"]})).unwrap();
+    assert_eq!(read["value"], 20.0, "the shared comp time still samples the first key");
+    let keys = read["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[1]["layerTime"], Tick(1).seconds());
+    assert_eq!(keys[1]["value"], 80.0);
+}
+
+#[test]
 fn invalid_key_time_arguments_leave_properties_and_history_unchanged() {
     let (mut s, layer) = offset_layer(10.5, 100.0);
     let before = prop(&s, layer, "transform/opacity");

@@ -215,6 +215,11 @@ carries outside-range warnings; the existing objects from `keys.set` and `prop.g
 also report both bases and warnings. `prop.get.time` is comp seconds. Separated Position
 `prop.set` retains per-axis replies; for these commands, `path` or `prop` identifies a property, not a group.
 
+On a stretched layer, `compTime` and a script's `keyTime(i)` are approximate when no comp
+tick maps to the stored layer tick. Adjacent keys can then share a comp time. To edit one
+key, pass its `layerTime` as `time` to `keys.set` with `timeBase: "layer"`. In a script,
+use `setValueAtKey(i, value)` with the key's one-based index.
+
 Set offsets with `layer.timing {layer, start: 10.5}`; `in`, `out` and `delta` also use comp seconds; `inDelta` / `outDelta` trim each layer from its own in/out point.
 For an unstretched layer starting at 10.5 s in a 30 fps comp,
 `prop.addKey {layer: "A", path: "transform/opacity", time: 15.3,

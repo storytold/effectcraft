@@ -303,6 +303,12 @@ including outside the layer's `[in, out)` range. Timing metadata carries outside
 `prop.get.time` is comp seconds. For these commands, `path` or `prop` identifies a property, not a group.
 Set a layer's offset with `layer.timing {layer, start}` (comp seconds).
 
+For a stored key, `compTime` reports a comp tick that maps back to the key's layer tick
+when one exists. Otherwise `compTime` is approximate. At 50% stretch, each comp tick
+advances two layer ticks, so keys at layer ticks 0 and 1 both report the layer's start
+time. Passing that `compTime` to `keys.set` with `timeBase: "comp"` edits the first key.
+To edit the second, pass its `layerTime` as `time` with `timeBase: "layer"`.
+
 Panels dock in craft-ui's shared docking (`craft_ui::docking`): split frames, tab groups,
 stacked panels and floating windows. Every change, by pointer, menu or command, is one
 transaction that checks the whole result; an invalid one returns an error and leaves the layout
