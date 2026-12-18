@@ -120,8 +120,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 if ctl.cancelled() {
                     return Err(crate::render_queue::CANCELLED.into());
                 }
-                // An excluded file must neither trigger a probe nor compete
-                // with an eligible match or take up a candidate slot.
+                // Count duplicate names from the directory listing. Never probe
+                // excluded files or expose their paths in the report.
                 if !services.exists(path) {
                     continue;
                 }
@@ -148,7 +148,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 candidates.push(json!({"path": path, "confidence": confidence, "reason": reason}));
             }
-            let status = if !supported { "unsupported" } else if candidates.is_empty() { "notFound" } else if candidates.len() > 1 { "ambiguous" } else if accepted.len() == 1 { "matched" } else { "incompatible" };
+            let status = if !supported { "unsupported" } else if candidates.is_empty() { "notFound" } else if paths.len() > 1 { "ambiguous" } else if accepted.len() == 1 { "matched" } else { "incompatible" };
             if status == "matched" && let Some((path, stamp)) = accepted.first() {
                 let mut new = old.clone();
                 new.path = path.clone();
@@ -156,33 +156,47 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                     new.sequence = sequence_at(old, path).ok_or_else(|| "sequence changed during search; run the search again".to_string())?;
                 }
                 new.missing = false;
-                updates.push((*id, old.clone(), Candidate { footage: new, stamp: *stamp }));
+                updates.push((n, *id, old.clone(), Candidate { footage: new, stamp: *stamp }));
             }
             rows.push(json!({"item": id.0, "original": old.path, "status": status, "candidates": candidates}));
         }
         ctl.progress(missing.len() as u64, missing.len() as u64);
         let apply: crate::jobs::Apply = Box::new(move |s| {
             // A background search must not overwrite edits made while it was running.
-            for (id, old, candidate) in &updates {
+            let expected_matches = updates.len();
+            let mut stable = Vec::with_capacity(expected_matches);
+            for (row, id, old, candidate) in updates {
                 let new = &candidate.footage;
-                if s.project.item(*id).is_none_or(|i| !matches!(&i.kind, ItemKind::Footage(f) if f == old))
+                if s.project.item(id).is_none_or(|i| !matches!(&i.kind, ItemKind::Footage(f) if f == &old))
                     || stored.exists(s.services.as_ref(), &old.path)
                     || !services.exists(&new.path)
-                    || !candidate.current(services.as_ref())
                     || (new.kind == FootageKind::Sequence && new.sequence.iter().any(|p| !services.exists(p)))
                 {
                     return Err(bad(COMMAND, "footage changed during search; run the search again"));
                 }
+                // A rewritten file invalidates its own metadata, not the
+                // other matches. A matched row has exactly one candidate.
+                if !candidate.current(services.as_ref()) {
+                    rows[row]["status"] = json!("incompatible");
+                    rows[row]["candidates"][0]["confidence"] = json!("low");
+                    rows[row]["candidates"][0]["reason"] = json!("file changed during search; run the search again");
+                    continue;
+                }
+                stable.push((id, candidate.footage));
             }
-            let matched = updates.len();
-            if !dry_run && !updates.is_empty() {
-                for (_, _, new) in &updates {
-                    s.stored_paths.allow(&new.footage);
+            let matched = stable.len();
+            // Keep the existing failure when every intended edit went stale.
+            if !dry_run && expected_matches > 0 && matched == 0 {
+                return Err(bad(COMMAND, "footage changed during search; run the search again"));
+            }
+            if !dry_run && !stable.is_empty() {
+                for (_, new) in &stable {
+                    s.stored_paths.allow(new);
                 }
                 s.edit("Relink Missing Footage", None, |project, _| {
-                    for (id, _, new) in updates {
+                    for (id, new) in stable {
                         if let Some(item) = project.item_mut(id) {
-                            item.kind = ItemKind::Footage(new.footage);
+                            item.kind = ItemKind::Footage(new);
                         }
                     }
                     Ok(())
@@ -355,6 +369,49 @@ mod tests {
     }
 
     #[test]
+    fn recursive_relink_keeps_stable_matches_when_one_probe_goes_stale() {
+        struct Rewrite;
+        impl crate::Importer for Rewrite {
+            fn probe_picture_clock(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+                let f = Probe.probe_picture_clock(path, input)?;
+                std::fs::write(path, b"indexed").unwrap();
+                Ok(f)
+            }
+            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+                let f = Probe.probe_with_origin(path, false)?;
+                if path.ends_with("clip.ts") {
+                    std::fs::write(path, b"indexed").unwrap();
+                }
+                Ok(f)
+            }
+        }
+        for legacy in [false, true] {
+            let dir = Fixture::new();
+            let (mut s, id, old) = if legacy { legacy_ts(&dir) } else { setup(&dir, "clip.ts") };
+            let other = dir.file("old/other.png", b"valid");
+            let other_id = ItemId(s.execute("file.import", json!({"paths":[other]})).unwrap()["items"][0].as_u64().unwrap());
+            std::fs::remove_file(&other).unwrap();
+            let stable = dir.file("new/other.png", b"valid");
+            s.importer = Some(Arc::new(Rewrite));
+            for dry in [true, false] {
+                dir.file("new/clip.ts", b"valid");
+                let report = search(&mut s, &dir, dry);
+                assert_eq!(report["matched"], 1);
+                assert_eq!(report["unresolved"], 1);
+                assert_eq!(report["relinked"], if dry { 0 } else { 1 });
+                let row = report["items"].as_array().unwrap().iter().find(|r| r["item"] == id.0).unwrap();
+                assert_eq!(row["status"], "incompatible");
+                assert_eq!(row["candidates"][0]["confidence"], "low");
+                assert!(row["candidates"][0]["reason"].as_str().unwrap().contains("changed"));
+                assert_eq!(get(&s, id), old);
+                assert_eq!(&get(&s, other_id).path, if dry { &other } else { &stable });
+            }
+            s.execute("edit.undo", json!({})).unwrap();
+            assert_eq!(get(&s, other_id).path, other);
+        }
+    }
+
+    #[test]
     fn recursive_relink_rejects_a_rewritten_picture_clock_candidate() {
         struct Rewrite;
         impl crate::Importer for Rewrite {
@@ -487,9 +544,9 @@ mod tests {
     }
 
     #[test]
-    fn recursive_relink_counts_only_permitted_candidates_and_keeps_other_matches() {
+    fn recursive_relink_leaves_restricted_duplicates_ambiguous() {
         let dir = Fixture::new();
-        let (mut s, id, _) = legacy_ts(&dir);
+        let (mut s, id, old) = legacy_ts(&dir);
         let other = dir.file("old/other.png", b"valid");
         let other_id = ItemId(s.execute("file.import", json!({"paths":[other]})).unwrap()["items"][0].as_u64().unwrap());
         std::fs::remove_file(&other).unwrap();
@@ -502,8 +559,12 @@ mod tests {
             dir.file(&format!("new/a{i}/clip.ts"), b"valid");
         }
         let result = search(&mut s, &dir, false);
-        assert_eq!(result["relinked"], 1);
-        assert_eq!(get(&s, id).path, target);
+        assert_eq!(result["relinked"], 0);
+        let row = result["items"].as_array().unwrap().iter().find(|r| r["item"] == id.0).unwrap();
+        assert_eq!(row["status"], "ambiguous");
+        assert_eq!(row["candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(row["candidates"][0]["path"], target);
+        assert_eq!(get(&s, id), old);
         assert_eq!(get(&s, other_id).path, other);
     }
 
