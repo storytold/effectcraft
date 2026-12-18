@@ -49,7 +49,7 @@ mod pipeline;
 
 pub use accel::{Accelerator, Backend, FrameMemory, FxStep, FxTarget};
 pub use footage::{
-    CancellableFootage, FloatCurve, FootageSource, LocalizeConfig, LocalizeReport, NoFootage, is_vector_footage, missing_item_problem, vector_fit,
+    CancellableFootage, FloatCurve, FootageSource, LocalizeConfig, LocalizeReport, NoFootage, RenderRead, is_vector_footage, missing_item_problem, vector_fit,
 };
 pub use frames::{
     adaptive_samples, blend_frames, cineon_frame, content_bounds, extended_region, field_frame, frame_position, frame_size, interpret_pixels, kurbo_path,
@@ -71,6 +71,9 @@ pub use pipeline::{Collapsed, FootagePicture, MediaOverride, PropertyOverride};
 pub const MAX_COLLAPSE_DEPTH: usize = 12;
 
 pub struct Renderer<'a> {
+    /// First failed vector draw with no usable fallback, shared by the frames
+    /// and nested renderers of a strict export. Preview leaves this unset.
+    pub vector_failure: Option<&'a std::sync::OnceLock<String>>,
     pub project: &'a Project,
     pub footage: &'a dyn FootageSource,
     pub expr: Option<&'a dyn ExprHost>,
