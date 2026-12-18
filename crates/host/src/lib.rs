@@ -61,6 +61,7 @@ impl Exporter for FileExporter {
                 path: job.path,
                 sink: self.sink.as_deref(),
                 options: effectcraft_export::JobOptions {
+                    strict_footage: job.strict_footage,
                     log: job.item.log,
                     label: job.label.clone(),
                     storage: job.storage,

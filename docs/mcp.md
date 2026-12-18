@@ -98,7 +98,9 @@ The selected proxy, including a movie proxy, must still be present and permitted
 If the original is missing or failed to parse, a known fallback decode error stops
 the export. Preflight applies a previous drawing limit only at the same known scale.
 For nested, parented, 3D or animated transforms, it leaves the scale check to the
-renderer. A document parse error alone still permits the ordinary fallback.
+renderer. A document parse error alone still permits the ordinary fallback. During
+a strict export, if a continuous vector draw and its fallback both fail, the item
+fails and the exporter removes the partial files for that output module.
 
 `allowMissing` must be true or false when given. MCP and the CLI treat a missing or `null` value as false, and a
 batch step must write its `renderQueue.render` params out rather than take them from a `$N`

@@ -145,6 +145,7 @@ fn prerender(
     item.output.audio = AudioOutput::Off;
     item.output.output = path.to_string();
     let job = crate::ExportJob {
+        strict_footage: false,
         project: &q,
         footage: cx.footage.as_ref(),
         expr: cx.expr.as_deref(),

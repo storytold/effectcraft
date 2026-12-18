@@ -188,6 +188,7 @@ impl<'a> Renderer<'a> {
             opts,
             cache: None,
             reads: None,
+            vector_failure: None,
             profile: None,
             accel: None,
             depth: 0,
@@ -208,7 +209,7 @@ impl<'a> Renderer<'a> {
     /// The layer cache to keep this render's buffers in: none once its footage reads were
     /// called off, as they may have come back empty ([`FootageSource::called_off`], #329).
     pub(crate) fn cache_to_keep(&self) -> Option<&'a LayerCache> {
-        self.cache.filter(|_| !self.footage.called_off())
+        self.cache.filter(|_| !self.footage.called_off() && self.vector_failure.is_none_or(|failure| failure.get().is_none()))
     }
 
     /// `read`, a read of this render's footage source, with the files it uses noted in
@@ -1051,7 +1052,8 @@ impl<'a> Renderer<'a> {
                     return None;
                 }
                 // Continuously rasterised vector footage: drawn at the on-screen scale.
-                if layer.switches.collapse && is_vector_footage(f) {
+                let continuous = layer.switches.collapse && is_vector_footage(f);
+                if continuous {
                     let k = self.raster_scale(ctx, layer);
                     if let Some(img) = self.read(|| self.footage.vector_frame(item, f, k)) {
                         let mut buf = Buf { img: (*img).clone(), offset: [0.0; 2], scale: k };
@@ -1065,7 +1067,15 @@ impl<'a> Renderer<'a> {
                 if quantized && let Some(buf) = self.footage_buf8(ctx, layer, item, self.proxy_for(item).unwrap_or(f), f, ctx.source_time(layer)) {
                     return Some(buf);
                 }
-                let (img, pf) = self.footage_picture_of(ctx, layer, item, f)?;
+                let Some((img, pf)) = self.footage_picture_of(ctx, layer, item, f) else {
+                    if continuous && let Some(failure) = self.vector_failure {
+                        failure.get_or_init(|| match self.proxy_for(item) {
+                            Some(proxy) => format!("Could not draw {} or decode its proxy {}", f.path, proxy.path),
+                            None => format!("Could not draw or decode {}", f.path),
+                        });
+                    }
+                    return None;
+                };
                 Some(self.footage_buf(&img, pf, f.width, f.height, quantized && Self::prequantized_footage(layer)))
             }
             // (the font files go to this render's log, which `ctx` may not carry: see

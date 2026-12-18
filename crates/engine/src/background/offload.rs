@@ -67,6 +67,8 @@ pub enum WorkerJob {
     /// Render Queue: per item, one (item with that output module, resolved output path) per
     /// output module.
     Render {
+        #[serde(default)]
+        strict_footage: bool,
         items: Vec<Vec<(RenderQueueItem, String)>>,
     },
     Warp {
@@ -472,7 +474,7 @@ async fn run_job(s: &mut Session, job: WorkerJob, post: Post) -> Result<(), Stri
     let kind = job.kind();
     let target = job.target();
     match job {
-        WorkerJob::Render { items } => {
+        WorkerJob::Render { items, strict_footage } => {
             let exporter = s.exporter.clone().ok_or("export is not available in this build")?;
             let shared = JobShared::default();
             // Item updates and progress go out as they happen (progress at most every 100 ms).
@@ -487,7 +489,7 @@ async fn run_job(s: &mut Session, job: WorkerJob, post: Post) -> Result<(), Stri
                     post(WorkerReply::Render { state: sh.snapshot() });
                 }
             };
-            crate::render_queue::run_items(s, exporter, items, &shared, &mut |sh| notify(sh, false)).await;
+            crate::render_queue::run_items(s, strict_footage, exporter, items, &shared, &mut |sh| notify(sh, false)).await;
             notify(&shared, true);
             Ok(())
         }

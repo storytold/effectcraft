@@ -118,6 +118,8 @@ pub struct Job<'a> {
 /// Job options beyond the Render Settings and Output Module.
 #[derive(Default)]
 pub struct JobOptions<'a> {
+    /// Stop when neither the continuous vector nor its fallback produced a frame.
+    pub strict_footage: bool,
     /// The render log written next to the output.
     pub log: RenderLog,
     /// What the log calls the job (e.g. "#2 Main Comp").
@@ -247,6 +249,14 @@ pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> 
     // (dropped before `render`: an export that panics leaves none of the files it opened)
     let mut outputs = RemoveOutputs(Some(&cx));
     let mut r = export_with(&cx, progress, t0).await;
+    if let Err(error) = check_vector_draw(&cx.vector_failure) {
+        // A parent composition or effect may have cached a partial frame.
+        if let Some(caches) = &job.options.caches {
+            caches.cpu.clear();
+            caches.gpu.clear();
+        }
+        r = r.and(Err(error));
+    }
     outputs.0 = None;
     drop(render);
     let wall = t0.elapsed().as_secs_f64();
@@ -312,7 +322,7 @@ impl Drop for RemoveOutputs<'_, '_> {
 async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t0: Instant) -> Result<Report> {
     let comp = cx.comp().ok_or(ExportError::NoComp)?;
     let total = cx.settings.frame_count(comp);
-    let mut st = State { t0, total, done: 0, progress };
+    let mut st = State { t0, total, done: 0, progress, vector_failure: &cx.vector_failure };
     st.advance(0)?;
     let (w, h) = output_size(comp, cx.settings, cx.output);
     let mut report = match cx.output.format {
@@ -332,7 +342,15 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
     Ok(report)
 }
 
+fn check_vector_draw(failure: &std::sync::OnceLock<String>) -> Result<()> {
+    match failure.get() {
+        Some(why) => Err(ExportError::Unsupported(why.clone())),
+        None => Ok(()),
+    }
+}
+
 pub(crate) struct State<'p> {
+    vector_failure: &'p std::sync::OnceLock<String>,
     t0: Instant,
     total: u64,
     done: u64,
@@ -345,6 +363,7 @@ impl State<'_> {
     }
     /// Count `n` more frames; `Err(Cancelled)` when the callback says stop.
     pub(crate) fn advance(&mut self, n: u64) -> Result<()> {
+        check_vector_draw(self.vector_failure)?;
         self.done += n;
         let p = self.snapshot();
         if (self.progress)(&p) { Ok(()) } else { Err(ExportError::Cancelled) }
@@ -389,6 +408,9 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         let ks: Vec<u64> = (i..end).filter(|k| !(cx.settings.skip_existing && cx.frame_exists(&sequence_path(cx.path, f0 + *k as i64)))).collect();
         let written: Vec<Result<u64>> = cx
             .frames(comp, ks, |k, img| {
+                // Sequence frames are published independently, before the
+                // batch reports progress. Do not open a file for a failed draw.
+                check_vector_draw(&cx.vector_failure)?;
                 let path = sequence_path(cx.path, f0 + k as i64);
                 // Encode in memory first: the storage hook decides where it fits.
                 let mut buf = std::io::Cursor::new(Vec::new());
