@@ -184,6 +184,8 @@ fn queue_preserves_branches_after_refusal() {
 
 #[test]
 fn roto_propagate_preserves_branches_at_current_fork() {
+    // Propagate tracks with the model the Roto Brush tests install
+    crate::tests::roto::hold_roto_cache_test_lock();
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 1})).unwrap();
     s.execute("layer.newSolid", json!({"name": "S", "color": "#ff0000", "width": 64, "height": 64})).unwrap();
