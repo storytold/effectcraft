@@ -63,6 +63,21 @@ fn with_kept_files(files: Arc<crate::reads::ReadFiles>, kept: &[Arc<crate::reads
 }
 
 impl<'a> Renderer<'a> {
+    /// Separate content Fill for planes that sample the existing styled layer buffer.
+    pub fn content_fill(&self, ctx: &EvalCtx, layer: &Layer) -> Option<effectcraft_color::FillBlend> {
+        let amount = styles::content_fill(ctx, layer)?;
+        // Geometry and per-character planes do not sample the styled, Fill-scaled buffer.
+        // Never undo a scale those paths did not apply, including collapsed Advanced runs.
+        if layer.is_3d()
+            && (layer.source.is_model()
+                || crate::text::per_char_3d(ctx, layer)
+                || (crate::three_d::adv::active(self, ctx) && crate::three_d::adv::scene::extrusion_params(ctx, layer).is_some()))
+        {
+            return None;
+        }
+        Some(effectcraft_color::FillBlend { amount, hdr: self.pipe.levels.is_none() })
+    }
+
     /// The layer with its styles: exterior passes and body (cached per pass).
     pub(crate) fn styled(&self, ctx: &EvalCtx, layer: &Layer, mut timing: Option<&mut LayerTiming>) -> Option<StyledLayer> {
         let (content, ckey, files) = self.content_buf_timed(ctx, layer, timing.as_deref_mut())?;
@@ -589,7 +604,8 @@ impl<'a> Renderer<'a> {
     fn place_changed(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, target: &mut Image, blend: PlacementBlend) -> Option<[u32; 4]> {
         let PlacementBlend { mode, opacity, quantize } = blend;
         let pl = self.placement(ctx, layer, buf);
-        let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip: None };
+        let fill = (mode == layer.blend_mode).then(|| self.content_fill(ctx, layer)).flatten();
+        let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, fill, clip: None };
         if let [m] = pl.matrices.as_slice() {
             return composite_warp_changed(target, &buf.img, m, &opts, quantize);
         }
@@ -599,7 +615,11 @@ impl<'a> Renderer<'a> {
         for m in &pl.matrices {
             effectcraft_raster::accumulate_warp(&mut acc, &buf.img, m, opts.sampling, k);
         }
-        target.blend_from(&acc, mode, opacity, pl.seed);
+        if let Some(fill) = fill {
+            target.blend_from_fill(&acc, mode, opacity, fill);
+        } else {
+            target.blend_from(&acc, mode, opacity, pl.seed);
+        }
         None
     }
 
@@ -733,7 +753,11 @@ impl<'a> Renderer<'a> {
                 }
             });
         }
-        canvas.blend_from(&iso, layer.blend_mode, opacity, layer.id.0 as u32);
+        if let Some(fill) = self.content_fill(ctx, layer) {
+            canvas.blend_from_fill(&iso, layer.blend_mode, opacity, fill);
+        } else {
+            canvas.blend_from(&iso, layer.blend_mode, opacity, layer.id.0 as u32);
+        }
     }
 
     /// Multiply `img` (comp-sized) by the layer's track matte, if it has one; `matte_img` as in

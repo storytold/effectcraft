@@ -103,6 +103,28 @@ pub fn active(ctx: &EvalCtx, layer: &Layer) -> bool {
     g.groups().any(|s| s.enabled && s.match_id != st::BLENDING) || blending(ctx, layer) != Blending::default()
 }
 
+/// A separate Fill transfer for content with no enabled style paint. Styled layers retain
+/// their established render order; merely opening Blending Options must not change it.
+pub(crate) fn content_fill(ctx: &EvalCtx, layer: &Layer) -> Option<f32> {
+    if !layer.blend_mode.has_special_fill() {
+        return None;
+    }
+    let g = group(layer)?;
+    if g.groups().any(|s| s.enabled && s.match_id != st::BLENDING) {
+        return None;
+    }
+    let fill = blending(ctx, layer).fill;
+    // Keep the transfer at an animated Add endpoint: returning to the legacy path there moves integer
+    // clipping after opacity. An untouched static default keeps its saved output, as do enabled style paints.
+    let animated_add = fill == 1.0
+        && matches!(layer.blend_mode, BlendMode::Add | BlendMode::LinearDodge)
+        && g.sub(st::BLENDING).and_then(|b| b.sub("advancedBlending")).and_then(|adv| adv.prop("fillOpacity")).is_some_and(|prop| {
+            let prop = ctx.effective_property(layer, prop);
+            prop.is_animated() || prop.has_expression()
+        });
+    ((fill > 0.0 && fill < 1.0) || animated_add).then_some(fill)
+}
+
 /// Blend modes of the exterior passes [`render`] produces (Drop Shadow, then Outer Glow).
 pub fn pass_modes(ctx: &EvalCtx, layer: &Layer) -> Vec<BlendMode> {
     let Some(g) = group(layer) else { return vec![] };

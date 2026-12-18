@@ -189,8 +189,12 @@ pub(crate) fn draw_run(e: &mut Enc, run: &Run3d, canvas: &GpuImage) -> Option<Gp
         planes.d(p.bounds);
         affine_rows(&mut planes, &p.winv);
         planes.f([p.mat.ambient, p.mat.diffuse, p.mat.specular, p.mat.exponent() as f32]);
-        planes.f([p.mat.metal, p.mat.light_transmission, p.opacity, 0.0]);
-        let flags = p.draw as u32 | (p.preserve as u32) << 1 | (p.mat.accepts_lights as u32) << 2;
+        planes.f([p.mat.metal, p.mat.light_transmission, p.opacity, p.fill.map_or(1.0, |f| f.amount)]);
+        let flags = p.draw as u32
+            | (p.preserve as u32) << 1
+            | (p.mat.accepts_lights as u32) << 2
+            | (u32::from(p.fill.is_some()) << 3)
+            | (u32::from(p.fill.is_some_and(|f| f.hdr)) << 4);
         planes.u([n_geos, p.geos.len() as u32, flags, mode_id(p.mode)]);
         planes.u([p.mat.casts_shadows, p.mat.accepts_shadows, p.layer_id, p.order as u32]);
         planes.u([matte, run.seed ^ p.layer_id, 0, 0]);
