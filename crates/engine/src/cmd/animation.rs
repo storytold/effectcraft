@@ -468,7 +468,7 @@ fn refresh_plugin_presets(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let folders: Vec<String> =
         p.get("folders").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
-    let n = super::plugin_preset_index::rebuild(store.as_ref(), &folders);
+    let n = super::plugin_preset_index::rebuild(store.as_ref(), &folders).map_err(EngineError::Other)?;
     Ok(json!({ "presets": n }))
 }
 

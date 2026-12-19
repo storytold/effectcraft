@@ -577,7 +577,8 @@ fn load_found(s: &mut Session, uid: Uid, changes: &[effectcraft_effects::plugin:
         }
         // After the load, so presets of the new effects find them.
         let before = super::plugin_preset_index::total(store.as_ref());
-        let n = super::plugin_preset_index::rebuild(store.as_ref(), &presets).saturating_sub(before);
+        // (a list that could not be saved adds nothing; `rebuild` logged why)
+        let n = super::plugin_preset_index::rebuild(store.as_ref(), &presets).map_or(0, |n| n.saturating_sub(before));
         let failed = if failed > 0 { format!("; {failed} folder(s) could not load (see the log)") } else { String::new() };
         crate::session::toast_later(format!("Found {folders} folder(s), added {effects} effect(s) and {n} preset(s){failed}"));
         let all = super::plugin_preset_index::total(store.as_ref());

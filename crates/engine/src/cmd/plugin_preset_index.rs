@@ -96,7 +96,8 @@ pub fn refresh(store: &Arc<dyn ConfigStore>) {
     }
     let store = store.clone();
     let spawned = std::thread::Builder::new().name("plugin-presets".into()).spawn(move || {
-        rebuild(store.as_ref(), &[]);
+        // (`rebuild` logs a failed save)
+        let _ = rebuild(store.as_ref(), &[]);
         BUSY.store(false, Ordering::SeqCst);
     });
     if spawned.is_err() {
@@ -132,11 +133,11 @@ fn stamp(p: &Path) -> (u64, u64) {
     })
 }
 
-/// Add `folders` to the preset folders and bring the list up to date now → the number of presets.
-pub fn rebuild(store: &dyn ConfigStore, add: &[String]) -> usize {
+/// Add `folders` to the preset folders and bring the list up to date now → the number of presets,
+/// or why the list could not be saved (it is then unchanged).
+pub fn rebuild(store: &dyn ConfigStore, add: &[String]) -> Result<usize, String> {
     let _one = REBUILD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let old = read(store);
-    let old_total = old.effects.values().map(Vec::len).sum();
     let plugins = effectcraft_effects::plugin::plugins().len();
     // Which effect a preset belongs to depends on the effects loaded: when they changed, every
     // file is read again.
@@ -148,7 +149,7 @@ pub fn rebuild(store: &dyn ConfigStore, add: &[String]) -> usize {
         }
     }
     let mut ix = Index { plugins, ..Index::default() };
-    let Some(reader) = super::plugin_presets::reader() else { return 0 };
+    let Some(reader) = super::plugin_presets::reader() else { return Ok(0) };
     let exts = (reader.extensions)();
     let mut files = vec![];
     for f in &folders {
@@ -205,11 +206,11 @@ pub fn rebuild(store: &dyn ConfigStore, add: &[String]) -> usize {
     match serde_json::to_string(&ix).map_err(|e| e.to_string()).and_then(|t| store.write(FILE, &t).map_err(|e| e.to_string())) {
         Ok(()) => {
             set_counts(&ix);
-            n
+            Ok(n)
         }
         Err(e) => {
             log::warn!("saving the plug-in preset list: {e}");
-            old_total
+            Err(format!("saving the plug-in preset list: {e}"))
         }
     }
 }
@@ -271,8 +272,8 @@ mod tests {
         std::fs::write(dir.join("readme.txt"), "x").ok();
         let folder = dir.to_string_lossy().to_string();
         // The helper finds no effect in it.
-        assert_eq!(rebuild(&store, std::slice::from_ref(&folder)), 0);
-        assert_eq!(rebuild(&store, std::slice::from_ref(&folder)), 0);
+        assert_eq!(rebuild(&store, std::slice::from_ref(&folder)).unwrap(), 0);
+        assert_eq!(rebuild(&store, std::slice::from_ref(&folder)).unwrap(), 0);
         let ix = read(&store);
         assert_eq!(ix.folders, vec![folder]);
         assert!(list(&store, "nothing").is_empty());
@@ -294,14 +295,33 @@ mod tests {
         let mut ix = Index { folders: vec![folder.clone()], plugins: effectcraft_effects::plugin::plugins().len(), ..Index::default() };
         ix.files.insert(path.clone(), (stamp(&file), vec![("x".into(), kept.clone())]));
         store.write(FILE, &serde_json::to_string(&ix).unwrap()).unwrap();
-        assert_eq!(rebuild(&store, &[]), 1, "unchanged: not read again");
+        assert_eq!(rebuild(&store, &[]).unwrap(), 1, "unchanged: not read again");
         assert_eq!(list(&store, "x"), vec![kept]);
         std::fs::write(&file, "changed").unwrap();
-        assert_eq!(rebuild(&store, &[]), 0, "changed: read again");
+        assert_eq!(rebuild(&store, &[]).unwrap(), 0, "changed: read again");
         std::fs::remove_file(&file).unwrap();
-        rebuild(&store, &[]);
+        rebuild(&store, &[]).unwrap();
         assert!(read(&store).files.is_empty(), "deleted: dropped");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A list that can't be saved: the refresh says so and the counts stay as they were.
+    #[test]
+    fn a_list_that_cannot_be_saved_is_an_error() {
+        struct ReadOnly;
+        impl ConfigStore for ReadOnly {
+            fn read(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn write(&self, _: &str, _: &str) -> std::io::Result<()> {
+                Err(std::io::Error::other("read-only"))
+            }
+            fn remove(&self, _: &str) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        fake_helper();
+        assert!(rebuild(&ReadOnly, &[]).is_err_and(|e| e.contains("read-only")));
     }
 
     #[test]
@@ -325,10 +345,10 @@ mod tests {
         let mut ix = Index { folders: vec![folder], plugins: effectcraft_effects::plugin::plugins().len(), ..Index::default() };
         ix.files.insert(path.clone(), ((1, 1), vec![("x".into(), kept.clone())]));
         store.write(FILE, &serde_json::to_string(&ix).unwrap()).unwrap();
-        assert_eq!(rebuild(&store, &[]), 1, "no answer: the earlier presets stay");
+        assert_eq!(rebuild(&store, &[]).unwrap(), 1, "no answer: the earlier presets stay");
         assert_eq!(read(&store).files[&path].0, (1, 1), "under the old stamp");
         std::fs::write(&file, "fx:Glow").unwrap();
-        assert_eq!(rebuild(&store, &[]), 1);
+        assert_eq!(rebuild(&store, &[]).unwrap(), 1);
         assert_eq!(list(&store, "x")[0].name, "Glow", "asked again");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -350,7 +370,7 @@ mod tests {
         std::fs::write(dir.join("a.tp"), "fx:Glow").unwrap();
         std::fs::write(dir.join("b.tp"), "fx:Aura").unwrap();
         let folder = dir.to_string_lossy().to_string();
-        assert_eq!(rebuild(&store, std::slice::from_ref(&folder)), 2);
+        assert_eq!(rebuild(&store, std::slice::from_ref(&folder)).unwrap(), 2);
         let names: Vec<String> = list(&store, "x").into_iter().map(|e| e.name).collect();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(names, ["Aura", "Glow"]);
