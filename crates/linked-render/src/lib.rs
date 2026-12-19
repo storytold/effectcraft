@@ -2,8 +2,11 @@
 //! chooses a project and composition. No transport or presentation code lives here.
 #![cfg(not(target_arch = "wasm32"))]
 
+mod footage;
 mod media;
 pub mod template;
+
+pub use footage::{CompositionEntry, Footage, catalog, validate_selection};
 
 use effectcraft_engine::Session;
 use effectcraft_gpu::Gpu;
@@ -15,18 +18,22 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
-fn select(project: &Project, selected: Option<ItemId>) -> Result<ItemId, String> {
-    if let Some(id) = selected {
-        return project.comp(id).map(|_| id).ok_or_else(|| "selected item is not a composition".into());
-    }
-    let nested: HashSet<_> = project
+fn nested_comps(project: &Project) -> HashSet<ItemId> {
+    project
         .comps()
         .flat_map(|(_, comp)| comp.layers.iter())
         .filter_map(|layer| match layer.source {
             LayerSource::Comp { item } => Some(item),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+fn select(project: &Project, selected: Option<ItemId>) -> Result<ItemId, String> {
+    if let Some(id) = selected {
+        return project.comp(id).map(|_| id).ok_or_else(|| "selected item is not a composition".into());
+    }
+    let nested = nested_comps(project);
     let mut roots = project.comps().map(|(&id, _)| id).filter(|id| !nested.contains(id));
     let root = roots.next().ok_or("missing root composition")?;
     if roots.next().is_some() {
@@ -79,6 +86,28 @@ fn check_graph(project: &Project, id: ItemId, depth: usize, limits: &wgpu::Limit
     Ok(height)
 }
 
+struct Snapshot {
+    root: media::ProjectRoot,
+    text: String,
+    project: Project,
+}
+
+impl Snapshot {
+    fn read(path: &Path, expected: Option<&[u8]>) -> Result<Self, String> {
+        let root = media::ProjectRoot::new(path).map_err(|e| e.to_string())?;
+        let text = root.read_project(path, 16).map_err(|e| e.to_string())?;
+        // Compare the buffer that goes to the parser, not a second read of the path.
+        if expected.is_some_and(|bytes| bytes != text.as_bytes()) {
+            return Err("linked project changed before export".into());
+        }
+        let (project, repairs) = Project::from_json_repaired(&text).map_err(|e| e.to_string())?;
+        if !repairs.is_empty() {
+            return Err("linked project needs repair".into());
+        }
+        Ok(Self { root, text, project })
+    }
+}
+
 struct Scene {
     id: ItemId,
     extent: [u32; 2],
@@ -91,34 +120,37 @@ impl Scene {
     }
 
     fn load_checked(path: &Path, selected: Option<ItemId>, limits: &wgpu::Limits, expected: Option<&[u8]>) -> Result<Self, String> {
-        let root = media::ProjectRoot::new(path).map_err(|e| e.to_string())?;
-        let text = root.read_project(path, 16).map_err(|e| e.to_string())?;
-        // Compare the buffer that goes to the parser, not a second read of the path.
-        if expected.is_some_and(|bytes| bytes != text.as_bytes()) {
-            return Err("linked project changed before export".into());
-        }
-        let (project, repairs) = Project::from_json_repaired(&text).map_err(|e| e.to_string())?;
-        if !repairs.is_empty() {
-            return Err("linked project needs repair".into());
-        }
+        let Snapshot { root, project, .. } = Snapshot::read(path, expected)?;
+        Self::from_project(root, project, selected, limits)
+    }
+
+    fn from_project(root: media::ProjectRoot, project: Project, selected: Option<ItemId>, limits: &wgpu::Limits) -> Result<Self, String> {
         let id = select(&project, selected)?;
+        Self::validate(&project, &[id], limits)?;
+        let comp = project.comp(id).ok_or("missing selected composition")?;
+        let extent = [comp.width, comp.height];
+        let session = media::load(project, id, root).map_err(|e| e.to_string())?;
+        Ok(Self { id, extent, session })
+    }
+
+    fn validate(project: &Project, ids: &[ItemId], limits: &wgpu::Limits) -> Result<(), String> {
         let mut reachable = HashMap::new();
-        check_graph(&project, id, 0, limits, &mut reachable)?;
+        for &id in ids {
+            let comp = project.comp(id).ok_or("missing selected composition")?;
+            if comp.duration <= Tick::ZERO || comp.frame_rate.num <= 0 || comp.frame_rate.den <= 0 {
+                return Err("invalid linked composition time base".into());
+            }
+            check_graph(project, id, 0, limits, &mut reachable)?;
+        }
         // A placeholder in the selected graph is not a finished image. A separate
         // template elsewhere in the bin must not prevent rendering this composition.
         for item in reachable.keys() {
             let comp = project.comp(*item).ok_or("missing nested composition")?;
-            if template::contains_input(&project, *item, comp) {
+            if template::contains_input(project, *item, comp) {
                 return Err("the FilmCraft input template is not a finished composition".into());
             }
         }
-        let comp = project.comp(id).ok_or("missing selected composition")?;
-        if comp.duration <= Tick::ZERO || comp.frame_rate.num <= 0 || comp.frame_rate.den <= 0 {
-            return Err("invalid linked composition time base".into());
-        }
-        let extent = [comp.width, comp.height];
-        let session = media::load(project, id, root).map_err(|e| e.to_string())?;
-        Ok(Self { id, extent, session })
+        Ok(())
     }
 }
 
@@ -128,6 +160,7 @@ pub struct Composition {
     path: PathBuf,
     selected: Option<ItemId>,
     revision: u64,
+    pinned: bool,
     scene: Scene,
     gpu: Gpu,
     cache: Option<Weak<DeviceCache>>,
@@ -171,7 +204,7 @@ impl DeviceCache {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<FrameSource, String> {
-        Ok(self.open(path, selected, adapter, device, queue)?.into_source(false))
+        Ok(self.open(path, selected, adapter, device, queue)?.into_source())
     }
 
     /// Open an export worker only if it parsed the exact project bytes supplied
@@ -185,7 +218,21 @@ impl DeviceCache {
         queue: &wgpu::Queue,
         expected: &[u8],
     ) -> Result<FrameSource, String> {
-        Ok(Composition::load(path, selected, adapter, device, queue, Some(self), Some(expected))?.into_source(true))
+        Ok(self.open_verified(path, selected, adapter, device, queue, expected)?.into_source())
+    }
+
+    /// Like [Self::open_verified_source], with a movable concrete renderer for
+    /// hosts that retain the selected scene behind a lock. Revision one only.
+    pub fn open_verified(
+        self: &Arc<Self>,
+        path: &Path,
+        selected: Option<ItemId>,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        expected: &[u8],
+    ) -> Result<Composition, String> {
+        Composition::load(path, selected, adapter, device, queue, Some(self), Some(expected))
     }
 
     /// Reopen the project from disk, reusing compiled pipelines only on the
@@ -260,16 +307,13 @@ impl Composition {
                 fresh
             }
         };
-        Ok(Self { path: path.to_owned(), selected, revision: 1, scene, gpu, cache: cache.map(Arc::downgrade) })
+        Ok(Self { path: path.to_owned(), selected, revision: 1, pinned: expected.is_some(), scene, gpu, cache: cache.map(Arc::downgrade) })
     }
 
-    fn into_source(mut self, pinned: bool) -> FrameSource {
+    fn into_source(mut self) -> FrameSource {
         (
             self.extent(),
             Box::new(move |tick, revision, output| {
-                if pinned && revision != self.revision {
-                    return Err("a verified export cannot change project revision".into());
-                }
                 let uploads = self.render_into(Tick(tick), revision, output)?;
                 Ok(uploads.rgba_bytes.saturating_add(uploads.matte_bytes))
             }),
@@ -285,6 +329,9 @@ impl Composition {
     /// buffer on this device. A revision change reloads the project. Reopen after
     /// a resize. Never use the contents as a new frame if this returns an error.
     pub fn render_into(&mut self, t: Tick, revision: u64, out: &wgpu::Buffer) -> Result<Uploads, String> {
+        if self.pinned && revision != self.revision {
+            return Err("a verified export cannot change project revision".into());
+        }
         // An interrupted or failed render must not warm a later session.
         let cache = self.cache.take();
         let result = self.render_frame(t, revision, out);
@@ -396,9 +443,10 @@ mod tests {
         let host = Arc::new(DeviceCache::default());
         let session = |gpu: Gpu| -> Result<Composition, String> {
             let scene = Scene::load(&path, None, &gpu.device().limits())?;
-            Ok(Composition { path: path.clone(), selected: None, revision: 1, scene, gpu, cache: Some(Arc::downgrade(&host)) })
+            Ok(Composition { path: path.clone(), selected: None, revision: 1, pinned: false, scene, gpu, cache: Some(Arc::downgrade(&host)) })
         };
-        drop(session(gpu)?);
+        let warm = session(gpu)?;
+        std::thread::spawn(move || drop(warm)).join().map_err(|_| "worker failed to return context")?;
         let idle = host.idle.lock().unwrap().pop().ok_or("lost idle context")?;
         let image = idle.device().create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -407,6 +455,8 @@ mod tests {
             mapped_at_creation: false,
         });
         let mut next = session(idle)?;
+        next.pinned = true;
+        assert!(matches!(next.render_into(Tick::ZERO, 2, &image), Err(e) if e.contains("revision")));
         assert!(next.render_into(Tick(-1), 1, &image).is_err());
         drop(next);
         assert!(host.idle.lock().unwrap().is_empty());

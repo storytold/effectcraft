@@ -74,11 +74,23 @@ impl effectcraft_media::SourceOpener for ProjectRoot {
     }
 }
 
-pub(super) fn load(mut project: Project, comp: ItemId, root: ProjectRoot) -> Result<Session> {
-    let reach = project.pixel_reach(comp, &project.heard_layers());
+pub(super) fn validate(project: &mut Project, comps: &[ItemId], root: &ProjectRoot) -> Result<bool> {
+    let heard = project.heard_layers();
+    let mut items = std::collections::BTreeSet::new();
+    let mut all = false;
+    for &comp in comps {
+        if items.contains(&comp) {
+            continue;
+        }
+        let Some(reached) = project.pixel_reach(comp, &heard).items else {
+            all = true;
+            break;
+        };
+        items.extend(reached);
+    }
     let mut has_media = false;
     for (id, item) in &mut project.items {
-        if reach.items.as_ref().is_some_and(|ids| !ids.contains(id)) {
+        if !all && !items.contains(id) {
             continue;
         }
         if let ItemKind::Comp(c) = &item.kind {
@@ -128,6 +140,11 @@ pub(super) fn load(mut project: Project, comp: ItemId, root: ProjectRoot) -> Res
         }
     }
 
+    Ok(has_media)
+}
+
+pub(super) fn load(mut project: Project, comp: ItemId, root: ProjectRoot) -> Result<Session> {
+    let has_media = validate(&mut project, &[comp], &root)?;
     // EC resolves bundled fonts first, scanning the system on demand. No
     // project-supplied font files, plug-in paths or script callbacks are installed.
     let mut session = Session {
