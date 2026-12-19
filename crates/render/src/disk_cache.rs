@@ -896,7 +896,8 @@ fn write_pending(dir: &Path, kind: Kind) -> std::io::Result<Pending> {
     // An existing record stands as it is: its content is never read, so it is not truncated.
     let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&path)?;
     file.try_lock().map_err(std::io::Error::from)?;
-    file.sync_all()?;
+    // A cache folder on an SMB share refuses macOS' full flush (#3657).
+    craft_atomic::sync_file(&file)?;
     sync_dir(dir);
     Ok(Pending { path, _lock: file })
 }

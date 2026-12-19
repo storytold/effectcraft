@@ -211,12 +211,13 @@ fn create_temp(path: &Path) -> std::io::Result<(std::fs::File, PathBuf)> {
 
 /// Write `data` to `path` atomically: write a temporary file next to it, flush it to disk, then
 /// rename it over `path`. A crash at any point leaves either the old file or the new one, never a
-/// torn file, and concurrent writers each publish a whole file of their own.
+/// torn file, and concurrent writers each publish a whole file of their own. The flush falls back
+/// to a plain fsync where macOS can't do a full one (SMB shares refuse it, #3657).
 pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     atomic_write_with(path, data, |f, data| {
         use std::io::Write;
         f.write_all(data)?;
-        f.sync_all()
+        craft_atomic::sync_file(f)
     })
 }
 
