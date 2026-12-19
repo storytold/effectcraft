@@ -3890,6 +3890,64 @@ const SWEDISH: &[(&str, &str)] = &[
     ("Use Full Layer Range", "Använd lagrets hela omfång"),
     ("{} (effect not installed)", "{} (effekten är inte installerad)"),
     ("{} {}, item {}", "{} {}, objekt {}"),
+    ("Collapse sequences", "Slå ihop sekvenser"),
+    ("Date modified", "Ändringsdatum"),
+    (
+        "Delete the disk cache ({})? Its frames, layers, mattes and planes are made again when they are needed.",
+        "Vill du radera diskcachen ({})? Dess bildrutor, lager, matter och plan skapas igen när de behövs.",
+    ),
+    (
+        "Delete the disk cache? Its frames, layers, mattes and planes are made again when they are needed.",
+        "Vill du radera diskcachen? Dess bildrutor, lager, matter och plan skapas igen när de behövs.",
+    ),
+    (
+        "Empty the 3D cache? The viewers' cached frames render again when they are needed.",
+        "Vill du tömma 3D-cachen? Visningsfönstrens cachade bildrutor renderas igen när de behövs.",
+    ),
+    (
+        "Empty the memory caches and delete the disk cache ({})? Its frames, layers, mattes and planes are made again when they are needed.",
+        "Vill du tömma minnescacharna och radera diskcachen ({})? Dess bildrutor, lager, matter och plan skapas igen när de behövs.",
+    ),
+    (
+        "Empty the memory caches and delete the disk cache? Its frames, layers, mattes and planes are made again when they are needed.",
+        "Vill du tömma minnescacharna och radera diskcachen? Dess bildrutor, lager, matter och plan skapas igen när de behövs.",
+    ),
+    (
+        "Empty the memory caches and discard the snapshot? Frames render again when they are needed.",
+        "Vill du tömma minnescacharna och slänga ögonblicksbilden? Bildrutorna renderas igen när de behövs.",
+    ),
+    (
+        "Empty the memory caches, delete the disk cache ({}) and discard the snapshot? Its frames, layers, mattes and planes are made again when they are needed.",
+        "Vill du tömma minnescacharna, radera diskcachen ({}) och slänga ögonblicksbilden? Dess bildrutor, lager, matter och plan skapas igen när de behövs.",
+    ),
+    (
+        "Empty the memory caches, delete the disk cache and discard the snapshot? Its frames, layers, mattes and planes are made again when they are needed.",
+        "Vill du tömma minnescacharna, radera diskcachen och slänga ögonblicksbilden? Dess bildrutor, lager, matter och plan skapas igen när de behövs.",
+    ),
+    ("Empty the memory caches? Frames render again when they are needed.", "Vill du tömma minnescacharna? Bildrutorna renderas igen när de behövs."),
+    ("File name:", "Filnamn:"),
+    ("Folder:", "Mapp:"),
+    ("Import Folder", "Importera mapp"),
+    ("Left/Right arrow keys move the column", "Vänster- och högerpiltangenterna flyttar kolumnen"),
+    ("Left/Right arrow keys resize, Enter resets the width", "Vänster- och högerpiltangenterna ändrar storlek, Enter återställer bredden"),
+    ("No importable files in this folder", "Inga importerbara filer i den här mappen"),
+    ("No preview", "Ingen förhandsvisning"),
+    ("no such file", "filen finns inte"),
+    ("Purge", "Rensa"),
+    ("Resize the {} column", "Ändra storlek på kolumnen {}"),
+    ("Reveal Source Text In Timeline", "Visa källtext i tidslinjen"),
+    ("Sequence", "Sekvens"),
+    ("Sequence Options", "Sekvensalternativ"),
+    ("System Dialog…", "Systemets dialogruta…"),
+    ("The disk cache is off, so there is nothing to delete.", "Diskcachen är avstängd, så det finns inget att radera."),
+    (
+        "The original mask is no longer available. The dialog was closed without changes.",
+        "Den ursprungliga masken är inte längre tillgänglig. Dialogrutan stängdes utan ändringar.",
+    ),
+    ("Tools", "Verktyg"),
+    ("Workspaces", "Arbetslayouter"),
+    ("{}: the base layer is shown; the Dolby Vision metadata is not applied.", "{}: baslagret visas; Dolby Vision-metadata tillämpas inte."),
+    ("↑ Up", "↑ Upp"),
 ];
 
 const TRADITIONAL_CHINESE: &[(&str, &str)] = &[
