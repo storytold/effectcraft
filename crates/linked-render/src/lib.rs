@@ -161,6 +161,7 @@ pub struct Composition {
     selected: Option<ItemId>,
     revision: u64,
     pinned: bool,
+    restore_upload_budget: Option<usize>,
     scene: Scene,
     gpu: Gpu,
     cache: Option<Weak<DeviceCache>>,
@@ -258,6 +259,9 @@ impl Drop for Composition {
         // Never preserve project uploads, scratch textures, or particle
         // checkpoints across sessions, even when both projects use item 1.
         self.gpu.context().discard_kept();
+        if let Some(bytes) = self.restore_upload_budget {
+            self.gpu.context().set_upload_budget(bytes);
+        }
         if let Ok(mut idle) = cache.idle.lock()
             && idle.len() < 1 + usize::from(cache.split_upload_cache)
         {
@@ -307,7 +311,16 @@ impl Composition {
                 fresh
             }
         };
-        Ok(Self { path: path.to_owned(), selected, revision: 1, pinned: expected.is_some(), scene, gpu, cache: cache.map(Arc::downgrade) })
+        Ok(Self {
+            path: path.to_owned(),
+            selected,
+            revision: 1,
+            pinned: expected.is_some(),
+            restore_upload_budget: None,
+            scene,
+            gpu,
+            cache: cache.map(Arc::downgrade),
+        })
     }
 
     fn into_source(mut self) -> FrameSource {
@@ -323,6 +336,21 @@ impl Composition {
     /// Output dimensions in pixels.
     pub fn extent(&self) -> [u32; 2] {
         self.scene.extent
+    }
+
+    /// Call before first use of a verified timeline source. Keep at most two
+    /// frames' worth of CPU layer results in addition to the headless media
+    /// allowance. The picture cache gets a quarter of the upload allowance:
+    /// four frames let one full-resolution picture survive a switch of clips
+    /// without giving every active renderer the entire card's upload budget.
+    pub fn limit_clip_caches(&mut self) {
+        let [w, h] = self.extent();
+        let frame = (w as usize).saturating_mul(h as usize).saturating_mul(16);
+        let layers = &self.scene.session.layer_cache;
+        layers.set_budget(layers.budget().min(frame.saturating_mul(2)));
+        let context = self.gpu.context();
+        let original = *self.restore_upload_budget.get_or_insert_with(|| context.upload_budget());
+        context.set_upload_budget(original.min(frame.saturating_mul(4)));
     }
 
     /// Write one premultiplied linear sRGB RGBA32F frame into an unmapped storage
@@ -443,11 +471,24 @@ mod tests {
         let host = Arc::new(DeviceCache::default());
         let session = |gpu: Gpu| -> Result<Composition, String> {
             let scene = Scene::load(&path, None, &gpu.device().limits())?;
-            Ok(Composition { path: path.clone(), selected: None, revision: 1, pinned: false, scene, gpu, cache: Some(Arc::downgrade(&host)) })
+            Ok(Composition {
+                path: path.clone(),
+                selected: None,
+                revision: 1,
+                pinned: false,
+                restore_upload_budget: None,
+                scene,
+                gpu,
+                cache: Some(Arc::downgrade(&host)),
+            })
         };
-        let warm = session(gpu)?;
+        let previous = gpu.context().upload_budget();
+        let mut warm = session(gpu)?;
+        warm.limit_clip_caches();
+        assert!(warm.gpu.context().upload_budget() <= previous);
         std::thread::spawn(move || drop(warm)).join().map_err(|_| "worker failed to return context")?;
         let idle = host.idle.lock().unwrap().pop().ok_or("lost idle context")?;
+        assert_eq!(idle.context().upload_budget(), previous);
         let image = idle.device().create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 192 * 108 * 16,
