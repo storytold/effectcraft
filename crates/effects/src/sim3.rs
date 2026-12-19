@@ -774,6 +774,16 @@ fn particle_playground(ctx: &EffectCtx, b: Buf) -> Buf {
     playground_plan(ctx, &b).finish(b)
 }
 
+/// Most live particles the grid may create, as for the cannon and the exploder.
+const MAX_PG_PARTICLES: usize = 60_000;
+/// Most grid points per axis; a saved project value can lie far outside the slider's 0..100.
+const MAX_GRID_AXIS: f64 = 1000.0;
+
+/// A grid axis count from a project parameter, kept in `0..=MAX_GRID_AXIS`.
+fn grid_axis(v: f64) -> u32 {
+    if v.is_nan() { 0 } else { v.round().clamp(0.0, MAX_GRID_AXIS) as u32 }
+}
+
 /// Particle Playground's [`PgPlan`] for buffer geometry `b` (its pixels are not read).
 pub fn playground_plan(ctx: &EffectCtx, b: &Buf) -> PgPlan {
     let pr = ctx.params;
@@ -781,8 +791,8 @@ pub fn playground_plan(ctx: &EffectCtx, b: &Buf) -> PgPlan {
     let pg = pg_of(ctx);
     // Initial particles: Grid and Layer Exploder.
     let grid_on = pr.b("gridEnabled");
-    let across = pr.f("grid/particlesAcross").max(0.0).round() as u32;
-    let down = pr.f("grid/particlesDown").max(0.0).round() as u32;
+    let across = grid_axis(pr.f("grid/particlesAcross"));
+    let down = grid_axis(pr.f("grid/particlesDown"));
     let gpos = pr.v2("grid/gridPosition");
     let (gw, gh) = (pr.f("grid/gridWidth"), pr.f("grid/gridHeight"));
     let gcol = pr.color("grid/gridColor");
@@ -822,7 +832,7 @@ pub fn playground_plan(ctx: &EffectCtx, b: &Buf) -> PgPlan {
         let mut st = PgState::default();
         if grid_on && across > 0 && down > 0 {
             let mut k = 0usize;
-            for j in 0..down {
+            'grid: for j in 0..down {
                 for i in 0..across {
                     // Edit Grid Text: one character per grid point in reading order; spaces
                     // leave the point empty.
@@ -844,6 +854,9 @@ pub fn playground_plan(ctx: &EffectCtx, b: &Buf) -> PgPlan {
                     let mut q = PgParticle::new(p, [0.0; 2], gcol, grad, id, SRC_GRID);
                     q.ch = ch;
                     st.parts.push(q);
+                    if st.parts.len() >= MAX_PG_PARTICLES {
+                        break 'grid;
+                    }
                 }
             }
         }
