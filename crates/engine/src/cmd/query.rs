@@ -46,9 +46,9 @@ fn summary(s: &mut Session, _: &Value) -> Result<Value> {
                 o["layers"] = json!(c.layers.len());
                 o["frameRate"] = json!(c.frame_rate.as_f64());
             }
-            // Footage (or the proxy in use) that shows no picture although its file is there (a
-            // codec or profile the decoders lack): why, so an agent can tell the user.
-            if let Some(why) = s.footage.item_problem(i) {
+            // Include offline originals and unused proxies in the inventory reported to agents.
+            o["missing"] = json!(i.has_missing_footage());
+            if let Some(why) = s.footage.item_problem(i).or_else(|| crate::render::missing_item_problem(i)) {
                 o["problem"] = json!(why);
             }
             o
@@ -86,7 +86,14 @@ fn comp_info(s: &mut Session, p: &Value) -> Result<Value> {
         "workArea": [c.work_area.0.seconds(), c.work_area.1.seconds()], "background": c.background,
         "preserveFrameRate": c.preserve_frame_rate, "preserveResolution": c.preserve_resolution,
         "resolution": c.resolution.label(), "resolutionFactor": c.resolution.factor(),
-        "layers": c.layers.iter().enumerate().map(|(i, l)| layer_json(l, i + 1)).collect::<Vec<_>>(),
+        "layers": c.layers.iter().enumerate().map(|(i, l)| {
+            let mut j = layer_json(l, i + 1);
+            // A template instance (precomp with Essential Properties): its identity.
+            if let Some(n) = s.project.instance_ids.get(cid, l.id) {
+                j["instance"] = json!(n);
+            }
+            j
+        }).collect::<Vec<_>>(),
     }))
 }
 
@@ -193,14 +200,15 @@ fn capabilities(s: &mut Session, _: &Value) -> Result<Value> {
         "gpu": s.accel.is_some(),
         "parity": {
             "target": "Adobe After Effects 2026",
-            "summary": PARITY,
+            "summary": format!("{PARITY} ({} registered)", fx.len()),
             "doc": "docs/target-app-parity.md",
         },
     }))
 }
 
 /// The headline of `docs/target-app-parity.md` (kept in sync by hand at each re-measure).
-const PARITY: &str = "≈91% feature breadth and ≈45% ready for real work (estimated parity with After Effects 2026 26.5, stage alpha); all After Effects effects present (307 registered)";
+const PARITY: &str =
+    "≈91% feature breadth and ≈45% ready for real work (estimated parity with After Effects 2026 26.5, stage alpha); all After Effects effects present";
 
 fn state(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(serde_json::to_value(&s.state).unwrap_or_default())

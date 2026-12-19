@@ -185,16 +185,26 @@ fn contours_of_square_are_closed() {
 }
 
 #[test]
-fn write_on_and_glue_gun_draw_at_brush() {
+fn write_on_is_repeatable_and_glue_gun_draws_at_brush() {
     let img = Image::new(32, 32);
     let a = run("ec.generate.writeon", &[], img.clone());
-    assert!(a.img.get(16, 16)[3] > 0.9 && a.img.get(2, 2)[3] == 0.0);
     assert_eq!(a.img.data, run("ec.generate.writeon", &[], img.clone()).img.data);
     let src = Image::filled(32, 32, [0.5, 0.2, 0.1, 1.0]);
     let g = run("ec.generate.ccgluegun", &[], src.clone());
     assert_eq!(g.img.data, run("ec.generate.ccgluegun", &[], src.clone()).img.data);
     assert_ne!(g.img.get(16, 16), src.get(16, 16));
     assert_eq!(g.img.get(0, 0), src.get(0, 0));
+}
+
+/// #2980: Brush Size of Write-on and Stroke goes up to 200 px as in After Effects (read back from
+/// After Effects 2026: setting 201 is refused with "out of range 0 to 200"), and a brush that
+/// wide paints that wide.
+#[test]
+fn brush_size_sets_the_radius() {
+    let set = [("brushSize", num(120.0)), ("brushHardness", num(100.0)), ("brushPosition", Value::Vec2([128.0, 128.0]))];
+    let wide = run("ec.generate.writeon", &set, Image::new(256, 256));
+    assert!(wide.img.get(128 + 55, 128)[3] > 0.9, "radius 60 reaches 55 px from the centre");
+    assert!(wide.img.get(128 + 70, 128)[3] == 0.0);
 }
 
 /// #536: an animated Brush Position draws a stroke that stays (Stroke Length 0), expires

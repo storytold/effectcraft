@@ -612,7 +612,7 @@ fn key_scene(k: &mut crate::deferred::Key, s: &Scene) {
     k.bytes(&s.indices.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>());
 }
 
-// ---------------------------------------------------------------- after the rasteriser
+// after the rasteriser
 
 /// Compute kernels of `adv3d.wgsl` (resolve, motion-blur accumulation, depth of field,
 /// encoding, compositing, wireframes) with their shared bind group layout and the placeholder
@@ -633,7 +633,7 @@ impl Post {
     fn new(device: &wgpu::Device) -> Post {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("effectcraft advanced 3d post"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/adv3d.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl([crate::context::HDR_DIVISION_WGSL, include_str!("shaders/adv3d.wgsl")].concat().into()),
         });
         let tex = |binding, sample_type| wgpu::BindGroupLayoutEntry {
             binding,
@@ -801,7 +801,7 @@ fn read_buffer(e: &mut Enc, buf: &wgpu::Buffer, size: u64) -> Option<Vec<u8>> {
     });
     e.record(&[]).copy_buffer_to_buffer(buf, 0, &rb, 0, size);
     e.submit();
-    let out = e.g.read_buffer(&rb, row, row, 1).map_err(|e| log::error!("gpu 3d readback: {e}")).ok()?;
+    let out = e.g.read_buffer_after(&rb, e.last_submission(), row, row, 1).map_err(|e| log::error!("gpu 3d readback: {e}")).ok()?;
     Some(out)
 }
 

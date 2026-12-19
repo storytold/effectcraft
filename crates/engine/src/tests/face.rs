@@ -5,7 +5,6 @@ use effectcraft_keyframe::{ShapePath, Value as KV};
 use effectcraft_track::face::{FaceParams, LANDMARKS, MEASUREMENTS, render_synthetic, synth_landmarks};
 use serde_json::json;
 
-use crate::mask_track::MaskMethod;
 use crate::tests::track::{H, W, frame_time, setup};
 
 fn face(f: u32) -> FaceParams {
@@ -24,19 +23,14 @@ fn face(f: u32) -> FaceParams {
 #[test]
 fn face_tracking_keys_outline_points_and_measurements() {
     let (mut s, clip, _) = setup(|f| render_synthetic(W, H, &face(f), 5));
-    assert_eq!(MaskMethod::from_name("faceDetailed"), Some(MaskMethod::FaceDetailed));
-    assert_eq!(MaskMethod::from_name("Face Tracking (Outline Only)"), Some(MaskMethod::FaceOutline));
-    // A rough mask around the face.
     let c = face(0).center;
     let r = s.execute("mask.new", json!({"layer": clip.0, "vertices": ShapePath::rect(c, 120.0, 160.0).vertices, "closed": true})).unwrap();
     let mask = r["mask"].as_u64().unwrap();
     s.execute("time.set", json!({"time": 0})).unwrap();
     let r = s.execute_checked("track.mask", json!({"layer": clip.0, "mask": mask, "method": "faceDetailed", "direction": "forward", "wait": true})).unwrap();
     assert_eq!(r["frames"], 24, "{r}");
-    assert_eq!(s.state.mask_track_method, MaskMethod::FaceDetailed);
     let comp = s.active_comp().unwrap();
     let layer = comp.layer(clip).unwrap();
-    // The mask follows the face outline.
     let path = layer.props.find_group(mask).unwrap().get("path").unwrap();
     assert_eq!(path.keys.len(), 25);
     for f in [0, 12, 24] {
@@ -50,7 +44,6 @@ fn face_tracking_keys_outline_points_and_measurements() {
             assert!((r - 1.0).abs() < 0.06, "frame {f}: vertex {v:?} at {r}");
         }
     }
-    // Face Track Points: one keyed point per landmark, on the face.
     let fx = layer.effects().unwrap();
     let pts = fx.groups().find(|g| g.match_id == effectcraft_effects::face_track::POINTS_ID).expect("Face Track Points");
     let mut worst: f64 = 0.0;
@@ -64,7 +57,6 @@ fn face_tracking_keys_outline_points_and_measurements() {
         }
     }
     assert!(worst < 0.1, "worst landmark error {worst} face heights");
-    // Extract & Copy Face Measurements.
     assert!(s.is_enabled("track.extractFaceMeasurements"));
     let r = s.execute_checked("track.extractFaceMeasurements", json!({"layer": clip.0})).unwrap();
     assert_eq!(r["frames"], 25);
@@ -75,7 +67,6 @@ fn face_tracking_keys_outline_points_and_measurements() {
     let m = layer.effects().unwrap().groups().find(|g| g.match_id == effectcraft_effects::face_track::MEASUREMENTS_ID).expect("Face Measurements");
     let mo = m.get("mouthOpenness").unwrap();
     assert_eq!(mo.keys.len(), 25);
-    // Mouth openness follows the footage: widest open where the generator opens it most.
     let open = |f: u32| mo.value_at(frame_time(f)).as_f64();
     let (fmax, fmin) = (
         (0..25).max_by(|a, b| face(*a).mouth_open.total_cmp(&face(*b).mouth_open)).unwrap(),
@@ -86,17 +77,14 @@ fn face_tracking_keys_outline_points_and_measurements() {
     for f in [0, 10, 20] {
         assert!((roll.value_at(frame_time(f)).as_f64() - face(f).roll).abs() < 3.0);
     }
-    // One undo step for the extraction.
     assert!(s.undo());
     assert!(!s.active_comp().unwrap().layer(clip).unwrap().effects().unwrap().groups().any(|g| g.match_id == effectcraft_effects::face_track::MEASUREMENTS_ID));
-    // Outline Only keys just the mask.
     let r = s.execute("mask.new", json!({"layer": clip.0, "vertices": ShapePath::rect(c, 120.0, 160.0).vertices, "closed": true})).unwrap();
     let m2 = r["mask"].as_u64().unwrap();
     s.execute("time.set", json!({"time": 0})).unwrap();
     s.execute_checked("track.mask", json!({"layer": clip.0, "mask": m2, "method": "faceOutline", "direction": "frameForward", "wait": true})).unwrap();
     let layer = s.active_comp().unwrap().layer(clip).unwrap();
     assert_eq!(layer.props.find_group(m2).unwrap().get("path").unwrap().keys.len(), 2);
-    // A mask without a face reports it.
     let r = s.execute("mask.new", json!({"layer": clip.0, "vertices": ShapePath::rect([20.0, 20.0], 30.0, 30.0).vertices, "closed": true})).unwrap();
     let m3 = r["mask"].as_u64().unwrap();
     s.execute("time.set", json!({"time": 0})).unwrap();

@@ -36,6 +36,9 @@ page!(General {
     viewer_wheel_scrubbing: bool = false,
     /// Create New Layers at Composition Start Time (off: at the current time).
     create_layers_at_comp_start: bool = true,
+    /// Fit New Layers to Work Area: new text, solid, shape, null and adjustment layers span the
+    /// work area instead of the whole composition (off, as in After Effects).
+    fit_new_layers_to_work_area: bool = false,
     switches_affect_nested_comps: bool = true,
     /// Default Spatial Interpolation to Linear.
     default_spatial_linear: bool = false,
@@ -85,6 +88,7 @@ page!(CompositionPrefs {
     motion_path: String = "keyframes".into(),
     motion_path_seconds: f64 = 15.0,
     motion_path_keyframes: u32 = 15,
+    move_entire_motion_path: bool = false,
     show_rendering_progress: bool = true,
     hardware_accelerate_panels: bool = true,
 });
@@ -92,9 +96,21 @@ page!(CompositionPrefs {
 page!(Previews {
     /// Largest downsampling while playing back: `1/2`, `1/4`, `1/8`.
     adaptive_resolution_limit: String = "1/8".into(),
+    /// On Auto, step down if playback falls behind. A loop keeps this
+    /// resolution until playback stops. Turn this off to populate the full
+    /// resolution cache on the first loop. Saved preferences take precedence.
+    adaptive_playback: bool = true,
     show_internal_wireframes: bool = false,
-    cache_frames_when_idle: bool = false,
+    cache_frames_when_idle: bool = true,
+    /// Only Cache Active Composition: render background and prefetch frames only for the active
+    /// composition. Switching tabs keeps cached frames, drops the previous tab's queued
+    /// non-urgent frames (background and prefetch), and calls off its running non-urgent local
+    /// renders. Off: switching tabs lets already-queued renders finish and passive viewers keep
+    /// updating during playback.
+    only_cache_active_comp: bool = true,
     fast_previews: bool = false,
+    /// Hold property readouts during preview; active controls still read live values.
+    freeze_property_values_during_playback: bool = false,
     /// `faster` or `moreAccurate`.
     zoom_quality: String = "moreAccurate".into(),
     show_gpu_info: bool = false,
@@ -119,10 +135,11 @@ page!(Appearance {
     brightness: f64 = 0.0,
     /// The size of the whole interface in percent (75–200), on top of the display's own scale.
     ui_scale: u32 = 100,
+    /// Open Quick Apply in a compact bar by the pointer.
+    quick_apply_at_pointer: bool = false,
     use_label_color_for_handles: bool = true,
     use_label_color_for_tabs: bool = true,
     cycle_mask_colors: bool = true,
-    use_gradients: bool = true,
     /// macOS: draw the menu bar inside the window instead of the system menu bar.
     in_window_menu_bar_mac: bool = false,
 });
@@ -164,6 +181,13 @@ page!(Import {
     unlabeled_alpha: String = "ask".into(),
     /// Default drag import as: `footage`, `comp`, `compLayerSizes`.
     drag_import_as: String = "footage".into(),
+    /// File ▸ Import ▸ File… and Multiple Files… open the system's file dialog (the sequence
+    /// options then ask after the pick) instead of EffectCraft's import file browser, which has
+    /// them below the file list. The web app always uses the browser's own picker.
+    system_file_dialog: bool = false,
+    /// The import file browser's Collapse Sequences option: each run of numbered stills lists as
+    /// one entry with its frame range.
+    collapse_sequences: bool = false,
 });
 
 page!(Export {
@@ -190,18 +214,38 @@ page!(Disk {
     disk_cache_folder: String = String::new(),
     media_cache_folder: String = String::new(),
     conformed_media_folder: String = String::new(),
+    /// Copy footage on network shares to a local folder in the background (#3271).
+    localize_footage: bool = false,
+    /// Where the local copies go (empty: beside the media cache).
+    localize_folder: String = String::new(),
+    /// The most the local copies take (GB).
+    localize_max_gb: u32 = 20,
+    /// Path prefixes counted as network footage besides UNC paths (`P:\`), `;`-separated.
+    network_footage_locations: String = String::new(),
 });
 
 page!(Memory {
+    /// RAM Reserved for Other Applications (GB): EffectCraft's caches share most of the rest
+    /// (see [`crate::prefs::Prefs::memory_budget`]).
     ram_reserved_gb: u32 = 6,
-    /// Processed-layer cache budget (MB).
-    layer_cache_mb: u32 = 1024,
-    /// Decoded footage frame cache budget (MB).
-    media_cache_mb: u32 = 1024,
-    /// RAM preview (viewer frame) cache budget (MB).
-    preview_cache_mb: u32 = 3072,
     reduce_cache_when_low: bool = true,
+    /// GPU Frames Rendered at Once (Render Queue): `auto` (from the GPU memory a frame
+    /// measured, 1 to 3) or `1`, `2`, `3`. `EFFECTCRAFT_GPU_INFLIGHT` overrides it.
+    gpu_frames_in_flight: String = "auto".into(),
 });
+
+impl Memory {
+    /// [`Memory::gpu_frames_in_flight`] as a count: 1 to 3, or `None` for Auto (and anything
+    /// else, as a hand-edited settings file may hold).
+    pub fn gpu_frames(&self) -> Option<usize> {
+        match self.gpu_frames_in_flight.trim() {
+            "1" => Some(1),
+            "2" => Some(2),
+            "3" => Some(3),
+            _ => None,
+        }
+    }
+}
 
 page!(Video {
     enable_output: bool = false,

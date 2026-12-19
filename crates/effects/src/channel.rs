@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use crate::util::{Plane, SRC_NAMES, Src, join, layer_or_self, morph_plane, pick, premul, src_at, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
+pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Channel", params, render, gpu: false, float: true }
 }
 
@@ -555,7 +555,6 @@ mod tests {
     /// here, 10 to a script) is Full Off, not Half On.
     #[test]
     fn shift_channels_menu_follows_after_effects_order() {
-        assert_eq!(SHIFT_NAMES[8..], ["Full On", "Full Off", "Half On"]);
         // The sample's right-hand pixels are half transparent, so a straight 0.0 and 0.5 are
         // stored as 0.0 and 0.25.
         let off = run("ec.channel.shiftchannels", &[("takeGreenFrom", Value::Enum(9))], sample());

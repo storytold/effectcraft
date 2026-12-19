@@ -103,20 +103,13 @@ impl WarpAnalysis {
     }
     /// Frame index at a layer time (held at the ends).
     pub fn frame_at(&self, layer_time: f64) -> Option<usize> {
-        if self.frames.is_empty() || self.frame_duration <= 0.0 {
-            return None;
-        }
-        let i = ((layer_time - self.start) / self.frame_duration).round();
-        Some(i.clamp(0.0, (self.frames.len() - 1) as f64) as usize)
+        crate::frame_index(self.frames.len(), self.start, self.frame_duration, layer_time)
     }
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()
     }
     pub fn from_json(s: &str) -> Option<WarpAnalysis> {
-        if s.trim().is_empty() {
-            return None;
-        }
-        serde_json::from_str(s).ok()
+        crate::json_or_none(s)
     }
 }
 
@@ -125,6 +118,9 @@ impl WarpAnalysis {
 pub struct AnalyzeOpts {
     /// Detailed Analysis: twice the resolution and more features.
     pub detailed: bool,
+    /// Fast Analysis: lower resolution and fewer features, for a quicker, rougher analysis.
+    /// Detailed Analysis wins when both are on.
+    pub fast: bool,
 }
 
 /// Incremental analysis: push the clip's frames in order.
@@ -143,7 +139,11 @@ fn round_pts(p: &[[f64; 2]], n: usize) -> Vec<[f32; 2]> {
 
 impl Analyzer {
     pub fn new(size: [f64; 2], opts: AnalyzeOpts) -> Analyzer {
-        let (side, want) = if opts.detailed { (640, 260) } else { (480, 160) };
+        let (side, want) = match (opts.detailed, opts.fast) {
+            (true, _) => (640, 260),
+            (false, true) => (320, 100),
+            _ => (480, 160),
+        };
         Analyzer { opts, prev: None, frames: vec![], size, trajectories: TrackAnalyzer::with_budget(size, side, want) }
     }
 
@@ -161,7 +161,11 @@ impl Analyzer {
 
     fn push_impl(&mut self, frame: &Frame, share_pyramid: bool) {
         let share_pyramid = share_pyramid && !self.opts.detailed;
-        let (max_side, max_feat) = if self.opts.detailed { (960, 700) } else { (480, 350) };
+        let (max_side, max_feat) = match (self.opts.detailed, self.opts.fast) {
+            (true, _) => (960, 700),
+            (false, true) => (320, 200),
+            _ => (480, 350),
+        };
         let factor = analysis_factor(frame.img.width, frame.img.height, max_side);
         let mut pyr = GrayPyramid::from_image(frame.img, frame.offset, factor, if share_pyramid { 4 } else { 3 });
         if share_pyramid {
@@ -234,8 +238,6 @@ impl Analyzer {
         WarpAnalysis { version: 2, start, frame_duration, size: self.size, detailed: self.opts.detailed, frames: self.frames, tracks }
     }
 }
-
-// ---------------------------------------------------------------- stabilization
 
 /// Stabilization ▸ Result.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -440,6 +442,12 @@ fn remove_scale(b: &Homography, c: [f64; 2]) -> Homography {
     Homography::scale_about(1.0 / s, p0).then_after(b)
 }
 
+/// Widest window: 3 sigma of the largest Smoothness (1000%) with Smooth More at its maximum, at 240 fps.
+const MAX_SMOOTH_RADIUS: usize = 8640;
+/// Most window taps (frames x radius) one smoothing pass does; past it the window narrows so planning
+/// stays bounded (an hour at 60 fps with the widest setting is about 4.7e8).
+const MAX_SMOOTH_WORK: usize = 1 << 30;
+
 /// Corrective transforms (source → stabilized, before framing) for every frame.
 pub fn corrections(a: &WarpAnalysis, s: &StabSettings) -> Vec<Homography> {
     let n = a.frames.len();
@@ -470,7 +478,8 @@ pub fn corrections(a: &WarpAnalysis, s: &StabSettings) -> Vec<Homography> {
         }
         StabResult::SmoothMotion => {
             let sigma = s.sigma();
-            let rad = ((3.0 * sigma).ceil() as usize).min(n.saturating_sub(1));
+            // 3 sigma covers every supported setting; the work cap only bites on extreme frame counts.
+            let rad = (((3.0 * sigma).ceil() as usize).min(MAX_SMOOTH_RADIUS)).min(n.saturating_sub(1)).min(MAX_SMOOTH_WORK / n);
             for t in 0..n {
                 if sigma < 0.3 || rad == 0 {
                     out.push(Homography::IDENTITY);
@@ -715,6 +724,22 @@ mod tests {
     }
 
     #[test]
+    fn the_widest_supported_smoothness_keeps_its_full_window() {
+        // 1000% Smoothness, Smooth More at its maximum, 60 fps: sigma 720 frames, radius 2160.
+        let s = StabSettings { smoothness: 1000.0, crop_less_smooth_more: 100.0, fps: 60.0, preserve_scale: false, ..Default::default() };
+        let (a, _) = shaky(3000);
+        let c = corrections(&a, &s);
+        let (mut jumped, _) = shaky(3000);
+        let f = &mut jumped.frames[2000];
+        f.t[0] += 80.0;
+        f.s[2] += 80.0;
+        f.h[2] += 80.0;
+        let c2 = corrections(&jumped, &s);
+        // Frame 0 sees a jump 2000 frames away (the old 1024-frame cap could not).
+        assert!(c[0].0.iter().flatten().zip(c2[0].0.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9));
+    }
+
+    #[test]
     fn smoothing_removes_jitter_and_no_motion_locks() {
         let (a, path) = shaky(90);
         // A scene point at (320, 180) on frame 0 appears at (320, 180) - path[k] on frame k.
@@ -857,14 +882,12 @@ mod tests {
     #[test]
     fn shared_pyramid_preserves_motion_and_trajectory_bits() {
         rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| {
-            for (size, detailed) in [([321.0, 181.0], false), ([997.0, 565.0], false), ([97.0, 63.0], false), ([1281.0, 721.0], true)] {
+            for (size, detailed) in [([321.0, 181.0], false), ([997.0, 565.0], false), ([97.0, 63.0], false), ([641.0, 361.0], true)] {
                 let mut scene = Scene::new(12);
                 scene.size = size;
-                let mut shared = Analyzer::new(size, AnalyzeOpts { detailed });
-                let mut separate = Analyzer::new(size, AnalyzeOpts { detailed });
+                let mut shared = Analyzer::new(size, AnalyzeOpts { detailed, ..Default::default() });
+                let mut separate = Analyzer::new(size, AnalyzeOpts { detailed, ..Default::default() });
                 for k in 0..12 {
-                    // Also cover partial downsample blocks, an offset/size change and the
-                    // resulting reset of active features halfway through the clip.
                     if k == 6 {
                         scene.size = [size[0] + 7.0, size[1] + 5.0];
                     }

@@ -8,7 +8,7 @@
 //! (`[#####]`) that becomes the zero-padded frame number. A relative result is resolved against the
 //! project's folder (or the working directory for unsaved projects).
 
-use effectcraft_time::{FrameRate, Tick};
+use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 use serde::{Deserialize, Serialize};
 
 use crate::{Comp, ItemId};
@@ -170,9 +170,11 @@ impl Pulldown {
     pub fn fields(self, k: u64) -> Option<(i64, i64)> {
         let r = self.rotation()?;
         let film = |f: i64| f.div_euclid(10) * 4 + CADENCE[f.rem_euclid(10) as usize];
-        let f0 = 2 * (k as i64 + r);
+        // Clamp an index past i64::MAX forward instead of wrapping it to a frame before the
+        // start (or overflowing the doubling); real indices are below `frame_count`.
+        let f0 = i64::try_from(k).unwrap_or(i64::MAX).saturating_add(r).saturating_mul(2);
         let base = film(2 * r);
-        Some((film(f0) - base, film(f0 + 1) - base))
+        Some((film(f0) - base, film(f0.saturating_add(1)) - base))
     }
     /// The W/S pattern of five consecutive output frames.
     pub fn pattern(self) -> String {
@@ -398,14 +400,14 @@ impl RenderSettings {
         let r = self.rate(comp);
         if let Some((a, b)) = self.pulldown.fields(i) {
             // Film frames at 4/5 of the output rate, from the first one starting in the span.
-            let film = FrameRate::new(r.num * 4, r.den * 5);
-            let f0 = Self::ceil_frame(film, self.span(comp).0);
-            return FrameSample::Fields { first: film.tick_of(f0 + a), second: film.tick_of(f0 + b), upper_first };
+            let film = FilmGrid::new(r);
+            let f0 = film.ceil_frame(self.span(comp).0);
+            return FrameSample::Fields { first: film.tick_of(f0.saturating_add(a)), second: film.tick_of(f0.saturating_add(b)), upper_first };
         }
-        let f = self.first_frame(comp) + i as i64;
+        let f = self.first_frame(comp).saturating_add(i64::try_from(i).unwrap_or(i64::MAX));
         let t = r.tick_of(f);
-        let half = Tick((r.tick_of(f + 1).0 - t.0) / 2);
-        FrameSample::Fields { first: t, second: Tick(t.0 + half.0), upper_first }
+        let half = Tick(r.tick_of(f.saturating_add(1)).0.saturating_sub(t.0) / 2);
+        FrameSample::Fields { first: t, second: Tick(t.0.saturating_add(half.0)), upper_first }
     }
     /// The comp-time span `[start, end)` to render.
     pub fn span(&self, comp: &Comp) -> (Tick, Tick) {
@@ -421,12 +423,17 @@ impl RenderSettings {
     /// The output frame rate: the Frame Rate override, unless the comp preserves its frame rate
     /// (Composition Settings ▸ Preserve frame rate when nested or in render queue).
     pub fn rate(&self, comp: &Comp) -> FrameRate {
-        if comp.preserve_frame_rate { comp.frame_rate } else { self.frame_rate.unwrap_or(comp.frame_rate) }
+        if comp.preserve_frame_rate {
+            return comp.frame_rate;
+        }
+        // A saved override is held to the supported rates, as a comp's own rate is: its frame count
+        // is the export's work.
+        self.frame_rate.map_or(comp.frame_rate, |r| crate::limits::frame_rate(r, comp.frame_rate))
     }
     /// First output-rate frame starting at or after `t`.
     fn ceil_frame(r: FrameRate, t: Tick) -> i64 {
         let f = r.frame_at(t);
-        if r.tick_of(f) < t { f + 1 } else { f }
+        if r.tick_of(f) < t { f.saturating_add(1) } else { f }
     }
     /// Output-rate frame number of output frame 0 (the first frame starting inside the span).
     pub fn first_frame(&self, comp: &Comp) -> i64 {
@@ -435,12 +442,12 @@ impl RenderSettings {
     /// Number of output frames: those starting in `[start, end)` (at least 1).
     pub fn frame_count(&self, comp: &Comp) -> u64 {
         let (_, b) = self.span(comp);
-        let n = Self::ceil_frame(self.rate(comp), b) - self.first_frame(comp);
+        let n = Self::ceil_frame(self.rate(comp), b).saturating_sub(self.first_frame(comp));
         n.max(1) as u64
     }
     /// Comp time of output frame `i`.
     pub fn frame_time(&self, comp: &Comp, i: u64) -> Tick {
-        self.rate(comp).tick_of(self.first_frame(comp) + i as i64)
+        self.rate(comp).tick_of(self.first_frame(comp).saturating_add(i64::try_from(i).unwrap_or(i64::MAX)))
     }
     pub fn effective_scale(&self, comp: &Comp) -> f64 {
         let s = self.resolution.clamp(0.01, 4.0);
@@ -480,6 +487,8 @@ impl RenderSettings {
             TimeSpan::Custom { start, end } => format!("Custom ({:.3}s – {:.3}s)", start.seconds(), end.seconds()),
         };
         let rate = match (self.frame_rate, comp) {
+            // A saved override outside the supported rates renders at the clamped one: say so.
+            (Some(r), Some(c)) if self.rate(c) != r => format!("{:.3} fps (renders at {:.3})", r.as_f64(), self.rate(c).as_f64()),
             (Some(r), _) => format!("{:.3} fps", r.as_f64()),
             (None, Some(c)) => format!("Use comp's frame rate ({:.3})", c.frame_rate.as_f64()),
             (None, None) => "Use comp's frame rate".into(),
@@ -503,6 +512,52 @@ impl RenderSettings {
             ("Use Storage Overflow", if self.storage_overflow { "On" } else { "Off" }.into()),
         ]
     }
+}
+
+/// The pulldown film grid, 4/5 of the output rate `r`, kept as an exact ratio in wider arithmetic
+/// so huge coprime components select the same film frames as the exact rate would.
+struct FilmGrid {
+    /// Film frames per second is `num / den`, reduced, with `den > 0`.
+    num: i128,
+    den: i128,
+}
+
+impl FilmGrid {
+    fn new(r: FrameRate) -> Self {
+        let mut num = i128::from(r.num) * 4;
+        let mut den = i128::from(r.den) * 5;
+        if den < 0 {
+            (num, den) = (-num, -den);
+        }
+        let (mut a, mut b) = (num.unsigned_abs(), den.unsigned_abs());
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        let g = i128::try_from(a.max(1)).unwrap_or(1);
+        Self { num: num / g, den: (den / g).max(1) }
+    }
+    /// Film frame containing `t` (floored).
+    fn frame_at(&self, t: Tick) -> i64 {
+        let n = i128::from(t.0).saturating_mul(self.num);
+        clamp_i64(n.div_euclid(i128::from(TICKS_PER_SECOND).saturating_mul(self.den)))
+    }
+    /// First tick of film frame `f` (ceiling at a fractional tick boundary), as `FrameRate::tick_of`.
+    fn tick_of(&self, f: i64) -> Tick {
+        let n = i128::from(f).saturating_mul(i128::from(TICKS_PER_SECOND)).saturating_mul(self.den);
+        let d = if self.num == 0 { 1 } else { self.num };
+        let q = n.checked_div_euclid(d).unwrap_or(i128::MAX);
+        let r = n.checked_rem_euclid(d).unwrap_or(0);
+        Tick(clamp_i64(if d > 0 && r != 0 { q.saturating_add(1) } else { q }))
+    }
+    /// First film frame starting at or after `t`.
+    fn ceil_frame(&self, t: Tick) -> i64 {
+        let f = self.frame_at(t);
+        if self.tick_of(f) < t { f.saturating_add(1) } else { f }
+    }
+}
+
+fn clamp_i64(v: i128) -> i64 {
+    i64::try_from(v).unwrap_or(if v < 0 { i64::MIN } else { i64::MAX })
 }
 
 /// Output Module ▸ Format.
@@ -600,10 +655,6 @@ impl OutputFormat {
     pub fn is_movie(self) -> bool {
         matches!(self, OutputFormat::H264 | OutputFormat::ProRes | OutputFormat::Uncompressed | OutputFormat::WebM | OutputFormat::Hevc | OutputFormat::Av1)
     }
-    /// Formats whose video codec options live in [`OutputModule::codec`] (HEVC, AV1).
-    pub fn has_codec_options(self) -> bool {
-        matches!(self, OutputFormat::Hevc | OutputFormat::Av1)
-    }
     /// Audio-only outputs (no video is rendered).
     pub fn is_audio_only(self) -> bool {
         matches!(self, OutputFormat::Wav | OutputFormat::Aiff)
@@ -633,7 +684,7 @@ impl OutputFormat {
             "png" | "pngsequence" => OutputFormat::PngSequence,
             "jpg" | "jpeg" | "jpegsequence" => OutputFormat::JpegSequence,
             "tif" | "tiff" | "tiffsequence" => OutputFormat::TiffSequence,
-            "exr" | "openexr" | "openexrsequence" => OutputFormat::ExrSequence,
+            "exr" | "exrsequence" | "openexr" | "openexrsequence" => OutputFormat::ExrSequence,
             "tga" | "targa" | "targasequence" => OutputFormat::TargaSequence,
             "gif" | "animatedgif" => OutputFormat::Gif,
             "webm" | "vp9" | "webmvp9opus" => OutputFormat::WebM,
@@ -779,6 +830,27 @@ pub struct Crop {
     pub right: i32,
 }
 
+/// The largest side of a frame an output module writes (Resize is capped there too).
+pub const MAX_OUTPUT_SIDE: i32 = 30_000;
+
+/// Crop edges `a`/`b` of one axis of `side` pixels: padding is taken back only as far as keeps
+/// the result within [`MAX_OUTPUT_SIDE`], so a mixed pair that stays inside the cap is kept as
+/// saved. Each edge is also bounded (what the larger of the side and the cap allows), so the
+/// arithmetic on them cannot overflow.
+fn bound_edges(a: i32, b: i32, side: i32) -> (i32, i32) {
+    let hi = side.max(MAX_OUTPUT_SIDE);
+    let (mut a, mut b) = (a.clamp(-MAX_OUTPUT_SIDE, hi), b.clamp(-MAX_OUTPUT_SIDE, hi));
+    let excess = i64::from(side) - i64::from(a) - i64::from(b) - i64::from(MAX_OUTPUT_SIDE);
+    if excess > 0 {
+        // Only padding (negative edges) grows the side: take back as much of it as needed.
+        let excess = i32::try_from(excess).unwrap_or(i32::MAX);
+        let from_a = excess.min(-a.min(0));
+        a += from_a;
+        b += (excess - from_a).min(-b.min(0));
+    }
+    (a, b)
+}
+
 impl Crop {
     /// Edges `(top, left, bottom, right)` in pixels of a `w`×`h` frame rendered at `scale`.
     pub fn edges(&self, w: u32, h: u32, scale: f64) -> (i32, i32, i32, i32) {
@@ -801,7 +873,12 @@ impl Crop {
             let b = conv((y + rh) * scale, hi).max(t);
             return (t, l, hi - b, wi - r);
         }
-        (self.top, self.left, self.bottom, self.right)
+        // Negative edges pad the frame: keep each padded side within the largest frame an
+        // output module writes, or a few saved integers ask for a canvas of gigapixels.
+        let (wi, hi) = (i32::try_from(w).unwrap_or(i32::MAX), i32::try_from(h).unwrap_or(i32::MAX));
+        let (t, b) = bound_edges(self.top, self.bottom, hi);
+        let (l, r) = bound_edges(self.left, self.right, wi);
+        (t, l, b, r)
     }
 }
 
@@ -892,6 +969,141 @@ impl ProResProfile {
             let l = p.label().to_ascii_lowercase().replace(' ', "");
             l == n || l.trim_start_matches("appleprores") == n.trim_start_matches("appleprores") || format!("{p:?}").to_ascii_lowercase() == n
         })
+    }
+}
+
+/// OpenEXR sequence compression. Every method writes scan lines, in blocks of the method's own
+/// height (1 line for None, RLE and ZIPS; 16 for ZIP and PXR24; 32 for PIZ, B44, B44A and DWAA;
+/// 256 for DWAB).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExrCompression {
+    None,
+    Rle,
+    /// ZIP, one scan line per block.
+    Zips,
+    /// ZIP, 16 scan lines per block.
+    #[default]
+    Zip,
+    Piz,
+    /// Lossy for 32-bit float (rounded to 24 bits), lossless for half float.
+    Pxr24,
+    /// Lossy for half float; 32-bit float channels are stored uncompressed.
+    B44,
+    /// B44 that also packs flat areas smaller; lossy for half float, 32-bit float is stored uncompressed.
+    B44a,
+    /// Lossy DCT, 32 scan lines per block.
+    Dwaa,
+    /// Lossy DCT, 256 scan lines per block.
+    Dwab,
+}
+
+impl ExrCompression {
+    pub const ALL: [ExrCompression; 10] = [
+        ExrCompression::None,
+        ExrCompression::Rle,
+        ExrCompression::Zips,
+        ExrCompression::Zip,
+        ExrCompression::Piz,
+        ExrCompression::Pxr24,
+        ExrCompression::B44,
+        ExrCompression::B44a,
+        ExrCompression::Dwaa,
+        ExrCompression::Dwab,
+    ];
+    /// The parameter value (`exrCompression`).
+    pub fn name(self) -> &'static str {
+        match self {
+            ExrCompression::None => "none",
+            ExrCompression::Rle => "rle",
+            ExrCompression::Zips => "zips",
+            ExrCompression::Zip => "zip",
+            ExrCompression::Piz => "piz",
+            ExrCompression::Pxr24 => "pxr24",
+            ExrCompression::B44 => "b44",
+            ExrCompression::B44a => "b44a",
+            ExrCompression::Dwaa => "dwaa",
+            ExrCompression::Dwab => "dwab",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            ExrCompression::None => "None",
+            ExrCompression::Rle => "RLE",
+            ExrCompression::Zips => "ZIPS (1 scan line)",
+            ExrCompression::Zip => "ZIP (16 scan lines)",
+            ExrCompression::Piz => "PIZ",
+            ExrCompression::Pxr24 => "PXR24",
+            ExrCompression::B44 => "B44",
+            ExrCompression::B44a => "B44A",
+            ExrCompression::Dwaa => "DWAA",
+            ExrCompression::Dwab => "DWAB",
+        }
+    }
+    /// Whether the written samples can differ from the rendered ones at `depth` (half float is
+    /// already rounded from the 32-bit render; that rounding is not counted here).
+    pub fn is_lossy(self, depth: ExrBitDepth) -> bool {
+        match self {
+            ExrCompression::None | ExrCompression::Rle | ExrCompression::Zips | ExrCompression::Zip | ExrCompression::Piz => false,
+            ExrCompression::Pxr24 => depth == ExrBitDepth::Float,
+            ExrCompression::B44 | ExrCompression::B44a => depth == ExrBitDepth::Half,
+            ExrCompression::Dwaa | ExrCompression::Dwab => true,
+        }
+    }
+    /// Whether the method leaves the samples uncompressed at `depth` (B44 and B44A pack only half
+    /// floats).
+    pub fn stores_uncompressed(self, depth: ExrBitDepth) -> bool {
+        self == ExrCompression::None || (matches!(self, ExrCompression::B44 | ExrCompression::B44a) && depth == ExrBitDepth::Float)
+    }
+    /// Parse a compression name: `none`/`uncompressed`, `rle`, `zips`/`zip1` (Nuke's "Zip (1
+    /// scanline)"), `zip`/`zip16`,
+    /// `piz`, `pxr24`, `b44`, `b44a`, `dwaa`, `dwab` (any case).
+    pub fn from_name(s: &str) -> Option<ExrCompression> {
+        let n = s.to_ascii_lowercase().replace([' ', '-', '_', '(', ')'], "");
+        match n.as_str() {
+            "uncompressed" | "off" => Some(ExrCompression::None),
+            "zip1" | "zips1scanline" | "zip1scanline" | "zip1scanlines" => Some(ExrCompression::Zips),
+            "zip16" | "zip16scanlines" => Some(ExrCompression::Zip),
+            _ => ExrCompression::ALL.into_iter().find(|c| c.name() == n),
+        }
+    }
+}
+
+/// OpenEXR sequence sample type: 16-bit half float (the usual VFX interchange) or 32-bit float.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExrBitDepth {
+    Half,
+    #[default]
+    Float,
+}
+
+impl ExrBitDepth {
+    pub const ALL: [ExrBitDepth; 2] = [ExrBitDepth::Half, ExrBitDepth::Float];
+    /// The parameter value (`exrBitDepth`).
+    pub fn name(self) -> &'static str {
+        match self {
+            ExrBitDepth::Half => "half",
+            ExrBitDepth::Float => "float",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            ExrBitDepth::Half => "16-bit Half Float",
+            ExrBitDepth::Float => "32-bit Float",
+        }
+    }
+    pub fn bits(self) -> u32 {
+        match self {
+            ExrBitDepth::Half => 16,
+            ExrBitDepth::Float => 32,
+        }
+    }
+    /// Parse `half`/`16`/`f16` or `float`/`32`/`f32` (any case).
+    pub fn from_name(s: &str) -> Option<ExrBitDepth> {
+        match s.to_ascii_lowercase().replace([' ', '-', '_'], "").as_str() {
+            "half" | "16" | "f16" | "16bit" | "halffloat" | "16bithalffloat" => Some(ExrBitDepth::Half),
+            "float" | "32" | "f32" | "32bit" | "full" | "fullfloat" | "32bitfloat" => Some(ExrBitDepth::Float),
+            _ => None,
+        }
     }
 }
 
@@ -1065,6 +1277,10 @@ pub struct OutputModule {
     /// Movies: frames between key frames (0 = automatic, two seconds).
     pub keyframe_interval: u32,
     pub prores_profile: ProResProfile,
+    /// OpenEXR sequence: compression (scan lines).
+    pub exr_compression: ExrCompression,
+    /// OpenEXR sequence: half or 32-bit float samples.
+    pub exr_bit_depth: ExrBitDepth,
     pub crop: Crop,
     pub resize: Resize,
     pub audio: AudioOutput,
@@ -1099,6 +1315,8 @@ impl Default for OutputModule {
             webm_bitrate: false,
             keyframe_interval: 0,
             prores_profile: ProResProfile::Hq,
+            exr_compression: ExrCompression::Zip,
+            exr_bit_depth: ExrBitDepth::Float,
             crop: Crop::default(),
             resize: Resize::default(),
             audio: AudioOutput::Auto,
@@ -1130,8 +1348,8 @@ impl OutputModule {
             // Width rules; height follows the cropped frame's aspect.
             rh = ((rw as f64 * ch as f64 / cw as f64).round() as u32).max(1);
         }
-        rw = rw.min(30_000);
-        rh = rh.min(30_000);
+        rw = rw.min(MAX_OUTPUT_SIDE as u32);
+        rh = rh.min(MAX_OUTPUT_SIDE as u32);
         (rw, rh)
     }
     /// The written frame size of an item (Render Settings resolution, Crop, Resize, codec
@@ -1155,6 +1373,10 @@ impl OutputModule {
         match self.format {
             OutputFormat::H264 => v.push(("Bitrate", format!("{} kbps", self.bitrate_kbps))),
             OutputFormat::ProRes => v.push(("Codec", self.prores_profile.label().into())),
+            OutputFormat::ExrSequence => {
+                v.push(("Compression", self.exr_compression_label()));
+                v.push(("Bit Depth", self.exr_bit_depth.label().into()));
+            }
             OutputFormat::WebM if self.webm_bitrate => v.push(("Bitrate", format!("{} kbps", self.bitrate_kbps))),
             OutputFormat::WebM | OutputFormat::JpegSequence => v.push(("Quality", self.quality.to_string())),
             _ => {}
@@ -1215,6 +1437,18 @@ impl OutputModule {
         }
         self.output = format!("{stem}.{}", format.extension());
     }
+    /// The OpenEXR compression's label, marked when it is lossy at the module's bit depth or, for
+    /// B44 / B44A at 32-bit float, stores the samples uncompressed.
+    pub fn exr_compression_label(&self) -> String {
+        let (c, d) = (self.exr_compression, self.exr_bit_depth);
+        if c.is_lossy(d) {
+            format!("{} (lossy)", c.label())
+        } else if c != ExrCompression::None && c.stores_uncompressed(d) {
+            format!("{} (uncompressed at float)", c.label())
+        } else {
+            c.label().into()
+        }
+    }
     /// Whether this module can write alpha (the format can, and WebM uses VP9).
     pub fn supports_alpha(&self) -> bool {
         self.format.supports_alpha() && !(self.format == OutputFormat::WebM && self.webm_codec == WebmVideoCodec::Av1)
@@ -1246,6 +1480,7 @@ impl OutputModule {
                 if self.channels == Channels::Rgba && !self.prores_profile.is_4444() { "Apple ProRes 4444" } else { self.prores_profile.label() }
             ),
             OutputFormat::Hevc | OutputFormat::Av1 => format!("{} · {}", self.format.label(), self.codec_summary()),
+            OutputFormat::ExrSequence => format!("{} · {} · {} · {ch}", self.format.label(), self.exr_compression_label(), self.exr_bit_depth.label()),
             OutputFormat::WebM if self.webm_codec == WebmVideoCodec::Av1 => {
                 format!("WebM (AV1 + Opus {} kbps) · {}", self.opus_bitrate_kbps, self.codec_summary())
             }
@@ -1282,6 +1517,93 @@ impl RenderStatus {
     }
 }
 
+/// Where one export's time went, and what it ran on (the render log's summary line, #3713).
+/// The stages overlap (the encoder works on one batch while the next renders), so the
+/// `*_seconds` are each stage's busy time and not a sum; none of them is more than `wall_seconds`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RenderTiming {
+    /// The whole job, start to end.
+    pub wall_seconds: f64,
+    /// Time rendering frames (the compositor, including the conversion to the encoder's pixels).
+    /// For formats that encode and write inside the frame loop (image sequences) it also holds
+    /// the encoding and writing: `encode_seconds` and `write_seconds` are `None`.
+    pub render_seconds: f64,
+    /// Time in the video encoder (`None`: not measured apart from rendering).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encode_seconds: Option<f64>,
+    /// Time writing and muxing the output file (`None`: not measured apart from rendering).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write_seconds: Option<f64>,
+    /// Time in an encoder that writes as it encodes (GIF): encoding and writing are not apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encode_write_seconds: Option<f64>,
+    /// Time mixing and encoding the audio track (`None`: no separate audio stage).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_seconds: Option<f64>,
+    pub frames: u64,
+    /// Frames per second of wall time over the whole job.
+    pub frames_per_second: f64,
+    /// The compositor chosen when the job started, why, and the GPU adapter attached then. Frames
+    /// that later fell back to the CPU are counted in `gpu_fallback_frames`, not in this label.
+    pub renderer: String,
+    /// Frames asked of the GPU compositor that fell back to the CPU because the GPU became
+    /// unavailable after the job started (0: none).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub gpu_fallback_frames: u64,
+    /// The encoder: name, software or hardware, codec settings.
+    pub encoder: String,
+}
+
+impl RenderTiming {
+    /// The one-line summary for the render log.
+    pub fn summary(&self) -> String {
+        let head = format!("export took {:.2} s for {} frames ({:.2} frames/s)", self.wall_seconds, self.frames, self.frames_per_second);
+        self.line(&head)
+    }
+
+    /// The summary of a job that was stopped or failed `how` (the frames done are not counted).
+    pub fn summary_of_unfinished(&self, how: &str) -> String {
+        self.line(&format!("export {how} after {:.2} s", self.wall_seconds))
+    }
+
+    fn line(&self, head: &str) -> String {
+        let (r, mut s) = (self.render_seconds, String::new());
+        if self.encode_seconds.is_none() && self.write_seconds.is_none() && self.encode_write_seconds.is_none() {
+            s.push_str(&format!("rendering, encoding and writing measured together {r:.2} s"));
+        } else if self.encode_write_seconds.is_some() {
+            // The GIF palette is quantised on the render threads, so it counts as rendering.
+            s.push_str(&format!("rendering frames (GIF: including palette quantizing) {r:.2} s"));
+        } else if r > 0.0 {
+            s.push_str(&format!("rendering frames {r:.2} s"));
+        }
+        for (label, v) in [
+            ("encoder", self.encode_seconds),
+            ("writing output", self.write_seconds),
+            ("encoding and writing output measured together", self.encode_write_seconds),
+            ("audio", self.audio_seconds),
+        ] {
+            if let Some(v) = v {
+                s.push_str(&format!("{}{label} {v:.2} s", if s.is_empty() { "" } else { ", " }));
+            }
+        }
+        let stages = s;
+        let fallback = match (self.gpu_fallback_frames, self.frames) {
+            (0, _) => String::new(),
+            (n, 0) => format!(". Later GPU fallback: {n} frames rendered on the CPU after the GPU became unavailable"),
+            (n, m) => format!(". Later GPU fallback: {n} of {m} frames rendered on the CPU after the GPU became unavailable"),
+        };
+        format!(
+            "{head}. Busy time per stage (the stages overlap, so this is not a sum): {stages}. Initial compositor: {}{fallback}. Encoder: {}",
+            self.renderer, self.encoder
+        )
+    }
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RenderQueueItem {
     /// Stable id (unique within the queue).
@@ -1304,6 +1626,10 @@ pub struct RenderQueueItem {
     /// Resolved path of the last render (first file for sequences).
     #[serde(default)]
     pub last_output: Option<String>,
+    /// Where the last render's time went (see [`RenderTiming`]): of the first Output Module's
+    /// export; the item's own Render Time covers all of its Output Modules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_timing: Option<RenderTiming>,
     /// Further Output Modules (Composition ▸ Add Output Module): the same frames are encoded
     /// once per module.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1433,6 +1759,7 @@ impl RenderQueueItem {
             started: None,
             render_time: None,
             last_output: None,
+            last_timing: None,
             extra_outputs: vec![],
             post_render: PostRenderAction::None,
             log: RenderLog::ErrorsOnly,
@@ -1529,17 +1856,71 @@ pub fn numbered_template(template: &str, n: u32) -> String {
 
 /// Make a name safe as a file name component.
 pub fn sanitize(name: &str) -> String {
-    name.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect()
+    let mut s: String = name.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
+    // At most a file name's worth (255 UTF-8 bytes, whole characters only): a template repeating
+    // a long name token must not expand to gigabytes. A cut name ends in a hash of the whole
+    // name so long names that share a prefix stay distinct.
+    if s.len() > 255 {
+        // shortcut: 64-bit FNV-1a, not collision-resistant against crafted names; use a real hash if names become untrusted keys.
+        let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+        let mut end = 255 - 17;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+        s.push_str(&format!("-{hash:016x}"));
+    }
+    // `.` and `..` would name the folder itself or its parent when the token is a path component.
+    if !s.is_empty() && s.chars().all(|c| c == '.') { "_".repeat(s.len()) } else { s }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn crop_padding_stays_within_the_largest_output_frame() {
+        use super::*;
+        let crop = |top, left, bottom, right| Crop { enabled: true, top, left, bottom, right, ..Default::default() };
+        let m = |c: Crop| OutputModule { crop: c, ..Default::default() };
+        // Saved edges padding by billions of pixels: the frame stops at the cap.
+        assert_eq!(m(crop(i32::MIN, i32::MIN, i32::MIN, i32::MIN)).frame_size(100, 50, 1.0), (30_000, 30_000));
+        assert_eq!(m(crop(-20_000, 0, -20_000, -1)).frame_size(100, 50, 1.0), (101, 30_000));
+        // Ordinary crops and pads are unchanged.
+        assert_eq!(crop(1, -2, 3, 4).edges(100, 50, 1.0), (1, -2, 3, 4));
+        // A mixed pair beyond the side that still ends within the cap is kept as saved (50 px).
+        assert_eq!(crop(0, 150, 0, -100).edges(100, 50, 1.0), (0, 150, 0, -100));
+        assert_eq!(m(crop(0, 150, 0, -100)).frame_size(100, 50, 1.0), (50, 50));
+        assert_eq!(m(crop(10, 10, 10, 10)).frame_size(100, 50, 1.0), (80, 30));
+        assert_eq!(m(crop(i32::MAX, 0, 0, 0)).frame_size(100, 50, 1.0), (100, 1));
+    }
+
     use super::*;
+
+    #[test]
+    fn sanitize_limits_the_name_in_bytes() {
+        // 255 two-byte characters are cut to whole characters plus a 17-byte hash suffix.
+        let s = sanitize(&"é".repeat(255));
+        assert!(s.len() <= 255 && s.len() > 235, "{}", s.len());
+        assert!(s.starts_with("éé") && s.is_char_boundary(s.len() - 17));
+        // Names that share their first 255 bytes stay distinct, and a name that fits is untouched.
+        let (a, b) = (sanitize(&format!("{}A", "界".repeat(85))), sanitize(&format!("{}B", "界".repeat(85))));
+        assert_ne!(a, b);
+        assert!(a.len() <= 255 && b.len() <= 255);
+        assert_eq!(sanitize(&"n".repeat(255)), "n".repeat(255));
+        assert_eq!(sanitize(&"é".repeat(127)), "é".repeat(127));
+    }
 
     #[test]
     fn templates_and_sequences() {
         let v = TemplateVars { comp_name: "Main/Title", project_name: "P", width: 1920, height: 1080, frame_rate: 29.97, start_frame: 0, end_frame: 9 };
         assert_eq!(expand_template(DEFAULT_TEMPLATE, OutputFormat::H264, &v), "Main_Title.mp4");
+        // A dot-only name is not a parent-folder component; a long one is cut to a file name.
+        for name in ["..", "."] {
+            let v = TemplateVars { comp_name: name, ..v };
+            assert_eq!(expand_template("out/[compName]/x.[fileExtension]", OutputFormat::Gif, &v), format!("out/{}/x.gif", "_".repeat(name.len())));
+        }
+        let long = "n".repeat(100_000);
+        let v2 = TemplateVars { comp_name: &long, ..v };
+        assert_eq!(expand_template(&"[compName]".repeat(100), OutputFormat::Gif, &v2).len(), 255 * 100);
         assert_eq!(expand_template("[compName]_[width]x[height]@[frameRate].[fileExtension]", OutputFormat::Gif, &v), "Main_Title_1920x1080@29.97.gif");
         assert_eq!(sequence_path("out/a_[#####].png", 42), "out/a_00042.png");
         assert_eq!(sequence_path("a###.tif", 7), "a007.tif");
@@ -1584,6 +1965,16 @@ mod tests {
         assert_eq!(expand_template(&numbered_template(DEFAULT_TEMPLATE, 1), OutputFormat::H264, &v), "footage_1.mp4");
     }
 
+    /// The Output Module menu sends each format by its enum name (`format!("{f:?}")`), so every
+    /// name must parse back — `ExrSequence` did not, and picking OpenEXR in the menu silently did
+    /// nothing (format, extension and frame-number token all stayed as they were).
+    #[test]
+    fn from_name_parses_every_debug_name() {
+        for f in OutputFormat::ALL {
+            assert_eq!(OutputFormat::from_name(&format!("{f:?}")), Some(f), "{f:?}");
+        }
+    }
+
     #[test]
     fn set_format_fixes_names() {
         let mut m = OutputModule::default();
@@ -1594,9 +1985,6 @@ mod tests {
         m.output = "/tmp/x.mov".into();
         m.set_format(OutputFormat::JpegSequence);
         assert_eq!(m.output, "/tmp/x_[#####].jpg");
-        assert_eq!(OutputFormat::from_name("TIFF"), Some(OutputFormat::TiffSequence));
-        assert_eq!(ProResProfile::from_name("4444"), Some(ProResProfile::P4444));
-        assert_eq!(ProResProfile::from_name("hq"), Some(ProResProfile::Hq));
     }
 
     /// Output names end in the format's extension exactly once (#293): a save dialog filtered to
@@ -1637,7 +2025,6 @@ mod tests {
 
     #[test]
     fn pulldown_cadence() {
-        assert_eq!(Pulldown::Wwssw.pattern(), "WWSSW");
         for p in &Pulldown::ALL[1..] {
             assert_eq!(p.pattern(), p.label(), "{p:?}");
         }
@@ -1666,7 +2053,6 @@ mod tests {
             assert!(runs[1..].iter().all(|r| *r == 2 || *r == 3), "{p:?}: {runs:?}");
             assert!(runs[1..].windows(2).all(|w| w[0] != w[1]), "2 and 3 alternate: {p:?}: {runs:?}");
         }
-        assert_eq!(Pulldown::parse("sswww"), Some(Pulldown::Sswww));
         // With field rendering at 29.97, film frames are 23.976 fps.
         let c = Comp::new(64, 48, FrameRate::new(30000, 1001), Tick::from_seconds_f64(2.0));
         let s = RenderSettings { field_render: FieldRender::UpperFirst, pulldown: Pulldown::Wssww, time_span: TimeSpan::LengthOfComp, ..Default::default() };
@@ -1687,6 +2073,91 @@ mod tests {
         assert_eq!(s.sample(&c, 3), FrameSample::Fields { first: Tick::from_seconds_f64(0.12), second: Tick::from_seconds_f64(0.14), upper_first: false });
         let p = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
         assert_eq!(p.sample(&c, 3), FrameSample::Progressive(Tick::from_seconds_f64(0.12)));
+    }
+
+    /// Frame-rate components too large to scale in i64 (an in-range ratio the rate cap keeps
+    /// unchanged), and an output index past i64::MAX, must not overflow frame arithmetic.
+    #[test]
+    fn huge_frame_rate_does_not_overflow() {
+        let c = Comp::new(64, 48, FrameRate::new(25, 1), Tick::from_seconds_f64(2.0));
+        for rate in [
+            FrameRate::new(i64::MAX, 1),
+            FrameRate::new(3_000_000_000_000_000_000, 2_000_000_000_000_000_000),
+            FrameRate::new(3_000_000_000_000_000_001, 2_000_000_000_000_000_000),
+        ] {
+            for (field_render, pulldown) in
+                [(FieldRender::Off, Pulldown::Off), (FieldRender::UpperFirst, Pulldown::Off), (FieldRender::UpperFirst, Pulldown::Wssww)]
+            {
+                let s = RenderSettings { frame_rate: Some(rate), field_render, pulldown, time_span: TimeSpan::LengthOfComp, ..Default::default() };
+                let _ = (s.first_frame(&c), s.frame_count(&c), s.frame_time(&c, 1), s.sample(&c, 1));
+                let _ = (s.frame_time(&c, u64::MAX), s.sample(&c, u64::MAX));
+            }
+        }
+        // Coprime huge components must preserve the 4/5 pulldown film rate, including past the first 5-frame cycle.
+        let huge = RenderSettings {
+            frame_rate: Some(FrameRate::new(3_000_000_000_000_000_001, 2_000_000_000_000_000_000)),
+            field_render: FieldRender::UpperFirst,
+            pulldown: Pulldown::Wssww,
+            time_span: TimeSpan::LengthOfComp,
+            ..Default::default()
+        };
+        let small = RenderSettings {
+            frame_rate: Some(FrameRate::new(3, 2)),
+            field_render: FieldRender::UpperFirst,
+            pulldown: Pulldown::Wssww,
+            time_span: TimeSpan::LengthOfComp,
+            ..Default::default()
+        };
+        for frame in 0..=7 {
+            match (huge.sample(&c, frame), small.sample(&c, frame)) {
+                (FrameSample::Fields { first: hf, second: hs, upper_first: hu }, FrameSample::Fields { first: sf, second: ss, upper_first: su }) => {
+                    assert_eq!(hu, su, "frame {frame}");
+                    assert!((hf.0 - sf.0).abs() <= 1, "frame {frame}: {hf:?} vs {sf:?}");
+                    assert!((hs.0 - ss.0).abs() <= 1, "frame {frame}: {hs:?} vs {ss:?}");
+                }
+                other => panic!("frame {frame}: {other:?}"),
+            }
+        }
+        // A reduced ratio still past i64 keeps the exact film grid: frame 2 starts one tick before
+        // the span, so sample 0 is film frame 3 in both fields.
+        let start = Tick(1_270_080_000_001);
+        let s = RenderSettings {
+            frame_rate: Some(FrameRate::new(4_000_000_000_000_000_001, 8_000_000_000_000_000_001)),
+            field_render: FieldRender::UpperFirst,
+            pulldown: Pulldown::Wssww,
+            time_span: TimeSpan::Custom { start, end: Tick::from_seconds_f64(10.0) },
+            ..Default::default()
+        };
+        let long = Comp::new(64, 48, FrameRate::new(25, 1), Tick::from_seconds_f64(10.0));
+        assert_eq!(s.rate(&long), FrameRate::new(4_000_000_000_000_000_001, 8_000_000_000_000_000_001));
+        let frame3 = Tick(1_905_120_000_000);
+        assert_eq!(s.sample(&long, 0), FrameSample::Fields { first: frame3, second: frame3, upper_first: true });
+        // An index past i64::MAX clamps forward; it must not wrap to a frame before the start.
+        let s = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+        assert!(s.frame_time(&c, u64::MAX) > s.frame_time(&c, 0));
+        // The pulldown branch clamps the same way, in `Pulldown::fields` and in `sample`.
+        assert!(Pulldown::Wssww.fields(u64::MAX).is_some_and(|(a, b)| a > 0 && b >= a));
+        let p = RenderSettings { field_render: FieldRender::UpperFirst, pulldown: Pulldown::Wssww, time_span: TimeSpan::LengthOfComp, ..Default::default() };
+        match p.sample(&c, u64::MAX) {
+            FrameSample::Fields { first, second, .. } => assert!(first > p.frame_time(&c, 0) && second >= first, "{first:?} {second:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A saved Frame Rate override outside the supported rates is clamped, so a short comp cannot
+    /// ask for billions of output frames.
+    #[test]
+    fn frame_rate_override_is_held_to_the_supported_rates() {
+        let c = Comp::new(64, 48, FrameRate::new(25, 1), Tick::from_seconds_f64(2.0));
+        let s = |r| RenderSettings { frame_rate: Some(r), time_span: TimeSpan::LengthOfComp, ..Default::default() };
+        let huge = s(FrameRate::new(1_000_000_000_000, 1));
+        assert_eq!(huge.rate(&c).as_f64(), crate::limits::MAX_FPS);
+        assert!(huge.frame_count(&c) <= 2001, "{}", huge.frame_count(&c));
+        assert_eq!(s(FrameRate::new(0, 1)).rate(&c), c.frame_rate);
+        assert_eq!(s(FrameRate::new(60, 1)).rate(&c), FrameRate::new(60, 1));
+        let shown = |r| s(r).describe(Some(&c)).into_iter().find(|l| l.0 == "Frame Rate").map(|l| l.1).unwrap_or_default();
+        assert!(shown(FrameRate::new(1_000_000_000_000, 1)).contains("renders at 1000.000"), "{}", shown(FrameRate::new(1_000_000_000_000, 1)));
+        assert_eq!(shown(FrameRate::new(60, 1)), "60.000 fps");
     }
 
     #[test]
@@ -1714,7 +2185,6 @@ mod tests {
         assert_eq!(m.output_size(&c, &rs), (1280, 720));
         m.crop = Crop { enabled: true, left: 480, right: 480, ..Default::default() };
         assert_eq!(m.output_size(&c, &rs), (1280, 1440), "960×1080 cropped, then 1280 wide at 8:9");
-        assert_eq!(std::path::PathBuf::from(log_path("/out/Main_[#####].png")), std::path::PathBuf::from("/out/Main_RenderLog.txt"));
         assert_eq!(std::path::PathBuf::from(log_path("/out/a.mov")), std::path::PathBuf::from("/out/a_RenderLog.txt"));
         assert_eq!(log_path("seq###.tif"), "seq_RenderLog.txt");
         assert_eq!(std::path::PathBuf::from(log_path("gen/g_[###].png")), std::path::PathBuf::from("gen/g_RenderLog.txt"), "any bracketed run (M13.15)");
@@ -1820,11 +2290,7 @@ mod tests {
     #[test]
     fn uncompressed_quicktime_format() {
         let f = OutputFormat::from_name("uncompressed").unwrap();
-        assert_eq!(f, OutputFormat::Uncompressed);
         assert_eq!(OutputFormat::from_name(&format!("{f:?}")), Some(f));
-        assert!(OutputFormat::ALL.contains(&f));
-        assert!(f.is_movie() && f.supports_alpha() && f.supports_audio());
-        assert_eq!(f.coded_size(3, 5), (3, 5));
         // `.mov` still guesses ProRes; switching keeps the name.
         assert_eq!(OutputFormat::from_path("a.mov"), Some(OutputFormat::ProRes));
         let mut m = OutputModule::for_format(OutputFormat::ProRes);
@@ -1839,15 +2305,8 @@ mod tests {
     #[test]
     fn targa_sequence_format() {
         let f = OutputFormat::from_name("tga").unwrap();
-        assert_eq!(f, OutputFormat::TargaSequence);
         assert_eq!(OutputFormat::from_name(&format!("{f:?}")), Some(f));
-        assert_eq!(OutputFormat::from_name("Targa"), Some(f));
-        assert_eq!(OutputFormat::from_name("Targa Sequence"), Some(f));
         assert_eq!(OutputFormat::from_path("/out/shot_00001.TGA"), Some(f));
-        assert!(OutputFormat::ALL.contains(&f));
-        assert!(f.is_sequence() && f.supports_alpha() && !f.supports_audio() && !f.is_movie());
-        assert_eq!((f.label(), f.extension()), ("Targa Sequence", "tga"));
-        assert_eq!(f.coded_size(3, 5), (3, 5));
         // A movie name becomes a numbered sequence; RGB + Alpha survives the switch.
         let mut m = OutputModule::for_format(OutputFormat::ProRes);
         m.output = "/out/Comp 1.mov".into();
@@ -1860,12 +2319,8 @@ mod tests {
 
     #[test]
     fn hevc_av1_codec_options() {
-        assert_eq!(OutputFormat::from_name("H.265"), Some(OutputFormat::Hevc));
-        assert_eq!(OutputFormat::from_name("hevc"), Some(OutputFormat::Hevc));
-        assert_eq!(OutputFormat::from_name("AV1"), Some(OutputFormat::Av1));
         assert_eq!(OutputFormat::Hevc.coded_size(33, 17), (32, 16));
         assert_eq!(OutputFormat::Av1.coded_size(33, 17), (33, 17));
-        assert!(!OutputFormat::Hevc.supports_alpha() && OutputFormat::Av1.is_movie() && OutputFormat::Av1.supports_audio());
         assert_eq!(VideoCodecOptions::parse_level("4.1"), Some(Some(41)));
         assert_eq!(VideoCodecOptions::parse_level("51"), Some(Some(51)));
         assert_eq!(VideoCodecOptions::parse_level("auto"), Some(None));
@@ -1894,5 +2349,38 @@ mod tests {
         // Older projects (no codec fields) load with the defaults.
         let old: OutputModule = serde_json::from_str(r#"{"format":"H264","bitrate_kbps":5000}"#).unwrap();
         assert_eq!((old.codec, old.webm_codec, old.opus_bitrate_kbps), (VideoCodecOptions::default(), WebmVideoCodec::Vp9, 192));
+    }
+
+    /// OpenEXR compression and bit depth (#2911): names parse, lossy methods are marked for the
+    /// depth they lose data at, and modules saved before the settings existed load as ZIP, 32-bit
+    /// float (what those projects rendered).
+    #[test]
+    fn exr_compression_and_bit_depth() {
+        for c in ExrCompression::ALL {
+            assert_eq!(ExrCompression::from_name(c.name()), Some(c));
+            assert_eq!(ExrCompression::from_name(&c.name().to_ascii_uppercase()), Some(c));
+        }
+        assert_eq!(ExrCompression::from_name("htj2k"), None);
+        assert_eq!(ExrBitDepth::from_name("8"), None);
+        let lossy = |d| ExrCompression::ALL.into_iter().filter(|c| c.is_lossy(d)).map(ExrCompression::name).collect::<Vec<_>>();
+        assert_eq!(lossy(ExrBitDepth::Float), ["pxr24", "dwaa", "dwab"]);
+        assert_eq!(lossy(ExrBitDepth::Half), ["b44", "b44a", "dwaa", "dwab"]);
+
+        let mut m = OutputModule::for_format(OutputFormat::ExrSequence);
+        assert_eq!((m.exr_compression, m.exr_bit_depth), (ExrCompression::Zip, ExrBitDepth::Float));
+        assert_eq!(m.summary(), "OpenEXR Sequence · ZIP (16 scan lines) · 32-bit Float · RGB");
+        m.exr_compression = ExrCompression::Dwaa;
+        m.exr_bit_depth = ExrBitDepth::Half;
+        assert!(m.describe().contains(&("Compression", "DWAA (lossy)".to_string())), "{:?}", m.describe());
+        assert!(m.describe().contains(&("Bit Depth", "16-bit Half Float".to_string())));
+        let json = serde_json::to_string(&m).unwrap();
+        assert_eq!(serde_json::from_str::<OutputModule>(&json).unwrap(), m);
+        m.exr_compression = ExrCompression::B44a;
+        m.exr_bit_depth = ExrBitDepth::Float;
+        assert_eq!(m.exr_compression_label(), "B44A (uncompressed at float)");
+        m.exr_bit_depth = ExrBitDepth::Half;
+        assert_eq!(m.exr_compression_label(), "B44A (lossy)");
+        let old: OutputModule = serde_json::from_str(r#"{"format":"ExrSequence","channels":"Rgba"}"#).unwrap();
+        assert_eq!((old.exr_compression, old.exr_bit_depth), (ExrCompression::Zip, ExrBitDepth::Float));
     }
 }

@@ -23,6 +23,12 @@
 //! Libraries, Bridge, Media Encoder, Behance, Creative Cloud…) are intentionally absent; the
 //! Essential Graphics workspace uses the Properties panel and the Essential Graphics panel, whose
 //! templates use EffectCraft's own open `.ectemplate` format.
+//!
+//! Where EffectCraft has entries After Effects lacks, After Effects' entries keep their order and
+//! the others get a fixed place. File ▸ Import: the project imports sit together where After
+//! Effects has Adobe Premiere Pro Project…, in alphabetical order and named in full (Adobe After
+//! Effects Project…, EffectCraft Project…, Timeline Interchange File…); the formats only
+//! EffectCraft imports follow a separator at the end, in alphabetical order (#3103).
 
 use std::sync::OnceLock;
 
@@ -80,7 +86,8 @@ fn holder_of(s: &Session, keys: &str) -> Option<String> {
 /// The entries of a `@dynamic:<name>` node, and the disabled placeholder shown when there are
 /// none: `recentProjects`, `recentFootage`, `recentPresets`, `recentScripts` (File ▸ Scripts ▸
 /// Recent Script Files), `history` (undo steps, newest
-/// first), `view3dShortcuts`, `workspaceShortcuts`, `savedWorkspaces` (Window ▸ Workspace) and
+/// first), `view3dCameras` (the comp's camera layers in View ▸ Switch 3D View),
+/// `view3dShortcuts`, `workspaceShortcuts`, `savedWorkspaces` (Window ▸ Workspace) and
 /// `openViewers` (open compositions other than the active one), `scripts` (File ▸ Scripts) and
 /// `scriptPanels` (ScriptUI panels; a script in a subfolder is labelled `Folder/File.jsx` here,
 /// and [`dynamic_nodes`] puts it in the folder's submenu).
@@ -110,6 +117,18 @@ pub fn dynamic(s: &Session, name: &str, cx: &DynCtx) -> (Vec<MenuEntry>, Option<
         "history" => (
             s.history.undo.iter().rev().enumerate().map(|(i, (l, _))| dyn_entry(format!("Undo {l}"), "edit.history", json!({"steps": i + 1}))).collect(),
             Some("No History"),
+        ),
+        // View ▸ Switch 3D View: every camera layer of the active comp by name, below Active Camera.
+        "view3dCameras" => (
+            s.active_comp_id()
+                .and_then(|c| s.project.comp(c))
+                .map(effectcraft_render::three_d::view_choices)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|c| c.camera)
+                .map(|(id, name)| dyn_entry(name, "view.set3DView", json!({"view": "activeCamera", "layer": id.0})))
+                .collect(),
+            None,
         ),
         "view3dShortcuts" => (
             ["F10", "F11", "F12"]
@@ -198,8 +217,14 @@ pub fn dynamic_nodes(s: &Session, name: &str, cx: &DynCtx) -> (Vec<MenuNode>, Op
 pub fn submenu_label(s: &Session, label: &str, cx: &DynCtx) -> String {
     match label {
         "Assign Shortcut to 3D View" => {
-            let v = s.active_comp_id().and_then(|c| s.state.views3d.get(&c)).map(|v| v.current).unwrap_or_default();
-            let name = crate::commands::find(crate::commands::view_command(v)).map(|c| c.label).unwrap_or("Active Camera");
+            // The view of the active position, or the camera layer picked for it by name.
+            let cid = s.active_comp_id();
+            let vs = cid.and_then(|c| s.state.views3d.get(&c)).cloned().unwrap_or_default();
+            let picked = cid.and_then(|c| s.project.comp(c)).and_then(|comp| vs.picked_camera_name(comp, vs.active()));
+            let name = match picked {
+                Some(n) => n.to_string(),
+                None => crate::commands::find(crate::commands::view_command(vs.current)).map_or("Active Camera", |c| c.label).to_string(),
+            };
             format!("Assign Shortcut to “{name}”")
         }
         "Assign Shortcut to Workspace" => format!("Assign Shortcut to “{}” Workspace", cx.workspace.unwrap_or("Default")),
@@ -314,6 +339,7 @@ pub fn checked(s: &Session, command: &str, params: &Value) -> Option<bool> {
     let layer = s.state.selected_layers.first().and_then(|l| comp.layer(*l));
     let pstr = |k: &str| params.get(k).and_then(Value::as_str);
     match command {
+        "path.toggleClosed" => crate::cmd::paths::selected_paths_closed(s),
         "layer.setBlendMode" => {
             let want = effectcraft_color::BlendMode::from_name(pstr("mode")?)?;
             Some(layer?.blend_mode == want)
@@ -577,13 +603,15 @@ File
   Import
     File... | file.import
     Multiple Files... | file.importMultiple
-    Adobe Premiere Pro Project... | file.importTimeline
+    Adobe After Effects Project... | file.importAep
     EffectCraft Project... | file.importProject
+    Timeline Interchange File... | file.importTimeline
+    Vanishing Point (.vpe)... | file.importVanishingPoint
     Placeholder... | file.importPlaceholder
     Solid... | file.importSolid
-    Lottie... | file.importLottie
-    Vanishing Point (.vpe)... | file.importVanishingPoint
+    ---
     Essential Graphics Template... | essential.importTemplate
+    Lottie... | file.importLottie
   Import Recent Footage
     @dynamic:recentFootage
     ---
@@ -591,6 +619,7 @@ File
   Export
     Add to Render Queue | renderQueue.add
     Adobe Premiere Pro Project... | file.exportTimeline
+    Adobe After Effects Project... | file.exportAep
     Lottie JSON... | file.exportLottie
     Essential Graphics Template... | essential.exportTemplate
   ---
@@ -820,7 +849,7 @@ Layer
     Hide Locked Masks | layer.mask.hideLocked
   Mask and Shape Path
     RotoBezier | path.rotoBezier
-    Closed | mask.setClosed
+    Closed | path.toggleClosed
     Convert To Bezier Path | path.convertToBezier
     Set First Vertex | path.setFirstVertex
     Free Transform Points | path.freeTransform
@@ -860,6 +889,16 @@ Layer
     Flip Vertical | layer.transform {"op":"flipV"}
     Center In View | layer.transform {"op":"center"} | Cmd+Home
     Center Anchor Point in Layer Content | layer.centerAnchor
+    Quick Set Anchor
+      Top Left | layer.quickSetAnchor {"point":"topLeft"}
+      Top | layer.quickSetAnchor {"point":"top"}
+      Top Right | layer.quickSetAnchor {"point":"topRight"}
+      Left | layer.quickSetAnchor {"point":"left"}
+      Center | layer.quickSetAnchor {"point":"center"}
+      Right | layer.quickSetAnchor {"point":"right"}
+      Bottom Left | layer.quickSetAnchor {"point":"bottomLeft"}
+      Bottom | layer.quickSetAnchor {"point":"bottom"}
+      Bottom Right | layer.quickSetAnchor {"point":"bottomRight"}
     Fit to Comp | layer.transform {"op":"fit"} | Cmd+Alt+F
     Fit to Comp Width | layer.transform {"op":"fitWidth"} | Cmd+Alt+Shift+H
     Fit to Comp Height | layer.transform {"op":"fitHeight"} | Cmd+Alt+Shift+G
@@ -995,6 +1034,7 @@ Layer
     Link Focus Distance to Layer | camera.linkFocusToLayer
     Set Focus Distance to Layer | camera.setFocusToLayer
     Camera Settings... | layer.cameraSettings
+    Reset Camera Pose at Current Time | layer.resetCameraPose
     Reset 3D View | view.reset3DView
   Light
     Create Lights from 3D Model | light.fromModel
@@ -1006,6 +1046,7 @@ Layer
     Duplicate and Assign Material | material.duplicateAssign
   Auto-trace... | layer.autoTrace
   Pre-compose... | layer.precompose
+  Un-precompose | layer.unprecompose
   Scene Edit Detection... | layer.sceneEditDetection
 Effect
   Effect Controls | window.panel {"panel":"effectControls"} | F3, Cmd+Shift+T
@@ -1014,6 +1055,11 @@ Effect
   ---
   Manage Effects... | effect.manage
   Load Effect Plug-in... | effect.plugins.load
+  Install Effect Plug-in... | effect.plugins.install
+  Install Effect Plug-in Bundle (Folder)... | effect.plugins.install {"bundle": true}
+  Load Plug-ins Through Helper... | effect.helpers.load
+  Scan for Effect Helpers | effect.helpers.scan
+  Plug-in Library... | prefs.open {"page":"library"}
   ---
   @effects
 Animation
@@ -1187,6 +1233,7 @@ View
     Share View Options | view.shareViewOptions
   Switch 3D View
     Active Camera | view.3d.activeCamera
+    @dynamic:view3dCameras
     Default | view.3d.default
     ---
     Front | view.3d.front
@@ -1245,7 +1292,7 @@ Window
   Essential Graphics | window.panel {"panel":"essentialGraphics"}
   Info | window.panel {"panel":"info"} | Cmd+2
   Learn | help.inAppTutorials
-  Lumetri Scopes | window.panel {"panel":"lumetriScopes"}
+  Video Scopes | window.panel {"panel":"lumetriScopes"}
   Mask Interpolation | window.panel {"panel":"maskInterpolation"}
   Media Browser | window.panel {"panel":"mediaBrowser"}
   Metadata | window.panel {"panel":"metadata"}
