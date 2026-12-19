@@ -26,6 +26,7 @@ mod plugin_params;
 mod proxy_cache;
 mod raster_clip;
 mod remap;
+mod repetile;
 mod roi;
 mod shape_effects;
 mod stretch_limits;
