@@ -381,6 +381,8 @@ pub fn state_key(app: &EffectcraftApp) -> u64 {
     let s = &app.session;
     s.revision.hash(&mut h);
     s.prefs_revision.hash(&mut h);
+    // Helpers add their effects (and menu entries) after the window opens.
+    effectcraft_engine::effects::plugin::plugins().len().hash(&mut h);
     s.path.hash(&mut h);
     s.active_comp_id().map(|c| c.0).hash(&mut h);
     for l in &s.state.selected_layers {

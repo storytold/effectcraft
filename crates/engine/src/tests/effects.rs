@@ -1561,6 +1561,91 @@ fn scripts_start_effect_helpers_only_with_file_access() {
     assert!(s.execute_for_script("effect.helpers.scan", json!({})).is_ok());
 }
 
+/// A scan that starts no helper still waits for those already running: one may be opening
+/// plug-ins in the background, and the effects an agent applies next must be there.
+#[test]
+fn a_scan_waits_for_helpers_started_earlier() {
+    static LOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut s = Session {
+        helpers: Some(crate::HelperHooks {
+            scan: |_| json!({"paths": [], "helpers": [], "loaded": [], "errors": []}),
+            load: |_| {
+                LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(json!({"loaded": ["later"], "errors": []}))
+            },
+            list: || json!({"helpers": [{"program": "h"}], "blocked": []}),
+        }),
+        ..Default::default()
+    };
+    let r = s.execute("effect.helpers.scan", json!({})).unwrap();
+    assert_eq!(r["loaded"], json!(["later"]), "{r}");
+    s.execute("effect.helpers.scan", json!({"background": true})).unwrap();
+    assert_eq!(LOADS.load(std::sync::atomic::Ordering::SeqCst), 1, "background: no wait");
+}
+
+/// Registers plug-in `id` "Button Fx": sliders A and B and button Go, which sets both to 5.
+fn register_button_plugin(id: &str) {
+    use effectcraft_effects::plugin::{EffectPlugin, ParamChange, PluginFrame, PluginManifest, PluginParams, register_plugin};
+    struct Fx(PluginManifest);
+    impl EffectPlugin for Fx {
+        fn manifest(&self) -> &PluginManifest {
+            &self.0
+        }
+        fn render(&self, _: &mut PluginFrame, _: &PluginParams, _: f64) -> Result<(), String> {
+            Ok(())
+        }
+        fn press(&self, _: &str, _: &PluginParams, _: f64, _: [f64; 2], _: u64) -> Result<Vec<ParamChange>, String> {
+            Ok(["a", "b"].map(|id| ParamChange { id: id.into(), values: vec![5.0], text: None }).to_vec())
+        }
+    }
+    let params = json!([
+        {"id": "a", "name": "A", "type": "slider", "default": 0.0, "min": 0.0, "max": 10.0},
+        {"id": "b", "name": "B", "type": "slider", "default": 0.0, "min": 0.0, "max": 10.0},
+        {"id": "go", "name": "Go", "type": "button"}
+    ]);
+    let m = PluginManifest {
+        api: 2,
+        id: id.into(),
+        name: "Button Fx".into(),
+        category: "Test Plug-ins".into(),
+        version: "1".into(),
+        author: String::new(),
+        description: String::new(),
+        params: serde_json::from_value(params).unwrap(),
+    };
+    register_plugin(std::sync::Arc::new(Fx(m))).unwrap();
+}
+
+/// A saved button with a stopwatch (a project from before, a control shown again) loses it when
+/// the instance is brought up to date.
+#[test]
+fn a_saved_button_gets_no_stopwatch() {
+    const ID: &str = "org.test.engine.button-static";
+    register_button_plugin(ID);
+    let spec = effectcraft_effects::find(ID).unwrap();
+    let mut next = 1;
+    let mut g = effectcraft_effects::instantiate(spec, &mut effectcraft_project::build::Ids(&mut next), "Button Fx", [100.0, 100.0]);
+    g.get_mut("go").unwrap().static_only = false;
+    effectcraft_effects::migrate::upgrade_instance(spec, &mut g, &mut effectcraft_project::build::Ids(&mut next), [100.0, 100.0]);
+    assert!(g.get_mut("go").unwrap().static_only);
+}
+
+/// A button sets a value: on an animated parameter it becomes a key at the current time (the
+/// static value would not show), on a static one the value.
+#[test]
+fn a_button_keys_an_animated_parameter_at_the_current_time() {
+    const ID: &str = "org.test.engine.button-keys";
+    register_button_plugin(ID);
+    let (mut s, a, _) = comp_with_two_solids();
+    let uid = apply(&mut s, a, ID);
+    animate_effect(&mut s, a, uid, "a", &[(0.0, 1.0), (2.0, 1.0)]);
+    s.execute("effect.pressButton", json!({"layer": a, "effect": uid, "param": "go", "time": 1.0})).unwrap();
+    let g = effect_group(&s, a, uid);
+    let key = g.get("a").unwrap().keys.iter().find(|k| (k.time.seconds() - 1.0).abs() < 1e-6).map(|k| k.value.clone());
+    assert_eq!(key, Some(KV::Scalar(5.0)), "a key at 1 s");
+    assert_eq!(g.get("b").unwrap().value, KV::Scalar(5.0));
+}
+
 /// A helper plug-in in its newer version: Gain stays, Origin and Mode are new, Retired is gone.
 fn register_helper_plugin(id: &str) {
     use effectcraft_effects::plugin::{EffectPlugin, PluginFrame, PluginManifest, PluginParams, register_plugin};
@@ -1962,4 +2047,47 @@ fn the_queue_skips_a_nested_composition_drawn_through_its_proxy() {
     std::sync::Arc::make_mut(&mut s.project).items.get_mut(&inner).unwrap().proxy.as_mut().unwrap().enabled = false;
     assert_eq!(proxy_use(&mut s, ProxyUse::CurrentSettings), ["vendor.helper.gone"]);
     assert!(proxy_use(&mut s, ProxyUse::UseAll).is_empty());
+}
+
+/// A preset holding two effects of the replaced kind: the first takes its place, the second is
+/// added (it does not overwrite the first).
+#[test]
+fn a_replacing_preset_with_two_effects_of_that_kind_keeps_both() {
+    let (mut s, a, b) = comp_with_two_solids();
+    let u1 = apply(&mut s, a, "Slider Control");
+    let u2 = apply(&mut s, a, "Slider Control");
+    s.execute("prop.set", json!({"layer": a, "path": "effects/#1/slider", "value": 1.0})).unwrap();
+    s.execute("prop.set", json!({"layer": a, "path": "effects/#2/slider", "value": 2.0})).unwrap();
+    s.state.selected_layers = vec![LayerId(a)];
+    s.state.selected_props = vec![(LayerId(a), u1), (LayerId(a), u2)];
+    let path = std::env::temp_dir().join(format!("ec-replace-two-{}.ecpreset", std::process::id()));
+    s.execute("anim.savePreset", json!({"path": path})).unwrap();
+    let uid = apply(&mut s, b, "Slider Control");
+    let r = s.execute("anim.applyPreset", json!({"path": path, "layers": [b], "replaceEffect": uid}));
+    std::fs::remove_file(&path).unwrap();
+    r.unwrap();
+    let fx: Vec<_> = layer(&s, b).effects().unwrap().groups().cloned().collect();
+    let values: Vec<_> = fx.iter().map(|g| g.get("slider").unwrap().value.clone()).collect();
+    assert_eq!(values, [KV::Scalar(1.0), KV::Scalar(2.0)]);
+    assert_eq!(fx[0].uid, uid);
+}
+
+/// Effect Controls' Presets menu: a preset applied with `replaceEffect` takes that effect's place
+/// (same uid, still one effect) with the preset's values.
+#[test]
+fn a_preset_can_replace_an_effect_in_place() {
+    let (mut s, a, b) = comp_with_two_solids();
+    let ua = apply(&mut s, a, "Slider Control");
+    s.execute("prop.set", json!({"layer": a, "path": "effects/#1/slider", "value": 42.0})).unwrap();
+    select_effect(&mut s, a, ua);
+    let path = std::env::temp_dir().join(format!("ec-replace-preset-{}.ecpreset", std::process::id()));
+    s.execute("anim.savePreset", json!({"path": path})).unwrap();
+    let uid = apply(&mut s, b, "Slider Control");
+    let r = s.execute("anim.applyPreset", json!({"path": path, "layers": [b], "replaceEffect": uid}));
+    std::fs::remove_file(&path).unwrap();
+    r.unwrap();
+    let fx: Vec<_> = layer(&s, b).effects().unwrap().groups().cloned().collect();
+    assert_eq!(fx.len(), 1);
+    assert_eq!(fx[0].uid, uid);
+    assert_eq!(fx[0].get("slider").unwrap().value, KV::Scalar(42.0));
 }

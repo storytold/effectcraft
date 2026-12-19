@@ -3108,6 +3108,7 @@ version = "0.26.0"
 dependencies = [
  "bytemuck",
  "effectcraft-effects",
+ "effectcraft-keyframe",
  "log",
  "serde",
  "serde_json",

@@ -253,6 +253,42 @@ fn helpers_scan(s: &mut Session, p: &Value) -> Result<Value> {
     if n > 0 {
         s.toast(format!("{n} effect(s) from effect helpers"));
     }
+    // A helper answers at once with the effects it knows; the rest (plug-ins it has to open: the
+    // first start, a new or updated plug-in) come with `load` of "". `background` (the app window's
+    // start) doesn't wait for them; everything else (a render, an agent, a script) does, so it
+    // never runs without an effect the project uses.
+    let mut r = r;
+    // Helpers started earlier count too: one may still be opening plug-ins in the background, and
+    // `load` waits for its turn.
+    let any = |v: &Value| v["helpers"].as_array().is_some_and(|v| !v.is_empty());
+    if !b_p(p, "background").unwrap_or(false) && (any(&r) || any(&(h.list)())) {
+        match (h.load)("") {
+            Ok(more) => {
+                let more = more["loaded"].as_array().cloned().unwrap_or_default();
+                if !more.is_empty() {
+                    s.toast(format!("{} more effect(s) from effect helpers", more.len()));
+                }
+                if let Some(v) = r["loaded"].as_array_mut() {
+                    v.extend(more);
+                }
+            }
+            Err(e) => log::info!("effect helpers: {e}"),
+        }
+    } else if r["helpers"].as_array().is_some_and(|v| !v.is_empty()) {
+        let load = h.load;
+        let spawned = std::thread::Builder::new().name("helpers-rest".into()).spawn(move || match load("") {
+            Ok(r) => {
+                let n = r["loaded"].as_array().map_or(0, Vec::len);
+                if n > 0 {
+                    crate::session::toast_later(format!("{n} more effect(s) from effect helpers"));
+                }
+            }
+            Err(e) => log::info!("effect helpers: {e}"),
+        });
+        if let Err(e) = spawned {
+            log::warn!("effect helpers: {e}");
+        }
+    }
     Ok(r)
 }
 
@@ -355,6 +391,289 @@ fn warning(s: &mut Session, p: &Value) -> Result<Value> {
         reads: None,
     };
     Ok(json!({"effect": uid, "warning": effectcraft_effects::warning(g, &mut |pr| ctx.value(layer, pr))}))
+}
+
+/// The plug-in behind effect `uid` of layer `lid` and its instance key (the one renders use).
+fn fx_plugin(
+    s: &Session,
+    cid: effectcraft_project::ItemId,
+    lid: LayerId,
+    uid: Uid,
+    cmd: &str,
+) -> Result<(std::sync::Arc<dyn effectcraft_effects::plugin::EffectPlugin>, u64)> {
+    let layer = s.project.comp(cid).and_then(|c| c.layer(lid)).ok_or(EngineError::NoComp)?;
+    let g = layer.effects().and_then(|fx| fx.groups().find(|g| g.uid == uid)).ok_or_else(|| bad(cmd, "no such effect"))?;
+    let GroupKind::Effect { effect } = &g.kind else { return Err(bad(cmd, "not an effect")) };
+    let plugin = effectcraft_effects::plugin::plugin(effect).ok_or_else(|| bad(cmd, "not a plug-in effect"))?;
+    // `effectcraft_effects::plugin::ctx_instance_key` of a render of this effect.
+    Ok((plugin, (1u64 << 32) | u64::from(uid as u32)))
+}
+
+/// Store what a plug-in set on its own parameters (one undo step; nothing when there is none); an
+/// animated one gets a key at layer time `at`.
+fn store_plugin_changes(
+    s: &mut Session,
+    cid: effectcraft_project::ItemId,
+    lid: LayerId,
+    uid: Uid,
+    at: Tick,
+    m: &effectcraft_effects::plugin::PluginManifest,
+    changes: &[effectcraft_effects::plugin::ParamChange],
+) -> Result<usize> {
+    use effectcraft_effects::plugin::PluginParamKind as K;
+    use effectcraft_keyframe::Value as V;
+    let vals: Vec<(String, V)> = changes
+        .iter()
+        .filter_map(|c| {
+            let kind = &m.params.iter().find(|p| p.id == c.id)?.kind;
+            let n = |i: usize| c.values.get(i).copied().filter(|v| v.is_finite());
+            let v = match kind {
+                K::Text { .. } | K::Hidden { .. } => V::Str(c.text.clone()?),
+                K::Slider { .. } | K::Angle { .. } => V::Scalar(n(0)?),
+                K::Checkbox { .. } => V::Bool(n(0)? != 0.0),
+                K::Popup { .. } => V::Enum(n(0)?.max(0.0) as u32),
+                K::Point { .. } => V::Vec2([n(0)?, n(1)?]),
+                K::Point3 { .. } => V::Vec3([n(0)?, n(1)?, n(2)?]),
+                K::Color { .. } => V::Color([n(0)?, n(1)?, n(2)?, n(3).unwrap_or(1.0)]),
+                K::Layer | K::Button => return None,
+            };
+            Some((c.id.clone(), v))
+        })
+        .collect();
+    if vals.is_empty() {
+        return Ok(0);
+    }
+    s.edit("Plug-in Change", None, |proj, _| {
+        let g = layer_mut(proj, cid, lid)?.props.find_group_mut(uid).ok_or_else(|| bad("effect.pressButton", "the effect is gone"))?;
+        let mut n = 0;
+        for (id, v) in &vals {
+            if let Some(pr) = g.prop_mut(id) {
+                pr.set_value_at(at, v.clone());
+                n += 1;
+            }
+        }
+        Ok(n)
+    })
+}
+
+/// `effect.pressButton`: press a plug-in effect's push button,
+/// then store the parameters the plug-in set in response.
+fn press_button(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "effect.pressButton";
+    let (cid, lid, uid) = find_fx(s, p, cmd)?;
+    let param = str_p(p, "param").ok_or_else(|| bad(cmd, "missing `param` (the button's id)"))?.to_string();
+    let (plugin, key) = fx_plugin(s, cid, lid, uid, cmd)?;
+    let m = plugin.manifest().clone();
+    if !m.params.iter().any(|q| q.id == param && q.kind == effectcraft_effects::plugin::PluginParamKind::Button) {
+        return Err(bad(cmd, format!("`{param}` is not a button of {}", m.name)));
+    }
+    if plugin_job_running(uid) {
+        return Err(bad(cmd, "still working on the last press"));
+    }
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
+    let g = layer.effects().and_then(|fx| fx.groups().find(|g| g.uid == uid)).ok_or_else(|| bad(cmd, "no such effect"))?;
+    let t = super::time_p(s, p, Some(comp));
+    let ctx = effectcraft_render::EvalCtx {
+        project: &s.project,
+        comp_id: cid,
+        comp,
+        time: t,
+        expr: s.expr.as_deref(),
+        footage: None,
+        property_overrides: &[],
+        media_overrides: &[],
+        reads: None,
+    };
+    let params = effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(layer, pr));
+    let (w, h) = effectcraft_render::source_size(&s.project, layer);
+    let flat = effectcraft_effects::plugin::flatten_params(&m, &params, [0.0; 2], 1.0, [f64::from(w), f64::from(h)]);
+    let texts = effectcraft_effects::plugin::flatten_texts(&m, &params);
+    let lt = layer.layer_time(t).seconds();
+    let pp = effectcraft_effects::plugin::PluginParams { manifest: &m, flat: &flat, texts: &texts };
+    let changes = plugin.press(&param, &pp, lt, [f64::from(w), f64::from(h)], key).map_err(|e| bad(cmd, &e))?;
+    let at = layer.layer_time(t);
+    let stored = store_plugin_changes(s, cid, lid, uid, at, &m, &changes)?;
+    let found = load_found(s, uid, &changes);
+    Ok(json!({"effect": uid, "changed": stored, "found": found}))
+}
+
+/// The background work a button press started (see [`load_found`]), per effect: `None` while it
+/// runs, then the parameter and text to set when Effect Controls next asks (`effect.pluginChanges`).
+static PLUGIN_JOBS: std::sync::Mutex<Vec<(Uid, Option<(String, String)>)>> = std::sync::Mutex::new(Vec::new());
+
+fn plugin_jobs() -> std::sync::MutexGuard<'static, Vec<(Uid, Option<(String, String)>)>> {
+    PLUGIN_JOBS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether a press of effect `uid`'s button is still being worked on (its button shows gray).
+pub fn plugin_job_running(uid: Uid) -> bool {
+    plugin_jobs().iter().any(|(u, done)| *u == uid && done.is_none())
+}
+
+/// A helper's button reply may carry folders it found, one per line: `ec.loadPaths` (plug-ins,
+/// loaded now through the helpers, as Load Plug-ins Through Helper) and `ec.presetPaths` (vendor
+/// presets, listed in Effects & Presets), and `ec.doneParam` with `ec.doneText`: the text parameter
+/// to set when that is done, `{effects}` and `{presets}` filled in. Says what it added.
+fn load_found(s: &mut Session, uid: Uid, changes: &[effectcraft_effects::plugin::ParamChange]) -> Value {
+    let lines = |id: &str| -> Vec<String> {
+        changes
+            .iter()
+            .filter(|c| c.id == id)
+            .filter_map(|c| c.text.as_deref())
+            .flat_map(str::lines)
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let (plugins, presets) = (lines("ec.loadPaths"), lines("ec.presetPaths"));
+    if plugins.is_empty() && presets.is_empty() {
+        return Value::Null;
+    }
+    let text = |id: &str| changes.iter().find(|c| c.id == id).and_then(|c| c.text.clone());
+    let done = text("ec.doneParam").zip(text("ec.doneText"));
+    let mut errors = vec![];
+    let mut load = vec![];
+    // As `effect.helpers.load` would be: refused for scripts without file access and for confined
+    // agents (the desktop's and the headless backend's gate).
+    if let Ok(h) = helper_hooks(s, "effect.helpers.load") {
+        for f in &plugins {
+            if let Err(e) = s.check_gate("effect.helpers.load", &json!({ "path": f })) {
+                errors.push(format!("{f}: {e}"));
+                continue;
+            }
+            load.push((h.load, f.clone()));
+        }
+    }
+    // The preset folders are listed as anim.refreshPluginPresets would list them.
+    let presets = if presets.is_empty() {
+        presets
+    } else if let Err(e) = s.check_gate("anim.refreshPluginPresets", &json!({ "folders": presets })) {
+        errors.push(format!("preset folders: {e}"));
+        vec![]
+    } else {
+        presets
+    };
+    if load.is_empty() && presets.is_empty() {
+        return json!({"folders": plugins.len(), "errors": errors});
+    }
+    // In the background: opening a new folder's plug-ins can take minutes. The effects appear as
+    // they register; the toast says what was added when done.
+    let store = super::plugin_preset_index::store(s);
+    let folders = plugins.len();
+    plugin_jobs().retain(|(u, _)| *u != uid);
+    plugin_jobs().push((uid, None));
+    let job = move || {
+        let (mut effects, mut failed) = (0, 0);
+        for (load, f) in load {
+            match load(&f) {
+                Ok(r) => effects += r["loaded"].as_array().map_or(0, Vec::len),
+                Err(e) => {
+                    log::warn!("{f}: {e}");
+                    failed += 1;
+                }
+            }
+        }
+        // After the load, so presets of the new effects find them.
+        let before = super::plugin_preset_index::total(store.as_ref());
+        // (a list that could not be saved adds nothing; `rebuild` logged why)
+        let n = super::plugin_preset_index::rebuild(store.as_ref(), &presets).map_or(0, |n| n.saturating_sub(before));
+        let failed = if failed > 0 { format!("; {failed} folder(s) could not load (see the log)") } else { String::new() };
+        crate::session::toast_later(format!("Found {folders} folder(s), added {effects} effect(s) and {n} preset(s){failed}"));
+        let all = super::plugin_preset_index::total(store.as_ref());
+        let shown = done.map(|(param, t)| (param, format!("{}{failed}", t.replace("{effects}", &effects.to_string()).replace("{presets}", &all.to_string()))));
+        for j in plugin_jobs().iter_mut().filter(|(u, _)| *u == uid) {
+            // An empty parameter: nothing to set, the job just ends.
+            j.1 = Some(shown.clone().unwrap_or_default());
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("search-found".into()).spawn(job) {
+        plugin_jobs().retain(|(u, _)| *u != uid);
+        errors.push(format!("could not start the search's loading: {e}"));
+    }
+    json!({"folders": folders, "errors": errors})
+}
+
+/// `effect.pluginChanges`: store what a plug-in effect set on its own since last asked (from a
+/// window one of its buttons opened). Effect Controls asks about once a second.
+fn plugin_changes(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "effect.pluginChanges";
+    let (cid, lid, uid) = find_fx(s, p, cmd)?;
+    let (plugin, key) = fx_plugin(s, cid, lid, uid, cmd)?;
+    let (changes, at) = {
+        let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+        let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
+        let index = layer.effects().and_then(|fx| fx.groups().position(|g| g.uid == uid)).ok_or_else(|| bad(cmd, "no such effect"))?;
+        let t = super::time_p(s, p, Some(comp));
+        let at = layer.layer_time(t);
+        let mut changes = plugin.changes_with(key, &ButtonHost { s, cid, comp, layer, index, time: t });
+        // A background job a press started has ended: its closing text.
+        let mut jobs = plugin_jobs();
+        if let Some(i) = jobs.iter().position(|(u, done)| *u == uid && done.is_some())
+            && let (_, Some((param, text))) = jobs.remove(i)
+            && !param.is_empty()
+        {
+            changes.push(effectcraft_effects::plugin::ParamChange { id: param, values: vec![], text: Some(text) });
+        }
+        (changes, at)
+    };
+    let stored = store_plugin_changes(s, cid, lid, uid, at, plugin.manifest(), &changes)?;
+    Ok(json!({"effect": uid, "changed": stored}))
+}
+
+/// What a plug-in's own window (opened by a button) reads between renders: the effect's input at
+/// any layer time, rendered here on request.
+struct ButtonHost<'a> {
+    s: &'a Session,
+    cid: effectcraft_project::ItemId,
+    comp: &'a effectcraft_project::Comp,
+    layer: &'a Layer,
+    index: usize,
+    time: Tick,
+}
+
+impl effectcraft_effects::plugin::PluginHost for ButtonHost<'_> {
+    fn input_at(&self, layer_time: f64) -> Option<effectcraft_effects::plugin::PluginImage> {
+        let s = self.s;
+        let ctx = effectcraft_render::EvalCtx {
+            project: &s.project,
+            comp_id: self.cid,
+            comp: self.comp,
+            time: self.layer.comp_time(Tick::from_seconds_f64(layer_time)),
+            expr: s.expr.as_deref(),
+            footage: None,
+            property_overrides: &[],
+            media_overrides: &[],
+            reads: None,
+        };
+        let mut r = effectcraft_render::Renderer::new(&s.project, &*s.footage, effectcraft_render::RenderOpts::default());
+        r.expr = s.expr.as_deref();
+        r.cache = Some(&s.layer_cache);
+        let b = r.layer_input(&ctx, self.layer, self.index)?;
+        Some(effectcraft_effects::plugin::PluginImage {
+            width: b.img.width,
+            height: b.img.height,
+            pixels: b.img.data.clone(),
+            origin: b.offset,
+            scale: b.scale,
+        })
+    }
+    fn layer_input(&self, _: &str, _: f64) -> Option<effectcraft_effects::plugin::PluginImage> {
+        None
+    }
+    fn params_at(&self, _: f64) -> Option<(Vec<f64>, Vec<String>)> {
+        None
+    }
+    fn frame_rate(&self) -> f64 {
+        self.comp.frame_rate.as_f64()
+    }
+    fn time(&self) -> f64 {
+        self.layer.layer_time(self.time).seconds()
+    }
+    fn frame_range(&self) -> Option<(f64, f64)> {
+        effectcraft_render::eval::plugin_span(&self.s.project, self.layer)
+    }
 }
 
 /// A colour parameter's eyedropper on a keyer (Effect Controls): the colour of the effect's input
@@ -1351,6 +1670,24 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("effect.setLabel", "Effect Label", [], None, "{layer?, effect, label: name|index 0-16 (None clears)}", has_layers, set_label),
         cmd!("effect.reorder", "Reorder Effect", [], None, "{layer?, effect, index}", has_layers, reorder),
         cmd!("effect.duplicate", "Duplicate Effect", [], None, "{layer?, effect}", has_layers, duplicate),
+        cmd!(
+            "effect.pressButton",
+            "Press Effect Button",
+            [],
+            None,
+            "{layer?, effect: index|uid|name, param: button id, time?} → {effect, changed} — presses a plug-in effect's push button and stores what the plug-in set",
+            has_layers,
+            press_button
+        ),
+        cmd!(
+            "effect.pluginChanges",
+            "Plug-in Changes",
+            [],
+            None,
+            "{layer?, effect: index|uid|name} → {effect, changed} — stores parameters a plug-in effect set on its own (from a window its button opened)",
+            has_layers,
+            plugin_changes
+        ),
         cmd!("effect.copy", "Copy Effects", [], None, "{layer?, effect? | effects?: [uid|name|index]} (default: the selected effects)", has_layers, copy),
         cmd!("effect.paste", "Paste Effects", [], None, "{layers?} — adds the copied effects to the layers", has_layers, paste),
         cmd!("effect.reset", "Reset Effect", [], None, "{layer?, effect}", has_layers, reset),
@@ -1410,7 +1747,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scan for Effect Helpers",
             [],
             None,
-            "{retry?} → {paths, helpers, loaded, errors}: starts the effect helpers installed in helpers/ next to the app, helpers/ in the settings folder and EFFECTCRAFT_HELPER_PATH, and adds their effects; retry turns effects that kept stopping their helper back on",
+            "{retry?, background?} → {paths, helpers, loaded, errors}: starts the effect helpers installed in helpers/ next to the app, helpers/ in the settings folder and EFFECTCRAFT_HELPER_PATH, and adds their effects; retry turns effects that kept stopping their helper back on; background returns once the helpers answer and adds the effects they still have to open later",
             has_helpers,
             helpers_scan
         ),

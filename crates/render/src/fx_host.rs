@@ -160,6 +160,10 @@ impl EffectHost for FxHost<'_, '_, '_> {
         Some(self.ctx.at(self.layer.comp_time(lt)).value_at_layer_time(self.layer, p, lt))
     }
 
+    fn levels(&self) -> Option<f32> {
+        self.r.pipe().levels
+    }
+
     fn param_is_static(&self, effect_index: usize, id: &str) -> bool {
         let Some(p) = effect_param(self.layer, effect_index, id) else { return false };
         let Some(o) = self.ctx.property_overrides.iter().rev().find(|o| o.layer == self.layer.id && o.prop == p.uid) else {

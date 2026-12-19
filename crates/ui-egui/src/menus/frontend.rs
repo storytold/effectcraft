@@ -727,7 +727,7 @@ pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) ->
             Ask::Folder => crate::FileDialog::Folder,
             Ask::Import(more) => crate::FileDialog::Open { exts: importable(more).iter().map(|e| e.to_string()).collect(), many: key == "paths" },
             Ask::OpenProject => crate::FileDialog::OpenProject,
-            Ask::Open(exts) => crate::FileDialog::Open { exts: exts.iter().map(|e| e.to_string()).collect(), many: false },
+            Ask::Open(exts) => crate::FileDialog::Open { exts: exts.iter().map(|e| e.to_string()).chain(helper_presets(app, id)).collect(), many: false },
             Ask::OpenFootage(more) => crate::FileDialog::Open { exts: footage(more).iter().map(|e| e.to_string()).collect(), many: false },
             Ask::Save(default) => crate::FileDialog::save(&default),
         };
@@ -757,7 +757,9 @@ pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) ->
         }
         Ask::Open(exts) => {
             let Some(f) = app.hooks.pick_files.as_ref() else { return Some(Err("no file dialog available (pass `path`)".into())) };
-            f(exts).first().map(|s| json!(s))
+            let more = helper_presets(app, id);
+            let all: Vec<&str> = exts.iter().copied().chain(more.iter().map(String::as_str)).collect();
+            f(&all).first().map(|s| json!(s))
         }
         Ask::OpenFootage(more) => {
             let Some(f) = app.hooks.pick_files.as_ref() else { return Some(Err("no file dialog available (pass `path`)".into())) };
@@ -978,4 +980,20 @@ pub(super) fn zoom_step(cur: f32, ppp: f32, zoom_in: bool) -> f32 {
         STEPS.iter().rev().copied().find(|s| *s < shown - 1e-3).unwrap_or(0.015)
     };
     next / ppp
+}
+
+/// For `anim.applyPreset`: the preset file extensions the running effect helpers read.
+fn helper_presets(app: &EffectcraftApp, id: &str) -> Vec<String> {
+    let Some(h) = app.session.helpers.filter(|_| id == "anim.applyPreset") else { return vec![] };
+    let list = (h.list)();
+    let mut v: Vec<String> = list["helpers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|h| h["presets"].as_array().cloned().unwrap_or_default())
+        .filter_map(|e| e.as_str().map(str::to_ascii_lowercase))
+        .collect();
+    v.sort();
+    v.dedup();
+    v
 }
