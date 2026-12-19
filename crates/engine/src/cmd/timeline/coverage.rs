@@ -19,9 +19,14 @@ fn mismatch(project: &Project, cid: ItemId, layer: &effectcraft_project::Layer) 
     )
 }
 
+/// A carrier layer. A composition's children are sorted by `in_point`, and
+/// `reach` is the latest out point among this child and the ones before it.
+#[derive(Clone, Copy)]
 struct Child {
     index: usize,
     overridden: bool,
+    in_point: Tick,
+    reach: Tick,
 }
 
 /// Index once, not once per frame. A carrier may occur through several
@@ -63,11 +68,21 @@ impl Scan<'_> {
         // Solo is a renderer switch. Editable interchange sequences retain
         // every enabled video clip until a movie replaces that subtree.
         let solo = !editable && comp.any_solo();
-        for i in 0..self.children.get(&cid).map_or(0, Vec::len) {
-            self.charge()?;
-            let child = &self.children[&cid][i];
+        // Only layers that start by `t` can be active, and the running maximum of
+        // out points stops the walk back at the first child nothing earlier outlasts.
+        let (first, end) = self.children.get(&cid).map_or((0, 0), |list| {
+            let end = list.partition_point(|child| child.in_point <= t);
+            let first = list[..end].iter().rposition(|child| child.reach <= t).map_or(0, |i| i + 1);
+            (first, end)
+        });
+        for i in first..end {
+            let child = self.children[&cid][i];
             let layer = &comp.layers[child.index];
-            if !layer.has_video() || !layer.is_active_at(t) || (solo && !layer.switches.solo) {
+            if !layer.is_active_at(t) {
+                continue;
+            }
+            self.charge()?;
+            if !layer.has_video() || (solo && !layer.switches.solo) {
                 continue;
             }
             let LayerSource::Comp { item } = layer.source else { continue };
@@ -215,7 +230,15 @@ fn required_within(mut scan: Scan<'_>, project: &Project, root: ItemId, plan: &[
             if overridden && scan.movies.contains(&(cid, layer.id)) {
                 required.insert((cid, layer.id));
             }
-            scan.children.entry(cid).or_default().push(Child { index, overridden });
+            scan.children.entry(cid).or_default().push(Child { index, overridden, in_point: layer.in_point, reach: layer.out_point });
+        }
+    }
+    for list in scan.children.values_mut() {
+        list.sort_by_key(|child| child.in_point);
+        let mut reach = Tick(i64::MIN);
+        for child in list {
+            reach = reach.max(child.reach);
+            child.reach = reach;
         }
     }
 
@@ -326,4 +349,38 @@ fn movie_scans_continue_the_root_scan_budget() {
     back.source = LayerSource::Comp { item: host };
     back.switches.video = false;
     assert_eq!(check(&cyclic, &both, STEPS), Ok(HashSet::new()));
+}
+
+/// Sequential overridden instances cost only the frames each one shows, not
+/// every frame times every instance: 60 clips over 5 minutes at 30 fps.
+#[test]
+fn many_sequential_overridden_instances_stay_within_the_budget() {
+    use serde_json::json;
+
+    let mut s = crate::Session::default();
+    s.execute("comp.new", json!({"name": "Inner", "width": 16, "height": 16, "frameRate": 30, "duration": 5})).unwrap();
+    let inner = s.active_comp_id().unwrap();
+    let red = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].clone();
+    let fade = s.execute("essential.addProperty", json!({"layer": red, "path": "transform/opacity", "name": "Fade"})).unwrap()["controls"][0].clone();
+    s.execute("comp.new", json!({"name": "Host", "width": 16, "height": 16, "frameRate": 30, "duration": 300})).unwrap();
+    let host = s.active_comp_id().unwrap();
+    let mut movies = vec![];
+    for i in 0..60u32 {
+        let id = s.execute("layer.addItem", json!({"item": inner.0, "time": f64::from(i) * 5.0})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("essential.set", json!({"comp": host.0, "layer": id, "control": fade, "value": 10 + i})).unwrap();
+        movies.push((host, LayerId(id)));
+    }
+    let ctl = TaskCtl::default();
+    let scan = Scan {
+        expr: s.expr.as_deref(),
+        footage: s.footage.as_ref(),
+        ctl: &ctl,
+        children: HashMap::new(),
+        movies: HashSet::new(),
+        editable: Vec::new(),
+        needed: HashMap::new(),
+        steps: STEPS,
+    };
+    // Each of the 9000 frames needs a few visits. Visiting all 60 carriers per frame, twice, would not fit.
+    assert_eq!(required_within(scan, &s.project, host, &movies), Ok(movies.iter().copied().collect()));
 }
