@@ -481,6 +481,11 @@ fn fake_app() -> u16 {
 
 /// [`fake_app`], answering `render.frame` with `render_frame`.
 fn fake_app_with(render_frame: fn(&Session, &Value) -> Value) -> u16 {
+    fake_app_logged(render_frame, None)
+}
+
+/// [`fake_app_with`], appending every request it receives (`{id, method, params}`) to `log`.
+fn fake_app_logged(render_frame: fn(&Session, &Value) -> Value, log: Option<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -489,6 +494,9 @@ fn fake_app_with(render_frame: fn(&Session, &Value) -> Value) -> u16 {
         let mut session = Session::default();
         for line in BufReader::new(stream).lines() {
             let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if let Some(log) = &log {
+                log.lock().unwrap().push(msg.clone());
+            }
             let p = &msg["params"];
             let reply = match msg["method"].as_str().unwrap() {
                 "engine.execute" => match session.execute(p["command"].as_str().unwrap(), p["params"].clone()) {
@@ -2086,4 +2094,252 @@ fn stdio_batch_transcript() {
     assert_eq!(replies[1]["error"]["code"], -32600);
     assert_eq!(replies[2], json!([{"jsonrpc": "2.0", "id": 2, "result": {}}]));
     assert_eq!(replies[3], json!({"jsonrpc": "2.0", "id": 3, "result": {}}));
+}
+
+/// A session that imports files and renders with an exporter that writes its file at once.
+fn rendering_session() -> Session {
+    let mut session = effectcraft_host::session();
+    session.exporter = Some(std::sync::Arc::new(SlowExporter { steps: 0, gate: None }));
+    session
+}
+
+/// Imports `footage` and shows it in comp `C`.
+fn comp_with_footage(s: &mut McpServer, footage: &std::path::Path) {
+    call_json(s, "execute_command", json!({"command": "comp.new", "params": {"name": "C", "width": 8, "height": 8}}));
+    let imported = call_json(s, "execute_command", json!({"command": "file.import", "params": {"paths": [footage]}}));
+    let item = imported["items"][0].as_u64().or_else(|| imported["item"].as_u64()).unwrap_or_else(|| panic!("{imported}"));
+    call_json(s, "execute_command", json!({"command": "layer.addItem", "params": {"comp": "C", "item": item}}));
+}
+
+/// Queues comp `C` to `out`; returns the queue item's id.
+fn queue_comp(s: &mut McpServer, out: &std::path::Path) -> u64 {
+    call_json(s, "execute_command", json!({"command": "renderQueue.add", "params": {"comp": "C", "output": out}}));
+    call_json(s, "execute_command", json!({"command": "renderQueue.list"}))["items"][0]["id"].as_u64().unwrap()
+}
+
+/// Queue the item again (a refused item is left failed).
+fn requeue(s: &mut McpServer, item: u64) {
+    call_json(s, "execute_command", json!({"command": "renderQueue.setRender", "params": {"item": item, "render": true}}));
+}
+
+/// The text of an error reply.
+fn error_text(s: &mut McpServer, name: &str, args: Value) -> String {
+    let (c, err) = call(s, name, args);
+    assert!(err, "expected an error: {c:?}");
+    c[0]["text"].as_str().unwrap().to_string()
+}
+
+/// #4365: a render that would leave out footage fails instead of writing the file, over
+/// `execute_command`, `command_run` and inside a `batch`; `allowMissing` renders it anyway.
+#[test]
+fn a_render_with_missing_footage_fails_over_mcp_unless_allowed() {
+    let dir = std::env::temp_dir().join(format!("ec-mcp-missing-footage-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (clip, out) = (dir.join("clip.png"), dir.join("out.mp4"));
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255])).save(&clip).unwrap();
+    let mut s = McpServer::new(Backend::headless(rendering_session()));
+    comp_with_footage(&mut s, &clip);
+    let item = queue_comp(&mut s, &out);
+    std::fs::remove_file(&clip).unwrap();
+
+    let e = error_text(&mut s, "execute_command", json!({"command": "renderQueue.render"}));
+    assert!(e.contains("clip.png") && e.contains("is missing") && e.contains("allowMissing"), "{e}");
+    assert!(!out.exists(), "nothing was written");
+    requeue(&mut s, item);
+    let e = error_text(&mut s, "command_run", json!({"id": "renderQueue.render", "params": {"wait": true}}));
+    assert!(e.contains("clip.png"), "{e}");
+    requeue(&mut s, item);
+    let e = error_text(&mut s, "batch", json!({"steps": [{"command": "renderQueue.render"}]}));
+    assert!(e.contains("clip.png"), "a render inside a batch: {e}");
+    assert!(!out.exists());
+
+    requeue(&mut s, item);
+    call_json(&mut s, "command_run", json!({"id": "renderQueue.render", "params": {"allowMissing": true}}));
+    assert!(out.exists(), "allowMissing renders without the footage");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #4365: footage a project names outside the read roots is not read, so a render that needs it
+/// fails (its file is there, so only the roots keep it out) unless `allowMissing` is given.
+#[test]
+fn a_render_with_footage_outside_the_read_roots_fails_unless_allowed() {
+    use crate::confine::Confinement;
+    let base = std::env::temp_dir().join(format!("ec-mcp-roots-footage-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (read, write, outside) = (base.join("in"), base.join("out"), base.join("elsewhere"));
+    for d in [&read, &write, &outside] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let secret = outside.join("secret.png");
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255])).save(&secret).unwrap();
+    // A project in the read root that shows the outside file, made without roots.
+    let project = read.join("p.ecproj");
+    let mut s = McpServer::new(Backend::headless(rendering_session()));
+    comp_with_footage(&mut s, &secret);
+    call_json(&mut s, "save_project", json!({"path": project}));
+
+    let mut s = McpServer::new(Backend::headless(rendering_session()));
+    s.backend().confine(Confinement::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap());
+    call_json(&mut s, "open_project", json!({"path": project}));
+    let out = write.join("out.mp4");
+    let item = queue_comp(&mut s, &out);
+    let e = error_text(&mut s, "execute_command", json!({"command": "renderQueue.render"}));
+    assert!(e.contains("outside the automation read roots"), "{e}");
+    assert!(!out.exists(), "nothing was written");
+    requeue(&mut s, item);
+    call_json(&mut s, "execute_command", json!({"command": "renderQueue.render", "params": {"allowMissing": true}}));
+    assert!(out.exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// #4365: the missing-footage default also holds when a batch step takes its params from an earlier
+/// result (refused: the default cannot be set on what is not known yet) and when `allowMissing`
+/// is `null` (unset, so off); a value that is neither is the engine's to refuse.
+#[test]
+fn the_missing_footage_default_holds_for_reference_params_and_null() {
+    let dir = std::env::temp_dir().join(format!("ec-mcp-missing-default-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (clip, out) = (dir.join("clip.png"), dir.join("out.mp4"));
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255])).save(&clip).unwrap();
+    let mut s = McpServer::new(Backend::headless(rendering_session()));
+    comp_with_footage(&mut s, &clip);
+    let item = queue_comp(&mut s, &out);
+    std::fs::remove_file(&clip).unwrap();
+
+    let steps = json!({"steps": [{"command": "renderQueue.list"}, {"command": "renderQueue.render", "params": "$1"}]});
+    let e = error_text(&mut s, "batch", steps);
+    assert!(e.contains("not a reference"), "{e}");
+    assert!(!out.exists(), "nothing was rendered");
+    let e = error_text(&mut s, "execute_command", json!({"command": "renderQueue.render", "params": {"allowMissing": null}}));
+    assert!(e.contains("clip.png") && e.contains("is missing"), "{e}");
+    requeue(&mut s, item);
+    let steps = json!({"steps": [{"command": "renderQueue.render", "params": {"allowMissing": null}}]});
+    let e = error_text(&mut s, "batch", steps);
+    assert!(e.contains("clip.png"), "{e}");
+    requeue(&mut s, item);
+    let e = error_text(&mut s, "execute_command", json!({"command": "renderQueue.render", "params": {"allowMissing": "false"}}));
+    assert!(e.contains("allowMissing"), "{e}");
+    assert!(!out.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `undo`, `redo` and `history` tools pass `expect` on: a state id that is not the current
+/// one is refused, naming both ids and changing nothing; the current one works as without it.
+#[test]
+fn undo_redo_and_history_tools_refuse_a_wrong_expect() {
+    let mut s = server();
+    call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "Main"}}));
+    let current = |s: &mut McpServer| -> String {
+        let h = call_json(s, "history", json!({}));
+        h["states"].as_array().unwrap().iter().find(|n| n["current"] == true).unwrap()["id"].as_str().unwrap().to_string()
+    };
+    let solid = |s: &mut McpServer, name: &str| {
+        call_json(s, "execute_command", json!({"command": "layer.newSolid", "params": {"name": name, "color": "#ff0000", "width": 10, "height": 10}}));
+    };
+    solid(&mut s, "A");
+    let a = current(&mut s);
+    solid(&mut s, "B");
+    let b = current(&mut s);
+
+    let (c, err) = call(&mut s, "undo", json!({"expect": a}));
+    let text = c[0]["text"].as_str().unwrap();
+    assert!(err && text.contains(&format!("`{a}`")) && text.contains(&format!("`{b}`")), "{c:?}");
+    assert_eq!(current(&mut s), b, "a refused undo changes nothing");
+    call_json(&mut s, "undo", json!({"expect": b}));
+    assert_eq!(current(&mut s), a);
+
+    let (c, err) = call(&mut s, "redo", json!({"expect": b}));
+    assert!(err && c[0]["text"].as_str().unwrap().contains(&format!("`{b}`")), "{c:?}");
+    assert_eq!(current(&mut s), a);
+    call_json(&mut s, "redo", json!({"expect": a}));
+    assert_eq!(current(&mut s), b);
+
+    let (c, err) = call(&mut s, "history", json!({"goto": a, "expect": a}));
+    assert!(err && c[0]["text"].as_str().unwrap().contains(&format!("`{b}`")), "{c:?}");
+    assert_eq!(current(&mut s), b);
+    call_json(&mut s, "history", json!({"goto": a, "expect": b}));
+    assert_eq!(current(&mut s), a);
+}
+
+/// The id of the current state in the `history` tool's listing.
+fn current_state(s: &mut McpServer) -> String {
+    let h = call_json(s, "history", json!({}));
+    h["states"].as_array().unwrap().iter().find(|n| n["current"] == true).unwrap()["id"].as_str().unwrap().to_string()
+}
+
+fn new_solid(s: &mut McpServer, name: &str) {
+    call_json(s, "execute_command", json!({"command": "layer.newSolid", "params": {"name": name, "color": "#ff0000", "width": 10, "height": 10}}));
+}
+
+/// Several steps with `expect` are one guarded call: a wrong id refuses all of them, an id read
+/// before another controller's edit refuses the next call and leaves that edit alone, and when the
+/// history runs out `steps` in the answer says how many were taken.
+#[test]
+fn multi_step_undo_and_redo_are_guarded_as_one_call() {
+    let mut s = server();
+    call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "Main"}}));
+    new_solid(&mut s, "A");
+    let a = current_state(&mut s);
+    new_solid(&mut s, "B");
+    new_solid(&mut s, "C");
+    let c = current_state(&mut s);
+
+    let (r, err) = call(&mut s, "undo", json!({"steps": 2, "expect": a}));
+    let text = r[0]["text"].as_str().unwrap();
+    assert!(err && text.contains(&format!("`{a}`")) && text.contains(&format!("`{c}`")), "{r:?}");
+    assert_eq!(current_state(&mut s), c, "a refused call takes back no step");
+
+    let done = call_json(&mut s, "undo", json!({"steps": 2, "expect": c}));
+    assert_eq!(done["steps"], 2, "{done}");
+    assert_eq!(current_state(&mut s), a);
+    // Only two steps can be put back: the answer counts them.
+    let done = call_json(&mut s, "redo", json!({"steps": 5, "expect": a}));
+    assert_eq!(done["steps"], 2, "{done}");
+    assert_eq!(current_state(&mut s), c);
+
+    // Another controller edits after the id was read: the guarded call is refused and the edit
+    // stays, instead of being the target of a later step.
+    call_json(&mut s, "undo", json!({"expect": c}));
+    let held = current_state(&mut s);
+    new_solid(&mut s, "D");
+    let d = current_state(&mut s);
+    let (r, err) = call(&mut s, "undo", json!({"steps": 2, "expect": held}));
+    let text = r[0]["text"].as_str().unwrap();
+    assert!(err && text.contains(&format!("`{held}`")) && text.contains(&format!("`{d}`")), "{r:?}");
+    assert_eq!(current_state(&mut s), d);
+}
+
+/// Bridged, the tool sends one `engine.execute` for all steps, carrying `steps` and the guard, so
+/// an edit by the window or another controller cannot fall between two requests; an id that is no
+/// longer current comes back as the app's refusal and nothing is taken back.
+#[test]
+fn bridged_multi_step_undo_is_one_guarded_request() {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let port = fake_app_logged(fake_render_frame, Some(log.clone()));
+    let mut s = McpServer::new(Backend::bridge(&port.to_string(), crate::SignIn::None).unwrap());
+    call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "Main"}}));
+    for name in ["A", "B", "C"] {
+        new_solid(&mut s, name);
+    }
+    let c = current_state(&mut s);
+    let requests = |command: &str| -> Vec<Value> {
+        let log = log.lock().unwrap();
+        log.iter().filter(|m| m["method"] == "engine.execute" && m["params"]["command"] == command).map(|m| m["params"]["params"].clone()).collect()
+    };
+
+    let done = call_json(&mut s, "undo", json!({"steps": 2, "expect": c}));
+    assert_eq!(done["steps"], 2, "{done}");
+    assert_eq!(requests("edit.undo"), [json!({"steps": 2, "expect": c})], "one request for both steps");
+
+    // The id read before another controller's edit no longer matches: the app refuses the request.
+    let held = current_state(&mut s);
+    new_solid(&mut s, "D");
+    let d = current_state(&mut s);
+    let (r, err) = call(&mut s, "undo", json!({"steps": 2, "expect": held}));
+    let text = r[0]["text"].as_str().unwrap();
+    assert!(err && text.contains(&format!("`{held}`")) && text.contains(&format!("`{d}`")), "{r:?}");
+    assert_eq!(current_state(&mut s), d, "the other edit was not taken back");
+    assert_eq!(requests("edit.undo").len(), 2, "the refused call was one request too");
 }

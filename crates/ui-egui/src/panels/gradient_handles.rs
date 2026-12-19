@@ -91,7 +91,10 @@ pub fn viewer_hook(
                     && let Some(lp) = fw::comp_to_layer(&pm, map.to_comp(pos))
                 {
                     let key = super::effect_controls::gesture_key(ui, id, resp.drag_started());
-                    actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": pr.uid, "value": [lp[0], lp[1]], "merge": key})));
+                    actions.push((
+                        "prop.set".into(),
+                        json!({"layer": layer.id.0, "prop": pr.uid, "value": [lp[0], lp[1]], "merge": key, "editAllSelected": true}),
+                    ));
                 }
             }
         }

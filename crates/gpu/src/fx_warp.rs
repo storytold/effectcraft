@@ -33,16 +33,7 @@ pub(crate) const KERNELS: &[&str] = &[
 ];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.distort.warp",
-    "ec.distort.bezierwarp",
-    "ec.distort.ccbendit",
-    "ec.distort.ccpageturn",
-    "ec.distort.smear",
-    "ec.distort.reshape",
-    "ec.stylize.coloremboss",
-    "ec.stylize.cartoon",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::WARP;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {

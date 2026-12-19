@@ -10,6 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+craft-preview-policy = { workspace = true }
 craft-mime = { workspace = true }
 craft-ui = { workspace = true }
 craft-behavior = { workspace = true }
@@ -52,6 +53,10 @@ sys-locale = { workspace = true }
 # connection file) and the Agents page of Settings.
 craft-automation = { workspace = true, features = ["agents", "ui"] }
 craft-control = { workspace = true, features = ["agents"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Awaits the display pass's error scopes in the browser.
+wasm-bindgen-futures = "0.4"
 
 [features]
 # Tests only, never enable in a product: Settings ▸ General ▸ Language ▸ Match System resolves to

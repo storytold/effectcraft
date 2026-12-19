@@ -140,6 +140,26 @@ fn ui_scale_is_a_percentage_from_75_to_200() {
     assert_eq!(Prefs::from_json(r#"{"version": 2, "appearance": {"theme": "light"}}"#).appearance.ui_scale, 100);
 }
 
+/// Settings ▸ Previews ▸ Only Cache Active Composition (#4185): on by default, listed live in the
+/// Previews page, and set/get round-trip.
+#[test]
+fn only_cache_active_comp_defaults_on_and_roundtrips() {
+    let p = Prefs::default();
+    assert!(p.previews.only_cache_active_comp);
+    assert_eq!(p.get("previews.onlyCacheActiveComp"), Some(json!(true)));
+    let page = crate::prefs::pages().into_iter().find(|pg| pg.id == "previews").unwrap();
+    let field =
+        crate::prefs::Item::Setting { key: "previews.onlyCacheActiveComp", label: "Only Cache Active Composition", kind: crate::prefs::Kind::Bool, live: true };
+    assert!(page.items.contains(&field), "Settings ▸ Previews offers it");
+    // Older settings files without it get the default.
+    assert!(Prefs::from_json(r#"{"version": 6, "previews": {"cacheFramesWhenIdle": true}}"#).previews.only_cache_active_comp);
+    let mut s = Session::default();
+    assert_eq!(s.execute("prefs.get", json!({"key": "previews.onlyCacheActiveComp"})).unwrap(), json!(true));
+    s.execute("prefs.set", json!({"key": "previews.onlyCacheActiveComp", "value": false})).unwrap();
+    assert!(!s.prefs.previews.only_cache_active_comp);
+    assert_eq!(s.execute("prefs.get", json!({"key": "previews.onlyCacheActiveComp"})).unwrap(), json!(false));
+}
+
 /// Settings ▸ Appearance: new installs stay Dark (Sync with System is opt-in), and settings saved
 /// with a single theme load as a fixed mode showing that theme.
 #[test]
@@ -228,16 +248,20 @@ fn prefs_commands_get_set_reset_and_persist() {
     let mut s = Session { config: Some(store.clone()), ..Default::default() };
     s.execute_checked("prefs.set", json!({"key": "general.recentItems", "value": 4})).unwrap();
     assert_eq!(s.execute("prefs.get", json!({"key": "general.recentItems"})).unwrap(), json!(4));
-    s.execute("prefs.set", json!({"values": {"autoSave.maxVersions": 9, "grids.gridSpacing": 50}})).unwrap();
+    s.execute("prefs.set", json!({"values": {"autoSave.maxVersions": 9, "grids.gridSpacing": 50, "previews.freezePropertyValuesDuringPlayback": true}}))
+        .unwrap();
     assert!(s.execute("prefs.set", json!({"key": "nope.nope", "value": 1})).is_err());
     let saved = store.read(PREFS_FILE).unwrap();
     let mut s2 = Session { config: Some(store.clone()), ..Default::default() };
     s2.load_settings();
     assert_eq!(s2.prefs.general.recent_items, 4);
     assert_eq!(s2.prefs.auto_save.max_versions, 9);
+    assert!(s2.prefs.previews.freeze_property_values_during_playback);
     assert!(saved.contains("\"maxVersions\": 9"));
     s2.execute("prefs.reset", json!({"page": "project"})).unwrap();
     assert_eq!(s2.prefs.auto_save.max_versions, 5);
+    s2.execute("prefs.reset", json!({"page": "previews"})).unwrap();
+    assert!(!s2.prefs.previews.freeze_property_values_during_playback);
     assert!(s2.execute("prefs.pages", json!({})).unwrap().as_array().unwrap().len() >= 17);
     s2.execute("prefs.open", json!({"page": "Auto-Save"})).unwrap();
     assert!(

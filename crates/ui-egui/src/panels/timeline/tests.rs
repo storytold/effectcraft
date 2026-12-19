@@ -52,6 +52,20 @@ fn ruler_labels_follow_the_time_display_style() {
     assert_eq!(ruler_label(i64::MAX, 30, &st), format!("{:05}", i64::MAX));
 }
 
+/// #1800: on a long composition zoomed to fit, the ruler's label step grows with the span, so
+/// neighbouring labels stay apart (it used to stop at a minute and overlap).
+#[test]
+fn ruler_labels_stay_apart_on_a_long_composition() {
+    let fps = 30;
+    let fd = 1.0 / fps as f64;
+    for secs in [1.0, 60.0, 3600.0, 6.0 * 3600.0] {
+        let pps = 1000.0 / secs; // a 1000-point ruler fitted to the whole composition
+        let gap = ruler_label_frames(fps, fd, pps) as f64 * fd * pps;
+        assert!(gap >= 52.0, "{secs}s wide: labels only {gap} points apart");
+        assert!(gap < 520.0, "{secs}s wide: labels {gap} points apart, far sparser than needed");
+    }
+}
+
 /// #468: playback pages the view to the CTI; a scrub past either end scrolls that way.
 #[test]
 fn the_view_pages_to_the_cti() {
@@ -250,6 +264,43 @@ fn columns_toggle_and_layout() {
     assert!(!column_visible(&app.ui.timeline, "duration"));
     crate::menus::invoke(&mut app, &ctx, "timeline.sourceName", json!({})).unwrap();
     assert!(app.ui.timeline.source_name);
+}
+
+/// #2747, #3685: a resized column pushes the columns after it, keeps its minimum and goes back
+/// to its default width; a moved column takes its new place, and property values never start
+/// left of the name column.
+#[test]
+fn columns_resize_and_move() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let at = |app: &EffectcraftApp| cols(0.0, 600.0, Vis::of(&app.ui.timeline));
+    crate::menus::invoke(&mut app, &ctx, "timeline.column", json!({"column": "comment", "visible": true})).unwrap();
+    let before = at(&app);
+    let wider = before.switches - before.comment + 60.0;
+    crate::menus::invoke(&mut app, &ctx, "timeline.columnWidth", json!({"column": "comment", "width": wider})).unwrap();
+    let after = at(&app);
+    assert!(after.switches > before.switches && after.parent > before.parent, "the columns right of Comment move right");
+    assert_eq!(after.value_x, after.switches);
+    let r = crate::menus::invoke(&mut app, &ctx, "timeline.columnWidth", json!({"column": "name", "width": 1.0})).unwrap();
+    assert!(r["width"].as_f64().unwrap() > 1.0, "the name column keeps its minimum width");
+    crate::menus::invoke(&mut app, &ctx, "timeline.columnWidth", json!({"column": "comment"})).unwrap();
+    crate::menus::invoke(&mut app, &ctx, "timeline.columnWidth", json!({"column": "name"})).unwrap();
+    assert!(app.ui.timeline.column_widths.is_empty());
+    assert!(crate::menus::invoke(&mut app, &ctx, "timeline.columnWidth", json!({"column": "switches", "width": 90})).is_err());
+
+    // Switches moved left of the name column: values start after the name and its comment.
+    crate::menus::invoke(&mut app, &ctx, "timeline.moveColumn", json!({"column": "switches", "before": "av"})).unwrap();
+    let moved = at(&app);
+    assert!(moved.switches < moved.av && moved.av < moved.name);
+    assert!(moved.value_x >= moved.name_end && moved.value_x > moved.comment, "{} vs {}", moved.value_x, moved.name_end);
+    // …and after the Parent & Link column beside them, clear of its pick whip (centred at +9).
+    assert!(moved.value_x > moved.parent + 9.0 + 7.5, "{} vs {}", moved.value_x, moved.parent);
+    assert_eq!(column_at(&moved, moved.switches + 5.0), Some("switches"));
+    // Back where it was: the default order again.
+    crate::menus::invoke(&mut app, &ctx, "timeline.moveColumn", json!({"column": "switches", "before": "modes"})).unwrap();
+    assert!(app.ui.timeline.column_order.is_empty());
+    assert!(crate::menus::invoke(&mut app, &ctx, "timeline.moveColumn", json!({"column": "bogus"})).is_err());
+    assert!(crate::menus::invoke(&mut app, &ctx, "timeline.moveColumn", json!({"column": "in", "before": 3})).is_err());
 }
 
 #[test]
@@ -460,7 +511,7 @@ fn drawn_text(mut draw: impl FnMut(&mut egui::Ui)) -> Vec<String> {
 /// the categories the Effect menu does; the actions it records stay the same.
 #[test]
 fn the_layer_context_menu_draws_in_the_interface_language() {
-    let caps = LayerMenuCaps { vector: true, text: false, source: true };
+    let caps = LayerMenuCaps { vector: true, source: true, ..Default::default() };
     let (mut auto, mut actions) = (crate::automation::Registry::default(), Vec::new());
     crate::i18n::set_current("zh-hans");
     let menu = drawn_text(|ui| layer_menu(ui, &[7], caps, (&mut auto, "t"), &mut actions));
@@ -958,6 +1009,35 @@ fn a_box_over_both_columns_selects_the_rows_it_crosses_and_the_keys_inside() {
     assert_eq!(ls, [layers[0], layers[1]]);
 }
 
+/// The footer's time scroll bar reads and writes the same `start` the wheel and the navigator
+/// do: pixels at the current zoom, never past the comp's end, never changing the zoom.
+#[test]
+fn the_time_scroll_bar_maps_the_visible_span() {
+    // Whole comp showing: nothing to scroll.
+    assert_eq!(hscroll_range(0.0, 60.0, 60.0, 10.0), (0.0, 0.0));
+    // 15 s of a 60 s comp at 20 px/s: 900 px of travel; the thumb is a quarter of the track.
+    let (offset, max) = hscroll_range(10.0, 15.0, 60.0, 20.0);
+    assert_eq!((offset, max), (200.0, 900.0));
+    assert_eq!(hscroll_start(offset, 15.0, 60.0, 20.0), 10.0, "round trip");
+    // Dragged past either end, or a stale start past the comp's end, stays inside.
+    assert_eq!(hscroll_start(5000.0, 15.0, 60.0, 20.0), 45.0);
+    assert_eq!(hscroll_start(-30.0, 15.0, 60.0, 20.0), 0.0);
+    assert_eq!(hscroll_range(55.0, 15.0, 60.0, 20.0).0, 900.0);
+    // Degenerate zoom or NaN never panics.
+    assert_eq!(hscroll_range(1.0, 1.0, 10.0, 0.0), (0.0, 0.0));
+    assert_eq!(hscroll_range(f64::NAN, 1.0, 10.0, 5.0), (0.0, 0.0));
+    assert_eq!(hscroll_start(f32::NAN, 1.0, 10.0, 5.0), 0.0);
+    assert_eq!(hscroll_start(10.0, 1.0, 10.0, 0.0), 0.0);
+}
+
+/// The render time is left out where it would sit on the zoom controls, never drawn over them.
+#[test]
+fn the_render_time_clears_the_zoom_controls() {
+    assert_eq!(render_time_x(432.0, 140.0, 412.0), None, "a narrow panel: no room");
+    assert_eq!(render_time_x(800.0, 140.0, 412.0), Some(660.0), "a wide one: right-aligned");
+    assert_eq!(render_time_x(552.0, 140.0, 412.0), Some(412.0), "exactly clear is enough");
+}
+
 /// A box selects its layers in stack order (top first) whichever way it was drawn, as After
 /// Effects orders a marquee selection (Adobe's Quick Offset notes, #1012); only Ctrl/Cmd-clicks
 /// give the selection another order.
@@ -1115,4 +1195,59 @@ fn shape_header_drop_keeps_resolved_same_parent_index_and_suppresses_noop() {
         assert_eq!(moved.props.parent_of(moving).unwrap().uid, nested);
         assert_eq!(moved.props.find_group(nested).unwrap().children.iter().map(Node::uid).collect::<Vec<_>>(), vec![path_uid, stroke_uid, moving]);
     }
+}
+
+/// #4421: the property rows draw their names in the interface language; the automation labels
+/// keep the stored English name.
+#[test]
+fn property_names_draw_in_the_interface_language() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    for command in ["timeline.reveal.position", "timeline.revealAdd.scale", "timeline.revealAdd.rotation", "timeline.revealAdd.opacity"] {
+        crate::menus::invoke(&mut app, &ctx, command, json!({})).unwrap();
+    }
+    let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 600.0));
+    crate::i18n::set_current("zh-hans");
+    let chinese = drawn_text(|ui| {
+        app.auto.begin_frame();
+        show(&mut app, ui, rect);
+    });
+    assert!(app.auto.elements.iter().any(|e| e.label == "Opacity"), "the automation label stays English in Chinese");
+    crate::i18n::set_current("en");
+    let english = drawn_text(|ui| {
+        app.auto.begin_frame();
+        show(&mut app, ui, rect);
+    });
+    for (en, zh) in [("Position", "位置"), ("Scale", "缩放"), ("Rotation", "旋转"), ("Opacity", "不透明度")] {
+        assert!(chinese.iter().any(|t| t == zh), "{zh} missing from {chinese:?}");
+        assert!(!chinese.iter().any(|t| t == en), "{en} still English in {chinese:?}");
+        assert!(english.iter().any(|t| t == en), "{en} missing from {english:?}");
+    }
+    assert!(app.auto.elements.iter().any(|e| e.label == "Opacity"), "the automation label stays English");
+}
+
+/// #4421: an Essential Properties row carries the name the user gave the control, so it draws
+/// verbatim in every interface language, even when it equals a built-in property name.
+#[test]
+fn essential_property_names_are_not_translated() {
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"name": "Card", "width": 64, "height": 64, "duration": 2})).unwrap();
+    let card = s.active_comp_id().unwrap();
+    let solid = s.execute("layer.newSolid", json!({"color": "#fff"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("essential.addProperty", json!({"layer": solid, "path": "transform/opacity", "name": "Position"})).unwrap();
+    s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 64, "duration": 2})).unwrap();
+    let inst = s.execute("layer.addItem", json!({"item": card.0})).unwrap()["layer"].as_u64().unwrap();
+    let group = effectcraft_engine::project::essential::group(s.active_comp().unwrap().layer(LayerId(inst)).unwrap()).unwrap().uid;
+    let mut app = EffectcraftApp::new(s);
+    app.ui.timeline.open_layers.insert(inst);
+    app.ui.timeline.open_groups.insert(group);
+    let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 600.0));
+    crate::i18n::set_current("zh-hans");
+    let chinese = drawn_text(|ui| {
+        app.auto.begin_frame();
+        show(&mut app, ui, rect);
+    });
+    crate::i18n::set_current("en");
+    assert!(chinese.iter().any(|t| t == "Position"), "the control name was translated in {chinese:?}");
+    assert!(!chinese.iter().any(|t| t == "位置"), "{chinese:?}");
 }

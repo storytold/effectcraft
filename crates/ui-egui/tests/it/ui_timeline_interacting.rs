@@ -94,6 +94,14 @@ fn playhead_drag_draws_a_draft() {
     assert_draft_while_dragging(&mut f, pos2(ruler.min.x + 40.0, ruler.max.y - 3.0), vec2(200.0, 0.0));
 }
 
+/// The Timeline's timecode display scrubs the time like the playhead, so it draws a draft too.
+#[test]
+fn timecode_drag_draws_a_draft() {
+    let mut f = fixture("adaptive");
+    let from = rect(&f.h, "timeline.timecode").center();
+    assert_draft_while_dragging(&mut f, from, vec2(60.0, 0.0));
+}
+
 #[test]
 fn layer_bar_drag_draws_a_draft() {
     let mut f = fixture("adaptive");
@@ -190,4 +198,24 @@ fn fast_previews_off_keeps_full_resolution() {
     assert!(f.h.state().ui.viewer.property_interacting);
     assert!(!draft(&f.h));
     release(&mut f.h, from);
+}
+
+#[test]
+fn cpu_modes_only_lower_auto_while_moving() {
+    use craft_preview_policy::Mode;
+    let mut f = fixture("adaptive");
+    let app = f.h.state_mut();
+    app.ui.viewer.property_interacting = true;
+    app.ui.viewer.cpu_preview = Mode::Accuracy;
+    let full = app.viewer_scale(1.0, 1.0);
+    app.ui.viewer.cpu_preview = Mode::Performance;
+    assert!(app.viewer_scale(1.0, 1.0) < full);
+    app.ui.viewer.cpu_preview = Mode::Adaptive;
+    app.playback.playing = true;
+    app.playback.adaptive = Some((full * 0.25, 0.0));
+    assert_eq!(app.viewer_scale(1.0, 1.0), full * 0.25);
+    app.playback.playing = false;
+    assert_eq!(app.viewer_scale(1.0, 1.0), full * 0.5);
+    app.ui.viewer.property_interacting = false;
+    assert_eq!(app.viewer_scale(1.0, 1.0), full);
 }

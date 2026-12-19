@@ -27,7 +27,7 @@ use crate::import::report::{Collector, ImportReport, LossCategory};
 use crate::import::shapes::import_shapes;
 use crate::import::styles::import_layer_styles;
 use crate::import::text::{import_source_text_expression, report_text_extras, text_doc};
-use crate::import::text_anim::import_animators;
+use crate::import::text_anim::import_animation;
 use crate::import::time::{TimeMap, frame_rate};
 
 /// What a layer's source id refers to.
@@ -126,7 +126,7 @@ pub(crate) fn run(project: &mut Project, view: &AepProject<'_, '_>, options: &Im
                     continue;
                 };
                 let map = TimeMap { timescale: tb.timescale, frame_duration: tb.frame_duration, rate };
-                let comp = new_comp(&header, comp_view.renderer(), &map, &name, &mut cx.col);
+                let comp = new_comp(&header, duration_scale(&item).unwrap_or(tb.timescale), comp_view.renderer(), &map, &name, &mut cx.col);
                 let id = project.add_item(&name, label, Some(parent), ItemKind::Comp(Arc::new(comp)));
                 cx.created.push(id);
                 cx.col.imported.compositions += 1;
@@ -179,8 +179,17 @@ fn null_only_sources(view: &AepProject<'_, '_>) -> (HashSet<u32>, HashSet<u32>) 
     (only, by_other)
 }
 
-fn new_comp(h: &CompHeader, renderer: Option<AepRenderer>, map: &TimeMap, name: &str, col: &mut Collector) -> Comp {
-    let duration = map.units(i64::from(h.duration_units), map.timescale);
+/// The units per second the composition's duration is counted in: the `u32` at `cdta` byte 48,
+/// the denominator of the duration at byte 44. It is the composition's time scale in every corpus
+/// sample, but not in every file: a composition of an older template keeps 720 / 24 for 30 s
+/// beside a time scale of 23 976 (#4502). `None` when it is absent or zero.
+fn duration_scale(item: &AepItem<'_, '_>) -> Option<u32> {
+    let bytes = item.chunk().child(b"cdta")?.bytes()?.get(48..52)?;
+    Some(u32::from_be_bytes(bytes.try_into().ok()?)).filter(|scale| *scale != 0)
+}
+
+fn new_comp(h: &CompHeader, duration_scale: u32, renderer: Option<AepRenderer>, map: &TimeMap, name: &str, col: &mut Collector) -> Comp {
+    let duration = map.units(i64::from(h.duration_units), duration_scale);
     let mut comp = Comp::new(u32::from(h.width), u32::from(h.height), map.rate, duration);
     let start = map.units(i64::from(h.work_area_start_units), map.timescale);
     let end = h.work_area_end_units.map_or(duration, |e| map.units(i64::from(e), map.timescale));
@@ -352,13 +361,17 @@ fn is_placed_page_path(path: &str) -> bool {
 
 /// The Photoshop layer a footage item shows (#3087): at its own bounds when the item is as big
 /// as they are (Retain Layer Sizes), else on the document. A layer without pixels (an adjustment
-/// layer) keeps the merged image and is reported. So is a layer as big as the document but not at
-/// its corner (the item's size fits both framings; its bounds are used), and an item as big as
-/// neither (the document is used).
+/// layer) keeps the merged image for the standalone footage item. The composition layer's
+/// effects are imported separately. A layer as big as the document but not at its corner uses its
+/// bounds, and an item as big as neither uses the document. These fallbacks are reported.
 fn source_layer(f: &crate::Footage, name: &str, col: &mut Collector) -> Option<SourceLayer> {
     let l = f.psd_layer.as_ref()?;
     let Some(size) = l.size() else {
-        col.lose(LossCategory::UnsupportedItems, format!("footage '{name}': a Photoshop layer without pixels (an adjustment layer), the merged image used"));
+        col.lose_with(LossCategory::UnsupportedItems, || {
+            format!(
+                "footage '{name}': the standalone footage uses the merged Photoshop image because this layer has no pixels. Any unsupported composition effects are reported separately"
+            )
+        });
         return None;
     };
     let layer_size = size == (f.width, f.height);
@@ -660,8 +673,7 @@ fn build_layers(project: &mut Project, cx: &mut Ctx<'_>, defs: &EffectDefinition
             import_shapes(&layer, &what, &tm, &mut Ids(&mut project.next_id), contents, &mut cx.col);
         }
         if is_text {
-            import_source_text(&mut l, &layer, &what, cx);
-            import_text_animators(&mut l, &layer, &what, &tm, &mut Ids(&mut project.next_id), &mut cx.col);
+            import_text_layer(&mut l, &layer, &what, &tm, &mut Ids(&mut project.next_id), cx);
         }
         if let Some(masks) = l.props.sub_mut("masks") {
             // On a text or shape layer, which has no source, the mask box is stored in layer
@@ -715,9 +727,8 @@ fn build_layers(project: &mut Project, cx: &mut Ctx<'_>, defs: &EffectDefinition
     }
 }
 
-/// The Source Text of a text layer from its text document and its expression, and the reports
-/// of what is not imported.
-fn import_source_text(l: &mut Layer, layer: &AepLayer<'_, '_>, what: &str, cx: &mut Ctx<'_>) {
+/// Imports a text layer's source text, expression, and animation, and reports what was lost.
+fn import_text_layer(l: &mut Layer, layer: &AepLayer<'_, '_>, what: &str, tm: &TimeMap, ids: &mut Ids<'_>, cx: &mut Ctx<'_>) {
     match layer.text_document() {
         Some(doc) => {
             let value = text_doc(&doc, what, cx.options.has_font, &mut cx.col);
@@ -730,18 +741,10 @@ fn import_source_text(l: &mut Layer, layer: &AepLayer<'_, '_>, what: &str, cx: &
     }
     import_source_text_expression(layer, l.props.prop_mut("text/sourceText"), what, &mut cx.col);
     report_text_extras(layer, what, &mut cx.col);
-}
-
-/// The text animators of a text layer into its `text/animators` group.
-fn import_text_animators(l: &mut Layer, layer: &AepLayer<'_, '_>, what: &str, tm: &TimeMap, ids: &mut Ids<'_>, col: &mut Collector) {
-    let Some(PropNode::Group(text)) = layer.properties().and_then(|p| p.get("ADBE Text Properties")) else { return };
-    let Some(PropNode::Group(animators)) = text.get("ADBE Text Animators") else { return };
-    if animators.entries().is_empty() {
-        return;
-    }
-    match l.props.group_mut("text/animators") {
-        Some(target) => import_animators(&animators, what, tm, ids, target, col),
-        None => col.lose_with(LossCategory::TextLayers, || format!("{what}: the text layer has no animator group, its text animators are not imported")),
+    if let Some(PropNode::Group(text)) = layer.properties().and_then(|p| p.get("ADBE Text Properties"))
+        && let Some(target) = l.props.group_mut("text")
+    {
+        import_animation(&text, what, tm, ids, target, &mut cx.col);
     }
 }
 

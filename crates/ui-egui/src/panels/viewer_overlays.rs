@@ -5,9 +5,10 @@
 //! Every edit is an engine command (`mask.*`, `path.freeTransform`, `keys.set`,
 //! `keys.setSpatialTangents`, `prop.set`).
 
-use effectcraft_engine::geom::{Mat3, vec2 as gv2};
+use effectcraft_engine::commands::expr_tools::eval_ctx;
+use effectcraft_engine::geom::{Mat3, Vec2, vec2 as gv2};
 use effectcraft_engine::keyframe::ShapePath;
-use effectcraft_engine::project::{GroupKind, Layer, LayerId, Property};
+use effectcraft_engine::project::{AutoOrient, Comp, GroupKind, Layer, LayerId, Property};
 use effectcraft_engine::render::EvalCtx;
 use effectcraft_engine::time::Tick;
 use effectcraft_engine::{KeyRef, VertexRef};
@@ -16,6 +17,7 @@ use serde_json::json;
 
 use super::viewer::ViewerMap;
 use crate::EffectcraftApp;
+use crate::state::Tool;
 
 /// A vertex or tangent handle drawn this frame (masks and shape paths alike; `mask` is the path
 /// group's uid).
@@ -63,6 +65,7 @@ pub(crate) struct PathInfo {
     pub m: Mat3,
     pub sp: ShapePath,
     pub is_mask: bool,
+    pub locked: bool,
     /// Mask feather points' radius handles on screen (feather point index, handle position).
     pub feather: Vec<(usize, Pos2)>,
 }
@@ -90,7 +93,7 @@ pub(crate) fn segment(sp: &ShapePath, i: usize) -> Option<[[f64; 2]; 4]> {
 }
 
 /// The path segment under a screen point: (layer, path uid, segment, t).
-pub(crate) fn segment_at(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f32) -> Option<(LayerId, u64, usize, f64)> {
+pub(crate) fn segment_at<'a>(paths: impl IntoIterator<Item = &'a PathInfo>, map: &ViewerMap, pos: Pos2, tol: f32) -> Option<(LayerId, u64, usize, f64)> {
     let mut best: Option<(f32, (LayerId, u64, usize, f64))> = None;
     for p in paths {
         for i in 0..p.sp.vertices.len() {
@@ -109,13 +112,9 @@ pub(crate) fn segment_at(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f3
     best.map(|b| b.1)
 }
 
-/// The open path whose last vertex lies within `tol` points of `pos`: the Pen resumes it there.
-pub(crate) fn open_end_at(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f32) -> Option<(LayerId, u64)> {
-    paths.iter().find_map(|p| {
-        let v = p.sp.vertices.last().filter(|_| !p.sp.closed)?;
-        let q = p.m.apply(gv2(v[0], v[1]));
-        (map.to_screen([q.x, q.y]).distance(pos) < tol).then_some((p.layer, p.uid))
-    })
+/// Whether vertex `index` of path `uid` is the last vertex of an open path: the Pen resumes it there.
+pub(crate) fn is_open_end(paths: &[PathInfo], layer: LayerId, uid: u64, index: usize) -> bool {
+    paths.iter().any(|p| p.layer == layer && p.uid == uid && !p.sp.closed && p.sp.vertices.len() == index + 1)
 }
 
 /// A mask or shape path of a layer by group uid, evaluated at the context time.
@@ -125,8 +124,17 @@ pub(crate) fn path_of(ectx: &EvalCtx, layer: LayerId, uid: u64) -> Option<PathIn
     let sp = g.get("path").map(|pr| ectx.value(l, pr)).and_then(|v| v.as_path().cloned())?;
     let (m, _) = super::viewer::l2c(ectx, l);
     let is_mask = matches!(g.kind, GroupKind::Mask { .. });
+    let locked = is_locked_mask(g);
     let m = if is_mask { m } else { m * effectcraft_engine::render::shapes::item_matrix(ectx, l, uid).unwrap_or(Mat3::IDENTITY) };
-    Some(PathInfo { layer, uid, m, sp, is_mask, feather: Vec::new() })
+    Some(PathInfo { layer, uid, m, sp, is_mask, locked, feather: Vec::new() })
+}
+
+pub(crate) fn is_locked_mask(g: &effectcraft_engine::project::PropGroup) -> bool {
+    matches!(g.kind, GroupKind::Mask { locked: true, .. })
+}
+
+pub(crate) fn on_locked_mask(comp: &Comp, v: &VertexRef) -> bool {
+    comp.layer(v.layer).and_then(|l| l.props.find_group(v.mask)).is_some_and(is_locked_mask)
 }
 
 /// The path on screen: `sp` through `m` and the viewer map, flattened, with the closing point
@@ -182,6 +190,36 @@ pub(crate) fn flatten(sp: &ShapePath, m: &Mat3, map: &ViewerMap) -> Vec<Pos2> {
     pts
 }
 
+fn previewed_mask(app: &EffectcraftApp, comp: effectcraft_engine::project::ItemId) -> Option<(u64, u64)> {
+    super::forms::previewed(app)?;
+    let base = &app.dialog_state.form.base;
+    let id = |k: &str| base.get(k).and_then(serde_json::Value::as_u64);
+    (id("comp")? == comp.0).then_some((id("layer")?, id("mask")?))
+}
+
+pub(crate) fn draw_form_preview(app: &mut EffectcraftApp, painter: &egui::Painter, map: &ViewerMap, ectx: &EvalCtx) {
+    let Some((layer, mask)) = previewed_mask(app, ectx.comp_id) else { return };
+    let Some(shown) = super::forms::previewed(app).cloned() else { return };
+    let Some(l) = shown.comp(ectx.comp_id).and_then(|c| c.layer(LayerId(layer))) else { return };
+    let Some(g) = l.masks().and_then(|m| m.find_group(mask)) else { return };
+    let GroupKind::Mask { color, .. } = g.kind else { return };
+    let Some(sp) = g.get("path").map(|pr| ectx.value(l, pr)).and_then(|v| v.as_path().cloned()) else { return };
+    let (m, _) = super::viewer::l2c(ectx, l);
+    let col = Color32::from_rgb(color[0], color[1], color[2]);
+    let line = flatten(&sp, &m, map);
+    let area = line.iter().fold(Rect::NOTHING, |r, p| r.union(Rect::from_center_size(*p, vec2(1.0, 1.0))));
+    // flatten drops an outline whose box is beyond f32::MAX; then nothing is drawn, so nothing is registered.
+    let drawn = !line.is_empty();
+    painter.add(egui::Shape::line(line, Stroke::new(2.0, col)));
+    for v in &sp.vertices {
+        let c = m.apply(gv2(v[0], v[1]));
+        painter.circle_filled(map.to_screen([c.x, c.y]), 3.0, col);
+    }
+    if drawn {
+        app.auto.add("viewer.maskShapePreview", area, "Mask Shape preview");
+    }
+}
+
 /// Draw the masks and (on shape layers) shape paths of a selected layer with their vertices;
 /// selected vertices show their tangent handles. Collects vertex hits and paths.
 #[allow(clippy::too_many_arguments)]
@@ -200,23 +238,24 @@ pub(crate) fn draw_paths(
     paths: &mut Vec<PathInfo>,
 ) {
     let (m, _) = super::viewer::l2c(ectx, l);
-    let mut list: Vec<(u64, String, ShapePath, Mat3, Color32, bool)> = vec![];
+    let mut list: Vec<(u64, String, ShapePath, Mat3, Color32, bool, bool)> = vec![];
+    let previewed = previewed_mask(app, ectx.comp_id).filter(|(layer, _)| *layer == l.id.0).map(|(_, mask)| mask);
     if let Some(masks) = l.masks() {
-        for g in masks.groups() {
+        for g in masks.groups().filter(|g| Some(g.uid) != previewed) {
             let GroupKind::Mask { color, locked, .. } = g.kind else { continue };
             if locked && app.session.state.hide_locked_masks {
                 continue;
             }
             let Some(sp) = g.get("path").map(|pr| ectx.value(l, pr)).and_then(|v| v.as_path().cloned()) else { continue };
-            list.push((g.uid, g.name.clone(), sp, m, Color32::from_rgb(color[0], color[1], color[2]), true));
+            list.push((g.uid, g.name.clone(), sp, m, Color32::from_rgb(color[0], color[1], color[2]), true, locked));
         }
     }
     for (uid, sp) in effectcraft_engine::viewer::shape_paths(ectx, l) {
         let im = effectcraft_engine::render::shapes::item_matrix(ectx, l, uid).unwrap_or(Mat3::IDENTITY);
         let name = l.props.find_group(uid).map(|g| g.name.clone()).unwrap_or_default();
-        list.push((uid, name, sp, m * im, label_col, false));
+        list.push((uid, name, sp, m * im, label_col, false, false));
     }
-    for (uid, name, sp, pm, mc, is_mask) in list {
+    for (uid, name, sp, pm, mc, is_mask, locked) in list {
         painter.add(egui::Shape::line(flatten(&sp, &pm, map), Stroke::new(1.0, mc)));
         let scr = |p: [f64; 2]| {
             let c = pm.apply(gv2(p[0], p[1]));
@@ -249,7 +288,7 @@ pub(crate) fn draw_paths(
         for (i, h) in &feather {
             app.auto.add(&format!("viewer.mask.{uid}.feather.{i}"), Rect::from_center_size(*h, vec2(8.0, 8.0)), &name);
         }
-        paths.push(PathInfo { layer: l.id, uid, m: pm, sp, is_mask, feather });
+        paths.push(PathInfo { layer: l.id, uid, m: pm, sp, is_mask, locked, feather });
     }
 }
 
@@ -314,6 +353,11 @@ pub(crate) struct KeyHit {
 }
 
 impl KeyHit {
+    /// Separated X / Y Position have no spatial interpolation to convert.
+    pub(crate) fn converts(&self) -> bool {
+        self.axes.is_none()
+    }
+
     /// The keys this dot stands for: Position's, or the X and Y Position keys at its time.
     pub(crate) fn key_refs(&self) -> Vec<KeyRef> {
         match self.axes {
@@ -380,6 +424,23 @@ pub(crate) fn parent_to_comp(ectx: &EvalCtx, l: &Layer) -> Mat3 {
     }
 }
 
+fn parent_chain<'a>(comp: &'a Comp, layer: &Layer) -> impl Iterator<Item = &'a Layer> + use<'a> {
+    std::iter::successors(layer.parent.and_then(|id| comp.layer(id)), move |p| p.parent.and_then(|id| comp.layer(id))).take(65)
+}
+
+/// Intermediate dots are a guide through the child's local trajectory. Blend its projection
+/// between the exact key transforms instead of evaluating parent expressions at every frame dot.
+fn project_path_guide(keys: &[Tick], parents: &[Mat3], t: Tick, position: Vec2) -> Vec2 {
+    let right = keys.partition_point(|&key| key <= t);
+    let previous = right.saturating_sub(1);
+    let start = parents[previous].apply(position);
+    if right == 0 || right == keys.len() {
+        return start;
+    }
+    let fraction = (t - keys[previous]).seconds() / (keys[right] - keys[previous]).seconds();
+    start.lerp(parents[right].apply(position), fraction)
+}
+
 /// Draw the position motion path of a selected 2D layer: frame dots along the path, keyframe
 /// squares (filled when selected) and spatial Bezier tangent handles. Works through parents.
 #[allow(clippy::too_many_arguments)]
@@ -410,23 +471,47 @@ pub(crate) fn motion_path(
         Some((x, y)) => separated_value(x, y, t),
         None => pos.value_at(t).as_vec3(),
     };
-    let p2c = parent_to_comp(ectx, l);
-    let to_scr = |v: [f64; 3]| {
-        let c = p2c.apply(gv2(v[0], v[1]));
-        map.to_screen([c.x, c.y])
-    };
     // Settings ▸ Composition ▸ Motion Path: all keyframes, none, or a window around the CTI.
     let Some((lt0, lt1)) = app.session.prefs.motion_path_span(&key_times, l.layer_time(ectx.time)) else { return };
+    let footage = app.session.footage.clone();
+    let ectx = &EvalCtx { footage: Some(footage.as_ref()), ..*ectx };
+    let p2c = parent_to_comp(ectx, l);
+    let animated_parent =
+        parent_chain(ectx.comp, l).any(|p| p.transform().is_some_and(|tr| tr.any_animated()) || (p.is_3d() && p.auto_orient == AutoOrient::TowardsCamera));
+    let first = key_times.partition_point(|&t| t < lt0).saturating_sub(1);
+    let end = (key_times.partition_point(|&t| t <= lt1) + 1).min(key_times.len());
+    let guide_keys = &key_times[first..end];
+    let key_parents: Vec<_> =
+        if animated_parent { guide_keys.iter().map(|&time| parent_to_comp(&ectx.at(l.comp_time(time)), l)).collect() } else { Vec::new() };
+    let editing_dots = matches!(app.ui.tool, Tool::Pen | Tool::PenAdd);
+    let to_screen = |c: Vec2| map.to_screen([c.x, c.y]);
+    let guide_at = |time| {
+        let [x, y, _] = value_at(time);
+        let p = gv2(x, y);
+        let projected = if key_parents.is_empty() {
+            p2c.apply(p)
+        } else if editing_dots {
+            // An editable frame dot and the key inserted there must share the same projection.
+            let parent = match guide_keys.binary_search(&time) {
+                Ok(i) => key_parents[i],
+                Err(_) => parent_to_comp(&ectx.at(l.comp_time(time)), l),
+            };
+            parent.apply(p)
+        } else {
+            project_path_guide(guide_keys, &key_parents, time, p)
+        };
+        to_screen(projected)
+    };
     let fd = ectx.comp.frame_duration();
     let mut pts = vec![];
     let mut lt = lt0;
     while lt <= lt1 && pts.len() < 20_000 {
-        let q = to_scr(value_at(lt));
+        let q = guide_at(lt);
         frames.push(PathFrame { layer: l.id, prop, time: lt, pos: q, axes: frame_axes });
         pts.push(q);
         lt += fd;
     }
-    pts.push(to_scr(value_at(lt1)));
+    pts.push(guide_at(lt1));
     let faint = col.gamma_multiply(0.8);
     painter.add(egui::Shape::line(pts.clone(), Stroke::new(1.0, faint)));
     for q in &pts {
@@ -440,7 +525,8 @@ pub(crate) fn motion_path(
         // The combined Position key at this time; none with separated dimensions.
         let key = pos.keys.get(i).filter(|_| sep.is_none());
         let v = key.map_or_else(|| value_at(*kt), |k| k.value.as_vec3());
-        let s = to_scr(v);
+        let p2c = key_parents.get(i - first).copied().unwrap_or(p2c);
+        let s = to_screen(p2c.apply(gv2(v[0], v[1])));
         let axes = sep.map(|(x, y)| [x, y].map(|a| (a.uid, a.keys.iter().any(|k| k.time == *kt))));
         let hit = KeyHit { layer: l.id, prop, time: *kt, pos: s, tangent: None, value: v, p2c, axes };
         let selected = hit.key_refs().iter().any(|k| sel.contains(k));
@@ -460,7 +546,7 @@ pub(crate) fn motion_path(
                 if !has || (tg[0] == 0.0 && tg[1] == 0.0) {
                     continue;
                 }
-                let h = to_scr([v[0] + tg[0], v[1] + tg[1], v[2] + tg[2]]);
+                let h = to_screen(p2c.apply(gv2(v[0] + tg[0], v[1] + tg[1])));
                 painter.line_segment([s, h], Stroke::new(1.0, kc));
                 painter.circle_filled(h, 3.0, kc);
                 let side = if out { "out" } else { "in" };
@@ -477,6 +563,90 @@ pub(crate) fn motion_path(
         }
         app.auto.add(&format!("viewer.motionPath.{}.{i}", l.id.0), r.expand(2.0), "Position keyframe");
         hits.push(hit);
+    }
+}
+
+const MAX_3D_MOTION_SAMPLES: usize = 20_000;
+
+/// Frame-spaced samples across the whole path, with a larger stride for long trajectories.
+fn motion_path_sample_times(from: Tick, to: Tick, frame_duration: Tick) -> impl Iterator<Item = Tick> {
+    let frame_ticks = frame_duration.0.max(1);
+    let span = (to - from).0.max(0) as u64;
+    let frames = span.div_ceil(frame_ticks as u64);
+    // The first sample uses one slot. Reserve the rest for steps, including the final key.
+    let stride = frames.div_ceil((MAX_3D_MOTION_SAMPLES - 1) as u64).max(1);
+    let step = Tick(frame_ticks).mul_ratio(stride as i64, 1);
+    std::iter::successors(Some(from), move |&t| (t < to).then(|| (t + step).min(to)))
+}
+
+/// Show the 3D Position trajectory through the current view. Timeline edits retain the full
+/// parent-space XYZ values instead of guessing depth from a drag on the projected path.
+pub(crate) fn motion_path_3d(
+    app: &mut EffectcraftApp,
+    painter: &egui::Painter,
+    map: &ViewerMap,
+    ectx: &EvalCtx,
+    layer: &Layer,
+    color: Color32,
+    camera: &effectcraft_engine::render::three_d::CameraState,
+) {
+    let Some(transform) = layer.transform() else { return };
+    let Some(position) = transform.get("position") else { return };
+    let separate = transform.get("positionX").zip(transform.get("positionY"));
+    let z = separate.and_then(|_| transform.get("positionZ"));
+    let mut keys = match separate {
+        Some((x, y)) => separated_key_times(x, y),
+        None => position.keys.iter().map(|key| key.time).collect(),
+    };
+    if let Some(z) = z {
+        keys.extend(z.keys.iter().map(|key| key.time));
+        keys.sort_unstable();
+        keys.dedup();
+    }
+    if keys.len() < 2 {
+        return;
+    }
+    let Some((from, to)) = app.session.prefs.motion_path_span(&keys, layer.layer_time(ectx.time)) else { return };
+    let parent = effectcraft_engine::render::three_d::camera::parent_world(ectx, layer);
+    let value_at = |t| match separate {
+        Some((x, y)) => [x.value_at(t).as_f64(), y.value_at(t).as_f64(), z.map_or(0.0, |p| p.value_at(t).as_f64())],
+        None => position.value_at(t).as_vec3(),
+    };
+    let point = |v: [f64; 3]| {
+        let q = camera.project(f64::from(ectx.comp.width), f64::from(ectx.comp.height), parent.apply(v.into()))?;
+        let p = map.to_screen([q.x, q.y]);
+        (p.x.is_finite() && p.y.is_finite()).then_some(p)
+    };
+    let faint = color.gamma_multiply(0.8);
+    let mut strip = vec![];
+    for frame in motion_path_sample_times(from, to, ectx.comp.frame_duration()) {
+        match point(value_at(frame)) {
+            Some(p) => {
+                painter.circle_filled(p, 1.2, faint);
+                strip.push(p);
+            }
+            None if strip.len() >= 2 => {
+                painter.add(egui::Shape::line(std::mem::take(&mut strip), Stroke::new(1.0, faint)));
+            }
+            None => strip.clear(),
+        }
+    }
+    if strip.len() >= 2 {
+        painter.add(egui::Shape::line(strip, Stroke::new(1.0, faint)));
+    }
+    for (i, &time) in keys.iter().enumerate() {
+        if time < from || time > to {
+            continue;
+        }
+        let key = position.keys.get(i).filter(|_| separate.is_none());
+        let v = key.map_or_else(|| value_at(time), |key| key.value.as_vec3());
+        if let Some(p) = point(v) {
+            let rect = Rect::from_center_size(p, vec2(7.0, 7.0));
+            let color = if key.is_some_and(|key| key.muted) { color.gamma_multiply(0.35) } else { color };
+            painter.rect_filled(rect, 0.0, Color32::from_black_alpha(140));
+            painter.rect_stroke(rect, 0.0, Stroke::new(1.0, color), StrokeKind::Inside);
+            app.auto.add(&format!("viewer.motionPath.{}.{i}", layer.id.0), rect, crate::i18n::tr("Position keyframe"));
+        }
     }
 }
 
@@ -588,8 +758,8 @@ pub(super) fn point_in_quad(p: Pos2, q: &[Pos2; 4]) -> bool {
 /// Overlay drags owned by this module.
 #[derive(Clone, Debug)]
 pub(crate) enum Drag {
-    /// A motion-path keyframe: its value moves with the pointer (parent space).
-    Key { layer: LayerId, prop: u64, time: Tick, start: [f64; 3], press: [f64; 2], inv: Mat3, axes: Option<[u64; 2]> },
+    /// A motion-path keyframe and the other selected Position keys move together in comp space.
+    Key { press: [f64; 2], display_start: [f64; 2], moved: Vec<LayerId>, edits: Vec<KeyEdit> },
     /// A spatial tangent handle of a motion-path key.
     KeyTangent { layer: LayerId, prop: u64, time: Tick, out: bool, key: [f64; 3], inv: Mat3 },
     /// Free transform: 0 move, 1 scale (anchor, axes), 2 rotate about `anchor`.
@@ -602,29 +772,171 @@ pub(crate) enum Drag {
     Roi { start: [f64; 2], keep: [Option<f64>; 2] },
 }
 
+/// A dragged key's parent space at its own composition time.
+#[derive(Clone, Copy, Debug)]
+struct KeyParent {
+    /// Length of the parent chain: ancestors are edited before their descendants.
+    depth: usize,
+    /// A layer of the parent chain is moved by the drag.
+    under_moved: bool,
+    /// Composition time of the key when the drag began.
+    comp_time: Tick,
+    /// Parent/comp conversions before any edits.
+    to_comp: Mat3,
+    inverse: Mat3,
+}
+
+impl KeyParent {
+    fn at(ectx: &EvalCtx, layer: &Layer, time: Tick) -> Option<Self> {
+        let comp_time = layer.comp_time(time);
+        let to_comp = parent_to_comp(&ectx.at(comp_time), layer);
+        Some(Self { depth: 0, under_moved: false, comp_time, to_comp, inverse: to_comp.inverse()? })
+    }
+
+    fn record_chain(&mut self, ectx: &EvalCtx, l: &Layer, moved: &[LayerId]) {
+        for parent in parent_chain(ectx.comp, l) {
+            self.depth += 1;
+            self.under_moved |= moved.contains(&parent.id);
+        }
+    }
+
+    fn moved_position(&self, app: &EffectcraftApp, layer: LayerId, start: Vec2, delta: Vec2) -> Option<Vec2> {
+        if !self.under_moved {
+            return Some(start + self.inverse.apply_vec(delta));
+        }
+        let cid = app.session.active_comp_id()?;
+        let comp = app.session.project.comp(cid)?;
+        let ectx = eval_ctx(&app.session, cid, comp, self.comp_time);
+        // A transform can become singular during the drag. Keep the last editable key value
+        // until a later drag step can map back into this parent space again.
+        let inverse = parent_to_comp(&ectx, comp.layer(layer)?).inverse()?;
+        Some(inverse.apply(self.to_comp.apply(start) + delta))
+    }
+}
+
+/// A Position key or a scalar X/Y key. The index survives changes in roving key times.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeyEdit {
+    layer: LayerId,
+    prop: u64,
+    time: Tick,
+    index: usize,
+    start: [f64; 3],
+    axis: Option<usize>,
+    parent: KeyParent,
+}
+
+impl KeyEdit {
+    fn moved_value(&self, app: &EffectcraftApp, delta: Vec2) -> Option<serde_json::Value> {
+        let p = self.parent.moved_position(app, self.layer, gv2(self.start[0], self.start[1]), delta)?;
+        Some(match self.axis {
+            Some(0) => json!(p.x),
+            Some(_) => json!(p.y),
+            None => json!([p.x, p.y, self.start[2]]),
+        })
+    }
+}
+
+/// The place of the key of `prop` at `time`.
+fn key_index(app: &EffectcraftApp, layer: LayerId, prop: u64, time: Tick) -> Option<usize> {
+    app.session.active_comp()?.layer(layer)?.props.find(prop)?.keys.iter().position(|k| k.time == time)
+}
+
+/// The time of the `index`th key of `prop` now (`time` when it is not found): `keys.set` finds a
+/// key by its time, and a write that retimes roving keys leaves the press times stale.
+fn live_key_time(app: &EffectcraftApp, layer: LayerId, prop: u64, index: usize, time: Tick) -> Tick {
+    let key = app.session.active_comp().and_then(|c| c.layer(layer)).and_then(|l| l.props.find(prop)).and_then(|p| p.keys.get(index));
+    key.map_or(time, |k| k.time)
+}
+
+/// The selected Position keys of unlocked 2D layers, except `grabbed`: what a drag of one key of
+/// the motion path takes along with it. With separated dimensions these are X and Y Position keys.
+fn selected_position_keys(app: &EffectcraftApp, ectx: &EvalCtx, grabbed: &[KeyRef]) -> Vec<KeyEdit> {
+    let mut out: Vec<KeyEdit> = vec![];
+    for k in app.session.state.selected_keys.iter().filter(|k| !grabbed.contains(k)) {
+        let Some(l) = ectx.comp.layer(k.layer).filter(|l| !l.switches.locked && !l.is_3d()) else { continue };
+        let Some(tr) = l.transform() else { continue };
+        let Some(pos) = tr.get("position") else { continue };
+        let sep = tr.get("positionX").zip(tr.get("positionY"));
+        let axis = match sep {
+            Some((x, _)) if k.prop == x.uid => Some(0),
+            Some((_, y)) if k.prop == y.uid => Some(1),
+            Some(_) => continue,
+            None if k.prop == pos.uid => None,
+            None => continue,
+        };
+        let Some((index, key)) = l.props.find(k.prop).and_then(|p| p.keys.iter().enumerate().find(|(_, key)| key.time == k.time)) else { continue };
+        let Some(parent) = KeyParent::at(ectx, l, key.time) else { continue };
+        let mut start = sep.map_or_else(|| key.value.as_vec3(), |(x, y)| separated_value(x, y, key.time));
+        if let Some(axis) = axis {
+            start[axis] = key.value.as_f64();
+        }
+        if !out.iter().any(|f| f.layer == k.layer && f.prop == k.prop && f.time == k.time) {
+            out.push(KeyEdit { layer: k.layer, prop: k.prop, time: k.time, index, start, axis, parent });
+        }
+    }
+    out
+}
+
 /// Start a motion-path drag at `press` (keys before tangents), selecting the key.
-pub(crate) fn begin_key_drag(app: &mut EffectcraftApp, hits: &[KeyHit], press: Pos2, cpt: [f64; 2], shift: bool) -> Option<Drag> {
+pub(crate) fn begin_key_drag(app: &mut EffectcraftApp, ectx: &EvalCtx, hits: &[KeyHit], press: Pos2, cpt: [f64; 2], shift: bool) -> Option<Drag> {
     let h = hits
         .iter()
         .rev()
         .filter(|h| h.tangent.is_some())
         .find(|h| h.pos.distance(press) < 6.0)
         .or_else(|| hits.iter().rev().find(|h| h.tangent.is_none() && h.pos.distance(press) < 6.0))?;
-    let inv = h.p2c.inverse().unwrap_or(Mat3::IDENTITY);
     match h.tangent {
-        Some(out) => Some(Drag::KeyTangent { layer: h.layer, prop: h.prop, time: h.time, out, key: h.value, inv }),
+        Some(out) => Some(Drag::KeyTangent { layer: h.layer, prop: h.prop, time: h.time, out, key: h.value, inv: h.p2c.inverse()? }),
         None => {
+            // Check the grabbed key's transform before making a missing separated key or selecting it.
+            let cid = ectx.comp_id;
+            let parent = {
+                let comp = app.session.project.comp(cid)?;
+                let layer = comp.layer(h.layer)?;
+                KeyParent::at(&eval_ctx(&app.session, cid, comp, ectx.time), layer, h.time)?
+            };
             // Separated dimensions: both X and Y need a key here before the drag moves them.
             let mut h = *h;
             for (uid, has) in h.axes.iter_mut().flatten().filter(|(_, has)| !*has) {
                 let _ = app.session.execute("prop.addKey", json!({"layer": h.layer.0, "prop": *uid, "time": h.time.seconds()}));
                 *has = true;
             }
-            if !h.key_refs().iter().all(|k| app.session.state.selected_keys.contains(k)) || shift {
-                let _ = app.session.execute("keys.select", json!({"keys": h.select_entries(), "add": shift}));
+            let keys = h.key_refs();
+            let selected = |k: &KeyRef| app.session.state.selected_keys.contains(k);
+            if !keys.iter().all(selected) || shift {
+                // A dot with only some of its keys selected keeps the rest of the selection.
+                let add = shift || keys.iter().any(selected);
+                let _ = app.session.execute("keys.select", json!({"keys": h.select_entries(), "add": add}));
             }
             let axes = h.axes.map(|a| a.map(|(uid, _)| uid));
-            Some(Drag::Key { layer: h.layer, prop: h.prop, time: h.time, start: h.value, press: cpt, inv, axes })
+            let comp = app.session.project.comp(cid)?;
+            let ectx = eval_ctx(&app.session, cid, comp, ectx.time);
+            // The other selected Position keys follow the grabbed one.
+            let grabbed = |prop, axis| KeyEdit {
+                layer: h.layer,
+                prop,
+                time: h.time,
+                index: key_index(app, h.layer, prop, h.time).unwrap_or(usize::MAX),
+                start: h.value,
+                axis,
+                parent,
+            };
+            let mut edits = match axes {
+                Some([x, y]) => vec![grabbed(x, Some(0)), grabbed(y, Some(1))],
+                None => vec![grabbed(h.prop, None)],
+            };
+            edits.extend(selected_position_keys(app, &ectx, &keys));
+            let moved: Vec<LayerId> = edits.iter().map(|e| e.layer).collect();
+            for e in &mut edits {
+                if let Some(l) = comp.layer(e.layer) {
+                    e.parent.record_chain(&ectx, l, &moved);
+                }
+            }
+            // Ancestors must finish their edits before descendants solve their positions.
+            edits.sort_by_key(|e| e.parent.depth);
+            let display_start = h.p2c.apply(gv2(h.value[0], h.value[1]));
+            Some(Drag::Key { press: cpt, display_start: [display_start.x, display_start.y], moved, edits })
         }
     }
 }
@@ -687,22 +999,19 @@ pub(crate) fn update(
     mods: egui::Modifiers,
     merge: &str,
     zoom: f32,
-    snap: &mut dyn FnMut(&EffectcraftApp, [f64; 2], LayerId) -> [f64; 2],
+    snap: &mut dyn FnMut(&EffectcraftApp, [f64; 2], &[LayerId]) -> [f64; 2],
 ) -> Option<Drag> {
     match d.clone() {
-        Drag::Key { layer, prop, time, start, press, inv, axes } => {
-            // Snap the key's on-screen position like a layer drag.
-            let start_c = inv.inverse().map(|m| m.apply(gv2(start[0], start[1]))).map(|v| [v.x, v.y]).unwrap_or([start[0], start[1]]);
-            let mut target = [start_c[0] + cpt[0] - press[0], start_c[1] + cpt[1] - press[1]];
-            let s = snap(app, target, layer);
-            target = [target[0] + s[0], target[1] + s[1]];
-            let p = inv.apply(gv2(target[0], target[1]));
-            let edits = match axes {
-                Some([ux, uy]) => vec![(ux, json!(p.x)), (uy, json!(p.y))],
-                None => vec![(prop, json!([p.x, p.y, start[2]]))],
-            };
-            for (uid, v) in edits {
-                let r = app.session.execute("keys.set", json!({"layer": layer.0, "prop": uid, "time": time.seconds(), "value": v, "merge": merge}));
+        Drag::Key { press, display_start, moved, edits } => {
+            // Snap the key's on-screen position like a layer drag; the layers it takes along move
+            // with it, so their edges are no targets.
+            let raw = [cpt[0] - press[0], cpt[1] - press[1]];
+            let s = snap(app, [display_start[0] + raw[0], display_start[1] + raw[1]], &moved);
+            let delta = gv2(raw[0] + s[0], raw[1] + s[1]);
+            for e in edits {
+                let Some(v) = e.moved_value(app, delta) else { continue };
+                let t = live_key_time(app, e.layer, e.prop, e.index, e.time);
+                let r = app.session.execute("keys.set", json!({"layer": e.layer.0, "prop": e.prop, "time": t.seconds(), "value": v, "merge": merge}));
                 if let Err(e) = r {
                     app.ui.status = e.to_string();
                 }
@@ -770,6 +1079,20 @@ pub(crate) fn update(
 mod tests {
     use super::*;
 
+    #[test]
+    fn long_3d_motion_path_samples_reach_the_last_key_within_the_budget() {
+        let frame = Tick::from_rational(1, 1, 60);
+        let from = Tick::from_seconds_f64(-0.25);
+        let to = from + Tick::from_seconds_f64(600.0);
+        let samples: Vec<_> = motion_path_sample_times(from, to, frame).collect();
+        assert_eq!((samples.first(), samples.last()), (Some(&from), Some(&to)));
+        assert!(samples.len() <= MAX_3D_MOTION_SAMPLES);
+        assert!(samples.windows(2).all(|pair| pair[0] < pair[1]));
+
+        let to = from + frame + frame + Tick(1);
+        assert_eq!(motion_path_sample_times(from, to, frame).collect::<Vec<_>>(), [from, from + frame, from + frame + frame, to]);
+    }
+
     fn scalar_prop(uid: u64, keys: &[(i64, f64)]) -> Property {
         use effectcraft_engine::keyframe::{Keyframe, Value};
         let mut p = Property::new(uid, "positionX", "X Position", Value::Scalar(0.0));
@@ -809,7 +1132,7 @@ mod tests {
     fn info(vertices: Vec<[f64; 2]>, closed: bool) -> PathInfo {
         let n = vertices.len();
         let sp = ShapePath { vertices, in_tangents: vec![[0.0; 2]; n], out_tangents: vec![[0.0; 2]; n], closed, feather: Vec::new() };
-        PathInfo { layer: LayerId(3), uid: 7, m: Mat3::IDENTITY, sp, is_mask: true, feather: Vec::new() }
+        PathInfo { layer: LayerId(3), uid: 7, m: Mat3::IDENTITY, sp, is_mask: true, locked: false, feather: Vec::new() }
     }
 
     fn circle() -> ShapePath {
@@ -920,11 +1243,11 @@ mod tests {
     /// #912: clicking the last vertex of an open path with the Pen resumes that path.
     #[test]
     fn pen_resumes_an_open_path_at_its_last_vertex() {
-        let map = ViewerMap { origin: Pos2::ZERO, zoom: 1.0, comp: [100.0, 100.0], area: Rect::EVERYTHING };
         let open = info(vec![[10.0, 10.0], [50.0, 10.0], [50.0, 50.0]], false);
-        assert_eq!(open_end_at(std::slice::from_ref(&open), &map, egui::pos2(52.0, 49.0), 8.0), Some((LayerId(3), 7)));
-        assert_eq!(open_end_at(std::slice::from_ref(&open), &map, egui::pos2(10.0, 10.0), 8.0), None, "first vertex");
+        assert!(is_open_end(std::slice::from_ref(&open), LayerId(3), 7, 2));
+        assert!(!is_open_end(std::slice::from_ref(&open), LayerId(3), 7, 0), "first vertex");
+        assert!(!is_open_end(std::slice::from_ref(&open), LayerId(3), 8, 2), "another path");
         let closed = info(vec![[10.0, 10.0], [50.0, 10.0], [50.0, 50.0]], true);
-        assert_eq!(open_end_at(&[closed], &map, egui::pos2(50.0, 50.0), 8.0), None, "closed path");
+        assert!(!is_open_end(&[closed], LayerId(3), 7, 2), "closed path");
     }
 }
