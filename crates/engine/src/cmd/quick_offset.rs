@@ -9,7 +9,7 @@ use effectcraft_project::LayerId;
 use effectcraft_time::{TICKS_PER_SECOND, Tick};
 use serde_json::{Value, json};
 
-use super::prop::{key_gesture, layer_shift, move_key_refs};
+use super::prop::{key_gesture, layer_shift, move_key_refs, text_base_owners};
 use super::{CommandSpec, b_p, bad, f_p, has_keys, has_layers, layers_p, merge_p};
 use crate::{EngineError, Result, Session, cmd};
 
@@ -106,8 +106,9 @@ fn keys(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(b) = &base {
             *proj = (**b).clone();
         }
+        let owners = text_base_owners(proj, cid, &from);
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
-        st.selected_keys = move_key_refs(comp, &from, |l, t| {
+        st.selected_keys = move_key_refs(comp, &from, &owners, |l, t| {
             let Some(d) = by_layer.get(&l.id) else { return Ok(t) };
             let what = format!("a key of \"{}\"", l.name);
             shifted(l.start_time, *d, NAME, &what)?;

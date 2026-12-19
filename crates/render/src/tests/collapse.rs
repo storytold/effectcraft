@@ -135,7 +135,7 @@ fn a_collapsed_particle_producer_follows_the_instance_override_history() {
         let mut control = ids.prop(&essential::match_id(1), "Producer", Value::Vec2([20.0, 50.0]));
         control.keys = vec![Keyframe::new(Tick::ZERO, Value::Vec2([20.0, 50.0])), Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec2([120.0, 50.0]))];
         let mut group = ids.group(essential::GROUP, "Essential Properties");
-        group.kind = GroupKind::Essential { overridden: vec![control.uid] };
+        group.kind = GroupKind::Essential { overridden: vec![control.uid], bases: vec![] };
         group.children.push(control.into());
         pre.props.children.push(group.into());
         p.next_id = next;
@@ -208,7 +208,7 @@ fn an_animated_collapsed_text_override_changes_the_nested_layer_cache_key() {
     let mut control = ids.prop(&essential::match_id(1), "Text", text("A"));
     control.keys = vec![Keyframe::new(Tick::ZERO, text("A")), Keyframe::new(Tick::from_seconds_f64(1.0), text("B"))];
     let mut group = ids.group(essential::GROUP, "Essential Properties");
-    group.kind = GroupKind::Essential { overridden: vec![control.uid] };
+    group.kind = GroupKind::Essential { overridden: vec![control.uid], bases: vec![] };
     group.children.push(control.into());
     pre.props.children.push(group.into());
     p.next_id = next;

@@ -7,7 +7,7 @@ use effectcraft_project::{LayerId, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::prop::prop_ref;
+use super::prop::{carrying_owners, prop_ref, text_base_owners};
 use super::{CommandSpec, b_p, bad, f_p, has_comp, has_keys, merge_p};
 use crate::{EngineError, KeyRef, Result, Session, cmd};
 
@@ -64,13 +64,18 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(b) = base {
             *proj = (*b).clone();
         }
+        let owners = text_base_owners(proj, cid, &sel);
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let mut groups: std::collections::BTreeMap<(LayerId, Uid), Vec<Tick>> = Default::default();
         for k in &sel {
             groups.entry((k.layer, k.prop)).or_default().push(k.time);
         }
         let mut new_sel = vec![];
-        for ((lid, uid), times) in groups {
+        // Overridden Source Texts take each key's style base along; a mirror and its source
+        // control share one set, carried once.
+        let carries = carrying_owners(&owners, &groups.keys().copied().collect::<Vec<_>>());
+        let mut carried_owners = std::collections::HashSet::new();
+        for (((lid, uid), times), owner) in groups.into_iter().zip(carries) {
             let Some(layer) = comp.layer_mut(lid) else { continue };
             if layer.switches.locked {
                 new_sel.extend(times.into_iter().map(|time| KeyRef { layer: lid, prop: uid, time }));
@@ -84,8 +89,14 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let Some(pr) = layer.props.find_mut(uid) else { continue };
             let (mut moved, mut kept): (Vec<Keyframe>, Vec<Keyframe>) = pr.keys.drain(..).partition(|k| times.contains(&k.time));
+            let mut carried: std::collections::HashMap<Tick, Option<Tick>> = Default::default();
+            let mut landed = std::collections::HashSet::new();
             for k in &mut moved {
+                let old = k.time;
                 k.time = to_layer(map_t(to_comp(k.time)));
+                // Of the keys squeezed onto one time the first stays (`dedup_by_key` below), and
+                // keeps its base.
+                carried.insert(old, landed.insert(k.time).then_some(k.time));
                 if touch_values {
                     let mut c = k.value.components();
                     for (d, v) in c.iter_mut().enumerate() {
@@ -107,6 +118,11 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
             kept.sort_by_key(|k| k.time);
             pr.keys = kept;
             effectcraft_keyframe::retime_roving(&mut pr.keys, pr.spatial);
+            if let Some(owner) = owner
+                && carried_owners.insert((lid, owner))
+            {
+                effectcraft_project::essential::carry_text_key_bases(layer, owner, &carried);
+            }
         }
         st.selected_keys = new_sel;
         Ok(json!({"keys": st.selected_keys.len()}))
