@@ -999,7 +999,7 @@ fn a_viewer_request_promotes_a_running_remote_frame() {
     // The remote render finishes: the frame is cached and the job released.
     let (job, done) = holding.jobs.lock().unwrap().pop().expect("dispatched");
     assert_eq!(job.comp, a);
-    done(Ok(RemoteFrame { width: 1, height: 1, rgba: vec![0, 0, 0, 255], ms: 1.0 }));
+    done(Ok(RemoteFrame { width: 1, height: 1, pixels: RemotePixels::Rgba8(vec![0, 0, 0, 255]), ms: 1.0 }));
     assert!(!f.urgent_pending());
     assert_eq!(f.inflight(), 0);
     assert!(f.is_cached(&k));
@@ -1721,6 +1721,76 @@ fn frames_are_keyed_by_content_and_series_are_kept_apart() {
     // A later revision with the same content finds the frame (an edit elsewhere, an undo).
     assert!(f.is_cached(&FrameKey { revision: 99, ..key(1, 0, 0) }));
     assert!(!f.is_cached(&key(3, 0, 0)));
+}
+
+#[test]
+fn a_frame_keeps_its_own_render_time() {
+    let f = Frames::default();
+    let (slow, fast, untimed) = (key(1, 0, 0), key(1, 10, 0), key(1, 20, 0));
+    {
+        let mut c = f.cache.lock().unwrap();
+        c.insert_frame(slow, img(), None, None, Some(std::time::Duration::from_millis(40)), false);
+        c.insert_frame(fast, img(), None, None, Some(std::time::Duration::from_millis(5)), false);
+        c.insert_frame(untimed, img(), None, None, None, false);
+    }
+    let duration = |key: &FrameKey| f.viewer_frame(key, None).and_then(|frame| frame.render_time);
+    let (slow_ms, fast_ms) = (duration(&slow).unwrap(), duration(&fast).unwrap());
+    assert!(slow_ms > fast_ms);
+    assert_eq!(duration(&slow), Some(slow_ms), "the time follows the frame, not the last frame stored");
+    assert_eq!(duration(&FrameKey { revision: 9, ..slow }), Some(slow_ms), "a later revision of the same content shows it too");
+    assert_eq!(duration(&untimed), None, "a frame nobody timed has no render time");
+    assert_eq!(duration(&key(2, 0, 0)), None);
+}
+
+#[test]
+fn refilling_the_cache_keeps_the_duration_of_the_image_still_on_screen() {
+    let mut session = effectcraft_engine::Session::default();
+    session.execute("comp.new", serde_json::json!({"width": 64, "height": 36, "duration": 2})).unwrap();
+    session.execute("layer.newSolid", serde_json::json!({"color": "#808080"})).unwrap();
+    let mut app = crate::EffectcraftApp::new(session);
+    app.ui.cache_when_idle = false;
+    let mut h =
+        egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 800.0)).with_context_setup(crate::framework::install_headless).build_eframe(|_| app);
+    h.step();
+    wait_for_renders(&h.state().frames);
+    h.step();
+    let (_, key) = h.state().viewer_shown.unwrap();
+    let original = h.state().frame_render_ms().unwrap();
+    let frames = &h.state().frames;
+    let image = frames.get(&key).unwrap();
+    frames.clear();
+    frames.cache.lock().unwrap().insert_frame(key, image, None, None, None, false);
+    h.step();
+    assert_eq!(h.state().viewer_shown.unwrap().1, key);
+    assert_eq!(h.state().frame_render_ms(), Some(original));
+}
+
+#[test]
+fn retiring_the_gpu_restores_the_kept_cpu_frame_with_its_own_duration() {
+    let mut session = effectcraft_engine::Session::default();
+    session.execute("comp.new", serde_json::json!({"width": 64, "height": 36, "duration": 2})).unwrap();
+    session.execute("layer.newSolid", serde_json::json!({"color": "#808080"})).unwrap();
+    let mut app = crate::EffectcraftApp::new(session);
+    app.ui.cache_when_idle = false;
+    let mut h =
+        egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 800.0)).with_context_setup(crate::framework::install_headless).build_eframe(|_| app);
+    h.step();
+    wait_for_renders(&h.state().frames);
+    h.step();
+    let (_, cpu_key) = h.state().viewer_shown.unwrap();
+    let cpu_ms = h.state().frame_render_ms().unwrap();
+    let gpu_key = FrameKey { frame: cpu_key.frame + 1, ..cpu_key };
+    let gpu_time = std::time::Duration::from_secs(7);
+    let state = h.state_mut();
+    state.viewer_shown = Some((Some(egui::TextureId::User(1)), gpu_key));
+    state.viewer_shown_render_time = Some((gpu_key, gpu_time));
+    assert!(state.frame_render_ms().is_some_and(|ms| ms > cpu_ms), "the GPU frame on screen shows its own, longer, time");
+    let bridge = crate::gpu_failure::GpuFailureBridge::new(&h.ctx);
+    h.state_mut().set_gpu_failure_bridge(bridge.clone());
+    bridge.report("uncaptured validation error", false);
+    h.step();
+    assert_eq!(h.state().viewer_shown.map(|(_, key)| key), Some(cpu_key));
+    assert_eq!(h.state().frame_render_ms(), Some(cpu_ms));
 }
 
 #[test]

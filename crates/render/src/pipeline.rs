@@ -4,7 +4,7 @@ std::thread_local! {
 }
 
 use super::accel::{Accelerator, Backend, CpuFx, FxStep, FxTarget};
-use super::footage::{FootageSource, is_vector_footage};
+use super::footage::{FootageSource, RenderRead, continuously_rasterised};
 use super::frames::{blend_frames, cineon_frame, content_bounds, field_frame, frame_blend_mode, frame_position, frame_size, interpret_pixels, roi_inside};
 use super::fx_host::{FxHost, essential_overrides};
 use super::opts::{Collapse3d, LayerTiming, MAX_THROUGH, RenderOpts, Through};
@@ -111,6 +111,9 @@ fn blended_frame_key(f: &Footage, seed: impl std::hash::Hash) -> u64 {
     // Every file of a sequence: the key must tell two projects apart whose items share an id
     // and a first frame (on disk, no project-wide salt does, #3184).
     f.sequence.hash(&mut h);
+    if f.mpeg_picture_clock {
+        "mpeg-picture-clock".hash(&mut h);
+    }
     (f.alpha as u8).hash(&mut h);
     if f.alpha == effectcraft_project::AlphaMode::Premultiplied {
         f.premul_color.map(f32::to_bits).hash(&mut h);
@@ -120,6 +123,14 @@ fn blended_frame_key(f: &Footage, seed: impl std::hash::Hash) -> u64 {
         [c.converted_black, c.converted_white, c.black, c.white, c.gamma, c.rolloff].map(f32::to_bits).hash(&mut h);
     }
     h.finish()
+}
+
+#[test]
+fn blended_frames_distinguish_mpeg_picture_clocks() {
+    let mut f = Footage { path: "clip.ts".into(), kind: FootageKind::Video, ..Default::default() };
+    let legacy = blended_frame_key(&f, (&f.path, 1));
+    f.mpeg_picture_clock = true;
+    assert_ne!(legacy, blended_frame_key(&f, (&f.path, 1)));
 }
 
 /// The property and media overrides of a collapsed precomp layer. `None` when its Essential
@@ -188,6 +199,7 @@ impl<'a> Renderer<'a> {
             opts,
             cache: None,
             reads: None,
+            vector_failure: None,
             profile: None,
             accel: None,
             depth: 0,
@@ -208,7 +220,7 @@ impl<'a> Renderer<'a> {
     /// The layer cache to keep this render's buffers in: none once its footage reads were
     /// called off, as they may have come back empty ([`FootageSource::called_off`], #329).
     pub(crate) fn cache_to_keep(&self) -> Option<&'a LayerCache> {
-        self.cache.filter(|_| !self.footage.called_off())
+        self.cache.filter(|_| !self.footage.called_off() && self.vector_failure.is_none_or(|failure| failure.get().is_none()))
     }
 
     /// `read`, a read of this render's footage source, with the files it uses noted in
@@ -243,7 +255,9 @@ impl<'a> Renderer<'a> {
     /// too: its pixels are the ones this render uses (a file that changed between the two reads
     /// then has two identities, and the list is incomplete).
     pub(crate) fn keep(&self, key: Option<u64>, buf: Arc<Buf>, files: &Arc<ReadFiles>) -> (Arc<Buf>, Arc<ReadFiles>) {
-        let (Some(c), Some(k)) = (self.cache_to_keep(), key) else { return (buf, files.clone()) };
+        // (a buffer made without a picture it needs is shown, never kept: see
+        // `ReadFiles::is_partial`)
+        let (Some(c), Some(k)) = (self.cache_to_keep().filter(|_| !files.is_partial()), key) else { return (buf, files.clone()) };
         let (kept, kept_files) = c.insert(k, buf, files.clone());
         if !Arc::ptr_eq(&kept_files, files)
             && let Some(log) = self.reads
@@ -251,6 +265,15 @@ impl<'a> Renderer<'a> {
             log.note_all(&kept_files);
         }
         (kept, kept_files)
+    }
+
+    /// What this render reads lacks a picture it needs (a preview shows a frame blend's available
+    /// neighbour): noted in [`Renderer::reads`], so neither the buffer being made nor any buffer
+    /// made from it is kept ([`ReadFiles::is_partial`]).
+    fn note_partial(&self) {
+        if let Some(log) = self.reads {
+            log.mark_partial();
+        }
     }
 
     /// Run `make`, which makes a buffer to keep under `key` in the layer cache, on this renderer
@@ -495,7 +518,7 @@ impl<'a> Renderer<'a> {
             LayerSource::Text | LayerSource::Shape => true,
             LayerSource::Footage { item } => {
                 let item = ctx.media_item(layer, item);
-                layer.switches.collapse && matches!(self.project.item(item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if is_vector_footage(f))
+                matches!(self.project.item(item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if continuously_rasterised(layer, f))
             }
             _ => false,
         };
@@ -1012,7 +1035,10 @@ impl<'a> Renderer<'a> {
                 if let Some(pf) = self.proxy_for(*item)
                     && let Some(nc) = self.project.comp(*item)
                 {
-                    let img = self.footage_frame(ctx, layer, *item, pf, lt, None)?;
+                    let Some(img) = self.required(|| self.footage_frame(ctx, layer, *item, pf, lt, None)) else {
+                        self.note_picture_failure(pf);
+                        return None;
+                    };
                     return Some(self.footage_buf(&img, pf, nc.width, nc.height, false));
                 }
                 // Essential Properties overrides render the nested comp with this instance's
@@ -1051,9 +1077,10 @@ impl<'a> Renderer<'a> {
                     return None;
                 }
                 // Continuously rasterised vector footage: drawn at the on-screen scale.
-                if layer.switches.collapse && is_vector_footage(f) {
+                let continuous = continuously_rasterised(layer, f);
+                if continuous {
                     let k = self.raster_scale(ctx, layer);
-                    if let Some(img) = self.read(|| self.footage.vector_frame(item, f, k)) {
+                    if let Some(img) = self.required(|| self.read(|| self.footage.vector_frame(item, f, k))) {
                         let mut buf = Buf { img: (*img).clone(), offset: [0.0; 2], scale: k };
                         if let Some(c) = self.pipe.media_in(f) {
                             color::convert(&mut buf.img, &c);
@@ -1065,7 +1092,22 @@ impl<'a> Renderer<'a> {
                 if quantized && let Some(buf) = self.footage_buf8(ctx, layer, item, self.proxy_for(item).unwrap_or(f), f, ctx.source_time(layer)) {
                     return Some(buf);
                 }
-                let (img, pf) = self.footage_picture_of(ctx, layer, item, f)?;
+                let Some((img, pf)) = self.required(|| self.footage_picture_of(ctx, layer, item, f)) else {
+                    // (a called-off read is no failure: it falls through to `note_picture_failure`,
+                    // which ignores it as well)
+                    if continuous
+                        && let Some(failure) = self.vector_failure
+                        && !self.footage.called_off()
+                    {
+                        failure.get_or_init(|| match self.proxy_for(item) {
+                            Some(proxy) => format!("Could not draw {} or decode its proxy {}", f.path, proxy.path),
+                            None => format!("Could not draw or decode {}", f.path),
+                        });
+                    } else {
+                        self.note_picture_failure(self.proxy_for(item).unwrap_or(f));
+                    }
+                    return None;
+                };
                 Some(self.footage_buf(&img, pf, f.width, f.height, quantized && Self::prequantized_footage(layer)))
             }
             // (the font files go to this render's log, which `ctx` may not carry: see
@@ -1088,6 +1130,28 @@ impl<'a> Renderer<'a> {
                 .map(|c| self.authored(shapes::render_in(ctx, layer, c, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer)))),
             _ => None,
         }
+    }
+
+    /// `read`, a footage read a strict render ([`Renderer::vector_failure`]) requires, tried once
+    /// more when it comes back empty, before [`Renderer::note_picture_failure`] latches the job's
+    /// failure. The latch is shared by every renderer of the job, including probes whose frames
+    /// are discarded, so one transient failure (an I/O error any read can hit) must not fail an
+    /// export whose read succeeds; a picture that stays unreadable still fails it. A called-off
+    /// read is not retried.
+    fn required<R>(&self, read: impl Fn() -> Option<R>) -> Option<R> {
+        read().or_else(|| (self.vector_failure.is_some() && !self.footage.called_off()).then(&read).flatten())
+    }
+
+    /// Strict renders require the selected movie or vector picture, unless cancelled.
+    fn note_picture_failure(&self, f: &Footage) {
+        let Some(failure) = self.vector_failure else { return };
+        if !f.has_video || self.footage.called_off() || (f.kind != FootageKind::Video && !crate::is_vector_footage(f)) {
+            return;
+        }
+        failure.get_or_init(|| match self.footage.render_problem(f, RenderRead::Ordinary) {
+            Some(why) => format!("Could not decode {}: {why}", f.path),
+            None => format!("Could not decode {}", f.path),
+        });
     }
 
     /// The proxy footage used for `item` under this render's Proxy Use, if any.
@@ -1225,7 +1289,7 @@ impl<'a> Renderer<'a> {
         }
         let item = ctx.media_item(layer, *item);
         let ItemKind::Footage(f) = &self.project.item(item)?.kind else { return None };
-        if !f.has_video || (layer.switches.collapse && is_vector_footage(f)) {
+        if !f.has_video || continuously_rasterised(layer, f) {
             return None;
         }
         let pf = self.proxy_for(item).unwrap_or(f);
@@ -1385,13 +1449,21 @@ impl<'a> Renderer<'a> {
                 }
                 // Log scans are converted before they blend: the conversion is not linear.
                 let ((a, b), files) = self.recorded(key, |r| {
-                    let frame = |i| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(i), None, float)).map(|a| cineon_frame(a, f));
+                    let frame = |i| r.required(|| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(i), None, float))).map(|a| cineon_frame(a, f));
                     (frame(i), frame(i + 1))
                 });
-                if let (Some(a), Some(b)) = (a, b) {
-                    let img = blend_frames(mode, &a, &b, w as f32);
+                if let (Some(a), Some(b)) = (&a, &b) {
+                    let img = blend_frames(mode, a, b, w as f32);
                     let _kept = self.keep(key, Arc::new(Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }), &files);
                     return Some(Arc::new(img));
+                }
+                // Preview can use either neighbour, but never cache it as a complete blend, nor
+                // anything made from it (the layer's input, its buffers, a nested comp's): a
+                // later render retries the missing picture.
+                self.note_picture_failure(f);
+                self.note_partial();
+                if let Some(available) = a.or(b) {
+                    return Some(available);
                 }
             }
         }
@@ -1428,11 +1500,17 @@ impl<'a> Renderer<'a> {
         // A weighted sum in one buffer, divided by the total weight at the end. A frame that does
         // not decode, or has another size than the first (a sequence of mixed sizes), is left
         // out and the mix renormalises over the rest. Log scans are converted before they mix.
-        let ((acc, total), files) = self.recorded(key, |r| {
+        let ((acc, total, complete), files) = self.recorded(key, |r| {
             let mut acc: Option<Image> = None;
             let mut total = 0.0;
+            let mut complete = true;
             for (j, w) in frames {
-                let Some(img) = r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(j), size, float)).map(|a| cineon_frame(a, f)) else { continue };
+                let Some(img) = r.required(|| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(j), size, float))).map(|a| cineon_frame(a, f))
+                else {
+                    complete = false;
+                    r.note_picture_failure(f);
+                    continue;
+                };
                 let sum = acc.get_or_insert_with(|| Image::new(img.width, img.height));
                 if (sum.width, sum.height) != (img.width, img.height) {
                     continue;
@@ -1445,10 +1523,18 @@ impl<'a> Renderer<'a> {
                 });
                 total += w;
             }
-            (acc, total)
+            (acc, total, complete)
         });
-        let mut img = acc?;
+        let Some(mut img) = acc else {
+            if !complete {
+                self.note_partial();
+            }
+            return None;
+        };
         if total <= 1e-9 {
+            if !complete {
+                self.note_partial();
+            }
             return None;
         }
         let norm = (1.0 / total) as f32;
@@ -1457,7 +1543,13 @@ impl<'a> Renderer<'a> {
                 *c *= norm;
             }
         });
-        let _kept = self.keep(key, Arc::new(Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }), &files);
+        // A later render (a strict one too) must retry every sample omitted from a preview: not
+        // kept here, nor in the buffers made from it.
+        if complete {
+            let _kept = self.keep(key, Arc::new(Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }), &files);
+        } else {
+            self.note_partial();
+        }
         Some(Arc::new(img))
     }
 

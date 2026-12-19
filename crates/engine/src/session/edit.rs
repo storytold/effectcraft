@@ -282,6 +282,7 @@ impl Session {
         // Work still running for the closed project stops reading it (see `project_closed`).
         self.project_closed.store(true, std::sync::atomic::Ordering::SeqCst);
         self.project_closed = Arc::default();
+        self.mask_target = Default::default();
         if self.stop_render()
             && let Some(mut job) = self.render_job.take()
         {
@@ -304,7 +305,7 @@ impl Session {
         self.stop_roto();
         self.roto_job = None;
         self.roto_pending.clear();
-        self.drop_tasks();
+        self.drop_project_tasks();
         self.script_ui.project_epoch = self.script_ui.project_epoch.wrapping_add(1);
         p.fix_next_id();
         let lost = upgrade_effects(&mut p);
@@ -329,11 +330,15 @@ impl Session {
         match (self.agent_footage.clone(), own) {
             (Some(wrap), own) => {
                 let own = own.unwrap_or_else(|| self.footage.clone());
-                self.footage = wrap(own.clone());
+                self.footage = (wrap.source)(own.clone());
+                self.project_recovery = Some(wrap.recovery);
                 self.unconfined_footage = Some(own);
             }
             (None, Some(own)) if agents_project_again => self.unconfined_footage = Some(own),
-            (None, Some(own)) => self.footage = own,
+            (None, Some(own)) => {
+                self.footage = own;
+                self.project_recovery = None;
+            }
             (None, None) => {}
         }
         self.project = Arc::new(p);

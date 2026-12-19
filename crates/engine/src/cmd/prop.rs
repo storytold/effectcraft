@@ -611,8 +611,15 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         let target = at.unwrap_or(lt);
         // After Effects: editing the value with the CTI on one of several selected keys moves all
         // the selected keys by the same change, measured from the stored key (even a muted one); between keys, or at an explicit
-        // other time, it only edits that key.
-        if selected.len() > 1 && target == lt && selected.contains(&target) && key_at(&pr.keys, target).is_some() && nv.interpolates() {
+        // other time, it only edits that key.  Opt-in: a plain value edit must not silently
+        // overwrite other selected keys (a stale or marquee selection is easy to miss).
+        if b_p(p, "editAllSelected").unwrap_or(false)
+            && selected.len() > 1
+            && target == lt
+            && selected.contains(&target)
+            && key_at(&pr.keys, target).is_some()
+            && nv.interpolates()
+        {
             let stored = key_at(&pr.keys, target).and_then(|i| pr.keys.get(i)).map(|k| k.value.components()).unwrap_or_default();
             let delta: Vec<f64> = nv.components().iter().zip(&stored).map(|(n, o)| n - o).collect();
             let range = if let effectcraft_project::ParamUi::Slider { min, max, .. } = pr.ui { Some((min, max)) } else { None };
@@ -1650,7 +1657,7 @@ fn convert_expr_to_keys(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(CMD, "no `path` given and no selected property has an expression"));
         }
         // Every layer is checked before the first is converted: a refusal leaves them all as they were.
-        let step = comp.frame_duration().0;
+        let step = sampling_step(comp)?;
         for (lid, _) in &sel {
             if let Some(l) = comp.layer(*lid) {
                 check_convertible(step, l)?;
@@ -1670,6 +1677,17 @@ fn convert_expr_to_keys(s: &mut Session, p: &Value) -> Result<Value> {
 /// compositions run to 3 hours, 648,000 frames at 60 fps).
 const MAX_CONVERTED_KEYS: u64 = 1 << 20;
 const _: () = assert!(MAX_CONVERTED_KEYS >= 3 * 3600 * 60);
+
+/// The step Convert Expression to Keyframes samples at: the composition's frame duration. Refused
+/// for a rate that isn't positive, which craft-time times at its 23.976 fps fallback rather than the
+/// composition's own rate.
+fn sampling_step(comp: &effectcraft_project::Comp) -> Result<i64> {
+    let rate = comp.frame_rate;
+    if rate.sane() != rate {
+        return Err(bad("prop.convertExpressionToKeyframes", format!("the composition's frame rate, {}/{}, is not positive", rate.num, rate.den)));
+    }
+    Ok(comp.frame_duration().0)
+}
 
 /// One evaluation and one key per frame of the layer: its In and Out points and the composition's
 /// frame duration are saved data, so the step must advance and the count (a partial last frame
@@ -1698,7 +1716,7 @@ fn convert_one_expr(s: &mut Session, cid: ItemId, lid: LayerId, uid: Uid) -> Res
         return Err(bad("prop.convertExpressionToKeyframes", format!("{} can't be animated", pr.name)));
     }
     let fd = comp.frame_duration();
-    check_convertible(fd.0, &layer)?;
+    check_convertible(sampling_step(&comp)?, &layer)?;
     let mut keys = vec![];
     let mut t = layer.in_point;
     while t < layer.out_point {
@@ -1737,7 +1755,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Property Value",
             [],
             None,
-            "{layer?, path|prop, value, time? (layer s by default), timeBase?: layer|comp, merge?, selected? (also the other selected layers), offset? (them by the same change), proportional? (with offset: Proportional Scrubbing, each layer by its share in selection order, the first none, the last all), dims? (with selected, a typed value: the components edited, e.g. [2] for Z; the other layers keep the rest of their own value), follow? (with dims: components that move on each other layer by the change its first typed component takes), factor? (with selected, a typed `*` or `/`: the other layers take their own value times it, in the dims components of a vector), addend? (the same for a typed `+`: their own value plus it)}",
+            "{layer?, path|prop, value, time? (layer s by default), timeBase?: layer|comp, merge?, selected? (also the other selected layers), offset? (them by the same change), editAllSelected? (with the CTI on a selected key: offset the other selected keys too), proportional? (with offset: Proportional Scrubbing, each layer by its share in selection order, the first none, the last all), dims? (with selected, a typed value: the components edited, e.g. [2] for Z; the other layers keep the rest of their own value), follow? (with dims: components that move on each other layer by the change its first typed component takes), factor? (with selected, a typed `*` or `/`: the other layers take their own value times it, in the dims components of a vector), addend? (the same for a typed `+`: their own value plus it)}",
             has_layers,
             set_selected
         ),

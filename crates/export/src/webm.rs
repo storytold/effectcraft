@@ -442,22 +442,46 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
     let (span_start, span_end) = job.settings.span(comp);
     let start = span_start.to_units_floor(sr as i64);
     let end = span_end.to_units_floor(sr as i64);
-    let n = (end - start).max(0) as usize;
-    let mut pcm = Vec::with_capacity(n * (channels * bytes_per_sample) as usize);
+    // Use the full sample count even on a 32-bit browser. Only a single
+    // block needs to fit in usize.
+    let frames = (end - start).max(0) as u64;
+    let header = audio_header(aiff, channels, sr, fmt, frames)?;
+    let data = frames * u64::from(channels * bytes_per_sample);
+    let size = header.len() as u64 + data + data % 2;
+    let streaming = job.sink.is_some() || job.options.strict_footage;
+    // A streamed file is opened before mixing, so like a movie it picks its storage once, at
+    // creation: the quota is not asked again during mixing. Buffering until after mixing would
+    // hold the whole PCM file in memory; only the deferred desktop branch below re-places it.
+    let mut path = if streaming { job.place(job.path, size) } else { String::new() };
+    // Sinks and strict file replacements are private until success. An
+    // ordinary desktop export must not truncate an existing file on cancel.
+    let mut file = if streaming {
+        let file = job.timed(Stage::Write, || job.create(&path))?;
+        file.check_size(size)?;
+        Some(file)
+    } else {
+        None
+    };
+    let mut deferred = Vec::new();
+    let writer: &mut dyn Write = match &mut file {
+        Some(out) => out,
+        None => &mut deferred,
+    };
+    let mut write = |bytes: &[u8]| job.timed(Stage::Write, || writer.write_all(bytes).map_err(io));
+    write(&header)?;
     // Mix in one-second blocks, reporting progress in frames.
-    let block = sr as usize;
-    let mut done = 0usize;
-    let total_frames = st.total.max(1);
+    let mut done = 0u64;
     let mut reported = 0u64;
-    while done < n {
-        let k = block.min(n - done);
+    while done < frames {
+        let k = u64::from(sr).min(frames - done);
         let sample = start + done as i64;
         let t = Tick::from_units(sample, i64::from(sr));
         let t = if t.to_units_floor(i64::from(sr)) < sample { Tick(t.0.saturating_add(1)) } else { t };
-        pcm.extend(job.timed(Stage::Audio, || pcm_bytes(&mix(job, t, k, sr), fmt, aiff)));
+        let pcm = job.timed(Stage::Audio, || pcm_bytes(&mix(job, t, k as usize, sr), fmt, aiff));
+        write(&pcm)?;
         done += k;
-        let now = (done as u64 * total_frames / n.max(1) as u64).min(total_frames);
-        if now > reported && st.total > 0 {
+        let now = (u128::from(done) * u128::from(st.total) / u128::from(frames)) as u64;
+        if now > reported {
             st.advance(now - reported)?;
             reported = now;
         }
@@ -465,20 +489,17 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
     if reported < st.total {
         st.advance(st.total - reported)?;
     }
-    let frames = (pcm.len() / usize::from(channels * bytes_per_sample)) as u64;
-    let mut out = audio_header(aiff, channels, sr, fmt, frames)?;
-    // Samples, then the pad byte of an odd-sized SSND or data chunk.
-    out.extend_from_slice(&pcm);
-    if pcm.len() % 2 == 1 {
-        out.push(0);
+    if data % 2 == 1 {
+        write(&[0])?;
     }
-    // Timed before the error is passed on: a failed export's line keeps the time.
-    let (path, bytes) = job.timed(Stage::Write, || -> Result<(String, u64)> {
-        let path = job.place(job.path, out.len() as u64);
-        let mut file = job.create(&path)?;
-        file.write_all(&out).map_err(io)?;
-        let bytes = file.finish()?;
-        Ok((path, bytes))
+    let bytes = job.timed(Stage::Write, || {
+        if let Some(file) = file {
+            file.finish()
+        } else {
+            // Space may have changed during mixing. Check only when ready to write.
+            path = job.place(job.path, size);
+            job.write_frame(&path, &deferred)
+        }
     })?;
     Ok(Report { path, frames: 0, width: 0, height: 0, seconds: 0.0, bytes, audio: true, log: None, overflow: vec![], timing: Default::default() })
 }
