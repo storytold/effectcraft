@@ -484,15 +484,12 @@ fn a_called_off_vector_draw_latches_no_failure() {
 fn strict_vector_draw_requires_the_selected_ordinary_picture() {
     for (proxy, comp) in [(false, false), (true, false), (true, true)] {
         let (mut p, cid) = setup_rated(FrameBlend::Off, (16, 8), FrameRate::FPS_30, None);
-        let LayerSource::Footage { item: id } = p.comp(cid).unwrap().layers[0].source else {
-            assert!(false, "footage layer");
-            return;
-        };
+        let source = p.comp(cid).unwrap().layers[0].source;
+        assert!(matches!(source, LayerSource::Footage { .. }), "footage layer");
+        let LayerSource::Footage { item: id } = source else { return };
         let item = p.item_mut(id).unwrap();
-        let ItemKind::Footage(f) = &mut item.kind else {
-            assert!(false, "footage item");
-            return;
-        };
+        assert!(matches!(item.kind, ItemKind::Footage(_)), "footage item");
+        let ItemKind::Footage(f) = &mut item.kind else { return };
         f.kind = FootageKind::Still;
         let vector = Footage { path: "art.svg".into(), codec: "SVG".into(), ..f.clone() };
         if proxy {
