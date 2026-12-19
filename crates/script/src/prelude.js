@@ -370,9 +370,11 @@ Folder.prototype = {
 };
 Folder.selectDialog = function (prompt) { return __pickFile("folder", prompt, null, false); };
 Object.defineProperty(Folder, "current", { get: function () { var d = __get("app").projectDir; return d ? new Folder(d) : null; } });
-Object.defineProperty(Folder, "temp", { get: function () { return null; } });
-Object.defineProperty(Folder, "desktop", { get: function () { return null; } });
-Object.defineProperty(Folder, "myDocuments", { get: function () { return null; } });
+// The platform's folders (null where there is none, as on the web); see `special_folders`.
+function __specialFolder(k) { var p = __get("folders")[k]; return p ? new Folder(p) : null; }
+["userData", "temp", "desktop", "myDocuments"].forEach(function (k) {
+  Object.defineProperty(Folder, k, { get: function () { return __specialFolder(k); } });
+});
 
 // TCP sockets (behind Allow Scripts to Write Files and Access Network; see socket.rs).
 function Socket() {
