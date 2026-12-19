@@ -129,7 +129,8 @@ fn sync_prior_against(path: &str, table: Option<Arc<[u8]>>) -> bool {
     {
         ACCEPTED.record_probed(path, current, version, Some(footage.mpeg_picture_clock));
     }
-    match ACCEPTED.prior_sync(path, table.as_ref(), picture_sibling(path, false)) {
+    let stored = STORE.prior(path).map(|(stored, _)| stored);
+    match ACCEPTED.prior_sync(path, table.as_ref(), picture_sibling(path, false), stored.as_ref()) {
         PriorSync::Persist(bytes) => {
             let Some(table) = table else { return false };
             // The identity the prior is kept against: the table entry's cached hash
@@ -166,7 +167,8 @@ fn sync_prior_against(path: &str, table: Option<Arc<[u8]>>) -> bool {
         PriorSync::Clear => true,
         // Nothing accepted decides the stored prior, but an unverified one (its probe
         // failed at restore, so it was never attached) must not be stranded by this
-        // replacement: carry its manifest forward under the gate.
+        // replacement, nor overwritten by an unmeasured current whose probe was
+        // inconclusive too: carry its manifest forward under the gate.
         PriorSync::Leave => table.as_ref().is_some_and(|table| carry_stored_prior(path, table)),
     }
 }

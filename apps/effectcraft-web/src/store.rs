@@ -1611,6 +1611,77 @@ mod tests {
         assert!(s.prior("/a.mpg").is_some(), "the prior stays beside D");
     }
 
+    /// A stored prior that restore could not verify, beside a table revision whose own
+    /// probe was inconclusive too, survives the next same-name import: the unmeasured
+    /// current is not persisted over it, and its manifest is carried forward to the
+    /// import under the gate, so the next visit revalidates the original prior against
+    /// the revision storage then holds.
+    #[test]
+    fn an_unverified_prior_survives_a_second_import_and_revalidates_later() {
+        use crate::media_handoff::{Accepted, PriorSync};
+        let (s, b_id) = stored_prior();
+        let a: Arc<[u8]> = Arc::from(&b"picture clock A"[..]);
+        let mut database: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
+        database.insert("files/a.mpg".into(), s.file("/a.mpg").unwrap());
+        database.insert("prior/a.mpg".into(), a.clone());
+        database.insert("prior-against/a.mpg".into(), encode_identities(&[b_id]));
+        // Startup registers B unmeasured; restore could not read B or A, so nothing is
+        // attached and the prior stays stored.
+        let accepted = Accepted::default();
+        accepted.record(&s, "/a.mpg", s.file("/a.mpg").unwrap());
+
+        // The second import of the same name, while B's probe stays inconclusive and a
+        // picture-clock edit plays the path: B must not replace the stored prior A.
+        let c: Arc<[u8]> = Arc::from(&b"imported C, longer"[..]);
+        let c_id = (c.len() as u64, content_hash(&c));
+        let stored = s.prior("/a.mpg").map(|(stored, _)| stored);
+        assert!(
+            matches!(accepted.prior_sync("/a.mpg", Some(&c), true, stored.as_ref()), PriorSync::Leave),
+            "an inconclusive current is not persisted over the unverified stored prior"
+        );
+        // The carry: the manifest names the revision being replaced, so it is extended
+        // to C under the gate, and C is held back until the manifest is stored.
+        assert!(s.prior("/a.mpg").and_then(|(_, ids)| ids).is_some_and(|ids| ids.contains(&b_id)));
+        s.put_prior_against("/a.mpg", c_id);
+        s.put_file("/a.mpg", c.clone(), true);
+        let (prior_v, against_v) = s.prior_gate_versions("/a.mpg").expect("C is held back");
+        let mut flush = |s: &Arc<Store>| {
+            let pending = s.lock().take_pending();
+            let mut m = s.lock();
+            let mut keys = Vec::new();
+            for p in &pending {
+                m.mark_committed(p);
+                match &p.data {
+                    Some(data) => database.insert(p.key.clone(), data.clone()),
+                    None => database.remove(&p.key),
+                };
+                keys.push(p.key.clone());
+            }
+            keys
+        };
+        assert_eq!(flush(&s), ["prior-against/a.mpg"], "the carried manifest stores first");
+        assert_eq!(s.confirm_prior("/a.mpg", prior_v, against_v), PriorConfirm::Complete);
+        assert_eq!(flush(&s), ["files/a.mpg"], "then the import");
+
+        // The next visit loads what storage holds: A, kept against C.
+        let next = store();
+        for (key, data) in &database {
+            next.lock().load(key, data.clone(), 1.0);
+        }
+        let (prior, ids) = next.prior("/a.mpg").expect("the original prior is still stored");
+        assert_eq!(&prior[..], &a[..], "storage still holds A, not B");
+        let accepted = Accepted::default();
+        accepted.record(&next, "/a.mpg", next.file("/a.mpg").unwrap());
+        let table_id = accepted.identity(&next, "/a.mpg");
+        assert_eq!(table_id, Some(c_id));
+        assert!(ids.is_some_and(|ids| ids.contains(&c_id)), "restore's identity check accepts A beside C");
+        // A now verifies: it is attached and swaps in for the picture-clock edit.
+        assert!(accepted.attach_prior("/a.mpg", prior));
+        let swaps = accepted.reconcile(|_| true);
+        assert_eq!(swaps.len(), 1);
+        assert_eq!(&swaps[0].1[..], &a[..]);
+    }
+
     /// Scripts in a subfolder of the Scripts folder (`Tools/Hello.jsx`) are listed, as on the desktop.
     #[test]
     fn config_store_lists_folders() {

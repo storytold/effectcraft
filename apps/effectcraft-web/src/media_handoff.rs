@@ -285,10 +285,18 @@ impl Accepted {
     /// before attaching. A picture-capable current in the table itself supersedes any
     /// stored prior ([`PriorSync::Clear`]), so it cannot be revived under a newer edit
     /// after a later deferred replacement.
-    pub fn prior_sync(&self, path: &str, table: Option<&Arc<[u8]>>, wants_picture: bool) -> PriorSync {
+    ///
+    /// `stored` is the prior browser storage holds for the path, if any. A stored prior
+    /// that is not the unmeasured current is one restore could not verify (it was never
+    /// attached): the unmeasured current is then not persisted over it
+    /// ([`PriorSync::Leave`]), since neither revision has been verified and an
+    /// inconclusive probe must not replace the stored picture-clock source; the caller
+    /// carries the stored prior's manifest forward instead.
+    pub fn prior_sync(&self, path: &str, table: Option<&Arc<[u8]>>, wants_picture: bool, stored: Option<&Arc<[u8]>>) -> PriorSync {
         let map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(slot) = map.get(&canonical_path(path)) else { return PriorSync::Leave };
         let in_table = |bytes: &Arc<[u8]>| table.is_some_and(|t| Arc::ptr_eq(t, bytes));
+        let unverified_stored = stored.is_some_and(|s| !Arc::ptr_eq(s, &slot.current.bytes) && s[..] != slot.current.bytes[..]);
         match slot.current.picture {
             // The accepted revision keeps the clock: persist it when the table no
             // longer holds it (a deferred replacement), clear a superseded prior
@@ -298,7 +306,7 @@ impl Accepted {
             _ => match &slot.prior {
                 Some(prior) if prior.picture == Some(true) && table.is_some() && !in_table(&prior.bytes) => PriorSync::Persist(prior.bytes.clone()),
                 Some(prior) if prior.picture == Some(true) => PriorSync::Clear,
-                _ if slot.current.picture.is_none() && wants_picture && table.is_some() && !in_table(&slot.current.bytes) => {
+                _ if slot.current.picture.is_none() && wants_picture && table.is_some() && !in_table(&slot.current.bytes) && !unverified_stored => {
                     PriorSync::Persist(slot.current.bytes.clone())
                 }
                 _ => PriorSync::Leave,
@@ -602,9 +610,9 @@ mod tests {
         let replacement: Arc<[u8]> = Arc::from(&b"indexed only"[..]);
         accepted.record_probed("/a.mpg", old.clone(), 1, Some(true));
         assert!(accepted.picture_prior("/a.mpg").is_none(), "nothing is kept beside the current revision");
-        assert!(persists(accepted.prior_sync("a.mpg", Some(&replacement), true), &old), "the deferred replacement keeps the accepted source");
-        assert!(matches!(accepted.prior_sync("/a.mpg", Some(&old), true), PriorSync::Clear), "the table holds the picture revision itself");
-        assert!(matches!(accepted.prior_sync("/a.mpg", None, true), PriorSync::Clear), "no table file: no prior to restore against");
+        assert!(persists(accepted.prior_sync("a.mpg", Some(&replacement), true, None), &old), "the deferred replacement keeps the accepted source");
+        assert!(matches!(accepted.prior_sync("/a.mpg", Some(&old), true, None), PriorSync::Clear), "the table holds the picture revision itself");
+        assert!(matches!(accepted.prior_sync("/a.mpg", None, true, None), PriorSync::Clear), "no table file: no prior to restore against");
 
         // An unmeasured accepted source (restored media) a picture-clock edit plays,
         // diverged from the table and not yet measured, is a candidate prior restore
@@ -612,10 +620,10 @@ mod tests {
         let (s, accepted) = (store(), Accepted::default());
         s.put_file("/a.mpg", old.clone(), true);
         accepted.record(&s, "/a.mpg", old.clone());
-        assert!(persists(accepted.prior_sync("/a.mpg", Some(&replacement), true), &old));
-        assert!(matches!(accepted.prior_sync("/a.mpg", Some(&replacement), false), PriorSync::Leave));
-        assert!(matches!(accepted.prior_sync("/a.mpg", Some(&old), true), PriorSync::Leave), "startup: a stored prior is restore's to revalidate");
-        assert!(matches!(accepted.prior_sync("/none.mpg", Some(&replacement), true), PriorSync::Leave));
+        assert!(persists(accepted.prior_sync("/a.mpg", Some(&replacement), true, None), &old));
+        assert!(matches!(accepted.prior_sync("/a.mpg", Some(&replacement), false, None), PriorSync::Leave));
+        assert!(matches!(accepted.prior_sync("/a.mpg", Some(&old), true, None), PriorSync::Leave), "startup: a stored prior is restore's to revalidate");
+        assert!(matches!(accepted.prior_sync("/none.mpg", Some(&replacement), true, None), PriorSync::Leave));
     }
 
     /// A picture-capable accept supersedes the kept prior in storage too, and a later
@@ -629,19 +637,19 @@ mod tests {
         let deferred: Arc<[u8]> = Arc::from(&b"deferred"[..]);
         accepted.record_probed("/a.mpg", old.clone(), 1, Some(true));
         accepted.record_probed("/a.mpg", indexed.clone(), 2, Some(false));
-        assert!(persists(accepted.prior_sync("/a.mpg", Some(&indexed), false), &old), "the kept prior persists beside its replacement");
-        assert!(matches!(accepted.prior_sync("/a.mpg", Some(&old), false), PriorSync::Clear), "the table holds the prior itself again");
+        assert!(persists(accepted.prior_sync("/a.mpg", Some(&indexed), false, None), &old), "the kept prior persists beside its replacement");
+        assert!(matches!(accepted.prior_sync("/a.mpg", Some(&old), false, None), PriorSync::Clear), "the table holds the prior itself again");
 
         accepted.record_probed("/a.mpg", newer.clone(), 3, Some(true));
-        assert!(matches!(accepted.prior_sync("/a.mpg", Some(&newer), true), PriorSync::Clear), "the superseded prior is cleared from storage");
+        assert!(matches!(accepted.prior_sync("/a.mpg", Some(&newer), true, None), PriorSync::Clear), "the superseded prior is cleared from storage");
         assert!(
-            persists(accepted.prior_sync("/a.mpg", Some(&deferred), true), &newer),
+            persists(accepted.prior_sync("/a.mpg", Some(&deferred), true, None), &newer),
             "a later deferral persists the newer revision, not the superseded prior"
         );
 
         // An indexed current with nothing kept decides nothing about a stored prior.
         accepted.record_probed("/a.mpg", indexed.clone(), 4, Some(false));
-        assert!(persists(accepted.prior_sync("/a.mpg", Some(&indexed), false), &newer), "the newer revision is kept beside the indexed replacement");
+        assert!(persists(accepted.prior_sync("/a.mpg", Some(&indexed), false, None), &newer), "the newer revision is kept beside the indexed replacement");
     }
 
     /// A verified prior beside a replacement that could not be opened serves the
