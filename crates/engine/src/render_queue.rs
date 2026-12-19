@@ -28,6 +28,8 @@ pub struct ExportJob<'a> {
     pub project: &'a Project,
     pub footage: &'a dyn FootageSource,
     pub expr: Option<&'a dyn ExprHost>,
+    /// A private timeline folder can gain external references while the job runs.
+    pub staged_timeline: bool,
     pub item: &'a RenderQueueItem,
     /// GPU compositor to render with when the project's renderer is Mercury GPU Acceleration.
     pub accel: Option<&'a dyn effectcraft_render::Accelerator>,
@@ -122,10 +124,19 @@ pub trait Exporter: Send + Sync {
     fn supports_skip_existing(&self, _settings: &effectcraft_project::render_queue::RenderSettings) -> bool {
         false
     }
-    /// Render and write one item (blocking). `progress(done, total)` returns `false` to cancel;
-    /// a cancelled export removes the files it opened for that output and returns `Err("cancelled")`.
+    /// Render and write one item (blocking). When `progress(done, total)` returns `false`,
+    /// return `Err("cancelled")` and clean up the output. For a staged timeline movie,
+    /// leave files in place because another project may already reference them.
+    /// The timeline owner removes only empty staging directories.
     /// Completed earlier queue items and unrelated files must be preserved.
     fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String>;
+    /// Render a timeline movie privately, without publishing it to the browser's download queue.
+    /// Its memory may grow to `budget` bytes, what the timeline's earlier movies left: a write
+    /// past it fails before memory grows, with [`TIMELINE_MOVIES_TOO_LARGE`].
+    #[cfg(target_arch = "wasm32")]
+    fn timeline_movie(&self, _job: &ExportJob, _budget: u64, _progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(ExportResult, Vec<u8>), String> {
+        Err("this exporter cannot stage timeline movies".into())
+    }
     /// [`Exporter::export`] as a future: renders whose GPU readbacks are deferred (a browser
     /// job worker's WebGPU device) await the device between a frame's passes. The default runs
     /// the blocking export.
@@ -140,6 +151,13 @@ pub type LocalFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output =
 /// The error string an [`Exporter`] returns when cancelled.
 pub const CANCELLED: &str = "cancelled";
 
+/// Most bytes a browser timeline export's pre-rendered movies may hold, all together: the
+/// archive, the transfer and the download blob need memory too.
+pub const TIMELINE_MOVIES_BUDGET: u64 = 256 << 20;
+
+/// The error of a timeline movie that would pass [`TIMELINE_MOVIES_BUDGET`].
+pub const TIMELINE_MOVIES_TOO_LARGE: &str = "timeline movies exceed 256 MiB. Export a shorter composition or use the desktop app";
+
 /// Live progress of a render job (serde for agents / the control channel).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct JobState {
@@ -150,7 +168,11 @@ pub struct JobState {
     pub comp_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
-    /// Frames done / total of the current item.
+    /// Frames in successful outputs and segments before the current one, within this item.
+    /// Only the in-process CLI needs this offset. Keep the control protocol unchanged.
+    #[serde(skip)]
+    pub completed_output_frames: u64,
+    /// Frames done / total of the current output segment.
     pub done: u64,
     pub total: u64,
     /// Seconds since the job started / since the current item started.
@@ -198,7 +220,7 @@ pub enum ItemUpdate {
         reused_exr_frames: bool,
         /// Where the time went (done items only).
         #[serde(default)]
-        timing: Option<RenderTiming>,
+        timing: Option<Box<RenderTiming>>,
     },
 }
 
@@ -487,6 +509,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             s.current = Some(item.id);
             s.comp_name = w.project.item(item.comp).map(|i| i.name.clone());
             s.output = Some(output.clone());
+            s.completed_output_frames = 0;
             s.done = 0;
             s.total = 0;
             s.items_done = k;
@@ -500,6 +523,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         // first module's file is the item's output.
         let mut r: Result<ExportResult, String> = Err("no output module".into());
         let renderer = Mutex::new(None);
+        let mut completed_output_frames = 0u64;
         let mut reused_exr_frames = false;
         for (index_in_item, RenderOutput { item: mitem, path, module }) in modules.iter().enumerate() {
             let output_start = web_time::Instant::now();
@@ -509,6 +533,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 {
                     let mut s = lock(&shared.state);
                     s.output = Some(path.clone());
+                    s.completed_output_frames = completed_output_frames;
                     s.done = 0;
                     s.total = 0;
                     s.elapsed = t0.elapsed().as_secs_f64();
@@ -522,6 +547,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 project: &w.project,
                 footage: w.footage.as_ref(),
                 expr: w.expr.as_deref(),
+                staged_timeline: false,
                 accel: w.accel.as_deref(),
                 item: mitem,
                 path,
@@ -551,6 +577,9 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 .await;
             match rr {
                 Ok(res) => {
+                    // Publish the offset together with the next counter reset, even if
+                    // no progress callback was observed for this segment.
+                    completed_output_frames = completed_output_frames.saturating_add(res.frames);
                     if *module == 0 && mitem.output.format == OutputFormat::ExrSequence {
                         reused_exr_frames |= res.reused_frames;
                     }
@@ -567,7 +596,14 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         }
         let seconds = t1.elapsed().as_secs_f64();
         let up = match r {
-            Ok(res) => ItemUpdate::Finished { id: item.id, status: RenderStatus::Done, seconds, output: Some(res.path), reused_exr_frames, timing: res.timing },
+            Ok(res) => ItemUpdate::Finished {
+                id: item.id,
+                status: RenderStatus::Done,
+                seconds,
+                output: Some(res.path),
+                reused_exr_frames,
+                timing: res.timing.map(Box::new),
+            },
             Err(e) if e == CANCELLED => {
                 ItemUpdate::Finished { id: item.id, status: RenderStatus::UserStopped, seconds, output: None, reused_exr_frames: false, timing: None }
             }
@@ -923,12 +959,13 @@ impl Session {
         items.retain(|modules| modules.first().is_none_or(|o| !refused.iter().any(|r| r.item == o.item.id)));
         problems.extend(refused.iter().map(|r| (r.item, RenderStatus::Failed(r.reason.clone()))));
         if !problems.is_empty() {
-            let p = Arc::make_mut(&mut self.project);
-            for (id, st) in problems {
-                if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == id) {
-                    i.status = st;
+            self.edit_without_undo(|p| {
+                for (id, st) in problems {
+                    if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == id) {
+                        i.status = st;
+                    }
                 }
-            }
+            });
             self.bump();
         }
         if let Some(first) = refused.first() {
@@ -1066,39 +1103,43 @@ impl Session {
         let changed = !updates.is_empty();
         let mut post = vec![];
         if changed {
-            let p = Arc::make_mut(&mut self.project);
-            for u in &updates {
-                match u {
-                    ItemUpdate::Started { id, unix } => {
-                        if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
-                            i.status = RenderStatus::Rendering;
-                            i.started = Some(*unix);
-                            i.render_time = None;
-                            i.last_timing = None;
+            let without_composite = job.without_composite.clone();
+            if let Some(last) = updates.iter().rev().find_map(ItemUpdate::outcome) {
+                self.last_render_item = Some(last);
+            }
+            self.edit_without_undo(|p| {
+                for u in &updates {
+                    match u {
+                        ItemUpdate::Started { id, unix } => {
+                            if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
+                                i.status = RenderStatus::Rendering;
+                                i.started = Some(*unix);
+                                i.render_time = None;
+                                i.last_timing = None;
+                            }
                         }
-                    }
-                    ItemUpdate::Finished { id, status, seconds, output, reused_exr_frames, timing } => {
-                        self.last_render_item = u.outcome();
-                        if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
-                            i.status = status.clone();
-                            // A rendered item is done: untick Render so the next Render does not take it again.
-                            if matches!(status, RenderStatus::Done) {
-                                i.render = false;
-                            }
-                            i.render_time = Some(*seconds);
-                            if output.is_some() {
-                                i.last_output = output.clone();
-                            }
-                            i.last_timing = timing.clone();
-                            if let (RenderStatus::Done, Some(o)) = (status, output)
-                                && !i.post_render.is_none()
-                            {
-                                post.push((*id, o.clone(), !job.without_composite.contains(id), *reused_exr_frames));
+                        ItemUpdate::Finished { id, status, seconds, output, reused_exr_frames, timing } => {
+                            if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
+                                i.status = status.clone();
+                                // A rendered item is done: untick Render so the next Render does not take it again.
+                                if matches!(status, RenderStatus::Done) {
+                                    i.render = false;
+                                }
+                                i.render_time = Some(*seconds);
+                                if output.is_some() {
+                                    i.last_output = output.clone();
+                                }
+                                i.last_timing = timing.as_deref().cloned();
+                                if let (RenderStatus::Done, Some(o)) = (status, output)
+                                    && !i.post_render.is_none()
+                                {
+                                    post.push((*id, o.clone(), !without_composite.contains(id), *reused_exr_frames));
+                                }
                             }
                         }
                     }
                 }
-            }
+            });
             self.bump();
         }
         let mut completed = None;

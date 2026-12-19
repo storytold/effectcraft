@@ -566,6 +566,7 @@ impl<'a> Cx<'a> {
             draft: s.quality == RenderQuality::Draft,
             // Output renders always look through the comp's active camera.
             view: None,
+            camera: None,
             backend,
             roi: None,
             nested_switches: self.job.nested_switches,
@@ -1044,7 +1045,7 @@ impl<'a> Cx<'a> {
     /// Open a file and remember ownership for the cleanup of an export that does not finish
     /// (including overflow paths).
     pub fn create(&self, path: &str) -> crate::Result<out::Out<'_>> {
-        let file = out::create(self.sink, path)?;
+        let file = out::create(self.sink, self.job.options.sink_budget, path)?;
         if self.sink.is_none() {
             self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(path.to_owned());
         }
@@ -1099,11 +1100,13 @@ impl<'a> Cx<'a> {
     }
 
     /// Write the render log next to the output, as the Log setting asks. Returns its path.
-    pub fn write_log(&self, result: &Result<crate::Report, crate::ExportError>, seconds: f64, timing: Option<&RenderTiming>) -> Option<String> {
+    /// A requested sink log must fit a successful job's budget; a failed job's
+    /// diagnostic is best effort and must not replace the render failure.
+    pub fn write_log(&self, result: &Result<crate::Report, crate::ExportError>, seconds: f64, timing: Option<&RenderTiming>) -> crate::Result<Option<String>> {
         let level = self.job.options.log;
         // Errors Only: a log for failures (a user stop is not an error).
         if level == RenderLog::ErrorsOnly && matches!(result, Ok(_) | Err(crate::ExportError::Cancelled)) {
-            return None;
+            return Ok(None);
         }
         let comp = self.comp();
         let path = log_path(self.job.path);
@@ -1155,10 +1158,23 @@ impl<'a> Cx<'a> {
                 s.push_str(&format!("  Frame {} ({:.3} s): rendered in {:.1} ms\n", f0 + i as i64, t.seconds(), secs * 1000.0));
             }
         }
-        let mut f = self.create(&path).ok()?;
-        std::io::Write::write_all(&mut f, s.as_bytes()).ok()?;
-        f.finish().ok()?;
-        Some(path)
+        if let (Some(sink), Some(budget)) = (self.sink, self.job.options.sink_budget) {
+            return match budget.reserve_log(s.len() as u64) {
+                Ok(()) => {
+                    sink(&path, s.into_bytes());
+                    Ok(Some(path))
+                }
+                Err(_) if result.is_err() => Ok(None),
+                Err(e) => Err(crate::io(format!("cannot write render log {path}: {e}"))),
+            };
+        }
+        let written = (|| {
+            let mut f = self.create(&path).ok()?;
+            std::io::Write::write_all(&mut f, s.as_bytes()).ok()?;
+            f.finish().ok()?;
+            Some(path)
+        })();
+        Ok(written)
     }
 }
 

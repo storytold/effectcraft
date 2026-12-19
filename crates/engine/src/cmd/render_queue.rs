@@ -178,7 +178,7 @@ fn apply_settings(rs: &mut RenderSettings, templates: &RenderTemplates, p: &Valu
         }
         Some(v) => {
             let f = v.as_f64().filter(|f| *f > 0.0 && *f <= 1000.0).ok_or_else(|| bad(cmd, "frameRate: fps > 0 or null (comp rate)"))?;
-            rs.frame_rate = Some(FrameRate::from_f64(f));
+            rs.frame_rate = Some(effectcraft_project::limits::decimal_rate(f));
         }
         None => {}
     }
@@ -1062,6 +1062,7 @@ fn save_current_preview(s: &mut Session, p: &Value) -> Result<Value> {
         project: &s.project,
         footage: s.footage.as_ref(),
         expr: s.expr.as_deref(),
+        staged_timeline: false,
         accel: s.accel.as_deref(),
         item: &item,
         path: &path,

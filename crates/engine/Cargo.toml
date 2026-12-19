@@ -42,6 +42,7 @@ chrono = { workspace = true }
 rayon = { workspace = true }
 image = { workspace = true }
 web-time = { workspace = true }
+half = { workspace = true }
 
 [dev-dependencies]
 exr = { workspace = true }

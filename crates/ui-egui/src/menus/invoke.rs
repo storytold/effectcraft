@@ -221,6 +221,15 @@ pub fn waits_on_dialog(result: &Value) -> bool {
     result.get("dialog").is_some()
 }
 
+/// A move command's `before`: the column to go before, or `None` (missing or null) for the end.
+fn before_param<'a>(params: &'a Value, command: &str) -> Result<Option<&'a str>, String> {
+    match params.get("before") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(b)) => Ok(Some(b.as_str())),
+        Some(_) => Err(format!("{command}: `before` must be a column name or null")),
+    }
+}
+
 /// Execute a UI or engine command by id.
 pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: Value) -> Result<Value, String> {
     crate::control::check_script_render(app, id)?;
@@ -358,6 +367,9 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     if crate::panels::delete_items::guard(app, id, &params) {
         return Ok(json!({"dialog": "deleteItems"}));
     }
+    if crate::panels::purge_confirm::guard(app, id, &params) {
+        return Ok(json!({"dialog": "purgeCaches"}));
+    }
     // Un-precompose that would change the picture lists why and asks before unpacking anyway.
     if crate::panels::unprecompose::guard(app, id, &params)? {
         return Ok(json!({"dialog": "unprecompose"}));
@@ -464,6 +476,24 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     if let Some(k) = id.strip_prefix("timeline.reveal.") {
         if k == "animated" {
             return run_engine(app, ctx, "anim.reveal", json!({"kind": "keyframes"}));
+        }
+        // Reveal Source Text In Timeline (the Type tool's text menu) shows it on the layers it names
+        // and never hides it again, and brings the Timeline up so the row is seen.
+        if k == "sourceText" {
+            let layers: Vec<u64> = match params.get("layers") {
+                None => reveal_targets(app),
+                Some(a) => a
+                    .as_array()
+                    .ok_or_else(|| "`layers` must be an array of layer ids".to_string())?
+                    .iter()
+                    .map(|v| v.as_u64().ok_or_else(|| format!("`layers` must hold integer layer ids, not {v}")))
+                    .collect::<Result<_, _>>()?,
+            };
+            app.ui.timeline.apply_reveal(&layers, vec!["sourceText".into()]);
+            app.show_panel(PanelKind::Timeline);
+            // The Timeline takes over from an open text edit, as a click in it does.
+            crate::panels::viewer_text::panel_clicked(app, ctx, PanelKind::Timeline);
+            return Ok(Value::Null);
         }
         reveal(app, k, now, false);
         return Ok(Value::Null);
@@ -692,6 +722,36 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
             let shown: Vec<&str> =
                 crate::panels::timeline::COLUMNS.iter().map(|c| c.0).filter(|c| crate::panels::timeline::column_visible(&app.ui.timeline, c)).collect();
             return Ok(json!({"columns": shown}));
+        }
+        "timeline.columnWidth" => {
+            let col = params.get("column").and_then(Value::as_str).ok_or("timeline.columnWidth: need `column`")?;
+            let width = match params.get("width") {
+                None | Some(Value::Null) => None,
+                Some(w) => Some(w.as_f64().ok_or("timeline.columnWidth: `width` must be a number")? as f32),
+            };
+            let width = crate::panels::timeline::set_column_width(&mut app.ui.timeline, col, width)?;
+            return Ok(json!({"column": col, "width": width}));
+        }
+        "timeline.moveColumn" => {
+            let col = params.get("column").and_then(Value::as_str).ok_or("timeline.moveColumn: need `column`")?;
+            let before = before_param(&params, "timeline.moveColumn")?;
+            crate::panels::timeline::move_column(&mut app.ui.timeline, col, before)?;
+            return Ok(json!({"order": crate::panels::timeline::column_order(&app.ui.timeline)}));
+        }
+        "project.columnWidth" => {
+            let col = params.get("column").and_then(Value::as_str).ok_or("project.columnWidth: need `column`")?;
+            let width = match params.get("width") {
+                None | Some(Value::Null) => None,
+                Some(w) => Some(w.as_f64().ok_or("project.columnWidth: `width` must be a number")? as f32),
+            };
+            let width = crate::panels::project::set_column_width(&mut app.ui, col, width)?;
+            return Ok(json!({"column": col, "width": width}));
+        }
+        "project.moveColumn" => {
+            let col = params.get("column").and_then(Value::as_str).ok_or("project.moveColumn: need `column`")?;
+            let before = before_param(&params, "project.moveColumn")?;
+            crate::panels::project::move_column(&mut app.ui.project_columns, col, before)?;
+            return Ok(json!({"order": app.ui.project_columns}));
         }
         "timeline.sourceName" => {
             let tl = &mut app.ui.timeline;

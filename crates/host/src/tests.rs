@@ -753,3 +753,75 @@ fn helpers_start_with_the_session_only_when_opted_in() {
     assert_eq!(super::start_helpers_when(&mut s, true), ["/helpers/effectcraft-helper-x: cannot start"]);
     assert_eq!(SCANS.load(Ordering::SeqCst), 1);
 }
+
+/// A browser timeline movie holds at most the bytes it is given (#5136): the real ProRes writer,
+/// which seeks back to patch its headers, fits a budget of exactly its size, and one byte less
+/// fails with the timeline error before memory grows, returning no movie.
+#[test]
+fn staged_timeline_movie_fits_its_exact_size_and_fails_one_byte_under() {
+    use effectcraft_engine::project::render_queue::{AudioOutput, Channels, OutputFormat, OutputModule, ProResProfile, RenderQueueItem};
+    use effectcraft_engine::render_queue::TIMELINE_MOVIES_TOO_LARGE;
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"width": 32, "height": 32, "frameRate": 10, "duration": 0.3})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let mut item = RenderQueueItem::new(0, cid);
+    item.output = OutputModule::for_format(OutputFormat::ProRes);
+    item.output.channels = Channels::Rgba;
+    item.output.prores_profile = ProResProfile::P4444;
+    item.output.audio = AudioOutput::Off;
+    let path = "/staging/shot.mov";
+    let job = effectcraft_engine::ExportJob {
+        project: &s.project,
+        footage: &effectcraft_engine::render::NoFootage,
+        expr: None,
+        staged_timeline: true,
+        accel: None,
+        item: &item,
+        path,
+        storage: None,
+        label: "Pre-render".into(),
+        nested_switches: true,
+        caches: None,
+        renderer: None,
+        gpu_frames: None,
+        cache_budget: None,
+    };
+    let exporter = super::FileExporter::default();
+    let movie = |budget: u64| exporter.staged_movie(&job, budget, &mut |_, _| true);
+    let (result, full) = movie(u64::MAX).unwrap();
+    let size = full.len() as u64;
+    assert_eq!(result.bytes, size);
+    assert!(full.windows(4).any(|w| w == b"moov") && full.windows(4).any(|w| w == b"mdat"), "a complete movie");
+    let (_, exact) = movie(size).expect("a rewrite after seeking back costs nothing");
+    assert_eq!(exact, full);
+    assert_eq!(movie(size - 1).unwrap_err(), TIMELINE_MOVIES_TOO_LARGE);
+    assert_eq!(movie(0).unwrap_err(), TIMELINE_MOVIES_TOO_LARGE);
+}
+
+#[test]
+fn staged_timeline_movie_keeps_render_error_when_the_diagnostic_does_not_fit() {
+    use effectcraft_engine::project::ItemId;
+    use effectcraft_engine::project::render_queue::{OutputFormat, OutputModule, RenderQueueItem};
+    let project = effectcraft_engine::project::Project::default();
+    let mut item = RenderQueueItem::new(0, ItemId(1));
+    item.output = OutputModule::for_format(OutputFormat::ProRes);
+    let job = effectcraft_engine::ExportJob {
+        project: &project,
+        footage: &effectcraft_engine::render::NoFootage,
+        expr: None,
+        staged_timeline: true,
+        accel: None,
+        item: &item,
+        path: "/staging/missing.mov",
+        storage: None,
+        label: "Pre-render".into(),
+        nested_switches: true,
+        caches: None,
+        renderer: None,
+        gpu_frames: None,
+        cache_budget: None,
+    };
+    let exporter = super::FileExporter::default();
+    let err = exporter.staged_movie(&job, 8, &mut |_, _| true).unwrap_err();
+    assert_eq!(err, "composition not found");
+}

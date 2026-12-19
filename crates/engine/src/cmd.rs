@@ -166,11 +166,13 @@ pub use aep::is_aep_path;
 pub use enabled::always;
 pub(crate) use enabled::{has_comp, has_keys, has_layers, has_project_selection};
 pub use file_more::interpretation_targets;
+pub use layer_menu::{mask_bounds, mask_shape_check, mask_shape_preview, mask_shape_target};
 pub use params::match_path_of;
 pub(crate) use params::{
     b_p, bad, comp_id, f_p, frontend, id_ref, layer_mut, layer_p, layers_or, layers_p, merge_p, popup_options, resolve_effect_path, resolve_layer,
     resolve_layers_skipping, selectable, selected_leaf_props, str_p, time_p, unlocked, visible_p,
 };
+pub use prop::key_comp_time;
 pub use schema::{accepted_params, check_params, params_schema};
 
 pub fn command_specs() -> &'static [CommandSpec] {
