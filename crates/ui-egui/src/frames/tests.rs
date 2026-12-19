@@ -249,6 +249,20 @@ fn img() -> FrameImage {
     FrameImage::Cpu(Arc::new(egui::ColorImage::new([2, 2], vec![egui::Color32::BLACK; 4])))
 }
 
+#[test]
+fn completed_frames_survive_eviction_without_counting_cancelled_jobs() {
+    let frames = Frames::default();
+    frames.set_budget(img().bytes());
+    let worker = frames.worker();
+    let before = frames.completed_frames();
+    for i in 0..3 {
+        worker.finish_key(key(1, i, 0), false, false, img(), None, None, web_time::Instant::now());
+    }
+    worker.release(key(1, 3, 0), false, false);
+    assert_eq!(frames.completed_frames() - before, 3);
+    assert_eq!(frames.cached_frames(&key(1, 0, 0)).len(), 1);
+}
+
 fn insert(f: &Frames, k: FrameKey) {
     f.cache.lock().unwrap().insert(k, img());
 }

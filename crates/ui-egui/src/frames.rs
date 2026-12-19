@@ -436,6 +436,8 @@ impl DiskSince {
 }
 
 struct Cache {
+    /// Successful worker results over the lifetime of this cache, including disk hits.
+    completed: u64,
     series: craft_preview_policy::snapshot::Snapshot<FrameKey, i64>,
     map: HashMap<FrameKey, Cached>,
     order: VecDeque<FrameKey>,
@@ -1128,6 +1130,7 @@ impl Frames {
         #[cfg(target_arch = "wasm32")]
         let queue = Queue::default();
         let cache = Arc::new(Mutex::new(Cache {
+            completed: 0,
             series: Default::default(),
             map: HashMap::new(),
             order: VecDeque::new(),
@@ -1603,6 +1606,12 @@ impl Frames {
 
     pub fn inflight(&self) -> usize {
         self.inflight.lock().map(|s| s.len()).unwrap_or(0)
+    }
+
+    /// Finished frame jobs across all series, including images evicted since completion.
+    /// Snapshot before and after an isolated run to measure throughput independently of retention.
+    pub fn completed_frames(&self) -> u64 {
+        self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).completed
     }
 
     /// Cached frame numbers of the series of `base` (its comp content, scale, view and render
@@ -2728,6 +2737,7 @@ impl Worker {
                 }
                 if !retired || !rendered.img.is_gpu() {
                     c.insert_frame(key, rendered, files, since, Some(t0.elapsed()), pane);
+                    c.completed = c.completed.saturating_add(1);
                     // Insertion enforces both budgets immediately. A frame
                     // evicted there cannot satisfy a queued replacement.
                     published = c.map.contains_key(&key);

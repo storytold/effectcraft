@@ -196,6 +196,7 @@ fn main() {
     );
     let before = effectcraft_gpu::transfer_totals();
     let previous = packed_previews();
+    let initial = frames.completed_frames();
     let (gop0, t0) = (effectcraft_media::gop_stats(), Instant::now());
     let mut next = 0;
     loop {
@@ -223,7 +224,11 @@ fn main() {
     let gop = effectcraft_media::gop_stats();
     let cached = frames.cached_frames(&series).len();
     println!("GPU scheduling    {}", frames.preview_admission());
-    println!("frames cached     {cached}/{n} in {secs:.2} s: {:.1} frames/s, {:.1} ms each", cached as f64 / secs, secs * 1000.0 / cached.max(1) as f64);
+    let completed = frames.completed_frames().saturating_sub(initial);
+    // Keep the original line for consumers of complete, fully retained fills.
+    let label = if completed == cached as u64 { "frames cached" } else { "frames completed" };
+    println!("{label:<18}{completed}/{n} in {secs:.2} s: {:.1} frames/s, {:.1} ms each", completed as f64 / secs, secs * 1000.0 / completed.max(1) as f64);
+    println!("frames retained   {cached}/{n} at the end of the run");
     println!(
         "video decoding    {:.2} s in decoders, {} samples decoded, {} seeks, {} cache hits",
         (gop.decode_ns - gop0.decode_ns) as f64 / 1e9,
