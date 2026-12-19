@@ -1,0 +1,7 @@
+asset:        Focus Preview.jsx
+title:        Focus Preview, a bundled ScriptUI panel for EffectCraft
+author:       EffectCraft contributors
+source:       original work
+license:      MIT OR Apache-2.0
+added:        2026-12-14 by EffectCraft contributors
+notes:        Written for EffectCraft using its public ScriptUI, layer geometry and viewer commands. All labels, layout and selection calculations are original.
