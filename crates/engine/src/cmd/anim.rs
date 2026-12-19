@@ -6,7 +6,7 @@ use effectcraft_project::{ItemId, LayerId, Property, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::prop::{KeyTimeBase, key_time, key_timing, prop_ref};
+use super::prop::{KeyTimeBase, key_comp_time, key_time, key_timing, prop_ref};
 use super::{CommandSpec, bad, comp_id, f_p, has_comp, has_keys, layers_p, merge_p, resolve_effect_path, str_p, time_p};
 use crate::{EngineError, KeyClip, KeyRef, Result, Session, cmd, query};
 
@@ -42,7 +42,7 @@ fn copy(s: &mut Session, _: &Value) -> Result<Value> {
         for k in &mut keys {
             k.time = l.comp_time(k.time) - earliest;
         }
-        clip.push(KeyClip { layer: lid, path, keys });
+        clip.push(KeyClip { layer: lid, path, keys, mirrored: false });
     }
     let n: usize = clip.iter().map(|c| c.keys.len()).sum();
     s.state.keyframe_text = crate::keyframe_text::text(&s.project, comp, &s.state.selected_keys, &[]);
@@ -54,6 +54,17 @@ fn copy(s: &mut Session, _: &Value) -> Result<Value> {
 /// Values of the same kind (and dimensionality) can receive each other's keys.
 fn compatible(a: &Property, b: &effectcraft_keyframe::Value) -> bool {
     a.value.kind_name() == b.kind_name() && a.value.components().len() == b.components().len()
+}
+
+/// A copied value (keyframe or unanimated property) shaped for the property `target` it is pasted
+/// into. A copied Source Text keeps its whole document, characters and style, as in After Effects
+/// (#3901): its JSON form is the characters only, so going through it would take the font, size
+/// and colours from the target's current value. Every other kind goes through the JSON form.
+pub(super) fn pasted_value(target: &KValue, copied: &KValue) -> Option<KValue> {
+    match (target, copied) {
+        (KValue::Text(_), KValue::Text(_)) => Some(copied.clone()),
+        _ => target.coerce_json(&copied.to_json()),
+    }
 }
 
 pub(crate) fn locked_selection(comp: &effectcraft_project::Comp, selected: &[KeyRef]) -> Vec<KeyRef> {
@@ -133,8 +144,12 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             for (k, lt) in clip[*ci].keys.iter().zip(times) {
                 let mut k = k.clone();
                 k.time = lt;
-                if let Some(v) = pr.value.coerce_json(&k.value.to_json()) {
+                if let Some(v) = pasted_value(&pr.value, &k.value) {
                     k.value = v;
+                }
+                // Paste Reversed Keyframes: the sign of the speeds follows the property pasted into.
+                if clip[*ci].mirrored {
+                    effectcraft_keyframe::flip_ease_speeds(&mut k, eases_along_arc(pr));
                 }
                 if pr.hold_only {
                     k = k.hold();
@@ -500,13 +515,19 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
         };
         out.push(json!({
             "layer": l.id.0, "prop": pr.uid, "name": pr.name, "path": l.props.match_path_of(pr.uid),
-            "time": k.time.seconds(), "compTime": l.comp_time(k.time).seconds(), "value": k.value.to_json(),
+            "time": k.time.seconds(), "compTime": key_comp_time(l, k.time).seconds(), "value": k.value.to_json(),
             "in": interp_name(k.in_interp), "out": interp_name(k.out_interp), "temporal": temporal,
             "autoBezier": k.auto_bezier, "continuous": k.continuous, "roving": k.roving, "spatial": spatial_kind,
             "dims": dims, "units": units(pr), "inEase": side(false), "outEase": side(true),
         }));
     }
     Ok(json!(out))
+}
+
+/// Whether the property's 2D/3D eases are speeds along a motion path or a rotation arc: spatial
+/// properties, and 3D Orientation, which `Property::value_at` routes to the shortest-arc slerp.
+pub(super) fn eases_along_arc(pr: &Property) -> bool {
+    pr.spatial || (pr.match_id == "orientation" && matches!(pr.value, KValue::Vec3(_)))
 }
 
 /// Keyframe Assistant ▸ Time-Reverse Keyframes: mirror the selected keys of each property.
@@ -529,7 +550,7 @@ fn time_reverse(s: &mut Session, _: &Value) -> Result<Value> {
             }
             let Some(pr) = layer.props.find_mut(uid) else { continue };
             let (mut picked, rest): (Vec<Keyframe>, Vec<Keyframe>) = pr.keys.drain(..).partition(|k| times.contains(&k.time));
-            effectcraft_keyframe::time_reverse(&mut picked);
+            effectcraft_keyframe::time_reverse(&mut picked, eases_along_arc(pr));
             new_sel.extend(picked.iter().map(|k| KeyRef { layer: lid, prop: uid, time: k.time }));
             pr.keys = rest;
             for k in picked {

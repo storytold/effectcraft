@@ -255,6 +255,13 @@ impl Comp {
         self.frame_rate.frame_duration()
     }
 
+    /// When the composition's last frame starts: the last frame that starts before its end, so a
+    /// final partial frame (a duration off the frame grid, after a frame-rate change or of
+    /// footage) is one; on the grid it is `duration - frame_duration`.
+    pub fn last_frame_time(&self) -> Tick {
+        self.frame_rate.snap(self.duration - Tick(1)).max(Tick::ZERO)
+    }
+
     /// Any 3D layer present (camera/lights or a 3D switch).
     pub fn has_3d(&self) -> bool {
         self.layers.iter().any(|l| l.switches.three_d || matches!(l.source, LayerSource::Camera | LayerSource::Light { .. }))
@@ -268,8 +275,19 @@ impl Comp {
     /// `base`, or the next free numbered name when a layer already has it (`Shape Layer 2`,
     /// `v-b1.mp4 2`; see `numbered_name`).
     pub fn unique_layer_name(&self, base: &str) -> String {
-        let taken = |n: &str| self.layers.iter().any(|l| l.name == n);
-        if taken(base) { crate::item::numbered_name(base, taken) } else { base.to_string() }
+        if !self.layers.iter().any(|l| l.name == base) {
+            return base.to_string();
+        }
+        let stem = crate::item::name_stem(base);
+        // The suffixes in use, gathered in one pass: trying each candidate against every layer
+        // made importing many layers of one name cubic.
+        let taken: std::collections::HashSet<u64> = self
+            .layers
+            .iter()
+            .filter_map(|l| l.name.strip_prefix(stem)?.strip_prefix(' '))
+            .filter_map(|s| s.parse::<u64>().ok().filter(|n| n.to_string() == s))
+            .collect();
+        (2..).find(|i| !taken.contains(i)).map(|i| format!("{stem} {i}")).unwrap_or_default()
     }
 }
 
