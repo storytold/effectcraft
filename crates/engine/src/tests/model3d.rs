@@ -93,6 +93,38 @@ fn import_gltf_and_add_model_layer() {
 }
 
 #[test]
+fn consolidated_model_layers_keep_their_source_after_reopen() {
+    let mut s = session();
+    let add = |s: &mut Session| {
+        let r = s.execute("layer.newModel", json!({"path": fixture("quad.gltf")})).unwrap();
+        (r["layer"].as_u64().unwrap(), ItemId(r["item"].as_u64().unwrap()))
+    };
+    let (first, kept) = add(&mut s);
+    let (second, duplicate) = add(&mut s);
+    assert_ne!(kept, duplicate);
+
+    assert_eq!(s.execute("file.consolidateFootage", json!({})).unwrap()["removed"], 1);
+    let check = |s: &Session| {
+        assert!(s.project.item(kept).is_some());
+        assert!(s.project.item(duplicate).is_none());
+        for id in [first, second] {
+            assert_eq!(layer(s, id).source, LayerSource::Model { item: kept });
+        }
+    };
+    check(&s);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("models.ecproj");
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    s.undo();
+    assert!(s.project.item(duplicate).is_some());
+    assert_eq!(layer(&s, second).source, LayerSource::Model { item: duplicate });
+
+    let mut reopened = session();
+    reopened.execute("file.open", json!({"path": path})).unwrap();
+    check(&reopened);
+}
+
+#[test]
 fn primitives_commands() {
     let mut s = session();
     for k in PrimitiveKind::ALL {

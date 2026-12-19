@@ -226,11 +226,15 @@ fn agent_scope(folders: &craft_control::agents::AgentFolders) -> Result<effectcr
     let answer = effectcraft_automation::agents::folders_answer(Some(&confinement));
     let check = confinement.clone();
     let reads = confinement.clone();
+    let recovery = confinement.clone();
     Ok(effectcraft_ui_egui::control::AgentScope {
         gate: confinement.gate(),
         check_write: Box::new(move |path| check.check(path, Access::Write).map(drop).map_err(|e| e.to_string())),
         folders: answer,
-        footage: std::sync::Arc::new(move |inner| std::sync::Arc::new(effectcraft_automation::confine::ConfinedFootage::new(inner, reads.clone()))),
+        footage: effectcraft_engine::FootageWrap {
+            source: std::sync::Arc::new(move |inner| std::sync::Arc::new(effectcraft_automation::confine::ConfinedFootage::new(inner, reads.clone()))),
+            recovery: std::sync::Arc::new(move |inner| std::sync::Arc::new(effectcraft_automation::confine::ConfinedServices::new(inner, recovery.clone()))),
+        },
     })
 }
 
@@ -907,6 +911,23 @@ fn disable_app_nap() {
 mod tests {
     use super::{Args, parse_args};
     use std::env::VarError;
+
+    #[test]
+    fn window_recovery_carries_the_agent_read_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let mut folders = craft_control::agents::AgentFolders::default();
+        folders.read = Some(root.path().join("shots"));
+        std::fs::create_dir(root.path().join("shots")).unwrap();
+        let scope = super::agent_scope(&folders).unwrap();
+        let services = (scope.footage.recovery)(std::sync::Arc::new(effectcraft_engine::FsServices));
+        for (name, allowed) in [("shots/inside.ts", true), ("other.ts", false)] {
+            let path = root.path().join(name);
+            std::fs::write(&path, b"clip").unwrap();
+            let path = path.to_string_lossy();
+            assert_eq!(services.stamp(&path).is_some(), allowed);
+            assert_eq!(services.open_picture_file(&path).is_ok(), allowed);
+        }
+    }
 
     fn parse_env(args: &[&str], env_port: Result<String, VarError>) -> Result<Option<Args>, String> {
         parse_args(args.iter().map(|a| a.to_string()), env_port)

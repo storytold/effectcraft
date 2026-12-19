@@ -267,6 +267,30 @@ pub(crate) fn tmp_out(rel: &str) -> String {
 }
 
 #[test]
+fn completed_output_frames_span_segments_and_reset_per_item() {
+    use crate::render_queue::{JobShared, run_items};
+    let (mut s, ex) = rq();
+    s.prefs.export.segment_sequences = true;
+    s.prefs.export.segment_sequence_files = 1;
+    s.execute("renderQueue.add", json!({"format":"png","output":tmp_out("om/main.png"),"end":0.1})).unwrap();
+    s.execute("render.addOutputModule", json!({"format":"png","output":tmp_out("om/extra.png")})).unwrap();
+    s.execute("renderQueue.add", json!({"format":"gif","output":tmp_out("om/next.gif")})).unwrap();
+    let items = s.project.render_queue.iter().map(|it| s.outputs_of(it, None).unwrap()).collect();
+    let shared = JobShared::default();
+    let mut starts = vec![];
+    // The mock returns one frame without ever invoking the progress callback.
+    effectcraft_render::passes::block_on(run_items(&s, false, ex, items, &shared, &mut |job| {
+        let p = job.snapshot();
+        if let Some(path) = p.output {
+            assert_eq!((p.done, p.total), (0, 0));
+            starts.push((path, p.completed_output_frames));
+        }
+    }));
+    starts.dedup();
+    assert_eq!(starts.iter().map(|(_, offset)| *offset).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5, 0]);
+}
+
+#[test]
 fn add_output_module_encodes_twice() {
     let (mut s, ex) = rq();
     assert!(!s.is_enabled("render.addOutputModule"));

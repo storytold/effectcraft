@@ -69,6 +69,12 @@ pub fn pixel_aspect(v: f64) -> f64 {
     if v.is_finite() && v > 0.0 { v.clamp(MIN_PIXEL_ASPECT, MAX_PIXEL_ASPECT) } else { 1.0 }
 }
 
+/// Imported decimal rates use thousandths of a frame per second. Keep a positive
+/// rate positive before timebase arithmetic, as the original project reader did.
+pub fn decimal_rate(fps: f64) -> FrameRate {
+    FrameRate::from_f64(if fps > 0.0 { fps.max(MIN_FPS) } else { fps })
+}
+
 /// A frame rate from [`MIN_FPS`] to [`MAX_FPS`]; `fallback` for a zero or negative rate.
 pub fn frame_rate(r: FrameRate, fallback: FrameRate) -> FrameRate {
     if r.num <= 0 || r.den <= 0 {

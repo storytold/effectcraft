@@ -1202,7 +1202,7 @@ fn pass_order(starts: &[(ObjectId, usize)], frames: usize, reverse: bool) -> imp
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Most values of `got` within `tol` of `want` (relative to the larger peak): a mask pixel within rounding of zero
@@ -1320,7 +1320,7 @@ mod tests {
     }
 
     /// Random weights of the Tiny model for every tensor the video model asks for.
-    fn tiny_weights() -> std::collections::HashMap<String, Tensor> {
+    pub(crate) fn tiny_weights() -> std::collections::HashMap<String, Tensor> {
         // the size is read from the patch embedding's width (96: Tiny), which the loader does not ask for by name
         let tiny = std::collections::HashMap::from([(
             "vision_encoder.backbone.patch_embed.projection.weight".to_string(),

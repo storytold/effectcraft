@@ -7,7 +7,9 @@ use effectcraft_aep::export::{AepExportError, ExportOptions, LossCategory, analy
 use effectcraft_color::Label;
 use effectcraft_keyframe::text_doc::{CharStyle, StyleRun, TextDoc};
 use effectcraft_keyframe::{Ease, Interp, Value};
-use effectcraft_project::{AutoOrient, Footage, FootageKind, ItemKind, Layer, LayerSource, LightKind, Marker, Node, Project, PropGroup, Proxy, build};
+use effectcraft_project::{
+    AutoOrient, ColorSpace, Footage, FootageKind, ItemKind, Layer, LayerSource, LightKind, Marker, Node, Project, PropGroup, Proxy, build,
+};
 use effectcraft_time::FrameRate;
 
 /// `p` reports a loss in `category` whose detail contains `needle`, and a strict export refuses.
@@ -278,6 +280,12 @@ fn footage_interpretation_and_durations_that_are_not_written_are_reported() {
     reported(&with(Footage { alpha: effectcraft_project::AlphaMode::Premultiplied, ..still.clone() }), LossCategory::FootageItems, "alpha interpretation");
     reported(&with(Footage { pixel_aspect: 2.0, ..still.clone() }), LossCategory::FootageItems, "pixel aspect");
     reported(&with(Footage { loop_count: 3, ..still.clone() }), LossCategory::FootageItems, "loop count");
+    let hlg = Footage { color_profile: Some(ColorSpace::Rec2100Hlg), tone_map_hdr: true, ..still.clone() };
+    reported(&with(hlg.clone()), LossCategory::FootageItems, "Tone Map HDR to SDR");
+    // The switch where it converts nothing: footage reassigned from HLG, or under Preserve RGB.
+    let lists_tone_map = |f: Footage| analyze(&with(f)).losses.iter().any(|l| l.details.iter().any(|d| d.contains("Tone Map HDR to SDR")));
+    assert!(!lists_tone_map(Footage { color_profile: Some(ColorSpace::Rec709), ..hlg.clone() }), "listed for footage reassigned to Rec. 709");
+    assert!(!lists_tone_map(Footage { preserve_rgb: true, ..hlg }), "listed under Preserve RGB");
     let clip = Footage { path: "C:/x/a.mp4".into(), kind: FootageKind::Video, frame_rate: FrameRate::new(25, 1), duration: secs(0.0), ..still };
     reported(&with(clip), LossCategory::FootageItems, "written as 1 frame");
 }
