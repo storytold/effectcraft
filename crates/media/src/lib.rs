@@ -58,6 +58,12 @@ pub fn gop_stats() -> GopStats {
 }
 
 pub use pool::{DEFAULT_BUDGET, MediaPool, PoolStats};
+
+/// Opens the actual source selected by the decoder. A pool with a custom
+/// opener never falls back to opening an input path with ambient authority.
+pub trait SourceOpener: std::fmt::Debug + Send + Sync {
+    fn open(&self, path: &std::path::Path) -> std::io::Result<std::fs::File>;
+}
 pub use probe::{DEFAULT_SEQUENCE_RATE, probe, probe_bytes, probe_bytes_noting, probe_model, probe_noting};
 
 /// Errors from probing or decoding footage.
@@ -150,10 +156,13 @@ pub(crate) fn read_regular_file(path: &std::path::Path) -> std::io::Result<Vec<u
 /// [`read_regular_file`] with the file's identity, from the metadata of the open file (no
 /// second look at the path).
 pub(crate) fn read_regular_file_stamped(path: &std::path::Path) -> std::io::Result<(Vec<u8>, effectcraft_render::reads::FileStamp)> {
-    use std::io::Read;
     #[cfg(test)]
     count_open(path);
-    let mut file = std::fs::File::open(path)?;
+    read_open_file(path, std::fs::File::open(path)?)
+}
+
+fn read_open_file(path: &std::path::Path, mut file: std::fs::File) -> std::io::Result<(Vec<u8>, effectcraft_render::reads::FileStamp)> {
+    use std::io::Read;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a file", path.display())));

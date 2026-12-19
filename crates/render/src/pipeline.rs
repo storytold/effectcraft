@@ -472,13 +472,13 @@ impl<'a> Renderer<'a> {
         let matte = layer.track_matte.is_some_and(|tm| tm.layer != layer.id && ctx.comp.layer(tm.layer).is_some());
         if layer.blend_mode == BlendMode::Normal && !matte && !layer.preserve_transparency {
             if let Some((sub, nctx)) = self.collapse_into(ctx, layer, collapsed, opacity) {
-                sub.draw_comp(&nctx, canvas, blank);
+                sub.draw_comp(&nctx, canvas, blank, || false);
             }
             return Region::Empty;
         }
         let Some((sub, nctx)) = self.collapse_into(ctx, layer, collapsed, 1.0) else { return Region::Empty };
         let mut iso = Image::new(canvas.width, canvas.height);
-        sub.draw_comp(&nctx, &mut iso, true);
+        sub.draw_comp(&nctx, &mut iso, true, || false);
         self.composite_iso(ctx, layer, iso, canvas, opacity);
         Region::Full
     }
@@ -645,11 +645,15 @@ impl<'a> Renderer<'a> {
     pub fn comp_frame_noting_gpu_loss(&self, comp_id: ItemId, t: Tick) -> (Image, bool) {
         let lost = std::cell::Cell::new(false);
         let img = self
-            .comp_frame_with(comp_id, t, false, |a| {
-                let img = a.comp_frame(self, comp_id, t);
-                lost.set(img.is_none() && !a.available());
-                Ok::<_, std::convert::Infallible>(img)
-            })
+            .comp_frame_with(
+                comp_id,
+                |a| {
+                    let img = a.comp_frame(self, comp_id, t);
+                    lost.set(img.is_none() && !a.available());
+                    Ok::<_, std::convert::Infallible>(img)
+                },
+                || Ok(self.comp_frame_cpu(comp_id, t)),
+            )
             .unwrap_or_else(|never| match never {});
         (img, lost.get())
     }
@@ -662,11 +666,27 @@ impl<'a> Renderer<'a> {
     /// the same behavior as [`Self::comp_frame`]. Its fallback disables acceleration for
     /// effects too: GPU work must never escape the supplied error scope.
     pub fn comp_frame_scoped<E>(&self, comp_id: ItemId, t: Tick, scope: impl FnOnce(&dyn Accelerator) -> Result<Option<Image>, E>) -> Result<Image, E> {
-        self.comp_frame_with(comp_id, t, true, scope)
+        self.comp_frame_scoped_output(comp_id, scope, |cpu| Ok(cpu.comp_frame_cpu(comp_id, t)))
     }
 
-    fn comp_frame_with<E>(&self, comp_id: ItemId, t: Tick, scoped: bool, scope: impl FnOnce(&dyn Accelerator) -> Result<Option<Image>, E>) -> Result<Image, E> {
-        let cpu = if scoped { self.with_accel(None) } else { self.with_accel(self.accel) };
+    /// Like [`Self::comp_frame_scoped`] for a consumer-specific output, e.g. a packed RAM
+    /// preview. Auto times both paths through conversion. The CPU callback receives a
+    /// renderer with acceleration disabled. Errors (including cancellation) discard the sample.
+    pub fn comp_frame_scoped_output<T, E>(
+        &self,
+        comp_id: ItemId,
+        scope: impl FnOnce(&dyn Accelerator) -> Result<Option<T>, E>,
+        cpu: impl FnOnce(&Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.comp_frame_with(comp_id, scope, || cpu(&self.with_accel(None)))
+    }
+
+    fn comp_frame_with<T, E>(
+        &self,
+        comp_id: ItemId,
+        scope: impl FnOnce(&dyn Accelerator) -> Result<Option<T>, E>,
+        cpu: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         // Classic 3D runs composite on the GPU too (M12.7), so Auto sends 3D comps there as well;
         // Auto renders each comp on whichever compositor measured faster ([`AutoPick`]).
         if self.depth == 0
@@ -687,13 +707,13 @@ impl<'a> Renderer<'a> {
                 }
             }
             let t0 = web_time::Instant::now();
-            let img = cpu.comp_frame_cpu(comp_id, t);
+            let img = cpu()?;
             if let Some(t) = ticket {
                 t.record(t0.elapsed().as_secs_f64() * 1e3);
             }
             return Ok(img);
         }
-        Ok(cpu.comp_frame_cpu(comp_id, t))
+        cpu()
     }
 
     /// The Auto timing history and key for a top-level frame of `comp` (`None` unless the
@@ -707,6 +727,22 @@ impl<'a> Renderer<'a> {
 
     /// [`Self::comp_frame`] on the CPU compositor only.
     pub fn comp_frame_cpu(&self, comp_id: ItemId, t: Tick) -> Image {
+        self.cpu_canvas(comp_id, t, &mut || false)
+    }
+
+    /// Like [`Self::comp_frame_cpu`], but a superseded preview can stop
+    /// between top-level layers. Nested renders finish so only complete
+    /// layer results enter the cache. Never expose a partial canvas.
+    pub fn comp_frame_cpu_cancellable(&self, comp_id: ItemId, t: Tick, mut cancelled: impl FnMut() -> bool) -> Option<Image> {
+        let mut stopped = false;
+        let image = self.cpu_canvas(comp_id, t, &mut || {
+            stopped |= cancelled();
+            stopped
+        });
+        (!stopped && !cancelled()).then_some(image)
+    }
+
+    fn cpu_canvas(&self, comp_id: ItemId, t: Tick, cancelled: &mut dyn FnMut() -> bool) -> Image {
         let Some(comp) = self.project.comp(comp_id) else { return Image::new(1, 1) };
         let s = self.opts.scale;
         let (w, h) = frame_size(comp.width, comp.height, s);
@@ -718,7 +754,20 @@ impl<'a> Renderer<'a> {
             && comp.has_3d()
             && (roi_inside(r, comp.width, comp.height) || comp.renderer == effectcraft_project::Renderer::Advanced3D)
         {
-            let full = Renderer { opts: RenderOpts { roi: None, ..self.opts }, ..*self }.comp_frame(comp_id, t);
+            // Preserve the full frame's accelerator choice. Its CPU fallback must still
+            // stop between layers and must not contribute an incomplete Auto sample.
+            let uncropped = Renderer { opts: RenderOpts { roi: None, ..self.opts }, ..*self };
+            let full = match uncropped.comp_frame_with(
+                comp_id,
+                |a| Ok(a.comp_frame(&uncropped, comp_id, t)),
+                || {
+                    let frame = uncropped.cpu_canvas(comp_id, t, cancelled);
+                    if cancelled() { Err(frame) } else { Ok(frame) }
+                },
+            ) {
+                Ok(frame) if !cancelled() => frame,
+                Ok(frame) | Err(frame) => return frame,
+            };
             let (x0, y0) = ((r[0] * s).round() as i64, (r[1] * s).round() as i64);
             let (rw, rh) = (((r[2] * s).round() as u32).max(1), ((r[3] * s).round() as u32).max(1));
             let mut out = Image::new(rw, rh);
@@ -745,7 +794,10 @@ impl<'a> Renderer<'a> {
             return canvas;
         }
         let ctx = self.ctx(comp_id, comp, t);
-        self.draw_comp(&ctx, &mut canvas, true);
+        self.draw_comp(&ctx, &mut canvas, true, &mut *cancelled);
+        if cancelled() {
+            return canvas;
+        }
         // The canvas is already quantised after every layer; only re-encoding changes it.
         if let Some(c) = self.pipe.from_blend() {
             color::convert(&mut canvas, &c);
@@ -770,11 +822,11 @@ impl<'a> Renderer<'a> {
 
     /// Draw a comp's layers (bottom to top) into `canvas` (blending space).
     /// `blank`: the canvas is fully transparent (lets the first layer skip re-quantising).
-    fn draw_comp(&self, ctx: &EvalCtx<'a>, canvas: &mut Image, mut blank: bool) {
+    fn draw_comp(&self, ctx: &EvalCtx<'a>, canvas: &mut Image, mut blank: bool, mut cancelled: impl FnMut() -> bool) {
         // Bottom-to-top, with runs of consecutive 3D layers depth-sorted (farthest first).
         let visible = self.visible_layers(ctx);
         let mut i = 0;
-        while i < visible.len() {
+        while i < visible.len() && !cancelled() {
             if visible[i].is_3d() {
                 let mut j = i;
                 while j < visible.len() && visible[j].is_3d() {
@@ -984,6 +1036,21 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// Scale, bounded raster size and working-space pixel of a solid before masks
+    /// and effects. Accelerators can fill a texture without allocating a host image.
+    pub fn solid_source(&self, layer: &Layer) -> Option<(f64, u32, u32, [f32; 4])> {
+        let LayerSource::Solid { item } = &layer.source else { return None };
+        let ItemKind::Solid(sol) = &self.project.item(*item)?.kind else { return None };
+        let (scale, w, h) = solid_size(sol.width, sol.height, self.opts.scale);
+        let pixel = if layer.switches.adjustment {
+            [1.0; 4]
+        } else {
+            let c = self.pipe.authored_in().map_or(sol.color, |conv| conv.apply(sol.color));
+            self.pipe.quantize_px([c[0], c[1], c[2], 1.0])
+        };
+        Some((scale, w, h, pixel))
+    }
+
     /// Source pixels of a layer in layer space (before masks/effects).
     pub(crate) fn source(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Buf> {
         self.source_with(ctx, layer, false)
@@ -994,20 +1061,9 @@ impl<'a> Renderer<'a> {
     fn source_with(&self, ctx: &EvalCtx, layer: &Layer, quantized: bool) -> Option<Buf> {
         let s = self.opts.scale;
         match &layer.source {
-            LayerSource::Solid { item } => {
-                let ItemKind::Solid(sol) = &self.project.item(*item)?.kind else { return None };
-                // One colour: a solid larger than MAX_SOLID_PIXELS is made at a lower scale (the
-                // buffer carries it) instead of allocating gigabytes for a uniform plane.
-                let (s, w, h) = solid_size(sol.width, sol.height, s);
-                if layer.switches.adjustment {
-                    return Some(Buf { img: Image::filled(w, h, [1.0; 4]), offset: [0.0; 2], scale: s });
-                }
-                let mut c = sol.color;
-                if let Some(conv) = self.pipe.authored_in() {
-                    c = conv.apply(c);
-                }
-                let px = self.pipe.quantize_px([c[0], c[1], c[2], 1.0]);
-                Some(Buf { img: Image::filled(w, h, px), offset: [0.0; 2], scale: s })
+            LayerSource::Solid { .. } => {
+                let (scale, w, h, px) = self.solid_source(layer)?;
+                Some(Buf { img: Image::filled(w, h, px), offset: [0.0; 2], scale })
             }
             LayerSource::Comp { item } => {
                 if self.project.comp_contains(*item, ctx.comp_id) {
@@ -1718,6 +1774,25 @@ impl<'a> Renderer<'a> {
         Buf { img: canvas, offset: [0.0; 2], scale: s }
     }
 
+    fn processed_layer_key(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u64> {
+        let key = self.cache.and_then(|_| cache::layer_key(ctx, layer, self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer)));
+        self.content_key(ctx, layer, self.clipped_key(ctx, layer, key))
+    }
+
+    /// The processed-layer key for a device-local result and the lifetime
+    /// of its cache. Layers with external dependencies stay on the ordinary
+    /// path, where their source files are tracked and checked on every hit.
+    pub fn resident_effect_key(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(std::sync::Weak<()>, u64)> {
+        if !matches!(layer.source, LayerSource::Solid { .. } | LayerSource::Text)
+            || cache::has_expression(&layer.props)
+            || cache::reads_layers(ctx, layer)
+            || self.raster_clip(ctx, layer).is_some()
+        {
+            return None;
+        }
+        Some((self.cache_to_keep()?.device_scope()?, self.processed_layer_key(ctx, layer)?))
+    }
+
     /// Layer pixels after source → masks → effects (no layer styles).
     pub fn content_buf(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Arc<Buf>> {
         self.content_buf_timed(ctx, layer, None).map(|(b, _, _)| b)
@@ -1730,8 +1805,7 @@ impl<'a> Renderer<'a> {
         layer: &Layer,
         mut timing: Option<&mut LayerTiming>,
     ) -> Option<(Arc<Buf>, Option<u64>, Arc<ReadFiles>)> {
-        let key = self.cache.and_then(|_| cache::layer_key(ctx, layer, self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer)));
-        let key = self.content_key(ctx, layer, self.clipped_key(ctx, layer, key));
+        let key = self.processed_layer_key(ctx, layer);
         if let Some((b, files)) = self.cached(key) {
             if let Some(t) = timing.as_deref_mut() {
                 t.cached = true;

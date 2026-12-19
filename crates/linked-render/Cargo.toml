@@ -1,0 +1,30 @@
+[package]
+name = "effectcraft-linked-render"
+description = "Render saved EffectCraft compositions into a caller-owned GPU buffer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Open linked sources relative to a pinned project directory (MIT).
+cap-primitives = "4.0.3"
+effectcraft-automation = { workspace = true }
+effectcraft-color = { workspace = true }
+effectcraft-effects = { workspace = true }
+effectcraft-engine = { workspace = true }
+effectcraft-gpu = { workspace = true }
+effectcraft-media = { workspace = true }
+effectcraft-project = { workspace = true }
+effectcraft-render = { workspace = true }
+effectcraft-time = { workspace = true }
+wgpu = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

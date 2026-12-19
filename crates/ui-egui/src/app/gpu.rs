@@ -53,24 +53,45 @@ impl EffectcraftApp {
         cfg!(target_arch = "wasm32") || !self.playback.playing || self.frames.preview_budget(true) as f64 >= 2.0 * self.frame_bytes(comp, scale)
     }
 
-    /// The native fast path shares the window device. Preserve the normal
-    /// CPU-backed path for float readouts, display transforms and crops.
     pub(crate) fn gpu_display(&self) -> bool {
-        let v = &self.session.state.viewer;
-        let plain = v.channel == effectcraft_engine::viewer::Channel::Rgb
-            && v.exposure == 0.0
-            && self.session.state.region_of_interest.is_none()
-            && self.ui.viewer.extended.is_none();
-        if cfg!(target_arch = "wasm32") {
-            return plain;
+        self.gpu_display_blocker().is_none()
+    }
+
+    /// The viewer switch selects plain 8 bpc frames. The desktop opt-in also
+    /// allows native frames through the shared display pass. Both paths use
+    /// the same worker and keep float readouts and crops on the regular path.
+    pub(crate) fn gpu_display_blocker(&self) -> Option<&'static str> {
+        if self.session.state.region_of_interest.is_some() || self.ui.viewer.extended.is_some() {
+            return Some("region");
         }
-        plain
-            && self.ui.viewer.direct_gpu
-            && self.gpu.is_some()
-            && self.session.project.settings.gpu_acceleration
-            && self.wgpu.is_some()
-            && self.session.project.settings.bit_depth.levels() == Some(255.0)
-            && effectcraft_engine::viewer::DisplayColor::of(&self.session).is_none()
+        let v = &self.session.state.viewer;
+        let display_pass = v.channel != effectcraft_engine::viewer::Channel::Rgb || v.exposure != 0.0;
+        if cfg!(target_arch = "wasm32") {
+            return display_pass.then_some("webDisplayPass");
+        }
+        static PREVIEW: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("EFFECTCRAFT_GPU_PREVIEW").as_deref() == Ok("1"));
+        if !*PREVIEW && !self.ui.viewer.direct_gpu {
+            return Some("disabled");
+        }
+        if !self.session.project.settings.gpu_acceleration {
+            return Some("softwareOnly");
+        }
+        if self.gpu.is_none() || self.wgpu.is_none() {
+            return Some("noSharedDevice");
+        }
+        let settings = &self.session.project.settings;
+        if crate::frames::f16_frames(settings) {
+            return Some("floatFrame");
+        }
+        if !*PREVIEW {
+            if settings.bit_depth.levels() != Some(255.0) {
+                return Some("bitDepth");
+            }
+            if display_pass || effectcraft_engine::viewer::DisplayColor::of(&self.session).is_some() {
+                return Some("displayPass");
+            }
+        }
+        None
     }
 
     /// The UI draws its panels and handles input such as dropped files. Until the fonts are
@@ -326,7 +347,8 @@ impl EffectcraftApp {
                 };
                 log::info!("GPU compositor: {}", effectcraft_engine::render::Accelerator::name(&g));
                 self.session.accel_note = None;
-                self.session.accel = Some(Arc::new(g.clone()));
+                // A packed RAM preview is cheaper than an export's float readback.
+                self.session.accel = Some(Arc::new(g.with_independent_auto()));
                 self.gpu = Some(g);
                 self.wgpu = Some(rs.clone());
             }
@@ -357,7 +379,7 @@ impl EffectcraftApp {
 
     /// The viewer shows a frame composited on the GPU (drawn from its wgpu texture).
     pub fn viewer_on_gpu(&self) -> bool {
-        matches!((&self.viewer_shown, &self.viewer_native), (Some(s), Some(n)) if s.1 == n.1)
+        matches!((&self.viewer_shown, &self.viewer_native), (Some(s), Some(n)) if s.0 == Some(n.0) && s.1 == n.1)
     }
 
     /// The GPU compositor's adapter, when the viewer has one.

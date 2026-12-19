@@ -314,6 +314,98 @@ fn rgba8_frames_match_the_cpu_pass() {
     }
 }
 
+/// The display pass must leave the compositor's input unchanged, even after
+/// the viewer switches to a CPU frame of the same size and format.
+#[test]
+fn resident_viewer_pass_matches_upload_and_keeps_cached_pixels() {
+    let _g = DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(d) = device() else { return };
+    let gpu = DisplayGpu::new(&d.device);
+    let rs = render_state(&d);
+    let source = |c| Source::Rgba8(Arc::new(egui::ColorImage::filled([17, 7], c)));
+    let red = source(egui::Color32::from_rgba_premultiplied(98, 63, 21, 120));
+    let frame = Arc::new(effectcraft_gpu::DisplayFrame { texture: gpu.upload(&d.device, &d.queue, &red, 1, None), width: 17, height: 7 });
+    let dc = DisplayColor::from_lut(test_lut(0.9));
+    let pass = DisplayPass::new(Channel::Red, true, -0.5, SRGB, Some(&dc));
+    let (want, _) = bake(&d, &gpu, &red, &pass);
+    let mut slot = super::Bake::default();
+    let before = super::IMAGE_WRITES.bytes.load(super::Relaxed);
+    slot.show_resident(&rs, &gpu, &frame, &pass, true).unwrap();
+    let runs = slot.runs();
+    slot.show_resident(&rs, &gpu, &frame, &pass, false).unwrap();
+    assert_eq!(runs, slot.runs(), "a sampler change does not convert again");
+    assert_eq!(super::IMAGE_WRITES.bytes.load(super::Relaxed), before, "the native pass never uploads pixels");
+    assert_eq!(read(&d, slot.texture().unwrap(), 0).0, want);
+    slot.show(&rs, &gpu, &source(egui::Color32::BLACK), &pass, false).unwrap();
+    assert_ne!(read(&d, slot.texture().unwrap(), 0).0, want);
+    slot.show_resident(&rs, &gpu, &frame, &pass, false).unwrap();
+    assert_eq!(read(&d, slot.texture().unwrap(), 0).0, want, "switching inputs must not overwrite the cached frame");
+    slot.free(Some(&rs));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn passive_native_display_retries_monitor_conversion_when_pixels_arrive() {
+    use crate::frames::{FrameImage, FrameKey};
+    use crate::panels::viewers::{PassiveTexture, set_texture};
+
+    let _g = DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(d) = device() else { return };
+    let rs = render_state(&d);
+    let mut app = crate::EffectcraftApp::new(Default::default());
+    // Native registration is available, but the display pass and readback are not.
+    app.wgpu = Some(rs.clone());
+    let ctx = egui::Context::default();
+    let pixels = Arc::new(egui::ColorImage::filled([4, 4], egui::Color32::RED));
+    let texture = DisplayGpu::new(&d.device).upload(&d.device, &d.queue, &Source::Rgba8(pixels.clone()), 1, None);
+    let frame = FrameImage::Gpu(Arc::new(effectcraft_gpu::DisplayFrame { texture, width: 4, height: 4 }));
+    let key = FrameKey { revision: 1, content: 1, comp: 1, frame: 0, scale: 1000, view: 0, opts: 0 };
+    set_texture(&mut app, &ctx, 1, key, frame.clone(), None, 1);
+    let PassiveTexture::Gpu(native, _) = &app.passive_tex[&1].1 else { panic!("missing initial texture") };
+    let native = *native;
+
+    let lut = test_lut(0.9);
+    set_texture(&mut app, &ctx, 1, key, frame, Some(DisplayColor::from_lut(lut.clone())), 2);
+    assert!(rs.renderer.read().texture(&native).is_some(), "keep the old texture until pixels arrive");
+    set_texture(&mut app, &ctx, 1, key, FrameImage::Cpu(pixels), Some(DisplayColor::from_lut(lut)), 2);
+    assert!(matches!(app.passive_tex[&1].1, PassiveTexture::Cpu(_)), "retry the same display change on the same frame");
+    assert!(rs.renderer.read().texture(&native).is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn passive_native_display_releases_the_previous_bake() {
+    use crate::frames::{FrameImage, FrameKey};
+    use crate::panels::viewers::{PassiveTexture, on_close, panel, set_texture};
+
+    let _g = DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(d) = device() else { return };
+    let rs = render_state(&d);
+    let mut app = crate::EffectcraftApp::new(Default::default());
+    app.wgpu = Some(rs.clone());
+    app.window_wgpu = Some(rs.clone());
+    let ctx = egui::Context::default();
+    let source = Source::Rgba8(Arc::new(egui::ColorImage::filled([4, 4], egui::Color32::RED)));
+    let gpu = app.display_gpu().expect("display pass on the test device");
+    let frame = Arc::new(effectcraft_gpu::DisplayFrame { texture: gpu.upload(&d.device, &d.queue, &source, 1, None), width: 4, height: 4 });
+    let key = FrameKey { revision: 1, content: 1, comp: 1, frame: 0, scale: 1000, view: 0, opts: 0 };
+    let registered = |id| rs.renderer.read().texture(&id).is_some();
+    for _ in 0..2 {
+        let dc = DisplayColor::from_lut(test_lut(0.9));
+        set_texture(&mut app, &ctx, 1, key, FrameImage::Gpu(frame.clone()), Some(dc), 1);
+        let PassiveTexture::Baked(bake) = &app.passive_tex[&1].1 else { panic!("missing passive conversion") };
+        let baked = bake.id().expect("registered conversion");
+        assert!(registered(baked));
+        set_texture(&mut app, &ctx, 1, key, FrameImage::Gpu(frame.clone()), None, 2);
+        assert!(!registered(baked), "native display left a baked texture behind");
+    }
+    let PassiveTexture::Gpu(native, _) = &app.passive_tex[&1].1 else { panic!("missing native registration") };
+    let native = *native;
+    assert!(registered(native));
+    on_close(&mut app, panel(1));
+    assert!(!registered(native));
+}
+
 /// The mips: each texel the rounded mean of the 2 × 2 texels above it, and at the edge of an
 /// odd-sized level above also of its last column / row, so no frame pixel is dropped.
 #[test]

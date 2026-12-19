@@ -55,6 +55,7 @@
 
 mod adv3d;
 mod bokeh;
+mod buffer_effects;
 mod classic3d;
 mod command_budget;
 mod context;
@@ -82,23 +83,30 @@ mod fx_transition;
 mod fx_vr;
 mod fx_warp;
 mod inpaint;
+mod linear_output;
 mod memcap;
 mod ops;
 mod particles;
 mod readback;
+mod readback_stats;
+mod static_fx;
+mod timing;
 mod upload;
 mod walk;
 mod yuv;
 
 use std::sync::Arc;
 
-pub use context::{GpuContext, GpuImage, TransferStats};
+pub use buffer_effects::{BufferEffect, BufferEffects};
+pub use context::{GpuContext, GpuImage, TransferStats, transfer_totals};
 pub use diagnostics::{ScopedError, ScopedErrorObserver};
 use effectcraft_effects::Buf;
 use effectcraft_project::ItemId;
 use effectcraft_raster::Image;
 use effectcraft_render::{Accelerator, FxStep, Renderer};
 use effectcraft_time::Tick;
+pub use readback_stats::{ChainCaller, ReadbackCount, TransferCount, chain_callers, effect_readbacks, readback_formats, readback_reasons, upload_sources};
+pub use timing::{ComputeTiming, compute_timing};
 pub use wgpu;
 
 use crate::context::Enc;
@@ -129,7 +137,10 @@ impl std::error::Error for FrameError {}
 /// The GPU compositor (cheap to clone; one device shared by all clones).
 #[derive(Clone)]
 pub struct Gpu {
+    chain_caller: ChainCaller,
+    display_probe: Option<(effectcraft_render::AutoKey, usize)>,
     scoped_observations: Arc<diagnostics::ScopedObservations>,
+    linear_output: Arc<std::sync::OnceLock<Result<linear_output::LinearOutput, String>>>,
     ctx: Arc<GpuContext>,
     /// Backend::Auto's per-comp CPU / GPU timings.
     auto: Arc<effectcraft_render::AutoPick>,
@@ -166,7 +177,33 @@ impl Gpu {
     }
 
     pub fn from_context(ctx: GpuContext) -> Gpu {
-        Gpu { ctx: Arc::new(ctx), auto: Default::default(), declined: Default::default(), scoped_observations: Default::default() }
+        Gpu {
+            chain_caller: ChainCaller::Other,
+            display_probe: None,
+            ctx: Arc::new(ctx),
+            auto: Default::default(),
+            declined: Default::default(),
+            scoped_observations: Default::default(),
+            linear_output: Default::default(),
+        }
+    }
+
+    /// Share the device and caches but calibrate Auto separately for a consumer
+    /// with a different output cost (e.g. float exports versus packed previews).
+    pub fn with_independent_auto(&self) -> Self {
+        Self { auto: Default::default(), ..self.clone() }
+    }
+
+    /// Share the device and caches while attributing CPU-bound effect results
+    /// to this render's caller, including work delegated to other threads.
+    pub fn with_chain_caller(&self, chain_caller: ChainCaller) -> Self {
+        Self { chain_caller, display_probe: None, ..self.clone() }
+    }
+
+    /// Observe full-canvas readbacks on this Auto CPU preview alone. Tiny
+    /// compositions retain ordinary calibration even for full-frame effects.
+    pub fn with_display_probe(&self, key: effectcraft_render::AutoKey, pixels: usize) -> Self {
+        Self { chain_caller: ChainCaller::DisplayAutoCpu, display_probe: Some((key, pixels.max(256 * 256))), ..self.clone() }
     }
 
     /// A device of its own without blocking, with deferred readbacks (a browser worker, see
@@ -225,6 +262,13 @@ impl Gpu {
     /// Render a top-level comp frame and leave it on the GPU as a display texture (no
     /// readback unless a CPU fallback step needs one). `None` = render on the CPU.
     pub fn render_display(&self, r: &Renderer, comp: ItemId, t: Tick) -> Option<DisplayFrame> {
+        self.render_display_with_wait(r, comp, t).map(|(frame, _)| frame)
+    }
+
+    /// Like [`Self::render_display`], with an optional wait for timing this frame.
+    /// The final display submission includes the mip chain. Later submissions on
+    /// the shared queue need not finish for this measurement.
+    pub fn render_display_with_wait<'a>(&'a self, r: &Renderer, comp: ItemId, t: Tick) -> Option<(DisplayFrame, impl FnOnce() + use<'a>)> {
         // The native viewer maps a display texture over the entire composition.
         if r.opts.roi.is_some() {
             return None;
@@ -237,12 +281,25 @@ impl Gpu {
         // Reject failures observed during rendering/submission before publishing the frame.
         // A later device fault still requires the presentation host's lifecycle handling.
         self.ctx.check_health().map_err(|e| log::error!("gpu display: {e}")).ok()?;
-        Some(DisplayFrame { texture, width: img.width, height: img.height })
+        let submission = e.last_submission()?;
+        let wait = move || {
+            let _ = self.ctx.poll_readbacks(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(crate::readback::TIMEOUT) });
+        };
+        Some((DisplayFrame { texture, width: img.width, height: img.height }, wait))
     }
 
     /// Read a display frame back as premultiplied RGBA8 (Info panel sampling, eyedroppers).
     pub fn read_display(&self, f: &DisplayFrame) -> Option<Vec<u8>> {
         Enc::new(&self.ctx).read_texture(&f.texture, f.width, f.height, 4)
+    }
+
+    /// Read one display-space RGBA sample, without copying the rest of the frame.
+    pub fn read_display_pixel(&self, f: &DisplayFrame, x: u32, y: u32) -> Option<[u8; 4]> {
+        if x >= f.width || y >= f.height || x >= f.texture.width() || y >= f.texture.height() {
+            return None;
+        }
+        self.ctx.check_health().ok()?;
+        Enc::new(&self.ctx).read_rect(&f.texture, x, y, 1, 1, 4)?.try_into().ok()
     }
 
     /// [`Gpu::read_display`] without blocking (the browser's main thread): `done` gets the bytes
@@ -256,6 +313,21 @@ impl Gpu {
         Enc::new(&self.ctx).read_texture_async(&f.texture, f.width, f.height, 4, done);
     }
 
+    /// Full-size premultiplied RGBA8 pixels for an SDR RAM preview. `T` must hold
+    /// one pixel in RGBA byte order. No intermediate host float image or viewer mips.
+    pub fn render_preview<T: bytemuck::Pod>(&self, r: &Renderer, comp: ItemId, t: Tick) -> Option<([usize; 2], Vec<T>)> {
+        self.ctx.check_health().ok()?;
+        if !self.ctx.can_wait() || r.opts.roi.is_some() || r.opts.skip_hdr_step {
+            return None;
+        }
+        let mut e = Enc::new(&self.ctx);
+        let img = walk::render(&mut e, r, comp, t)?;
+        let size = [img.width as usize, img.height as usize];
+        let pixels = e.download_preview::<T>(&img)?;
+        readback_stats::RAM_PREVIEW.add(std::mem::size_of_val(pixels.as_slice()));
+        (size[0].checked_mul(size[1])? == pixels.len()).then_some((size, pixels))
+    }
+
     /// Render a frame on the GPU and read it back (`None` = not handled).
     pub fn render(&self, r: &Renderer, comp: ItemId, t: Tick) -> Option<Image> {
         self.ctx.check_health().ok()?;
@@ -267,7 +339,9 @@ impl Gpu {
         }
         let mut e = Enc::new(&self.ctx);
         let img = walk::render(&mut e, r, comp, t)?;
-        e.download(&img)
+        let out = e.download(&img)?;
+        readback_stats::FRAME.add(std::mem::size_of_val(out.data.as_slice()));
+        Some(out)
     }
 
     /// [`Gpu::render`] with deferred readbacks: the frame's readback is keyed by comp, time and
@@ -438,7 +512,18 @@ impl Accelerator for Gpu {
 
     fn effects(&self, chain: &[FxStep], buf: &Buf, levels: Option<f32>) -> Option<Buf> {
         self.ctx.check_health().ok()?;
-        effects::run_chain(&mut Enc::lent(&self.ctx), chain, buf, levels)
+        let out = effects::run_chain(&mut Enc::lent(&self.ctx), chain, buf, levels)?;
+        // Deferred passes can return an input placeholder or a previous result.
+        // Only a completed synchronous chain represents a new readback.
+        if self.ctx.deferred.is_none() {
+            self.chain_caller.record(std::mem::size_of_val(out.img.data.as_slice()));
+            if let Some((key, threshold)) = self.display_probe
+                && out.img.data.len() >= threshold
+            {
+                self.auto.note_display_transfer(key);
+            }
+        }
+        Some(out)
     }
 
     fn raster_3d(&self, scene: &effectcraft_render::three_d::adv::Scene) -> Option<effectcraft_render::three_d::adv::Target> {

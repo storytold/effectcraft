@@ -33,6 +33,8 @@ pub(crate) enum ExrSource {
     Bytes(Arc<[u8]>),
     /// A file, opened for each read and read in place.
     File(std::path::PathBuf),
+    /// Resolve each independent EXR reader through the same file capability.
+    Scoped { path: std::path::PathBuf, opener: Arc<dyn crate::SourceOpener> },
     /// A network file read from its verified local copy ([`crate::localize`]): it opens the
     /// copy, but its identity (and every entry made of it) is the original's.
     Localized { original: std::path::PathBuf, copy: std::path::PathBuf, stamp: FileStamp },
@@ -121,6 +123,7 @@ impl ExrSource {
         match self {
             ExrSource::Bytes(_) => Ok(FileStamp::Virtual),
             ExrSource::File(path) => recent_stamp(path),
+            ExrSource::Scoped { .. } => self.open().map(|file| file.stamp),
             ExrSource::Localized { stamp, .. } => Ok(*stamp),
         }
     }
@@ -140,10 +143,10 @@ impl ExrSource {
     pub(crate) fn open(&self) -> std::io::Result<Opened> {
         match self {
             ExrSource::Bytes(b) => Ok(Opened { reader: Box::new(std::io::Cursor::new(b.clone())), stamp: FileStamp::Virtual }),
-            ExrSource::File(path) => {
+            ExrSource::File(path) | ExrSource::Scoped { path, .. } => {
                 #[cfg(test)]
                 crate::count_open(path);
-                let file = std::fs::File::open(path)?;
+                let file = if let ExrSource::Scoped { opener, .. } = self { opener.open(path)? } else { std::fs::File::open(path)? };
                 let meta = file.metadata()?;
                 if !meta.is_file() {
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a file", path.display())));

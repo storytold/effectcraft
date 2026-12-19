@@ -385,6 +385,7 @@ fn main() -> eframe::Result {
     }
     let Some(args) = prepare_launch() else { return Ok(()) };
     let reporter = crash_report::Shutdown::default();
+    let _trace = effectcraft_ui_egui::gpu_trace::start();
     let result = run_desktop(&reporter, &args);
     // run_desktop has dropped the app and handled any startup error with its existing dialog.
     // An unwinding panic or abort never reaches this marker.
@@ -739,7 +740,13 @@ fn wgpu_options(backends: Option<eframe::wgpu::Backends>) -> eframe::WgpuConfigu
         // Iris Pro: the device is lost and the window never opens.
         // `WGPU_VALIDATION_INDIRECT_CALL=1` turns the check back on.
         setup.instance_descriptor.flags = setup.instance_descriptor.flags.difference(eframe::wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL).with_env();
-        setup.device_descriptor = std::sync::Arc::new(|adapter| device_descriptor(adapter.limits()));
+        setup.device_descriptor = std::sync::Arc::new(|adapter| {
+            let mut descriptor = device_descriptor(adapter.limits());
+            if std::env::var("CRAFT_GPU_TRACE_MS").ok().and_then(|v| v.parse::<u64>().ok()).is_some() {
+                descriptor.required_features |= adapter.features() & eframe::wgpu::Features::TIMESTAMP_QUERY;
+            }
+            descriptor
+        });
     }
     config
 }

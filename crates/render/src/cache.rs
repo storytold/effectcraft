@@ -62,6 +62,9 @@ struct Entry {
 }
 
 struct Inner {
+    /// Device caches hold a Weak so neither a new project cache nor a purge
+    /// can resurrect results under an old key, even when layer IDs coincide.
+    device_scope: Arc<()>,
     map: HashMap<u64, Entry>,
     /// The keys by last use (`Entry::last_use`, unique: the clock moves on every use), oldest
     /// first: the memory accountant asks for the oldest often, so it is not looked for.
@@ -185,6 +188,7 @@ impl LayerCache {
     pub fn new(budget: usize) -> LayerCache {
         LayerCache {
             inner: Mutex::new(Inner {
+                device_scope: Arc::new(()),
                 map: HashMap::new(),
                 order: Default::default(),
                 bytes: 0,
@@ -454,12 +458,21 @@ impl LayerCache {
 
     pub fn clear(&self) {
         if let Ok(mut g) = self.inner.lock() {
+            g.device_scope = Arc::new(());
             g.map.clear();
             g.order.clear();
             g.evicted.clear();
             g.scan_until = 0;
             g.bytes = 0;
         }
+    }
+
+    pub(crate) fn device_scope(&self) -> Option<std::sync::Weak<()>> {
+        if self.gated() {
+            return None;
+        }
+        let inner = self.inner.lock().ok()?;
+        (inner.budget != 0).then(|| Arc::downgrade(&inner.device_scope))
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -877,7 +890,7 @@ fn mask_motion_blur(ctx: &EvalCtx, layer: &Layer, blur: bool) -> bool {
         })
 }
 
-fn has_expression(g: &PropGroup) -> bool {
+pub(crate) fn has_expression(g: &PropGroup) -> bool {
     g.children.iter().any(|c| match c {
         Node::Prop(p) => p.has_expression(),
         Node::Group(sub) => has_expression(sub),

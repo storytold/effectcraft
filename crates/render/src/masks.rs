@@ -298,13 +298,32 @@ pub fn shapes(ctx: &EvalCtx, layer: &Layer) -> Vec<effectcraft_effects::MaskShap
 /// Apply the layer's masks to its buffer.
 /// Returns whether any mask was applied.
 pub fn apply(ctx: &EvalCtx, layer: &Layer, buf: &mut Buf, blur: MaskBlur) -> bool {
-    let Some(masks) = layer.masks() else { return false };
+    let Some(acc) = combined_coverage(ctx, layer, buf, blur) else { return false };
+    buf.img.mul_mask(&acc);
+    true
+}
+
+impl crate::Renderer<'_> {
+    /// Combined mask coverage of a solid before project-depth quantization.
+    /// Returns one float per source pixel in row order, or `None` if the layer
+    /// is not a solid or has no active closed mask. Layer opacity applies later.
+    pub fn solid_mask(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Vec<f32>> {
+        let (scale, width, height, _) = self.solid_source(layer)?;
+        // Coverage reads only the source geometry. Keep the RGBA fill on the device.
+        let buf = Buf { img: effectcraft_raster::Image { width, height, data: Vec::new() }, offset: [0.0; 2], scale };
+        combined_coverage(ctx, layer, &buf, self.mask_blur(ctx, layer))
+    }
+}
+
+/// Combine all enabled masks in source space without touching source pixels.
+fn combined_coverage(ctx: &EvalCtx, layer: &Layer, buf: &Buf, blur: MaskBlur) -> Option<Vec<f32>> {
+    let masks = layer.masks()?;
     // An open mask (a path the Pen is still drawing) makes no transparency: the layer shows
     // whole until the path is closed (After Effects; effects still use it as a path).
     let closed = |g: &effectcraft_project::PropGroup| matches!(ctx.group_value(layer, g, "path"), Some(Value::Path(sp)) if sp.closed);
     let list: Vec<_> = masks.groups().filter(|g| g.enabled && matches!(g.kind, GroupKind::Mask { mode, .. } if mode != MaskMode::None) && closed(g)).collect();
     if list.is_empty() {
-        return false;
+        return None;
     }
     // Masks may extend past the source: the buffer keeps its size (pixels outside the layer stay
     // empty), but a feathered mask is blurred on a padded grid, so the feather of an edge outside
@@ -341,8 +360,7 @@ pub fn apply(ctx: &EvalCtx, layer: &Layer, buf: &mut Buf, blur: MaskBlur) -> boo
             };
         });
     }
-    buf.img.mul_mask(&acc);
-    true
+    Some(acc)
 }
 
 #[cfg(test)]

@@ -942,6 +942,7 @@ pub fn inspect(app: &EffectcraftApp, ctx: &egui::Context) -> Value {
         let automation_id = automation.map(|e| e.id.as_str());
         json!({"id": format!("{:016x}", id.value()), "rect": rect, "automationId": automation_id, "registryCandidates": candidates})
     });
+    let (process_transfers, compute) = crate::gpu_trace::snapshot();
     let transfers = app.gpu.as_ref().map(|gpu| {
         let counts = gpu.context().transfer_stats();
         json!({
@@ -961,6 +962,9 @@ pub fn inspect(app: &EffectcraftApp, ctx: &egui::Context) -> Value {
         "fps": app.fps,
         "frameNumber": ctx.cumulative_frame_nr(),
         "passNumber": ctx.cumulative_pass_nr(),
+        "viewerTransfers": crate::display_gpu::viewer_transfers(app),
+        "gpuCompute": compute,
+        "gpuTransfers": process_transfers,
         "ui": ui,
         "playing": app.playback.playing,
         "time": app.session.time().seconds(),
