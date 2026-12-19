@@ -14,7 +14,7 @@ use effectcraft_project::render_queue::{
     RenderQueueItem, RenderSettings, RenderStatus, ResizeQuality, SwitchOverride, TimeSpan, post_render_parse, without_project_extension,
 };
 use effectcraft_project::render_templates::{RenderTemplates, TemplateKind, TemplateSlot};
-use effectcraft_time::{FrameRate, Tick};
+use effectcraft_time::Tick;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
