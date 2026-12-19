@@ -10,13 +10,14 @@ use effectcraft_raster::channels3d::AuxNeed;
 use effectcraft_raster::{Image, Px};
 use effectcraft_render::disk_cache::Frame8;
 use effectcraft_render::reads::{FileStamp, ReadFile, ReadFiles, ReadLog};
-use effectcraft_render::{FloatCurve, FootageSource};
+use effectcraft_render::{FloatCurve, FootageSource, RenderRead};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 use image::metadata::Orientation;
 
 use crate::convert::{AlphaOp, dynamic_to_image, frame_to_image_in, frame_to_image_scaled, frame_to_rgba8, frame_to_rgba8_scaled, turned};
 use crate::downmix::Order;
 use crate::gif_anim::{self, Anim};
+use crate::layered::VectorProblem;
 use crate::reads;
 use crate::stream::MediaSource;
 use crate::{MediaError, Result};
@@ -295,9 +296,35 @@ const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// request that ran it (#329), before it decodes a copy itself.
 const CANCELLED_RETRIES: u32 = 3;
 
+/// Pages and layers of a vector document can fail independently. A normal
+/// frame may also be a fallback for a failed continuous rasterization.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct VectorSelection {
+    path: Arc<str>,
+    page: u32,
+    placed: bool,
+    layer: Option<(u32, bool)>,
+    size: (u32, u32),
+    continuous: bool,
+}
+
+impl VectorSelection {
+    fn new(f: &Footage, continuous: bool) -> Self {
+        Self {
+            path: f.path.as_str().into(),
+            page: f.page,
+            placed: f.placed_page,
+            layer: f.layer.as_ref().map(|l| (l.index, l.layer_size)),
+            size: (f.width, f.height),
+            continuous,
+        }
+    }
+}
+
 #[derive(Default)]
 struct CacheState {
     lru: Lru,
+    vector_problems: HashMap<VectorSelection, VectorProblem>,
     /// Pictures being decoded right now, by what is decoded (a still's whole picture, a movie
     /// frame at its size): requests for them wait for that decode instead of decoding again.
     inflight: HashMap<Key, Arc<Flight>>,
@@ -351,8 +378,39 @@ impl CacheState {
         generation < self.stale_before || self.forgotten.get(path).is_some_and(|&at| at > generation)
     }
 
+    fn vector_result(&mut self, f: &Footage, generation: u64, continuous: bool, problem: Option<VectorProblem>) {
+        if self.stale(&f.path, generation) || (problem.is_none() && self.vector_problems.is_empty()) {
+            return;
+        }
+        let key = VectorSelection::new(f, continuous);
+        if let Some(problem) = problem {
+            if continuous && !self.vector_problems.contains_key(&key) {
+                log::warn!("media: {problem}");
+            }
+            self.vector_problems.insert(key, problem);
+        } else {
+            self.vector_problems.remove(&key);
+        }
+    }
+
+    fn ordinary_result(&mut self, key: VectorSelection, generation: u64, result: &Result<Pixels>) {
+        if self.stale(&key.path, generation) {
+            return;
+        }
+        match result {
+            Err(MediaError::Cancelled | MediaError::Io(_)) => {}
+            Err(e) => {
+                self.vector_problems.insert(key, VectorProblem::Refusal(e.to_string()));
+            }
+            Ok(_) => {
+                self.vector_problems.remove(&key);
+            }
+        }
+    }
+
     /// Note that `path` was forgotten.
     fn forgot(&mut self, path: &str) {
+        self.vector_problems.retain(|key, _| &*key.path != path);
         self.generation = self.generation.saturating_add(1);
         if self.forgotten.len() >= MAX_FORGOTTEN {
             self.forgotten.clear();
@@ -458,6 +516,9 @@ struct Flight {
     /// [`CacheState::generation`] when it started: a request made after its file was forgotten
     /// (it changed on disk) doesn't join it, and decodes the file anew.
     generation: u64,
+    // Only live waiters participate. Cancelled requests and independent copies
+    // drop their selection before the shared decode finishes.
+    vector_waiters: Mutex<Vec<std::sync::Weak<VectorSelection>>>,
     outcome: Mutex<Option<Outcome>>,
     ready: Condvar,
 }
@@ -917,6 +978,13 @@ impl Drop for Owner<'_> {
             }
         }
         let grown = c.held_bytes().saturating_sub(had);
+        // Publish every selection before another decode can take this slot.
+        // A late waiter must never replay an old refusal after a successful retry.
+        for waiter in lock(&self.flight.vector_waiters).drain(..) {
+            if let Some(key) = waiter.upgrade() {
+                c.ordinary_result((*key).clone(), self.generation, &outcome.0);
+            }
+        }
         if c.inflight.get(&self.key).is_some_and(|f| Arc::ptr_eq(f, &self.flight)) {
             c.inflight.remove(&self.key);
         }
@@ -1058,6 +1126,7 @@ impl MediaPool {
     /// Drop every cached frame and decoder, and what was found of them.
     pub fn clear(&self) {
         self.clear_frames();
+        lock(&self.inner.cache).vector_problems.clear();
         let mut sources = lock(&self.inner.sources);
         sources.map.clear();
         sources.findings = Findings::default();
@@ -1737,6 +1806,12 @@ impl Inner {
         };
         let mut c = lock(&self.cache);
         let generation = c.generation;
+        let vector = effectcraft_render::is_vector_footage(footage);
+        let record = |result: &Result<Pixels>| {
+            if vector {
+                lock(&self.cache).ordinary_result(VectorSelection::new(footage, false), generation, result);
+            }
+        };
         // sequential playback of a movie: read the next frame ahead
         if playback && movie {
             self.prefetch_next(&mut c, &loc, footage, t, size, float);
@@ -1746,6 +1821,9 @@ impl Inner {
         let mut retries = 0;
         loop {
             if let Some((img, files)) = c.lru.get(&loc.key) {
+                if !c.vector_problems.is_empty() && effectcraft_render::is_vector_footage(footage) {
+                    c.vector_result(footage, generation, false, None);
+                }
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 drop(c);
                 reads::note_all(&files);
@@ -1767,6 +1845,9 @@ impl Inner {
             if !movie {
                 let whole = c.lru.get(&source.key).or_else(|| c.recent(&source.key).map(|(img, files)| (Pixels::F32(img), files)));
                 if let Some((whole, files)) = whole {
+                    if !c.vector_problems.is_empty() && effectcraft_render::is_vector_footage(footage) {
+                        c.vector_result(footage, generation, false, None);
+                    }
                     drop(c);
                     self.hits.fetch_add(1, Ordering::Relaxed);
                     reads::note_all(&files);
@@ -1775,10 +1856,16 @@ impl Inner {
             }
             // (one started before the file was forgotten is left to its own requests)
             let Some(flight) = c.inflight.get(&source.key).filter(|f| !c.stale(&source.key.path, f.generation)).cloned() else { break };
+            let selection = vector.then(|| Arc::new(VectorSelection::new(footage, false)));
+            if let Some(key) = &selection {
+                lock(&flight.vector_waiters).push(Arc::downgrade(key));
+            }
             // Another request (or the read-ahead) is decoding this picture: wait for it.
             drop(c);
             self.misses.fetch_add(1, Ordering::Relaxed);
-            match self.wait(&flight) {
+            let waited = self.wait(&flight);
+            drop(selection);
+            match waited {
                 // (kept also when it is the picture decoded: a still's whole picture decoded for
                 // another size is not in the frame cache)
                 Waited::Got((Ok(whole), files)) => {
@@ -1796,6 +1883,7 @@ impl Inner {
                 // decode a copy.
                 Waited::Got((Err(MediaError::Cancelled), _)) | Waited::No => {
                     let (img, files) = self.run_decode(&source, footage);
+                    record(&img);
                     reads::note_all(&files);
                     return Ok(shape(img?));
                 }
@@ -1818,6 +1906,7 @@ impl Inner {
         let mut owner =
             Owner { inner: self, started: effectcraft_render::memory::tick(), key: source.key.clone(), flight, as_asked, generation, outcome: None };
         let (decoded, files) = self.run_decode(&source, footage);
+        record(&decoded);
         let files = Arc::new(files);
         reads::note_all(&files);
         owner.outcome = Some((decoded.clone(), files.clone()));
@@ -2272,33 +2361,80 @@ impl FootageSource for MediaPool {
     }
 
     fn problem(&self, footage: &Footage) -> Option<String> {
-        if footage.missing || (footage.kind != FootageKind::Video && !effectcraft_render::is_vector_footage(footage)) {
+        if footage.missing {
+            return None;
+        }
+        if effectcraft_render::is_vector_footage(footage) {
+            let cache = lock(&self.inner.cache);
+            if cache.vector_problems.is_empty() {
+                return None;
+            }
+            let mut key = VectorSelection::new(footage, false);
+            return cache
+                .vector_problems
+                .get(&key)
+                .or_else(|| {
+                    key.continuous = true;
+                    cache.vector_problems.get(&key)
+                })
+                .map(ToString::to_string);
+        }
+        if footage.kind != FootageKind::Video {
             return None;
         }
         lock(&self.inner.sources).findings.problem(&footage.path)
+    }
+
+    fn render_problem(&self, footage: &Footage, usage: RenderRead) -> Option<String> {
+        // A continuous draw can finish without decoding any proxy, including a
+        // movie. The caller still checks the proxy's availability and access.
+        if usage == RenderRead::Fallback {
+            return None;
+        }
+        if !effectcraft_render::is_vector_footage(footage) || footage.missing {
+            return self.problem(footage);
+        }
+        let key = VectorSelection::new(footage, matches!(usage, RenderRead::Continuous { .. }));
+        match (lock(&self.inner.cache).vector_problems.get(&key)?, usage) {
+            (VectorProblem::Refusal(why), RenderRead::Ordinary) => Some(why.clone()),
+            (VectorProblem::Diagnostic(why), RenderRead::Continuous { fallback_failed: true, .. }) => Some(why.clone()),
+            (VectorProblem::DrawingLimit(why, at), RenderRead::Continuous { scale: Some(scale), .. }) if *at == scale => Some(why.clone()),
+            _ => None,
+        }
     }
 
     fn vector_frame(&self, _item: ItemId, footage: &Footage, scale: f64) -> Option<Arc<Image>> {
         if footage.missing || !effectcraft_render::is_vector_footage(footage) {
             return None;
         }
+        let generation = lock(&self.inner.cache).generation;
         let path: Arc<str> = footage.path.as_str().into();
         // (what this finds of the file is published against the path's slot as the file is read;
         // nothing is opened in it)
         let slot = lock(&self.inner.sources).slot(&path);
         let bytes = self.inner.read(&footage.path).ok()?;
-        match crate::layered::rasterize_vector(&footage.path, &bytes, footage, scale)? {
-            Ok(img) => {
-                self.inner.note_opened(&path, &slot);
-                Some(Arc::new(img))
-            }
+        let result = crate::layered::rasterize_vector(&footage.path, &bytes, footage, scale)?;
+        let (image, problem) = match result {
+            Ok(image) => (Some(Arc::new(image)), None),
+            Err(problem) => (None, Some(problem)),
+        };
+        // Both records of the outcome: the selection's typed problem, which `problem` and
+        // `render_problem` read for vector footage, and the path's findings, where a render
+        // budget's refusal was kept before selections were told apart (a document that can't
+        // be read at all is only the selection's diagnostic). Each is published only while
+        // the file is still the pool's: `vector_result` by `generation`, the findings by
+        // `slot`, so a forget or a clear meanwhile keeps neither.
+        match &problem {
+            None => self.inner.note_opened(&path, &slot),
             // Refused by a render budget (a layer scaled too far): no frame, with the reason
             // reported through `problem` rather than showing a partial image as complete.
-            Err(e) => {
-                self.inner.note_problem(&path, &slot, Work::Open, "", &e);
-                None
+            Some(VectorProblem::DrawingLimit(why, _)) => {
+                self.inner.note_problem(&path, &slot, Work::Open, "", &MediaError::Decode(why.clone()));
             }
+            Some(_) => {}
         }
+        lock(&self.inner.cache).vector_result(footage, generation, true, problem);
+        image
     }
 
     fn set_aux_footage(&self, paths: &[String]) {
@@ -3403,6 +3539,62 @@ mod tests {
         pool.forget("/plate.exr");
         at((2, 1));
         assert_eq!(pool.stats().decodes, 2);
+    }
+
+    #[test]
+    fn a_cached_vector_picture_clears_the_requesting_selections_error() {
+        use effectcraft_render::FootageSource;
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("repaired.svg");
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"/>"#;
+        std::fs::write(&file, svg).unwrap();
+        let original = crate::probe(&file).unwrap();
+        let other = Footage { width: 80, height: 40, ..original.clone() };
+        for sized in [true, false] {
+            let pool = MediaPool::new();
+            std::fs::write(&file, b"invalid vector").unwrap();
+            assert!(pool.frame_at(&original, Tick::ZERO).is_err());
+            assert!(pool.problem(&original).is_some());
+            std::fs::write(&file, svg).unwrap();
+            assert!(pool.frame_at(&other, Tick::ZERO).is_ok());
+            let before = pool.stats().decodes;
+            if sized {
+                assert!(pool.frame_at_size(ItemId(1), &original, Tick::ZERO, 10, 5).is_some());
+            } else {
+                assert!(pool.frame_at(&original, Tick::ZERO).is_ok());
+            }
+            assert_eq!(pool.stats().decodes, before);
+            assert_eq!(pool.render_problem(&original, RenderRead::Ordinary), None);
+            assert_eq!(pool.problem(&original), None);
+        }
+    }
+
+    #[test]
+    fn shared_and_duplicate_decodes_report_each_vector_selection() {
+        use effectcraft_render::FootageSource;
+        let pool = MediaPool::new();
+        let f =
+            Footage { path: "/page.pdf".into(), kind: FootageKind::Still, codec: "PDF".into(), width: 20, height: 10, has_video: true, ..Default::default() };
+        let other = Footage { width: 40, height: 20, ..f.clone() };
+        gate(&pool, 1, || Some(Err(MediaError::Decode("unreadable page".into()))));
+        let mut jobs = requests(&pool, &f, &[None]);
+        jobs.extend(requests(&pool, &other, &[None]));
+        let results = on_workers(jobs);
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|(_, result)| result.is_err()));
+        assert_eq!(pool.stats().decodes, 1);
+        for selection in [&f, &other] {
+            assert!(pool.problem(selection).is_some_and(|why| why.contains("unreadable page")));
+        }
+
+        pool.forget(&f.path);
+        gate(&pool, 0, || Some(Err(MediaError::Decode("copy failed".into()))));
+        let flight = current_flight(&pool);
+        lock(&pool.inner.cache).inflight.insert(Inner::locate(&f, Tick::ZERO, FloatCurve::Srgb).key, flight);
+        let _decoding = Decoding::new();
+        assert!(pool.frame_at(&other, Tick::ZERO).is_err());
+        assert!(pool.problem(&other).is_some_and(|why| why.contains("copy failed")));
+        assert_eq!(pool.problem(&f), None);
     }
 
     /// #3269: when the decode others wait for fails, or panics, every waiting request gets an

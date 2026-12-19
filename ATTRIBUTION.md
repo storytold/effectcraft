@@ -8,6 +8,23 @@ The complete licence texts and copyright notices for the bundled fonts, includin
 by the pinned egui dependency, are reproduced in [`NOTICE`](NOTICE), which every package ships; the
 `assets/fonts/OFL-*.txt` files are the upstream copies kept beside the fonts.
 
+## Windows file operations
+
+[`winx` 0.36.4](https://crates.io/crates/winx/0.36.4) by Jakub Konka and Dan Gohman
+is used under Apache-2.0 WITH LLVM-exception for directory cleanup by handle.
+See [`NOTICE`](NOTICE) and [`LICENSE-APACHE`](LICENSE-APACHE).
+
+## Unix file operations
+
+[`rustix` 1.1.6](https://crates.io/crates/rustix/1.1.6) by Dan Gohman, Jakub Konka and contributors
+is used under the MIT licence for directory-relative export cleanup. See [`NOTICE`](NOTICE).
+
+## JPEG encoder
+
+[`jpeg-encoder` 0.7.1](https://crates.io/crates/jpeg-encoder/0.7.1) by Volker Ströbel is
+used through `craft-image-codecs` under the MIT and IJG licences. See [`NOTICE`](NOTICE)
+for the copyright notices and terms. This software is based in part on the work of the Independent JPEG Group.
+
 ## Bundled dependency fonts
 
 These fonts are embedded by the pinned egui dependency (epaint_default_fonts 0.37 at
