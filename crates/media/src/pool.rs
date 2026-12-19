@@ -4212,13 +4212,24 @@ mod tests {
 
     /// Closes the slot of `footage` beyond [`MAX_OPEN_SOURCES`], with nothing forgetting its path:
     /// more movies are asked for since (a missing file's slot is opened, to nothing) than the cap
-    /// holds, so eviction gets repeated chances: exactly [`MAX_OPEN_SOURCES`] asks cross the cap
+    /// holds, in rounds, until the slot is gone. Exactly [`MAX_OPEN_SOURCES`] asks cross the cap
     /// once, and a decode that has just finished can still hold the slot then (a slot in use is
-    /// not closed, #5168/#5169).
+    /// not closed, #5168/#5169); a fixed number of extra asks still races a worker descheduled
+    /// before it drops the slot, so the rounds wait briefly between eviction chances, bounded.
     fn close_slot(pool: &MediaPool, footage: &Footage) {
-        for i in 0..MAX_OPEN_SOURCES + 40 {
-            pool.inner.opened(&format!("/clips/{i}.mov").into(), false);
+        let mut asked = 0;
+        loop {
+            for _ in 0..40 {
+                pool.inner.opened(&format!("/clips/{asked}.mov").into(), false);
+                asked += 1;
+            }
+            if asked > MAX_OPEN_SOURCES && !lock(&pool.inner.sources).map.contains_key(footage.path.as_str()) {
+                return;
+            }
+            assert!(asked < MAX_OPEN_SOURCES + 40 * 250, "the movie, least recently used, stayed open");
+            if asked > MAX_OPEN_SOURCES {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         }
-        assert!(!lock(&pool.inner.sources).map.contains_key(footage.path.as_str()), "the movie, least recently used, stayed open");
     }
 }
