@@ -6,7 +6,7 @@ use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
 use effectcraft_ui_egui::state::Tool;
-use egui::{Event, Pos2, Rect, pos2, vec2};
+use egui::{Event, Key, Modifiers, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
 use serde_json::json;
 
@@ -98,6 +98,37 @@ fn zoom_commands_act_on_the_focused_layer_panel() {
     command(&mut h, "view.zoomIn");
     assert!(h.state().ui.viewer.zoom.is_some());
     assert_eq!(h.state().ui.layer_zoom, None);
+}
+
+/// #570: Cmd/Ctrl+= and Cmd/Ctrl+- zoom the focused viewer (and Cmd/Ctrl++ for keys that
+/// produce the plus key directly), without touching the Timeline zoom or egui's UI zoom.
+#[test]
+fn cmd_equal_and_minus_zoom_the_focused_panel() {
+    let mut h = harness();
+    let key = |h: &mut Harness<'_, EffectcraftApp>, k: Key, modifiers: Modifiers| {
+        for pressed in [true, false] {
+            h.event(Event::Key { key: k, physical_key: Some(k), pressed, repeat: false, modifiers });
+            h.step();
+        }
+        h.run_steps(2);
+    };
+    key(&mut h, Key::Equals, Modifiers::COMMAND);
+    let zoomed_in = h.state().ui.layer_zoom.expect("Cmd+= zooms the Layer panel in");
+    key(&mut h, Key::Minus, Modifiers::COMMAND);
+    let zoomed_out = h.state().ui.layer_zoom.expect("Cmd+- zooms back out");
+    assert!(zoomed_out < zoomed_in, "{zoomed_out} < {zoomed_in}");
+    key(&mut h, Key::Plus, Modifiers::COMMAND);
+    assert!(h.state().ui.layer_zoom.unwrap() > zoomed_out, "Cmd++ (the plus key itself) zooms in too");
+    // On a US keyboard "+" is Shift+=, and the event may report either Equals or Plus with
+    // Shift held: both must zoom (mods_match compares Shift exactly).
+    let before_shift = h.state().ui.layer_zoom.unwrap();
+    key(&mut h, Key::Equals, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert!(h.state().ui.layer_zoom.unwrap() > before_shift, "Cmd+Shift+= zooms in");
+    let before_shift_plus = h.state().ui.layer_zoom.unwrap();
+    key(&mut h, Key::Plus, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert!(h.state().ui.layer_zoom.unwrap() > before_shift_plus, "Cmd+Shift++ (reported Plus) zooms in");
+    assert!((h.ctx.zoom_factor() - 1.0).abs() < 0.01, "egui's own UI zoom stays out of it: {}", h.ctx.zoom_factor());
+    assert_eq!(h.state().ui.viewer.zoom, None, "the Composition viewer keeps Fit while the Layer panel has focus");
 }
 
 #[test]
