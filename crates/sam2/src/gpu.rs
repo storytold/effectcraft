@@ -244,11 +244,21 @@ impl Gpu {
         Buf { buffer, len: data.len(), f16: true }
     }
 
+    /// Most bytes one storage buffer can have on this device.
+    fn max_buffer_bytes(&self) -> u64 {
+        let limits = self.device.limits();
+        limits.max_buffer_size.min(limits.max_storage_buffer_binding_size)
+    }
+
+    /// Most floats one storage buffer can hold on this device (and a kernel can index).
+    pub(crate) fn max_len(&self) -> usize {
+        usize::try_from((self.max_buffer_bytes() / 4).min(u64::from(u32::MAX))).unwrap_or(usize::MAX)
+    }
+
     /// Size of a storage buffer of `len` floats if it fits the device limits.
     fn buffer_size(&self, len: usize) -> Result<u64> {
         let bytes = (len.max(1) as u64).checked_mul(4).ok_or_else(|| Error::Budget("GPU buffer size overflows".into()))?;
-        let limits = self.device.limits();
-        if bytes > limits.max_buffer_size || bytes > limits.max_storage_buffer_binding_size {
+        if bytes > self.max_buffer_bytes() {
             return Err(Error::Budget(format!("a {} MB GPU buffer is over this GPU's limit", bytes >> 20)));
         }
         Ok(bytes)
@@ -263,6 +273,18 @@ impl Gpu {
             mapped_at_creation: false,
         });
         Ok(Buf { buffer, len, f16: false })
+    }
+
+    /// [`Gpu::zeros`] for a buffer that can be too big for the memory the GPU has left: that is an [`Error::Budget`] like
+    /// a size over the device's limits, so the caller can ask for less or use the CPU for this call, and the GPU stays on.
+    pub(crate) fn zeros_if_memory(&self, len: usize) -> Result<Buf> {
+        // Native wgpu reports allocation errors when creating the buffer.
+        let oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let buffer = self.zeros(len);
+        if pollster::block_on(oom.pop()).is_some() {
+            return Err(Error::Budget(format!("the GPU has no memory left for a {} MB buffer", (len as u64 * 4) >> 20)));
+        }
+        buffer
     }
 
     fn pipeline(&self, entry: &'static str) -> Arc<wgpu::ComputePipeline> {
@@ -463,13 +485,9 @@ impl Gpu {
         if groups.0 > limit || groups.1 > limit || groups.2 > limit {
             return Err(Error::Input("matmul dispatch exceeds this GPU's workgroup limit".into()));
         }
-        let partial = SplitDispatch::new(op, limit).and_then(|dispatch| {
-            // Native wgpu reports allocation errors when creating the buffer. Catch only OOM for this optional scratch.
-            let oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-            let buffer = self.zeros(dispatch.len);
-            if pollster::block_on(oom.pop()).is_some() { None } else { buffer.ok().map(|buffer| (dispatch, buffer)) }
-        });
-        let Some((dispatch, partial)) = partial else {
+        // this scratch is optional
+        let partial = SplitDispatch::new(op, limit).and_then(|dispatch| Some((self.zeros_if_memory(dispatch.len).ok()?, dispatch)));
+        let Some((partial, dispatch)) = partial else {
             self.run(entry, &[(0, a), (1, b), (2, bias), (3, c), (4, res)], &params, groups);
             return Ok(());
         };
