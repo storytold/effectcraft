@@ -1152,7 +1152,7 @@ mod mask_tests {
         let buf = Buf { img: crate::Image::new(8, 8), offset: [5.0, 7.0], scale: 2.0 };
         // The point parameter at the mask's vertex lands where the vertex does.
         let man = plugin(spec.id).unwrap().manifest().clone();
-        let flat = flatten_params(&man, &params, [7.0, 9.0], 2.0);
+        let flat = flatten_params(&man, &params, [7.0, 9.0], 2.0, ctx.layer_size);
         let _ = crate::apply(spec, &ctx, buf);
         let (own, other, pad) = SEEN.lock().unwrap().clone().unwrap();
         // Padding: the buffer before padding (offset 5, 7); render: after 2 px (offset 7, 9).
