@@ -479,3 +479,60 @@ fn a_called_off_vector_draw_latches_no_failure() {
         assert_eq!(problem.get().is_some(), !cancelled, "cancelled={cancelled}: {problem:?}");
     }
 }
+
+#[test]
+fn strict_vector_draw_requires_the_selected_ordinary_picture() {
+    for (proxy, comp) in [(false, false), (true, false), (true, true)] {
+        let (mut p, cid) = setup_rated(FrameBlend::Off, (16, 8), FrameRate::FPS_30, None);
+        let LayerSource::Footage { item: id } = p.comp(cid).unwrap().layers[0].source else { unreachable!() };
+        let item = p.item_mut(id).unwrap();
+        let ItemKind::Footage(f) = &mut item.kind else { unreachable!() };
+        f.kind = FootageKind::Still;
+        let vector = Footage { path: "art.svg".into(), codec: "SVG".into(), ..f.clone() };
+        if proxy {
+            item.proxy = Some(Box::new(effectcraft_project::Proxy { footage: vector, enabled: true }));
+        } else {
+            *f = vector;
+        }
+        if comp {
+            item.kind = ItemKind::Comp(Comp::new(16, 8, FrameRate::FPS_30, Tick::from_seconds_f64(2.0)).into());
+            p.comp_mut(cid).unwrap().layers[0].source = LayerSource::Comp { item: id };
+        }
+        for cancelled in [false, true] {
+            let src = crate::CancellableFootage { inner: &crate::NoFootage, cancel: Arc::new(std::sync::atomic::AtomicBool::new(cancelled)), pictured: None };
+            let problem = std::sync::OnceLock::new();
+            let mut r = Renderer::new(&p, &src, RenderOpts::default());
+            r.vector_failure = Some(&problem);
+            let _ = r.comp_frame(cid, Tick::ZERO);
+            assert_eq!(problem.get().is_some_and(|why| why.contains("art.svg")), !cancelled, "proxy={proxy}, comp={comp}: {problem:?}");
+        }
+    }
+}
+
+#[test]
+fn strict_vector_draw_retries_at_render_scale_when_ordinary_size_is_unavailable() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Transient(AtomicBool);
+    impl FootageSource for Transient {
+        fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<Image>> {
+            None
+        }
+
+        fn vector_frame(&self, _: ItemId, f: &Footage, _: f64) -> Option<Arc<Image>> {
+            self.0.swap(true, Ordering::Relaxed).then(|| Arc::new(Image::filled(f.width, f.height, [1.0; 4])))
+        }
+    }
+    let (mut p, cid) = setup_rated(FrameBlend::Off, (16, 8), FrameRate::FPS_30, None);
+    for item in p.items.values_mut() {
+        if let ItemKind::Footage(f) = &mut item.kind {
+            (f.path, f.codec, f.kind) = ("art.svg".into(), "SVG".into(), FootageKind::Still);
+        }
+    }
+    p.comp_mut(cid).unwrap().layers[0].switches.collapse = true;
+    let src = Transient(AtomicBool::new(false));
+    let problem = std::sync::OnceLock::new();
+    let mut r = Renderer::new(&p, &src, RenderOpts::default());
+    r.vector_failure = Some(&problem);
+    assert!(r.comp_frame(cid, Tick::ZERO).get(4, 4)[3] > 0.0);
+    assert!(problem.get().is_none());
+}

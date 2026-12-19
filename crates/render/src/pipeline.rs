@@ -1025,7 +1025,7 @@ impl<'a> Renderer<'a> {
                     && let Some(nc) = self.project.comp(*item)
                 {
                     let Some(img) = self.required(|| self.footage_frame(ctx, layer, *item, pf, lt, None)) else {
-                        self.note_movie_failure(pf);
+                        self.note_picture_failure(pf);
                         return None;
                     };
                     return Some(self.footage_buf(&img, pf, nc.width, nc.height, false));
@@ -1069,7 +1069,7 @@ impl<'a> Renderer<'a> {
                 let continuous = continuously_rasterised(layer, f);
                 if continuous {
                     let k = self.raster_scale(ctx, layer);
-                    if let Some(img) = self.read(|| self.footage.vector_frame(item, f, k)) {
+                    if let Some(img) = self.required(|| self.read(|| self.footage.vector_frame(item, f, k))) {
                         let mut buf = Buf { img: (*img).clone(), offset: [0.0; 2], scale: k };
                         if let Some(c) = self.pipe.media_in(f) {
                             color::convert(&mut buf.img, &c);
@@ -1082,7 +1082,7 @@ impl<'a> Renderer<'a> {
                     return Some(buf);
                 }
                 let Some((img, pf)) = self.required(|| self.footage_picture_of(ctx, layer, item, f)) else {
-                    // (a called-off read is no failure: it falls through to `note_movie_failure`,
+                    // (a called-off read is no failure: it falls through to `note_picture_failure`,
                     // which ignores it as well)
                     if continuous
                         && let Some(failure) = self.vector_failure
@@ -1093,7 +1093,7 @@ impl<'a> Renderer<'a> {
                             None => format!("Could not draw or decode {}", f.path),
                         });
                     } else {
-                        self.note_movie_failure(self.proxy_for(item).unwrap_or(f));
+                        self.note_picture_failure(self.proxy_for(item).unwrap_or(f));
                     }
                     return None;
                 };
@@ -1122,7 +1122,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// `read`, a footage read a strict render ([`Renderer::vector_failure`]) requires, tried once
-    /// more when it comes back empty, before [`Renderer::note_movie_failure`] latches the job's
+    /// more when it comes back empty, before [`Renderer::note_picture_failure`] latches the job's
     /// failure. The latch is shared by every renderer of the job, including probes whose frames
     /// are discarded, so one transient failure (an I/O error any read can hit) must not fail an
     /// export whose read succeeds; a picture that stays unreadable still fails it. A called-off
@@ -1131,13 +1131,10 @@ impl<'a> Renderer<'a> {
         read().or_else(|| (self.vector_failure.is_some() && !self.footage.called_off()).then(&read).flatten())
     }
 
-    /// A strict render ([`Renderer::vector_failure`]) stops when movie `f`, the footage or proxy
-    /// a layer requires, gave no frame. The media source clamps every time to one of the
-    /// movie's frames, so only a failed open or decode comes back empty. A called-off read
-    /// returns no frame but is not a failure.
-    fn note_movie_failure(&self, f: &Footage) {
+    /// Strict renders require the selected movie or vector picture, unless cancelled.
+    fn note_picture_failure(&self, f: &Footage) {
         let Some(failure) = self.vector_failure else { return };
-        if f.kind != FootageKind::Video || !f.has_video || self.footage.called_off() {
+        if !f.has_video || self.footage.called_off() || (f.kind != FootageKind::Video && !crate::is_vector_footage(f)) {
             return;
         }
         failure.get_or_init(|| match self.footage.render_problem(f, RenderRead::Ordinary) {
@@ -1452,7 +1449,7 @@ impl<'a> Renderer<'a> {
                 // Preview can use either neighbour, but never cache it as a complete blend, nor
                 // anything made from it (the layer's input, its buffers, a nested comp's): a
                 // later render retries the missing picture.
-                self.note_movie_failure(f);
+                self.note_picture_failure(f);
                 self.note_partial();
                 if let Some(available) = a.or(b) {
                     return Some(available);
@@ -1500,7 +1497,7 @@ impl<'a> Renderer<'a> {
                 let Some(img) = r.required(|| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(j), size, float))).map(|a| cineon_frame(a, f))
                 else {
                     complete = false;
-                    r.note_movie_failure(f);
+                    r.note_picture_failure(f);
                     continue;
                 };
                 let sum = acc.get_or_insert_with(|| Image::new(img.width, img.height));

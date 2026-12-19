@@ -795,7 +795,8 @@ pub(super) fn diagnostic(path: &str, data: &[u8]) -> io::Result<()> {
     let replace_link = match fs::symlink_metadata(target) {
         Ok(meta) if meta.is_symlink() => true,
         Ok(meta) if meta.is_file() && !meta.permissions().readonly() => {
-            let mut file = options().open(target)?;
+            let mut file =
+                options().open(target).map_err(|e| io::Error::new(e.kind(), format!("cannot open existing render log for backup and update: {e}")))?;
             let id = Identity::capture(&file)?;
             #[cfg(unix)]
             if id != Identity::from_meta(&meta) {

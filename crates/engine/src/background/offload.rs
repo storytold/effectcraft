@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use effectcraft_keyframe::ShapePath;
-use effectcraft_project::render_queue::{RenderQueueItem, RenderStatus};
+use effectcraft_project::render_queue::{ProxyUse, RenderQueueItem, RenderStatus};
 use effectcraft_project::tracking::TrackerSettings;
 use effectcraft_project::{ItemId, ItemKind, LayerId, Project, PropGroup, Uid};
 use effectcraft_render::{Accelerator, Backend, RenderOpts};
@@ -314,17 +314,28 @@ pub fn next_id() -> u64 {
 
 /// Footage files a project reads (paths, sequence frames; missing items read none).
 pub fn footage_files(p: &Project) -> Vec<String> {
-    let mut v: Vec<String> = p
-        .items
-        .values()
-        .filter_map(|i| match &i.kind {
-            ItemKind::Footage(f) if !f.path.is_empty() && !f.missing => {
-                Some(std::iter::once(f.path.clone()).chain(f.sequence.iter().cloned()).collect::<Vec<_>>())
-            }
-            _ => None,
-        })
-        .flatten()
-        .collect();
+    files_with_proxies(p, &[])
+}
+
+/// A worker may render several items with different Proxy Use settings.
+pub(crate) fn files_with_proxies(p: &Project, modes: &[ProxyUse]) -> Vec<String> {
+    let mut v = Vec::new();
+    let mut add = |f: &effectcraft_project::Footage| {
+        if !f.path.is_empty() && !f.missing {
+            v.push(f.path.clone());
+            v.extend(f.sequence.iter().cloned());
+        }
+    };
+    for item in p.items.values() {
+        if let ItemKind::Footage(f) = &item.kind {
+            add(f);
+        }
+        if let Some(proxy) = &item.proxy
+            && modes.iter().any(|mode| mode.uses(matches!(item.kind, ItemKind::Comp(_)), proxy.enabled))
+        {
+            add(&proxy.footage);
+        }
+    }
     v.sort();
     v.dedup();
     v

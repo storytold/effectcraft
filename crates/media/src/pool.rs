@@ -298,7 +298,7 @@ const CANCELLED_RETRIES: u32 = 3;
 
 /// Pages and layers of a vector document can fail independently. A normal
 /// frame may also be a fallback for a failed continuous rasterization.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct VectorSelection {
     path: Arc<str>,
     page: u32,
@@ -390,6 +390,21 @@ impl CacheState {
             self.vector_problems.insert(key, problem);
         } else {
             self.vector_problems.remove(&key);
+        }
+    }
+
+    fn ordinary_result(&mut self, key: VectorSelection, generation: u64, result: &Result<Pixels>) {
+        if self.stale(&key.path, generation) {
+            return;
+        }
+        match result {
+            Err(MediaError::Cancelled | MediaError::Io(_)) => {}
+            Err(e) => {
+                self.vector_problems.insert(key, VectorProblem::Refusal(e.to_string()));
+            }
+            Ok(_) => {
+                self.vector_problems.remove(&key);
+            }
         }
     }
 
@@ -501,6 +516,9 @@ struct Flight {
     /// [`CacheState::generation`] when it started: a request made after its file was forgotten
     /// (it changed on disk) doesn't join it, and decodes the file anew.
     generation: u64,
+    // Only live waiters participate. Cancelled requests and independent copies
+    // drop their selection before the shared decode finishes.
+    vector_waiters: Mutex<Vec<std::sync::Weak<VectorSelection>>>,
     outcome: Mutex<Option<Outcome>>,
     ready: Condvar,
 }
@@ -959,6 +977,13 @@ impl Drop for Owner<'_> {
             }
         }
         let grown = c.held_bytes().saturating_sub(had);
+        // Publish every selection before another decode can take this slot.
+        // A late waiter must never replay an old refusal after a successful retry.
+        for waiter in lock(&self.flight.vector_waiters).drain(..) {
+            if let Some(key) = waiter.upgrade() {
+                c.ordinary_result((*key).clone(), self.generation, &outcome.0);
+            }
+        }
         if c.inflight.get(&self.key).is_some_and(|f| Arc::ptr_eq(f, &self.flight)) {
             c.inflight.remove(&self.key);
         }
@@ -1734,16 +1759,10 @@ impl Inner {
         };
         let mut c = lock(&self.cache);
         let generation = c.generation;
-        // One source decode can serve different nominal sizes. Keep the
-        // outcome for the requesting selection even when another worker owns it.
+        let vector = effectcraft_render::is_vector_footage(footage);
         let record = |result: &Result<Pixels>| {
-            if effectcraft_render::is_vector_footage(footage) {
-                let problem = match result {
-                    Err(MediaError::Cancelled | MediaError::Io(_)) => return,
-                    Err(e) => Some(VectorProblem::Refusal(e.to_string())),
-                    Ok(_) => None,
-                };
-                lock(&self.cache).vector_result(footage, generation, false, problem);
+            if vector {
+                lock(&self.cache).ordinary_result(VectorSelection::new(footage, false), generation, result);
             }
         };
         // sequential playback of a movie: read the next frame ahead
@@ -1790,13 +1809,15 @@ impl Inner {
             }
             // (one started before the file was forgotten is left to its own requests)
             let Some(flight) = c.inflight.get(&source.key).filter(|f| !c.stale(&source.key.path, f.generation)).cloned() else { break };
+            let selection = vector.then(|| Arc::new(VectorSelection::new(footage, false)));
+            if let Some(key) = &selection {
+                lock(&flight.vector_waiters).push(Arc::downgrade(key));
+            }
             // Another request (or the read-ahead) is decoding this picture: wait for it.
             drop(c);
             self.misses.fetch_add(1, Ordering::Relaxed);
             let waited = self.wait(&flight);
-            if let Waited::Got((result, _)) = &waited {
-                record(result);
-            }
+            drop(selection);
             match waited {
                 // (kept also when it is the picture decoded: a still's whole picture decoded for
                 // another size is not in the frame cache)

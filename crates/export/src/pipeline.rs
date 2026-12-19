@@ -1150,7 +1150,10 @@ impl<'a> Cx<'a> {
         if self.sink.is_none() && !self.written().reserve_log(&path, self.job.options.strict_footage) {
             return None;
         }
-        out::write_diagnostic(self.sink, &path, s.as_bytes()).ok()?;
+        if let Err(error) = out::write_diagnostic(self.sink, &path, s.as_bytes()) {
+            log::warn!(target: "effectcraft_export", "Skipped render log {path}: {error}");
+            return None;
+        }
         Some(path)
     }
 }
