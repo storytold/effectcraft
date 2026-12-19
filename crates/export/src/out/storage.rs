@@ -509,6 +509,21 @@ fn recovery_file(folder: &Path) -> io::Result<tempfile::NamedTempFile> {
     builder.tempfile_in(folder)
 }
 
+#[cfg(unix)]
+fn lock_folder(dir: &File, strict: bool) -> std::result::Result<(), fs::TryLockError> {
+    if strict { dir.try_lock() } else { dir.try_lock_shared() }
+}
+
+/// The lock call itself says the filesystem cannot lock a directory, as opposed to the
+/// folder being unreadable or held by another export.
+#[cfg(unix)]
+fn lock_unsupported(e: &io::Error) -> bool {
+    use rustix::io::Errno;
+    e.kind() == io::ErrorKind::Unsupported
+        || e.raw_os_error()
+            .is_some_and(|code| [Errno::BADF, Errno::NOLCK, Errno::OPNOTSUPP, Errno::NOTSUP, Errno::INVAL].contains(&Errno::from_raw_os_error(code)))
+}
+
 impl Written {
     /// None means the writer should use the spool. No descriptor for the
     /// spool escapes the lock except for a single-output seekable encoder.
@@ -523,10 +538,24 @@ impl Written {
         reserve: impl FnOnce(&Path) -> io::Result<CleanupDir>,
         capture: impl FnOnce(&File) -> io::Result<Identity>,
     ) -> Result<Option<Out<'static>>> {
+        #[cfg(unix)]
+        return self.open_locking(path, strict, reserve, capture, lock_folder);
+        #[cfg(not(unix))]
+        return self.open_locking(path, strict, reserve, capture);
+    }
+
+    fn open_locking(
+        &mut self,
+        path: &str,
+        strict: bool,
+        reserve: impl FnOnce(&Path) -> io::Result<CleanupDir>,
+        capture: impl FnOnce(&File) -> io::Result<Identity>,
+        #[cfg(unix)] lock: impl FnOnce(&File, bool) -> std::result::Result<(), fs::TryLockError>,
+    ) -> Result<Option<Out<'static>>> {
         let folder = parent(Path::new(path));
         fs::create_dir_all(folder).map_err(export_io)?;
         #[cfg(unix)]
-        self.reserve_folder(folder, strict)?;
+        self.reserve_folder_with(folder, strict, lock)?;
         if !strict {
             let out = super::create(None, path)?;
             self.direct.push((path.to_owned(), Direct::Plain));
@@ -585,6 +614,18 @@ impl Written {
     /// directories cannot be locked on Windows.
     #[cfg(unix)]
     fn reserve_folder(&mut self, folder: &Path, strict: bool) -> Result<()> {
+        self.reserve_folder_with(folder, strict, lock_folder)
+    }
+
+    // A filesystem that cannot lock a directory at all (NFS, for one) gets no
+    // reservation, as on Windows. Per-file locks, identity and byte checks remain.
+    #[cfg(unix)]
+    fn reserve_folder_with(
+        &mut self,
+        folder: &Path,
+        strict: bool,
+        lock_dir: impl FnOnce(&File, bool) -> std::result::Result<(), fs::TryLockError>,
+    ) -> Result<()> {
         // Never trust the path alone: the reserved directory may have been
         // renamed away and replaced by a different directory at this path,
         // which needs its own lock. Index held locks by the opened
@@ -595,11 +636,7 @@ impl Written {
             if self.folder_locks.contains_key(&id) {
                 return Ok(None);
             }
-            if strict {
-                dir.try_lock()?;
-            } else {
-                dir.try_lock_shared()?;
-            }
+            lock_dir(&dir, strict)?;
             Ok(Some((id, dir)))
         };
         match lock() {
@@ -610,10 +647,10 @@ impl Written {
                 self.refused_folder = true;
                 return Err(export_io(format!("another export is writing to {}; run these exports one at a time", folder.display())));
             }
-            Err(fs::TryLockError::Error(e)) if strict => {
+            Err(fs::TryLockError::Error(e)) if strict && !lock_unsupported(&e) => {
                 return Err(export_io(format!("cannot reserve {} for a strict export: {e}. Choose a readable folder that supports locking", folder.display())));
             }
-            // An alias of a held folder, or a plain export without lock support.
+            // An alias of a held folder, or a folder whose filesystem has no directory locks.
             Ok(None) | Err(fs::TryLockError::Error(_)) => {}
         }
         Ok(())
@@ -1296,6 +1333,35 @@ mod tests {
 
     fn busy(result: Result<Option<Out<'static>>>) -> bool {
         matches!(result, Err(e) if e.to_string().contains("another export is writing"))
+    }
+
+    #[test]
+    fn a_strict_job_still_writes_where_the_filesystem_cannot_lock_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let created = dir.path().join("created");
+        let replaced = dir.path().join("replaced");
+        fs::write(&replaced, b"prior").unwrap();
+        let unsupported = |_: &File, _: bool| Err(fs::TryLockError::Error(io::Error::from_raw_os_error(rustix::io::Errno::BADF.raw_os_error())));
+        let mut strict = Written::default();
+        let mut out = strict.open_locking(created.to_str().unwrap(), true, CleanupDir::create, Identity::capture, unsupported).unwrap().unwrap();
+        out.write_all(b"new").unwrap();
+        out.finish().unwrap();
+        assert!(strict.open_locking(replaced.to_str().unwrap(), true, CleanupDir::create, Identity::capture, unsupported).unwrap().is_none());
+        assert!(strict.folder_locks.is_empty());
+        strict.spool(replaced.to_str().unwrap()).unwrap().write_all(b"strict").unwrap();
+        strict.publish(None).unwrap();
+        assert_eq!(fs::read(&created).unwrap(), b"new");
+        assert_eq!(fs::read(&replaced).unwrap(), b"strict");
+    }
+
+    #[test]
+    fn a_strict_job_still_refuses_a_folder_it_cannot_read_or_lock_for_another_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let denied = |_: &File, _: bool| Err(fs::TryLockError::Error(io::Error::from(io::ErrorKind::PermissionDenied)));
+        let mut strict = Written::default();
+        let result = strict.reserve_folder_with(dir.path(), true, denied);
+        assert!(matches!(result, Err(e) if e.to_string().contains("cannot reserve")));
+        assert!(Written::default().reserve_folder_with(dir.path(), false, denied).is_ok());
     }
 
     // Identity and bytes cannot tell a later export's in-place write from
