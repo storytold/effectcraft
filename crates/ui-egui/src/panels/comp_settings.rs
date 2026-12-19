@@ -172,8 +172,8 @@ fn field_text(frames: i64, rate: FrameRate, as_frames: bool) -> String {
 /// The length typed into a field; in Frames style bare digits are a count of frames.
 fn parse_field(text: &str, rate: FrameRate, as_frames: bool) -> Option<Tick> {
     let t = text.trim();
-    if as_frames && (1..=9).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit()) {
-        return t.parse().ok().map(|f| rate.tick_of(f));
+    if as_frames && !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
+        return t.parse::<i64>().ok().map(|f| rate.tick_of(f)).filter(|len| *len <= Tick::MAX);
     }
     effectcraft_engine::cmd::time::composition_timecode(t, rate).ok()
 }
@@ -627,6 +627,9 @@ mod tests {
         assert_eq!(parse_field("0:00:57:21", rate, true), Some(rate.tick_of(1446)));
         assert_eq!(parse_field("1000", rate, false), Some(rate.tick_of(250)));
         assert_eq!(parse_field("1000", rate, true), Some(rate.tick_of(1000)));
+        // A count past the longest time is refused, as an overlong timecode is.
+        assert_eq!(parse_field("999999999", rate, true), None);
+        assert_eq!(parse_field("99999999999999999999", rate, true), None);
     }
 
     #[test]
