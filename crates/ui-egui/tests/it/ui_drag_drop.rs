@@ -668,6 +668,223 @@ fn a_dropped_folder_imports_as_one_sequence_with_sequence_interpretation() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Drop `paths` on the window in one go, with Alt held when `alt`.
+fn drop_paths(h: &mut Harness<'_, EffectcraftApp>, paths: &[&std::path::Path], alt: bool) {
+    h.event(Event::ModifiersChanged(if alt { Modifiers::ALT } else { Modifiers::NONE }));
+    h.step();
+    for path in paths {
+        h.input_mut().dropped_files.push(Arc::new(Dropped(path.to_path_buf())));
+    }
+    h.step();
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.step();
+}
+
+/// Wait for the background imports and let the app take in what they made.
+fn finish_imports(h: &mut Harness<'_, EffectcraftApp>) {
+    h.state_mut().session.execute("jobs.wait", json!({})).unwrap();
+    h.run_steps(2);
+}
+
+/// [`footage_items`] by name, whatever order the imports ended in.
+fn sorted_footage(h: &Harness<'_, EffectcraftApp>) -> Vec<(String, usize)> {
+    let mut items = footage_items(h);
+    items.sort();
+    items
+}
+
+/// A fresh folder for one drop test.
+fn drop_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("ec-ui-drop-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A small layered Photoshop file at `path`, written by Composition ▸ Save Frame As ▸ Photoshop
+/// Layers.
+fn write_psd(path: &std::path::Path) {
+    let mut s = effectcraft_host::session();
+    s.execute("comp.new", json!({"name": "Art", "width": 16, "height": 8, "frameRate": 30, "duration": 1})).unwrap();
+    s.execute("layer.newSolid", json!({"name": "Backdrop", "color": "#204060"})).unwrap();
+    s.execute("comp.saveFrameAsPsd", json!({"path": path.to_string_lossy()})).unwrap();
+}
+
+/// [`harness`] reading files as the app does, with files dragged in as Footage.
+fn footage_harness() -> Harness<'static, EffectcraftApp> {
+    let (mut h, _) = harness();
+    h.state_mut().session.importer = effectcraft_host::session().importer;
+    h.state_mut().session.prefs.import.drag_import_as = "footage".into();
+    h
+}
+
+/// A folder holding `inside.psd`, and `loose.psd` beside it.
+fn photoshop_files(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = drop_dir(tag);
+    let (folder, loose) = (dir.join("art"), dir.join("loose.psd"));
+    std::fs::create_dir_all(&folder).unwrap();
+    write_psd(&folder.join("inside.psd"));
+    write_psd(&loose);
+    (folder, loose)
+}
+
+/// The file names the open Import Photoshop File dialog imports.
+fn asked_about(h: &mut Harness<'_, EffectcraftApp>) -> Vec<String> {
+    assert_eq!(h.state().dialog, Some(effectcraft_ui_egui::Dialog::Form), "the import asks");
+    let form = &h.state_mut().dialog_state_mut().form;
+    assert_eq!(form.title, "Import Photoshop File");
+    let paths = form.base["paths"].as_array().unwrap();
+    paths.iter().map(|p| effectcraft_engine::sequence::file_name(p.as_str().unwrap())).collect()
+}
+
+/// A folder and a loose file, each with a Photoshop file, dropped together: the folder's files and
+/// the loose ones import separately, so each asks, one after the other, and both arrive once. With
+/// Alt they are one import, asked about once.
+#[test]
+fn a_folder_and_a_loose_photoshop_file_each_import_once_in_either_order() {
+    let (folder, loose) = photoshop_files("psd-order");
+    for paths in [[folder.as_path(), loose.as_path()], [loose.as_path(), folder.as_path()]] {
+        for alt in [false, true] {
+            let mut h = footage_harness();
+            drop_paths(&mut h, &paths, alt);
+            let mut asked = vec![];
+            while h.state().dialog.is_some() {
+                asked.push(asked_about(&mut h));
+                assert!(asked.len() <= 2, "{asked:?}");
+                click_id(&mut h, "form.ok");
+            }
+            finish_imports(&mut h);
+            let what = format!("{paths:?}, alt: {alt}, asked: {asked:?}");
+            assert_eq!(asked.len(), if alt { 1 } else { 2 }, "{what}");
+            assert_eq!(sorted_footage(&h), [("inside.psd".to_string(), 0), ("loose.psd".to_string(), 0)], "{what}");
+            assert!(h.state().session.job_log.iter().all(|j| j.result["errors"].as_array().is_none_or(Vec::is_empty)), "valid files: {what}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(loose.parent().unwrap());
+}
+
+/// Cancelling the first import's dialog, with its button or Escape, skips only that import.
+#[test]
+fn cancelling_one_import_of_a_mixed_drop_goes_on_to_the_next() {
+    let (folder, loose) = photoshop_files("psd-cancel");
+    for escape in [false, true] {
+        let mut h = footage_harness();
+        drop_paths(&mut h, &[&folder, &loose], false);
+        assert_eq!(asked_about(&mut h), ["inside.psd"]);
+        if escape {
+            // The window framework can take the first Escape after a drop, to end the drag.
+            for _ in 0..2 {
+                if asked_about(&mut h) == ["inside.psd"] {
+                    h.key_press(egui::Key::Escape);
+                    h.run_steps(2);
+                }
+            }
+        } else {
+            click_id(&mut h, "form.cancel");
+        }
+        assert_eq!(asked_about(&mut h), ["loose.psd"], "escape: {escape}");
+        click_id(&mut h, "form.ok");
+        finish_imports(&mut h);
+        assert_eq!(h.state().dialog, None);
+        assert_eq!(sorted_footage(&h), [("loose.psd".to_string(), 0)], "escape: {escape}");
+    }
+    let _ = std::fs::remove_dir_all(loose.parent().unwrap());
+}
+
+/// Files dropped while a mixed drop still asks wait behind it, so no dialog replaces another.
+#[test]
+fn a_drop_made_while_another_waits_comes_after_it() {
+    let mut h = footage_harness();
+    let (folder, loose) = photoshop_files("psd-queue");
+    let late = loose.with_file_name("late.psd");
+    write_psd(&late);
+    drop_paths(&mut h, &[&folder, &loose], false);
+    drop_paths(&mut h, &[&late], false);
+    for name in ["inside.psd", "loose.psd", "late.psd"] {
+        assert_eq!(asked_about(&mut h), [name]);
+        click_id(&mut h, "form.ok");
+    }
+    finish_imports(&mut h);
+    assert_eq!(sorted_footage(&h).len(), 3);
+    let _ = std::fs::remove_dir_all(loose.parent().unwrap());
+}
+
+/// Only the import with the Photoshop file asks: a loose PDF dropped beside the folder imports with
+/// Default Drag Import As, as it does dropped alone.
+#[test]
+fn a_loose_pdf_beside_a_folder_with_a_photoshop_file_does_not_ask() {
+    let mut h = footage_harness();
+    let (folder, loose) = photoshop_files("psd-pdf");
+    h.state_mut().session.importer = Some(Arc::new(Stills));
+    let pdf = loose.with_file_name("sheet.pdf");
+    std::fs::write(&pdf, b"").unwrap();
+    drop_paths(&mut h, &[&folder, &pdf], false);
+    assert_eq!(asked_about(&mut h), ["inside.psd"]);
+    click_id(&mut h, "form.ok");
+    assert_eq!(h.state().dialog, None, "the PDF does not ask");
+    finish_imports(&mut h);
+    assert_eq!(sorted_footage(&h), [("inside.psd".to_string(), 0), ("sheet.pdf".to_string(), 0)]);
+    let _ = std::fs::remove_dir_all(loose.parent().unwrap());
+}
+
+/// A frame dropped beside the folder that holds it stays a still, in either order, and the rest of
+/// its run imports without it: as a sequence, or as a still when one frame is left (a lone frame
+/// would bring its whole run from the disk, the dropped frame included). Alt keeps every file
+/// apart.
+#[test]
+fn a_frame_dropped_beside_its_folder_stays_a_still_in_either_order() {
+    let file = |name: &str| (name.to_string(), 0);
+    for (count, rest) in [(2, file("frame_0002.png")), (4, ("frame_[0002-0004].png".to_string(), 3))] {
+        let dir = frames(&format!("beside-{count}"), count);
+        // Another run of the folder is a sequence whatever happens to the first.
+        for k in 1..=2 {
+            std::fs::write(dir.join(format!("other_{k:04}.png")), b"").unwrap();
+        }
+        let frame = dir.join("frame_0001.png");
+        for paths in [[dir.as_path(), frame.as_path()], [frame.as_path(), dir.as_path()]] {
+            for alt in [false, true] {
+                let (mut h, _) = harness();
+                h.state_mut().session.importer = Some(Arc::new(Stills));
+                drop_paths(&mut h, &paths, alt);
+                finish_imports(&mut h);
+                let mut want = if alt {
+                    let frames = (1..=count).map(|k| file(&format!("frame_{k:04}.png")));
+                    frames.chain([file("other_0001.png"), file("other_0002.png")]).collect()
+                } else {
+                    vec![file("frame_0001.png"), rest.clone(), ("other_[0001-0002].png".to_string(), 2)]
+                };
+                want.sort();
+                assert_eq!(sorted_footage(&h), want, "{paths:?}, alt: {alt}");
+                assert_eq!(h.state().dialog, None, "drops of stills don't ask");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A folder too deep to walk to the end says so, beside what it did import, instead of reading as
+/// complete or as empty.
+#[test]
+fn a_dropped_folder_that_is_not_walked_to_the_end_says_so() {
+    let dir = drop_dir("deep");
+    let deep = (0..40).fold(dir.clone(), |d, _| d.join("d"));
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("bottom.png"), b"").unwrap();
+    for top in [false, true] {
+        if top {
+            std::fs::write(dir.join("top.png"), b"").unwrap();
+        }
+        let (mut h, _) = harness();
+        h.state_mut().session.importer = Some(Arc::new(Stills));
+        drop_paths(&mut h, &[&dir], false);
+        let status = h.state().ui.status.clone();
+        assert!(status.contains("was not fully scanned") && !status.contains("No importable files"), "{status}");
+        finish_imports(&mut h);
+        assert_eq!(sorted_footage(&h), if top { vec![("top.png".to_string(), 0)] } else { vec![] });
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn illustrator_import_offers_and_applies_retain_layer_sizes() {
     let path = std::env::temp_dir().join(format!("effectcraft-retain-ui-{}.ai", std::process::id()));
