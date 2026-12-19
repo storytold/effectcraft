@@ -31,8 +31,8 @@ pub(crate) use create::{color_p, fit_span, index_p, insert_layer, insert_layer_a
 pub(crate) use parent::parent_fixes;
 use parent::set_parent;
 use replace::{has_replace_source, replace_source};
-pub(crate) use select::select_only;
 use select::{select, select_next, select_prev, select_step};
+pub(crate) use select::{select_layers, select_only, set_layers};
 use switches::{blend, rename, set_comment, set_switch, track_matte};
 use timing::{arrange, move_frames, precompose, slip, timing, unprecompose};
 use transform::{has_layer_settings, layer_settings, transform_op};
@@ -100,7 +100,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Layers",
             [],
             None,
-            "{layers: [id|name|#n] (kept in this order: the selection is ordered, and add or toggle appends), add?, toggle?}",
+            "{layers: [id|@id|name|#n] (kept in this order: the selection is ordered, and add or toggle appends), add?, toggle?}",
             has_comp,
             select
         ),
@@ -214,7 +214,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_layers,
             add_mask
         ),
-        cmd!("layer.setMask", "Mask Mode", [], None, "{layer?, mask: index|uid|name, mode?, inverted?}", has_layers, mask_props),
+        cmd!("layer.setMask", "Mask Mode", [], None, "{layer?, mask: index|uid|@uid|name, mode?, inverted?}", has_layers, mask_props),
         cmd!(
             "layer.addShapeItem",
             "Add (Shape)",

@@ -1,7 +1,7 @@
 //! Time navigation (CTI) commands.
 
 use effectcraft_project::{Comp, TimeDisplayStyle};
-use effectcraft_time::Tick;
+use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, f_p, has_comp, int_p, str_p, uint_p};
@@ -42,6 +42,40 @@ pub fn display_duration(s: &Session, comp: &Comp, len: Tick) -> String {
     }
 }
 
+/// The shared parser saturates very large timecodes. Never save its sentinel
+/// values or pass them on to playhead arithmetic.
+fn checked_frame(rate: FrameRate, frame: i64) -> std::result::Result<i64, String> {
+    if !(Tick::MIN..=Tick::MAX).contains(&rate.tick_of(frame)) {
+        return Err("timecode too large".into());
+    }
+    Ok(frame)
+}
+
+/// EffectCraft counts overflowing fields as nominal frames, even in a drop-frame
+/// composition. Valid labels still use the composition's drop-frame setting.
+fn typed_frame(text: &str, rate: FrameRate, drop_frame: bool, current: i64) -> std::result::Result<i64, String> {
+    let text = text.trim();
+    let body = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let drop_frame = drop_frame && {
+        let limits = [rate.timecode_base(), 60, 60];
+        if body.contains([':', ';', ',', '.']) {
+            body.rsplit([':', ';', ',', '.']).zip(limits).all(|(field, limit)| field.is_empty() || field.parse::<i64>().is_ok_and(|v| v < limit))
+        } else {
+            body.as_bytes()
+                .rchunks(2)
+                .zip(limits)
+                .all(|(field, limit)| std::str::from_utf8(field).ok().and_then(|s| s.parse::<i64>().ok()).is_some_and(|v| v < limit))
+        }
+    };
+    let frame = effectcraft_time::parse_timecode_relative(text, rate, drop_frame, current).map_err(|e| e.0)?;
+    checked_frame(rate, frame)
+}
+
+/// Start Timecode and Duration share a format in Composition Settings.
+pub fn composition_timecode(text: &str, rate: FrameRate) -> std::result::Result<Tick, String> {
+    typed_frame(text, rate, rate.supports_drop_frame(), 0).map(|frame| rate.tick_of(frame))
+}
+
 /// Parse a time typed in the project's Time Display Style (relative `+n`/`-n` from frame
 /// `current`) into a comp frame. In Timecode style, in a comp whose Start Timecode is negative, a
 /// `-` before a timecode with separators (`-0:00:00:12`, `-1.00`) is the sign of a displayed time,
@@ -66,13 +100,13 @@ pub fn parse_display_time(s: &Session, comp: &Comp, text: &str, current: i64) ->
                 && !body.starts_with(['+', '-'])
             {
                 let drop_frame = fr.supports_drop_frame() && body.contains(';');
-                let shown = effectcraft_time::parse_timecode(body, fr, drop_frame, current).map_err(|e| e.0)?;
+                let shown = typed_frame(body, fr, drop_frame, current)?;
                 return Ok(shown.saturating_neg().saturating_sub(fr.frame_at(comp.display_start)));
             }
             // The Timeline shows non-drop timecode (`:`), so typed `:`/`.` text is read as non-drop
             // too; only explicit `;` fields mean drop-frame (#890).
             let drop_frame = fr.supports_drop_frame() && text.contains(';');
-            let parsed = effectcraft_time::parse_timecode(text, fr, drop_frame, current).map_err(|e| e.0)?;
+            let parsed = typed_frame(text, fr, drop_frame, current)?;
             let relative = text.trim().starts_with('+') || text.trim().starts_with('-');
             if relative {
                 Ok(parsed)
@@ -99,7 +133,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         comp.frame_rate.tick_of(f.round() as i64)
     } else if let Some(tc) = str_p(p, "timecode") {
         let cur = comp.frame_rate.frame_at(s.time());
-        let f = parse_display_time(s, comp, tc, cur).map_err(|e| super::bad("time.set", e))?;
+        let f = parse_display_time(s, comp, tc, cur).and_then(|f| checked_frame(comp.frame_rate, f)).map_err(|e| super::bad("time.set", e))?;
         comp.frame_rate.tick_of(f)
     } else {
         Tick::from_seconds_f64(f_p(p, "time").ok_or_else(|| super::bad("time.set", "need `time`, `frame` or `timecode`"))?)

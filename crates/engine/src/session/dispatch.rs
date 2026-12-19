@@ -17,12 +17,17 @@ impl Session {
             return Err(EngineError::Other(crate::scriptui::RENDER_WAIT_MESSAGE.into()));
         }
         let spec = commands::find(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        // A state id that is not the current one is refused as bad params even when the command
+        // is disabled (an empty undo stack), so the caller learns the state moved on.
+        if matches!(id, "edit.undo" | "edit.redo" | "edit.history") {
+            commands::check_expect(self, &params, id)?;
+        }
         commands::check_merge(id, &params)?;
         if let Err(why) = (spec.enabled)(self) {
             // Explicit targets (agents, scripts) don't need a UI selection.
             // An `instance` identity names its target; a stale one is refused by the command.
             let explicit = (matches!(id, "essential.set" | "essential.pushToComp" | "essential.revert") && params.get("instance").is_some_and(|i| !i.is_null()))
-                || (["layer", "layers", "prop", "keys"].iter().any(|k| params.get(k).is_some()) && commands::has_comp(self).is_ok())
+                || (["layer", "layers", "prop", "keys", "vertices"].iter().any(|k| params.get(k).is_some()) && commands::has_comp(self).is_ok())
                 || ["item", "items"].iter().any(|k| params.get(k).is_some())
                 // An explicit composition (the enablement looks at the active one).
                 || params.get("comp").is_some_and(|c| !c.is_null() && self.resolve_comp(Some(c)).is_ok());
@@ -33,7 +38,14 @@ impl Session {
         // Last-resort guard: a panicking command reports an error instead of crashing the app.
         let nesting = crate::replay::Nesting::enter(spec.journal);
         let caught = guard::caught();
-        let r = guard::guarded(&format!("command `{id}`"), || (spec.run)(self, &params)).map_err(|e| e.in_command(id));
+        let r = guard::guarded(&format!("command `{id}`"), || {
+            let r = (spec.run)(self, &params);
+            // Helpers and plug-ins register their effects after a project opened (Scan for Effect
+            // Helpers, Load Effect Plug-in): the instances the project already has get their
+            // parameters.
+            self.upgrade_new_plugin_effects();
+            r
+        });
         let r = crate::replay::after_command(self, id, &params, &nesting, caught, r)?;
         self.learn_observe(id, &params);
         if spec.journal && !nesting.inside_journaled() {
