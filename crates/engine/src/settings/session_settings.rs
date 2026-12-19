@@ -144,7 +144,8 @@ impl Session {
     pub fn export_cache_budget(&self) -> usize {
         let web = cfg!(target_arch = "wasm32");
         let layer = self.memory_budget().caps(web).layer;
-        if web { layer / 2 } else { layer }
+        let layer = if web { layer / 2 } else { layer };
+        layer.min(export_cache_cap(installed_memory(self.sys_memory)))
     }
 
     /// The memory the caches share for the last memory reading ([`Prefs::memory_budget`]), kept
@@ -494,4 +495,32 @@ impl Session {
 /// (`P:\; Q:\renders`), each counted as network footage (#3271).
 pub fn network_locations(setting: &str) -> Vec<std::path::PathBuf> {
     setting.split([';', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(std::path::PathBuf::from).collect()
+}
+
+/// The installed memory: the last reading, else one reading taken once (the headless CLI takes no
+/// readings of its own).
+fn installed_memory(known: Option<crate::sysinfo::SysMemory>) -> Option<u64> {
+    static ONCE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    known.map(|m| m.total).or_else(|| *ONCE.get_or_init(|| crate::sysinfo::memory().map(|m| m.total)))
+}
+
+/// The most each export layer cache holds: 1/16 of the installed memory (1 GB on 16 GB), at least
+/// 256 MB, 512 MB when the system doesn't report it. An export renders each frame once, so frames
+/// that change every frame (any effect) are never asked for again: measured on a 4K plug-in
+/// export, the whole budget (~8 GB) made it slower and swap; 256 MB-1 GB kept the speed (static
+/// layers still hit) with ~2-3 GB in use.
+fn export_cache_cap(installed: Option<u64>) -> usize {
+    let cap = installed.filter(|t| *t > 0).map_or(512 << 20, |t| (t / 16).max(256 << 20));
+    usize::try_from(cap).unwrap_or(usize::MAX)
+}
+
+#[cfg(test)]
+mod export_cache_cap_tests {
+    #[test]
+    fn the_export_cache_scales_with_the_memory() {
+        assert_eq!(super::export_cache_cap(Some(16 << 30)), 1 << 30);
+        assert_eq!(super::export_cache_cap(Some(64 << 30)), 4 << 30);
+        assert_eq!(super::export_cache_cap(Some(2 << 30)), 256 << 20);
+        assert_eq!(super::export_cache_cap(None), 512 << 20);
+    }
 }

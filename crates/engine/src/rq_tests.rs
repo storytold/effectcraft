@@ -358,14 +358,18 @@ fn render_queue_runs_and_one_off_exports_follow_the_memory_budget() {
     s.take_memory_reading(Some(crate::sysinfo::SysMemory { total: 64 << 30, available: 48 << 30 }));
     let budget = s.memory_budget().bytes;
     assert_eq!(budget as u64, (64 - 6) * (1 << 30) * 80 / 100);
-    assert_eq!(s.export_cache_budget(), budget, "on the desktop the layer cache's budget is the whole budget");
+    // E26: an export's caches hold at most 1/16 of the memory (4 GB of 64): frames that change
+    // every frame are never asked for again in an export.
+    let export = 4 << 30;
+    assert!(export < budget);
+    assert_eq!(s.export_cache_budget(), export, "an export's caches are capped below the whole budget");
 
     s.execute("renderQueue.add", json!({"output": crate::tests::stubs::tmp_out("rq/budget.mp4")})).unwrap();
     s.execute("renderQueue.render", json!({})).unwrap();
-    assert_eq!(ex.0.lock().unwrap().last().copied(), Some((Some((budget, budget)), Some(budget))), "a Render Queue run's caches");
+    assert_eq!(ex.0.lock().unwrap().last().copied(), Some((Some((export, export)), Some(export))), "a Render Queue run's caches");
 
     s.execute("render.saveCurrentPreview", json!({"path": crate::tests::stubs::tmp_out("rq/budget_preview.mp4")})).unwrap();
-    assert_eq!(ex.0.lock().unwrap().last().copied(), Some((None, Some(budget))), "a one-off export's own caches");
+    assert_eq!(ex.0.lock().unwrap().last().copied(), Some((None, Some(export))), "a one-off export's own caches");
 }
 
 #[test]
