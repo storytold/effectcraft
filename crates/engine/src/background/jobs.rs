@@ -67,6 +67,26 @@ pub struct Task {
     started: web_time::Instant,
     result: Arc<Mutex<Option<Result<Apply, String>>>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) on_cancel: Option<std::sync::mpsc::Sender<()>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Task {
+    fn drop(&mut self) {
+        // An abandoned timeline export must stop writing before teardown returns.
+        // Drop its result without publishing the document.
+        if self.kind == "exportTimeline"
+            && let Some(worker) = self.thread.take()
+        {
+            self.ctl.cancel.store(true, Ordering::Relaxed);
+            #[cfg(test)]
+            if let Some(tx) = self.on_cancel.take() {
+                let _ = tx.send(());
+            }
+            let _ = worker.join();
+        }
+    }
 }
 
 /// A finished job (kept for the Progress panel and agents).
@@ -154,7 +174,17 @@ impl Session {
         } else {
             Some(std::thread::Builder::new().name(format!("task-{kind}")).spawn(run).map_err(|e| crate::EngineError::Other(e.to_string()))?)
         };
-        self.tasks.push(Task { id, kind, label, ctl, started: web_time::Instant::now(), result, thread });
+        self.tasks.push(Task {
+            id,
+            kind,
+            label,
+            ctl,
+            started: web_time::Instant::now(),
+            result,
+            thread,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            on_cancel: None,
+        });
         if wait {
             let rec = self.finish_task(self.tasks.len() - 1);
             return match rec.status.as_str() {
@@ -163,6 +193,17 @@ impl Session {
             };
         }
         Ok(json!({"job": format!("task:{id}"), "started": true}))
+    }
+
+    /// Desktop shutdown can terminate the process before session destructors run.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn discard_timeline_exports(&mut self) {
+        for task in &self.tasks {
+            if task.kind == "exportTimeline" {
+                task.ctl.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        self.tasks.retain(|t| t.kind != "exportTimeline");
     }
 
     fn finish_task(&mut self, i: usize) -> JobRecord {

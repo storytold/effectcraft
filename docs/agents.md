@@ -988,9 +988,50 @@ effectcraft-cli exec file.exportTimeline '{"comp":"Main","path":"Main.otio","pre
 (`missing` lists media imported as placeholders). `file.exportTimeline` writes Final Cut Pro XML
 (`.xml`, which Premiere Pro opens with File ▸ Import) unless `format` or the extension says
 `fcpxml`, `otio`, `edl`, `aaf` or `omf`; `prerender` (`unsupported` by default, `all`, `none`) controls which
-layers are rendered to ProRes 4444 movies next to the document. It returns `{path, format,
-sequences, videoTracks, audioTracks, clips, prerendered, warnings}`. Native `.prproj` files are
-not read or written.
+layers are rendered to ProRes 4444 movies next to the document. OMF is audio-only and
+skips all picture pre-renders. For video formats, by default a nested composition
+with Essential Properties overrides needs its own movie if video is enabled and it
+overlaps the exported interval through at least one visible instance. If every parent clip
+trims it out or has video off, its sound can still export without a movie.
+A nested composition that preserves its frame rate shows only its own frame samples.
+Each editable movie covers the layer’s in–out span within its composition, including
+frames outside the parent trims. Extending the clip cannot recover frames beyond the
+composition bounds. When `hasTrimmedMedia` is true, check the entire movie before
+sharing it. The completion message also flags those extra frames.
+If it cannot be rendered, export fails. With `prerender: "none"`, the timeline uses the master values and reports a warning.
+On desktop, each pre-render gets a fresh `EffectCraft-Media-*` folder beside the
+timeline. Move those folders with the document. Older exports can also have loose movies
+beside the timeline. Formats with absolute paths may require you to relink the movies.
+On success, `prerendered` lists the movies for this export. A failed or cancelled
+export can leave unpublished movies in these folders because other projects may
+already refer to them. Check references before deleting any files. A parent movie
+that replaces nested layers must capture every overridden instance visible at
+the exported timeline’s frame times. If its frame rate misses even one of those
+instances, export stops before creating any movies. The check follows trims,
+solo switches and time remapping. The timeline scan and all movie scans
+share a budget of one million frame and candidate layer checks per export.
+Export stops if their combined count exceeds that budget.
+Automation needs write access to the document and its containing folder.
+
+In the browser, a timeline with pre-renders downloads as one ZIP after all required
+movies succeed. Extract the files together. Keep the original source media separately.
+The ZIP includes the timeline and its pre-rendered movies only. Keep the ZIP as
+the saved copy. The command returns the offered download name in `archive`.
+The browser reports `installedInTab: false` and explains why in `warnings`.
+A tab cannot see every save made in another tab, so the export leaves the file
+table untouched. `effectcraft.readFile` at an export path may return an older
+file or no file. Read the extracted ZIP for the exported bytes. An existing timeline
+at the same path stays intact when you download a new ZIP.
+To use a movie in a saved project, import the extracted file.
+The document and movies together can contain up to 256 MiB before packaging.
+Each movie can use only the space left by earlier movies. If a write would
+exceed that limit, encoding stops and the browser offers no partial ZIP.
+For larger exports use the desktop app.
+
+The completed export returns `{path, format, bytes, sequences, videoTracks,
+audioTracks, clips, prerendered, hasTrimmedMedia, warnings, toast}`. Browser
+exports with pre-renders also return `archive` and `installedInTab`. A background
+export initially returns `{job, started}`. Native `.prproj` files are not read or written.
 
 `<comp>` is an id or name, or `-` for the active comp. `<value>` is JSON (`50`, `[960,540]`,
 `"#ff0000"`) or a bare string.
