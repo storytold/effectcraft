@@ -4,7 +4,7 @@ std::thread_local! {
 }
 
 use super::accel::{Accelerator, Backend, CpuFx, FxStep, FxTarget};
-use super::footage::{FootageSource, RenderRead, is_vector_footage};
+use super::footage::{FootageSource, RenderRead, continuously_rasterised};
 use super::frames::{blend_frames, cineon_frame, content_bounds, field_frame, frame_blend_mode, frame_position, frame_size, interpret_pixels, roi_inside};
 use super::fx_host::{FxHost, essential_overrides};
 use super::opts::{Collapse3d, LayerTiming, MAX_THROUGH, RenderOpts, Through};
@@ -507,7 +507,7 @@ impl<'a> Renderer<'a> {
             LayerSource::Text | LayerSource::Shape => true,
             LayerSource::Footage { item } => {
                 let item = ctx.media_item(layer, item);
-                layer.switches.collapse && matches!(self.project.item(item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if is_vector_footage(f))
+                matches!(self.project.item(item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if continuously_rasterised(layer, f))
             }
             _ => false,
         };
@@ -902,7 +902,7 @@ impl<'a> Renderer<'a> {
                 buf
             });
         }
-        let host = FxHost { r: self, ctx, layer, origin, index: 0, original: original.as_ref() };
+        let host = FxHost { r: self, ctx, layer, origin, index: 0, original: original.as_ref(), aux: &Default::default() };
         let env = EffectEnv {
             masks: &mask_shapes,
             host: Some(&host),
@@ -1066,7 +1066,7 @@ impl<'a> Renderer<'a> {
                     return None;
                 }
                 // Continuously rasterised vector footage: drawn at the on-screen scale.
-                let continuous = layer.switches.collapse && is_vector_footage(f);
+                let continuous = continuously_rasterised(layer, f);
                 if continuous {
                     let k = self.raster_scale(ctx, layer);
                     if let Some(img) = self.read(|| self.footage.vector_frame(item, f, k)) {
@@ -1281,7 +1281,7 @@ impl<'a> Renderer<'a> {
         }
         let item = ctx.media_item(layer, *item);
         let ItemKind::Footage(f) = &self.project.item(item)?.kind else { return None };
-        if !f.has_video || (layer.switches.collapse && is_vector_footage(f)) {
+        if !f.has_video || continuously_rasterised(layer, f) {
             return None;
         }
         let pf = self.proxy_for(item).unwrap_or(f);
@@ -1453,8 +1453,8 @@ impl<'a> Renderer<'a> {
                 // anything made from it (the layer's input, its buffers, a nested comp's): a
                 // later render retries the missing picture.
                 self.note_movie_failure(f);
+                self.note_partial();
                 if let Some(available) = a.or(b) {
-                    self.note_partial();
                     return Some(available);
                 }
             }
@@ -1517,8 +1517,16 @@ impl<'a> Renderer<'a> {
             }
             (acc, total, complete)
         });
-        let mut img = acc?;
+        let Some(mut img) = acc else {
+            if !complete {
+                self.note_partial();
+            }
+            return None;
+        };
         if total <= 1e-9 {
+            if !complete {
+                self.note_partial();
+            }
             return None;
         }
         let norm = (1.0 / total) as f32;

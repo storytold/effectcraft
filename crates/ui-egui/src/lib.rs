@@ -127,6 +127,8 @@ pub enum Dialog {
     CommandPalette,
     /// Settings (Preferences) on `dialog_state.settings_page`.
     Settings,
+    /// Empty the caches? (`panels::purge_confirm`).
+    PurgeCaches,
     /// Edit ▸ Keyboard Shortcuts.
     Shortcuts,
     /// A generic parameter form for a command (`dialog_state.form`).
@@ -277,6 +279,19 @@ impl Playback {
     }
 }
 
+pub(crate) struct ViewerTexture {
+    pub(crate) handle: egui::TextureHandle,
+    pub(crate) key: FrameKey,
+    pub(crate) minify: usize,
+    pub(crate) render_time: Option<std::time::Duration>,
+}
+
+impl ViewerTexture {
+    pub(crate) fn shown_render_time(&self) -> Option<(FrameKey, std::time::Duration)> {
+        self.render_time.map(|took| (self.key, took))
+    }
+}
+
 /// An error awaiting its first standalone display.
 pub(crate) struct ErrorToast {
     message: String,
@@ -404,6 +419,8 @@ pub struct EffectcraftApp {
     synthetic_in_flight_events: Vec<egui::Event>,
     /// The viewer scale the last UI pass drew at: playback prefetches without a viewer pass.
     last_viewer_scale: Option<f64>,
+    /// The active composition the frame cache was last focused on (`Frames::focus_comp`).
+    last_active_comp: Option<ItemId>,
     /// Scale Auto measured before applying the CPU preview mode's resolution limit.
     viewer_base_scale: Option<(effectcraft_engine::project::ItemId, f64)>,
     pub(crate) control_rx: Option<Receiver<ControlRequest>>,
@@ -447,9 +464,8 @@ pub struct EffectcraftApp {
     pub(crate) toast: Option<(String, f64)>,
     /// Error details survive routine notifications and wait for a foreground status to clear.
     pub(crate) error_toasts: std::collections::VecDeque<ErrorToast>,
-    /// Texture of the last CPU frame shown in the viewer, the key it came from and the factor it
-    /// was averaged down by for the magnification (`panels::viewer::minify_factor`).
-    pub(crate) viewer_tex: Option<(egui::TextureHandle, FrameKey, usize)>,
+    /// Texture of the last CPU frame shown in the viewer.
+    pub(crate) viewer_tex: Option<ViewerTexture>,
     /// The frames the other (passive) Composition viewers show, by viewer id.
     pub(crate) passive_tex: std::collections::HashMap<u32, (FrameKey, panels::viewers::PassiveTexture)>,
     /// The last GPU frame shown: its egui texture id (registered with egui-wgpu), key and texture.
@@ -459,6 +475,9 @@ pub struct EffectcraftApp {
     /// The texture the viewer draws and its frame key (CPU or GPU frame).
     /// (`None` texture: a half-float frame, drawn by the display pass.)
     pub(crate) viewer_shown: Option<(Option<egui::TextureId>, FrameKey)>,
+    /// The measured render time of the frame on screen, taken when it was shown: it stays while
+    /// that frame is on screen, also after the RAM cache drops the frame.
+    pub(crate) viewer_shown_render_time: Option<(FrameKey, std::time::Duration)>,
     /// A Cryptomatte eyedropper probe is being built (one at a time, re-arming included).
     pub(crate) crypto_probe_busy: Arc<std::sync::atomic::AtomicBool>,
     /// Last displayed image (Info panel colour, eyedroppers, histograms). GPU frames and
@@ -518,6 +537,8 @@ pub struct EffectcraftApp {
     pub command_inbox: Option<Receiver<String>>,
     /// Pointer position in comp pixels (Info panel).
     pub(crate) pointer_comp: Option<[f32; 2]>,
+    /// The Type tool's text layouts while the pointer moves ([`panels::viewer_text`]).
+    pub(crate) text_hover: std::cell::RefCell<panels::viewer_text::HoverLayouts>,
     pub(crate) dialog_state: panels::dialogs::DialogState,
     pub integrated_titlebar: bool,
     /// Audio preview while playing (audio clock drives playback).

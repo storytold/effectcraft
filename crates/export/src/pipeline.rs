@@ -570,6 +570,7 @@ impl<'a> Cx<'a> {
             draft: s.quality == RenderQuality::Draft,
             // Output renders always look through the comp's active camera.
             view: None,
+            camera: None,
             backend,
             roi: None,
             nested_switches: self.job.nested_switches,

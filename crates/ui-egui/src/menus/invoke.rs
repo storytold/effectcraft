@@ -367,6 +367,9 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     if crate::panels::delete_items::guard(app, id, &params) {
         return Ok(json!({"dialog": "deleteItems"}));
     }
+    if crate::panels::purge_confirm::guard(app, id, &params) {
+        return Ok(json!({"dialog": "purgeCaches"}));
+    }
     // Un-precompose that would change the picture lists why and asks before unpacking anyway.
     if crate::panels::unprecompose::guard(app, id, &params)? {
         return Ok(json!({"dialog": "unprecompose"}));

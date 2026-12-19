@@ -410,9 +410,10 @@ fn progress_bar(p: &egui::Painter, bar: Rect, frac: f32, t: &Tokens) {
     p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * frac.clamp(0.0, 1.0), bar.height())), 3.0, t.accent);
 }
 
-/// The Importing card, bottom left over the panels while files import in the background (dropped
-/// or picked in the Import dialog): the file being read, how many are left, and Cancel (#270).
-/// Returns the height it takes, so toasts sit above it.
+/// The progress card, bottom left over the panels while files import in the background (dropped
+/// or picked in the Import dialog: the file being read, how many are left, #270) or the disk
+/// cache's files are deleted after a purge, with Cancel. Returns the height it takes, so toasts
+/// sit above it.
 pub fn import_card(app: &mut EffectcraftApp, ui: &mut egui::Ui, full: Rect) -> f32 {
     if app.session.tasks.is_empty() {
         return 0.0;
@@ -420,7 +421,7 @@ pub fn import_card(app: &mut EffectcraftApp, ui: &mut egui::Ui, full: Rect) -> f
     let t = app.tokens;
     let w = 320.0_f32.min(full.width() - 32.0).max(120.0);
     let mut bottom = full.max.y - 16.0;
-    for j in app.session.jobs().into_iter().filter(|j| j.kind == "import" && j.running) {
+    for j in app.session.jobs().into_iter().filter(|j| matches!(j.kind.as_str(), "import" | "diskPurge") && j.running) {
         let r = Rect::from_min_max(pos2(full.min.x + 16.0, bottom - 56.0), pos2(full.min.x + 16.0 + w, bottom));
         let p = ui.painter();
         p.rect_filled(r, 6.0, t.panel_bg);
@@ -430,9 +431,9 @@ pub fn import_card(app: &mut EffectcraftApp, ui: &mut egui::Ui, full: Rect) -> f
         widgets::text_fit(p, pos2(x0, r.min.y + 15.0), Align2::LEFT_CENTER, &j.label, Tokens::medium(12.0), inner - 64.0, t.text);
         widgets::text_fit(p, pos2(x0, r.min.y + 32.0), Align2::LEFT_CENTER, &j.message, Tokens::ui(11.5), inner, t.text_dim);
         progress_bar(p, Rect::from_min_size(pos2(x0, r.min.y + 42.0), vec2(inner, 6.0)), j.fraction.unwrap_or(0.0) as f32, &t);
-        app.auto.add(&format!("import.job.{}", j.id), r, &j.message);
-        if kit::button(app, ui, Rect::from_min_size(pos2(r.max.x - 68.0, r.min.y + 6.0), vec2(56.0, 18.0)), &format!("import.cancel.{}", j.id), "Cancel", false)
-        {
+        app.auto.add(&format!("{}.job.{}", j.kind, j.id), r, &j.message);
+        let cancel = format!("{}.cancel.{}", j.kind, j.id);
+        if kit::button(app, ui, Rect::from_min_size(pos2(r.max.x - 68.0, r.min.y + 6.0), vec2(56.0, 18.0)), &cancel, "Cancel", false) {
             kit::exec(app, "jobs.cancel", json!({"job": j.id}));
         }
         bottom = r.min.y - 8.0;

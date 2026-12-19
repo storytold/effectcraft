@@ -181,7 +181,11 @@ of the project:
    when their length is unchanged; a slider drag sends a few hundred bytes, not the project).
 2. Then the render request (`FrameMsg::Render`: revision, comp, time, render options). The worker
    renders on its CPU renderer and posts the frame back as premultiplied RGBA8 in a transferred
-   buffer (`FrameReply::Frame`); the page puts it in the frame cache.
+   buffer (`FrameReply::Frame`); the page puts it in the frame cache. A request with
+   `skip_hdr_step` (a 32 bpc project while the viewer is not drawn plainly: exposure, a channel
+   view, a region of interest or the Extended Viewer) comes back as premultiplied half floats
+   instead (`half` set in the reply, `remote::f16_premultiplied`), without the HDR step, which
+   the page's display pass applies after the exposure.
 3. One frame per worker at a time, so the page always picks what renders next (the viewer's frame
    before prefetch); a request for a revision the worker does not hold is refused, a worker that
    lost its replica asks for the whole project again (`FrameReply::Resync`).
@@ -312,7 +316,9 @@ eframe starts on WebGPU where the browser has it (WebGL2 otherwise), and the GPU
 (`effectcraft-gpu`) runs on the same device: viewer frames are composited by compute shaders and
 drawn straight from their texture, with no readback. The Info panel's pixel readout and the
 eyedroppers read GPU frames back asynchronously (`Gpu::read_display_async`: the pixels arrive a
-frame later). On WebGL2, or without a usable adapter, everything renders on the CPU.
+frame later). Half-float frames from the workers (see above) go through the display pass on the
+page's device, on WebGPU or as a render pass on WebGL2; 8-bit frames and snapshots take the CPU
+pass. Without a usable adapter, everything renders on the CPU.
 `effectcraft.info().gpu` reports `{compositor, viewerOnGpu}`.
 
 If the page's WebGPU device is lost (a driver reset, the browser reclaiming the GPU), the canvas
@@ -364,7 +370,8 @@ pixels.
 Settings ▸ Disk ▸ Disk Cache works in the browser, backed by the **Origin Private File System**
 (`src/diskcache.rs`): viewer frames are kept under `effectcraft-cache/v1/frames/<32 hex>.ecc`
 between visits, in the desktop cache's format (`disk_cache::frame_entry`: the source files the
-frame read with their size and content hash, then 8-bit premultiplied RGBA, LZ4, a checksum),
+frame read with their size and content hash, then 8-bit premultiplied RGBA, or half floats
+(`frame_entry_f16`) for the half-float frames above, LZ4, a checksum),
 keyed by the same content hash (from memory: the comp, everything it can draw and what its
 expressions can read, frame, scale, view, render options; see
 [architecture.md](architecture.md)). The page reads an entry only while the files it lists are

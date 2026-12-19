@@ -237,6 +237,22 @@ fn diagnostic_preserves_existing_log_access_and_refuses_read_only_logs() {
     assert_eq!(log.metadata().unwrap().ino(), before.ino());
 }
 
+#[cfg(unix)]
+#[test]
+fn diagnostic_replacing_a_hard_linked_log_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("shot_RenderLog.txt");
+    let alias = dir.path().join("alias.txt");
+    std::fs::write(&log, b"previous log").unwrap();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::hard_link(&log, &alias).unwrap();
+    write_diagnostic(None, log.to_str().unwrap(), b"new").unwrap();
+    assert_eq!(std::fs::read(&log).unwrap(), b"new");
+    assert_eq!(std::fs::read(&alias).unwrap(), b"previous log");
+    assert_eq!(log.metadata().unwrap().permissions().mode() & 0o777, 0o644);
+}
+
 #[test]
 fn diagnostic_goes_to_a_sink_outside_the_strict_budget() {
     let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

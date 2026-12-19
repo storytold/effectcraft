@@ -471,7 +471,7 @@ fn a_called_off_vector_draw_latches_no_failure() {
             .unwrap();
         (f.path, f.codec, f.kind) = ("art.svg".into(), "SVG".into(), FootageKind::Still);
         p.comp_mut(cid).unwrap().layers[0].switches.collapse = true;
-        let src = crate::CancellableFootage { inner: &crate::NoFootage, cancel: Arc::new(AtomicBool::new(cancelled)) };
+        let src = crate::CancellableFootage { inner: &crate::NoFootage, cancel: Arc::new(AtomicBool::new(cancelled)), pictured: None };
         let problem = std::sync::OnceLock::new();
         let mut r = Renderer::new(&p, &src, RenderOpts::default());
         r.vector_failure = Some(&problem);

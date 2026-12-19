@@ -22,8 +22,6 @@ pub(crate) struct Written {
     journal: Option<tempfile::TempPath>,
     #[cfg(unix)]
     refused_folder: bool,
-    #[cfg(unix)]
-    folders: std::collections::HashSet<PathBuf>,
     // Declared last so locks outlive cleanup. Aliases share one handle.
     #[cfg(unix)]
     folder_locks: std::collections::HashMap<Identity, File>,
@@ -570,11 +568,10 @@ impl Written {
     /// directories cannot be locked on Windows.
     #[cfg(unix)]
     fn reserve_folder(&mut self, folder: &Path, strict: bool) -> Result<()> {
-        if self.folders.contains(folder) {
-            return Ok(());
-        }
-        // Index each held lock by the opened directory, so even a sequence
-        // with a different folder per frame never rescans earlier handles.
+        // Never trust the path alone: the reserved directory may have been
+        // renamed away and replaced by a different directory at this path,
+        // which needs its own lock. Index held locks by the opened
+        // directory's identity, so aliases of a held folder are recognised.
         let lock = || -> std::result::Result<_, fs::TryLockError> {
             let dir = File::open(folder).map_err(fs::TryLockError::Error)?;
             let id = Identity::capture(&dir).map_err(fs::TryLockError::Error)?;
@@ -602,7 +599,6 @@ impl Written {
             // An alias of a held folder, or a plain export without lock support.
             Ok(None) | Err(fs::TryLockError::Error(_)) => {}
         }
-        self.folders.insert(folder.to_owned());
         Ok(())
     }
 
@@ -795,10 +791,11 @@ pub(super) fn diagnostic(path: &str, data: &[u8]) -> io::Result<()> {
     let target = Path::new(path);
     let dir = parent(target);
     fs::create_dir_all(dir)?;
+    let mut keep_mode = None;
     let replace_link = match fs::symlink_metadata(target) {
         Ok(meta) if meta.is_symlink() => true,
         Ok(meta) if meta.is_file() && !meta.permissions().readonly() => {
-            let mut file = options().read(false).open(target)?;
+            let mut file = options().open(target)?;
             let id = Identity::capture(&file)?;
             #[cfg(unix)]
             if id != Identity::from_meta(&meta) {
@@ -809,9 +806,25 @@ pub(super) fn diagnostic(path: &str, data: &[u8]) -> io::Result<()> {
                 file.try_lock().map_err(io::Error::other)?;
                 still_named(&id, path)?;
                 single_link(&file)?;
-                file.write_all(data)?;
-                return file.set_len(data.len() as u64);
+                // A partial in-place write would mix old and new contents.
+                // Stage a recoverable copy first; on failure put it back
+                // (content and mode survive, the entry is replaced).
+                let mut backup = tempfile::NamedTempFile::new_in(dir)?;
+                io::copy(&mut file, &mut backup)?;
+                file.seek(SeekFrom::Start(0))?;
+                backup.as_file().set_permissions(meta.permissions())?;
+                let written = file.write_all(data).and_then(|()| file.set_len(data.len() as u64));
+                if let Err(e) = written {
+                    let named = still_named(&id, path).is_ok();
+                    drop(file);
+                    if named {
+                        let _ = backup.persist(target);
+                    }
+                    return Err(e);
+                }
+                return Ok(());
             }
+            keep_mode = Some(meta.permissions());
             true
         }
         Ok(_) => return Err(io::Error::other("render log is not a writable regular file")),
@@ -820,6 +833,9 @@ pub(super) fn diagnostic(path: &str, data: &[u8]) -> io::Result<()> {
     };
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     temp.write_all(data)?;
+    if let Some(mode) = keep_mode {
+        temp.as_file().set_permissions(mode)?;
+    }
     if replace_link {
         temp.persist(target)?;
     } else {
