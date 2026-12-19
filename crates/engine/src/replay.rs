@@ -163,12 +163,19 @@ pub fn save_repro(s: &Session, path: Option<&str>) -> Result<(String, usize)> {
 
 // export
 
-/// Serialize one command without including an empty parameter object.
+/// Serialize one command without including an empty parameter object. The `expect` of the history
+/// commands is left out: it names a state id of the recording session, ids are never reused, so
+/// it would refuse the step on replay, and it only guards against concurrent edits.
 fn command_line(id: &str, params: &Value) -> String {
+    let mut params = params.clone();
+    let history = matches!(id, "edit.undo" | "edit.redo" | "edit.history" | "edit.history.goto");
+    if let Some(o) = params.as_object_mut().filter(|_| history) {
+        o.remove("expect");
+    }
     let mut o = Map::new();
     o.insert("command".into(), json!(id));
     if !(params.is_null() || params.as_object().is_some_and(Map::is_empty)) {
-        o.insert("params".into(), params.clone());
+        o.insert("params".into(), params);
     }
     Value::Object(o).to_string()
 }
@@ -714,6 +721,19 @@ mod tests {
         s.execute("file.runScript", json!({"steps": [{"command": "layer.newNull"}]})).unwrap();
         let ids: Vec<&str> = s.journal.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, ["comp.new", "layer.newNull", "layer.newNull", "file.runScript"]);
+    }
+
+    #[test]
+    fn a_repro_with_an_expect_on_undo_replays_in_a_fresh_session() {
+        let mut s = Session::new();
+        s.execute("comp.new", json!({})).unwrap();
+        s.execute("layer.newNull", json!({})).unwrap();
+        let state = s.current_state_id();
+        s.execute("edit.undo", json!({"expect": state})).unwrap();
+        let text = super::export(&s, None);
+        assert!(!text.contains("expect"), "{text}");
+        let r = run(&mut Session::new(), &text, &Options::default());
+        assert!(r.ok, "{r:?}");
     }
 }
 
