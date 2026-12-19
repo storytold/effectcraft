@@ -166,7 +166,7 @@ pub(crate) fn catalog_characters(language: &str) -> Vec<char> {
 }
 
 /// Translate one interface string: the current language's row for `text`, or `text` itself.
-pub(crate) fn tr(text: &str) -> &str {
+pub fn tr(text: &str) -> &str {
     tr_in(current(), text)
 }
 
@@ -178,7 +178,7 @@ pub(crate) fn tr_in<'a>(language: &str, text: &'a str) -> &'a str {
 /// Translate an interface string that carries values: each `{}` takes the next argument. A missing
 /// argument leaves its placeholder out and extra ones are ignored, so this cannot panic; the tests
 /// keep the placeholder count equal to the English source's.
-pub(crate) fn tr_args(text: &str, args: &[&dyn Display]) -> String {
+pub fn tr_args(text: &str, args: &[&dyn Display]) -> String {
     tr_args_in(current(), text, args)
 }
 

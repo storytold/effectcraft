@@ -12,7 +12,8 @@ pub(crate) mod ui;
 use effectcraft_engine::menus::{MenuEntry, MenuNode};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use ui::catalog_characters;
-pub(crate) use ui::{set_current, tr, tr_args};
+pub(crate) use ui::set_current;
+pub use ui::{tr, tr_args};
 
 /// An optional Arabic menu catalog loaded dynamically on native or registered by a consumer.
 static ARABIC_CATALOG: std::sync::OnceLock<&'static [(&'static str, &'static str, &'static str)]> = std::sync::OnceLock::new();
