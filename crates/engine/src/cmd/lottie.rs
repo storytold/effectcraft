@@ -35,10 +35,17 @@ fn import_lottie(s: &mut Session, p: &Value) -> Result<Value> {
     let stem = fp.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Lottie".into());
     let services = s.services.clone();
     // Embedded images are written next to the Lottie file (`<name>_<asset id>.<ext>`).
+    let mut unwritten: Vec<String> = vec![];
     let mut store = |img: &ImportedImage| -> Option<String> {
         let safe: String = img.id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
         let file = std::path::Path::new(&dir).join(format!("{stem}_{safe}.{}", img.ext)).to_string_lossy().to_string();
-        services.write_file(&file, &img.bytes).ok().map(|_| file)
+        match services.write_file(&file, &img.bytes) {
+            Ok(()) => Some(file),
+            Err(e) => {
+                unwritten.push(format!("{file}: {e}"));
+                None
+            }
+        }
     };
     let res = s.edit("Import Lottie", None, |proj, st| {
         let r = effectcraft_lottie::import(proj, &bytes, &stem, &dir, &mut store).map_err(|e| EngineError::Other(e.to_string()))?;
@@ -46,10 +53,19 @@ fn import_lottie(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(r)
     })?;
     s.open_comp(res.comp);
-    if !res.warnings.is_empty() {
-        s.toast(format!("Imported {path} ({} warnings)", res.warnings.len()));
+    let mut warnings = res.warnings.clone();
+    // The images go beside the file: where that is read-only (outside a write root of a confined
+    // session), they are missing from the import, which says so.
+    if let Some(first) = unwritten.first() {
+        warnings.push(format!(
+            "{} embedded image(s) could not be written beside {path} and are missing; copy the file to a writable folder first (first: {first})",
+            unwritten.len()
+        ));
     }
-    Ok(json!({"comp": res.comp.0, "items": res.items.iter().map(|i| i.0).collect::<Vec<_>>(), "warnings": res.warnings}))
+    if !warnings.is_empty() {
+        s.toast(format!("Imported {path} ({} warnings)", warnings.len()));
+    }
+    Ok(json!({"comp": res.comp.0, "items": res.items.iter().map(|i| i.0).collect::<Vec<_>>(), "warnings": warnings}))
 }
 
 pub fn specs() -> Vec<CommandSpec> {
