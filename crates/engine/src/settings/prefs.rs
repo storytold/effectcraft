@@ -33,8 +33,8 @@ pub use queries::{
 };
 pub use recent::{MAX_RECENT_SCRIPTS, RecentScript};
 pub use sections::{
-    Appearance, Audio, AutoSave, CompPreset, CompositionPrefs, Disk, Export, FacePrefs, General, Grids, Import, LabelPref, Memory, Previews, ProjectPrefs,
-    RotoPrefs, Scripting, Startup, ThreeD, TypePrefs, Video,
+    AiChatPrefs, Appearance, Audio, AutoSave, CompPreset, CompositionPrefs, Disk, Export, FacePrefs, General, Grids, Import, LabelPref, Memory, Previews,
+    ProjectPrefs, RotoPrefs, Scripting, Startup, ThreeD, TypePrefs, Video,
 };
 use sections::{Extra, default_labels, lenient_comp_presets};
 
@@ -69,6 +69,7 @@ pub struct Prefs {
     #[serde(rename = "threeD")]
     pub three_d: ThreeD,
     pub scripting: Scripting,
+    pub ai_chat: AiChatPrefs,
     pub roto: RotoPrefs,
     pub face: FacePrefs,
     /// File ▸ Open Recent, newest first.
@@ -118,6 +119,7 @@ impl Default for Prefs {
             video: Video::default(),
             three_d: ThreeD::default(),
             scripting: Scripting::default(),
+            ai_chat: AiChatPrefs::default(),
             roto: RotoPrefs::default(),
             face: FacePrefs::default(),
             recent_projects: vec![],
