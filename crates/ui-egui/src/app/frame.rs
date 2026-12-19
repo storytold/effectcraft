@@ -216,6 +216,7 @@ impl EffectcraftApp {
     /// Apply the engine events drained this tick: open a comp, show a toast, open a URL, run a frontend command,
     /// purge frame caches or copy an image; command and clipboard failures go to `app.ui.status`.
     pub(crate) fn handle_events(&mut self, ctx: &egui::Context) {
+        let mut source_reloaded = false;
         for ev in self.session.drain_events() {
             match ev {
                 effectcraft_engine::Event::OpenComp(c) => {
@@ -240,6 +241,19 @@ impl EffectcraftApp {
                 }
                 effectcraft_engine::Event::PurgeCaches => {
                     self.frames.clear();
+                    // A reload can replace a clip's bytes without changing its metadata (or
+                    // the project), so no project observation would retire its waveform:
+                    // the purge that forgets its decoder retires the request too. The
+                    // epoch/reload counts tell that purge from a generic one (a project
+                    // open, Edit ▸ Purge), whose disk peaks stay usable.
+                    let reloads = self.session.footage_reloads.load(std::sync::atomic::Ordering::Relaxed);
+                    let reloaded = self.session.take_reloaded_paths();
+                    // One reload queues several purges (a reload, then its changed paths):
+                    // the first takes all the paths and classifies the drain, and the rest
+                    // would read as generic purges and drop every clip's request.
+                    if !source_reloaded {
+                        source_reloaded = self.waveforms.invalidate_all(&self.session.project, self.session.script_ui.project_epoch, reloads, &reloaded);
+                    }
                     crate::panels::project::forget_thumbnails(ctx);
                     crate::property_display::forget(ctx);
                     // (frames made after it get keys of their own: see `Self::purge_stamp`)
@@ -287,6 +301,9 @@ impl EffectcraftApp {
     /// `Context::request_discard` replays.
     pub fn tick(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         self.now = self.clock.now();
+        // A hidden waveform row never asks for its summary while its footage is offline.
+        let reloads = self.session.footage_reloads.load(std::sync::atomic::Ordering::Relaxed);
+        self.waveforms.observe(&self.session.project, ctx, self.session.script_ui.project_epoch, reloads);
         // Preview workers share the export's GPU, but are outside its in-flight limit.
         self.frames.suspend_background(self.session.is_rendering());
         // The compositor exists before the first paint and while hidden (device-loss handling
@@ -370,6 +387,12 @@ impl EffectcraftApp {
             return;
         }
         self.handle_events(ctx);
+        // The tick's purges are classified; counters from here (an import later in the
+        // tick or the draw) are the baseline the next purge is judged against.
+        let reloads = self.session.footage_reloads.load(std::sync::atomic::Ordering::Relaxed);
+        self.waveforms.note_purge_baseline(self.session.script_ui.project_epoch, reloads);
+        // Paths an import forgot without purging belong to no later reload.
+        drop(self.session.take_reloaded_paths());
         if self.session.script_ui.render_host.is_some() {
             self.tick_script_render(ctx);
             return;

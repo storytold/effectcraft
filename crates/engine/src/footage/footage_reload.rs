@@ -30,6 +30,15 @@ use serde_json::{Value, json};
 
 use crate::{Services, Session};
 
+/// Prefix of the error an importer returns when a readable indexed-only replacement
+/// cannot be installed because a sibling edit of the same path still plays on the MPEG
+/// picture clock (the browser's one accepted revision serves every edit of a path).
+/// Distinct from a read failure: the accepted bytes still play, so Reload Footage
+/// reports the conflict and skips the item — it neither counts a refused reload as
+/// successful nor saves metadata measured on the wrong clock, and it does not mark
+/// the item missing. The rest of the error is the message to show.
+pub const PICTURE_CLOCK_SIBLING_CONFLICT: &str = "picture-clock sibling conflict: ";
+
 /// A file's size and modification time (see [`crate::Services::stamp`]).
 pub type Stamp = (u64, u128);
 
@@ -202,6 +211,8 @@ fn refreshed(s: &Session, f: &Footage, probed: Footage) -> Footage {
         }
         return nf;
     }
+    // Even a source with the same duration and frame rate can lose its picture clock.
+    nf.mpeg_picture_clock = probed.mpeg_picture_clock;
     nf.codec = probed.codec;
     nf.dolby_vision = probed.dolby_vision;
     nf.has_video = probed.has_video;
@@ -257,8 +268,8 @@ pub fn reload_items(s: &mut Session, ids: &[ItemId]) -> crate::Result<usize> {
 
 /// Reload items `ids`. `undoable` makes it an edit; otherwise it records the disk without
 /// modifying the project, and an item whose file can't be read now (another app is still
-/// writing it) is left as it was. Returns the number reloaded and the files that couldn't be read
-/// (only without `undoable`).
+/// writing it) keeps its saved metadata. Only an undoable reload may change the MPEG clock.
+/// Returns the number reloaded and the files skipped by a non-undoable scan.
 fn reload(s: &mut Session, ids: &[ItemId], undoable: bool) -> crate::Result<(usize, BTreeSet<String>)> {
     let Some(importer) = s.importer.clone() else {
         return Err(crate::EngineError::Other("media import is not available in this build".into()));
@@ -266,22 +277,72 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool) -> crate::Result<(usi
     let mut updates = vec![];
     let mut paths = BTreeSet::new();
     let mut failed = BTreeSet::new();
+    let mut deferred = BTreeSet::new();
+    // A browser probe installs bytes shared by every edit of this path. Check the
+    // most restrictive clock before even an indexed sibling can update the pool.
+    if !undoable {
+        let own: Vec<&Footage> = ids
+            .iter()
+            .filter_map(|id| match s.project.item(*id).map(|i| &i.kind) {
+                Some(ItemKind::Footage(f)) => Some(f),
+                _ => None,
+            })
+            .collect();
+        let targets: BTreeSet<&str> = own.iter().map(|f| f.path.as_str()).collect();
+        // An enabled proxy of the same file decodes those shared bytes too.
+        let proxies =
+            s.project.items.values().filter_map(|i| i.proxy.as_deref().filter(|p| p.enabled && targets.contains(p.footage.path.as_str()))).map(|p| &p.footage);
+        let mut checked = BTreeSet::new();
+        for f in own.iter().copied().chain(proxies) {
+            if f.mpeg_picture_clock && checked.insert(&f.path) && (s.stored_paths.check(f).is_err() || !importer.can_refresh_picture_source(&f.path)) {
+                failed.insert(f.path.clone());
+            }
+        }
+    }
+    let blocked = failed.clone();
     for i in ids {
         if let Some(ItemKind::Footage(f)) = s.project.item(*i).map(|x| &x.kind) {
+            if blocked.contains(&f.path) {
+                continue;
+            }
             // A sequence is probed the way it imports by default, so its run is found again; any
             // other item is its one file, not the run a numbered still sits in (#2074). A path
             // that is not followed is not read.
-            let probed = s
-                .stored_paths
-                .check(f)
-                .map_err(|(p, why)| crate::doc_path::refusal(&p, why))
-                .and_then(|_| if f.kind == FootageKind::Sequence { s.probe_footage(&f.path).map(|p| (p, None)) } else { importer.probe_noting(&f.path) });
+            let probed = s.stored_paths.check(f).map_err(|(p, why)| crate::doc_path::refusal(&p, why)).and_then(|_| {
+                if f.kind == FootageKind::Sequence {
+                    s.probe_footage(&f.path).map(|p| (p, None))
+                } else if f.kind == FootageKind::Video {
+                    importer.probe_reload(&f.path, f.mpeg_picture_clock)
+                } else {
+                    importer.probe_noting(&f.path)
+                }
+            });
             let nf = match probed {
+                // A file still being written can probe successfully on a different
+                // clock. Keep the edit and its analyses until File ▸ Reload Footage.
+                Ok((p, _)) if !undoable && p.mpeg_picture_clock != f.mpeg_picture_clock => {
+                    deferred.insert(f.path.clone());
+                    continue;
+                }
                 Ok((p, note)) => {
                     if let Some(message) = note.filter(|_| undoable) {
                         s.events.push(crate::Event::Toast { message, error: false });
                     }
                     refreshed(s, f, p)
+                }
+                Err(e) if e.starts_with(PICTURE_CLOCK_SIBLING_CONFLICT) => {
+                    // A refused reload, not an unreadable file: the accepted bytes
+                    // still play, so the item keeps its saved metadata and is neither
+                    // counted as reloaded nor marked missing. An automatic scan
+                    // stays silent and retries when the file changes again, as for a
+                    // deferred clock change.
+                    if undoable {
+                        let message = e[PICTURE_CLOCK_SIBLING_CONFLICT.len()..].to_string();
+                        s.events.push(crate::Event::Toast { message, error: true });
+                    } else {
+                        failed.insert(f.path.clone());
+                    }
+                    continue;
                 }
                 Err(e) if undoable => {
                     // Marked missing, the file is also refused (a Dolby Vision profile the probe
@@ -301,6 +362,10 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool) -> crate::Result<(usi
     }
     let n = updates.len();
     apply_reloads(s, updates, undoable)?;
+    // A second edit of the same path may have reloaded on its own clock.
+    // Drop stale decoders even for deferred files so playback checks the new bytes.
+    failed.extend(deferred.difference(&paths).cloned());
+    paths.extend(deferred);
     forget_media(s, &paths);
     // An explicit reload also reads files again that kept their size and time (the check on hit
     // can't tell those apart): their entries in the disk cache go (#3184), when the cache is
@@ -328,17 +393,17 @@ fn apply_reloads(s: &mut Session, updates: Vec<(ItemId, Footage)>, undoable: boo
             Ok(())
         })?;
     } else {
-        let p = Arc::make_mut(&mut s.project);
-        let mut changed = false;
-        for (i, f) in updates {
-            if let Some(it) = p.item_mut(i)
-                && !matches!(&it.kind, ItemKind::Footage(cur) if *cur == f)
-            {
-                it.kind = ItemKind::Footage(f);
-                changed = true;
+        // Only items that differ: touching the project otherwise would detach it from the saved
+        // snapshot, and a later edit and Undo would no longer read as saved.
+        let updates: Vec<_> =
+            updates.into_iter().filter(|(i, f)| s.project.item(*i).is_some_and(|it| !matches!(&it.kind, ItemKind::Footage(cur) if cur == f))).collect();
+        if !updates.is_empty() {
+            let p = Arc::make_mut(&mut s.project);
+            for (i, f) in updates {
+                if let Some(it) = p.item_mut(i) {
+                    it.kind = ItemKind::Footage(f);
+                }
             }
-        }
-        if changed {
             let dirty = s.is_dirty();
             s.bump();
             if !dirty {
@@ -359,6 +424,7 @@ pub(crate) fn forget_media(s: &mut Session, paths: &BTreeSet<String>) {
     }
     // (thumbnails look at no file: a reload gives them new keys, #3271)
     s.footage_reloads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    s.note_reloaded(paths);
     s.layer_cache.clear();
     s.events.push(crate::Event::PurgeCaches);
 }
@@ -392,7 +458,7 @@ pub fn apply_stamps(s: &mut Session, now: Vec<(String, Option<Stamp>)>) -> crate
     }
     let ids: Vec<ItemId> = s.project.items.values().filter(|i| matches!(&i.kind, ItemKind::Footage(f) if changed.contains(&f.path))).map(|i| i.id).collect();
     let (reloaded, failed) = if ids.is_empty() { (0, BTreeSet::new()) } else { reload(s, &ids, false)? };
-    // Not readable (still being written, or not a file the importer reads): its new stamp is kept,
+    // Unreadable or awaiting an explicit clock change: the new stamp is kept,
     // so it is tried again once it changes again, not on every look.
     for p in &failed {
         changed.remove(p);
@@ -646,6 +712,112 @@ mod watcher_tests {
             unfocused,
         )?;
         Some((w, wakes))
+    }
+
+    #[test]
+    fn a_deferred_browser_source_cannot_be_replaced_by_an_indexed_sibling() {
+        struct Browser;
+        impl crate::Importer for Browser {
+            fn probe(&self, _: &str) -> Result<Footage, String> {
+                panic!("must not publish the candidate bytes")
+            }
+            fn can_refresh_picture_source(&self, _: &str) -> bool {
+                false
+            }
+        }
+        let mut s = Session { importer: Some(Arc::new(Browser)), ..Default::default() };
+        let path = "both.ts".to_string();
+        let project = Arc::make_mut(&mut s.project);
+        for mpeg_picture_clock in [false, true] {
+            let f = Footage { path: path.clone(), kind: FootageKind::Video, mpeg_picture_clock, ..Default::default() };
+            project.add_item("shared", Default::default(), None, ItemKind::Footage(f));
+        }
+        s.footage_stamps.insert(path.clone(), (1, 1));
+        let result = apply_stamps(&mut s, vec![(path, Some((2, 1)))]).unwrap();
+        assert_eq!(result, json!({"files":0,"reloaded":0}));
+    }
+
+    #[test]
+    fn a_deferred_browser_source_cannot_be_replaced_under_an_enabled_picture_clock_proxy() {
+        struct Browser;
+        impl crate::Importer for Browser {
+            fn probe(&self, _: &str) -> Result<Footage, String> {
+                panic!("must not publish the candidate bytes")
+            }
+            fn can_refresh_picture_source(&self, _: &str) -> bool {
+                false
+            }
+        }
+        let mut s = Session { importer: Some(Arc::new(Browser)), ..Default::default() };
+        let path = "both.ts".to_string();
+        let f = Footage { path: path.clone(), kind: FootageKind::Video, ..Default::default() };
+        let project = Arc::make_mut(&mut s.project);
+        project.add_item("indexed", Default::default(), None, ItemKind::Footage(f.clone()));
+        let other = Footage { path: "original.mov".into(), ..f.clone() };
+        let id = project.add_item("proxied", Default::default(), None, ItemKind::Footage(other));
+        let proxy = effectcraft_project::Proxy { footage: Footage { mpeg_picture_clock: true, ..f }, enabled: true };
+        project.item_mut(id).unwrap().proxy = Some(Box::new(proxy));
+        s.footage_stamps.insert(path.clone(), (1, 1));
+        let result = apply_stamps(&mut s, vec![(path, Some((2, 1)))]).unwrap();
+        assert_eq!(result, json!({"files":0,"reloaded":0}));
+    }
+
+    #[test]
+    fn a_changed_file_can_refresh_an_indexed_edit_while_deferring_picture_timing() {
+        struct Indexed;
+        impl crate::Importer for Indexed {
+            fn probe(&self, path: &str) -> Result<Footage, String> {
+                Ok(Footage { path: path.into(), kind: FootageKind::Video, width: 128, ..Default::default() })
+            }
+        }
+
+        let mut s = Session { importer: Some(Arc::new(Indexed)), ..Default::default() };
+        let path = "both.ts".to_string();
+        let old = Footage { path: path.clone(), kind: FootageKind::Video, width: 64, ..Default::default() };
+        let picture = Footage { mpeg_picture_clock: true, ..old.clone() };
+        let project = Arc::make_mut(&mut s.project);
+        let a = project.add_item("picture", Default::default(), None, ItemKind::Footage(picture.clone()));
+        let b = project.add_item("indexed", Default::default(), None, ItemKind::Footage(old));
+        s.footage_stamps.insert(path.clone(), (1, 1));
+        let result = apply_stamps(&mut s, vec![(path, Some((2, 1)))]).unwrap();
+        assert_eq!(result, json!({"files":1,"reloaded":1}));
+        assert!(matches!(&s.project.item(a).unwrap().kind, ItemKind::Footage(f) if *f == picture));
+        assert!(matches!(&s.project.item(b).unwrap().kind, ItemKind::Footage(f) if f.width == 128 && !f.mpeg_picture_clock));
+    }
+
+    /// A sibling conflict is reported without committing footage metadata: the indexed
+    /// edit keeps its saved footage (not missing, duration unchanged), the reload does
+    /// not count it, and the conflict message is shown without its marker. An actual
+    /// read error still marks the item missing.
+    #[test]
+    fn a_sibling_conflict_reload_is_reported_and_skips_the_update() {
+        struct Conflict;
+        impl crate::Importer for Conflict {
+            fn probe(&self, _: &str) -> Result<Footage, String> {
+                panic!("the indexed edit reloads on its saved clock")
+            }
+            fn probe_with_origin(&self, path: &str, _: bool) -> Result<Footage, String> {
+                Err(format!("{PICTURE_CLOCK_SIBLING_CONFLICT}{path}: another edit uses the MPEG picture clock"))
+            }
+        }
+        let mut s = Session { importer: Some(Arc::new(Conflict)), ..Default::default() };
+        let indexed = Footage {
+            path: "both.ts".into(),
+            kind: FootageKind::Video,
+            width: 64,
+            duration: effectcraft_time::Tick::from_seconds_f64(2.0),
+            ..Default::default()
+        };
+        let picture = Footage { mpeg_picture_clock: true, ..indexed.clone() };
+        let project = Arc::make_mut(&mut s.project);
+        project.add_item("picture", Default::default(), None, ItemKind::Footage(picture));
+        let id = project.add_item("indexed", Default::default(), None, ItemKind::Footage(indexed.clone()));
+        let result = s.execute("file.reloadFootage", json!({"items": [id.0]})).unwrap();
+        assert_eq!(result["reloaded"], 0, "a refused reload is not counted");
+        assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if *f == indexed), "saved metadata unchanged, not missing");
+        let toasts: Vec<_> =
+            s.drain_events().into_iter().filter_map(|e| if let crate::Event::Toast { message, error } = e { Some((message, error)) } else { None }).collect();
+        assert_eq!(toasts, vec![("both.ts: another edit uses the MPEG picture clock".to_string(), true)]);
     }
 
     /// The interface is woken for the first stamps of a set and for every change, and for
