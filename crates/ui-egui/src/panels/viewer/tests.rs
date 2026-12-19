@@ -1,5 +1,5 @@
 use super::*;
-use effectcraft_engine::geom::{Mat4, vec3};
+use effectcraft_engine::geom::{Mat4, Vec3, vec3};
 
 /// #1544: Shift-clicking with the Pen keeps the new segment horizontal, vertical or diagonal.
 #[test]
@@ -166,6 +166,28 @@ fn gizmo_arrows_keep_their_length_when_the_layer_is_scaled() {
     let l = gl(&skewed, 1.0);
     assert!((l[0] * r - 60.0).abs() < 1e-9, "{l:?}");
     assert!((l[1] - 60.0).abs() < 1e-9, "{l:?}");
+}
+
+/// #1910: under perspective an axis turned toward the camera is shortened until it covers 60 px, and an
+/// orthographic view zoomed out does not mistake its short axes for ones that point at the camera.
+#[test]
+fn gizmo_arrows_cover_60_px_under_perspective_and_in_a_zoomed_out_view() {
+    let o = vec3(0.0, 0.0, 0.0);
+    let covered = |pc: &Mat4, u: Vec3, len: f64| project_segment(pc, o, u * len).map_or(0.0, |[a, b]| (b[0] - a[0]).hypot(b[1] - a[1]));
+    // X turned 45 degrees toward the camera; depth is 60 + z and the focal length 100.
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let turned = Mat4([[h, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [-h, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+    let pc = Mat4([[100.0 * h, 0.0, 0.0, 0.0], [0.0, 100.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-h, 0.0, 1.0, 60.0]]);
+    let l = gizmo_axis_lengths(&turned, &pc, o, 1.0);
+    assert!((covered(&pc, vec3(1.0, 0.0, 0.0), l[0]) - 60.0).abs() < 1e-6, "{l:?}");
+    assert!((covered(&pc, vec3(0.0, 1.0, 0.0), l[1]) - 60.0).abs() < 1e-6, "{l:?}");
+    // An orthographic view at 10 %: the in-plane axes show 6 px at their world length and are lengthened to 60 px;
+    // the axis pointing at the camera shows nothing and keeps its world length.
+    let id = Mat4([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+    let ortho = Mat4([[0.1, 0.0, 0.0, 0.0], [0.0, 0.1, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+    let l = gizmo_axis_lengths(&id, &ortho, o, 1.0);
+    assert!((l[0] - 600.0).abs() < 1e-6 && (l[1] - 600.0).abs() < 1e-6, "{l:?}");
+    assert_eq!(l[2], 60.0);
 }
 
 #[test]
