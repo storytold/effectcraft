@@ -41,6 +41,9 @@ fn refuse_overflow_collision(same_folder: bool) {
     let result = s.execute("renderQueue.render", json!({})).unwrap();
     assert_eq!(result["items"][0]["status"], "Done", "one output's alternatives are not separate outputs: {result}");
     assert_eq!(std::fs::read_dir(&overflow).unwrap().count(), 2);
+    // Reveal opens the folder of the recorded first frame, which went to the overflow folder.
+    let first = s.project.render_queue[0].last_output.clone().unwrap();
+    assert!(std::path::Path::new(&first).starts_with(&overflow), "{first}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -679,9 +679,10 @@ fn footer(p: &egui::Painter, rect: Rect, rq: &RqView, t: &Tokens) {
     );
 }
 
-/// An item row's context menu: Duplicate, Remove and Move Up / Down. Remove and Move take every
-/// selected item (`picked`) when the row is one of them; `order` is the queue.
-fn row_menu(ui: &mut egui::Ui, actions: &mut Vec<Action>, item_id: u64, picked: &[u64], order: &[u64]) {
+/// An item row's context menu: Duplicate, Remove, Move Up / Down, and Reveal in Explorer / Finder /
+/// File Manager when the item is `revealable`: rendered, on a host that can show folders (#4213). Remove and Move take every selected item
+/// (`picked`) when the row is one of them; `order` is the queue.
+fn row_menu(ui: &mut egui::Ui, app: &EffectcraftApp, actions: &mut Vec<Action>, item_id: u64, picked: &[u64], order: &[u64], revealable: bool) {
     let group: Vec<u64> = if picked.len() > 1 && picked.contains(&item_id) { picked.to_vec() } else { vec![item_id] };
     let at = |id: Option<&u64>| id.and_then(|id| order.iter().position(|i| i == id));
     let (Some(first), Some(last)) = (at(group.first()), at(group.last())) else { return };
@@ -703,6 +704,14 @@ fn row_menu(ui: &mut egui::Ui, actions: &mut Vec<Action>, item_id: u64, picked: 
     }
     if last + 1 < order.len() && ui.button(tr("Move Down")).clicked() {
         actions.push(("renderQueue.move", with(json!({"to": (last + 3).saturating_sub(group.len())}))));
+        ui.close();
+    }
+    ui.separator();
+    // File ▸ Reveal in Finder's words, as the platform and the interface language name it.
+    let source = effectcraft_engine::menus::entries().into_iter().find(|(_, e)| e.command == "file.revealInFinder").map(|(_, e)| e.label.as_str());
+    let source = source.unwrap_or("Reveal in Finder");
+    if ui.add_enabled(revealable, egui::Button::new(crate::i18n::label(app, "file.revealInFinder", source))).clicked() {
+        actions.push(("renderQueue.revealOutput", json!({"item": item_id})));
         ui.close();
     }
 }
@@ -1083,7 +1092,9 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
         let comp_item = app.session.project.item(it.comp);
         let name = comp_item.map(|i| i.name.clone()).unwrap_or_else(|| "(missing composition)".into());
-        crate::widgets::context_menu(&row_resp, |ui| row_menu(ui, &mut actions, it.id, &picked, &order));
+        // The engine says whether this host can reveal (not the web build).
+        let revealable = it.last_output.is_some() && app.session.is_enabled("renderQueue.revealOutput");
+        crate::widgets::context_menu(&row_resp, |ui| row_menu(ui, app, &mut actions, it.id, &picked, &order, revealable));
         app.auto.add(&aid("row"), row, &format!("#{n}"));
         let is_open = open.contains(&it.id);
         let tw = Rect::from_center_size(pos2(cx_twirl + 8.0, row.center().y), vec2(14.0, 14.0));

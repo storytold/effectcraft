@@ -941,6 +941,34 @@ fn formats(s: &mut Session, _: &Value) -> Result<Value> {
     }))
 }
 
+/// Reveal in Explorer / Finder / File Manager for a render item's output (#4213): opens the folder
+/// of the file its last render wrote (the first file of a sequence), as Reveal in Finder does for
+/// footage. Like the queue menu it needs a render: a file already at Output To is not this item's.
+fn reveal_output(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "renderQueue.revealOutput";
+    // `execute` skips `enabled()` when an `item` is given, so the run checks the host too.
+    desktop_reveal().map_err(|e| bad(C, e))?;
+    let i = item_or_last(s, p, C)?;
+    let it = s.project.render_queue.get(i).ok_or_else(|| bad(C, "no such render queue item"))?;
+    let path = it.last_output.clone().ok_or_else(|| bad(C, "the item has not been rendered yet; render it first"))?;
+    let missing = || format!("{path} is no longer there; it was moved or deleted after the render");
+    let url = super::layer_menu::reveal_folder_url(s, &path, missing).map_err(|e| bad(C, e))?;
+    s.events.push(crate::Event::OpenUrl(url.clone()));
+    Ok(json!({"url": url, "path": path}))
+}
+
+/// Reveal needs an item and a local file system; unlike edits it works while the queue renders.
+fn has_any_item(s: &Session) -> std::result::Result<(), String> {
+    desktop_reveal()?;
+    if s.project.render_queue.is_empty() { Err("the render queue is empty".into()) } else { Ok(()) }
+}
+
+/// The web build keeps renders in browser storage and offers them as downloads: there is no
+/// folder to show.
+fn desktop_reveal() -> std::result::Result<(), String> {
+    if cfg!(target_arch = "wasm32") { Err("Reveal is available in the desktop app".into()) } else { Ok(()) }
+}
+
 /// `item?|index?`, else the last item (the queue's newest entry).
 fn item_or_last(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
     if p.get("item").is_some() || p.get("index").is_some() {
@@ -1310,6 +1338,7 @@ pub fn specs() -> Vec<CommandSpec> {
             render
         ),
         cmd!("renderQueue.stop", "Stop Rendering", [], None, "{}", rendering, stop),
+        cmd!("renderQueue.revealOutput", "Reveal in Finder", [], None, "{item?|index?}", has_any_item, reveal_output),
         query!("renderQueue.list", "Render Queue Items", "{}", list),
         query!("renderQueue.progress", "Render Queue Progress", "{}", progress),
         query!("renderQueue.templates", "Render Templates", "{}", templates),
