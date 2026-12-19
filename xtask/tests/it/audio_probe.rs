@@ -10,34 +10,33 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 /// A scratch directory holding the fake tools for one scenario: `dir` is the child's `PATH`,
-/// `off_path` holds executables reachable only by an explicit `*_PKG_CONFIG` override.
+/// `off_path` holds executables reachable only by an explicit `*_PKG_CONFIG` override. Both live in
+/// `_scratch`, which is removed when the scenario ends.
 struct FakeTools {
     dir: PathBuf,
     off_path: PathBuf,
+    _scratch: tempfile::TempDir,
 }
 
 impl FakeTools {
     fn new(tag: &str) -> Self {
-        // A new directory this test creates itself: a predictable one that already exists (made
-        // by another user) is never trusted for the tools put on the child's PATH.
-        let base = (0u32..)
-            .map(|n| std::env::temp_dir().join(format!("effectcraft-xtask-audio-{tag}-{}-{n}", std::process::id())))
-            .find_map(|b| match std::fs::create_dir(&b) {
-                Ok(()) => Some(b),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
-                Err(e) => panic!("create scratch dir {}: {e}", b.display()),
-            })
-            .expect("create a new scratch dir");
+        // A new directory with a random name, created by this test and private to this user: one
+        // another user (or group member) could write to is never trusted for the tools put on the
+        // child's PATH. `tempdir` alone leaves the mode to the umask, so it is set here.
+        let prefix = format!("effectcraft-xtask-audio-{tag}-");
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(&prefix);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).expect("make the scratch dir private");
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
-        let dir = base.join("bin");
-        let off_path = base.join("off-path");
+        let scratch = builder.tempdir().expect("create a new scratch dir");
+        let dir = scratch.path().join("bin");
+        let off_path = scratch.path().join("off-path");
         std::fs::create_dir(&dir).expect("create PATH dir");
         std::fs::create_dir(&off_path).expect("create off-PATH dir");
-        Self { dir, off_path }
+        Self { dir, off_path, _scratch: scratch }
     }
 
     /// Write a plain (not executable) file.
@@ -58,15 +57,6 @@ impl FakeTools {
     /// A fake `pkgconf` that answers as alsa 1.2.11 linking -lasound.
     fn working_pkgconf(&self, on_path: bool) -> PathBuf {
         self.script(on_path, "pkgconf", "#!/bin/sh\ncase \" $* \" in\n  *\" --modversion \"*) echo 1.2.11 ;;\n  *) echo -lasound ;;\nesac\n")
-    }
-}
-
-impl Drop for FakeTools {
-    fn drop(&mut self) {
-        // Both live in the scratch dir this test created.
-        if let Some(base) = self.dir.parent() {
-            let _ = std::fs::remove_dir_all(base);
-        }
     }
 }
 
@@ -92,6 +82,17 @@ fn run_audio_backend(tools: &FakeTools, set: &[(&str, &OsStr)]) -> Output {
         .envs(set.iter().copied())
         .output()
         .expect("run xtask audio-backend")
+}
+
+/// The fake tools' scratch directory is private to this user whatever the umask, so nobody else
+/// can swap a tool in before the child runs it.
+#[test]
+fn the_fake_tools_directory_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let tools = FakeTools::new("private");
+    let scratch = tools.dir.parent().expect("the PATH dir is inside the scratch dir");
+    let mode = std::fs::metadata(scratch).expect("scratch dir").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "scratch dir mode {mode:o}");
 }
 
 #[test]
