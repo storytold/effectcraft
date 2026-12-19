@@ -21,13 +21,14 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use effectcraft_color::ColorSpace;
 use effectcraft_keyframe::{Ease, FeatherPoint, Gradient, Interp, Keyframe, ShapePath, Value};
 use effectcraft_project::{
     AlphaMode, CineonSettings, CineonUnits, Comp, Expression, FeatherFalloff, FieldOrder, Footage, FootageKind, GroupKind, ItemId, ItemKind, Layer,
     LayerSource, LightKind, Marker, MaskMode, MaskMotionBlur, Node, PrimitiveKind, Project, PropGroup, Property, Solid, SourceLayer, Switches, TrackMatte, Uid,
     essential, styles::GlobalLight,
 };
+use effectcraft_render::FloatCurve;
+use effectcraft_render::color::Pipe;
 use effectcraft_time::{FrameRate, Tick};
 
 pub(crate) mod legacy;
@@ -208,7 +209,7 @@ impl Text {
         self.layer_source(&layer.source);
         if let Some(item) = layer.source.item() {
             match p.item(item).map(|i| &i.kind) {
-                Some(ItemKind::Footage(f)) => self.footage(f),
+                Some(ItemKind::Footage(f)) => self.footage(f, Pipe::of(&p.settings)),
                 Some(ItemKind::Solid(s)) => self.solid(s),
                 // Its contents are in an [`analysis_key`], not here: Roto Brush keys are made from this.
                 Some(ItemKind::Comp(c)) => {
@@ -272,7 +273,8 @@ impl Text {
         self.num("par", *pixel_aspect);
     }
 
-    fn footage(&mut self, f: &Footage) {
+    /// Footage `f` in a project with the colour pipeline `pipe`.
+    fn footage(&mut self, f: &Footage, pipe: Pipe) {
         let Footage {
             path,
             kind,
@@ -293,17 +295,23 @@ impl Text {
             missing: _,
             sequence,
             color_profile,
+            color_profile_detected,
             layer,
             fields,
             invert_alpha,
             linear_light,
             preserve_rgb,
+            // Written as the conversion it makes (below).
+            tone_map_hdr: _,
             cineon,
             data,
             page,
             alphabetical,
             start_timecode,
             file_timecode,
+            // The Dolby Vision configuration describes the file; the frames are its base layer's
+            // whatever it says.
+            dolby_vision: _,
             // Markers annotate the footage; they never change its frames.
             markers: _,
             placed_page,
@@ -344,7 +352,11 @@ impl Text {
         for s in sequence {
             self.str("file", s);
         }
-        self.opt("profile", color_profile.as_ref(), |t, c| t.word(color_space(*c)));
+        self.opt("profile", color_profile.as_ref(), |t, c| t.word(c.id()));
+        // Written only when set, so keys of footage saved before it existed don't change.
+        if *color_profile_detected {
+            self.field("profileDetected", true);
+        }
         self.opt("layer", layer.as_ref(), |t, l| t.source_layer(l));
         self.field(
             "fields",
@@ -357,6 +369,30 @@ impl Text {
         self.field("invertAlpha", invert_alpha);
         self.field("linearLight", linear_light);
         self.field("preserveRgb", preserve_rgb);
+        // Tone Map HDR to SDR, as the conversion it makes and only while it makes one: whether
+        // it does depends on the project's working space too, and with one on the output space,
+        // so changing either alone can change the frames. Footage it makes none for (the switch
+        // off, another profile, Preserve RGB, an HDR working space, or an HDR output with a
+        // working space) keeps the key it had before the switch existed. The curve the footage is
+        // read with goes in too: float footage with no HLG signal is encoded with it before the
+        // conversion, so two pipelines that convert into the same space can still give other
+        // frames.
+        if let Some(target) = pipe.hlg_to_sdr(f) {
+            self.opt("toneMapHdr", Some(&target), |t, (to, linear)| {
+                t.word(to.id());
+                t.field("linear", linear);
+                t.field(
+                    "read",
+                    match pipe.float_curve(f) {
+                        FloatCurve::Srgb => "srgb",
+                        FloatCurve::Gamma24 => "gamma24",
+                        FloatCurve::Linear => "linear",
+                        FloatCurve::Signal { gamma24: false } => "signal",
+                        FloatCurve::Signal { gamma24: true } => "signal24",
+                    },
+                );
+            });
+        }
         self.cineon(cineon);
         self.opt("data", data.as_ref(), |t, d| t.str("text", d));
         self.field("page", page);
@@ -530,7 +566,7 @@ impl Text {
         self.layer_source(source);
         if let Some(item) = source.item() {
             match p.item(item).map(|i| &i.kind) {
-                Some(ItemKind::Footage(f)) => self.footage(f),
+                Some(ItemKind::Footage(f)) => self.footage(f, Pipe::of(&p.settings)),
                 Some(ItemKind::Solid(s)) => self.solid(s),
                 Some(ItemKind::Comp(_)) => self.comp_contents(p, item, depth.saturating_add(1), seen),
                 Some(ItemKind::Folder) | None => self.word("item=none"),
@@ -760,18 +796,5 @@ fn interp(i: Interp) -> &'static str {
         Interp::Linear => "linear",
         Interp::Bezier => "bezier",
         Interp::Hold => "hold",
-    }
-}
-
-fn color_space(c: ColorSpace) -> &'static str {
-    match c {
-        ColorSpace::Srgb => "srgb",
-        ColorSpace::Rec709 => "rec709",
-        ColorSpace::Rec2020 => "rec2020",
-        ColorSpace::DisplayP3 => "p3",
-        ColorSpace::AcesCg => "acescg",
-        ColorSpace::Aces2065 => "aces2065",
-        ColorSpace::Rec2100Pq => "rec2100pq",
-        ColorSpace::Rec2100Hlg => "rec2100hlg",
     }
 }

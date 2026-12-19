@@ -11,44 +11,18 @@
 //! parameters) are resampled into the buffer like `util::fit_layer` (`fxk_fit`).
 
 use effectcraft_color::rgb_to_hsl;
-use effectcraft_effects::EffectCtx;
 use effectcraft_effects::util::{SRC_ORDER, Src};
+use effectcraft_effects::{EffectCtx, key_primary};
 
 use crate::context::{Enc, GpuImage, Params};
-use crate::effects::{GBuf, box_passes, gaussian_blur};
+use crate::effects::{GBuf, box_passes, gaussian_blur, op};
 use crate::fx_color::{DILATE_X, ERODE_X, morph_frac};
 
 /// Compute entry points in `fx_key.wgsl`.
 pub(crate) const KERNELS: &[&str] = &["fxk_point", "fxk_fit", "fxk_reduce"];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.key.colorkey",
-    "ec.key.luma",
-    "ec.key.colorrange",
-    "ec.key.extract",
-    "ec.key.differencematte",
-    "ec.key.colordifference",
-    "ec.key.screen",
-    "ec.key.spill",
-    "ec.key.advancedspill",
-    "ec.key.keycleaner",
-    "ec.key.unmult",
-    "ec.matte.simplechoker",
-    "ec.matte.mattechoker",
-    "ec.matte.refinesoft",
-    "ec.matte.refinehard",
-    "ec.channel.setmatte",
-    "ec.channel.setchannels",
-    "ec.channel.shiftchannels",
-    "ec.channel.removecolormatting",
-    "ec.channel.arithmetic",
-    "ec.channel.solidcomposite",
-    "ec.channel.combiner",
-    "ec.channel.blend",
-    "ec.channel.calculations",
-    "ec.channel.compoundarithmetic",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::KEY;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -67,19 +41,13 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
     }
 }
 
-// ---------------------------------------------------------------- helpers
+// helpers
 
 /// One `fxk_point` pass over `src`'s size.
 fn run(e: &mut Enc, p: &Params, src: &GpuImage, aux: Option<&GpuImage>, data: Option<&wgpu::Buffer>) -> GpuImage {
     let out = e.scratch(src.width, src.height);
     e.pixels("fxk_point", p, src, aux, &out, data);
     out
-}
-
-fn op(code: u32) -> Params {
-    let mut p = Params::default();
-    p.u[0][0] = code;
-    p
 }
 
 fn src_index(s: Src) -> u32 {
@@ -138,17 +106,6 @@ fn apply_matte(e: &mut Enc, b: GBuf, m: &GpuImage, view: u32) -> GBuf {
     GBuf { img, ..b }
 }
 
-/// keying::primary.
-fn primary(c: [f32; 4]) -> [u32; 3] {
-    if c[1] >= c[0] && c[1] >= c[2] {
-        [1, 0, 2]
-    } else if c[2] >= c[0] && c[2] >= c[1] {
-        [2, 0, 1]
-    } else {
-        [0, 1, 2]
-    }
-}
-
 /// util::set_alpha with the new alpha in `na`'s x channel.
 fn set_alpha(e: &mut Enc, img: &GpuImage, na: &GpuImage) -> GpuImage {
     let fill = gaussian_blur(e, img, 3.0, 3.0, true);
@@ -158,7 +115,7 @@ fn set_alpha(e: &mut Enc, img: &GpuImage, na: &GpuImage) -> GpuImage {
     run(e, &p, img, Some(na), Some(&rows))
 }
 
-// ---------------------------------------------------------------- keyers
+// keyers
 
 fn matte_key(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
@@ -223,8 +180,8 @@ fn screen_key(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         return Some(b);
     }
     let sc = pr.color("screenColor");
-    let ix = primary(sc);
-    let (pi, o1, o2) = (ix[0] as usize, ix[1] as usize, ix[2] as usize);
+    let (pi, o1, o2) = key_primary(sc);
+    let ix = [pi as u32, o1 as u32, o2 as u32];
     let gain = pr.f("screenGain") as f32 / 100.0;
     let bal = pr.f("screenBalance") as f32 / 100.0;
     let cb = pr.f("clipBlack") as f32 / 100.0;
@@ -263,8 +220,8 @@ fn advanced_spill(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let key = pr.color("ultraSettings/keyColor");
     let mut p = op(8);
     let sums = if ultra {
-        let ix = primary(key);
-        p.u[1] = [ix[0], ix[1], ix[2], 0];
+        let (pi, o1, o2) = key_primary(key);
+        p.u[1] = [pi as u32, o1 as u32, o2 as u32, 0];
         None
     } else {
         // Standard: the dominant key primary over the whole buffer (sum reduction).
@@ -309,7 +266,7 @@ fn key_cleaner(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     Some(GBuf { img, ..b })
 }
 
-// ---------------------------------------------------------------- mattes
+// mattes
 
 fn simple_choker(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let c = ctx.params.f("chokeMatte") * b.scale;
@@ -434,7 +391,7 @@ fn refine(e: &mut Enc, ctx: &EffectCtx, b: GBuf, hard: bool) -> Option<GBuf> {
     Some(GBuf { img, ..b })
 }
 
-// ---------------------------------------------------------------- channel
+// channel
 
 const SET_CHANNEL_LAYERS: [&str; 4] = ["sourceLayer1", "sourceLayer2", "sourceLayer3", "sourceLayer4"];
 
@@ -496,9 +453,9 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
                 p.u[0] = [7, 1, 0, 0];
                 p.f[0] = [kc[0] / kn, kc[1] / kn, kc[2] / kn, amt];
             } else {
-                let ix = primary(k);
+                let (pi, o1, o2) = key_primary(k);
                 p.u[0] = [7, 0, 0, 0];
-                p.u[1] = [ix[0], ix[1], ix[2], 0];
+                p.u[1] = [pi as u32, o1 as u32, o2 as u32, 0];
                 p.f[0][3] = amt;
             }
         }
@@ -511,8 +468,8 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             let lin = |c: [f32; 3]| if accurate { c.map(|v| effectcraft_color::srgb_to_linear(v.clamp(0.0, 1.0))) } else { c };
             let k = pr.color("keyColor");
             let key = lin([k[0], k[1], k[2]]);
-            let ix = primary([key[0], key[1], key[2], 1.0]);
-            let (pi, o1, o2) = (ix[0] as usize, ix[1] as usize, ix[2] as usize);
+            let (pi, o1, o2) = key_primary([key[0], key[1], key[2], 1.0]);
+            let ix = [pi as u32, o1 as u32, o2 as u32];
             let lv = |pre: &str| ["InBlack", "InWhite", "Gamma", "OutBlack", "OutWhite"].map(|s| f(&format!("{pre}{s}")));
             let (pa, pb) = (lv("partialA"), lv("partialB"));
             p.u[0] = [9, view, accurate as u32, 0];

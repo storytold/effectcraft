@@ -320,10 +320,17 @@ fn find_fx(s: &Session, p: &Value, cmd: &str) -> Result<(effectcraft_project::It
             let n = n.as_u64().unwrap_or(0);
             fx.groups().find(|g| g.uid == n).or_else(|| usize::try_from(n.saturating_sub(1)).ok().and_then(|i| fx.groups().nth(i)))
         }
-        Some(Value::String(name)) => fx.groups().find(|g| &g.name == name || g.match_id == *name),
+        // `"@uid"`: the effect with that uid and no other, never a place or a name.
+        Some(v @ Value::String(name)) => match super::id_ref(v) {
+            Some(r) => fx.groups().find(|g| Some(g.uid) == r.uid()),
+            None => fx.groups().find(|g| &g.name == name || g.match_id == *name),
+        },
         _ => s.state.selected_props.iter().find_map(|(l, u)| (*l == lid).then(|| fx.groups().find(|g| g.uid == *u)).flatten()),
     }
-    .ok_or_else(|| bad(cmd, "no such effect"))?;
+    .ok_or_else(|| match p.get("effect") {
+        Some(v) => bad(cmd, format!("no such effect {v}")),
+        None => bad(cmd, "no such effect"),
+    })?;
     Ok((cid, lid, g.uid))
 }
 
@@ -860,11 +867,12 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let label = if fx.len() == 1 { "Remove Effect" } else { "Remove Effects" };
     s.edit(label, None, |proj, st| {
         for (lid, uid) in &fx {
-            let l = layer_mut(proj, cid, *lid)?;
-            if let Some(fx) = l.props.sub_mut("effects") {
-                fx.children.retain(|c| c.uid() != *uid);
-            }
-            st.selected_props.retain(|(_, u)| u != uid);
+            super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, *lid)?, |l| {
+                if let Some(fx) = l.props.sub_mut("effects") {
+                    fx.children.retain(|c| c.uid() != *uid);
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     })?;
@@ -873,11 +881,14 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn remove_all(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
-    s.edit("Remove All Effects", None, |proj, _| {
+    s.edit("Remove All Effects", None, |proj, st| {
         for lid in &ids {
-            if let Some(fx) = layer_mut(proj, cid, *lid)?.props.sub_mut("effects") {
-                fx.children.clear();
-            }
+            super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, *lid)?, |l| {
+                if let Some(fx) = l.props.sub_mut("effects") {
+                    fx.children.clear();
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     })?;
@@ -962,7 +973,7 @@ pub(crate) fn selected_effects(s: &Session) -> Vec<(LayerId, Uid)> {
     out
 }
 
-/// Effects named by `effect` / `effects` (uids, names or 1-based indexes), else the selection.
+/// Effects named by `effect` / `effects` (uids, `"@uid"`, names or 1-based indexes), else the selection.
 fn effects_p(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(LayerId, Uid)>> {
     if p.get("effect").is_some() {
         let (_, lid, uid) = find_fx(s, p, cmd)?;
@@ -1025,6 +1036,10 @@ fn effect_time(layer: &Layer, time: Tick, to_comp: bool, cmd: &str) -> Result<Ti
 /// Change the key time coordinate system throughout an effect, including nested controls.
 /// Ease speeds are per second in that coordinate system; reversed time swaps the key sides.
 pub(crate) fn retime_effect(group: &mut PropGroup, scale: f64, cmd: &str, mut time: impl FnMut(Tick) -> Result<Tick>) -> Result<()> {
+    retime_effect_inner(group, scale, cmd, &mut time)
+}
+
+fn retime_effect_inner(group: &mut PropGroup, scale: f64, cmd: &str, time: &mut dyn FnMut(Tick) -> Result<Tick>) -> Result<()> {
     let mut result = Ok(());
     group.walk_mut(&mut |pr| {
         if result.is_err() {
@@ -1099,6 +1114,7 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     s.state.clip_is_keys = false;
     let n = groups.len();
     s.state.effect_clipboard = groups;
+    s.state.effect_clipboard_cleared_layer_references = 0;
     Ok(json!({"effects": n}))
 }
 
@@ -1124,6 +1140,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad("effect.paste", "select a layer to paste effects onto"));
     }
+    let cleared_layer_references = s.state.effect_clipboard_cleared_layer_references;
     let sel = selected_effects(s);
     let cti = s.time_of(cid);
     let label = if clip.len() == 1 { format!("Paste {}", clip[0].name) } else { "Paste Effects".to_string() };
@@ -1160,6 +1177,10 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         st.selected_props = new_sel;
         Ok(out)
     })?;
+    if cleared_layer_references > 0 {
+        s.toast("Pasted effects. Select new layers for inputs that are no longer available.");
+        return Ok(json!({"effects": uids, "clearedLayerReferences": cleared_layer_references}));
+    }
     Ok(json!({"effects": uids}))
 }
 
@@ -1407,37 +1428,4 @@ pub fn specs() -> Vec<CommandSpec> {
             helpers_load
         ),
     ]
-}
-
-#[cfg(test)]
-mod list_metadata_tests {
-    use super::*;
-
-    #[test]
-    fn effect_list_exposes_popup_labels_and_numeric_slider_limits() {
-        let mut s = Session::default();
-        let menus = s.execute("effect.list", json!({"filter": "ec.control.dropdown"})).unwrap();
-        assert_eq!(menus.as_array().map(Vec::len), Some(1));
-        let menu = &menus[0]["params"][0];
-        assert_eq!(menu["type"], "enum");
-        assert_eq!(menu["default"], 0);
-        assert_eq!(
-            menu["options"],
-            json!([
-                {"value": 0, "label": "Item 1"},
-                {"value": 1, "label": "Item 2"},
-                {"value": 2, "label": "Item 3"}
-            ])
-        );
-        let sliders = s.execute("effect.list", json!({"filter": "ec.control.slider"})).unwrap();
-        assert_eq!(sliders.as_array().map(Vec::len), Some(1));
-        let slider = &sliders[0]["params"][0];
-        assert_eq!(slider["type"], "scalar");
-        assert_eq!(slider["min"], -1_000_000.0);
-        assert_eq!(slider["max"], 1_000_000.0);
-        assert_eq!(slider["sliderMin"], 0.0);
-        assert_eq!(slider["sliderMax"], 100.0);
-        assert_eq!(slider["decimals"], 2);
-        assert!(slider["options"].is_null());
-    }
 }

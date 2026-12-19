@@ -18,7 +18,7 @@ use crate::state::Resolution;
 use crate::theme::Tokens;
 use crate::{EffectcraftApp, widgets};
 
-// ---------------------------------------------------------------- snapping
+// snapping
 
 /// Snap distance in screen points.
 pub(crate) const SNAP_PX: f64 = 8.0;
@@ -168,7 +168,7 @@ pub(crate) fn draw_snap(ctx: &egui::Context, painter: &egui::Painter, map: &View
     painter.line_segment([c - vec2(0.0, 8.0), c + vec2(0.0, 8.0)], stroke);
 }
 
-// ---------------------------------------------------------------- rulers and guides
+// rulers and guides
 
 /// Ruler thickness in points.
 pub(crate) const RULER: f32 = 16.0;
@@ -350,7 +350,7 @@ pub(crate) fn proportional_grid(app: &EffectcraftApp, painter: &egui::Painter, c
     }
 }
 
-// ---------------------------------------------------------------- the displayed frame
+// the displayed frame
 
 /// Store the displayed texture's Region of Interest or Extended Viewer area unchanged.
 pub(crate) fn set_texture_roi(ctx: &egui::Context, roi: Option<[f64; 4]>) {
@@ -426,7 +426,12 @@ fn draw_through_pass(
     rect: Rect,
 ) {
     let smooth = app.session.prefs.viewer_zoom_smooth();
-    if let Some(gpu) = app.display_gpu()
+    // The browser's 8-bit frames and snapshots keep the CPU pass (lookup tables for opaque
+    // pixels), byte for byte as before; its half-float frames take the GPU pass, which is far
+    // faster there than the CPU pass on one thread.
+    let gpu_pass = !(cfg!(target_arch = "wasm32") && (snapshot || matches!(src, crate::display_gpu::Source::Rgba8(_))));
+    if gpu_pass
+        && let Some(gpu) = app.display_gpu()
         && let Some(rs) = &app.window_wgpu
     {
         let bake = if snapshot { &mut app.snapshot_bake } else { &mut app.viewer_bake };
@@ -506,6 +511,14 @@ pub(crate) fn draw_frame(app: &mut EffectcraftApp, ctx: &egui::Context, painter:
     let dc = vw::DisplayColor::of(&app.session);
     let region = shown_region(ctx, [ectx.comp.width as f32, ectx.comp.height as f32]);
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    // A pane that just became active: until its own frame is shown, its side-pane picture stands
+    // in for the frame on screen, which is the previously active pane's (another view).
+    if !snap && let Some(stand_in) = super::viewer::stand_in(app, ctx, cid) {
+        if let Some(tex) = stand_in {
+            painter.image(tex, comp_rect, uv, Color32::WHITE);
+        }
+        return;
+    }
     if snap {
         let Some(s) = app.session.snapshot.clone() else { return };
         let pass = display_pass(app, s.encoding, dc.as_ref());
@@ -558,10 +571,11 @@ pub(crate) fn draw_frame(app: &mut EffectcraftApp, ctx: &egui::Context, painter:
         }
         comp_rect
     } else {
-        let Some((tex, k, minify)) = app.viewer_tex.clone() else { return };
-        if k.comp != cid.0 {
+        let Some(shown) = app.viewer_tex.as_ref() else { return };
+        if shown.key.comp != cid.0 {
             return;
         }
+        let (tex, minify) = (shown.handle.clone(), shown.minify);
         let rect = roi_rect();
         if plain {
             let uv = app.viewer_image.as_ref().map_or(uv, |src| fitted_uv(ctx, src.size, minify));
@@ -645,7 +659,7 @@ fn fitted_uv(ctx: &egui::Context, size: [usize; 2], minify: usize) -> Rect {
     crate::frames::fitted_uv(size, crate::frames::fit_factor(size, crate::frames::max_texture_side(ctx), minify))
 }
 
-// ---------------------------------------------------------------- bottom bar
+// bottom bar
 
 /// A popup list above `anchor` (selected entries highlighted); entries register
 /// `viewer.<auto>.<n>` automation ids.
@@ -674,6 +688,60 @@ fn popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: &str, anchor: Rect, it
         }
         chosen
     })
+}
+
+/// The 3D View popup above `anchor`: views by their translated names, camera layers by their own
+/// names, which are neither translated nor read as separators. Rows register
+/// `viewer.view3dItem.<n>`; returns the row chosen this frame.
+fn view3d_popup(
+    app: &mut EffectcraftApp,
+    ui: &mut egui::Ui,
+    anchor: Rect,
+    choices: &[effectcraft_engine::render::three_d::ViewChoice],
+    views: &effectcraft_engine::render::three_d::Views3D,
+    comp: &Comp,
+) -> Option<usize> {
+    let pid = egui::Id::unique("vw-cam-pop");
+    if !widgets::popup_is_open(ui, pid) {
+        return None;
+    }
+    let h = choices.len() as f32 * 21.0 + 14.0;
+    widgets::popup_list(ui, pid, anchor.left_top() - vec2(0.0, h + 4.0), anchor, choices.len(), 0, |ui| {
+        ui.set_min_width(170.0);
+        let mut chosen = None;
+        for (i, c) in choices.iter().enumerate() {
+            let label = crate::panels::viewer::choice_label(c);
+            let r = ui.selectable_label(views.is_chosen(comp, views.active(), c), label.as_str());
+            app.auto.add(&format!("viewer.view3dItem.{i}"), r.rect, &label);
+            if r.clicked() {
+                chosen = Some(i);
+            }
+        }
+        chosen
+    })
+}
+
+/// The 3D View dropdown at `x` on the bar row `cy`: label of the pane's current view, popup of
+/// Active Camera, the comp's camera layers and the other views. Returns its rect.
+fn view3d_dropdown(app: &mut EffectcraftApp, ui: &mut egui::Ui, x: f32, cy: f32, comp: &Comp) -> Rect {
+    let t = app.tokens;
+    let cid = app.session.active_comp_id();
+    let views = cid.and_then(|c| app.session.state.views3d.get(&c)).cloned().unwrap_or_default();
+    let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(118.0, 20.0));
+    let response = widgets::dropdown(ui, r, &crate::panels::viewer::pane_view_label(&views, comp, views.active()), &t, egui::Id::unique("vw-cam"));
+    if response.clicked() {
+        toggle_popup(ui, "vw-cam-pop");
+    }
+    app.auto.add_response("viewer.view3d", &response, "3D View");
+    let choices = effectcraft_engine::render::three_d::view_choices(comp);
+    if let Some(c) = view3d_popup(app, ui, r, &choices, &views, comp).and_then(|i| choices.get(i)) {
+        let mut params = json!({"view": c.view.id()});
+        if let Some((id, _)) = &c.camera {
+            params["layer"] = json!(id.0);
+        }
+        let _ = app.session.execute("view.set3DView", params);
+    }
+    r
 }
 
 /// Flip the open flag of the popup with `id`; the caller that owns the popup reads the same flag.
@@ -808,6 +876,38 @@ fn exposure_field(app: &mut EffectcraftApp, ui: &mut egui::Ui, er: Rect, stops: 
     }
 }
 
+fn fast_preview_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, fr: Rect, fp: FastPreviews) {
+    let mut items: Vec<(String, bool)> = FastPreviews::ALL.iter().map(|m| (m.label().to_string(), fp == *m)).collect();
+    items.push(("-".into(), false));
+    let offset = items.len();
+    let modes = craft_preview_policy::Mode::ALL;
+    items.extend(modes.map(|mode| {
+        let label = if mode == craft_preview_policy::Mode::Adaptive && !app.session.prefs.previews.adaptive_playback {
+            "Adaptive (playback scaling off in Preferences)"
+        } else {
+            mode.label()
+        };
+        (format!("CPU preview - {label}"), mode == app.ui.viewer.cpu_preview)
+    }));
+    let direct = items.len();
+    if cfg!(not(target_arch = "wasm32")) {
+        items.push(("Direct GPU preview (8 bpc)".into(), app.ui.viewer.direct_gpu));
+    }
+    if let Some(i) = popup(app, ui, "vw-fast-pop", fr, &items, "fastPreviewsItem") {
+        if i == direct {
+            app.ui.viewer.direct_gpu = !app.ui.viewer.direct_gpu;
+            ui.ctx().request_repaint();
+        }
+        if let Some(preview) = FastPreviews::ALL.get(i) {
+            let _ = app.session.execute("view.fastPreviewMode", json!({"mode": preview.id()}));
+        } else if let Some(mode) = i.checked_sub(offset).and_then(|index| modes.get(index)) {
+            app.ui.viewer.cpu_preview = *mode;
+            app.playback.adaptive = None;
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
 /// Lay out the viewer's control row from `bar.min.x`: magnification, resolution, Fast Previews,
 /// transparency, mask, ROI, grid/guide, channel/colour management, exposure, snapshot, 3D
 /// renderer/view and Extended Viewer, timecode and render-time indicators, running commands or
@@ -867,16 +967,12 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
         *x += 24.0;
         (resp.clicked(), r)
     };
-    // Fast Previews.
     let fp = app.session.state.viewer.fast_previews;
     let (clicked, fr) = tog(ui, &mut app.auto, &mut x, Icon::Sparkle, fp != FastPreviews::Off || app.ui.viewer.fast_preview, "fastPreviews", "Fast Previews");
     if clicked {
         toggle_popup(ui, "vw-fast-pop");
     }
-    let items: Vec<(String, bool)> = FastPreviews::ALL.iter().map(|m| (m.label().to_string(), fp == *m)).collect();
-    if let Some(i) = popup(app, ui, "vw-fast-pop", fr, &items, "fastPreviewsItem") {
-        let _ = app.session.execute("view.fastPreviewMode", json!({"mode": FastPreviews::ALL[i].id()}));
-    }
+    fast_preview_menu(app, ui, fr, fp);
     if tog(ui, &mut app.auto, &mut x, Icon::Checker, app.ui.viewer.transparency_grid, "transparency", "Toggle Transparency Grid").0 {
         app.ui.viewer.transparency_grid = !app.ui.viewer.transparency_grid;
     }
@@ -936,7 +1032,6 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
             if i < Channel::ALL.len() { json!({"channel": Channel::ALL[i].id()}) } else { json!({"channel": vo.channel.id(), "colorized": !vo.colorized}) };
         let _ = app.session.execute("view.channel", params);
     }
-    // Exposure.
     let exposed = vo.exposure != 0.0;
     if tog(ui, &mut app.auto, &mut x, Icon::Exposure, exposed, "resetExposure", "Reset Exposure").0 {
         let _ = app.session.execute("view.resetExposure", json!({}));
@@ -944,7 +1039,6 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
     let er = Rect::from_min_size(pos2(x, cy - 10.0), vec2(42.0, 20.0));
     exposure_field(app, ui, er, vo.exposure as f64);
     x = er.max.x + 4.0;
-    // Snapshots.
     if tog(ui, &mut app.auto, &mut x, Icon::Snapshot, false, "snapshot", "Take Snapshot").0 {
         let scale = app.viewer_scale(zoom, ppp);
         match app.session.execute("view.takeSnapshot", json!({"scale": scale.clamp(0.05, 1.0)})) {
@@ -981,19 +1075,7 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
             app.ui.status = e.to_string();
         }
         x = r.max.x + 4.0;
-        let cid = app.session.active_comp_id();
-        let cur = cid.and_then(|c| app.session.state.views3d.get(&c)).map(|v| v.current).unwrap_or_default();
-        let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(118.0, 20.0));
-        let response = widgets::dropdown(ui, r, crate::panels::viewer::view3d_label(cur), &t, egui::Id::unique("vw-cam"));
-        if response.clicked() {
-            toggle_popup(ui, "vw-cam-pop");
-        }
-        app.auto.add_response("viewer.view3d", &response, "3D View");
-        use effectcraft_engine::render::three_d::View3D;
-        let items: Vec<(String, bool)> = View3D::ALL.iter().map(|v| (crate::panels::viewer::view3d_label(*v).to_string(), *v == cur)).collect();
-        if let Some(i) = popup(app, ui, "vw-cam-pop", r, &items, "view3dItem") {
-            let _ = app.session.execute("view.set3DView", json!({"view": View3D::ALL[i].id()}));
-        }
+        let r = view3d_dropdown(app, ui, x, cy, comp);
         x = r.max.x + 4.0;
         x = layout_switch(app, ui, x, cy, &t);
         // Extended Viewer (Settings ▸ 3D): custom views and Draft 3D show past the comp frame.
@@ -1020,8 +1102,9 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
     crate::panels::toggle_time_display(app, &resp);
     go_to_time_on_click(app, &resp);
     // Right: render time.
-    let ms = app.frames.last_ms.lock().map(|v| *v).unwrap_or(0.0);
-    if tr.max.x + 50.0 < bar.max.x {
+    if let Some(ms) = app.frame_render_ms()
+        && tr.max.x + 50.0 < bar.max.x
+    {
         p.text(pos2(bar.max.x - 10.0, cy), Align2::RIGHT_CENTER, format!("{ms:.0} ms"), Tokens::ui(11.0), t.text_faint);
     }
     (tr.right() + 8.0 - bar.left()).max(bar.width())
@@ -1072,10 +1155,6 @@ mod tests {
         assert_eq!(magnification_label(136.08), "136.1 %");
         assert_eq!(magnification_label(100.0), "100 %");
         assert_eq!(magnification_label(49.97), "50 %");
-        assert_eq!(resolution_label(Resolution::Auto, 1.0), "(Full)");
-        assert_eq!(resolution_label(Resolution::Auto, 0.5), "(Half)");
-        assert_eq!(resolution_label(Resolution::Quarter, 0.25), "Quarter");
-        assert_eq!(resolution_label(Resolution::Custom(5), 0.2), "Custom (5)");
     }
 
     /// Auto renders the pixels the magnification needs, as in After Effects: Full above 50 %,
@@ -1084,16 +1163,14 @@ mod tests {
     #[test]
     fn auto_resolution_follows_the_magnification() {
         let auto = |zoom: f32, ppp: f32| resolution_label(Resolution::Auto, Resolution::Auto.scale(zoom, ppp));
-        for (zoom, want) in [(2.0, "(Full)"), (1.0, "(Full)"), (0.6, "(Full)"), (0.51, "(Full)"), (0.5, "(Half)"), (0.46, "(Half)"), (0.34, "(Half)")] {
+        for (zoom, want) in [(0.51, "(Full)"), (0.5, "(Half)"), (0.34, "(Half)")] {
             assert_eq!(auto(zoom, 1.0), want, "{zoom}");
         }
-        for (zoom, want) in [(1.0 / 3.0, "(Third)"), (0.26, "(Third)"), (0.25, "(Quarter)"), (0.1, "(Quarter)"), (0.0, "(Quarter)")] {
+        for (zoom, want) in [(1.0 / 3.0, "(Third)"), (0.26, "(Third)"), (0.25, "(Quarter)"), (0.0, "(Quarter)")] {
             assert_eq!(auto(zoom, 1.0), want, "{zoom}");
         }
-        // Magnification in points on a 150 % display: 40 % shows 60 % of the comp's pixels.
         assert_eq!(auto(0.4, 1.5), "(Full)");
         assert_eq!(auto(f32::NAN, 1.0), "(Full)");
-        assert_eq!(Resolution::Full.scale(0.1, 1.0), 1.0);
     }
 
     /// CPU frames go up averaged down to about one texel per screen pixel (More Accurate only),

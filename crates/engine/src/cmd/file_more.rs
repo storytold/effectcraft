@@ -130,7 +130,7 @@ fn check_output(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn rate_of(p: &Value) -> FrameRate {
-    f_p(p, "frameRate").map(|f| limits::frame_rate(FrameRate::from_f64(f), FrameRate::FPS_29_97)).unwrap_or(FrameRate::FPS_29_97)
+    f_p(p, "frameRate").map(|f| limits::frame_rate(limits::decimal_rate(f), FrameRate::FPS_29_97)).unwrap_or(FrameRate::FPS_29_97)
 }
 
 fn placeholder_footage(p: &Value) -> Footage {
@@ -285,7 +285,7 @@ fn new_comp_from_selection(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
-// ---------------------------------------------------------------- dependencies
+// dependencies
 
 /// The items a comp's layers use directly: their sources and the media their Essential Properties
 /// swap in.
@@ -353,7 +353,7 @@ fn consolidate(s: &mut Session, _: &Value) -> Result<Value> {
         for cid in ids {
             if let Some(c) = proj.comp_mut(cid) {
                 for l in &mut c.layers {
-                    if let LayerSource::Footage { item } = &mut l.source
+                    if let LayerSource::Footage { item } | LayerSource::Model { item } = &mut l.source
                         && let Some(k) = remap.get(item)
                     {
                         *item = *k;
@@ -509,8 +509,6 @@ fn collect_files(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"project": out, "copied": copied, "errors": errors}))
 }
 
-// ---------------------------------------------------------------- scripts
-
 /// File ▸ Scripts ▸ Run Script File…: `.jsx` / `.js` files run as JavaScript against the After
 /// Effects-style object model ([`Session::script`]); anything else is a command script: a JSON
 /// array or JSON lines of `{"command": id, "params": {…}}` (also accepts the control channel's
@@ -665,8 +663,6 @@ fn script_run(s: &mut Session, p: &Value) -> Result<Value> {
     run_js(s, &code, &name, super::b_p(p, "console").unwrap_or(false))
 }
 
-// ---------------------------------------------------------------- footage
-
 /// Interpret Footage settings parsed from command parameters (every field optional).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Interpretation {
@@ -685,6 +681,8 @@ pub(crate) struct Interpretation {
     linear: Option<bool>,
     /// Color ▸ Preserve RGB.
     preserve_rgb: Option<bool>,
+    /// Color ▸ Tone Map HDR to SDR (HLG footage).
+    tone_map_hdr: Option<bool>,
     /// Start Timecode.
     start: Option<StartTimecode>,
     /// Cineon Settings (DPX and Cineon footage).
@@ -840,13 +838,13 @@ impl StartTimecode {
     }
 
     fn read(t: &str, rate: FrameRate) -> Option<i64> {
-        effectcraft_time::parse_timecode(t, rate, false, 0).ok().filter(|n| (0..=Self::MAX).contains(n))
+        effectcraft_time::parse_timecode_relative(t, rate, false, 0).ok().filter(|n| (0..=Self::MAX).contains(n))
     }
 }
 
 impl Interpretation {
     pub(crate) fn parse(p: &Value, cmd: &str) -> Result<Interpretation> {
-        let mut it = Interpretation { rate: f_p(p, "frameRate").map(FrameRate::from_f64), ..Default::default() };
+        let mut it = Interpretation { rate: f_p(p, "frameRate").map(limits::decimal_rate), ..Default::default() };
         if str_p(p, "frameRate") == Some("file") {
             it.native = true;
         }
@@ -884,12 +882,13 @@ impl Interpretation {
             Some("auto" | "none" | "") => Some(None),
             Some(c) => match effectcraft_project::ColorSpace::parse(c) {
                 Some(cs) => Some(Some(cs)),
-                None => return Err(bad(cmd, format!("colorProfile: srgb|rec709|rec2020|p3|auto, not `{c}`"))),
+                None => return Err(bad(cmd, format!("colorProfile: srgb|rec709|rec2020|p3|acescg|aces2065|rec2100pq|rec2100hlg|auto, not `{c}`"))),
             },
             None => None,
         };
         it.linear = super::b_p(p, "linearLight");
         it.preserve_rgb = super::b_p(p, "preserveRgb");
+        it.tone_map_hdr = super::b_p(p, "toneMapHdr");
         // Start Timecode: Use Source File Timecode (`overrideStart: false`), or Override Start
         // (timecode or a frame number).
         let start_err = || bad(cmd, "startTimecode: timecode (0:00:41:20) or a frame number, 0 to 1e9");
@@ -973,13 +972,22 @@ impl Interpretation {
             f.fields = x;
         }
         if let Some(c) = self.profile {
-            f.color_profile = c;
+            // The form sends the profile on every OK: only a different one makes it assigned.
+            // (`toneMapHdr`, when given, decides below.)
+            if f.color_profile != c {
+                f.tone_map_hdr = f.tone_map_hdr_with(c);
+                f.color_profile = c;
+                f.color_profile_detected = false;
+            }
         }
         if let Some(v) = self.linear {
             f.linear_light = v;
         }
         if let Some(v) = self.preserve_rgb {
             f.preserve_rgb = v;
+        }
+        if let Some(v) = self.tone_map_hdr {
+            f.tone_map_hdr = v;
         }
         // Checked before the edit (`Interpretation::check`).
         if let Ok(Some(c)) = self.cineon.settings_for(f, "file.interpretFootage") {
@@ -1070,7 +1078,7 @@ fn interpret(s: &mut Session, p: &Value) -> Result<Value> {
             Some(ItemKind::Footage(f)) => Some(json!({
                 "item": i.0, "alpha": format!("{:?}", f.alpha), "matteColor": f.premul_color, "invertAlpha": f.invert_alpha,
                 "fields": f.fields.label(), "pixelAspect": f.pixel_aspect, "loop": f.loop_count, "frameRate": f.frame_rate.as_f64(),
-                "linearLight": f.linear_light, "preserveRgb": f.preserve_rgb, "startTimecode": f.timecode(0), "overrideStart": f.start_timecode.is_some(),
+                "linearLight": f.linear_light, "preserveRgb": f.preserve_rgb, "toneMapHdr": f.tone_map_hdr, "startTimecode": f.timecode(0), "overrideStart": f.start_timecode.is_some(),
                 "frames": f.sequence_frames(), "cineon": cineon_json(f),
             })),
             _ => None,
@@ -1101,7 +1109,11 @@ fn apply_interpretation(s: &mut Session, p: &Value) -> Result<Value> {
                 f.invert_alpha = src.invert_alpha;
                 f.linear_light = src.linear_light;
                 f.preserve_rgb = src.preserve_rgb;
+                f.tone_map_hdr = src.tone_map_hdr;
                 f.color_profile = src.color_profile;
+                // The copy is an assignment, whatever the source's profile was: the target's own
+                // file may carry no such profile, and a reload must not clear what was applied.
+                f.color_profile_detected = false;
                 if f.is_cineon_file() && src.is_cineon_file() {
                     f.cineon = src.cineon;
                 }
@@ -1312,7 +1324,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Check Footage",
             [],
             None,
-            "{items?: [id], wait?} — look for every footage file (in the background unless `wait`) and flag missing items",
+            "{items?: [id], wait?} — look for every footage file (in the background unless `wait`), flag missing items and probe those saved without metadata; `errors` lists files that are there but can't be read",
             has_items,
             crate::footage_check::command
         ),
@@ -1348,7 +1360,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Main...",
             ["File", "Interpret Footage"],
             Some("Cmd+Alt+G"),
-            "{items?|item?, frameRate?: fps|\"file\", alpha?: straight|premultiplied|ignore|guess, guessAlpha?, matteColor?|premulColor?, invertAlpha?, loop?, pixelAspect?, fields?: off|upper|lower, colorProfile?: srgb|rec709|rec2020|p3|auto, linearLight?, preserveRgb? (the file's values unconverted), overrideStart?: bool (false: Use Source File Timecode), startTimecode?: timecode|frame (Override Start), logConversion? (Cineon Settings of DPX and Cineon files), cineonUnits?: 10bit|8bit|float, convertedBlack?, convertedWhite?, pointUnits?: 10bit|8bit|float (the units of convertedBlack and convertedWhite; default cineonUnits, else the footage's Units), tenBitBlack?, tenBitWhite? (0..1023), currentGamma? (0.1..10), highlightRolloff? (0..100)}",
+            "{items?|item?, frameRate?: fps|\"file\", alpha?: straight|premultiplied|ignore|guess, guessAlpha?, matteColor?|premulColor?, invertAlpha?, loop?, pixelAspect?, fields?: off|upper|lower, colorProfile?: srgb|rec709|rec2020|p3|acescg|aces2065|rec2100pq|rec2100hlg|auto, linearLight?, preserveRgb? (the file's values unconverted), toneMapHdr? (Tone Map HDR to SDR: Rec. 2100 HLG footage shown as on an SDR display, unless the working space or, with one, the output space is HDR; on for HLG imports, and when colorProfile moves other footage to rec2100hlg), overrideStart?: bool (false: Use Source File Timecode), startTimecode?: timecode|frame (Override Start), logConversion? (Cineon Settings of DPX and Cineon files), cineonUnits?: 10bit|8bit|float, convertedBlack?, convertedWhite?, pointUnits?: 10bit|8bit|float (the units of convertedBlack and convertedWhite; default cineonUnits, else the footage's Units), tenBitBlack?, tenBitWhite? (0..1023), currentGamma? (0.1..10), highlightRolloff? (0..100)}",
             has_footage_selection,
             interpret
         ),

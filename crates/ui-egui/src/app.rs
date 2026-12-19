@@ -17,7 +17,7 @@ mod playback;
 mod prefetch;
 mod prefs;
 mod screenshot;
-mod viewer_frames;
+pub(crate) mod viewer_frames;
 mod window;
 
 pub use gpu::{GPU_PREPARING, GpuBuild};
@@ -49,6 +49,7 @@ impl EffectcraftApp {
             auto: Default::default(),
             frames: Frames::default(),
             playback: Playback::default(),
+            preview_ui_generation: 0,
             dialog: None,
             hooks: Hooks::default(),
             fps: 60.0,
@@ -67,9 +68,20 @@ impl EffectcraftApp {
             ui_pass_seq: 0,
             want_paint: false,
             synthetic_in_flight: false,
+            control_drag: None,
+            drag_step_applied: false,
             synthetic_in_flight_events: vec![],
             last_viewer_scale: None,
+            last_active_comp: None,
+            viewer_base_scale: None,
             control_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            agents: None,
+            agent_input: None,
+            agent_pending: 0,
+            synthetic_pointer: None,
+            agent_in_flight: false,
+            agent_waiters: vec![],
             deferred: vec![],
             control_backlog: vec![],
             control_budget: CONTROL_BUDGET,
@@ -87,7 +99,9 @@ impl EffectcraftApp {
             viewer_tex: None,
             passive_tex: std::collections::HashMap::new(),
             viewer_native: None,
+            video_native: None,
             viewer_shown: None,
+            viewer_shown_render_time: None,
             crypto_probe_busy: Default::default(),
             viewer_image: None,
             viewer_f16: None,
@@ -117,6 +131,7 @@ impl EffectcraftApp {
             file_dialogs: FileDialogsUp::default(),
             command_inbox: None,
             pointer_comp: None,
+            text_hover: Default::default(),
             dialog_state: Default::default(),
             integrated_titlebar: false,
             audio: None,
@@ -128,6 +143,8 @@ impl EffectcraftApp {
             applied_prefs: None,
             recovery: None,
             dock_rects: vec![],
+            held_keys: vec![],
+            tab_traversal: false,
             native_viewports: vec![],
             unpublished_viewports: vec![],
             pending_panel_raise: None,
@@ -158,10 +175,25 @@ impl EffectcraftApp {
         self.control_rx = Some(rx);
         self
     }
+
+    /// Lets agents into this window while the ArtCraft Launcher's switch names EffectCraft.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
+        self.agents = Some(agents);
+        self
+    }
+
+    /// The agents link, for the Agents page of Settings.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn agents(&self) -> Option<&crate::agents::Agents> {
+        self.agents.as_ref()
+    }
 }
 
 impl eframe::App for EffectcraftApp {
     fn on_exit(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.session.discard_timeline_exports();
         // The frame workers must be off the GPU before `main` returns (see `Frames::shutdown`).
         #[cfg(not(target_arch = "wasm32"))]
         while !self.frames.shutdown(std::time::Duration::from_secs(5)) {
@@ -177,8 +209,8 @@ impl eframe::App for EffectcraftApp {
 
     /// Hand the runtime this frame's root values (`before_input`), then feed pending synthetic input into `raw_input`
     /// only once fonts are ready (so a non-drawing pass never consumes
-    /// a batch), then prepare pointer wrapping; ending a numeric scrub clears the history merge key so the next edit
-    /// starts a new undo step.
+    /// a batch), then prepare pointer wrapping; ending a numeric scrub or committing a typed value clears the history
+    /// merge key so the next edit starts a new undo step.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         self.before_input(ctx);
         raw_input.events.append(&mut self.forwarded.events);
@@ -189,8 +221,9 @@ impl eframe::App for EffectcraftApp {
         // installing) would consume a batch it could not put back — putting it back would apply
         // the click/key state twice. The queue waits here for the first pass that draws.
         if self.fonts_ready {
-            self.feed_synthetic(raw_input);
+            self.feed_input(raw_input, Some(ctx));
         }
+        crate::menus::hold_mini_flowchart_keys(self, ctx, raw_input);
         if pointer_wrap::prepare_input(ctx, raw_input, injected) {
             self.session.history.merge_key = None;
         }

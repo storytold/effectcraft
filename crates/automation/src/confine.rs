@@ -167,8 +167,10 @@ const QUEUES_AN_OUTPUT: &[&str] = &["renderQueue.add", "render.preRender", "file
 /// What must be looked up before an implicitly writing command may run.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Lookup {
-    /// The open project's file (`project.summary` → `path`).
+    /// The open project's file (`project.summary` → `path`), which the command writes.
     ProjectFile,
+    /// The open project's file, which the command reads again (`file.revert`).
+    ProjectRead,
     /// Every output of the queued Render Queue items (`renderQueue.list`).
     RenderOutputs,
     /// Whether the open project has a file (`project.summary` → `path`): a render queued without
@@ -185,6 +187,35 @@ impl Confinement {
         let read = read.iter().map(real).collect::<Result<Vec<_>>>()?;
         let write = write.iter().map(real).collect::<Result<Vec<_>>>()?;
         Ok(Self { read, write })
+    }
+
+    /// The read roots (resolved); the write roots may be read too.
+    pub fn read_roots(&self) -> &[PathBuf] {
+        &self.read
+    }
+
+    /// The write roots (resolved).
+    pub fn write_roots(&self) -> &[PathBuf] {
+        &self.write
+    }
+
+    /// The check the desktop app runs before each command of an agent's request
+    /// (`Session::command_gate`): [`Confinement::check_command`], with its lookups made in the
+    /// session the command runs in, as [`crate::Backend::exec`] makes them headless.
+    pub fn gate(self) -> effectcraft_engine::CommandGate {
+        Arc::new(move |session: &mut effectcraft_engine::Session, id: &str, params: &Value| {
+            let empty = Value::Object(Default::default());
+            let params = if params.is_null() { &empty } else { params };
+            for lookup in self.check_command(id, params).map_err(|e| e.to_string())? {
+                let query = match lookup {
+                    Lookup::ProjectFile | Lookup::ProjectRead | Lookup::QueueDefault => "project.summary",
+                    Lookup::RenderOutputs => "renderQueue.list",
+                };
+                let found = session.execute(query, empty.clone()).map_err(|e| e.to_string())?;
+                self.check_lookup(&lookup, &found).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
     }
 
     fn roots(&self, access: Access) -> impl Iterator<Item = &PathBuf> {
@@ -347,6 +378,12 @@ impl Confinement {
                     Some(s) => {
                         gave_a_file |= v.is_string();
                         self.check(s, access)?;
+                        if id == "file.exportTimeline" {
+                            // The engine stages movies beside the supplied name. A document
+                            // link can resolve inside a grant while its parent is outside.
+                            let folder = Path::new(s).parent().ok_or_else(|| Error::BadArgs("expected a timeline file path".into()))?;
+                            self.check(&folder.to_string_lossy(), Access::Write)?;
+                        }
                         if QUEUES_AN_OUTPUT.contains(&id) || id.starts_with("renderQueue.") {
                             self.check_render_folder(s)?;
                         }
@@ -388,8 +425,14 @@ impl Confinement {
         if QUEUES_AN_OUTPUT.contains(&id) && !gave_a_file {
             lookups.push(Lookup::QueueDefault);
         }
-        if IMPLICIT_WRITES.contains(&id) && !(given && id == "file.save") {
+        // Save with a `path` writes there, checked above; with anything else (an array, which it
+        // ignores) it writes the open project's file.
+        if IMPLICIT_WRITES.contains(&id) && !(gave_a_file && id == "file.save") {
             lookups.push(if id == "file.save" || id == "file.incrementAndSave" { Lookup::ProjectFile } else { Lookup::RenderOutputs });
+        }
+        // Revert reads the open project's file again, wherever it is.
+        if id == "file.revert" {
+            lookups.push(Lookup::ProjectRead);
         }
         Ok(lookups)
     }
@@ -402,6 +445,8 @@ impl Confinement {
                 Some(p) => self.check(p, Access::Write).map(drop),
                 None => Err(Error::BadArgs("the project has no file yet: give `path` (Save As) inside an automation write root".into())),
             },
+            // Without a file there is nothing to read; the command says so itself.
+            Lookup::ProjectRead => found.get("path").and_then(Value::as_str).map_or(Ok(()), |p| self.check(p, Access::Read).map(drop)),
             // A saved project's default output sits beside it, and rendering checks it then.
             Lookup::QueueDefault => match found.get("path").and_then(Value::as_str) {
                 Some(_) => Ok(()),
@@ -493,8 +538,15 @@ impl FootageSource for ConfinedFootage {
         self.readable(footage) && self.inner.reads_rows(footage, t)
     }
     /// The frame as 8-bit levels, or `None` when the footage lies outside the allowed roots.
-    fn frame8(&self, item: ItemId, footage: &Footage, t: Tick, float: FloatCurve) -> Option<Arc<effectcraft_engine::render::disk_cache::Frame8>> {
-        self.readable(footage).then(|| self.inner.frame8(item, footage, t, float)).flatten()
+    fn frame8(
+        &self,
+        item: ItemId,
+        footage: &Footage,
+        t: Tick,
+        size: Option<(u32, u32)>,
+        float: FloatCurve,
+    ) -> Option<Arc<effectcraft_engine::render::disk_cache::Frame8>> {
+        self.readable(footage).then(|| self.inner.frame8(item, footage, t, size, float)).flatten()
     }
     /// The footage audio from the inner source, or `None` when the footage lies outside the allowed roots.
     fn audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Option<Vec<f32>> {
@@ -927,6 +979,21 @@ mod tests {
         let steps = serde_json::json!({"steps": [{"command": "file.saveAs", "params": {"path": saved}}, {"command": "edit.undo"}]});
         assert!(c.check_command("engine.batch", &steps).is_ok());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeline_export_requires_a_writable_media_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let doc = out.join("Cut.xml");
+        std::fs::write(&doc, b"previous timeline").unwrap();
+        let link = dir.path().join("Cut.xml");
+        std::os::unix::fs::symlink(&doc, &link).unwrap();
+        let c = Confinement::new(&[], &[out]).unwrap();
+        assert!(c.check_command("file.exportTimeline", &serde_json::json!({"path":doc})).is_ok());
+        assert!(c.check_command("file.exportTimeline", &serde_json::json!({"path":link})).is_err());
     }
 
     #[cfg(unix)]

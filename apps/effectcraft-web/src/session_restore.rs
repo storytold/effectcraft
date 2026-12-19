@@ -30,7 +30,10 @@ pub(crate) type Translate<'a> = &'a dyn Fn(&str, &[&dyn Display]) -> String;
 
 pub(crate) fn restore(s: &mut Session, config: &dyn ConfigStore, translate: Translate<'_>) -> Result<Option<Restored>, ProjectError> {
     let (Some(json), Some(meta)) = (config.read(SNAPSHOT), config.read(SNAPSHOT_META)) else { return Ok(None) };
-    let meta: SnapshotMeta = serde_json::from_str(&meta).unwrap_or_default();
+    let (meta, problem) = SnapshotMeta::parse(&meta);
+    if let Some(problem) = problem {
+        log::warn!("restoring the last session: {problem}");
+    }
     let mut project = Project::from_json(&json)?;
     let restored = if project.settings.reverse_layout < REVERSE_LAYOUT_AE { Restored::CheckedOldLayout } else { Restored::CurrentLayout };
     let (moved, unchanged) = effectcraft_engine::repair_old_time_reverse(&mut project);

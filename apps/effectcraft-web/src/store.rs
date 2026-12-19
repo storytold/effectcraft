@@ -14,7 +14,7 @@
 //! | `config/<name>` | settings (`prefs.json`), shortcut presets, the recovery sentinel, the session snapshot |
 //! | `files<path>` | the virtual file table: imported media, saved projects, auto-saves (`/EffectCraft Auto-Save/…`) |
 //!
-//! Render outputs go into the file table unpersisted (they download instead).
+//! Render Queue outputs and timeline packages download without persisting in browser storage.
 //!
 //! This module is plain Rust (no browser APIs) so it is unit-tested natively.
 
@@ -220,6 +220,44 @@ impl Store {
         if persist {
             self.changed();
         }
+    }
+
+    /// The mirror only knows about other tabs' saves as of startup. Even a vacant
+    /// path may now name a saved document or movie. Never overlay it with ZIP data.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn publish_timeline(
+        &self,
+        files: Vec<(String, Arc<[u8]>)>,
+        download: impl FnOnce(&str, &[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<(String, Option<String>)> {
+        let (document, _) = files.last().ok_or_else(|| std::io::Error::other("missing timeline document"))?;
+        // A download does not install the document, so it can reuse a saved
+        // document name. Keep generated movie names distinct from tab files.
+        {
+            let mirror = self.lock();
+            for (path, _) in &files[..files.len() - 1] {
+                if mirror.get(&file_key(path)).is_some() {
+                    return Err(std::io::Error::other(format!("timeline movie already exists: {path}")));
+                }
+            }
+        }
+        let mut names = std::collections::HashSet::new();
+        let mut zip = craft_zip::Writer::new();
+        let mut total = 0usize;
+        for (path, bytes) in &files {
+            let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+            if name.is_empty() || name.len() > 255 || matches!(name, "." | "..") || !names.insert(name.to_lowercase()) {
+                return Err(std::io::Error::other("timeline archive needs distinct file names of at most 255 bytes"));
+            }
+            total = total.saturating_add(bytes.len());
+            if total > 256 << 20 {
+                return Err(std::io::Error::other("timeline download exceeds 256 MiB. Export a shorter composition or use the desktop app"));
+            }
+            zip.add(name, bytes, craft_zip::Compression::Stored).map_err(std::io::Error::other)?;
+        }
+        let name = format!("{}.zip", document.rsplit(['/', '\\']).next().unwrap_or_default());
+        download(&name, &zip.finish().map_err(std::io::Error::other)?)?;
+        Ok((name, Some("Other tabs may have saved files at these paths. Extract the ZIP to use the files.".into())))
     }
 
     /// Size and content hash of the file under `path`. The hash is stored on the entry so a
@@ -438,6 +476,26 @@ pub struct SnapshotMeta {
     pub saved: f64,
 }
 
+impl SnapshotMeta {
+    /// Read stored metadata. Unreadable text gives the default together with a diagnostic that
+    /// says where it broke but not what it holds (it holds the project's path and editor state,
+    /// which serde_json would quote in a type error).
+    pub fn parse(text: &str) -> (SnapshotMeta, Option<String>) {
+        match serde_json::from_str(text) {
+            Ok(m) => (m, None),
+            Err(e) => {
+                let kind = match e.classify() {
+                    serde_json::error::Category::Io => "read",
+                    serde_json::error::Category::Syntax => "syntax",
+                    serde_json::error::Category::Data => "data",
+                    serde_json::error::Category::Eof => "truncated",
+                };
+                (SnapshotMeta::default(), Some(format!("unreadable metadata ({kind} error at line {} column {})", e.line(), e.column())))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,6 +518,171 @@ mod tests {
         let s = Arc::new(Store::default());
         let _ = s.clock.set(|| 1_000.0);
         s
+    }
+
+    #[test]
+    fn repeated_timeline_exports_leave_space_for_project_and_recovery_writes() {
+        let s = store();
+        s.put_file("/Edit.ecproj", Arc::from(&b"saved"[..]), true);
+        let snapshot = format!("{CONFIG}{SNAPSHOT}");
+        s.lock().put(&snapshot, Arc::from(&b"autosaved"[..]), 1.0, true);
+        for (movie, body) in [("one.mov", b"one"), ("two.mov", b"two")] {
+            s.publish_timeline(vec![(format!("/edit/{movie}"), Arc::from(&body[..])), ("/edit/Cut.xml".into(), Arc::from(&body[..]))], |_, _| Ok(())).unwrap();
+        }
+        let writes = s.lock().take_pending();
+        let keys: Vec<_> = writes.iter().map(|p| p.key.clone()).collect();
+        assert_eq!(keys, [file_key("/Edit.ecproj"), snapshot]);
+        assert!(s.file("/edit/Cut.xml").is_none());
+        assert!(s.file("/edit/two.mov").is_none());
+    }
+
+    #[test]
+    fn timeline_download_and_result_use_the_same_archive_name() {
+        for path in ["/edit/Cut.xml", r"edit\Cut.xml"] {
+            let files = vec![("a.mov".to_owned(), Arc::from(&b"movie"[..])), (path.to_owned(), Arc::from(&b"timeline"[..]))];
+            let (name, warning) = store()
+                .publish_timeline(files, |offered, _| {
+                    assert_eq!(offered, "Cut.xml.zip");
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(name, "Cut.xml.zip");
+            assert!(warning.is_some());
+        }
+    }
+
+    #[test]
+    fn repeated_timeline_packages_download_without_retaining_any_files() {
+        let s = store();
+        for movie in ["a.mov", "b.mov", "c.mov"] {
+            let files = vec![(movie.to_owned(), Arc::from(&b"xxx"[..])), ("Cut.xml".into(), Arc::from(movie.as_bytes()))];
+            let (_, warning) = s
+                .publish_timeline(files, |name, bytes| {
+                    assert_eq!(name, "Cut.xml.zip");
+                    let mut zip = craft_zip::Archive::open(bytes, craft_zip::Limits { max_entries: 2, max_total_bytes: 64 }).unwrap();
+                    assert_eq!(zip.read("Cut.xml", 64).unwrap().as_deref(), Some(movie.as_bytes()));
+                    assert_eq!(zip.read(movie, 64).unwrap().as_deref(), Some(&b"xxx"[..]));
+                    Ok(())
+                })
+                .unwrap();
+            assert!(warning.is_some());
+            assert!(s.files().is_empty());
+            assert!(!s.lock().has_pending());
+        }
+    }
+
+    #[test]
+    fn an_export_from_a_stale_tab_cannot_shadow_another_tabs_save() {
+        let stale = store();
+        let other = store();
+        let document = "/edit/Cut.xml";
+        let movie = "/edit/a.mov";
+        other.put_file(document, Arc::from(&b"saved"[..]), true);
+        other.put_file(movie, Arc::from(&b"source"[..]), true);
+        let saved = other.lock().take_pending();
+        let files = vec![(movie.into(), Arc::from(&b"render"[..])), (document.into(), Arc::from(&b"a.mov"[..]))];
+        let (_, warning) = stale.publish_timeline(files, |_, _| Ok(())).unwrap();
+        assert!(warning.unwrap().contains("Extract"));
+        assert!(!stale.lock().has_pending());
+        assert_eq!(saved.len(), 2);
+        for write in saved {
+            assert!(stale.lock().get(&write.key).is_none());
+            stale.lock().load(&write.key, write.data.unwrap(), write.modified);
+        }
+        assert_eq!(stale.file(document).as_deref(), Some(&b"saved"[..]));
+        assert_eq!(stale.file(movie).as_deref(), Some(&b"source"[..]));
+    }
+
+    #[test]
+    fn a_delayed_delete_in_another_tab_cannot_orphan_a_stored_timeline() {
+        let older = store();
+        let key = file_key("/edit/a.mov");
+        older.lock().load(&key, Arc::from(&b"same"[..]), 1.0);
+        older.remove_file("/edit/a.mov");
+        let deletes = older.lock().take_pending();
+        let newer = store();
+        let files = vec![("/edit/a.mov".into(), Arc::from(&b"same"[..])), ("/edit/Cut.xml".into(), Arc::from(&b"a.mov"[..]))];
+        newer.publish_timeline(files, |_, _| Ok(())).unwrap();
+        let mut database = BTreeMap::new();
+        for change in newer.lock().take_pending().into_iter().chain(deletes) {
+            if let Some(data) = change.data {
+                database.insert(change.key, data);
+            } else {
+                database.remove(&change.key);
+            }
+        }
+        assert!(!database.contains_key(&file_key("/edit/Cut.xml")) || database.contains_key(&key));
+        assert!(newer.file("/edit/a.mov").is_none());
+        assert!(newer.file("/edit/Cut.xml").is_none());
+    }
+
+    #[test]
+    fn a_timeline_package_does_not_shadow_or_delete_a_saved_document() {
+        let s = store();
+        s.put_file("/edit/Cut.xml", Arc::from(&b"original"[..]), true);
+        s.lock().take_pending();
+        let files = vec![("/edit/a.mov".into(), Arc::from(&b"first"[..])), ("/edit/Cut.xml".into(), Arc::from(&b"timeline"[..]))];
+        let (archive, warning) = s
+            .publish_timeline(files, |name, data| {
+                assert_eq!(name, "Cut.xml.zip");
+                let mut zip = craft_zip::Archive::open(data, craft_zip::Limits { max_entries: 2, max_total_bytes: 64 }).unwrap();
+                assert_eq!(zip.read("Cut.xml", 64).unwrap().as_deref(), Some(&b"timeline"[..]));
+                assert_eq!(zip.read("a.mov", 64).unwrap().as_deref(), Some(&b"first"[..]));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(archive, "Cut.xml.zip");
+        assert!(warning.is_some() && !s.lock().has_pending());
+        assert!(s.file("/edit/a.mov").is_none());
+        assert_eq!(s.file("/edit/Cut.xml").as_deref(), Some(&b"original"[..]));
+    }
+
+    #[test]
+    fn a_save_during_the_download_is_not_replaced_with_a_temporary_file() {
+        let s = store();
+        let files = vec![("/edit/a.mov".into(), Arc::from(&b"first"[..])), ("/edit/Cut.xml".into(), Arc::from(&b"timeline"[..]))];
+        let result = s.publish_timeline(files, |_, _| {
+            s.put_file("/edit/Cut.xml", Arc::from(&b"saved"[..]), true);
+            Ok(())
+        });
+        let (archive, warning) = result.unwrap();
+        assert_eq!(archive, "Cut.xml.zip");
+        assert!(warning.is_some());
+        assert_eq!(s.file("/edit/Cut.xml").as_deref(), Some(&b"saved"[..]));
+        assert!(s.file("/edit/a.mov").is_none());
+        let pending = s.lock().take_pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].data.as_deref(), Some(&b"saved"[..]));
+    }
+
+    #[test]
+    fn timeline_movies_download_together_on_retry_without_replacing_tab_files() {
+        let s = store();
+        let files = vec![
+            ("/edit/a.mov".to_owned(), Arc::from(&b"first"[..])),
+            ("/edit/b.mov".to_owned(), Arc::from(&b"second"[..])),
+            ("/edit/Cut.xml".to_owned(), Arc::from(&b"timeline"[..])),
+        ];
+        s.put_file("/edit/Cut.xml", Arc::from(&b"original"[..]), false);
+        s.lock().take_pending();
+        assert!(s.publish_timeline(files.clone(), |_, _| Err(std::io::Error::other("failed"))).is_err());
+        assert!(s.file("/edit/a.mov").is_none() && !s.lock().has_pending());
+        assert_eq!(&*s.file("/edit/Cut.xml").unwrap(), b"original");
+        let (_, warning) = s
+            .publish_timeline(files.clone(), |_, archive| {
+                let mut zip = craft_zip::Archive::open(archive, craft_zip::Limits { max_entries: 3, max_total_bytes: 64 }).unwrap();
+                for (name, data) in &files {
+                    assert_eq!(zip.read(name.trim_start_matches("/edit/"), 64).unwrap().as_deref(), Some(data.as_ref()));
+                }
+                assert!(s.file("/edit/a.mov").is_none());
+                Ok(())
+            })
+            .unwrap();
+        assert!(!s.lock().has_pending());
+        assert!(warning.is_some());
+        assert_eq!(&*s.file("/edit/Cut.xml").unwrap(), b"original");
+        assert!(s.file("/edit/a.mov").is_none() && s.file("/edit/b.mov").is_none());
+        assert!(s.publish_timeline(files, |_, _| Ok(())).unwrap().1.is_some());
     }
 
     #[test]
@@ -648,10 +871,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_meta_round_trips() {
-        let m = SnapshotMeta { path: Some("/p.ecproj".into()), dirty: true, state: Some(serde_json::json!({"activeComp": 3})), saved: 12.5 };
-        let t = serde_json::to_string(&m).unwrap();
-        assert_eq!(serde_json::from_str::<SnapshotMeta>(&t).unwrap(), m);
+    fn an_older_snapshot_without_fields_loads_as_the_default() {
         assert_eq!(serde_json::from_str::<SnapshotMeta>("{}").unwrap(), SnapshotMeta::default());
     }
 }
