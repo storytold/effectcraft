@@ -4305,8 +4305,14 @@ mod tests {
         let purged = dc.clear();
         assert!(purged.is_empty(), "nothing is left to delete later");
         let (live, aside) = files_in(&dc);
+        // The write queued meanwhile may already be publishing when clear returns: its
+        // temporary file beside the final path is that write landing, not a purged entry
+        // left behind (#5161).
+        let queued_path = dc.path(Kind::Frame, 7);
+        let publishing =
+            |f: &PathBuf| f.parent() == queued_path.parent() && f.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("{:032x}.tmp.", 7)));
         assert!(
-            aside.is_empty() && live.iter().all(|f| *f == dc.path(Kind::Frame, 7)),
+            aside.is_empty() && live.iter().all(|f| *f == queued_path || publishing(f)),
             "{live:?}: deleted before clear returned, but for the write queued meanwhile"
         );
         assert_eq!(purged.delete(|_, _| false), Some(0));
