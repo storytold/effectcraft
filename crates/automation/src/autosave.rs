@@ -30,7 +30,7 @@ impl AutoSave {
         if base.to_str().is_none() {
             return Err(std::io::Error::other("the MCP auto-save folder must be valid UTF-8; set EFFECTCRAFT_CONFIG_DIR to a UTF-8 path"));
         }
-        std::fs::create_dir_all(&base)?;
+        create_private_dir(&base, true)?;
         let previous = previous_sessions(&base);
         let folder = unique_folder(&base)?;
         Ok(Self { folder, latest: None, error: None, previous, manifest: None })
@@ -84,13 +84,24 @@ impl AutoSave {
     }
 }
 
+/// Create `dir` and, with `parents`, any missing parent. On Unix every folder made here is
+/// owner-only (`0o700`): checkpoints are unsaved projects, and with the default mode other
+/// accounts on the machine could read them. A folder that already exists keeps its mode.
+fn create_private_dir(dir: &Path, parents: bool) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(parents);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
 fn unique_folder(base: &Path) -> std::io::Result<PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     for _ in 0..100 {
         let folder = base.join(format!("{}-{stamp}-{}", autosave::pid(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        match std::fs::create_dir(&folder) {
+        match create_private_dir(&folder, false) {
             Ok(()) => return Ok(folder),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
