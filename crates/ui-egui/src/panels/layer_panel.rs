@@ -41,13 +41,18 @@ struct Tex {
     rect: [f64; 4],
 }
 
-/// Pan movement for a held middle button. The pan follows the pointer wherever it goes once the
-/// press began over the canvas `area` (as the Timeline's middle-drag pan does); `None` when the
-/// press began elsewhere, in the press frame (movement from before the press is not part of the
-/// drag), or when the delta is zero / not finite.
-fn middle_pan_delta(area: Rect, press_origin: Option<Pos2>, pressed: bool, delta: egui::Vec2) -> Option<egui::Vec2> {
+/// Pan movement for a middle-button drag. The pan follows the pointer wherever it goes once the
+/// press began on this panel's canvas (`owns`, decided at the press and kept until the release, as
+/// the Timeline's middle-drag pan does); `None` when the press began elsewhere, in the press frame
+/// (movement from before the press is not part of the drag), or when the delta is zero / not finite.
+fn middle_pan_delta(owns: bool, pressed: bool, delta: egui::Vec2) -> Option<egui::Vec2> {
     let d = if pressed { egui::Vec2::ZERO } else { delta };
-    (press_origin.is_some_and(|p| area.contains(p)) && d.x.is_finite() && d.y.is_finite() && d != egui::Vec2::ZERO).then_some(d)
+    (owns && d.x.is_finite() && d.y.is_finite() && d != egui::Vec2::ZERO).then_some(d)
+}
+
+/// The `egui::Id` under which the panel keeps whether the current middle press began on its canvas.
+fn middle_owner_id() -> egui::Id {
+    egui::Id::unique("layer-panel-middle-owner")
 }
 
 /// What a render is for: (revision, project epoch, comp, layer, time, view, scale).
@@ -451,13 +456,28 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // A middle-drag pans with any tool for as long as the button is held, even once the pointer has
     // left the canvas; painting and Roto Brush strokes don't run meanwhile (they would otherwise
     // start a stroke from the middle-press point, #2896).
-    if ui.input(|i| i.pointer.middle_down()) {
-        let (press, pressed, delta) = ui.input(|i| (i.pointer.press_origin(), i.pointer.button_pressed(egui::PointerButton::Middle), i.pointer.delta()));
-        if let Some(d) = middle_pan_delta(area, press, pressed, delta) {
+    // The press decides once whether this canvas owns the drag (the pointer is over it and not under
+    // another window); the shared `press_origin()` is not used, as other buttons overwrite it.
+    let (middle, pressed, released, delta) = ui.input(|i| {
+        let p = &i.pointer;
+        (p.middle_down(), p.button_pressed(egui::PointerButton::Middle), p.button_released(egui::PointerButton::Middle), p.delta())
+    });
+    if pressed {
+        ui.data_mut(|d| d.insert_temp(middle_owner_id(), hovered));
+    }
+    if middle || released {
+        let owns = ui.data(|d| d.get_temp::<bool>(middle_owner_id())).unwrap_or(false);
+        // The release frame's movement counts too: `middle_down()` is already false in it.
+        if let Some(d) = middle_pan_delta(owns, pressed, delta) {
             app.ui.layer_zoom.get_or_insert(zoom as f32);
             app.ui.layer_pan = [pan.x + d.x, pan.y + d.y];
         }
-        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        if released {
+            ui.data_mut(|d| d.remove::<bool>(middle_owner_id()));
+        }
+        if middle {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
         return;
     }
     let space = super::space_hand(&ctx);
@@ -556,26 +576,19 @@ mod tests {
 
     #[test]
     fn middle_pan_follows_a_press_on_the_canvas_and_ignores_the_press_frame() {
-        let area = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0));
-        let inside = Some(pos2(50.0, 50.0));
         let d = vec2(3.0, -2.0);
         // The pan keeps going whatever the pointer's current position is (it may be off the canvas).
-        assert_eq!(middle_pan_delta(area, inside, false, d), Some(d));
-        // A middle press that began in another panel doesn't pan this one.
-        assert_eq!(middle_pan_delta(area, Some(pos2(150.0, 50.0)), false, d), None);
-        assert_eq!(middle_pan_delta(area, None, false, d), None);
-        assert_eq!(middle_pan_delta(area, inside, true, d), None);
-        assert_eq!(middle_pan_delta(area, inside, false, vec2(f32::NAN, 1.0)), None);
-        assert_eq!(middle_pan_delta(area, inside, false, egui::Vec2::ZERO), None);
-        assert_eq!(middle_pan_delta(area, inside, false, vec2(1.0, f32::INFINITY)), None);
-        assert_eq!(middle_pan_delta(area, inside, false, vec2(f32::NEG_INFINITY, 0.0)), None);
+        assert_eq!(middle_pan_delta(true, false, d), Some(d));
+        // A middle press that began in another panel (or under a window) doesn't pan this one.
+        assert_eq!(middle_pan_delta(false, false, d), None);
+        assert_eq!(middle_pan_delta(true, true, d), None);
+        assert_eq!(middle_pan_delta(true, false, vec2(f32::NAN, 1.0)), None);
+        assert_eq!(middle_pan_delta(true, false, egui::Vec2::ZERO), None);
+        assert_eq!(middle_pan_delta(true, false, vec2(1.0, f32::INFINITY)), None);
+        assert_eq!(middle_pan_delta(true, false, vec2(f32::NEG_INFINITY, 0.0)), None);
         // Movement along one axis only still pans.
-        assert_eq!(middle_pan_delta(area, inside, false, vec2(4.0, 0.0)), Some(vec2(4.0, 0.0)));
-        assert_eq!(middle_pan_delta(area, inside, false, vec2(0.0, -4.0)), Some(vec2(0.0, -4.0)));
-        // A press exactly on the canvas edge counts as on the canvas; one just past it does not.
-        assert_eq!(middle_pan_delta(area, Some(pos2(0.0, 0.0)), false, d), Some(d));
-        assert_eq!(middle_pan_delta(area, Some(pos2(100.0, 100.0)), false, d), Some(d));
-        assert_eq!(middle_pan_delta(area, Some(pos2(100.5, 50.0)), false, d), None);
+        assert_eq!(middle_pan_delta(true, false, vec2(4.0, 0.0)), Some(vec2(4.0, 0.0)));
+        assert_eq!(middle_pan_delta(true, false, vec2(0.0, -4.0)), Some(vec2(0.0, -4.0)));
     }
 }
 
