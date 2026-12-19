@@ -1251,3 +1251,28 @@ fn essential_property_names_are_not_translated() {
     assert!(chinese.iter().any(|t| t == "Position"), "the control name was translated in {chinese:?}");
     assert!(!chinese.iter().any(|t| t == "位置"), "{chinese:?}");
 }
+
+/// #5009: in the Source Name column a text layer shows its text. A duplicate whose text is edited
+/// shows the new text there, the original keeps its own, and a custom Layer Name stays as it is.
+#[test]
+fn source_name_shows_a_duplicated_text_layers_own_text() {
+    let mut app = app();
+    let id = app.session.execute("layer.newText", json!({"text": "Introduction"})).unwrap()["layer"].as_u64().unwrap();
+    app.session.execute("layer.select", json!({"layers": [id]})).unwrap();
+    app.session.execute("edit.duplicate", json!({})).unwrap();
+    let comp = app.session.active_comp().unwrap();
+    let copy = comp.layers.iter().find(|l| l.id.0 != id && l.text_source_name(app.session.time()).is_some()).unwrap().id.0;
+    app.session.execute("layer.setText", json!({"layer": copy, "text": "Installation"})).unwrap();
+    let names = |app: &EffectcraftApp| {
+        let comp = app.session.active_comp().unwrap();
+        let name = |l: u64| display_name(app, comp.layer(LayerId(l)).unwrap());
+        (name(id), name(copy))
+    };
+    app.ui.timeline.source_name = true;
+    assert_eq!(names(&app), ("Introduction".to_string(), "Installation".to_string()));
+    // A Layer Name the user gave is shown in the Layer Name column only.
+    app.session.execute("layer.rename", json!({"layer": copy, "name": "Chapter 2"})).unwrap();
+    assert_eq!(names(&app).1, "Installation");
+    app.ui.timeline.source_name = false;
+    assert_eq!(names(&app).1, "Chapter 2");
+}
