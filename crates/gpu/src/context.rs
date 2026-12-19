@@ -1785,6 +1785,7 @@ impl GpuContext {
             return None;
         }
         self.transfers.count(true, img.data.len() * 16);
+        crate::transfers::uploaded(img.data.len() * 16);
         // A texture from the pool's shared free list: no open encoder can still read it, and the
         // copy below runs before anything recorded after this call.
         let (g, _) = self.pooled(img.width, img.height, UPLOAD_OWNER);
@@ -2357,11 +2358,12 @@ impl<'g> Enc<'g> {
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         self.submit();
-        let out = self
-            .g
-            .read_mapped(&buf, self.last_submit.clone(), |view| read(view, row, padded as usize, h as usize))
-            .map_err(|e| log::error!("gpu texture readback: {e}"))
-            .ok()?;
+        let timer = crate::transfers::Readback::texture(texture, &layout);
+        let result = self.g.read_mapped(&buf, self.last_submit.clone(), |view| read(view, row, padded as usize, h as usize));
+        if let Some(timer) = timer {
+            timer.finish_sync(&result);
+        }
+        let out = result.map_err(|e| log::error!("gpu texture readback: {e}")).ok()?;
         // Keep a few staging buffers per size (frames read back at the same size every time).
         // Layers whose bounds change every frame read back at a new size each time: drop the
         // other sizes once over budget, or mapped host memory grows for the whole render (#2081).
@@ -2409,7 +2411,11 @@ impl<'g> Enc<'g> {
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         self.submit();
+        let timer = crate::transfers::Readback::texture(texture, &layout);
         self.g.map_readback(&buf, row as usize, padded as usize, h as usize, move |r| {
+            if let Some(timer) = timer {
+                timer.finish_async(&r);
+            }
             done(r.map_err(|e| log::error!("gpu texture readback: {e}")).ok());
         });
         #[cfg(not(target_arch = "wasm32"))]
