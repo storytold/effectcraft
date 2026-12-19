@@ -391,18 +391,45 @@ impl Accepted {
         let mut out = Vec::new();
         for (path, slot) in self.map.lock().unwrap_or_else(PoisonError::into_inner).iter_mut() {
             let Some(prior) = &slot.prior else { continue };
-            let swap = if wants_picture(path) {
-                (slot.current.picture == Some(false) || slot.current.unreadable) && prior.picture == Some(true)
-            } else {
-                slot.current.picture == Some(true) && (prior.picture == Some(false) || prior.unreadable)
-            };
-            if swap && let Some(prior) = slot.prior.take() {
+            if prefers_prior(&slot.current, prior, wants_picture(path))
+                && let Some(prior) = slot.prior.take()
+            {
                 slot.prior = Some(std::mem::replace(&mut slot.current, prior));
                 slot.current.version = self.own_version();
                 out.push((path.clone(), slot.current.bytes.clone()));
             }
         }
         out
+    }
+
+    /// What a frame worker rendering a job must decode for `path`, given whether some edit
+    /// of the path in the job's own project plays the picture clock (`wants_picture`): of
+    /// the accepted revision and its kept prior, the one [`Accepted::reconcile`] would
+    /// pick for that project, chosen without swapping anything. A job is rendered from a
+    /// snapshot that can be older than the page's project (a frame queued before an
+    /// Undo, a disk-cache miss rendered later), so its choice must not change what the
+    /// page plays; the page's own per-frame reconcile does that for the current project.
+    /// Falls back to the table's entry for a path the pool was never given, as
+    /// [`Accepted::for_worker`] does.
+    pub fn for_job(&self, store: &Store, path: &str, wants_picture: bool) -> Option<(Arc<[u8]>, u64)> {
+        if let Some(slot) = self.map.lock().unwrap_or_else(PoisonError::into_inner).get(&canonical_path(path)) {
+            let entry = match &slot.prior {
+                Some(prior) if prefers_prior(&slot.current, prior, wants_picture) => prior,
+                _ => &slot.current,
+            };
+            return Some((entry.bytes.clone(), entry.version));
+        }
+        store.file_versioned(path)
+    }
+}
+
+/// Whether a project that does (`wants_picture`) or does not want the picture clock for a
+/// path plays its kept `prior` revision instead of the accepted `current` one.
+fn prefers_prior(current: &Entry, prior: &Entry, wants_picture: bool) -> bool {
+    if wants_picture {
+        (current.picture == Some(false) || current.unreadable) && prior.picture == Some(true)
+    } else {
+        current.picture == Some(true) && (prior.picture == Some(false) || prior.unreadable)
     }
 }
 
@@ -580,6 +607,49 @@ mod tests {
         // Deletion forgets both revisions.
         assert!(accepted.remove("/a.mpg"));
         assert_eq!(accepted.for_worker(&s, "/a.mpg"), None);
+    }
+
+    /// A frame job rendered from an older project snapshot is sent the revision its own
+    /// project plays, without changing what the page plays: the page's selection follows
+    /// the current project alone, however many stale jobs are rendered after an edit.
+    #[test]
+    fn a_stale_frame_job_does_not_change_the_current_selection() {
+        use effectcraft_engine::project::{Footage, ItemKind, Project};
+        let (s, accepted) = (store(), Accepted::default());
+        let old: Arc<[u8]> = Arc::from(&b"picture clock"[..]);
+        let new: Arc<[u8]> = Arc::from(&b"indexed only"[..]);
+        // A reload moved the only edit of the path off the picture clock: the page plays
+        // the indexed replacement and keeps the picture-clock revision beside it.
+        accepted.record_probed("/a.mpg", old.clone(), 1, Some(true));
+        accepted.record_probed("/a.mpg", new.clone(), 2, Some(false));
+        let footage = |mpeg_picture_clock| Footage { path: "a.mpg".into(), mpeg_picture_clock, ..Default::default() };
+        let project = |mpeg_picture_clock| {
+            let mut p = Project::default();
+            p.add_item("A", Default::default(), None, ItemKind::Footage(footage(mpeg_picture_clock)));
+            p
+        };
+        let (before, current) = (PicturePaths::from_project(&project(true)), PicturePaths::from_project(&project(false)));
+
+        // A job queued before the reload still renders the picture-clock edit.
+        let (bytes, version) = accepted.for_job(&s, "/a.mpg", before.has_sibling("/a.mpg", false)).unwrap();
+        assert!(Arc::ptr_eq(&bytes, &old) && version == 1, "the stale job gets the revision its project plays");
+        let (bytes, version) = accepted.for_worker(&s, "/a.mpg").unwrap();
+        assert!(Arc::ptr_eq(&bytes, &new) && version == 2, "the page still plays the replacement, under its version");
+        assert!(accepted.reconcile(|p| current.has_sibling(p, false)).is_empty(), "the current project's selection is unchanged");
+        // A job from the current project gets what the page plays.
+        let (bytes, _) = accepted.for_job(&s, "a.mpg", current.has_sibling("a.mpg", false)).unwrap();
+        assert!(Arc::ptr_eq(&bytes, &new));
+
+        // After Undo the page plays the picture-clock revision; a stale indexed job leaves it.
+        assert_eq!(accepted.reconcile(|p| before.has_sibling(p, false)).len(), 1);
+        let (bytes, _) = accepted.for_job(&s, "/a.mpg", current.has_sibling("/a.mpg", false)).unwrap();
+        assert!(Arc::ptr_eq(&bytes, &new), "the stale indexed job gets the replacement");
+        assert!(accepted.for_worker(&s, "/a.mpg").is_some_and(|(b, _)| Arc::ptr_eq(&b, &old)), "the page keeps the picture-clock revision");
+        assert!(accepted.reconcile(|p| before.has_sibling(p, false)).is_empty());
+
+        // A path the pool was never given comes from the table, as for any worker.
+        s.put_file("/b.png", Arc::from(&b"px"[..]), true);
+        assert_eq!(accepted.for_job(&s, "/b.png", false), s.file_versioned("/b.png"));
     }
 
     /// An install whose clock was not measured neither snapshots nor drops a kept revision,

@@ -64,6 +64,13 @@ pub fn get_for_worker(path: &str) -> Option<(Arc<[u8]>, u64)> {
     ACCEPTED.for_worker(&STORE, path)
 }
 
+/// What a frame worker rendering a job must decode for `path`, chosen for the job's own
+/// project (`picture`: its picture-clock edits) without changing what the page plays
+/// ([`Accepted::for_job`]).
+pub fn get_for_job(path: &str, picture: &PicturePaths) -> Option<(Arc<[u8]>, u64)> {
+    ACCEPTED.for_job(&STORE, path, picture.has_sibling(path, false))
+}
+
 /// Install `bytes` in `pool` under both spellings of `path`'s canonical form
 /// (`/clip.mpg` and `clip.mpg` are one file in the table and for the workers, but the
 /// pool keys bytes by the raw spelling an edit uses): installing only one spelling
@@ -658,6 +665,11 @@ impl effectcraft_engine::Importer for WebImporter {
     }
     fn probe_noting(&self, path: &str) -> Result<(Footage, Option<String>), String> {
         self.probe_bytes(path, None, path)
+    }
+    fn reload_begins(&self, project: &Project) {
+        // The sibling guard and the accepted revision follow the project as of this
+        // command: an Undo earlier in the same batch is not reconciled per frame yet.
+        reconcile_accepted(project);
     }
     fn probe_reload(&self, path: &str, picture: bool) -> Result<(Footage, Option<String>), String> {
         self.probe_bytes(path, Some(picture), path)

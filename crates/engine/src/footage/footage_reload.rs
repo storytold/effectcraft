@@ -274,6 +274,9 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool) -> crate::Result<(usi
     let Some(importer) = s.importer.clone() else {
         return Err(crate::EngineError::Other("media import is not available in this build".into()));
     };
+    // The importer's view of the project is the one at this command, not the one of the
+    // last frame: an Undo earlier in the same batch may have put a picture-clock edit back.
+    importer.reload_begins(&s.project);
     let mut updates = vec![];
     let mut paths = BTreeSet::new();
     let mut failed = BTreeSet::new();
@@ -818,6 +821,64 @@ mod watcher_tests {
         let toasts: Vec<_> =
             s.drain_events().into_iter().filter_map(|e| if let crate::Event::Toast { message, error } = e { Some((message, error)) } else { None }).collect();
         assert_eq!(toasts, vec![("both.ts: another edit uses the MPEG picture clock".to_string(), true)]);
+    }
+
+    /// Reload Footage hands the importer the project as of the command, so an Undo earlier
+    /// in the same batch counts: a shared-source importer whose view of the picture-clock
+    /// edits is only refreshed between batches (the browser's, per frame) would otherwise
+    /// let an indexed reload commit new metadata beside the picture-clock edit the Undo
+    /// restored.
+    #[test]
+    fn reload_footage_sees_an_undo_earlier_in_the_same_batch() {
+        /// Like the browser's importer: one byte source per path, refusing an indexed
+        /// replacement while another edit of the path plays the picture clock, as of the
+        /// project it was last shown.
+        #[derive(Default)]
+        struct Shared {
+            picture_edits: Mutex<usize>,
+        }
+        impl Shared {
+            fn show(&self, project: &effectcraft_project::Project) {
+                let n = project.items.values().filter(|i| matches!(&i.kind, ItemKind::Footage(f) if f.mpeg_picture_clock)).count();
+                *self.picture_edits.lock().unwrap_or_else(PoisonError::into_inner) = n;
+            }
+        }
+        impl crate::Importer for Shared {
+            fn probe(&self, _: &str) -> Result<Footage, String> {
+                panic!("the indexed edit reloads on its saved clock")
+            }
+            fn reload_begins(&self, project: &effectcraft_project::Project) {
+                self.show(project);
+            }
+            fn probe_with_origin(&self, path: &str, _: bool) -> Result<Footage, String> {
+                if *self.picture_edits.lock().unwrap_or_else(PoisonError::into_inner) > 0 {
+                    return Err(format!("{PICTURE_CLOCK_SIBLING_CONFLICT}{path}: another edit uses the MPEG picture clock"));
+                }
+                Ok(Footage { path: path.into(), kind: FootageKind::Video, width: 128, ..Default::default() })
+            }
+        }
+        let importer = Arc::new(Shared::default());
+        let mut s = Session { importer: Some(importer.clone()), ..Default::default() };
+        let indexed = Footage { path: "both.ts".into(), kind: FootageKind::Video, width: 64, ..Default::default() };
+        let picture = Footage { mpeg_picture_clock: true, ..indexed.clone() };
+        let project = Arc::make_mut(&mut s.project);
+        let a = project.add_item("picture", Default::default(), None, ItemKind::Footage(picture.clone()));
+        let b = project.add_item("indexed", Default::default(), None, ItemKind::Footage(indexed.clone()));
+        // An edit moves A off the picture clock, and a frame shows the importer that project.
+        s.edit("Indexed", None, |proj, _| {
+            if let Some(it) = proj.item_mut(a) {
+                it.kind = ItemKind::Footage(Footage { mpeg_picture_clock: false, ..picture.clone() });
+            }
+            Ok(())
+        })
+        .unwrap();
+        importer.show(&s.project);
+        // One batch: Undo puts A back on the picture clock, then B is reloaded.
+        assert!(s.undo());
+        let result = s.execute("file.reloadFootage", json!({"items": [b.0]})).unwrap();
+        assert_eq!(result["reloaded"], 0, "the restored picture-clock edit refuses the indexed replacement");
+        assert!(matches!(&s.project.item(b).unwrap().kind, ItemKind::Footage(f) if *f == indexed), "B keeps its saved metadata");
+        assert!(matches!(&s.project.item(a).unwrap().kind, ItemKind::Footage(f) if *f == picture), "A keeps the picture clock");
     }
 
     /// The interface is woken for the first stamps of a set and for every change, and for

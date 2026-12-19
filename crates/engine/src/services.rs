@@ -247,6 +247,13 @@ pub trait Importer: Send + Sync {
     fn probe_replacing(&self, path: &str, mpeg_picture_clock: bool, _replaced: &str) -> std::result::Result<effectcraft_project::Footage, String> {
         self.probe_with_origin(path, mpeg_picture_clock)
     }
+    /// A reload (File ▸ Reload Footage, or a changed file's automatic one) is about to probe,
+    /// and `project` is the project as of that command: every earlier edit of the same batch,
+    /// an Undo among them, is in it. An importer that shares one byte source between all
+    /// edits of a path (the browser's) refreshes from it which edits play which clock before
+    /// its probes decide whether a replacement may be installed. File-based importers keep
+    /// the no-op.
+    fn reload_begins(&self, _project: &effectcraft_project::Project) {}
     /// Reload a video on its saved clock and report streams left out of that read.
     fn probe_reload(&self, path: &str, picture: bool) -> std::result::Result<(effectcraft_project::Footage, Option<String>), String> {
         if picture { self.probe_noting(path) } else { self.probe_with_origin(path, false).map(|f| (f, None)) }

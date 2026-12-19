@@ -103,9 +103,11 @@ impl WebFrames {
 
     /// Send `job` to an idle worker.
     fn render(&self, job: RemoteJob, done: RemoteDone) {
-        // The revision this project can play (Undo may have restored a picture-clock edit
-        // whose replacement bytes only play indexed).
-        crate::files::reconcile_accepted(&job.project);
+        // The revision the job's project can play (Undo may have restored a picture-clock
+        // edit whose replacement bytes only play indexed), chosen for this job alone: the
+        // job's snapshot can be older than the page's project, so it must not change what
+        // the page plays or which edits the importer counts.
+        let picture = crate::media_handoff::PicturePaths::from_project(&job.project);
         let r = STATE.with(|s| {
             let mut s = s.borrow_mut();
             s.next_id += 1;
@@ -114,8 +116,8 @@ impl WebFrames {
             // Footage the worker hasn't got yet.
             let w = &mut s.workers[k];
             for p in footage_files(&job.project) {
-                // What the page plays: a deferred replacement in the table is not sent.
-                let Some((d, version)) = crate::files::get_for_worker(&p) else { continue };
+                // What the job's project plays: a deferred replacement in the table is not sent.
+                let Some((d, version)) = crate::files::get_for_job(&p, &picture) else { continue };
                 if w.files.get(&p) == Some(&version) {
                     continue;
                 }
