@@ -5,7 +5,11 @@
 //! IndexedDB where OPFS can't write) is asynchronous. So the app works on a [`Mirror`]: every
 //! stored entry is loaded into memory before the app starts, reads and writes hit the mirror
 //! synchronously, and writes queue up as pending operations that the web host flushes to the
-//! browser in the background (coalesced per key, in order).
+//! browser in the background (coalesced per key, in order). One exception: a replacement
+//! whose prior revision is being kept ([`PRIOR`]) is held back until that prior and its
+//! identity are confirmed stored, so a failed prior write cannot strand its source; and a
+//! kept prior is deleted only once the exact picture-capable table revision that supersedes
+//! it is confirmed stored, so a failed table write cannot strand it either.
 //!
 //! Keys are namespaced:
 //!
@@ -28,6 +32,19 @@ use effectcraft_engine::config::{ConfigStore, FileOps};
 pub const CONFIG: &str = "config/";
 /// Prefix of file-table entries (followed by the absolute path, `files/clip.mp4`).
 pub const FILES: &str = "files";
+/// Prefix of kept prior media revisions (followed by the absolute path, `prior/clip.mpg`):
+/// the picture-clock bytes a replacement superseded, kept beside the file table (never
+/// listed or registered as media) so a picture-clock edit still plays after a restart
+/// ([`crate::media_handoff`]).
+pub const PRIOR: &str = "prior";
+/// Prefix of the identities a kept prior revision was kept against (followed by the
+/// absolute path, `prior-against/clip.mpg`): the size and content hash of each table
+/// revision the prior sits beside, so a prior left behind by a superseded edit is not
+/// revived against a different replacement at restore time. While a replacement is still
+/// held back the entry names both the table revision already in browser storage and the
+/// incoming one (a manifest, collapsed to the incoming one once it commits), so closing
+/// the page mid-replacement cannot strand the stored revision's prior.
+pub const PRIOR_AGAINST: &str = "prior-against";
 /// The session snapshot (project + editor state), written while the app runs and restored
 /// on the next visit.
 pub const SNAPSHOT: &str = "session.ecproj";
@@ -55,14 +72,114 @@ pub struct Pending {
     pub key: String,
     pub data: Option<Arc<[u8]>>,
     pub modified: f64,
+    /// The [`Entry::version`] this write stores (`0` for a delete, which stores no entry):
+    /// what a prior gate or cleanup confirms against, so each advances from its own exact
+    /// key and version's write result, never from an aggregate flush outcome.
+    pub version: u64,
+}
+
+/// How far a kept prior revision's persistence has been confirmed ([`Mirror::confirm_prior`]):
+/// the prior bytes first, then the identity they are kept against. The replacement file
+/// itself is held back until both are confirmed stored, so a failed prior write can never
+/// leave browser storage holding the replacement without the source it stranded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriorStage {
+    Prior,
+    Against,
+}
+
+/// A replacement held back until its kept prior revision is confirmed stored: the entry
+/// versions of the prior bytes and their identity that must reach browser storage first.
+#[derive(Clone, Copy, Debug)]
+struct PriorGate {
+    prior_version: u64,
+    against_version: u64,
+    stage: PriorStage,
+}
+
+/// What confirming a prior gate did ([`Mirror::confirm_prior`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriorConfirm {
+    /// The prior bytes are stored; the identity may flush now. Confirm again once it has.
+    Advanced,
+    /// Both are stored; the replacement may flush now.
+    Complete,
+    /// The exact write this stage waits for is not confirmed stored yet (it failed and
+    /// will be retried, or has not flushed yet): confirm again after the next flush
+    /// settles. An unrelated key's failure does not hold this gate, and this gate's own
+    /// failure holds it however the rest of the flush went.
+    Waiting,
+    /// No such gate (superseded by a newer prior, or the prior was cleared): stop confirming.
+    Superseded,
+}
+
+/// A kept prior's deletion, held until the picture-capable table revision that supersedes
+/// it is confirmed stored ([`Mirror::defer_prior_clear`]): the table entry version that
+/// must commit (`None`: the table entry must be gone from storage), and the prior and
+/// identity entry versions the deletion was scheduled for, so a newer prior placed
+/// meanwhile is never deleted by an older schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PriorCleanup {
+    file_version: Option<u64>,
+    prior_version: u64,
+    against_version: u64,
+}
+
+/// What scheduling a kept prior's deletion did ([`Mirror::defer_prior_clear`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriorClear {
+    /// The superseding table revision is already stored: the prior was deleted now.
+    Cleared,
+    /// The prior stays stored until the exact table revision commits; confirm with
+    /// [`Mirror::confirm_prior_clear`] after each flush settles.
+    Deferred { file_version: Option<u64>, prior_version: u64, against_version: u64 },
+    /// No prior is stored: nothing to delete.
+    NoPrior,
+}
+
+/// What confirming a scheduled prior deletion did ([`Mirror::confirm_prior_clear`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriorClearConfirm {
+    /// The superseding table revision is stored: the prior and its identity were deleted.
+    Cleared,
+    /// That exact table revision is not confirmed stored yet: the prior stays.
+    Waiting,
+    /// The schedule no longer applies (a newer prior or table revision superseded it, or
+    /// the prior was cleared explicitly): stop confirming; the prior stays unless the
+    /// superseding change deletes it under its own schedule.
+    Superseded,
+}
+
+/// What collapsing a prior-against manifest did ([`Mirror::collapse_prior_against`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriorCollapse {
+    /// The manifest now names the committed replacement alone.
+    Collapsed,
+    /// The exact file, prior or manifest write it waits for is not confirmed stored yet.
+    Waiting,
+    /// Nothing to collapse (already collapsed, a newer replacement or gate owns the
+    /// manifest, or the prior is gone): stop confirming.
+    Superseded,
 }
 
 /// The in-memory copy of the store plus the writes not yet flushed.
 #[derive(Default)]
 pub struct Mirror {
     entries: BTreeMap<String, Entry>,
-    /// Keys changed since the last [`Mirror::take_pending`], in first-change order.
+    /// Keys changed since the last [`Mirror::take_pending`], in first-change order. A key a
+    /// prior gate holds back stays here until the gate lets it flush.
     dirty: Vec<String>,
+    /// Replacements held back until their kept prior revision is confirmed stored, by
+    /// canonical path ([`PriorGate`]).
+    prior_gates: BTreeMap<String, PriorGate>,
+    /// Kept-prior deletions held until the superseding table revision is confirmed
+    /// stored, by canonical path ([`PriorCleanup`]).
+    prior_cleanups: BTreeMap<String, PriorCleanup>,
+    /// The entry version last confirmed stored in browser storage, by key: loaded
+    /// entries, and writes the flusher reports stored ([`Mirror::mark_committed`]). A
+    /// committed delete removes the key. Gates and cleanups advance only when their own
+    /// exact key and version appears here.
+    committed: BTreeMap<String, u64>,
     /// The last [`Entry::version`] given.
     version: u64,
 }
@@ -71,7 +188,22 @@ impl Mirror {
     /// An entry read from the browser's storage at startup (nothing to flush).
     pub fn load(&mut self, key: &str, data: Arc<[u8]>, modified: f64) {
         let version = self.next_version();
+        self.committed.insert(key.to_string(), version);
         self.entries.insert(key.to_string(), Entry { data, modified, persist: true, version, hash: None });
+    }
+
+    /// A write the flusher stored: record its exact version as committed (a committed
+    /// delete commits the key's absence), so gates and cleanups waiting on that key and
+    /// version can advance however unrelated writes in the same flush went.
+    pub fn mark_committed(&mut self, pending: &Pending) {
+        match pending.data {
+            Some(_) => {
+                self.committed.insert(pending.key.clone(), pending.version);
+            }
+            None => {
+                self.committed.remove(&pending.key);
+            }
+        }
     }
 
     pub fn put(&mut self, key: &str, data: Arc<[u8]>, modified: f64, persist: bool) {
@@ -84,6 +216,16 @@ impl Mirror {
     }
 
     pub fn remove(&mut self, key: &str) -> bool {
+        // Clearing a kept prior (or its identity once the file itself is gone) ends the
+        // hold on the replacement: there is no prior left to preserve ahead of it.
+        if let Some(path) = key.strip_prefix(PRIOR).filter(|p| p.starts_with('/')) {
+            self.prior_gates.remove(path);
+            self.prior_cleanups.remove(path);
+        } else if let Some(path) = key.strip_prefix(PRIOR_AGAINST).filter(|p| p.starts_with('/'))
+            && !self.entries.contains_key(&file_key(path))
+        {
+            self.prior_gates.remove(path);
+        }
         match self.entries.remove(key) {
             Some(e) => {
                 if e.persist {
@@ -93,6 +235,147 @@ impl Mirror {
             }
             None => false,
         }
+    }
+
+    /// Hold `path`'s replacement (and, until the prior bytes are confirmed, the identity
+    /// they are kept against) back from flushing until [`Mirror::confirm_prior`] reports
+    /// the prior revision stored. `stage` is where confirmation starts: [`PriorStage::Against`]
+    /// when the prior bytes are already stored and only their identity is new.
+    fn gate_prior(&mut self, path: &str, prior_version: u64, against_version: u64, stage: PriorStage) {
+        // Placing a prior against a newer replacement supersedes any deletion scheduled
+        // for the prior it replaces or re-places: that prior is needed beside the new
+        // replacement until a later schedule of its own.
+        self.prior_cleanups.remove(&canonical_path(path));
+        self.prior_gates.insert(canonical_path(path), PriorGate { prior_version, against_version, stage });
+    }
+
+    /// The entry versions `path`'s prior gate waits on, when a replacement is held back.
+    pub fn prior_gate_versions(&self, path: &str) -> Option<(u64, u64)> {
+        self.prior_gates.get(&canonical_path(path)).map(|g| (g.prior_version, g.against_version))
+    }
+
+    /// Advance `path`'s prior gate past the write it was waiting for, once that exact
+    /// key and version is confirmed stored ([`Mirror::mark_committed`]). The identity
+    /// stage also re-checks the prior bytes: they may have been in flight when the gate
+    /// was placed at that stage, and the replacement must not be released ahead of a
+    /// prior write that then fails.
+    pub fn confirm_prior(&mut self, path: &str, prior_version: u64, against_version: u64) -> PriorConfirm {
+        let path = canonical_path(path);
+        let Some(gate) = self.prior_gates.get(&path) else { return PriorConfirm::Superseded };
+        if gate.prior_version != prior_version || gate.against_version != against_version {
+            return PriorConfirm::Superseded;
+        }
+        // A gate placed with no prior entry (version 0) has no prior bytes to protect.
+        let prior_stored = prior_version == 0 || self.committed.get(&prior_key(&path)) == Some(&prior_version);
+        match gate.stage {
+            PriorStage::Prior if !prior_stored => PriorConfirm::Waiting,
+            PriorStage::Prior => {
+                if let Some(gate) = self.prior_gates.get_mut(&path) {
+                    gate.stage = PriorStage::Against;
+                }
+                PriorConfirm::Advanced
+            }
+            PriorStage::Against if !prior_stored || self.committed.get(&prior_against_key(&path)) != Some(&against_version) => PriorConfirm::Waiting,
+            PriorStage::Against => {
+                self.prior_gates.remove(&path);
+                PriorConfirm::Complete
+            }
+        }
+    }
+
+    /// Delete `path`'s kept prior revision and its identity once the picture-capable
+    /// table revision now in place is confirmed stored, and not before: until then the
+    /// stored prior is the only playable copy of its picture-clock edit if the table
+    /// write fails and the page closes. Deletes immediately when that exact revision is
+    /// already stored (or the table entry is already gone from storage). Explicit file
+    /// removal does not come through here and still deletes the prior at once.
+    pub fn defer_prior_clear(&mut self, path: &str) -> PriorClear {
+        let path = canonical_path(path);
+        let Some(prior) = self.entries.get(&prior_key(&path)) else {
+            self.prior_cleanups.remove(&path);
+            return PriorClear::NoPrior;
+        };
+        let cleanup = PriorCleanup {
+            file_version: self.entries.get(&file_key(&path)).filter(|e| e.persist).map(|e| e.version),
+            prior_version: prior.version,
+            against_version: self.entries.get(&prior_against_key(&path)).map_or(0, |e| e.version),
+        };
+        match self.prior_clear_state(&path, &cleanup) {
+            PriorClearConfirm::Waiting => {
+                self.prior_cleanups.insert(path, cleanup);
+                PriorClear::Deferred { file_version: cleanup.file_version, prior_version: cleanup.prior_version, against_version: cleanup.against_version }
+            }
+            _ => {
+                self.prior_cleanups.remove(&path);
+                self.remove(&prior_key(&path));
+                self.remove(&prior_against_key(&path));
+                PriorClear::Cleared
+            }
+        }
+    }
+
+    /// Confirm a scheduled prior deletion ([`Mirror::defer_prior_clear`]) after a flush
+    /// settles: delete the prior only when the exact table revision it was scheduled
+    /// against is confirmed stored and the prior and identity are still the scheduled
+    /// ones.
+    pub fn confirm_prior_clear(&mut self, path: &str, file_version: Option<u64>, prior_version: u64, against_version: u64) -> PriorClearConfirm {
+        let path = canonical_path(path);
+        let cleanup = PriorCleanup { file_version, prior_version, against_version };
+        if self.prior_cleanups.get(&path) != Some(&cleanup) {
+            return PriorClearConfirm::Superseded;
+        }
+        match self.prior_clear_state(&path, &cleanup) {
+            PriorClearConfirm::Cleared => {
+                self.remove(&prior_key(&path));
+                self.remove(&prior_against_key(&path));
+                PriorClearConfirm::Cleared
+            }
+            PriorClearConfirm::Waiting => PriorClearConfirm::Waiting,
+            PriorClearConfirm::Superseded => {
+                self.prior_cleanups.remove(&path);
+                PriorClearConfirm::Superseded
+            }
+        }
+    }
+
+    /// Whether a scheduled prior deletion may run now (`Cleared`), must wait for its
+    /// exact table revision to store, or no longer applies. A newer table revision than
+    /// the scheduled one supersedes the schedule even when the scheduled revision
+    /// committed first: keeping the prior is always the safe side, and restore
+    /// revalidates it against the manifest.
+    fn prior_clear_state(&self, path: &str, cleanup: &PriorCleanup) -> PriorClearConfirm {
+        if self.entries.get(&prior_key(path)).map(|e| e.version) != Some(cleanup.prior_version)
+            || self.entries.get(&prior_against_key(path)).map_or(0, |e| e.version) != cleanup.against_version
+        {
+            return PriorClearConfirm::Superseded;
+        }
+        match cleanup.file_version {
+            Some(version) => match self.entries.get(&file_key(path)) {
+                Some(entry) if entry.version == version => {
+                    if self.committed.get(&file_key(path)) == Some(&version) {
+                        PriorClearConfirm::Cleared
+                    } else {
+                        PriorClearConfirm::Waiting
+                    }
+                }
+                _ => PriorClearConfirm::Superseded,
+            },
+            None => {
+                if self.entries.get(&file_key(path)).is_some_and(|e| e.persist) {
+                    PriorClearConfirm::Superseded
+                } else if self.committed.contains_key(&file_key(path)) || self.dirty.iter().any(|k| k == &file_key(path)) {
+                    PriorClearConfirm::Waiting
+                } else {
+                    PriorClearConfirm::Cleared
+                }
+            }
+        }
+    }
+
+    /// A key a prior gate holds back from this flush: the replacement until both the prior
+    /// bytes and their identity are confirmed stored, the identity until the bytes are.
+    fn held(&self, key: &str) -> bool {
+        self.prior_gates.iter().any(|(path, gate)| key == file_key(path) || (gate.stage == PriorStage::Prior && key == prior_against_key(path)))
     }
 
     fn next_version(&mut self) -> u64 {
@@ -125,13 +408,17 @@ impl Mirror {
     }
 
     /// The writes to flush, one per changed key with its latest state (a put, or a delete when
-    /// the key is gone or no longer persisted).
+    /// the key is gone or no longer persisted). Keys a prior gate holds back stay pending
+    /// ([`Mirror::held`]): queue order alone would still write the replacement after a
+    /// failed prior write, stranding the source the prior was kept to preserve.
     pub fn take_pending(&mut self) -> Vec<Pending> {
-        std::mem::take(&mut self.dirty)
+        let (ready, held): (Vec<String>, Vec<String>) = std::mem::take(&mut self.dirty).into_iter().partition(|key| !self.held(key));
+        self.dirty = held;
+        ready
             .into_iter()
             .map(|key| match self.entries.get(&key) {
-                Some(e) if e.persist => Pending { data: Some(e.data.clone()), modified: e.modified, key },
-                _ => Pending { key, data: None, modified: 0.0 },
+                Some(e) if e.persist => Pending { data: Some(e.data.clone()), modified: e.modified, version: e.version, key },
+                _ => Pending { key, data: None, modified: 0.0, version: 0 },
             })
             .collect()
     }
@@ -139,11 +426,102 @@ impl Mirror {
     pub fn has_pending(&self) -> bool {
         !self.dirty.is_empty()
     }
+
+    /// Writes a flush can take now, as opposed to ones a prior gate holds back
+    /// ([`Mirror::held`]): a flush that drains these has stored everything it may, even
+    /// while held writes remain pending.
+    pub fn has_ready_pending(&self) -> bool {
+        self.dirty.iter().any(|key| !self.held(key))
+    }
+
+    /// The identities `path`'s kept prior revision is kept against ([`PRIOR_AGAINST`]).
+    fn prior_against(&self, path: &str) -> Option<Vec<(u64, u64)>> {
+        self.get(&prior_against_key(path)).and_then(|e| decode_identities(&e.data))
+    }
+
+    /// Collapse `path`'s prior-against manifest to `keep` alone once the replacement it
+    /// names has committed: no gate holds the file back, the table holds that revision,
+    /// and the exact file, prior and manifest writes have all been confirmed stored, so
+    /// the collapsed entry still names the table revision browser storage holds whenever
+    /// it lands. An unrelated key's failed write does not hold the collapse back.
+    fn collapse_prior_against(&mut self, path: &str, keep: (u64, u64), now: f64) -> PriorCollapse {
+        if self.prior_gates.contains_key(&canonical_path(path)) {
+            return PriorCollapse::Superseded;
+        }
+        let Some(prior) = self.entries.get(&prior_key(path)) else { return PriorCollapse::Superseded };
+        let prior_version = prior.version;
+        if !self.prior_against(path).is_some_and(|ids| ids.len() > 1 && ids.contains(&keep)) {
+            return PriorCollapse::Superseded;
+        }
+        let Some(entry) = self.entries.get(&file_key(path)) else { return PriorCollapse::Superseded };
+        let identity = (entry.data.len() as u64, entry.hash.unwrap_or_else(|| content_hash(&entry.data)));
+        if identity != keep {
+            return PriorCollapse::Superseded;
+        }
+        let file_version = entry.version;
+        let against_version = self.entries.get(&prior_against_key(path)).map_or(0, |e| e.version);
+        let keys = [file_key(path), prior_key(path), prior_against_key(path)];
+        if keys.iter().any(|key| self.dirty.iter().any(|k| k == key))
+            || self.committed.get(&keys[0]) != Some(&file_version)
+            || self.committed.get(&keys[1]) != Some(&prior_version)
+            || self.committed.get(&keys[2]) != Some(&against_version)
+        {
+            return PriorCollapse::Waiting;
+        }
+        self.put(&prior_against_key(path), encode_identities(&[keep]), now, true);
+        PriorCollapse::Collapsed
+    }
+}
+
+/// The canonical spelling of a file-table path: `/a.mpg` and `a.mpg` are the same file
+/// ([`file_key`] maps both to one key), and this is the spelling that key names.
+pub fn canonical_path(path: &str) -> String {
+    if path.starts_with('/') { path.to_string() } else { format!("/{path}") }
 }
 
 /// The key of a file-table path (`/a/b.mov` → `files/a/b.mov`).
 pub fn file_key(path: &str) -> String {
-    if path.starts_with('/') { format!("{FILES}{path}") } else { format!("{FILES}/{path}") }
+    format!("{FILES}{}", canonical_path(path))
+}
+
+/// The key of a path's kept prior revision (`/a/b.mpg` → `prior/a/b.mpg`).
+fn prior_key(path: &str) -> String {
+    format!("{PRIOR}{}", canonical_path(path))
+}
+
+/// The key of the identity a path's kept prior revision was kept against.
+fn prior_against_key(path: &str) -> String {
+    format!("{PRIOR_AGAINST}{}", canonical_path(path))
+}
+
+/// The revision identities ([`Store::file_identity`]) a kept prior is kept against, as
+/// stored beside it: `len:hash` per identity, `;`-separated, oldest first. Entries
+/// written before the manifest held a single identity, which decodes as a list of one.
+fn encode_identities(identities: &[(u64, u64)]) -> Arc<[u8]> {
+    identities.iter().map(|id| format!("{}:{}", id.0, id.1)).collect::<Vec<_>>().join(";").into_bytes().into()
+}
+
+fn decode_identities(data: &[u8]) -> Option<Vec<(u64, u64)>> {
+    let ids: Option<Vec<(u64, u64)>> = std::str::from_utf8(data)
+        .ok()?
+        .split(';')
+        .map(|id| {
+            let (len, hash) = id.split_once(':')?;
+            Some((len.parse().ok()?, hash.parse().ok()?))
+        })
+        .collect();
+    ids.filter(|ids| !ids.is_empty())
+}
+
+/// `against` added to the identities a prior is already kept against, newest last: the
+/// manifest a replacement flushes ahead of itself, still naming the table revision
+/// browser storage holds until the replacement commits and the manifest collapses
+/// ([`Mirror::collapse_prior_against`]).
+fn extend_identities(ids: Option<Vec<(u64, u64)>>, against: (u64, u64)) -> Vec<(u64, u64)> {
+    let mut ids = ids.unwrap_or_default();
+    ids.retain(|id| *id != against);
+    ids.push(against);
+    ids
 }
 
 /// The path of a file-table key.
@@ -170,7 +548,7 @@ pub fn typed_save_name(default: &str, typed: Option<String>) -> Option<String> {
 }
 
 /// FNV-1a 64. Computed when a disk-cache key first needs the file, not on every write.
-fn content_hash(data: &[u8]) -> u64 {
+pub(crate) fn content_hash(data: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in data {
         h ^= u64::from(b);
@@ -286,10 +664,153 @@ impl Store {
         self.lock().get(&file_key(path)).map(|e| (e.data.clone(), e.version))
     }
 
+    /// Use the table's write version in place of a filesystem modification time.
+    pub fn file_stamp(&self, path: &str) -> Option<(u64, u128)> {
+        self.lock().get(&file_key(path)).map(|e| (e.data.len() as u64, u128::from(e.version)))
+    }
+
     pub fn remove_file(&self, path: &str) -> bool {
         let r = self.lock().remove(&file_key(path));
         self.changed();
         r
+    }
+
+    // ---- kept prior revisions (see [`PRIOR`])
+
+    /// Keep `data` as `path`'s prior revision in browser storage, kept against the table
+    /// revision `against` identifies. The replacement itself is held back from flushing
+    /// until the prior bytes and then their identity manifest are confirmed stored
+    /// ([`Store::confirm_prior`]): these are separate storage writes, not a transaction,
+    /// so writing them in queue order would still persist the replacement after a failed
+    /// prior write and strand the source. The manifest keeps naming the table revision
+    /// already stored beside the incoming one until the replacement commits
+    /// ([`Store::collapse_prior_against`]), so a crash before then leaves the old table
+    /// revision in storage with a prior still kept against it, which the saved
+    /// picture-clock edit still plays.
+    pub fn put_prior(&self, path: &str, data: Arc<[u8]>, against: (u64, u64)) {
+        let now = self.now();
+        let mut m = self.lock();
+        let ids = extend_identities(m.prior_against(path), against);
+        m.put(&prior_key(path), data, now, true);
+        m.put(&prior_against_key(path), encode_identities(&ids), now, true);
+        let (prior, identity) = (m.get(&prior_key(path)).map_or(0, |e| e.version), m.get(&prior_against_key(path)).map_or(0, |e| e.version));
+        m.gate_prior(path, prior, identity, PriorStage::Prior);
+        drop(m);
+        self.changed();
+    }
+
+    /// Record that `path`'s stored prior revision is now kept against the table revision
+    /// `against` identifies, without rewriting the prior bytes themselves. The identity
+    /// manifest keeps naming the table revision already stored beside the incoming one
+    /// until the replacement commits ([`Store::collapse_prior_against`]), so closing the
+    /// page (or the replacement's write failing) before then cannot leave the stored
+    /// revision's prior kept against a replacement storage does not hold. The replacement
+    /// is held back until the manifest is confirmed stored (and the prior bytes too, when
+    /// they are still pending), as in [`Store::put_prior`].
+    pub fn put_prior_against(&self, path: &str, against: (u64, u64)) {
+        let now = self.now();
+        let mut m = self.lock();
+        let ids = extend_identities(m.prior_against(path), against);
+        m.put(&prior_against_key(path), encode_identities(&ids), now, true);
+        let prior = m.get(&prior_key(path)).map_or(0, |e| e.version);
+        let identity = m.get(&prior_against_key(path)).map_or(0, |e| e.version);
+        // Prior bytes already stored (or in flight, whose exact committed version the
+        // identity stage re-checks before the replacement is released) need no stage
+        // of their own.
+        let stage = if m.dirty.iter().any(|k| k == &prior_key(path)) { PriorStage::Prior } else { PriorStage::Against };
+        m.gate_prior(path, prior, identity, stage);
+        drop(m);
+        self.changed();
+    }
+
+    /// The entry versions `path`'s held-back replacement waits on, when one is held
+    /// ([`Mirror::prior_gate_versions`]): what a confirmer passes back to
+    /// [`Store::confirm_prior`] after each flush settles.
+    pub fn prior_gate_versions(&self, path: &str) -> Option<(u64, u64)> {
+        self.lock().prior_gate_versions(path)
+    }
+
+    /// A flush settled: let `path`'s prior gate advance if its own exact write stored
+    /// ([`Mirror::confirm_prior`]), waking the flusher for the identity or replacement
+    /// it releases.
+    pub fn confirm_prior(&self, path: &str, prior_version: u64, against_version: u64) -> PriorConfirm {
+        let confirm = self.lock().confirm_prior(path, prior_version, against_version);
+        if matches!(confirm, PriorConfirm::Advanced | PriorConfirm::Complete) {
+            self.changed();
+        }
+        confirm
+    }
+
+    /// Collapse `path`'s prior-against manifest to `keep` alone once that replacement
+    /// has committed ([`Mirror::collapse_prior_against`]), waking the flusher for the
+    /// collapsed entry. Until it lands the whole manifest stays valid against the
+    /// committed revision, so a crash here loses nothing.
+    pub fn collapse_prior_against(&self, path: &str, keep: (u64, u64)) -> PriorCollapse {
+        let now = self.now();
+        let collapsed = self.lock().collapse_prior_against(path, keep, now);
+        if collapsed == PriorCollapse::Collapsed {
+            self.changed();
+        }
+        collapsed
+    }
+
+    /// Delete `path`'s kept prior revision once the picture-capable table revision now
+    /// in place is confirmed stored ([`Mirror::defer_prior_clear`]), waking the flusher
+    /// when it deletes at once. A deferred deletion is confirmed with
+    /// [`Store::confirm_prior_clear`] after each flush settles.
+    pub fn defer_prior_clear(&self, path: &str) -> PriorClear {
+        let clear = self.lock().defer_prior_clear(path);
+        if clear == PriorClear::Cleared {
+            self.changed();
+        }
+        clear
+    }
+
+    /// Confirm a deferred prior deletion ([`Mirror::confirm_prior_clear`]), waking the
+    /// flusher for the deletions it queues.
+    pub fn confirm_prior_clear(&self, path: &str, file_version: Option<u64>, prior_version: u64, against_version: u64) -> PriorClearConfirm {
+        let confirm = self.lock().confirm_prior_clear(path, file_version, prior_version, against_version);
+        if confirm == PriorClearConfirm::Cleared {
+            self.changed();
+        }
+        confirm
+    }
+
+    /// `path`'s kept prior revision and the identities it was kept against, when stored.
+    /// The identities are `None` for a prior stored without any (or with an unreadable
+    /// manifest): restore drops those rather than revive a revision it cannot place.
+    pub fn prior(&self, path: &str) -> Option<(Arc<[u8]>, Option<Vec<(u64, u64)>>)> {
+        let m = self.lock();
+        let data = m.get(&prior_key(path))?.data.clone();
+        let against = m.prior_against(path);
+        Some((data, against))
+    }
+
+    /// Forget `path`'s kept prior revision and its identity at once (explicit removal,
+    /// restore dropping a prior the committed table revision no longer needs), cancelling
+    /// any gate or deferred deletion for it. Returns whether either was stored.
+    pub fn remove_prior(&self, path: &str) -> bool {
+        let mut m = self.lock();
+        let r = m.remove(&prior_key(path));
+        let against = m.remove(&prior_against_key(path));
+        drop(m);
+        if r || against {
+            self.changed();
+        }
+        r || against
+    }
+
+    /// Every kept prior revision: (path, bytes, identities it was kept against).
+    pub fn priors(&self) -> Vec<(String, Arc<[u8]>, Option<Vec<(u64, u64)>>)> {
+        let m = self.lock();
+        m.list(&format!("{PRIOR}/"))
+            .into_iter()
+            .filter_map(|(k, ..)| {
+                let path = k.strip_prefix(PRIOR)?.to_string();
+                let against = m.prior_against(&path);
+                Some((path, m.get(&k)?.data.clone(), against))
+            })
+            .collect()
     }
 
     /// Every file: (path, size, modified ms, persisted).
@@ -309,12 +830,20 @@ impl Store {
                     bytes += n as u64;
                 }
             }
+            if k == FileKind::Media {
+                // Kept prior revisions are media the storage holds too.
+                for (_, data, _) in self.priors() {
+                    count += 1;
+                    bytes += data.len() as u64;
+                }
+            }
             out.insert(k.name().into(), serde_json::json!({"count": count, "bytes": bytes}));
         }
         out.into()
     }
 
-    /// Delete every stored file of a kind; returns (files, bytes) removed.
+    /// Delete every stored file of a kind; returns (files, bytes) removed. Clearing media
+    /// also clears the kept prior revisions of media paths.
     pub fn clear_kind(&self, kind: FileKind) -> (u64, u64) {
         let (mut count, mut bytes) = (0u64, 0u64);
         for (path, n, _, persisted) in self.files() {
@@ -322,6 +851,21 @@ impl Store {
                 self.lock().remove(&file_key(&path));
                 count += 1;
                 bytes += n as u64;
+            }
+        }
+        if kind == FileKind::Media {
+            for (path, data, _) in self.priors() {
+                let mut m = self.lock();
+                m.remove(&prior_key(&path));
+                m.remove(&prior_against_key(&path));
+                drop(m);
+                count += 1;
+                bytes += data.len() as u64;
+            }
+            // Identities whose prior revision is already gone go too.
+            let orphans: Vec<String> = self.lock().list(&format!("{PRIOR_AGAINST}/")).into_iter().map(|(k, ..)| k).collect();
+            for key in orphans {
+                self.lock().remove(&key);
             }
         }
         if count > 0 {
@@ -518,6 +1062,31 @@ mod tests {
         let s = Arc::new(Store::default());
         let _ = s.clock.set(|| 1_000.0);
         s
+    }
+
+    /// The keys a flush may take now, without storing them (in flight or failed).
+    fn take_keys(s: &Arc<Store>) -> Vec<String> {
+        s.lock().take_pending().into_iter().map(|p| p.key).collect()
+    }
+
+    /// Schedule a prior deletion that must defer (its table revision is unstored).
+    fn deferred_clear(s: &Arc<Store>, path: &str) -> (Option<u64>, u64, u64) {
+        match s.defer_prior_clear(path) {
+            PriorClear::Deferred { file_version, prior_version, against_version } => (file_version, prior_version, against_version),
+            other => panic!("expected a deferred prior deletion, got {other:?}"),
+        }
+    }
+
+    /// A flush that stores everything it may take: each write's exact key and version
+    /// is recorded committed, as the web flusher reports it.
+    fn flush_keys(s: &Arc<Store>) -> Vec<String> {
+        let pending = s.lock().take_pending();
+        let keys = pending.iter().map(|p| p.key.clone()).collect();
+        let mut m = s.lock();
+        for p in &pending {
+            m.mark_committed(p);
+        }
+        keys
     }
 
     #[test]
@@ -722,7 +1291,7 @@ mod tests {
         // Delete after put: one delete.
         m.put("files/y", Arc::from(&b"y"[..]), 4.0, true);
         m.remove("files/y");
-        assert_eq!(m.take_pending(), vec![Pending { key: "files/y".into(), data: None, modified: 0.0 }]);
+        assert_eq!(m.take_pending(), vec![Pending { key: "files/y".into(), data: None, modified: 0.0, version: 0 }]);
     }
 
     #[test]
@@ -747,14 +1316,21 @@ mod tests {
         let s = store();
         s.put_file("/collision.png", Arc::from(&b"red!"[..]), true);
         let (_, a) = s.file_versioned("/collision.png").unwrap();
+        let first = s.file_stamp("/collision.png").unwrap();
         s.put_file("/collision.png", Arc::from(&b"blue"[..]), true);
         let (data, b) = s.file_versioned("/collision.png").unwrap();
         assert_ne!(a, b);
+        let second = s.file_stamp("/collision.png").unwrap();
+        assert_eq!(second.0, data.len() as u64);
+        assert_ne!(first, second, "equal-size replacement must invalidate a pending relink");
         assert_eq!(&data[..], b"blue");
         assert_eq!(s.file_versioned("/collision.png").map(|f| f.1), Some(b), "reading doesn't change it");
         let id = s.file_identity("/collision.png").expect("identity");
         assert_eq!(id, (4, content_hash(b"blue")));
         assert_eq!(s.file_identity("/collision.png"), Some(id), "the hash is kept on the entry");
+        assert_eq!(s.file_stamp("/collision.png"), Some(second));
+        s.remove_file("/collision.png");
+        assert_eq!(s.file_stamp("/collision.png"), None);
     }
 
     /// A write that failed is flushed again with the key's latest state (#215).
@@ -787,6 +1363,252 @@ mod tests {
         let f = s.files();
         assert_eq!(f, vec![("/clip.mp4".to_string(), 3, 1000.0, true), ("/out.gif".to_string(), 1, 1000.0, false)]);
         assert_eq!(s.file("/clip.mp4").as_deref(), Some(&b"abc"[..]));
+    }
+
+    /// A kept prior revision persists beside the file table without joining it, counts as
+    /// media, and goes when media is cleared or it is removed by either path spelling.
+    #[test]
+    fn prior_revisions_persist_outside_the_file_table() {
+        let s = store();
+        s.put_file("/a.mpg", Arc::from(&b"indexed"[..]), true);
+        let against = s.file_identity("/a.mpg").unwrap();
+        s.put_prior("a.mpg", Arc::from(&b"picture clock"[..]), against);
+        assert_eq!(s.prior("/a.mpg"), Some((Arc::from(&b"picture clock"[..]), Some(vec![against]))));
+        assert_eq!(s.priors(), vec![("/a.mpg".to_string(), Arc::from(&b"picture clock"[..]), Some(vec![against]))]);
+        assert_eq!(s.files().len(), 1, "the prior is not a table file");
+        assert_eq!(s.usage()["media"], serde_json::json!({"count": 2, "bytes": 20}));
+        // The replacement and the identity are held back until the prior bytes are
+        // confirmed stored, then the replacement until the identity is.
+        let (prior_v, against_v) = s.prior_gate_versions("/a.mpg").expect("the replacement is held back");
+        assert_eq!(flush_keys(&s), ["prior/a.mpg"], "only the prior bytes flush first");
+        assert_eq!(s.confirm_prior("/a.mpg", prior_v, against_v), PriorConfirm::Advanced);
+        assert_eq!(flush_keys(&s), ["prior-against/a.mpg"], "then the identity they are kept against");
+        assert_eq!(s.confirm_prior("/a.mpg", prior_v, against_v), PriorConfirm::Complete);
+        assert_eq!(flush_keys(&s), ["files/a.mpg"], "the replacement flushes last");
+        // Re-placing the same prior against a newer table revision rewrites only the
+        // identity manifest, which keeps naming the stored revision beside the new one.
+        s.put_prior_against("/a.mpg", (3, 4));
+        assert_eq!(s.prior("a.mpg").and_then(|(_, ids)| ids), Some(vec![against, (3, 4)]));
+        let (prior_v, against_v) = s.prior_gate_versions("/a.mpg").expect("held back for the new identity");
+        assert_eq!(flush_keys(&s), ["prior-against/a.mpg"], "the stored prior bytes need no rewrite");
+        assert_eq!(s.confirm_prior("/a.mpg", prior_v, against_v), PriorConfirm::Complete);
+        assert!(s.remove_prior("a.mpg") && s.prior("/a.mpg").is_none());
+        assert!(!s.remove_prior("/a.mpg"), "the identity went with the prior");
+
+        s.put_prior("/a.mpg", Arc::from(&b"picture clock"[..]), against);
+        assert_eq!(s.clear_kind(FileKind::Media), (2, 20));
+        assert!(s.priors().is_empty() && s.file("/a.mpg").is_none() && s.prior("/a.mpg").is_none());
+        let deleted: Vec<String> = s.lock().take_pending().into_iter().filter(|p| p.data.is_none()).map(|p| p.key).collect();
+        assert!(deleted.contains(&"prior-against/a.mpg".to_string()), "clearing media deletes the identity too: {deleted:?}");
+    }
+
+    /// A failed prior (or identity) write keeps the replacement out of browser storage
+    /// until a retry succeeds: queue order alone would persist the replacement after the
+    /// failure and strand the picture-clock source the prior was kept to preserve.
+    #[test]
+    fn a_failed_prior_write_holds_the_replacement_back() {
+        let s = store();
+        s.put_file("/a.mpg", Arc::from(&b"picture clock"[..]), true);
+        s.lock().take_pending();
+        // Add Files replaces the picture-capable file with an indexed-only one: the prior
+        // is queued first, then the replacement.
+        let replacement: Arc<[u8]> = Arc::from(&b"indexed only"[..]);
+        s.put_prior("/a.mpg", Arc::from(&b"picture clock"[..]), (replacement.len() as u64, content_hash(&replacement)));
+        s.put_file("/a.mpg", replacement, true);
+        let (prior_v, against_v) = s.prior_gate_versions("/a.mpg").expect("held back");
+        assert_eq!(take_keys(&s), ["prior/a.mpg"]);
+        // The prior write fails and is requeued: neither the identity nor the replacement
+        // may flush ahead of its retry, and confirming now does not advance the gate.
+        s.lock().retry("prior/a.mpg");
+        assert_eq!(s.confirm_prior("/a.mpg", prior_v, against_v), PriorConfirm::Waiting);
+        assert_eq!(flush_keys(&s), ["prior/a.mpg"], "the retry, still without the replacement");
+        assert_eq!(s.confirm_prior("/a.mpg", prior_v, against_v), PriorConfirm::Advanced);
+        assert_eq!(take_keys(&s), ["prior-against/a.mpg"]);
+        // The identity write fails too: the replacement stays held through its retry.
+        s.lock().retry("prior-against/a.mpg");
+        assert_eq!(s.confirm_prior("/a.mpg", prior_v, against_v), PriorConfirm::Waiting);
+        assert_eq!(flush_keys(&s), ["prior-against/a.mpg"]);
+        assert_eq!(s.confirm_prior("/a.mpg", prior_v, against_v), PriorConfirm::Complete);
+        assert_eq!(flush_keys(&s), ["files/a.mpg"], "only now may the replacement persist");
+        assert_eq!(s.confirm_prior("/a.mpg", prior_v, against_v), PriorConfirm::Superseded);
+
+        // A newer prior supersedes the gate a confirmer is driving; clearing the prior
+        // releases the replacement it held.
+        s.put_prior("/a.mpg", Arc::from(&b"picture clock"[..]), (3, 4));
+        s.put_file("/a.mpg", Arc::from(&b"newer"[..]), true);
+        let (old_prior_v, old_against_v) = s.prior_gate_versions("/a.mpg").expect("held back again");
+        s.put_prior("/a.mpg", Arc::from(&b"picture clock"[..]), (5, 6));
+        assert_eq!(s.confirm_prior("/a.mpg", old_prior_v, old_against_v), PriorConfirm::Superseded);
+        assert_eq!(take_keys(&s), ["prior/a.mpg"], "the newer prior still gates the replacement");
+        assert!(s.remove_prior("/a.mpg"));
+        assert!(s.prior_gate_versions("/a.mpg").is_none());
+        let keys = take_keys(&s);
+        assert!(keys.contains(&"files/a.mpg".to_string()), "clearing the prior releases the replacement: {keys:?}");
+    }
+
+    /// Replacing an indexed-only revision that already has a kept prior must not
+    /// invalidate the stored association before the replacement commits: the identity
+    /// manifest names the stored revision beside the incoming one, so closing the page
+    /// (or the replacement's write failing) leaves a prior restore still accepts
+    /// against the revision storage holds. It collapses to the incoming identity only
+    /// once that revision has flushed.
+    #[test]
+    fn prior_manifest_keeps_the_stored_association_until_the_replacement_commits() {
+        let s = store();
+        // Stored: indexed-only B in the table, picture-clock A kept against it.
+        let b: Arc<[u8]> = Arc::from(&b"indexed B"[..]);
+        let b_id = (b.len() as u64, content_hash(&b));
+        s.put_file("/a.mpg", b, true);
+        s.put_prior("/a.mpg", Arc::from(&b"picture clock A"[..]), b_id);
+        let (prior_v, against_v) = s.prior_gate_versions("/a.mpg").expect("held back");
+        assert_eq!(flush_keys(&s), ["prior/a.mpg"]);
+        assert!(s.lock().has_pending() && !s.lock().has_ready_pending(), "only held writes remain");
+        assert_eq!(s.confirm_prior("/a.mpg", prior_v, against_v), PriorConfirm::Advanced);
+        assert_eq!(flush_keys(&s), ["prior-against/a.mpg"]);
+        assert_eq!(s.confirm_prior("/a.mpg", prior_v, against_v), PriorConfirm::Complete);
+        assert_eq!(flush_keys(&s), ["files/a.mpg"]);
+        assert!(!s.lock().has_pending());
+
+        // Add Files supplies C: A is retained, only its association is re-placed.
+        let c: Arc<[u8]> = Arc::from(&b"indexed C, longer"[..]);
+        let c_id = (c.len() as u64, content_hash(&c));
+        s.put_prior_against("/a.mpg", c_id);
+        s.put_file("/a.mpg", c, true);
+        assert_eq!(s.prior("/a.mpg").and_then(|(_, ids)| ids), Some(vec![b_id, c_id]), "B's association survives until C commits");
+        assert_eq!(s.collapse_prior_against("/a.mpg", c_id), PriorCollapse::Superseded, "not while the gate holds C back");
+        let (prior_v, against_v) = s.prior_gate_versions("/a.mpg").expect("held back for C");
+        let pending = s.lock().take_pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].key, "prior-against/a.mpg", "the manifest flushes while C is held");
+        assert_eq!(decode_identities(pending[0].data.as_deref().unwrap()), Some(vec![b_id, c_id]));
+        s.lock().mark_committed(&pending[0]);
+        assert!(s.lock().has_pending() && !s.lock().has_ready_pending(), "C alone remains, held");
+        assert_eq!(s.confirm_prior("/a.mpg", prior_v, against_v), PriorConfirm::Complete);
+        assert!(s.lock().has_ready_pending(), "C may flush now");
+        assert_eq!(s.collapse_prior_against("/a.mpg", c_id), PriorCollapse::Waiting, "not before C itself has stored");
+        assert_eq!(flush_keys(&s), ["files/a.mpg"], "C commits");
+        // An unrelated write failing does not hold the collapse back: only the exact
+        // file, prior and manifest writes matter.
+        s.put_file("/unrelated.bin", Arc::from(&b"oversized"[..]), true);
+        assert_eq!(take_keys(&s), ["files/unrelated.bin"]);
+        s.lock().retry("files/unrelated.bin");
+        assert_eq!(s.collapse_prior_against("/a.mpg", c_id), PriorCollapse::Collapsed, "now the manifest collapses to C");
+        assert_eq!(s.prior("/a.mpg").and_then(|(_, ids)| ids), Some(vec![c_id]));
+        assert_eq!(take_keys(&s), ["files/unrelated.bin", "prior-against/a.mpg"], "the collapsed manifest flushes");
+        assert_eq!(s.collapse_prior_against("/a.mpg", c_id), PriorCollapse::Superseded, "already collapsed");
+
+        // A manifest written before manifests existed (one identity) still reads.
+        let mut m = Mirror::default();
+        m.load("prior/a.mpg", Arc::from(&b"picture clock A"[..]), 1.0);
+        m.load("prior-against/a.mpg", Arc::from(&b"9:42"[..]), 1.0);
+        assert_eq!(m.prior_against("/a.mpg"), Some(vec![(9, 42)]));
+        m.load("prior-against/a.mpg", Arc::from(&b"9:42;oops"[..]), 1.0);
+        assert_eq!(m.prior_against("/a.mpg"), None, "an unreadable manifest places nothing");
+    }
+
+    /// Each prior gate advances from its own exact write's result: an unrelated
+    /// oversized upload failing in the same flush does not hold a gate whose prior and
+    /// identity stored, however often the unrelated write keeps failing.
+    #[test]
+    fn a_prior_gate_advances_despite_an_unrelated_failed_write() {
+        let s = store();
+        let replacement: Arc<[u8]> = Arc::from(&b"indexed only"[..]);
+        s.put_prior("/a.mpg", Arc::from(&b"picture clock"[..]), (replacement.len() as u64, content_hash(&replacement)));
+        s.put_file("/a.mpg", replacement, true);
+        s.put_file("/unrelated.bin", Arc::from(&b"oversized"[..]), true);
+        let (prior_v, against_v) = s.prior_gate_versions("/a.mpg").expect("held back");
+        // One flush: the prior stores, the unrelated upload fails and is requeued.
+        let pending = s.lock().take_pending();
+        assert_eq!(pending.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(), ["prior/a.mpg", "files/unrelated.bin"]);
+        s.lock().mark_committed(&pending[0]);
+        s.lock().retry("files/unrelated.bin");
+        assert_eq!(s.confirm_prior("/a.mpg", prior_v, against_v), PriorConfirm::Advanced, "the prior stored: the gate advances");
+        // The identity stores while the unrelated upload fails again.
+        let pending = s.lock().take_pending();
+        assert_eq!(pending.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(), ["prior-against/a.mpg", "files/unrelated.bin"]);
+        s.lock().mark_committed(&pending[0]);
+        s.lock().retry("files/unrelated.bin");
+        assert_eq!(s.confirm_prior("/a.mpg", prior_v, against_v), PriorConfirm::Complete, "both gate writes stored: the replacement is released");
+        assert!(take_keys(&s).contains(&"files/a.mpg".to_string()), "the replacement may flush beside the failing upload");
+    }
+
+    /// A stored prior beside an indexed table revision, as loaded at startup: B in the
+    /// table, picture-clock A kept against it, everything committed.
+    fn stored_prior() -> (Arc<Store>, (u64, u64)) {
+        let s = store();
+        let b: Arc<[u8]> = Arc::from(&b"indexed B"[..]);
+        let b_id = (b.len() as u64, content_hash(&b));
+        let mut m = s.lock();
+        m.load("files/a.mpg", b, 1.0);
+        m.load("prior/a.mpg", Arc::from(&b"picture clock A"[..]), 1.0);
+        m.load("prior-against/a.mpg", encode_identities(&[b_id]), 1.0);
+        drop(m);
+        (s, b_id)
+    }
+
+    /// Re-uploading the prior's own picture-capable bytes under the same name (or
+    /// accepting another picture-capable revision) deletes the stored prior only once
+    /// that exact table revision is confirmed stored: if its write fails and the page
+    /// closes, storage must still hold the prior beside the indexed revision.
+    #[test]
+    fn a_superseded_prior_is_deleted_only_once_the_picture_revision_commits() {
+        let (s, _) = stored_prior();
+        // Add Files re-uploads A under a new allocation; the deletion is scheduled
+        // against that exact table revision, and nothing deletes the prior yet.
+        s.put_file("/a.mpg", Arc::from(&b"picture clock A"[..]), true);
+        let (file_version, prior_version, against_version) = deferred_clear(&s, "/a.mpg");
+        assert!(s.prior("/a.mpg").is_some(), "the stored prior stays until the re-upload commits");
+        assert_eq!(take_keys(&s), ["files/a.mpg"], "only the table write flushes, no prior deletion");
+        // The table write fails: the prior stays, however the flush went otherwise.
+        s.lock().retry("files/a.mpg");
+        assert_eq!(s.confirm_prior_clear("/a.mpg", file_version, prior_version, against_version), PriorClearConfirm::Waiting);
+        assert!(s.prior("/a.mpg").is_some());
+        // The retry stores the exact revision: now the prior and its identity delete.
+        assert_eq!(flush_keys(&s), ["files/a.mpg"]);
+        assert_eq!(s.confirm_prior_clear("/a.mpg", file_version, prior_version, against_version), PriorClearConfirm::Cleared);
+        assert!(s.prior("/a.mpg").is_none());
+        let deleted: Vec<String> = s.lock().take_pending().into_iter().filter(|p| p.data.is_none()).map(|p| p.key).collect();
+        assert_eq!(deleted, ["prior/a.mpg", "prior-against/a.mpg"]);
+        assert_eq!(s.defer_prior_clear("/a.mpg"), PriorClear::NoPrior);
+
+        // A picture-capable revision already stored deletes the prior at once.
+        let (s, _) = stored_prior();
+        s.put_file("/a.mpg", Arc::from(&b"picture clock C"[..]), true);
+        assert_eq!(flush_keys(&s), ["files/a.mpg"]);
+        assert_eq!(s.defer_prior_clear("/a.mpg"), PriorClear::Cleared);
+        assert!(s.prior("/a.mpg").is_none());
+
+        // The table revision gone from storage deletes it once the deletion commits.
+        let (s, _) = stored_prior();
+        assert!(s.remove_file("/a.mpg"));
+        let (file_version, prior_version, against_version) = deferred_clear(&s, "/a.mpg");
+        assert_eq!(file_version, None);
+        assert_eq!(s.confirm_prior_clear("/a.mpg", file_version, prior_version, against_version), PriorClearConfirm::Waiting);
+        assert_eq!(flush_keys(&s), ["files/a.mpg"], "the table deletion commits");
+        assert_eq!(s.confirm_prior_clear("/a.mpg", file_version, prior_version, against_version), PriorClearConfirm::Cleared);
+        assert!(s.prior("/a.mpg").is_none());
+    }
+
+    /// A newer replacement placed against the prior supersedes a deletion scheduled
+    /// for an earlier picture-capable revision: the prior is needed beside the newer
+    /// replacement and must not be deleted by the older schedule.
+    #[test]
+    fn a_newer_replacement_supersedes_a_scheduled_prior_deletion() {
+        let (s, _) = stored_prior();
+        s.put_file("/a.mpg", Arc::from(&b"picture clock C"[..]), true);
+        let (file_version, prior_version, against_version) = deferred_clear(&s, "/a.mpg");
+        // Before C commits, an indexed D replaces it and the prior is re-placed
+        // against D under its gate.
+        let d: Arc<[u8]> = Arc::from(&b"indexed D"[..]);
+        s.put_prior_against("/a.mpg", (d.len() as u64, content_hash(&d)));
+        s.put_file("/a.mpg", d, true);
+        assert_eq!(flush_keys(&s), ["prior-against/a.mpg"], "the manifest flushes while D is held");
+        assert_eq!(
+            s.confirm_prior_clear("/a.mpg", file_version, prior_version, against_version),
+            PriorClearConfirm::Superseded,
+            "the older schedule must not delete the prior D needs"
+        );
+        assert!(s.prior("/a.mpg").is_some(), "the prior stays beside D");
     }
 
     /// Scripts in a subfolder of the Scripts folder (`Tools/Hello.jsx`) are listed, as on the desktop.

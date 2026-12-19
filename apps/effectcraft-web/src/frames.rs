@@ -103,6 +103,9 @@ impl WebFrames {
 
     /// Send `job` to an idle worker.
     fn render(&self, job: RemoteJob, done: RemoteDone) {
+        // The revision this project can play (Undo may have restored a picture-clock edit
+        // whose replacement bytes only play indexed).
+        crate::files::reconcile_accepted(&job.project);
         let r = STATE.with(|s| {
             let mut s = s.borrow_mut();
             s.next_id += 1;
@@ -111,7 +114,8 @@ impl WebFrames {
             // Footage the worker hasn't got yet.
             let w = &mut s.workers[k];
             for p in footage_files(&job.project) {
-                let Some((d, version)) = crate::files::get_versioned(&p) else { continue };
+                // What the page plays: a deferred replacement in the table is not sent.
+                let Some((d, version)) = crate::files::get_for_worker(&p) else { continue };
                 if w.files.get(&p) == Some(&version) {
                     continue;
                 }
@@ -421,7 +425,7 @@ fn post_reply(r: &FrameReply, px: Option<&[u8]>) {
 fn new_server() -> FrameServer {
     let mut s = FrameServer::new(crate::worker::pool(), Some(Arc::new(effectcraft_expr::Expressions)));
     s.set_layer_store(Some(Arc::new(effectcraft_engine::render::PrefetchStore::default())));
-    s.set_virtual_id(Some(Arc::new(|path| crate::files::STORE.file_identity(path))));
+    s.set_virtual_id(Some(Arc::new(crate::files::source_identity)));
     s
 }
 

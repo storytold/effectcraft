@@ -58,9 +58,17 @@ pub struct WorkerOffload;
 impl Offload for WorkerOffload {
     fn start(&self, req: WorkerRequest, inbox: Arc<Inbox>) -> Result<(), String> {
         let id = req.id;
+        // The revision this job's project can play, before any file is read for it: a job
+        // started in the same control drain as an Undo/Redo must not ship the pre-edit
+        // revision under the new project metadata (the per-frame reconcile runs only after
+        // the drain). An unparseable project fails in the worker as before.
+        if let Ok(project) = effectcraft_engine::project::Project::from_json(&req.project) {
+            crate::files::reconcile_accepted(&project);
+        }
         let files = js_sys::Array::new();
         for p in &req.files {
-            if let Some((d, version)) = crate::files::get_versioned(p) {
+            // The page pool's accepted bytes, the ones preflight checked (not a deferred replacement).
+            if let Some((d, version)) = crate::files::get_for_worker(p) {
                 files.push(&js_sys::Array::of3(&JsValue::from_str(p), &js_sys::Uint8Array::from(&d[..]), &JsValue::from_f64(version as f64)));
             }
         }
@@ -178,16 +186,19 @@ pub fn pool() -> Arc<effectcraft_media::MediaPool> {
     POOL.with(|p| p.borrow().clone()).unwrap_or_else(|| Arc::new(effectcraft_media::MediaPool::new()))
 }
 
-/// A footage file for the jobs that follow.
+/// A footage file for the jobs that follow: the page pool's accepted revision, recorded as
+/// such so this worker's disk-cache entries name the same source identity the page validates
+/// against (not whatever its table later holds for the path).
 #[wasm_bindgen(js_name = workerFile)]
 pub fn worker_file(path: String, bytes: js_sys::Uint8Array) {
     let data: Arc<[u8]> = bytes.to_vec().into();
     crate::files::STORE.put_file(&path, data.clone(), false);
     POOL.with(|p| {
         if let Some(p) = p.borrow().as_ref() {
-            p.add_bytes(&path, data);
+            p.add_bytes(&path, data.clone());
         }
     });
+    crate::files::ACCEPTED.record(&crate::files::STORE, &path, data);
 }
 
 /// A job worker's GPU (called once by `web/worker.js` after `workerInit`): with `gpu` and
