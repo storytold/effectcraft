@@ -116,7 +116,7 @@ struct PendingCandidate {
 }
 
 /// The revision the pool plays, and the picture-capable one it replaced when the replacement
-/// only plays indexed (see the module docs).
+/// only plays indexed or was installed unmeasured (see the module docs).
 struct Slot {
     current: Entry,
     prior: Option<Entry>,
@@ -182,7 +182,14 @@ impl Accepted {
             }
             Some(slot) if Arc::ptr_eq(&slot.current.bytes, &entry.bytes) => {
                 // The same bytes recorded again (a worker file its importer then probes):
-                // keep what was measured of them and any revision kept for Undo.
+                // keep what was measured of them and any revision kept for Undo. A
+                // measurement that confirms these bytes keep the picture clock makes a
+                // picture-capable prior redundant (it was kept beside them while they
+                // were unmeasured, #5177); an indexed-only or unreadable prior is the
+                // revision Undo returns to and stays.
+                if entry.picture == Some(true) && slot.prior.as_ref().is_some_and(|p| p.picture == Some(true)) {
+                    slot.prior = None;
+                }
                 let unreadable = entry.picture.is_none() && slot.current.unreadable;
                 slot.current = Entry { hash: slot.current.hash, picture: entry.picture.or(slot.current.picture), unreadable, ..entry };
             }
@@ -196,9 +203,13 @@ impl Accepted {
                 slot.prior = match entry.picture {
                     // Picture-capable bytes serve every edit of the path; nothing to keep.
                     Some(true) => None,
-                    // The replacement only plays indexed: keep the revision a picture-clock
-                    // edit (a sibling, or this one after Undo) can still play.
-                    Some(false) if slot.current.picture == Some(true) => Some(slot.current.clone()),
+                    // The replacement only plays indexed, or is installed unmeasured: keep
+                    // the revision a picture-clock edit (a sibling, or this one after Undo)
+                    // can still play. An unmeasured install is not swapped out again
+                    // ([`prefers_prior`]), but it must not drop the verified revision
+                    // either: measured indexed-only later, the prior is what reconcile
+                    // swaps back in (#5177).
+                    Some(false) | None if slot.current.picture == Some(true) => Some(slot.current.clone()),
                     _ => slot.prior.take().filter(|p| !Arc::ptr_eq(&p.bytes, &entry.bytes)),
                 };
                 slot.current = entry;
@@ -652,7 +663,8 @@ mod tests {
         assert_eq!(accepted.for_job(&s, "/b.png", false), s.file_versioned("/b.png"));
     }
 
-    /// An install whose clock was not measured neither snapshots nor drops a kept revision,
+    /// An unmeasured install over an indexed-only current neither replaces nor drops the kept
+    /// revision,
     /// and re-recording the same bytes keeps what a probe measured of them.
     #[test]
     fn unmeasured_installs_keep_the_kept_revision() {
@@ -664,6 +676,36 @@ mod tests {
         assert!(accepted.reconcile(|_| true).is_empty(), "unmeasured bytes are not swapped out");
         accepted.record_probed("/a.mpg", old.clone(), 4, None);
         assert!(accepted.current_picture("/a.mpg"), "the same bytes keep their measured clock");
+    }
+
+    /// An unmeasured install over the picture-clock revision itself keeps that revision
+    /// beside it (#5177): it is not swapped out while unmeasured, and once measured
+    /// indexed-only, reconcile swaps the verified revision back in for a picture-clock
+    /// edit instead of finding it dropped.
+    #[test]
+    fn an_unmeasured_install_keeps_the_picture_clock_revision_beside_it() {
+        let (s, accepted) = (store(), Accepted::default());
+        let old: Arc<[u8]> = Arc::from(&b"picture clock"[..]);
+        let new: Arc<[u8]> = Arc::from(&b"unmeasured"[..]);
+        accepted.record_probed("/a.mpg", old.clone(), 1, Some(true));
+        accepted.record(&s, "/a.mpg", new.clone());
+        assert!(accepted.picture_prior("/a.mpg").is_some_and(|p| Arc::ptr_eq(&p, &old)), "the verified revision is kept");
+        assert!(accepted.reconcile(|_| true).is_empty(), "unmeasured bytes are not swapped out");
+        accepted.record_probed("/a.mpg", new.clone(), 2, Some(false));
+        let swapped = accepted.reconcile(|_| true);
+        assert_eq!(swapped.len(), 1, "the verified revision swaps back in");
+        assert!(Arc::ptr_eq(&swapped[0].1, &old));
+        assert!(accepted.current_picture("/a.mpg"));
+
+        // Measured picture-capable instead, the install supersedes the kept revision:
+        // it is released rather than retained beside bytes that serve every edit.
+        let accepted = Accepted::default();
+        accepted.record_probed("/a.mpg", old.clone(), 1, Some(true));
+        accepted.record(&s, "/a.mpg", new.clone());
+        assert!(accepted.picture_prior("/a.mpg").is_some());
+        accepted.record_probed("/a.mpg", new.clone(), 2, Some(true));
+        assert!(accepted.picture_prior("/a.mpg").is_none(), "the redundant prior is released");
+        assert!(accepted.current_picture("/a.mpg"));
     }
 
     fn persists(sync: PriorSync, bytes: &Arc<[u8]>) -> bool {

@@ -10,7 +10,7 @@ by the pinned egui dependency, are reproduced in [`NOTICE`](NOTICE), which every
 
 ## Windows file operations
 
-[`winx` 0.36.4](https://crates.io/crates/winx/0.36.4) by Jakub Konka and Dan Gohman
+[`winx` 0.36.5](https://crates.io/crates/winx/0.36.5) by Jakub Konka and Dan Gohman
 is used under Apache-2.0 WITH LLVM-exception for directory cleanup by handle.
 See [`NOTICE`](NOTICE) and [`LICENSE-APACHE`](LICENSE-APACHE).
 
