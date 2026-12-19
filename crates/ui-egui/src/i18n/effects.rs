@@ -106,7 +106,12 @@ fn catalog(language: &str) -> Option<&'static Catalog> {
 
 /// The effect's name to draw: the catalog row for `id`, else the registry's `english`.
 pub(crate) fn name(id: &str, english: &str) -> String {
-    catalog(current()).and_then(|c| c.row(id)).map_or_else(|| english.to_string(), |(_, translated)| translated.to_string())
+    catalog(current())
+        .and_then(|c| c.row(id))
+        .map(|(_, translated)| translated)
+        .or_else(|| super::indian_tsv_tr(super::ui::current(), english))
+        .unwrap_or(english)
+        .to_string()
 }
 
 /// The characters of `language`'s effect names and category labels, so the interface's font probe
@@ -148,7 +153,7 @@ pub(crate) fn group(id: &str, stored: &str) -> String {
 /// The label to draw for the effect category `source` (the generated Effect menu's submenus and
 /// Effects & Presets' folder rows), else `source`.
 pub(crate) fn category(source: &str) -> String {
-    catalog(current()).and_then(|c| c.category(source)).map_or_else(|| source.to_string(), str::to_string)
+    catalog(current()).and_then(|c| c.category(source)).or_else(|| super::indian_tsv_tr(super::ui::current(), source)).unwrap_or(source).to_string()
 }
 
 /// Does effect `id` (`english` when the language has no row) match the Effects & Presets search
@@ -157,6 +162,7 @@ pub(crate) fn matches(id: &str, english: &str, query: &str) -> bool {
     english.to_lowercase().contains(query)
         || effectcraft_engine::effects::find(id).is_some_and(|spec| effectcraft_engine::effects::name_matches(spec, query))
         || catalog(current()).and_then(|c| c.row(id)).is_some_and(|(_, translated)| translated.to_lowercase().contains(query))
+        || super::indian_tsv_tr(super::ui::current(), english).is_some_and(|translated| translated.to_lowercase().contains(query))
 }
 
 /// The registry's effect names and categories `language` has no row for, for the missing-strings

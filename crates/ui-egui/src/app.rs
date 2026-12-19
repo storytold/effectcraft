@@ -37,6 +37,8 @@ impl EffectcraftApp {
     /// `ui.status`), initializes the default UI, playback and render state, and registers the frontend's commands as
     /// shortcutable `UiCommand`s on the session.
     pub fn new(mut session: Session) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::i18n::init_bundled_indian_catalogs();
         // Scripts' file dialogs (File.openDialog…) show here ([`panels::scriptui_view::serve_file_dialogs`]).
         session.script_ui.answers_file_dialogs = true;
         let mut ui = UiState::default();

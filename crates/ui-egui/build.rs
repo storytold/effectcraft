@@ -21,6 +21,53 @@ fn main() {
     if let Err(e) = std::fs::write(&out, generate(&json, &people)) {
         println!("cargo::warning=writing {}: {e}", out.display());
     }
+    let i18n_out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default()).join("indian_catalogs.rs");
+    if let Err(e) = std::fs::write(&i18n_out, generate_indian_catalogs()) {
+        println!("cargo::warning=writing {}: {e}", i18n_out.display());
+    }
+}
+
+/// Generate `BUNDLED_INDIAN_CATALOGS` from `CRAFT_I18N_DIR` (see craft-i18n `docs/integration.md`).
+fn generate_indian_catalogs() -> String {
+    const CODES: &[&str] = &["bn", "gu", "mr", "pa", "ta", "te"];
+    println!("cargo::rerun-if-env-changed=CRAFT_I18N_DIR");
+    println!("cargo::rerun-if-env-changed=CRAFT_I18N_REQUIRED");
+    let required = std::env::var_os("CRAFT_I18N_REQUIRED").is_some_and(|v| v == "1");
+    let mut o = String::from("pub static BUNDLED_INDIAN_CATALOGS: &[(&str, &str, &str)] = &[\n");
+    if let Some(root) = std::env::var_os("CRAFT_I18N_DIR").map(std::path::PathBuf::from) {
+        // `include_str!` resolves a relative path against OUT_DIR, not the package directory,
+        // so discovery could succeed while compilation failed. `absolute` (not `canonicalize`)
+        // avoids the `\\?\` prefix Windows gives canonicalized paths.
+        let root = std::path::absolute(&root).unwrap_or(root);
+        let locales = root.join("locales");
+        println!("cargo::rerun-if-changed={}", locales.display());
+        if locales.is_dir() {
+            for &code in CODES {
+                let dir = locales.join(code);
+                let app = dir.join("effectcraft.tsv");
+                if !app.is_file() {
+                    continue;
+                }
+                println!("cargo::rerun-if-changed={}", app.display());
+                let common = dir.join("common.tsv");
+                let common_expr = if common.is_file() {
+                    println!("cargo::rerun-if-changed={}", common.display());
+                    format!("include_str!({:?})", common)
+                } else {
+                    "\"\"".into()
+                };
+                let _ = writeln!(o, "    ({code:?}, {common_expr}, include_str!({:?})),", app);
+            }
+        } else if required {
+            println!("cargo::error=CRAFT_I18N_DIR={} has no locales/ directory", root.display());
+        } else {
+            println!("cargo::warning=CRAFT_I18N_DIR={} has no locales/ directory", root.display());
+        }
+    } else if required {
+        println!("cargo::error=CRAFT_I18N_REQUIRED=1 but CRAFT_I18N_DIR is unset");
+    }
+    o.push_str("];\n");
+    o
 }
 
 fn read<T>(path: &std::path::Path, fallback: &str, parse: impl Fn(&str) -> Result<T, String>) -> Option<T> {
