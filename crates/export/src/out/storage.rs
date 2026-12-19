@@ -527,27 +527,29 @@ fn lock_unsupported(e: &io::Error) -> bool {
 impl Written {
     /// None means the writer should use the spool. No descriptor for the
     /// spool escapes the lock except for a single-output seekable encoder.
-    fn open(&mut self, path: &str, strict: bool) -> Result<Option<Out<'static>>> {
-        self.open_with(path, strict, CleanupDir::create, Identity::capture)
+    fn open(&mut self, path: &str, strict: bool, readable: bool) -> Result<Option<Out<'static>>> {
+        self.open_with(path, strict, readable, CleanupDir::create, Identity::capture)
     }
 
     fn open_with(
         &mut self,
         path: &str,
         strict: bool,
+        readable: bool,
         reserve: impl FnOnce(&Path) -> io::Result<CleanupDir>,
         capture: impl FnOnce(&File) -> io::Result<Identity>,
     ) -> Result<Option<Out<'static>>> {
         #[cfg(unix)]
-        return self.open_locking(path, strict, reserve, capture, lock_folder);
+        return self.open_locking(path, strict, readable, reserve, capture, lock_folder);
         #[cfg(not(unix))]
-        return self.open_locking(path, strict, reserve, capture);
+        return self.open_locking(path, strict, readable, reserve, capture);
     }
 
     fn open_locking(
         &mut self,
         path: &str,
         strict: bool,
+        readable: bool,
         reserve: impl FnOnce(&Path) -> io::Result<CleanupDir>,
         capture: impl FnOnce(&File) -> io::Result<Identity>,
         #[cfg(unix)] lock: impl FnOnce(&File, bool) -> std::result::Result<(), fs::TryLockError>,
@@ -557,7 +559,7 @@ impl Written {
         #[cfg(unix)]
         self.reserve_folder_with(folder, strict, lock)?;
         if !strict {
-            let out = super::create(None, None, path)?;
+            let out = super::create(None, None, path, readable)?;
             self.direct.push((path.to_owned(), Direct::Plain));
             return Ok(Some(out));
         }
@@ -687,15 +689,15 @@ impl Written {
         }
     }
 
-    pub fn stream(&mut self, path: &str, strict: bool) -> Result<Out<'static>> {
-        match self.open(path, strict)? {
+    pub fn stream(&mut self, path: &str, strict: bool, readable: bool) -> Result<Out<'static>> {
+        match self.open(path, strict, readable)? {
             Some(out) => Ok(out),
             None => Ok(Out::File(BufWriter::new(self.spool(path)?.try_clone().map_err(export_io)?))),
         }
     }
 
     pub fn frame(&mut self, path: &str, strict: bool, data: &[u8]) -> Result<Option<Out<'static>>> {
-        let direct = self.open(path, strict)?;
+        let direct = self.open(path, strict, false)?;
         if direct.is_none() {
             self.spool(path)?.write_all(data).map_err(export_io)?;
         }
@@ -1233,7 +1235,7 @@ mod tests {
             fs::write(path, b"old frame").unwrap();
             assert!(files.frame(path.to_str().unwrap(), true, b"new").unwrap().is_none());
         }
-        files.stream(new.to_str().unwrap(), true).unwrap().finish().unwrap();
+        files.stream(new.to_str().unwrap(), true, false).unwrap().finish().unwrap();
         let mut observed = false;
         let result = files.publish_with(None, |path| {
             if path == second.to_str().unwrap() {
@@ -1317,7 +1319,7 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
         let prior = path.metadata().unwrap();
         let mut files = Written::default();
-        let mut stream = files.stream(path.to_str().unwrap(), true).unwrap();
+        let mut stream = files.stream(path.to_str().unwrap(), true, false).unwrap();
         stream.write_all(b"xxx movie").unwrap();
         stream.rewind().unwrap();
         stream.write_all(b"new").unwrap();
@@ -1343,10 +1345,10 @@ mod tests {
         fs::write(&replaced, b"prior").unwrap();
         let unsupported = |_: &File, _: bool| Err(fs::TryLockError::Error(io::Error::from_raw_os_error(rustix::io::Errno::BADF.raw_os_error())));
         let mut strict = Written::default();
-        let mut out = strict.open_locking(created.to_str().unwrap(), true, CleanupDir::create, Identity::capture, unsupported).unwrap().unwrap();
+        let mut out = strict.open_locking(created.to_str().unwrap(), true, false, CleanupDir::create, Identity::capture, unsupported).unwrap().unwrap();
         out.write_all(b"new").unwrap();
         out.finish().unwrap();
-        assert!(strict.open_locking(replaced.to_str().unwrap(), true, CleanupDir::create, Identity::capture, unsupported).unwrap().is_none());
+        assert!(strict.open_locking(replaced.to_str().unwrap(), true, false, CleanupDir::create, Identity::capture, unsupported).unwrap().is_none());
         assert!(strict.folder_locks.is_empty());
         strict.spool(replaced.to_str().unwrap()).unwrap().write_all(b"strict").unwrap();
         strict.publish(None).unwrap();
@@ -1373,7 +1375,7 @@ mod tests {
         let replaced = dir.path().join("replaced");
         fs::write(&replaced, b"prior").unwrap();
         let mut strict = Written::default();
-        strict.stream(created.to_str().unwrap(), true).unwrap().finish().unwrap();
+        strict.stream(created.to_str().unwrap(), true, false).unwrap().finish().unwrap();
         strict.frame(replaced.to_str().unwrap(), true, b"strict").unwrap();
         strict.publish(None).unwrap();
         for other in [true, false] {
@@ -1436,9 +1438,9 @@ mod tests {
         let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(&frames, &alias).unwrap();
         let mut strict = Written::default();
-        strict.stream(frames.join("one").to_str().unwrap(), true).unwrap().finish().unwrap();
-        strict.stream(alias.join("two").to_str().unwrap(), true).unwrap().finish().unwrap();
-        strict.stream(other.join("three").to_str().unwrap(), true).unwrap().finish().unwrap();
+        strict.stream(frames.join("one").to_str().unwrap(), true, false).unwrap().finish().unwrap();
+        strict.stream(alias.join("two").to_str().unwrap(), true, false).unwrap().finish().unwrap();
+        strict.stream(other.join("three").to_str().unwrap(), true, false).unwrap().finish().unwrap();
         assert_eq!(strict.folder_locks.len(), 2, "one handle per distinct directory");
         strict.publish(None).unwrap();
         for folder in [&frames, &alias, &other] {
@@ -1448,7 +1450,7 @@ mod tests {
         drop(strict);
         assert!(frames.join("two").is_file());
         let mut later = Written::default();
-        later.stream(alias.join("four").to_str().unwrap(), true).unwrap().finish().unwrap();
+        later.stream(alias.join("four").to_str().unwrap(), true, false).unwrap().finish().unwrap();
     }
 
     #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox"))]
@@ -1458,7 +1460,7 @@ mod tests {
         let path = dir.path().join("output");
         let name = path.to_str().unwrap();
         let mut files = Written::default();
-        files.stream(name, true).unwrap().finish().unwrap();
+        files.stream(name, true, false).unwrap().finish().unwrap();
         let (_, guard) = files.direct.pop().unwrap();
         let error = guard
             .remove(name, files.cleanup.get(dir.path()), 0, || {
@@ -1478,7 +1480,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("new");
         let mut files = Written::default();
-        files.stream(path.to_str().unwrap(), true).unwrap().finish().unwrap();
+        files.stream(path.to_str().unwrap(), true, false).unwrap().finish().unwrap();
         fs::rename(&path, dir.path().join("moved")).unwrap();
         fs::write(&path, b"successor").unwrap();
         assert!(files.remove().is_some_and(|why| why.contains(path.to_str().unwrap()) && why.contains("cannot verify cleanup")));
@@ -1495,7 +1497,7 @@ mod cleanup_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frame.png");
         let mut files = Written::default();
-        let result = files.open_with(path.to_str().unwrap(), true, CleanupDir::create, |_| Err(io::Error::other("capture failed")));
+        let result = files.open_with(path.to_str().unwrap(), true, false, CleanupDir::create, |_| Err(io::Error::other("capture failed")));
         assert!(matches!(result, Err(e) if e.to_string().contains("capture failed")));
         assert_eq!(files.remove(), None);
         assert!(!path.exists());
@@ -1543,7 +1545,7 @@ mod cleanup_tests {
         let path = dir.path().join("frame");
         let name = path.to_str().unwrap();
         let mut files = Written::default();
-        files.stream(name, true).unwrap().finish().unwrap();
+        files.stream(name, true, false).unwrap().finish().unwrap();
         let (_, guard) = files.direct.pop().unwrap();
         let error = guard
             .remove(name, files.cleanup.get(dir.path()), 0, || {
@@ -1564,7 +1566,7 @@ mod cleanup_tests {
         let path = dir.path().join("output");
         let name = path.to_str().unwrap();
         let mut files = Written::default();
-        files.stream(name, true).unwrap().finish().unwrap();
+        files.stream(name, true, false).unwrap().finish().unwrap();
         let (_, guard) = files.direct.pop().unwrap();
         let reserved = &files.cleanup[dir.path()];
         let moved = dir.path().join("moved");
@@ -1579,7 +1581,7 @@ mod cleanup_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("output");
         let mut files = Written::default();
-        files.stream(path.to_str().unwrap(), true).unwrap().finish().unwrap();
+        files.stream(path.to_str().unwrap(), true, false).unwrap().finish().unwrap();
         assert!(fs::write(&path, b"other").is_err());
         let slot = files.cleanup[dir.path()].path.join("frame-0");
         fs::write(&slot, b"recovery").unwrap();
@@ -1595,7 +1597,7 @@ mod cleanup_tests {
         let path = dir.path().join("output");
         let name = path.to_str().unwrap();
         let mut files = Written::default();
-        files.stream(name, true).unwrap().finish().unwrap();
+        files.stream(name, true, false).unwrap().finish().unwrap();
         let (_, guard) = files.direct.pop().unwrap();
         let reserved = &files.cleanup[dir.path()];
         let slot = reserved.path.join("frame-0");
@@ -1711,6 +1713,7 @@ mod cleanup_tests {
         let result = files.open_with(
             path.to_str().unwrap(),
             true,
+            false,
             |_| {
                 assert!(!path.exists());
                 Err(io::ErrorKind::StorageFull.into())
@@ -1727,13 +1730,13 @@ mod cleanup_tests {
         let first = dir.path().join("first");
         let second = dir.path().join("second");
         let mut files = Written::default();
-        files.stream(first.to_str().unwrap(), true).unwrap().finish().unwrap();
+        files.stream(first.to_str().unwrap(), true, false).unwrap().finish().unwrap();
         // A retained directory handle can prevent renaming it on Windows.
         // Point the recorded name at a different directory with the old identity.
         let reserved = dir.path().join("replacement");
         fs::create_dir(&reserved).unwrap();
         files.cleanup.get_mut(dir.path()).unwrap().path = reserved.clone();
-        let result = files.stream(second.to_str().unwrap(), true);
+        let result = files.stream(second.to_str().unwrap(), true, false);
         assert!(matches!(result, Err(e) if e.to_string().contains("cannot prepare cleanup")));
         assert!(!second.exists());
         assert!(files.remove().is_some());
@@ -1748,7 +1751,7 @@ mod cleanup_tests {
             let mut reserved = None;
             for name in ["first", "second"] {
                 let path = folder.join(name);
-                files.stream(path.to_str().unwrap(), true).unwrap().finish().unwrap();
+                files.stream(path.to_str().unwrap(), true, false).unwrap().finish().unwrap();
                 let dirs: Vec<_> = fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().path()).filter(|p| p.is_dir()).collect();
                 assert_eq!(dirs.len(), 1);
                 if let Some(prior) = reserved.replace(dirs[0].clone()) {
@@ -1774,7 +1777,7 @@ mod cleanup_tests {
         let mut files = Written::default();
         for name in ["first", "second"] {
             let path = dir.path().join(name);
-            files.stream(path.to_str().unwrap(), true).unwrap().finish().unwrap();
+            files.stream(path.to_str().unwrap(), true, false).unwrap().finish().unwrap();
         }
         assert_eq!(files.remove(), None);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -1791,9 +1794,9 @@ mod cleanup_tests {
         let reused = frames.join("reused.png");
         fs::write(&old, b"old").unwrap();
         let mut files = Written::default();
-        files.stream(old.to_str().unwrap(), true).unwrap().finish().unwrap();
-        files.stream(new.to_str().unwrap(), true).unwrap().finish().unwrap();
-        files.stream(reused.to_str().unwrap(), true).unwrap().finish().unwrap();
+        files.stream(old.to_str().unwrap(), true, false).unwrap().finish().unwrap();
+        files.stream(new.to_str().unwrap(), true, false).unwrap().finish().unwrap();
+        files.stream(reused.to_str().unwrap(), true, false).unwrap().finish().unwrap();
         let moved = dir.path().join("moved");
         fs::rename(&frames, &moved).unwrap();
         fs::create_dir(&frames).unwrap();
@@ -1815,7 +1818,7 @@ mod cleanup_tests {
         let mut files = Written::default();
         for name in ["first", "second"] {
             let path = frames.join(name);
-            files.stream(path.to_str().unwrap(), true).unwrap().finish().unwrap();
+            files.stream(path.to_str().unwrap(), true, false).unwrap().finish().unwrap();
         }
         fs::rename(&frames, dir.path().join("moved")).unwrap();
         fs::write(frames, b"unrelated").unwrap();
@@ -1829,7 +1832,7 @@ mod cleanup_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frame.png");
         let mut files = Written::default();
-        let result = files.open_with(path.to_str().unwrap(), true, CleanupDir::create, |_| {
+        let result = files.open_with(path.to_str().unwrap(), true, false, CleanupDir::create, |_| {
             fs::rename(&path, dir.path().join("original")).unwrap();
             fs::write(&path, b"successor").unwrap();
             Err(io::Error::other("capture failed"))

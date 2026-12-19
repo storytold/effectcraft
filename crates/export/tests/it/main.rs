@@ -12,6 +12,7 @@ mod mov_audio_sample_positions;
 mod mov_field_order;
 mod movie_bytes;
 mod movie_color;
+mod mp4_faststart;
 mod ms_rounded_footage;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_audio_sample_positions;

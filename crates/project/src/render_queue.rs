@@ -652,6 +652,10 @@ impl OutputFormat {
             OutputFormat::PngSequence | OutputFormat::JpegSequence | OutputFormat::TiffSequence | OutputFormat::ExrSequence | OutputFormat::TargaSequence
         )
     }
+    /// Whether this output uses the MP4 container.
+    pub fn is_mp4(self) -> bool {
+        matches!(self, Self::H264 | Self::Hevc | Self::Av1)
+    }
     pub fn is_movie(self) -> bool {
         matches!(self, OutputFormat::H264 | OutputFormat::ProRes | OutputFormat::Uncompressed | OutputFormat::WebM | OutputFormat::Hevc | OutputFormat::Av1)
     }
@@ -1274,6 +1278,8 @@ pub struct OutputModule {
     pub bitrate_kbps: u32,
     /// WebM: rate control by `bitrate_kbps` instead of `quality`.
     pub webm_bitrate: bool,
+    /// MP4: place the playback index before media data for progressive download.
+    pub fast_start: bool,
     /// Movies: frames between key frames (0 = automatic, two seconds).
     pub keyframe_interval: u32,
     pub prores_profile: ProResProfile,
@@ -1313,6 +1319,7 @@ impl Default for OutputModule {
             quality: 90,
             bitrate_kbps: 10_000,
             webm_bitrate: false,
+            fast_start: false,
             keyframe_interval: 0,
             prores_profile: ProResProfile::Hq,
             exr_compression: ExrCompression::Zip,
@@ -1418,6 +1425,9 @@ impl OutputModule {
     pub fn set_format(&mut self, format: OutputFormat) {
         let old = self.format;
         self.format = format;
+        if !format.is_mp4() {
+            self.fast_start = false;
+        }
         if !self.supports_alpha() && self.channels == Channels::Rgba {
             self.channels = Channels::Rgb;
         }
