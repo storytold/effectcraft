@@ -2,6 +2,7 @@
 //! corrupt inputs (generated fixtures).
 
 use crate::tests::{coverage, page_pdf, render, shape_names};
+use crate::write::pdf;
 use crate::*;
 
 fn eps(body: &[u8]) -> Doc {
@@ -694,4 +695,254 @@ fn eps_restore_undoes_dictionary_changes() {
     assert_eq!(img.get(20, 95)[3], 0.0, "w is 10 again");
     assert!(img.get(5, 95)[3] > 0.99);
     assert!(img.get(105, 95)[3] > 0.99, "d's entry is 1 again");
+}
+
+/// Parses `bytes` on a thread of its own, and fails the test when parsing takes more than 20 s.
+fn pdf_soon(bytes: Vec<u8>) -> Result<Doc, Error> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(parse(&bytes)).ok());
+    rx.recv_timeout(std::time::Duration::from_secs(20)).expect("parsing did not finish")
+}
+
+#[test]
+fn a_fanning_out_page_tree_is_walked_within_the_visit_budget() {
+    // Three levels of Pages nodes each listing the next one 1,000 times: 10^9 visits (each
+    // copying the inherited resources) within the depth limit. The walk stops at 100,000.
+    let kids = |n: u32| format!("<< /Type /Pages /Kids [{}] /Count 1 >>", format!("{n} 0 R ").repeat(1000));
+    let objs = vec![
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into(), None),
+        (2, format!("<< /Type /Pages /Kids [{}] /Count 1 /Resources << /Font << >> >> >>", "3 0 R ".repeat(1000)), None),
+        (3, kids(4), None),
+        (4, kids(5), None),
+        (5, "<< /Type /Page /Parent 4 0 R /MediaBox [0 0 200 100] /Contents 6 0 R >>".into(), None),
+        (6, "<< >>".into(), Some(b"0 0 10 10 re f".to_vec())),
+    ];
+    let doc = pdf_soon(pdf(&objs, 1)).unwrap();
+    assert_eq!(doc.flatten().len(), 1);
+}
+
+#[test]
+fn saved_states_past_the_limit_are_not_kept() {
+    // `q` keeps at most 4,096 states (each copy keeps the dash array): past it the state is not
+    // saved (noted), the stream goes on, and the `Q`s of the states that were kept restore them.
+    let content = format!("[1 2] 0 d {}1 0 0 rg 20 20 10 10 re f {}40 40 10 10 re f", "q ".repeat(5000), "Q ".repeat(5000));
+    let doc = parse(&page_pdf(&content, "", vec![])).unwrap();
+    assert_eq!(doc.skipped, ["content (nesting limit)"]);
+    let img = render(&doc);
+    assert!(img.get(25, 75)[0] > 0.99, "the square inside the states draws: {:?}", img.get(25, 75));
+    assert!(img.get(45, 55)[0] < 0.01 && img.get(45, 55)[3] > 0.99, "the outermost Q restores black: {:?}", img.get(45, 55));
+}
+
+#[test]
+fn a_page_tree_node_reached_twice_shares_its_resources() {
+    let objs = vec![
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into(), None),
+        (2, "<< /Type /Pages /Kids [3 0 R 3 0 R] /Count 2 >>".into(), None),
+        (3, "<< /Type /Pages /Kids [4 0 R] /Count 1 /Resources << /Font << >> >> >>".into(), None),
+        (4, "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 10 10] >>".into(), None),
+    ];
+    let file = crate::object::File::parse(&pdf(&objs, 1)).unwrap();
+    let pages = crate::page::pages(&file);
+    let [a, b] = pages.as_slice() else { panic!("two pages, got {}", pages.len()) };
+    assert!(std::rc::Rc::ptr_eq(&a.resources, &b.resources), "the resources are copied once");
+}
+
+#[test]
+fn page_tree_entries_that_are_not_nodes_spend_the_visit_budget() {
+    // After its one page the tree has sixteen levels each listing the next twice, down to a node
+    // of 60,000 number entries: billions of entries are inspected unless each one is charged.
+    let mut objs: Vec<(u32, String, Option<Vec<u8>>)> = vec![
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into(), None),
+        (2, "<< /Type /Pages /Kids [20 0 R 3 0 R] /Count 2 >>".into(), None),
+        (20, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".into(), None),
+    ];
+    for n in 3..19 {
+        objs.push((n, format!("<< /Type /Pages /Kids [{0} 0 R {0} 0 R] /Count 1 >>", n + 1), None));
+    }
+    objs.push((19, format!("<< /Type /Pages /Kids [{}] /Count 1 >>", "0 ".repeat(60_000)), None));
+    assert!(pdf_soon(pdf(&objs, 1)).is_ok());
+}
+
+#[test]
+fn image_masks_count_against_the_page_pixel_budget() {
+    // Five 1x1 images share an 8192x8192 soft mask: 320 Mi mask pixels pass the page's 256 Mi.
+    let mut objs =
+        vec![(20, "<< /Type /XObject /Subtype /Image /Width 8192 /Height 8192 /ColorSpace /DeviceGray /BitsPerComponent 8 >>".into(), Some(vec![255]))];
+    let mut names = String::new();
+    let mut content = String::new();
+    for i in 0..5u32 {
+        objs.push((
+            10 + i,
+            "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /SMask 20 0 R >>".into(),
+            Some(vec![0]),
+        ));
+        names.push_str(&format!("/Im{i} {} 0 R ", 10 + i));
+        content.push_str(&format!("/Im{i} Do "));
+    }
+    let doc = pdf_soon(page_pdf(&content, &format!("/XObject << {names}>>"), objs)).unwrap();
+    assert!(doc.skipped.iter().any(|s| s == "image (page pixel limit)"), "{:?}", doc.skipped);
+}
+
+#[test]
+fn a_type3_procedure_the_budget_cannot_pay_for_is_not_read() {
+    // A 64 KiB procedure shown 100,000 times would be 6.5 GB of scanning: the text stops once
+    // the operation budget cannot pay for the next glyph.
+    let mut proc_ = vec![b' '; 64 << 10];
+    proc_.extend_from_slice(b"100 0 d0 0 0 100 100 re f");
+    let font = "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] /FontMatrix [0.01 0 0 0.01 0 0] /CharProcs << /sq 11 0 R >> /Encoding << /Type /Encoding /Differences [65 /sq] >> /FirstChar 65 /LastChar 65 /Widths [100] >>";
+    let content = format!("BT /F1 1 Tf ({}) Tj ET", "A".repeat(100_000));
+    let doc = pdf_soon(page_pdf(&content, "/Font << /F1 10 0 R >>", vec![(10, font.into(), None), (11, "<< >>".into(), Some(proc_))])).unwrap();
+    assert!(doc.skipped.iter().any(|s| s == "content (operation limit)"), "{:?}", doc.skipped);
+}
+
+#[test]
+fn text_stops_at_the_path_limit() {
+    // The outlines of 100,000 H's (13 elements each) pass the path limit: the text is left out
+    // (noted), and the square after it is still painted.
+    let content = format!("BT /F1 10 Tf ({}) Tj ET 20 20 10 10 re f", "H".repeat(100_000));
+    let doc = pdf_soon(page_pdf(&content, "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>", vec![])).unwrap();
+    assert_eq!(doc.skipped, ["text (path limit)"]);
+    assert_eq!(doc.flatten().len(), 1);
+}
+
+#[test]
+fn an_image_placed_twice_is_decoded_once() {
+    let objs = vec![(10, "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 >>".into(), Some(vec![255; 12]))];
+    let doc = parse(&page_pdf("q 50 0 0 50 0 0 cm /Im1 Do Q q 50 0 0 50 100 0 cm /Im1 Do Q", "/XObject << /Im1 10 0 R >>", objs)).unwrap();
+    assert!(doc.skipped.is_empty(), "{:?}", doc.skipped);
+    let images: Vec<_> = doc.root.children.iter().flat_map(|n| if let Node::Group(g) = n { g.children.iter().collect() } else { vec![] }).collect();
+    let [Node::Image(a), Node::Image(b)] = images.as_slice() else { panic!("two images: {images:?}") };
+    assert!(std::sync::Arc::ptr_eq(&a.rgba, &b.rgba), "the second placement shares the first's pixels");
+}
+
+#[test]
+fn a_tiling_pattern_is_charged_for_every_tile_it_copies() {
+    // A cell of 8,000 squares copied into 2,704 tiles would be 21.6 million nodes: more than the
+    // operation budget, so the fill is left out (noted) rather than expanded.
+    let cell = "0 0 1 1 re f ".repeat(8_000).into_bytes();
+    let doc = pdf_soon(page_pdf(
+        "/Pattern cs /P1 scn 0 0 50 50 re f",
+        "/Pattern << /P1 10 0 R >>",
+        vec![(10, "<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources << >> >>".into(), Some(cell))],
+    ))
+    .unwrap();
+    assert_eq!(doc.skipped, ["tiling pattern (operation limit)"]);
+}
+
+#[test]
+fn a_tiling_pattern_is_charged_for_images_it_copies() {
+    // The cell holds 8,000 image placements, which are not shapes: each tile still copies them.
+    let cell = "/Im1 Do ".repeat(8_000).into_bytes();
+    let doc = pdf_soon(page_pdf(
+        "/Pattern cs /P1 scn 0 0 50 50 re f",
+        "/Pattern << /P1 10 0 R >>",
+        vec![
+            (
+                10,
+                "<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources << /XObject << /Im1 11 0 R >> >> >>"
+                    .into(),
+                Some(cell),
+            ),
+            (11, "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 >>".into(), Some(vec![255])),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(doc.skipped, ["tiling pattern (operation limit)"]);
+}
+
+#[test]
+fn an_image_with_a_named_colour_space_is_not_shared_between_resource_dictionaries() {
+    fn images<'a>(g: &'a effectcraft_svg::Group, out: &mut Vec<&'a effectcraft_svg::Image>) {
+        for n in &g.children {
+            match n {
+                Node::Group(g) => images(g, out),
+                Node::Image(i) => out.push(i),
+                Node::Shape(_) => {}
+            }
+        }
+    }
+    let form = |space: &str| {
+        format!("<< /Type /XObject /Subtype /Form /BBox [0 0 200 100] /Resources << /XObject << /Im 10 0 R >> /ColorSpace << /CS1 /{space} >> >> >>")
+    };
+    let objs = vec![
+        (10, "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /CS1 /BitsPerComponent 8 >>".into(), Some(vec![10, 20, 30])),
+        (11, form("DeviceGray"), Some(b"/Im Do".to_vec())),
+        (12, form("DeviceRGB"), Some(b"/Im Do".to_vec())),
+    ];
+    let doc = parse(&page_pdf("/FA Do /FB Do", "/XObject << /FA 11 0 R /FB 12 0 R >>", objs)).unwrap();
+    let mut found = vec![];
+    images(&doc.root, &mut found);
+    assert_eq!(found.len(), 2, "{:?}", doc.skipped);
+    assert_ne!(found[0].rgba, found[1].rgba, "each placement is decoded with its own colour space");
+}
+
+#[test]
+fn an_image_with_a_named_base_inside_an_array_is_not_shared_between_resource_dictionaries() {
+    fn images<'a>(g: &'a effectcraft_svg::Group, out: &mut Vec<&'a effectcraft_svg::Image>) {
+        for n in &g.children {
+            match n {
+                Node::Group(g) => images(g, out),
+                Node::Image(i) => out.push(i),
+                Node::Shape(_) => {}
+            }
+        }
+    }
+    let form = |space: &str| {
+        format!("<< /Type /XObject /Subtype /Form /BBox [0 0 200 100] /Resources << /XObject << /Im 10 0 R >> /ColorSpace << /CS1 /{space} >> >> >>")
+    };
+    let objs = vec![
+        (10, "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace [/Indexed /CS1 0 <0A141E>] /BitsPerComponent 8 >>".into(), Some(vec![0])),
+        (11, form("DeviceGray"), Some(b"/Im Do".to_vec())),
+        (12, form("DeviceRGB"), Some(b"/Im Do".to_vec())),
+    ];
+    let doc = parse(&page_pdf("/FA Do /FB Do", "/XObject << /FA 11 0 R /FB 12 0 R >>", objs)).unwrap();
+    let mut found = vec![];
+    images(&doc.root, &mut found);
+    assert_eq!(found.len(), 2, "{:?}", doc.skipped);
+    assert_ne!(found[0].rgba, found[1].rgba, "each placement is decoded with its own colour space");
+}
+
+#[test]
+fn a_tiling_pattern_is_charged_for_the_clip_geometry_its_tiles_copy() {
+    // The cell is one group whose clip path has 8,000 segments; each of the 2,704 tiles copies
+    // that path, which is more than the operation budget although the cell holds three nodes.
+    let clip: String = (0..8_000).map(|i| format!("{} {} l ", i % 7, i % 5)).collect();
+    let cell = format!("q 0 0 m {clip} h W n 0 0 1 1 re f Q").into_bytes();
+    let doc = pdf_soon(page_pdf(
+        "/Pattern cs /P1 scn 0 0 50 50 re f",
+        "/Pattern << /P1 10 0 R >>",
+        vec![(10, "<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources << >> >>".into(), Some(cell))],
+    ))
+    .unwrap();
+    assert_eq!(doc.skipped, ["tiling pattern (operation limit)"]);
+}
+
+#[test]
+fn a_form_stopped_at_the_q_limit_restores_the_state_it_was_entered_with() {
+    // The form saves 4,100 states (past the limit of 4,096) after setting a blue fill; the page's
+    // red fill must be back once the form is left, not the form's last saved state.
+    let form = format!("0 0 1 rg {}", "q ".repeat(4_100)).into_bytes();
+    let doc = pdf_soon(page_pdf(
+        "1 0 0 rg /Fm Do 0 0 10 10 re f",
+        "/XObject << /Fm 10 0 R >>",
+        vec![(10, "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << >> >>".into(), Some(form))],
+    ))
+    .unwrap();
+    fn last_fill(g: &effectcraft_svg::Group, out: &mut Option<[f64; 3]>) {
+        for n in &g.children {
+            match n {
+                effectcraft_svg::Node::Group(g) => last_fill(g, out),
+                effectcraft_svg::Node::Shape(s) => {
+                    if let Some(effectcraft_svg::Paint::Color(c)) = &s.fill {
+                        *out = Some(*c);
+                    }
+                }
+                effectcraft_svg::Node::Image(_) => {}
+            }
+        }
+    }
+    let mut fill = None;
+    last_fill(&doc.root, &mut fill);
+    assert_eq!(fill, Some([1.0, 0.0, 0.0]));
+    assert!(doc.skipped.iter().any(|s| s.contains("nesting limit")), "{:?}", doc.skipped);
 }
