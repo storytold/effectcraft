@@ -1339,6 +1339,9 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     super::relink_moved::notify_committed(Some(importer.as_ref()), committed);
+    // Identical metadata adds no revision, so purge explicitly or the viewer
+    // keeps showing the previous revision's frames.
+    s.events.push(crate::Event::PurgeCaches);
     if relinked.is_empty() {
         return Ok(Value::Null);
     }
