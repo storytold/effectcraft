@@ -979,3 +979,105 @@ fn the_point_under_the_cursor_is_on_the_layer_it_hits() {
     assert!((c - vec3(50.0, 25.0, 10.0)).length() < 1e-12);
     assert!(super::camera::bounds_center(&[]).is_none());
 }
+
+/// Counts the expressions run on light layers.
+struct LightCounting(std::sync::atomic::AtomicUsize);
+impl crate::ExprHost for LightCounting {
+    fn eval(&self, _ctx: &EvalCtx, layer: &Layer, _prop: &effectcraft_project::Property, value: &Value) -> Result<Value, String> {
+        if layer.is_light() {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(value.clone())
+    }
+}
+
+/// A lit comp of three layers: a point light whose intensity is an expression, a hidden 80×40
+/// 3D solid in the middle of the frame, and a 3D solid that fills the frame and takes the small
+/// one as its track matte (`kind`; `None` = no matte).
+fn matted_comp(kind: Option<effectcraft_project::MatteKind>) -> (Project, ItemId) {
+    let (mut p, cid, comp) = setup();
+    let mut l = light(&mut p, &comp, LightKind::Point, [100.0, 50.0, -500.0]);
+    l.props.prop_mut("lightOptions/intensity").unwrap().expr = Some(effectcraft_project::Expression { text: "value".into(), enabled: true });
+    let mut matte = solid3(&mut p, &comp, [1.0; 3], 80, 40, [100.0, 50.0, 0.0]);
+    matte.switches.video = false;
+    let mut fill = solid3(&mut p, &comp, [1.0, 0.8, 0.6], 200, 100, [100.0, 50.0, 0.0]);
+    fill.track_matte = kind.map(|kind| effectcraft_project::TrackMatte { layer: matte.id, kind });
+    for layer in [l, matte, fill] {
+        push(&mut p, cid, layer);
+    }
+    (p, cid)
+}
+
+/// A lit Classic 3D comp whose footage is cut by a 3D shape layer: the matte was drawn with
+/// every scene light, at every motion-blur sample, on the CPU. An alpha matte reads only the
+/// matte's alpha, which no light changes, so it is drawn without the lights; a luma matte reads
+/// the brightness the lights decide and keeps them.
+#[test]
+fn an_alpha_track_matte_is_drawn_without_the_lights() {
+    use effectcraft_project::MatteKind;
+    let host = LightCounting(std::sync::atomic::AtomicUsize::new(0));
+    // The light's expressions run while one 3D run is drawn (no frame memo: each read counts).
+    let runs = |kind: Option<MatteKind>| {
+        let (p, cid) = matted_comp(kind);
+        let c = p.comp(cid).unwrap();
+        let ctx = EvalCtx { expr: Some(&host), ..EvalCtx::new(&p, cid, c, Tick::ZERO) };
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let run: Vec<&Layer> = r.visible_layers(&ctx).into_iter().filter(|l| l.is_3d()).collect();
+        assert_eq!(run.len(), 1, "the run is the matted solid");
+        let mut img = effectcraft_raster::Image::new(W, H);
+        r.draw_3d_run(&ctx, &run, &mut img);
+        // Inverted mattes show the solid outside the matte's shape, the others inside it.
+        let (x, y) = if matches!(kind, Some(MatteKind::AlphaInverted | MatteKind::LumaInverted)) { (10, 10) } else { (100, 50) };
+        assert!(img.get(x, y)[3] > 0.0, "the solid was drawn ({kind:?})");
+        host.0.swap(0, std::sync::atomic::Ordering::Relaxed)
+    };
+    let plain = runs(None);
+    assert!(plain > 0, "control: drawing the run reads the light");
+    assert_eq!(runs(Some(MatteKind::Alpha)), plain, "an alpha matte reads the light again");
+    assert_eq!(runs(Some(MatteKind::AlphaInverted)), plain, "an inverted alpha matte reads the light again");
+    assert!(runs(Some(MatteKind::Luma)) > plain, "a luma matte must read the light");
+    assert!(runs(Some(MatteKind::LumaInverted)) > plain, "an inverted luma matte must read the light");
+}
+
+/// The lit layer inside an alpha matte is the layer as it renders without one, and nothing of
+/// it shows outside the matte.
+#[test]
+fn an_alpha_track_matte_cuts_a_lit_3d_layer_to_the_mattes_shape() {
+    let (p, cid) = matted_comp(Some(effectcraft_project::MatteKind::Alpha));
+    let (whole_p, whole_cid) = matted_comp(None);
+    let (img, whole) = (render(&p, cid), render(&whole_p, whole_cid));
+    for (x, y) in [(100, 50), (62, 32), (138, 68)] {
+        let (a, b) = (img.get(x, y), whole.get(x, y));
+        assert!(b[3] > 0.99 && (0..4).all(|c| close(a[c], b[c], 1e-6)), "inside the matte at {x},{y}: {a:?} vs {b:?}");
+    }
+    for (x, y) in [(10, 10), (58, 50), (100, 28), (142, 50), (100, 72)] {
+        assert_eq!(img.get(x, y), [0.0; 4], "outside the matte at {x},{y}");
+    }
+}
+
+/// A shadow-only matte layer has no alpha of its own (nothing casts a shadow on a matte), lit
+/// or not: it hides the layer it cuts.
+#[test]
+fn a_shadow_only_alpha_track_matte_hides_its_layer() {
+    let (mut p, cid) = matted_comp(Some(effectcraft_project::MatteKind::Alpha));
+    set(&mut p.comp_mut(cid).unwrap().layers[1], "materialOptions/acceptsShadows", Value::Enum(2));
+    let img = render(&p, cid);
+    assert_eq!(img.get(100, 50), [0.0; 4]);
+}
+
+/// A luma matte follows the light on the matte layer: a dimmer light lets less of the layer
+/// through.
+#[test]
+fn a_luma_track_matte_follows_the_lights() {
+    let alpha = |intensity: f64| {
+        let (mut p, cid) = matted_comp(Some(effectcraft_project::MatteKind::Luma));
+        let layers = &mut p.comp_mut(cid).unwrap().layers;
+        layers[0].props.prop_mut("lightOptions/intensity").unwrap().expr = None;
+        set(&mut layers[0], "lightOptions/intensity", Value::Scalar(intensity));
+        // Only the matte answers to the light.
+        set(&mut layers[2], "materialOptions/acceptsLights", Value::Bool(false));
+        render(&p, cid).get(100, 50)[3]
+    };
+    let (bright, dim) = (alpha(100.0), alpha(40.0));
+    assert!(bright > 0.2 && dim > 0.02 && bright > dim * 2.0, "bright {bright}, dim {dim}");
+}
