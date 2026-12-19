@@ -131,8 +131,10 @@ pub(super) fn commit(movies: Vec<Movie>, session: &Session, path: &str, bytes: &
         // Recheck live and saved sources immediately before publication.
         let protected = session.timeline_sources();
         if let Some(source) = files.iter().find(|source| protected.find(source).is_some()) {
-            let source = source.display().to_string();
-            return Err(EngineError::Other(format!("staged pre-render {source} is now used by the project; its temporary folder was kept")));
+            return Err(EngineError::Other(format!(
+                "Timeline not published. Staged pre-render {} is now used by the project. Its temporary folder was kept",
+                source.display()
+            )));
         }
     }
     // Publish the document last. Existing movies stay intact if the write fails.

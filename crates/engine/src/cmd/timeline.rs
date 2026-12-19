@@ -172,7 +172,13 @@ fn prerender(
         cache_budget: Some(cx.cache_budget),
     };
     #[cfg(not(target_arch = "wasm32"))]
-    let r = exporter.export(&job, progress)?;
+    let r = exporter.export(&job, progress).map_err(|error| {
+        if std::path::Path::new(path).is_file() {
+            format!("{error}. A partial movie may remain at {path}. Check project references before deleting it")
+        } else {
+            error
+        }
+    })?;
     #[cfg(target_arch = "wasm32")]
     let r = {
         let (result, bytes) = exporter.timeline_movie(&job, budget, progress)?;
