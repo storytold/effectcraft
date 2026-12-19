@@ -81,6 +81,133 @@ fn undo_then_new_step_keeps_a_branch() {
     assert!(s.execute("edit.history.goto", json!({})).is_err());
 }
 
+fn check_resolution_at_fork(return_to_fork: impl FnOnce(&mut Session, &str)) {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 2})).unwrap();
+    solid(&mut s, "A");
+    let fork = current_id(&mut s);
+    s.mark_saved();
+    solid(&mut s, "B");
+    solid(&mut s, "C");
+    let c = current_id(&mut s);
+    assert!(s.undo() && s.undo());
+    solid(&mut s, "Sibling");
+    assert!(s.undo());
+    solid(&mut s, "D");
+    let d = current_id(&mut s);
+    let before = ids(&mut s);
+
+    return_to_fork(&mut s, &fork);
+    assert_eq!(current_id(&mut s), fork);
+    assert!(s.is_dirty(), "the saved fork had a different resolution");
+    assert_eq!(ids(&mut s), before);
+    assert!(s.redo());
+    assert_eq!(current_id(&mut s), d);
+    solid(&mut s, "E"); // Recording an edit prunes unreachable branches.
+    s.execute("edit.history.goto", json!({"id": c})).unwrap();
+    assert_eq!(names(&s), ["C", "B", "A"]);
+    assert_eq!(s.active_comp().unwrap().resolution, effectcraft_project::Resolution::Half);
+    s.execute("edit.history.goto", json!({"id": d})).unwrap();
+    assert_eq!(names(&s), ["D", "A"]);
+    assert_eq!(ids(&mut s).len(), before.len() + 1);
+}
+
+#[test]
+fn resolution_preserves_branches_on_undo() {
+    check_resolution_at_fork(|s, _| {
+        s.execute("view.res.half", json!({})).unwrap();
+        assert!(s.undo());
+    });
+}
+
+#[test]
+fn resolution_preserves_branches_at_current_fork() {
+    check_resolution_at_fork(|s, _| {
+        assert!(s.undo());
+        assert!(!s.is_dirty());
+        s.execute("view.res.half", json!({})).unwrap();
+    });
+}
+
+#[test]
+fn resolution_preserves_branches_on_redo() {
+    check_resolution_at_fork(|s, _| {
+        assert!(s.undo() && s.undo());
+        s.execute("view.res.half", json!({})).unwrap();
+        assert!(s.redo());
+    });
+}
+
+#[test]
+fn resolution_preserves_branches_on_goto() {
+    check_resolution_at_fork(|s, fork| {
+        s.execute("view.res.half", json!({})).unwrap();
+        s.execute("edit.history.goto", json!({"id": fork})).unwrap();
+    });
+}
+
+fn check_queue_at_fork(refuse: bool) {
+    let mut s = Session { exporter: Some(Arc::new(crate::rq_tests::MockExporter { log: Default::default() })), ..Default::default() };
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 2})).unwrap();
+    let output = crate::tests::stubs::tmp_out("history/branch.mp4");
+    s.execute("renderQueue.add", json!({"output": output})).unwrap();
+    if refuse {
+        s.path = Some(output); // The queue must not replace the project.
+    }
+    solid(&mut s, "Alternate");
+    let alternate = current_id(&mut s);
+    assert!(s.undo());
+    solid(&mut s, "Other");
+    assert!(s.undo());
+    let before = ids(&mut s);
+    let fork = current_id(&mut s);
+
+    let rendered = s.start_render(true);
+    assert_eq!(rendered.is_err(), refuse, "{rendered:?}");
+    assert_eq!(s.project.render_queue[0].status.label(), if refuse { "Failed" } else { "Done" });
+    assert_eq!(current_id(&mut s), fork);
+    assert_eq!(ids(&mut s), before);
+    solid(&mut s, "Next");
+    s.execute("edit.history.goto", json!({"id": alternate})).unwrap();
+    assert_eq!(names(&s), ["Alternate"]);
+}
+
+#[test]
+fn queue_preserves_branches_after_render() {
+    check_queue_at_fork(false);
+}
+
+#[test]
+fn queue_preserves_branches_after_refusal() {
+    check_queue_at_fork(true);
+}
+
+#[test]
+fn roto_propagate_preserves_branches_at_current_fork() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "H", "width": 64, "height": 64, "duration": 1})).unwrap();
+    s.execute("layer.newSolid", json!({"name": "S", "color": "#ff0000", "width": 64, "height": 64})).unwrap();
+    s.execute("roto.stroke", json!({"layer": "S", "kind": "fg", "frame": 0, "radius": 3, "points": [[20, 20], [40, 40], [20, 40]]})).unwrap();
+    solid(&mut s, "Alternate");
+    let alternate = current_id(&mut s);
+    assert!(s.undo());
+    solid(&mut s, "Other");
+    assert!(s.undo());
+    s.mark_saved();
+    let before = ids(&mut s);
+    let fork = current_id(&mut s);
+
+    let result = s.execute("roto.propagate", json!({"layer": "S", "direction": "forward", "wait": true})).unwrap();
+    assert!(result["frames"].as_u64().unwrap() > 0, "{result}");
+    assert_eq!(result["running"], false);
+    assert!(s.is_dirty());
+    assert_eq!(current_id(&mut s), fork);
+    assert_eq!(ids(&mut s), before);
+    solid(&mut s, "Next"); // Prunes unreachable branches.
+    s.execute("edit.history.goto", json!({"id": alternate})).unwrap();
+    assert_eq!(names(&s), ["Alternate", "S"]);
+}
+
 #[test]
 fn branches_of_branches_and_purge() {
     let mut s = Session::default();

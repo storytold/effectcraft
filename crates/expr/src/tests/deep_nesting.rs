@@ -72,7 +72,8 @@ fn eval_and_function_still_work() {
 #[test]
 fn deep_array_result_is_an_error_or_text_not_a_crash() {
     // The result itself: detaching it used to `toString` it past depth 4.
-    let _ = eval_small_stack(&format!("{DEEP_ARRAY} a"));
+    let r = eval_small_stack(&format!("{DEEP_ARRAY} a"));
+    assert!(r.as_ref().is_ok() || r.as_ref().is_err_and(|e| e.contains("nested too deeply")), "{r:?}");
     // Explicit conversions inside the script.
     for tail in ["a.join()", "a.toString()", "String(a)", "a + ''", "`${a}`", "a.toLocaleString()", "JSON.stringify(a)", "JSON.stringify({ a: a })"] {
         let text = format!("{DEEP_ARRAY} {tail}");
@@ -80,7 +81,8 @@ fn deep_array_result_is_an_error_or_text_not_a_crash() {
         assert!(e.contains("nested too deeply"), "{text}: {e}");
     }
     // A deep array as a text style value goes through JSON.stringify in the prelude.
-    let _ = eval_small_stack(&format!("{DEEP_ARRAY} text.sourceText.style.setFontSize(a)"));
+    let r = eval_small_stack(&format!("{DEEP_ARRAY} text.sourceText.style.setFontSize(a)"));
+    assert!(r.as_ref().is_ok() || r.as_ref().is_err_and(|e| e.contains("nested too deeply")), "{r:?}");
 }
 
 #[test]

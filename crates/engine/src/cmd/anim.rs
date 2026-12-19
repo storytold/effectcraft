@@ -6,7 +6,7 @@ use effectcraft_project::{ItemId, LayerId, Property, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::prop::{KeyTimeBase, key_time, key_timing, prop_ref};
+use super::prop::{KeyTimeBase, key_comp_time, key_time, key_timing, prop_ref};
 use super::{CommandSpec, bad, comp_id, f_p, has_comp, has_keys, layers_p, merge_p, str_p, time_p};
 use crate::{EngineError, KeyClip, KeyRef, Result, Session, cmd, query};
 
@@ -524,7 +524,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
         };
         out.push(json!({
             "layer": l.id.0, "prop": pr.uid, "name": pr.name, "path": l.props.match_path_of(pr.uid),
-            "time": k.time.seconds(), "compTime": l.comp_time(k.time).seconds(), "value": k.value.to_json(),
+            "time": k.time.seconds(), "compTime": key_comp_time(l, k.time).seconds(), "value": k.value.to_json(),
             "in": interp_name(k.in_interp), "out": interp_name(k.out_interp), "temporal": temporal,
             "autoBezier": k.auto_bezier, "continuous": k.continuous, "roving": k.roving, "spatial": spatial_kind,
             "dims": dims, "units": units(pr), "inEase": side(false), "outEase": side(true),

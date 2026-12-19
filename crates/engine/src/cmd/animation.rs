@@ -599,11 +599,14 @@ fn add_selector(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn remove_all_animators(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
-    s.edit("Remove All Text Animators", None, |proj, _| {
+    s.edit("Remove All Text Animators", None, |proj, st| {
         for lid in &ids {
-            if let Some(a) = layer_mut(proj, cid, *lid)?.props.group_mut("text/animators") {
-                a.children.clear();
-            }
+            super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, *lid)?, |l| {
+                if let Some(a) = l.props.group_mut("text/animators") {
+                    a.children.clear();
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     })?;

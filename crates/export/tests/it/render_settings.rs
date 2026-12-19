@@ -790,3 +790,75 @@ fn renderer_choice_follows_the_measurement() {
     assert_eq!(pick_renderer(Some(f64::NAN), Some(1.0)), JobRenderer::Gpu);
     assert_eq!(pick_renderer(None, Some(50.0)), JobRenderer::Cpu);
 }
+
+#[cfg(unix)]
+#[test]
+fn cancelling_a_staged_movie_keeps_the_file_now_occupying_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Layer.mov");
+    let (project, comp) = project(FrameRate::new(25, 1), |_, _| {});
+    let result = export(
+        &Job {
+            project: &project,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::ProRes),
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { staged_timeline: true, ..Default::default() },
+        },
+        &mut |progress| {
+            if progress.done == 0 || !path.exists() {
+                return true;
+            }
+            std::fs::rename(&path, dir.path().join("moved.mov")).unwrap();
+            std::fs::write(&path, b"another project").unwrap();
+            false
+        },
+    );
+    assert!(matches!(result, Err(effectcraft_export::ExportError::Cancelled)), "{result:?}");
+    assert_eq!(std::fs::read(path).unwrap(), b"another project");
+}
+
+#[test]
+fn budgeted_render_log_does_not_replace_a_missing_composition_error() {
+    let p = Project::default();
+    let budget = effectcraft_export::SinkBudget::new(8);
+    let output = OutputModule::for_format(OutputFormat::ProRes);
+    let opts = JobOptions { sink_budget: Some(&budget), ..Default::default() };
+    let (result, files) = run_with(&p, ItemId(1), &custom(0.0, 0.1), &output, "/l/missing.mov", opts, false);
+    assert_eq!(result.unwrap_err(), "composition not found");
+    assert!(files.lock().unwrap().is_empty(), "no partial diagnostic was delivered");
+    assert!(!budget.exceeded(), "a diagnostic is not a failed media write");
+}
+
+#[test]
+fn budgeted_render_log_refusal_on_a_successful_render_is_reported() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let settings = custom(0.0, 0.04);
+    let output = OutputModule::for_format(OutputFormat::PngSequence);
+    let path = "/l/limited_[#####].png";
+    let (result, files) = run_with(&p, cid, &settings, &output, path, JobOptions::default(), false);
+    assert_eq!(result.unwrap().frames, 1);
+    let completed = files.lock().unwrap().clone();
+    assert_eq!(completed.len(), 1);
+    let size = completed[0].1.len() as u64;
+
+    let budget = effectcraft_export::SinkBudget::new(size);
+    let opts = JobOptions { log: RenderLog::PlusSettings, sink_budget: Some(&budget), ..Default::default() };
+    let (result, files) = run_with(&p, cid, &settings, &output, path, opts, false);
+    let err = result.unwrap_err();
+    assert!(err.contains("render log") && err.contains("budget"), "{err}");
+    assert_eq!(*files.lock().unwrap(), completed, "the completed frame was delivered, not part of the refused log");
+    assert!(!budget.exceeded(), "the media fits exactly");
+
+    let room = effectcraft_export::SinkBudget::new(size + 4096);
+    let opts = JobOptions { log: RenderLog::PlusSettings, sink_budget: Some(&room), ..Default::default() };
+    let (result, files) = run_with(&p, cid, &settings, &output, path, opts, false);
+    assert!(result.unwrap().log.is_some());
+    assert_eq!(files.lock().unwrap().len(), 2);
+}

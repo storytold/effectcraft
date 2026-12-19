@@ -140,7 +140,10 @@ impl Session {
         if self.project.comp(comp).ok_or(EngineError::NoComp)?.resolution == r {
             return Ok(());
         }
-        Arc::make_mut(&mut self.project).comp_mut(comp).ok_or(EngineError::NoComp)?.resolution = r;
+        self.edit_without_undo(|p| -> Result<()> {
+            p.comp_mut(comp).ok_or(EngineError::NoComp)?.resolution = r;
+            Ok(())
+        })?;
         self.bump();
         Ok(())
     }
@@ -153,12 +156,23 @@ impl Session {
         if keep.is_empty() {
             return;
         }
-        let p = Arc::make_mut(&mut self.project);
-        for (id, r) in keep {
-            if let Some(c) = p.comp_mut(id) {
-                c.resolution = r;
+        self.edit_without_undo(|p| {
+            for (id, r) in keep {
+                if let Some(c) = p.comp_mut(id) {
+                    c.resolution = r;
+                }
             }
+        });
+    }
+
+    /// Keep a fork attached across copy-on-write without equating the edit to a saved snapshot.
+    pub(crate) fn edit_without_undo<T>(&mut self, edit: impl FnOnce(&mut Project) -> T) -> T {
+        let fork = self.history.branches.iter().find(|b| Arc::ptr_eq(&b.parent, &self.project)).map(|b| b.parent.clone());
+        let result = edit(Arc::make_mut(&mut self.project));
+        if let Some(before) = fork {
+            self.history.retarget_branches(&before, &self.project);
         }
+        result
     }
 
     /// The state `left` was the current one and the state with id `id` is now: the history holds
@@ -268,6 +282,7 @@ impl Session {
         // Work still running for the closed project stops reading it (see `project_closed`).
         self.project_closed.store(true, std::sync::atomic::Ordering::SeqCst);
         self.project_closed = Arc::default();
+        self.mask_target = Default::default();
         if self.stop_render()
             && let Some(mut job) = self.render_job.take()
         {
@@ -290,7 +305,7 @@ impl Session {
         self.stop_roto();
         self.roto_job = None;
         self.roto_pending.clear();
-        self.drop_tasks();
+        self.drop_project_tasks();
         self.script_ui.project_epoch = self.script_ui.project_epoch.wrapping_add(1);
         p.fix_next_id();
         let lost = upgrade_effects(&mut p);

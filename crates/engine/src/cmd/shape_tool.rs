@@ -360,7 +360,7 @@ fn new_shape(s: &mut Session, p: &Value) -> Result<Value> {
         let g = shape_group(&mut Ids(&mut next), kind, size, &paint).ok_or_else(|| bad(c, "unknown kind"))?;
         proj.next_id = next;
         let group = add_to_contents(proj, cid, lid, g, centre, c)?;
-        st.selected_layers = vec![lid];
+        super::layer::set_layers(st, vec![lid]);
         Ok((lid, group))
     })?;
     if target.is_none() {

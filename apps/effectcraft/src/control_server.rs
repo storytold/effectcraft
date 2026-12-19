@@ -72,7 +72,13 @@ fn accept_loop(listener: TcpListener, tx: Sender<ControlRequest>, ctx: egui::Con
 }
 
 fn serve(mut stream: TcpStream, tx: &Sender<ControlRequest>, ctx: &egui::Context, token: &str) {
-    let Ok(read) = stream.try_clone() else { return };
+    let read = match stream.try_clone() {
+        Ok(read) => read,
+        Err(e) => {
+            log::warn!("control server: cloning the connection failed: {e}");
+            return;
+        }
+    };
     let mut reader = BufReader::new(SignInDeadline::new(read, AUTH_DEADLINE));
     if !authenticate(&mut reader, &mut stream, token) {
         return;
@@ -84,7 +90,10 @@ fn serve(mut stream: TcpStream, tx: &Sender<ControlRequest>, ctx: &egui::Context
         }
         let (req, rrx) = ControlRequest::new(method, params);
         let abandoned = req.abandoned.clone();
-        tx.send(req).ok()?;
+        if tx.send(req).is_err() {
+            log::debug!("control server: the app no longer takes requests");
+            return None;
+        }
         ctx.request_repaint();
         Some(rrx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| {
             // Nobody waits for it any more: the UI doesn't run it if it hasn't begun (#3328).
