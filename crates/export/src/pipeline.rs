@@ -1225,17 +1225,30 @@ fn bicubic(src: &Image, w: u32, h: u32) -> Image {
 /// Premultiplied 8-bit RGBA (colour matted with black), the colour dithered when `dither`.
 fn premultiplied8(img: &Image, dither: bool) -> Vec<u8> {
     let w = img.width.max(1) as usize;
-    let mut out = Vec::with_capacity(img.data.len() * 4);
-    for (i, p) in img.data.iter().enumerate() {
+    let mut out = vec![0; img.data.len() * 4];
+    // Colour never exceeds alpha; at alpha 0 every byte is 0, which is what is already there.
+    let clamped = |p: &[f32; 4]| {
         let a = p[3].clamp(0.0, 1.0);
-        let a8 = (a * 255.0 + 0.5) as u8;
-        let (x, y) = ((i % w) as u32, (i / w) as u32);
-        for c in 0..3 {
-            let v = p[c].clamp(0.0, a);
+        ([p[0].clamp(0.0, a), p[1].clamp(0.0, a), p[2].clamp(0.0, a)], (a * 255.0 + 0.5) as u8)
+    };
+    if dither {
+        for (i, (p, o)) in img.data.iter().zip(out.as_chunks_mut::<4>().0).enumerate() {
+            let (c, a8) = clamped(p);
+            if a8 == 0 {
+                continue;
+            }
+            let (x, y) = ((i % w) as u32, (i / w) as u32);
             // Dither may round up past the rounded alpha; premultiplied colour never exceeds it.
-            out.push(if dither { effectcraft_raster::dither_u8(v, x, y).min(a8) } else { (v * 255.0 + 0.5) as u8 });
+            let d = |v| effectcraft_raster::dither_u8(v, x, y).min(a8);
+            *o = [d(c[0]), d(c[1]), d(c[2]), a8];
         }
-        out.push(a8);
+    } else {
+        // No branches, so the loop vectorises.
+        for (p, o) in img.data.iter().zip(out.as_chunks_mut::<4>().0) {
+            let (c, a8) = clamped(p);
+            let b = |v: f32| if a8 == 0 { 0 } else { (v * 255.0 + 0.5) as u8 };
+            *o = [b(c[0]), b(c[1]), b(c[2]), a8];
+        }
     }
     out
 }
