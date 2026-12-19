@@ -45,7 +45,8 @@ impl Session {
             // parameters.
             self.upgrade_new_plugin_effects();
             r
-        });
+        })
+        .map_err(|e| e.in_command(id));
         let r = crate::replay::after_command(self, id, &params, &nesting, caught, r)?;
         self.learn_observe(id, &params);
         if spec.journal && !nesting.inside_journaled() {
