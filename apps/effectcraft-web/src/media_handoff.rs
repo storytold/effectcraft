@@ -24,7 +24,9 @@
 //! ([`Accepted::attach_prior`]) only when that identity still matches, so a prior a newer
 //! picture-capable edit superseded is not revived under it. The importer refuses an
 //! indexed-only install that would strand a picture-clock sibling in the first place,
-//! since one shared revision cannot serve both clocks at once.
+//! since one shared revision cannot serve both clocks at once. A picture-capable relink
+//! candidate is likewise not installed at probe time — the relink may never apply — but
+//! deferred ([`Accepted::defer_candidate`]) until the project shows it applied.
 //!
 //! Paths are keyed by their canonical spelling ([`crate::store::canonical_path`]): `/a.mpg`
 //! and `a.mpg` are one file in the table, so they are one accepted revision here too.
@@ -52,6 +54,43 @@ struct Entry {
     /// installed without a picture-clock probe (a still, a sequence frame, a legacy-clock
     /// probe), so nothing is known either way.
     picture: Option<bool>,
+    /// A probe of these bytes failed while a verified picture-clock prior was attached
+    /// beside them ([`Accepted::attach_prior_beside_unreadable`]): they are not confirmed
+    /// indexed-only (`picture` stays unmeasured), but a picture-clock edit must play the
+    /// prior, not bytes that could not be opened.
+    unreadable: bool,
+}
+
+/// The file-decided facts of one edit of a path, as the project last showed them: what a
+/// relink or replace applying a deferred candidate changes ([`Accepted::defer_candidate`]).
+/// Interpretation (conform rate, alpha, fields) is left out, so reinterpreting an edit is
+/// not mistaken for the relink applying.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FootageSummary {
+    pub missing: bool,
+    pub picture: bool,
+    pub width: u32,
+    pub height: u32,
+    /// Duration in ticks.
+    pub duration: i64,
+    /// Hash of the codec name (summaries are compared, never shown).
+    pub codec: u64,
+    pub has_video: bool,
+    pub has_audio: bool,
+    pub dolby_vision: bool,
+}
+
+/// A picture-capable relink candidate probed but not yet installed: the probe alone does
+/// not mean the relink applies (a search may not select it, a companion or version check
+/// may refuse it, a background check may be cancelled), and installing it at probe time
+/// would replace the accepted revision — and clear its kept prior — under an edit that
+/// never moved. It installs when the project shows the relink applied
+/// ([`Accepted::take_applied_candidates`]).
+struct PendingCandidate {
+    bytes: Arc<[u8]>,
+    version: u64,
+    /// The edits of the path as the project showed them when the candidate was probed.
+    baseline: Vec<FootageSummary>,
 }
 
 /// The revision the pool plays, and the picture-capable one it replaced when the replacement
@@ -82,6 +121,7 @@ pub enum PriorSync {
 #[derive(Default)]
 pub struct Accepted {
     map: Mutex<HashMap<String, Slot>>,
+    pending: Mutex<HashMap<String, PendingCandidate>>,
     own: AtomicU64,
 }
 
@@ -97,17 +137,25 @@ impl Accepted {
             Some((data, version)) if Arc::ptr_eq(&data, &bytes) => version,
             _ => self.own_version(),
         };
-        self.record_entry(path, Entry { bytes, version, hash: None, picture: None });
+        self.record_entry(path, Entry { bytes, version, hash: None, picture: None, unreadable: false });
     }
 
     /// `bytes`, table version `version`, now back `path` in the pool; `picture` is what the
     /// probe that accepted them measured of their picture-clock support.
     pub fn record_probed(&self, path: &str, bytes: Arc<[u8]>, version: u64, picture: Option<bool>) {
-        self.record_entry(path, Entry { bytes, version, hash: None, picture });
+        self.record_entry(path, Entry { bytes, version, hash: None, picture, unreadable: false });
     }
 
     fn record_entry(&self, path: &str, entry: Entry) {
         let path = canonical_path(path);
+        // These bytes installed through an accepting probe are no longer a deferred
+        // candidate awaiting its relink.
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            if pending.get(&path).is_some_and(|c| Arc::ptr_eq(&c.bytes, &entry.bytes)) {
+                pending.remove(&path);
+            }
+        }
         let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
         match map.get_mut(&path) {
             None => {
@@ -116,7 +164,8 @@ impl Accepted {
             Some(slot) if Arc::ptr_eq(&slot.current.bytes, &entry.bytes) => {
                 // The same bytes recorded again (a worker file its importer then probes):
                 // keep what was measured of them and any revision kept for Undo.
-                slot.current = Entry { hash: slot.current.hash, picture: entry.picture.or(slot.current.picture), ..entry };
+                let unreadable = entry.picture.is_none() && slot.current.unreadable;
+                slot.current = Entry { hash: slot.current.hash, picture: entry.picture.or(slot.current.picture), unreadable, ..entry };
             }
             Some(slot) => {
                 // The kept revision installed again unmeasured keeps its measured clock.
@@ -250,14 +299,81 @@ impl Accepted {
             return false;
         }
         slot.current.picture = Some(false);
-        slot.prior = Some(Entry { bytes, version: self.own_version(), hash: None, picture: Some(true) });
+        slot.prior = Some(Entry { bytes, version: self.own_version(), hash: None, picture: Some(true), unreadable: false });
         true
+    }
+
+    /// Re-attach a verified picture-clock prior beside a replacement that could not be
+    /// opened at restore: the prior is available to the picture-clock edit
+    /// ([`Accepted::reconcile`] swaps it in), but the replacement is not marked confirmed
+    /// indexed-only — its probe failed, which may be temporary, so both revisions are
+    /// kept and the replacement's clock stays unmeasured for a later probe to settle.
+    /// Returns whether it was attached (nothing recorded, a prior already kept, or the
+    /// current revision is already known picture-capable).
+    pub fn attach_prior_beside_unreadable(&self, path: &str, bytes: Arc<[u8]>) -> bool {
+        let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(slot) = map.get_mut(&canonical_path(path)) else { return false };
+        if slot.prior.is_some() || Arc::ptr_eq(&slot.current.bytes, &bytes) || slot.current.picture == Some(true) {
+            return false;
+        }
+        slot.current.unreadable = true;
+        slot.prior = Some(Entry { bytes, version: self.own_version(), hash: None, picture: Some(true), unreadable: false });
+        true
+    }
+
+    /// Hold a probed picture-capable candidate for `path` without installing it (see
+    /// [`PendingCandidate`]): `baseline` is the project's edits of the path as last
+    /// reconciled, against which [`Accepted::take_applied_candidates`] tells the relink
+    /// applying from the project merely being re-shown. A newer candidate for the path
+    /// supersedes an older one (the table holds one revision of it at a time).
+    pub fn defer_candidate(&self, path: &str, bytes: Arc<[u8]>, version: u64, baseline: Vec<FootageSummary>) {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner).insert(canonical_path(path), PendingCandidate { bytes, version, baseline });
+    }
+
+    /// The deferred candidates whose relink the project now shows applied, given each
+    /// path's current edits: an edit of the path that is present, on the picture clock,
+    /// and was not there (in that form) when the candidate was probed — the relink moved
+    /// an edit onto the path, un-missed it, or replaced its metadata with the candidate's.
+    /// A candidate whose path's edits changed without that happening is dropped: the
+    /// project moved on without applying it, and a stale candidate must not install
+    /// under a later, unrelated edit. One whose edits are unchanged stays pending (a
+    /// search still running, or a refusal that changed nothing). Returns
+    /// `(path, bytes, version)` to install.
+    pub fn take_applied_candidates(&self, current: &HashMap<String, Vec<FootageSummary>>) -> Vec<(String, Arc<[u8]>, u64)> {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut applied = Vec::new();
+        pending.retain(|path, candidate| {
+            let now: &[FootageSummary] = current.get(path).map_or(&[], Vec::as_slice);
+            // Edits present now beyond the baseline multiset: added, un-missed or
+            // re-measured by the apply. (A replace whose metadata is identical to the
+            // edit it replaces changes no summary, so it cannot be told from a refusal
+            // here and the candidate stays uninstalled rather than install unapplied.)
+            let mut baseline = candidate.baseline.clone();
+            let mut added = Vec::new();
+            for summary in now {
+                match baseline.iter().position(|b| b == summary) {
+                    Some(i) => {
+                        baseline.remove(i);
+                    }
+                    None => added.push(summary),
+                }
+            }
+            if added.is_empty() && baseline.is_empty() {
+                return true; // the same edits, however ordered: nothing applied yet
+            }
+            if added.iter().any(|summary| !summary.missing && summary.picture) {
+                applied.push((path.clone(), candidate.bytes.clone(), candidate.version));
+            }
+            false
+        });
+        applied
     }
 
     /// Forget `path` entirely (its table entry was deleted from browser storage): a later job
     /// must not be sent retained bytes the storage no longer holds. Jobs already started keep
     /// the copy they were sent. Returns whether anything was recorded.
     pub fn remove(&self, path: &str) -> bool {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner).remove(&canonical_path(path));
         self.map.lock().unwrap_or_else(PoisonError::into_inner).remove(&canonical_path(path)).is_some()
     }
 
@@ -271,9 +387,9 @@ impl Accepted {
         for (path, slot) in self.map.lock().unwrap_or_else(PoisonError::into_inner).iter_mut() {
             let Some(prior) = &slot.prior else { continue };
             let swap = if wants_picture(path) {
-                slot.current.picture == Some(false) && prior.picture == Some(true)
+                (slot.current.picture == Some(false) || slot.current.unreadable) && prior.picture == Some(true)
             } else {
-                slot.current.picture == Some(true) && prior.picture == Some(false)
+                slot.current.picture == Some(true) && (prior.picture == Some(false) || prior.unreadable)
             };
             if swap && let Some(prior) = slot.prior.take() {
                 slot.prior = Some(std::mem::replace(&mut slot.current, prior));
@@ -496,5 +612,64 @@ mod tests {
         // An indexed current with nothing kept decides nothing about a stored prior.
         accepted.record_probed("/a.mpg", indexed.clone(), 4, Some(false));
         assert!(persists(accepted.prior_sync("/a.mpg", Some(&indexed), false), &newer), "the newer revision is kept beside the indexed replacement");
+    }
+
+    /// A verified prior beside a replacement that could not be opened serves the
+    /// picture-clock edit without the replacement being marked confirmed indexed-only:
+    /// its clock stays unmeasured, and indexed edits swap the replacement back in.
+    #[test]
+    fn attach_prior_beside_unreadable_keeps_both_revisions() {
+        let (s, accepted) = (store(), Accepted::default());
+        let old: Arc<[u8]> = Arc::from(&b"picture clock"[..]);
+        let corrupt: Arc<[u8]> = Arc::from(&b"corrupt replacement"[..]);
+        s.put_file("/a.mpg", corrupt.clone(), true);
+        accepted.record(&s, "/a.mpg", corrupt.clone());
+        assert!(accepted.attach_prior_beside_unreadable("/a.mpg", old.clone()));
+        assert_eq!(accepted.current("/a.mpg").map(|(_, picture)| picture), Some(None), "not confirmed indexed-only");
+        assert!(accepted.kept_picture("/a.mpg"));
+        let swaps = accepted.reconcile(|p| p == "/a.mpg");
+        assert_eq!(swaps.len(), 1, "the prior swaps in for the picture-clock edit");
+        assert!(Arc::ptr_eq(&swaps[0].1, &old));
+        let swaps = accepted.reconcile(|_| false);
+        assert_eq!(swaps.len(), 1, "and the unreadable replacement swaps back for indexed edits");
+        assert!(Arc::ptr_eq(&swaps[0].1, &corrupt));
+        assert!(!accepted.attach_prior_beside_unreadable("/a.mpg", old), "already kept");
+    }
+
+    fn summary(missing: bool, picture: bool, width: u32) -> FootageSummary {
+        FootageSummary { missing, picture, width, height: 8, duration: 10, codec: 1, has_video: true, has_audio: false, dolby_vision: false }
+    }
+
+    /// A probed picture candidate installs only when the project shows its relink
+    /// applied: unchanged edits (a search, a refusal) keep it pending, an edit moved
+    /// onto the path or un-missed applies it, and edits changing without it applying
+    /// drop it so it cannot install under a later unrelated edit.
+    #[test]
+    fn deferred_candidate_installs_only_when_the_relink_applies() {
+        let accepted = Accepted::default();
+        let candidate: Arc<[u8]> = Arc::from(&b"candidate"[..]);
+        let at = |summaries: Vec<FootageSummary>| HashMap::from([("/a.mpg".to_string(), summaries)]);
+
+        // The edit is missing at the candidate's path; probing alone changes nothing.
+        accepted.defer_candidate("/a.mpg", candidate.clone(), 7, vec![summary(true, true, 16)]);
+        assert!(accepted.take_applied_candidates(&at(vec![summary(true, true, 16)])).is_empty(), "unchanged: still pending");
+        let applied = accepted.take_applied_candidates(&at(vec![summary(false, true, 16)]));
+        assert_eq!(applied.len(), 1, "un-missed by the relink: applied");
+        assert!(Arc::ptr_eq(&applied[0].1, &candidate) && applied[0].2 == 7);
+        assert!(accepted.take_applied_candidates(&at(vec![summary(false, true, 16)])).is_empty(), "installed once");
+
+        // A replace re-measures the edit with the candidate's metadata.
+        accepted.defer_candidate("/a.mpg", candidate.clone(), 8, vec![summary(false, true, 16)]);
+        assert_eq!(accepted.take_applied_candidates(&at(vec![summary(false, true, 32)])).len(), 1);
+
+        // The project moved on without applying it (the edit went missing): dropped.
+        accepted.defer_candidate("/a.mpg", candidate.clone(), 9, vec![summary(false, true, 16)]);
+        assert!(accepted.take_applied_candidates(&at(vec![summary(true, true, 16)])).is_empty());
+        assert!(accepted.take_applied_candidates(&at(vec![summary(false, true, 32)])).is_empty(), "a dropped candidate never installs");
+
+        // An edit moved onto a path that had none applies its candidate.
+        accepted.defer_candidate("/b.mpg", candidate, 10, vec![]);
+        let current = HashMap::from([("/b.mpg".to_string(), vec![summary(false, true, 16)])]);
+        assert_eq!(accepted.take_applied_candidates(&current).len(), 1);
     }
 }

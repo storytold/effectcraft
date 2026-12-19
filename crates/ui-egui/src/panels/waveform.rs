@@ -999,7 +999,10 @@ mod tests {
             app.waveforms.offline.lock().unwrap().get(&item).is_none_or(|pending| !pending.load(Ordering::Relaxed)),
             "opening an unchanged project bypassed its disk peaks"
         );
-        assert!(!app.waveforms.offline.lock().unwrap()[&unrequested].load(Ordering::Relaxed), "an unrequested clip was marked recovering on open");
+        assert!(
+            app.waveforms.offline.lock().unwrap().get(&unrequested).is_none_or(|pending| !pending.load(Ordering::Relaxed)),
+            "an unrequested clip was marked recovering on open"
+        );
         assert!(summary(&app, &ctx, item).is_none());
         assert!(app.waveforms.map.lock().unwrap().contains_key(&item));
         // A source reload within the epoch (same stamp, metadata unchanged) still marks

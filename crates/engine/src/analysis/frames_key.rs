@@ -222,7 +222,9 @@ fn media_entries(p: &Project, layer: &Layer) -> Vec<String> {
 /// and segmentations hash it); once an edit changes them, only a key in today's
 /// representation, which names the overrides now in force, is taken for the new frames. A
 /// layer new in `after` (pasted, opened) has no state before the edit, and is judged as it
-/// stands.
+/// stands. Relinking the footage an override names changes them too: the item, the choice
+/// and its picture clock all stay, but the entry names the footage's path, so a matte made
+/// from the old file is not kept for the new one's frames.
 pub(crate) fn key_matches_after_edit(before: &Project, after: &Project, comp: ItemId, layer: &Layer, saved: &str, key: impl Fn(String, Era) -> String) -> bool {
     let Some(old) = before.comp(comp).and_then(|c| c.layer(layer.id)) else {
         return key_matches(after, comp, layer, saved, key);
@@ -360,8 +362,9 @@ impl Text {
     /// The Essential media overrides in force for a precomp layer: its own, against comp
     /// `item`, and those of the precomp layers inside it at any depth (each comp walked
     /// once, so a cycle ends). Each entry is the control and the overriding property, with
-    /// the picture clock of the footage it names: swapping the item, animating or
-    /// expressing the choice, or the named footage changing clock all change the entry. A
+    /// the path and picture clock of the footage it names: swapping the item, animating or
+    /// expressing the choice, relinking the named footage (its item and the choice stay,
+    /// the file drawn does not), or the named footage changing clock all change the entry. A
     /// nested layer's entry also names its owning comp and layer: two copies of the same
     /// nested precomp carrying the same override are two swaps, and giving the second copy
     /// the first's override changes the frames though no control or value is new. (Each
@@ -418,27 +421,29 @@ impl Text {
             }
             t.field("control", control.id);
             t.property(prop);
-            let mut named: Vec<u64> = std::iter::once(&prop.value)
-                .chain(prop.keys.iter().map(|k| &k.value))
-                .filter_map(|v| match v {
-                    Value::Scalar(id) => Some(ItemId(id.max(0.0) as u64)),
-                    _ => None,
-                })
-                .filter(|id| matches!(p.item(*id).map(|i| &i.kind), Some(ItemKind::Footage(f)) if f.mpeg_picture_clock))
-                .map(|id| id.0)
-                .collect();
-            named.sort_unstable();
-            named.dedup();
-            for id in named {
-                t.field("pictureClock", id);
+            // The footage the choice names, each once: the choice as it is applied reads
+            // the value's first component, whatever shape a damaged file saved it in, so
+            // the named footage is read the same way. Its path is written with it: a
+            // relink keeps the item the choice names and draws another file, and only the
+            // path says so. An expression's choice cannot be read here.
+            let mut named: Vec<(u64, &str, bool)> = Vec::new();
+            for v in std::iter::once(&prop.value).chain(prop.keys.iter().map(|k| &k.value)) {
+                let id = ItemId(v.as_f64().max(0.0) as u64);
+                if let Some(ItemKind::Footage(f)) = p.item(id).map(|i| &i.kind)
+                    && !named.iter().any(|(n, _, _)| *n == id.0)
+                {
+                    named.push((id.0, &f.path, f.mpeg_picture_clock));
+                }
             }
-            // The choice as it is applied reads the value's first component, whatever
-            // shape a damaged file saved it in; an expression's choice cannot be read here.
-            unverified |= prop.expr.is_some()
-                || std::iter::once(&prop.value).chain(prop.keys.iter().map(|k| &k.value)).any(|v| {
-                    let id = ItemId(v.as_f64().max(0.0) as u64);
-                    matches!(p.item(id).map(|i| &i.kind), Some(ItemKind::Footage(f)) if f.mpeg_picture_clock)
-                });
+            named.sort_unstable_by_key(|(id, _, _)| *id);
+            unverified |= prop.expr.is_some() || named.iter().any(|(_, _, picture_clock)| *picture_clock);
+            for (id, path, picture_clock) in named {
+                t.field("footage", id);
+                t.str("path", path);
+                if picture_clock {
+                    t.field("pictureClock", id);
+                }
+            }
             out.push(t.0);
         });
         unverified
@@ -1203,6 +1208,54 @@ mod tests {
         assert_eq!(signature(&s.project, outer, &layer(&s)), plain);
         assert!(!input_matches(&before, &s, &plain_input), "a matte from the replacement was kept for the original clip");
         assert!(!key_matches_after_edit(&before, &s.project, outer, &layer(&s), &plain, |sig, _| sig));
+    }
+
+    /// Relinking the footage an Essential media override names keeps its item, the
+    /// override choice and its picture clock, and draws another file: the entry names
+    /// the footage's path, so neither a key in the previous representation (which names
+    /// no override) nor today's key for the old file is kept across the relink, while
+    /// an edit that leaves the path alone keeps the saved key itself, and restoring the
+    /// path restores today's key. With no override set, no path is written at all, so
+    /// those keys keep the text they always had.
+    #[test]
+    fn relinking_the_overridden_footage_drops_the_saved_key() {
+        use serde_json::json;
+
+        let (mut s, outer, instance, control, _original, replacement) = essential_media_session();
+        let layer = |s: &crate::Session| s.project.comp(outer).unwrap().layer(LayerId(instance)).unwrap().clone();
+        assert!(!signature_text(&s.project, outer, &layer(&s)).contains("path="), "{}", signature_text(&s.project, outer, &layer(&s)));
+        let plain_input = input_key(&s.project, outer, &layer(&s), 1);
+        s.execute("essential.set", json!({"layer": instance, "control": control, "item": replacement.0})).unwrap();
+        let text = signature_text(&s.project, outer, &layer(&s));
+        assert!(text.contains("path=\"replacement.png\""), "{text}");
+        let today = signature(&s.project, outer, &layer(&s));
+        let today_input = input_key(&s.project, outer, &layer(&s), 1);
+        let input_matches = |before: &Project, s: &crate::Session, saved: &str| {
+            let l = layer(s);
+            key_matches_after_edit(before, &s.project, outer, &l, saved, |sig, era| match era {
+                Era::Current => input_key_of(sig, &l, 1),
+                Era::Legacy => sig,
+            })
+        };
+        // An edit that leaves the override and its footage's path alone keeps both keys.
+        let before = s.project.clone();
+        s.execute("essential.set", json!({"layer": instance, "control": control, "item": replacement.0})).unwrap();
+        assert!(input_matches(&before, &s, &plain_input), "an unchanged path dropped its previous key");
+        assert!(input_matches(&before, &s, &today_input), "an unchanged path dropped today's key");
+        // The relink: same item, same choice, another file.
+        let before = s.project.clone();
+        let ItemKind::Footage(f) = &mut std::sync::Arc::make_mut(&mut s.project).item_mut(replacement).unwrap().kind else { panic!("footage") };
+        f.path = "relinked.png".into();
+        let text = signature_text(&s.project, outer, &layer(&s));
+        assert!(text.contains("path=\"relinked.png\""), "{text}");
+        assert_ne!(signature(&s.project, outer, &layer(&s)), today);
+        assert!(!input_matches(&before, &s, &plain_input), "a matte from the old file was kept after the relink");
+        assert!(!input_matches(&before, &s, &today_input), "today's key for the old file was kept after the relink");
+        // Restoring the path restores the frames and today's key exactly.
+        let ItemKind::Footage(f) = &mut std::sync::Arc::make_mut(&mut s.project).item_mut(replacement).unwrap().kind else { panic!("footage") };
+        f.path = "replacement.png".into();
+        assert_eq!(signature(&s.project, outer, &layer(&s)), today);
+        assert_eq!(input_key(&s.project, outer, &layer(&s), 1), today_input);
     }
 
     /// Two copies of the same nested precomp side by side, each given the same media
