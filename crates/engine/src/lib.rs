@@ -103,7 +103,15 @@ pub use output_guard::OutputGuard;
 pub use services::{FsServices, Importer, PCRAFT_MAX_INPUT, Services, pcraft_too_large};
 pub use session::upgrade_effects;
 
+#[derive(Debug)]
+pub struct MaskTarget {
+    comp: ItemId,
+    layer: LayerId,
+    mask: Uid,
+}
+
 pub struct Session {
+    pub mask_target: std::sync::Weak<MaskTarget>,
     pub project: Arc<Project>,
     pub history: History,
     pub revision: u64,
@@ -179,6 +187,9 @@ pub struct Session {
     /// Roto Brush instances edited since their last propagation: (comp, layer, effect uid).
     pub roto_pending: Vec<(ItemId, LayerId, Uid)>,
     pub events: Vec<Event>,
+    /// Stepped each time Edit ▸ Copy or Cut replaces the clipboard, also when Cut then refuses to
+    /// remove anything, so a frontend knows to replace the system clipboard.
+    pub copies: u64,
     /// Commands executed: (id, params).
     pub journal: Vec<(String, Value)>,
     /// Processed-layer pixels reused across frames and edits (content-keyed, never stale).
@@ -384,6 +395,7 @@ impl Default for Session {
     fn default() -> Self {
         let project = Arc::new(Project::default());
         Session {
+            mask_target: Default::default(),
             saved_project: project.clone(),
             saved_baseline_generation: 0,
             project,
@@ -419,6 +431,7 @@ impl Default for Session {
             models_dir: None,
             roto_pending: vec![],
             events: vec![],
+            copies: 0,
             journal: vec![],
             layer_cache: Arc::new(LayerCache::default()),
             project_closed: Default::default(),

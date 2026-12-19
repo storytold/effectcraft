@@ -43,7 +43,7 @@ pub struct History {
     /// The ids of the states held, shared by every copy of the history so that a copy kept for
     /// a rollback never hands out an id again.
     pub(crate) ids: Arc<Mutex<StateIds>>,
-    // Only metadata upgrades change a state's allocation without making a new history step.
+    // Only metadata upgrades preserve saved-state equivalence across allocations.
     pub(crate) upgraded: HashMap<usize, UpgradedState>,
 }
 
@@ -271,6 +271,11 @@ impl History {
         self.upgraded.retain(|_, state| state.snapshot.strong_count() > 0);
         let original = self.upgraded.get(&key(before)).map_or_else(|| Arc::downgrade(before), |state| state.original.clone());
         self.upgraded.insert(key(after), UpgradedState { snapshot: Arc::downgrade(after), original });
+        self.retarget_branches(before, after);
+    }
+
+    /// Branches attach by allocation, even when a view change keeps the same history id.
+    pub(crate) fn retarget_branches(&mut self, before: &Arc<Project>, after: &Arc<Project>) {
         for branch in &mut self.branches {
             if Arc::ptr_eq(&branch.parent, before) {
                 branch.parent = after.clone();
@@ -451,8 +456,10 @@ impl Session {
             let Some(parent) = a.parent.get(common).copied().flatten() else { break };
             common = parent;
         }
+        // The same goes for the layer ids of cameras picked in a 3D View menu.
         if let Some(project) = a.state.get(common) {
-            self.retain_mask_reveals_in(project);
+            self.retain_mask_targets_in(project);
+            self.retain_camera_picks_in(project);
         }
         // Continue past the target: the working line where it runs on, else each branch's own
         // continuation (its first child).
@@ -511,10 +518,11 @@ impl Session {
         // The state left is held by the history now, under the id it had as the current one.
         self.history.register(&cur, self.history.current_id);
         self.history.current_id = a.id[target];
-        self.keep_view_settings(&cur);
         self.history.undo = undo;
         self.history.redo = redo;
         self.history.branches = branches;
+        // Carrying resolution over may retarget branches in the rebuilt tree.
+        self.keep_view_settings(&cur);
         self.history.merge_key = None;
         self.sanitize_after_replacement(edited.as_ref());
         self.bump();

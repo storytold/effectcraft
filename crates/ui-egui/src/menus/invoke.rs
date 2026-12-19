@@ -367,6 +367,9 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     if crate::panels::delete_items::guard(app, id, &params) {
         return Ok(json!({"dialog": "deleteItems"}));
     }
+    if crate::panels::purge_confirm::guard(app, id, &params) {
+        return Ok(json!({"dialog": "purgeCaches"}));
+    }
     // Un-precompose that would change the picture lists why and asks before unpacking anyway.
     if crate::panels::unprecompose::guard(app, id, &params)? {
         return Ok(json!({"dialog": "unprecompose"}));
@@ -473,6 +476,24 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     if let Some(k) = id.strip_prefix("timeline.reveal.") {
         if k == "animated" {
             return run_engine(app, ctx, "anim.reveal", json!({"kind": "keyframes"}));
+        }
+        // Reveal Source Text In Timeline (the Type tool's text menu) shows it on the layers it names
+        // and never hides it again, and brings the Timeline up so the row is seen.
+        if k == "sourceText" {
+            let layers: Vec<u64> = match params.get("layers") {
+                None => reveal_targets(app),
+                Some(a) => a
+                    .as_array()
+                    .ok_or_else(|| "`layers` must be an array of layer ids".to_string())?
+                    .iter()
+                    .map(|v| v.as_u64().ok_or_else(|| format!("`layers` must hold integer layer ids, not {v}")))
+                    .collect::<Result<_, _>>()?,
+            };
+            app.ui.timeline.apply_reveal(&layers, vec!["sourceText".into()]);
+            app.show_panel(PanelKind::Timeline);
+            // The Timeline takes over from an open text edit, as a click in it does.
+            crate::panels::viewer_text::panel_clicked(app, ctx, PanelKind::Timeline);
+            return Ok(Value::Null);
         }
         reveal(app, k, now, false);
         return Ok(Value::Null);

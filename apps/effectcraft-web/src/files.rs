@@ -2,7 +2,7 @@
 //! pickers for Open/Import, and downloads for what the user saves and renders.
 //!
 //! Picked or dropped files are read into the table under `/<name>`; the engine, the media pool and
-//! the exporter read and write through it ([`WebServices`], [`WebImporter`], [`export_sink`]).
+//! the exporter read and write through it ([`WebServices`], [`WebImporter`], [`add_output`]).
 //! The table is the persistent [`Store`]'s file namespace: imported media, saved projects and
 //! auto-saves survive reloads ([`crate::persist`]); render outputs don't (they download).
 
@@ -10,9 +10,11 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use effectcraft_engine::Services;
 use effectcraft_engine::project::Footage;
+use effectcraft_ui_egui::i18n::{tr, tr_args};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
+use crate::downloads::{Deliveries, PART_BYTES, PartState, file_name};
 use crate::store::Store;
 
 /// The page's store (each worker has its own, unpersisted).
@@ -21,8 +23,8 @@ pub static STORE: LazyLock<Arc<Store>> = LazyLock::new(|| {
     let _ = s.clock.set(js_sys::Date::now);
     s
 });
-/// Render outputs written since the last [`flush_downloads`].
-static OUTPUTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Render outputs written since the last [`flush_downloads`] and batches still to download.
+static DELIVERIES: Mutex<Deliveries> = Mutex::new(Deliveries::new(PART_BYTES));
 /// Saves that write to browser storage only (no download): `api.saveToBrowser`.
 static QUIET: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -52,20 +54,24 @@ pub fn save_quietly(path: &str) {
 }
 
 /// A rendered file (from the page's exporter or a worker): kept in the table unpersisted and
-/// downloaded at the next [`flush_downloads`].
-pub fn add_output(path: &str, data: Arc<[u8]>) {
-    STORE.put_file(path, data, false);
-    OUTPUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(path.to_string());
+/// downloaded at the next [`flush_downloads`]. A second write of a path not yet flushed first
+/// seals the earlier one into its own download.
+pub(crate) fn add_output(path: &str, data: Arc<[u8]>) {
+    STORE.put_file(path, data.clone(), false);
+    let offer = deliveries().add(path, data);
+    if let Some((id, part)) = offer {
+        offer_part(id, part, true);
+    }
+}
+
+pub(crate) fn deliveries() -> std::sync::MutexGuard<'static, Deliveries> {
+    DELIVERIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The table path for a picked/dropped file name.
 pub fn path_for(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     format!("/{base}")
-}
-
-fn file_name(path: &str) -> &str {
-    path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("effectcraft-output")
 }
 
 fn mime(name: &str) -> &'static str {
@@ -89,12 +95,16 @@ pub fn download(name: &str, data: &[u8]) -> Result<(), JsValue> {
     let bag = web_sys::BlobPropertyBag::new();
     bag.set_type(mime(name));
     let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &bag)?;
-    let url = web_sys::Url::create_object_url_with_blob(&blob)?;
     let a: web_sys::HtmlAnchorElement = doc.create_element("a")?.dyn_into()?;
-    a.set_href(&url);
     a.set_download(name);
     a.style().set_property("display", "none")?;
-    doc.body().ok_or("no body")?.append_child(&a)?;
+    let body = doc.body().ok_or("no body")?;
+    let url = web_sys::Url::create_object_url_with_blob(&blob)?;
+    a.set_href(&url);
+    if let Err(error) = body.append_child(&a) {
+        let _ = web_sys::Url::revoke_object_url(&url);
+        return Err(error);
+    }
     a.click();
     a.remove();
     // Revoke once the browser has started the download.
@@ -138,6 +148,11 @@ impl Services for WebServices {
             return Ok(());
         }
         download(file_name(path), data).map_err(|e| std::io::Error::other(format!("download failed: {e:?}")))
+    }
+    fn write_timeline(&self, path: &str, data: &[u8], movies: Vec<(String, Vec<u8>)>) -> std::io::Result<(String, Option<String>)> {
+        let mut files: Vec<_> = movies.into_iter().map(|(name, bytes)| (name, Arc::<[u8]>::from(bytes))).collect();
+        files.push((path.to_owned(), data.into()));
+        STORE.publish_timeline(files, |name, archive| download(name, archive).map_err(|e| std::io::Error::other(format!("download failed: {e:?}"))))
     }
     fn store_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
         put(path, data.into());
@@ -194,75 +209,117 @@ impl effectcraft_engine::Importer for WebImporter {
     }
 }
 
-/// Render Queue output: files land in the table and are downloaded after the render
-/// ([`flush_downloads`]; several files, e.g. an image sequence, as one `.zip`).
-pub fn export_sink() -> Arc<effectcraft_export::Sink> {
-    Arc::new(|path: &str, data: Vec<u8>| add_output(path, data.into()))
+/// A one-off preview is still useful to the editor when there is no queue space.
+pub(crate) fn keep_preview(path: &str, data: Arc<[u8]>) {
+    STORE.put_file(path, data, false);
+    crate::post(|app| app.ui.status = tr("Preview saved in this tab only. Pending downloads would exceed 512 MiB.").to_string());
 }
 
-/// Download the render outputs written since the last call.
+pub(crate) fn fits_download(bytes: usize) -> bool {
+    deliveries().fits(bytes)
+}
+
+pub(crate) fn downloads_full() -> String {
+    tr("Pending downloads would exceed 512 MiB. Download or dismiss earlier parts in Render Downloads, or shorten the render.").to_string()
+}
+
+/// Download the render outputs written since the last call: a lone file or a ZIP up to
+/// [`PART_BYTES`] at once; a larger batch as parts the user downloads from the Render Downloads
+/// window ([`downloads_window`]).
 pub fn flush_downloads() {
-    let paths = std::mem::take(&mut *OUTPUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-    let mut out: Vec<(String, Arc<[u8]>)> = paths.into_iter().filter_map(|p| get(&p).map(|d| (file_name(&p).to_string(), d))).collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out.dedup_by(|a, b| a.0 == b.0);
-    let r = match out.len() {
-        0 => return,
-        1 => download(&out[0].0, &out[0].1),
-        n => {
-            let first = &out[0].0;
-            let stem = first.rsplit_once('.').map_or(first.as_str(), |(s, _)| s).trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
-            let stem = if stem.is_empty() { "render" } else { stem };
-            log::info!("render: {n} files → {stem}.zip");
-            download(&format!("{stem}.zip"), &zip_store(&out))
-        }
+    let (offer, waiting) = {
+        let mut d = deliveries();
+        let before = d.batches().len();
+        let offer = d.seal();
+        let waiting = (offer.is_none() && d.batches().len() > before).then(|| d.batches().last().map_or(0, |b| b.parts.len()));
+        (offer, waiting)
     };
-    if let Err(e) = r {
-        log::warn!("download failed: {e:?}");
+    if let Some((id, part)) = offer {
+        offer_part(id, part, true);
+    }
+    if let Some(n) = waiting {
+        log::info!("render: {n} download parts");
+        crate::post(move |app| app.ui.status = tr_args("Your render is ready. Choose each of the {} parts in Render Downloads.", &[&n]));
     }
 }
 
-/// A `.zip` with the files stored uncompressed (PKWARE APPNOTE 6.3: local headers, central
-/// directory, end record; no data descriptors, no ZIP64).
-pub fn zip_store(entries: &[(String, Arc<[u8]>)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut central = Vec::new();
-    for (name, data) in entries {
-        let (crc, n, off) = (crc32fast::hash(data), data.len() as u32, out.len() as u32);
-        let common = |v: &mut Vec<u8>| {
-            v.extend_from_slice(&20u16.to_le_bytes()); // version needed
-            v.extend_from_slice(&0x0800u16.to_le_bytes()); // flags: UTF-8 names
-            v.extend_from_slice(&0u16.to_le_bytes()); // stored
-            v.extend_from_slice(&0u16.to_le_bytes()); // time
-            v.extend_from_slice(&0x21u16.to_le_bytes()); // date: 1980-01-01
-            v.extend_from_slice(&crc.to_le_bytes());
-            v.extend_from_slice(&n.to_le_bytes());
-            v.extend_from_slice(&n.to_le_bytes());
-            v.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            v.extend_from_slice(&0u16.to_le_bytes()); // extra
-        };
-        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        common(&mut out);
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(data);
-        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
-        common(&mut central);
-        central.extend_from_slice(&[0; 6]); // comment len, disk, internal attrs
-        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
-        central.extend_from_slice(&off.to_le_bytes());
-        central.extend_from_slice(name.as_bytes());
+/// Offer a part as a download. A failure keeps it in the Render Downloads window to retry.
+fn offer_part(id: u64, part: usize, automatic: bool) {
+    let send = |name: &str, bytes: &[u8]| download(name, bytes).map_err(|e| format!("{e:?}"));
+    let result = if automatic { deliveries().offer(id, part, true, send) } else { deliveries().deliver(id, part, send) };
+    if let Err(e) = result {
+        log::warn!("download failed: {e}");
+        crate::post(move |app| app.ui.status = tr_args("Download failed. Retry in Render Downloads. {}", &[&e]));
     }
-    let (cd_off, cd_len, count) = (out.len() as u32, central.len() as u32, entries.len() as u16);
-    out.extend_from_slice(&central);
-    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    out.extend_from_slice(&[0; 4]); // disk numbers
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&cd_len.to_le_bytes());
-    out.extend_from_slice(&cd_off.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out
+}
+
+fn mib(bytes: usize) -> String {
+    format!("{:.1} MiB", bytes as f64 / f64::from(1u32 << 20))
+}
+
+/// Renders still to download: each part with Download or Retry, and Dismiss per render. Shown
+/// while a render has several parts or a failed download.
+pub fn downloads_window(ctx: &egui::Context) {
+    enum Act {
+        Deliver(u64, usize),
+        Dismiss(u64),
+    }
+    let mut act = None;
+    {
+        let d = deliveries();
+        if !d.needs_window() {
+            return;
+        }
+        let retained = d.pending_bytes();
+        let title = tr("Render Downloads");
+        egui::Window::new(title).id(egui::Id::unique("render_downloads")).show(ctx, |ui| {
+            ui.label(tr_args("Download each part before leaving this page. Pending files use {}.", &[&mib(retained)]));
+            egui::ScrollArea::vertical().vertical_scroll_bar_label(title).max_height(280.0).show(ui, |ui| {
+                for batch in d.batches() {
+                    ui.separator();
+                    ui.push_id(batch.id, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(tr_args("Render {} · {}", &[&batch.id, &batch.stem]));
+                            if ui.button(tr("Dismiss")).on_hover_text(tr("Forget this render’s remaining parts")).clicked() {
+                                act = Some(Act::Dismiss(batch.id));
+                            }
+                        });
+                        for (k, part) in batch.parts.iter().enumerate() {
+                            ui.horizontal_wrapped(|ui| {
+                                match &part.state {
+                                    PartState::Delivered => {
+                                        ui.label(tr_args("Sent to browser · {}", &[&part.name]));
+                                    }
+                                    state => {
+                                        let label = match state {
+                                            PartState::Offered | PartState::Failed(_) => tr_args("Retry {}", &[&part.name]),
+                                            _ => tr_args("Download {}", &[&part.name]),
+                                        };
+                                        if ui.button(label).clicked() {
+                                            act = Some(Act::Deliver(batch.id, k));
+                                        }
+                                    }
+                                }
+                                if part.files == 1 {
+                                    ui.label(mib(part.bytes));
+                                } else {
+                                    ui.label(tr_args("{} files · {}", &[&part.files, &mib(part.bytes)]));
+                                }
+                            });
+                            if let PartState::Failed(reason) = &part.state {
+                                ui.label(tr_args("Download failed. {}", &[reason]));
+                            }
+                        }
+                    });
+                }
+            });
+        });
+    }
+    match act {
+        Some(Act::Deliver(id, part)) => offer_part(id, part, false),
+        Some(Act::Dismiss(id)) => deliveries().dismiss(id),
+        None => {}
+    }
 }
 
 /// Show the browser's file picker; `then` gets the picked files' table paths once they are read.

@@ -6,7 +6,7 @@ use crate::i18n::{tr, tr_args};
 use crate::icons::Icon;
 use effectcraft_engine::prefs::CompPreset;
 use effectcraft_engine::project::Resolution;
-use effectcraft_engine::time::{FrameRate, format_timecode_frames, parse_timecode};
+use effectcraft_engine::time::{FrameRate, Tick, format_timecode_frames};
 use egui::{Color32, vec2};
 use serde_json::json;
 
@@ -169,13 +169,13 @@ fn field_text(frames: i64, rate: FrameRate, as_frames: bool) -> String {
     if as_frames { frames.to_string() } else { ae_timecode(&format_timecode_frames(frames, rate, rate.supports_drop_frame())) }
 }
 
-/// The frame count typed into a field; in Frames style bare digits are a count of frames.
-fn parse_field(text: &str, rate: FrameRate, as_frames: bool) -> Option<i64> {
+/// The length typed into a field; in Frames style bare digits are a count of frames.
+fn parse_field(text: &str, rate: FrameRate, as_frames: bool) -> Option<Tick> {
     let t = text.trim();
-    if as_frames && !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
-        return t.parse().ok();
+    if as_frames && (1..=9).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit()) {
+        return t.parse().ok().map(|f| rate.tick_of(f));
     }
-    parse_timecode(t, rate, rate.supports_drop_frame(), 0).ok()
+    effectcraft_engine::cmd::time::composition_timecode(t, rate).ok()
 }
 
 fn timecode_field(ui: &mut egui::Ui, buf: &mut Option<String>, secs: &mut f64, rate: FrameRate, min_frames: i64, as_frames: bool) -> egui::Response {
@@ -189,8 +189,8 @@ fn timecode_field(ui: &mut egui::Ui, buf: &mut Option<String>, secs: &mut f64, r
         *buf = Some(text.clone());
     }
     if r.lost_focus() {
-        if let Some(f) = parse_field(&text, rate, as_frames) {
-            *secs = rate.tick_of(f.max(min_frames)).seconds();
+        if let Some(t) = parse_field(&text, rate, as_frames) {
+            *secs = t.max(rate.tick_of(min_frames)).seconds();
         }
         *buf = None;
     }
@@ -620,13 +620,13 @@ mod tests {
     fn duration_in_frames_style_reads_and_shows_a_frame_count() {
         let rate = FrameRate::from_f64(25.0);
         // 1446 frames at 25 fps is 57.84 s, 0:00:57:21.
-        assert_eq!(parse_field("1446", rate, true), Some(1446));
+        assert_eq!(parse_field("1446", rate, true), Some(rate.tick_of(1446)));
         assert_eq!(field_text(1446, rate, true), "1446");
         assert_eq!(field_text(1446, rate, false), "0:00:57:21");
         // Timecode still works in Frames style, and bare digits stay HHMMSSFF otherwise.
-        assert_eq!(parse_field("0:00:57:21", rate, true), Some(1446));
-        assert_eq!(parse_field("1000", rate, false), Some(250));
-        assert_eq!(parse_field("1000", rate, true), Some(1000));
+        assert_eq!(parse_field("0:00:57:21", rate, true), Some(rate.tick_of(1446)));
+        assert_eq!(parse_field("1000", rate, false), Some(rate.tick_of(250)));
+        assert_eq!(parse_field("1000", rate, true), Some(rate.tick_of(1000)));
     }
 
     #[test]

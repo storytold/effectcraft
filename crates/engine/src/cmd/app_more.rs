@@ -366,8 +366,17 @@ pub(crate) fn view_command(v: effectcraft_render::three_d::View3D) -> &'static s
 fn assign_view_shortcut(s: &mut Session, p: &Value) -> Result<Value> {
     let slot = slot_p(p, "view.assign3dShortcut", false)?;
     let cid = comp_id(s, p)?;
-    let cur = s.state.views3d.get(&cid).map(|v| v.current).unwrap_or_default();
-    reassign(s, view_command(cur), &slot, "view.assign3dShortcut")
+    let vs = s.state.views3d.get(&cid).cloned().unwrap_or_default();
+    // A camera picked by name is not a command a shortcut can name yet (a binding of
+    // `view.3d.activeCamera` would let go of the pick and show the comp's topmost camera):
+    // refuse instead of binding the wrong view.
+    if let Some(name) = s.project.comp(cid).and_then(|comp| vs.picked_camera_name(comp, vs.active())) {
+        return Err(bad(
+            "view.assign3dShortcut",
+            format!("the view looks through the camera “{name}”, which no shortcut can name yet: choose Active Camera in View ▸ Switch 3D View, then assign"),
+        ));
+    }
+    reassign(s, view_command(vs.current), &slot, "view.assign3dShortcut")
 }
 
 /// Window ▸ Assign Shortcut to `"<workspace>"` Workspace: Shift+F10, Shift+F11 or Shift+F12.
