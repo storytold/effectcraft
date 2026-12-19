@@ -141,6 +141,12 @@ pub(crate) struct Batch {
     pub(crate) parts: Vec<Part>,
 }
 
+impl Batch {
+    fn offered(&self) -> bool {
+        matches!(self.parts.as_slice(), [part] if part.state == PartState::Offered)
+    }
+}
+
 /// Split a batch into parts of at most `part_bytes`, estimated before packing. Entry order and
 /// names match a single archive of the batch.
 fn split(files: Outputs, part_bytes: usize) -> Vec<Part> {
@@ -200,6 +206,7 @@ impl ItemDelivery {
 pub(crate) struct Deliveries {
     collecting: Outputs,
     retained: usize,
+    limit: usize,
     batches: Vec<Batch>,
     next_id: u64,
     part_bytes: usize,
@@ -207,7 +214,7 @@ pub(crate) struct Deliveries {
 
 impl Deliveries {
     pub(crate) const fn new(part_bytes: usize) -> Self {
-        Self { collecting: Outputs::new(), retained: 0, batches: Vec::new(), next_id: 1, part_bytes }
+        Self { collecting: Outputs::new(), retained: 0, limit: PENDING_BYTES, batches: Vec::new(), next_id: 1, part_bytes }
     }
 
     /// Collect an output. A path already collected first seals the batch, so the earlier render
@@ -215,6 +222,7 @@ impl Deliveries {
     #[must_use]
     pub(crate) fn add(&mut self, path: &str, data: Arc<[u8]>) -> Option<(u64, usize)> {
         let offer = if self.collecting.contains_key(path) { self.seal() } else { None };
+        self.make_room(data.len());
         self.retained += data.len();
         self.collecting.insert(path.to_owned(), data);
         offer
@@ -250,7 +258,7 @@ impl Deliveries {
     }
 
     /// An automatic browser click can be blocked without throwing. Keep those bytes
-    /// until the user explicitly downloads the part or dismisses the batch.
+    /// for retry until newer outputs need the space.
     pub(crate) fn offer(&mut self, id: u64, part: usize, automatic: bool, send: impl FnOnce(&str, &[u8]) -> Result<(), String>) -> Result<(), String> {
         let Some(b) = self.batches.iter().position(|b| b.id == id) else { return Err("this download was dismissed".into()) };
         let Some(p) = self.batches[b].parts.get_mut(part) else { return Err("no such part".into()) };
@@ -294,9 +302,32 @@ impl Deliveries {
         self.retained
     }
 
+    pub(crate) fn needs_window(&self) -> bool {
+        self.batches.iter().any(|batch| !batch.offered())
+    }
+
+    // Automatic offers are single-part batches in creation order.
+    fn make_room(&mut self, bytes: usize) {
+        let remaining = self.limit.saturating_sub(bytes);
+        if self.retained > remaining {
+            self.batches.retain(|batch| {
+                if self.retained > remaining && batch.offered() {
+                    self.retained -= batch.parts[0].bytes;
+                    return false;
+                }
+                true
+            });
+        }
+    }
+
+    pub(crate) fn pending_bytes(&self) -> usize {
+        let offered: usize = self.batches.iter().filter(|batch| batch.offered()).map(|batch| batch.parts[0].bytes).sum();
+        self.retained_bytes() - offered
+    }
+
     /// A strict module is admitted in one step, before copying any file into the tab.
     pub(crate) fn fits(&self, bytes: usize) -> bool {
-        bytes <= PENDING_BYTES.saturating_sub(self.retained_bytes())
+        bytes <= self.limit.saturating_sub(self.pending_bytes())
     }
 }
 
@@ -567,6 +598,37 @@ mod tests {
         })
         .unwrap();
         assert_eq!(got, [vec![1], vec![2]]);
+    }
+
+    #[test]
+    fn automatic_offers_yield_space_oldest_first_without_evicting_failures() {
+        let mut d = Deliveries::new(PART_BYTES);
+        d.limit = 3;
+        for byte in [1, 2, 3] {
+            assert!(d.fits(2));
+            let _ = d.add("clip", Arc::from([byte; 2]));
+            let (id, part) = d.seal().unwrap();
+            d.offer(id, part, true, |_, _| Ok(())).unwrap();
+            assert!(!d.needs_window());
+            assert_eq!(d.retained_bytes(), 2);
+        }
+        let last = d.batches()[0].id;
+        assert_eq!(deliver_all(&mut d, last)[0].1, [3, 3]);
+
+        for byte in [4, 5, 6] {
+            let _ = d.add("clip", Arc::from([byte]));
+            let (id, part) = d.seal().unwrap();
+            d.offer(id, part, true, |_, _| Ok(())).unwrap();
+        }
+        let first = d.batches()[0].id;
+        assert!(d.deliver(first, 0, |_, _| Err("blocked".into())).is_err());
+        assert!(d.needs_window());
+        assert!(!d.fits(d.limit));
+        assert!(d.fits(d.limit - 1));
+        let _ = d.add("clip", Arc::from([7]));
+        assert_eq!(deliver_all(&mut d, first)[0].1, [4]);
+        let last = d.batches()[0].id;
+        assert_eq!(deliver_all(&mut d, last)[0].1, [6]);
     }
 
     #[test]

@@ -262,10 +262,10 @@ pub fn downloads_window(ctx: &egui::Context) {
     let mut act = None;
     {
         let d = deliveries();
-        if d.batches().is_empty() {
+        if !d.needs_window() {
             return;
         }
-        let retained = d.retained_bytes();
+        let retained = d.pending_bytes();
         let title = tr("Render Downloads");
         egui::Window::new(title).id(egui::Id::unique("render_downloads")).show(ctx, |ui| {
             ui.label(tr_args("Download each part before leaving this page. Pending files use {}.", &[&mib(retained)]));

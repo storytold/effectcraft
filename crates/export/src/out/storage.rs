@@ -74,11 +74,7 @@ impl CleanupDir {
     fn verify(&self) -> io::Result<()> {
         let meta = fs::symlink_metadata(&self.path)?;
         #[cfg(unix)]
-        let same = {
-            use std::os::unix::fs::MetadataExt;
-            let opened = self.handle.metadata()?;
-            opened.uid() == rustix::process::geteuid().as_raw() && opened.mode() & 0o077 == 0 && Identity::from_meta(&opened) == Identity::from_meta(&meta)
-        };
+        let same = Identity::from_meta(&self.handle.metadata()?) == Identity::from_meta(&meta);
         #[cfg(not(any(unix, target_arch = "wasm32")))]
         let same = self.identity == same_file::Handle::from_path(&self.path)?;
         #[cfg(target_arch = "wasm32")]
@@ -492,6 +488,27 @@ fn open_regular(path: &str) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn recovery_file(folder: &Path) -> io::Result<tempfile::NamedTempFile> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("effectcraft-recovery-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Keep the recovery path valid if the output folder moves, but never
+        // cross a mount point or require write access above the output folder.
+        let folder = fs::canonicalize(folder)?;
+        let device = folder.metadata()?.dev();
+        if let Some(base) = folder.parent()
+            && base.metadata().is_ok_and(|m| m.dev() == device)
+            && let Ok(file) = builder.tempfile_in(base)
+        {
+            return Ok(file);
+        }
+    }
+    builder.tempfile_in(folder)
+}
+
 impl Written {
     /// None means the writer should use the spool. No descriptor for the
     /// spool escapes the lock except for a single-output seekable encoder.
@@ -607,12 +624,12 @@ impl Written {
         single_link(&original).map_err(|e| export_io(format!("{path}: {e}")))?;
         let identity = Identity::capture(&original).map_err(export_io)?;
         let version = snapshot(&mut original, io::sink()).map_err(|e| export_io(format!("{path}: {e}")))?;
-        let start = self.spool()?.stream_position().map_err(export_io)?;
+        let start = self.spool(path)?.stream_position().map_err(export_io)?;
         self.replacements.push(Replacement { path: path.to_owned(), identity, version, start });
         Ok(None)
     }
 
-    fn spool(&mut self) -> Result<&mut File> {
+    fn spool(&mut self, path: &str) -> Result<&mut File> {
         match self.spool {
             Some(ref mut file) => Ok(file),
             None => {
@@ -620,12 +637,15 @@ impl Written {
                 {
                     // Allocate the recovery name before touching any originals. A failed
                     // restore may leave no space to create another copy.
-                    let (file, path) = tempfile::Builder::new().prefix("effectcraft-recovery-").tempfile().map_err(export_io)?.into_parts();
+                    let (file, path) = recovery_file(parent(Path::new(path))).map_err(export_io)?.into_parts();
                     self.journal = Some(path);
                     Ok(self.spool.insert(file))
                 }
                 #[cfg(target_arch = "wasm32")]
-                Err(export_io("file replacement requires native storage"))
+                {
+                    let _ = path;
+                    Err(export_io("file replacement requires native storage"))
+                }
             }
         }
     }
@@ -633,14 +653,14 @@ impl Written {
     pub fn stream(&mut self, path: &str, strict: bool) -> Result<Out<'static>> {
         match self.open(path, strict)? {
             Some(out) => Ok(out),
-            None => Ok(Out::File(BufWriter::new(self.spool()?.try_clone().map_err(export_io)?))),
+            None => Ok(Out::File(BufWriter::new(self.spool(path)?.try_clone().map_err(export_io)?))),
         }
     }
 
     pub fn frame(&mut self, path: &str, strict: bool, data: &[u8]) -> Result<Option<Out<'static>>> {
         let direct = self.open(path, strict)?;
         if direct.is_none() {
-            self.spool()?.write_all(data).map_err(export_io)?;
+            self.spool(path)?.write_all(data).map_err(export_io)?;
         }
         Ok(direct)
     }
@@ -832,7 +852,13 @@ pub(super) fn diagnostic(path: &str, data: &[u8]) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(e),
     };
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    if keep_mode.is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let mut temp = builder.tempfile_in(dir)?;
     temp.write_all(data)?;
     if let Some(mode) = keep_mode {
         temp.as_file().set_permissions(mode)?;
@@ -1138,6 +1164,27 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     #[test]
+    fn cleanup_accepts_shared_directory_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cleanup = CleanupDir::create(dir.path()).unwrap();
+        fs::set_permissions(&cleanup.path, fs::Permissions::from_mode(0o755)).unwrap();
+        cleanup.verify().unwrap();
+    }
+
+    #[test]
+    fn new_and_symlink_replacing_logs_use_normal_creation_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = dir.path().join("reference");
+        let expected = File::create(&reference).unwrap().metadata().unwrap().mode();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(reference, &link).unwrap();
+        for path in [dir.path().join("new"), link] {
+            diagnostic(path.to_str().unwrap(), b"log").unwrap();
+            assert_eq!(fs::symlink_metadata(path).unwrap().mode(), expected);
+        }
+    }
+
+    #[test]
     fn later_successor_rolls_back_an_already_published_frame() {
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("first");
@@ -1172,8 +1219,10 @@ mod tests {
     #[test]
     fn rollback_reports_a_changed_destination_and_keeps_its_successor() {
         let dir = tempfile::tempdir().unwrap();
-        let first = dir.path().join("first");
-        let second = dir.path().join("second");
+        let folder = dir.path().join("frames");
+        fs::create_dir(&folder).unwrap();
+        let first = folder.join("first");
+        let second = folder.join("second");
         let mut files = Written::default();
         for path in [&first, &second] {
             fs::write(path, b"prior").unwrap();
@@ -1191,6 +1240,7 @@ mod tests {
         assert!(error.contains(&format!("cannot restore {}", first.display())), "{error}");
         assert_eq!(fs::read(first).unwrap(), b"successor");
         let recovery = recovery.expect("recovery file named");
+        assert_eq!(recovery.0.parent(), Some(dir.path()));
         assert_eq!(fs::metadata(&recovery.0).unwrap().mode() & 0o077, 0);
     }
 
