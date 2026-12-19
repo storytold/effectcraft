@@ -546,7 +546,8 @@ fn a_modal_scriptui_dialog_over_the_mini_flowchart_keeps_the_keyboard() {
 /// A modal ScriptUI dialog opened over the open Mini-Flowchart while its pill still has the
 /// keyboard focus (the script's dialog moves no focus): the pill gives the focus up, so the
 /// dialog's Enter is not a click on the pill (which opened that comp behind the dialog) and the
-/// arrows don't move the flowchart's selection.
+/// arrows don't move the flowchart's selection. Enter is the dialog's: it presses the dialog's
+/// default button (OK, as in After Effects), which closes it; then the pill has the keyboard back.
 #[test]
 fn a_modal_scriptui_dialog_takes_the_keyboard_from_the_focused_pill() {
     let (s, c) = nested_in(effectcraft_host::session());
@@ -559,16 +560,30 @@ fn a_modal_scriptui_dialog_takes_the_keyboard_from_the_focused_pill() {
     let before = h.state().ui.mini_flow.focus;
     assert_ne!(before, Some(c.mid.0), "the selection moved off the open comp");
     let code = r#"var d = new Window("dialog", "Confirm"); d.add("button", undefined, "OK", { name: "ok" }); d.show();"#;
-    let r = h.state_mut().session.execute("script.run", json!({"code": code, "name": "confirm.jsx"})).unwrap();
-    assert_eq!(r["waiting"], true, "{r}");
-    h.run_steps(3);
-    assert!(h.state().session.script_ui.windows.iter().any(|w| w.modal), "the modal dialog is up");
-    assert_ne!(h.ctx.memory(|m| m.focused()), pill, "the pill gave the keyboard up to the dialog");
-    for k in [Key::Enter, Key::Space, Key::ArrowRight, Key::Tab] {
-        key(&mut h, k, Modifiers::NONE);
-        assert!(open(&h), "{k:?} did not close the flowchart behind the dialog");
+    let show = |h: &mut Harness<'_, EffectcraftApp>| {
+        let r = h.state_mut().session.execute("script.run", json!({"code": code, "name": "confirm.jsx"})).unwrap();
+        assert_eq!(r["waiting"], true, "{r}");
+        h.run_steps(3);
+        assert!(h.state().session.script_ui.windows.iter().any(|w| w.modal), "the modal dialog is up");
+        assert_ne!(h.ctx.memory(|m| m.focused()), pill, "the pill gave the keyboard up to the dialog");
+    };
+    let untouched = |h: &Harness<'_, EffectcraftApp>, k: Key| {
+        assert!(open(h), "{k:?} did not close the flowchart behind the dialog");
         assert_eq!(h.state().ui.mini_flow.focus, before, "{k:?} did not move the flowchart's selection");
         assert_eq!(h.state().session.active_comp_id(), Some(c.mid), "{k:?} did not open a comp behind the dialog");
+    };
+    show(&mut h);
+    // Enter presses the dialog's OK, which closes it; then the pill has the keyboard back.
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    h.run_steps(3);
+    untouched(&h, Key::Enter);
+    assert!(!h.state().session.script_ui.windows.iter().any(|w| w.modal), "Enter pressed the dialog's OK");
+    assert_eq!(h.ctx.memory(|m| m.focused()), pill, "the pill has the keyboard again once the dialog closed");
+    show(&mut h);
+    for k in [Key::Space, Key::ArrowRight, Key::Tab] {
+        key(&mut h, k, Modifiers::NONE);
+        untouched(&h, k);
+        assert!(h.state().session.script_ui.windows.iter().any(|w| w.modal), "{k:?} left the dialog up");
         assert_ne!(h.ctx.memory(|m| m.focused()), pill, "{k:?} did not give the pill the keyboard back");
     }
 }

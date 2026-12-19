@@ -461,6 +461,8 @@ function __uiInit(o, type, win, parent, bounds, text, props) {
     };
   }
   if (type === "checkbox" || type === "radiobutton") o.value = !!o.properties.value;
+  // A toggle icon button (`properties: {toggle: true}`) stays pressed while its value is true.
+  if (type === "iconbutton") o.value = !!o.properties.value;
   if (type === "slider" || type === "scrollbar" || type === "progressbar") {
     o.value = 0;
     o.minvalue = 0;
@@ -838,6 +840,11 @@ function __uiJson(c, inherited) {
   }
   if (c.alignment !== null && c.alignment !== undefined) o.alignment = __uiAlign(c.alignment);
   if (c.type === "checkbox" || c.type === "radiobutton") o.checked = !!c.value;
+  if (c.type === "iconbutton" && c.properties.toggle) {
+    o.toggle = true;
+    o.checked = !!c.value;
+  }
+  if ((c.type === "button" || c.type === "iconbutton") && __uiIsDefault(c)) o.default = true;
   if (c.type === "slider" || c.type === "scrollbar" || c.type === "progressbar") {
     o.value = Number(c.value) || 0;
     o.min = Number(c.minvalue) || 0;
@@ -856,6 +863,17 @@ function __uiJson(c, inherited) {
     o.readOnly = !!c.__readonly;
   }
   return o;
+}
+
+// The window's default button: its `defaultElement`, or in a dialog without one the button named
+// or labelled "ok" (the button Enter presses), as in ScriptUI.
+function __uiIsDefault(c) {
+  var w = c.window;
+  if (!w || w === c) return false;
+  if (w.defaultElement) return w.defaultElement === c;
+  if (w.__kind !== "dialog" || c.type !== "button") return false;
+  var n = String(c.name || c.properties.name || c.__key || "").toLowerCase();
+  return n === "ok" || String(c.text).toLowerCase() === "ok";
 }
 
 // The open windows of this script, for the host.
@@ -938,7 +956,7 @@ function __uiDispatch(winId, id, kind, valueJson) {
     return;
   }
   if (kind === "click") {
-    if (c.type === "checkbox") c.value = !c.value;
+    if (c.type === "checkbox" || (c.type === "iconbutton" && c.properties.toggle)) c.value = !c.value;
     else if (c.type === "radiobutton") radio();
     else if (c.type === "tab" && c.parent) {
       c.parent.selection = c;
@@ -954,7 +972,8 @@ function __uiDispatch(winId, id, kind, valueJson) {
     // Dialog buttons without handlers: OK closes with 1, Cancel with 2.
     if (!handled && c.type === "button" && w.__kind === "dialog") {
       var n = String(c.name || c.properties.name || c.text).toLowerCase();
-      if (c === w.defaultElement || n === "ok") w.close(1);
+      // The same default-button resolution the host paints and Enter uses (__uiIsDefault).
+      if (__uiIsDefault(c)) w.close(1);
       else if (c === w.cancelElement || n === "cancel") w.close(2);
     }
     return;
