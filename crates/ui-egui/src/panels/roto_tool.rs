@@ -275,7 +275,8 @@ pub fn interact(app: &mut EffectcraftApp, ui: &mut egui::Ui, painter: &egui::Pai
         return true;
     }
     let did = egui::Id::unique("layer-panel-roto-drag");
-    if resp.drag_started()
+    // Only the primary button paints (#2896).
+    if resp.drag_started_by(egui::PointerButton::Primary)
         && let Some(pos) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
     {
         ctx.data_mut(|d| d.insert_temp(did, Drag { layer: layer.id.0, kind, points: vec![to_layer(pos)] }));

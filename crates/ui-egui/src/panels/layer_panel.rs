@@ -271,7 +271,8 @@ fn paint_stroke(app: &mut EffectcraftApp, ui: &egui::Ui, painter: &egui::Painter
     let StrokeCtx { layer, kind, zoom, did, diameter, color, to_layer, to_screen } = *sc;
     let ctx = ui.ctx().clone();
     let now = ui.input(|i| i.time);
-    if resp.drag_started()
+    // Only the primary button paints (#2896).
+    if resp.drag_started_by(egui::PointerButton::Primary)
         && let Some(pos) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
     {
         ctx.data_mut(|d| d.insert_temp(did, Drag { layer, points: vec![to_layer(pos)], started: now }));
