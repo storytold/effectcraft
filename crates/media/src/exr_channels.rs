@@ -367,6 +367,20 @@ mod tests {
         assert_eq!(aux.layer_rgba("diffuse"), ["diffuse.R", "diffuse.G", "diffuse.B", ""].map(String::from));
     }
 
+    /// A browser import (bytes, not a path) says a file of named layers only shows black, as a
+    /// desktop import does (#4783).
+    #[test]
+    fn a_layered_exr_read_from_bytes_says_it_has_no_main_picture() {
+        use exr::prelude::*;
+        let channels = AnyChannels::sort(vec![AnyChannel::new("diffuse.R", FlatSamples::F32(vec![1.0; 4]))].into());
+        let image = Image::from_layer(Layer::new((2, 2), LayerAttributes::default(), Encoding::FAST_LOSSLESS, channels));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write().to_buffered(&mut bytes).unwrap();
+        let (f, note) = crate::probe_bytes_noting("/layers.exr", bytes.into_inner().into()).unwrap();
+        assert_eq!((f.width, f.height), (2, 2));
+        assert!(note.as_deref().is_some_and(|n| n.contains("no main picture")), "{note:?}");
+    }
+
     /// #481: Blender 5 writes one part per pass, its channels keeping the full pass name
     /// (`ViewLayer.Depth.Z` in part `ViewLayer.Depth`); the name was doubled and the depth and
     /// Cryptomatte ranks were not found.

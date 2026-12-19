@@ -1,6 +1,6 @@
 //! Footage import for EffectCraft (layer **L3**: it implements `effectcraft_render::FootageSource`).
 //!
-//! - [`probe`] / [`probe_bytes`]: inspect a file and describe it as an [`effectcraft_project::Footage`]
+//! - [`probe`] / [`probe_bytes`] (and their `_noting` forms): inspect a file and describe it as an [`effectcraft_project::Footage`]
 //!   (video, still, image sequence or audio; size, rate, duration, streams, codec, alpha).
 //! - [`MediaPool`]: decodes footage frames on demand into [`effectcraft_raster::Image`]s
 //!   (premultiplied f32, sRGB/Rec.709-encoded values, as the compositor expects) with a
@@ -58,7 +58,7 @@ pub fn gop_stats() -> GopStats {
 }
 
 pub use pool::{DEFAULT_BUDGET, MediaPool, PoolStats};
-pub use probe::{DEFAULT_SEQUENCE_RATE, probe, probe_bytes, probe_model, probe_noting};
+pub use probe::{DEFAULT_SEQUENCE_RATE, probe, probe_bytes, probe_bytes_noting, probe_model, probe_noting};
 
 /// Errors from probing or decoding footage.
 #[derive(Clone, Debug, thiserror::Error)]

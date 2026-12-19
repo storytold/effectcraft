@@ -177,6 +177,13 @@ impl effectcraft_engine::Importer for WebImporter {
         self.pool.add_bytes(path, bytes.clone());
         effectcraft_media::probe_bytes(path, bytes).map_err(|e| e.to_string())
     }
+    /// What the import left out (an OpenEXR file's missing main picture, a model's textures), as
+    /// the desktop importer says it.
+    fn probe_noting(&self, path: &str) -> Result<(Footage, Option<String>), String> {
+        let bytes = get(path).ok_or_else(|| format!("{path}: not loaded (import it with File ▸ Import or drop it on the page)"))?;
+        self.pool.add_bytes(path, bytes.clone());
+        effectcraft_media::probe_bytes_noting(path, bytes).map_err(|e| e.to_string())
+    }
     fn register(&self, path: &str, data: &[u8]) {
         self.pool.add_bytes(path, get(path).unwrap_or_else(|| data.into()));
     }

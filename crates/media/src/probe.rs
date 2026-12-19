@@ -70,6 +70,14 @@ pub fn probe_noting(path: impl AsRef<Path>) -> Result<(Footage, Option<String>)>
     Ok((f, MODEL_WARNING.with(|w| w.borrow_mut().take())))
 }
 
+/// [`probe_bytes`], and what the import left out of the file (see [`probe_noting`]): a browser
+/// import reads bytes, not a path, and says the same.
+pub fn probe_bytes_noting(path: &str, bytes: Arc<[u8]>) -> Result<(Footage, Option<String>)> {
+    MODEL_WARNING.with(|w| w.borrow_mut().take());
+    let f = probe_bytes(path, bytes)?;
+    Ok((f, MODEL_WARNING.with(|w| w.borrow_mut().take())))
+}
+
 /// Probe a 3D model (glTF 2.0 / OBJ / STL / FBX): a [`FootageKind::Model`] item whose duration is its
 /// longest animation. `resolve` reads sibling resources.
 pub fn probe_model(path: &str, bytes: &[u8], resolve: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Footage> {
