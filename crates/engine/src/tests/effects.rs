@@ -1583,12 +1583,9 @@ fn a_scan_waits_for_helpers_started_earlier() {
     assert_eq!(LOADS.load(std::sync::atomic::Ordering::SeqCst), 1, "background: no wait");
 }
 
-/// A button sets a value: on an animated parameter it becomes a key at the current time (the
-/// static value would not show), on a static one the value.
-#[test]
-fn a_button_keys_an_animated_parameter_at_the_current_time() {
+/// Registers plug-in `id` "Button Fx": sliders A and B and button Go, which sets both to 5.
+fn register_button_plugin(id: &str) {
     use effectcraft_effects::plugin::{EffectPlugin, ParamChange, PluginFrame, PluginManifest, PluginParams, register_plugin};
-    const ID: &str = "org.test.engine.button-keys";
     struct Fx(PluginManifest);
     impl EffectPlugin for Fx {
         fn manifest(&self) -> &PluginManifest {
@@ -1608,7 +1605,7 @@ fn a_button_keys_an_animated_parameter_at_the_current_time() {
     ]);
     let m = PluginManifest {
         api: 2,
-        id: ID.into(),
+        id: id.into(),
         name: "Button Fx".into(),
         category: "Test Plug-ins".into(),
         version: "1".into(),
@@ -1617,8 +1614,30 @@ fn a_button_keys_an_animated_parameter_at_the_current_time() {
         params: serde_json::from_value(params).unwrap(),
     };
     register_plugin(std::sync::Arc::new(Fx(m))).unwrap();
+}
+
+/// A saved button with a stopwatch (a project from before, a control shown again) loses it when
+/// the instance is brought up to date.
+#[test]
+fn a_saved_button_gets_no_stopwatch() {
+    const ID: &str = "org.test.engine.button-static";
+    register_button_plugin(ID);
+    let spec = effectcraft_effects::find(ID).unwrap();
+    let mut next = 1;
+    let mut g = effectcraft_effects::instantiate(spec, &mut effectcraft_project::build::Ids(&mut next), "Button Fx", [100.0, 100.0]);
+    g.get_mut("go").unwrap().static_only = false;
+    effectcraft_effects::migrate::upgrade_instance(spec, &mut g, &mut effectcraft_project::build::Ids(&mut next), [100.0, 100.0]);
+    assert!(g.get_mut("go").unwrap().static_only);
+}
+
+/// A button sets a value: on an animated parameter it becomes a key at the current time (the
+/// static value would not show), on a static one the value.
+#[test]
+fn a_button_keys_an_animated_parameter_at_the_current_time() {
+    const ID: &str = "org.test.engine.button-keys";
+    register_button_plugin(ID);
     let (mut s, a, _) = comp_with_two_solids();
-    let uid = apply(&mut s, a, "Button Fx");
+    let uid = apply(&mut s, a, ID);
     animate_effect(&mut s, a, uid, "a", &[(0.0, 1.0), (2.0, 1.0)]);
     s.execute("effect.pressButton", json!({"layer": a, "effect": uid, "param": "go", "time": 1.0})).unwrap();
     let g = effect_group(&s, a, uid);

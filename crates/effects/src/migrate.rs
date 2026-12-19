@@ -363,6 +363,8 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
         }
         if let Some(pr) = prop_at(g, ps.id) {
             refresh(pr, ps, spec);
+            // A button (also one shown again from a hidden control) has no stopwatch.
+            pr.static_only |= matches!(ps.ui, ParamUi::Button);
         }
         // Layer parameters' source companions.
         let sid = layer_source_id(ps.id);
