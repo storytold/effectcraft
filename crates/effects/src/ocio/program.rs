@@ -60,7 +60,7 @@ fn file_ops(x: &FileXform, interp: u32, inverse: bool, ccc_id: &str, ops: &mut V
             ops.push(ColorOp::Cdl { cdl, clamp: true, inverse });
         }
         FileXform::Lut { lut, shaper } => {
-            ops.push(ColorOp::Lut { lut: Arc::new(lut.clone()), shaper: shaper.clone().map(Arc::new), interp, inverse });
+            ops.push(ColorOp::Lut { lut: lut.clone(), shaper: shaper.clone(), interp, inverse });
         }
         FileXform::Matrix { m, offset } => matrix_ops(m, offset, inverse, ops),
     }

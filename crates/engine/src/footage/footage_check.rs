@@ -21,14 +21,17 @@ use crate::Session;
 
 /// What the check found for one item.
 enum Found {
-    Missing(bool),
+    /// Whether the file is missing, and, for one that is there but was saved without metadata and
+    /// can't be probed, why: the item isn't missing, yet nothing could be read of it.
+    Missing(bool, Option<String>),
     Probed(Box<Footage>),
     /// Found again under the project's new folder (the project was moved with its footage).
     Moved(Box<Footage>),
 }
 
 /// Start the check (all footage, or `items`). `wait` runs it to completion first (always on
-/// wasm32); the result is then `{checked, missing, probed}`.
+/// wasm32); the result is then `{checked, missing, probed}`, with `errors` listing the files that
+/// are there but saved without metadata the probe couldn't read.
 pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::Result<Value> {
     let jobs: Vec<_> = super::availability::sources(s).into_iter().filter(|j| items.as_ref().is_none_or(|v| v.contains(&j.id))).collect();
     if jobs.is_empty() {
@@ -92,7 +95,12 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
                     nf.loop_count = f.loop_count;
                     found.push((j, Found::Probed(Box::new(nf))));
                 }
-                _ => found.push((j, Found::Missing(!present))),
+                // The probe's refusal is kept, so a file that couldn't be read is told apart from
+                // one that is there and needed nothing.
+                other => {
+                    let why = other.and_then(Result::err).map(|e| format!("{}: {e}", f.path));
+                    found.push((j, Found::Missing(!present, why)));
+                }
             }
         }
         ctl.progress(total, total);
@@ -106,11 +114,13 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
 fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>) -> Value {
     let checked = found.len();
     let (mut missing, mut probed, mut moved, mut changed) = (0, 0, 0, false);
+    let mut unreadable = vec![];
     for (source, f) in found {
         let Some(cur) = source.current(std::sync::Arc::make_mut(&mut s.project)) else { continue };
         match f {
-            Found::Missing(m) => {
+            Found::Missing(m, why) => {
                 missing += usize::from(m);
+                unreadable.extend(why);
                 if cur.missing != m {
                     cur.missing = m;
                     changed = true;
@@ -143,9 +153,15 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>) -> V
     if missing > 0 {
         s.toast(format!("{missing} footage item(s) missing (File ▸ Dependencies ▸ Relink Missing Footage…)"));
     }
+    if !unreadable.is_empty() {
+        s.toast(format!("{} footage item(s) can't be read:\n{}", unreadable.len(), unreadable.join("\n")));
+    }
     let mut out = json!({"checked": checked, "missing": missing, "probed": probed});
     if moved > 0 {
         out["relinked"] = json!(moved);
+    }
+    if !unreadable.is_empty() {
+        out["errors"] = json!(unreadable);
     }
     out
 }
