@@ -2392,7 +2392,7 @@ impl Worker {
             return;
         }
         if !isolate && !q.isolate_shared {
-            self.spawn_drain(RenderLane::Shared, self.pool.as_ref());
+            self.spawn_drain(RenderLane::Shared, self.pool.as_deref());
             return;
         }
         let foreground = self.foreground.get_or_init(|| {
@@ -2412,7 +2412,7 @@ impl Worker {
             pools
         });
         if let Some(lane) = q.idle_foreground.pop() {
-            let pool = foreground.get(lane).or(self.pool.as_ref());
+            let pool = foreground.get(lane).or(self.pool.as_deref());
             self.spawn_drain(RenderLane::Foreground(lane), pool);
         }
     }
@@ -2956,6 +2956,11 @@ impl Default for Queue {
             only_cache_active_comp: true,
             playhead: None,
             lanes: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            idle_foreground: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            isolate_shared: false,
+            #[cfg(not(target_arch = "wasm32"))]
             idle_lanes: Vec::new(),
             gpu_lanes: 0,
             gpu_limit: 0,
