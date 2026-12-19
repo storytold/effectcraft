@@ -1026,6 +1026,7 @@ fn save_current_preview(s: &mut Session, p: &Value) -> Result<Value> {
         project: &s.project,
         footage: s.footage.as_ref(),
         expr: s.expr.as_deref(),
+        staged_timeline: false,
         accel: s.accel.as_deref(),
         item: &item,
         path: &path,

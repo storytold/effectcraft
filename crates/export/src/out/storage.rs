@@ -557,7 +557,7 @@ impl Written {
         #[cfg(unix)]
         self.reserve_folder_with(folder, strict, lock)?;
         if !strict {
-            let out = super::create(None, path)?;
+            let out = super::create(None, None, path)?;
             self.direct.push((path.to_owned(), Direct::Plain));
             return Ok(Some(out));
         }

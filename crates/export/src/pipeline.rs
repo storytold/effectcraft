@@ -1014,9 +1014,14 @@ impl<'a> Cx<'a> {
     pub fn create(&self, path: &str) -> crate::Result<out::Out<'_>> {
         if self.sink.is_some() {
             if self.job.options.strict_footage {
-                return Ok(out::Out::Mem { path: path.to_owned(), cur: Default::default(), delivery: out::Delivery::AfterSuccess(&self.pending) });
+                return Ok(out::Out::Mem {
+                    path: path.to_owned(),
+                    cur: Default::default(),
+                    delivery: out::Delivery::AfterSuccess(&self.pending),
+                    budget: self.job.options.sink_budget,
+                });
             }
-            return out::create(self.sink, path);
+            return out::create(self.sink, self.job.options.sink_budget, path);
         }
         self.written().stream(path, self.job.options.strict_footage)
     }
@@ -1089,11 +1094,13 @@ impl<'a> Cx<'a> {
     }
 
     /// Write the render log next to the output, as the Log setting asks. Returns its path.
-    pub fn write_log(&self, result: &Result<crate::Report, crate::ExportError>, seconds: f64, timing: Option<&RenderTiming>) -> Option<String> {
+    /// A requested sink log must fit a successful job's budget; a failed job's
+    /// diagnostic is best effort and must not replace the render failure.
+    pub fn write_log(&self, result: &Result<crate::Report, crate::ExportError>, seconds: f64, timing: Option<&RenderTiming>) -> crate::Result<Option<String>> {
         let level = self.job.options.log;
         // Errors Only: a log for failures (a user stop is not an error).
         if level == RenderLog::ErrorsOnly && matches!(result, Ok(_) | Err(crate::ExportError::Cancelled)) {
-            return None;
+            return Ok(None);
         }
         let comp = self.comp();
         let path = log_path(self.job.path);
@@ -1145,16 +1152,26 @@ impl<'a> Cx<'a> {
                 s.push_str(&format!("  Frame {} ({:.3} s): rendered in {:.1} ms\n", f0 + i as i64, t.seconds(), secs * 1000.0));
             }
         }
+        if let (Some(sink), Some(budget)) = (self.sink, self.job.options.sink_budget) {
+            return match budget.reserve_log(s.len() as u64) {
+                Ok(()) => {
+                    sink(&path, s.into_bytes());
+                    Ok(Some(path))
+                }
+                Err(_) if result.is_err() => Ok(None),
+                Err(e) => Err(crate::io(format!("cannot write render log {path}: {e}"))),
+            };
+        }
         // A diagnostic log is independent of the render, even on failure.
         #[cfg(unix)]
         if self.sink.is_none() && !self.written().reserve_log(&path, self.job.options.strict_footage) {
-            return None;
+            return Ok(None);
         }
         if let Err(error) = out::write_diagnostic(self.sink, &path, s.as_bytes()) {
             log::warn!(target: "effectcraft_export", "Skipped render log {path}: {error}");
-            return None;
+            return Ok(None);
         }
-        Some(path)
+        Ok(Some(path))
     }
 }
 

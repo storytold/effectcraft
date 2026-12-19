@@ -378,6 +378,12 @@ impl Confinement {
                     Some(s) => {
                         gave_a_file |= v.is_string();
                         self.check(s, access)?;
+                        if id == "file.exportTimeline" {
+                            // The engine stages movies beside the supplied name. A document
+                            // link can resolve inside a grant while its parent is outside.
+                            let folder = Path::new(s).parent().ok_or_else(|| Error::BadArgs("expected a timeline file path".into()))?;
+                            self.check(&folder.to_string_lossy(), Access::Write)?;
+                        }
                         if QUEUES_AN_OUTPUT.contains(&id) || id.starts_with("renderQueue.") {
                             self.check_render_folder(s)?;
                         }
@@ -988,6 +994,21 @@ mod tests {
         let steps = serde_json::json!({"steps": [{"command": "file.saveAs", "params": {"path": saved}}, {"command": "edit.undo"}]});
         assert!(c.check_command("engine.batch", &steps).is_ok());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeline_export_requires_a_writable_media_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let doc = out.join("Cut.xml");
+        std::fs::write(&doc, b"previous timeline").unwrap();
+        let link = dir.path().join("Cut.xml");
+        std::os::unix::fs::symlink(&doc, &link).unwrap();
+        let c = Confinement::new(&[], &[out]).unwrap();
+        assert!(c.check_command("file.exportTimeline", &serde_json::json!({"path":doc})).is_ok());
+        assert!(c.check_command("file.exportTimeline", &serde_json::json!({"path":link})).is_err());
     }
 
     #[cfg(unix)]
