@@ -137,10 +137,10 @@ fn line(a: [f64; 2], b: [f64; 2]) -> Value {
     json!((0..=8).map(|k| [a[0] + (b[0] - a[0]) * k as f64 / 8.0, a[1] + (b[1] - a[1]) * k as f64 / 8.0]).collect::<Vec<_>>())
 }
 
-/// A session with the clip (the Track solid removed) and foreground / background strokes on
-/// frame 0. `name`: the footage file name (segmentations are cached process-wide by content key,
+/// A session at frame 0 with the disk moving along `path` as its only layer (the Track solid
+/// removed). `name`: the footage file name (segmentations are cached process-wide by content key,
 /// which includes the footage's identity: different clips need different names).
-fn painted(path: fn(u32) -> [f64; 2], name: &str) -> (Session, LayerId, u64) {
+fn clip_named(path: fn(u32) -> [f64; 2], name: &str) -> (Session, LayerId) {
     hold_roto_cache_test_lock();
     let (mut s, clip, solid) = setup(move |f| draw(path(f)));
     let cid = s.active_comp_id().unwrap();
@@ -155,6 +155,12 @@ fn painted(path: fn(u32) -> [f64; 2], name: &str) -> (Session, LayerId, u64) {
     })
     .unwrap();
     s.execute("time.set", json!({"time": 0})).unwrap();
+    (s, clip)
+}
+
+/// [`clip_named`] with foreground / background strokes on frame 0.
+fn painted(path: fn(u32) -> [f64; 2], name: &str) -> (Session, LayerId, u64) {
+    let (mut s, clip) = clip_named(path, name);
     let c = path(0);
     let r =
         s.execute_checked("roto.stroke", json!({"layer": clip.0, "points": line([c[0] - 22.0, c[1] - 8.0], [c[0] + 22.0, c[1] + 8.0]), "radius": 6})).unwrap();
@@ -669,7 +675,7 @@ fn offloaded_propagation_streams_segmentations_back() {
     assert!(s.revision > rev, "frames are redrawn");
     let st = s.execute("roto.status", json!({"layer": clip.0})).unwrap();
     assert_eq!(st["computed"], json!([0, 1, 2, 3, 4, 5]), "{st}");
-    assert!(s.events.iter().any(|e| matches!(e, crate::Event::Toast { message, error: false } if message.contains("propagated 6 frame"))));
+    assert!(s.events.iter().any(|e| matches!(e, crate::Event::Toast { message, error: false } if message.starts_with("Roto Brush: propagated 6 frame"))));
     let a = s.execute("roto.status", json!({"layer": clip.0, "frame": 5, "matte": true})).unwrap()["matte"].clone();
     forget(&s, clip, uid);
     let b = s.execute("roto.status", json!({"layer": clip.0, "frame": 5, "matte": true})).unwrap()["matte"].clone();
@@ -757,6 +763,59 @@ fn an_offloaded_freeze_is_refused_when_a_legacy_key_is_rewritten() {
     assert!(toasts(&mut s).iter().any(|(m, _)| m.contains("the input changed while freezing")), "the job did not say why it refused its result");
 }
 
+/// An Object Matte on frames 0-3 whose jobs the platform runs in a job worker, held until the
+/// test runs `off`.
+fn offloaded_object_matte(name: &str) -> (Session, LayerId, u64, std::sync::Arc<crate::tests::offload::Deferred>) {
+    let (mut s, clip) = clip_named(center, name);
+    let r = s.execute_checked("objectMatte.apply", json!({"layer": clip.0, "point": center(0), "before": 0, "after": 3, "frame": 0})).unwrap();
+    let uid = r["effect"].as_u64().unwrap();
+    let off = std::sync::Arc::new(crate::tests::offload::Deferred::default());
+    s.offload = Some(off.clone());
+    (s, clip, uid, off)
+}
+
+/// An Object Matte's propagation in a job worker names the Object Matte, as it does when it runs
+/// here: what it tracked, that it stopped, or why it failed.
+#[test]
+fn an_offloaded_object_matte_reports_in_its_own_words() {
+    let (mut s, clip, uid, off) = offloaded_object_matte("object-matte-offload-words.mov");
+    let propagate = |s: &mut Session| s.execute_checked("objectMatte.propagate", json!({"layer": clip.0, "effect": uid})).unwrap();
+
+    propagate(&mut s);
+    assert_eq!(off.kinds(), [crate::offload::JobKind::RotoPropagate]);
+    off.run(s.footage.clone());
+    assert!(s.poll_offload());
+    let t = toasts(&mut s);
+    assert!(t.iter().any(|(m, error)| !error && m.starts_with("Object Matte: tracked")), "{t:?}");
+
+    propagate(&mut s);
+    s.execute_checked("roto.cancel", json!({})).unwrap();
+    assert!(s.poll_offload());
+    let t = toasts(&mut s);
+    assert!(t.iter().any(|(m, _)| m.starts_with("Object Matte: stopped")), "{t:?}");
+
+    propagate(&mut s);
+    off.fail("frame 2 could not be segmented");
+    assert!(s.poll_offload());
+    let t = toasts(&mut s);
+    assert!(t.iter().any(|(m, error)| *error && m.starts_with("Object Matte: ") && m.ends_with("frame 2 could not be segmented")), "{t:?}");
+}
+
+/// The job is named as it starts: an Object Matte removed before the worker replies is still the
+/// one the progress and the finished job name.
+#[test]
+fn an_offloaded_object_matte_keeps_its_name_when_removed() {
+    let (mut s, clip, uid, off) = offloaded_object_matte("object-matte-offload-removed.mov");
+    s.execute_checked("objectMatte.propagate", json!({"layer": clip.0, "effect": uid})).unwrap();
+    s.execute_checked("effect.remove", json!({"layer": clip.0, "effect": uid})).unwrap();
+    let banner = s.roto_progress().unwrap().banner();
+    assert!(banner.starts_with("Tracking Object Matte"), "{banner}");
+    off.run(s.footage.clone());
+    assert!(s.poll_offload());
+    let t = toasts(&mut s);
+    assert!(t.iter().any(|(m, _)| m.starts_with("Object Matte: tracked")), "{t:?}");
+}
+
 /// A Freeze refused because its input changed reports it the same way from a job worker as when
 /// it runs here: the same message, as news rather than an error, and the worker's job ends
 /// without a failure.
@@ -792,20 +851,7 @@ fn an_offloaded_freeze_refusal_reports_as_a_local_one_does() {
 /// followed to; the Input Key follows the layer's frames; bad prompts are refused.
 #[test]
 fn object_matte_from_a_click() {
-    hold_roto_cache_test_lock();
-    let (mut s, clip, solid) = setup(|f| draw(center(f)));
-    let cid = s.active_comp_id().unwrap();
-    s.edit("remove solid", None, |p, _| {
-        p.comp_mut(cid).unwrap().layers.retain(|l| l.id != solid);
-        for it in p.items.values_mut() {
-            if let effectcraft_project::ItemKind::Footage(f) = &mut it.kind {
-                f.path = "object-matte.mov".into();
-            }
-        }
-        Ok(())
-    })
-    .unwrap();
-    s.execute("time.set", json!({"time": 0})).unwrap();
+    let (mut s, clip) = clip_named(center, "object-matte.mov");
     let c = center(0);
     let r = s.execute_checked("objectMatte.apply", json!({"layer": clip.0, "point": c, "after": 6})).unwrap();
     assert_eq!(r["frame"], 0);
@@ -865,13 +911,7 @@ fn object_matte_from_a_click() {
 
 #[test]
 fn object_matte_reprompt_updates_the_instance() {
-    let (mut s, clip, solid) = setup(|f| draw(center(f)));
-    let cid = s.active_comp_id().unwrap();
-    s.edit("remove solid", None, |p, _| {
-        p.comp_mut(cid).unwrap().layers.retain(|l| l.id != solid);
-        Ok(())
-    })
-    .unwrap();
+    let (mut s, clip) = clip_named(center, "object-matte-reprompt.mov");
     let c = center(0);
     let r = s
         .execute_checked(
@@ -903,19 +943,8 @@ fn object_matte_reprompt_updates_the_instance() {
 /// without segmenting again.
 #[test]
 fn object_matte_background_job_cancel_and_freeze() {
-    hold_roto_cache_test_lock();
-    let (mut s, clip, solid) = setup(|f| draw(center(f)));
+    let (mut s, clip) = clip_named(center, "object-matte-job.mov");
     let cid = s.active_comp_id().unwrap();
-    s.edit("remove solid", None, |p, _| {
-        p.comp_mut(cid).unwrap().layers.retain(|l| l.id != solid);
-        for it in p.items.values_mut() {
-            if let effectcraft_project::ItemKind::Footage(f) = &mut it.kind {
-                f.path = "object-matte-job.mov".into();
-            }
-        }
-        Ok(())
-    })
-    .unwrap();
     let c = center(0);
     let r = s.execute_checked("objectMatte.apply", json!({"layer": clip.0, "point": c, "before": 0, "after": 24, "frame": 0})).unwrap();
     let uid = r["effect"].as_u64().unwrap();
@@ -1091,19 +1120,9 @@ fn object_matte_mattes_persist_in_the_disk_cache() {
     let enable = |s: &mut Session| {
         s.execute_checked("prefs.set", json!({"values": {"disk.diskCacheFolder": dir.to_string_lossy(), "disk.diskCacheEnabled": true}})).unwrap();
     };
-    let (mut s, clip, solid) = setup(|f| draw(center(f)));
+    let (mut s, clip) = clip_named(center, "object-matte-disk.mov");
     enable(&mut s);
     let cid = s.active_comp_id().unwrap();
-    s.edit("remove solid", None, |p, _| {
-        p.comp_mut(cid).unwrap().layers.retain(|l| l.id != solid);
-        for it in p.items.values_mut() {
-            if let effectcraft_project::ItemKind::Footage(f) = &mut it.kind {
-                f.path = "object-matte-disk.mov".into();
-            }
-        }
-        Ok(())
-    })
-    .unwrap();
     let c = center(0);
     let r = s.execute_checked("objectMatte.apply", json!({"layer": clip.0, "point": c, "before": 0, "after": 5, "frame": 0})).unwrap();
     let uid = r["effect"].as_u64().unwrap();
@@ -1599,4 +1618,20 @@ fn clearing_strokes_rejects_invalid_object_filters_without_editing() {
         assert!(result.is_err(), "invalid object {object} must not delete object zero: {result:?}");
         assert_eq!(s.project.to_json(), before);
     }
+}
+
+/// While an Object Matte propagates in a job worker, a second one is refused in its name; when it
+/// fails inside the worker, it is named once, as when it fails here.
+#[test]
+fn an_offloaded_object_matte_names_itself_once_when_refused_or_failed() {
+    let (mut s, clip, uid, off) = offloaded_object_matte("object-matte-offload-failed.mov");
+    let propagate = |s: &mut Session| s.execute_checked("objectMatte.propagate", json!({"layer": clip.0, "effect": uid}));
+    propagate(&mut s).unwrap();
+    let refused = format!("{:?}", propagate(&mut s).unwrap_err());
+    assert!(refused.contains("\"an Object Matte job is already running\""), "{refused}");
+    // A worker that cannot read the layer's frames fails the job from inside.
+    off.run(Session::default().footage.clone());
+    assert!(s.poll_offload());
+    let t = toasts(&mut s);
+    assert_eq!(t.iter().filter(|(_, error)| *error).map(|(m, _)| m.as_str()).collect::<Vec<_>>(), ["Object Matte: frame 0 could not be segmented"], "{t:?}");
 }
