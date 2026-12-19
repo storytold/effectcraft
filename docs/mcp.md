@@ -183,6 +183,11 @@ A strict render also fails when a movie needed for a visible picture cannot be
 opened or decoded. This includes a selected movie proxy. It leaves the previous
 output in place. Use `allowMissing` only if a missing picture is acceptable.
 
+A strict render stages a replacement and does not write through links. It fails an item whose
+existing output is a symbolic link, is not a regular file, or has other hard links, and leaves
+that output as it was. Point the item's Output To at the real file, or remove the link. With
+`allowMissing: true` the output is written as before.
+
 ## Progress and cancellation
 
 Headless `command_run` / `execute_command` calls to `renderQueue.render` (unless `wait: false`)
