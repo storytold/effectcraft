@@ -182,7 +182,14 @@ impl Accepted {
             }
             Some(slot) if Arc::ptr_eq(&slot.current.bytes, &entry.bytes) => {
                 // The same bytes recorded again (a worker file its importer then probes):
-                // keep what was measured of them and any revision kept for Undo.
+                // keep what was measured of them and any revision kept for Undo. A
+                // measurement that confirms these bytes keep the picture clock makes a
+                // picture-capable prior redundant (it was kept beside them while they
+                // were unmeasured, #5177); an indexed-only or unreadable prior is the
+                // revision Undo returns to and stays.
+                if entry.picture == Some(true) && slot.prior.as_ref().is_some_and(|p| p.picture == Some(true)) {
+                    slot.prior = None;
+                }
                 let unreadable = entry.picture.is_none() && slot.current.unreadable;
                 slot.current = Entry { hash: slot.current.hash, picture: entry.picture.or(slot.current.picture), unreadable, ..entry };
             }
@@ -687,6 +694,16 @@ mod tests {
         let swapped = accepted.reconcile(|_| true);
         assert_eq!(swapped.len(), 1, "the verified revision swaps back in");
         assert!(Arc::ptr_eq(&swapped[0].1, &old));
+        assert!(accepted.current_picture("/a.mpg"));
+
+        // Measured picture-capable instead, the install supersedes the kept revision:
+        // it is released rather than retained beside bytes that serve every edit.
+        let accepted = Accepted::default();
+        accepted.record_probed("/a.mpg", old.clone(), 1, Some(true));
+        accepted.record(&s, "/a.mpg", new.clone());
+        assert!(accepted.picture_prior("/a.mpg").is_some());
+        accepted.record_probed("/a.mpg", new.clone(), 2, Some(true));
+        assert!(accepted.picture_prior("/a.mpg").is_none(), "the redundant prior is released");
         assert!(accepted.current_picture("/a.mpg"));
     }
 
