@@ -1432,16 +1432,16 @@ impl<'a> Renderer<'a> {
         let mode = frame_blend_mode(ctx, layer);
         let float = self.pipe.float_curve(f);
         if mode != FrameBlend::Off && matches!(f.kind, FootageKind::Video | FootageKind::Sequence) {
-            // Many source frames per comp frame (footage interpreted much faster than the comp,
-            // #3180): the frames the comp frame spans are averaged.
-            if let Some(img) = self.mixed_span_frame(ctx, layer, item, f, t, size) {
-                return Some(img);
-            }
             // A reversed layer's `t` is the instant just before the time it names (its layer
             // time or remap value, see `EvalCtx::source_time`); it blends from the frame that ends
             // at that time toward the one before, the mirror of a forward layer: one source
             // frame earlier, so a reversed layer on the footage's own frames blends nothing.
             let at = if EvalCtx::plays_backwards(layer) { t + Tick(1) - f.frame_rate.frame_duration() } else { t };
+            // Many source frames per comp frame (footage interpreted much faster than the comp,
+            // #3180): the frames the comp frame spans are averaged.
+            if let Some(img) = self.mixed_span_frame(ctx, layer, item, f, at, size) {
+                return Some(img);
+            }
             let (i, w) = frame_position(at, f.frame_rate);
             if w > 1e-6 {
                 // Blended frames are cached (Pixel Motion is expensive).

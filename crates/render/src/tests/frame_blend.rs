@@ -539,3 +539,16 @@ fn strict_vector_draw_retries_at_render_scale_when_ordinary_size_is_unavailable(
     assert!(r.comp_frame(cid, Tick::ZERO).get(4, 4)[3] > 0.0);
     assert!(problem.get().is_none());
 }
+
+#[test]
+fn reversed_fast_footage_mixes_the_ten_frames_ending_at_the_layer_time() {
+    for mode in [FrameBlend::FrameMix, FrameBlend::PixelMotion] {
+        let (mut p, cid) = setup_rated(mode, (16, 8), FrameRate::new(300, 1), Some(FrameRate::FPS_30));
+        let layer = &mut p.comp_mut(cid).unwrap().layers[0];
+        layer.stretch = -100.0;
+        layer.start_time = Tick::from_seconds_f64(2.0);
+        // The last comp frame covers source frames 9 down to 0.
+        let v = frame(&p, cid, 59, false).get(4, 4)[0];
+        assert!((v - 0.45).abs() < 1e-5, "{v}");
+    }
+}
