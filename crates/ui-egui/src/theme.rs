@@ -18,6 +18,9 @@ pub enum ThemeKind {
     #[default]
     Dark,
     Darker,
+    /// One flat dark grey, near-black panel gaps, three clearly different text levels and a lit
+    /// edge round each layer bar.
+    Charcoal,
     Light,
 }
 
@@ -26,6 +29,7 @@ impl ThemeKind {
         match s.to_ascii_lowercase().as_str() {
             "dark" | "default" => Some(ThemeKind::Dark),
             "darker" | "darkest" => Some(ThemeKind::Darker),
+            "charcoal" => Some(ThemeKind::Charcoal),
             "light" => Some(ThemeKind::Light),
             _ => None,
         }
@@ -36,6 +40,7 @@ impl ThemeKind {
         match self {
             ThemeKind::Dark => "dark",
             ThemeKind::Darker => "darker",
+            ThemeKind::Charcoal => "charcoal",
             ThemeKind::Light => "light",
         }
     }
@@ -56,6 +61,10 @@ pub struct Tokens {
     pub focus: Color32,
     pub accent: Color32,
     pub accent_hover: Color32,
+    /// Text and links in the accent colour (Reset, Change Renderer…, hyperlinks), resting and
+    /// hovered. The accent itself stays for fills, outlines and marks.
+    pub accent_text: Color32,
+    pub accent_text_hover: Color32,
     pub text: Color32,
     pub text_dim: Color32,
     pub text_faint: Color32,
@@ -133,7 +142,7 @@ impl Tokens {
     ///
     /// [`Property::has_expression`]: effectcraft_engine::project::Property::has_expression
     pub fn for_value(self, expression: bool) -> Tokens {
-        if expression { Tokens { hot_text: self.expr_text, accent_hover: self.expr_text, ..self } } else { self }
+        if expression { Tokens { hot_text: self.expr_text, accent_hover: self.expr_text, accent_text_hover: self.expr_text, ..self } } else { self }
     }
 }
 
@@ -149,6 +158,8 @@ impl Tokens {
             focus: Color32::from_rgb(0x2d, 0x8c, 0xeb),
             accent: Color32::from_rgb(0x2d, 0x8c, 0xeb),
             accent_hover: Color32::from_rgb(0x4a, 0xa0, 0xf5),
+            accent_text: Color32::from_rgb(0x2d, 0x8c, 0xeb),
+            accent_text_hover: Color32::from_rgb(0x4a, 0xa0, 0xf5),
             text: Color32::from_rgb(0xc8, 0xc8, 0xc8),
             text_dim: Color32::from_rgb(0x9a, 0x9a, 0x9a),
             text_faint: Color32::from_rgb(0x8c, 0x8c, 0x8c),
@@ -205,6 +216,47 @@ impl Tokens {
                 tl_ruler_bg: Color32::from_rgb(0x19, 0x19, 0x19),
                 field_bg: Color32::from_rgb(0x0e, 0x0e, 0x0e),
                 pasteboard: Color32::from_rgb(0x11, 0x11, 0x11),
+                ..dark
+            },
+            ThemeKind::Charcoal => Tokens {
+                app_bg: Color32::from_rgb(0x08, 0x08, 0x08),
+                header_bg: Color32::from_rgb(0x1b, 0x1b, 0x1b),
+                panel_bg: Color32::from_rgb(0x1b, 0x1b, 0x1b),
+                tab_text: Color32::from_rgb(0xc6, 0xc6, 0xc6),
+                tab_text_active: Color32::from_rgb(0xff, 0xff, 0xff),
+                focus: Color32::from_rgb(0x56, 0xa0, 0xff),
+                accent: Color32::from_rgb(0x2a, 0x63, 0xd4),
+                accent_hover: Color32::from_rgb(0x35, 0x6f, 0xdc),
+                accent_text: Color32::from_rgb(0x56, 0xa0, 0xff),
+                accent_text_hover: Color32::from_rgb(0x56, 0xa0, 0xff),
+                text: Color32::from_rgb(0xe8, 0xe8, 0xe8),
+                text_dim: Color32::from_rgb(0xc6, 0xc6, 0xc6),
+                text_faint: Color32::from_rgb(0xa7, 0xa7, 0xa7),
+                icon: Color32::from_rgb(0xc6, 0xc6, 0xc6),
+                icon_active: Color32::from_rgb(0xff, 0xff, 0xff),
+                hover: Color32::from_rgb(0x29, 0x29, 0x29),
+                pressed: Color32::from_rgb(0x3d, 0x3d, 0x3d),
+                field_bg: Color32::from_rgb(0x11, 0x11, 0x11),
+                field_border: Color32::from_rgb(0x70, 0x70, 0x70),
+                separator: Color32::from_rgb(0x33, 0x33, 0x33),
+                row: Color32::from_rgb(0x1b, 0x1b, 0x1b),
+                row_alt: Color32::from_rgb(0x20, 0x20, 0x20),
+                row_selected: Color32::from_rgb(0x3a, 0x3a, 0x3a),
+                hot_text: Color32::from_rgb(0x56, 0xa0, 0xff),
+                tl_bg: Color32::from_rgb(0x1b, 0x1b, 0x1b),
+                tl_ruler_bg: Color32::from_rgb(0x1b, 0x1b, 0x1b),
+                tl_ruler_tick: Color32::from_rgb(0x70, 0x70, 0x70),
+                tl_ruler_text: Color32::from_rgb(0xc6, 0xc6, 0xc6),
+                cti: Color32::from_rgb(0x56, 0xa0, 0xff),
+                keyframe: Color32::from_rgb(0xc6, 0xc6, 0xc6),
+                keyframe_selected: Color32::from_rgb(0x56, 0xa0, 0xff),
+                pasteboard: Color32::from_rgb(0x1b, 0x1b, 0x1b),
+                timecode: Color32::from_rgb(0x56, 0xa0, 0xff),
+                fx_header: Color32::from_rgb(0x26, 0x26, 0x26),
+                fx_header_active: Color32::from_rgb(0x1c, 0x2b, 0x47),
+                tl_graph_selected: Color32::from_rgb(0x29, 0x29, 0x29),
+                switch_well: Color32::from_rgb(0x11, 0x11, 0x11),
+                expr_bg: Color32::from_rgb(0x11, 0x11, 0x11),
                 ..dark
             },
             ThemeKind::Light => Tokens {
@@ -598,7 +650,7 @@ pub fn apply_visuals(ctx: &egui::Context, t: &Tokens) {
     v.override_text_color = Some(t.text);
     v.selection.bg_fill = t.accent;
     v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-    v.hyperlink_color = t.accent;
+    v.hyperlink_color = t.accent_text;
     v.window_stroke = Stroke::new(1.0, t.field_border);
     v.window_corner_radius = egui::CornerRadius::same(8);
     v.menu_corner_radius = egui::CornerRadius::same(6);
@@ -865,6 +917,31 @@ mod script_font_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Charcoal is offered as a dark Color Theme, reads back from its settings value, and keeps
+    /// its three text levels apart and readable on its panel grey.
+    #[test]
+    fn charcoal_is_a_dark_theme_with_three_readable_text_levels() {
+        use effectcraft_engine::prefs::DARK_THEMES;
+        assert!(DARK_THEMES.contains(&("Charcoal", "charcoal")));
+        assert_eq!(ThemeKind::from_name("charcoal"), Some(ThemeKind::Charcoal));
+        assert_eq!(ThemeKind::Charcoal.name(), "charcoal");
+        let t = Tokens::for_kind(ThemeKind::Charcoal);
+        let levels = [t.text, t.text_dim, t.text_faint];
+        for level in levels {
+            assert!(contrast_ratio(level, t.panel_bg) >= 4.5, "{level:?} on the panel grey");
+        }
+        assert!(levels.windows(2).all(|w| w[0] != w[1]), "the three text levels differ");
+        assert_ne!(t.app_bg, t.panel_bg, "panel gaps are darker than the panels");
+        // Accent text (links, Reset, Change Renderer…) is readable on the panel and on both row
+        // greys, resting and hovered; white text stays readable on the accent fill.
+        for (name, fg) in [("accent text", t.accent_text), ("hovered accent text", t.accent_text_hover)] {
+            for bg in [t.panel_bg, t.row, t.row_alt] {
+                assert!(contrast_ratio(fg, bg) >= 4.5, "{name} {fg:?} on {bg:?}");
+            }
+        }
+        assert!(contrast_ratio(Color32::WHITE, t.accent) >= 4.5, "white text on the accent fill");
+    }
 
     /// The last `n` font names of `family`, in order.
     fn tail(family: &[String], n: usize) -> Vec<&str> {
