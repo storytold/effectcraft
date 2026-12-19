@@ -1016,7 +1016,7 @@ impl<'a> Cx<'a> {
     }
 
     /// [`Cx::create`] for a file that is also read back: an MP4 moves its media data forward in
-    /// place to put the index first. Other outputs stay write-only.
+    /// place to put the index first. Other direct outputs keep their usual access mode.
     pub(crate) fn create_readable(&self, path: &str) -> crate::Result<out::Out<'_>> {
         self.create_with(path, true)
     }
