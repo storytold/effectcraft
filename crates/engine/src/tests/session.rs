@@ -9,6 +9,13 @@ fn demo() -> Session {
 }
 
 #[test]
+fn capabilities_summary_matches_the_registered_effect_count() {
+    let info = Session::default().execute("app.capabilities", json!({})).unwrap();
+    let count = info["effects"]["total"].as_u64().unwrap();
+    assert!(info["parity"]["summary"].as_str().unwrap().contains(&format!("({count} registered)")));
+}
+
+#[test]
 fn demo_opens_at_the_first_frame_and_renders() {
     let s = demo();
     assert_eq!(s.time(), effectcraft_time::Tick::ZERO);
