@@ -114,3 +114,23 @@ fn words_solid_swatches_and_alt_click_are_unchanged() {
     assert_eq!(h.state().dialog, None, "Alt-click doesn't open the editor");
     assert_eq!(h.state().session.state.shape_tool.fill.kind.id(), "radial", "it steps Linear → Radial");
 }
+
+/// The Rounded Rectangle tool's Roundness field in the Tools bar sets its corner roundness
+/// (shape.toolOptions), and only shows for that tool (a Rectangle stays sharp).
+#[test]
+fn roundness_field_sets_the_rectangle_tools_roundness() {
+    let (mut h, _) = setup(&[], json!({}), false);
+    assert!(h.state().auto.find("header.roundness").is_none(), "no roundness field for the Rectangle tool");
+    h.state_mut().ui.tool = Tool::RoundedRect;
+    h.run_steps(3);
+    assert_eq!(h.state().session.state.shape_tool.roundness, None, "automatic until edited");
+    click(&mut h, "header.roundness", Modifiers::NONE);
+    h.input_mut().events.push(Event::Text("24".into()));
+    h.step();
+    h.input_mut().events.push(Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(3);
+    assert_eq!(h.state().session.state.shape_tool.roundness, Some(24.0));
+    h.state_mut().ui.tool = Tool::Ellipse;
+    h.run_steps(2);
+    assert!(h.state().auto.find("header.roundness").is_none(), "no roundness for the Ellipse tool");
+}
