@@ -7,6 +7,8 @@ use crate::EffectcraftApp;
 
 /// Effect names, keyed by effect id (#821).
 pub(crate) mod effects;
+/// Hebrew (`he`) menus, panels and effects.
+mod he_data;
 /// Translations for the panels, tooltips and dialogs below the menu bar (see the module docs).
 pub(crate) mod ui;
 use effectcraft_engine::menus::{MenuEntry, MenuNode};
@@ -38,7 +40,7 @@ pub(crate) fn has_arabic_catalog() -> bool {
 }
 
 /// Every language with a catalog, in the order Settings ▸ General ▸ Language lists them.
-const CATALOG_CODES: [&str; 14] = ["cs", "de", "es", "fr", "pl", "pt-br", "sv", "ru", "uk", "ka", "ar", "ja", "zh-hans", "zh-hant"];
+const CATALOG_CODES: [&str; 15] = ["cs", "de", "es", "fr", "pl", "pt-br", "sv", "ru", "uk", "ka", "he", "ar", "ja", "zh-hans", "zh-hant"];
 
 /// The active interface language: the stored preference when it names a catalog, otherwise `en`
 /// (English is the source of every label and needs no lookup).
@@ -115,6 +117,11 @@ pub(crate) fn swedish(app: &EffectcraftApp) -> bool {
     language(app) == "sv"
 }
 
+/// The UI is in Hebrew.
+pub(crate) fn hebrew(app: &EffectcraftApp) -> bool {
+    language(app) == "he"
+}
+
 /// The UI is in Arabic.
 pub(crate) fn arabic(app: &EffectcraftApp) -> bool {
     language(app) == "ar"
@@ -180,16 +187,16 @@ fn first_supported(requested: Option<&str>, browser: &[String], drawable: impl F
 }
 
 /// Whether the web build can draw `language`'s interface. It installs no system fonts and its
-/// bundled faces have no CJK or Georgian glyphs, so Match System skips those browser languages
+/// bundled faces have no CJK, Georgian, Hebrew, or Arabic glyphs, so Match System skips those browser languages
 /// rather than draw boxes; `?lang=` and a language chosen in Settings still select them.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn web_draws(language: &str) -> bool {
-    !matches!(language, "ja" | "zh-hans" | "zh-hant" | "ka" | "ar")
+    !matches!(language, "ja" | "zh-hans" | "zh-hant" | "ka" | "he" | "ar")
 }
 
 /// The language EffectCraft shows for a BCP 47 locale (`ja-JP` → `ja`, `zh-Hans-CN` → `zh-hans`,
 /// `zh-TW` → `zh-hant`, `uk-UA` → `uk`, `es-ES` → `es`, `pt-BR` → `pt-br`, `cs-CZ` → `cs`,
-/// `ka-GE` → `ka`, `ru-RU` → `ru`, `de-AT` → `de`, `fr-CA` → `fr`, `sv-SE` → `sv`).
+/// `ka-GE` → `ka`, `he-IL` → `he`, `ru-RU` → `ru`, `de-AT` → `de`, `fr-CA` → `fr`, `sv-SE` → `sv`).
 fn supported(locale: Option<&str>) -> &'static str {
     let Some(locale) = locale else { return "en" };
     let mut parts = locale.split(['-', '_']);
@@ -202,6 +209,7 @@ fn supported(locale: Option<&str>) -> &'static str {
         "cs" => "cs",
         "pl" => "pl",
         "ka" => "ka",
+        "he" | "iw" => "he",
         "ru" => "ru",
         "de" => "de",
         "fr" => "fr",
@@ -232,6 +240,7 @@ const REVEAL_FINDER: &[(&str, &str, &str)] = &[
     ("pt-br", "Mostrar no Explorador", "Mostrar no gerenciador de arquivos"),
     ("fr", "Afficher dans l’Explorateur", "Afficher dans le gestionnaire de fichiers"),
     ("ru", "Показать в Проводнике", "Показать в файловом менеджере"),
+    ("he", "הצגה בסייר הקבצים", "הצגה במנהל הקבצים"),
 ];
 
 pub(crate) fn label<'a>(app: &EffectcraftApp, command: &str, source: &'a str) -> &'a str {
@@ -284,6 +293,7 @@ fn menu_catalog(language: &str) -> Option<&'static [(&'static str, &'static str,
         "pl" => POLISH,
         "ka" => GEORGIAN,
         "sv" => SWEDISH,
+        "he" => he_data::HEBREW_MENUS,
         _ => return None,
     })
 }
@@ -371,6 +381,8 @@ pub(crate) fn entry(app: &EffectcraftApp, e: &MenuEntry, shown: String) -> Strin
         // A colon before the history's (untranslated) action name: "Отменить: Comp1".
         "ru" => Some(("Отменить:", "Нечего отменять", "Повторить:", "Нечего повторять")),
         "sv" => Some(("Ångra", "Det går inte att ångra", "Gör om", "Det går inte att göra om")),
+        // A colon before the history's (untranslated) action name: "ביטול: Comp1".
+        "he" => Some(("ביטול:", "לא ניתן לבטל", "ביצוע חוזר:", "לא ניתן לבצע שוב")),
         _ => None,
     };
     match e.command.as_str() {
@@ -418,6 +430,7 @@ const ASSIGN_SHORTCUT: &[(&str, &str, &str)] = &[
     ("pt-br", "Atribuir atalho à área de trabalho “{name}”", "Atribuir atalho à visualização 3D “{name}”"),
     ("ka", "მალსახმობის მინიჭება სამუშაო სივრცისთვის „{name}“", "მალსახმობის მინიჭება 3D ხედისთვის „{name}“"),
     ("sv", "Tilldela kortkommando till arbetslayouten ”{name}”", "Tilldela kortkommando till 3D-vyn ”{name}”"),
+    ("he", "הקצאת קיצור מקלדת לסביבת העבודה \"{name}\"", "הקצאת קיצור מקלדת לתצוגת התלת-ממד \"{name}\""),
 ];
 
 fn assign_shortcut(lang: &str, source: &str, shown: &str) -> Option<String> {
@@ -8827,10 +8840,26 @@ mod tests {
     #[test]
     fn web_match_system_skips_languages_without_a_font() {
         let tags = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(super::first_supported(None, &tags(&["ja-JP", "zh-CN", "zh-TW", "ka-GE", "cs"]), super::web_draws), "cs");
+        assert_eq!(super::first_supported(None, &tags(&["ja-JP", "zh-CN", "zh-TW", "ka-GE", "he-IL", "cs"]), super::web_draws), "cs");
         assert_eq!(super::first_supported(None, &tags(&["ka"]), super::web_draws), "en");
+        assert_eq!(super::first_supported(None, &tags(&["he"]), super::web_draws), "en");
         assert_eq!(super::first_supported(Some("ka"), &tags(&["cs"]), super::web_draws), "ka");
+        assert_eq!(super::first_supported(Some("he"), &tags(&["cs"]), super::web_draws), "he");
         assert_eq!(super::first_supported(Some("ja"), &tags(&[]), super::web_draws), "ja");
+    }
+
+    #[test]
+    fn hebrew_flag_and_rtl_follow_language() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        assert!(!hebrew(&app));
+        assert!(is_rtl_language("he"));
+        assert!(!is_rtl_language("en"));
+        set_current("he");
+        assert!(is_rtl());
+        set_current("en");
+        assert!(!is_rtl());
+        app.session.execute("prefs.set", json!({"key": "general.language", "value": "he"})).unwrap();
+        assert!(hebrew(&app));
     }
 
     #[test]
@@ -9071,6 +9100,11 @@ mod tests {
             (Some("ka"), "ka"),
             (Some("ka-GE"), "ka"),
             (Some("ka_GE.UTF-8"), "ka"),
+            (Some("he"), "he"),
+            (Some("he-IL"), "he"),
+            (Some("he_IL.UTF-8"), "he"),
+            (Some("iw"), "he"),
+            (Some("iw-IL"), "he"),
             (Some("ru"), "ru"),
             (Some("ru-RU"), "ru"),
             (Some("ru-SK"), "ru"),
@@ -9106,6 +9140,7 @@ mod tests {
             (czech(&app), "cs"),
             (polish(&app), "pl"),
             (georgian(&app), "ka"),
+            (hebrew(&app), "he"),
             (swedish(&app), "sv"),
         ] {
             assert!(!flag, "Match System shows {name} in a test build");
@@ -9145,6 +9180,7 @@ mod tests {
             ("pl", POLISH),
             ("ka", GEORGIAN),
             ("sv", SWEDISH),
+            ("he", he_data::HEBREW_MENUS),
         ] {
             for id in ["file.importAep", "file.exportAep"] {
                 let drawn = effectcraft_engine::menus::entries().into_iter().find(|(_, e)| e.command == id).map(|(_, e)| e.label.clone()).unwrap_or_default();
@@ -9165,6 +9201,7 @@ mod tests {
             ("pl", POLISH),
             ("ka", GEORGIAN),
             ("sv", SWEDISH),
+            ("he", he_data::HEBREW_MENUS),
         ] {
             for (command, en, translated) in catalog {
                 assert_eq!(en.contains("..."), translated.contains("..."), "{code} {command} / {en}: {translated}");
