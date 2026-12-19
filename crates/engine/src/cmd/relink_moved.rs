@@ -239,14 +239,23 @@ pub(crate) fn notify_committed(importer: Option<&dyn crate::Importer>, committed
 
 impl Candidate {
     pub(crate) fn probe(services: &dyn Services, importer: &dyn crate::Importer, path: &str, picture: bool) -> std::result::Result<Self, ProbeError> {
+        Self::probe_noting(services, importer, path, picture).map(|(candidate, _)| candidate)
+    }
+
+    pub(super) fn probe_noting(
+        services: &dyn Services,
+        importer: &dyn crate::Importer,
+        path: &str,
+        picture: bool,
+    ) -> std::result::Result<(Self, Option<String>), ProbeError> {
         let (input, version) =
             Self::open_candidate(services, path).map_err(|e| ProbeError::plain(e.to_string()))?.ok_or_else(|| ProbeError::plain(CHANGED.into()))?;
-        let footage = if picture { importer.probe_picture_clock(path, input) } else { importer.probe_relink(path, input) }
-            .map_err(|why| ProbeError { why, failed: Some(Box::new((path.to_string(), version))) })?;
+        let (footage, note) =
+            importer.probe_relink_noting(path, input, picture).map_err(|why| ProbeError { why, failed: Some(Box::new((path.to_string(), version))) })?;
         // Only a probe that proved the picture clock deferred a candidate: a
         // readable mismatch installed nothing to commit.
         let picture_verified = picture && footage.mpeg_picture_clock;
-        Ok(Self { footage, stamp: Some(version), picture_verified })
+        Ok((Self { footage, stamp: Some(version), picture_verified }, note))
     }
 
     /// Measure `path` for an edit and keep the version it had before the read.

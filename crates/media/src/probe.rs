@@ -80,24 +80,50 @@ fn picture_clock_kept(footage: Footage) -> Result<Footage> {
 
 /// Match an ordinary recursive relink candidate without reopening its path.
 /// Keep movie reads indexed, including when checking a legacy MPEG edit.
-/// Only compatibility metadata is needed. The saved item retains its markers.
+/// Scoped Replace Footage also uses this handle, including for WAV markers.
 #[cfg(any(unix, windows))]
 pub fn probe_relink_file(path: &str, mut file: std::fs::File) -> Result<Footage> {
     use std::io::Seek;
     let hint = Path::new(path);
     let io = |e: std::io::Error| MediaError::Io(format!("{path}: {e}"));
     let mut timing = crate::craft_source::MpegClock::new(false);
-    if !crate::STILL_EXTENSIONS.contains(&ext_of(hint).as_str())
+    let ext = ext_of(hint);
+    if !crate::STILL_EXTENSIONS.contains(&ext.as_str())
         && let Some(src) = crate::stream::probe_open_file(hint, file.try_clone().map_err(io)?, &mut timing)
     {
         let mut f = footage_from_source(path, &src?)?;
-        apply_movie_header(&mut f, crate::stream::movie_header_file(file).as_deref());
+        if ext == "wav" {
+            file.rewind().map_err(io)?;
+            let (bytes, _) = crate::read_open_regular_file(hint, file).map_err(io)?;
+            f.markers = crate::wav_markers::read(&bytes);
+        } else {
+            apply_movie_header(&mut f, crate::stream::movie_header_file(file).as_deref());
+        }
         return Ok(f);
     }
     // On Windows the cloned reader can move the shared file cursor.
     file.rewind().map_err(io)?;
     let (bytes, _) = crate::read_open_regular_file(hint, file).map_err(io)?;
+    if crate::MODEL_EXTENSIONS.contains(&ext.as_str()) {
+        // The checked handle grants no access to sibling files. Some loaders
+        // succeed without a material or texture, so check even on success.
+        let external = std::cell::Cell::new(false);
+        let model = probe_model(path, &bytes, &|_| {
+            external.set(true);
+            None
+        });
+        if external.get() {
+            return Err(MediaError::Unsupported("scoped replacement cannot read model side files. Use a self-contained model.".into()));
+        }
+        return model;
+    }
     probe_bytes_with_origin(path, bytes.into(), false)
+}
+
+/// A relink search must collect any omission from the same verified input.
+#[cfg(any(unix, windows))]
+pub fn probe_relink_file_noting(path: &str, file: std::fs::File, picture: bool) -> Result<(Footage, Option<String>)> {
+    collect_left_out(|| if picture { probe_picture_clock_outcome(path, file) } else { probe_relink_file(path, file) })
 }
 
 fn apply_movie_header(f: &mut Footage, header: Option<&[u8]>) {
@@ -162,7 +188,12 @@ fn collect_left_out(probe: impl FnOnce() -> Result<Footage>) -> Result<(Footage,
 /// [`probe`], and what the import left out of the file (a 3D model's textures over the limits,
 /// a movie's streams nothing can play), for the user.
 pub fn probe_noting(path: impl AsRef<Path>) -> Result<(Footage, Option<String>)> {
-    collect_left_out(|| probe(path))
+    probe_noting_with_origin(path, true)
+}
+
+/// Like [`probe_noting`] on the saved clock of an existing edit.
+pub fn probe_noting_with_origin(path: impl AsRef<Path>, mpeg_picture_clock: bool) -> Result<(Footage, Option<String>)> {
+    collect_left_out(|| probe_with_origin(path, mpeg_picture_clock))
 }
 
 /// Probe a 3D model (glTF 2.0 / OBJ / STL / FBX): a [`FootageKind::Model`] item whose duration is its

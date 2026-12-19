@@ -277,6 +277,24 @@ fn ordinary_relink_measures_the_open_still_instead_of_its_path() {
     assert_eq!(f.path, other.to_str().unwrap());
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn checked_handle_refuses_a_model_that_requests_side_files() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let triangle = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    let probe = || effectcraft_media::probe_relink_file("triangle.obj", file.reopen().unwrap());
+    std::fs::write(file.path(), triangle).unwrap();
+    assert_eq!(probe().unwrap().kind, FootageKind::Model);
+    std::fs::write(file.path(), format!("mtllib triangle.mtl\n{triangle}")).unwrap();
+    let error = probe().unwrap_err().to_string();
+    assert!(error.contains("side files"), "{error}");
+
+    let gltf = br#"{"asset":{"version":"2.0"},"buffers":[{"uri":"positions.bin","byteLength":36}]}"#;
+    std::fs::write(file.path(), gltf).unwrap();
+    let error = effectcraft_media::probe_relink_file("triangle.gltf", file.reopen().unwrap()).unwrap_err().to_string();
+    assert!(error.contains("side files"), "{error}");
+}
+
 #[test]
 fn h264_mp4_probe_and_frames() {
     let Some(p) = h264_mp4() else { return };
@@ -906,6 +924,14 @@ fn mpeg2_picture_clock_reports_rejected_program_stream_audio() {
     args.extend(["-c:v", "mpeg2video", "-g", "10", "-bf", "0", "-c:a", "dca", "-strict", "-2", "-f", "vob"]);
     let Some(path) = try_ffmpeg_fixture(name, &args) else { return };
     let bytes: Arc<[u8]> = std::fs::read(&path).unwrap().into();
+    #[cfg(any(unix, windows))]
+    for picture in [false, true] {
+        let file = std::fs::File::open(&path).unwrap();
+        let (_, note) = effectcraft_media::probe_relink_file_noting(path.to_str().unwrap(), file, picture).unwrap();
+        assert!(note.unwrap().contains("DTS"));
+    }
+    let (_, note) = effectcraft_media::probe_noting_with_origin(&path, false).unwrap();
+    assert!(note.unwrap().contains("DTS"));
     for (footage, warning) in [effectcraft_media::probe_noting(&path).unwrap(), effectcraft_media::probe_bytes_noting(name, bytes).unwrap()] {
         assert!(footage.mpeg_picture_clock);
         assert!(!footage.has_audio, "a rejected track must not become silent audio");
@@ -1059,6 +1085,11 @@ fn mpeg2_picture_clock_keeps_saved_ts_edits_at_the_earliest_pts() {
                 // Seed a pre-upgrade conform, then force both items through the warm cache.
                 let folder = tempfile::tempdir().unwrap();
                 pool.set_conform_folder(Some(folder.path().into()));
+                // Distinguish cache hits from a fresh decode, which would otherwise
+                // produce the same samples. Opening once per clock verifies identity.
+                let (mut old, mut new) = (old, new);
+                old[0] += 0.25;
+                new[0] -= 0.25;
                 let file = pool.conformed_path(&legacy.path, 48_000).unwrap();
                 std::fs::write(&file, old.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
                 // Seed the other clock directly too. The warm reader must
@@ -1068,9 +1099,11 @@ fn mpeg2_picture_clock_keeps_saved_ts_edits_at_the_earliest_pts() {
                 std::fs::write(picture, new.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
                 let warm = MediaPool::new();
                 warm.set_conform_folder(Some(folder.path().into()));
-                assert_eq!(warm.audio_samples(&legacy, Tick::ZERO, 48_000, 48_000), old);
-                assert_eq!(warm.audio_samples(&fresh, Tick::ZERO, 48_000, 48_000), new);
-                assert_eq!(warm.stats().opened, 0);
+                for (edit, expected) in [(&legacy, old), (&fresh, new)] {
+                    let before = warm.stats().opened;
+                    assert_eq!(warm.audio_samples(edit, Tick::ZERO, 48_000, 48_000), expected);
+                    assert!(warm.stats().opened - before <= 1);
+                }
             }
         }
     }

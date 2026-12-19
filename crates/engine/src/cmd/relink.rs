@@ -99,8 +99,6 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     s.spawn_task("relink", "Relinking missing footage", wait, move |ctl| {
         let index = files(&folder, ctl)?;
         // Each candidate file is probed once per saved clock, however many missing items share its name.
-        // The verified-input probe returns no import note, so a matched file's left-out streams
-        // cannot be reported here without reopening its pathname (see `Candidate::probe`).
         let mut probes = HashMap::new();
         // Candidate visibility is checked once per filename, capped at the
         // candidates a row can list: many missing items sharing a name with
@@ -147,13 +145,13 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut reason = "source type requires manual replacement".to_string();
                 let mut confidence = "low";
                 if supported {
-                    let probed = probes.entry((path.clone(), old.mpeg_picture_clock)).or_insert_with(|| Candidate::probe(services.as_ref(), importer.as_ref(), path, old.mpeg_picture_clock));
+                    let probed = probes.entry((path.clone(), old.mpeg_picture_clock)).or_insert_with(|| Candidate::probe_noting(services.as_ref(), importer.as_ref(), path, old.mpeg_picture_clock));
                     match probed {
-                        Ok(candidate) if compatible(old, &candidate.footage) => {
+                        Ok((candidate, _)) if compatible(old, &candidate.footage) => {
                             if old.kind != FootageKind::Sequence || (!old.sequence.is_empty() && sequence_at(old, path).is_some_and(|frames| frames.iter().all(|p| services.exists(p)))) {
                                 confidence = "high";
                                 reason = "exact filename and compatible source metadata".into();
-                                accepted.push((path.clone(), candidate.stamp, candidate.picture_verified));
+                                accepted.push(path);
                             } else {
                                 reason = "sequence is incomplete".into();
                             }
@@ -168,19 +166,19 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 candidates.push(json!({"path": path, "confidence": confidence, "reason": reason}));
             }
             let status = if !supported { "unsupported" } else if candidates.is_empty() { "notFound" } else if paths.len() > 1 { "ambiguous" } else if accepted.len() == 1 { "matched" } else { "incompatible" };
-            if status == "matched" && let Some((path, stamp, picture_verified)) = accepted.first() {
+            if status == "matched" && let Some(path) = accepted.pop()
+                && let Some(Ok((candidate, note))) = probes.get(&(path.clone(), old.mpeg_picture_clock))
+            {
                 let mut new = old.clone();
                 new.path = path.clone();
                 // The Dolby Vision configuration describes the file, not its interpretation, and
                 // matching doesn't compare it: the new file's is taken.
-                if let Some(Ok(candidate)) = probes.get(&(path.clone(), old.mpeg_picture_clock)) {
-                    new.dolby_vision = candidate.footage.dolby_vision;
-                }
+                new.dolby_vision = candidate.footage.dolby_vision;
                 if old.kind == FootageKind::Sequence {
                     new.sequence = sequence_at(old, path).ok_or_else(|| "sequence changed during search; run the search again".to_string())?;
                 }
                 new.missing = false;
-                updates.push((n, *id, old.clone(), Candidate { footage: new, stamp: *stamp, picture_verified: *picture_verified }));
+                updates.push((n, *id, old.clone(), Candidate { footage: new, stamp: candidate.stamp, picture_verified: candidate.picture_verified }, note.clone()));
             }
             rows.push(json!({"item": id.0, "original": old.path, "status": status, "candidates": candidates}));
         }
@@ -200,7 +198,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             let expected_matches = updates.len();
             let mut stable = Vec::with_capacity(expected_matches);
             let mut rewritten = 0;
-            for (row, id, old, candidate) in updates {
+            let mut notes = std::collections::BTreeSet::new();
+            for (row, id, old, candidate, note) in updates {
                 let new = &candidate.footage;
                 if s.project.item(id).is_none_or(|i| !matches!(&i.kind, ItemKind::Footage(f) if f == &old))
                     || stored.exists(s.services.as_ref(), &old.path)
@@ -223,20 +222,26 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 // A rewritten file invalidates its own metadata, not the
                 // other matches. A matched row has exactly one candidate.
-                let recheck = candidate.recheck(services.as_ref());
-                // Inaccessible media is notFound, not a changed file.
-                if recheck.as_ref().is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)) {
-                    rows[row]["status"] = json!("notFound");
-                    rows[row]["candidates"] = json!([]);
-                    continue;
-                }
-                if !recheck.unwrap_or(false) {
-                    rewritten += 1;
+                let reason = match candidate.recheck(services.as_ref()) {
+                    Ok(true) => None,
+                    Ok(false) => {
+                        rewritten += 1;
+                        Some("file changed during search; run the search again".to_string())
+                    }
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                        rows[row]["status"] = json!("notFound");
+                        rows[row]["candidates"] = json!([]);
+                        continue;
+                    }
+                    Err(e) => Some(format!("could not read the file again: {e}")),
+                };
+                if let Some(reason) = reason {
                     rows[row]["status"] = json!("incompatible");
                     rows[row]["candidates"][0]["confidence"] = json!("low");
-                    rows[row]["candidates"][0]["reason"] = json!("file changed during search; run the search again");
+                    rows[row]["candidates"][0]["reason"] = json!(reason);
                     continue;
                 }
+                notes.extend(note);
                 let committed = candidate.committed_candidate();
                 stable.push((id, candidate.footage, committed));
             }
@@ -262,6 +267,9 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 // Desktop-only search: a native file deferred nothing, so
                 // this reports only if a memory-backed source ever runs it.
                 super::relink_moved::notify_committed(s.importer.as_deref(), committed);
+                for message in notes {
+                    s.events.push(crate::Event::Toast { message, error: false });
+                }
             }
             let unresolved = rows.len().saturating_sub(matched);
             let toast = format!("{} {matched} high-confidence match(es); {unresolved} unresolved. Duplicate filenames are left for Replace Footage.", if dry_run { "Found" } else { "Relinked" });
@@ -434,6 +442,68 @@ mod tests {
             s.execute("edit.undo", json!({})).unwrap();
             assert_eq!(get(&s, id), old);
         }
+    }
+
+    #[test]
+    fn relink_and_reload_report_omissions_only_for_applied_files() {
+        struct Noting;
+        impl crate::Importer for Noting {
+            fn probe(&self, _: &str) -> std::result::Result<Footage, String> {
+                panic!("a relink must not reopen the path")
+            }
+            fn probe_relink_noting(&self, path: &str, input: crate::PictureInput, picture: bool) -> std::result::Result<(Footage, Option<String>), String> {
+                let f = if picture { Probe.probe_picture_clock(path, input) } else { Probe.probe_relink(path, input) }?;
+                Ok((f, Some("sound left out".into())))
+            }
+            fn probe_reload(&self, path: &str, picture: bool) -> std::result::Result<(Footage, Option<String>), String> {
+                Ok((Probe.probe_with_origin(path, picture)?, Some("sound left out".into())))
+            }
+        }
+        let warned =
+            |s: &mut Session| s.drain_events().into_iter().any(|e| matches!(e, crate::Event::Toast { message, error: false } if message == "sound left out"));
+        for legacy in [true, false] {
+            let dir = Fixture::new();
+            let (mut s, id, _) = if legacy { legacy_ts(&dir) } else { setup(&dir, "clip.ts") };
+            s.importer = Some(Arc::new(Noting));
+            dir.file("new/clip.ts", b"valid");
+            assert_eq!(search(&mut s, &dir, true)["matched"], 1);
+            assert!(!warned(&mut s));
+            assert_eq!(search(&mut s, &dir, false)["relinked"], 1);
+            assert!(warned(&mut s));
+            s.execute("file.reloadFootage", json!({"items": [id.0]})).unwrap();
+            assert!(warned(&mut s));
+            assert_eq!(get(&s, id).mpeg_picture_clock, !legacy);
+        }
+    }
+
+    #[test]
+    fn relink_reports_an_unreadable_recheck_without_claiming_a_rewrite() {
+        struct FailRecheck(std::sync::atomic::AtomicBool);
+        impl crate::Services for FailRecheck {
+            fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+                Err(std::io::ErrorKind::Unsupported.into())
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::Unsupported.into())
+            }
+            fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+                if self.0.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    return Err(std::io::Error::other("share offline"));
+                }
+                crate::FsServices.open_picture_file(path)
+            }
+        }
+        let dir = Fixture::new();
+        let (mut s, id, old) = legacy_ts(&dir);
+        dir.file("new/clip.ts", b"valid");
+        s.project_recovery = Some(Arc::new(|_| Arc::new(FailRecheck(Default::default()))));
+        let report = search(&mut s, &dir, false);
+        assert_eq!(report["relinked"], 0);
+        let row = &report["items"][0];
+        assert_eq!(row["status"], "incompatible");
+        let reason = row["candidates"][0]["reason"].as_str().unwrap();
+        assert!(reason.contains("share offline") && !reason.contains("changed"), "{reason}");
+        assert_eq!(get(&s, id), old);
     }
 
     #[test]
@@ -1496,6 +1566,32 @@ mod tests {
         fn probe_picture_clock(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
             Probe.probe_picture_clock(path, input)
         }
+    }
+
+    #[test]
+    fn scoped_replacement_of_a_picture_edit_keeps_the_wav_cue() {
+        struct Audio;
+        impl crate::Importer for Audio {
+            fn probe(&self, _: &str) -> std::result::Result<Footage, String> {
+                panic!("a scoped replacement must use the checked file")
+            }
+            fn probe_picture_clock(&self, path: &str, _: crate::PictureInput) -> std::result::Result<Footage, String> {
+                Ok(Footage { path: path.into(), kind: FootageKind::Audio, has_audio: true, ..Default::default() })
+            }
+            fn probe_relink(&self, path: &str, input: crate::PictureInput) -> std::result::Result<Footage, String> {
+                let mut f = self.probe_picture_clock(path, input)?;
+                f.markers.push(effectcraft_project::Marker { comment: "Cue".into(), ..Default::default() });
+                Ok(f)
+            }
+        }
+        let dir = Fixture::new();
+        let (mut s, id, _) = setup(&dir, "clip.ts");
+        let selected = dir.file("new/audio.WAV", b"valid");
+        let allowed = selected.clone();
+        s.importer = Some(Arc::new(Audio));
+        s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| Arc::new(SelectedOnly(allowed.clone()))) });
+        s.execute("file.replaceFootage", json!({"items": [id.0], "path": selected})).unwrap();
+        assert_eq!(get(&s, id).markers[0].comment, "Cue");
     }
 
     #[test]

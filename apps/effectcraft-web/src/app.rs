@@ -345,7 +345,7 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
                 }
                 // Disk-cache entries name the accepted source the workers decoded, not a
                 // deferred replacement in the table.
-                app.frames.set_virtual_id(Arc::new(|path| files::source_identity(path)));
+                app.frames.set_virtual_id(Arc::new(files::source_identity));
                 let (tx, rx) = std::sync::mpsc::channel();
                 api::set_sender(tx);
                 app = app.with_control(rx);

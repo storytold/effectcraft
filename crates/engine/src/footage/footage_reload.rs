@@ -308,15 +308,11 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool) -> crate::Result<(usi
             // A sequence is probed the way it imports by default, so its run is found again; any
             // other item is its one file, not the run a numbered still sits in (#2074). A path
             // that is not followed is not read.
-            // An ordinary import probe tries the picture clock, so it is the saved-clock probe
-            // only for an edit already on it; a legacy-clock video must be re-probed on its own
-            // clock, which returns no import note. Every other kind's clock is not in play, so
-            // its note (a model's textures left out, say) is kept.
             let probed = s.stored_paths.check(f).map_err(|(p, why)| crate::doc_path::refusal(&p, why)).and_then(|_| {
                 if f.kind == FootageKind::Sequence {
                     s.probe_footage(&f.path).map(|p| (p, None))
-                } else if f.kind == FootageKind::Video && !f.mpeg_picture_clock {
-                    importer.probe_with_origin(&f.path, false).map(|p| (p, None))
+                } else if f.kind == FootageKind::Video {
+                    importer.probe_reload(&f.path, f.mpeg_picture_clock)
                 } else {
                     importer.probe_noting(&f.path)
                 }

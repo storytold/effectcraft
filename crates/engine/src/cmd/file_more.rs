@@ -1208,42 +1208,19 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     // side files, movie-header corrections after a proven mismatch, an
     // importer without handle probes); the version recorded before it and
     // rechecked below still refuse a file that changed and stayed changed.
-    let pathname_only = std::path::Path::new(first)
-        .extension()
-        .and_then(std::ffi::OsStr::to_str)
-        .is_some_and(|ext| ["wav", "gltf", "glb", "obj", "stl", "fbx"].iter().any(|e| ext.eq_ignore_ascii_case(e)));
+    let extension = std::path::Path::new(first).extension().and_then(std::ffi::OsStr::to_str).unwrap_or_default();
+    let wav = extension.eq_ignore_ascii_case("wav");
+    let pathname_only = wav || ["gltf", "glb", "obj", "stl", "fbx"].iter().any(|e| extension.eq_ignore_ascii_case(e));
     let (selected, picture_checked) = if scoped {
         match origin {
-            Some(true) => match Candidate::probe(svc, imp, first, true) {
-                Ok(candidate) => (Ok(candidate), true),
-                Err(why) => match Candidate::probe(svc, imp, first, false) {
-                    Ok(candidate) if confirmed_non_mpeg(&candidate.footage) => (Ok(candidate), false),
-                    Ok(_) => (Err(format!("cannot verify MPEG picture timing: {}", why.why)), false),
-                    Err(e) => (Err(e.why), false),
-                },
-            },
             // A legacy indexed edit keeps indexed timing.
-            Some(clock) => (Candidate::probe(svc, imp, first, clock).map_err(|e| e.why), false),
-            // No saved clock to preserve: like a direct import, an eligible
-            // MPEG takes picture timing, so the picture-clock handle is
-            // tried first and taken only when it proves the clock. A proven
-            // mismatch (the probe read the file and it has no picture clock)
-            // and a confirmed non-MPEG file fall to the checked general
-            // probe, which is the relink probe on indexed timing. A failed
-            // picture read proves nothing: if the general probe still finds
-            // MPEG-2, the failure is reported and the item left unchanged,
-            // as a direct import propagates the read error, rather than
-            // saving indexed timing the stream may not support. That probe
-            // is not the import probe — a WAV it opens as a stream comes
-            // back without its cue markers, which only a checked import
-            // probe in the importer could read from the same input. The
-            // mismatch was proven for the file the picture probe read: the
-            // indexed metadata (kept for its movie-header corrections) is
-            // accepted only for that same version, or an eligible MPEG
-            // taking its place between the probes would be saved on
-            // indexed timing its clock was never checked against.
-            None => match Candidate::probe(svc, imp, first, true) {
-                Ok(candidate) if candidate.footage.mpeg_picture_clock => (Ok(candidate), true),
+            Some(false) => (Candidate::probe(svc, imp, first, false).map_err(|e| e.why), false),
+            // Without a saved clock, use picture timing if proved. A picture
+            // edit also accepts a proven mismatch directly, except that a WAV
+            // needs the general probe for its cue markers. That probe must
+            // read the same version whose clock we just checked.
+            None | Some(true) => match Candidate::probe(svc, imp, first, true) {
+                Ok(candidate) if candidate.footage.mpeg_picture_clock || (origin == Some(true) && !wav) => (Ok(candidate), true),
                 Ok(mismatch) => match Candidate::probe(svc, imp, first, false) {
                     Ok(candidate) if candidate.same_version(&mismatch) => (Ok(candidate), false),
                     Ok(_) => (Err("footage changed during replacement; try again".into()), false),

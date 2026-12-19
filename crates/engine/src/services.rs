@@ -234,6 +234,10 @@ pub trait Importer: Send + Sync {
     fn probe_with_origin(&self, path: &str, _mpeg_picture_clock: bool) -> std::result::Result<effectcraft_project::Footage, String> {
         self.probe(path)
     }
+    /// Reload a video on its saved clock and report streams left out of that read.
+    fn probe_reload(&self, path: &str, picture: bool) -> std::result::Result<(effectcraft_project::Footage, Option<String>), String> {
+        if picture { self.probe_noting(path) } else { self.probe_with_origin(path, false).map(|f| (f, None)) }
+    }
     /// Opt in to measuring a supported ordinary native video through its opened file.
     /// Unknown importers and formats keep their existing path probe.
     fn probe_native_indexed_video(&self, _path: &str, _file: std::fs::File) -> Option<std::result::Result<effectcraft_project::Footage, String>> {
@@ -243,6 +247,16 @@ pub trait Importer: Send + Sync {
     /// Reopening its pathname could select a different file with the same timestamp.
     fn probe_relink(&self, _path: &str, _input: PictureInput) -> std::result::Result<effectcraft_project::Footage, String> {
         Err("cannot verify the relink candidate".into())
+    }
+    /// The checked probe and any omission to report if this candidate is applied.
+    fn probe_relink_noting(
+        &self,
+        path: &str,
+        input: PictureInput,
+        picture: bool,
+    ) -> std::result::Result<(effectcraft_project::Footage, Option<String>), String> {
+        let footage = if picture { self.probe_picture_clock(path, input) } else { self.probe_relink(path, input) }?;
+        Ok((footage, None))
     }
     /// Check an inferred location using only the named stream, without loading side files.
     fn probe_picture_clock(&self, _path: &str, _input: PictureInput) -> std::result::Result<effectcraft_project::Footage, String> {

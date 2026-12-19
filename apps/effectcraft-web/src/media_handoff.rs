@@ -42,6 +42,34 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::store::{Store, canonical_path, content_hash};
 
+/// Originals and enabled proxies share one accepted revision per canonical path.
+#[derive(Default)]
+pub struct PicturePaths(HashMap<String, usize>);
+
+impl PicturePaths {
+    pub fn from_project(project: &effectcraft_engine::project::Project) -> Self {
+        use effectcraft_engine::project::ItemKind;
+        let mut paths = Self::default();
+        for item in project.items.values() {
+            let own = match &item.kind {
+                ItemKind::Footage(f) => Some(f),
+                _ => None,
+            };
+            let proxy = item.proxy.as_ref().filter(|p| p.enabled).map(|p| &p.footage);
+            for f in own.into_iter().chain(proxy).filter(|f| f.mpeg_picture_clock) {
+                let count = paths.0.entry(canonical_path(&f.path)).or_default();
+                *count = count.saturating_add(1);
+            }
+        }
+        paths
+    }
+
+    /// Only the picture edit being reloaded can give up its clock.
+    pub fn has_sibling(&self, path: &str, reloading_picture: bool) -> bool {
+        self.0.get(&canonical_path(path)).copied().unwrap_or_default() > usize::from(reloading_picture)
+    }
+}
+
 /// Versions for accepted bytes the table doesn't hold: above every table version, so a worker
 /// never mistakes them for a table revision it already has.
 // Keep the counter exactly representable when sent to a job worker as a JavaScript number.
@@ -366,6 +394,24 @@ impl Accepted {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_reload_can_only_give_up_its_own_clock() {
+        use effectcraft_engine::project::{Footage, ItemKind, Project, Proxy};
+        let mut project = Project::default();
+        let picture = Footage { path: "clip.ts".into(), mpeg_picture_clock: true, ..Default::default() };
+        let id = project.add_item("A", Default::default(), None, ItemKind::Footage(picture.clone()));
+        let paths = PicturePaths::from_project(&project);
+        assert!(!paths.has_sibling("/clip.ts", true));
+        assert!(paths.has_sibling("/clip.ts", false));
+        let other = Footage { path: "/clip.ts".into(), ..picture };
+        project.item_mut(id).unwrap().proxy = Some(Box::new(Proxy { enabled: true, footage: other.clone() }));
+        assert!(PicturePaths::from_project(&project).has_sibling("clip.ts", true));
+        project.item_mut(id).unwrap().proxy.as_mut().unwrap().enabled = false;
+        assert!(!PicturePaths::from_project(&project).has_sibling("clip.ts", true));
+        project.add_item("B", Default::default(), None, ItemKind::Footage(other));
+        assert!(PicturePaths::from_project(&project).has_sibling("clip.ts", true));
+    }
 
     fn store() -> Store {
         let s = Store::default();

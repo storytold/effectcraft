@@ -768,8 +768,7 @@ fn isobmff_audio_position(track: &isobmff::Track, sample_idx: usize, native_rate
 
 /// `None` when the audio reader declines a track (the caller falls back to the other
 /// reader); `Some(Err(_))` when a lookahead read fails. A read failure is not a refusal:
-/// carrying it out keeps a transient I/O error from being read as the file not supporting
-/// its saved clock, or lost altogether when the fallback also fails.
+/// MPEG picture-clock probes must report it. Other openers can try the fallback reader.
 fn open_audio_tracks<I>(container: &ContainerFile, source: &dyn ByteSource, candidates: I) -> Option<Result<(Vec<AudioTrackEntry>, Vec<AudioStreamInfo>)>>
 where
     I: IntoIterator<Item = (usize, usize, CodecParams, u64)>,
@@ -1217,10 +1216,7 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
         .is_some_and(|entry| matches!(entry.codec, isobmff::CodecConfig::Apv(_)))
         .then(ApvFrameCache::default);
     let container = ContainerFile::Isobmff(file);
-    let (audio_tracks, audio_infos) = match open_audio_tracks(&container, &*source, audio_candidates)? {
-        Ok(tracks) => tracks,
-        Err(e) => return Some(Err(e)),
-    };
+    let (audio_tracks, audio_infos) = open_audio_tracks(&container, &*source, audio_candidates)?.ok()?;
     if video_info.is_none() && audio_tracks.is_empty() {
         return None;
     }
@@ -1342,10 +1338,7 @@ fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<SharedSource>
     };
 
     let container = ContainerFile::Matroska(Box::new(file));
-    let (audio_tracks, audio_infos) = match open_audio_tracks(&container, &*source, audio_candidates)? {
-        Ok(tracks) => tracks,
-        Err(e) => return Some(Err(e)),
-    };
+    let (audio_tracks, audio_infos) = open_audio_tracks(&container, &*source, audio_candidates)?.ok()?;
     if video_info.is_none() && audio_tracks.is_empty() {
         return None;
     }
@@ -1391,7 +1384,8 @@ fn finish_container_source(
 ) -> Option<Result<SharedSource>> {
     let (mut audio_tracks, audio_infos) = match open_audio_tracks(&container, &*source, audio_candidates)? {
         Ok(tracks) => tracks,
-        Err(e) => return Some(Err(e)),
+        Err(e) if matches!(container, ContainerFile::Mpeg { .. }) => return Some(Err(e)),
+        Err(_) => return None,
     };
     if video.is_none() && audio_tracks.is_empty() {
         return None;
@@ -2009,12 +2003,11 @@ fn open_mpeg(
     timing: &mut MpegClock,
     fallback_note: &mut Option<MpegOmission>,
 ) -> Option<Result<SharedSource>> {
-    // A read failure is not evidence the file isn't MPEG (or of indexed timing): report it
-    // instead of falling back to a reader that may open the same bytes on a retry. Only a
-    // file the demuxer itself refuses falls back.
+    // A failed read cannot prove indexed timing. A legacy edit already uses
+    // that clock and may still play through the fallback reader.
     let mut file = match mpegts::open(&*source) {
         Ok(file) => file,
-        Err(mpegts::Error::Io(e)) => return Some(Err(MediaError::Io(e.to_string()))),
+        Err(mpegts::Error::Io(e)) if timing.requested => return Some(Err(MediaError::Io(e.to_string()))),
         Err(_) => return None,
     };
     let origin_pts = file.streams.iter().filter_map(|s| s.pts_range().map(|(lo, _)| lo)).min().unwrap_or(0);
@@ -2107,6 +2100,9 @@ fn open_mpeg(
     };
 
     let opened = finish_container_source(name, fmt.name(), source, ContainerFile::Mpeg { file: Box::new(file), origin_pts }, video, duration, audio_candidates);
+    if !timing.requested && matches!(opened, Some(Err(MediaError::Io(_)))) {
+        return None;
+    }
     timing.applied = clock.is_some() && matches!(opened, Some(Ok(_)));
     if let Some(Ok(source)) = &opened
         && let Some(omission) = fallback_note.take()
@@ -6195,9 +6191,33 @@ mod tests {
         let failed = open_mpeg("clip.ts", fmt, Arc::new(Unreadable), &mut timing, &mut None);
         assert!(matches!(failed, Some(Err(MediaError::Io(_)))), "a read failure fell back instead of reporting: {:?}", failed.map(|r| r.map(|_| ())));
         assert!(!timing.applied, "a failed read applied a clock");
+        assert!(open_mpeg("clip.ts", fmt, Arc::new(Unreadable), &mut MpegClock::new(false), &mut None).is_none());
         // Bytes the demuxer itself refuses still fall back to the other reader.
         let refused = open_mpeg("clip.ts", fmt, Arc::new(vec![0u8; 188 * 8]), &mut MpegClock::new(true), &mut None);
         assert!(refused.is_none(), "a refused file no longer falls back");
+    }
+
+    #[test]
+    fn non_mpeg_open_declines_an_unreadable_first_audio_packet() {
+        for fixture in [generated_opus_mp4(0), generated_opus_matroska(0, false)] {
+            let OpusFixture { bytes, offsets, .. } = fixture;
+            let source = Arc::new(OpusPayloadReads { bytes, offsets, packets: Mutex::default(), fail_once_at: Mutex::new(Some(0)) });
+            let reader: SharedBytes = source.clone();
+            let opened = open_reader("clip", &source.bytes, &reader, &mut MpegClock::new(true), &mut None);
+            assert!(source.fail_once_at.lock().unwrap().is_none(), "the lookahead reached the first packet");
+            assert!(opened.is_none(), "the fallback reader should get a chance");
+        }
+
+        // AVI and MPEG share the last step of opening. Drop the AVI bytes
+        // after indexing so the audio chunk cannot be read by that step.
+        let stream = avi::StreamSpec::Audio(avi::AudioSpec::pcm(48_000, 1, 16));
+        let mut writer = avi::AviWriter::new(std::io::Cursor::new(Vec::new()), vec![stream], avi::MuxOptions::default()).unwrap();
+        writer.write_chunk(0, &pcm_s16le_bytes(8_192, 7), true).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let file = avi::open(bytes.as_slice()).unwrap();
+        let audio = vec![(0, 1, file.streams[0].codec_params(), 0)];
+        let opened = finish_container_source("clip.avi", "avi", Arc::new(Vec::<u8>::new()), ContainerFile::Avi(Box::new(file)), None, Tick::ZERO, audio);
+        assert!(opened.is_none(), "an unreadable AVI chunk should fall back");
     }
 
     #[test]

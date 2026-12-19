@@ -10,11 +10,11 @@ use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use effectcraft_engine::Services;
-use effectcraft_engine::project::{Footage, ItemKind, Project};
+use effectcraft_engine::project::{Footage, Project};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
-use crate::media_handoff::{Accepted, PriorSync};
+use crate::media_handoff::{Accepted, PicturePaths, PriorSync};
 use crate::store::{PriorClear, PriorClearConfirm, PriorCollapse, PriorConfirm, Store, canonical_path, content_hash};
 
 /// The page's store (each worker has its own, unpersisted).
@@ -127,7 +127,7 @@ fn sync_prior_against(path: &str, table: Option<Arc<[u8]>>) -> bool {
     {
         ACCEPTED.record_probed(path, current, version, Some(footage.mpeg_picture_clock));
     }
-    match ACCEPTED.prior_sync(path, table.as_ref(), picture_sibling(path)) {
+    match ACCEPTED.prior_sync(path, table.as_ref(), picture_sibling(path, false)) {
         PriorSync::Persist(bytes) => {
             let Some(table) = table else { return false };
             // The identity the prior is kept against: the table entry's cached hash
@@ -435,27 +435,16 @@ pub fn forget_accepted(path: &str) {
 /// the last [`reconcile_accepted`] (or [`note_picture_paths`] at startup). The importer
 /// consults it before installing indexed-only bytes that would strand such an edit: it is
 /// not told which edit a probe feeds, only the path.
-static PICTURE_PATHS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static PICTURE_PATHS: LazyLock<Mutex<PicturePaths>> = LazyLock::new(Mutex::default);
 
 /// Remember which paths `project` plays on the picture clock (see [`PICTURE_PATHS`]).
 pub fn note_picture_paths(project: &Project) {
-    let paths = project
-        .items
-        .values()
-        .flat_map(|item| {
-            let own = match &item.kind {
-                ItemKind::Footage(f) if f.mpeg_picture_clock => Some(canonical_path(&f.path)),
-                _ => None,
-            };
-            let proxy = item.proxy.as_ref().filter(|p| p.enabled && p.footage.mpeg_picture_clock).map(|p| canonical_path(&p.footage.path));
-            [own, proxy].into_iter().flatten()
-        })
-        .collect();
-    *PICTURE_PATHS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(paths);
+    let paths = PicturePaths::from_project(project);
+    *PICTURE_PATHS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = paths;
 }
 
-fn picture_sibling(path: &str) -> bool {
-    PICTURE_PATHS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|paths| paths.contains(&canonical_path(path)))
+fn picture_sibling(path: &str, reloading_picture: bool) -> bool {
+    PICTURE_PATHS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).has_sibling(path, reloading_picture)
 }
 
 /// Install the deferred picture-capable candidate for `path` at exactly `version`
@@ -496,12 +485,7 @@ pub fn install_committed_candidate(path: &str, version: u64) {
 /// revision or clear its kept prior under an edit that never accepted those bytes.
 pub fn reconcile_accepted(project: &Project) {
     note_picture_paths(project);
-    let swaps = ACCEPTED.reconcile(|path| {
-        project.items.values().any(|item| {
-            matches!(&item.kind, ItemKind::Footage(f) if canonical_path(&f.path) == path && f.mpeg_picture_clock)
-                || item.proxy.as_ref().is_some_and(|p| p.enabled && canonical_path(&p.footage.path) == path && p.footage.mpeg_picture_clock)
-        })
-    });
+    let swaps = ACCEPTED.reconcile(|path| picture_sibling(path, false));
     if swaps.is_empty() {
         return;
     }
@@ -656,13 +640,16 @@ impl effectcraft_engine::Importer for WebImporter {
         self.probe_noting(path).map(|(footage, _)| footage)
     }
     fn probe_noting(&self, path: &str) -> Result<(Footage, Option<String>), String> {
-        self.probe_bytes(path, true)
+        self.probe_bytes(path, None)
+    }
+    fn probe_reload(&self, path: &str, picture: bool) -> Result<(Footage, Option<String>), String> {
+        self.probe_bytes(path, Some(picture))
     }
     fn can_refresh_picture_source(&self, path: &str) -> bool {
         get(path).is_some_and(|bytes| effectcraft_media::probe_picture_clock_bytes(path, bytes).is_ok())
     }
     fn probe_with_origin(&self, path: &str, mpeg_picture_clock: bool) -> Result<Footage, String> {
-        self.probe_bytes(path, mpeg_picture_clock).map(|(footage, _)| footage)
+        self.probe_bytes(path, Some(mpeg_picture_clock)).map(|(footage, _)| footage)
     }
 
     fn probe_picture_clock(&self, path: &str, input: effectcraft_engine::PictureInput) -> Result<Footage, String> {
@@ -705,9 +692,11 @@ impl effectcraft_engine::Importer for WebImporter {
 }
 
 impl WebImporter {
-    fn probe_bytes(&self, path: &str, mpeg_picture_clock: bool) -> Result<(Footage, Option<String>), String> {
+    fn probe_bytes(&self, path: &str, saved_clock: Option<bool>) -> Result<(Footage, Option<String>), String> {
+        // A new import tries picture timing too, but owns no existing edit.
+        let mpeg_picture_clock = saved_clock.unwrap_or(true);
         let (bytes, version) = get_versioned(path).ok_or_else(|| format!("{path}: not loaded (import it with File ▸ Import or drop it on the page)"))?;
-        if !mpeg_picture_clock && picture_sibling(path) {
+        if picture_sibling(path, saved_clock == Some(true)) {
             // One accepted revision serves every edit of this path. Installing bytes that
             // only play indexed would either strand the picture-clock sibling or, through
             // [`reconcile_accepted`]'s precedence, silently restore the old bytes beneath
@@ -734,7 +723,7 @@ impl WebImporter {
                 // accepted bytes and its saved metadata unchanged; actual read
                 // failures keep their own error and missing-state handling.
                 let message = format!(
-                    "{path}: another edit of this file uses the MPEG picture clock and the replacement does not keep it; reload refused so neither edit plays the wrong revision (reload or remove the picture-clock edit first)"
+                    "{path}: another edit of this file uses the MPEG picture clock. The replacement cannot keep that timing. Choose a compatible file or remove the other picture-clock edit first."
                 );
                 log::warn!("{message}");
                 return Err(format!("{}{message}", effectcraft_engine::footage_reload::PICTURE_CLOCK_SIBLING_CONFLICT));

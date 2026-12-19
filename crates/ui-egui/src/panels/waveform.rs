@@ -59,6 +59,9 @@ struct Entry {
     key: PeakKey,
     path: String,
     result: Arc<OnceLock<Arc<Summary>>>,
+    /// Keep the last peaks visible while this retry runs.
+    previous: Option<Arc<Summary>>,
+    retries: u8,
     retry: Arc<Mutex<Option<Retry>>>,
     /// The file version the worker read.
     source: Arc<OnceLock<media_cache::Source>>,
@@ -345,10 +348,11 @@ impl Repair {
 enum Retry {
     /// Write the recovered peaks, whose first write failed.
     Store(Repair),
-    /// Read the recovered source again, whose decode failed.
-    Decode(Instant),
+    /// A failed read has a deadline. A changed source starts fresh immediately.
+    Decode(Option<Instant>),
 }
 
+const MAX_DECODE_RETRIES: u8 = 2;
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 
 struct DiskRequest {
@@ -400,7 +404,7 @@ impl DiskRequest {
     /// A failed read is not the clip's audio: keep the disk peaks and the outage, and read again later.
     fn decode_failed(&self, file: Option<&Path>) -> Vec<[f32; 4]> {
         if let Ok(mut retry) = self.retry.lock() {
-            *retry = Some(Retry::Decode(Instant::now() + RETRY_DELAY));
+            *retry = Some(Retry::Decode(Some(Instant::now() + RETRY_DELAY)));
         }
         file.and_then(media_cache::load_peaks).unwrap_or_default()
     }
@@ -410,7 +414,7 @@ impl DiskRequest {
     fn retry_store(&self, mut repair: Repair, dir: &Path, key: PeakKey, path: &str, peaks: &[[f32; 4]]) {
         let retry = match repair.rebind(dir, key, path) {
             Some(true) => return self.store(repair, dir, key, path, peaks),
-            Some(false) => Retry::Decode(Instant::now()),
+            Some(false) => Retry::Decode(None),
             None => {
                 repair.after = Instant::now() + RETRY_DELAY;
                 Retry::Store(repair)
@@ -433,7 +437,7 @@ impl DiskRequest {
             // until some later edit happens to retire the request.
             drop(current);
             if let Ok(mut retry) = self.retry.lock() {
-                *retry = Some(Retry::Decode(Instant::now()));
+                *retry = Some(Retry::Decode(None));
             }
             return;
         }
@@ -511,21 +515,33 @@ pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Optio
     }
     let key = PeakKey::new(item, f);
     let recovering = offline.get(&item).filter(|pending| pending.load(Ordering::Relaxed)).cloned();
-    if let Some(entry) = m.get(&item)
+    let mut previous = None;
+    let mut retries = 0;
+    if let Some(entry) = m.get_mut(&item)
         && entry.key == key
         && entry.path == f.path
     {
-        let result = entry.result.get()?.clone();
+        let Some(result) = entry.result.get().cloned() else { return entry.previous.clone() };
+        entry.previous = None;
         let Ok(mut retry) = entry.retry.lock() else { return Some(result) };
         let now = Instant::now();
         match retry.as_mut() {
             None => return Some(result),
-            Some(Retry::Decode(after) | Retry::Store(Repair { after, .. })) if *after > now => {
+            // Source-version retirement and purge both discard this entry.
+            Some(Retry::Decode(Some(_))) if entry.retries >= MAX_DECODE_RETRIES => {
+                *retry = None;
+                return Some(result);
+            }
+            Some(Retry::Decode(Some(after)) | Retry::Store(Repair { after, .. })) if *after > now => {
                 ctx.request_repaint_after(*after - now);
                 return Some(result);
             }
-            // Replace the request below with a fresh read.
-            Some(Retry::Decode(_)) => {}
+            Some(Retry::Decode(deadline)) => {
+                if deadline.is_some() {
+                    retries = entry.retries.saturating_add(1);
+                }
+                previous = Some(result);
+            }
             Some(Retry::Store(repair)) => {
                 if let Some(dir) = app.session.media_cache_folder() {
                     let ctx = ctx.clone();
@@ -546,12 +562,12 @@ pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Optio
             }
         }
     }
-    let entry = Entry { key, path: f.path.clone(), result: Arc::default(), retry: Arc::default(), source: Arc::default() };
+    let entry = Entry { key, path: f.path.clone(), retries, previous: previous.clone(), result: Arc::default(), retry: Arc::default(), source: Arc::default() };
     let request = DiskRequest { recovering, result: Arc::downgrade(&entry.result), retry: entry.retry.clone(), source: entry.source.clone() };
     let (f, footage, ctx) = (f.clone(), app.session.footage.clone(), ctx.clone());
     // Settings ▸ Disk ▸ Database and Cache Folder: summaries are kept on disk between sessions.
     let cache = app.session.media_cache_folder();
-    std::thread::Builder::new()
+    if std::thread::Builder::new()
         .name("ec-waveform".into())
         .spawn(move || {
             let peaks = request.peaks(cache.as_deref(), key, &f.path, |expected| decode_peaks(footage.as_ref(), item, &f, expected));
@@ -559,9 +575,11 @@ pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Optio
             let _ = result.set(Arc::new(Summary { bins_per_sec: BINS_PER_SEC, peaks }));
             ctx.request_repaint();
         })
-        .ok()?;
-    m.insert(item, entry);
-    None
+        .is_ok()
+    {
+        m.insert(item, entry);
+    }
+    previous
 }
 
 /// Left/right gain of `layer`'s Audio Levels (`levels`, dB) at comp time `t`; unity without the
@@ -968,6 +986,43 @@ mod tests {
         assert!(matches!(request.retry.lock().unwrap().take(), Some(Retry::Decode(_))), "an ordinary failed read was not scheduled for retry");
     }
 
+    #[test]
+    fn decode_retries_keep_the_summary_visible_and_eventually_stop() {
+        let mut app = EffectcraftApp::new(Default::default());
+        let ctx = egui::Context::default();
+        let f = Footage { path: "clip.mpg".into(), has_audio: true, ..Default::default() };
+        let item = Arc::make_mut(&mut app.session.project).add_item("clip", Label::None, None, ItemKind::Footage(f.clone()));
+        let peaks = Arc::new(Summary { bins_per_sec: BINS_PER_SEC, peaks: vec![[-0.5, 0.5, -0.25, 0.25]] });
+        let failed = |retries| Entry {
+            key: PeakKey::new(item, &f),
+            path: f.path.clone(),
+            result: Arc::new(OnceLock::from(peaks.clone())),
+            previous: None,
+            retries,
+            retry: Arc::new(Mutex::new(Some(Retry::Decode(Some(Instant::now()))))),
+            source: Arc::default(),
+        };
+        // Supply completed failures directly, without waiting for a timer or a worker.
+        let mut retries = 0;
+        for _ in 0..=MAX_DECODE_RETRIES {
+            let entry = failed(retries);
+            let old = entry.result.clone();
+            app.waveforms.map.lock().unwrap().insert(item, entry);
+            assert!(Arc::ptr_eq(&summary(&app, &ctx, item).unwrap(), &peaks));
+            let entries = app.waveforms.map.lock().unwrap();
+            let current = &entries[&item];
+            if Arc::ptr_eq(&old, &current.result) {
+                assert!(retries > 0 && current.retry.lock().unwrap().is_none());
+                break;
+            }
+            assert!(current.retries > retries && current.retries <= MAX_DECODE_RETRIES);
+            retries = current.retries;
+        }
+        let pending = Entry { result: Arc::default(), previous: Some(peaks.clone()), ..failed(1) };
+        app.waveforms.map.lock().unwrap().insert(item, pending);
+        assert!(Arc::ptr_eq(&summary(&app, &ctx, item).unwrap(), &peaks));
+    }
+
     /// A cache purge retires every request. A generic one (opening an unchanged project:
     /// a new epoch, no reload) leaves disk peaks usable, while a source reload (the
     /// reload count moves within the epoch) marks every clip recovering, so the next
@@ -1055,6 +1110,8 @@ mod tests {
 
         let entry = |source: media_cache::Source| Entry {
             key: PeakKey::new(a, &Footage::default()),
+            retries: 0,
+            previous: None,
             path: path.clone(),
             result: Arc::default(),
             retry: Arc::default(),
@@ -1119,7 +1176,7 @@ mod tests {
         let key = PeakKey { item, ..key };
         // The request as its worker left it, without starting a decode.
         let source = Arc::new(OnceLock::from(media_cache::source(&path).unwrap()));
-        let entry = Entry { key, path: path.clone(), result: Arc::default(), retry: Arc::default(), source };
+        let entry = Entry { key, path: path.clone(), retries: 0, previous: None, result: Arc::default(), retry: Arc::default(), source };
         app.waveforms.map.lock().unwrap().insert(item, entry);
         let edit = |app: &mut EffectcraftApp| {
             let _ = Arc::make_mut(&mut app.session.project);
