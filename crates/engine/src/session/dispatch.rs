@@ -9,7 +9,9 @@ impl Session {
     /// commands it runs in turn are part of it and aren't checked again.
     pub fn execute(&mut self, id: &str, params: Value) -> Result<Value> {
         if let Some(gate) = self.command_gate.take() {
+            let outer = self.running_gate.replace(gate.clone());
             let r = gate(self, id, &params).map_err(EngineError::Other).and_then(|()| self.execute(id, params));
+            self.running_gate = outer;
             self.command_gate = Some(gate);
             return r;
         }
@@ -83,12 +85,18 @@ impl Session {
     }
 
     /// Runs the [`Session::command_gate`] on a command that doesn't go through
-    /// [`Session::execute`] (the UI's own ids); `Ok` without a gate.
+    /// [`Session::execute`] (the UI's own ids, or what a running command does on the caller's
+    /// behalf: then the running command's gate); `Ok` without a gate.
     pub fn check_gate(&mut self, id: &str, params: &Value) -> std::result::Result<(), String> {
-        let Some(gate) = self.command_gate.take() else { return Ok(()) };
-        let r = gate(self, id, params);
-        self.command_gate = Some(gate);
-        r
+        if let Some(gate) = self.command_gate.take() {
+            let r = gate(self, id, params);
+            self.command_gate = Some(gate);
+            return r;
+        }
+        match self.running_gate.clone() {
+            Some(gate) => gate(self, id, params),
+            None => Ok(()),
+        }
     }
 
     /// Runs `f` without the [`Session::command_gate`] and the agent's footage wrapper
@@ -96,10 +104,14 @@ impl Session {
     /// reload of a changed project), not for the agent whose request or input is being handled.
     pub fn without_gate<R>(&mut self, f: impl FnOnce(&mut Session) -> R) -> R {
         let gate = self.command_gate.take();
+        let running = self.running_gate.take();
         let footage = self.agent_footage.take();
         let r = f(self);
         if self.command_gate.is_none() {
             self.command_gate = gate;
+        }
+        if self.running_gate.is_none() {
+            self.running_gate = running;
         }
         if self.agent_footage.is_none() {
             self.agent_footage = footage;

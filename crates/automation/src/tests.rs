@@ -1874,16 +1874,60 @@ fn confined_repro_export_requires_an_explicit_writable_path() {
     assert!(store.list("Repros").is_empty());
 }
 
+/// A confined headless agent presses a plug-in button whose helper found a plug-in folder: the
+/// folder is not loaded, as `effect.helpers.load` itself would be refused.
 #[test]
-fn a_confined_headless_session_checks_what_its_commands_load() {
+fn a_confined_button_press_loads_no_plug_ins() {
     use crate::confine::Confinement;
+    use effectcraft_engine::effects::plugin::{EffectPlugin, ParamChange, PluginFrame, PluginManifest, PluginParams, register_plugin};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static LOADS: AtomicUsize = AtomicUsize::new(0);
+    const ID: &str = "org.test.automation.button-finds";
+    struct Fx(PluginManifest);
+    impl EffectPlugin for Fx {
+        fn manifest(&self) -> &PluginManifest {
+            &self.0
+        }
+        fn render(&self, _: &mut PluginFrame, _: &PluginParams, _: f64) -> Result<(), String> {
+            Ok(())
+        }
+        fn press(&self, _: &str, _: &PluginParams, _: f64, _: [f64; 2], _: u64) -> Result<Vec<ParamChange>, String> {
+            Ok(vec![ParamChange { id: "ec.loadPaths".into(), values: vec![], text: Some("C:/elsewhere/plug-ins".into()) }])
+        }
+    }
+    let m = PluginManifest {
+        api: 2,
+        id: ID.into(),
+        name: "Finder Fx".into(),
+        category: "Test Plug-ins".into(),
+        version: "1".into(),
+        author: String::new(),
+        description: String::new(),
+        params: serde_json::from_value(json!([{"id": "go", "name": "Go", "type": "button"}])).unwrap(),
+    };
+    register_plugin(std::sync::Arc::new(Fx(m))).unwrap();
+    let session = Session {
+        helpers: Some(effectcraft_engine::HelperHooks {
+            scan: |_| json!({"helpers": [], "loaded": [], "errors": []}),
+            load: |_| {
+                LOADS.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({"loaded": [], "errors": []}))
+            },
+            list: || json!({"helpers": [], "blocked": []}),
+        }),
+        ..Default::default()
+    };
     let dir = tempfile::tempdir().unwrap();
-    let mut s = McpServer::new(Backend::headless(Session::default()));
+    let mut s = McpServer::new(Backend::headless(session));
     s.backend().confine(Confinement::new(&[dir.path().to_path_buf()], &[]).unwrap());
-    // A plug-in button's found folders are loaded only if this check passes (`effect.pressButton`).
-    let session = s.backend().session().unwrap();
-    assert!(session.check_gate("effect.helpers.load", &json!({"path": dir.path()})).is_err());
-    assert!(session.check_gate("anim.pluginPresets", &json!({})).is_ok());
+    call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "Main"}}));
+    let l = call_json(&mut s, "execute_command", json!({"command": "layer.newSolid", "params": {}}))["layer"].clone();
+    let fx = call_json(&mut s, "execute_command", json!({"command": "effect.apply", "params": {"layers": [l], "effect": ID}}))["effects"][0].clone();
+    let r = call_json(&mut s, "execute_command", json!({"command": "effect.pressButton", "params": {"layer": l, "effect": fx, "param": "go"}}));
+    assert!(r["found"]["errors"].as_array().is_some_and(|e| !e.is_empty()), "{r}");
+    // (the loading runs on its own thread: give it time to run if it wrongly got the folder)
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(LOADS.load(Ordering::SeqCst), 0);
 }
 
 #[test]
