@@ -1380,11 +1380,11 @@ mod button_tests {
         let mut params = Params::default();
         params.values.insert("a".into(), Value::Scalar(3.0));
         params.values.insert("b".into(), Value::Scalar(4.0));
-        let flat = flatten_params(&man, &params, [0.0; 2], 1.0);
+        let flat = flatten_params(&man, &params, [0.0; 2], 1.0, [1.0; 2]);
         let texts = flatten_texts(&man, &params);
         // The sliders sit where they would without the buttons (saved projects store them so).
         let without: PluginManifest = PluginManifest { params: man.params.iter().filter(|p| !p.kind.is_button()).cloned().collect(), ..man.clone() };
-        assert_eq!(flat, flatten_params(&without, &params, [0.0; 2], 1.0));
+        assert_eq!(flat, flatten_params(&without, &params, [0.0; 2], 1.0, [1.0; 2]));
         assert_eq!(texts, flatten_texts(&without, &params));
         let pp = PluginParams { manifest: &man, flat: &flat, texts: &texts };
         assert_eq!((pp.f("a"), pp.f("b"), pp.text("t")), (3.0, 4.0, "x"));
@@ -1408,7 +1408,7 @@ mod button_tests {
         let mut params = Params::default();
         params.values.insert("a".into(), Value::Scalar(3.0));
         params.values.insert("b".into(), Value::Scalar(4.0));
-        let flat = flatten_params(&man, &params, [0.0; 2], 1.0);
+        let flat = flatten_params(&man, &params, [0.0; 2], 1.0, [1.0; 2]);
         let texts = flatten_texts(&man, &params);
         assert_eq!(flat, vec![3.0, -1.0, 4.0], "the channel takes no slot");
         assert_eq!(texts, vec!["diffuse".to_string(), "x".to_string()], "it is a text, in declaration order");
@@ -1439,7 +1439,7 @@ mod button_tests {
         let mut params = Params::default();
         params.values.insert("a".into(), Value::Scalar(3.0));
         params.values.insert("b".into(), Value::Scalar(4.0));
-        assert_eq!(flatten_params(&grouped, &params, [0.0; 2], 1.0), flatten_params(&plain, &params, [0.0; 2], 1.0));
+        assert_eq!(flatten_params(&grouped, &params, [0.0; 2], 1.0, [1.0; 2]), flatten_params(&plain, &params, [0.0; 2], 1.0, [1.0; 2]));
         assert_eq!(flatten_texts(&grouped, &params), flatten_texts(&plain, &params));
         let ids = |m: PluginManifest| register_plugin(Arc::new(Inert(m))).unwrap().params.iter().map(|p| p.id).collect::<Vec<_>>();
         assert_eq!(ids(grouped), ids(plain));

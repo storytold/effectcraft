@@ -1306,12 +1306,13 @@ fn plugin_button(s: &mut Session, p: &Value) -> Result<Value> {
         reads: None,
     };
     let params = effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(layer, pr));
+    let layer_size = effectcraft_render::effect_bounds(&project, comp, layer).0;
     let press = ButtonPress {
         param: param.clone(),
         instance_key: plugin::instance_key_for(uid),
         time: lt.seconds(),
-        layer_size: effectcraft_render::effect_bounds(&project, comp, layer).0,
-        flat: plugin::flatten_params(&m, &params, [0.0; 2], 1.0),
+        layer_size,
+        flat: plugin::flatten_params(&m, &params, [0.0; 2], 1.0, layer_size),
         texts: plugin::flatten_texts(&m, &params),
         frame_rate: comp.frame_rate.as_f64(),
     };
