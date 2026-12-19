@@ -27,7 +27,7 @@ fn crop(s: &mut Session, cid: effectcraft_project::ItemId, r: [f64; 4], label: &
         c.height = h;
         for l in c.layers.iter_mut_where(|l| l.parent.is_none()) {
             if let Some(tr) = l.transform_mut() {
-                super::layer::offset_position(tr, -x, -y);
+                super::layer::offset_position(tr, [-x, -y, 0.0]);
             }
         }
         for g in &mut c.guides {

@@ -1229,7 +1229,7 @@ input → next `run_ui`, and it must not replay input events from `tick`. Use `A
   double/triple-click classification (`#7915`). Assert one double-click performs exactly one action
   and does not also fire a triple-click path.
 - **Visual review harness — correct the claim and extend it.** Today
-  `crates/ui-egui/tests/ui_visual_review.rs` (`UI_REVIEW_DIR`, `#[ignore]`) captures the workspace
+  `crates/ui-egui/tests/it/ui_visual_review.rs` (`UI_REVIEW_DIR`, `#[ignore]`) captures the workspace
   in light and dark, but every `PanelKind::ALL` panel and the About/New Comp/Settings/Shortcuts/
   Command Palette dialogs only in **dark**, at the harness default ppp 1.0, at wide 1600×1000 and
   compact 1024×768 (`ui_visual_review.rs:13-48`). Extend it to capture every panel and dialog in

@@ -16,29 +16,19 @@ use effectcraft_effects::EffectCtx;
 use effectcraft_raster::hash_noise;
 
 use crate::context::{Enc, GpuImage, Params};
-use crate::effects::GBuf;
+use crate::effects::{GBuf, op};
 
 /// Compute entry points in `fx_vr.wgsl`.
 pub(crate) const KERNELS: &[&str] = &["fxv_convert", "fxv_box_h", "fxv_box_v", "fxv_point", "fxv_gen", "fxv_wrap_pad"];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.vr.blur",
-    "ec.vr.chromaticaberrations",
-    "ec.vr.colorgradients",
-    "ec.vr.converter",
-    "ec.vr.denoise",
-    "ec.vr.digitalglitch",
-    "ec.vr.fractalnoise",
-    "ec.vr.glow",
-    "ec.vr.planetosphere",
-    "ec.vr.rotatesphere",
-    "ec.vr.sharpen",
-    "ec.vr.spheretoplane",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::VR;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    if effectcraft_effects::vr_cpu_only(id, ctx.params) {
+        return None;
+    }
     if b.img.width == 0 || b.img.height == 0 {
         return Some(b);
     }
@@ -75,18 +65,9 @@ fn layout(ctx: &EffectCtx) -> u32 {
     ctx.params.e("frameLayout")
 }
 
-/// vr::eyes.
-fn eyes(w: u32, h: u32, layout: u32) -> Vec<(u32, u32, u32, u32)> {
-    match layout {
-        1 if h >= 2 => vec![(0, 0, w, h / 2), (0, h / 2, w, h - h / 2)],
-        2 if w >= 2 => vec![(0, 0, w / 2, h), (w / 2, 0, w - w / 2, h)],
-        _ => vec![(0, 0, w, h)],
-    }
-}
-
 /// vr::per_eye: run `f` on each eye's own image and reassemble.
 fn per_eye(e: &mut Enc, img: &GpuImage, layout: u32, mut f: impl FnMut(&mut Enc, &GpuImage, usize) -> Option<GpuImage>) -> Option<GpuImage> {
-    let rects = eyes(img.width, img.height, layout);
+    let rects = effectcraft_effects::vr_eyes(img.width, img.height, layout);
     if rects.len() == 1 {
         return f(e, img, 0);
     }
@@ -143,17 +124,16 @@ fn rotate(e: &mut Enc, ctx: &EffectCtx, img: &GpuImage) -> Option<GpuImage> {
 
 fn converter(e: &mut Enc, ctx: &EffectCtx, img: &GpuImage) -> Option<GpuImage> {
     let pr = ctx.params;
-    let from = (pr.e("sourceProjection"), pr.f("sourceHorizontalFov"));
-    let to = (pr.e("targetProjection"), pr.f("targetHorizontalFov"));
-    if from.0 == to.0 && (!matches!(from.0, 4 | 5) || from.1 == to.1) && pr.f("tilt") == 0.0 && pr.f("pan") == 0.0 && pr.f("roll") == 0.0 {
+    let [from, to] = effectcraft_effects::vr_converter_projections(pr);
+    if from.same_projection(to) && pr.f("tilt") == 0.0 && pr.f("pan") == 0.0 && pr.f("roll") == 0.0 {
         return Some(img.clone());
     }
     let m = rot(ctx, "tilt", "pan", "roll");
-    let (from, to) = ((from.0, from.1 as f32), (to.0, to.1 as f32));
+    let (from, to) = ((from.kind, from.fov as f32), (to.kind, to.fov as f32));
     per_eye(e, img, layout(ctx), |e, img, _| Some(convert(e, img, from, to, &m, img.width, img.height, None)))
 }
 
-// ---------------------------------------------------------------- seam-aware blur
+// seam-aware blur
 
 /// vr::sphere_blur: 3 latitude-widened, seam-wrapping horizontal box passes, then 3
 /// pole-continuing vertical ones.
@@ -208,12 +188,6 @@ fn sphere_blur(e: &mut Enc, img: &GpuImage, sigma: f64) -> GpuImage {
         cur = out;
     }
     cur
-}
-
-fn op(code: u32) -> Params {
-    let mut p = Params::default();
-    p.u[0][0] = code;
-    p
 }
 
 fn point(e: &mut Enc, p: &Params, src: &GpuImage, aux: Option<&GpuImage>) -> GpuImage {
@@ -300,7 +274,7 @@ fn denoise(e: &mut Enc, ctx: &EffectCtx, b: &GBuf) -> Option<GpuImage> {
     })
 }
 
-// ---------------------------------------------------------------- generators
+// generators
 
 /// BLEND_OPTS → (none, blend mode id).
 fn blend(i: u32) -> (u32, u32) {

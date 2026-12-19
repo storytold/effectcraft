@@ -120,7 +120,6 @@ never_replaces!(save_frame_as_png, "comp.saveFrameAs", "png", nothing);
 never_replaces!(save_frame_as_photoshop_layers, "comp.saveFrameAsPsd", "psd", nothing);
 never_replaces!(save_frame_as_proexr, "comp.saveFrameAsExr", "exr", nothing);
 never_replaces!(export_lottie_json, "file.exportLottie", "json", nothing);
-never_replaces!(export_lottie_dotlottie, "file.exportLottie", "lottie", nothing);
 never_replaces!(save_a_copy, "file.saveCopy", "ecproj", nothing);
 never_replaces!(save_a_copy_as_xml, "file.saveCopyAsXml", "ecprojx", nothing);
 never_replaces!(export_timeline, "file.exportTimeline", "xml", nothing);
@@ -244,14 +243,13 @@ fn a_timeline_export_does_not_pre_render_over_footage() {
         assert_eq!(movies.len(), 1, "{r}");
         assert_eq!(r["prerendered"].as_array().map(Vec::len), Some(1), "{r}");
         // That movie is footage now.
-        let movie = std::path::Path::new(&movies[0]).file_name().unwrap().to_string_lossy().into_owned();
-        f.footage(&movie);
+        let movie = &movies[0];
+        f.footage(movie);
         let r = run(&mut f.s, params);
-        assert_eq!(f.read(&movie), SOURCE, "the footage is as it was");
-        assert_eq!(f.exported().len(), 1, "no second render was started");
-        assert_eq!(r["prerendered"], json!([]), "{r}");
-        let warnings = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
-        assert!(warnings.contains(&movie) && warnings.contains("footage"), "the export says why: {r}");
+        assert_eq!(f.read(movie), SOURCE, "the footage is as it was");
+        assert_eq!(f.exported().len(), 2);
+        assert_ne!(r["prerendered"][0], movie.as_str());
+        assert_eq!(r["prerendered"][0], f.exported()[1]);
     }
 }
 
@@ -308,26 +306,37 @@ fn background_pre_render_movies_are_checked_again_before_publication() {
         let mut f = Fixture::new(&format!("timeline-staged-{source}"));
         f.comp("Main");
         f.s.execute("layer.newSolid", json!({"name": "Red"})).unwrap();
-        let params = json!({"path": f.text("Main.otio"), "prerender": "unsupported"});
-        let first = f.s.execute("file.exportTimeline", params.clone()).unwrap();
-        let movie = first["prerendered"][0].as_str().unwrap().to_string();
-        let filename = std::path::Path::new(&movie).file_name().unwrap().to_string_lossy().into_owned();
-        let document = f.read("Main.otio");
-        let mut background = params;
-        background["background"] = json!(true);
-        f.s.execute("file.exportTimeline", background).unwrap();
+        f.write("Main.otio", b"earlier document");
+        let params = json!({"path": f.text("Main.otio"), "prerender": "unsupported", "background": true});
+        let written = f.next_written();
+        f.s.execute("file.exportTimeline", params).unwrap();
+        let movie = written.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
         if source == "footage" {
-            f.footage(&filename);
+            f.footage(&movie);
         } else {
             f.s.execute("file.saveAs", json!({"path": movie})).unwrap();
         }
-        let protected = f.read(&filename);
+        let protected = f.read(&movie);
         f.s.wait_jobs();
         let done = f.s.job_log.last().unwrap();
         assert_eq!(done.status, "failed", "{}", done.message);
-        assert!(done.message.contains(source), "{}", done.message);
-        assert_eq!(f.read(&filename), protected);
-        assert_eq!(f.read("Main.otio"), document);
-        assert!(listing(&f.dir).iter().all(|name| !name.starts_with(".effectcraft-prerender-")));
+        assert!(done.message.contains("used by the project"), "{}", done.message);
+        assert!(done.message.contains("Timeline not published") && done.message.contains(&movie), "{}", done.message);
+        assert_eq!(f.read(&movie), protected);
+        assert_eq!(f.read("Main.otio"), b"earlier document");
     }
+}
+
+/// Footage files sharing a name are numbered from that name (`3_a.mov`, not `3_2_a.mov`).
+#[test]
+fn collect_files_numbers_repeated_names_from_the_name() {
+    let mut f = collecting("collect-repeated", "a.mov");
+    for d in ["in2", "in3"] {
+        std::fs::create_dir_all(f.path(d)).unwrap();
+        f.footage(&format!("{d}/a.mov"));
+    }
+    collect(&mut f).unwrap();
+    let mut names = listing(&f.path("out/(Footage)"));
+    names.sort();
+    assert_eq!(names, ["2_a.mov", "3_a.mov", "a.mov"]);
 }

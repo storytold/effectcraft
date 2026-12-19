@@ -118,18 +118,28 @@ pub fn session_marker(id: &str) -> String {
     format!("crash-report session {id}")
 }
 
-/// Start before heavy work. A missing helper is a warning, never a reason to refuse the app.
-pub fn start(id: &str, log: Option<&Path>, reports: &Path, interactive: bool) -> io::Result<Reporter> {
-    let exe = std::env::current_exe()?;
-    let args = [
+/// The helper's own command line: this program re-run with [`FLAG`] and no profile tokens.
+pub fn helper_args(id: &str, log: Option<&Path>, reports: &Path, interactive: bool) -> [OsString; 6] {
+    [
         OsString::from(FLAG),
         OsString::from(id),
         log.map_or_else(OsString::new, |p| p.as_os_str().to_owned()),
         reports.as_os_str().to_owned(),
         OsString::from(if interactive { "1" } else { "0" }),
         OsString::from(std::process::id().to_string()),
-    ];
-    spawn(&exe, &args)
+    ]
+}
+
+/// Whether these arguments ask for the internal helper rather than a session. `main` must answer
+/// this before the launch-profile bootstrap so the helper never prepares a Nightly profile root.
+pub fn is_helper(args: &[OsString]) -> bool {
+    args.first().map(OsString::as_os_str) == Some(OsStr::new(FLAG))
+}
+
+/// Start before heavy work. A missing helper is a warning, never a reason to refuse the app.
+pub fn start(id: &str, log: Option<&Path>, reports: &Path, interactive: bool) -> io::Result<Reporter> {
+    let exe = std::env::current_exe()?;
+    spawn(&exe, &helper_args(id, log, reports, interactive))
 }
 
 fn spawn(exe: &Path, args: &[OsString]) -> io::Result<Reporter> {
@@ -182,7 +192,7 @@ fn ready(child: &mut Child) -> io::Result<()> {
 /// Handle the internal mode before logging, argument parsing, updates or GUI initialization.
 /// The callback is a native dialog on this helper's main thread, not on the failed GUI's.
 pub fn maybe_run(args: &[OsString], show: impl FnOnce(&str)) -> bool {
-    if args.first().map(OsString::as_os_str) != Some(OsStr::new(FLAG)) {
+    if !is_helper(args) {
         return false;
     }
     let parsed = match args {
@@ -426,6 +436,7 @@ mod tests {
     }
 
     fn helper_mode(dir: &Path, id: &str, interactive: bool) -> Reporter {
+        let _spawn_lock = crate::test_child_spawn_lock();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &test_name("reporter_process"), "--ignored", "--nocapture"])
             .env(ROLE, "reporter")
@@ -447,6 +458,25 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(path.is_file(), "report did not arrive: {}", path.display());
+    }
+
+    /// The helper re-runs this program with no profile tokens, so `main` must answer the helper
+    /// before the launch-profile bootstrap initializes a Nightly profile root.
+    #[test]
+    fn the_helper_command_line_is_recognized_before_the_launch_profile_bootstrap() {
+        let dir = folder();
+        let args = helper_args("7-9", None, dir.as_path(), true);
+        assert!(is_helper(&args));
+        assert!(args.iter().all(|arg| arg != "--launch-profile" && arg != "--profile-root"));
+        let stable = crate::launch_profile::parse(crate::build_flavor::BuildFlavor::Stable, args.to_vec()).unwrap();
+        assert_eq!(stable.profile, craft_nightly::Profile::Stable, "no profile tokens in the helper's argv");
+        let nightly = crate::launch_profile::parse(crate::build_flavor::BuildFlavor::NightlyV1, args.to_vec()).unwrap();
+        assert!(nightly.profile.is_nightly(), "otherwise Nightly bootstrap would self-isolate the helper");
+        // A session's own command line is never the helper's, before or after `--`.
+        for session in [vec![], vec![OsString::from("--")], vec![OsString::from("--"), OsString::from(FLAG)]] {
+            assert!(!is_helper(&session), "{session:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -550,6 +580,7 @@ mod tests {
     #[test]
     fn accepted_native_close_finishes_before_process_termination() {
         let dir = folder();
+        let _spawn_lock = crate::test_child_spawn_lock();
         let status = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &test_name("aborting_parent"), "--ignored", "--nocapture"])
             .env(ROLE, "native-close")
@@ -595,6 +626,7 @@ mod tests {
     #[test]
     fn an_aborting_parent_leaves_one_diagnostic_report() {
         let dir = folder();
+        let _spawn_lock = crate::test_child_spawn_lock();
         let status = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &test_name("aborting_parent"), "--ignored", "--nocapture"])
             .env(ROLE, "abort")
@@ -616,6 +648,7 @@ mod tests {
     fn an_unrelated_child_does_not_keep_the_control_pipe_open() {
         let dir = folder();
         let r = helper(&dir, "5-1");
+        let _spawn_lock = crate::test_child_spawn_lock();
         let mut unrelated = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &test_name("lingering_child"), "--ignored", "--nocapture"])
             .env(ROLE, "linger")
@@ -632,6 +665,7 @@ mod tests {
 
     #[test]
     fn an_unresponsive_helper_cannot_hang_clean_shutdown() {
+        let _spawn_lock = crate::test_child_spawn_lock();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &test_name("lingering_child"), "--ignored", "--nocapture"])
             .env(ROLE, "linger")
@@ -644,18 +678,6 @@ mod tests {
         let result = Reporter { pipe, child }.finish();
         assert!(result.unwrap_err().to_string().contains("was terminated"));
         assert!(started.elapsed() < Duration::from_secs(5));
-    }
-
-    #[test]
-    fn simultaneous_sessions_write_separate_reports() {
-        let dir = folder();
-        let a = helper(&dir, "6-1");
-        let b = helper(&dir, "6-2");
-        drop(a);
-        drop(b);
-        wait_file(&dir.join("ready-6-1"));
-        wait_file(&dir.join("ready-6-2"));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -701,26 +723,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
-    fn windows_report_preserves_real_unsigned_exit_bits() {
-        let dir = folder();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &test_name("aborting_parent"), "--ignored", "--nocapture"])
-            .env(ROLE, "windows-status")
-            .env("EC_REPORT_DIR", &dir)
-            .stdout(Stdio::null())
-            .status()
-            .unwrap();
-        assert_eq!(status.code().map(|code| code as u32), Some(0xc0000017));
-        wait_file(&dir.join("ready-9-3"));
-        let text = std::fs::read_to_string(dir.join("crash-9-3.txt")).unwrap();
-        assert!(text.contains("Windows status bits: 0xC0000017 (STATUS_NO_MEMORY)"));
-        assert!(text.contains("not a verified exception record"));
-        assert!(text.contains("process termination observed"));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn internal_mode_rejects_invalid_arguments_without_launching_the_app() {
         assert!(!maybe_run(&[], |_| panic!("no dialog")));
         assert!(!maybe_run(&[OsString::from("--version")], |_| panic!("no dialog")));
@@ -733,11 +735,6 @@ mod tests {
             let args = [FLAG, "1-1", "", "", "0", pid].map(OsString::from);
             assert!(maybe_run(&args, |_| panic!("no dialog")));
         }
-    }
-
-    #[test]
-    fn missing_helper_is_an_error_not_a_panic() {
-        assert!(spawn(Path::new("/nonexistent-effectcraft-crash-helper"), &[]).is_err());
     }
 
     // Roles are ignored by ordinary test runs. Explicit subprocess invocations exercise

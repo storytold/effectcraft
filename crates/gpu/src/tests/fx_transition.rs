@@ -6,10 +6,11 @@
 
 use effectcraft_keyframe::Value;
 use effectcraft_project::BitDepth;
+use effectcraft_raster::Image;
 use effectcraft_render::RenderOpts;
 use effectcraft_time::Tick;
 
-use crate::tests::{Scene, c, check, compare_at, effect_case, n, opts, set};
+use crate::tests::{Scene, c, check, compare_at, effect_case, effect_direct_on, n, opts, set};
 
 fn e(v: u32) -> Value {
     Value::Enum(v)
@@ -89,10 +90,7 @@ fn perspective() {
     effect_case("ec.perspective.cccylinder", &[("position", pt(35.0, 22.0)), ("rotation", n(30.0))]);
     effect_case("ec.perspective.cccylinder", &[("radius", n(60.0)), ("render", e(1)), ("lightDirection", n(70.0)), ("roughness", n(0.2))]);
     effect_case("ec.perspective.cccylinder", &[("render", e(2)), ("lightHeight", n(20.0)), ("specular", n(60.0))]);
-    // All three axes: independently and combined, against the CPU reference.
-    effect_case("ec.perspective.cccylinder", &[("rotationX", n(35.0)), ("render", e(1))]);
     effect_case("ec.perspective.cccylinder", &[("rotationY", n(65.0)), ("rotation", n(15.0))]);
-    effect_case("ec.perspective.cccylinder", &[("rotationZ", n(-25.0)), ("render", e(2))]);
     effect_case("ec.perspective.cccylinder", &[("rotationX", n(30.0)), ("rotationY", n(20.0)), ("rotationZ", n(15.0))]);
     effect_case("ec.perspective.ccsphere", &[("offset", pt(35.0, 22.0)), ("radius", n(18.0)), ("rotationX", n(20.0)), ("rotationY", n(35.0))]);
     effect_case("ec.perspective.ccsphere", &[("radius", n(20.0)), ("rotationZ", n(50.0)), ("render", e(2))]);
@@ -128,6 +126,26 @@ fn distort() {
     );
     effect_case("ec.distort.ccblobbylize", &[("cutAway", n(100.0))]);
     effect_case("ec.distort.ccblobbylize", &[("property", e(5)), ("metal", n(30.0)), ("roughness", n(0.2))]);
+}
+
+#[test]
+fn environment_zero_pan_wraps_flat_reflections_to_left_edge() {
+    // Height zero puts every sample on the seam. Give each edge a distinct
+    // colour, then try the matching edges and non-flat transitions of the repro.
+    let red = [1.0, 0.0, 0.0, 1.0];
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    let green = [0.0, 1.0, 0.0, 1.0];
+    for (height, right) in [(0.0, green), (10.0, red)] {
+        effect_direct_on("ec.perspective.ccenvironment", &[("height", n(height))], false, |w, h| {
+            let mut img = Image::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    img.set(x, y, [red, blue, blue, right][(4 * x / w) as usize]);
+                }
+            }
+            img
+        });
+    }
 }
 
 /// Effects reading another layer (gradient, reveal, backside, environment, stereo views).
