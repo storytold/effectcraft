@@ -318,7 +318,7 @@ fn export_timeline_work(
         let required = carriers.contains(&(c, l));
         ctl.message(format!("Pre-render {layer_name}"));
         let file = dir.join(format!("{stem}_{}_{}_{}.mov", safe(&comp_name), safe(layer_name), l.0)).to_string_lossy().to_string();
-        let mut movie = staging::Movie::new(&file, ctl).map_err(|e| failure(e, &rendered))?;
+        let mut movie = staging::Movie::new(&file).map_err(|e| failure(e, &rendered))?;
         // The native encoder writes to the staged path. The browser only
         // encodes to memory and checks its final name below.
         #[cfg(not(target_arch = "wasm32"))]

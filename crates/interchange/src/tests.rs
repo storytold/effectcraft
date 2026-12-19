@@ -1023,6 +1023,23 @@ fn nest_one(secs: f64, inner: impl FnOnce(&mut Comp), f: impl FnOnce(&mut Layer)
 }
 
 #[test]
+fn trimmed_out_nested_footage_keeps_its_video_track() {
+    let (mut p, item, _) = nest_one(4.0, |_| {}, |l| l.in_point = t(3.0));
+    let mut root = Comp::new(W, H, FrameRate::new(25, 1), t(4.0));
+    let mut parent = effectcraft_project::build::layer(&mut p, &root, "Parent", LayerSource::Comp { item }, (W, H), None);
+    parent.out_point = t(2.0);
+    root.layers.push(parent);
+    let id = comp_item(&mut p, "Outer", root);
+    let out = export(&p, id, &ExportOptions::default(), &HashMap::new()).unwrap();
+    // Both nested clips and the footage itself remain editable.
+    assert_eq!((out.sequences, out.video_tracks), (3, 3));
+
+    p.comp_mut(item).unwrap().layers[0].switches.video = false;
+    let disabled = export(&p, id, &ExportOptions::default(), &HashMap::new()).unwrap();
+    assert_eq!(disabled.video_tracks, out.video_tracks - 1);
+}
+
+#[test]
 fn unavailable_timing_movies_keep_editable_pictures() {
     let opts = ExportOptions::default();
     let protect = |c: &mut Comp| c.markers.push(effectcraft_project::Marker { time: Tick::ZERO, duration: t(1.0), protected: true, ..Default::default() });

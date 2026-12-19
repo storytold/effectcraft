@@ -207,6 +207,35 @@ fn an_override_outside_the_timeline_does_not_require_a_movie() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn failed_optional_movie_warning_names_the_partial_file() {
+    use crate::project::render_queue::OutputFormat;
+    use std::sync::{Arc, mpsc};
+    struct Failing(mpsc::Sender<String>);
+    impl crate::Exporter for Failing {
+        fn formats(&self) -> Vec<OutputFormat> {
+            vec![OutputFormat::ProRes]
+        }
+        fn export(&self, job: &crate::ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<crate::ExportResult, String> {
+            std::fs::write(job.path, b"partial").unwrap();
+            self.0.send(job.path.into()).unwrap();
+            Err("encoder failed".into())
+        }
+    }
+    let mut f = super::render_overwrite::Fixture::new("optional-partial");
+    f.comp("Host");
+    f.s.execute("layer.newSolid", json!({"name":"Red"})).unwrap();
+    let (tx, rx) = mpsc::channel();
+    f.s.exporter = Some(Arc::new(Failing(tx)));
+    let out = f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.otio")})).unwrap();
+    let path = rx.try_recv().unwrap();
+    assert!(
+        out["warnings"].as_array().unwrap().iter().filter_map(serde_json::Value::as_str).any(|w| w.contains("encoder failed") && w.contains(&path)),
+        "{out}"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn an_optional_movie_survives_a_later_failed_timeline_write() {
     let mut f = super::render_overwrite::Fixture::new("optional-movie-write");
     f.comp("Host");
@@ -619,13 +648,9 @@ fn nested_trims_keep_a_long_preserved_sequence_compact() {
 fn dropping_a_session_keeps_movies_another_project_could_have_adopted() {
     for state in ["unused", "imported", "undone", "resaved"] {
         let mut f = overridden_timeline(&format!("discard-timeline-{state}"));
+        let written = f.next_written();
         f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml"),"background":true})).unwrap();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while f.s.jobs().iter().any(|j| j.running) {
-            assert!(std::time::Instant::now() < until, "pre-render did not finish");
-            std::thread::yield_now();
-        }
-        let movie = f.exported()[0].clone();
+        let movie = written.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
         let folder = std::path::Path::new(&movie).parent().unwrap();
         assert!(folder.is_dir());
         if state == "imported" {
@@ -654,7 +679,7 @@ fn dropping_a_session_keeps_movies_another_project_could_have_adopted() {
 fn desktop_exit_waits_for_cancellation_and_preserves_the_last_file() {
     use crate::project::render_queue::OutputFormat;
     use std::sync::{Arc, mpsc};
-    struct Encoding(mpsc::Sender<String>);
+    struct Encoding(mpsc::Sender<String>, std::sync::Mutex<mpsc::Receiver<()>>);
     impl crate::Exporter for Encoding {
         fn formats(&self) -> Vec<OutputFormat> {
             vec![OutputFormat::ProRes]
@@ -662,20 +687,19 @@ fn desktop_exit_waits_for_cancellation_and_preserves_the_last_file() {
         fn export(&self, job: &crate::ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<crate::ExportResult, String> {
             std::fs::write(job.path, b"partial").unwrap();
             self.0.send(job.path.into()).unwrap();
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while progress(1, 2) {
-                assert!(std::time::Instant::now() < until, "encoder did not receive cancellation");
-                std::thread::yield_now();
-            }
+            self.1.lock().unwrap().recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            assert!(!progress(1, 2), "encoder did not receive cancellation");
             std::fs::write(job.path, b"encoder finished").unwrap();
             Err("cancelled".into())
         }
     }
     let mut f = overridden_timeline("timeline-on-exit");
     let (tx, rx) = mpsc::channel();
-    f.s.exporter = Some(Arc::new(Encoding(tx)));
+    let (cancel, cancelled) = mpsc::channel();
+    f.s.exporter = Some(Arc::new(Encoding(tx, std::sync::Mutex::new(cancelled))));
     f.s.execute("file.exportTimeline", json!({"path":f.text("Cut.xml"),"background":true})).unwrap();
     let movie = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    f.s.tasks[0].on_cancel = Some(cancel);
     f.s.discard_timeline_exports();
     assert!(f.s.tasks.is_empty());
     assert!(!f.path("Cut.xml").exists());

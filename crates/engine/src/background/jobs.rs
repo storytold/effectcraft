@@ -20,19 +20,11 @@ use crate::tracking::lock;
 /// Applied to the session when a task finishes successfully.
 pub type Apply = Box<dyn FnOnce(&mut Session) -> crate::Result<Value> + Send>;
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) type IsSource<'a> = dyn Fn(&std::path::Path) -> bool + 'a;
-
-#[cfg(not(target_arch = "wasm32"))]
-type Cleanup = Box<dyn FnOnce(&IsSource<'_>) + Send>;
-
 /// Progress reporting and cancellation for a running task.
 #[derive(Default)]
 pub struct TaskCtl {
     cancel: AtomicBool,
     state: Mutex<TaskState>,
-    #[cfg(not(target_arch = "wasm32"))]
-    cleanup: Mutex<Vec<Cleanup>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -46,31 +38,6 @@ struct TaskState {
 }
 
 impl TaskCtl {
-    /// Temporary outputs can become footage while a job is running. Defer
-    /// their cleanup until the session can check its current sources, even
-    /// when the task failed or was cancelled and its apply step never runs.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn defer_cleanup(&self, cleanup: impl FnOnce(&IsSource<'_>) + Send + 'static) {
-        lock(&self.cleanup).push(Box::new(cleanup));
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn clean_up(&self, session: &Session, keep_history: bool) {
-        let pending = std::mem::take(&mut *lock(&self.cleanup));
-        // Published movies never ask for a check. An optional movie can
-        // still need cleanup even when the timeline itself was published.
-        let protected = std::cell::LazyCell::new(|| {
-            let mut files = session.timeline_sources();
-            if keep_history {
-                files.add_history_sources(session);
-            }
-            files
-        });
-        for cleanup in pending {
-            cleanup(&|path| protected.find(path).is_some());
-        }
-    }
-
     /// Report progress; returns `false` once the task was cancelled.
     pub fn progress(&self, done: u64, total: u64) -> bool {
         {
@@ -107,24 +74,24 @@ pub struct Task {
     started: web_time::Instant,
     result: Arc<Mutex<Option<Result<Apply, String>>>>,
     thread: Option<std::thread::JoinHandle<()>>,
-    // Only an asynchronous timeline export owns unpublished files. Keep
-    // its last source guard in case the session never polls the result.
-    #[cfg(not(target_arch = "wasm32"))]
-    teardown_sources: Option<Arc<crate::output_guard::Protected>>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) on_cancel: Option<std::sync::mpsc::Sender<()>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for Task {
     fn drop(&mut self) {
-        // Normal completion and project replacement already took the worker
-        // and ran cleanup against the live session.
-        let (Some(protected), Some(worker)) = (self.teardown_sources.take(), self.thread.take()) else { return };
-        self.ctl.cancel.store(true, Ordering::Relaxed);
-        let _ = worker.join();
-        // Never apply the result or publish the document during teardown.
-        let pending = std::mem::take(&mut *lock(&self.ctl.cleanup));
-        for cleanup in pending {
-            cleanup(&|path| protected.find(path).is_some());
+        // An abandoned timeline export must stop writing before teardown returns.
+        // Drop its result without publishing the document.
+        if self.kind == "exportTimeline"
+            && let Some(worker) = self.thread.take()
+        {
+            self.ctl.cancel.store(true, Ordering::Relaxed);
+            #[cfg(test)]
+            if let Some(tx) = self.on_cancel.take() {
+                let _ = tx.send(());
+            }
+            let _ = worker.join();
         }
     }
 }
@@ -244,8 +211,8 @@ impl Session {
             started: web_time::Instant::now(),
             result,
             thread,
-            #[cfg(not(target_arch = "wasm32"))]
-            teardown_sources: (!wait && kind == "exportTimeline").then(|| Arc::new(self.timeline_sources())),
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            on_cancel: None,
         });
         if wait {
             let rec = self.finish_task(self.tasks.len() - 1);
@@ -257,28 +224,15 @@ impl Session {
         Ok(json!({"job": format!("task:{id}"), "started": true}))
     }
 
-    /// Refresh on edits and Save As. The session fields may already be gone
-    /// when an abandoned job is dropped, so cleanup cannot query them then.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn refresh_timeline_sources(&mut self) {
-        if self.tasks.iter().any(|t| t.teardown_sources.is_some()) {
-            let protected = Arc::new(self.timeline_sources());
-            for guard in self.tasks.iter_mut().filter_map(|t| t.teardown_sources.as_mut()) {
-                *guard = protected.clone();
-            }
-        }
-    }
-
     /// Desktop shutdown can terminate the process before session destructors run.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn discard_timeline_exports(&mut self) {
-        self.refresh_timeline_sources();
         for task in &self.tasks {
-            if task.teardown_sources.is_some() {
+            if task.kind == "exportTimeline" {
                 task.ctl.cancel.store(true, Ordering::Relaxed);
             }
         }
-        self.tasks.retain(|t| t.teardown_sources.is_none());
+        self.tasks.retain(|t| t.kind != "exportTimeline");
     }
 
     fn finish_task(&mut self, i: usize) -> JobRecord {
@@ -302,8 +256,6 @@ impl Session {
             Some(Err(e)) => ("failed", e, Value::Null),
             None => ("failed", "the task stopped".into(), Value::Null),
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        t.ctl.clean_up(self, t.teardown_sources.is_some());
         let has_errors = result["errors"].as_array().is_some_and(|errors| !errors.is_empty());
         let status = if t.scope == TaskScope::Cache && has_errors { "failed" } else { status };
         let rec = JobRecord {
@@ -467,8 +419,6 @@ impl Session {
             if let Some(th) = t.thread.take() {
                 let _ = th.join();
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            t.ctl.clean_up(self, false);
         }
     }
 }

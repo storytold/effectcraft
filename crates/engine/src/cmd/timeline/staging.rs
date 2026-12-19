@@ -4,12 +4,6 @@
 use crate::EngineError;
 use crate::Session;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-
-#[cfg(not(target_arch = "wasm32"))]
 const FILES_PER_MOVIE: usize = 8;
 
 pub(super) const MAX_MOVIES: usize = 4096;
@@ -68,41 +62,36 @@ pub(super) struct Movie {
     pub bytes: Vec<u8>,
     #[cfg(not(target_arch = "wasm32"))]
     directory: std::path::PathBuf,
-    #[cfg(not(target_arch = "wasm32"))]
-    published: Arc<AtomicBool>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Movie {
+    fn drop(&mut self) {
+        // Even an unpublished movie can already be referenced by another
+        // project. Remove only empty folders, never their contents.
+        if let Err(error) = std::fs::remove_dir(&self.directory)
+            && !matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty)
+        {
+            log::warn!("kept staged timeline folder {}: {error}", self.directory.display());
+        }
+    }
 }
 
 impl Movie {
-    pub fn new(path: &str, ctl: &crate::jobs::TaskCtl) -> Result<Self, String> {
+    pub fn new(path: &str) -> Result<Self, String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let path = std::path::Path::new(path);
             let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
             std::fs::create_dir_all(parent).map_err(|e| format!("cannot create pre-render folder {}: {e}", parent.display()))?;
             let prefix = "EffectCraft-Media-";
-            let mut directory = tempfile::Builder::new().prefix(prefix).tempdir_in(parent).map_err(|e| format!("cannot stage pre-render: {e}"))?;
+            let directory = tempfile::Builder::new().prefix(prefix).tempdir_in(parent).map_err(|e| format!("cannot stage pre-render: {e}"))?;
             let name = path.file_name().ok_or_else(|| format!("pre-render has no file name: {}", path.display()))?;
             let staged = directory.path().join(name).to_string_lossy().into_owned();
-            let folder = directory.path().to_owned();
-            let published = Arc::new(AtomicBool::new(false));
-            let keep = published.clone();
-            // Once visible, even an unpublished movie can be referenced by another
-            // project, a saved copy, or a history state outside the current session.
-            // Remove only an empty directory. Never recursively unlink its contents.
-            directory.disable_cleanup(true);
-            ctl.defer_cleanup(move |_| {
-                if !keep.load(Ordering::Acquire)
-                    && let Err(error) = std::fs::remove_dir(directory.path())
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    log::warn!("kept staged timeline folder {}: {error}", directory.path().display());
-                }
-            });
-            Ok(Self { path: staged, directory: folder, published })
+            Ok(Self { path: staged, directory: directory.keep() })
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = ctl;
             // spawn_task is synchronous on WASM, so session mutations cannot interleave.
             Ok(Self { path: path.to_string(), bytes: Vec::new() })
         }
@@ -139,7 +128,7 @@ pub(super) fn commit(movies: Vec<Movie>, session: &Session, path: &str, bytes: &
                 files.push(source);
             }
         }
-        // Cleanup will preserve any folder that now holds a project source.
+        // Recheck live and saved sources immediately before publication.
         let protected = session.timeline_sources();
         if let Some(source) = files.iter().find(|source| protected.find(source).is_some()) {
             let source = source.display().to_string();
@@ -149,10 +138,5 @@ pub(super) fn commit(movies: Vec<Movie>, session: &Session, path: &str, bytes: &
     // Publish the document last. Existing movies stay intact if the write fails.
     #[cfg(target_arch = "wasm32")]
     debug_assert!(movies.is_empty());
-    session.write_output(path, bytes)?;
-    #[cfg(not(target_arch = "wasm32"))]
-    for movie in movies {
-        movie.published.store(true, Ordering::Release);
-    }
-    Ok(())
+    session.write_output(path, bytes)
 }

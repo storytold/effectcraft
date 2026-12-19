@@ -308,15 +308,9 @@ fn background_pre_render_movies_are_checked_again_before_publication() {
         f.s.execute("layer.newSolid", json!({"name": "Red"})).unwrap();
         f.write("Main.otio", b"earlier document");
         let params = json!({"path": f.text("Main.otio"), "prerender": "unsupported", "background": true});
+        let written = f.next_written();
         f.s.execute("file.exportTimeline", params).unwrap();
-        // The new movie has its own directory. Use the actual staged path,
-        // not the unrelated movie of a previous export with the same stem.
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while f.s.jobs().iter().any(|job| job.running) {
-            assert!(std::time::Instant::now() < until, "movie was not staged");
-            std::thread::yield_now();
-        }
-        let movie = f.exported()[0].clone();
+        let movie = written.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
         if source == "footage" {
             f.footage(&movie);
         } else {
@@ -327,6 +321,7 @@ fn background_pre_render_movies_are_checked_again_before_publication() {
         let done = f.s.job_log.last().unwrap();
         assert_eq!(done.status, "failed", "{}", done.message);
         assert!(done.message.contains("used by the project"), "{}", done.message);
+        assert!(done.message.contains("Timeline not published") && done.message.contains(&movie), "{}", done.message);
         assert_eq!(f.read(&movie), protected);
         assert_eq!(f.read("Main.otio"), b"earlier document");
     }

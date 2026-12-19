@@ -475,7 +475,7 @@ impl PicturePlan {
                 r.end = r.end.min(c.duration);
             }
             spans.retain(|r| !r.is_empty());
-            if spans.is_empty() {
+            if spans.is_empty() && pre.is_none() {
                 continue;
             }
             spans.sort_unstable_by_key(|r| r.start);
@@ -492,6 +492,17 @@ impl PicturePlan {
             let preserved = (cid != root && c.preserve_frame_rate).then_some(c.frame_rate);
             let sample = |t| preserved.map_or(t, |rate| rate.snap(t));
             for l in &c.layers {
+                let pl = plan(p, c, l, opts);
+                // The writer shares one sequence across all instances. Even a
+                // fully trimmed video nest needs editable native tracks, but
+                // its empty demand must not trigger any movie renders.
+                if pre.is_some()
+                    && l.switches.video
+                    && let LayerSource::Comp { item } = l.source
+                    && matches!(pl, Plan::Nest)
+                {
+                    pending.entry(item).or_default();
+                }
                 let mut first = l.in_point.max(Tick::ZERO);
                 if let Some(rate) = preserved
                     && rate.snap(first) < first
@@ -523,7 +534,7 @@ impl PicturePlan {
                 }
                 let key = (cid, l.id);
                 pictures.visible.insert(key);
-                match plan(p, c, l, opts) {
+                match pl {
                     Plan::Nest if l.switches.video => {}
                     Plan::Render(_) => {
                         pictures.movies.push(key);

@@ -1020,8 +1020,9 @@ already refer to them. Check references before deleting any files. A parent movi
 that replaces nested layers must capture every overridden instance visible at
 the exported timeline’s frame times. If its frame rate misses even one of those
 instances, export stops before creating any movies. The check follows trims,
-solo switches and time remapping. It stops if the timeline or a movie exceeds
-one million checks of frames and candidate layers.
+solo switches and time remapping. The timeline scan and all movie scans
+share a budget of one million frame and candidate layer checks per export.
+Export stops if their combined count exceeds that budget.
 Automation needs write access to the document and its containing folder.
 
 In the browser, a timeline with pre-renders downloads as one ZIP after all required
@@ -1039,9 +1040,10 @@ Each movie can use only the space left by earlier movies. If a write would
 exceed that limit, encoding stops and the browser offers no partial ZIP.
 For larger exports use the desktop app.
 
-The command returns `{path, format,
-sequences, videoTracks, audioTracks, clips, prerendered, warnings}`. Native `.prproj` files are
-not read or written.
+The completed export returns `{path, format, bytes, sequences, videoTracks,
+audioTracks, clips, prerendered, hasTrimmedMedia, warnings, toast}`. Browser
+exports with pre-renders also return `archive` and `installedInTab`. A background
+export initially returns `{job, started}`. Native `.prproj` files are not read or written.
 
 `<comp>` is an id or name, or `-` for the active comp. `<value>` is JSON (`50`, `[960,540]`,
 `"#ff0000"`) or a bare string.
