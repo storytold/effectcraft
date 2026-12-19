@@ -348,6 +348,27 @@ fn a_linear_side_next_to_an_eased_side_matches_after_effects() {
     assert_eq!(side_ease(&keys, 1, 0, false, false).map(|e| e.influence), Some(LINEAR_SIDE_INFLUENCE));
 }
 
+#[test]
+fn speed_jumps_report_numeric_joins_above_threshold_but_skip_hold() {
+    let mut keys = vec![
+        Keyframe::new(s(0.0), Value::Scalar(0.0)),
+        Keyframe::new(s(1.0), Value::Scalar(100.0)),
+        Keyframe::new(s(2.0), Value::Scalar(120.0)),
+    ];
+    assert_eq!(speed_jumps(&keys, 0, false, 50.0), vec![SpeedJump { time: s(1.0), incoming: 100.0, outgoing: 20.0, difference: 80.0 }]);
+    assert!(speed_jumps(&keys, 0, false, 80.0).is_empty());
+
+    keys[0].out_interp = Interp::Hold;
+    assert!(speed_jumps(&keys, 0, false, 0.0).is_empty());
+    keys[0].out_interp = Interp::Linear;
+    keys[1].out_interp = Interp::Hold;
+    assert!(speed_jumps(&keys, 0, false, 50.0).is_empty());
+
+    keys[1].out_interp = Interp::Linear;
+    keys[2].value = Value::Scalar(200.0);
+    assert!(speed_jumps(&keys, 0, false, 50.0).is_empty());
+}
+
 /// Keyed Orientation shapes a linear side next to an eased one as a scalar property does
 /// (`LINEAR_SIDE_INFLUENCE`): about one axis the shortest arc is the angle itself, so the
 /// orientation follows the same curve as a scalar with the same keys (CodeRabbit on #1876).
