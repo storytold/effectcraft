@@ -1,7 +1,7 @@
 //! A single best-effort copy of an expensive native display texture on eviction.
 //! Keep the texture's original device. Never defer eviction or wait for the GPU.
 
-use super::{AtomicBool, AtomicU64, FrameKey, Ordering};
+use super::{AtomicBool, AtomicU64, FrameImage, FrameKey, Ordering, Rendered};
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
@@ -36,24 +36,47 @@ impl Slot {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) use native::source;
+/// Publish the device together with the picture. Another lane can evict
+/// the picture as soon as the insertion lock is released.
+pub(super) struct Completed {
+    pub(super) rendered: Rendered,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) source: Option<Box<super::Gpu>>,
+}
+
+impl From<Rendered> for Completed {
+    fn from(rendered: Rendered) -> Self {
+        Self {
+            rendered,
+            #[cfg(not(target_arch = "wasm32"))]
+            source: None,
+        }
+    }
+}
+
+impl From<FrameImage> for Completed {
+    fn from(image: FrameImage) -> Self {
+        Self::from(Rendered::from(image))
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use super::super::{Arc, Cache, Cached, DisplayFrame, FrameImage, Gpu, Job, Mutex, ReadFiles, Rendered, Worker, preview_extra_bytes};
+    use super::super::{Arc, Cache, Cached, DisplayFrame, FrameImage, Gpu, HashSet, Job, Mutex, Queue, ReadFiles, Worker, drop_jobs, preview_extra_bytes};
     use super::{BUSY, FrameKey, Ordering, READ_BYTES, REQUESTS, SAVED};
+    use std::sync::Weak;
 
     // Avoid turning ordinary playback into a continuous PCIe download.
     const MIN_RENDER: std::time::Duration = std::time::Duration::from_millis(100);
     const MAX_STAGING: usize = 64 << 20;
 
-    pub(in super::super) fn source<'a>(job: &'a Job, img: &Rendered, started: web_time::Instant) -> Option<(&'a Gpu, Arc<DisplayFrame>)> {
-        let FrameImage::Gpu(texture) = &img.img else { return None };
-        if job.pane.is_some() || job.src.disk.is_some() || started.elapsed() < MIN_RENDER {
-            return None;
+    impl super::Completed {
+        pub(in super::super) fn with_source(mut self, job: &Job, started: web_time::Instant) -> Self {
+            if self.rendered.img.is_gpu() && job.pane.is_none() && job.src.disk.is_none() && started.elapsed() >= MIN_RENDER {
+                self.source = job.src.gpu.clone().map(Box::new);
+            }
+            self
         }
-        Some((job.src.gpu.as_ref()?, texture.clone()))
     }
 
     struct Permit;
@@ -77,6 +100,26 @@ mod native {
         files: Option<Arc<ReadFiles>>,
         cost_us: u64,
         used: u64,
+    }
+
+    // The device owns the pending callback. Keeping the worker or any of its
+    // queues alive here could retain that device through a queued GPU job.
+    struct Destination {
+        cache: Weak<Mutex<Cache>>,
+        queue: Weak<Mutex<Queue>>,
+        inflight: Weak<Mutex<HashSet<FrameKey>>>,
+        ctx: Option<egui::Context>,
+    }
+
+    impl From<&Worker> for Destination {
+        fn from(worker: &Worker) -> Self {
+            Self {
+                cache: Arc::downgrade(&worker.cache),
+                queue: Arc::downgrade(&worker.queue),
+                inflight: Arc::downgrade(&worker.inflight),
+                ctx: worker.ctx.clone(),
+            }
+        }
     }
 
     impl Cache {
@@ -113,7 +156,7 @@ mod native {
     impl Request {
         pub(in super::super) fn submit(self, worker: &Worker) {
             let Self { gpu, texture, result, permit } = self;
-            let cache = Arc::downgrade(&worker.cache);
+            let destination = Destination::from(worker);
             let retired = worker.gpu_retired.clone();
             let closing = worker.closing.clone();
             if retired.load(Ordering::Acquire) || closing.load(Ordering::Acquire) || !worker.cache.lock().is_ok_and(|c| c.spill.key == Some(result.key)) {
@@ -135,9 +178,7 @@ mod native {
                             if !accepted.lock().is_ok_and(|ok| *ok) || retired.load(Ordering::Acquire) || closing.load(Ordering::Acquire) {
                                 return;
                             }
-                            if let Some(cache) = cache.upgrade() {
-                                result.publish(&cache, bytes);
-                            }
+                            result.publish(destination, bytes);
                         });
                     });
                 })
@@ -146,13 +187,23 @@ mod native {
     }
 
     impl Candidate {
-        fn publish(self, cache: &Mutex<Cache>, bytes: Vec<u8>) {
+        fn publish(self, destination: Destination, bytes: Vec<u8>) {
             let n = bytes.len();
             if n != self.size[0] * self.size[1] * 4 {
                 return;
             }
+            let Some(cache) = destination.cache.upgrade() else { return };
+            if !cache.lock().is_ok_and(|c| c.spill.key == Some(self.key)) {
+                return;
+            }
             let img = FrameImage::Cpu(Arc::new(egui::ColorImage::from_rgba_premultiplied(self.size, &bytes)));
             drop(bytes);
+            // A loop or scrub can ask for this frame during the copy. Publish
+            // under the same queue → cache lock order as request_with, then
+            // retire only duplicates of the exact restored picture.
+            let Some(queue) = destination.queue.upgrade() else { return };
+            let Some(inflight) = destination.inflight.upgrade() else { return };
+            let Ok(mut q) = queue.lock() else { return };
             let Ok(mut c) = cache.lock() else { return };
             let key = self.key;
             if c.spill.key.take() != Some(key) || c.map.contains_key(&key) || c.budget.saturating_sub(c.bytes) < n {
@@ -179,20 +230,74 @@ mod native {
                 c.gpu_evicted = None;
             }
             drop(c);
+            if let Ok(mut inf) = inflight.lock() {
+                drop_jobs(&mut q, &mut inf, |job| job.key == key, |running| running.key == key && !running.remote);
+            }
+            drop(q);
             SAVED.fetch_add(1, Ordering::Relaxed);
             effectcraft_engine::render::memory::Accountant::global().note_growth(n);
+            if let Some(ctx) = destination.ctx {
+                ctx.request_repaint();
+            }
         }
     }
 
     #[cfg(test)]
     mod tests {
-        use super::super::super::Frames;
+        use super::super::super::{Frames, ItemId, RenderSource, RunningCancel, Tick};
         use super::*;
 
         fn pending(frames: &Frames) -> Candidate {
             let key = FrameKey { revision: 1, content: 2, comp: 3, frame: 4, scale: 1000, view: 5, opts: 6 };
             frames.cache.lock().unwrap().spill.key = Some(key);
             Candidate { key, size: [1, 1], files: None, cost_us: 500_000, used: 7 }
+        }
+
+        #[test]
+        fn a_scrub_during_copy_reuses_the_restored_picture_and_keeps_other_requests() {
+            let frames = Frames::default();
+            // Hold the queue between the viewer's request and worker dispatch.
+            frames.remote_set.store(true, Ordering::Relaxed);
+            let src = RenderSource {
+                project: Arc::default(),
+                footage: Arc::new(effectcraft_engine::render::NoFootage),
+                expr: None,
+                layer_cache: Arc::default(),
+                gpu: None,
+                gpu_display: true,
+                disk: None,
+            };
+            let copy = pending(&frames);
+            let key = FrameKey { revision: 2, ..copy.key };
+            let other = FrameKey { opts: key.opts + 1, ..key };
+            frames.request_urgent(&src, key, ItemId(key.comp), Tick::ZERO, Default::default());
+            frames.request(&src, other, ItemId(key.comp), Tick::ZERO, Default::default());
+            assert!(frames.urgent_pending());
+            copy.publish(Destination::from(&frames.worker()), vec![0; 4]);
+            assert!(frames.is_cached(&key));
+            assert!(!frames.urgent_pending());
+            assert_eq!(frames.queue.lock().unwrap().jobs.iter().map(|j| j.key).collect::<Vec<_>>(), [other]);
+            assert_eq!(*frames.inflight.lock().unwrap(), HashSet::from([other]));
+        }
+
+        #[test]
+        fn restored_frame_cancels_an_active_duplicate_but_leaves_release_to_its_worker() {
+            let frames = Frames::default();
+            let copy = pending(&frames);
+            let key = copy.key;
+            let cancel = Arc::default();
+            frames.inflight.lock().unwrap().insert(key);
+            let mut queue = frames.queue.lock().unwrap();
+            queue.running.insert(key);
+            queue.running_cancels.push(RunningCancel { key, cancel: Arc::clone(&cancel), urgent: false, background: false, remote: false });
+            drop(queue);
+            let worker = frames.worker();
+            copy.publish(Destination::from(&worker), vec![0; 4]);
+            assert!(cancel.load(Ordering::Acquire));
+            assert!(frames.inflight.lock().unwrap().contains(&key));
+            worker.release(key, false, false);
+            assert!(frames.is_cached(&key));
+            assert_eq!(frames.inflight(), 0);
         }
 
         #[test]
@@ -224,10 +329,12 @@ mod native {
             let mut c = frames.cache.lock().unwrap();
             c.gpu_budget = 8 * 512;
             c.gpu_sample = Some(effectcraft_render::FrameMemory { budget: 1 << 30, peak: 1 << 20, frame: 1 << 19, reserve: 0 });
-            for frame in 4..12 {
+            let mut first = super::super::Completed::from(image.clone());
+            first.source = Some(Box::new(gpu.clone()));
+            c.insert_frame(key, first, None, None, None, false);
+            for frame in 5..12 {
                 c.insert(FrameKey { frame, ..key }, image.clone());
             }
-            c.map.get_mut(&key).unwrap().spill_gpu = Some(Box::new(gpu.clone()));
             drop(c);
             frames.worker().finish_key(FrameKey { frame: 12, ..key }, false, false, image, None, None, web_time::Instant::now());
             gpu.device().poll(wgpu::PollType::wait_indefinitely()).unwrap();
@@ -248,7 +355,7 @@ mod native {
             let copy = pending(&frames);
             let key = copy.key;
             let pixel = [60, 30, 20, 128];
-            copy.publish(&frames.cache, pixel.to_vec());
+            copy.publish(Destination::from(&frames.worker()), pixel.to_vec());
             let Some(FrameImage::Cpu(img)) = frames.get(&key) else { panic!("missing RAM frame") };
             assert_eq!(img.pixels[0].to_array(), pixel);
             assert!(frames.get(&FrameKey { content: key.content + 1, ..key }).is_none());
@@ -265,7 +372,7 @@ mod native {
             let copy = pending(&frames);
             let key = copy.key;
             frames.clear();
-            copy.publish(&frames.cache, vec![0; 4]);
+            copy.publish(Destination::from(&frames.worker()), vec![0; 4]);
             assert!(!frames.is_cached(&key));
 
             let copy = pending(&frames);
@@ -275,12 +382,12 @@ mod native {
             cache.order.clear();
             cache.remove(&newer);
             drop(cache);
-            copy.publish(&frames.cache, vec![0; 4]);
+            copy.publish(Destination::from(&frames.worker()), vec![0; 4]);
             assert!(!frames.is_cached(&key));
 
             let copy = pending(&frames);
             frames.suspend_background(true);
-            copy.publish(&frames.cache, vec![0; 4]);
+            copy.publish(Destination::from(&frames.worker()), vec![0; 4]);
             assert!(!frames.is_cached(&key));
         }
     }

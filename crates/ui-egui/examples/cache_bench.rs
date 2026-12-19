@@ -19,6 +19,8 @@
 //! the GPU or the CPU, whichever Auto measures faster per comp, read back to the CPU; the viewer's
 //! backend), `--backend cpu|gpu|auto` (with `--gpu`: force one compositor, default `auto`).
 //! `--verify-gpu-cache` compares each packed RAM frame to the float GPU readback after timing.
+//! `--revisit` checks a forward loop and a reverse scrub after the fill, without pacing.
+//! Add `--direct-gpu` to retain native textures instead of requesting RAM previews.
 //! Use a fresh 8-bit SDR project with `--gpu --backend gpu` and no disk cache.
 //!
 //! `--play SECS` instead plays the comp in the app (headless, a viewer at 100 %, Resolution
@@ -28,6 +30,8 @@
 //! sets the comp's Resolution to every N-th pixel instead of Auto.
 //! Add `--uncapped` to `--play` to remove the harness sleep. UI steps can repeat a frame.
 //! The composition clock still determines when the next picture is due.
+//! `--idle SECS` runs the same editor with Cache Frames When Idle on and playback stopped.
+//! Use `--gpu --direct-gpu --res 1 --uncapped` with a saved composition for a native fill.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -81,13 +85,24 @@ fn clips(dir: &std::path::Path) -> Vec<String> {
 
 fn main() {
     let verify = std::env::args().any(|a| a == "--verify-gpu-cache");
-    if verify
+    let revisit = std::env::args().any(|a| a == "--revisit");
+    let idle = std::env::args().any(|a| a == "--idle");
+    if idle && (arg("--play").is_some() || verify || revisit || arg("--idle").and_then(|v| v.parse::<f64>().ok()).is_none_or(|t| !t.is_finite() || t <= 0.0)) {
+        eprintln!("--idle requires a positive duration and runs separately from playback, verification and revisits");
+        std::process::exit(2);
+    }
+    if verify && revisit {
+        eprintln!("run --verify-gpu-cache and --revisit separately");
+        std::process::exit(2);
+    }
+    if (verify || revisit)
         && (arg("--play").is_some()
             || !std::env::args().any(|a| a == "--gpu")
             || arg("--backend").as_deref() != Some("gpu")
             || std::env::args().any(|a| a == "--disk"))
     {
-        eprintln!("--verify-gpu-cache requires --gpu --backend gpu without --play or --disk");
+        let mode = if revisit { "--revisit" } else { "--verify-gpu-cache" };
+        eprintln!("{mode} requires --gpu --backend gpu without --play or --disk");
         std::process::exit(2);
     }
     let dir =
@@ -141,8 +156,8 @@ fn main() {
             cid
         }
     };
-    if let Some(secs) = arg("--play").and_then(|v| v.parse().ok()) {
-        play(s, cid, secs, std::env::args().any(|a| a == "--gpu"));
+    if let Some(secs) = arg(if idle { "--idle" } else { "--play" }).and_then(|v| v.parse().ok()) {
+        viewer(s, cid, secs, std::env::args().any(|a| a == "--gpu"), idle);
         return;
     }
     let comp = s.project.comp(cid).expect("comp").clone();
@@ -153,7 +168,7 @@ fn main() {
     let frames = lane_width().map_or_else(Frames::default, Frames::with_lane_width);
     // (as Cache Frames When Idle: one frame per lane, see `app/prefetch.rs`)
     let slots: usize = arg("--slots").and_then(|v| v.parse().ok()).map(|n: usize| n.max(1)).unwrap_or(frames.lanes());
-    // Room for every frame: this measures speed, not eviction.
+    // Raise the local RAM ceiling. The shared budget and GPU limits still apply.
     frames.set_budget(64 << 30);
     use effectcraft_engine::render::Backend;
     let backend = match arg("--backend").as_deref() {
@@ -174,8 +189,8 @@ fn main() {
         expr: s.expr.clone(),
         layer_cache: s.layer_cache.clone(),
         gpu,
-        gpu_display: false,
-        disk: s.disk_cache.clone(),
+        gpu_display: revisit && std::env::args().any(|a| a == "--direct-gpu"),
+        disk: if revisit { None } else { s.disk_cache.clone() },
     };
     let series = FrameKey {
         revision: 1,
@@ -253,6 +268,16 @@ fn main() {
         let d = dc.stats();
         println!("disk cache        {} written, {} dropped, {} entries ({} MB), flushed in {flushed:.2} s", d.writes, d.dropped, d.entries, d.bytes >> 20);
     }
+    if revisit {
+        if n <= 0 || completed != n as u64 {
+            eprintln!("incomplete cold fill ({completed}/{n})");
+            std::process::exit(1);
+        }
+        if let Err(message) = revisit_frames(&src, &frames, series, opts, n) {
+            eprintln!("{message}");
+            std::process::exit(1);
+        }
+    }
     if verify {
         if n <= 0 || count != n as u64 {
             eprintln!("expected {n} packed GPU previews, received {count}");
@@ -264,6 +289,57 @@ fn main() {
         }
         println!("verified          {n} packed images match the float reference byte for byte");
     }
+}
+
+/// Feed one exact viewer request at a time. A late RAM copy can satisfy a
+/// miss before a worker finishes, so count misses and completions separately.
+fn revisit_frames(src: &RenderSource, frames: &Frames, series: FrameKey, opts: RenderOpts, n: i64) -> Result<(), String> {
+    use effectcraft_ui_egui::frames::{FrameImage, Playhead};
+    let cid = ItemId(series.comp);
+    let comp = src.project.comp(cid).ok_or("no composition")?;
+    for reverse in [false, true] {
+        let name = if reverse { "reverse" } else { "loop" };
+        let initial = frames.completed_frames();
+        let before = effectcraft_gpu::transfer_totals();
+        let (mut gpu, mut ram, mut misses) = (0, 0, 0);
+        if reverse {
+            frames.set_playhead(None);
+        }
+        for i in 0..n {
+            let frame = if reverse { n - 1 - i } else { i };
+            let key = FrameKey { frame, ..series };
+            if !reverse {
+                frames.set_playhead(Some(Playhead { series, cur: frame, start: 0, end: n - 1, step: 1, looping: true }));
+            }
+            match frames.get_for_viewer(&key, None) {
+                Some((_, FrameImage::Gpu(_))) => gpu += 1,
+                Some(_) => ram += 1,
+                None => {
+                    misses += 1;
+                    let t = comp.frame_rate.tick_of(frame);
+                    if reverse {
+                        frames.request_urgent(src, key, cid, t, opts);
+                    } else {
+                        frames.request(src, key, cid, t, opts);
+                    }
+                    while frames.inflight() != 0 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    if frames.get_for_viewer(&key, None).is_none() {
+                        return Err(format!("{name} missing frame {frame} after request"));
+                    }
+                }
+            }
+        }
+        let after = effectcraft_gpu::transfer_totals();
+        println!(
+            "revisit {name}   {gpu} GPU hits, {ram} RAM hits, {misses} misses, {} worker results, {} bytes uploaded, {} bytes read back",
+            frames.completed_frames().saturating_sub(initial),
+            after.upload_bytes - before.upload_bytes,
+            after.readback_bytes - before.readback_bytes,
+        );
+    }
+    Ok(())
 }
 
 fn packed_previews() -> effectcraft_gpu::TransferCount {
@@ -295,7 +371,7 @@ fn verify_previews(src: &RenderSource, frames: &Frames, series: FrameKey, opts: 
 }
 
 /// `--play`: a first playback of `cid` in the app, as someone pressing play in it would see.
-fn play(session: effectcraft_engine::Session, cid: ItemId, secs: f64, gpu: bool) {
+fn viewer(session: effectcraft_engine::Session, cid: ItemId, secs: f64, gpu: bool, idle: bool) {
     use effectcraft_ui_egui::{ControlRequest, EffectcraftApp};
     let (tx, rx) = std::sync::mpsc::channel::<ControlRequest>();
     let builder = egui_kittest::Harness::builder()
@@ -342,14 +418,18 @@ fn play(session: effectcraft_engine::Session, cid: ItemId, secs: f64, gpu: bool)
     }
     h.state().frames.clear();
     let (reply, _r) = std::sync::mpsc::channel();
-    let _ = tx.send(ControlRequest {
-        method: "ui.playback".into(),
-        params: json!({"action": "play"}),
-        reply,
-        abandoned: Default::default(),
-        agent: None,
-        deadline: None,
-    });
+    if idle {
+        h.state_mut().ui.cache_when_idle = true;
+    } else {
+        let _ = tx.send(ControlRequest {
+            method: "ui.playback".into(),
+            params: json!({"action": "play"}),
+            reply,
+            abandoned: Default::default(),
+            agent: None,
+            deadline: None,
+        });
+    }
     let uncapped = std::env::args().any(|a| a == "--uncapped");
     let t0 = Instant::now();
     let (mut started, mut stalled, mut last, mut scales) = (None, 0.0, t0, std::collections::BTreeMap::<u32, u64>::new());
@@ -406,6 +486,10 @@ fn play(session: effectcraft_engine::Session, cid: ItemId, secs: f64, gpu: bool)
     let inspection = effectcraft_ui_egui::control::inspect(app, &h.ctx);
     println!("gpuPreview        {}", inspection["gpuPreview"]);
     println!("GPU scheduling    {}", app.frames.preview_admission());
+    if idle {
+        println!("idle viewer       {:.2} s, scale {}, {} in flight", (end - t0).as_secs_f64(), series.scale as f64 / 1000.0, app.frames.inflight());
+        return;
+    }
     let played = started.map_or(0.0, |t| (end - t).as_secs_f64());
     let shown = shown_at.len();
     let frame = fr.map_or(0, |fr| fr.frame_at(app.session.time()));

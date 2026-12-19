@@ -629,6 +629,21 @@ fn playback_keeps_full_5k_in_ram_when_the_gpu_has_one_slot() {
 }
 
 #[test]
+fn idle_ram_headroom_does_not_expand_playback_or_survive_export() {
+    let frames = Frames::default();
+    let playback = frames.preview_budget(true);
+    assert_eq!(frames.idle_preview_budget(), playback);
+    let ram = frames.budget();
+    frames.cache.lock().unwrap().idle_ram_budget = ram;
+    assert!(frames.idle_preview_budget() > playback);
+    assert!(frames.idle_preview_budget() <= frames.budget());
+    assert_eq!(frames.preview_budget(true), playback);
+    frames.suspend_background(true);
+    frames.suspend_background(false);
+    assert_eq!(frames.idle_preview_budget(), frames.preview_budget(true));
+}
+
+#[test]
 fn playback_can_request_the_next_4k_frame_at_the_gpu_budget_floor() {
     let frames = Frames::default();
     frames.set_budget(3 << 30);
@@ -4591,6 +4606,23 @@ fn gpu_ram_preview_packs_only_sdr_frames_and_respects_auto() {
     let (FrameImage::Cpu(ram), read) = render(&job) else { panic!("expected RAM pixels") };
     assert_eq!(ram.pixels, expected.pixels);
     assert_eq!(read, bytes);
+    // A native idle fill should keep its first texture when a second
+    // picture would overflow it. Foreground requests must still be direct.
+    job.src.gpu_display = true;
+    frames.cache.lock().unwrap().gpu_budget = bytes as usize;
+    let (native @ FrameImage::Gpu(_), 0) = render(&job) else { panic!("first frame should stay resident") };
+    frames.cache.lock().unwrap().insert(job.key, native);
+    job.key.frame += 1;
+    let (FrameImage::Cpu(overflow), read) = render(&job) else { panic!("idle overflow should use spare RAM") };
+    assert_eq!(overflow.pixels, expected.pixels);
+    assert_eq!(read, bytes);
+    job.background = false;
+    assert!(matches!(render(&job), (FrameImage::Gpu(_), 0)));
+    job.background = true;
+    frames.cache.lock().unwrap().budget = bytes as usize;
+    assert!(matches!(render(&job), (FrameImage::Gpu(_), 0)), "no RAM headroom");
+    frames.clear();
+    job.src.gpu_display = false;
     job.opts.backend = Backend::Auto;
     assert_eq!(render(&job).1, 0, "Auto CPU warm-up");
     assert_eq!(render(&job).1, bytes, "Auto GPU sample");

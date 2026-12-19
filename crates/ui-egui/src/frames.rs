@@ -25,7 +25,8 @@
 //! With Mercury GPU Acceleration (a [`Gpu`] on egui-wgpu's device and the project's renderer set
 //! to the GPU) frames stay on the GPU: the compositor writes an RGBA8 texture that the viewer
 //! registers with egui-wgpu and draws directly; pixels are read back only when something needs
-//! them (Info panel, eyedroppers, histograms) or to salvage a costly evicted preview in RAM.
+//! them (Info panel, eyedroppers, histograms), to extend an idle fill into RAM when the
+//! texture cache fills up or to salvage a costly evicted preview.
 //!
 //! 32 bpc projects keep half-float frames ([`F16Frame`], rendered without the HDR step): twice
 //! the bytes of an 8-bit frame, so the RAM preview holds half as many. The disk cache keeps them
@@ -483,6 +484,8 @@ struct Cache {
     gpu_budget: usize,
     gpu_target: usize,
     gpu_sample: Option<effectcraft_render::FrameMemory>,
+    /// Headroom for packed pictures beyond the texture budget, sampled by a worker.
+    idle_ram_budget: usize,
     /// A GPU-only frame lost to the VRAM limit during this preview. A late render alone
     /// is never evidence that Cache Before Playback has filled the cache.
     gpu_evicted: Option<(FrameKey, usize)>,
@@ -517,7 +520,7 @@ impl Cache {
     fn insert_frame(
         &mut self,
         k: FrameKey,
-        rendered: impl Into<Rendered>,
+        rendered: impl Into<spill::Completed>,
         files: Option<Arc<ReadFiles>>,
         since: Option<DiskSince>,
         took: Option<std::time::Duration>,
@@ -535,7 +538,8 @@ impl Cache {
                 *landed = Some(k);
             }
         }
-        let Rendered { img, display } = rendered.into();
+        let completed = rendered.into();
+        let Rendered { img, display } = completed.rendered;
         self.spill.invalidate(|old| old == k);
         if self.gpu_evicted.is_some_and(|(key, _)| key == k) {
             self.gpu_evicted = None;
@@ -550,7 +554,7 @@ impl Cache {
         let used = effectcraft_engine::render::memory::tick();
         let entry = Cached {
             #[cfg(not(target_arch = "wasm32"))]
-            spill_gpu: None,
+            spill_gpu: completed.source,
             img,
             display,
             pane,
@@ -1210,6 +1214,7 @@ impl Frames {
             gpu_budget: GPU_BUDGET,
             gpu_target: GPU_BUDGET,
             gpu_sample: None,
+            idle_ram_budget: 0,
             gpu_evicted: None,
             gpu_pressure: None,
             gpu_adjusted: None,
@@ -1465,6 +1470,7 @@ impl Frames {
                 "ramBytes": c.bytes.saturating_sub(c.gpu_bytes),
                 "gpuBudgetBytes": c.gpu_budget,
                 "gpuTargetBytes": c.gpu_target,
+                "idleRamBudgetBytes": c.idle_ram_budget,
                 "gpuOnlyBytes": c.gpu_bytes,
                 "displayCopyBytes": c.display_bytes,
                 "completed": c.completed,
@@ -1595,6 +1601,9 @@ impl Frames {
                     // recently asked for go too, with their frames (a long drag leaves many).
                     let cached: HashSet<u64> = c.map.keys().map(|f| f.content).collect();
                     k.retain(|i, _| *i == id || cached.contains(i) || inflight.contains(i));
+                    // A texture in transit has already left the map. A late
+                    // copy cannot recreate a frame whose snapshot went away.
+                    c.spill.invalidate(|key| !k.contains_key(&key.content));
                     if k.len() > MAX_KEEPERS {
                         let mut ages: Vec<(u64, u64)> = k.iter().filter(|(i, _)| **i != id && !inflight.contains(i)).map(|(i, (t, _))| (*t, *i)).collect();
                         ages.sort_unstable();
@@ -1994,6 +2003,14 @@ impl Frames {
         self.cache.lock().map(|c| c.budget).unwrap_or(0)
     }
 
+    /// Only idle fills can target the combined window. Playback and scrub
+    /// lookahead still use the texture budget, even with ample system RAM.
+    pub(crate) fn idle_preview_budget(&self) -> usize {
+        let Ok(c) = self.cache.lock() else { return 0 };
+        let extra = if c.gpu_pressure.is_none() { c.idle_ram_budget } else { 0 };
+        c.budget.min(c.gpu_budget.saturating_add(extra))
+    }
+
     /// Native frames are evicted at either limit. The GPU limit can shrink
     /// after a failed allocation, even while a cache-first preview is running.
     pub(crate) fn preview_budget(&self, native: bool) -> usize {
@@ -2026,6 +2043,7 @@ impl Frames {
             c.gpu_budget = GPU_BUDGET;
             c.gpu_target = GPU_BUDGET;
             c.gpu_sample = None;
+            c.idle_ram_budget = 0;
             c.gpu_evicted = None;
             c.gpu_pressure = None;
             c.gpu_adjusted = None;
@@ -2233,6 +2251,7 @@ impl Frames {
                 q.set_gpu_capacity(1);
                 if let Ok(mut c) = self.cache.lock() {
                     c.gpu_sample = None;
+                    c.idle_ram_budget = 0;
                     c.spill.invalidate(|_| true);
                     let limit = c.gpu_budget.min(GPU_BUDGET);
                     c.apply_gpu_budget(limit);
@@ -2244,7 +2263,9 @@ impl Frames {
         }
     }
 
-    fn request_with(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts, want: Want) {
+    /// True only when this request added a key to the in-flight set. A
+    /// promotion or a queued replacement still occupies the original slot.
+    pub(crate) fn request_with(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts, want: Want) -> bool {
         let urgent = want == Want::Viewer;
         let pane = match want {
             Want::Pane(p) => Some(p),
@@ -2253,7 +2274,7 @@ impl Frames {
         // The queue is locked first and held through the cache check, as a finishing job holds
         // it while it stores its frame (`finish_key`): a frame rendering for a side pane that
         // this request claims either lands claimed or is found here.
-        let Ok(mut q) = self.queue.lock() else { return };
+        let Ok(mut q) = self.queue.lock() else { return false };
         // The frame on screen sets the scale evictions keep: a prefetch or a passive viewer at
         // another zoom must not evict the active viewer's frames.
         let cached = self
@@ -2288,12 +2309,12 @@ impl Frames {
             })
             .unwrap_or(false);
         if cached {
-            return;
+            return false;
         }
         if q.background_suspended && !urgent {
-            return;
+            return false;
         }
-        let Ok(mut inf) = self.inflight.lock() else { return };
+        let Ok(mut inf) = self.inflight.lock() else { return false };
         // Jobs for an older project revision can never be shown: drop them.
         let before = q.jobs.len() + q.requeue.len();
         q.jobs.retain(|j| j.key.revision >= key.revision);
@@ -2388,7 +2409,7 @@ impl Frames {
                 }
                 drop(inf);
                 drop(q);
-                return;
+                return false;
             }
             // A queued or running idle-cache frame asked for as prefetch leaves the background
             // (and moves to the pool when paused).
@@ -2415,7 +2436,7 @@ impl Frames {
             if wake_pool {
                 self.start_pool();
             }
-            return;
+            return false;
         }
         q.seq += 1;
         let seq = q.seq;
@@ -2440,6 +2461,7 @@ impl Frames {
             // rendered by `pump` after this UI frame
             ctx.request_repaint();
         }
+        true
     }
 
     /// A render worker sharing this cache's queue, cache and in-flight set.
@@ -2825,18 +2847,11 @@ impl Worker {
     /// Store a finished frame (with the source files it was made of, when known) and release its
     /// job.
     fn finish(&self, job: &Job, img: impl Into<Rendered>, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>, t0: web_time::Instant) {
-        let img = img.into();
+        let rendered: Rendered = img.into();
+        let img = spill::Completed::from(rendered);
         #[cfg(not(target_arch = "wasm32"))]
-        let source = spill::source(job, &img, t0);
+        let img = img.with_source(job, t0);
         self.finish_key(job.key, job.urgent, job.pane.is_some(), img, files, since, t0);
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some((gpu, texture)) = source
-            && let Ok(mut cache) = self.cache.lock()
-            && let Some(entry) = cache.map.get_mut(&job.key)
-            && matches!(&entry.img, FrameImage::Gpu(t) if Arc::ptr_eq(t, &texture))
-        {
-            entry.spill_gpu = Some(Box::new(gpu.clone()));
-        }
     }
 
     /// Stores a finished frame in the cache with its read files (`pane`: a side pane's frame),
@@ -2847,7 +2862,7 @@ impl Worker {
         key: FrameKey,
         urgent: bool,
         pane: bool,
-        img: impl Into<Rendered>,
+        img: impl Into<spill::Completed>,
         files: Option<Arc<ReadFiles>>,
         since: Option<DiskSince>,
         t0: web_time::Instant,
@@ -2855,7 +2870,8 @@ impl Worker {
         if urgent && let Ok(mut l) = self.last.lock() {
             *l = t0.elapsed().as_secs_f64() * 1000.0;
         }
-        let mut rendered = img.into();
+        let mut completed = img.into();
+        let rendered = &mut completed.rendered;
         let ram = if rendered.img.is_gpu() { 0 } else { rendered.img.bytes() };
         let mut published = false;
         #[cfg(not(target_arch = "wasm32"))]
@@ -2876,7 +2892,7 @@ impl Worker {
                     {
                         c.spill.lanes = q.as_ref().filter(|q| rendered.img.is_gpu() && !pane && !q.background_suspended).map(|q| q.render_slots());
                     }
-                    c.insert_frame(key, rendered, files, since, Some(t0.elapsed()), pane);
+                    c.insert_frame(key, completed, files, since, Some(t0.elapsed()), pane);
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         c.spill.lanes = None;
@@ -2985,6 +3001,12 @@ impl Worker {
             q.idle_series = None;
         }
         let sample = gpu.context().preview_frame_memory();
+        let spare = if job.src.gpu_display && job.src.disk.is_none() && sample.is_some() {
+            let memory = effectcraft_engine::render::memory::Accountant::global();
+            memory.budget().saturating_sub(memory.total())
+        } else {
+            0
+        };
         if let Ok(mut q) = self.queue.lock()
             && q.gpu_sampled == Some(now)
             && !q.background_suspended
@@ -3002,6 +3024,8 @@ impl Worker {
                 GPU_BUDGET
             };
             c.gpu_sample = sample;
+            // Keep half the remaining shared room for staging and other caches.
+            c.idle_ram_budget = c.bytes.saturating_sub(c.gpu_bytes).saturating_add(spare / 2).min(c.budget);
             c.apply_gpu_budget(target);
             let capacity = preview_capacity(sample, size, c.budget, c.gpu_budget);
             drop(c);
@@ -3090,6 +3114,51 @@ impl Worker {
         }
     }
 
+    /// Idle fills walk a range from its start. Once the texture cache fills,
+    /// replacing its first picture with the next one would restart the same
+    /// work on every idle tick. Pack subsequent pictures directly into RAM
+    /// while there is space, keeping the start immediately displayable.
+    fn idle_ram_preview(&self, job: &Job) -> bool {
+        if !job.background || job.urgent || job.pane.is_some() || job.src.disk.is_some() || job.opts.backend != effectcraft_render::Backend::Gpu {
+            return false;
+        }
+        let Some(comp) = job.src.project.comp(job.comp) else { return false };
+        let (w, h) = effectcraft_render::frame_size(comp.width, comp.height, job.opts.scale);
+        let bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        let needed = {
+            let Ok(q) = self.queue.lock() else { return false };
+            if q.background_suspended || q.playhead.is_some() || q.running_cancels.iter().any(|r| !r.background) || q.jobs.iter().any(|j| j.urgent) {
+                return false;
+            }
+            let Ok(c) = self.cache.lock() else { return false };
+            // Include other active lanes. Their pictures can land in any order.
+            let batch = bytes.saturating_mul(q.gpu_lanes.max(1));
+            let needed = batch.saturating_mul(2);
+            if c.playhead.is_some()
+                || c.gpu_pressure.is_some()
+                || c.gpu_budget.saturating_sub(c.gpu_bytes) >= batch
+                || c.budget.saturating_sub(c.bytes) < needed
+            {
+                return false;
+            }
+            // Let a new composition displace old textures as usual.
+            let victim = c.victim_of(None, |k| c.map.get(k).is_some_and(|entry| entry.img.is_gpu()));
+            if !victim.is_some_and(|i| c.order[i].same_series(&job.key)) {
+                return false;
+            }
+            needed
+        };
+        // The global accountant also queries this cache. Hold neither lock.
+        let memory = effectcraft_engine::render::memory::Accountant::global();
+        if memory.budget().saturating_sub(memory.total()) < needed {
+            if let Ok(mut c) = self.cache.lock() {
+                c.idle_ram_budget = 0;
+            }
+            return false;
+        }
+        true
+    }
+
     /// Render a frame; `gpu: false` keeps it off the GPU compositor. The source files it reads
     /// are noted in `files` (a GPU attempt that falls back to the CPU notes both renders').
     fn render_job(&self, job: &Job, gpu: bool, files: &ReadLog) -> Option<Rendered> {
@@ -3108,12 +3177,19 @@ impl Worker {
         r.cache = gpu_allowed.then_some(job.src.layer_cache.as_ref());
         let gpu = job.src.gpu.as_ref().filter(|_| gpu_allowed);
         r.accel = gpu.map(|g| g as &dyn effectcraft_engine::render::Accelerator);
+        let settings = &job.src.project.settings;
+        let packable = !job.opts.skip_hdr_step
+            && job.opts.roi.is_none()
+            && settings.bit_depth == effectcraft_engine::project::BitDepth::Bpc8
+            && settings.hdr == effectcraft_engine::project::HdrMode::Clip
+            && gpu.is_some_and(|g| g.context().can_wait());
+        let display = job.src.gpu_display && !(packable && self.idle_ram_preview(job));
         // The GPU leaves the frame in a texture for the viewer; otherwise (Software Only, no
         // adapter, or a frame the GPU cannot finish here) the CPU renders it.
         // Auto (Mercury GPU Acceleration) shows each comp on whichever compositor measured
         // faster for it (light comps composite faster on the CPU).
         if let (Some(g), Some(a)) = (gpu, r.active_accel())
-            && job.src.gpu_display
+            && display
             && !job.opts.skip_hdr_step
             && job.opts.roi.is_none()
         {
@@ -3210,14 +3286,7 @@ impl Worker {
         if let Some(g) = gpu {
             // Only the ordinary SDR RAM cache wants RGBA8 here. Float frames, crops and
             // deferred browser renders keep the regular image and its precision.
-            let settings = &job.src.project.settings;
-            let frame = if !job.src.gpu_display
-                && !job.opts.skip_hdr_step
-                && job.opts.roi.is_none()
-                && settings.bit_depth == effectcraft_engine::project::BitDepth::Bpc8
-                && settings.hdr == effectcraft_engine::project::HdrMode::Clip
-                && g.context().can_wait()
-            {
+            let frame = if !display && packable {
                 let cancelled = || job.cancel.load(Ordering::Relaxed);
                 r.comp_frame_scoped_output(
                     job.comp,
@@ -3291,7 +3360,7 @@ enum GpuAttemptError {
 
 /// Who asked for a frame (see [`Frames::request_with`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Want {
+pub(crate) enum Want {
     Viewer,
     Prefetch,
     Background,

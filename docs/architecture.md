@@ -272,7 +272,10 @@ allocator also sees mip levels, temporary textures and outstanding submissions.
 The preview extension never raises the default cap past three quarters of device
 memory. Explicit device caps still apply. Allocation failures reduce the cache
 and slow its recovery. Export suspension revokes the extension and stops new
-background preview work. Already running jobs can finish.
+background preview work. Already running jobs can finish. If Auto sees the
+entire export budget in use during that handover, it keeps one GPU render
+active and checks again at up to two subsequent batch boundaries. Explicit
+export limits do not trigger probes.
 
 An idle fill can admit a third GPU worker after overlapping renders of the same
 series confirm headroom. Multiple viewers share process-wide render permits.
@@ -281,7 +284,17 @@ On eviction, a native premultiplied RGBA8 viewer texture that took at least
 The copy requires measured spare device and host memory, with one outstanding
 copy per process and at most 64 MiB of staging. The original content key and
 file dependencies travel with the pixels. A late copy cannot replace a newer
-frame or restore a purged entry.
+frame or restore a purged entry. A completed copy retires duplicate queued
+requests and signals local renders of the same picture to cancel.
+
+When idle caching would evict a texture in the same series, a native 8 bpc
+SDR GPU job can instead write a packed RAM preview. This costs one readback
+for that picture and keeps earlier textures available. Both the local and
+shared RAM budgets must have room for the active batch and its staging.
+Playback, urgent requests, side panes and exports never opt into that policy.
+The preview queue counts each admitted picture once, including promotions.
+Dragging the time ruler backwards hints at the preceding frames for the
+next paused prefetch pass. Normal playback keeps its forward order.
 
 In `cache_bench`, `GPU scheduling` reports byte budgets, device samples, active
 and peak render counts and asynchronous copy counters. `retained series` counts
@@ -290,6 +303,16 @@ counts include worker results subsequently evicted from the cache. Use
 `--gpu --play 8 --direct-gpu --res 1 --uncapped` for an unpaced viewer run.
 The headless playhead counter measures timeline position changes. A retained
 image, a new render and a visible monitor refresh are separate events.
+
+Use `--gpu --backend gpu --revisit --scale 1 --frames 24` to fill the cache
+and request the same range forwards, then backwards, without a clock or disk
+cache. Add `--direct-gpu` to exercise native textures. Each pass counts exact
+viewer hits by storage tier, first-lookup misses, completed worker results
+and image transfers. The reverse pass starts from the cache left by the loop.
+A pending copy can satisfy a miss without another render. This measures reuse
+at the viewer lookup, excluding display uploads and monitor refreshes.
+Use `--gpu --idle 8 --direct-gpu --res 1 --uncapped` to check the editor's
+own idle scheduler with the project work area and application memory caps.
 
 Resolution Auto renders the pixels the magnification needs, as in After Effects (Full above
 50 %, Half down to 33.3 %, Third down to 25 %, then Quarter). The Resolution is the comp's

@@ -115,13 +115,13 @@ impl EffectcraftApp {
         // keep up (#2473).
         let lead = if video { self.sound_frame(fr, wa, wb, plan.map_or(1, |p| p.step)).unwrap_or(cur) } else { cur };
         let ahead = self.prefetch_ahead(ctx, now);
-        // Other comps' frames are called off while only the active comp caches; one still
-        // finishing must not take this preview's prefetch slots.
-        let queued = if self.ui.only_cache_active_comp { self.frames.inflight_for(cid) } else { self.frames.inflight() };
         let series = self.frame_series(cid, scale);
         // The preview's position orders prefetch and eviction (#595).
         let playhead = plan.filter(|p| p.video).map(|p| frames::Playhead { series, cur: lead, start: p.start, end: p.end, step: p.step, looping: p.looping });
         self.frames.set_playhead(playhead);
+        // Count after the playhead has dropped obsolete jobs. Count only the
+        // active comp when other comps are being called off.
+        let queued = if self.ui.only_cache_active_comp { self.frames.inflight_for(cid) } else { self.frames.inflight() };
         let pass = PlaybackPass {
             ctx,
             comp: &c,
@@ -166,7 +166,9 @@ impl EffectcraftApp {
     /// viewer): those frames would be stale at the next step and would hold the CPU and GPU
     /// the next viewer frame needs.
     fn prefetch_ahead(&mut self, ctx: &egui::Context, now: f64) -> i64 {
-        if self.playback.playing {
+        if self.session.is_rendering() {
+            0
+        } else if self.playback.playing {
             (self.frames_parallelism() * 2).max(4) as i64
         } else if self.frames.urgent_pending() {
             0
@@ -212,8 +214,10 @@ impl EffectcraftApp {
                 continue;
             }
             all = false;
-            if queued < ahead as usize {
-                self.request_frame(cid, f, scale);
+            if queued >= ahead as usize {
+                break;
+            }
+            if self.request_frame_with(cid, f, scale, frames::Want::Prefetch) {
                 queued += 1;
             }
         }
@@ -237,31 +241,33 @@ impl EffectcraftApp {
     /// frames with different layers at once (on the GPU, an atlas each: #1812).
     fn prefetch_playback(&self, pass: &PlaybackPass<'_>, fit_ahead: i64) {
         let PlaybackPass { cid, scale, plan, cur, ahead, series, mut queued, video, .. } = *pass;
-        let FrameWindow { first: wa, last: wb } = pass.window;
-        let frame = |k: i64| match plan {
-            Some(p) => p.frame_after(cur, k),
-            None => {
-                let f = cur + k;
-                Some(if f > wb { wa + (f - wb - 1).rem_euclid((wb - wa + 1).max(1)) } else { f })
-            }
+        if !video || queued >= ahead as usize {
+            return;
+        }
+        // Only a manual backwards drag reverses lookahead. A seek or the
+        // clock wrapping to the start of a loop still wants forward frames.
+        let backwards = !self.playback.playing && crate::panels::timeline::scrubbing_backwards(pass.ctx, cid, cur);
+        let frame = |k: i64| {
+            if backwards { cur.checked_sub(k).filter(|&f| f >= 0) } else { pass.frame_after(cur, k) }
         };
         let cached = self.frames.cached_snapshot(&series);
         let uncached = |f: i64| cached.binary_search(&f).is_err();
-        let first = match plan.filter(|_| self.playback.playing) {
-            Some(p) => (0..fit_ahead.min((p.end - p.start) / p.step.max(1) + 1))
-                .map_while(|k| frame(k).map(|f| (k, f)))
-                .find(|&(_, f)| uncached(f))
-                .map_or(0, |(k, _)| k),
-            None => 0,
-        };
-        for k in first..(first + ahead * 3).min(fit_ahead) {
-            if queued >= ahead as usize || !video {
+        // A short loop can have fewer distinct pictures than available slots.
+        // Look at most one lap ahead, even when the first gap is still rendering.
+        let window = plan.map_or(fit_ahead, |p| fit_ahead.min((p.end - p.start) / p.step.max(1) + 1));
+        let mut end = if plan.is_some() { window } else { window.min(ahead * 3) };
+        for k in 0..window {
+            if k >= end || queued >= ahead as usize {
                 break;
             }
             let Some(f) = frame(k) else { break };
             if uncached(f) {
-                self.request_frame(cid, f, scale);
-                queued += 1;
+                end = end.min(k + ahead * 3);
+                // In-flight frames are absent from the cache but already
+                // counted in queued. A promotion takes no additional slot.
+                if self.request_frame_with(cid, f, scale, frames::Want::Prefetch) {
+                    queued += 1;
+                }
             }
         }
     }
@@ -617,7 +623,7 @@ impl EffectcraftApp {
         if active || self.last_activity.1 != self.session.revision {
             self.last_activity = (now, self.session.revision);
         }
-        if !self.ui.cache_when_idle || self.frames.urgent_pending() {
+        if !self.ui.cache_when_idle || self.session.is_rendering() || self.frames.urgent_pending() {
             return;
         }
         let quiet = now - self.last_activity.0;
@@ -639,23 +645,38 @@ impl EffectcraftApp {
         let cur = comp.frame_rate.frame_at(self.session.time()).clamp(wa, wb);
         // The viewer's exact factor (1/3, not the key's 0.333): it shows these frames.
         let scale = frames::render_scale(series.scale, comp.resolution.factor());
-        let fit = self.frames_that_fit(comp, scale).min(n);
+        // A worker can extend an idle SDR fill into RAM after sampling
+        // headroom. Keep the playing window and all other formats unchanged.
+        let settings = &self.session.project.settings;
+        let fit = if cfg!(not(target_arch = "wasm32"))
+            && self.native_preview(comp, scale)
+            && self.session.disk_cache.is_none()
+            && settings.bit_depth == effectcraft_engine::project::BitDepth::Bpc8
+            && settings.hdr == effectcraft_engine::project::HdrMode::Clip
+        {
+            ((self.frames.idle_preview_budget() as f64 * 0.9 / self.frame_bytes(comp, scale)) as i64).max(1)
+        } else {
+            self.frames_that_fit(comp, scale)
+        }
+        .min(n);
         // One thread each (`Frames::request_background`), so every frame thread takes one.
         let slots = self.frames_parallelism().max(1);
         let cid = ItemId(series.comp);
         let mut queued = if self.ui.only_cache_active_comp { self.frames.inflight_for(cid) } else { self.frames.inflight() };
         let mut pending = false;
+        let cached = self.frames.cached_snapshot(series);
         for k in 0..fit {
             let f = wa + (cur - wa + k).rem_euclid(n);
-            if self.frames.is_cached(&FrameKey { frame: f, ..*series }) {
+            if cached.binary_search(&f).is_ok() {
                 continue;
             }
             pending = true;
             if queued >= slots {
                 break;
             }
-            self.request_frame_background(ItemId(series.comp), f, scale);
-            queued += 1;
+            if self.request_frame_with(cid, f, scale, frames::Want::Background) {
+                queued += 1;
+            }
         }
         if pending {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -689,6 +710,82 @@ impl EffectcraftApp {
     /// workers; without them frames render one at a time on the UI thread, `Frames::pump`).
     fn frames_parallelism(&self) -> usize {
         self.frames.lanes()
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    // Keep requests in flight to model several expensive compositions finishing out of order.
+    fn pending_preview() -> (EffectcraftApp, ItemId) {
+        struct Idle;
+        impl frames::RemoteFrames for Idle {
+            fn slots(&self) -> usize {
+                0
+            }
+            fn start(&self, _: frames::RemoteJob, _: frames::RemoteDone) {}
+        }
+        let mut session = effectcraft_engine::Session::default();
+        session.execute("comp.new", serde_json::json!({"name": "Slow", "width": 32, "height": 18, "duration": 30})).unwrap();
+        let cid = session.active_comp_id().unwrap();
+        let mut app = EffectcraftApp::new(session);
+        app.frames.set_remote(Some(std::sync::Arc::new(Idle)));
+        (app, cid)
+    }
+
+    #[test]
+    fn pending_pictures_do_not_consume_the_last_available_slot_twice() {
+        let ctx = egui::Context::default();
+        for cache_first in [false, true] {
+            let (mut app, cid) = pending_preview();
+            let shortcut = app.session.prefs.preview.current;
+            let preset = app.session.prefs.preview.get_mut(shortcut);
+            preset.include_audio = false;
+            preset.include_video = true;
+            preset.skip = 0;
+            preset.cache_before_playback = cache_first;
+            app.play(0.0);
+            let ahead = app.prefetch_ahead(&ctx, 0.0);
+            for f in 0..ahead - 1 {
+                app.request_frame(cid, f, 1.0);
+            }
+            assert_eq!(app.frames.inflight(), (ahead - 1) as usize);
+            app.advance_playback(&ctx, 1.0, 0.0, false, cid);
+            assert_eq!(app.frames.inflight(), ahead as usize, "cache before playback = {cache_first}");
+            app.advance_playback(&ctx, 1.0, 0.0, false, cid);
+            assert_eq!(app.frames.inflight(), ahead as usize, "do not overfill the preview");
+        }
+    }
+
+    #[test]
+    fn paused_prefetch_follows_a_backwards_drag_only_at_the_scrubbed_frame() {
+        let ctx = egui::Context::default();
+        for (cur, next) in [(7, 6), (9, 10)] {
+            let (app, cid) = pending_preview();
+            let pass = ctx.cumulative_pass_nr();
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("tl-reverse-scrub"), (cid, 7_i64, pass)));
+            let comp = app.session.project.comp(cid).unwrap();
+            let playback = PlaybackPass {
+                ctx: &ctx,
+                comp,
+                cid,
+                scale: 1.0,
+                now: 0.0,
+                frame_rate: comp.frame_rate,
+                series: app.frame_series(cid, 1.0),
+                plan: None,
+                window: FrameWindow { first: 0, last: 20 },
+                cur,
+                video: true,
+                looping: true,
+                ahead: 2,
+                queued: 0,
+            };
+            app.prefetch_playback(&playback, 8);
+            assert_eq!(app.frames.inflight(), 2);
+            assert!(!app.request_frame_with(cid, next, 1.0, frames::Want::Prefetch), "the next picture should already be queued");
+        }
     }
 }
 
