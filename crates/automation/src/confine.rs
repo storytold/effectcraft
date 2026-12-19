@@ -21,7 +21,7 @@ use std::sync::atomic::AtomicBool;
 use effectcraft_engine::Services;
 use effectcraft_engine::project::{Footage, ItemId};
 use effectcraft_engine::raster::{AuxChannels, Image};
-use effectcraft_engine::render::{FloatCurve, FootageSource};
+use effectcraft_engine::render::{FloatCurve, FootageSource, RenderRead};
 use effectcraft_engine::time::Tick;
 use serde_json::Value;
 
@@ -573,6 +573,10 @@ impl ConfinedFootage {
         std::iter::once(&f.path).chain(&f.sequence).filter(|p| !p.is_empty()).all(|p| self.confinement.check(p, Access::Read).is_ok())
     }
 
+    fn access_problem(&self, footage: &Footage) -> Option<String> {
+        (!self.inside(footage)).then(|| format!("{} is outside the automation read roots, so it is not read", footage.path))
+    }
+
     /// [`Self::inside`] for a read: a refused one is counted on this thread, so the render
     /// [`recording`](FootageSource::recording) it can't list what it made without the footage.
     fn readable(&self, f: &Footage) -> bool {
@@ -685,10 +689,10 @@ impl FootageSource for ConfinedFootage {
     }
     /// Says why footage outside the roots shows nothing, so the agent can act on it.
     fn problem(&self, footage: &Footage) -> Option<String> {
-        if !self.inside(footage) {
-            return Some(format!("{} is outside the automation read roots, so it is not read", footage.path));
-        }
-        self.inner.problem(footage)
+        self.access_problem(footage).or_else(|| self.inner.problem(footage))
+    }
+    fn render_problem(&self, footage: &Footage, usage: RenderRead) -> Option<String> {
+        self.access_problem(footage).or_else(|| self.inner.render_problem(footage, usage))
     }
     fn set_cache_budget(&self, bytes: usize) {
         self.inner.set_cache_budget(bytes)
@@ -1106,6 +1110,9 @@ mod tests {
                 NOTED.with(|n| n.borrow_mut().push(f.path.clone()));
                 Some(Arc::new(Image::new(1, 1)))
             }
+            fn render_problem(&self, _: &Footage, usage: RenderRead) -> Option<String> {
+                matches!(usage, RenderRead::Continuous { .. }).then(|| "continuous draw failed".to_string())
+            }
             /// Runs `f`, then reports every path noted meanwhile to `reads` as a file with a missing stamp.
             fn recording(&self, reads: &ReadLog, f: &mut dyn FnMut()) {
                 f();
@@ -1127,6 +1134,14 @@ mod tests {
         let c = Confinement::new(std::slice::from_ref(&inside), &[]).unwrap();
         let src = ConfinedFootage::new(Arc::new(Noting), c);
         let footage = |d: &std::path::Path| Footage { path: d.join("a.png").to_string_lossy().into_owned(), ..Default::default() };
+        assert_eq!(src.render_problem(&footage(&inside), RenderRead::Ordinary), None);
+        assert_eq!(
+            src.render_problem(&footage(&inside), RenderRead::Continuous { scale: Some(1.0), fallback_failed: false }).as_deref(),
+            Some("continuous draw failed")
+        );
+        for usage in [RenderRead::Ordinary, RenderRead::Continuous { scale: None, fallback_failed: true }, RenderRead::Fallback] {
+            assert!(src.render_problem(&footage(&outside), usage).unwrap().contains("outside the automation read roots"));
+        }
         let read = |f: &Footage| {
             let log = ReadLog::new();
             let mut got = None;

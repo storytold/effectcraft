@@ -21,6 +21,20 @@ pub enum FloatCurve {
     Signal { gamma24: bool },
 }
 
+/// How a queued layer uses a file. A proxy selected for a continuously
+/// rasterized vector is only decoded if drawing the original fails.
+#[derive(Clone, Copy, PartialEq)]
+pub enum RenderRead {
+    Ordinary,
+    /// Only a known matching scale can reuse a drawing limit. A document parse
+    /// error matters at any scale when the ordinary fallback already failed.
+    Continuous {
+        scale: Option<f64>,
+        fallback_failed: bool,
+    },
+    Fallback,
+}
+
 /// Supplies decoded footage frames (implemented by the media layer).
 pub trait FootageSource: Send + Sync {
     /// The frame of `item` at source time `t`, straight from the file (any size).
@@ -183,6 +197,11 @@ pub trait FootageSource: Send + Sync {
     fn problem(&self, _footage: &Footage) -> Option<String> {
         None
     }
+    /// A failure relevant to this layer's draw. An ordinary frame can be a
+    /// fallback for failed continuous rasterization, so the two can disagree.
+    fn render_problem(&self, footage: &Footage, _usage: RenderRead) -> Option<String> {
+        self.problem(footage)
+    }
     /// Missing files and [`Self::problem`] of what `item` shows: its proxy's while Use Proxy shows the proxy
     /// instead (the reason then says it is the proxy's), else the footage item's own. A
     /// composition has one only through its proxy.
@@ -330,6 +349,9 @@ impl FootageSource for CancellableFootage<'_> {
     }
     fn problem(&self, footage: &Footage) -> Option<String> {
         self.inner.problem(footage)
+    }
+    fn render_problem(&self, footage: &Footage, usage: RenderRead) -> Option<String> {
+        self.inner.render_problem(footage, usage)
     }
     fn item_problem(&self, item: &effectcraft_project::Item) -> Option<String> {
         self.inner.item_problem(item)
