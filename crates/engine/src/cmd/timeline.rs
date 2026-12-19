@@ -378,7 +378,7 @@ fn export_timeline_work(
             Err(e) => errors.push(format!("{comp_name} ▸ {layer_name}: {e}")),
         }
     }
-    let out = effectcraft_interchange::export(project, cid, opts, &pre).map_err(|e| e.to_string())?;
+    let out = effectcraft_interchange::export(project, cid, opts, &pre).map_err(|e| failure(e.to_string(), &rendered))?;
     let mut warnings = out.warnings.clone();
     warnings.extend(errors.iter().map(|e| format!("pre-render failed: {e}")));
     let result = json!({
