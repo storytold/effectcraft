@@ -85,6 +85,7 @@ fn label(p: &egui::Painter, pos: Pos2, s: &str, t: &Tokens) {
 /// A button that can be disabled (drawn dim and inert).
 fn button(app: &mut EffectcraftApp, ui: &mut egui::Ui, r: Rect, text: &str, enabled: bool, id: &str) -> bool {
     let t = app.tokens;
+    let text = crate::i18n::tr(text);
     app.auto.add(id, r, text);
     if !enabled {
         ui.painter().rect_filled(r, r.height() / 2.0, Color32::from_rgb(0x2a, 0x2a, 0x2a));
