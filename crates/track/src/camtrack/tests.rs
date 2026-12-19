@@ -282,3 +282,52 @@ fn lens_distortion_is_recovered_in_the_bundle_adjustment() {
     let proj = lens.project(k, sp.pos, false).expect("in front");
     assert!((proj[0] - obs[0]).hypot(proj[1] - obs[1]) < 2.0, "{proj:?} vs {obs:?}");
 }
+
+/// Smooth value noise in pixel units: blobs about 40, 14 and 6 pixels across.
+fn blobs(x: f64, y: f64) -> f32 {
+    let h = |i: i64, j: i64, s: u64| {
+        let mut v = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (j as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ s;
+        v ^= v >> 31;
+        v = v.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        v ^= v >> 29;
+        (v % 10_000) as f64 / 10_000.0
+    };
+    let mut acc = 0.0;
+    for (size, weight, s) in [(40.0, 0.5, 1u64), (14.0, 0.3, 2), (6.0, 0.2, 3)] {
+        let (u, v) = (x / size, y / size);
+        let (i, j) = (u.floor(), v.floor());
+        let (su, sv) = ((u - i) * (u - i) * (3.0 - 2.0 * (u - i)), (v - j) * (v - j) * (3.0 - 2.0 * (v - j)));
+        let (i, j) = (i as i64, j as i64);
+        let a = h(i, j, s) * (1.0 - su) + h(i + 1, j, s) * su;
+        let b = h(i, j + 1, s) * (1.0 - su) + h(i + 1, j + 1, s) * su;
+        acc += weight * (a * (1.0 - sv) + b * sv);
+    }
+    acc as f32
+}
+
+/// A long pan: every feature leaves the frame after a while, so the analysis only keeps its
+/// features by detecting new ones where the scenery comes in (#1261).
+#[test]
+fn a_long_pan_keeps_its_features_by_detecting_new_ones() {
+    let (w, h) = (320u32, 180u32);
+    let mut an = TrackAnalyzer::with_budget([w as f64, h as f64], w, 150);
+    let mut first = 0;
+    for k in 0..240 {
+        let (dx, dy) = (2.5 * k as f64, 0.7 * k as f64);
+        let mut img = effectcraft_raster::Image::new(w, h);
+        for (i, px) in img.data.iter_mut().enumerate() {
+            let v = blobs((i % w as usize) as f64 + dx, (i / w as usize) as f64 + dy);
+            *px = [v, v, v, 1.0];
+        }
+        an.push(&crate::Frame { img: &img, offset: [0.0, 0.0] });
+        if k == 0 {
+            first = an.active();
+        }
+    }
+    // By now the scene has moved 600 pixels, nearly two frame widths: none of the first features are left.
+    let tracks = an.finish(0.0, 1.0 / 30.0);
+    assert!(tracks.tracks.iter().all(|t| t.start > 0 || t.pts.len() < 240), "a feature stayed in view through the whole pan");
+    let last = tracks.tracks.iter().filter(|t| t.at(239).is_some()).count();
+    assert!(first > 60, "only {first} features found on the first frame");
+    assert!(last * 10 >= first * 8, "{last} features followed on the last frame, against {first} on the first");
+}
