@@ -398,6 +398,25 @@ fn repetile(ctx: &EffectCtx, b: Buf) -> Buf {
     let blend = (ctx.params.f("blendBorders") / 100.0).clamp(0.0, 1.0);
     let (bw, bh) = (blend * 0.5 * w, blend * 0.5 * h);
     let fade = |d: f64, span: f64| if span > 0.0 && d < span { 0.5 * (1.0 - d / span) as f32 } else { 0.0 };
+    // Cut every side by one factor so a huge saved expansion stays within the growth budget
+    // other growing effects use (#5020): at most MAX_GROWN_SIDE a side and pixel_budget in all.
+    let [l, r, u, d] = [l, r, u, d].map(|v| v.min(crate::MAX_GROWN_SIDE));
+    let (sx, sy) = (l + r, u + d);
+    let mut f = 1.0_f64;
+    if sx > 0.0 {
+        f = f.min((crate::MAX_GROWN_SIDE - w).max(0.0) / sx);
+    }
+    if sy > 0.0 {
+        f = f.min((crate::MAX_GROWN_SIDE - h).max(0.0) / sy);
+    }
+    let budget = crate::pixel_budget(w, h);
+    if (w + sx * f) * (h + sy * f) > budget {
+        // (w + sx·f)(h + sy·f) = budget, solved for f.
+        let (a, bq, c) = (sx * sy, w * sy + h * sx, w * h - budget);
+        let q = if a > 0.0 { (-bq + (bq * bq - 4.0 * a * c).max(0.0).sqrt()) / (2.0 * a) } else { -c / bq };
+        f = f.min(q.max(0.0));
+    }
+    let [l, r, u, d] = [l, r, u, d].map(|v| v * f);
     let (nw, nh) = ((w + l + r).round().max(1.0) as u32, (h + u + d).round().max(1.0) as u32);
     let mut out = Image::new(nw, nh);
     let src = &b.img;
@@ -817,6 +836,14 @@ mod tests {
         for c in 0..4 {
             assert!((a[c] - b[c]).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn repetile_huge_expand_stays_within_budget() {
+        let out = run_at("ec.stylize.ccrepetile", &[("expandRight", num(1e12)), ("expandDown", num(1e12))], ramp(10, 8), 0.0);
+        assert!(f64::from(out.img.width) <= 16384.0 && f64::from(out.img.height) <= 16384.0);
+        assert!(f64::from(out.img.width) * f64::from(out.img.height) <= 16_777_216.0 + 1.0e6);
+        assert!(out.img.width > 10);
     }
 
     #[test]
