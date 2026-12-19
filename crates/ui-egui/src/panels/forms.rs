@@ -84,6 +84,19 @@ impl Field {
         }
     }
 
+    /// What the field's control is for assistive technology, with what it holds; `None` for a
+    /// Note, which is text, and a StringList, whose rows name themselves.
+    fn control(&self) -> Option<crate::a11y::FieldControl<'_>> {
+        use crate::a11y::FieldControl;
+        match &self.kind {
+            FieldKind::Number { .. } => Some(FieldControl::Number),
+            FieldKind::Text(s) | FieldKind::Path { value: s, .. } | FieldKind::SavePath(s) => Some(FieldControl::Text(s)),
+            FieldKind::Bool(b) => Some(FieldControl::CheckBox(*b)),
+            FieldKind::Choice { options, sel } => Some(FieldControl::Choice(options.get(*sel).map_or("", |o| tr(&o.0)))),
+            FieldKind::StringList { .. } | FieldKind::Note(_) => None,
+        }
+    }
+
     pub fn num(key: &str, label: &str, value: f64) -> Field {
         Field { key: key.into(), label: label.into(), kind: FieldKind::Number { value, speed: 1.0 }, show_if: None }
     }
@@ -992,7 +1005,7 @@ fn string_list(
     items: &mut Vec<StringListItem>,
     next_editor: &mut u64,
     regs: &mut Vec<(String, egui::Rect, String)>,
-) -> egui::Rect {
+) -> egui::Response {
     let prefix = format!("form.field.{key}");
     let len = items.len();
     let mut remove = None;
@@ -1043,7 +1056,6 @@ fn string_list(
         }
     })
     .response
-    .rect
 }
 
 /// The label and control rows of a form: the part of [`show_form`] that scrolls.
@@ -1067,31 +1079,19 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
                     if !std::mem::replace(focused, true) {
                         crate::widgets::focus_on_open(ui.ctx(), &r, &" ".repeat(64));
                     }
-                    r.rect
+                    r
                 }
                 FieldKind::Text(s) => {
                     let r = ui.add(egui::TextEdit::singleline(s).desired_width(220.0));
                     if !std::mem::replace(focused, true) {
                         crate::widgets::focus_on_open(ui.ctx(), &r, s);
                     }
-                    r.rect
+                    r
                 }
                 FieldKind::StringList { items, next_editor } => string_list(ui, &fl.key, items, next_editor, regs),
-                FieldKind::Path { value, .. } => {
+                FieldKind::Path { value, .. } | FieldKind::SavePath(value) => {
                     ui.horizontal(|ui| {
-                        let r = ui.add(egui::TextEdit::singleline(value).desired_width(150.0)).rect;
-                        let b = ui.button(tr("Browse…"));
-                        regs.push((format!("form.field.{}.browse", fl.key), b.rect, "Browse…".into()));
-                        if b.clicked() {
-                            *browse = Some(i);
-                        }
-                        r
-                    })
-                    .inner
-                }
-                FieldKind::SavePath(value) => {
-                    ui.horizontal(|ui| {
-                        let r = ui.add(egui::TextEdit::singleline(value).desired_width(150.0)).rect;
+                        let r = ui.add(egui::TextEdit::singleline(value).desired_width(150.0));
                         let b = ui.button(tr("Browse…"));
                         regs.push((format!("form.field.{}.browse", fl.key), b.rect, "Browse…".into()));
                         if b.clicked() {
@@ -1109,15 +1109,8 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
                         ui.add(egui::Label::new(egui::RichText::new(tr(text.as_str())).small()).wrap())
                     })
                     .inner
-                    .rect
                 }
-                FieldKind::Bool(b) => {
-                    // the label is drawn in the left column, so a screen reader finds no name on
-                    // the box itself
-                    let r = crate::widgets::labelled_checkbox(ui, b, "");
-                    crate::a11y::check_box(&r, tr(&fl.label), *b, true);
-                    r.rect
-                }
+                FieldKind::Bool(b) => crate::widgets::labelled_checkbox(ui, b, ""),
                 FieldKind::Choice { options, sel } => {
                     let cur = options.get(*sel).map(|o| o.0.clone()).unwrap_or_default();
                     // The column keeps its width: a long choice (a GPU adapter's name) ends in an
@@ -1132,10 +1125,14 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
                             }
                         })
                         .response
-                        .rect
                 }
             };
-            regs.push((format!("form.field.{}", fl.key), r, fl.label.clone()));
+            // The label is drawn in the left column, so the control itself has no name until it
+            // is given one.
+            if let Some(control) = fl.control() {
+                crate::a11y::labelled_field(&r, tr(&fl.label), control);
+            }
+            regs.push((format!("form.field.{}", fl.key), r.rect, fl.label.clone()));
             ui.end_row();
         }
     });
@@ -2015,17 +2012,9 @@ mod tests {
         let drawn: Vec<&str> = app.auto.elements.iter().map(|e| e.id.as_str()).collect();
         let prof = drawn.iter().position(|id| *id == "form.field.colorProfile").unwrap();
         assert_eq!(drawn.get(prof + 1).copied(), Some("form.field.toneMapHdr"), "the checkbox is not right after Assign Profile: {drawn:?}");
-        // A screen reader gets the label as the checkbox's name.
-        ctx.enable_accesskit();
-        let out = ctx.run_ui(Default::default(), |ui| {
-            app.auto.begin_frame();
-            crate::panels::dialogs::show(&mut app, ui.ctx());
-        });
-        let tree = out.platform_output.accesskit_update.expect("a frame drawn with the accessibility tree on");
-        let want = crate::i18n::tr("Tone Map HDR to SDR");
-        let names: Vec<&str> =
-            tree.nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::CheckBox).map(|(_, n)| n.label().unwrap_or_default()).collect();
-        assert!(names.contains(&want), "the form checkbox is not named by its label: {names:?}");
+        // A screen reader gets each label as its control's name: the checkbox's, Assume this
+        // frame rate's spin button, Matte color's text field and Assign Profile's drop-down.
+        assert_controls_named_by_labels(&mut app, &ctx);
 
         // Moving the selection away hides it and back restores the value edited in the dialog.
         let at = app.dialog_state.form.fields.iter().position(|f| f.key == "toneMapHdr").unwrap();
@@ -2046,6 +2035,117 @@ mod tests {
         app.session.execute("file.interpretFootage", params).unwrap();
         let Some(ItemKind::Footage(f)) = app.session.project.item(clip).map(|i| &i.kind) else { panic!("not footage") };
         assert!(!f.tone_map_hdr && f.color_profile == Some(ColorSpace::Rec2100Hlg));
+    }
+
+    /// Draws one frame of the open dialog with `input`, and returns what it gives the platform.
+    fn draw_dialog(app: &mut EffectcraftApp, ctx: &egui::Context, input: egui::RawInput) -> egui::PlatformOutput {
+        let mut out = ctx.run_ui(input, |ui| {
+            app.auto.begin_frame();
+            crate::panels::dialogs::show(app, ui.ctx());
+        });
+        out.textures_delta.clear();
+        out.platform_output
+    }
+
+    /// Draws the open form with the accessibility tree on and checks that every control the form
+    /// shows is named by its field's translated label, with the role its kind takes and what it
+    /// holds: a spin button's number, a text field's text, a check box's state, a drop-down's
+    /// whole choice.
+    fn assert_controls_named_by_labels(app: &mut EffectcraftApp, ctx: &egui::Context) {
+        use egui::accesskit::{Role, Toggled};
+        ctx.enable_accesskit();
+        // A dialog's first frame only measures it; the second one is what a screen reader reads.
+        draw_dialog(app, ctx, Default::default());
+        let tree = draw_dialog(app, ctx, Default::default()).accesskit_update.expect("a frame drawn with the accessibility tree on");
+        let f = &app.dialog_state.form;
+        let mut checked = 0;
+        for fl in f.fields.iter().filter(|fl| f.shows(fl)) {
+            let role = match &fl.kind {
+                FieldKind::Number { .. } => Role::SpinButton,
+                FieldKind::Text(_) | FieldKind::Path { .. } | FieldKind::SavePath(_) => Role::TextInput,
+                FieldKind::Bool(_) => Role::CheckBox,
+                FieldKind::Choice { .. } => Role::ComboBox,
+                FieldKind::StringList { .. } | FieldKind::Note(_) => continue,
+            };
+            let name = tr(&fl.label);
+            let named: Vec<&egui::accesskit::Node> = tree.nodes.iter().map(|(_, n)| n).filter(|n| n.role() == role && n.label() == Some(name)).collect();
+            let [node] = named.as_slice() else {
+                let roles: Vec<String> = tree.nodes.iter().map(|(_, n)| format!("{:?} {:?}", n.role(), n.label())).collect();
+                panic!("{}: {} {role:?} nodes named {name:?}, not one: {roles:?}", f.title, named.len());
+            };
+            match &fl.kind {
+                FieldKind::Number { value, .. } => assert_eq!(node.numeric_value(), Some(*value), "{name}"),
+                FieldKind::Text(s) | FieldKind::Path { value: s, .. } | FieldKind::SavePath(s) => assert_eq!(node.value(), Some(s.as_str()), "{name}"),
+                FieldKind::Bool(b) => assert_eq!(node.toggled(), Some(if *b { Toggled::True } else { Toggled::False }), "{name}"),
+                FieldKind::Choice { options, sel } => {
+                    assert_eq!(node.value(), Some(tr(&options[*sel].0)), "{name}");
+                    assert_eq!(node.is_expanded(), Some(false), "{name}: its list is closed");
+                }
+                FieldKind::StringList { .. } | FieldKind::Note(_) => {}
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "{}: no control was checked", f.title);
+    }
+
+    /// Text and path fields carry their labels too: Null Settings' Name holds the layer's name,
+    /// and a file to write (Export Adobe Premiere Pro Project's File) and a file to read (My
+    /// Custom RGB's ICC profile) are named apart from their Browse… buttons.
+    #[test]
+    fn form_text_and_path_fields_are_named_by_their_labels() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        app.session.execute("comp.new", json!({"name": "Spot", "width": 64, "height": 36, "frameRate": 25, "duration": 1})).unwrap();
+        app.session.execute("layer.newNull", json!({})).unwrap();
+        crate::menus::invoke(&mut app, &ctx, "layer.settings", json!({})).unwrap();
+        let null = app.session.active_comp().and_then(|c| c.layer(*app.session.state.selected_layers.first()?)).map(|l| l.name.clone());
+        assert!(
+            matches!(&app.dialog_state.form.fields[..], [Field { kind: FieldKind::Text(t), .. }] if Some(t) == null.as_ref()),
+            "Null Settings does not hold the layer's name {null:?}: {:?}",
+            app.dialog_state.form.fields
+        );
+        assert_controls_named_by_labels(&mut app, &ctx);
+        for (command, kind) in [("file.exportTimeline", "SavePath"), ("view.customRgb", "Path")] {
+            app.dialog = None;
+            crate::menus::invoke(&mut app, &ctx, command, json!({})).unwrap();
+            assert!(matches!(app.dialog, Some(Dialog::Form)), "{command}");
+            let has = |fl: &Field| matches!((&fl.kind, kind), (FieldKind::SavePath(_), "SavePath") | (FieldKind::Path { .. }, "Path"));
+            assert!(app.dialog_state.form.fields.iter().any(has), "{command} has no {kind} field");
+            assert_controls_named_by_labels(&mut app, &ctx);
+        }
+    }
+
+    /// A form's drop-down says it is expanded while its list is open, as a screen reader needs to
+    /// know where the choices went.
+    #[test]
+    fn a_form_choice_is_expanded_while_its_list_is_open() {
+        use egui::accesskit::Role;
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        app.session.execute("comp.new", json!({"name": "Spot", "width": 64, "height": 36, "frameRate": 25, "duration": 1})).unwrap();
+        crate::menus::invoke(&mut app, &ctx, "file.exportTimeline", json!({})).unwrap();
+        let label =
+            app.dialog_state.form.fields.iter().find(|fl| matches!(fl.kind, FieldKind::Choice { .. })).map(|fl| tr(&fl.label).to_string()).expect("a choice");
+        ctx.enable_accesskit();
+        let mut draw = |events: Vec<egui::Event>| {
+            let tree = draw_dialog(&mut app, &ctx, egui::RawInput { events, ..Default::default() })
+                .accesskit_update
+                .expect("a frame drawn with the accessibility tree on");
+            tree.nodes.into_iter().map(|(_, n)| n).find(|n| n.role() == Role::ComboBox && n.label() == Some(label.as_str()))
+        };
+        // A dialog's first frame only measures it.
+        draw(vec![]);
+        let closed = draw(vec![]).expect("the choice's node");
+        assert_eq!(closed.is_expanded(), Some(false), "{label}");
+        let b = closed.bounds().expect("the choice's bounds");
+        let at = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        draw(vec![egui::Event::PointerMoved(at), press(true)]);
+        draw(vec![press(false)]);
+        let open = draw(vec![]).expect("the choice's node");
+        assert_eq!(open.is_expanded(), Some(true), "{label}: its list is open");
     }
 
     /// Interpret Footage shows Cineon Settings for DPX footage only. The converted points show in

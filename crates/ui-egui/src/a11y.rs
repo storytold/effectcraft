@@ -129,14 +129,16 @@ pub(crate) fn choice_button(r: &Response, label: &str, description: &str, presse
     });
 }
 
-/// A drop-down: `label` says what it sets and `value` is what it is set to.
+/// A drop-down: `label` says what it sets and `value` is what it is set to. It is expanded while
+/// its list is open: egui's `ComboBox` and `Popup::menu` keep that list under the control's id.
 pub(crate) fn combo_box(r: &Response, label: &str, value: &str, enabled: bool) {
+    let open = egui::Popup::is_id_open(&r.ctx, egui::Popup::default_response_id(r));
     node(r, |n| {
         n.set_role(Role::ComboBox);
         n.set_label(label);
         n.set_value(value);
         n.set_has_popup(HasPopup::Menu);
-        n.set_expanded(false);
+        n.set_expanded(open);
         if !enabled {
             n.set_disabled();
         }
@@ -189,6 +191,34 @@ pub(crate) fn text_input(r: &Response, label: &str, text: &str) {
         n.set_label(label);
         n.set_value(text);
     });
+}
+
+/// What the control of a labelled row is, with what it holds, for [`labelled_field`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FieldControl<'a> {
+    /// A check box, checked or not.
+    CheckBox(bool),
+    /// A drop-down showing this choice (the whole text, also where the box cuts it short).
+    Choice(&'a str),
+    /// A text field holding this text.
+    Text(&'a str),
+    /// A number (a drag value or a slider): egui already gives it its role and numeric value.
+    Number,
+    /// A colour button holding this colour, as text.
+    Colour(&'a str),
+}
+
+/// Name the control of a row whose label is drawn beside it rather than on it (a form or a
+/// Settings row): without this, assistive technology finds a value with nothing saying what it
+/// sets. `label` is the translated label the row shows.
+pub(crate) fn labelled_field(r: &Response, label: &str, control: FieldControl<'_>) {
+    match control {
+        FieldControl::CheckBox(checked) => check_box(r, label, checked, true),
+        FieldControl::Choice(value) => combo_box(r, label, value, true),
+        FieldControl::Text(text) => text_input(r, label, text),
+        FieldControl::Number => name(r, label),
+        FieldControl::Colour(value) => name_value(r, label, value),
+    }
 }
 
 /// A progress bar: `fraction` 0..=1 and the sentence it shows.
