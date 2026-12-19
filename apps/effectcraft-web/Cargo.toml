@@ -19,6 +19,7 @@ craft-zip = { workspace = true }
 effectcraft-engine = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+crc32fast = "1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 effectcraft-host = { workspace = true }
@@ -30,7 +31,6 @@ effectcraft-ui-egui = { workspace = true }
 egui = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts", "wgpu"] }
 log = { workspace = true }
-crc32fast = "1"
 web-time = { workspace = true }
 # The wasm-bindgen CLI used by `cargo xtask web` must be exactly this version.
 wasm-bindgen = "=0.2.129"
