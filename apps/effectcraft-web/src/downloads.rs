@@ -526,7 +526,8 @@ mod tests {
         assert!(!item.accept(&d, 1), "even the first small frame must stay out");
         d.dismiss(earlier);
         assert!(!item.accept(&d, 1), "later modules cannot rescue a refused item");
-        let done = |id| ItemUpdate::Finished { id, status: RenderStatus::Done, seconds: 1.0, output: Some("new".into()), timing: None };
+        let done =
+            |id| ItemUpdate::Finished { id, status: RenderStatus::Done, seconds: 1.0, output: Some("new".into()), reused_exr_frames: false, timing: None };
         let mut first = done(1);
         item.update(&mut first, || "full".into());
         assert!(matches!(first, ItemUpdate::Finished { status: RenderStatus::Failed(_), output: None, .. }));

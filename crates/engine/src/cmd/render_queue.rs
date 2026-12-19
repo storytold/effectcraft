@@ -7,13 +7,15 @@
 //! To, Move, Apply Template and Log also take `items` (ids): one change to all of them, one undo
 //! step.
 
+use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{
     AlphaMode, AudioFormat, AudioOutput, Channels, ColorDepth, CurrentOrOff, DEFAULT_SEQUENCE_TEMPLATE, DEFAULT_TEMPLATE, EffectsMode, ExrBitDepth,
-    ExrCompression, FieldRender, OutputFormat, OutputModule, PostRenderAction, ProResProfile, Pulldown, RESIZE_PRESETS, RenderLog, RenderQuality,
+    ExrCompression, ExrSelection, FieldRender, OutputFormat, OutputModule, PostRenderAction, ProResProfile, Pulldown, RESIZE_PRESETS, RenderLog, RenderQuality,
     RenderQueueItem, RenderSettings, RenderStatus, ResizeQuality, SwitchOverride, TimeSpan, post_render_parse, without_project_extension,
 };
 use effectcraft_project::render_templates::{RenderTemplates, TemplateKind, TemplateSlot};
 use effectcraft_time::Tick;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, b_p, bad, comp_id, f_p, has_comp, str_p};
@@ -353,7 +355,7 @@ fn apply_resize(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<()> {
     Ok(())
 }
 
-/// OpenEXR `exrCompression` and `exrBitDepth`.
+/// OpenEXR `exrCompression`, `exrBitDepth` and `exrSelection`.
 fn apply_exr(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<()> {
     if let Some(c) = enum_p(p, "exrCompression", cmd, ExrCompression::from_name, EXR_COMPRESSIONS)? {
         om.exr_compression = c;
@@ -361,12 +363,33 @@ fn apply_exr(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<()> {
     if let Some(d) = enum_p(p, "exrBitDepth", cmd, ExrBitDepth::from_name, "half|float")? {
         om.exr_bit_depth = d;
     }
+    if let Some(value) = p.get("exrSelection") {
+        if !value.is_object() && !value.is_null() {
+            return Err(bad(cmd, "exrSelection must be an object or null"));
+        }
+        om.exr_selection = Option::<ExrSelection>::deserialize(value).map_err(|e| bad(cmd, format!("exrSelection: {e}")))?;
+    }
+    Ok(())
+}
+
+fn validate_exr(om: &OutputModule, comp: Option<&Comp>, cmd: &str) -> Result<()> {
+    if om.format != OutputFormat::ExrSequence {
+        return Ok(());
+    }
+    if let Some(selection) = &om.exr_selection {
+        if let Some(comp) = comp {
+            selection.validate(comp).map_err(|e| bad(cmd, e))?;
+        }
+        if selection.depth && om.exr_compression.is_lossy(ExrBitDepth::Float) {
+            return Err(bad(cmd, "The OpenEXR Z channel requires lossless 32-bit float compression"));
+        }
+    }
     Ok(())
 }
 
 /// Apply Output Module parameters (`template` first). `roi`: the viewer's region of interest
 /// (captured by `crop.useRoi`).
-fn apply_output(om: &mut OutputModule, templates: &RenderTemplates, roi: Option<[f64; 4]>, p: &Value, cmd: &str) -> Result<bool> {
+fn apply_output(om: &mut OutputModule, comp: Option<&Comp>, templates: &RenderTemplates, roi: Option<[f64; 4]>, p: &Value, cmd: &str) -> Result<bool> {
     let mut any = false;
     if let Some(t) = str_p(p, "template") {
         let t = templates.output_module(t).ok_or_else(|| bad(cmd, format!("no Output Module template “{t}”")))?;
@@ -455,6 +478,7 @@ fn apply_output(om: &mut OutputModule, templates: &RenderTemplates, roi: Option<
         // The format's extension exactly once (`Comp 2.mov.mov` → `Comp 2.mov`).
         om.output = om.format.with_extension(&om.output);
     }
+    validate_exr(om, comp, cmd)?;
     if *om != before {
         // Output To alone doesn't make the module custom.
         let mut o = om.clone();
@@ -635,7 +659,7 @@ fn add_one(s: &mut Session, cid: effectcraft_project::ItemId, p: &Value) -> Resu
     if let Some(object) = output_params.as_object_mut() {
         object.remove("template");
     }
-    apply_output(&mut it.output, &templates, s.state.region_of_interest, &output_params, "renderQueue.add")?;
+    apply_output(&mut it.output, s.project.comp(cid), &templates, s.state.region_of_interest, &output_params, "renderQueue.add")?;
     if str_p(p, "output").or(str_p(p, "path")).is_none() {
         s.avoid_sources(&mut it);
     }
@@ -725,6 +749,13 @@ fn set_output_module(s: &mut Session, p: &Value) -> Result<Value> {
     if !any && post.is_none() {
         return Err(bad(C, "nothing to change"));
     }
+    for (i, m, om) in &modules {
+        if *m == 0 || post.is_some() {
+            let item = &s.project.render_queue[*i];
+            let primary = if *m == 0 { om } else { &item.output };
+            crate::render_queue::validate_post_render_output(primary, post.unwrap_or(item.post_render)).map_err(|e| bad(C, e))?;
+        }
+    }
     s.edit("Output Module Settings", None, |proj, _| {
         for (i, m, om) in modules {
             let it = &mut proj.render_queue[i];
@@ -741,8 +772,10 @@ fn set_output_module(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Item `i`'s module `m` with the changes of `p`, and whether there were any.
 fn output_module_change(s: &Session, i: usize, m: usize, p: &Value) -> Result<(OutputModule, bool)> {
-    let mut om = module_ref(&s.project.render_queue[i], m).clone();
-    let changed = apply_output(&mut om, &s.project.render_templates, s.state.region_of_interest, p, "renderQueue.setOutputModule")?;
+    let item = &s.project.render_queue[i];
+    let comp = s.project.comp(item.comp);
+    let mut om = module_ref(item, m).clone();
+    let changed = apply_output(&mut om, comp, &s.project.render_templates, s.state.region_of_interest, p, "renderQueue.setOutputModule")?;
 
     // When aspect is locked, an explicit height-only edit must drive the size.
     // frame_size() derives height from width; calculate the matching width from the
@@ -751,8 +784,7 @@ fn output_module_change(s: &Session, i: usize, m: usize, p: &Value) -> Result<(O
         p.get("resizeWidth").is_some() || p.get("resize").and_then(Value::as_object).is_some_and(|r| r.contains_key("width") || r.contains_key("preset"));
     let height_given = p.get("resizeHeight").is_some() || p.get("resize").and_then(Value::as_object).is_some_and(|r| r.contains_key("height"));
     if om.resize.enabled && om.resize.lock_aspect && height_given && !width_given {
-        let item = &s.project.render_queue[i];
-        let comp = s.project.comp(item.comp).ok_or(EngineError::NoComp)?;
+        let comp = comp.ok_or(EngineError::NoComp)?;
         let (w, h) = item.settings.output_size(comp);
         let mut crop_only = om.clone();
         crop_only.resize.enabled = false;
@@ -775,13 +807,17 @@ fn set_output(s: &mut Session, p: &Value) -> Result<Value> {
     let mut modules = Vec::with_capacity(ix.len());
     for i in &ix {
         let m = module_p(s, *i, p, C)?;
-        let mut om = module_ref(&s.project.render_queue[*i], m).clone();
+        let item = &s.project.render_queue[*i];
+        let mut om = module_ref(item, m).clone();
         let out = match (folder, path) {
             (Some(f), _) => in_folder(&om.output, f),
             (None, Some(path)) => path.to_string(),
             (None, None) => return Err(bad(C, "pass `path` (file path or template) or `folder`")),
         };
-        apply_output(&mut om, &s.project.render_templates, None, &json!({"output": out}), C)?;
+        apply_output(&mut om, s.project.comp(item.comp), &s.project.render_templates, None, &json!({"output": out}), C)?;
+        if m == 0 {
+            crate::render_queue::validate_post_render_output(&om, item.post_render).map_err(|e| bad(C, e))?;
+        }
         modules.push((*i, m, om));
     }
     s.edit("Output To", None, |proj, _| {
@@ -967,7 +1003,7 @@ fn add_output_module(s: &mut Session, p: &Value) -> Result<Value> {
             None => format!("{}_{n}", om.output),
         };
     }
-    apply_output(&mut om, &s.project.render_templates, s.state.region_of_interest, p, "render.addOutputModule")?;
+    apply_output(&mut om, s.project.comp(it.comp), &s.project.render_templates, s.state.region_of_interest, p, "render.addOutputModule")?;
     s.edit("Add Output Module", None, |proj, _| {
         let it = &mut proj.render_queue[i];
         it.extra_outputs.push(om);
@@ -982,17 +1018,19 @@ fn add_output_module(s: &mut Session, p: &Value) -> Result<Value> {
 /// Composition ▸ Pre-render…: queue the comp with a lossless-with-alpha module whose post-render
 /// action imports the result and replaces the comp's uses.
 fn pre_render(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "render.preRender";
     let cid = s.comp_for_queue(p)?;
     let mut it = RenderQueueItem::new(0, cid);
     let templates = s.project.render_templates.clone();
     it.settings = templates.default_render_settings(TemplateSlot::PreRender);
     it.output = templates.default_output_module(TemplateSlot::PreRender);
     it.output.output = "[compName]_prerender.[fileExtension]".into();
-    apply_output(&mut it.output, &templates, s.state.region_of_interest, p, "render.preRender")?;
+    apply_output(&mut it.output, s.project.comp(cid), &templates, s.state.region_of_interest, p, C)?;
+    it.post_render = PostRenderAction::ImportAndReplace;
+    crate::render_queue::validate_post_render_output(&it.output, it.post_render).map_err(|e| bad(C, e))?;
     if str_p(p, "output").or(str_p(p, "path")).is_none() {
         s.avoid_sources(&mut it);
     }
-    it.post_render = PostRenderAction::ImportAndReplace;
     let id = s.edit("Pre-render", None, |proj, _| {
         it.id = proj.render_queue.iter().map(|i| i.id).max().unwrap_or(0) + 1;
         let id = it.id;
@@ -1017,7 +1055,7 @@ fn save_current_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let mut item = RenderQueueItem::new(0, cid);
     item.output = OutputModule::for_format(format);
     item.output.output = path.clone();
-    if let Some(refusal) = s.check_outputs(&[vec![(item.clone(), path.clone())]]).first() {
+    if let Some(refusal) = s.check_outputs(&[vec![crate::render_queue::RenderOutput { item: item.clone(), path: path.clone(), module: 0 }]]).first() {
         return Err(EngineError::Other(refusal.reason.clone()));
     }
     let job = crate::ExportJob {
@@ -1114,7 +1152,15 @@ fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
                 (None, None) => t.default_output_module(TemplateSlot::Movie),
             };
             if params.is_object() {
-                apply_output(&mut om, &t, s.state.region_of_interest, &params, C)?;
+                let comp = item.and_then(|i| s.project.render_queue.get(i)).and_then(|it| s.project.comp(it.comp));
+                apply_output(&mut om, comp, &t, s.state.region_of_interest, &params, C)?;
+            }
+            // Layer IDs belong to one composition. A template can select all layers dynamically.
+            if let Some(selection) = &mut om.exr_selection {
+                selection.layers.clear();
+                if !selection.composite && !selection.depth && !selection.all_layers {
+                    om.exr_selection = selection.multipart.then_some(ExrSelection { multipart: true, ..ExrSelection::default() });
+                }
             }
             // Templates name files after the composition, not a particular path.
             om.output = if om.format.is_sequence() { DEFAULT_SEQUENCE_TEMPLATE } else { DEFAULT_TEMPLATE }.into();
@@ -1175,11 +1221,19 @@ fn apply_template(s: &mut Session, p: &Value) -> Result<Value> {
     let mut modules = Vec::with_capacity(ix.len());
     for i in &ix {
         let m = module_p(s, *i, p, C)?;
-        let om = tpl.as_ref().map(|tpl| {
-            let mut om = module_ref(&s.project.render_queue[*i], m).clone();
-            apply_om_template(&mut om, tpl);
-            om
-        });
+        let item = &s.project.render_queue[*i];
+        let om = match &tpl {
+            Some(tpl) => {
+                let mut om = module_ref(item, m).clone();
+                apply_om_template(&mut om, tpl);
+                validate_exr(&om, s.project.comp(item.comp), C)?;
+                if m == 0 {
+                    crate::render_queue::validate_post_render_output(&om, item.post_render).map_err(|e| bad(C, e))?;
+                }
+                Some(om)
+            }
+            None => None,
+        };
         modules.push((*i, m, om));
     }
     s.edit("Apply Template", None, |proj, _| {
@@ -1241,7 +1295,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Render Queue",
             ["Composition"],
             ["Cmd+M", "Cmd+Shift+/"],
-            "{comp?: id|name, comps?: [id|name, …] (one item each, one undo step), template?: Render Settings template, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, output?: path|template, log?: errorsOnly|plusSettings|plusPerFrameInfo, quality?: best|draft|1-100 (jpeg, webm), resolution?: full|half|third|quarter|scale, proxyUse?, effects?, solo?, guideLayers?, colorDepth?, frameBlending?, fieldRender?, pulldown?, motionBlur?, timeSpan?: workArea|comp|custom, start?: s, end?: s, duration?: s, frameRate?: fps|null, skipExisting?: bool, storageOverflow?: bool, channels?: rgb|rgba|alpha, color?, bitrate?: kbps, webmBitrate?, keyframeInterval?, proresProfile?, exrCompression?, exrBitDepth?, profile?, level?, rateControl?, webmCodec?, audioBitrate?, opusApplication?, crop?, resize?, includeProjectLink?, audio?: auto|on|off, sampleRate?, audioChannels?, audioFormat?, loop?: bool (values as in setRenderSettings / setOutputModule)}",
+            "{comp?: id|name, comps?: [id|name, …] (one item each, one undo step), template?: Render Settings template, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, output?: path|template, log?: errorsOnly|plusSettings|plusPerFrameInfo, quality?: best|draft|1-100 (jpeg, webm), resolution?: full|half|third|quarter|scale, proxyUse?, effects?, solo?, guideLayers?, colorDepth?, frameBlending?, fieldRender?, pulldown?, motionBlur?, timeSpan?: workArea|comp|custom, start?: s, end?: s, duration?: s, frameRate?: fps|null, skipExisting?: bool, storageOverflow?: bool, channels?: rgb|rgba|alpha, color?, bitrate?: kbps, webmBitrate?, keyframeInterval?, proresProfile?, exrCompression?, exrBitDepth?, exrSelection?: {composite?: bool, layers?: [LayerId], allLayers?: bool, depth?: bool, multipart?: bool}|null, profile?, level?, rateControl?, webmCodec?, audioBitrate?, opusApplication?, crop?, resize?, includeProjectLink?, audio?: auto|on|off, sampleRate?, audioChannels?, audioFormat?, loop?: bool (values as in setRenderSettings / setOutputModule)}",
             can_add,
             add
         ),
@@ -1269,7 +1323,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Output Module Settings...",
             [],
             None,
-            "{item?|index?|items?: [id, …], module?: n (1 = first), template?: name, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, channels?: rgb|rgba|alpha, color?: straight|premultiplied, quality?: 1-100, bitrate?: kbps, webmBitrate?: bool, keyframeInterval?: frames (0 = auto), proresProfile?: proxy|lt|standard|hq|4444|4444xq, exrCompression?: none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab (OpenEXR, scan lines; default zip; lossy: pxr24 on float, b44/b44a on half, dwaa/dwab), exrBitDepth?: half|float (OpenEXR; default float), profile?: main|main10 (HEVC/AV1), level?: auto|4.1, rateControl?: bitrate|quality, webmCodec?: vp9|av1, audioBitrate?: Opus kbps, opusApplication?: audio|voice, crop?: bool|{useRoi?, roi?, top?, left?, bottom?, right?}, cropTop?, cropLeft?, cropBottom?, cropRight?, resize?: bool|{preset?, width?, height?, lockAspect?, quality?: low|high}, resizeWidth?, resizeHeight?, postRenderAction?: none|import|importAndReplace|setProxy, includeProjectLink?: bool, audio?: auto|on|off, sampleRate?, audioChannels?: mono|stereo, audioFormat?: 16|24|32, loop?: bool, output?}",
+            "{item?|index?|items?: [id, …], module?: n (1 = first), template?: name, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, channels?: rgb|rgba|alpha, color?: straight|premultiplied, quality?: 1-100, bitrate?: kbps, webmBitrate?: bool, keyframeInterval?: frames (0 = auto), proresProfile?: proxy|lt|standard|hq|4444|4444xq, exrCompression?: none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab (OpenEXR, scan lines; default zip; lossy: pxr24 on float, b44/b44a on half, dwaa/dwab), exrBitDepth?: half|float (OpenEXR; default float), exrSelection?: {composite?: bool, layers?: [LayerId], allLayers?: bool, depth?: bool, multipart?: bool}|null (defaults to a single-part composite, allLayers selects eligible layers at render time and excludes explicit layers, multipart uses separate parts, Z requires lossless float compression), profile?: main|main10 (HEVC/AV1), level?: auto|4.1, rateControl?: bitrate|quality, webmCodec?: vp9|av1, audioBitrate?: Opus kbps, opusApplication?: audio|voice, crop?: bool|{useRoi?, roi?, top?, left?, bottom?, right?}, cropTop?, cropLeft?, cropBottom?, cropRight?, resize?: bool|{preset?, width?, height?, lockAspect?, quality?: low|high}, resizeWidth?, resizeHeight?, postRenderAction?: none|import|importAndReplace|setProxy, includeProjectLink?: bool, audio?: auto|on|off, sampleRate?, audioChannels?: mono|stereo, audioFormat?: 16|24|32, loop?: bool, output?}",
             has_items,
             set_output_module
         ),
@@ -1287,11 +1341,19 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Output Module",
             ["Composition"],
             None,
-            "{item?|index? (default: the last item), format?, output?, channels?, quality?, bitrate?, proresProfile?, exrCompression?, exrBitDepth?, audio?}",
+            "{item?|index? (default: the last item), format?, output?, channels?, quality?, bitrate?, proresProfile?, exrCompression?, exrBitDepth?, exrSelection?: {composite?: bool, layers?: [LayerId], allLayers?: bool, depth?: bool, multipart?: bool}|null, audio?}",
             has_items,
             add_output_module
         ),
-        cmd!("render.preRender", "Pre-render...", ["Composition"], None, "{comp?, output?: path|template, format?}", can_add, pre_render),
+        cmd!(
+            "render.preRender",
+            "Pre-render...",
+            ["Composition"],
+            None,
+            "{comp?, output?: path|template, format?, exrCompression?, exrBitDepth?, exrSelection?: {composite?: true, layers?: [LayerId], allLayers?: bool, depth?: bool, multipart?: bool}|null}",
+            can_add,
+            pre_render
+        ),
         cmd!("render.saveCurrentPreview", "Save Current Preview...", ["Composition"], None, "{comp?, path}", has_comp, save_current_preview),
         cmd!(
             "renderQueue.move",
@@ -1321,7 +1383,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Template...",
             [],
             None,
-            "{kind: renderSettings|outputModule, name, item?|index? (save from this item), from?: template to copy, module?, params?: {setRenderSettings / setOutputModule keys}}",
+            "{kind: renderSettings|outputModule, name, item?|index? (save from this item), from?: template to copy, module?, params?: {setRenderSettings / setOutputModule keys} (OpenEXR layers are item-specific)}",
             always,
             save_template
         ),

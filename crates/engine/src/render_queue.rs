@@ -7,6 +7,7 @@
 //! it reports progress through [`JobShared`], and [`Session::poll_render`] copies item status /
 //! start time / render time back into the project.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -103,6 +104,9 @@ pub struct ExportResult {
     pub bytes: u64,
     pub seconds: f64,
     pub audio: bool,
+    /// At least one sequence frame was kept by Skip Existing Files.
+    #[serde(skip)]
+    pub reused_frames: bool,
     /// The render log written next to the output, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log: Option<String>,
@@ -216,9 +220,11 @@ pub enum ItemUpdate {
         status: RenderStatus,
         seconds: f64,
         output: Option<String>,
+        #[serde(default)]
+        reused_exr_frames: bool,
         /// Where the time went (done items only).
         #[serde(default)]
-        timing: Option<RenderTiming>,
+        timing: Option<Box<RenderTiming>>,
     },
 }
 
@@ -330,15 +336,39 @@ impl JobShared {
 pub struct RenderJob {
     pub shared: Arc<JobShared>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Items whose first rendered module is an EXR without the composition's picture.
+    without_composite: HashSet<u64>,
     /// Rendering in a worker ([`crate::offload`]).
     pub remote: Option<crate::offload::RemoteRender>,
+}
+
+fn includes_composite(output: &OutputModule) -> bool {
+    output.format != OutputFormat::ExrSequence || output.exr_selection.as_ref().is_none_or(|selection| selection.composite)
+}
+
+fn validate_post_render_composite(composite: bool, reused_exr_frames: bool, action: PostRenderAction) -> Result<(), &'static str> {
+    if matches!(action, PostRenderAction::ImportAndReplace | PostRenderAction::SetProxy) {
+        if !composite {
+            return Err("Include Composite in the first OpenEXR output to replace composition usage or set a proxy");
+        }
+        if reused_exr_frames {
+            return Err(
+                "The first OpenEXR output reused existing frames. Turn off Skip Existing Files and render again to replace composition usage or set a proxy",
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_post_render_output(output: &OutputModule, action: PostRenderAction) -> Result<(), &'static str> {
+    validate_post_render_composite(includes_composite(output), false, action)
 }
 
 impl RenderJob {
     /// A job record with no local thread or worker, sharing `shared`: lets a host (or a test
     /// built without an exporter) hold an active job without rendering.
     pub fn detached(shared: Arc<JobShared>) -> Self {
-        Self { shared, thread: None, remote: None }
+        Self { shared, thread: None, without_composite: HashSet::new(), remote: None }
     }
 
     pub fn is_finished(&self) -> bool {
@@ -355,6 +385,14 @@ impl RenderJob {
     }
 }
 
+/// One planned export, keeping its output module even when that module is split into segments.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RenderOutput {
+    pub(crate) item: RenderQueueItem,
+    pub(crate) path: String,
+    pub(crate) module: usize,
+}
+
 /// Everything the worker needs, detached from the session.
 struct Work {
     strict_footage: bool,
@@ -364,9 +402,8 @@ struct Work {
     accel: Option<Arc<dyn effectcraft_render::Accelerator>>,
     exporter: Arc<dyn Exporter>,
     storage: Option<Arc<dyn effectcraft_project::render_queue::StorageQuota>>,
-    /// Per queue item: one (item with that output module, resolved path) per output module
-    /// (and per segment, see [`Session::segments`]).
-    items: Vec<Vec<(RenderQueueItem, String)>>,
+    /// Per queue item: one export per output module or per segment.
+    items: Vec<Vec<RenderOutput>>,
     /// Settings ▸ General ▸ Switches Affect Nested Comps.
     nested_switches: bool,
     /// Settings ▸ Memory & CPU ▸ GPU Frames Rendered at Once.
@@ -456,7 +493,7 @@ pub(crate) async fn run_items(
     s: &Session,
     strict_footage: bool,
     exporter: Arc<dyn Exporter>,
-    items: Vec<Vec<(RenderQueueItem, String)>>,
+    items: Vec<Vec<RenderOutput>>,
     shared: &JobShared,
     notify: &mut dyn FnMut(&JobShared),
 ) {
@@ -485,9 +522,16 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
     let caches = RunCaches::new(w.cache_budget);
     let _run_end = RunEnd(w.accel.as_deref());
     for (k, modules) in w.items.iter().enumerate() {
-        let Some((item, output)) = modules.first() else { continue };
+        let Some(RenderOutput { item, path: output, .. }) = modules.first() else { continue };
         if shared.cancel.load(Ordering::Relaxed) {
-            lock(&shared.updates).push(ItemUpdate::Finished { id: item.id, status: RenderStatus::UserStopped, seconds: 0.0, output: None, timing: None });
+            lock(&shared.updates).push(ItemUpdate::Finished {
+                id: item.id,
+                status: RenderStatus::UserStopped,
+                seconds: 0.0,
+                output: None,
+                reused_exr_frames: false,
+                timing: None,
+            });
             continue;
         }
         let t1 = web_time::Instant::now();
@@ -512,11 +556,12 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         let mut r: Result<ExportResult, String> = Err("no output module".into());
         let renderer = Mutex::new(None);
         let mut completed_output_frames = 0u64;
-        for (mi, (mitem, path)) in modules.iter().enumerate() {
+        let mut reused_exr_frames = false;
+        for (index_in_item, RenderOutput { item: mitem, path, module }) in modules.iter().enumerate() {
             let output_start = web_time::Instant::now();
             let name = w.project.item(mitem.comp).map(|i| i.name.clone()).unwrap_or_default();
             let index = w.project.render_queue.iter().position(|i| i.id == mitem.id).map_or(0, |i| i + 1);
-            if mi != 0 {
+            if index_in_item != 0 {
                 {
                     let mut s = lock(&shared.state);
                     s.output = Some(path.clone());
@@ -541,7 +586,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 item: mitem,
                 path,
                 storage: w.storage.as_deref(),
-                label: format!("#{index} {name} (output module {})", mi + 1),
+                label: format!("#{index} {name} (output module {})", module + 1),
                 nested_switches: w.nested_switches,
                 caches: Some(&caches),
                 renderer: Some(&renderer),
@@ -564,14 +609,16 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                     !shared.cancel.load(Ordering::Relaxed)
                 })
                 .await;
-            // (the item's timing and output are those of the first output module's export; the
-            // others, and the later segments of a split output, are not part of it)
             match rr {
                 Ok(res) => {
                     // Publish the offset together with the next counter reset, even if
                     // no progress callback was observed for this segment.
                     completed_output_frames = completed_output_frames.saturating_add(res.frames);
-                    if mi == 0 {
+                    if *module == 0 && mitem.output.format == OutputFormat::ExrSequence {
+                        reused_exr_frames |= res.reused_frames;
+                    }
+                    // The item's output path and timing still refer to its first export.
+                    if index_in_item == 0 {
                         r = Ok(res);
                     }
                 }
@@ -583,11 +630,20 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         }
         let seconds = t1.elapsed().as_secs_f64();
         let up = match r {
-            Ok(res) => ItemUpdate::Finished { id: item.id, status: RenderStatus::Done, seconds, output: Some(res.path), timing: res.timing },
-            Err(e) if e == CANCELLED => ItemUpdate::Finished { id: item.id, status: RenderStatus::UserStopped, seconds, output: None, timing: None },
+            Ok(res) => ItemUpdate::Finished {
+                id: item.id,
+                status: RenderStatus::Done,
+                seconds,
+                output: Some(res.path),
+                reused_exr_frames,
+                timing: res.timing.map(Box::new),
+            },
+            Err(e) if e == CANCELLED => {
+                ItemUpdate::Finished { id: item.id, status: RenderStatus::UserStopped, seconds, output: None, reused_exr_frames: false, timing: None }
+            }
             Err(e) => {
                 log::warn!("render queue: item {} failed: {e}", item.id);
-                ItemUpdate::Finished { id: item.id, status: RenderStatus::Failed(e), seconds, output: None, timing: None }
+                ItemUpdate::Finished { id: item.id, status: RenderStatus::Failed(e), seconds, output: None, reused_exr_frames: false, timing: None }
             }
         };
         lock(&shared.updates).push(up);
@@ -774,12 +830,12 @@ impl Session {
         self.render_job.as_ref().and_then(|job| lock(&job.shared.updates).iter().rev().find_map(ItemUpdate::outcome)).or_else(|| self.last_render_item.clone())
     }
 
-    /// The (item, resolved output path) of each output of `it`: one per output module and, with
+    /// The planned exports for `it`: one per output module and, with
     /// Segment Sequences / Segment Movie Files, per segment. `formats`: the ones that can be
     /// written (`None`: all). Fails with the status the item gets instead.
-    pub(crate) fn outputs_of(&self, it: &RenderQueueItem, formats: Option<&[OutputFormat]>) -> Result<Vec<(RenderQueueItem, String)>, RenderStatus> {
+    pub(crate) fn outputs_of(&self, it: &RenderQueueItem, formats: Option<&[OutputFormat]>) -> Result<Vec<RenderOutput>, RenderStatus> {
         let mut modules = vec![];
-        for om in it.output_modules() {
+        for (module, om) in it.output_modules().enumerate() {
             let mut m = it.clone();
             m.output = om.clone();
             match self.resolve_output(&m) {
@@ -789,7 +845,7 @@ impl Session {
                     let bits =
                         if om.format == OutputFormat::ExrSequence { om.exr_bit_depth.bits() } else { output_bits(om.format, self.project.settings.bit_depth) };
                     let p = self.prefs.output_name(&p, bits);
-                    modules.extend(self.segments(&m, &p));
+                    modules.extend(self.segments(&m, &p).into_iter().map(|(item, path)| RenderOutput { item, path, module }));
                 }
                 Some(_) => return Err(RenderStatus::Failed(format!("{} export is not available", om.format.label()))),
                 None if self.project.comp(it.comp).is_none() => return Err(RenderStatus::Failed("composition missing".into())),
@@ -801,7 +857,7 @@ impl Session {
 
     /// What the next Render would write: for each queued item its [`Session::outputs_of`], and
     /// the status of each queued item that has none.
-    pub(crate) fn queued_outputs(&self, formats: &[OutputFormat]) -> (Vec<Vec<(RenderQueueItem, String)>>, Vec<(u64, RenderStatus)>) {
+    pub(crate) fn queued_outputs(&self, formats: &[OutputFormat]) -> (Vec<Vec<RenderOutput>>, Vec<(u64, RenderStatus)>) {
         let (mut items, mut problems) = (Vec::new(), Vec::new());
         for it in self.project.render_queue.iter().filter(|i| i.is_queued()) {
             match self.outputs_of(it, Some(formats)) {
@@ -945,7 +1001,7 @@ impl Session {
         if let Some(refusal) = crate::output_guard::duplicate_refusal(&duplicates) {
             return Err(refusal);
         }
-        items.retain(|modules| modules.first().is_none_or(|(it, _)| !refused.iter().any(|r| r.item == it.id)));
+        items.retain(|modules| modules.first().is_none_or(|o| !refused.iter().any(|r| r.item == o.item.id)));
         problems.extend(refused.iter().map(|r| (r.item, RenderStatus::Failed(r.reason.clone()))));
         if !problems.is_empty() {
             self.edit_without_undo(|p| {
@@ -975,11 +1031,12 @@ impl Session {
                 [first, ..] => format!("{} items were not rendered; first: {}", refused.len(), first.reason),
             });
         }
-        let ids: Vec<u64> = items.iter().filter_map(|m| m.first().map(|(i, _)| i.id)).collect();
+        let ids: Vec<u64> = items.iter().filter_map(|m| m.first().map(|o| o.item.id)).collect();
+        let without_composite = items.iter().filter_map(|m| m.first()).filter(|o| !includes_composite(&o.item.output)).map(|o| o.item.id).collect();
         if let Some(off) = offload {
             let id = crate::offload::next_id();
             let inbox = Arc::new(crate::offload::Inbox::default());
-            let modes: Vec<_> = items.iter().flatten().map(|(item, _)| item.settings.proxy_use).collect();
+            let modes: Vec<_> = items.iter().flatten().map(|o| o.item.settings.proxy_use).collect();
             let req = crate::offload::WorkerRequest {
                 id,
                 project: self.project.to_json(),
@@ -989,7 +1046,8 @@ impl Session {
             off.start(req, inbox.clone())?;
             let shared = Arc::new(JobShared::default());
             lock(&shared.state).items_total = ids.len();
-            self.render_job = Some(RenderJob { shared, thread: None, remote: Some(crate::offload::RemoteRender { id, inbox, ids: ids.clone() }) });
+            self.render_job =
+                Some(RenderJob { shared, thread: None, without_composite, remote: Some(crate::offload::RemoteRender { id, inbox, ids: ids.clone() }) });
             self.poll_render();
             return Ok(ids);
         }
@@ -1009,13 +1067,13 @@ impl Session {
         let shared = Arc::new(JobShared::default());
         if wait {
             effectcraft_render::passes::block_on(run_work(work, &shared, &mut |_| {}));
-            self.render_job = Some(RenderJob { shared, thread: None, remote: None });
+            self.render_job = Some(RenderJob { shared, thread: None, without_composite, remote: None });
         } else {
             let sh = shared.clone();
             let thread = std::thread::Builder::new()
                 .name("render-queue".into())
                 .spawn(move || {
-                    let pending: Vec<u64> = work.items.iter().filter_map(|modules| modules.first().map(|(item, _)| item.id)).collect();
+                    let pending: Vec<u64> = work.items.iter().filter_map(|modules| modules.first().map(|o| o.item.id)).collect();
                     if let Err(error) = crate::guard::guarded("render worker", || {
                         effectcraft_render::passes::block_on(run_work(work, &sh, &mut |_| {}));
                         Ok(())
@@ -1029,6 +1087,7 @@ impl Session {
                                     status: RenderStatus::Failed(error.to_string()),
                                     seconds: 0.0,
                                     output: None,
+                                    reused_exr_frames: false,
                                     timing: None,
                                 });
                             }
@@ -1037,7 +1096,7 @@ impl Session {
                     }
                 })
                 .map_err(|e| e.to_string())?;
-            self.render_job = Some(RenderJob { shared, thread: Some(thread), remote: None });
+            self.render_job = Some(RenderJob { shared, thread: Some(thread), without_composite, remote: None });
         }
         self.poll_render();
         Ok(ids)
@@ -1067,6 +1126,7 @@ impl Session {
                                 status: RenderStatus::UserStopped,
                                 seconds: 0.0,
                                 output: None,
+                                reused_exr_frames: false,
                                 timing: None,
                             });
                         }
@@ -1091,8 +1151,9 @@ impl Session {
         job.shared.update_reply(&updates);
         job.shared.record_outcomes(&updates);
         let changed = !updates.is_empty();
-        let mut post: Vec<(u64, String)> = vec![];
+        let mut post = vec![];
         if changed {
+            let without_composite = job.without_composite.clone();
             if let Some(last) = updates.iter().rev().find_map(ItemUpdate::outcome) {
                 self.last_render_item = Some(last);
             }
@@ -1107,7 +1168,7 @@ impl Session {
                                 i.last_timing = None;
                             }
                         }
-                        ItemUpdate::Finished { id, status, seconds, output, timing } => {
+                        ItemUpdate::Finished { id, status, seconds, output, reused_exr_frames, timing } => {
                             if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
                                 i.status = status.clone();
                                 // A rendered item is done: untick Render so the next Render does not take it again.
@@ -1118,11 +1179,11 @@ impl Session {
                                 if output.is_some() {
                                     i.last_output = output.clone();
                                 }
-                                i.last_timing = timing.clone();
+                                i.last_timing = timing.as_deref().cloned();
                                 if let (RenderStatus::Done, Some(o)) = (status, output)
                                     && !i.post_render.is_none()
                                 {
-                                    post.push((*id, o.clone()));
+                                    post.push((*id, o.clone(), !without_composite.contains(id), *reused_exr_frames));
                                 }
                             }
                         }
@@ -1160,8 +1221,8 @@ impl Session {
             self.events.push(Event::Toast { message: msg, error: failed > 0 });
             completed = Some(job.shared);
         }
-        for (id, path) in post {
-            if let Err(e) = self.post_render_action(id, &path) {
+        for (id, path, composite, reused_exr_frames) in post {
+            if let Err(e) = self.apply_post_render_action(id, &path, Some(composite), reused_exr_frames) {
                 self.events.push(Event::Toast { message: format!("Post-render action: {e}"), error: true });
             }
         }
@@ -1177,10 +1238,15 @@ impl Session {
     /// Usage swap every layer that used the rendered composition to the new footage (one undo
     /// step).
     pub fn post_render_action(&mut self, id: u64, path: &str) -> Result<Option<ItemId>, String> {
+        self.apply_post_render_action(id, path, None, false)
+    }
+
+    fn apply_post_render_action(&mut self, id: u64, path: &str, rendered_composite: Option<bool>, reused_exr_frames: bool) -> Result<Option<ItemId>, String> {
         let Some(item) = self.project.render_queue.iter().find(|i| i.id == id).cloned() else { return Ok(None) };
         if item.post_render.is_none() {
             return Ok(None);
         }
+        validate_post_render_composite(rendered_composite.unwrap_or_else(|| includes_composite(&item.output)), reused_exr_frames, item.post_render)?;
         // A rendered image sequence's first file brings the sequence.
         let footage = self.probe_footage(path)?;
         if item.post_render == PostRenderAction::SetProxy {
