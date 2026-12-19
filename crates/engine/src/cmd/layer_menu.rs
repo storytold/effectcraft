@@ -185,7 +185,10 @@ fn transform_member(prop: &str) -> Option<&'static str> {
 /// so an animated property gets a keyframe there. Locked layers are left out.
 fn step_transform(s: &mut Session, p: &Value, cmd: &str, member: &'static str, delta: f64) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
-    let ids = super::unlocked(s, cid, ids, cmd)?;
+    let mut ids = super::unlocked(s, cid, ids, cmd)?;
+    // A layer named twice (`["#1", "@7"]` for the same one) steps once.
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(*id));
     let t = s.time();
     let label = match member {
         "rotation" => "Rotation",
@@ -208,8 +211,12 @@ fn step_transform(s: &mut Session, p: &Value, cmd: &str, member: &'static str, d
                 ("rotation", KV::Scalar(v)) => KV::Scalar(v + delta),
                 _ => continue,
             };
+            // Only layers whose property changed: Opacity already at 100 doesn't, a new key does.
+            let before = pr.clone();
             pr.set_value_at(lt, next);
-            changed.push(lid.0);
+            if *pr != before {
+                changed.push(lid.0);
+            }
         }
         Ok(changed)
     })?;

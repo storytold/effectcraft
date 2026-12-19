@@ -300,7 +300,16 @@ fn keypad_steps_rotate_scale_and_fade_the_selected_layers() {
         s.execute("layer.opacityUp10", json!({})).unwrap();
     }
     assert!(get(&s, ids[0], "transform/opacity").as_f64() <= 100.0);
+    // At 100 nothing changes, and the result says so.
+    let r = s.execute("layer.opacityUp", json!({})).unwrap();
+    assert_eq!(r["changed"], json!([]), "{r}");
     s.execute("layer.opacityDown", json!({})).unwrap();
+    // A layer named twice steps once.
+    let one = get(&s, ids[1], "transform/rotation").as_f64();
+    s.execute("layer.rotateClockwise", json!({"layers": [ids[1], "#2"]})).unwrap();
+    let twice = get(&s, ids[1], "transform/rotation").as_f64();
+    s.execute("layer.rotateClockwise", json!({"layers": [ids[1]]})).unwrap();
+    assert!((twice - one - (get(&s, ids[1], "transform/rotation").as_f64() - twice)).abs() < 1e-9, "naming the layer twice turned it as far as naming it once");
     assert!(get(&s, ids[0], "transform/opacity").as_f64() < 100.0);
 
     // Animated: the step keys the current time.
