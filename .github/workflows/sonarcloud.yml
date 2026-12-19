@@ -38,10 +38,15 @@ jobs:
     # Track shared CI improvements on main.
     uses: storytold/craft-common-actions/.github/workflows/sonarcloud.yml@main
     with:
+      # Match the main gate and its glibc 2.39 render goldens.
+      runner: ubuntu-24.04
       timeout-minutes: 120
       fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
       # No dependency cache for the instrumented build: with the analysis on main and labelled PRs
       # only, its 1.46 GB entry is worth less than the room it takes in the 10 GB Actions cache that
       # the PR gates restore from. Each analysis builds its archive from source instead.
       build-cache: false
-    secrets: inherit
+    # Only the secrets the reusable workflow declares, not every repository secret.
+    secrets:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_CLOUD_PAT: ${{ secrets.SONAR_CLOUD_PAT }}

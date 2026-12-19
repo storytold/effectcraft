@@ -153,13 +153,25 @@ fn box_passes(img: &Image, rx: &[usize], ry: &[usize], repeat: bool) -> Image {
     a
 }
 
+/// Above this sigma (pixels) [`box_radii`] gives this sigma's radii: a numerical cap, since the
+/// `i64` arithmetic below overflows near 9e8. It isn't pixel-exact: with transparent edges each
+/// pass still divides by `2r + 1`, so a larger sigma would come out fainter. But boxes this wide
+/// dwarf any buffer ([`crate::MAX_PADDED_SIDE`]): each pass keeps at most 30 000 / (2e8 + 1) of
+/// a line, so three passes leave under 4e-12 of it either way.
+const MAX_BOX_SIGMA: f64 = 1e8;
+
 /// Box radii for `n` passes approximating a Gaussian of `sigma` (Kovesi / "boxes for Gauss").
+/// A NaN sigma doesn't blur, and a sigma above [`MAX_BOX_SIGMA`] blurs as that.
 pub fn box_radii(sigma: f64, n: usize) -> Vec<usize> {
-    if sigma <= 0.0 {
+    if sigma.is_nan() || sigma <= 0.0 || n == 0 {
         return vec![0; n];
     }
+    let sigma = sigma.min(MAX_BOX_SIGMA);
     let w_ideal = (12.0 * sigma * sigma / n as f64 + 1.0).sqrt();
     let mut wl = w_ideal.floor() as i64;
+    if wl <= 0 || wl >= 1 << 30 {
+        return vec![1 << 29; n];
+    }
     if wl % 2 == 0 {
         wl -= 1;
     }
@@ -228,8 +240,9 @@ pub fn gaussian_blur_unbounded_at(img: &Image, sigma_x: f64, sigma_y: f64, shift
 }
 
 /// Above this sigma (pixels) [`gaussian_blur_unbounded`] blurs as if it were this: far wider
-/// than any buffer ([`crate::MAX_PADDED_SIDE`]), and small enough for [`box_radii`]'s `i64`
-/// arithmetic (which overflows near 9e8).
+/// than any buffer ([`crate::MAX_PADDED_SIDE`]), so each pass keeps at most 30 000 / (2e7 + 1)
+/// of a line and a wider blur changes nothing visible. It sits below [`box_radii`]'s own cap,
+/// [`MAX_BOX_SIGMA`].
 const UNBOUNDED_SIGMA_MAX: f64 = 1e7;
 
 /// [`gaussian_blur`]'s box radii for `sigma` without the zero ones (each an identity), or
@@ -412,12 +425,12 @@ pub fn gaussian_blur_exact(img: &Image, sigma_x: f64, sigma_y: f64, repeat: bool
 /// Motion blur along `angle_deg` (0 = vertical in AE's Directional Blur, measured clockwise from
 /// up) over `length` pixels.
 pub fn directional_blur(img: &Image, angle_deg: f64, length: f64) -> Image {
-    if length < 0.5 {
+    if !(0.5..f64::INFINITY).contains(&length) || !angle_deg.is_finite() {
         return img.clone();
     }
     let a = angle_deg.to_radians();
     let (dx, dy) = (a.sin(), -a.cos());
-    let n = (length.ceil() as usize * 2 + 1).clamp(3, 257);
+    let n = (length.ceil() as usize).saturating_mul(2).saturating_add(1).clamp(3, 257);
     let mut out = Image::new(img.width, img.height);
     out.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
@@ -700,6 +713,45 @@ mod tests {
         let r = box_radii(10.0, 3);
         assert_eq!(r.len(), 3);
         assert!(r.iter().all(|&v| (7..=10).contains(&v)), "{r:?}");
+    }
+
+    #[test]
+    fn huge_blur_parameters_do_not_overflow() {
+        let mut img = Image::new(3, 3);
+        img.set(1, 1, [1.0; 4]);
+        let r = box_radii(2e6, 3);
+        assert!(r.iter().all(|&v| (1_999_999..=2_000_001).contains(&v)), "{r:?}");
+        for v in [2e9, 1e19, f64::INFINITY] {
+            let g = gaussian_blur(&img, v, v, false);
+            assert_eq!((g.width, g.height), (3, 3), "gaussian {v}");
+            assert!(g.data.iter().flatten().all(|c| c.is_finite()), "gaussian {v}");
+            let d = directional_blur(&img, 0.0, v);
+            assert_eq!((d.width, d.height), (3, 3), "directional {v}");
+            assert!(d.data.iter().flatten().all(|c| c.is_finite()), "directional {v}");
+            assert_eq!(img.sample_bilinear(v, v), [0.0; 4], "sample {v}");
+        }
+        assert_eq!(img.sample_bilinear(f64::NAN, 0.5), [0.0; 4]);
+    }
+
+    /// #3816: a sigma past what `i64` holds (from an expression or a file value) gives the
+    /// radii of the largest sigma that blurs, not an overflow; NaN doesn't blur, and no passes
+    /// give no radii.
+    #[test]
+    fn huge_sigma_radii_are_capped() {
+        let cap = box_radii(1e8, 3);
+        for sigma in [1e9, 1e300, f64::MAX, f64::INFINITY] {
+            assert_eq!(box_radii(sigma, 3), cap, "sigma {sigma}");
+        }
+        assert_eq!(box_radii(f64::NAN, 3), vec![0; 3]);
+        assert!(box_radii(10.0, 0).is_empty());
+        let mut img = Image::new(5, 5);
+        img.set(2, 2, [1.0; 4]);
+        for sigma in [1e9, f64::INFINITY] {
+            for repeat in [false, true] {
+                let b = gaussian_blur(&img, sigma, sigma, repeat);
+                assert!(b.data.iter().flatten().all(|v| v.is_finite()), "sigma {sigma} repeat {repeat}");
+            }
+        }
     }
 
     /// #3464: moving the image before [`gaussian_blur_unbounded`] and blurring it moved with

@@ -643,6 +643,41 @@ fn extractor_copy_reads_the_current_input_not_the_footage_plane() {
 }
 
 #[test]
+fn extractor_encodes_named_color_without_encoding_data_copied_channels_or_alpha() {
+    use effectcraft_color::ColorSpace;
+
+    let mut aux = AuxChannels::new(1, 1, 1.0);
+    aux.channels = vec![
+        ("Pass.R".into(), vec![0.25]),
+        ("Pass.B".into(), vec![-0.2]),
+        ("Coverage".into(), vec![0.5]),
+        ("Normal.Y".into(), vec![0.3]),
+        ("Depth.R".into(), vec![0.3]),
+        ("CryptoObject00.G".into(), vec![0.3]),
+    ];
+    aux.manifests = vec![("CryptoObject".into(), vec![])];
+    let host = AuxHost(Arc::new(aux));
+    let input = Image::filled(1, 1, [0.1, 0.3, 0.2, 1.0]);
+    let mut params = [
+        ("red", Value::Str("Pass.R".into())),
+        ("green", Value::Str(EXTRACTOR_COPY.into())),
+        ("blue", Value::Str("Pass.B".into())),
+        ("alpha", Value::Str("Coverage".into())),
+    ];
+    for space in [None, Some(ColorSpace::Srgb), Some(ColorSpace::Rec709)] {
+        let env = EffectEnv { host: Some(&host), linear_aux_encoding: space, ..Default::default() };
+        for data in [EXTRACTOR_COPY, "Normal.Y", "Depth.R", "CryptoObject00.G"] {
+            params[1].1 = Value::Str(data.into());
+            let px = run_fx("ec.3d.extractor", &params, input.clone(), 0.0, env).img.get(0, 0);
+            let decode = |value| space.map_or(value, |space| space.curve().decode(value));
+            assert!((decode(px[0] / px[3]) - 0.25).abs() < 1e-6);
+            assert!((decode(px[2] / px[3]) + 0.2).abs() < 1e-6);
+            assert_eq!((px[1], px[3]), (0.15, 0.5), "{data}");
+        }
+    }
+}
+
+#[test]
 fn channel_extract_antialias_averages_sub_pixels() {
     // Depth at twice the layer resolution, alternating 0 / 1000 per aux column.
     let mut a = AuxChannels::new(40, 20, 2.0);

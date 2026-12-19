@@ -306,6 +306,75 @@ fn a_drag_keeps_its_control_past_the_window_edge() {
     h.state_mut().session.execute("scriptui.close", json!({})).unwrap();
 }
 
+#[test]
+fn a_custom_control_receives_drags_after_its_dock_scrolls() {
+    use effectcraft_engine::config::{ConfigStore, MemoryConfig};
+    use std::sync::Arc;
+
+    let mut h = harness();
+    let store = Arc::new(MemoryConfig::default());
+    store
+        .write(
+            "Scripts/ScriptUI Panels/Scrolled Pad.jsx",
+            r#"
+                var p = this;
+                p.orientation = "column";
+                p.add("group").preferredSize = [100, 1100];
+                var pad = p.add("group", undefined, undefined, { name: "pad" });
+                pad.preferredSize = [100, 100];
+                pad.onDraw = function () { this.graphics.rectPath(0, 0, 100, 100); };
+                var log = p.add("statictext", undefined, "", { name: "log" });
+                log.preferredSize = [130, 20];
+                pad.addEventListener("mousedown", function (e) { log.text = "down " + Math.round(e.clientY); });
+                pad.addEventListener("mousemove", function (e) { if (e.buttons) log.text += "|move"; });
+                pad.addEventListener("mouseup", function (e) { log.text += "|up " + Math.round(e.clientY); });
+                // The host gives the panel the dock's height on resize. Keep this script's
+                // canvas taller than the dock so the pad can scroll into view.
+                p.onResize = function () {
+                    p.size = [p.size.width, Math.max(p.size.height, 1280)];
+                    p.layout.layout(true);
+                };
+                p.layout.layout(true);
+            "#,
+        )
+        .unwrap();
+    h.state_mut().session.config = Some(store);
+    h.state_mut().session.execute("window.scriptPanel", json!({"name": "Scrolled Pad.jsx"})).unwrap();
+    h.run_steps(4);
+    let win = h.state().session.script_ui.windows.iter().find(|w| w.script == "Scrolled Pad.jsx").unwrap().id;
+    let pad = format!("scriptui.{win}.pad");
+    let dock = rect(&h, &format!("scriptui.{win}"));
+    assert!(!dock.contains(rect(&h, &pad).center()));
+    h.input_mut().events.extend([
+        Event::PointerMoved(dock.center()),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -4000.0),
+            modifiers: Default::default(),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        },
+    ]);
+    h.run_steps(20);
+
+    let scrolled = rect(&h, &pad);
+    let from = scrolled.min + vec2(20.0, 18.0);
+    let to = from + vec2(0.0, 36.0);
+    assert!(dock.contains(from) && dock.contains(to), "the scroll brings the pad {scrolled:?} inside the dock {dock:?}");
+    h.input_mut().events.push(Event::PointerMoved(from));
+    h.run_steps(1);
+    h.input_mut().events.push(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.run_steps(1);
+    h.input_mut().events.push(Event::PointerMoved(to));
+    h.run_steps(1);
+    h.input_mut().events.push(Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(3);
+
+    let log = &h.state().session.script_ui.window(win).unwrap().root.lookup(&json!("log")).unwrap().text;
+    assert_eq!(log, "down 18|move|up 54");
+    assert_eq!(rect(&h, &pad), scrolled, "the pad handles the drag without panning its scroll area");
+}
+
 /// #2585: a window the host resizes takes the size, lays out again and runs onResize; a docked
 /// ScriptUI panel gets its dock's size that way.
 #[test]

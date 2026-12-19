@@ -171,6 +171,17 @@ fn frame_messages_are_tagged_on_the_wire() {
         let a = serde_json::to_string(&m).unwrap();
         assert!(a.starts_with("{\"type\":"), "{a}");
     }
+    for r in [
+        FrameReply::Frame { id: 1, width: 2, height: 3, ms: 4.5, passes: 2, gpu: true, half: false, layer_misses: vec!["0a".into()], layer_hits: vec![] },
+        FrameReply::Frame { id: 1, width: 2, height: 3, ms: 4.5, passes: 2, gpu: true, half: true, layer_misses: vec!["0a".into()], layer_hits: vec![] },
+        FrameReply::Stored { key: "00ff".into(), bytes: 9, layer: false },
+        FrameReply::Stored { key: "00fe".into(), bytes: 8, layer: true },
+        FrameReply::Info { gpu: Some("Adapter (BrowserWebGpu)".into()), error: None },
+        FrameReply::Failed { id: 1, error: "x".into(), stale: true },
+        FrameReply::Resync { error: "y".into() },
+    ] {
+        assert_eq!(round(&r), r);
+    }
 }
 
 /// An accelerator with deferred readbacks: a GPU effect chain is "read back" one
@@ -202,7 +213,7 @@ impl Accelerator for Deferred {
         None
     }
     fn supports_effect(&self, id: &str) -> bool {
-        effectcraft_effects::GPU_EFFECTS.contains(&id)
+        effectcraft_effects::is_gpu_effect(id)
     }
     fn effects(&self, chain: &[effectcraft_render::FxStep], buf: &effectcraft_effects::Buf, levels: Option<f32>) -> Option<effectcraft_effects::Buf> {
         use std::hash::{Hash, Hasher};
@@ -252,6 +263,12 @@ impl Accelerator for Deferred {
     fn miss_gate(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
         Some(self.gate.clone())
     }
+}
+
+#[test]
+fn blocking_exports_do_not_wait_for_deferred_readbacks() {
+    let acc = Deferred::default();
+    assert!(effectcraft_render::passes::for_blocking_export(Some(&acc)).is_none());
 }
 
 #[test]

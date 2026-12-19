@@ -1548,6 +1548,61 @@ fn sample_image_reads_rendered_pixels() {
     assert_close!(f.num(&code("thisComp.layer(\"B\").sampleImage([-50, -50])"), 0.0), 0.0);
 }
 
+#[test]
+fn sample_image_maps_shape_points_into_composition_effect_pixels() {
+    let mut f = fx();
+    let spec = effectcraft_effects::find("ec.generate.gradientramp").unwrap();
+    let effect = effectcraft_effects::instantiate(spec, &mut Ids(&mut f.p.next_id), spec.name, [200.0, 100.0]);
+    f.p.comp_mut(f.cid).unwrap().layer_mut(f.shape).unwrap().props.sub_mut("effects").unwrap().children.push(effect.into());
+    let mut samples = Vec::new();
+    for y in [20.0, 80.0] {
+        f.p.comp_mut(f.cid).unwrap().layer_mut(f.shape).unwrap().props.prop_mut(POS).unwrap().value = Value::Vec3([160.0, y, 0.0]);
+        let comp = f.p.comp(f.cid).unwrap();
+        let layer = comp.layer(f.shape).unwrap();
+        let ctx = EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO);
+        let post = crate::sample::sample_image(ctx, f.cid, layer, [0.0; 2], [0.5; 2], true, 0.0).unwrap();
+        let source = crate::sample::sample_image(ctx, f.cid, layer, [0.0; 2], [0.5; 2], false, 0.0).unwrap();
+        assert!(source[0] > 0.99 && source[1] < 0.01 && source[3] > 0.99, "bare shape source {source:?}");
+        assert!(post[3] > 0.99);
+        samples.push(post[0]);
+    }
+    assert!(samples[1] > samples[0] + 0.4, "local origin samples its placed ramp colour: {samples:?}");
+    let layer = f.p.comp_mut(f.cid).unwrap().layer_mut(f.shape).unwrap();
+    layer.parent = Some(f.a);
+    layer.props.prop_mut(POS).unwrap().value = Value::Vec3([0.0; 3]);
+    let mut parented = Vec::new();
+    for y in [40.0, 70.0] {
+        f.p.comp_mut(f.cid).unwrap().layer_mut(f.a).unwrap().props.prop_mut(POS).unwrap().value = Value::Vec3([50.0, y, 0.0]);
+        let comp = f.p.comp(f.cid).unwrap();
+        let layer = comp.layer(f.shape).unwrap();
+        let ctx = EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO);
+        parented.push(crate::sample::sample_image(ctx, f.cid, layer, [0.0; 2], [0.5; 2], true, 0.0).unwrap()[0]);
+    }
+    assert!(parented[1] > parented[0] + 0.2, "moving a parent invalidates the sampled pixels: {parented:?}");
+}
+
+#[test]
+fn sample_image_invalidates_shape_pixels_when_composition_pixel_aspect_changes() {
+    let mut f = fx();
+    let spec = effectcraft_effects::find("ec.generate.gradientramp").unwrap();
+    let mut effect = effectcraft_effects::instantiate(spec, &mut Ids(&mut f.p.next_id), spec.name, [200.0, 100.0]);
+    effect.prop_mut("start").unwrap().value = Value::Vec2([0.0, 50.0]);
+    effect.prop_mut("end").unwrap().value = Value::Vec2([200.0, 50.0]);
+    let layer = f.p.comp_mut(f.cid).unwrap().layer_mut(f.shape).unwrap();
+    layer.props.sub_mut("effects").unwrap().children.push(effect.into());
+    layer.props.prop_mut(POS).unwrap().value = Value::Vec3([160.0, 50.0, 0.0]);
+    let sample = |f: &Fx| {
+        let comp = f.p.comp(f.cid).unwrap();
+        crate::sample::sample_image(EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO), f.cid, comp.layer(f.shape).unwrap(), [20.0, 0.0], [0.5; 2], true, 0.0).unwrap()
+    };
+    let square = sample(&f);
+    assert_eq!(sample(&f), square, "an unchanged composition keeps its sampled result");
+    f.p.comp_mut(f.cid).unwrap().pixel_aspect = 2.0;
+    let wide = sample(&f);
+    assert!(square[3] > 0.99 && wide[3] > 0.99);
+    assert!(square[0] > wide[0] + 0.03, "the changed aspect moves the local point across the comp-space ramp: {square:?} -> {wide:?}");
+}
+
 /// The footage `sampleImage` renders is a file the evaluating render read (#3184): it is noted in
 /// the render's log, also when the sampled buffer comes from the per-thread cache.
 #[test]
@@ -1983,13 +2038,13 @@ fn a_kept_layer_reads_the_project_again() {
     f.p.comp_mut(f.cid).unwrap().layers.swap(0, 1);
     assert_close!(f.num("thisComp.layer(\"Bee\").index * 10 + thisComp.layer(2).name.length", 0.0), 11.0);
     assert_close!(f.num("thisLayer.index", 0.0), 2.0);
-    let _ = f.ev(f.a, ROT, "thisLayer.mine = 5; 0", 0.0);
+    f.ev(f.a, ROT, "thisLayer.mine = 5; 0", 0.0).unwrap();
     assert_close!(f.num("thisLayer.mine === undefined ? 1 : 0", 0.0), 1.0);
-    let _ = f.ev(f.a, ROT, "var L = thisLayer; L.__c = 'x'; L.__l = 99; L.__i = ['Z', 7]; L.__s = __S; 0", 0.0);
+    f.ev(f.a, ROT, "var L = thisLayer; L.__c = 'x'; L.__l = 99; L.__i = ['Z', 7]; L.__s = __S; 0", 0.0).unwrap();
     assert_close!(f.num("thisLayer.index * 10 + thisLayer.name.length", 0.0), 21.0);
-    let _ = f.ev(f.a, ROT, "var L = thisLayer; delete L.__c; delete L.__l; delete L.__i; delete L.__s; 0", 0.0);
+    f.ev(f.a, ROT, "var L = thisLayer; delete L.__c; delete L.__l; delete L.__i; delete L.__s; 0", 0.0).unwrap();
     assert_close!(f.num("thisLayer.index * 10 + thisLayer.name.length", 0.0), 21.0);
-    let _ = f.ev(f.a, ROT, "Object.freeze(thisLayer); 0", 0.0);
+    f.ev(f.a, ROT, "Object.freeze(thisLayer); 0", 0.0).unwrap();
     f.layer_mut(f.a).name = "Ay".into();
     f.p.comp_mut(f.cid).unwrap().layers.swap(0, 1);
     assert_close!(f.num("thisLayer.index * 10 + thisLayer.name.length", 0.0), 12.0);
@@ -2013,7 +2068,7 @@ fn the_kept_layers_are_bounded() {
 #[test]
 fn the_kept_layers_dont_go_through_object_prototype() {
     let f = fx();
-    let _ = f.ev(f.a, ROT, "try { Object.prototype[thisComp.__c] = Object.freeze({}); } catch (e) {} 0", 0.0);
+    f.ev(f.a, ROT, "try { Object.prototype[thisComp.__c] = Object.freeze({}); } catch (e) {} 0", 0.0).unwrap();
     assert_close!(f.num("thisLayer === thisComp.layer(thisLayer.index) ? 1 : 0", 0.0), 1.0);
 }
 
@@ -2042,12 +2097,13 @@ fn an_expression_cant_change_the_prelude_for_the_next() {
         "Object.defineProperty(globalThis, 'thisComp', { get: function () { return 0; } })",
     ];
     for a in attacks {
-        let _ = f.ev(f.a, ROT, &format!("try {{ {a} }} catch (e) {{}} 0"), 0.0);
+        f.ev(f.a, ROT, &format!("try {{ {a} }} catch (e) {{}} 0"), 0.0).unwrap();
         assert_eq!(f.ev(f.a, ROT, read, 0.5).unwrap(), before, "after `{a}`");
     }
 }
 
 mod ae_layer_order;
+mod line_endings;
 mod property_group;
 
 /// Layer A with an old-format CC Ball Action: Scatter Motion saved as `instabilityState`
@@ -2083,6 +2139,23 @@ fn old_parameter_names_still_resolve_in_expressions() {
     for name in ["Scatter Motion", "scatterMotion"] {
         assert_close!(f.num(&format!("effect('CC Ball Action')('{name}')"), 0.0), 10.0);
     }
+}
+
+/// Particle Emitter 3D's Rotation Speed keeps its label with the unit: expressions written with it
+/// (the pick whip writes display names) still resolve after a saved instance is brought up to date.
+#[test]
+fn emitter_3d_rotation_speed_keeps_its_label_in_expressions() {
+    let mut f = fx();
+    let spec = effectcraft_effects::find("ec.sim.ccparticleworld").unwrap();
+    let mut g = group_push(&mut f.p, |ids| effectcraft_effects::instantiate(spec, ids, "Particle Emitter 3D", [20.0, 20.0]));
+    // As saved before the upgrade, then opened.
+    g.prop_mut("particle/rotation/speed").unwrap().name = "Rotation Speed (°/s)".into();
+    let mut next = f.p.next_id;
+    effectcraft_effects::migrate::upgrade_instance(spec, &mut g, &mut Ids(&mut next), [20.0, 20.0]);
+    f.p.next_id = next;
+    f.p.comp_mut(f.cid).unwrap().layers[0].props.sub_mut("effects").unwrap().children.push(g.into());
+    let speed = f.num("effect('Particle Emitter 3D')('Particle')('Rotation')('Rotation Speed (°/s)')", 0.0);
+    assert_close!(speed, f.num("effect('Particle Emitter 3D')('Particle')('Rotation')('speed')", 0.0));
 }
 
 #[test]

@@ -57,9 +57,13 @@ pub fn timecode(item: Option<&effectcraft_project::Item>, fr: effectcraft_time::
 }
 
 /// The frame the Footage panel shows: footage `f` at source time `t`, with its Cineon Settings
-/// applied.
+/// applied, or where compositions convert its HLG for SDR, as a comp shows it
+/// ([`effectcraft_render::FootageView`]).
 pub fn frame(s: &Session, item: ItemId, f: &effectcraft_project::Footage, t: Tick) -> Option<std::sync::Arc<effectcraft_raster::Image>> {
-    s.footage.frame(item, f, t).map(|img| effectcraft_render::cineon_frame(img, f))
+    match effectcraft_render::FootageView::of(&s.project.settings, item, f) {
+        Some(view) => view.frame(s.footage.as_ref(), t, 1.0),
+        None => s.footage.frame(item, f, t).map(|img| effectcraft_render::cineon_frame(img, f)),
+    }
 }
 
 fn source_time(s: &Session, p: &Value, item: ItemId) -> Option<Tick> {

@@ -3,10 +3,11 @@
 
 use std::borrow::Cow;
 
-use crate::counters::{self, INSIDE, QUAD, SCRATCH};
-use crate::placed::{Warp, square_to_quad};
+use crate::counters::{self, INSIDE, SCRATCH};
+use crate::placed::{Warp, render_placed};
 use crate::write::*;
 use crate::*;
+use craft_psd::smart::square_to_quad;
 
 // ------------------------------------------------------------------ the replaced code
 
@@ -614,7 +615,7 @@ fn placed_bake_matches_the_reference() {
             for k in [0.5, 1.0, 2.0] {
                 assert_eq!(so.placed_size(20.0, 10.0, k), ref_placed_size(&so, 20.0, 10.0, k), "{what} k {k}");
                 for size in [None, Some((30, 25)), Some((0, 0))] {
-                    let got = so.render_placed(&c, k, size);
+                    let got = render_placed(&so, &c, k, size);
                     let want = ref_render_placed(&so, &c, k, size);
                     assert_eq!(
                         got.as_ref().map(|(p, o)| (p.width, p.height, bits(p), *o)),
@@ -628,20 +629,7 @@ fn placed_bake_matches_the_reference() {
             }
         }
     }
-    assert!(SmartObject { uuid: "x".into(), quad: [[0.0; 2]; 4], size: None, warp: None }.render_placed(&content(0, 0), 1.0, None).is_none());
-}
-
-#[test]
-fn placed_bake_solves_the_quad_once() {
-    let so = SmartObject { uuid: "x".into(), quad: [[10.0, 10.0], [50.0, 0.0], [50.0, 40.0], [10.0, 30.0]], size: None, warp: None };
-    counters::take(&QUAD);
-    so.placed_bounds(20.0, 10.0);
-    assert_eq!(counters::take(&QUAD), 1, "33×33 mapped points, one solve (was 1089)");
-    so.placed_size(20.0, 10.0, 1.0);
-    assert_eq!(counters::take(&QUAD), 1);
-    // A single `map` still solves for itself.
-    so.map([1.0, 1.0], 20.0, 10.0);
-    assert_eq!(counters::take(&QUAD), 1);
+    assert!(render_placed(&SmartObject { uuid: "x".into(), quad: [[0.0; 2]; 4], size: None, warp: None }, &content(0, 0), 1.0, None).is_none());
 }
 
 #[test]
@@ -725,8 +713,7 @@ fn shared_placed_layer_adapter_normalizes_before_warp_classification() {
     bytes.extend_from_slice(&4u32.to_be_bytes());
     bytes.extend_from_slice(&16u32.to_be_bytes());
     bytes.extend_from_slice(&descriptor.to_bytes());
-    let shared = craft_psd::smart::SmartObject::from_placed_layer_data_with_limits(&bytes, crate::descriptor::PARSE_LIMITS).unwrap();
-    let object = crate::placed::from_craft_smart(shared);
+    let object = SmartObject::from_placed_layer_data_with_limits(&bytes, crate::descriptor::PARSE_LIMITS).unwrap();
     assert_eq!(object.quad, [[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0]]);
     assert!(object.warp.is_none(), "normalization must precede identity classification");
     assert!(!object.needs_bake());
@@ -734,19 +721,17 @@ fn shared_placed_layer_adapter_normalizes_before_warp_classification() {
 }
 
 #[test]
-fn local_and_shared_warp_mapping_agree_on_overflowing_bounds() {
+fn identity_warp_maps_points_to_themselves_on_overflowing_bounds() {
     let mesh: Vec<_> = (0..4).flat_map(|j| (0..4).map(move |i| [i as f64 * 20.0 / 3.0, j as f64 * 10.0 / 3.0])).collect();
     for bounds in [[-f64::MAX, 0.0, f64::MAX, 10.0], [0.0, -f64::MAX, 20.0, f64::MAX]] {
-        let shared = craft_psd::smart::SmartObject {
+        let so = SmartObject {
             uuid: String::new(),
             quad: [[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0]],
             size: Some([20.0, 10.0]),
-            warp: Some(craft_psd::smart::Warp { style: "warpCustom".into(), bounds, cols: 1, rows: 1, mesh: mesh.clone(), ..Default::default() }),
+            warp: Some(Warp { style: "warpCustom".into(), bounds, cols: 1, rows: 1, mesh: mesh.clone(), ..Default::default() }),
         };
-        let local = crate::placed::from_craft_smart(shared.clone());
         for point in [[5.0, 2.5], [10.0, 5.0], [15.0, 7.5]] {
-            let actual = local.map(point, 20.0, 10.0);
-            assert_eq!(actual, shared.map(point, 20.0, 10.0));
+            let actual = so.map(point, 20.0, 10.0);
             for axis in 0..2 {
                 assert!((actual[axis] - point[axis]).abs() < 1e-9, "{bounds:?} {point:?}: {actual:?}");
             }

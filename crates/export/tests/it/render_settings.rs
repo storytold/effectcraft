@@ -386,6 +386,37 @@ fn wav_and_aiff_channels_and_formats() {
     assert_eq!(u16::from_be_bytes([d[26], d[27]]), 24, "sample size");
 }
 
+/// Every byte before the samples, for each container, format and channel count (an odd number of
+/// frames, so mono 24-bit also gets the pad byte).
+#[test]
+fn wav_and_aiff_headers_are_byte_exact() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let s = custom(0.0, 0.5);
+    #[rustfmt::skip]
+    let cases = [
+        (false, AudioFormat::S16, 1, 22094, "524946464656000057415645666d742010000000010001002256000044ac0000020010006461746122560000"),
+        (false, AudioFormat::S16, 2, 44144, "5249464668ac000057415645666d742010000000010002002256000088580100040010006461746144ac0000"),
+        (false, AudioFormat::S24, 1, 33120, "524946465881000057415645666d742010000000010001002256000066020100030018006461746133810000"),
+        (false, AudioFormat::S24, 2, 66194, "524946468a02010057415645666d7420100000000100020022560000cc040200060018006461746166020100"),
+        (false, AudioFormat::F32, 1, 44144, "5249464668ac000057415645666d742010000000030001002256000088580100040020006461746144ac0000"),
+        (false, AudioFormat::F32, 2, 88244, "52494646ac58010057415645666d742010000000030002002256000010b10200080020006461746188580100"),
+        (true, AudioFormat::S16, 1, 22104, "464f524d0000565041494646434f4d4d00000012000100002b110010400dac4400000000000053534e440000562a0000000000000000"),
+        (true, AudioFormat::S16, 2, 44154, "464f524d0000ac7241494646434f4d4d00000012000200002b110010400dac4400000000000053534e440000ac4c0000000000000000"),
+        (true, AudioFormat::S24, 1, 33130, "464f524d0000816241494646434f4d4d00000012000100002b110018400dac4400000000000053534e440000813b0000000000000000"),
+        (true, AudioFormat::S24, 2, 66204, "464f524d0001029441494646434f4d4d00000012000200002b110018400dac4400000000000053534e440001026e0000000000000000"),
+        (true, AudioFormat::F32, 1, 44192, "464f524d0000ac98414946434656455200000004a2805140434f4d4d0000002c000100002b110020400dac44000000000000666c33321533322d62697420666c6f6174696e6720706f696e7453534e440000ac4c0000000000000000"),
+        (true, AudioFormat::F32, 2, 88292, "464f524d000158dc414946434656455200000004a2805140434f4d4d0000002c000200002b110020400dac44000000000000666c33321533322d62697420666c6f6174696e6720706f696e7453534e44000158900000000000000000"),
+    ];
+    for (aiff, format, channels, len, header) in cases {
+        let mut om = OutputModule::for_format(if aiff { OutputFormat::Aiff } else { OutputFormat::Wav });
+        (om.audio_format, om.audio_channels, om.audio_sample_rate) = (format, channels, 22_050);
+        let files = run(&p, cid, &s, &om, if aiff { "/w/h.aif" } else { "/w/h.wav" });
+        let d = files.lock().unwrap()[0].1.clone();
+        let hex: String = d[..header.len() / 2].iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!((hex.as_str(), d.len()), (header, len), "aiff {aiff}, {format:?}, {channels} ch");
+    }
+}
+
 #[test]
 fn cancelled_export_removes_only_files_it_opened() {
     use effectcraft_export::ExportError;
@@ -758,4 +789,76 @@ fn renderer_choice_follows_the_measurement() {
     assert_eq!(pick_renderer(None, None), JobRenderer::Gpu);
     assert_eq!(pick_renderer(Some(f64::NAN), Some(1.0)), JobRenderer::Gpu);
     assert_eq!(pick_renderer(None, Some(50.0)), JobRenderer::Cpu);
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_a_staged_movie_keeps_the_file_now_occupying_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Layer.mov");
+    let (project, comp) = project(FrameRate::new(25, 1), |_, _| {});
+    let result = export(
+        &Job {
+            project: &project,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::ProRes),
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { staged_timeline: true, ..Default::default() },
+        },
+        &mut |progress| {
+            if progress.done == 0 || !path.exists() {
+                return true;
+            }
+            std::fs::rename(&path, dir.path().join("moved.mov")).unwrap();
+            std::fs::write(&path, b"another project").unwrap();
+            false
+        },
+    );
+    assert!(matches!(result, Err(effectcraft_export::ExportError::Cancelled)), "{result:?}");
+    assert_eq!(std::fs::read(path).unwrap(), b"another project");
+}
+
+#[test]
+fn budgeted_render_log_does_not_replace_a_missing_composition_error() {
+    let p = Project::default();
+    let budget = effectcraft_export::SinkBudget::new(8);
+    let output = OutputModule::for_format(OutputFormat::ProRes);
+    let opts = JobOptions { sink_budget: Some(&budget), ..Default::default() };
+    let (result, files) = run_with(&p, ItemId(1), &custom(0.0, 0.1), &output, "/l/missing.mov", opts, false);
+    assert_eq!(result.unwrap_err(), "composition not found");
+    assert!(files.lock().unwrap().is_empty(), "no partial diagnostic was delivered");
+    assert!(!budget.exceeded(), "a diagnostic is not a failed media write");
+}
+
+#[test]
+fn budgeted_render_log_refusal_on_a_successful_render_is_reported() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let settings = custom(0.0, 0.04);
+    let output = OutputModule::for_format(OutputFormat::PngSequence);
+    let path = "/l/limited_[#####].png";
+    let (result, files) = run_with(&p, cid, &settings, &output, path, JobOptions::default(), false);
+    assert_eq!(result.unwrap().frames, 1);
+    let completed = files.lock().unwrap().clone();
+    assert_eq!(completed.len(), 1);
+    let size = completed[0].1.len() as u64;
+
+    let budget = effectcraft_export::SinkBudget::new(size);
+    let opts = JobOptions { log: RenderLog::PlusSettings, sink_budget: Some(&budget), ..Default::default() };
+    let (result, files) = run_with(&p, cid, &settings, &output, path, opts, false);
+    let err = result.unwrap_err();
+    assert!(err.contains("render log") && err.contains("budget"), "{err}");
+    assert_eq!(*files.lock().unwrap(), completed, "the completed frame was delivered, not part of the refused log");
+    assert!(!budget.exceeded(), "the media fits exactly");
+
+    let room = effectcraft_export::SinkBudget::new(size + 4096);
+    let opts = JobOptions { log: RenderLog::PlusSettings, sink_budget: Some(&room), ..Default::default() };
+    let (result, files) = run_with(&p, cid, &settings, &output, path, opts, false);
+    assert!(result.unwrap().log.is_some());
+    assert_eq!(files.lock().unwrap().len(), 2);
 }

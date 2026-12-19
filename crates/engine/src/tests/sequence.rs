@@ -137,6 +137,32 @@ fn force_alphabetical_order_takes_every_image_of_the_type() {
 }
 
 #[test]
+fn alphabetical_import_can_keep_collapsed_runs_separate() {
+    let names = ["left_2.png", "left_10.png", "right_2.png", "right_10.png"];
+    let dir = folder(&names);
+    let paths: Vec<_> = names.iter().map(|name| at(&dir, name)).collect();
+    let mut s = session();
+    let result = s
+        .execute(
+            "file.import",
+            json!({
+                "paths": paths,
+                "sequence": true,
+                "alphabetical": true,
+                "preserveSequenceRuns": true,
+            }),
+        )
+        .unwrap();
+    let items = result["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{result}");
+    for (item, expected) in items.iter().zip([["left_10.png", "left_2.png"], ["right_10.png", "right_2.png"]]) {
+        let (_, footage) = footage(&s, item);
+        assert!(footage.alphabetical);
+        assert_eq!(footage.sequence.iter().map(|p| crate::sequence::file_name(p)).collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
 fn interpret_footage_start_timecode_relabels_source_time() {
     let dir = folder(&RUN);
     let mut s = session();
@@ -285,4 +311,22 @@ fn edits_do_no_disk_cache_file_work() {
     assert!(attached(&s), "attached all along");
     assert_eq!(dc.file_checks(), 0, "no file looked at for the disk cache");
     let _ = std::fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn migration_tiny_sequence_rate_survives_interpret_save_and_reopen() {
+    let dir = folder(&RUN);
+    let mut s = session();
+    let item = s.execute("file.import", json!({"paths":[at(&dir, "shot_0001.png")], "sequence":true, "frameRate":0.0001})).unwrap()["items"][0].clone();
+    let rate = FrameRate::new(1, 1000);
+    assert_eq!(footage(&s, &item).1.frame_rate, rate);
+    s.execute("file.interpretFootage", json!({"items":[item],"frameRate":24})).unwrap();
+    s.execute("file.interpretFootage", json!({"items":[item],"frameRate":0.0001})).unwrap();
+    assert_eq!(footage(&s, &item).1.frame_rate, rate);
+    let path = at(&dir, "sequence.ecproj");
+    s.execute("file.save", json!({"path":path})).unwrap();
+    let mut reopened = session();
+    reopened.execute("file.open", json!({"path":path})).unwrap();
+    assert_eq!(footage(&reopened, &item).1.frame_rate, rate);
+    std::fs::remove_dir_all(dir).unwrap();
 }

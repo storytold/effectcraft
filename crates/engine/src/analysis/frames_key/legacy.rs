@@ -4,15 +4,27 @@
 
 use effectcraft_keyframe::Value;
 use effectcraft_project::{Footage, GroupKind, ItemId, ItemKind, Layer, LayerSource, Node, ParamUi, Project, PropGroup, Property, Uid};
+use effectcraft_render::color::Pipe;
 
 use super::fnv;
 
 /// The signatures a saved key of `layer` may have been made from. The footage's availability is
 /// tried both ways: those releases hashed it, though it isn't part of the footage (#3534). Before
-/// `Footage::placed_page` was added in 0.23, the footage text ended without that field.
+/// `Footage::placed_page` was added in 0.23, the footage text ended without that field. Footage
+/// whose colour profile was read from the file has none.
 pub(crate) fn signatures(p: &Project, comp: ItemId, layer: &Layer) -> Vec<String> {
+    let pipe = Pipe::of(&p.settings);
+    let tone_mapped = |item: ItemId| matches!(p.item(item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if pipe.hlg_to_sdr(f).is_some());
     let src = match &layer.source {
         LayerSource::Footage { item } | LayerSource::Solid { item } | LayerSource::Comp { item } => match p.item(*item).map(|i| &i.kind) {
+            // Earlier releases never marked a profile as read from the file (only an ACES
+            // OpenEXR gets one), so no key of theirs is for frames decoded with one.
+            Some(ItemKind::Footage(f)) if f.color_profile_detected => return vec![],
+            // Those releases had no Tone Map HDR to SDR. While it converts HLG footage for SDR,
+            // as the layer's source or in its precomp at any depth, the frames are other than
+            // theirs, so none of their keys is kept.
+            Some(ItemKind::Footage(_)) if tone_mapped(*item) => return Vec::new(),
+            Some(ItemKind::Comp(_)) if p.comp_any_source(*item, |s| s.item().is_some_and(tone_mapped)) => return Vec::new(),
             Some(ItemKind::Footage(f)) => {
                 let mut out = Vec::with_capacity(4);
                 for missing in [false, true] {
@@ -58,6 +70,9 @@ pub(crate) fn input_key_of(mut s: String, layer: &Layer, uid: Uid, layer_size: [
 #[rustfmt::skip]
 const SLIDERS_0_24: &[(&str, &str, [f64; 4], u8)] = &[
     ("ec.blur.gaussian", "blurriness", [0.0, 3000.0, 0.0, 50.0], 1),
+    // #4604 widened these for imported Remove Grain settings; saved Roto Brush keys used these hints.
+    ("ec.noise.removegrain", "noiseReductionSettings/noiseReduction", [0.0, 5.0, 0.0, 5.0], 2),
+    ("ec.noise.removegrain", "sampling/sampleSize", [3.0, 64.0, 3.0, 32.0], 0),
 ];
 
 /// Popup options as 0.22–0.24 gave them, for popups that have gained options since, as (effect,
@@ -382,17 +397,22 @@ impl std::fmt::Debug for FootageText<'_> {
             missing: _,
             sequence,
             color_profile,
+            color_profile_detected: _,
             layer,
             fields,
             invert_alpha,
             linear_light,
             preserve_rgb,
+            // Those releases had no Tone Map HDR to SDR (`signatures` makes no footage
+            // signature while it converts the footage).
+            tone_map_hdr: _,
             cineon,
             data,
             page,
             alphabetical,
             start_timecode,
             file_timecode,
+            dolby_vision: _,
             markers,
             placed_page,
         } = self.f;

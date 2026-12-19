@@ -10,6 +10,34 @@ use effectcraft_keyframe::Value;
 
 const ECHO_OPS: &[&str] = &["Add", "Maximum", "Minimum", "Screen", "Composite In Back", "Composite In Front", "Blend"];
 
+#[test]
+fn cc_toner_imports_solid_color_and_blend() {
+    let color = |name, argb| other(K::Color, name, Default::Color(argb));
+    let fx = Fx {
+        match_name: "CC Toner",
+        name: "CC Toner",
+        defs: vec![
+            popup("Tones", 2, &["Duotone", "Tritone", "Pentone", "(-", "Solid"]),
+            color("Highlights", [255, 255, 255, 255]),
+            color("Brights", [255, 192, 170, 120]),
+            color("Midtones", [255, 0, 255, 0]),
+            color("Darktones", [255, 64, 50, 10]),
+            color("Shadows", [255, 0, 0, 0]),
+            slider(K::FixedSlider, "Blend w. Original", 0.0, (0.0, 1.0)),
+        ],
+        values: vec![(1, 5.0), (7, 0.375)],
+        data: vec![],
+        keys: vec![],
+    };
+
+    let (effect, report) = run(&fx, "ec.color.cctoner");
+    let effect = effect.expect("the native Multi-Tone Tint effect");
+    assert!(losses(&report, LossCategory::Effects, fx.match_name).is_empty());
+    assert_eq!(v(&effect, "tones"), Value::Enum(3), "the file's item 5 skips the separator");
+    assert_eq!(v(&effect, "midtones"), Value::Color([0.0, 1.0, 0.0, 1.0]));
+    near(&effect, "blend", 37.5);
+}
+
 /// Echo with the definitions After Effects 2026 wrote and the stored `values`.
 fn echo(values: Vec<(usize, f64)>) -> Fx {
     Fx {
