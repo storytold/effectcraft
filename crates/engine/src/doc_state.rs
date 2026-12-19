@@ -215,6 +215,18 @@ impl EditorState {
         }
         self.effect_clipboard_cleared_layer_references += cleared;
     }
+
+    /// Drop the swatch links of copied effects whose swatch `should_clear` names, keeping their
+    /// colours. Swatch ids are local to a project, like layer ids (#3362).
+    pub(crate) fn clear_effect_clipboard_swatch_links(&mut self, mut should_clear: impl FnMut(effectcraft_project::swatches::SwatchId) -> bool) {
+        for group in &mut self.effect_clipboard {
+            group.walk_mut(&mut |prop| {
+                if prop.swatch.is_some_and(&mut should_clear) {
+                    prop.swatch = None;
+                }
+            });
+        }
+    }
 }
 
 fn one_view() -> u8 {
