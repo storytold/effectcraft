@@ -679,9 +679,9 @@ fn footer(p: &egui::Painter, rect: Rect, rq: &RqView, t: &Tokens) {
     );
 }
 
-/// An item row's context menu: Duplicate, Remove and Move Up / Down. Remove and Move take every
+/// An item row's context menu: Open Composition (`comp`), Duplicate, Remove and Move Up / Down. Remove and Move take every
 /// selected item (`picked`) when the row is one of them; `order` is the queue.
-fn row_menu(ui: &mut egui::Ui, actions: &mut Vec<Action>, item_id: u64, picked: &[u64], order: &[u64]) {
+fn row_menu(ui: &mut egui::Ui, actions: &mut Vec<Action>, item_id: u64, comp: u64, picked: &[u64], order: &[u64]) {
     let group: Vec<u64> = if picked.len() > 1 && picked.contains(&item_id) { picked.to_vec() } else { vec![item_id] };
     let at = |id: Option<&u64>| id.and_then(|id| order.iter().position(|i| i == id));
     let (Some(first), Some(last)) = (at(group.first()), at(group.last())) else { return };
@@ -689,6 +689,10 @@ fn row_menu(ui: &mut egui::Ui, actions: &mut Vec<Action>, item_id: u64, picked: 
         aim(&mut p, item_id, picked);
         p
     };
+    if ui.button(tr("Open Composition")).clicked() {
+        actions.push(("comp.open", json!({"comp": comp})));
+        ui.close();
+    }
     if ui.button(tr("Duplicate")).clicked() {
         actions.push(("renderQueue.duplicate", json!({"item": item_id})));
         ui.close();
@@ -868,7 +872,8 @@ fn delete_selected(app: &EffectcraftApp, ui: &egui::Ui, allowed: bool, on_row: b
 
 // Keyboard: Up / Down move between the queued items, Home / End go to the first / last, Right
 // and Left open and close the item's settings, Enter and Space do the same (Space only with a
-// row focused: otherwise it plays the preview). The focus follows the selection.
+// row focused: otherwise it plays the preview). Ctrl+Enter (Cmd+Enter on macOS) opens
+// the selected item's composition. The focus follows the selection.
 ///
 /// Returns whether a queue row has keyboard focus, and the item the keys moved the selection to.
 fn list_keys(
@@ -885,17 +890,24 @@ fn list_keys(
     let mut moved = None;
     let by_mouse = focused.is_none() && app.ui.focused == crate::dock::PanelKind::RenderQueue;
     if (on_row || by_mouse) && can_navigate && app.dialog.is_none() && !widgets::any_menu_open(ctx) {
-        let keys: Vec<egui::Key> = ctx.input(|i| {
+        let keys: Vec<(egui::Key, bool)> = ctx.input(|i| {
             i.events
                 .iter()
                 .filter_map(|e| match e {
-                    egui::Event::Key { key, pressed: true, modifiers, .. } if !modifiers.any() => Some(*key),
+                    egui::Event::Key { key, pressed: true, modifiers, .. } if !modifiers.any() => Some((*key, false)),
+                    egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if modifiers.command_only() => Some((egui::Key::Enter, true)),
                     _ => None,
                 })
                 .collect()
         });
-        for key in keys {
+        for (key, command) in keys {
             use egui::Key;
+            if command {
+                if let Some(comp) = (*selected).and_then(|s| queue.iter().find(|i| i.id == s)).map(|i| i.comp.0) {
+                    open_composition(app, ctx, comp);
+                }
+                continue;
+            }
             let at = (*selected).and_then(|s| queue.iter().position(|i| i.id == s));
             let Some(last) = queue.len().checked_sub(1) else { break };
             let to = match key {
@@ -968,6 +980,21 @@ fn row_select(app: &mut EffectcraftApp, ui: &egui::Ui, row_resp: &egui::Response
             sel.only(id);
         }
         app.ui.focused = crate::dock::PanelKind::RenderQueue;
+    }
+}
+
+/// Opens the item's composition (`comp`) when its row is double-clicked, except on the Render tick
+/// box (`tick`), which passes clicks to the row while a render disables it. A missing composition
+/// reports why in the status bar.
+fn open_on_double_click(app: &mut EffectcraftApp, ctx: &egui::Context, row_resp: &egui::Response, comp: u64, tick: Rect) {
+    if row_resp.double_clicked() && !row_resp.interact_pointer_pos().or(row_resp.hover_pos()).is_some_and(|p| tick.contains(p)) {
+        open_composition(app, ctx, comp);
+    }
+}
+
+fn open_composition(app: &mut EffectcraftApp, ctx: &egui::Context, comp: u64) {
+    if let Err(e) = crate::menus::invoke(app, ctx, "comp.open", json!({"comp": comp})) {
+        app.ui.status = e;
     }
 }
 
@@ -1081,9 +1108,11 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         if row_resp.has_focus() {
             lp.rect_stroke(row.shrink(0.5), 0.0, Stroke::new(1.0, t.accent), StrokeKind::Inside);
         }
+        let cb = Rect::from_center_size(pos2(cx_render + 20.0, row.center().y), vec2(18.0, 18.0));
+        open_on_double_click(app, ui.ctx(), &row_resp, it.comp.0, cb);
         let comp_item = app.session.project.item(it.comp);
         let name = comp_item.map(|i| i.name.clone()).unwrap_or_else(|| "(missing composition)".into());
-        crate::widgets::context_menu(&row_resp, |ui| row_menu(ui, &mut actions, it.id, &picked, &order));
+        crate::widgets::context_menu(&row_resp, |ui| row_menu(ui, &mut actions, it.id, it.comp.0, &picked, &order));
         app.auto.add(&aid("row"), row, &format!("#{n}"));
         let is_open = open.contains(&it.id);
         let tw = Rect::from_center_size(pos2(cx_twirl + 8.0, row.center().y), vec2(14.0, 14.0));
@@ -1097,7 +1126,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             }
         }
         app.auto.add(&aid("twirl"), tw, "Twirl");
-        let cb = Rect::from_center_size(pos2(cx_render + 20.0, row.center().y), vec2(18.0, 18.0));
         let cb_resp = ui.add_enabled_ui(!rendering, |ui| widgets::checkbox(ui, cb, it.render, &t, egui::Id::unique(("rq-cb", it.id)))).inner;
         a11y::check_box(&cb_resp, &format!("{}: {name}", tr("Render")), it.render, !rendering);
         if cb_resp.changed() && !rendering {
