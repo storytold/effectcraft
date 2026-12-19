@@ -4211,9 +4211,12 @@ mod tests {
     }
 
     /// Closes the slot of `footage` beyond [`MAX_OPEN_SOURCES`], with nothing forgetting its path:
-    /// as many movies are asked for since (a missing file's slot is opened, to nothing).
+    /// more movies are asked for since (a missing file's slot is opened, to nothing) than the cap
+    /// holds, so eviction gets repeated chances: exactly [`MAX_OPEN_SOURCES`] asks cross the cap
+    /// once, and a decode that has just finished can still hold the slot then (a slot in use is
+    /// not closed, #5168/#5169).
     fn close_slot(pool: &MediaPool, footage: &Footage) {
-        for i in 0..MAX_OPEN_SOURCES {
+        for i in 0..MAX_OPEN_SOURCES + 40 {
             pool.inner.opened(&format!("/clips/{i}.mov").into(), false);
         }
         assert!(!lock(&pool.inner.sources).map.contains_key(footage.path.as_str()), "the movie, least recently used, stayed open");
