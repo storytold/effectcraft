@@ -10,7 +10,7 @@ use effectcraft_project::{Footage, FootageKind, GroupKind, ItemId, ItemKind, Par
 use effectcraft_render::{FloatCurve, FootageSource};
 use effectcraft_time::Tick;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Component, Path, Prefix};
 use std::sync::{
     Arc,
@@ -33,8 +33,15 @@ impl ProjectRoot {
         Ok(Self { paths, dir })
     }
 
-    pub(super) fn project_file(&self, path: &Path) -> Result<File> {
-        Ok(self.open_relative(Path::new(path.file_name().ok_or("missing project filename")?))?)
+    pub(super) fn read_project(&self, path: &Path, max_mib: u64) -> Result<String> {
+        let file = self.open_relative(Path::new(path.file_name().ok_or("missing project filename")?))?;
+        let max = max_mib * 1024 * 1024;
+        let mut text = String::new();
+        file.take(max + 1).read_to_string(&mut text)?;
+        if text.len() as u64 > max {
+            return Err(format!("EC link project exceeds {max_mib} MiB").into());
+        }
+        Ok(text)
     }
 
     fn open_relative(&self, relative: &Path) -> io::Result<File> {
@@ -43,7 +50,15 @@ impl ProjectRoot {
         if !stat(&self.dir, relative, FollowSymlinks::Yes)?.is_file() {
             return Err(invalid());
         }
-        let file = open(&self.dir, relative, OpenOptions::new().read(true))?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            // A FIFO can replace a regular file after stat. Never wait for a writer.
+            use cap_primitives::fs::OpenOptionsExt;
+            options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        }
+        let file = open(&self.dir, relative, &options)?;
         if !file.metadata()?.is_file() {
             return Err(invalid());
         }
@@ -210,6 +225,33 @@ mod tests {
     }
 
     #[test]
+    fn shared_project_reader_keeps_the_smaller_template_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("linked.ecproj");
+        let len = 4 * 1024 * 1024 + 1;
+        File::create(&path)?.set_len(len)?;
+        assert!(matches!(crate::template::Scene::open(&path), Err(e) if e.to_string().contains("exceeds 4 MiB")));
+        assert_eq!(ProjectRoot::new(&path)?.read_project(&path, 16)?.len() as u64, len);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn template_rejects_a_fifo_without_waiting_for_a_writer() -> Result<()> {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("input.ecproj");
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::template::Scene::open(&path).is_err());
+        });
+        // Bound the test itself in case a blocking open is reintroduced.
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(10))?);
+        Ok(())
+    }
+
+    #[test]
     fn project_and_media_are_opened_through_their_original_directory() -> Result<()> {
         use effectcraft_media::SourceOpener;
         let temp = tempfile::tempdir()?;
@@ -219,7 +261,7 @@ mod tests {
         std::fs::write(&path, b"project")?;
         std::fs::write(folder.join("plate.png"), b"plate")?;
         let root = ProjectRoot::new(&path)?;
-        root.project_file(&path)?;
+        assert_eq!(root.read_project(&path, 16)?, "project");
         let plate = local_file(&root.paths, "plate.png")?;
         root.open(Path::new(&plate))?;
         let outside = temp.path().join("other.png");

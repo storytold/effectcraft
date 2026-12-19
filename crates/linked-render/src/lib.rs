@@ -12,7 +12,6 @@ use effectcraft_project::{LayerSource, Project};
 use effectcraft_render::{Accelerator, Backend, RenderOpts};
 pub use effectcraft_time::Tick;
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -92,14 +91,8 @@ impl Scene {
     }
 
     fn load_checked(path: &Path, selected: Option<ItemId>, limits: &wgpu::Limits, expected: Option<&[u8]>) -> Result<Self, String> {
-        const MAX: u64 = 16 * 1024 * 1024;
         let root = media::ProjectRoot::new(path).map_err(|e| e.to_string())?;
-        let file = root.project_file(path).map_err(|e| e.to_string())?;
-        let mut text = String::new();
-        file.take(MAX + 1).read_to_string(&mut text).map_err(|e| e.to_string())?;
-        if text.len() as u64 > MAX {
-            return Err("EC link project exceeds 16 MiB".into());
-        }
+        let text = root.read_project(path, 16).map_err(|e| e.to_string())?;
         // Compare the buffer that goes to the parser, not a second read of the path.
         if expected.is_some_and(|bytes| bytes != text.as_bytes()) {
             return Err("linked project changed before export".into());

@@ -272,6 +272,26 @@ fn superseded_cpu_display_stops_between_layers_and_discards_the_canvas() {
 }
 
 #[test]
+fn superseded_3d_region_stops_the_full_canvas_before_the_next_layer() {
+    let (mut p, cid) = scoped_project();
+    let comp = p.comp(cid).unwrap().clone();
+    let mut layer = build::layer(&mut p, &comp, "3D", comp.layers[0].source.clone(), (50, 50), None);
+    layer.switches.three_d = true;
+    p.comp_mut(cid).unwrap().layers.push(layer);
+    let source = ScopedFootage { in_scope: false.into(), reads: 0.into() };
+    let opts = RenderOpts { roi: Some([80., 30., 40., 40.]), ..Default::default() };
+    let r = Renderer::new(&p, &source, opts);
+    let result = r.comp_frame_cpu_cancellable(cid, Tick::ZERO, || source.reads.load(Ordering::SeqCst) != 0);
+    assert!(result.is_none());
+    let partial = source.reads.swap(0, Ordering::SeqCst);
+    let crop = r.comp_frame_cpu_cancellable(cid, Tick::ZERO, || false).unwrap();
+    assert!(partial > 0 && partial < source.reads.load(Ordering::SeqCst));
+    let full = Renderer::new(&p, &source, RenderOpts::default()).comp_frame_cpu(cid, Tick::ZERO);
+    assert_eq!((crop.width, crop.height), (40, 40));
+    assert_eq!(crop.get(20, 20), full.get(100, 50));
+}
+
+#[test]
 fn a_cancelled_display_download_triggers_one_probe_without_faking_a_time() {
     let pick = AutoPick::default();
     let key = AutoKey::new(ItemId(3), 1.0, true);

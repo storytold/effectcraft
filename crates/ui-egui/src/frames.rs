@@ -3241,6 +3241,9 @@ impl Worker {
                                 drop(t);
                                 return self.render_job(job, false, files);
                             }
+                            if job.cancel.load(Ordering::Relaxed) {
+                                return None;
+                            }
                             t.record(t0.elapsed().as_secs_f64() * 1000.0);
                         }
                         return Some(rendered);
@@ -3278,6 +3281,10 @@ impl Worker {
                     return self.render_job(job, false, files);
                 }
             };
+            // Conversion can outlive the request too. Drop the ticket unmeasured.
+            if job.cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             if let Some(t) = ticket {
                 t.record(t0.elapsed().as_secs_f64() * 1000.0);
             }

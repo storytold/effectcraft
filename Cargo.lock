@@ -3217,6 +3217,7 @@ dependencies = [
  "effectcraft-media",
  "effectcraft-project",
  "effectcraft-render",
+ "rustix 1.1.6",
  "tempfile",
  "wgpu",
 ]

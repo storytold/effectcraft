@@ -727,7 +727,7 @@ impl<'a> Renderer<'a> {
 
     /// [`Self::comp_frame`] on the CPU compositor only.
     pub fn comp_frame_cpu(&self, comp_id: ItemId, t: Tick) -> Image {
-        self.cpu_canvas(comp_id, t, || false)
+        self.cpu_canvas(comp_id, t, &mut || false)
     }
 
     /// Like [`Self::comp_frame_cpu`], but a superseded preview can stop
@@ -735,14 +735,14 @@ impl<'a> Renderer<'a> {
     /// layer results enter the cache. Never expose a partial canvas.
     pub fn comp_frame_cpu_cancellable(&self, comp_id: ItemId, t: Tick, mut cancelled: impl FnMut() -> bool) -> Option<Image> {
         let mut stopped = false;
-        let image = self.cpu_canvas(comp_id, t, || {
+        let image = self.cpu_canvas(comp_id, t, &mut || {
             stopped |= cancelled();
             stopped
         });
         (!stopped && !cancelled()).then_some(image)
     }
 
-    fn cpu_canvas(&self, comp_id: ItemId, t: Tick, mut cancelled: impl FnMut() -> bool) -> Image {
+    fn cpu_canvas(&self, comp_id: ItemId, t: Tick, cancelled: &mut dyn FnMut() -> bool) -> Image {
         let Some(comp) = self.project.comp(comp_id) else { return Image::new(1, 1) };
         let s = self.opts.scale;
         let (w, h) = frame_size(comp.width, comp.height, s);
@@ -754,7 +754,20 @@ impl<'a> Renderer<'a> {
             && comp.has_3d()
             && (roi_inside(r, comp.width, comp.height) || comp.renderer == effectcraft_project::Renderer::Advanced3D)
         {
-            let full = Renderer { opts: RenderOpts { roi: None, ..self.opts }, ..*self }.comp_frame(comp_id, t);
+            // Preserve the full frame's accelerator choice. Its CPU fallback must still
+            // stop between layers and must not contribute an incomplete Auto sample.
+            let uncropped = Renderer { opts: RenderOpts { roi: None, ..self.opts }, ..*self };
+            let full = match uncropped.comp_frame_with(
+                comp_id,
+                |a| Ok(a.comp_frame(&uncropped, comp_id, t)),
+                || {
+                    let frame = uncropped.cpu_canvas(comp_id, t, cancelled);
+                    if cancelled() { Err(frame) } else { Ok(frame) }
+                },
+            ) {
+                Ok(frame) if !cancelled() => frame,
+                Ok(frame) | Err(frame) => return frame,
+            };
             let (x0, y0) = ((r[0] * s).round() as i64, (r[1] * s).round() as i64);
             let (rw, rh) = (((r[2] * s).round() as u32).max(1), ((r[3] * s).round() as u32).max(1));
             let mut out = Image::new(rw, rh);
@@ -781,7 +794,7 @@ impl<'a> Renderer<'a> {
             return canvas;
         }
         let ctx = self.ctx(comp_id, comp, t);
-        self.draw_comp(&ctx, &mut canvas, true, &mut cancelled);
+        self.draw_comp(&ctx, &mut canvas, true, &mut *cancelled);
         if cancelled() {
             return canvas;
         }

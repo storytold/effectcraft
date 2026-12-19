@@ -7,7 +7,6 @@ use effectcraft_color::Label;
 use effectcraft_effects::{find, flatten_params};
 use effectcraft_project::{BitDepth, ColorSpace, Comp, GroupKind, ItemId, ItemKind, Layer, LayerSource, Project, PropGroup, Solid, Value, build};
 use effectcraft_time::{FrameRate, Tick};
-use std::io::Read;
 use std::path::Path;
 
 const INVERT: &str = "ec.channel.invert";
@@ -77,16 +76,7 @@ impl Scene {
     /// Return the exact bytes parsed by this worker so the export host can
     /// check the committed snapshot without a second file read.
     pub fn open_with_bytes(path: &Path) -> Result<(Self, Vec<u8>)> {
-        const MAX: u64 = 4 * 1024 * 1024;
-        let file = std::fs::File::open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err("expected a regular EC project file".into());
-        }
-        let mut s = String::new();
-        file.take(MAX + 1).read_to_string(&mut s)?;
-        if s.len() as u64 > MAX {
-            return Err("EC link project exceeds 4 MiB".into());
-        }
+        let s = super::media::ProjectRoot::new(path)?.read_project(path, 4)?;
         Ok((Self::parse(&s)?, s.into_bytes()))
     }
 
