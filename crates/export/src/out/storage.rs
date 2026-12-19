@@ -893,7 +893,9 @@ pub(super) fn diagnostic(path: &str, data: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     if keep_mode.is_none() {
         use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o666));
+        // A new log is readable like an ordinary created file, never group- or
+        // world-writable: 0o644 caps the mode and the umask can only narrow it.
+        builder.permissions(fs::Permissions::from_mode(0o644));
     }
     let mut temp = builder.tempfile_in(dir)?;
     temp.write_all(data)?;
@@ -1209,16 +1211,40 @@ mod tests {
     }
 
     #[test]
-    fn new_and_symlink_replacing_logs_use_normal_creation_permissions() {
+    fn new_and_symlink_replacing_logs_use_capped_creation_permissions() {
         let dir = tempfile::tempdir().unwrap();
         let reference = dir.path().join("reference");
-        let expected = File::create(&reference).unwrap().metadata().unwrap().mode();
+        // Normal creation, capped: no group or other write, whatever the umask.
+        let expected = File::create(&reference).unwrap().metadata().unwrap().mode() & !0o022;
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(reference, &link).unwrap();
         for path in [dir.path().join("new"), link] {
             diagnostic(path.to_str().unwrap(), b"log").unwrap();
             assert_eq!(fs::symlink_metadata(path).unwrap().mode(), expected);
         }
+    }
+
+    #[test]
+    fn diagnostic_new_log_is_not_group_or_world_writable() {
+        use std::os::unix::fs::PermissionsExt;
+        // The child runs under a permissive umask, where an uncapped mode would
+        // land group- and world-writable; setting it here would race other tests.
+        if let Some(log) = std::env::var_os("EFFECTCRAFT_TEST_NEW_LOG_MODE") {
+            diagnostic(log.to_str().unwrap(), b"log").unwrap();
+            assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o644);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("shot_RenderLog.txt");
+        let out = std::process::Command::new("sh")
+            .args(["-c", "umask 000; exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "out::storage::tests::diagnostic_new_log_is_not_group_or_world_writable", "--nocapture"])
+            .env("EFFECTCRAFT_TEST_NEW_LOG_MODE", &log)
+            .output()
+            .unwrap();
+        let output = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && output.contains("1 passed"), "the permissive-umask child failed:\n{output}");
     }
 
     #[test]
