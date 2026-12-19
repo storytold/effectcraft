@@ -453,6 +453,32 @@ fn log_notify_and_overflow_settings() {
 }
 
 #[test]
+fn log_path_is_reported_only_for_a_log_that_exists_or_will_be_written() {
+    use effectcraft_project::render_queue::{RenderStatus, log_path};
+    let (mut s, _) = rq();
+    let dir = format!("rq-log-{}", std::process::id());
+    let _ = std::fs::remove_dir_all(tmp_out(&dir));
+    std::fs::create_dir_all(tmp_out(&dir)).unwrap();
+    // Errors Only (the default), Plus Settings, and Errors Only again for a render that fails.
+    s.execute("renderQueue.add", json!({"output": tmp_out(&format!("{dir}/ok.mp4"))})).unwrap();
+    s.execute("renderQueue.add", json!({"output": tmp_out(&format!("{dir}/set.mp4")), "log": "plusSettings"})).unwrap();
+    s.execute("renderQueue.add", json!({"output": tmp_out(&format!("{dir}/failed.mp4"))})).unwrap();
+    s.execute("renderQueue.render", json!({})).unwrap();
+    assert!(s.project.render_queue.iter().all(|it| it.status == RenderStatus::Done));
+    // A failed Errors Only render leaves its log beside the output.
+    let failed_log = log_path(&tmp_out(&format!("{dir}/failed.mp4")));
+    std::fs::write(&failed_log, "error").unwrap();
+    let list = s.execute("renderQueue.list", json!({})).unwrap();
+    let items = list["items"].as_array().unwrap();
+    let ok_log = log_path(items[0]["outputPath"].as_str().unwrap());
+    assert!(!std::path::Path::new(&ok_log).exists(), "nothing wrote the Errors Only log");
+    assert!(items[0].get("logPath").is_none(), "a successful Errors Only render has no log: {}", items[0]);
+    assert!(items[1]["logPath"].is_string(), "Plus Settings always writes its log: {}", items[1]);
+    assert_eq!(items[2]["logPath"].as_str().map(std::path::Path::new), Some(std::path::Path::new(&failed_log)), "{}", items[2]);
+    let _ = std::fs::remove_dir_all(tmp_out(&dir));
+}
+
+#[test]
 fn save_current_preview_writes_a_movie() {
     let (mut s, ex) = rq();
     let r = s.execute("render.saveCurrentPreview", json!({"path": "/tmp/prev/clip.mov"})).unwrap();
