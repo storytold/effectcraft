@@ -64,10 +64,17 @@ impl PicturePaths {
         paths
     }
 
-    /// Only the picture edit being reloaded can give up its clock.
+    /// Only the picture edit being reloaded can give up its clock. `reloading_picture` must say
+    /// that the probing edit is one of the edits counted at `path` ([`same_file`] with the file
+    /// it played until now): an edit moving in from another file is not.
     pub fn has_sibling(&self, path: &str, reloading_picture: bool) -> bool {
         self.0.get(&canonical_path(path)).copied().unwrap_or_default() > usize::from(reloading_picture)
     }
+}
+
+/// Whether two spellings name the same file of the table.
+pub fn same_file(a: &str, b: &str) -> bool {
+    canonical_path(a) == canonical_path(b)
 }
 
 /// Versions for accepted bytes the table doesn't hold: above every table version, so a worker
@@ -411,6 +418,21 @@ mod tests {
         assert!(!PicturePaths::from_project(&project).has_sibling("clip.ts", true));
         project.add_item("B", Default::default(), None, ItemKind::Footage(other));
         assert!(PicturePaths::from_project(&project).has_sibling("clip.ts", true));
+    }
+
+    /// Replace Footage can move a picture edit onto a file another picture edit plays: the
+    /// moving edit is not one of that file's edits, so the other one is a sibling it strands.
+    #[test]
+    fn an_edit_moving_in_from_another_file_does_not_give_up_the_clock_there() {
+        use effectcraft_engine::project::{Footage, ItemKind, Project};
+        let mut project = Project::default();
+        let picture = |path: &str| Footage { path: path.into(), mpeg_picture_clock: true, ..Default::default() };
+        project.add_item("B", Default::default(), None, ItemKind::Footage(picture("p2.ts")));
+        let paths = PicturePaths::from_project(&project);
+        // Replacing an edit of another file: only B plays p2.ts, and it is not the one probing.
+        assert!(paths.has_sibling("/p2.ts", same_file("p1.ts", "/p2.ts")));
+        // Reloading B itself, or replacing B's own file in place, leaves no sibling.
+        assert!(!paths.has_sibling("/p2.ts", same_file("p2.ts", "/p2.ts")));
     }
 
     fn store() -> Store {

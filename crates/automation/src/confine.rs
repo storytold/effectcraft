@@ -214,16 +214,15 @@ impl Confinement {
         let directories = {
             let mut directories = Vec::new();
             for root in read.iter().chain(&write) {
-                let dir = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority());
-                // Some Unix systems require read permission to open a directory. Keep
-                // searchable roots for normal operations, but never recover pictures
-                // through a grant whose directory identity we could not pin.
-                #[cfg(unix)]
-                if matches!(&dir, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied) {
-                    continue;
+                // A root that is a file, or a folder this system will not open for
+                // listing (some Unix systems require read permission, Windows may refuse
+                // it), still grants its ordinary reads and writes. Only picture
+                // recovery needs the directory pinned, so it is refused through a grant
+                // whose identity could not be pinned, while everything else works.
+                let pinned = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority()).and_then(directory_identity);
+                if let Ok(identity) = pinned {
+                    directories.push((root.clone(), identity));
                 }
-                let identity = dir.and_then(directory_identity).map_err(|e| Error::BadArgs(format!("automation root {}: {e}", root.display())))?;
-                directories.push((root.clone(), identity));
             }
             directories
         };
@@ -1316,5 +1315,18 @@ mod tests {
         std::os::unix::fs::symlink(&outside, write.join("shot_notes")).unwrap();
         assert!(c.check_command("renderQueue.add", &add).is_ok());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A root that is a file has no directory to pin: it still grants its own path, and only
+    /// picture recovery through it is refused.
+    #[test]
+    fn a_root_that_is_a_file_still_starts_and_grants_its_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("clip.ts");
+        std::fs::write(&path, b"original").unwrap();
+        let grant = Confinement::new(std::slice::from_ref(&path), &[]).unwrap();
+        assert!(grant.check(&path.to_string_lossy(), Access::Read).is_ok());
+        let services = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), grant);
+        assert!(services.open_picture_file(&path.to_string_lossy()).is_err());
     }
 }

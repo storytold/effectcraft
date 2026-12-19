@@ -88,7 +88,12 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
                 continue;
             }
             // Saved without metadata (a hand-written or converted project): probe it now.
-            let needs_probe = present && f.width == 0 && f.height == 0 && f.kind != FootageKind::Audio && exists(&f.path);
+            // A model always has width and height 0 and no pixel size to fill in. A narrower
+            // request would measure it from its one handle, which cannot read the side files
+            // (buffers, textures, materials) the model names, and so report a model that plays
+            // normally as unreadable.
+            let needs_probe =
+                present && f.width == 0 && f.height == 0 && f.kind != FootageKind::Audio && !(scoped && f.kind == FootageKind::Model) && exists(&f.path);
             let selected = f.kind == FootageKind::Still && (f.page != 0 || f.placed_page || f.layer.as_ref().is_some_and(|l| l.layer_size));
             if needs_probe
                 && (f.mpeg_picture_clock || selected)
@@ -791,6 +796,57 @@ mod tests {
         let r = s.execute("footage.check", json!({"wait":true})).unwrap();
         assert_eq!(r, json!({"checked":1,"missing":1,"probed":0}));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if f.missing));
+    }
+
+    #[test]
+    fn a_narrower_request_does_not_measure_a_model_without_its_side_files() {
+        /// The agent's folders hold the model file alone.
+        struct OnlyThis(String);
+        impl crate::Services for OnlyThis {
+            fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            fn exists(&self, path: &str) -> bool {
+                self.0 == path && crate::FsServices.exists(path)
+            }
+            fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+                if self.0 != path {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                crate::FsServices.open_picture_file(path)
+            }
+            fn stamp(&self, path: &str) -> Option<(u64, u128)> {
+                if self.0 == path { crate::FsServices.stamp(path) } else { None }
+            }
+        }
+        /// A handle probe cannot read a glTF's separate buffer, as the real one cannot.
+        struct NoSideFiles;
+        impl crate::Importer for NoSideFiles {
+            fn probe(&self, _: &str) -> Result<Footage, String> {
+                Ok(Footage { kind: FootageKind::Model, ..Default::default() })
+            }
+            fn probe_relink(&self, _: &str, _: crate::PictureInput) -> Result<Footage, String> {
+                Err("scoped replacement cannot read model side files".into())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scene.gltf");
+        std::fs::write(&path, b"{}").unwrap();
+        let path = path.to_string_lossy().into_owned();
+        let mut s = Session { importer: Some(std::sync::Arc::new(NoSideFiles)), ..Default::default() };
+        let f = Footage { path: path.clone(), kind: FootageKind::Model, ..Default::default() };
+        let id = std::sync::Arc::make_mut(&mut s.project).add_item("scene", crate::color::Label::None, None, ItemKind::Footage(f.clone()));
+        let allowed = path.clone();
+        s.agent_footage = Some(crate::FootageWrap {
+            source: std::sync::Arc::new(|f| f),
+            recovery: std::sync::Arc::new(move |_| std::sync::Arc::new(OnlyThis(allowed.clone()))),
+        });
+        let r = s.execute("footage.check", json!({"wait":true})).unwrap();
+        assert_eq!(r, json!({"checked":1,"missing":0,"probed":0}), "{r}");
+        assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(kept) if *kept == f));
     }
 
     #[test]

@@ -1215,12 +1215,14 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         match origin {
             // A legacy indexed edit keeps indexed timing.
             Some(false) => (Candidate::probe(svc, imp, first, false).map_err(|e| e.why), false),
-            // Without a saved clock, use picture timing if proved. A picture
-            // edit also accepts a proven mismatch directly, except that a WAV
-            // needs the general probe for its cue markers. That probe must
-            // read the same version whose clock we just checked.
+            // Use picture timing if proved. A proven mismatch takes the
+            // indexed handle probe instead, whether or not the edit had a
+            // saved clock: the picture probe reads the stream alone, so only
+            // the indexed probe applies a movie's rotation, rate and edit
+            // list (and a WAV's cue markers). That probe must read the same
+            // version whose clock we just checked.
             None | Some(true) => match Candidate::probe(svc, imp, first, true) {
-                Ok(candidate) if candidate.footage.mpeg_picture_clock || (origin == Some(true) && !wav) => (Ok(candidate), true),
+                Ok(candidate) if candidate.footage.mpeg_picture_clock => (Ok(candidate), true),
                 Ok(mismatch) => match Candidate::probe(svc, imp, first, false) {
                     Ok(candidate) if candidate.same_version(&mismatch) => (Ok(candidate), false),
                     Ok(_) => (Err("footage changed during replacement; try again".into()), false),
@@ -1242,7 +1244,13 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         match handle {
             Some((candidate, checked)) => (Ok(candidate), checked),
             None => match origin {
-                Some(clock) => (Candidate::measure(svc, imp, first, false, |p| imp.probe_with_origin(p, clock)).map_err(|e| e.why), false),
+                Some(clock) => {
+                    let replaced = match existing {
+                        Some(ItemKind::Footage(old)) => old.path.as_str(),
+                        _ => first,
+                    };
+                    (Candidate::measure(svc, imp, first, false, |p| imp.probe_replacing(p, clock, replaced)).map_err(|e| e.why), false)
+                }
                 None => (Candidate::measure(svc, imp, first, false, |p| imp.probe(p)).map_err(|e| e.why), false),
             },
         }
@@ -1641,6 +1649,38 @@ mod tests {
                 assert_eq!((kept.path.as_str(), kept.codec.as_str(), kept.mpeg_picture_clock), (selected.as_str(), "MPEG-2", false));
             }
         }
+    }
+
+    /// A movie that cannot keep the picture clock. Only the indexed handle probe applies the
+    /// movie header (rate here), as the real one does; the picture probe reads the stream alone.
+    struct HeaderMovie;
+    impl crate::Importer for HeaderMovie {
+        fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+            Ok(Footage { frame_rate: FrameRate::FPS_30, ..IndexedMpeg::footage(path) })
+        }
+        fn probe_picture_clock(&self, path: &str, _input: crate::PictureInput) -> std::result::Result<Footage, String> {
+            Ok(IndexedMpeg::footage(path))
+        }
+        fn probe_relink(&self, path: &str, _input: crate::PictureInput) -> std::result::Result<Footage, String> {
+            Ok(Footage { frame_rate: FrameRate::FPS_30, ..IndexedMpeg::footage(path) })
+        }
+    }
+
+    #[test]
+    fn a_proven_clock_mismatch_on_a_picture_edit_takes_the_movie_header_corrections() {
+        let dir = tempfile::tempdir().unwrap();
+        let selected = dir.path().join("phone.mov");
+        std::fs::write(&selected, b"movie").unwrap();
+        let selected = selected.to_string_lossy().into_owned();
+        let mut s = Session { importer: Some(Arc::new(HeaderMovie)), ..Default::default() };
+        let saved = Footage { mpeg_picture_clock: true, ..IndexedMpeg::footage("old.mpg") };
+        let item = Arc::make_mut(&mut s.project).add_item("clip", Label::None, None, ItemKind::Footage(saved));
+        let allowed = selected.clone();
+        s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| Arc::new(SelectedOnly(allowed.clone()))) });
+        s.execute("file.replaceFootage", json!({"item": item.0, "path": selected})).unwrap();
+        let ItemKind::Footage(kept) = &s.project.item(item).unwrap().kind else { panic!("footage") };
+        assert_eq!((kept.path.as_str(), kept.mpeg_picture_clock), (selected.as_str(), false));
+        assert_eq!(kept.frame_rate, FrameRate::FPS_30, "the picture probe's header-less metadata was saved");
     }
 
     /// A memory table like the browser's, and an importer recording the

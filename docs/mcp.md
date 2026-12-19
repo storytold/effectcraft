@@ -53,10 +53,12 @@ The copy carries no automation roots, and the desktop can probe those files with
 your account's permissions. Remove or relink untrusted references while confined.
 If you cannot verify them, keep the copy in the confined session.
 
-On Unix, a writable, searchable folder can still accept ordinary saves when it
-cannot be listed. Sequence renders require a folder check, and picture recovery
-needs a directory handle. If the system denies that handle at startup, grant the
-folder again in a new session after restoring access to enable recovery.
+A root the system will not open as a folder (on Unix, a writable, searchable folder
+that cannot be listed; on any system, a root that is a file) still starts the session
+and accepts ordinary reads and saves. Sequence renders require a folder check, and
+picture recovery needs a directory handle. If the system denies that handle at
+startup, recovery through that root is refused: grant the folder again in a new
+session after restoring access to enable recovery.
 
 These core tools follow the same conventions as FilmCraft #28. Call `tools/list` for
 the full catalog exposed by your current session, including any bridge-only tools:

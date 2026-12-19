@@ -14,7 +14,7 @@ use effectcraft_engine::project::{Footage, Project};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
-use crate::media_handoff::{Accepted, PicturePaths, PriorSync};
+use crate::media_handoff::{Accepted, PicturePaths, PriorSync, same_file};
 use crate::store::{PriorClear, PriorClearConfirm, PriorCollapse, PriorConfirm, Store, canonical_path, content_hash};
 
 /// The page's store (each worker has its own, unpersisted).
@@ -640,16 +640,19 @@ impl effectcraft_engine::Importer for WebImporter {
         self.probe_noting(path).map(|(footage, _)| footage)
     }
     fn probe_noting(&self, path: &str) -> Result<(Footage, Option<String>), String> {
-        self.probe_bytes(path, None)
+        self.probe_bytes(path, None, path)
     }
     fn probe_reload(&self, path: &str, picture: bool) -> Result<(Footage, Option<String>), String> {
-        self.probe_bytes(path, Some(picture))
+        self.probe_bytes(path, Some(picture), path)
     }
     fn can_refresh_picture_source(&self, path: &str) -> bool {
         get(path).is_some_and(|bytes| effectcraft_media::probe_picture_clock_bytes(path, bytes).is_ok())
     }
     fn probe_with_origin(&self, path: &str, mpeg_picture_clock: bool) -> Result<Footage, String> {
-        self.probe_bytes(path, Some(mpeg_picture_clock)).map(|(footage, _)| footage)
+        self.probe_bytes(path, Some(mpeg_picture_clock), path).map(|(footage, _)| footage)
+    }
+    fn probe_replacing(&self, path: &str, mpeg_picture_clock: bool, replaced: &str) -> Result<Footage, String> {
+        self.probe_bytes(path, Some(mpeg_picture_clock), replaced).map(|(footage, _)| footage)
     }
 
     fn probe_picture_clock(&self, path: &str, input: effectcraft_engine::PictureInput) -> Result<Footage, String> {
@@ -692,11 +695,15 @@ impl effectcraft_engine::Importer for WebImporter {
 }
 
 impl WebImporter {
-    fn probe_bytes(&self, path: &str, saved_clock: Option<bool>) -> Result<(Footage, Option<String>), String> {
+    /// `edit_path` is the file the edit being probed played until now: the same as `path` for a
+    /// reload, another file for a Replace Footage that moves the edit.
+    fn probe_bytes(&self, path: &str, saved_clock: Option<bool>, edit_path: &str) -> Result<(Footage, Option<String>), String> {
         // A new import tries picture timing too, but owns no existing edit.
         let mpeg_picture_clock = saved_clock.unwrap_or(true);
         let (bytes, version) = get_versioned(path).ok_or_else(|| format!("{path}: not loaded (import it with File ▸ Import or drop it on the page)"))?;
-        if picture_sibling(path, saved_clock == Some(true)) {
+        // Only an edit that plays this very file on the picture clock can give that clock up
+        // here: one moving in from another file is not counted among this path's edits.
+        if picture_sibling(path, saved_clock == Some(true) && same_file(edit_path, path)) {
             // One accepted revision serves every edit of this path. Installing bytes that
             // only play indexed would either strand the picture-clock sibling or, through
             // [`reconcile_accepted`]'s precedence, silently restore the old bytes beneath

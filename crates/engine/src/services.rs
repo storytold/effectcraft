@@ -234,6 +234,12 @@ pub trait Importer: Send + Sync {
     fn probe_with_origin(&self, path: &str, _mpeg_picture_clock: bool) -> std::result::Result<effectcraft_project::Footage, String> {
         self.probe(path)
     }
+    /// Probe `path` for an edit that played `replaced` until now and keeps its saved clock
+    /// (Replace Footage). An importer that shares one file between edits (the browser's) needs
+    /// to know whether the edit is one of those already using `path`.
+    fn probe_replacing(&self, path: &str, mpeg_picture_clock: bool, _replaced: &str) -> std::result::Result<effectcraft_project::Footage, String> {
+        self.probe_with_origin(path, mpeg_picture_clock)
+    }
     /// Reload a video on its saved clock and report streams left out of that read.
     fn probe_reload(&self, path: &str, picture: bool) -> std::result::Result<(effectcraft_project::Footage, Option<String>), String> {
         if picture { self.probe_noting(path) } else { self.probe_with_origin(path, false).map(|f| (f, None)) }
