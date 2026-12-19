@@ -59,4 +59,20 @@ fn keypad_digits_select_layers_by_number() {
     h.state_mut().ui.layer_number = None;
     press(&mut h, Key::Num2, Key::Num2);
     assert_eq!(selected(h.state()), [layer_id(h.state(), 9)]);
+
+    // Another panel focused: keypad digits select nothing.
+    h.state_mut().ui.focused = effectcraft_ui_egui::dock::PanelKind::Project;
+    press(&mut h, Key::Num4, Key::Numpad4);
+    assert_eq!(selected(h.state()), [layer_id(h.state(), 9)]);
+
+    // A number at its longest takes no more digits: numpad 0 after it is Preview again.
+    h.state_mut().ui.focused = effectcraft_ui_egui::dock::PanelKind::Timeline;
+    h.state_mut().ui.layer_number = None;
+    for k in [(Key::Num1, Key::Numpad1), (Key::Num2, Key::Numpad2), (Key::Num3, Key::Numpad3), (Key::Num4, Key::Numpad4)] {
+        press(&mut h, k.0, k.1);
+    }
+    h.state_mut().ui.status.clear();
+    press(&mut h, Key::Num0, Key::Numpad0);
+    assert!(!h.state().ui.status.contains("No layer 0"), "{}", h.state().ui.status);
+    assert!(h.state().playback.playing, "numpad 0 previews");
 }

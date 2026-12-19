@@ -156,8 +156,14 @@ fn type_layer_number(app: &mut EffectcraftApp, ctx: &egui::Context, digit: &str,
     if digit.len() != 1 || !digit.as_bytes()[0].is_ascii_digit() {
         return Err(format!("unknown layer number digit `{digit}`"));
     }
+    // The Timeline scope only ranks the keypad bindings: with another panel focused, a digit
+    // nothing else claims still lands here, and must not select layers.
+    if !layer_numbers_focused(app) {
+        app.ui.layer_number = None;
+        return Ok(Value::Null);
+    }
     let digits = match app.ui.layer_number.take() {
-        Some((d, at)) if now - at <= crate::state::LAYER_NUMBER_WINDOW && d.len() < 4 => d + digit,
+        Some((d, at)) if now - at <= crate::state::LAYER_NUMBER_WINDOW && d.len() < LAYER_NUMBER_DIGITS => d + digit,
         _ => digit.to_string(),
     };
     app.ui.layer_number = Some((digits.clone(), now));
@@ -172,7 +178,16 @@ fn type_layer_number(app: &mut EffectcraftApp, ctx: &egui::Context, digit: &str,
 /// Whether a numeric-keypad 0 continues a layer number being typed (1 then 0 is 10) rather than
 /// running its own shortcut (Preview).
 pub(super) fn continues_layer_number(app: &EffectcraftApp) -> bool {
-    app.ui.layer_number.as_ref().is_some_and(|(_, at)| app.now() - at <= crate::state::LAYER_NUMBER_WINDOW)
+    layer_numbers_focused(app)
+        && app.ui.layer_number.as_ref().is_some_and(|(d, at)| d.len() < LAYER_NUMBER_DIGITS && app.now() - at <= crate::state::LAYER_NUMBER_WINDOW)
+}
+
+/// The most digits a typed layer number has.
+const LAYER_NUMBER_DIGITS: usize = 4;
+
+/// Layer numbers are typed in the Timeline or a Composition viewer.
+fn layer_numbers_focused(app: &EffectcraftApp) -> bool {
+    matches!(app.ui.focused, PanelKind::Timeline | PanelKind::Composition | PanelKind::Viewer(_))
 }
 
 /// Like a drag, every selected point takes the first one's local-space delta.
