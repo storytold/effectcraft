@@ -30,6 +30,15 @@ use serde_json::{Value, json};
 
 use crate::{Services, Session};
 
+/// Prefix of the error an importer returns when a readable indexed-only replacement
+/// cannot be installed because a sibling edit of the same path still plays on the MPEG
+/// picture clock (the browser's one accepted revision serves every edit of a path).
+/// Distinct from a read failure: the accepted bytes still play, so Reload Footage
+/// reports the conflict and skips the item — it neither counts a refused reload as
+/// successful nor saves metadata measured on the wrong clock, and it does not mark
+/// the item missing. The rest of the error is the message to show.
+pub const PICTURE_CLOCK_SIBLING_CONFLICT: &str = "picture-clock sibling conflict: ";
+
 /// A file's size and modification time (see [`crate::Services::stamp`]).
 pub type Stamp = (u64, u128);
 
@@ -324,6 +333,20 @@ fn reload(s: &mut Session, ids: &[ItemId], undoable: bool) -> crate::Result<(usi
                         s.events.push(crate::Event::Toast { message, error: false });
                     }
                     refreshed(s, f, p)
+                }
+                Err(e) if e.starts_with(PICTURE_CLOCK_SIBLING_CONFLICT) => {
+                    // A refused reload, not an unreadable file: the accepted bytes
+                    // still play, so the item keeps its saved metadata and is neither
+                    // counted as reloaded nor marked missing. An automatic scan
+                    // stays silent and retries when the file changes again, as for a
+                    // deferred clock change.
+                    if undoable {
+                        let message = e[PICTURE_CLOCK_SIBLING_CONFLICT.len()..].to_string();
+                        s.events.push(crate::Event::Toast { message, error: true });
+                    } else {
+                        failed.insert(f.path.clone());
+                    }
+                    continue;
                 }
                 Err(e) if undoable => {
                     // Marked missing, the file is also refused (a Dolby Vision profile the probe
@@ -763,6 +786,41 @@ mod watcher_tests {
         assert_eq!(result, json!({"files":1,"reloaded":1}));
         assert!(matches!(&s.project.item(a).unwrap().kind, ItemKind::Footage(f) if *f == picture));
         assert!(matches!(&s.project.item(b).unwrap().kind, ItemKind::Footage(f) if f.width == 128 && !f.mpeg_picture_clock));
+    }
+
+    /// A sibling conflict is reported without committing footage metadata: the indexed
+    /// edit keeps its saved footage (not missing, duration unchanged), the reload does
+    /// not count it, and the conflict message is shown without its marker. An actual
+    /// read error still marks the item missing.
+    #[test]
+    fn a_sibling_conflict_reload_is_reported_and_skips_the_update() {
+        struct Conflict;
+        impl crate::Importer for Conflict {
+            fn probe(&self, _: &str) -> Result<Footage, String> {
+                panic!("the indexed edit reloads on its saved clock")
+            }
+            fn probe_with_origin(&self, path: &str, _: bool) -> Result<Footage, String> {
+                Err(format!("{PICTURE_CLOCK_SIBLING_CONFLICT}{path}: another edit uses the MPEG picture clock"))
+            }
+        }
+        let mut s = Session { importer: Some(Arc::new(Conflict)), ..Default::default() };
+        let indexed = Footage {
+            path: "both.ts".into(),
+            kind: FootageKind::Video,
+            width: 64,
+            duration: effectcraft_time::Tick::from_seconds_f64(2.0),
+            ..Default::default()
+        };
+        let picture = Footage { mpeg_picture_clock: true, ..indexed.clone() };
+        let project = Arc::make_mut(&mut s.project);
+        project.add_item("picture", Default::default(), None, ItemKind::Footage(picture));
+        let id = project.add_item("indexed", Default::default(), None, ItemKind::Footage(indexed.clone()));
+        let result = s.execute("file.reloadFootage", json!({"items": [id.0]})).unwrap();
+        assert_eq!(result["reloaded"], 0, "a refused reload is not counted");
+        assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if *f == indexed), "saved metadata unchanged, not missing");
+        let toasts: Vec<_> =
+            s.drain_events().into_iter().filter_map(|e| if let crate::Event::Toast { message, error } = e { Some((message, error)) } else { None }).collect();
+        assert_eq!(toasts, vec![("both.ts: another edit uses the MPEG picture clock".to_string(), true)]);
     }
 
     /// The interface is woken for the first stamps of a set and for every change, and for

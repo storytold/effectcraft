@@ -222,9 +222,10 @@ fn media_entries(p: &Project, layer: &Layer) -> Vec<String> {
 /// and segmentations hash it); once an edit changes them, only a key in today's
 /// representation, which names the overrides now in force, is taken for the new frames. A
 /// layer new in `after` (pasted, opened) has no state before the edit, and is judged as it
-/// stands. Relinking the footage an override names changes them too: the item, the choice
-/// and its picture clock all stay, but the entry names the footage's path, so a matte made
-/// from the old file is not kept for the new one's frames.
+/// stands. Changing the footage an override names changes them too: relinking it, or
+/// reloading it at the same path with another sequence, rate or source layer, keeps the
+/// item and the choice, but the entry names the footage itself, so a matte made from the
+/// old frames is not kept for the new ones.
 pub(crate) fn key_matches_after_edit(before: &Project, after: &Project, comp: ItemId, layer: &Layer, saved: &str, key: impl Fn(String, Era) -> String) -> bool {
     let Some(old) = before.comp(comp).and_then(|c| c.layer(layer.id)) else {
         return key_matches(after, comp, layer, saved, key);
@@ -362,9 +363,10 @@ impl Text {
     /// The Essential media overrides in force for a precomp layer: its own, against comp
     /// `item`, and those of the precomp layers inside it at any depth (each comp walked
     /// once, so a cycle ends). Each entry is the control and the overriding property, with
-    /// the path and picture clock of the footage it names: swapping the item, animating or
-    /// expressing the choice, relinking the named footage (its item and the choice stay,
-    /// the file drawn does not), or the named footage changing clock all change the entry. A
+    /// the footage it names, written as a footage layer's signature writes it: swapping the
+    /// item, animating or expressing the choice, relinking the named footage (its item and
+    /// the choice stay, the file drawn does not), reloading it at the same path with
+    /// another sequence, rate or source layer, or it changing clock all change the entry. A
     /// nested layer's entry also names its owning comp and layer: two copies of the same
     /// nested precomp carrying the same override are two swaps, and giving the second copy
     /// the first's override changes the frames though no control or value is new. (Each
@@ -423,26 +425,25 @@ impl Text {
             t.property(prop);
             // The footage the choice names, each once: the choice as it is applied reads
             // the value's first component, whatever shape a damaged file saved it in, so
-            // the named footage is read the same way. Its path is written with it: a
-            // relink keeps the item the choice names and draws another file, and only the
-            // path says so. An expression's choice cannot be read here.
-            let mut named: Vec<(u64, &str, bool)> = Vec::new();
+            // the named footage is read the same way. The footage itself is written with
+            // it, as a footage layer's signature writes it: a relink keeps the item the
+            // choice names and draws another file, and a reload at the same path can
+            // change its sequence, rate or source layer, and only the footage says so.
+            // An expression's choice cannot be read here.
+            let mut named: Vec<(u64, &Footage)> = Vec::new();
             for v in std::iter::once(&prop.value).chain(prop.keys.iter().map(|k| &k.value)) {
                 let id = ItemId(v.as_f64().max(0.0) as u64);
                 if let Some(ItemKind::Footage(f)) = p.item(id).map(|i| &i.kind)
-                    && !named.iter().any(|(n, _, _)| *n == id.0)
+                    && !named.iter().any(|(n, _)| *n == id.0)
                 {
-                    named.push((id.0, &f.path, f.mpeg_picture_clock));
+                    named.push((id.0, f));
                 }
             }
-            named.sort_unstable_by_key(|(id, _, _)| *id);
-            unverified |= prop.expr.is_some() || named.iter().any(|(_, _, picture_clock)| *picture_clock);
-            for (id, path, picture_clock) in named {
+            named.sort_unstable_by_key(|(id, _)| *id);
+            unverified |= prop.expr.is_some() || named.iter().any(|(_, f)| f.mpeg_picture_clock);
+            for (id, f) in named {
                 t.field("footage", id);
-                t.str("path", path);
-                if picture_clock {
-                    t.field("pictureClock", id);
-                }
+                t.footage(f, Pipe::of(&p.settings));
             }
             out.push(t.0);
         });
@@ -1256,6 +1257,55 @@ mod tests {
         f.path = "replacement.png".into();
         assert_eq!(signature(&s.project, outer, &layer(&s)), today);
         assert_eq!(input_key(&s.project, outer, &layer(&s), 1), today_input);
+    }
+
+    /// Reloading the footage an Essential media override names at the same path can
+    /// change what it draws while its item, the override choice and its path all stay:
+    /// another image sequence, another frame rate (or native rate), or another source
+    /// layer of a layered file. The entry names the footage itself, as a footage
+    /// layer's signature does, so neither a key in the previous representation nor
+    /// today's key for the old frames is kept across such an edit, and restoring the
+    /// footage restores today's key exactly.
+    #[test]
+    fn changing_the_overridden_footage_at_the_same_path_drops_the_saved_key() {
+        use serde_json::json;
+
+        let (mut s, outer, instance, control, _original, replacement) = essential_media_session();
+        let layer = |s: &crate::Session| s.project.comp(outer).unwrap().layer(LayerId(instance)).unwrap().clone();
+        let plain_input = input_key(&s.project, outer, &layer(&s), 1);
+        s.execute("essential.set", json!({"layer": instance, "control": control, "item": replacement.0})).unwrap();
+        let today = signature(&s.project, outer, &layer(&s));
+        let today_input = input_key(&s.project, outer, &layer(&s), 1);
+        let input_matches = |before: &Project, s: &crate::Session, saved: &str| {
+            let l = layer(s);
+            key_matches_after_edit(before, &s.project, outer, &l, saved, |sig, era| match era {
+                Era::Current => input_key_of(sig, &l, 1),
+                Era::Legacy => sig,
+            })
+        };
+        let ItemKind::Footage(unchanged) = &s.project.item(replacement).unwrap().kind else { panic!("footage") };
+        let unchanged = unchanged.clone();
+        let changes: [(&str, fn(&mut Footage)); 4] = [
+            ("sequence", |f| {
+                f.kind = FootageKind::Sequence;
+                f.sequence = vec!["replacement_0001.png".into(), "replacement_0002.png".into()];
+            }),
+            ("frame rate", |f| f.frame_rate = FrameRate::FPS_25),
+            ("native rate", |f| f.native_rate = Some(FrameRate::FPS_25)),
+            ("source layer", |f| f.layer = Some(SourceLayer { index: 1, name: "Layer 2".into(), ..Default::default() })),
+        ];
+        for (what, change) in changes {
+            let before = s.project.clone();
+            let ItemKind::Footage(f) = &mut std::sync::Arc::make_mut(&mut s.project).item_mut(replacement).unwrap().kind else { panic!("footage") };
+            change(f);
+            assert_eq!(f.path, unchanged.path, "{what}: the path stays");
+            assert_ne!(signature(&s.project, outer, &layer(&s)), today, "{what}: the signature stayed");
+            assert!(!input_matches(&before, &s, &plain_input), "{what}: a previous frames/1 key was kept");
+            assert!(!input_matches(&before, &s, &today_input), "{what}: today's key for the old frames was kept");
+            let ItemKind::Footage(f) = &mut std::sync::Arc::make_mut(&mut s.project).item_mut(replacement).unwrap().kind else { panic!("footage") };
+            *f = unchanged.clone();
+            assert_eq!(signature(&s.project, outer, &layer(&s)), today, "{what}: restoring the footage did not restore the key");
+        }
     }
 
     /// Two copies of the same nested precomp side by side, each given the same media

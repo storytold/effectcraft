@@ -6,7 +6,7 @@
 //! The table is the persistent [`Store`]'s file namespace: imported media, saved projects and
 //! auto-saves survive reloads ([`crate::persist`]); render outputs don't (they download).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use effectcraft_engine::Services;
@@ -14,7 +14,7 @@ use effectcraft_engine::project::{Footage, ItemKind, Project};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
-use crate::media_handoff::{Accepted, FootageSummary, PriorSync};
+use crate::media_handoff::{Accepted, PriorSync};
 use crate::store::{PriorClear, PriorClearConfirm, PriorCollapse, PriorConfirm, Store, canonical_path, content_hash};
 
 /// The page's store (each worker has its own, unpersisted).
@@ -174,7 +174,7 @@ fn sync_prior_against(path: &str, table: Option<Arc<[u8]>>) -> bool {
 /// the new bytes).
 fn table_identity(path: &str, table: &Arc<[u8]>) -> (u64, u64) {
     match STORE.file(path) {
-        Some(stored) if Arc::ptr_eq(&stored, table) => STORE.file_identity(path).unwrap_or((table.len() as u64, content_hash(table))),
+        Some(stored) if Arc::ptr_eq(&stored, table) => STORE.file_identity(path).unwrap_or_else(|| (table.len() as u64, content_hash(table))),
         _ => (table.len() as u64, content_hash(table)),
     }
 }
@@ -437,46 +437,8 @@ pub fn forget_accepted(path: &str) {
 /// not told which edit a probe feeds, only the path.
 static PICTURE_PATHS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
-/// Each path's edits as the project last showed them ([`FootageSummary`]), as of the
-/// last [`reconcile_accepted`] (or [`note_picture_paths`] at startup): the baseline a
-/// deferred relink candidate is judged against, since the importer probing it is not
-/// told whether the relink applies.
-static LAST_SUMMARIES: Mutex<Option<HashMap<String, Vec<FootageSummary>>>> = Mutex::new(None);
-
-fn summary_of(f: &Footage) -> FootageSummary {
-    FootageSummary {
-        missing: f.missing,
-        picture: f.mpeg_picture_clock,
-        width: f.width,
-        height: f.height,
-        duration: f.duration.0,
-        codec: content_hash(f.codec.as_bytes()),
-        has_video: f.has_video,
-        has_audio: f.has_audio,
-        dolby_vision: f.dolby_vision.is_some(),
-    }
-}
-
-/// Every edit of `project` by canonical path (an item's own footage and its proxy's).
-fn project_summaries(project: &Project) -> HashMap<String, Vec<FootageSummary>> {
-    let mut summaries: HashMap<String, Vec<FootageSummary>> = HashMap::new();
-    for item in project.items.values() {
-        if let ItemKind::Footage(f) = &item.kind {
-            summaries.entry(canonical_path(&f.path)).or_default().push(summary_of(f));
-        }
-        if let Some(proxy) = &item.proxy {
-            summaries.entry(canonical_path(&proxy.footage.path)).or_default().push(summary_of(&proxy.footage));
-        }
-    }
-    summaries
-}
-
 /// Remember which paths `project` plays on the picture clock (see [`PICTURE_PATHS`]).
 pub fn note_picture_paths(project: &Project) {
-    note_project(project, project_summaries(project));
-}
-
-fn note_project(project: &Project, summaries: HashMap<String, Vec<FootageSummary>>) {
     let paths = project
         .items
         .values()
@@ -490,42 +452,50 @@ fn note_project(project: &Project, summaries: HashMap<String, Vec<FootageSummary
         })
         .collect();
     *PICTURE_PATHS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(paths);
-    *LAST_SUMMARIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(summaries);
 }
 
 fn picture_sibling(path: &str) -> bool {
     PICTURE_PATHS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|paths| paths.contains(&canonical_path(path)))
 }
 
+/// Install the deferred picture-capable candidate for `path` at exactly `version`
+/// ([`Accepted::commit_candidate`]): the explicit commit notification of the operation
+/// that verified the candidate (Replace Footage, a relink, recovery) and committed that
+/// revision. This is the only way a deferred candidate installs — the project's
+/// footage metadata cannot acknowledge the commit (a same-path replacement can commit
+/// metadata identical to the accepted revision's, and an unselected candidate can sit
+/// beside a picture-clock edit a later duplicate copies without accepting its bytes),
+/// so [`reconcile_accepted`] never installs one. A commit naming a revision the table
+/// no longer holds installs nothing: that revision is no longer the one committed
+/// (a newer probe deferred its own candidate).
+pub fn install_committed_candidate(path: &str, version: u64) {
+    let Some((path, bytes, version)) = ACCEPTED.commit_candidate(path, version) else { return };
+    if STORE.file_versioned(&path).is_none_or(|(table, table_version)| table_version != version || !Arc::ptr_eq(&table, &bytes)) {
+        log::info!("footage {path}: dropped a committed candidate the table no longer holds");
+        return;
+    }
+    log::info!("footage {path}: installed the picture-clock candidate its operation committed");
+    if let Some(pool) = POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().and_then(Weak::upgrade) {
+        install_in_pool(&pool, &path, bytes.clone());
+    }
+    ACCEPTED.record_probed(&path, bytes, version, Some(true));
+    // A picture-capable accept supersedes any kept prior in storage too, deleted
+    // only once this exact table revision is confirmed stored, not before.
+    sync_prior(&path);
+}
+
 /// Put back, per path, the accepted revision the project's strictest timing clock can play
 /// ([`Accepted::reconcile`]): after an undoable reload moved an edit off the MPEG picture
 /// clock, Undo (or a sibling edit still on that clock) needs the prior bytes the importer
 /// replaced before the engine committed the edit; Redo needs the replacement again. Called
-/// every frame and before a frame render; a no-op unless a kept revision must swap.
-/// A deferred picture-capable relink candidate ([`WebImporter::probe_picture_clock`])
-/// installs here, only once the project shows its relink applied
-/// ([`Accepted::take_applied_candidates`]): probing a candidate a search then refuses
-/// must not replace the accepted revision or clear its kept prior under an edit that
-/// never moved.
+/// every frame and before a frame render; a no-op unless a kept revision must swap. A
+/// deferred picture-capable candidate ([`WebImporter::probe_picture_clock`]) does not
+/// install here: only its operation's commit of that exact revision installs it
+/// ([`install_committed_candidate`]), so probing a candidate a search then refuses —
+/// or duplicating an edit beside an unselected one — cannot replace the accepted
+/// revision or clear its kept prior under an edit that never accepted those bytes.
 pub fn reconcile_accepted(project: &Project) {
-    let summaries = project_summaries(project);
-    for (path, bytes, version) in ACCEPTED.take_applied_candidates(&summaries) {
-        // The table moved on since the candidate was probed: it is no longer the
-        // revision the relink applied (that probe deferred its own candidate).
-        if STORE.file_versioned(&path).is_none_or(|(table, table_version)| table_version != version || !Arc::ptr_eq(&table, &bytes)) {
-            log::info!("footage {path}: dropped a deferred relink candidate the table no longer holds");
-            continue;
-        }
-        log::info!("footage {path}: installed the picture-clock candidate its relink applied");
-        if let Some(pool) = POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().and_then(Weak::upgrade) {
-            install_in_pool(&pool, &path, bytes.clone());
-        }
-        ACCEPTED.record_probed(&path, bytes, version, Some(true));
-        // A picture-capable accept supersedes any kept prior in storage too, deleted
-        // only once this exact table revision is confirmed stored, not before.
-        sync_prior(&path);
-    }
-    note_project(project, summaries);
+    note_picture_paths(project);
     let swaps = ACCEPTED.reconcile(|path| {
         project.items.values().any(|item| {
             matches!(&item.kind, ItemKind::Footage(f) if canonical_path(&f.path) == path && f.mpeg_picture_clock)
@@ -707,20 +677,19 @@ impl effectcraft_engine::Importer for WebImporter {
                 ACCEPTED.record_probed(path, bytes, version, Some(true));
                 sync_prior(path);
             } else {
-                // A candidate: probing it does not mean the relink applies (a search
-                // may not select it, a companion or version check may refuse it), so
-                // it is not installed — and its kept prior not cleared — until
-                // [`reconcile_accepted`] sees the project show the relink applied.
-                let baseline = LAST_SUMMARIES
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_ref()
-                    .and_then(|summaries| summaries.get(&canonical_path(path)).cloned())
-                    .unwrap_or_default();
-                ACCEPTED.defer_candidate(path, bytes, version, baseline);
+                // A candidate: probing it does not mean the operation commits it (a
+                // search may not select it, a companion or version check may refuse
+                // it), so it is not installed — and its kept prior not cleared — until
+                // the operation reports committing this exact revision
+                // ([`install_committed_candidate`]).
+                ACCEPTED.defer_candidate(path, bytes, version);
             }
         }
         Ok(footage)
+    }
+
+    fn candidate_committed(&self, path: &str, version: u64) {
+        install_committed_candidate(path, version);
     }
 
     fn register(&self, path: &str, data: &[u8]) {
@@ -749,30 +718,26 @@ impl WebImporter {
             // revision is held against (the prior is already gone) change nothing for
             // the sibling.
             let indexed_only = matches!(effectcraft_media::probe_picture_clock_bytes_outcome(path, bytes.clone()), Ok(f) if !f.mpeg_picture_clock);
-            // The held picture revision, current or kept, when it still verifies.
+            // A held picture revision, current or kept, still verifies.
             let held = [ACCEPTED.picture_prior(path), ACCEPTED.for_worker(&STORE, path).map(|(current, _)| current)]
                 .into_iter()
                 .flatten()
                 .filter(|held| !Arc::ptr_eq(held, &bytes))
-                .find_map(|held| match effectcraft_media::probe_picture_clock_bytes_outcome(path, held) {
-                    Ok(f) if f.mpeg_picture_clock => Some(f),
-                    _ => None,
-                });
-            if indexed_only && let Some(mut accepted) = held {
-                // A conflict, not an unreadable file: returning an error would make an
-                // explicit Reload Footage mark this edit missing even though the
-                // accepted bytes still play. Return the accepted revision's footage
-                // instead — on this edit's indexed clock — so the reload keeps the
-                // edit playable and unchanged in substance, and report the conflict
-                // as the probe's note. Actual read failures keep their error above
-                // and below, and their missing-state handling.
+                .any(|held| matches!(effectcraft_media::probe_picture_clock_bytes_outcome(path, held), Ok(f) if f.mpeg_picture_clock));
+            if indexed_only && held {
+                // A distinct conflict outcome, not successful footage and not an
+                // unreadable file: returning the held revision's metadata (measured
+                // on the picture clock) would let Reload Footage count a refused
+                // reload as successful and save that metadata — its duration above
+                // all — onto this indexed edit. The marked error lets Reload report
+                // the conflict and skip the update, keeping the edit playable on the
+                // accepted bytes and its saved metadata unchanged; actual read
+                // failures keep their own error and missing-state handling.
                 let message = format!(
                     "{path}: another edit of this file uses the MPEG picture clock and the replacement does not keep it; reload refused so neither edit plays the wrong revision (reload or remove the picture-clock edit first)"
                 );
                 log::warn!("{message}");
-                accepted.path = path.to_string();
-                accepted.mpeg_picture_clock = false;
-                return Ok((accepted, Some(message)));
+                return Err(format!("{}{message}", effectcraft_engine::footage_reload::PICTURE_CLOCK_SIBLING_CONFLICT));
             }
         }
         // What the file left out (streams nothing can play, textures over the limits) comes back

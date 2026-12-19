@@ -248,6 +248,15 @@ pub trait Importer: Send + Sync {
     fn probe_picture_clock(&self, _path: &str, _input: PictureInput) -> std::result::Result<effectcraft_project::Footage, String> {
         Err("cannot verify saved MPEG picture timing".into())
     }
+    /// The operation that picture-verified the candidate at `path` (its
+    /// [`probe_picture_clock`](Self::probe_picture_clock) measured revision `version`
+    /// on the MPEG picture clock) has now committed that exact revision: Replace
+    /// Footage, a relink or recovery applied it. A memory-backed importer that
+    /// deferred installing the candidate until its commit was certain installs it
+    /// here; probing alone never meant the operation would commit it (a search may
+    /// not select it, a companion or version check may refuse it). File-based
+    /// importers have nothing deferred and keep the no-op.
+    fn candidate_committed(&self, _path: &str, _version: u64) {}
     /// [`probe`](Self::probe), and what the import left out of the file (a 3D model's textures
     /// over the limits), which the import shows the user.
     fn probe_noting(&self, path: &str) -> std::result::Result<(effectcraft_project::Footage, Option<String>), String> {

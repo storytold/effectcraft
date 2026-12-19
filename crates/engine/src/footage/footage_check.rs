@@ -170,7 +170,8 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
             }
         }
         ctl.progress(total, total);
-        let apply: crate::jobs::Apply = Box::new(move |s: &mut Session| Ok(apply(s, found, services.as_ref())));
+        let importer = importer.clone();
+        let apply: crate::jobs::Apply = Box::new(move |s: &mut Session| Ok(apply(s, found, services.as_ref(), importer.as_deref())));
         Ok(apply)
     })
 }
@@ -265,7 +266,7 @@ fn repair(saved: &mut Footage, measured: Footage) {
 
 /// Write the findings into the project. Not an undo step: it records the state of the disk,
 /// not an edit (the same as After Effects marking footage missing at open).
-fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, services: &dyn crate::Services) -> Value {
+fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, services: &dyn crate::Services, importer: Option<&dyn crate::Importer>) -> Value {
     let checked = found.len();
     let (mut missing, mut probed, mut moved, mut changed) = (0, 0, 0, false);
     let mut unreadable = vec![];
@@ -302,7 +303,12 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
             }
             Found::Verified(candidate) => {
                 if candidate.current(services) {
+                    let committed = candidate.committed_candidate();
                     repair(cur, candidate.footage);
+                    // The repair committed the picture-verified revision (a
+                    // saved picture-clock item measured through the deferred
+                    // probe); an ordinary measurement deferred nothing.
+                    crate::commands::relink_moved::notify_committed(importer, [committed]);
                     probed += 1;
                     changed = true;
                     continue;
@@ -315,9 +321,10 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
                 // The original may have returned while the worker's proposed move
                 // was waiting: it wins over any copy.
                 let back = available(&s.stored_paths, s.services.as_ref(), cur);
-                if !back && let Some(nf) = locations.current(services) {
+                if !back && let Some((nf, committed)) = locations.current(services) {
                     moved += 1;
                     *cur = nf;
+                    crate::commands::relink_moved::notify_committed(importer, [committed]);
                     changed = true;
                     continue;
                 }
@@ -606,7 +613,7 @@ mod tests {
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if f.missing));
         let locations = crate::commands::relink_moved::Locations::check(s.services.as_ref(), None, [recovered]).unwrap();
         let services = s.recovery_services();
-        let result = apply(&mut s, vec![(source, Found::Moved(locations))], services.as_ref());
+        let result = apply(&mut s, vec![(source, Found::Moved(locations))], services.as_ref(), None);
         assert_eq!(result, json!({"checked": 1, "missing": 0, "probed": 0, "relinked": 1}));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if !f.missing && f.path == path.to_string_lossy()));
         assert!(!s.is_dirty());
@@ -627,10 +634,10 @@ mod tests {
         let services = s.recovery_services();
         let find =
             || crate::commands::relink_moved::find_moved(s.services.as_ref(), services.as_ref(), None, dir.path().to_str().unwrap(), &source.footage).unwrap();
-        assert_eq!(find().current(services.as_ref()).unwrap().path, preferred.to_string_lossy());
+        assert_eq!(find().current(services.as_ref()).unwrap().0.path, preferred.to_string_lossy());
         let locations = find();
         std::fs::remove_file(preferred).unwrap();
-        let result = apply(&mut s, vec![(source, Found::Moved(locations))], services.as_ref());
+        let result = apply(&mut s, vec![(source, Found::Moved(locations))], services.as_ref(), None);
         assert_eq!(result, json!({"checked":1,"missing":0,"probed":0,"relinked":1}));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if !f.missing && f.path == fallback.to_string_lossy()));
     }
@@ -697,7 +704,7 @@ mod tests {
         let services = s.recovery_services();
         let locations = crate::commands::relink_moved::Locations::check(services.as_ref(), None, [recovered]).unwrap();
         std::fs::rename(moved, &original).unwrap();
-        let result = apply(&mut s, vec![(source, Found::Moved(locations))], services.as_ref());
+        let result = apply(&mut s, vec![(source, Found::Moved(locations))], services.as_ref(), None);
         assert_eq!(result, json!({"checked":1,"missing":0,"probed":0}));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if !f.missing && f.path == original.to_string_lossy()));
     }
@@ -714,7 +721,7 @@ mod tests {
         let services = s.recovery_services();
         let locations = crate::commands::relink_moved::Locations::check(services.as_ref(), None, [recovered]).unwrap();
         std::fs::remove_file(path).unwrap();
-        let result = apply(&mut s, vec![(source, Found::Moved(locations))], services.as_ref());
+        let result = apply(&mut s, vec![(source, Found::Moved(locations))], services.as_ref(), None);
         assert_eq!(result, json!({"checked":1,"missing":1,"probed":0}));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if f.missing && f.path == "/old/project/plate.png"));
     }
@@ -732,7 +739,7 @@ mod tests {
         let services = s.recovery_services();
         let locations = crate::commands::relink_moved::Locations::check(services.as_ref(), None, [recovered]).unwrap();
         std::fs::write(&original, b"plate").unwrap();
-        let result = apply(&mut s, vec![(source, Found::Moved(locations))], services.as_ref());
+        let result = apply(&mut s, vec![(source, Found::Moved(locations))], services.as_ref(), None);
         assert_eq!(result, json!({"checked":1,"missing":0,"probed":0}));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if !f.missing && f.path == original.to_string_lossy()));
     }
@@ -761,7 +768,7 @@ mod tests {
         let services = s.recovery_services();
         let locations = crate::commands::relink_moved::Locations::check(services.as_ref(), None, [recovered]).unwrap();
         std::fs::remove_file(moved).unwrap();
-        let result = apply(&mut s, vec![(source, Found::Moved(locations))], services.as_ref());
+        let result = apply(&mut s, vec![(source, Found::Moved(locations))], services.as_ref(), None);
         assert_eq!(result, json!({"checked":1,"missing":0,"probed":0}));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if !f.missing));
     }
@@ -830,7 +837,7 @@ mod tests {
         let id = source.id;
         std::fs::write(&returned, b"plate").unwrap();
         let services = s.recovery_services();
-        let result = apply(&mut s, vec![(source, Found::Missing(None))], services.as_ref());
+        let result = apply(&mut s, vec![(source, Found::Missing(None))], services.as_ref(), None);
         assert_eq!(result, json!({"checked":1,"missing":0,"probed":0}));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if !f.missing));
         // Vanished while waiting: missing, and the probe refusal that
@@ -842,7 +849,7 @@ mod tests {
         let id = source.id;
         std::fs::remove_file(&vanished).unwrap();
         let services = s.recovery_services();
-        let result = apply(&mut s, vec![(source, Found::Missing(Some(ProbeError { why: "unreadable".into(), failed: None })))], services.as_ref());
+        let result = apply(&mut s, vec![(source, Found::Missing(Some(ProbeError { why: "unreadable".into(), failed: None })))], services.as_ref(), None);
         assert_eq!(result, json!({"checked":1,"missing":1,"probed":0}));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if f.missing));
         // A sequence with a surviving frame is there, even when its first
@@ -877,7 +884,7 @@ mod tests {
         let refusal = Candidate::measure(services.as_ref(), &Never, &first, false, |_| Err("unreadable".into())).err().unwrap();
         assert!(!refusal.unattributed(), "the failure is tied to the first frame's observed version");
         std::fs::remove_file(&first).unwrap();
-        let result = apply(&mut s, vec![(source, Found::Missing(Some(refusal)))], services.as_ref());
+        let result = apply(&mut s, vec![(source, Found::Missing(Some(refusal)))], services.as_ref(), None);
         assert_eq!(result, json!({"checked":1,"missing":0,"probed":0}));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if !f.missing));
     }
@@ -969,5 +976,85 @@ mod tests {
         plain.execute("file.open", json!({"path": path.to_string_lossy()})).unwrap();
         assert!(plain.jobs().is_empty());
         let _ = std::fs::remove_file(path);
+    }
+
+    /// A memory table like the browser's, and an importer recording the
+    /// committed candidates it is told of (see `relink_moved`'s tests).
+    struct Table(std::collections::HashMap<String, (std::sync::Arc<[u8]>, u64)>);
+    impl crate::Services for Table {
+        fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.0.get(path).map(|(data, _)| data.to_vec()).ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        }
+        fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+        fn exists(&self, path: &str) -> bool {
+            self.0.contains_key(path)
+        }
+        fn picture_input(&self, path: &str) -> std::io::Result<crate::PictureInput> {
+            self.0
+                .get(path)
+                .map(|(data, version)| crate::PictureInput::Bytes { data: data.clone(), version: *version })
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        }
+        fn stamp(&self, path: &str) -> Option<(u64, u128)> {
+            self.0.get(path).map(|(data, version)| (data.len() as u64, u128::from(*version)))
+        }
+    }
+
+    struct Recording(std::sync::Arc<std::sync::Mutex<Vec<(String, u64)>>>);
+    impl crate::Importer for Recording {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            Ok(Footage { path: path.into(), kind: FootageKind::Video, width: 16, height: 16, has_video: true, codec: "MPEG-2".into(), ..Default::default() })
+        }
+        fn probe_picture_clock(&self, path: &str, _: crate::PictureInput) -> Result<Footage, String> {
+            Ok(Footage { mpeg_picture_clock: true, ..self.probe(path)? })
+        }
+        fn candidate_committed(&self, path: &str, version: u64) {
+            self.0.lock().unwrap().push((path.to_string(), version));
+        }
+    }
+
+    fn table_session(entries: &[(&str, u64)]) -> (Session, std::sync::Arc<std::sync::Mutex<Vec<(String, u64)>>>) {
+        let committed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut s = Session { importer: Some(std::sync::Arc::new(Recording(committed.clone()))), ..Session::default() };
+        s.services =
+            std::sync::Arc::new(Table(entries.iter().map(|(path, version)| (path.to_string(), (std::sync::Arc::from(&b"media"[..]), *version))).collect()));
+        (s, committed)
+    }
+
+    /// Recovery reports the picture-verified revision it commits: a saved
+    /// picture-clock item repaired from the deferred probe, and one found
+    /// again under the project's new folder.
+    #[test]
+    fn check_reports_the_picture_candidates_it_commits() {
+        // Verified: saved without dimensions, measured on its picture clock.
+        let (mut s, committed) = table_session(&[("/media/clip.ts", 5)]);
+        let saved = Footage { path: "/media/clip.ts".into(), kind: FootageKind::Video, codec: "MPEG-2".into(), mpeg_picture_clock: true, ..Default::default() };
+        let id = std::sync::Arc::make_mut(&mut s.project).add_item("clip", Default::default(), None, ItemKind::Footage(saved));
+        let r = s.execute("footage.check", json!({"wait": true})).unwrap();
+        assert_eq!(r["probed"], 1, "{r}");
+        assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if f.width == 16 && !f.missing));
+        assert_eq!(*committed.lock().unwrap(), [("/media/clip.ts".to_string(), 5)]);
+
+        // Moved: found under the project's new folder on its picture clock.
+        let (mut s, committed) = table_session(&[("/new/proj/shots/a.ts", 6)]);
+        s.path = Some("/new/proj/p.ecproj".into());
+        let saved = Footage {
+            path: "/old/proj/shots/a.ts".into(),
+            kind: FootageKind::Video,
+            width: 16,
+            height: 16,
+            has_video: true,
+            codec: "MPEG-2".into(),
+            mpeg_picture_clock: true,
+            missing: true,
+            ..Default::default()
+        };
+        let id = std::sync::Arc::make_mut(&mut s.project).add_item("a", Default::default(), None, ItemKind::Footage(saved));
+        let r = s.execute("footage.check", json!({"wait": true})).unwrap();
+        assert_eq!(r["relinked"], 1, "{r}");
+        assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if f.path == "/new/proj/shots/a.ts" && !f.missing));
+        assert_eq!(*committed.lock().unwrap(), [("/new/proj/shots/a.ts".to_string(), 6)]);
     }
 }

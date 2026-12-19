@@ -162,6 +162,13 @@ impl Version {
         }
     }
 
+    /// The memory table's revision of a [`crate::PictureInput::Bytes`] candidate:
+    /// its stamp's second half is the table version and it has no file identity.
+    /// A native file's stamp is a modification time, never a table revision.
+    fn table_version(&self) -> Option<u64> {
+        self.identity.is_none().then(|| u64::try_from(self.stamp.1).ok()).flatten()
+    }
+
     /// Whether `path` still holds this version. A file replaced at the same
     /// pathname is a different version, as is one that can no longer be opened.
     fn current(&self, services: &dyn Services, path: &str) -> bool {
@@ -207,6 +214,27 @@ impl ProbeError {
 pub(crate) struct Candidate {
     pub footage: Footage,
     pub(super) stamp: Option<Version>,
+    /// Measured on the MPEG picture clock through
+    /// [`crate::Importer::probe_picture_clock`], the probe a memory-backed
+    /// importer defers installing until the committing operation reports it
+    /// ([`crate::Importer::candidate_committed`]). An ordinary or indexed
+    /// measurement of a picture-clock file is not this: that probe installed
+    /// its bytes already, or never deferred them.
+    pub(super) picture_verified: bool,
+}
+
+/// A picture-verified candidate's `(path, table version)`, for
+/// [`crate::Importer::candidate_committed`] once its operation commits it.
+pub(crate) type CommittedCandidate = (String, u64);
+
+/// Report committed picture-verified candidates to `importer`, after the
+/// edit that committed them has succeeded.
+pub(crate) fn notify_committed(importer: Option<&dyn crate::Importer>, committed: impl IntoIterator<Item = Option<CommittedCandidate>>) {
+    if let Some(importer) = importer {
+        for (path, version) in committed.into_iter().flatten() {
+            importer.candidate_committed(&path, version);
+        }
+    }
 }
 
 impl Candidate {
@@ -215,7 +243,10 @@ impl Candidate {
             Self::open_candidate(services, path).map_err(|e| ProbeError::plain(e.to_string()))?.ok_or_else(|| ProbeError::plain(CHANGED.into()))?;
         let footage = if picture { importer.probe_picture_clock(path, input) } else { importer.probe_relink(path, input) }
             .map_err(|why| ProbeError { why, failed: Some(Box::new((path.to_string(), version))) })?;
-        Ok(Self { footage, stamp: Some(version) })
+        // Only a probe that proved the picture clock deferred a candidate: a
+        // readable mismatch installed nothing to commit.
+        let picture_verified = picture && footage.mpeg_picture_clock;
+        Ok(Self { footage, stamp: Some(version), picture_verified })
     }
 
     /// Measure `path` for an edit and keep the version it had before the read.
@@ -242,7 +273,7 @@ impl Candidate {
             Err(e) => return Err(ProbeError::plain(e.to_string())),
         };
         let footage = probe(path).map_err(|why| ProbeError { why, failed: stamp.map(|version| Box::new((path.to_string(), version))) })?;
-        Ok(Self { footage, stamp })
+        Ok(Self { footage, stamp, picture_verified: false })
     }
 
     /// An unscoped native video can use the same handle its version came from.
@@ -263,7 +294,7 @@ impl Candidate {
                     && let Some(footage) = importer.probe_native_indexed_video(path, file)
                 {
                     let footage = footage.map_err(|why| ProbeError { why, failed: Some(Box::new((path.to_string(), version))) })?;
-                    return Ok(Self { footage, stamp: Some(version) });
+                    return Ok(Self { footage, stamp: Some(version), picture_verified: false });
                 }
                 Some(version)
             }
@@ -273,7 +304,7 @@ impl Candidate {
         };
         let footage =
             importer.probe_with_origin(path, false).map_err(|why| ProbeError { why, failed: stamp.map(|version| Box::new((path.to_string(), version))) })?;
-        Ok(Self { footage, stamp })
+        Ok(Self { footage, stamp, picture_verified: false })
     }
 
     /// An ordinary file's version, read without decoding it. `Ok(None)` when it
@@ -290,7 +321,7 @@ impl Candidate {
     /// An ordinary location with the version it was found at, so a file replaced
     /// at the same pathname or removed before the apply step is not relinked.
     pub(crate) fn ordinary(services: &dyn Services, footage: Footage) -> io::Result<Option<Self>> {
-        Ok(Self::observe(services, &footage.path)?.map(|stamp| Self { footage, stamp }))
+        Ok(Self::observe(services, &footage.path)?.map(|stamp| Self { footage, stamp, picture_verified: false }))
     }
 
     /// Whether `other` read the same file version as this candidate. Without
@@ -347,7 +378,7 @@ impl Candidate {
                 bytes
             }
         };
-        Ok(measure(bytes).map(|footage| Self { footage, stamp: Some(version) }))
+        Ok(measure(bytes).map(|footage| Self { footage, stamp: Some(version), picture_verified: false }))
     }
 
     // Location-based recovery keeps the saved metadata. Only picture-clock
@@ -372,7 +403,19 @@ impl Candidate {
         if !measured.mpeg_picture_clock {
             return Ok(None);
         }
-        Ok(Some(Self { footage, stamp: Some(version) }))
+        Ok(Some(Self { footage, stamp: Some(version), picture_verified: true }))
+    }
+
+    /// The deferred candidate this measurement verified, as `(path, table
+    /// version)` for [`crate::Importer::candidate_committed`]: only a
+    /// picture-verified candidate of a memory-backed (bytes) source has one.
+    /// A native file's version is its identity and stamp, which no importer
+    /// deferred, so it reports nothing.
+    pub(crate) fn committed_candidate(&self) -> Option<CommittedCandidate> {
+        if !self.picture_verified {
+            return None;
+        }
+        self.stamp.and_then(|version| version.table_version()).map(|version| (self.footage.path.clone(), version))
     }
 
     fn check_version(&self, services: &dyn Services) -> io::Result<bool> {
@@ -443,7 +486,11 @@ impl Locations {
         (!locations.is_empty()).then_some(Self(locations))
     }
 
-    pub(crate) fn current(self, services: &dyn Services) -> Option<Footage> {
+    /// The first location still current, with the deferred candidate it
+    /// picture-verified ([`Candidate::committed_candidate`]), so the caller
+    /// can report the commit of the location it actually selected — a
+    /// fallback's candidate, not the preferred location that vanished.
+    pub(crate) fn current(self, services: &dyn Services) -> Option<(Footage, Option<CommittedCandidate>)> {
         for candidate in self.0 {
             // The grant can also change after the worker finishes. Losing access
             // to a preferred match must not fall through to a shorter suffix.
@@ -451,7 +498,10 @@ impl Locations {
                 break;
             }
             match candidate.check_version(services) {
-                Ok(true) if candidate.stamp.is_some() || services.exists(&candidate.footage.path) => return Some(candidate.footage),
+                Ok(true) if candidate.stamp.is_some() || services.exists(&candidate.footage.path) => {
+                    let committed = candidate.committed_candidate();
+                    return Some((candidate.footage, committed));
+                }
                 Ok(_) => continue,
                 Err(e) if absent(&e) => continue,
                 Err(_) => break,
@@ -545,22 +595,24 @@ pub(crate) fn project_dir(project_path: &str) -> Option<String> {
 }
 
 /// Relink `found` in one undo step and say how many.
-fn apply(s: &mut Session, label: &str, found: Vec<(ItemId, Footage)>) -> Result<Value> {
+fn apply(s: &mut Session, label: &str, found: Vec<(ItemId, Footage, Option<CommittedCandidate>)>) -> Result<Value> {
     if found.is_empty() {
         return Ok(json!({"relinked": [], "stillMissing": missing_items(s).len()}));
     }
-    let ids: Vec<u64> = found.iter().map(|(id, _)| id.0).collect();
-    for (_, nf) in &found {
+    let ids: Vec<u64> = found.iter().map(|(id, _, _)| id.0).collect();
+    for (_, nf, _) in &found {
         s.stored_paths.allow(nf);
     }
+    let committed: Vec<Option<CommittedCandidate>> = found.iter().map(|(_, _, committed)| committed.clone()).collect();
     s.edit(label, None, |proj: &mut Project, _| {
-        for (id, nf) in found {
+        for (id, nf, _) in found {
             if let Some(it) = proj.item_mut(id) {
                 it.kind = ItemKind::Footage(nf);
             }
         }
         Ok(())
     })?;
+    notify_committed(s.importer.as_deref(), committed);
     s.events.push(crate::Event::PurgeCaches);
     let still = missing_items(s).len();
     s.toast(match still {
@@ -573,7 +625,7 @@ fn apply(s: &mut Session, label: &str, found: Vec<(ItemId, Footage)>) -> Result<
 /// The other missing items that moved the way `item` did (`old_path` → `new_path`): the same place
 /// under the moved folder, else the same name in the new file's folder. Used by `footage.relink`
 /// and by Replace Footage on a missing item.
-pub(crate) fn moved_with(s: &Session, item: ItemId, old_path: &str, new_path: &str) -> Vec<(ItemId, Footage)> {
+pub(crate) fn moved_with(s: &Session, item: ItemId, old_path: &str, new_path: &str) -> Vec<(ItemId, Footage, Option<CommittedCandidate>)> {
     let Some((old_root, new_root)) = moved_root(old_path, new_path) else { return vec![] };
     let services = s.recovery_services();
     let new_dir = project_dir(new_path);
@@ -621,7 +673,7 @@ pub(crate) fn moved_with(s: &Session, item: ItemId, old_path: &str, new_path: &s
             found.push((id, locations));
         }
     }
-    found.into_iter().filter_map(|(id, locations)| locations.current(services.as_ref()).map(|nf| (id, nf))).collect()
+    found.into_iter().filter_map(|(id, locations)| locations.current(services.as_ref()).map(|(nf, committed)| (id, nf, committed))).collect()
 }
 
 /// `footage.relink {item, path}`
@@ -653,7 +705,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         if !probe.footage.mpeg_picture_clock {
             return Err(bad(CMD, "this file does not support the saved MPEG picture timing; use Replace Footage to change timing"));
         }
-        Candidate { footage: main, stamp: probe.stamp }
+        Candidate { footage: main, stamp: probe.stamp, picture_verified: probe.picture_verified }
     } else {
         // Record the ordinary file's version too, so a selection removed or
         // replaced while companions are probed is not relinked.
@@ -673,7 +725,8 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // The project's playback limits can change while companions are probed
     // too: recheck the final footage, not just the selection as first seen.
     s.check_selected_playback(&main.footage)?;
-    found.insert(0, (item, main.footage));
+    let committed = main.committed_candidate();
+    found.insert(0, (item, main.footage, committed));
     apply(s, "Relink Footage", found)
 }
 
@@ -847,9 +900,136 @@ mod tests {
         let found = Locations::check(&crate::FsServices, None, paths()).unwrap();
         std::fs::remove_dir_all(d.join("shots")).unwrap();
         std::fs::write(d.join("shots"), b"now a file").unwrap();
-        assert_eq!(found.current(&crate::FsServices).unwrap().path, d.join("clip.png").to_string_lossy());
+        assert_eq!(found.current(&crate::FsServices).unwrap().0.path, d.join("clip.png").to_string_lossy());
         let found = Locations::check(&crate::FsServices, None, paths()).unwrap();
-        assert_eq!(found.current(&crate::FsServices).unwrap().path, d.join("clip.png").to_string_lossy());
+        assert_eq!(found.current(&crate::FsServices).unwrap().0.path, d.join("clip.png").to_string_lossy());
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A memory table like the browser's: each path's bytes at a table version.
+    struct Table(std::sync::Mutex<std::collections::HashMap<String, (std::sync::Arc<[u8]>, u64)>>);
+    impl Table {
+        fn new(entries: &[(&str, u64)]) -> Self {
+            Self(std::sync::Mutex::new(entries.iter().map(|(path, version)| (path.to_string(), (std::sync::Arc::from(&b"media"[..]), *version))).collect()))
+        }
+    }
+    impl crate::Services for Table {
+        fn read_file(&self, path: &str) -> io::Result<Vec<u8>> {
+            self.0.lock().unwrap().get(path).map(|(data, _)| data.to_vec()).ok_or_else(|| io::ErrorKind::NotFound.into())
+        }
+        fn write_file(&self, _: &str, _: &[u8]) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        fn exists(&self, path: &str) -> bool {
+            self.0.lock().unwrap().contains_key(path)
+        }
+        fn picture_input(&self, path: &str) -> io::Result<crate::PictureInput> {
+            self.0
+                .lock()
+                .unwrap()
+                .get(path)
+                .map(|(data, version)| crate::PictureInput::Bytes { data: data.clone(), version: *version })
+                .ok_or_else(|| io::ErrorKind::NotFound.into())
+        }
+        fn stamp(&self, path: &str) -> Option<(u64, u128)> {
+            self.0.lock().unwrap().get(path).map(|(data, version)| (data.len() as u64, u128::from(*version)))
+        }
+    }
+
+    /// An importer whose picture probe verifies (or, with `picture` off,
+    /// refuses) the clock, recording every committed candidate it is told of.
+    struct Recording {
+        picture: bool,
+        committed: std::sync::Arc<std::sync::Mutex<Vec<(String, u64)>>>,
+    }
+    impl Recording {
+        fn footage(&self, path: &str, picture: bool) -> Footage {
+            Footage {
+                path: path.into(),
+                kind: FootageKind::Video,
+                width: 16,
+                height: 16,
+                has_video: true,
+                codec: "MPEG-2".into(),
+                mpeg_picture_clock: picture,
+                ..Default::default()
+            }
+        }
+    }
+    impl crate::Importer for Recording {
+        fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+            Ok(self.footage(path, false))
+        }
+        fn probe_picture_clock(&self, path: &str, _: crate::PictureInput) -> std::result::Result<Footage, String> {
+            Ok(self.footage(path, self.picture))
+        }
+        fn probe_relink(&self, path: &str, _: crate::PictureInput) -> std::result::Result<Footage, String> {
+            Ok(self.footage(path, false))
+        }
+        fn candidate_committed(&self, path: &str, version: u64) {
+            self.committed.lock().unwrap().push((path.to_string(), version));
+        }
+    }
+
+    fn picture_item(s: &mut Session, path: &str) -> ItemId {
+        let f = Footage {
+            path: path.into(),
+            kind: FootageKind::Video,
+            width: 16,
+            height: 16,
+            has_video: true,
+            codec: "MPEG-2".into(),
+            mpeg_picture_clock: true,
+            missing: true,
+            ..Default::default()
+        };
+        std::sync::Arc::make_mut(&mut s.project).add_item(file_name(path), crate::color::Label::None, None, ItemKind::Footage(f))
+    }
+
+    /// Relinking a picture-clock item reports the exact table revisions it
+    /// committed — the selection's and each picture companion's — so a
+    /// memory-backed importer can install the candidates it deferred. An
+    /// ordinary companion deferred nothing and is not reported; a refused
+    /// relink commits and reports nothing.
+    #[test]
+    fn relink_reports_the_picture_candidates_it_commits() {
+        for picture in [true, false] {
+            let committed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut s = Session { importer: Some(std::sync::Arc::new(Recording { picture, committed: committed.clone() })), ..Default::default() };
+            s.services = std::sync::Arc::new(Table::new(&[("/new/shots/a.ts", 7), ("/new/shots/b.ts", 9), ("/new/shots/c.png", 11)]));
+            let a = picture_item(&mut s, "/old/shots/a.ts");
+            let b = picture_item(&mut s, "/old/shots/b.ts");
+            let c = add(&mut s, "/old/shots/c.png");
+            let result = s.execute("footage.relink", json!({"item": a.0, "path": "/new/shots/a.ts"}));
+            if picture {
+                let result = result.unwrap();
+                assert_eq!(result["relinked"], json!([a.0, b.0, c.0]), "{result}");
+                let mut reported = committed.lock().unwrap().clone();
+                reported.sort();
+                assert_eq!(reported, [("/new/shots/a.ts".to_string(), 7), ("/new/shots/b.ts".to_string(), 9)]);
+            } else {
+                assert!(result.is_err());
+                assert!(committed.lock().unwrap().is_empty(), "a refused relink committed nothing");
+                assert_eq!(path_of(&s, b), "/old/shots/b.ts");
+            }
+        }
+    }
+
+    /// The selected location's candidate is the one reported: when the
+    /// preferred copy vanishes before the apply step, the fallback's
+    /// revision is committed, not the preferred one's. An ordinary location
+    /// reports no candidate.
+    #[test]
+    fn locations_report_the_selected_candidates_version() {
+        let table = Table::new(&[("/new/shots/a.ts", 3), ("/new/a.ts", 5), ("/new/plate.png", 8)]);
+        let importer = Recording { picture: true, committed: Default::default() };
+        let at = |path: &str, picture: bool| Footage { path: path.into(), mpeg_picture_clock: picture, ..Default::default() };
+        let found = Locations::check(&table, Some(&importer), [at("/new/shots/a.ts", true), at("/new/a.ts", true)]).unwrap();
+        table.0.lock().unwrap().remove("/new/shots/a.ts");
+        let (footage, committed) = found.current(&table).unwrap();
+        assert_eq!(footage.path, "/new/a.ts");
+        assert_eq!(committed, Some(("/new/a.ts".to_string(), 5)));
+        let found = Locations::check(&table, Some(&importer), [at("/new/plate.png", false)]).unwrap();
+        assert_eq!(found.current(&table).unwrap().1, None, "an ordinary location deferred nothing");
     }
 }

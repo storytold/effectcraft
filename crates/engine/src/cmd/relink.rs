@@ -153,7 +153,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                             if old.kind != FootageKind::Sequence || (!old.sequence.is_empty() && sequence_at(old, path).is_some_and(|frames| frames.iter().all(|p| services.exists(p)))) {
                                 confidence = "high";
                                 reason = "exact filename and compatible source metadata".into();
-                                accepted.push((path.clone(), candidate.stamp));
+                                accepted.push((path.clone(), candidate.stamp, candidate.picture_verified));
                             } else {
                                 reason = "sequence is incomplete".into();
                             }
@@ -168,7 +168,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 candidates.push(json!({"path": path, "confidence": confidence, "reason": reason}));
             }
             let status = if !supported { "unsupported" } else if candidates.is_empty() { "notFound" } else if paths.len() > 1 { "ambiguous" } else if accepted.len() == 1 { "matched" } else { "incompatible" };
-            if status == "matched" && let Some((path, stamp)) = accepted.first() {
+            if status == "matched" && let Some((path, stamp, picture_verified)) = accepted.first() {
                 let mut new = old.clone();
                 new.path = path.clone();
                 // The Dolby Vision configuration describes the file, not its interpretation, and
@@ -180,7 +180,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                     new.sequence = sequence_at(old, path).ok_or_else(|| "sequence changed during search; run the search again".to_string())?;
                 }
                 new.missing = false;
-                updates.push((n, *id, old.clone(), Candidate { footage: new, stamp: *stamp }));
+                updates.push((n, *id, old.clone(), Candidate { footage: new, stamp: *stamp, picture_verified: *picture_verified }));
             }
             rows.push(json!({"item": id.0, "original": old.path, "status": status, "candidates": candidates}));
         }
@@ -237,7 +237,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                     rows[row]["candidates"][0]["reason"] = json!("file changed during search; run the search again");
                     continue;
                 }
-                stable.push((id, candidate.footage));
+                let committed = candidate.committed_candidate();
+                stable.push((id, candidate.footage, committed));
             }
             let matched = stable.len();
             // Keep the existing failure when every matched file was rewritten.
@@ -245,17 +246,22 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(COMMAND, "footage changed during search; run the search again"));
             }
             if !dry_run && !stable.is_empty() {
-                for (_, new) in &stable {
+                for (_, new, _) in &stable {
                     s.stored_paths.allow(new);
                 }
+                let committed: Vec<Option<super::relink_moved::CommittedCandidate>> =
+                    stable.iter().map(|(_, _, committed)| committed.clone()).collect();
                 s.edit("Relink Missing Footage", None, |project, _| {
-                    for (id, new) in stable {
+                    for (id, new, _) in stable {
                         if let Some(item) = project.item_mut(id) {
                             item.kind = ItemKind::Footage(new);
                         }
                     }
                     Ok(())
                 })?;
+                // Desktop-only search: a native file deferred nothing, so
+                // this reports only if a memory-backed source ever runs it.
+                super::relink_moved::notify_committed(s.importer.as_deref(), committed);
             }
             let unresolved = rows.len().saturating_sub(matched);
             let toast = format!("{} {matched} high-confidence match(es); {unresolved} unresolved. Duplicate filenames are left for Replace Footage.", if dry_run { "Found" } else { "Relinked" });
@@ -1576,7 +1582,7 @@ mod tests {
         let at = |p: &str| Footage { path: p.into(), ..Default::default() };
         // A stable ordinary file stays eligible.
         let stable = Locations::check(&crate::FsServices, None, [at(&path)]).unwrap();
-        assert_eq!(stable.current(&crate::FsServices).unwrap().path, path);
+        assert_eq!(stable.current(&crate::FsServices).unwrap().0.path, path);
         // A same-stamp file swapped in at the pathname is not the one found.
         let found = Locations::check(&crate::FsServices, None, [at(&path)]).unwrap();
         let other = dir.file("other.png", b"valid");
@@ -1588,7 +1594,7 @@ mod tests {
         // A preferred location removed before the apply step still allows a verified fallback.
         let found = Locations::check(&crate::FsServices, None, [at(&path), at(&fallback)]).unwrap();
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(found.current(&crate::FsServices).unwrap().path, fallback);
+        assert_eq!(found.current(&crate::FsServices).unwrap().0.path, fallback);
     }
 
     #[test]
@@ -1607,7 +1613,7 @@ mod tests {
         // A permitted frame that is missing still renders as a placeholder.
         let missing = sequence(dir.0.join("new/shot_0002.png").to_string_lossy().into_owned());
         let found = Locations::check(&deny, None, [missing.clone()]).unwrap();
-        assert_eq!(found.current(&deny), Some(missing));
+        assert_eq!(found.current(&deny), Some((missing, None)));
     }
 
     #[test]
@@ -1634,7 +1640,7 @@ mod tests {
         let ordinary = Footage { path: preferred.clone(), ..Default::default() };
         let found = Locations::check(&deny, None, [ordinary, permitted]).unwrap();
         std::fs::remove_file(&preferred).unwrap();
-        assert_eq!(found.current(&deny).unwrap().path, fallback);
+        assert_eq!(found.current(&deny).unwrap().0.path, fallback);
     }
 
     #[test]
@@ -1995,7 +2001,9 @@ mod tests {
         let fallback = dir.file("new/clip.png", b"valid");
         let project = dir.0.join("new").to_string_lossy().into_owned();
         let f = Footage { path: dir.0.join("old/clip.png").to_string_lossy().into_owned(), ..Default::default() };
-        let found = |inventory: &dyn crate::Services| find_moved(inventory, &crate::FsServices, None, &project, &f).and_then(|l| l.current(&crate::FsServices));
+        let found = |inventory: &dyn crate::Services| {
+            find_moved(inventory, &crate::FsServices, None, &project, &f).and_then(|l| l.current(&crate::FsServices)).map(|(f, _)| f)
+        };
         assert_eq!(found(&crate::FsServices).unwrap().path, preferred);
         // An inventory refusal is not an absence: the shorter suffix is not promoted.
         assert!(found(&DenyUnder(dir.0.join("new/old").to_string_lossy().into_owned())).is_none());
@@ -2146,7 +2154,7 @@ mod tests {
         let inventory = InspectionFails(preferred.clone());
         assert!(find_moved(&inventory, &crate::FsServices, None, &project, &f).is_none());
         std::fs::remove_file(&preferred).unwrap();
-        let found = find_moved(&inventory, &crate::FsServices, None, &project, &f).and_then(|l| l.current(&crate::FsServices));
+        let found = find_moved(&inventory, &crate::FsServices, None, &project, &f).and_then(|l| l.current(&crate::FsServices)).map(|(f, _)| f);
         assert_eq!(found.unwrap().path, fallback);
 
         // Companions: an uninspectable same-place copy stops the search

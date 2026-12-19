@@ -25,8 +25,13 @@
 //! picture-capable edit superseded is not revived under it. The importer refuses an
 //! indexed-only install that would strand a picture-clock sibling in the first place,
 //! since one shared revision cannot serve both clocks at once. A picture-capable relink
-//! candidate is likewise not installed at probe time — the relink may never apply — but
-//! deferred ([`Accepted::defer_candidate`]) until the project shows it applied.
+//! candidate is likewise not installed at probe time — the operation may never commit
+//! it — but deferred ([`Accepted::defer_candidate`]) until the operation that verified
+//! it reports committing that exact revision ([`Accepted::commit_candidate`]). The
+//! project's footage metadata cannot acknowledge the commit: a same-path replacement
+//! can commit metadata identical to the accepted revision's, and an unselected
+//! candidate can sit beside an existing picture-clock edit whose metadata a later,
+//! unrelated edit duplicates.
 //!
 //! Paths are keyed by their canonical spelling ([`crate::store::canonical_path`]): `/a.mpg`
 //! and `a.mpg` are one file in the table, so they are one accepted revision here too.
@@ -61,36 +66,18 @@ struct Entry {
     unreadable: bool,
 }
 
-/// The file-decided facts of one edit of a path, as the project last showed them: what a
-/// relink or replace applying a deferred candidate changes ([`Accepted::defer_candidate`]).
-/// Interpretation (conform rate, alpha, fields) is left out, so reinterpreting an edit is
-/// not mistaken for the relink applying.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FootageSummary {
-    pub missing: bool,
-    pub picture: bool,
-    pub width: u32,
-    pub height: u32,
-    /// Duration in ticks.
-    pub duration: i64,
-    /// Hash of the codec name (summaries are compared, never shown).
-    pub codec: u64,
-    pub has_video: bool,
-    pub has_audio: bool,
-    pub dolby_vision: bool,
-}
-
-/// A picture-capable relink candidate probed but not yet installed: the probe alone does
-/// not mean the relink applies (a search may not select it, a companion or version check
-/// may refuse it, a background check may be cancelled), and installing it at probe time
-/// would replace the accepted revision — and clear its kept prior — under an edit that
-/// never moved. It installs when the project shows the relink applied
-/// ([`Accepted::take_applied_candidates`]).
+/// A picture-capable candidate probed but not yet installed: the probe alone does not
+/// mean the operation commits it (a search may not select it, a companion or version
+/// check may refuse it, a background check may be cancelled), and installing it at probe
+/// time would replace the accepted revision — and clear its kept prior — under an edit
+/// that never moved. It installs only when the operation reports committing this exact
+/// revision ([`Accepted::commit_candidate`]): the project's footage metadata cannot
+/// acknowledge that, since a committed replacement can carry metadata identical to the
+/// accepted revision's and an unselected candidate can later sit beside a duplicated
+/// picture-clock edit that never accepted its bytes.
 struct PendingCandidate {
     bytes: Arc<[u8]>,
     version: u64,
-    /// The edits of the path as the project showed them when the candidate was probed.
-    baseline: Vec<FootageSummary>,
 }
 
 /// The revision the pool plays, and the picture-capable one it replaced when the replacement
@@ -148,14 +135,11 @@ impl Accepted {
 
     fn record_entry(&self, path: &str, entry: Entry) {
         let path = canonical_path(path);
-        // These bytes installed through an accepting probe are no longer a deferred
-        // candidate awaiting its relink.
-        {
-            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            if pending.get(&path).is_some_and(|c| Arc::ptr_eq(&c.bytes, &entry.bytes)) {
-                pending.remove(&path);
-            }
-        }
+        // An install through an accepting probe supersedes any deferred candidate for
+        // the path: these bytes are no longer awaiting a commit, and a candidate the
+        // install overtook must not install later under a commit meant for it alone
+        // (its own commit takes it out of `pending` before recording it here).
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner).remove(&path);
         let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
         match map.get_mut(&path) {
             None => {
@@ -322,51 +306,29 @@ impl Accepted {
     }
 
     /// Hold a probed picture-capable candidate for `path` without installing it (see
-    /// [`PendingCandidate`]): `baseline` is the project's edits of the path as last
-    /// reconciled, against which [`Accepted::take_applied_candidates`] tells the relink
-    /// applying from the project merely being re-shown. A newer candidate for the path
-    /// supersedes an older one (the table holds one revision of it at a time).
-    pub fn defer_candidate(&self, path: &str, bytes: Arc<[u8]>, version: u64, baseline: Vec<FootageSummary>) {
-        self.pending.lock().unwrap_or_else(PoisonError::into_inner).insert(canonical_path(path), PendingCandidate { bytes, version, baseline });
+    /// [`PendingCandidate`]). A newer candidate for the path supersedes an older one
+    /// (the table holds one revision of it at a time); an install through an accepting
+    /// probe supersedes it too ([`Accepted::record_entry`]).
+    pub fn defer_candidate(&self, path: &str, bytes: Arc<[u8]>, version: u64) {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner).insert(canonical_path(path), PendingCandidate { bytes, version });
     }
 
-    /// The deferred candidates whose relink the project now shows applied, given each
-    /// path's current edits: an edit of the path that is present, on the picture clock,
-    /// and was not there (in that form) when the candidate was probed — the relink moved
-    /// an edit onto the path, un-missed it, or replaced its metadata with the candidate's.
-    /// A candidate whose path's edits changed without that happening is dropped: the
-    /// project moved on without applying it, and a stale candidate must not install
-    /// under a later, unrelated edit. One whose edits are unchanged stays pending (a
-    /// search still running, or a refusal that changed nothing). Returns
-    /// `(path, bytes, version)` to install.
-    pub fn take_applied_candidates(&self, current: &HashMap<String, Vec<FootageSummary>>) -> Vec<(String, Arc<[u8]>, u64)> {
+    /// The deferred candidate for `path` at exactly `version`, taken for installation:
+    /// the explicit commit notification of the operation that verified the candidate
+    /// (Replace Footage, a relink, recovery) and committed that revision. Nothing else
+    /// installs a candidate — not a probe, not the project's footage metadata changing
+    /// or staying the same, not an unrelated edit — so a rejected or unselected
+    /// candidate, and one whose commit names a different revision, stays pending until
+    /// a newer candidate or an accepting install supersedes it. Returns
+    /// `(path, bytes, version)` to install, once.
+    pub fn commit_candidate(&self, path: &str, version: u64) -> Option<(String, Arc<[u8]>, u64)> {
+        let path = canonical_path(path);
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut applied = Vec::new();
-        pending.retain(|path, candidate| {
-            let now: &[FootageSummary] = current.get(path).map_or(&[], Vec::as_slice);
-            // Edits present now beyond the baseline multiset: added, un-missed or
-            // re-measured by the apply. (A replace whose metadata is identical to the
-            // edit it replaces changes no summary, so it cannot be told from a refusal
-            // here and the candidate stays uninstalled rather than install unapplied.)
-            let mut baseline = candidate.baseline.clone();
-            let mut added = Vec::new();
-            for summary in now {
-                match baseline.iter().position(|b| b == summary) {
-                    Some(i) => {
-                        baseline.remove(i);
-                    }
-                    None => added.push(summary),
-                }
-            }
-            if added.is_empty() && baseline.is_empty() {
-                return true; // the same edits, however ordered: nothing applied yet
-            }
-            if added.iter().any(|summary| !summary.missing && summary.picture) {
-                applied.push((path.clone(), candidate.bytes.clone(), candidate.version));
-            }
-            false
-        });
-        applied
+        if pending.get(&path).is_some_and(|candidate| candidate.version == version) {
+            let candidate = pending.remove(&path)?;
+            return Some((path, candidate.bytes, candidate.version));
+        }
+        None
     }
 
     /// Forget `path` entirely (its table entry was deleted from browser storage): a later job
@@ -636,40 +598,34 @@ mod tests {
         assert!(!accepted.attach_prior_beside_unreadable("/a.mpg", old), "already kept");
     }
 
-    fn summary(missing: bool, picture: bool, width: u32) -> FootageSummary {
-        FootageSummary { missing, picture, width, height: 8, duration: 10, codec: 1, has_video: true, has_audio: false, dolby_vision: false }
-    }
-
-    /// A probed picture candidate installs only when the project shows its relink
-    /// applied: unchanged edits (a search, a refusal) keep it pending, an edit moved
-    /// onto the path or un-missed applies it, and edits changing without it applying
-    /// drop it so it cannot install under a later unrelated edit.
+    /// A probed picture candidate installs only on the explicit commit of its exact
+    /// revision: probing alone, a commit naming another revision, and project edits
+    /// that never accepted it (a duplicated picture-clock edit beside an unselected
+    /// candidate) leave the accepted revision in place, while a committed same-path
+    /// replacement installs even when its metadata matches the accepted revision's —
+    /// the commit, not a metadata change, is the acknowledgment. A newer candidate or
+    /// an accepting install supersedes a pending one.
     #[test]
-    fn deferred_candidate_installs_only_when_the_relink_applies() {
-        let accepted = Accepted::default();
+    fn deferred_candidate_installs_only_on_its_exact_commit() {
+        let (s, accepted) = (store(), Accepted::default());
+        let old: Arc<[u8]> = Arc::from(&b"picture clock"[..]);
         let candidate: Arc<[u8]> = Arc::from(&b"candidate"[..]);
-        let at = |summaries: Vec<FootageSummary>| HashMap::from([("/a.mpg".to_string(), summaries)]);
+        accepted.record_probed("/a.mpg", old.clone(), 1, Some(true));
 
-        // The edit is missing at the candidate's path; probing alone changes nothing.
-        accepted.defer_candidate("/a.mpg", candidate.clone(), 7, vec![summary(true, true, 16)]);
-        assert!(accepted.take_applied_candidates(&at(vec![summary(true, true, 16)])).is_empty(), "unchanged: still pending");
-        let applied = accepted.take_applied_candidates(&at(vec![summary(false, true, 16)]));
-        assert_eq!(applied.len(), 1, "un-missed by the relink: applied");
-        assert!(Arc::ptr_eq(&applied[0].1, &candidate) && applied[0].2 == 7);
-        assert!(accepted.take_applied_candidates(&at(vec![summary(false, true, 16)])).is_empty(), "installed once");
+        accepted.defer_candidate("/a.mpg", candidate.clone(), 7);
+        assert!(accepted.for_worker(&s, "/a.mpg").is_some_and(|(b, v)| Arc::ptr_eq(&b, &old) && v == 1), "probing alone installs nothing");
+        assert!(accepted.commit_candidate("/a.mpg", 8).is_none(), "a commit of another revision does not install it");
+        assert!(accepted.commit_candidate("/b.mpg", 7).is_none(), "nor does a commit at another path");
+        let committed = accepted.commit_candidate("a.mpg", 7).expect("the exact commit installs it, either spelling");
+        assert!(committed.0 == "/a.mpg" && Arc::ptr_eq(&committed.1, &candidate) && committed.2 == 7);
+        assert!(accepted.commit_candidate("/a.mpg", 7).is_none(), "installed once");
 
-        // A replace re-measures the edit with the candidate's metadata.
-        accepted.defer_candidate("/a.mpg", candidate.clone(), 8, vec![summary(false, true, 16)]);
-        assert_eq!(accepted.take_applied_candidates(&at(vec![summary(false, true, 32)])).len(), 1);
-
-        // The project moved on without applying it (the edit went missing): dropped.
-        accepted.defer_candidate("/a.mpg", candidate.clone(), 9, vec![summary(false, true, 16)]);
-        assert!(accepted.take_applied_candidates(&at(vec![summary(true, true, 16)])).is_empty());
-        assert!(accepted.take_applied_candidates(&at(vec![summary(false, true, 32)])).is_empty(), "a dropped candidate never installs");
-
-        // An edit moved onto a path that had none applies its candidate.
-        accepted.defer_candidate("/b.mpg", candidate, 10, vec![]);
-        let current = HashMap::from([("/b.mpg".to_string(), vec![summary(false, true, 16)])]);
-        assert_eq!(accepted.take_applied_candidates(&current).len(), 1);
+        // An unselected candidate is superseded by a newer probe of the path, and by
+        // an accepting install; neither leaves it for a later commit to revive.
+        accepted.defer_candidate("/a.mpg", candidate.clone(), 9);
+        accepted.defer_candidate("/a.mpg", candidate.clone(), 10);
+        assert!(accepted.commit_candidate("/a.mpg", 9).is_none(), "the superseded candidate never installs");
+        accepted.record_probed("/a.mpg", old.clone(), 11, Some(true));
+        assert!(accepted.commit_candidate("/a.mpg", 10).is_none(), "an accepting install supersedes the pending candidate");
     }
 }

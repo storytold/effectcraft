@@ -1315,22 +1315,30 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     // A permitted missing sequence frame still plays as a placeholder; a
     // refused one is what `check_selected_playback` reports.
     s.check_selected_playback(&f)?;
-    let relinked: Vec<u64> = moved.iter().map(|(id, _)| id.0).collect();
-    for nf in std::iter::once(&f).chain(moved.iter().map(|(_, nf)| nf)) {
+    let relinked: Vec<u64> = moved.iter().map(|(id, _, _)| id.0).collect();
+    for nf in std::iter::once(&f).chain(moved.iter().map(|(_, nf, _)| nf)) {
         s.stored_paths.allow(nf);
     }
+    // The deferred candidates this replacement commits: the selection when
+    // its picture-clock probe verified it (including the late verification
+    // above, which replaces `selected` with that probe's candidate), and
+    // each moved companion its own probe verified. Reported only after the
+    // edit succeeds; a refused replacement commits nothing.
+    let committed: Vec<Option<super::relink_moved::CommittedCandidate>> =
+        std::iter::once(selected.committed_candidate()).chain(moved.iter().map(|(_, _, committed)| committed.clone())).collect();
     s.edit("Replace Footage", None, |proj, _| {
         let it = proj.item_mut(item).ok_or_else(|| bad("file.replaceFootage", "no such item"))?;
         it.name = name;
         it.kind = ItemKind::Footage(f);
         retarget_layers(proj, item, |_| LayerSource::Footage { item });
-        for (id, nf) in moved {
+        for (id, nf, _) in moved {
             if let Some(it) = proj.item_mut(id) {
                 it.kind = ItemKind::Footage(nf);
             }
         }
         Ok(())
     })?;
+    super::relink_moved::notify_committed(Some(importer.as_ref()), committed);
     if relinked.is_empty() {
         return Ok(Value::Null);
     }
@@ -1647,6 +1655,109 @@ mod tests {
             } else {
                 result.unwrap();
                 assert_eq!((kept.path.as_str(), kept.codec.as_str(), kept.mpeg_picture_clock), (selected.as_str(), "MPEG-2", false));
+            }
+        }
+    }
+
+    /// A memory table like the browser's, and an importer recording the
+    /// committed candidates it is told of (see `relink_moved`'s tests).
+    struct Table(std::collections::HashMap<String, (Arc<[u8]>, u64)>);
+    impl crate::Services for Table {
+        fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.0.get(path).map(|(data, _)| data.to_vec()).ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        }
+        fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+        fn exists(&self, path: &str) -> bool {
+            self.0.contains_key(path)
+        }
+        fn picture_input(&self, path: &str) -> std::io::Result<crate::PictureInput> {
+            self.0
+                .get(path)
+                .map(|(data, version)| crate::PictureInput::Bytes { data: data.clone(), version: *version })
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        }
+        fn stamp(&self, path: &str) -> Option<(u64, u128)> {
+            self.0.get(path).map(|(data, version)| (data.len() as u64, u128::from(*version)))
+        }
+    }
+
+    struct Recording {
+        picture: bool,
+        committed: Arc<std::sync::Mutex<Vec<(String, u64)>>>,
+    }
+    impl Recording {
+        fn footage(&self, path: &str, picture: bool) -> Footage {
+            Footage {
+                path: path.into(),
+                kind: FootageKind::Video,
+                width: 16,
+                height: 16,
+                has_video: true,
+                codec: "MPEG-2".into(),
+                frame_rate: FrameRate::FPS_25,
+                duration: Tick::from_seconds_f64(2.0),
+                mpeg_picture_clock: picture,
+                ..Default::default()
+            }
+        }
+    }
+    impl crate::Importer for Recording {
+        fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+            Ok(self.footage(path, false))
+        }
+        fn probe_picture_clock(&self, path: &str, _: crate::PictureInput) -> std::result::Result<Footage, String> {
+            Ok(self.footage(path, self.picture))
+        }
+        fn probe_relink(&self, path: &str, _: crate::PictureInput) -> std::result::Result<Footage, String> {
+            Ok(self.footage(path, false))
+        }
+        fn candidate_committed(&self, path: &str, version: u64) {
+            self.committed.lock().unwrap().push((path.to_string(), version));
+        }
+    }
+
+    /// Replace Footage reports the picture-verified revisions it commits —
+    /// the selection's and a moved companion's — after its edit. An indexed
+    /// replacement verified no picture candidate and reports nothing.
+    #[test]
+    fn replace_reports_the_picture_candidates_it_commits() {
+        for picture in [true, false] {
+            let committed = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut s = Session { importer: Some(Arc::new(Recording { picture, committed: committed.clone() })), ..Default::default() };
+            s.services = Arc::new(Table(
+                [("/new/shots/a.ts", 7), ("/new/shots/b.ts", 9)]
+                    .into_iter()
+                    .map(|(path, version)| (path.to_string(), (Arc::from(&b"media"[..]), version)))
+                    .collect(),
+            ));
+            let missing = |path: &str| Footage {
+                path: path.into(),
+                kind: FootageKind::Video,
+                width: 16,
+                height: 16,
+                has_video: true,
+                codec: "MPEG-2".into(),
+                mpeg_picture_clock: true,
+                missing: true,
+                ..Default::default()
+            };
+            let a = Arc::make_mut(&mut s.project).add_item("a", Label::None, None, ItemKind::Footage(missing("/old/shots/a.ts")));
+            let b = Arc::make_mut(&mut s.project).add_item("b", Label::None, None, ItemKind::Footage(missing("/old/shots/b.ts")));
+            s.execute("file.replaceFootage", json!({"item": a.0, "path": "/new/shots/a.ts"})).unwrap();
+            let mut reported = committed.lock().unwrap().clone();
+            reported.sort();
+            if picture {
+                assert_eq!(reported, [("/new/shots/a.ts".to_string(), 7), ("/new/shots/b.ts".to_string(), 9)]);
+                assert!(matches!(&s.project.item(b).unwrap().kind, ItemKind::Footage(f) if f.path == "/new/shots/b.ts" && !f.missing));
+            } else {
+                // The selection is indexed now and the companion's copy does
+                // not keep its saved picture clock, so it does not relink:
+                // no candidate was verified, and none is reported.
+                assert!(matches!(&s.project.item(a).unwrap().kind, ItemKind::Footage(f) if !f.mpeg_picture_clock));
+                assert!(matches!(&s.project.item(b).unwrap().kind, ItemKind::Footage(f) if f.path == "/old/shots/b.ts" && f.missing));
+                assert!(reported.is_empty(), "{reported:?}");
             }
         }
     }
