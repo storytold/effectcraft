@@ -227,6 +227,7 @@ fn layer_create_null_path_menu_ops_use_the_named_layer_not_the_selected_path() {
     let r = s.execute("layer.create", json!({"op": "nullsFollowing", "layer": a, "layers": [b]})).unwrap();
     assert_eq!(r["nulls"].as_array().unwrap().len(), 3);
     assert!(s.execute("layer.create", json!({"op": "nullsFollowing", "layers": "x"})).is_err());
+    assert!(s.execute("layer.create", json!({"op": "nullsFollowing", "layers": [null]})).is_err());
 }
 
 #[test]

@@ -39,6 +39,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         }
         match p.get("layers") {
             Some(Value::Array(a)) => match a.first() {
+                Some(first) if first.is_null() => return Err(bad("layer.create", "`layers` must name a layer")),
                 Some(first) => {
                     t.insert("layer".into(), first.clone());
                 }
