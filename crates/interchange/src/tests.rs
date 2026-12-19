@@ -1023,6 +1023,21 @@ fn nest_one(secs: f64, inner: impl FnOnce(&mut Comp), f: impl FnOnce(&mut Layer)
 }
 
 #[test]
+fn unavailable_timing_movies_keep_editable_pictures() {
+    let opts = ExportOptions::default();
+    let protect = |c: &mut Comp| c.markers.push(effectcraft_project::Marker { time: Tick::ZERO, duration: t(1.0), protected: true, ..Default::default() });
+    for ((p, root, _), why) in [
+        (nest_one(4.0, |c| c.layers[0].switches.frame_blend = effectcraft_project::FrameBlend::FrameMix, |_| {}), "frame blending"),
+        (nest_one(4.0, |_| {}, |l| hold(l, 0.0, Some("time"))), "time remapping"),
+        (nest_one(4.0, protect, |l| l.stretch = 200.0), "Responsive Design time"),
+    ] {
+        let out = export(&p, root, &opts, &HashMap::new()).unwrap();
+        assert_eq!(out.video_tracks, 2, "{why}: {:?}", out.warnings);
+        assert!(out.warnings.iter().any(|w| w.contains(why) && w.contains("not exported")));
+    }
+}
+
+#[test]
 fn expression_driven_time_remap_needs_a_movie() {
     let (p, root, id) = nest_one(1.0, |_| {}, |l| hold(l, 0.0, Some("time")));
     assert_eq!(try_plan_prerender(&p, root, &ExportOptions::default()).unwrap(), [(root, id)]);

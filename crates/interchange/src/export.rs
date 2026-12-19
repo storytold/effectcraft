@@ -113,6 +113,27 @@ enum Plan {
 
 /// Why a layer can't be a plain clip (None = it can), regardless of the mode.
 fn unsupported(project: &Project, comp: &Comp, l: &Layer, format: TimelineFormat) -> Option<String> {
+    unsupported_clip(project, comp, l, format).or_else(|| {
+        let mut reasons = Vec::new();
+        if comp.enable_frame_blending
+            && l.switches.video
+            && l.switches.frame_blend != FrameBlend::Off
+            && matches!(l.source, LayerSource::Comp { .. } | LayerSource::Footage { .. })
+        {
+            reasons.push("frame blending");
+        }
+        let remap = l.props.get("timeRemap");
+        if remap.is_some_and(|p| p.has_expression()) {
+            reasons.push("time remapping");
+        } else if remap.is_none() && responsive_time(project, l) {
+            reasons.push("Responsive Design time");
+        }
+        (!reasons.is_empty()).then(|| reasons.join(", "))
+    })
+}
+
+/// Features that already prevent editable export even without optional timing.
+fn unsupported_clip(project: &Project, comp: &Comp, l: &Layer, format: TimelineFormat) -> Option<String> {
     let kind = match &l.source {
         LayerSource::Text => Some("text layer"),
         LayerSource::Shape => Some("shape layer"),
@@ -129,13 +150,6 @@ fn unsupported(project: &Project, comp: &Comp, l: &Layer, format: TimelineFormat
     }
     if instance_overrides(project, l) {
         return Some("Essential Properties overrides".into());
-    }
-    if comp.enable_frame_blending
-        && l.switches.video
-        && l.switches.frame_blend != FrameBlend::Off
-        && matches!(l.source, LayerSource::Comp { .. } | LayerSource::Footage { .. })
-    {
-        return Some("frame blending".into());
     }
     if l.effects().is_some_and(|e| !e.children.is_empty()) {
         return Some("effects".into());
@@ -155,15 +169,8 @@ fn unsupported(project: &Project, comp: &Comp, l: &Layer, format: TimelineFormat
     if l.styles_change_pixels() {
         return Some("layer styles".into());
     }
-    // The planner can only bound a constant hold; an expression is evaluated per frame.
-    let remap = l.props.get("timeRemap");
-    if remap.is_some_and(|p| p.is_animated() || p.has_expression()) {
+    if l.props.get("timeRemap").is_some_and(|p| p.is_animated()) {
         return Some("time remapping".into());
-    }
-    // Responsive Design keeps protected regions at 1x inside a stretched precomp, which the
-    // uniform stretch used for planning can't map. Time Remap takes precedence.
-    if remap.is_none() && responsive_time(project, l) {
-        return Some("Responsive Design time".into());
     }
     let mut expr = false;
     if let Some(t) = l.transform() {
@@ -275,6 +282,22 @@ fn plan(project: &Project, comp: &Comp, l: &Layer, opts: &ExportOptions) -> Plan
             (LayerSource::Comp { .. }, _) => Plan::Nest,
             _ => Plan::Native,
         },
+    }
+}
+
+/// Called only for missing movies. Keep the master for direct interchange
+/// callers, and ordinary clips whose only loss is optional playback timing.
+fn fallback(p: &Project, c: &Comp, l: &Layer, opts: &ExportOptions) -> Option<Plan> {
+    if instance_overrides(p, l) {
+        return Some(Plan::Nest);
+    }
+    if opts.prerender != PrerenderMode::Unsupported || unsupported_clip(p, c, l, opts.format).is_some() {
+        return None;
+    }
+    match l.source {
+        LayerSource::Comp { .. } if opts.precomps == PrecompMode::Nest => Some(Plan::Nest),
+        LayerSource::Footage { .. } | LayerSource::Solid { .. } => Some(Plan::Native),
+        _ => None,
     }
 }
 
@@ -504,8 +527,8 @@ impl PicturePlan {
                     Plan::Nest if l.switches.video => {}
                     Plan::Render(_) => {
                         pictures.movies.push(key);
-                        // A missing override movie falls back to its editable master.
-                        if pre.is_none_or(|m| m.contains_key(&key)) || !instance_overrides(p, l) {
+                        // Propagate trims into the same nested fallback the writer uses.
+                        if pre.is_none_or(|m| m.contains_key(&key)) || fallback(p, c, l, opts) != Some(Plan::Nest) {
                             continue;
                         }
                     }
@@ -812,9 +835,16 @@ impl Exporter<'_> {
             }
             // A caller supplying only some of the planned movies can still
             // preserve the editable master instead of leaving a gap.
-            if matches!(pl, Plan::Render(_)) && !self.pre.contains_key(&(cid, l.id)) && instance_overrides(self.p, l) {
-                self.warn(format!("layer \"{}\": pre-render unavailable, using the nested composition without Essential Properties overrides. Nested layers needing their own movies may be omitted", l.name));
-                pl = Plan::Nest;
+            if let Plan::Render(why) = &pl
+                && !self.pre.contains_key(&(cid, l.id))
+                && let Some(editable) = fallback(self.p, &comp, l, self.opts)
+            {
+                if instance_overrides(self.p, l) {
+                    self.warn(format!("layer \"{}\": pre-render unavailable, using the nested composition without Essential Properties overrides. Nested layers needing their own movies may be omitted", l.name));
+                } else {
+                    self.warn(format!("layer \"{}\": pre-render unavailable, {why} not exported", l.name));
+                }
+                pl = editable;
             }
             let link = self.fp.alloc_id();
             let mut has_video_clip = false;
@@ -870,7 +900,7 @@ impl Exporter<'_> {
                     item.and_then(|item| {
                         let mut ti = self.track_item(item, &l.name, fp::TrackKind::Video, &tm, rate)?;
                         self.motion(&mut ti, l, &comp, &tm);
-                        if let Some(h) = l.props.get("timeRemap").filter(|p| !p.is_animated()) {
+                        if let Some(h) = l.props.get("timeRemap").filter(|p| !p.is_animated() && !p.has_expression()) {
                             ti.frame_hold = Some(tick_out(Tick::from_seconds_f64(h.value.as_f64())));
                         }
                         Some(ti)

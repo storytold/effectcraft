@@ -774,6 +774,22 @@ fn a_required_parent_movie_must_sample_its_overridden_descendant() {
     let refused = |r: crate::Result<serde_json::Value>| r.is_err_and(|e| e.to_string().contains("no frame at the composition's frame rate"));
     // Host's own source covers every 10 fps bake time, but its override does not.
     assert!(refused(export(&mut s, "MissedDescendant.xml")));
+    // The first bake frame sees the override, but holds it past its out point.
+    let l = std::sync::Arc::make_mut(&mut s.project).comp_mut(host).unwrap().layer_mut(short).unwrap();
+    l.start_time = Tick::ZERO;
+    l.in_point = Tick::ZERO;
+    assert!(refused(export(&mut s, "HeldDescendant.xml")));
+    // Even if the trim reads only the empty tail, the isolated frame must match.
+    let outer = &mut std::sync::Arc::make_mut(&mut s.project).comp_mut(root).unwrap().layers[0];
+    outer.start_time = -Tick::from_units(9, 100);
+    outer.out_point = Tick::from_units(1, 100);
+    assert!(refused(export(&mut s, "ExtraDescendant.xml")));
+    let outer = &mut std::sync::Arc::make_mut(&mut s.project).comp_mut(root).unwrap().layers[0];
+    outer.start_time = Tick::ZERO;
+    outer.out_point = Tick::from_units(1, 1);
+    let l = std::sync::Arc::make_mut(&mut s.project).comp_mut(host).unwrap().layer_mut(short).unwrap();
+    l.start_time = Tick::from_seconds_f64(0.05);
+    l.in_point = l.start_time;
     let reaches_encoder = |r: crate::Result<serde_json::Value>| {
         let err = r.unwrap_err().to_string();
         assert!(err.contains("export is not available in this build"), "{err}");

@@ -9,13 +9,14 @@ use effectcraft_time::Tick;
 use super::{PrerenderCx, TaskCtl, isolate, movie_span};
 
 type Instance = (ItemId, LayerId);
-type Paths = HashMap<Vec<Instance>, HashSet<i64>>;
+type Paths = HashSet<Vec<Instance>>;
 
-#[derive(Clone, Copy)]
-enum Playback {
-    Editable,
-    Movie { frame: i64 },
-    Isolated,
+fn mismatch(project: &Project, cid: ItemId, layer: &effectcraft_project::Layer) -> String {
+    let name = project.item(cid).map_or("", |it| it.name.as_str());
+    format!(
+        "cannot pre-render Essential Properties for {name} ▸ {}: no frame at the composition's frame rate matches the visible overrides at the exported clip time",
+        layer.name
+    )
 }
 
 struct Child {
@@ -32,6 +33,7 @@ struct Scan<'a> {
     children: HashMap<ItemId, Vec<Child>>,
     movies: HashSet<Instance>,
     editable: Vec<(ItemId, Tick)>,
+    needed: HashMap<Instance, HashMap<i64, Paths>>,
     steps: usize,
 }
 
@@ -50,15 +52,7 @@ impl Scan<'_> {
 
     /// Walk one actual sample. A branch past the renderer's depth limit
     /// contributes no picture, but the rest of the layers still draw.
-    fn sample(
-        &mut self,
-        project: &Project,
-        cid: ItemId,
-        t: Tick,
-        path: &mut Vec<Instance>,
-        playback: Playback,
-        visit: &mut impl FnMut(&[Instance], Playback),
-    ) -> Result<(), String> {
+    fn sample(&mut self, project: &Project, cid: ItemId, t: Tick, path: &mut Vec<Instance>, editable: bool, visible: &mut Paths) -> Result<(), String> {
         if path.len() >= BAKE_DEPTH {
             return Ok(());
         }
@@ -68,7 +62,7 @@ impl Scan<'_> {
         eval.footage = Some(self.footage);
         // Solo is a renderer switch. Editable interchange sequences retain
         // every enabled video clip until a movie replaces that subtree.
-        let solo = !matches!(playback, Playback::Editable) && comp.any_solo();
+        let solo = !editable && comp.any_solo();
         for i in 0..self.children.get(&cid).map_or(0, Vec::len) {
             self.charge()?;
             let child = &self.children[&cid][i];
@@ -82,49 +76,96 @@ impl Scan<'_> {
                 continue;
             }
             let lt = eval.nested_time(layer);
-            if !source.covers(lt) {
+            let instance = (cid, layer.id);
+            if editable && !self.movies.contains(&instance) {
+                // Editable sequences share the budget but do not consume render depth.
+                if source.covers(lt) {
+                    self.editable.push((item, lt));
+                }
                 continue;
             }
-            let instance = (cid, layer.id);
-            let playback = if matches!(playback, Playback::Editable) {
-                if !self.movies.contains(&instance) {
-                    // Editable sequences share the visit budget, but only the
-                    // path starting at the movie consumes render depth.
-                    self.editable.push((item, lt));
-                    continue;
+            if source.covers(lt) {
+                path.push(instance);
+                if child.overridden {
+                    visible.insert(path.clone());
                 }
-                // The editable clip starts at movie frame zero at its in point.
-                // The bake itself starts on the snapped composition frame.
-                let (bake_start, _) = movie_span(comp, layer);
+                if self.children.contains_key(&item) {
+                    // Evaluate descendant time remaps with the same Essential
+                    // Properties as the renderer, including per-instance values.
+                    let overrides = effectcraft_render::essential_overrides(&eval, layer);
+                    let nested = if overrides.is_empty() { None } else { effectcraft_project::essential::with_overrides(project, item, &overrides) };
+                    let p = nested.as_ref().unwrap_or(project);
+                    let rate = source.frame_rate;
+                    let (frame, weight) = effectcraft_render::frame_position(lt, rate);
+                    if comp.enable_frame_blending && layer.switches.frame_blend != FrameBlend::Off && weight > 1e-6 {
+                        self.sample(p, item, rate.tick_of(frame), path, false, visible)?;
+                        self.sample(p, item, rate.tick_of(frame.saturating_add(1)), path, false, visible)?;
+                    } else {
+                        self.sample(p, item, lt, path, false, visible)?;
+                    }
+                }
+                path.pop();
+            }
+            if editable {
+                // Even an empty sample constrains the frame held by the exported clip.
+                let (start, _) = movie_span(comp, layer);
                 let elapsed = t - layer.in_point.max(Tick::ZERO);
-                let frame = comp.frame_rate.frame_at(bake_start).saturating_add(comp.frame_rate.frame_at(elapsed));
-                Playback::Movie { frame }
-            } else {
-                playback
-            };
-            path.push(instance);
-            if child.overridden {
-                visit(path, playback);
-            }
-            if self.children.contains_key(&item) {
-                // Evaluate descendant time remaps with the same Essential
-                // Properties as the renderer, including per-instance values.
-                let overrides = effectcraft_render::essential_overrides(&eval, layer);
-                let nested = if overrides.is_empty() { None } else { effectcraft_project::essential::with_overrides(project, item, &overrides) };
-                let p = nested.as_ref().unwrap_or(project);
-                let rate = source.frame_rate;
-                let (frame, weight) = effectcraft_render::frame_position(lt, rate);
-                if comp.enable_frame_blending && layer.switches.frame_blend != FrameBlend::Off && weight > 1e-6 {
-                    self.sample(p, item, rate.tick_of(frame), path, playback, visit)?;
-                    self.sample(p, item, rate.tick_of(frame.saturating_add(1)), path, playback, visit)?;
+                let frame = comp.frame_rate.frame_at(start).saturating_add(comp.frame_rate.frame_at(elapsed));
+                let frames = self.needed.entry(instance).or_default();
+                if let Some(previous) = frames.get(&frame) {
+                    if previous != visible {
+                        return Err(mismatch(project, cid, layer));
+                    }
+                    visible.clear();
                 } else {
-                    self.sample(p, item, lt, path, playback, visit)?;
+                    frames.insert(frame, std::mem::take(visible));
                 }
             }
-            path.pop();
         }
         Ok(())
     }
+}
+
+/// Kosaraju's algorithm over all reachable precomp links, including disabled
+/// links that can close a cycle. Both passes use explicit stacks.
+fn components(project: &Project, root: ItemId, ctl: &TaskCtl) -> Result<HashMap<ItemId, ItemId>, String> {
+    let mut parents: HashMap<ItemId, Vec<ItemId>> = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![(root, false)];
+    let mut order = Vec::new();
+    while let Some((id, done)) = stack.pop() {
+        if ctl.cancelled() {
+            return Err(crate::render_queue::CANCELLED.into());
+        }
+        if done {
+            order.push(id);
+        } else if seen.insert(id)
+            && let Some(comp) = project.comp(id)
+        {
+            stack.push((id, true));
+            for layer in &comp.layers {
+                if let LayerSource::Comp { item } = layer.source {
+                    parents.entry(item).or_default().push(id);
+                    stack.push((item, false));
+                }
+            }
+        }
+    }
+    let mut component = HashMap::new();
+    let mut pending = Vec::new();
+    for id in order.into_iter().rev() {
+        pending.push(id);
+        while let Some(node) = pending.pop() {
+            if ctl.cancelled() {
+                return Err(crate::render_queue::CANCELLED.into());
+            }
+            if seen.remove(&node) {
+                component.insert(node, id);
+                pending.extend(parents.remove(&node).unwrap_or_default());
+            }
+        }
+    }
+    Ok(component)
 }
 
 /// Check before creating any movies. Below the first movie on a path, the
@@ -137,6 +178,7 @@ pub(super) fn required(cx: &PrerenderCx, project: &Project, root: ItemId, plan: 
         children: HashMap::new(),
         movies: HashSet::new(),
         editable: Vec::new(),
+        needed: HashMap::new(),
         steps: STEPS,
     };
     required_within(scan, project, root, plan)
@@ -147,20 +189,24 @@ fn required_within(mut scan: Scan<'_>, project: &Project, root: ItemId, plan: &[
     if plan.is_empty() {
         return Ok(HashSet::new());
     }
+    if scan.ctl.cancelled() {
+        return Err(crate::render_queue::CANCELLED.into());
+    }
     let carriers = effectcraft_interchange::override_carriers(project, root);
     scan.movies = plan.iter().copied().filter(|k| carriers.contains(k)).collect();
     if scan.movies.is_empty() {
         return Ok(scan.movies);
     }
     let mut required = HashSet::new();
-    let mut cycles = HashMap::new();
-    for (&cid, comp) in project.comps() {
+    let component = components(project, root, scan.ctl)?;
+    for (&cid, group) in &component {
+        let Some(comp) = project.comp(cid) else { continue };
         for (index, layer) in comp.layers.iter().enumerate() {
             if !carriers.contains(&(cid, layer.id)) || layer.environment {
                 continue;
             }
             let LayerSource::Comp { item } = layer.source else { continue };
-            if *cycles.entry((item, cid)).or_insert_with(|| project.comp_contains(item, cid)) {
+            if component.get(&item) == Some(group) {
                 continue;
             }
             let overridden = effectcraft_interchange::instance_overrides(project, layer);
@@ -174,62 +220,61 @@ fn required_within(mut scan: Scan<'_>, project: &Project, root: ItemId, plan: &[
     }
 
     let comp = project.comp(root).ok_or("no composition")?;
-    let mut needed: HashMap<Instance, Paths> = HashMap::new();
+    // Visit the union of root carrier intervals once, jumping over empty gaps.
+    let mut intervals: Vec<_> = scan
+        .children
+        .get(&root)
+        .into_iter()
+        .flatten()
+        .map(|child| {
+            let l = &comp.layers[child.index];
+            (l.in_point.max(Tick::ZERO), l.out_point.min(comp.duration))
+        })
+        .collect();
+    intervals.sort_unstable();
+    let mut next = 0;
     let mut path = Vec::new();
-    for frame in 0..=comp.frame_rate.frame_at(comp.duration) {
-        scan.charge()?;
-        let t = comp.frame_rate.tick_of(frame);
-        if t >= comp.duration {
-            break;
-        }
-        scan.editable.push((root, t));
-        while let Some((cid, t)) = scan.editable.pop() {
-            scan.sample(project, cid, t, &mut path, Playback::Editable, &mut |route, playback| {
-                if let Playback::Movie { frame } = playback {
-                    let paths = needed.entry(route[0]).or_default();
-                    if let Some(frames) = paths.get_mut(route) {
-                        frames.insert(frame);
-                    } else {
-                        paths.insert(route.to_vec(), HashSet::from([frame]));
-                    }
-                }
-            })?;
+    let mut visible = Paths::new();
+    for (start, end) in intervals {
+        next = next.max(comp.frame_rate.frame_at(start));
+        while next <= comp.frame_rate.frame_at(end) {
+            let t = comp.frame_rate.tick_of(next);
+            if t >= end {
+                break;
+            }
+            next += 1;
+            if t < start {
+                continue;
+            }
+            scan.charge()?;
+            scan.editable.push((root, t));
+            while let Some((cid, t)) = scan.editable.pop() {
+                scan.sample(project, cid, t, &mut path, true, &mut visible)?;
+            }
         }
     }
 
-    for (&(cid, lid), missing) in &mut needed {
+    for ((cid, lid), frames) in std::mem::take(&mut scan.needed) {
         let isolated = isolate(project, cid, lid).ok_or("no composition")?;
         let comp = isolated.comp(cid).ok_or("no composition")?;
         let layer = comp.layer(lid).ok_or("missing pre-render layer")?;
         let (start, end) = movie_span(comp, layer);
-        let rate = comp.frame_rate;
-        for frame in rate.frame_at(start)..=rate.frame_at(end) {
+        for (frame, expected) in frames {
             scan.charge()?;
-            let t = rate.tick_of(frame);
-            if t >= end || t >= comp.duration {
-                break;
+            let t = comp.frame_rate.tick_of(frame);
+            if t < start || t >= end || t >= comp.duration {
+                return Err(mismatch(project, cid, layer));
             }
-            scan.sample(&isolated, cid, t, &mut path, Playback::Isolated, &mut |route, _| {
-                if let Some(frames) = missing.get_mut(route) {
-                    frames.remove(&frame);
-                    if frames.is_empty() {
-                        missing.remove(route);
-                    }
-                }
-            })?;
-            if missing.is_empty() {
-                break;
+            visible.clear();
+            scan.sample(&isolated, cid, t, &mut path, false, &mut visible)?;
+            if visible != expected {
+                return Err(mismatch(project, cid, layer));
             }
-        }
-        if !missing.is_empty() {
-            let name = project.item(cid).map_or("", |it| it.name.as_str());
-            return Err(format!(
-                "cannot pre-render Essential Properties for {name} ▸ {}: no frame at the composition's frame rate samples a visible override at the exported clip time",
-                layer.name
-            ));
+            if !expected.is_empty() {
+                required.insert((cid, lid));
+            }
         }
     }
-    required.extend(needed.into_keys());
     Ok(required)
 }
 
@@ -252,8 +297,10 @@ fn movie_scans_continue_the_root_scan_budget() {
         s.execute("essential.set", json!({"comp": host.0, "layer": id, "control": fade, "value": value})).unwrap();
         both.push((host, LayerId(id)));
     }
+    // A long empty tail must not exhaust the budget before the movies are checked.
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(host).unwrap().duration = Tick::from_units(36000, 1);
     let ctl = TaskCtl::default();
-    let check = |plan: &[Instance], steps| {
+    let check = |project: &Project, plan: &[Instance], steps| {
         let scan = Scan {
             expr: s.expr.as_deref(),
             footage: s.footage.as_ref(),
@@ -261,13 +308,22 @@ fn movie_scans_continue_the_root_scan_budget() {
             children: HashMap::new(),
             movies: HashSet::new(),
             editable: Vec::new(),
+            needed: HashMap::new(),
             steps,
         };
-        required_within(scan, &s.project, host, plan)
+        required_within(scan, project, host, plan)
     };
 
-    assert_eq!(check(&both, STEPS), Ok(both.iter().copied().collect()), "both instances need their movies");
-    let one = (1..=1000).find(|&b| check(&both[..1], b).is_ok()).expect("a tiny scan fits a small budget");
-    let err = check(&both, one).unwrap_err();
+    assert_eq!(check(&s.project, &both, STEPS), Ok(both.iter().copied().collect()), "both instances need their movies");
+    let one = (1..=1000).find(|&b| check(&s.project, &both[..1], b).is_ok()).expect("a tiny scan fits a small budget");
+    let err = check(&s.project, &both, one).unwrap_err();
     assert!(err.contains("too many timeline samples"), "{err}");
+
+    // A disabled return edge still closes a cycle. Neither parallel link
+    // into that cycle can be a required movie.
+    let mut cyclic = (*s.project).clone();
+    let back = &mut cyclic.comp_mut(inner).unwrap().layers[0];
+    back.source = LayerSource::Comp { item: host };
+    back.switches.video = false;
+    assert_eq!(check(&cyclic, &both, STEPS), Ok(HashSet::new()));
 }
