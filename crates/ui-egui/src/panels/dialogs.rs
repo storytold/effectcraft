@@ -74,6 +74,7 @@ pub struct DialogState {
     /// Deleting Project items in use: the deletion waiting on the prompt.
     pub delete_items: super::delete_items::Pending,
     pub aep_losses: super::aep_losses::Pending,
+    pub missing_footage: super::missing_footage::State,
     /// Un-precompose with reasons: the unpack waiting on the prompt.
     pub unprecompose: super::unprecompose::Pending,
     /// The purge waiting on its prompt.
@@ -415,6 +416,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context) {
         Dialog::DeleteItems => super::delete_items::show(app, ctx, &t),
         Dialog::PurgeCaches => super::purge_confirm::show(app, ctx, &t),
         Dialog::AepLosses => super::aep_losses::show(app, ctx, &t),
+        Dialog::MissingFootage => super::missing_footage::show(app, ctx, &t),
         Dialog::Unprecompose => super::unprecompose::show(app, ctx, &t),
         Dialog::GradientEditor => super::gradient_editor::show(app, ctx, &t),
         Dialog::DeleteTemplate => super::templates::show_delete(app, ctx, &t),
