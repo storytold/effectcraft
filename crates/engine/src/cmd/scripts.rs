@@ -285,9 +285,24 @@ pub(crate) fn run_named(s: &mut Session, name: &str) -> Result<Value> {
     if panel {
         return open_panel(s, &json!({"name": name}));
     }
-    let result = super::file_more::run_js_named(s, &code, name)?;
+    // An installed script in a settings folder on disk runs as its file, so `#include`,
+    // `$.fileName` and `$.evalFile` find the files beside it, as for Startup scripts.
+    let result = match installed_path(s, name) {
+        Some(path) => super::file_more::run_js_file(s, &code, &path, name)?,
+        None => super::file_more::run_js_named(s, &code, name)?,
+    };
     super::file_more::remember_script(s, crate::prefs::RecentScript::Name(name.to_string()));
     Ok(result)
+}
+
+/// The file of the installed script `name` (in [`SCRIPTS_DIR`]) when the settings store keeps
+/// its entries as files on disk; `None` for bundled scripts and for stores that keep them
+/// elsewhere (the web app's), whose scripts keep running by name.
+fn installed_path(s: &Session, name: &str) -> Option<String> {
+    let cfg = s.config.as_ref()?;
+    let key = format!("{SCRIPTS_DIR}/{name}");
+    cfg.read(&key)?;
+    Some(cfg.file_path(&key)?.to_string_lossy().into_owned())
 }
 
 /// The code a ScriptUI panel runs with: `this` is a dockable Panel titled after the script.

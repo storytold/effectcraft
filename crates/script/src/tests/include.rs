@@ -92,3 +92,58 @@ fn hostile_includes_are_bounded_and_gated() {
     assert_eq!(o.result, json!(7), "{:?}", o.error);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #5089: a script installed in a subfolder of the Scripts folder and run from File ▸ Scripts
+/// (by name) includes the files beside it, as it does when run by path.
+#[test]
+fn a_script_run_from_the_scripts_menu_includes_files_beside_it() {
+    use std::sync::Arc;
+
+    use effectcraft_engine::commands::scripts::SCRIPTS_DIR;
+    use effectcraft_engine::config::DirConfig;
+    let root = tmp("menu");
+    write(&root.join(SCRIPTS_DIR).join("Repro/helper.jsxinc"), "var helperValue = 41;");
+    write(&root.join(SCRIPTS_DIR).join("Repro/Include Repro.jsx"), "#include \"helper.jsxinc\"\nhelperValue + 1;");
+    let mut s = session();
+    s.config = Some(Arc::new(DirConfig::new(&root)));
+    let r = s.execute("file.runScript", json!({"name": "Repro/Include Repro.jsx"})).unwrap();
+    assert_eq!(r["result"], json!(42), "{r}");
+    // The menu remembers it by name, so Recent Script Files runs it the same way.
+    let r = s.execute("file.runScript", json!({"recent": 0})).unwrap();
+    assert_eq!(r["result"], json!(42), "{r}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A store like the web app's: a folder of its own (`/`), but entries kept elsewhere.
+struct VirtualStore(effectcraft_engine::config::MemoryConfig);
+
+impl effectcraft_engine::config::ConfigStore for VirtualStore {
+    fn read(&self, name: &str) -> Option<String> {
+        self.0.read(name)
+    }
+    fn write(&self, name: &str, data: &str) -> std::io::Result<()> {
+        self.0.write(name, data)
+    }
+    fn remove(&self, name: &str) -> std::io::Result<()> {
+        self.0.remove(name)
+    }
+    fn dir(&self) -> Option<PathBuf> {
+        Some(PathBuf::from("/"))
+    }
+}
+
+/// A script installed in a store that doesn't keep its entries as files still runs by name: it
+/// gets no file identity (`$.fileName`) from the store's folder.
+#[test]
+fn a_script_installed_in_a_virtual_store_runs_by_name() {
+    use std::sync::Arc;
+
+    use effectcraft_engine::commands::scripts::SCRIPTS_DIR;
+    use effectcraft_engine::config::{ConfigStore, MemoryConfig};
+    let store = VirtualStore(MemoryConfig::default());
+    store.write(&format!("{SCRIPTS_DIR}/Example.jsx"), "$.fileName;").unwrap();
+    let mut s = session();
+    s.config = Some(Arc::new(store));
+    let r = s.execute("file.runScript", json!({"name": "Example.jsx"})).unwrap();
+    assert_eq!(r["result"], json!("Example.jsx"), "{r}");
+}
