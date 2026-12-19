@@ -390,6 +390,8 @@ pub(crate) fn entry(app: &EffectcraftApp, e: &MenuEntry, shown: String) -> Strin
                 label(app, &e.command, &shown).into()
             }
         }
+        "layer.addTextAnimatorProperty" if shown == e.label => label(app, "layer.addTextAnimator", &e.label).into(),
+        "layer.addTextSelector" if shown == e.label => label(app, "text.addSelector", &e.label).into(),
         _ if shown == e.label => label(app, &e.command, &e.label).into(),
         // A computed label can contain a user's filename, layer or workspace name. Do not
         // look it up as a source label (a layer literally named "File" must stay "File").
@@ -8886,22 +8888,30 @@ mod tests {
     /// whose effect names come from the effect catalog instead.
     fn missing_menu_entries(code: &str) -> Vec<String> {
         let catalog = menu_catalog(code).unwrap_or_default();
-        // A label the tree repeats (one command in two menus) counts once.
-        let mut missing = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut rows: Vec<(String, String)> = Vec::new();
         for line in TREE.lines() {
             let line = line.trim().trim_start_matches("[mac] ").trim_start_matches("[!mac] ");
+            if line == "@textAnimators" {
+                let mut animators = BTreeSet::new();
+                keys(&effectcraft_engine::menus::text_animator_nodes(effectcraft_engine::menus::AnimatorTarget::New { layer: None }), &mut animators);
+                rows.extend(animators);
+                continue;
+            }
             if line.is_empty() || line == "---" || line.starts_with('@') {
                 continue;
             }
             let mut parts = line.split(" | ");
             let Some(en) = parts.next() else { continue };
             let command = parts.next().and_then(|p| p.split_whitespace().next()).unwrap_or("");
-            if !catalog.iter().any(|(id, source, _)| *id == command && *source == en) && seen.insert((command, en)) {
-                missing.push(en.to_string());
-            }
+            rows.push((command.to_string(), en.to_string()));
         }
-        missing
+        // A label the tree repeats (one command in two menus) counts once.
+        let mut seen = BTreeSet::new();
+        rows.into_iter()
+            .filter(|(command, en)| !catalog.iter().any(|(id, source, _)| id == command && source == en))
+            .filter(|row| seen.insert(row.clone()))
+            .map(|(_, en)| en)
+            .collect()
     }
 
     /// Lists, per language, the interface strings with no translation, which show in English. It

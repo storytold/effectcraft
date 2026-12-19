@@ -12,7 +12,7 @@ use effectcraft_time::Tick;
 use effectcraft_ui_egui::EffectcraftApp;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 
 fn harness(s: Session) -> Harness<'static, EffectcraftApp> {
@@ -444,9 +444,9 @@ fn text_animate_menu_adds_an_animator_with_the_property() {
     h.state_mut().ui.timeline.open_groups.insert(text);
     open_layer(&mut h, l);
     // The Properties panel's Position row has the same accessible name: take the menu's new entry.
-    let shown: Vec<_> = h.query_all_by_label("Position").map(|n| n.rect()).collect();
+    let shown = entry_rects(&h, "Position");
     click(&mut h, &format!("timeline.group.{text}.animate"));
-    let entry = h.query_all_by_label("Position").map(|n| n.rect()).find(|r| !shown.contains(r)).expect("the Animate menu's Position entry");
+    let entry = entry_rects(&h, "Position").into_iter().find(|r| !shown.contains(r)).expect("the Animate menu's Position entry");
     click_at(&mut h, entry.center());
     let animators = |h: &Harness<'_, EffectcraftApp>| {
         h.state().session.active_comp().unwrap().layer(LayerId(l)).unwrap().props.sub("text").unwrap().sub("animators").cloned()
@@ -460,11 +460,99 @@ fn text_animate_menu_adds_an_animator_with_the_property() {
     h.state_mut().ui.timeline.open_groups.insert(anims.uid);
     h.state_mut().ui.timeline.open_groups.insert(a.uid);
     h.run_steps(2);
+    let shown = entry_rects(&h, "Opacity");
     click(&mut h, &format!("timeline.group.{}.add", a.uid));
-    let entry = h.get_by_label("Property: Opacity").rect();
+    let property = entry_rects(&h, "Property").into_iter().next().expect("the Add menu's Property submenu");
+    click_at(&mut h, property.center());
+    let entry = entry_rects(&h, "Opacity").into_iter().find(|r| !shown.contains(r)).expect("the Property submenu's Opacity entry");
     click_at(&mut h, entry.center());
     let a = animators(&h).unwrap().groups().next().unwrap().clone();
     assert!(has(&a, "opacity"), "Opacity was added: {:?}", a.sub("properties"));
+}
+
+fn entry_name(label: &str) -> &str {
+    label.trim_end_matches('\u{23f5}').trim()
+}
+
+fn entry_rects(h: &Harness<'_, EffectcraftApp>, name: &str) -> Vec<egui::Rect> {
+    h.query_all_by(|n| n.label().is_some_and(|l| entry_name(&l) == name)).map(|n| n.rect()).collect()
+}
+
+fn focused_label(h: &Harness<'_, EffectcraftApp>) -> String {
+    h.query_by(|n| n.is_focused()).and_then(|n| n.accesskit_node().label()).map(|l| entry_name(&l).to_string()).unwrap_or_default()
+}
+
+fn press(h: &mut Harness<'_, EffectcraftApp>, key: Key) {
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+    }
+    h.run_steps(3);
+}
+
+fn focus_label(h: &mut Harness<'_, EffectcraftApp>, label: &str) {
+    h.get_by_label(label).focus();
+    h.run_steps(2);
+    assert_eq!(focused_label(h), label);
+}
+
+fn move_focus_to(h: &mut Harness<'_, EffectcraftApp>, label: &str) {
+    for _ in 0..40 {
+        if focused_label(h) == label {
+            return;
+        }
+        press(h, Key::ArrowDown);
+    }
+    panic!("Down never reached {label}; the focus is on {:?}", focused_label(h));
+}
+
+/// The Animate and Add menus group the colour properties in submenus, as Animation ▸ Animate Text
+/// does, and work from the keyboard: Enter on the named button opens the menu on its first entry,
+/// Down to an entry, Right into its submenu, Enter to choose, Escape back to the button.
+#[test]
+fn text_animator_menus_group_properties_in_submenus_reached_by_keyboard() {
+    let mut s = session();
+    let l = s.execute("layer.newText", json!({"text": "Hello"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("edit.deselectAll", json!({})).unwrap();
+    let text = s.active_comp().unwrap().layer(LayerId(l)).unwrap().props.sub("text").unwrap().uid;
+    let mut h = harness(s);
+    h.state_mut().ui.timeline.open_groups.insert(text);
+    open_layer(&mut h, l);
+    focus_label(&mut h, "Animate text");
+    press(&mut h, Key::Enter);
+    assert!(!entry_rects(&h, "Enable Per-character 3D").is_empty(), "Enter opened the menu");
+    assert_eq!(focused_label(&h), "Enable Per-character 3D", "the menu takes the keyboard on its first entry");
+    assert!(h.query_by_label_contains("Fill Color: RGB").is_none(), "no flat colour rows");
+    move_focus_to(&mut h, "Fill Color");
+    press(&mut h, Key::ArrowRight);
+    assert_eq!(focused_label(&h), "RGB", "Right opened Fill Color on its first entry");
+    press(&mut h, Key::Enter);
+    let animators = |h: &Harness<'_, EffectcraftApp>| {
+        h.state().session.active_comp().unwrap().layer(LayerId(l)).unwrap().props.sub("text").unwrap().sub("animators").cloned().expect("an Animators group")
+    };
+    let has = |a: &effectcraft_engine::project::PropGroup, m: &str| a.sub("properties").is_some_and(|p| p.children.iter().any(|c| c.match_id() == m));
+    let anims = animators(&h);
+    let a = anims.groups().next().expect("Animator 1").clone();
+    assert!(has(&a, "fillColor"), "Fill Color ▸ RGB was added: {:?}", a.sub("properties"));
+    h.state_mut().ui.timeline.open_groups.insert(anims.uid);
+    h.state_mut().ui.timeline.open_groups.insert(a.uid);
+    h.run_steps(2);
+    focus_label(&mut h, "Add property or selector");
+    press(&mut h, Key::Enter);
+    assert!(h.query_by_label_contains("Property: Stroke Width").is_none(), "no flat property rows");
+    move_focus_to(&mut h, "Property");
+    press(&mut h, Key::ArrowRight);
+    assert_eq!(focused_label(&h), "Anchor Point", "Right opened Property on its first entry");
+    move_focus_to(&mut h, "Stroke Width");
+    press(&mut h, Key::Enter);
+    let a = animators(&h).groups().next().unwrap().clone();
+    assert!(has(&a, "strokeWidth"), "Property ▸ Stroke Width was added to the animator: {:?}", a.sub("properties"));
+    assert_eq!(animators(&h).groups().count(), 1, "no second animator");
+    focus_label(&mut h, "Animate text");
+    press(&mut h, Key::Enter);
+    assert_eq!(focused_label(&h), "Enable Per-character 3D");
+    press(&mut h, Key::Escape);
+    assert!(entry_rects(&h, "Enable Per-character 3D").is_empty(), "Escape closed the menu");
+    assert_eq!(focused_label(&h), "Animate text", "and gave the keyboard back to its button");
 }
 
 /// Both creation commands must expose editable widgets while preserving Position and the drawing panel's focus.

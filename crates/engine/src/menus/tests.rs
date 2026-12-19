@@ -215,3 +215,37 @@ fn reveal_labels_name_the_platform_file_browser() {
     }
     assert_eq!(platform_label("Reveal Layer Source in Project", false), "Reveal Layer Source in Project");
 }
+
+#[test]
+fn text_animator_menus_list_every_kind_once_with_the_colours_grouped() {
+    let kinds: Vec<&str> = effectcraft_project::build::TEXT_ANIMATOR_KINDS.iter().map(|(k, _)| *k).filter(|k| *k != "-").collect();
+    let mut menus = vec![];
+    for mac in [true, false] {
+        let bar = platform_entries(mac).into_iter().filter(|(_, e)| e.command == "layer.addTextAnimator").map(|(p, e)| (p, e.params["properties"][0].clone()));
+        menus.push(bar.collect::<Vec<_>>());
+    }
+    let mut add = vec![];
+    all_entries(&text_animator_nodes(AnimatorTarget::AddTo { layer: 7, animator: 9 }), &mut vec![], &mut add);
+    assert!(add.iter().all(|(_, e)| e.params["layer"] == 7 && e.params["animator"] == 9), "{add:?}");
+    menus.push(add.into_iter().filter(|(_, e)| e.command == "layer.addTextAnimatorProperty").map(|(p, e)| (p, e.params["property"].clone())).collect());
+    for entries in menus {
+        for kind in &kinds {
+            assert_eq!(entries.iter().filter(|(_, k)| k == kind).count(), 1, "{kind} in {entries:?}");
+        }
+        assert_eq!(entries.len(), kinds.len());
+        let colour = entries.iter().find(|(_, k)| k == "strokeHue").map(|(p, _)| p.last().cloned());
+        assert_eq!(colour, Some(Some("Stroke Color".to_string())));
+    }
+}
+
+#[test]
+fn per_character_3d_entry_is_checked_by_its_layer() {
+    let mut s = crate::Session::default();
+    s.execute("comp.new", serde_json::json!({})).unwrap();
+    let l = s.execute("layer.newText", serde_json::json!({"text": "Hi"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("edit.deselectAll", serde_json::json!({})).unwrap();
+    let entry = serde_json::json!({"layer": l, "toggle": true});
+    assert_eq!(checked(&s, "layer.enablePerChar3D", &entry), Some(false));
+    s.execute("layer.enablePerChar3D", entry.clone()).unwrap();
+    assert_eq!(checked(&s, "layer.enablePerChar3D", &entry), Some(true));
+}

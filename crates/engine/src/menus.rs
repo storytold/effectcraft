@@ -12,6 +12,7 @@
 //!   Next Blending Mode | layer.setBlendMode {"step":1} | Shift+=
 //!   ---                                       separator
 //!   @effects                                  the effect categories (Effect menu)
+//!   @textAnimators                            the text animator kinds ([`text_animator_nodes`])
 //!   @dynamic:history                          entries computed from the session when the menu
 //!                                             opens ([`dynamic`]: recent files, undo history…)
 //! [mac] Quit EffectCraft | app.quit           only on macOS ([!mac] = everywhere else)
@@ -391,6 +392,13 @@ pub fn checked(s: &Session, command: &str, params: &Value) -> Option<bool> {
             })
         }
         "layer.markersLock" => Some(layer?.markers_locked),
+        "layer.enablePerChar3D" => {
+            let l = match params.get("layer").and_then(Value::as_u64) {
+                Some(id) => comp.layer(effectcraft_project::LayerId(id)),
+                None => layer,
+            }?;
+            Some(l.props.prop("text/perChar3d").is_some_and(|p| p.value.as_bool()))
+        }
         "layer.mask.hideLocked" => Some(s.state.hide_locked_masks),
         "view.res.full" | "view.res.half" | "view.res.third" | "view.res.quarter" | "view.res.custom" => {
             Some(comp.resolution.label().eq_ignore_ascii_case(command.trim_start_matches("view.res.")))
@@ -489,6 +497,10 @@ pub fn parse(text: &str, mac: bool) -> Result<Vec<MenuNode>, String> {
                 out.extend(effect_categories());
                 continue;
             }
+            if l.body == "@textAnimators" {
+                out.extend(text_animator_nodes(AnimatorTarget::New { layer: None }));
+                continue;
+            }
             if let Some(name) = l.body.strip_prefix("@dynamic:") {
                 out.push(MenuNode::Dynamic { name: name.trim().to_string() });
                 continue;
@@ -521,6 +533,63 @@ pub fn parse(text: &str, mac: bool) -> Result<Vec<MenuNode>, String> {
     }
     let mut i = 0;
     build(&lines, &mut i, 0, mac)
+}
+
+/// What a text animator menu adds to.
+#[derive(Clone, Copy, Debug)]
+pub enum AnimatorTarget {
+    /// A new animator on `layer` (the selected text layer when `None`).
+    New { layer: Option<u64> },
+    /// A property or selector on an existing animator.
+    AddTo { layer: u64, animator: u64 },
+}
+
+/// The text animator menu: Animation ▸ Animate Text, the Timeline's Animate and Add menus and the
+/// Properties panel's Add Animator, grouped as the property kinds are named.
+pub fn text_animator_nodes(target: AnimatorTarget) -> Vec<MenuNode> {
+    let item = |label: &str, command: &str, mut params: Value| {
+        if let (AnimatorTarget::New { layer: Some(id) } | AnimatorTarget::AddTo { layer: id, .. }, Some(p)) = (target, params.as_object_mut()) {
+            p.insert("layer".into(), id.into());
+        }
+        MenuNode::Item(MenuEntry { label: label.into(), command: command.into(), params, shortcut: None, alt_shortcuts: vec![] })
+    };
+    match target {
+        AnimatorTarget::New { .. } => {
+            let mut out = vec![item("Enable Per-character 3D", "layer.enablePerChar3D", serde_json::json!({"toggle": true})), MenuNode::Separator];
+            out.extend(animator_kind_nodes(|kind, label| item(label, "layer.addTextAnimator", serde_json::json!({"properties": [kind]}))));
+            out
+        }
+        AnimatorTarget::AddTo { animator, .. } => vec![
+            MenuNode::Submenu {
+                label: "Property".into(),
+                children: animator_kind_nodes(|kind, label| {
+                    item(label, "layer.addTextAnimatorProperty", serde_json::json!({"animator": animator, "property": kind}))
+                }),
+            },
+            MenuNode::Submenu {
+                label: "Selector".into(),
+                children: [("Range", "range"), ("Wiggly", "wiggly"), ("Expression", "expression")]
+                    .into_iter()
+                    .map(|(label, kind)| item(label, "layer.addTextSelector", serde_json::json!({"animator": animator, "kind": kind})))
+                    .collect(),
+            },
+        ],
+    }
+}
+
+fn animator_kind_nodes(item: impl Fn(&str, &str) -> MenuNode) -> Vec<MenuNode> {
+    let mut out: Vec<MenuNode> = vec![];
+    for (kind, name) in effectcraft_project::build::TEXT_ANIMATOR_KINDS {
+        match name.split_once(": ") {
+            _ if *kind == "-" => out.push(MenuNode::Separator),
+            Some((group, label)) => match out.last_mut() {
+                Some(MenuNode::Submenu { label: open, children }) if open == group => children.push(item(kind, label)),
+                _ => out.push(MenuNode::Submenu { label: group.into(), children: vec![item(kind, label)] }),
+            },
+            None => out.push(item(kind, name)),
+        }
+    }
+    out
 }
 
 /// Effect ▸ category submenus from the effect registry.
@@ -1103,47 +1172,7 @@ Animation
     Time-Reverse Keyframes | keys.timeReverse
   ---
   Animate Text
-    Enable Per-character 3D | layer.enablePerChar3D {"toggle":true}
-    ---
-    Anchor Point | layer.addTextAnimator {"properties":["anchor"]}
-    Position | layer.addTextAnimator {"properties":["position"]}
-    Scale | layer.addTextAnimator {"properties":["scale"]}
-    Skew | layer.addTextAnimator {"properties":["skew"]}
-    Rotation | layer.addTextAnimator {"properties":["rotation"]}
-    Opacity | layer.addTextAnimator {"properties":["opacity"]}
-    ---
-    All Transform Properties | layer.addTextAnimator {"properties":["transformAll"]}
-    ---
-    Fill Color
-      RGB | layer.addTextAnimator {"properties":["fillColor"]}
-      Hue | layer.addTextAnimator {"properties":["fillHue"]}
-      Saturation | layer.addTextAnimator {"properties":["fillSaturation"]}
-      Brightness | layer.addTextAnimator {"properties":["fillBrightness"]}
-      Opacity | layer.addTextAnimator {"properties":["fillOpacity"]}
-    Stroke Color
-      RGB | layer.addTextAnimator {"properties":["strokeColor"]}
-      Hue | layer.addTextAnimator {"properties":["strokeHue"]}
-      Saturation | layer.addTextAnimator {"properties":["strokeSaturation"]}
-      Brightness | layer.addTextAnimator {"properties":["strokeBrightness"]}
-      Opacity | layer.addTextAnimator {"properties":["strokeOpacity"]}
-    Stroke Width | layer.addTextAnimator {"properties":["strokeWidth"]}
-    Front
-      Color | layer.addTextAnimator {"properties":["frontColor"]}
-    Bevel
-      Color | layer.addTextAnimator {"properties":["bevelColor"]}
-    Side
-      Color | layer.addTextAnimator {"properties":["sideColor"]}
-    Back
-      Color | layer.addTextAnimator {"properties":["backColor"]}
-    ---
-    Tracking | layer.addTextAnimator {"properties":["tracking"]}
-    Line Anchor | layer.addTextAnimator {"properties":["lineAnchor"]}
-    Line Spacing | layer.addTextAnimator {"properties":["lineSpacing"]}
-    ---
-    Character Offset | layer.addTextAnimator {"properties":["characterOffset"]}
-    Character Value | layer.addTextAnimator {"properties":["characterValue"]}
-    ---
-    Blur | layer.addTextAnimator {"properties":["blur"]}
+    @textAnimators
     Variable Font Axes | text.animatorFontAxes
   Add Text Selector
     Range | text.addSelector {"kind":"range"}
