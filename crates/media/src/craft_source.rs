@@ -3309,7 +3309,7 @@ fn tick_to_rational_units(t: Tick, num: i64, den: i64) -> i64 {
     i64::try_from(v).unwrap_or(if v < 0 { i64::MIN } else { i64::MAX })
 }
 
-fn snap_common_fps(fps: f64) -> Option<FrameRate> {
+pub(crate) fn snap_common_fps(fps: f64) -> Option<FrameRate> {
     if !fps.is_finite() || fps <= 0.0 {
         return None;
     }
