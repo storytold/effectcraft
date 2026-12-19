@@ -56,6 +56,30 @@ fn roto_span_rejects_strokes_after_trimmed_out_point() {
     span_after_trimming_strokes(json!({"out": 0.5}), json!({"end": 24}), [0, 24]);
 }
 
+#[test]
+fn strokes_and_spans_stay_within_the_span_limit_of_the_base_frame() {
+    use effectcraft_track::roto::MAX_SPAN_FRAMES;
+    let mut s = Session::default();
+    // 500 000 frames: room for the limit on both sides of a base frame in the middle.
+    s.execute("comp.new", json!({"width": 64, "height": 64, "frameRate": 25, "duration": 20_000})).unwrap();
+    let layer = s.execute("layer.newSolid", json!({"width": 64, "height": 64})).unwrap()["layer"].as_u64().unwrap();
+    let base = 250_000;
+    let stroke = |s: &mut Session, frame: i64| s.execute("roto.stroke", json!({"layer": layer, "frame": frame, "points": [[32, 32]], "radius": 4}));
+    stroke(&mut s, base).unwrap();
+    // A span asked for past the limit is cut to it.
+    let result = s.execute("roto.span", json!({"layer": layer, "start": 0, "end": 499_999})).unwrap();
+    assert_eq!(result["span"], json!([base - MAX_SPAN_FRAMES, base + MAX_SPAN_FRAMES]));
+    for frame in [base + MAX_SPAN_FRAMES + 1, base - MAX_SPAN_FRAMES - 1] {
+        let error = stroke(&mut s, frame).unwrap_err().to_string();
+        assert!(error.contains("frames from the base frame"), "{error}");
+    }
+    for frame in [base + MAX_SPAN_FRAMES, base - MAX_SPAN_FRAMES] {
+        stroke(&mut s, frame).unwrap();
+    }
+    let status = s.execute("roto.status", json!({"layer": layer})).unwrap();
+    assert_eq!(status["strokeFrames"], json!([base - MAX_SPAN_FRAMES, base, base + MAX_SPAN_FRAMES]));
+}
+
 fn noise(x: f64, y: f64, seed: u32) -> f64 {
     fn h(i: i64, j: i64, s: u32) -> f64 {
         let mut v = (i.wrapping_mul(73856093) ^ j.wrapping_mul(19349663) ^ (s as i64).wrapping_mul(83492791)) as u64;
