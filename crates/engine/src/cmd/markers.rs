@@ -9,7 +9,7 @@ use effectcraft_project::{Comp, CuePoint, ItemId, Layer, LayerId, LayerSource, M
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_layers, layers_p, merge_p, resolve_layer, str_p};
+use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_layers, layers_p, merge_p, resolve_layer, str_p, uint_p};
 use crate::{EngineError, Result, Session, cmd, query};
 
 /// Where a marker lives.
@@ -52,7 +52,7 @@ fn to_comp_time(c: &Comp, o: Owner, t: Tick) -> Tick {
 /// `index` (0-based) or `at` (comp seconds, within half a frame).
 fn find_index(c: &Comp, o: Owner, p: &Value, cmd: &str) -> Result<usize> {
     let ms = markers_of(c, o).ok_or_else(|| bad(cmd, "no such layer"))?;
-    if let Some(i) = p.get("index").and_then(Value::as_u64) {
+    if let Some(i) = uint_p(p, "index")? {
         return (i < ms.len() as u64).then_some(i as usize).ok_or_else(|| bad(cmd, format!("no marker #{i} ({} markers)", ms.len())));
     }
     if let Some(at) = f_p(p, "at") {

@@ -15,7 +15,7 @@
 use effectcraft_project::{Footage, FootageKind, ItemId, ItemKind, Project};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, bad, str_p};
+use super::{CommandSpec, bad, str_p, uint_p};
 use crate::{Result, Services, Session, cmd};
 
 /// Trailing parts of a path tried under a moved project's folder.
@@ -200,7 +200,7 @@ pub(crate) fn moved_with(s: &Session, item: ItemId, old_path: &str, new_path: &s
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "footage.relink";
     let path = str_p(p, "path").filter(|p| !p.trim().is_empty()).ok_or_else(|| bad(CMD, "missing `path` (the file's new location)"))?.to_string();
-    let item = p.get("item").and_then(Value::as_u64).map(ItemId).ok_or_else(|| bad(CMD, "missing `item` (a footage item id)"))?;
+    let item = uint_p(p, "item")?.map(ItemId).ok_or_else(|| bad(CMD, "missing `item` (a footage item id)"))?;
     let Some(ItemKind::Footage(old)) = s.project.item(item).map(|i| &i.kind) else { return Err(bad(CMD, "`item` is not a footage item")) };
     let old = old.clone();
     if !s.services.exists(&path) {

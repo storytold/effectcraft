@@ -261,7 +261,7 @@ fn new_primitive(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = kind_p(p, "layer.newPrimitive")?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let name = str_p(p, "name").map(str::to_string).unwrap_or_else(|| kind.label().to_string());
-    let t = super::time_p(s, p, Some(&comp));
+    let t = super::time_p(s, p, Some(&comp))?;
     let (id, switched) = s.edit(&format!("New {}", kind.label()), None, |proj, st| {
         let mut l = build::layer(proj, &comp, &name, LayerSource::Primitive { kind }, (comp.width, comp.height), None);
         for k in ["width", "height", "depth", "radius", "tubeRadius", "segments", "rings"] {
@@ -317,7 +317,7 @@ fn material_set(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("material.set", "no `layers` given and no layer selected"));
     }
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
-    let t = super::time_p(s, p, Some(&comp));
+    let t = super::time_p(s, p, Some(&comp))?;
     if !MATERIAL_PARAMS.iter().any(|k| p.get(*k).is_some()) {
         return Err(bad("material.set", format!("no Material Options parameter given ({})", MATERIAL_PARAMS.join(", "))));
     }
