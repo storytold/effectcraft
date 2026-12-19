@@ -86,11 +86,12 @@ pub fn set_button_timeout(t: Duration) {
 }
 
 /// The longest a button press waits for the helper, the wait for a free process included:
-/// [`set_button_timeout`], else `EFFECTCRAFT_HELPER_BUTTON_TIMEOUT` seconds, else 10 s. A press
-/// may read a file (a header on a network drive), so it is longer than the edit timeout.
+/// [`set_button_timeout`], else `EFFECTCRAFT_HELPER_BUTTON_TIMEOUT` seconds (at most 60), else
+/// 10 s. A press may read a file (a header on a network drive), so it is longer than the edit
+/// timeout; it runs on the thread that draws the interface, so it is bounded.
 pub fn button_timeout() -> Duration {
     match BUTTON_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => Duration::from_secs(env_secs("EFFECTCRAFT_HELPER_BUTTON_TIMEOUT").unwrap_or(10)),
+        0 => Duration::from_secs(env_secs("EFFECTCRAFT_HELPER_BUTTON_TIMEOUT").unwrap_or(10).min(60)),
         ms => Duration::from_millis(ms),
     }
 }
@@ -192,13 +193,6 @@ impl Conn {
     fn call(&mut self, r: &Request, timeout: Duration) -> Result<Reply, Failure> {
         self.send(r, timeout)?;
         self.recv(timeout)
-    }
-
-    /// [`Conn::call`] within `timeout` in all: the answer gets only what writing the request left.
-    fn call_within(&mut self, r: &Request, timeout: Duration) -> Result<Reply, Failure> {
-        let start = Instant::now();
-        self.send(r, timeout)?;
-        self.recv(timeout.saturating_sub(start.elapsed()))
     }
 
     /// Whether this process has tried every load of `loaded` (the number of loads so far): done,
@@ -922,13 +916,20 @@ impl Helper {
             return Err("the helper is still loading plug-ins".into());
         }
         let left = deadline.map_or(limit, |d| d.saturating_duration_since(Instant::now()));
-        let r = c.call_within(req, left);
+        let r = answer_without_render_data(c, req, Instant::now(), left);
         c.last_used = Instant::now();
         let broken = match r {
-            Ok(Reply::SetParams { values, .. }) => return Ok(values.unwrap_or(serde_json::Value::Null)),
-            Ok(Reply::Error { message }) => return Err(message),
+            // A helper that asked for render data was answered with nothing and stays in step,
+            // as for a button; its values are not applied.
+            Ok((_, Some(op))) => {
+                return Err(format!(
+                    "the helper asked for render data (`{op}`) while answering a parameter change, which it may not; its answer was not applied"
+                ));
+            }
+            Ok((Reply::SetParams { values, .. }, None)) => return Ok(values.unwrap_or(serde_json::Value::Null)),
+            Ok((Reply::Error { message }, None)) => return Err(message),
             Err(Failure::Refused(e)) => return Err(e),
-            Ok(other) => format!("unexpected reply to param_changed: {other:?}"),
+            Ok((other, None)) => format!("unexpected reply to param_changed: {other:?}"),
             Err(Failure::Broken(e)) => e,
         };
         self.note_error(&broken);
@@ -948,15 +949,22 @@ impl Helper {
     /// the protocol is.
     fn button(&self, req: &Request) -> Result<ButtonAnswer, ButtonFailure> {
         let limit = button_timeout();
-        let start = Instant::now();
-        let deadline = start.checked_add(limit);
-        let turn = self.take_idle_turn(deadline).map_err(ButtonFailure::Refused)?;
+        // A press runs on the thread that draws the interface: it waits for a busy process only
+        // as long as an edit does, and then gets its own time to answer.
+        let busy = Instant::now().checked_add(limit.min(edit_timeout()));
+        let turn = self.take_idle_turn(busy).map_err(|e| ButtonFailure::Refused(format!("{e}; try again")))?;
         let mut g = lock(&turn.slot.conn);
         let Some(c) = g.as_mut() else { return Err(ButtonFailure::Refused("the helper is not running".into())) };
         if !c.tried_all_loads(lock(&self.loaded).len()) {
             return Err(ButtonFailure::Refused("the helper is still loading plug-ins; try again".into()));
         }
-        let r = press(c, req, start, limit);
+        let mut r = press(c, req, Instant::now(), limit);
+        // A helper that exited is broken, also when it exited as the time ran out.
+        if let Err(ButtonFailure::Late(e)) = &r
+            && matches!(c.child.try_wait(), Ok(Some(_)))
+        {
+            r = Err(ButtonFailure::Broken(e.clone()));
+        }
         c.last_used = Instant::now();
         if let Err(ButtonFailure::Late(e) | ButtonFailure::Broken(e)) = &r {
             self.note_error(e);
@@ -1046,7 +1054,9 @@ impl Helper {
             let reply = self.with_running(slot, started, |c| c.call(&next, render_timeout()))?;
             next = match reply {
                 Reply::Done => {
-                    let read = self.with_running(slot, started, |c| c.exchange.read_into(at, frame.pixels).map_err(Failure::Broken));
+                    // The helper answered in step; a result the host can't read back (the exchange
+                    // file failed) is not the helper's fault: not charged, and the process stays.
+                    let read = self.with_running(slot, started, |c| c.exchange.read_into(at, frame.pixels).map_err(Failure::Refused));
                     if read.is_err() {
                         // A read that failed part way leaves some of the result in the frame:
                         // clear it, so the failure shows as an empty frame, not a half-processed one.
@@ -1136,6 +1146,37 @@ enum ButtonFailure {
     Broken(String),
 }
 
+/// Send `req` and read its final answer within `limit` from `start`, answering render callbacks with
+/// nothing on the way so the conversation stays in step: (the final answer, the first callback the
+/// helper asked, if any). Used where the helper may not ask for render data (a parameter change).
+fn answer_without_render_data(c: &mut Conn, req: &Request, start: Instant, limit: Duration) -> Result<(Reply, Option<&'static str>), Failure> {
+    let left = || limit.saturating_sub(start.elapsed());
+    c.send(req, left())?;
+    let mut asked: Option<&'static str> = None;
+    loop {
+        if left().is_zero() {
+            return Err(Failure::Broken(format!("the helper did not answer within {} s", limit.as_secs_f64())));
+        }
+        let reply = c.recv(left())?;
+        let Some((op, answer)) = empty_answer(&reply) else { return Ok((reply, asked)) };
+        asked.get_or_insert(op);
+        c.send(&answer, left())?;
+    }
+}
+
+/// The empty answer to a render callback (`input_at`, `layer_input`, ...), with the callback's
+/// name; `None` for a reply that isn't one.
+fn empty_answer(reply: &Reply) -> Option<(&'static str, Request)> {
+    Some(match reply {
+        Reply::InputAt { .. } => ("input_at", Request::Image { image: None }),
+        Reply::LayerInput { .. } => ("layer_input", Request::Image { image: None }),
+        Reply::LayerChannel { .. } => ("layer_channel", Request::Image { image: None }),
+        Reply::ParamsAt { .. } => ("params_at", Request::Params { values: None }),
+        Reply::LayerMasks { .. } => ("layer_masks", Request::Masks { masks: None }),
+        _ => return None,
+    })
+}
+
 /// Send `req` (a [`Request::Button`]) and read the answer, answering render callbacks with nothing,
 /// within `limit` from `start`.
 fn press(c: &mut Conn, req: &Request, start: Instant, limit: Duration) -> Result<ButtonAnswer, ButtonFailure> {
@@ -1160,12 +1201,10 @@ fn press(c: &mut Conn, req: &Request, start: Instant, limit: Duration) -> Result
             }
             Reply::Done => return button_result(asked, ButtonAnswer::Done),
             Reply::Error { message } => return Err(ButtonFailure::Refused(message)),
-            Reply::InputAt { .. } => ("input_at", Request::Image { image: None }),
-            Reply::LayerInput { .. } => ("layer_input", Request::Image { image: None }),
-            Reply::LayerChannel { .. } => ("layer_channel", Request::Image { image: None }),
-            Reply::ParamsAt { .. } => ("params_at", Request::Params { values: None }),
-            Reply::LayerMasks { .. } => ("layer_masks", Request::Masks { masks: None }),
-            other => return Err(ButtonFailure::Broken(format!("unexpected reply to button: {other:?}"))),
+            other => match empty_answer(&other) {
+                Some(a) => a,
+                None => return Err(ButtonFailure::Broken(format!("unexpected reply to button: {other:?}"))),
+            },
         };
         asked.get_or_insert(op);
         c.send(&answer, limit.saturating_sub(start.elapsed())).map_err(late)?;

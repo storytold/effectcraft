@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::support::{click, settle};
+use crate::support::{center, click, key, settle};
 use effectcraft_engine::Session;
 use effectcraft_engine::effects::plugin::{EffectPlugin, PluginFrame, PluginManifest, PluginParams, register_plugin};
 use effectcraft_engine::keyframe::Value as KV;
@@ -128,4 +128,34 @@ fn a_browse_button_sets_the_picked_file() {
     let v = comp.layer(LayerId(l)).unwrap().props.find(uid).unwrap().value.clone();
     assert_eq!(v, KV::Str("/shots/a.exr".into()), "the first file picked");
     assert_eq!(h.state().session.history.undo.len(), steps + 1, "one undo step");
+}
+
+/// Text typed into a field with a browse button is kept: when the keyboard leaves the field while
+/// the pointer rests on the button, and when the button's dialog is cancelled.
+#[test]
+fn typed_text_beside_a_browse_button_is_kept() {
+    let (mut h, l, fx) = harness(json!({"api": 2, "id": "org.test.ui.browse.typed", "name": "Typed", "category": "Test", "params": [
+        {"id": "file", "name": "Header File", "type": "text", "browse": "file"}
+    ]}));
+    h.state_mut().hooks.pick_files = Some(Box::new(|_: &[&str]| Vec::new()));
+    let uid = prop_uid(&h, l, fx, "file");
+    let value = |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().unwrap().layer(LayerId(l)).unwrap().props.find(uid).unwrap().value.clone();
+    let field = format!("effectControls.prop.{uid}.value");
+    let browse = format!("effectControls.prop.{uid}.browse");
+    // Typed, then Tab with the pointer on the browse button.
+    click(&mut h, &field);
+    h.input_mut().events.push(egui::Event::Text("/shots/typed.exr".into()));
+    h.step();
+    let over = center(&h, &browse);
+    h.input_mut().events.push(egui::Event::PointerMoved(over));
+    h.step();
+    key(&mut h, egui::Key::Tab, egui::Modifiers::NONE);
+    assert_eq!(value(&h), KV::Str("/shots/typed.exr".into()), "Tab with the pointer on the button");
+    // Typed, then the browse dialog cancelled.
+    click(&mut h, &field);
+    key(&mut h, egui::Key::A, egui::Modifiers::COMMAND);
+    h.input_mut().events.push(egui::Event::Text("/shots/other.exr".into()));
+    h.step();
+    click(&mut h, &browse);
+    assert_eq!(value(&h), KV::Str("/shots/other.exr".into()), "a cancelled dialog keeps the typed text");
 }

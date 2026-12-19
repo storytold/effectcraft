@@ -16,8 +16,8 @@ and carries on. See [ADR 0001](adr/0001-external-effect-helpers.md) for why.
 | Start | Helpers run native code, so nothing starts them unless the user asks: Effect ▸ Scan for Effect Helpers (`effect.helpers.scan`) starts them. To start them every time EffectCraft launches, opt in with `EFFECTCRAFT_HELPERS=1`. It is an environment variable, not a setting, so writing to the settings folder can't turn it on. Agents confined with `--automation-read-root` / `--automation-write-root` can't run `effect.helpers.scan` or `effect.helpers.load`, and scripts can run them only with Allow Scripts to Write Files and Access Network on. |
 | Load more plug-ins | Effect ▸ Load Plug-ins Through Helper… (`effect.helpers.load {path}`) hands a file or folder to the helpers that accept it (an OpenFX helper takes `.ofx` plug-ins and `.ofx.bundle` folders). |
 | Inspect | `effect.helpers.list` → `{helpers: [{program, name, version, loads, running, processes, max_processes, effects, restarts, error, features}], blocked}` (`processes` is how many processes run now, `max_processes` how many the helper allows, `features` the [extensions](#extensions) it announced); `effect.plugins.list` shows each effect's `source` (`helper: …`) and last render `error`. |
-| Errors | A failed render leaves the frame as it was and puts ⚠ after the effect's name in Effect Controls (hover for the message). The next render starts the helper again. An effect that stops its helper 3 times is turned off and listed in `helper_blocklist.txt` in the settings folder; the 3 stops are counted per effect across all processes of the helper (see [Parallel rendering](#parallel-rendering)), not per process. `effect.helpers.scan {"retry": true}` turns it back on. A helper that restarts 5 times in a minute (counted over all its processes) stays off until the next scan. |
-| Timeouts | `EFFECTCRAFT_HELPER_TIMEOUT` (seconds per render step, default 120), `EFFECTCRAFT_HELPER_LOAD_TIMEOUT` (start-up, describe, load; default 600) and `EFFECTCRAFT_HELPER_EDIT_TIMEOUT` (seconds one command waits for [`param_changed`](#parameter-changes) answers in all, fractions allowed, default 2, at most 600) and `EFFECTCRAFT_HELPER_BUTTON_TIMEOUT` (seconds a [button](#buttons) press waits for its answer, the wait for a free process included; default 10). A helper idle for 30 s is pinged before it is used again. |
+| Errors | A failed render leaves the frame as it was and puts ⚠ after the effect's name in Effect Controls (hover for the message). When the helper answered `done` but its result can't be read back from the frame exchange file, the frame is cleared (transparent) instead, so no half-processed frame shows; that read error is not counted against the effect. The next render starts the helper again. An effect that stops its helper 3 times is turned off and listed in `helper_blocklist.txt` in the settings folder; the 3 stops are counted per effect across all processes of the helper (see [Parallel rendering](#parallel-rendering)), not per process. `effect.helpers.scan {"retry": true}` turns it back on. A helper that restarts 5 times in a minute (counted over all its processes) stays off until the next scan. |
+| Timeouts | `EFFECTCRAFT_HELPER_TIMEOUT` (seconds per render step, default 120), `EFFECTCRAFT_HELPER_LOAD_TIMEOUT` (start-up, describe, load; default 600) and `EFFECTCRAFT_HELPER_EDIT_TIMEOUT` (seconds one command waits for [`param_changed`](#parameter-changes) answers in all, fractions allowed, default 2, at most 600) and `EFFECTCRAFT_HELPER_BUTTON_TIMEOUT` (seconds a [button](#buttons) press waits for its answer; default 10, at most 60). A helper idle for 30 s is pinged before it is used again. |
 
 Helpers are not available in the web build.
 
@@ -149,6 +149,9 @@ values, a "link" checkbox, a mode menu that resets dependent controls. A helper 
   change the answer makes doesn't send another `param_changed`. `ui` in the answer (per-parameter
   state such as `{"p12": {"enabled": false}}`) is accepted and ignored for now: Effect Controls
   can't grey out a single parameter yet.
+- **No callbacks.** A parameter change is not a render: a helper that asks for render data
+  (`input_at`, `layer_input`, `layer_channel`, `params_at`, `layer_masks`) while answering gets an
+  empty answer (`null`), so the conversation stays in step, and its final answer is not applied.
 - **Time.** Edits wait for the answers on the thread that draws the interface, so the wait is
   bounded per command: one command (an edit in Effect Controls, a `prop.set`, an `engine.batch`
   or a script with every edit it makes) waits at most `EFFECTCRAFT_HELPER_EDIT_TIMEOUT` (default
@@ -227,8 +230,10 @@ file and fills the effect's sliders from it. It does so only when EffectCraft's 
   change. When the helper isn't running, the press is refused at once ("the effect helper is
   starting; try again in a moment") and the helper is started in the background, so the next
   press finds it; while a process still replays `load`s it is refused ("still loading plug-ins").
-  The wait for a free process and the answer take at most `EFFECTCRAFT_HELPER_BUTTON_TIMEOUT` in
-  all (default 10 s: a press may read a file). A helper that misses that time is stopped (its
+  A press waits for a busy process at most as long as an edit (`EFFECTCRAFT_HELPER_EDIT_TIMEOUT`,
+  default 2 s) and is then refused ("try again"); the answer then gets
+  `EFFECTCRAFT_HELPER_BUTTON_TIMEOUT` (default 10 s, at most 60: a press may read a file). A
+  helper that misses that time and still runs is stopped (its
   late answer would be out of step) and started again by the next render, but this does **not**
   count towards turning the effect off. One that exits or answers anything but `set_params` /
   `done` / `error` is stopped and counts, as in a render. A turned-off effect's buttons answer

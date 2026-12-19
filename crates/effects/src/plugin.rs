@@ -615,8 +615,9 @@ pub fn param_change_timeout() -> std::time::Duration {
 /// The values of an effect instance's parameters for a [`ParamChange`], in property units keyed
 /// by id: slider / angle numbers, checkbox `true`/`false`, popup 0-based index, point `[x, y]`
 /// and point3 `[x, y, z]` in layer pixels, colour `[r, g, b, a]` 0–1, layer id or `null`. Text and
-/// hidden parameters are left out (see [`flatten_texts`]).
-pub fn param_values(m: &PluginManifest, params: &Params) -> serde_json::Map<String, serde_json::Value> {
+/// hidden parameters are left out (see [`flatten_texts`]). A parameter the instance doesn't have
+/// reads as its manifest default, as in [`flatten_params`]; `layer_size` sizes a point default.
+pub fn param_values(m: &PluginManifest, params: &Params, layer_size: [f64; 2]) -> serde_json::Map<String, serde_json::Value> {
     use serde_json::json;
     let mut out = serde_json::Map::new();
     for p in &m.params {
@@ -625,7 +626,7 @@ pub fn param_values(m: &PluginManifest, params: &Params) -> serde_json::Map<Stri
             PluginParamKind::Slider { default, .. } | PluginParamKind::Angle { default } => json!(v.map(Value::as_f64).unwrap_or(*default)),
             PluginParamKind::Checkbox { default } => json!(v.map(Value::as_bool).unwrap_or(*default)),
             PluginParamKind::Popup { default, .. } => json!(v.map(Value::as_enum).unwrap_or(*default)),
-            PluginParamKind::Point { .. } => json!(v.map(Value::as_vec2).unwrap_or([0.0; 2])),
+            PluginParamKind::Point { default } => json!(v.map(Value::as_vec2).unwrap_or([default[0] * layer_size[0], default[1] * layer_size[1]])),
             PluginParamKind::Point3 { default } => json!(v.map(Value::as_vec3).unwrap_or(*default)),
             PluginParamKind::Color { default } => json!(match v {
                 Some(Value::Color(c)) => *c,
@@ -1274,7 +1275,7 @@ mod notify_tests {
         params.values.insert("m".into(), Value::Enum(1));
         params.values.insert("col".into(), Value::Color([0.1, 0.2, 0.3, 0.4]));
         params.values.insert("l".into(), Value::Layer(Some(5)));
-        let v = param_values(&m(), &params);
+        let v = param_values(&m(), &params, [1.0; 2]);
         assert_eq!(v["s"], json!(1.0), "the default when unset");
         assert_eq!(v["pt"], json!([12.0, 34.0]));
         assert_eq!(v["m"], json!(1));
@@ -1365,7 +1366,7 @@ mod button_tests {
         assert_eq!(texts, flatten_texts(&without, &params));
         let pp = PluginParams { manifest: &man, flat: &flat, texts: &texts };
         assert_eq!((pp.f("a"), pp.f("b"), pp.text("t")), (3.0, 4.0, "x"));
-        assert!(!param_values(&man, &params).contains_key("go"));
+        assert!(!param_values(&man, &params, [1.0; 2]).contains_key("go"));
         let spec = register_plugin(Arc::new(Inert(man))).unwrap();
         assert!(spec.params.iter().all(|p| p.id != "go" && p.id != "end"));
         assert_eq!(spec.params.len(), 5);

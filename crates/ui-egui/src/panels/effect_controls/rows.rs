@@ -601,13 +601,8 @@ fn value_text(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
     let browse = plugin_browse(group, prop);
     let fr = Rect::from_min_size(pos2(vx, cy - 9.0), vec2((r.max.x - vx - if crypto || browse.is_some() { 36.0 } else { 12.0 }).clamp(80.0, 320.0), 18.0));
     let bid = egui::Id::unique(("ec-text", uid));
-    // The browse button's place, and whether a pick set the parameter this frame: then the
-    // field's own commit (it loses the keyboard to the button) doesn't set what was typed.
-    let mut browse_rect = None;
-    let mut picked = false;
     if let Some(b) = browse {
         let br = Rect::from_center_size(pos2(fr.max.x + 14.0, cy), vec2(22.0, 18.0));
-        browse_rect = Some(br);
         let resp = widgets::text_button(ui, br, "…", false, &t, egui::Id::unique(("ec-browse", uid)));
         let name = crate::i18n::tr_args("Browse for {}", &[&prop.name]);
         crate::a11y::role_name(&resp, egui::accesskit::Role::Button, &name);
@@ -615,11 +610,11 @@ fn value_text(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
         app.auto.add_response(&format!("effectControls.prop.{uid}.browse"), &resp, &name);
         if resp.clicked() {
             match browse_pick(app, &b, &name, s) {
-                // One undo step, as typing it in is; what was typed and not set yet is dropped.
+                // What was typed was set when the field lost the keyboard to the button (on the
+                // press); the pick then replaces it, and a cancelled dialog keeps it.
                 Some(Some(path)) => {
                     actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": uid, "value": path})));
                     ui.data_mut(|d| d.remove::<String>(bid));
-                    picked = true;
                 }
                 Some(None) => {}
                 None => {
@@ -651,10 +646,8 @@ fn value_text(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
     // The field has no visible hint: give the screen reader the parameter's name.
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), &prop.name));
     app.auto.add(&format!("effectControls.prop.{uid}.value"), fr, &prop.name);
-    // (the keyboard went to the browse button: its pick, not the typing, sets the parameter)
-    let to_browse = browse_rect.is_some_and(|br| ui.rect_contains_pointer(br));
     if resp.lost_focus() {
-        if buf != *s && !picked && !to_browse && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if buf != *s && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": uid, "value": buf})));
         }
         ui.data_mut(|d| d.remove::<String>(bid));
@@ -1023,6 +1016,10 @@ struct Sections {
     depth: usize,
     /// Manifest parameter id → its group path.
     groups: std::collections::HashMap<String, Vec<String>>,
+    /// Manifest parameter id → per level of its path, the id that starts that section in manifest
+    /// order. It names the section's twirl key, so the key doesn't depend on which parameters are
+    /// shown now (a section whose first parameter is hidden keeps its key).
+    starts: std::collections::HashMap<String, Vec<String>>,
     /// The sections entered now, outermost first, each with its twirl key.
     open: Vec<(String, u64)>,
     /// The first of [`Sections::open`] that is twirled closed (what is under it isn't drawn).
@@ -1034,9 +1031,19 @@ impl Sections {
     /// no groups.
     fn of(effect: &str, uid: u64, rect: Rect, depth: usize) -> Option<Sections> {
         let pl = effectcraft_engine::effects::plugin::plugin(effect)?;
-        let groups: std::collections::HashMap<String, Vec<String>> =
-            pl.manifest().params.iter().map(|q| (q.id.clone(), effectcraft_engine::effects::plugin::group_path(&q.group))).collect();
-        groups.values().any(|g| !g.is_empty()).then_some(Sections { effect: uid, rect, depth, groups, open: vec![], closed_at: None })
+        let mut groups = std::collections::HashMap::new();
+        let mut starts = std::collections::HashMap::new();
+        // The sections open in manifest order: (title, the id that opened it).
+        let mut run: Vec<(String, String)> = vec![];
+        for q in &pl.manifest().params {
+            let path = effectcraft_engine::effects::plugin::group_path(&q.group);
+            let same = run.iter().zip(&path).take_while(|((a, _), b)| a == *b).count();
+            run.truncate(same);
+            run.extend(path.iter().skip(same).map(|t| (t.clone(), q.id.clone())));
+            starts.insert(q.id.clone(), run.iter().map(|(_, first)| first.clone()).collect::<Vec<_>>());
+            groups.insert(q.id.clone(), path);
+        }
+        groups.values().any(|g: &Vec<String>| !g.is_empty()).then_some(Sections { effect: uid, rect, depth, groups, starts, open: vec![], closed_at: None })
     }
 
     /// How many sections deep the next item is drawn.
@@ -1072,8 +1079,10 @@ impl Sections {
             self.closed_at = None;
         }
         let mut opened = vec![];
+        let starts = self.starts.get(id);
         for (i, title) in path.iter().enumerate().skip(same) {
-            let key = section_key(self.effect, &path[..=i], id);
+            let first = starts.and_then(|s| s.get(i)).map_or(id, String::as_str);
+            let key = section_key(self.effect, &path[..=i], first);
             self.open.push((title.clone(), key));
             opened.push((i, path[..=i].join("/"), key));
         }

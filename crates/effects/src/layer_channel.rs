@@ -32,6 +32,12 @@ pub fn declare_channel_params(effect: &str, pairs: Vec<(String, String)>) {
     }
 }
 
+/// Whether any effect has channel parameters ([`declare_channel_params`]): without one, walking
+/// a project for [`channel_reads`] finds nothing.
+pub fn any_declared() -> bool {
+    DECLARED.read().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|m| !m.is_empty())
+}
+
 /// Whether effect `effect` has channel parameters ([`declare_channel_params`]): only then can
 /// [`channel_reads`] find anything, so callers can skip evaluating its parameters.
 pub fn declares_channels(effect: &str) -> bool {

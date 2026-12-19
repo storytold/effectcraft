@@ -211,12 +211,14 @@ impl Session {
     /// every project change ([`Session::bump`]); the set is only sent when it changed, or after
     /// [`Session::replace_project`] cleared what was sent.
     pub(crate) fn refresh_aux_footage(&mut self) {
-        let paths = aux_footage(&self.project);
+        // Walked once for both lists: it visits every effect of every layer.
+        let reads = channel_read_files(&self.project);
+        let paths = aux_footage(&self.project, &reads);
         if self.aux_footage.as_ref() != Some(&paths) {
             self.footage.set_aux_footage(&paths);
             self.aux_footage = Some(paths);
         }
-        let needs = aux_needs(&self.project);
+        let needs = aux_needs(&self.project, reads);
         if self.aux_needs.as_ref() != Some(&needs) {
             self.footage.set_aux_needs(&needs);
             self.aux_needs = Some(needs);
@@ -238,7 +240,7 @@ impl Session {
 /// [`effectcraft_project::Footage::path`], sorted: the union of what each enabled effect reading
 /// them declares ([`effectcraft_effects::aux_needs`]) with its parameters' values (channel
 /// selection is static, as in After Effects). Several layers of one file add up.
-pub(crate) fn aux_needs(project: &effectcraft_project::Project) -> Vec<(String, effectcraft_raster::channels3d::AuxNeed)> {
+pub(crate) fn aux_needs(project: &effectcraft_project::Project, reads: Vec<(String, String)>) -> Vec<(String, effectcraft_raster::channels3d::AuxNeed)> {
     use effectcraft_project::{GroupKind, ItemKind, LayerSource};
     use effectcraft_raster::channels3d::AuxNeed;
     let mut out: std::collections::BTreeMap<String, AuxNeed> = std::collections::BTreeMap::new();
@@ -270,7 +272,7 @@ pub(crate) fn aux_needs(project: &effectcraft_project::Project) -> Vec<(String, 
         }
     }
     // Groups read through another layer (a plug-in effect's channel parameters).
-    for (path, group) in channel_read_files(project) {
+    for (path, group) in reads {
         let need = AuxNeed::Lookups(vec![effectcraft_raster::channels3d::AuxLookup::Layer(group)]);
         let merged = match out.remove(&path) {
             Some(e) => e.union(need),
@@ -289,6 +291,10 @@ pub(crate) fn aux_needs(project: &effectcraft_project::Project) -> Vec<(String, 
 pub(crate) fn channel_read_files(project: &effectcraft_project::Project) -> Vec<(String, String)> {
     use effectcraft_project::{GroupKind, ItemKind, LayerId, LayerSource};
     let mut out: Vec<(String, String)> = vec![];
+    // No registered effect has channel parameters (the usual case): nothing to walk.
+    if !effectcraft_effects::layer_channel::any_declared() {
+        return out;
+    }
     for (_, c) in project.comps() {
         for l in c.layers.iter().filter(|l| l.switches.effects) {
             for g in l.effects().into_iter().flat_map(|fx| fx.groups()).filter(|g| g.enabled) {
@@ -316,7 +322,7 @@ pub(crate) fn channel_read_files(project: &effectcraft_project::Project) -> Vec<
 /// the footage layers that have an enabled effect reading their channels
 /// ([`effectcraft_effects::reads_aux`]), with the layer's Effects switch on. Several items can
 /// use one file: it stays in while any of them is read.
-pub(crate) fn aux_footage(project: &effectcraft_project::Project) -> Vec<String> {
+pub(crate) fn aux_footage(project: &effectcraft_project::Project, reads: &[(String, String)]) -> Vec<String> {
     use effectcraft_project::{GroupKind, ItemKind, LayerSource};
     let mut paths: Vec<String> = project
         .comps()
@@ -334,7 +340,7 @@ pub(crate) fn aux_footage(project: &effectcraft_project::Project) -> Vec<String>
             _ => None,
         })
         .collect();
-    paths.extend(channel_read_files(project).into_iter().map(|(p, _)| p));
+    paths.extend(reads.iter().map(|(p, _)| p.clone()));
     paths.sort_unstable();
     paths.dedup();
     paths

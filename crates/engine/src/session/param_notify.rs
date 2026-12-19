@@ -182,12 +182,13 @@ fn notify(p: &mut Project, c: &Change, budget: Duration) -> Result<(), String> {
     let layer = comp.layer(c.layer).ok_or("no layer")?;
     let g = layer.props.find_group(c.group).ok_or("no effect")?;
     let params = effectcraft_effects::flatten_params(g, &mut |pr| pr.value_at(c.time));
+    let layer_size = effectcraft_render::effect_bounds(p, comp, layer).0;
     let change = ParamChange {
         param: c.param.clone(),
         instance_key: plugin::instance_key_for(c.group),
         time: c.time.seconds(),
-        layer_size: effectcraft_render::effect_bounds(p, comp, layer).0,
-        values: plugin::param_values(m, &params),
+        layer_size,
+        values: plugin::param_values(m, &params, layer_size),
         texts: plugin::flatten_texts(m, &params),
         budget: Some(budget),
     };
