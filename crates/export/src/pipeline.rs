@@ -255,6 +255,7 @@ impl Beside {
 /// A job being exported: the job, the project with the Render Settings overrides applied, the
 /// job's layer cache and per-frame timing for the render log.
 pub(crate) struct Cx<'a> {
+    pub vector_failure: std::sync::OnceLock<String>,
     pub job: &'a Job<'a>,
     pub project: Project,
     /// Processed layer buffers shared by the job's frames, as the viewer's layer cache: static
@@ -277,7 +278,8 @@ pub(crate) struct Cx<'a> {
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
     /// Files written to an overflow folder.
     pub overflowed: Mutex<Vec<String>>,
-    written: Mutex<Vec<String>>,
+    written: Mutex<out::Written>,
+    pending: out::Pending,
     /// Busy time per stage, for the log's timing line (#3713).
     phases: Phases,
 }
@@ -401,6 +403,7 @@ impl<'a> Cx<'a> {
             caches.of(r).set_gate(job.accel.and_then(|a| a.miss_gate()));
         }
         let cx = Cx {
+            vector_failure: Default::default(),
             job,
             project,
             caches,
@@ -411,7 +414,8 @@ impl<'a> Cx<'a> {
             cpu_frames: Mutex::new(None),
             frame_times,
             overflowed: Mutex::new(vec![]),
-            written: Mutex::new(vec![]),
+            written: Mutex::default(),
+            pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
         };
         if let Some(c) = cx.fixed_choice(std::env::var(RENDERER_ENV).ok().as_deref()) {
@@ -576,6 +580,9 @@ impl<'a> Cx<'a> {
             proxy: s.proxy_use,
         };
         let mut r = Renderer::new(&self.project, self.job.footage, opts);
+        if self.job.options.strict_footage {
+            r.vector_failure = Some(&self.vector_failure);
+        }
         r.expr = self.job.expr;
         r.accel = self.job.accel;
         r.cache = Some(self.caches.of(on));
@@ -911,6 +918,7 @@ impl<'a> Cx<'a> {
         let mut renderer = Renderer::new(&isolated.project, base.footage, base.opts);
         renderer.expr = base.expr;
         renderer.accel = base.accel;
+        renderer.vector_failure = base.vector_failure;
         let img = sample_image(sample, async |t| effectcraft_render::passes::comp_frame(&renderer, id, t).await).await;
         Ok(self.crop_resize(img))
     }
@@ -1045,26 +1053,53 @@ impl<'a> Cx<'a> {
     /// Open a file and remember ownership for the cleanup of an export that does not finish
     /// (including overflow paths).
     pub fn create(&self, path: &str) -> crate::Result<out::Out<'_>> {
-        let file = out::create(self.sink, self.job.options.sink_budget, path)?;
-        if self.sink.is_none() {
-            self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(path.to_owned());
+        if self.sink.is_some() {
+            if self.job.options.strict_footage {
+                return Ok(out::Out::Mem {
+                    path: path.to_owned(),
+                    cur: Default::default(),
+                    delivery: out::Delivery::AfterSuccess(&self.pending),
+                    budget: self.job.options.sink_budget,
+                });
+            }
+            return out::create(self.sink, self.job.options.sink_budget, path);
         }
-        Ok(file)
+        self.written().stream(path, self.job.options.strict_footage)
     }
 
-    /// Remove every file [`Cx::create`] opened: an export that did not finish leaves none of
-    /// them behind (a file already gone is fine). Returns the first file that could not be
-    /// removed, with why (`"<path>: <error>"`).
-    pub fn remove_written_outputs(&self) -> Option<String> {
-        let mut failure = None;
-        for path in self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
-            if let Err(e) = std::fs::remove_file(path)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                failure.get_or_insert_with(|| format!("{path}: {e}"));
+    fn written(&self) -> std::sync::MutexGuard<'_, out::Written> {
+        self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn write_frame(&self, path: &str, data: &[u8]) -> crate::Result<u64> {
+        use std::io::Write;
+        let mut file = if self.sink.is_some() {
+            self.create(path)?
+        } else {
+            match self.written().frame(path, self.job.options.strict_footage, data)? {
+                Some(file) => file,
+                None => return Ok(data.len() as u64),
+            }
+        };
+        file.write_all(data).map_err(crate::io)?;
+        file.finish()
+    }
+
+    /// All writers have closed and even the last frame passed strict checks.
+    pub fn publish_replacements(&self) -> crate::Result<()> {
+        self.written().publish(self.job.options.stop)?;
+        if let Some(sink) = self.sink {
+            // A receiver cannot recall a download. Commit the entire module
+            // after the final stop check and release the lock before callbacks.
+            for (path, bytes) in self.pending.take() {
+                sink(&path, bytes);
             }
         }
-        failure
+        Ok(())
+    }
+
+    pub fn remove_written_outputs(&self) -> Option<String> {
+        self.written().remove()
     }
 
     /// Whether Skip Existing finds `path` already written: at its own place or, with Use Storage
@@ -1168,13 +1203,16 @@ impl<'a> Cx<'a> {
                 Err(e) => Err(crate::io(format!("cannot write render log {path}: {e}"))),
             };
         }
-        let written = (|| {
-            let mut f = self.create(&path).ok()?;
-            std::io::Write::write_all(&mut f, s.as_bytes()).ok()?;
-            f.finish().ok()?;
-            Some(path)
-        })();
-        Ok(written)
+        // A diagnostic log is independent of the render, even on failure.
+        #[cfg(unix)]
+        if self.sink.is_none() && !self.written().reserve_log(&path, self.job.options.strict_footage) {
+            return Ok(None);
+        }
+        if let Err(error) = out::write_diagnostic(self.sink, &path, s.as_bytes()) {
+            log::warn!(target: "effectcraft_export", "Skipped render log {path}: {error}");
+            return Ok(None);
+        }
+        Ok(Some(path))
     }
 }
 

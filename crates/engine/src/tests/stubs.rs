@@ -279,7 +279,7 @@ fn completed_output_frames_span_segments_and_reset_per_item() {
     let shared = JobShared::default();
     let mut starts = vec![];
     // The mock returns one frame without ever invoking the progress callback.
-    effectcraft_render::passes::block_on(run_items(&s, ex, items, &shared, &mut |job| {
+    effectcraft_render::passes::block_on(run_items(&s, false, ex, items, &shared, &mut |job| {
         let p = job.snapshot();
         if let Some(path) = p.output {
             assert_eq!((p.done, p.total), (0, 0));

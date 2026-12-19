@@ -25,6 +25,10 @@ use crate::{Event, Session};
 
 /// One export handed to the [`Exporter`].
 pub struct ExportJob<'a> {
+    /// Fail if a continuous vector and its fallback both fail during the draw.
+    pub strict_footage: bool,
+    /// Background Stop remains observable after the final frame callback.
+    pub stop: Option<&'a AtomicBool>,
     pub project: &'a Project,
     pub footage: &'a dyn FootageSource,
     pub expr: Option<&'a dyn ExprHost>,
@@ -240,6 +244,9 @@ pub struct JobShared {
     pub updates: Mutex<Vec<ItemUpdate>>,
     /// A waiting control request retains its own items across requeue/removal/project edits.
     reply: Mutex<Option<RenderReply>>,
+    /// Each item's latest terminal status for this run, in finishing order. Polls drain
+    /// `updates` before the job ends, so the completion message reads these instead.
+    outcomes: Mutex<Vec<(u64, RenderStatus)>>,
 }
 
 #[derive(Default)]
@@ -266,6 +273,22 @@ impl JobShared {
     /// Final items for this run, independent of the current project and any later render.
     pub fn completed_items(&self) -> Option<Vec<Value>> {
         lock(&self.reply).as_ref().filter(|reply| reply.finished).map(|reply| reply.items.clone())
+    }
+
+    fn record_outcomes(&self, updates: &[ItemUpdate]) {
+        let mut outcomes = lock(&self.outcomes);
+        for update in updates {
+            if let ItemUpdate::Finished { id, status, .. } = update {
+                outcomes.retain(|(seen, _)| seen != id);
+                outcomes.push((*id, status.clone()));
+            }
+        }
+    }
+
+    /// Items with a terminal update in this run, applied or still pending.
+    pub(crate) fn ended(&self, id: u64) -> bool {
+        let applied = lock(&self.outcomes).iter().any(|(seen, _)| *seen == id);
+        applied || lock(&self.updates).iter().any(|u| matches!(u, ItemUpdate::Finished { id: seen, .. } if *seen == id))
     }
 
     fn update_reply(&self, updates: &[ItemUpdate]) {
@@ -372,6 +395,7 @@ pub struct RenderOutput {
 
 /// Everything the worker needs, detached from the session.
 struct Work {
+    strict_footage: bool,
     project: Arc<Project>,
     footage: Arc<dyn FootageSource>,
     expr: Option<Arc<dyn ExprHost>>,
@@ -465,8 +489,16 @@ pub(crate) fn unix_now() -> u64 {
 /// Render `items` with the session's footage, expressions and GPU (a worker's render). A
 /// future: with deferred GPU readbacks (a browser job worker) each frame awaits the device
 /// between its passes.
-pub(crate) async fn run_items(s: &Session, exporter: Arc<dyn Exporter>, items: Vec<Vec<RenderOutput>>, shared: &JobShared, notify: &mut dyn FnMut(&JobShared)) {
+pub(crate) async fn run_items(
+    s: &Session,
+    strict_footage: bool,
+    exporter: Arc<dyn Exporter>,
+    items: Vec<Vec<RenderOutput>>,
+    shared: &JobShared,
+    notify: &mut dyn FnMut(&JobShared),
+) {
     let work = Work {
+        strict_footage,
         project: s.project.clone(),
         footage: s.footage.clone(),
         expr: s.expr.clone(),
@@ -544,6 +576,8 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 notify(shared);
             }
             let job = ExportJob {
+                strict_footage: w.strict_footage,
+                stop: Some(&shared.cancel),
                 project: &w.project,
                 footage: w.footage.as_ref(),
                 expr: w.expr.as_deref(),
@@ -950,10 +984,21 @@ impl Session {
         let (mut items, mut problems) = self.queued_outputs(&formats);
         let replacing = self.check_outputs(&items);
         let unreadable = if allow_missing { Vec::new() } else { self.unreadable_footage(&items, &replacing) };
-        let refused: Vec<crate::output_guard::Refused> = replacing.iter().chain(&unreadable).cloned().collect();
+        let mut refused: Vec<crate::output_guard::Refused> = replacing.iter().chain(&unreadable).cloned().collect();
+        let mut duplicates = self.duplicate_outputs(&items, &refused)?;
+        while !allow_missing && !duplicates.is_empty() {
+            let conflicts = self.deferred_conflicts(&items, &duplicates);
+            if conflicts.is_empty() {
+                break;
+            }
+            // The guard reports only the first overlapping writer. Each
+            // pass removes at least one item and can expose another overlap.
+            refused.extend(conflicts);
+            duplicates = self.duplicate_outputs(&items, &refused)?;
+        }
         // Two outputs of this job on one file: the render would replace its own output, so it is
         // refused before anything is written (the items refused above take no part).
-        if let Some(refusal) = crate::output_guard::duplicate_refusal(&self.duplicate_outputs(&items, &refused)?) {
+        if let Some(refusal) = crate::output_guard::duplicate_refusal(&duplicates) {
             return Err(refusal);
         }
         items.retain(|modules| modules.first().is_none_or(|o| !refused.iter().any(|r| r.item == o.item.id)));
@@ -980,7 +1025,9 @@ impl Session {
             return Err(match refused.as_slice() {
                 [] => "nothing is queued: add a composition (Composition ▸ Add to Render Queue) and tick Render".into(),
                 [only] => only.reason.clone(),
-                [first, ..] if unreadable.is_empty() => format!("{} items would replace files the project reads; first: {}", refused.len(), first.reason),
+                [first, ..] if refused.len() == replacing.len() => {
+                    format!("{} items would replace files the project reads; first: {}", refused.len(), first.reason)
+                }
                 [first, ..] => format!("{} items were not rendered; first: {}", refused.len(), first.reason),
             });
         }
@@ -989,11 +1036,12 @@ impl Session {
         if let Some(off) = offload {
             let id = crate::offload::next_id();
             let inbox = Arc::new(crate::offload::Inbox::default());
+            let modes: Vec<_> = items.iter().flatten().map(|o| o.item.settings.proxy_use).collect();
             let req = crate::offload::WorkerRequest {
                 id,
                 project: self.project.to_json(),
-                files: crate::offload::footage_files(&self.project),
-                job: crate::offload::WorkerJob::Render { items },
+                files: crate::offload::files_with_proxies(&self.project, &modes),
+                job: crate::offload::WorkerJob::Render { items, strict_footage: !allow_missing },
             };
             off.start(req, inbox.clone())?;
             let shared = Arc::new(JobShared::default());
@@ -1004,6 +1052,7 @@ impl Session {
             return Ok(ids);
         }
         let work = Work {
+            strict_footage: !allow_missing,
             project: self.project.clone(),
             footage: self.footage.clone(),
             expr: self.expr.clone(),
@@ -1100,6 +1149,7 @@ impl Session {
         let finished = job.is_finished();
         let updates = std::mem::take(&mut *lock(&job.shared.updates));
         job.shared.update_reply(&updates);
+        job.shared.record_outcomes(&updates);
         let changed = !updates.is_empty();
         let mut post = vec![];
         if changed {
@@ -1148,12 +1198,12 @@ impl Session {
                 let _ = t.join();
             }
             let st = job.shared.snapshot();
-            let failures: Vec<&str> = updates
-                .iter()
-                .filter_map(|u| if let ItemUpdate::Finished { status: RenderStatus::Failed(e), .. } = u { Some(e.as_str()) } else { None })
-                .collect();
+            // Every outcome of the run, including those an earlier poll already applied.
+            let outcomes = std::mem::take(&mut *lock(&job.shared.outcomes));
+            let failures: Vec<&str> =
+                outcomes.iter().filter_map(|(_, status)| if let RenderStatus::Failed(e) = status { Some(e.as_str()) } else { None }).collect();
             let failed = failures.len();
-            let stopped = updates.iter().any(|u| matches!(u, ItemUpdate::Finished { status: RenderStatus::UserStopped, .. }));
+            let stopped = outcomes.iter().any(|(_, status)| matches!(status, RenderStatus::UserStopped));
             // The reason is otherwise only in the Status column's tooltip (#568).
             let msg = if let [only] = failures.as_slice() {
                 format!("Render finished with 1 failed item(s): {only}")

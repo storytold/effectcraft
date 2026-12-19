@@ -98,6 +98,8 @@ impl FileExporter {
                 path: job.path,
                 sink: self.sink.as_deref(),
                 options: effectcraft_export::JobOptions {
+                    strict_footage: job.strict_footage,
+                    stop: job.stop,
                     log: job.item.log,
                     label: job.label.clone(),
                     staged_timeline: job.staged_timeline,
@@ -108,6 +110,8 @@ impl FileExporter {
                     gpu_frames: job.gpu_frames,
                     free_memory: Some(&free_memory),
                     cache_budget: job.cache_budget,
+                    // Web delivery also needs memory for the transfer, archive and download blob.
+                    strict_sink_budget: cfg!(target_arch = "wasm32").then_some(256 << 20),
                     sink_budget,
                 },
                 nested_switches: job.nested_switches,

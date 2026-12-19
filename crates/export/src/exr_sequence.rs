@@ -1,7 +1,5 @@
 //! Selected composition channels in an EXR sequence.
 
-use std::io::Cursor;
-
 use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{Channels, ExrBitDepth, ExrSelection, FrameSample, sequence_path};
 use effectcraft_raster::Image;
@@ -52,9 +50,8 @@ pub(crate) async fn write(cx: &Cx<'_>, comp: &Comp, selection: &ExrSelection, si
             if selection.depth {
                 channels.push_depth(depth_frame(cx, comp, i, size)?).map_err(encode_error)?;
             }
-            let mut buf = Cursor::new(Vec::new());
-            channels.write(&mut buf, om.exr_compression, chroma).map_err(encode_error)?;
-            bytes = bytes.saturating_add(publish_sequence_frame(cx, &path, &buf.into_inner())?);
+            let written = publish_sequence_frame(cx, &path, |mut file| channels.write(&mut file, om.exr_compression, chroma).map_err(encode_error))?;
+            bytes = bytes.saturating_add(written);
         }
         st.advance(1)?;
     }

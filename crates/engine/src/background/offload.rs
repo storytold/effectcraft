@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use effectcraft_keyframe::ShapePath;
-use effectcraft_project::render_queue::RenderStatus;
+use effectcraft_project::render_queue::{ProxyUse, RenderStatus};
 use effectcraft_project::tracking::TrackerSettings;
 use effectcraft_project::{ItemId, ItemKind, LayerId, Project, PropGroup, Uid};
 use effectcraft_render::{Accelerator, Backend, RenderOpts};
@@ -66,6 +66,8 @@ pub struct WorkerRequest {
 pub enum WorkerJob {
     /// Render Queue: per item, one export per output module or per segment.
     Render {
+        #[serde(default)]
+        strict_footage: bool,
         items: Vec<Vec<RenderOutput>>,
     },
     Warp {
@@ -311,17 +313,28 @@ pub fn next_id() -> u64 {
 
 /// Footage files a project reads (paths, sequence frames; missing items read none).
 pub fn footage_files(p: &Project) -> Vec<String> {
-    let mut v: Vec<String> = p
-        .items
-        .values()
-        .filter_map(|i| match &i.kind {
-            ItemKind::Footage(f) if !f.path.is_empty() && !f.missing => {
-                Some(std::iter::once(f.path.clone()).chain(f.sequence.iter().cloned()).collect::<Vec<_>>())
-            }
-            _ => None,
-        })
-        .flatten()
-        .collect();
+    files_with_proxies(p, &[])
+}
+
+/// A worker may render several items with different Proxy Use settings.
+pub(crate) fn files_with_proxies(p: &Project, modes: &[ProxyUse]) -> Vec<String> {
+    let mut v = Vec::new();
+    let mut add = |f: &effectcraft_project::Footage| {
+        if !f.path.is_empty() && !f.missing {
+            v.push(f.path.clone());
+            v.extend(f.sequence.iter().cloned());
+        }
+    };
+    for item in p.items.values() {
+        if let ItemKind::Footage(f) = &item.kind {
+            add(f);
+        }
+        if let Some(proxy) = &item.proxy
+            && modes.iter().any(|mode| mode.uses(matches!(item.kind, ItemKind::Comp(_)), proxy.enabled))
+        {
+            add(&proxy.footage);
+        }
+    }
     v.sort();
     v.dedup();
     v
@@ -471,7 +484,7 @@ async fn run_job(s: &mut Session, job: WorkerJob, post: Post) -> Result<(), Stri
     let kind = job.kind();
     let target = job.target();
     match job {
-        WorkerJob::Render { items } => {
+        WorkerJob::Render { items, strict_footage } => {
             let exporter = s.exporter.clone().ok_or("export is not available in this build")?;
             let shared = JobShared::default();
             // Item updates and progress go out as they happen (progress at most every 100 ms).
@@ -486,7 +499,7 @@ async fn run_job(s: &mut Session, job: WorkerJob, post: Post) -> Result<(), Stri
                     post(WorkerReply::Render { state: sh.snapshot() });
                 }
             };
-            crate::render_queue::run_items(s, exporter, items, &shared, &mut |sh| notify(sh, false)).await;
+            crate::render_queue::run_items(s, strict_footage, exporter, items, &shared, &mut |sh| notify(sh, false)).await;
             notify(&shared, true);
             Ok(())
         }
@@ -927,8 +940,10 @@ impl Session {
                 WorkerReply::Item { update } => crate::render_queue::lock(&shared.updates).push(update),
                 WorkerReply::Failed { error } => {
                     log::warn!("render worker: {error}");
-                    let cur = crate::render_queue::lock(&shared.state).current;
-                    if let Some(id) = cur {
+                    // Items run in job order and each ends with one Finished reply, so the
+                    // failing item is the first without one. Throttled progress snapshots can
+                    // still name the previous item.
+                    if let Some(&id) = remote.ids.iter().find(|id| !shared.ended(**id)) {
                         crate::render_queue::lock(&shared.updates).push(ItemUpdate::Finished {
                             id,
                             status: RenderStatus::Failed(error),

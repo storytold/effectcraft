@@ -3,7 +3,7 @@
 //! and premultiplied output, the solo and guide-layer overrides, the render log, storage
 //! overflow, PCM audio formats and the compositor a job renders on.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use effectcraft_color::Label;
@@ -414,6 +414,197 @@ fn wav_and_aiff_headers_are_byte_exact() {
         let d = files.lock().unwrap()[0].1.clone();
         let hex: String = d[..header.len() / 2].iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!((hex.as_str(), d.len()), (header, len), "aiff {aiff}, {format:?}, {channels} ch");
+    }
+}
+
+#[test]
+fn strict_export_waits_for_success_before_delivering_files_to_a_sink() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let count = Arc::new(AtomicUsize::new(0));
+    let delivered = count.clone();
+    let sink = move |_: &str, data: Vec<u8>| {
+        assert!(!data.is_empty());
+        delivered.fetch_add(1, Ordering::Relaxed);
+    };
+    for format in [OutputFormat::PngSequence, OutputFormat::Gif] {
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &custom(0.0, 0.12),
+            output: &OutputModule::for_format(format),
+            path: "clip",
+            sink: Some(&sink),
+            nested_switches: true,
+            options: JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let result = export(&job, &mut |progress| progress.done < progress.total);
+        assert!(matches!(result, Err(effectcraft_export::ExportError::Cancelled)));
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        let report = export(&job, &mut |_| {
+            assert_eq!(count.load(Ordering::Relaxed), 0);
+            true
+        })
+        .unwrap();
+        assert_eq!(report.frames, 3);
+        assert_eq!(count.swap(0, Ordering::Relaxed), if format.is_sequence() { 3 } else { 1 });
+    }
+}
+
+/// A strict sink job holds its module until it succeeds, so a host with little memory (the web
+/// app) caps what it holds: one byte past the cap fails the job, files still being encoded
+/// included, and nothing is delivered. Non-strict jobs deliver as they go and are not capped.
+#[test]
+fn strict_sink_budget_fails_a_module_that_would_hold_more_and_delivers_nothing() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let got = delivered.clone();
+    let sink = move |path: &str, data: Vec<u8>| got.lock().unwrap().push((path.to_owned(), data.len() as u64));
+    let take_files = || {
+        let mut files = std::mem::take(&mut *delivered.lock().unwrap());
+        files.sort_unstable();
+        files
+    };
+    for format in [OutputFormat::PngSequence, OutputFormat::Gif, OutputFormat::H264, OutputFormat::Wav, OutputFormat::Aiff] {
+        let pcm = matches!(format, OutputFormat::Wav | OutputFormat::Aiff);
+        let settings = custom(0.0, if pcm { 1.5 } else { 0.12 });
+        let mut output = OutputModule::for_format(format);
+        if pcm {
+            // Two mix blocks and an odd byte count: include the final pad in the size check.
+            (output.audio_format, output.audio_channels, output.audio_sample_rate) = (AudioFormat::S24, 1, 22_050);
+        }
+        let job = |strict_footage, strict_sink_budget| Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &settings,
+            output: &output,
+            path: "clip",
+            sink: Some(&sink),
+            nested_switches: true,
+            options: JobOptions { strict_footage, strict_sink_budget, ..Default::default() },
+        };
+        export(&job(true, None), &mut |_| true).unwrap();
+        let files = take_files();
+        let total: u64 = files.iter().map(|(_, n)| n).sum();
+        assert!(total > 1, "{format:?}");
+
+        let mut mixed = 0;
+        let result = export(&job(true, Some(total - 1)), &mut |p| {
+            mixed = p.done;
+            true
+        });
+        if pcm {
+            assert_eq!(mixed, 0, "{format:?}: the known PCM size exceeds the budget before mixing starts");
+        }
+        let Err(e) = result else { panic!("{format:?}: a module over the budget succeeded") };
+        assert!(e.to_string().contains("output module needs more than"), "{format:?}: {e}");
+        // The default Errors Only log is sent separately, even for failed jobs.
+        let failed = take_files();
+        assert_eq!(failed.len(), 1, "{format:?}: {failed:?}");
+        assert!(failed[0].0.ends_with("_RenderLog.txt"), "{format:?}: {failed:?}");
+
+        export(&job(true, Some(total)), &mut |_| true).unwrap();
+        assert_eq!(take_files(), files, "{format:?}: a module within the budget");
+
+        export(&job(false, Some(1)), &mut |_| true).unwrap();
+        assert_eq!(take_files(), files, "{format:?}: non-strict jobs are not capped");
+    }
+}
+
+#[test]
+fn wav_and_aiff_keep_previous_audio_on_cancel_and_match_the_sink_on_success() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let settings = custom(0.0, 1.5);
+    let dir = tempfile::tempdir().unwrap();
+    for (format, name) in [(OutputFormat::Wav, "clip.wav"), (OutputFormat::Aiff, "clip.aif")] {
+        let mut output = OutputModule::for_format(format);
+        (output.audio_format, output.audio_channels, output.audio_sample_rate) = (AudioFormat::S24, 1, 22_050);
+        let path = dir.path().join(name);
+        let files = run(&p, cid, &settings, &output, name);
+        let expected = &files.lock().unwrap()[0].1;
+        for strict_footage in [false, true] {
+            std::fs::write(&path, b"previous").unwrap();
+            let job = Job {
+                project: &p,
+                footage: &NoFootage,
+                expr: None,
+                accel: None,
+                comp: cid,
+                settings: &settings,
+                output: &output,
+                path: path.to_str().unwrap(),
+                sink: None,
+                nested_switches: true,
+                options: JobOptions { strict_footage, ..Default::default() },
+            };
+            let cancelled = export(&job, &mut |progress| progress.done == 0);
+            assert!(matches!(cancelled, Err(effectcraft_export::ExportError::Cancelled)));
+            assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+            let report = export(&job, &mut |_| true).unwrap();
+            assert_eq!(report.bytes, expected.len() as u64);
+            assert_eq!(&std::fs::read(&path).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn strict_export_publishes_replacements_only_after_the_last_draw() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let settings = custom(0.0, 0.12);
+    for (format, pattern, first, magic) in [
+        (OutputFormat::PngSequence, "clip_[#####].png", "clip_00000.png", &b"\x89PNG"[..]),
+        (OutputFormat::ExrSequence, "clip_[#####].exr", "clip_00000.exr", &b"\x76\x2f\x31\x01"[..]),
+        (OutputFormat::Gif, "clip.gif", "clip.gif", &b"GIF"[..]),
+    ] {
+        let mut output = OutputModule::for_format(format);
+        if format == OutputFormat::ExrSequence {
+            output.exr_selection = Some(ExrSelection { all_layers: true, ..Default::default() });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(pattern);
+        let prior = dir.path().join(first);
+        let stop = AtomicBool::new(false);
+        std::fs::write(&prior, b"old").unwrap();
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &settings,
+            output: &output,
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { strict_footage: true, stop: Some(&stop), ..Default::default() },
+        };
+        let result = export(&job, &mut |progress| {
+            assert_eq!(std::fs::read(&prior).unwrap(), b"old");
+            progress.done < progress.total
+        });
+        assert!(matches!(result, Err(effectcraft_export::ExportError::Cancelled)));
+        assert_eq!(std::fs::read(&prior).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        // The final callback already accepted the batch when Stop arrives.
+        let result = export(&job, &mut |progress| {
+            if progress.done == progress.total {
+                stop.store(true, Ordering::Relaxed);
+            }
+            true
+        });
+        assert!(matches!(result, Err(effectcraft_export::ExportError::Cancelled)), "{result:?}");
+        assert_eq!(std::fs::read(&prior).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        stop.store(false, Ordering::Relaxed);
+        let report = export(&job, &mut |_| true).unwrap();
+        assert_eq!(report.frames, 3);
+        assert!(std::fs::read(&prior).unwrap().starts_with(magic));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), if format.is_sequence() { 3 } else { 1 });
     }
 }
 
@@ -833,6 +1024,74 @@ fn renderer_choice_follows_the_measurement() {
     assert_eq!(pick_renderer(None, None), JobRenderer::Gpu);
     assert_eq!(pick_renderer(Some(f64::NAN), Some(1.0)), JobRenderer::Gpu);
     assert_eq!(pick_renderer(None, Some(50.0)), JobRenderer::Cpu);
+}
+
+/// Quota for the audio placement tests: the configured overflow folder always has room, the
+/// primary only until `full` is set.
+struct Room {
+    overflow: std::path::PathBuf,
+    full: AtomicBool,
+}
+impl StorageQuota for Room {
+    fn has_room(&self, path: &str, _: u64) -> bool {
+        // (match the folder by components: a temp root such as `overflow-parent` is not it)
+        std::path::Path::new(path).starts_with(&self.overflow) || !self.full.load(Ordering::Relaxed)
+    }
+}
+
+/// Exports WAV to `primary` with Storage Overflow on; the quota fills once mixing reports progress.
+fn audio_filling_quota_during_mixing(strict: bool, root: &std::path::Path) -> (Report, std::path::PathBuf, std::path::PathBuf) {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let settings = RenderSettings { storage_overflow: true, ..custom(0.0, 1.5) };
+    let primary = root.join("audio.wav");
+    let overflow = root.join("overflow");
+    let room = Room { overflow: overflow.clone(), full: AtomicBool::new(false) };
+    let output = OutputModule::for_format(OutputFormat::Wav);
+    let job = Job {
+        project: &p,
+        footage: &NoFootage,
+        expr: None,
+        accel: None,
+        comp: cid,
+        settings: &settings,
+        output: &output,
+        path: primary.to_str().unwrap(),
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { storage: Some(&room), overflow: vec![overflow.to_string_lossy().into_owned()], strict_footage: strict, ..Default::default() },
+    };
+    let report = export(&job, &mut |progress| {
+        if progress.done > 0 {
+            room.full.store(true, Ordering::Relaxed);
+        }
+        true
+    })
+    .unwrap();
+    (report, primary, overflow)
+}
+
+#[test]
+fn deferred_audio_chooses_storage_after_mixing() {
+    // (a temp root whose name contains "overflow" must not count as the overflow folder)
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().join("overflow-parent");
+    std::fs::create_dir(&root).unwrap();
+    let (report, primary, overflow) = audio_filling_quota_during_mixing(false, &root);
+    assert!(!primary.exists());
+    assert!(overflow.join("audio.wav").is_file());
+    assert_eq!(report.overflow, [report.path]);
+}
+
+/// Strict audio streams into its file, so like a movie it chooses storage once, when the file is
+/// created: a quota that fills during mixing does not move it.
+#[test]
+fn strict_audio_chooses_storage_at_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (report, primary, overflow) = audio_filling_quota_during_mixing(true, dir.path());
+    assert!(primary.is_file());
+    assert!(!overflow.join("audio.wav").exists());
+    assert!(report.overflow.is_empty(), "{:?}", report.overflow);
+    assert_eq!(std::path::Path::new(&report.path), primary);
 }
 
 #[cfg(unix)]

@@ -155,6 +155,8 @@ fn prerender(
     let path = movie.path.as_str();
     item.output.output = path.to_string();
     let job = crate::ExportJob {
+        strict_footage: false,
+        stop: None,
         project: &q,
         footage: cx.footage.as_ref(),
         expr: cx.expr.as_deref(),
