@@ -18,7 +18,7 @@ var selectorValue = [100, 100, 100];
 
 // Request ops (must match runtime.rs).
 var __COMP = 0, __COMPNAME = 1, __LAYER = 2, __LINFO = 3, __CHILD = 4, __PINFO = 5, __VALUE = 6, __XFORM = 7, __RECT = 8, __MARKERS = 9, __DOC = 10;
-var __FOOT = 11, __FDATA = 12, __SAMPLE = 13, __PROJ = 14, __SOURCE = 15, __ANCESTOR = 16;
+var __FOOT = 11, __FDATA = 12, __SAMPLE = 13, __PROJ = 14, __SOURCE = 15, __ANCESTOR = 16, __SRCTIME = 18;
 
 function __begin(t, v, c, l, path, uid, idx, fd, ti, tt, sv) {
   time = t;
@@ -514,7 +514,9 @@ function __ancestor(c, l, path, countUp) {
 
 // Comp ------------------------------------------------------------------------------------------
 
-function Comp(c) { this.__c = c; this.__i = null; }
+// `st` is the time a precomp layer maps the expression's time to, on a Comp reached through that
+// layer's `source`: its layers' `sourceTime()` defaults to it. `thisComp` and `comp("…")` have none.
+function Comp(c, st) { this.__c = c; this.__i = null; this.__st = st; }
 Comp.prototype = {
   __isComp: true,
   get __info() { return this.__i || (this.__i = __h(__COMP, this.__c)); },
@@ -540,7 +542,7 @@ Comp.prototype = {
     if (typeof a === 'function' && a.__isLayer) return this.layer(a.index + (rel || 0));
     var id = __h(__LAYER, this.__c, a);
     if (id === null) __err(typeof a === 'string' ? 'Layer named "' + a + '" does not exist' : 'Layer index ' + a + ' out of range');
-    return __layer(this.__c, id);
+    return __layer(this.__c, id, this.__st);
   },
   toString: function () { return '[object Comp]'; },
 };
@@ -618,7 +620,7 @@ var thisProject = {
 // A layer is a property group too, as in After Effects: `thisLayer("transform")`, another layer's
 // `("effects")("Slider Control")`, `thisLayer(1)` (what the pick whip writes with Compact English
 // off). Callable like a group (`__mkGroup`), with the Layer methods.
-function Layer(c, l) {
+function Layer(c, l, st) {
   var f = function (k) { return f.__group(k); };
   delete f.name;
   delete f.length;
@@ -630,6 +632,7 @@ function Layer(c, l) {
   var info = null, read = null;
   Object.defineProperty(f, '__c', { value: c });
   Object.defineProperty(f, '__l', { value: l });
+  Object.defineProperty(f, '__st', { value: st });
   Object.defineProperty(f, '__info', {
     get: function () {
       if (read !== __S) { info = __h(__LINFO, c, l); read = __S; }
@@ -649,7 +652,9 @@ function Layer(c, l) {
 var __layer, __layersTrim;
 (function () {
   var layers = Object.create(null), kept = 0, max = 4096;
-  __layer = function (c, l) {
+  __layer = function (c, l, st) {
+    // A layer that carries a time (`Comp.__st`) isn't shared: the same layer reached another way has none.
+    if (st !== undefined) return new Layer(c, l, st);
     // By comp, then layer: a `c + ':' + l` key costs more to build than the lookup saves.
     var m = layers[c], f = m && m[l];
     if (f) return f;
@@ -698,7 +703,7 @@ Layer.prototype = {
   get parent() {
     var p = this.__info[7];
     if (p === null) __err('Layer "' + this.name + '" has no parent');
-    return __layer(this.__c, p);
+    return __layer(this.__c, p, this.__st);
   },
   get hasVideo() { return this.__info[8]; },
   get enabled() { return this.__info[11]; },
@@ -709,7 +714,7 @@ Layer.prototype = {
   get source() {
     var s = __h(__SOURCE, this.__c, this.__l);
     if (s === null) return null;
-    if (s[0] === 'comp') return new Comp(s[1]);
+    if (s[0] === 'comp') return new Comp(s[1], __h(__SRCTIME, this.__c, this.__l, this.__st === undefined ? time : this.__st));
     return new Footage([s[2], s[3], s[4], s[5], s[6], s[7], s[0], null, null]);
   },
   __group: function (k) {
@@ -744,6 +749,14 @@ Layer.prototype = {
   fromCompVec: function (p, t) { return __m3v(this.__x(t)[1], __v(p)); },
   toWorldVec: function (p, t) { return __m4(this.__x(t)[2], __v(p), true); },
   fromWorldVec: function (p, t) { return __m4(this.__x(t)[3], __v(p), true); },
+  // The layer's source time at comp time `t` (default: now): Time Remap's value when enabled, else
+  // the layer time through its start and stretch, as the layer is drawn (`EvalCtx::source_time`).
+  // The default time is the expression's, or for a layer reached through a precomp layer's `source`
+  // the time that precomp maps it to (`Comp.__st`); an explicit time is used as given.
+  sourceTime: function (t) {
+    var at = t !== undefined ? __v(t) : this.__st !== undefined ? this.__st : time;
+    return __h(__SRCTIME, this.__c, this.__l, at);
+  },
   sourceRectAtTime: function (t, includeExtents) {
     var r = __h(__RECT, this.__c, this.__l, t === undefined ? time : t, !!includeExtents);
     return { top: r[0], left: r[1], width: r[2], height: r[3] };
