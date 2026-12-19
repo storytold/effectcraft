@@ -76,6 +76,9 @@ pub fn edit_timeout() -> Duration {
     effectcraft_effects::plugin::param_change_timeout()
 }
 
+/// What [`Helper::take_idle_turn`] answers when no process became free in time.
+const STAYED_BUSY: &str = "every process of the helper stayed busy";
+
 /// [`set_button_timeout`] (milliseconds; 0 = not set).
 static BUTTON_TIMEOUT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -85,10 +88,11 @@ pub fn set_button_timeout(t: Duration) {
     BUTTON_TIMEOUT_MS.store(u64::try_from(t.as_millis()).unwrap_or(u64::MAX), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The longest a button press waits for the helper, the wait for a free process included:
-/// [`set_button_timeout`], else `EFFECTCRAFT_HELPER_BUTTON_TIMEOUT` seconds (at most 60), else
-/// 10 s. A press may read a file (a header on a network drive), so it is longer than the edit
-/// timeout; it runs on the thread that draws the interface, so it is bounded.
+/// The longest a button press waits for the helper's answer: [`set_button_timeout`], else
+/// `EFFECTCRAFT_HELPER_BUTTON_TIMEOUT` seconds (at most 60), else 10 s. A press may read a file
+/// (a header on a network drive), so it is longer than the edit timeout; it runs on the thread
+/// that draws the interface, so it is bounded. The wait for a free process before it is capped at
+/// [`edit_timeout`] ([`Helper::button`]).
 pub fn button_timeout() -> Duration {
     match BUTTON_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed) {
         0 => Duration::from_secs(env_secs("EFFECTCRAFT_HELPER_BUTTON_TIMEOUT").unwrap_or(10).min(60)),
@@ -889,7 +893,7 @@ impl Helper {
             }
             let left = deadline.map_or(Duration::ZERO, |d| d.saturating_duration_since(Instant::now()));
             if left.is_zero() {
-                return Err("every process of the helper stayed busy".into());
+                return Err(STAYED_BUSY.into());
             }
             p = self.turn_cv.wait_timeout(p, left).unwrap_or_else(PoisonError::into_inner).0;
         }
@@ -939,8 +943,8 @@ impl Helper {
         Err(broken)
     }
 
-    /// Ask the helper about a button press ([`Request::Button`]), within [`button_timeout`] in
-    /// all (the wait for a free process included). Like a parameter change it uses a process that
+    /// Ask the helper about a button press ([`Request::Button`]): a free process is waited for at
+    /// most [`edit_timeout`], then the answer gets [`button_timeout`]. Like a parameter change it uses a process that
     /// runs, is idle and has tried every `load`, and never starts one: a press while the helper
     /// isn't running, is still loading plug-ins or stays busy is refused (the caller starts it in
     /// the background). A render callback the helper asks meanwhile is answered with nothing (so
@@ -952,7 +956,8 @@ impl Helper {
         // A press runs on the thread that draws the interface: it waits for a busy process only
         // as long as an edit does, and then gets its own time to answer.
         let busy = Instant::now().checked_add(limit.min(edit_timeout()));
-        let turn = self.take_idle_turn(busy).map_err(|e| ButtonFailure::Refused(format!("{e}; try again")))?;
+        // Only a busy helper is worth pressing again soon.
+        let turn = self.take_idle_turn(busy).map_err(|e| ButtonFailure::Refused(if e == STAYED_BUSY { format!("{e}; try again") } else { e }))?;
         let mut g = lock(&turn.slot.conn);
         let Some(c) = g.as_mut() else { return Err(ButtonFailure::Refused("the helper is not running".into())) };
         if !c.tried_all_loads(lock(&self.loaded).len()) {

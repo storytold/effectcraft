@@ -611,7 +611,8 @@ fn value_text(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
         if resp.clicked() {
             match browse_pick(app, &b, &name, s) {
                 // What was typed was set when the field lost the keyboard to the button (on the
-                // press); the pick then replaces it, and a cancelled dialog keeps it.
+                // press), as its own undo step; the pick then replaces it as another, and a
+                // cancelled dialog keeps it.
                 Some(Some(path)) => {
                     actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": uid, "value": path})));
                     ui.data_mut(|d| d.remove::<String>(bid));
