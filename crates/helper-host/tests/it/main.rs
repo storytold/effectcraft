@@ -123,6 +123,21 @@ impl Provider for FakeProvider {
     fn name(&self) -> String {
         "Fake".into()
     }
+    fn loads(&self) -> Vec<String> {
+        vec!["fake".into()]
+    }
+    /// The rest of its plug-ins (`""`): many more effects (a plug-in folder's worth), slowly, the
+    /// first time it is asked.
+    fn load(&mut self, path: &str) -> Result<(Vec<Arc<dyn EffectPlugin>>, Vec<String>), String> {
+        static SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !path.is_empty() || SENT.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Ok((vec![], vec![]));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        let late =
+            (0..1000).map(|i| Arc::new(Fake { m: manifest(&format!("org.test.helper.late{i}"), vec![amount()]), kind: Kind::Invert }) as Arc<dyn EffectPlugin>);
+        Ok((late.collect(), vec![]))
+    }
     fn effects(&mut self) -> (Vec<Arc<dyn EffectPlugin>>, Vec<String>) {
         let v: Vec<Arc<dyn EffectPlugin>> =
             [("invert", Kind::Invert), ("pad", Kind::Pad), ("echo", Kind::Echo), ("crash", Kind::Crash), ("hang", Kind::Hang), ("noisy", Kind::Noisy)]
@@ -214,6 +229,14 @@ fn run_checks() -> bool {
         effectcraft_helper_host::scan_paths(std::slice::from_ref(&exe), false)["helpers"].as_array().is_some_and(Vec::is_empty),
         "",
     );
+    // Two loads of the rest at once (the window's background load and an agent's scan): the second
+    // returns only once the effect the first one got is registered.
+    let first = std::thread::spawn(|| effectcraft_helper_host::load_path(""));
+    std::thread::sleep(Duration::from_millis(100));
+    let second = effectcraft_helper_host::load_path("");
+    let late = plugin("org.test.helper.late999").is_some();
+    let first = first.join().map_err(|_| "thread panicked".to_string());
+    all &= check("a load waits for one running to register its effects", late, (&first, &second));
     let list = effectcraft_helper_host::list();
     all &= check("list names the helper", list["helpers"][0]["name"] == "Fake" && list["helpers"][0]["running"] == true, &list);
 

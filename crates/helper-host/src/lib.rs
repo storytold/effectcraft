@@ -195,6 +195,11 @@ pub fn load_path(path: &str) -> Result<Value, String> {
         return Err(format!("no effect helper loads `{path}` (installed helpers: Effect ▸ Scan for Effect Helpers)"));
     }
     let (mut loaded, mut errors) = (vec![], vec![]);
+    // One load at a time, through to its registration: a helper answers a load with only the
+    // effects it hasn't sent yet, so a second load must not return before the first one's
+    // effects are registered.
+    static LOADING: Mutex<()> = Mutex::new(());
+    let _one = lock(&LOADING);
     for h in takers {
         match h.load(path) {
             Ok((effects, errs)) => {
