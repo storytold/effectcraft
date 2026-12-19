@@ -1326,6 +1326,7 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     // edit succeeds; a refused replacement commits nothing.
     let committed: Vec<Option<super::relink_moved::CommittedCandidate>> =
         std::iter::once(selected.committed_candidate()).chain(moved.iter().map(|(_, _, committed)| committed.clone())).collect();
+    let replaced: Vec<effectcraft_project::Footage> = std::iter::once(f.clone()).chain(moved.iter().map(|(_, nf, _)| nf.clone())).collect();
     s.edit("Replace Footage", None, |proj, _| {
         let it = proj.item_mut(item).ok_or_else(|| bad("file.replaceFootage", "no such item"))?;
         it.name = name;
@@ -1339,8 +1340,11 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     super::relink_moved::notify_committed(Some(importer.as_ref()), committed);
-    // Identical metadata adds no revision, so purge explicitly or the viewer
-    // keeps showing the previous revision's frames.
+    // Identical metadata adds no revision, so forget decoded frames and purge
+    // explicitly or the viewer keeps showing the previous revision's pixels.
+    for footage in &replaced {
+        s.forget_decoded(footage);
+    }
     s.events.push(crate::Event::PurgeCaches);
     if relinked.is_empty() {
         return Ok(Value::Null);
