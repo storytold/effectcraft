@@ -4,19 +4,10 @@
 
 use crate::export::helpers::*;
 use effectcraft_aep::export::LossCategory;
-use effectcraft_aep::import::{ImportOptions, import};
 use effectcraft_aep::{PropNode, parse};
 use effectcraft_keyframe::Value;
 use effectcraft_project::{ItemId, ItemKind, LayerSource, Project};
 use effectcraft_time::FrameRate;
-
-fn reimport(bytes: &[u8]) -> Project {
-    let mut p = Project::default();
-    let none = |_: &str| false;
-    let opts = ImportOptions { allow_losses: true, ..ImportOptions::new(&none) };
-    import(&mut p, bytes, &opts).expect("import");
-    p
-}
 
 /// `Pre` (640 x 360, 30 fps, 3 s, one solid) shown in `C` with an anchor and a position.
 fn nested() -> (Project, ItemId, ItemId) {

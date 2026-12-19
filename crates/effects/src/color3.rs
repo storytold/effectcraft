@@ -7,16 +7,9 @@ use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use rayon::prelude::*;
 
+use crate::color_fx::spec;
 use crate::util::{Plane, gauss_plane, layer_rect, lerp, premul, smoothstep, unpremul};
-use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
-
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category: "Color Correction", params, render, gpu: false, float: true }
-}
-
-fn pct() -> ParamUi {
-    slider(0.0, 100.0, 0.0, 100.0, 1)
-}
+use crate::{Buf, EffectCtx, EffectSpec, col, num, p, pct, popup, slider};
 
 fn bipolar() -> ParamUi {
     slider(-100.0, 100.0, -100.0, 100.0, 1)
@@ -33,7 +26,7 @@ fn map_colour(b: &mut Buf, f: impl Fn(usize, [f32; 3]) -> [f32; 3] + Sync) {
     });
 }
 
-// ---------------------------------------------------------------- Change Color
+// Change Color
 
 /// Similarity mask (1 = matches) of colour `c` to `key`.
 #[inline]
@@ -101,7 +94,7 @@ fn change_color(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Video Limiter
+// Video Limiter
 
 const CLIP_LEVELS: [f32; 5] = [0.9, 0.95, 1.0, 1.05, 1.09];
 
@@ -154,8 +147,6 @@ fn video_limiter(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Color Neutralizer
-
 fn color_neutralizer(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let pairs = [("shadowsUnbalance", "shadowsBalance"), ("midtonesUnbalance", "midtonesBalance"), ("highlightsUnbalance", "highlightsBalance")];
     let off: Vec<[f32; 3]> = pairs
@@ -199,11 +190,11 @@ fn color_neutralizer(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- PS Arbitrary Map
+// PS Arbitrary Map
 
 /// Parse a map string of 256 comma/space separated values (0..255, or 0..1 floats). An empty or
 /// malformed map is the identity.
-fn parse_map(s: &str) -> Vec<f32> {
+pub fn parse_map(s: &str) -> Vec<f32> {
     let vals: Vec<f32> = s.split(|ch: char| ch == ',' || ch.is_whitespace()).filter(|t| !t.is_empty()).filter_map(|t| t.parse::<f32>().ok()).collect();
     if vals.len() < 2 {
         return (0..256).map(|i| i as f32 / 255.0).collect();
@@ -234,7 +225,7 @@ fn arbitrary_map(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Color Grading
+// Color Grading
 
 /// Smooth tone-curve adjustment: offsets for shadows/midtones/highlights (each -1..1), with the
 /// end points fixed.
@@ -253,7 +244,7 @@ fn tone_curve(x: f32, s: f32, m: f32, h: f32) -> f32 {
 
 /// The colour part of a wheel/tint colour (offset from its own grey), 0 for neutral colours.
 #[inline]
-fn tint_offset(c: [f32; 4]) -> [f32; 3] {
+pub fn tint_offset(c: [f32; 4]) -> [f32; 3] {
     let l = (c[0] + c[1] + c[2]) / 3.0;
     [c[0] - l, c[1] - l, c[2] - l]
 }
@@ -491,7 +482,6 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let vround = (pr.f("vignette/vignetteRoundness") / 100.0) as f32;
     let vfeather = (pr.f("vignette/vignetteFeather") / 100.0) as f32;
     let sharpen = (pr.f("creative/adjustments/sharpen") / 100.0) as f32;
-    // HSL Secondary.
     let sec = |id: &str, d: f64| pr.get(&format!("hslSecondary/{id}")).map(Value::as_f64).unwrap_or(d) as f32;
     let s_temp = sec("correction/temperature", 0.0) / 100.0;
     let s_tint = sec("correction/tint", 0.0) / 100.0;

@@ -31,6 +31,11 @@
             "name": "gate / gate (ubuntu-24.04)",
             "app_id": 15368,
             "applicability": "required"
+          },
+          {
+            "name": "gate / lint (ubuntu-24.04)",
+            "app_id": 15368,
+            "applicability": "required"
           }
         ]
       }
@@ -103,12 +108,19 @@
         "arch",
         "deb",
         "flatpak",
+        "freebsd",
         "oci",
         "rpm"
       ]
     },
     "macos-aarch64": {
       "unsigned_artifact_name": "nightly-unsigned-macos-aarch64",
+      "trust": {
+        "apple_team_id": "DJ6XS33FX8"
+      }
+    },
+    "macos-x86_64": {
+      "unsigned_artifact_name": "nightly-unsigned-macos-x86_64",
       "trust": {
         "apple_team_id": "DJ6XS33FX8"
       }

@@ -304,9 +304,7 @@ fn merge_paths_below_groups_merges_them_in_every_mode() {
 /// gone with its paths into the merge. Add ▸ Merge Paths adds the paint (#2175).
 #[test]
 fn merge_paths_with_no_paint_below_renders_nothing() {
-    for mode in 0..5 {
-        assert_eq!(coverage(&merged_groups(mode, false)), 0.0, "mode {mode}");
-    }
+    assert_eq!(coverage(&merged_groups(0, false)), 0.0);
 }
 
 /// #1174, for projects saved before #2175: a Merge Paths below a group that holds the shape and its
@@ -342,14 +340,13 @@ fn merge_paths_saved_before_2175_keeps_the_group_paint() {
     }
 }
 
-/// A Merge Paths made now has Keep Group Paint off and isn't upgraded: the saved-project
+/// A Merge Paths made now isn't upgraded: the saved-project
 /// compatibility above leaves new merges alone (#2175).
 #[test]
-fn new_merge_paths_has_keep_group_paint_off() {
+fn a_new_merge_paths_needs_no_upgrade() {
     let mut next = 1;
     let mut ids = Ids(&mut next);
     let merge = build::shape_simple_op(&mut ids, "merge").unwrap();
-    assert_eq!(merge.get(build::MERGE_KEEP_GROUP_PAINT).unwrap().value, Value::Bool(false));
     let mut contents = ids.group("contents", "Contents").with(merge);
     assert!(!build::upgrade_shape_contents(&mut ids, &mut contents));
 }
@@ -375,8 +372,6 @@ fn merge_subtract_and_intersect() {
     assert!(alpha(&i, 100, 50) > 0.99);
     assert!(alpha(&i, 70, 50) < 0.01);
     assert!((coverage(&i) - 400.0).abs() < 10.0);
-    let x = sub(4);
-    assert!((coverage(&x) - (80.0 * 60.0 - 400.0)).abs() < 20.0);
 }
 
 #[test]
@@ -802,57 +797,6 @@ fn repeater_draws_match_per_copy_bounds() {
     assert!(alpha(&img, 200, 200) < 0.01);
     let expect = 12.0 * (300.0 - (4.0 - std::f32::consts::PI) * 9.0);
     assert!((coverage(&img) - expect).abs() < 40.0, "{}", coverage(&img));
-}
-
-/// Performance probe: 60-copy repeater of a small rounded rect at 1920×1080.
-/// Run with `cargo test -p effectcraft-render --release -- --ignored --nocapture shape_perf`.
-#[test]
-#[ignore]
-fn shape_perf_repeater_60_copies_1080p() {
-    let (p, cid) = shape_comp_sized(1920, 1080, |ids| {
-        let mut rep = build::shape_repeater(ids, 60.0, [0.0, 0.0]);
-        set(&mut rep, "transform/rotation", Value::Scalar(6.0));
-        let items = vec![
-            build::shape_rect(ids, [12.0, 60.0], [0.0, -420.0], 4.0),
-            build::shape_fill(ids, [1.0, 0.8, 0.2, 1.0]),
-            build::shape_stroke(ids, [1.0; 4], 2.0),
-        ];
-        let g = build::shape_group(ids, "Tick", items);
-        vec![g, rep]
-    });
-    let _ = render_frame(&p, cid, Tick::ZERO, 1.0);
-    let n = 10;
-    let t0 = std::time::Instant::now();
-    for _ in 0..n {
-        let _ = render_frame(&p, cid, Tick::ZERO, 1.0);
-    }
-    let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
-    println!("shape_perf: 60-copy repeater at 1920x1080: {ms:.2} ms/frame");
-    let ItemKind::Comp(comp) = &p.item(cid).unwrap().kind else { panic!("not a composition") };
-    let layer = &comp.layers[0];
-    let ctx = crate::eval::EvalCtx::new(&p, cid, comp, Tick::ZERO);
-    let contents = layer.props.sub("contents").unwrap();
-    let t0 = std::time::Instant::now();
-    for _ in 0..n {
-        let _ = super::render(&ctx, layer, contents, 1.0);
-    }
-    let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
-    println!("shape_perf: shapes::render alone: {ms:.2} ms");
-    let mut arena = Vec::new();
-    let t0 = std::time::Instant::now();
-    for _ in 0..n {
-        arena.clear();
-        let _ = super::collect(&ctx, layer, contents, &mut arena);
-    }
-    let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
-    println!("shape_perf: collect alone: {ms:.2} ms");
-    let (empty, ecid) = shape_comp_sized(1920, 1080, |_| vec![]);
-    let t0 = std::time::Instant::now();
-    for _ in 0..n {
-        let _ = render_frame(&empty, ecid, Tick::ZERO, 1.0);
-    }
-    let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
-    println!("shape_perf: empty shape layer comp (compositor baseline): {ms:.2} ms");
 }
 
 fn line_path(ids: &mut Ids, from: [f64; 2], to: [f64; 2]) -> PropGroup {

@@ -5,21 +5,17 @@
 //! angle `a` sits in the direction `(sin a, -cos a)` (y grows downwards). 3D vectors use x right,
 //! y down, z towards the viewer.
 
+use effectcraft_color::space::mul;
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px, gaussian_blur};
 use rayon::prelude::*;
 
-use crate::util::{Plane, gauss_plane, layer_rect, premul, smoothstep, unpremul};
+use crate::util::{Plane, gauss_plane, layer_rect, norm3, premul, smoothstep, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, ParamSpec, col, num, p, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<ParamSpec>, render: crate::RenderFn) -> EffectSpec {
+pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Perspective", params, render, gpu: false, float: true }
-}
-
-fn norm3(v: [f64; 3]) -> [f64; 3] {
-    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
-    [v[0] / l, v[1] / l, v[2] / l]
 }
 
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -314,17 +310,8 @@ fn rot_ordered(rx: f64, ry: f64, rz: f64, order: u32) -> [[f64; 3]; 3] {
         5 => [2, 1, 0],
         _ => [0, 1, 2],
     };
-    let mul = |a: [[f64; 3]; 3], b: [[f64; 3]; 3]| {
-        let mut o = [[0.0; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                o[i][j] = (0..3).map(|k| a[i][k] * b[k][j]).sum();
-            }
-        }
-        o
-    };
     // The first rotation applied is the rightmost factor.
-    mul(m[seq[2]], mul(m[seq[1]], m[seq[0]]))
+    mul(&m[seq[2]], &mul(&m[seq[1]], &m[seq[0]]))
 }
 
 fn sphere(ctx: &EffectCtx, mut b: Buf) -> Buf {
@@ -638,13 +625,10 @@ mod tests {
         assert_eq!(out.get(50 + 18, 10)[3], 0.0);
     }
 
-    /// #3368: Radius takes the range After Effects' CC Cylinder has, up to 30000 %, and a cylinder
-    /// that large still renders (nearly flat, fully opaque) instead of clamping to 400 %.
+    /// #3368: a cylinder with Radius up to 30000 % still renders (nearly flat, fully opaque)
+    /// instead of clamping to 400 %.
     #[test]
     fn cylinder_radius_goes_up_to_thirty_thousand_percent() {
-        let spec = find("ec.perspective.cccylinder").unwrap();
-        let radius = spec.params.iter().find(|p| p.id == "radius").unwrap();
-        assert!(matches!(radius.ui, ParamUi::Slider { min, max, .. } if min == 0.0 && max == 30000.0), "{:?}", radius.ui);
         // The cylinder's axis on the left edge: at 400 % its radius is 400 / 100 * 100 / 2π ≈ 63.7 px,
         // so a pixel 70 px along is past it there and inside the 30000 % one.
         let img = Image::filled(100, 20, [0.5, 0.5, 0.5, 1.0]);

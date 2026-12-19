@@ -9,7 +9,8 @@
 use std::collections::BTreeMap;
 
 use effectcraft_geom::{Mat4, Vec2, Vec3, vec2, vec3};
-use effectcraft_project::{AutoOrient, Layer};
+use effectcraft_project::{AutoOrient, Comp, Layer, LayerId};
+use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 
 use crate::EvalCtx;
@@ -213,7 +214,7 @@ pub fn rig_rotation(ctx: &EvalCtx, layer: &Layer) -> Mat4 {
     }
 }
 
-// ---------------------------------------------------------------- auto-orient
+// auto-orient
 
 /// Direction of travel of a layer's position (parent space) at the context time.
 ///
@@ -423,8 +424,6 @@ pub fn active_camera(ctx: &EvalCtx) -> CameraState {
     }
 }
 
-// ---------------------------------------------------------------- 3D views
-
 /// The viewer's 3D views (View ▸ Switch 3D View).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum View3D {
@@ -493,9 +492,6 @@ impl View3D {
         let k: String = s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
         View3D::ALL.into_iter().find(|v| v.id().eq_ignore_ascii_case(&k) || v.label().replace(' ', "").eq_ignore_ascii_case(&k))
     }
-    pub fn is_ortho(self) -> bool {
-        matches!(self, View3D::Front | View3D::Left | View3D::Top | View3D::Back | View3D::Right | View3D::Bottom)
-    }
 }
 
 /// A view camera: eye, point of interest, screen-down hint, zoom (perspective) or scale (ortho).
@@ -547,8 +543,14 @@ pub fn arr(v: Vec3) -> [f64; 3] {
 }
 
 /// Per-comp 3D view state of the viewer (current view + edited view cameras).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+///
+/// The panes of View ▸ Switch View Layout are layout positions: 0 top-left, 1 top-right,
+/// 2 bottom-left and 3 bottom-right (2 views show positions 0 and 3, 4 views all of them, 1 view
+/// the active one). The active position's view is `current`, so every command that acts on the
+/// current 3D view acts on the active pane.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Views3D {
+    /// The view of the active position.
     pub current: View3D,
     /// The view before the last switch (View ▸ Switch to Last 3D View).
     #[serde(default)]
@@ -556,39 +558,163 @@ pub struct Views3D {
     /// Edited view cameras (views not present use their defaults).
     #[serde(default)]
     pub cams: BTreeMap<View3D, ViewCam>,
-    /// The views of the extra panes of a 2- or 4-view layout (pane 1 to 3, i.e. index 0 to 2);
-    /// panes not present show their default ([`Views3D::DEFAULT_PANES`]).
+    /// The stored views of positions 0 to 3; positions not present show their default
+    /// ([`Views3D::DEFAULT_PANES`]). The active position shows `current` instead.
     #[serde(default)]
     pub panes: Vec<View3D>,
+    /// Camera layers picked by name in a 3D View menu, by layout position: a position whose view
+    /// is Active Camera looks through its camera layer instead of the comp's topmost active
+    /// camera. Positions not present use the active camera.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cameras: BTreeMap<usize, LayerId>,
+    /// The layout position `current` belongs to (states saved without it: [`Views3D::HOME`]).
+    #[serde(default = "Views3D::home")]
+    pub active: u8,
+}
+
+/// One row of a 3D View menu: a view, and for the rows of the comp's camera layers that layer
+/// (with its name).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewChoice {
+    pub view: View3D,
+    pub camera: Option<(LayerId, String)>,
+}
+
+/// The rows of a 3D View menu for `comp`: Active Camera, then every camera layer of the comp by
+/// name (top of the stack first), then the other views. The order is this app's choice.
+pub fn view_choices(comp: &Comp) -> Vec<ViewChoice> {
+    let mut rows = vec![ViewChoice { view: View3D::ActiveCamera, camera: None }];
+    rows.extend(comp.layers.iter().filter(|l| l.is_camera()).map(|l| ViewChoice { view: View3D::ActiveCamera, camera: Some((l.id, l.name.clone())) }));
+    rows.extend(View3D::ALL.into_iter().filter(|v| *v != View3D::ActiveCamera).map(|view| ViewChoice { view, camera: None }));
+    rows
+}
+
+impl Default for Views3D {
+    fn default() -> Self {
+        Views3D {
+            current: View3D::default(),
+            last: View3D::default(),
+            cams: BTreeMap::new(),
+            panes: Vec::new(),
+            active: Self::home(),
+            cameras: BTreeMap::new(),
+        }
+    }
 }
 
 impl Views3D {
-    /// Views the extra panes of a multi-view layout start with: Top, Front and Right.
-    pub const DEFAULT_PANES: [View3D; 3] = [View3D::Top, View3D::Front, View3D::Right];
-    /// The view of extra pane `i` (0 = the first beside the main view).
-    pub fn pane(&self, i: usize) -> View3D {
-        self.panes.get(i).or_else(|| Self::DEFAULT_PANES.get(i)).copied().unwrap_or_default()
+    /// Views the positions start with: Top, Front and Right beside the Active Camera, which is
+    /// the bottom-right (main) pane.
+    pub const DEFAULT_PANES: [View3D; 4] = [View3D::Top, View3D::Front, View3D::Right, View3D::ActiveCamera];
+    /// The position that is active by default: the bottom-right pane, the main view of a 2- or
+    /// 4-view layout.
+    pub const HOME: usize = 3;
+    fn home() -> u8 {
+        Self::HOME as u8
     }
-    /// Choose the view of extra pane `i` (ignored past the third).
-    pub fn set_pane(&mut self, i: usize, v: View3D) {
-        if i >= Self::DEFAULT_PANES.len() {
+    /// The stored view of position `pos` (the active position shows `current`, see [`Self::view_at`]).
+    pub fn pane(&self, pos: usize) -> View3D {
+        self.panes.get(pos).or_else(|| Self::DEFAULT_PANES.get(pos)).copied().unwrap_or_default()
+    }
+    /// Store the view of position `pos` (ignored past the fourth).
+    pub fn set_pane(&mut self, pos: usize, v: View3D) {
+        if pos >= Self::DEFAULT_PANES.len() {
             return;
         }
-        while self.panes.len() <= i {
-            self.panes.push(Self::DEFAULT_PANES[self.panes.len()]);
+        while self.panes.len() <= pos {
+            let next = Self::DEFAULT_PANES.get(self.panes.len()).copied().unwrap_or_default();
+            self.panes.push(next);
         }
-        self.panes[i] = v;
+        if let Some(slot) = self.panes.get_mut(pos) {
+            *slot = v;
+        }
+    }
+    /// The active layout position (a stored value past the fourth counts as [`Self::HOME`]).
+    pub fn active(&self) -> usize {
+        match usize::from(self.active) {
+            p if p < Self::DEFAULT_PANES.len() => p,
+            _ => Self::HOME,
+        }
+    }
+    /// The view shown at position `pos`: `current` at the active position.
+    pub fn view_at(&self, pos: usize) -> View3D {
+        if pos == self.active() { self.current } else { self.pane(pos) }
+    }
+    /// Choose the view of position `pos`. At the active position this switches `current`
+    /// (and remembers the view it leaves for Switch to Last 3D View).
+    pub fn set_view_at(&mut self, pos: usize, v: View3D) {
+        if pos == self.active() {
+            self.last = self.current;
+            self.current = v;
+        } else {
+            self.set_pane(pos, v);
+        }
+    }
+    /// Make position `pos` the active one; every position keeps its view (ignored past the fourth).
+    pub fn activate(&mut self, pos: usize) {
+        if pos >= Self::DEFAULT_PANES.len() || pos == self.active() {
+            return;
+        }
+        self.set_pane(self.active(), self.current);
+        self.current = self.pane(pos);
+        self.active = pos as u8;
+    }
+    /// The positions a layout of `views` (1, 2 or 4) shows.
+    pub fn shown(&self, views: u8) -> Vec<usize> {
+        match views {
+            0 | 1 => vec![self.active()],
+            2 => vec![0, Self::HOME],
+            _ => vec![0, 1, 2, 3],
+        }
     }
     pub fn cam(&self, v: View3D, w: f64, h: f64) -> ViewCam {
         self.cams.get(&v).copied().unwrap_or_else(|| default_view_cam(v, w, h))
+    }
+    /// Pick the camera layer position `pos` looks through in its Active Camera view (`None` = the
+    /// comp's active camera).
+    pub fn pick_camera(&mut self, pos: usize, camera: Option<LayerId>) {
+        match camera {
+            Some(id) => self.cameras.insert(pos, id),
+            None => self.cameras.remove(&pos),
+        };
+    }
+    /// The camera layer position `pos` looks through while its view is Active Camera: the one
+    /// picked by name when it is still a camera layer of `comp`, else the comp's active camera at
+    /// `t`. `None` in the other views, and in a comp without a camera layer.
+    pub fn through_camera<'a>(&self, comp: &'a Comp, t: Tick, pos: usize) -> Option<&'a Layer> {
+        if self.view_at(pos) != View3D::ActiveCamera {
+            return None;
+        }
+        self.picked_camera(comp, pos).or_else(|| comp.active_camera(t))
+    }
+    /// The camera layer picked by name for `pos`, if it is still a camera layer of `comp`.
+    pub fn picked_camera<'a>(&self, comp: &'a Comp, pos: usize) -> Option<&'a Layer> {
+        self.cameras.get(&pos).and_then(|id| comp.layer(*id)).filter(|l| l.is_camera())
+    }
+    /// Whether `choice` is the view position `pos` shows now.
+    pub fn is_chosen(&self, comp: &Comp, pos: usize, choice: &ViewChoice) -> bool {
+        if self.view_at(pos) != choice.view {
+            return false;
+        }
+        let picked = self.picked_camera(comp, pos).map(|l| l.id);
+        choice.view != View3D::ActiveCamera || picked == choice.camera.as_ref().map(|(id, _)| *id)
+    }
+    /// The name of the camera layer position `pos` looks through when it was picked by name.
+    pub fn picked_camera_name<'a>(&self, comp: &'a Comp, pos: usize) -> Option<&'a str> {
+        if self.view_at(pos) != View3D::ActiveCamera {
+            return None;
+        }
+        self.picked_camera(comp, pos).map(|l| l.name.as_str())
+    }
+    /// The name of position `pos`'s view: the picked camera layer's name, else the view's English name.
+    pub fn pane_label(&self, comp: &Comp, pos: usize) -> String {
+        self.picked_camera_name(comp, pos).unwrap_or_else(|| self.view_at(pos).label()).to_string()
     }
     /// Camera override for rendering: None for the active camera view.
     pub fn override_camera(&self, w: f64, h: f64) -> Option<CameraState> {
         (self.current != View3D::ActiveCamera).then(|| self.cam(self.current, w, h).state())
     }
 }
-
-// ---------------------------------------------------------------- camera tools
 
 /// A camera as edited by the tools: position, point of interest, zoom (two-node form).
 #[derive(Clone, Copy, Debug, PartialEq)]

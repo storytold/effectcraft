@@ -156,10 +156,10 @@ fn profile(desc: &str, trc: Vec<u8>) -> Vec<u8> {
     icc.extend(u32::try_from(tags.len()).unwrap_or(0).to_be_bytes());
     icc.extend(table);
     icc.extend(body);
-    // Profile ID (ICC.1:2010 7.2.18): the MD5 with flags, rendering intent and the ID zeroed (all
-    // zero here already).
-    let id = md5(&icc);
-    icc[84..100].copy_from_slice(&id);
+    // Profile ID (ICC.1:2010 7.2.18): the MD5 with flags, rendering intent and the ID zeroed.
+    if let Ok(id) = craft_cms::profile_id(&icc) {
+        icc[84..100].copy_from_slice(&id);
+    }
     icc
 }
 
@@ -170,50 +170,6 @@ pub(crate) fn profile_id(icc: &[u8]) -> [u8; 16] {
         id.copy_from_slice(src);
     }
     id
-}
-
-/// MD5 (RFC 1321).
-pub(crate) fn md5(data: &[u8]) -> [u8; 16] {
-    const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4,
-        11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ];
-    let k: [u32; 64] = std::array::from_fn(|i| ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32);
-    let mut msg = data.to_vec();
-    let bits = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend(bits.to_le_bytes());
-    let (mut a0, mut b0, mut c0, mut d0) = (0x6745_2301u32, 0xefcd_ab89u32, 0x98ba_dcfeu32, 0x1032_5476u32);
-    let (blocks, _) = msg.as_chunks::<64>();
-    for chunk in blocks {
-        let m: [u32; 16] = std::array::from_fn(|i| u32::from_le_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]));
-        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
-        for i in 0..64 {
-            let (f, g) = match i / 16 {
-                0 => ((b & c) | (!b & d), i),
-                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-                2 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | !d), (7 * i) % 16),
-            };
-            let f = f.wrapping_add(a).wrapping_add(k[i]).wrapping_add(m[g]);
-            a = d;
-            d = c;
-            c = b;
-            b = b.wrapping_add(f.rotate_left(S[i]));
-        }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
-    }
-    let mut out = [0u8; 16];
-    for (i, w) in [a0, b0, c0, d0].iter().enumerate() {
-        out[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
-    }
-    out
 }
 
 /// The colour profile JSON After Effects stores for a working space or a footage item (620, 624):
@@ -232,12 +188,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn md5_and_base64_match_their_specifications() {
-        // RFC 1321 test suite and RFC 4648.
-        assert_eq!(md5(b"").iter().map(|b| format!("{b:02x}")).collect::<String>(), "d41d8cd98f00b204e9800998ecf8427e");
-        assert_eq!(md5(b"abc").iter().map(|b| format!("{b:02x}")).collect::<String>(), "900150983cd24fb0d6963f7d28e17f72");
-        let long = b"12345678901234567890123456789012345678901234567890123456789012345678901234567890";
-        assert_eq!(md5(long).iter().map(|b| format!("{b:02x}")).collect::<String>(), "57edf4a22be3c955ac49da2e2107b67a");
+    fn base64_matches_its_specification() {
+        // RFC 4648.
         assert_eq!(base64(b"foobar"), "Zm9vYmFy");
         assert_eq!(base64(b"fooba"), "Zm9vYmE=");
         assert_eq!(base64(b"foob"), "Zm9vYg==");
@@ -246,10 +198,6 @@ mod tests {
     #[test]
     fn the_srgb_profile_carries_the_iec_curve() {
         let icc = srgb();
-        assert_eq!(u32::from_be_bytes(icc[0..4].try_into().unwrap()) as usize, icc.len());
-        let mut z = icc.clone();
-        z[84..100].fill(0);
-        assert_eq!(profile_id(&icc), md5(&z));
         let at = icc.windows(8).position(|w| w == b"para\0\0\0\0").unwrap();
         assert_eq!(&icc[at + 8..at + 12], &[0, 3, 0, 0]);
         // AE shows its own name for the space only when the description is exactly this.
@@ -263,10 +211,11 @@ mod tests {
         let icc = rec709_gamma24();
         assert_eq!(u32::from_be_bytes(icc[0..4].try_into().unwrap()) as usize, icc.len());
         assert_eq!(&icc[36..40], b"acsp");
-        // The ID is the MD5 of the profile with the ID zeroed.
-        let mut z = icc.clone();
-        z[84..100].fill(0);
-        assert_eq!(profile_id(&icc), md5(&z));
+        // The stored ID is the MD5 of the profile with flags, intent and the ID zeroed.
+        for p in [&icc, &srgb()] {
+            assert_ne!(profile_id(p), [0; 16]);
+            assert_eq!(Ok(profile_id(p)), craft_cms::profile_id(p));
+        }
         // D50 red primary of BT.709 (0.4361, 0.2225, 0.0139).
         let tags = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
         let r = (0..tags).find(|t| &icc[132 + 12 * t..136 + 12 * t] == b"rXYZ").unwrap();

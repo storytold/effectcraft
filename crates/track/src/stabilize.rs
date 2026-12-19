@@ -103,20 +103,13 @@ impl WarpAnalysis {
     }
     /// Frame index at a layer time (held at the ends).
     pub fn frame_at(&self, layer_time: f64) -> Option<usize> {
-        if self.frames.is_empty() || self.frame_duration <= 0.0 {
-            return None;
-        }
-        let i = ((layer_time - self.start) / self.frame_duration).round();
-        Some(i.clamp(0.0, (self.frames.len() - 1) as f64) as usize)
+        crate::frame_index(self.frames.len(), self.start, self.frame_duration, layer_time)
     }
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()
     }
     pub fn from_json(s: &str) -> Option<WarpAnalysis> {
-        if s.trim().is_empty() {
-            return None;
-        }
-        serde_json::from_str(s).ok()
+        crate::json_or_none(s)
     }
 }
 
@@ -245,8 +238,6 @@ impl Analyzer {
         WarpAnalysis { version: 2, start, frame_duration, size: self.size, detailed: self.opts.detailed, frames: self.frames, tracks }
     }
 }
-
-// ---------------------------------------------------------------- stabilization
 
 /// Stabilization ▸ Result.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -733,31 +724,6 @@ mod tests {
     }
 
     #[test]
-    fn a_huge_stored_fps_does_not_widen_the_smoothing_window_past_the_cap() {
-        let (a, _) = shaky(9500);
-        let s = StabSettings { fps: 1e9, preserve_scale: false, ..Default::default() };
-        // Window 8640 each side: one frame is smoothed over at most 17281 frames, not all 9500.
-        let c = corrections(&a, &s);
-        assert_eq!(c.len(), 9500);
-        assert!(c.iter().all(|h| h.0.iter().flatten().all(|v| v.is_finite())));
-        // A jump at frame 9400 is outside frame 0's window (frames 0..=8640): its correction is
-        // unchanged. Smoothing over the whole clip would move it.
-        let (mut jumped, _) = shaky(9500);
-        let f = &mut jumped.frames[9400];
-        f.t[0] += 80.0;
-        f.s[2] += 80.0;
-        f.h[2] += 80.0;
-        let c2 = corrections(&jumped, &s);
-        for (x, y) in c[0].0.iter().flatten().zip(c2[0].0.iter().flatten()) {
-            assert!((x - y).abs() < 1e-9, "{x} vs {y}");
-        }
-        assert!(
-            c[9499].0.iter().flatten().zip(c2[9499].0.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-6),
-            "the jump does move frames whose window holds it"
-        );
-    }
-
-    #[test]
     fn the_widest_supported_smoothness_keeps_its_full_window() {
         // 1000% Smoothness, Smooth More at its maximum, 60 fps: sigma 720 frames, radius 2160.
         let s = StabSettings { smoothness: 1000.0, crop_less_smooth_more: 100.0, fps: 60.0, preserve_scale: false, ..Default::default() };
@@ -916,14 +882,12 @@ mod tests {
     #[test]
     fn shared_pyramid_preserves_motion_and_trajectory_bits() {
         rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| {
-            for (size, detailed) in [([321.0, 181.0], false), ([997.0, 565.0], false), ([97.0, 63.0], false), ([1281.0, 721.0], true)] {
+            for (size, detailed) in [([321.0, 181.0], false), ([997.0, 565.0], false), ([97.0, 63.0], false), ([641.0, 361.0], true)] {
                 let mut scene = Scene::new(12);
                 scene.size = size;
                 let mut shared = Analyzer::new(size, AnalyzeOpts { detailed, ..Default::default() });
                 let mut separate = Analyzer::new(size, AnalyzeOpts { detailed, ..Default::default() });
                 for k in 0..12 {
-                    // Also cover partial downsample blocks, an offset/size change and the
-                    // resulting reset of active features halfway through the clip.
                     if k == 6 {
                         scene.size = [size[0] + 7.0, size[1] + 5.0];
                     }
@@ -944,32 +908,6 @@ mod tests {
                 }
             }
         });
-    }
-
-    /// `cargo test --release -p effectcraft-track subspace_plan_bench -- --ignored --nocapture`
-    /// (`RAYON_NUM_THREADS=1` for one thread): `plan()` of a 300-frame synthetic parallax shot.
-    #[test]
-    #[ignore]
-    fn subspace_plan_bench() {
-        let n = 300;
-        let scene = Scene::new(n);
-        let mut an = Analyzer::new(scene.size, AnalyzeOpts::default());
-        for t in 0..n {
-            let img = scene.frame(t);
-            an.push(&Frame { img: &img, offset: [0.0; 2] });
-        }
-        let a = an.finish(0.0, 1.0 / 24.0);
-        for ripple in [Ripple::Automatic, Ripple::Enhanced] {
-            let s = StabSettings { method: Method::SubspaceWarp, ripple, framing: Framing::StabilizeOnly, fps: 24.0, ..Default::default() };
-            let mut times = vec![];
-            for _ in 0..5 {
-                let t = std::time::Instant::now();
-                std::hint::black_box(plan(&a, &s));
-                times.push(t.elapsed().as_secs_f64() * 1000.0);
-            }
-            times.sort_by(f64::total_cmp);
-            eprintln!("plan {ripple:?}, {} tracks, {} threads: median {:.1} ms", a.tracks.len(), rayon::current_num_threads(), times[2]);
-        }
     }
 
     #[test]

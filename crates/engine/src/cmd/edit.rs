@@ -2,11 +2,11 @@
 
 use effectcraft_color::Label;
 use effectcraft_keyframe::Value as KV;
-use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, LayerSource, TrackMatte};
+use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, LayerSource, TrackMatte, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, has_comp, has_layers, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p};
+use super::{CommandSpec, always, b_p, has_comp, has_layers, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p};
 use crate::{EngineError, KeyRef, LinkClip, Result, Session, cmd};
 
 fn can_undo(s: &Session) -> std::result::Result<(), String> {
@@ -49,15 +49,53 @@ fn has_selected_footage(s: &Session) -> std::result::Result<(), String> {
     if original_path(s).is_some() { Ok(()) } else { Err("select a footage item or layer".into()) }
 }
 
-fn undo(s: &mut Session, _: &Value) -> Result<Value> {
-    let label = s.history.undo.last().map(|u| u.0.clone());
-    s.undo();
-    Ok(json!({"undone": label}))
+/// The `expect` check of `edit.undo`, `edit.redo`, `edit.history` and `edit.history.goto`: when the
+/// params name a state id (as `edit.history.list` writes it), that state must be the current one,
+/// else the command refuses before it changes anything.
+pub(crate) fn check_expect(s: &Session, p: &Value, cmd: &str) -> Result<()> {
+    let Some(expected) = p.get("expect").filter(|v| !v.is_null()) else { return Ok(()) };
+    let Some(expected) = expected.as_str() else {
+        return Err(super::bad(cmd, "`expect` is a state id as `edit.history.list` writes it, for example \"s1f\""));
+    };
+    let current = s.current_state_id();
+    if expected != current {
+        return Err(super::bad(cmd, format!("expected state `{expected}` but the current state is `{current}`; nothing was changed")));
+    }
+    Ok(())
 }
-fn redo(s: &mut Session, _: &Value) -> Result<Value> {
+
+/// The `steps` of `edit.undo` and `edit.redo`: a whole number of at least 1, default 1.
+fn steps_param(p: &Value, cmd: &str) -> Result<u64> {
+    match p.get("steps").filter(|v| !v.is_null()) {
+        None => Ok(1),
+        Some(v) => v.as_u64().filter(|n| *n >= 1).ok_or_else(|| super::bad(cmd, "`steps` is a whole number of at least 1")),
+    }
+}
+
+/// `edit.undo`: takes back `steps` edits (default 1) as one command, so no other controller's edit
+/// can come between two of them. `expect` is checked once, before the first; a wrong one refuses
+/// the whole call. The steps stop early when the history runs out: `steps` in the answer is how
+/// many were taken back, `undone` the label of the first.
+fn undo(s: &mut Session, p: &Value) -> Result<Value> {
+    check_expect(s, p, "edit.undo")?;
+    let steps = steps_param(p, "edit.undo")?;
+    let label = s.history.undo.last().map(|u| u.0.clone());
+    let mut done = 0u64;
+    while done < steps && s.undo() {
+        done += 1;
+    }
+    Ok(json!({"undone": label.filter(|_| done > 0), "steps": done}))
+}
+/// `edit.redo`: [`undo`]'s counterpart, `redone` the label of the first step put back.
+fn redo(s: &mut Session, p: &Value) -> Result<Value> {
+    check_expect(s, p, "edit.redo")?;
+    let steps = steps_param(p, "edit.redo")?;
     let label = s.history.redo.last().map(|u| u.0.clone());
-    s.redo();
-    Ok(json!({"redone": label}))
+    let mut done = 0u64;
+    while done < steps && s.redo() {
+        done += 1;
+    }
+    Ok(json!({"redone": label.filter(|_| done > 0), "steps": done}))
 }
 
 fn select_all(s: &mut Session, _: &Value) -> Result<Value> {
@@ -70,7 +108,8 @@ fn select_all(s: &mut Session, _: &Value) -> Result<Value> {
     }
     // Locked layers (and shy layers while they are hidden) can't be selected.
     if let Some(c) = s.active_comp() {
-        s.state.selected_layers = c.layers.iter().filter(|l| super::selectable(c, l)).map(|l| l.id).collect();
+        let all = c.layers.iter().filter(|l| super::selectable(c, l)).map(|l| l.id).collect();
+        super::layer::select_layers(&mut s.state, all);
     }
     Ok(json!(s.state.selected_layers.len()))
 }
@@ -168,7 +207,7 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         if editing {
             super::layer::select_only(st, created.clone());
         } else {
-            st.selected_layers = created.clone();
+            super::layer::set_layers(st, created.clone());
         }
         Ok(created)
     })?;
@@ -177,10 +216,14 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `edit.clear`: delegates to `text.delete` while editing text (deleting the selection or
 /// preceding character/word), then handles selected Time Remap (turning remapping off), keyframes, loose mask
-/// vertices, puppet pins, effects, masks/shape items/text animators/trackers, and finally the
-/// selected (or given) unlocked layers. Layer and selected-property-group paths return the number
-/// removed; text, Time Remap, keyframe, loose-vertex, puppet-pin and effect paths return their
-/// delegated command's result.
+/// vertices, puppet pins and selected property rows, and finally the selected (or given) unlocked
+/// layers. Without `layers` or `layer`, a selected property row never deletes its layer: each row removes
+/// what it stands for (an effect, mask, shape item, animator, selector, tracker or layer style;
+/// the Masks, Effects, Contents and Animators rows empty their lists; the Layer Styles row removes
+/// every style), all in one undo step, and when no selected row can be deleted the command fails
+/// and changes nothing. The layer path returns the number of layers removed and the property-row
+/// path the number of distinct rows it acted on; text, Time Remap, keyframe, loose-vertex and
+/// puppet-pin paths return their delegated command's result.
 ///
 /// Layer removal also unparents surviving children in place, clears track mattes that pointed
 /// at a removed layer and rewrites layer-reference values and keys to `None` in the same undo
@@ -190,7 +233,11 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(done);
     }
     let (cid, ids) = layers_p(s, p)?;
-    let ids = super::unlocked(s, cid, ids, "edit.clear")?;
+    delete_layers(s, cid, ids, "edit.clear")
+}
+
+fn delete_layers(s: &mut Session, cid: ItemId, ids: Vec<LayerId>, cmd: &str) -> Result<Value> {
+    let ids = super::unlocked(s, cid, ids, cmd)?;
     clear_layers(s, cid, &ids)?;
     // A removed layer may have been the edited one: end that session before another command
     // can reuse it. Undo restores a layer as a new editor, never by reviving the old IME session.
@@ -198,10 +245,16 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!(ids.len()))
 }
 
+/// Whether the command names its target layers (`layers`, or its alias `layer`): Delete, Cut and
+/// Copy then act on those, whatever else is selected.
+fn names_layers(p: &Value) -> bool {
+    p.get("layers").is_some() || p.get("layer").is_some_and(|v| !v.is_null())
+}
+
 /// Deletes the selected things that are not layers. `None` when the layers are deleted
 /// instead (nothing else is selected, or the command names its layers).
 fn delete_selection(s: &mut Session, p: &Value) -> Result<Option<Value>> {
-    let no_layers = p.get("layers").is_none();
+    let no_layers = !names_layers(p);
     if s.state.text_edit.is_some() && no_layers {
         return Ok(Some(s.execute("text.delete", json!({}))?));
     }
@@ -217,37 +270,36 @@ fn delete_selection(s: &mut Session, p: &Value) -> Result<Option<Value>> {
     if !s.state.selected_keys.is_empty() && no_layers {
         return Ok(Some(s.execute("keys.delete", json!({}))?));
     }
-    // (Points selected with their mask, which selecting a mask does: the mask goes, below.)
-    let comp = s.active_comp();
-    let loose = s.state.selected_vertices.iter().any(|v| {
-        !s.state.selected_props.contains(&(v.layer, v.mask)) && comp.and_then(|c| c.layer(v.layer)).is_some_and(|l| l.props.find_group(v.mask).is_some())
-    });
-    if loose && no_layers {
+    if no_layers && loose_vertices_selected(s) {
         return Ok(Some(s.execute("mask.deleteVertices", json!({}))?));
     }
     // Puppet pins selected → delete the pins (not their layer).
     if no_layers && !super::puppet::selected_pins(s).is_empty() {
         return Ok(Some(s.execute("puppet.removePin", json!({}))?));
     }
-    // Effects selected → remove them.
-    if no_layers && !super::effect::selected_effects(s).is_empty() {
-        return Ok(Some(s.execute("effect.remove", json!({}))?));
-    }
-    // Masks, shape items, text animators or trackers selected → remove them.
-    if no_layers && let Some(n) = super::prop_groups::remove_selected(s)? {
+    if no_layers && let Some(n) = super::prop_groups::delete_selected_props(s)? {
         return Ok(Some(n));
     }
     Ok(None)
 }
 
-/// Removes layers `ids` from comp `cid` in one undoable step, and clears what referred to them.
-fn clear_layers(s: &mut Session, cid: ItemId, ids: &[LayerId]) -> Result<()> {
-    // Children of deleted layers are unparented where they are (like After Effects).
-    let comp = s.project.comp(cid).ok_or(crate::EngineError::NoComp)?;
+/// Mask vertices are selected without their mask. (Selecting a mask selects its points too: then
+/// the mask goes, not the points.)
+fn loose_vertices_selected(s: &Session) -> bool {
+    let comp = s.active_comp();
+    s.state.selected_vertices.iter().any(|v| {
+        !s.state.selected_props.contains(&(v.layer, v.mask)) && comp.and_then(|c| c.layer(v.layer)).is_some_and(|l| l.props.find_group(v.mask).is_some())
+    })
+}
+
+/// Compute compensation while all parents still exist. Apply before cloning any split tails.
+fn prepare_removal<'a>(s: &Session, cid: ItemId, comp: &Comp, ids: &'a [LayerId]) -> impl FnOnce(&mut Comp) + use<'a> {
     let orphans: Vec<LayerId> = comp.layers.iter().filter(|l| !ids.contains(&l.id) && l.parent.is_some_and(|p| ids.contains(&p))).map(|l| l.id).collect();
     let fixes = super::layer::parent_fixes(s, cid, &orphans, None);
-    s.edit("Clear", None, |proj, st| {
-        let comp = proj.comp_mut(cid).ok_or(crate::EngineError::NoComp)?;
+    move |comp| {
+        if ids.is_empty() {
+            return;
+        }
         comp.layers.retain(|l| !ids.contains(&l.id));
         for l in &mut comp.layers {
             if l.parent.is_some_and(|p| ids.contains(&p)) {
@@ -275,6 +327,15 @@ fn clear_layers(s: &mut Session, cid: ItemId, ids: &[LayerId]) -> Result<()> {
                 }
             });
         }
+    }
+}
+
+/// Removes layers `ids` from comp `cid` in one undoable step, and clears what referred to them.
+fn clear_layers(s: &mut Session, cid: ItemId, ids: &[LayerId]) -> Result<()> {
+    let remove = prepare_removal(s, cid, s.project.comp(cid).ok_or(EngineError::NoComp)?, ids);
+    s.edit("Clear", None, |proj, st| {
+        let comp = proj.comp_mut(cid).ok_or(crate::EngineError::NoComp)?;
+        remove(comp);
         st.selected_layers.clear();
         st.selected_props.clear();
         st.selected_keys.clear();
@@ -286,6 +347,7 @@ fn clear_clipboards(s: &mut Session) {
     s.state.clipboard.clear();
     s.state.key_clipboard.clear();
     s.state.effect_clipboard.clear();
+    s.state.effect_clipboard_cleared_layer_references = 0;
     s.state.contents_clipboard.clear();
     s.state.mask_clipboard.clear();
     s.state.link_clipboard = None;
@@ -294,43 +356,66 @@ fn clear_clipboards(s: &mut Session) {
     s.state.clip_is_keys = false;
 }
 
+/// What Edit ▸ Copy put on the clipboard, so that Cut removes exactly that.
+enum Copied {
+    Text,
+    Properties,
+    Keys,
+    Rows(&'static str, Vec<(LayerId, Uid)>),
+    Layers(ItemId, Vec<LayerId>),
+}
+
 /// Edit ▸ Copy: selected properties copy their keyframes and values, selected keyframes go
 /// to the keyframe clipboard, else layers.
 fn copy(s: &mut Session, p: &Value) -> Result<Value> {
-    if s.state.text_edit.is_some() && p.get("layers").is_none() {
-        return super::text_edit::copy(s);
+    capture(s, p).map(|(_, copied)| copied)
+}
+
+/// [`capture_selection`], noting that the clipboard changed.
+fn capture(s: &mut Session, p: &Value) -> Result<(Copied, Value)> {
+    let captured = capture_selection(s, p)?;
+    s.copies = s.copies.wrapping_add(1);
+    Ok(captured)
+}
+
+fn capture_selection(s: &mut Session, p: &Value) -> Result<(Copied, Value)> {
+    let named = names_layers(p);
+    if s.state.text_edit.is_some() && !named {
+        return Ok((Copied::Text, super::text_edit::copy(s)?));
     }
-    if p.get("layers").is_none()
-        && let Some(r) = copy_properties(s)?
-    {
-        return Ok(r);
+    if !named && let Some(r) = copy_properties(s)? {
+        return Ok((Copied::Properties, r));
     }
     // Keyframes selected → copy keys (pasted at the CTI).
-    if !s.state.selected_keys.is_empty() && p.get("layers").is_none() {
+    if !s.state.selected_keys.is_empty() && !named {
         clear_clipboards(s);
-        return s.execute("keys.copy", json!({}));
+        return Ok((Copied::Keys, s.execute("keys.copy", json!({}))?));
     }
     // Effects selected (Effect Controls / timeline) → copy the effects.
-    if p.get("layers").is_none() && !super::effect::selected_effects(s).is_empty() {
-        return s.execute("effect.copy", json!({}));
+    let effects = super::effect::selected_effects(s);
+    if !named && !effects.is_empty() {
+        let r = s.execute("effect.copy", json!({}))?;
+        return Ok((Copied::Rows("effects", effects), r));
     }
     // Masks selected → copy them (not their layer), for Paste onto other layers (#2091), unless
     // a layer is named explicitly.
-    if p.get("layers").is_none() && p.get("layer").is_none_or(Value::is_null) {
+    if !named {
         let masks = super::prop_groups::copy_masks(s);
         if !masks.is_empty() {
             clear_clipboards(s);
             s.state.mask_clipboard = masks;
-            return Ok(json!({"masks": s.state.mask_clipboard.len()}));
+            let r = json!({"masks": s.state.mask_clipboard.len()});
+            return Ok((Copied::Rows("masks", super::prop_groups::selected_masks(s)), r));
         }
     }
     // Shape items selected in a shape layer's Contents → copy them (not their layer).
-    if p.get("layers").is_none() {
+    if !named {
         let items = super::prop_groups::copy_contents(s);
         if !items.is_empty() {
             clear_clipboards(s);
             s.state.contents_clipboard = items;
-            return Ok(json!({"contents": s.state.contents_clipboard.len()}));
+            let r = json!({"contents": s.state.contents_clipboard.len()});
+            return Ok((Copied::Rows("contents", super::prop_groups::selected_contents(s)), r));
         }
     }
     let (cid, ids) = layers_p(s, p)?;
@@ -347,7 +432,7 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     }
     clear_clipboards(s);
     s.state.clipboard = layers;
-    Ok(json!(s.state.clipboard.len()))
+    Ok((Copied::Layers(cid, ids), json!(s.state.clipboard.len())))
 }
 
 /// Edit ▸ Copy with properties selected (Position, or the Transform group), as in After
@@ -574,23 +659,23 @@ fn paste_links(s: &mut Session, clip: LinkClip) -> Result<Value> {
 }
 
 fn cut(s: &mut Session, p: &Value) -> Result<Value> {
-    if s.state.text_edit.is_some() && p.get("layers").is_none() {
+    let named = names_layers(p);
+    if s.state.text_edit.is_some() && !named {
         return super::text_edit::cut(s);
     }
-    if !s.state.selected_keys.is_empty() && p.get("layers").is_none() {
+    if !s.state.selected_keys.is_empty() && !named {
         s.execute("keys.copy", json!({}))?;
+        s.copies = s.copies.wrapping_add(1);
         return s.execute("keys.delete", json!({}));
     }
-    // Shape items selected → copied, then removed from their layers (Paste moves them).
-    if p.get("layers").is_none() && super::effect::selected_effects(s).is_empty() {
-        let items = super::prop_groups::selected_contents(s);
-        if !items.is_empty() {
-            copy(s, p)?;
-            return super::prop_groups::cut_contents(s, &items);
+    let cuts_layers = named || (super::prop_groups::selected_rows(s).is_empty() && !loose_vertices_selected(s));
+    match capture(s, p)?.0 {
+        Copied::Rows(kind, rows) => super::prop_groups::cut_rows(s, kind, &rows),
+        Copied::Layers(cid, ids) if cuts_layers => delete_layers(s, cid, ids, "edit.cut"),
+        Copied::Text | Copied::Properties | Copied::Keys | Copied::Layers(..) => {
+            Err(super::bad("edit.cut", "copied; only layers, effects, masks and shape items can be cut"))
         }
     }
-    copy(s, p)?;
-    delete(s, p)
 }
 
 fn paste(s: &mut Session, p: &Value) -> Result<Value> {
@@ -642,7 +727,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         relink_copies(comp, &map);
         proj.next_id = next;
-        st.selected_layers = created.clone();
+        super::layer::set_layers(st, created.clone());
         Ok(created)
     })?;
     Ok(json!(new.iter().map(|l| l.0).collect::<Vec<_>>()))
@@ -693,6 +778,7 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
         let mut next = proj.next_id;
         let comp = proj.comp_mut(cid).ok_or(crate::EngineError::NoComp)?;
         let mut created = vec![];
+        let mut map = vec![];
         for id in &ids {
             let Some(i) = comp.layers.iter().position(|l| l.id == *id) else { continue };
             if !(t > comp.layers[i].in_point && t < comp.layers[i].out_point) {
@@ -703,10 +789,14 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
             b.in_point = t;
             comp.layers[i].out_point = t;
             created.push(b.id);
+            map.push((*id, b.id));
             comp.layers.insert(if above { i } else { i + 1 }, b);
         }
+        // A second half whose matte or parent was split too follows that layer's second half,
+        // which is the one alive after the cut; links to layers not split stay as they were.
+        relink_copies(comp, &map);
         proj.next_id = next;
-        st.selected_layers = created.clone();
+        super::layer::set_layers(st, created.clone());
         Ok(created)
     })?;
     Ok(json!(new.iter().map(|l| l.0).collect::<Vec<_>>()))
@@ -781,10 +871,18 @@ fn work_area_cut(s: &mut Session, p: &Value, extract: bool) -> Result<Value> {
         v if v.is_empty() => comp.layers.iter().map(|l| l.id).collect(),
         v => v,
     };
+    let removed: Vec<_> = comp
+        .layers
+        .iter()
+        .filter(|l| !l.switches.locked && l.out_point > a && l.in_point < b && l.in_point >= a && l.out_point <= b && ids.contains(&l.id))
+        .map(|l| l.id)
+        .collect();
+    let remove = prepare_removal(s, cid, comp, &removed);
     let gap = b - a;
     s.edit(if extract { "Extract Work Area" } else { "Lift Work Area" }, None, |proj, st| {
         let mut next = proj.next_id;
         let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
+        remove(c);
         let shift = |l: &mut Layer, d: Tick| {
             l.start_time += d;
             l.in_point += d;
@@ -804,8 +902,6 @@ fn work_area_cut(s: &mut Session, p: &Value, extract: bool) -> Result<Value> {
                     shift(&mut c.layers[i], Tick::ZERO - gap);
                 }
                 i += 1;
-            } else if lin >= a && lout <= b {
-                c.layers.remove(i);
             } else if lin < a && lout > b {
                 // Split around the work area: the layer keeps the head, a copy takes the tail.
                 let mut tail = c.layers[i].clone();
@@ -830,6 +926,8 @@ fn work_area_cut(s: &mut Session, p: &Value, extract: bool) -> Result<Value> {
         }
         let alive: Vec<LayerId> = c.layers.iter().map(|l| l.id).collect();
         st.selected_layers.retain(|l| alive.contains(l));
+        st.selected_props.retain(|(l, _)| !removed.contains(l));
+        st.selected_keys.retain(|k| !removed.contains(&k.layer));
         proj.next_id = next;
         Ok(())
     })?;
@@ -852,7 +950,8 @@ fn select_label_group(s: &mut Session, _: &Value) -> Result<Value> {
         s.state.project_selection = s.project.items.values().filter(|i| items.contains(&i.label)).map(|i| i.id).collect();
         return Ok(json!({"items": s.state.project_selection.len()}));
     }
-    s.state.selected_layers = comp.layers.iter().filter(|l| labels.contains(&l.label)).map(|l| l.id).collect();
+    let group = comp.layers.iter().filter(|l| labels.contains(&l.label)).map(|l| l.id).collect();
+    super::layer::set_layers(&mut s.state, group);
     Ok(json!({"layers": s.state.selected_layers.len()}))
 }
 
@@ -867,16 +966,6 @@ fn purge_caches(s: &mut Session, p: &Value) -> Result<Value> {
     if memory {
         s.layer_cache.clear();
         s.footage.purge();
-    }
-    let mut disk_entries = 0;
-    if disk && let Some(dc) = &s.disk_cache {
-        disk_entries = dc.stats().entries;
-        dc.clear();
-    } else if disk && let Some(h) = &s.storage {
-        // The browser's disk cache (Origin Private File System).
-        disk_entries = h.clear("diskCache").ok().and_then(|r| r["entries"].as_u64()).unwrap_or(0) as usize;
-    }
-    if matches!(what.as_str(), "all" | "image" | "memory" | "memoryAndDisk") {
         effectcraft_effects::roto::purge();
     }
     // The viewers' RAM preview goes with the memory purges (and the 3D one, whose renders it
@@ -884,8 +973,41 @@ fn purge_caches(s: &mut Session, p: &Value) -> Result<Value> {
     if memory || what == "3d" {
         s.events.push(crate::Event::PurgeCaches);
     }
+    if disk && let Some(dc) = &s.disk_cache {
+        let purged = dc.clear();
+        if memory {
+            s.toast("Cleared the memory cache");
+        }
+        let entries = purged.entries();
+        let wait = purged.is_empty() || b_p(p, "wait").unwrap_or(false);
+        let report = s.spawn_cache_task("diskPurge", "Emptying the disk cache", wait, move |ctl| {
+            ctl.message(format!("Deleting {} folders", purged.folder_count()));
+            match purged.delete_counted(|done, total| ctl.progress(done, total)) {
+                // Cancelled with nothing known to be left: a plain cancellation. Otherwise the
+                // files already known to be left are reported as an error, not dropped.
+                Err(0) => Err(crate::render_queue::CANCELLED.to_string()),
+                Ok(left) | Err(left) => Ok(disk_purge_report(left, memory)),
+            }
+        })?;
+        return Ok(match report.get("job") {
+            Some(job) => json!({"purged": what, "diskEntries": entries, "job": job}),
+            None => json!({"purged": what, "diskEntries": entries, "left": report["left"]}),
+        });
+    }
+    let disk_entries = if disk && let Some(h) = &s.storage { h.clear("diskCache").ok().and_then(|r| r["entries"].as_u64()).unwrap_or(0) } else { 0 };
     s.toast(format!("Purged {what} cache"));
     Ok(json!({"purged": what, "diskEntries": disk_entries}))
+}
+
+/// How emptying the disk cache's files went: the toast and `left`, the files that could not be
+/// deleted (also an error, so the toast shows as one).
+fn disk_purge_report(left: u64, memory_cleared: bool) -> Value {
+    if left == 0 {
+        let toast = if memory_cleared { "Cleared the memory and disk caches" } else { "Emptied the disk cache" };
+        return json!({"toast": toast, "left": 0});
+    }
+    let message = format!("{left} disk cache {} could not be deleted", if left == 1 { "file" } else { "files" });
+    json!({"toast": message, "left": left, "errors": [message]})
 }
 
 /// `cache.diskStats`: the disk cache's folder, limit and contents.
@@ -931,10 +1053,7 @@ fn original_path(s: &Session) -> Option<String> {
 /// following links) whose name, and the name it links to, have a media extension the footage
 /// importer takes. Anything else (a folder or app bundle, a script, a shortcut) is refused.
 pub(crate) fn openable_original(path: &str) -> std::result::Result<(), String> {
-    let media = |p: &std::path::Path| {
-        let ext = p.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase).unwrap_or_default();
-        crate::media_browser::kind_of(&p.to_string_lossy()).is_some_and(|k| k != "project") || matches!(ext.as_str(), "pdf" | "ai" | "eps")
-    };
+    let media = |p: &std::path::Path| crate::media_browser::kind_of(&p.to_string_lossy()).is_some_and(|k| k != "project");
     let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
     let real = std::fs::canonicalize(path).map_err(|e| format!("cannot open “{name}”: {e}"))?;
     if !real.is_file() {
@@ -964,8 +1083,24 @@ fn purge(s: &mut Session, _: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!("edit.undo", "Undo", ["Edit"], Some("Cmd+Z"), "{}", can_undo, undo),
-        cmd!("edit.redo", "Redo", ["Edit"], Some("Cmd+Shift+Z"), "{}", can_redo, redo),
+        cmd!(
+            "edit.undo",
+            "Undo",
+            ["Edit"],
+            Some("Cmd+Z"),
+            "{steps?: how many (default 1; stops early when the history runs out, the answer counts them), expect?: state id (from edit.history.list; refused, changing nothing, when it is not the current state)}",
+            can_undo,
+            undo
+        ),
+        cmd!(
+            "edit.redo",
+            "Redo",
+            ["Edit"],
+            Some("Cmd+Shift+Z"),
+            "{steps?: how many (default 1; stops early when nothing is left to redo, the answer counts them), expect?: state id (from edit.history.list; refused, changing nothing, when it is not the current state)}",
+            can_redo,
+            redo
+        ),
         cmd!(
             "edit.cut",
             "Cut",
@@ -1044,11 +1179,11 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("edit.liftWorkArea", "Lift Work Area", ["Edit"], None, "{layers?}", has_comp, lift),
         cmd!("edit.extractWorkArea", "Extract Work Area", ["Edit"], None, "{layers?}", has_comp, extract),
         cmd!("edit.selectAll", "Select All", ["Edit"], Some("Cmd+A"), "{}", has_comp, select_all),
-        cmd!("edit.deselectAll", "Deselect All", ["Edit"], ["Cmd+Shift+A", "F2"], "{}", always_ok, deselect_all),
-        cmd!("edit.label", "Label", ["Edit", "Label"], None, "{label: Red|Yellow|Aqua|…, layers?, keys?, target?: layers}", always_ok, label),
+        cmd!("edit.deselectAll", "Deselect All", ["Edit"], ["Cmd+Shift+A", "F2"], "{}", always, deselect_all),
+        cmd!("edit.label", "Label", ["Edit", "Label"], None, "{label: Red|Yellow|Aqua|…, layers?, keys?, target?: layers}", always, label),
         cmd!("edit.selectLabelGroup", "Select Label Group", ["Edit", "Label"], None, "{}", has_props_or_layers_or_items, select_label_group),
-        cmd!("edit.purgeUndo", "Undo", ["Edit", "Purge"], None, "{}", always_ok, purge),
-        cmd!("edit.purge", "Purge", [], None, "{what?: all|memoryAndDisk|memory|disk|3d|image|snapshot}", always_ok, purge_caches),
+        cmd!("edit.purgeUndo", "Undo", ["Edit", "Purge"], None, "{}", always, purge),
+        cmd!("edit.purge", "Purge", [], None, "{what?: all|memoryAndDisk|memory|disk|3d|image|snapshot, wait?: bool (until deleted)}", always, purge_caches),
         crate::query!("cache.diskStats", "Disk Cache Statistics", "{}", disk_stats),
         cmd!("edit.editOriginal", "Edit Original...", ["Edit"], Some("Cmd+E"), "{}", has_selected_footage, edit_original),
         crate::query!(
@@ -1062,14 +1197,14 @@ pub fn specs() -> Vec<CommandSpec> {
             "Go to History State",
             [],
             None,
-            "{index? (from edit.history.list) | id? | steps? (negative = back along the line)}",
-            always_ok,
+            "{index? (from edit.history.list) | id? | steps? (negative = back along the line), expect?: state id (refused when it is not the current state)}",
+            always,
             history_goto
         ),
     ]
 }
 
-// ---------------------------------------------------------------- History panel
+// History panel
 
 /// `edit.history.list`: every state of the (branching) undo history.
 fn history_list(s: &mut Session, _: &Value) -> Result<Value> {
@@ -1079,9 +1214,11 @@ fn history_list(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 /// `edit.history.goto`: jump to a state by `index` (from `edit.history.list`), `id`, or
-/// `steps` along the working line (negative = back, like Undo).
+/// `steps` along the working line (negative = back, like Undo). With `expect`, the jump is made
+/// only while that state is the current one.
 fn history_goto(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "edit.history.goto";
+    check_expect(s, p, c)?;
     if let Some(n) = p.get("steps").and_then(Value::as_i64) {
         for _ in 0..n.unsigned_abs() {
             let moved = if n < 0 { s.undo() } else { s.redo() };
@@ -1114,10 +1251,6 @@ fn layers_or_text_edit(s: &Session) -> std::result::Result<(), String> {
     if s.state.text_edit.is_some() { super::has_comp(s) } else { has_layers(s) }
 }
 
-fn always_ok(_: &Session) -> std::result::Result<(), String> {
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1129,26 +1262,21 @@ mod tests {
         d
     }
 
-    /// Edit Original opens the footage as a well-formed `file://` URL, whatever its name contains.
+    /// PDF, Illustrator and EPS footage opens in its own app, whatever the extension's case; a
+    /// project file or a folder with such a name does not.
     #[test]
-    fn edit_original_opens_an_encoded_file_url() {
-        let clip = tmp("edit-original-url").join("take #1.mov");
-        std::fs::write(&clip, b"").unwrap();
-        let clip = clip.to_string_lossy().into_owned();
-        let url = super::super::layer_menu::file_url(&clip);
-        assert!(url.ends_with("/take%20%231.mov"), "{url}");
-        let mut s = crate::Session::default();
-        let id = s
-            .edit("add", None, |p, _| {
-                let f = effectcraft_project::Footage { path: clip.clone(), ..Default::default() };
-                Ok(p.add_item("take", effectcraft_color::Label::Lavender, None, effectcraft_project::ItemKind::Footage(f)))
-            })
-            .unwrap();
-        s.state.project_selection = vec![id];
-        s.drain_events();
-        let r = s.execute("edit.editOriginal", json!({})).unwrap();
-        assert_eq!(r["url"], url.as_str());
-        assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::OpenUrl(u) if *u == url)));
+    fn edit_original_opens_vector_documents() {
+        let d = tmp("edit-original-vectors");
+        let files = ["page.pdf", "Logo.AI", "mark.Eps", "plate.epsf", "Preview.EPSI", "comp.ecproj"];
+        for f in files {
+            std::fs::write(d.join(f), b"").unwrap();
+        }
+        std::fs::create_dir_all(d.join("folder.epsf")).unwrap();
+        let ok = |f: &str| super::openable_original(&d.join(f).to_string_lossy()).is_ok();
+        for f in &files[..5] {
+            assert!(ok(f), "{f}");
+        }
+        assert!(!ok("comp.ecproj") && !ok("folder.epsf") && !ok("missing.epsi"));
     }
 
     /// Only regular media files reach the system opener.

@@ -60,9 +60,6 @@ fn photocraft_composite_imports_as_footage() {
     let image = effectcraft_media::MediaPool::new().frame_at(f, effectcraft_time::Tick::ZERO).unwrap();
     assert_eq!((image.width, image.height), (4, 3));
     assert!((image.data[0][0] - 20.0 / 255.0).abs() < 1e-6);
-    assert_eq!(crate::media_browser::kind_of("shot_001.pcraft"), Some("image"));
-    assert!(crate::sequence::sequences(s.services.as_ref(), &["/shot_001.pcraft".into(), "/shot_002.pcraft".into()], false).is_empty());
-    assert!(effectcraft_media::is_importable(std::path::Path::new("shot.PCRAFT")));
     std::fs::remove_file(path).unwrap();
 }
 

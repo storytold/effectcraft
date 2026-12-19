@@ -117,6 +117,9 @@ impl Image {
     /// Bilinear sample at continuous pixel coordinates (pixel centres at +0.5); transparent outside.
     #[inline]
     pub fn sample_bilinear(&self, x: f64, y: f64) -> Px {
+        if !x.is_finite() || !y.is_finite() {
+            return [0.0; 4];
+        }
         let fx = x - 0.5;
         let fy = y - 0.5;
         let x0 = fx.floor();
@@ -125,9 +128,9 @@ impl Image {
         let ty = (fy - y0) as f32;
         let (x0, y0) = (x0 as i64, y0 as i64);
         let a = self.get(x0, y0);
-        let b = self.get(x0 + 1, y0);
-        let c = self.get(x0, y0 + 1);
-        let d = self.get(x0 + 1, y0 + 1);
+        let b = self.get(x0.saturating_add(1), y0);
+        let c = self.get(x0, y0.saturating_add(1));
+        let d = self.get(x0.saturating_add(1), y0.saturating_add(1));
         let mut o = [0.0; 4];
         for i in 0..4 {
             let top = a[i] + (b[i] - a[i]) * tx;
@@ -183,10 +186,18 @@ impl Image {
                 }
             }
         }
-        // Keep premultiplied invariants after ringing.
-        o[3] = o[3].max(0.0);
-        for c in 0..3 {
-            o[c] = o[c].max(0.0);
+        // Ringing can push coverage above 1 at a hard edge (body and ring shares resampled
+        // apart would then cover more than the pixel). Scale the whole pixel back to full
+        // coverage, keeping its straight colour (which may legitimately exceed alpha in HDR);
+        // negative ringing clamps to zero as before.
+        if o[3] > 1.0 {
+            let k = 1.0 / o[3];
+            for c in o.iter_mut() {
+                *c *= k;
+            }
+        }
+        for c in o.iter_mut() {
+            *c = c.max(0.0);
         }
         o
     }
@@ -317,10 +328,11 @@ impl Image {
         });
         out
     }
-    /// From straight-alpha 8-bit RGBA.
+    /// From straight-alpha 8-bit RGBA. If `rgba` is shorter than `width * height * 4`, the
+    /// missing pixels stay transparent; a trailing partial pixel is ignored.
     pub fn from_rgba8(width: u32, height: u32, rgba: &[u8]) -> Image {
         let mut img = Image::new(width, height);
-        img.data.par_iter_mut().zip(rgba.par_chunks(4)).for_each(|(p, s)| {
+        img.data.par_iter_mut().zip(rgba.par_chunks_exact(4)).for_each(|(p, s)| {
             let a = s[3] as f32 / 255.0;
             *p = [s[0] as f32 / 255.0 * a, s[1] as f32 / 255.0 * a, s[2] as f32 / 255.0 * a, a];
         });
@@ -471,6 +483,15 @@ mod tests {
         let img = Image::from_rgba8(2, 2, &src);
         assert_eq!(img.to_rgba8_dithered(), img.to_rgba8());
         assert_eq!(img.to_rgba8_over_dithered([0.0; 3]), img.to_rgba8_over([0.0; 3]));
+    }
+
+    #[test]
+    fn from_rgba8_ignores_a_truncated_trailing_pixel() {
+        let img = Image::from_rgba8(1, 1, &[255, 0]);
+        assert_eq!(img.get(0, 0), [0.0; 4]);
+        let img = Image::from_rgba8(2, 1, &[255, 255, 255, 255, 9, 9]);
+        assert_eq!(img.get(0, 0), [1.0; 4]);
+        assert_eq!(img.get(1, 0), [0.0; 4]);
     }
 
     #[test]

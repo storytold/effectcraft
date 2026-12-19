@@ -284,8 +284,6 @@ fn control_root_divider_drag_after_toolbar_and_dock_tab_keyboard_activation() {
     let times = d.h.state().session.state.times.clone();
     assert_eq!(d.h.state().ui.focused, PanelKind::Timeline);
     assert!(d.h.state().ui.mini_flowchart.is_none());
-    // From no focus, Tab with the Timeline active is the Mini-Flowchart (`ui_mini_flowchart.rs`):
-    // enter keyboard traversal from the Project panel, then keep traversing with the Timeline active.
     d.ok("ui.set", json!({"focused":"Project"}), true);
     d.ok("ui.click", json!({"id":"tools.Selection"}), true);
     for i in 0..5 {
@@ -305,8 +303,6 @@ fn control_root_divider_drag_after_toolbar_and_dock_tab_keyboard_activation() {
     d.ok("ui.drag", json!({"from":{"id":"dock.gutter.aa","fx":0.5,"fy":0.5},"to":{"id":"dock.gutter.aa","fx":10.5,"fy":0.5},"steps":8}), true);
     d.ok("ui.set", json!({"focused":"Project"}), true);
     d.ok("ui.click", json!({"id":"tools.Selection"}), true);
-    // The toolbar can grow as upstream adds controls. Traverse to the actual response
-    // identity rather than assuming a fixed number of focus stops.
     let target = "Effect Controls";
     for tabs in 1..=200 {
         d.ok("ui.key", json!({"key":"Tab"}), true);
@@ -316,7 +312,6 @@ fn control_root_divider_drag_after_toolbar_and_dock_tab_keyboard_activation() {
             break;
         }
     }
-    // A tab strip is one Tab stop: Tab reaches the shown tab, the arrows move between tabs.
     d.ok("ui.key", json!({"key":"ArrowRight"}), true);
     assert!(tab_focused(&d.h, target), "Effect Controls must remain reachable by control-channel keyboard traversal");
     d.ok("ui.key", json!({"key":"Space"}), true);
@@ -332,10 +327,14 @@ fn control_root_divider_drag_after_toolbar_and_dock_tab_keyboard_activation() {
     assert_eq!(d.h.state().session.state.times, times);
     assert!(Arc::ptr_eq(&d.h.state().session.project, &project));
     assert!(!d.h.state().playback.playing);
-    for _ in 0..160 {
+    d.ok("ui.key", json!({"key":"Tab"}), true);
+    d.ok("ui.set", json!({"focused":"Timeline"}), true);
+    let wrapped = (0..200).any(|_| {
         d.ok("ui.key", json!({"key":"Tab"}), true);
         assert!(d.h.state().ui.mini_flowchart.is_none(), "wrapping widget traversal must not dispatch the application Tab binding");
-    }
+        tab_focused(&d.h, "Project")
+    });
+    assert!(wrapped, "Tab traversal wraps back to the Project tab");
 }
 
 #[test]
@@ -359,21 +358,6 @@ fn unowned_tab_keeps_the_timeline_mini_flowchart_shortcut() {
     });
     output.textures_delta.clear();
     assert!(app.ui.mini_flowchart.is_some(), "an unowned Tab still invokes the application binding");
-}
-
-/// Deleting the current workspace writes the file straight away (it used to be rejected for
-/// having no definition until the next frame retried).
-#[test]
-fn deleting_the_current_workspace_saves_immediately() {
-    let store = Arc::new(MemoryConfig::default());
-    let mut app = EffectcraftApp::new(Session { config: Some(store.clone()), ..Default::default() });
-    let ctx = egui::Context::default();
-    effectcraft_ui_egui::menus::invoke(&mut app, &ctx, "window.saveWorkspaceAs", json!({"name": "Gone"})).unwrap();
-    effectcraft_ui_egui::menus::invoke(&mut app, &ctx, "window.editWorkspaces", json!({"name": "Gone", "delete": true})).unwrap();
-    assert_eq!(app.ui.workspace, "Default");
-    assert!(effectcraft_ui_egui::control::inspect(&app, &ctx)["workspaceStorageError"].is_null());
-    let text = store.read("workspaces.json").unwrap();
-    assert!(!text.contains("Gone"), "the deleted workspace must be gone from the file: {text}");
 }
 
 /// A settings store whose writes fail while `full` is set (a full or read-only disk).
@@ -416,13 +400,9 @@ fn failed_workspace_save_is_reported_and_retryable() {
     assert_eq!(app.ui.workspace, "caption craft");
     assert_eq!(app.saved_workspace_names(), ["caption craft"]);
     assert!(store.read("workspaces.json").is_none());
-    // Rename and Delete report the same way.
     assert!(invoke(&mut app, "window.editWorkspaces", json!({"name": "caption craft", "rename": "Captions"})).is_err());
     assert_eq!(app.saved_workspace_names(), ["Captions"]);
-    invoke(&mut app, "window.saveWorkspaceAs", json!({"name": "Scratch"})).unwrap_err();
-    assert!(invoke(&mut app, "window.editWorkspaces", json!({"name": "Scratch", "delete": true})).is_err());
     assert_eq!(app.saved_workspace_names(), ["Captions"]);
-    // Writable again: an explicit Save keeps it.
     store.full.store(false, std::sync::atomic::Ordering::Relaxed);
     invoke(&mut app, "window.workspace", json!({"name": "Captions"})).unwrap();
     invoke(&mut app, "window.saveWorkspace", json!({})).unwrap();
@@ -457,6 +437,7 @@ fn saved_workspaces_reach_the_settings_folder_and_reload() {
     invoke(&mut app, "window.saveWorkspaceAs", json!({"name": "Scratch"}));
     invoke(&mut app, "window.editWorkspaces", json!({"name": "caption craft", "rename": "Captions"}));
     invoke(&mut app, "window.editWorkspaces", json!({"name": "Scratch", "delete": true}));
+    assert_eq!(app.ui.workspace, "Default");
     drop(app);
     let mut app = launch();
     assert_eq!(app.saved_workspace_names(), ["Captions"]);

@@ -3,8 +3,14 @@
 //! pickers, a small deterministic RNG and per-pixel helpers.
 
 use effectcraft_color::{luminance, rgb_to_hsl};
+use effectcraft_keyframe::Value;
+use effectcraft_project::build::Ids;
+use effectcraft_project::{ParamUi, Property};
 use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
+
+use crate::warp_stab::param;
+use crate::{Buf, EffectCtx, Params};
 
 /// Below this many pixels, `Plane::transpose` and `Plane::map_rows` run on the calling thread:
 /// the rayon dispatch costs more than the work on small crops (the Match Grain sample boxes).
@@ -926,6 +932,77 @@ pub fn poly_point_at(pts: &[[f64; 2]], closed: bool, s: f64) -> ([f64; 2], [f64;
         rem -= l;
     }
     (pts[n - 1], [1.0, 0.0])
+}
+
+/// Premultiplied "over": `src` on top of `dst`.
+#[inline]
+pub(crate) fn over(dst: Px, src: Px) -> Px {
+    let k = 1.0 - src[3];
+    [src[0] + dst[0] * k, src[1] + dst[1] * k, src[2] + dst[2] * k, src[3] + dst[3] * k]
+}
+
+pub(crate) fn norm3(v: [f64; 3]) -> [f64; 3] {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
+    [v[0] / l, v[1] / l, v[2] / l]
+}
+
+pub(crate) fn dims_xy(dim: u32) -> (f64, f64) {
+    match dim {
+        1 => (1.0, 0.0),
+        2 => (0.0, 1.0),
+        _ => (1.0, 1.0),
+    }
+}
+
+pub(crate) fn passthrough(_: &EffectCtx, b: Buf) -> Buf {
+    b
+}
+
+pub(crate) fn hidden(ids: &mut Ids, m: &str, v: Value) -> Property {
+    let mut p = ids.prop(m, m, v).with_ui(ParamUi::Hidden);
+    p.static_only = true;
+    p
+}
+
+pub(crate) fn fnv(h: &mut u64, bytes: &[u8]) {
+    for b in bytes {
+        *h ^= *b as u64;
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+}
+
+pub(crate) type JsonCache<T> = std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<T>>>>;
+
+pub(crate) fn parsed<T>(cache: &JsonCache<T>, j: &str, cap: usize, parse: impl FnOnce(&str) -> Option<T>) -> Option<std::sync::Arc<T>> {
+    let mut h = 0xcbf2_9ce4_8422_2325;
+    fnv(&mut h, j.as_bytes());
+    let c = cache.get_or_init(Default::default);
+    if let Some(d) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&h) {
+        return Some(d.clone());
+    }
+    let d = std::sync::Arc::new(parse(j)?);
+    let mut m = c.lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() > cap {
+        m.clear();
+    }
+    m.insert(h, d.clone());
+    Some(d)
+}
+
+pub(crate) fn f(params: &Params, id: &str) -> f64 {
+    param(params, id).map(Value::as_f64).unwrap_or(0.0)
+}
+pub(crate) fn e(params: &Params, id: &str) -> u32 {
+    param(params, id).map(Value::as_enum).unwrap_or(0)
+}
+pub(crate) fn b(params: &Params, id: &str) -> bool {
+    param(params, id).map(Value::as_bool).unwrap_or(false)
+}
+pub(crate) fn s<'a>(params: &'a Params, id: &str) -> &'a str {
+    match param(params, id) {
+        Some(Value::Str(s)) => s,
+        _ => "",
+    }
 }
 
 #[cfg(test)]
