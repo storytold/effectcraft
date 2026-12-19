@@ -27,6 +27,8 @@ pub struct ExportJob<'a> {
     pub project: &'a Project,
     pub footage: &'a dyn FootageSource,
     pub expr: Option<&'a dyn ExprHost>,
+    /// A private timeline folder can gain external references while the job runs.
+    pub staged_timeline: bool,
     pub item: &'a RenderQueueItem,
     /// GPU compositor to render with when the project's renderer is Mercury GPU Acceleration.
     pub accel: Option<&'a dyn effectcraft_render::Accelerator>,
@@ -118,10 +120,19 @@ pub trait Exporter: Send + Sync {
     fn supports_skip_existing(&self, _settings: &effectcraft_project::render_queue::RenderSettings) -> bool {
         false
     }
-    /// Render and write one item (blocking). `progress(done, total)` returns `false` to cancel;
-    /// a cancelled export removes the files it opened for that output and returns `Err("cancelled")`.
+    /// Render and write one item (blocking). When `progress(done, total)` returns `false`,
+    /// return `Err("cancelled")` and clean up the output. For a staged timeline movie,
+    /// leave files in place because another project may already reference them.
+    /// The timeline owner removes only empty staging directories.
     /// Completed earlier queue items and unrelated files must be preserved.
     fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String>;
+    /// Render a timeline movie privately, without publishing it to the browser's download queue.
+    /// Its memory may grow to `budget` bytes, what the timeline's earlier movies left: a write
+    /// past it fails before memory grows, with [`TIMELINE_MOVIES_TOO_LARGE`].
+    #[cfg(target_arch = "wasm32")]
+    fn timeline_movie(&self, _job: &ExportJob, _budget: u64, _progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(ExportResult, Vec<u8>), String> {
+        Err("this exporter cannot stage timeline movies".into())
+    }
     /// [`Exporter::export`] as a future: renders whose GPU readbacks are deferred (a browser
     /// job worker's WebGPU device) await the device between a frame's passes. The default runs
     /// the blocking export.
@@ -135,6 +146,13 @@ pub type LocalFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output =
 
 /// The error string an [`Exporter`] returns when cancelled.
 pub const CANCELLED: &str = "cancelled";
+
+/// Most bytes a browser timeline export's pre-rendered movies may hold, all together: the
+/// archive, the transfer and the download blob need memory too.
+pub const TIMELINE_MOVIES_BUDGET: u64 = 256 << 20;
+
+/// The error of a timeline movie that would pass [`TIMELINE_MOVIES_BUDGET`].
+pub const TIMELINE_MOVIES_TOO_LARGE: &str = "timeline movies exceed 256 MiB. Export a shorter composition or use the desktop app";
 
 /// Live progress of a render job (serde for agents / the control channel).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -490,6 +508,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 project: &w.project,
                 footage: w.footage.as_ref(),
                 expr: w.expr.as_deref(),
+                staged_timeline: false,
                 accel: w.accel.as_deref(),
                 item: mitem,
                 path,

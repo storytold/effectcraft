@@ -73,6 +73,13 @@ pub trait Services: Send + Sync {
     fn allows(&self, _path: &str) -> bool {
         true
     }
+    /// Offer the timeline and its staged media together, after every required picture succeeded.
+    /// Return the offered archive name and, if its files could not also be
+    /// installed in the tab, the reason. An error means no archive was offered.
+    #[cfg(target_arch = "wasm32")]
+    fn write_timeline(&self, _path: &str, _data: &[u8], _movies: Vec<(String, Vec<u8>)>) -> std::io::Result<(String, Option<String>)> {
+        Err(std::io::Error::other("this host cannot publish timeline movies"))
+    }
     /// Whether a file exists (the background footage check after open).
     fn exists(&self, path: &str) -> bool {
         std::path::Path::new(path).exists()

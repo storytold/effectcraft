@@ -53,7 +53,7 @@ use effectcraft_render::{ExprHost, FootageSource};
 
 pub use effectcraft_project::render_queue;
 pub use effectcraft_project::render_queue::StorageQuota;
-pub use out::Sink;
+pub use out::{Sink, SinkBudget};
 pub(crate) use pipeline::Cx;
 pub use pipeline::{CACHE_BUDGET, GPU_INFLIGHT_MAX, RENDERER_ENV, auto_gpu_frames, pick_renderer};
 
@@ -122,6 +122,9 @@ pub struct JobOptions<'a> {
     pub log: RenderLog,
     /// What the log calls the job (e.g. "#2 Main Comp").
     pub label: String,
+    /// A staged timeline movie can acquire another owner before the encoder returns.
+    /// Keep the staging folder's contents on cancellation or failure.
+    pub staged_timeline: bool,
     /// Free-space hook for Use Storage Overflow (`None`: never full).
     pub storage: Option<&'a dyn StorageQuota>,
     /// Overflow folders, in order.
@@ -150,6 +153,11 @@ pub struct JobOptions<'a> {
     /// in the memory accountant's common budget, so together with the other caches they stay
     /// within it. `None`: [`CACHE_BUDGET`].
     pub cache_budget: Option<usize>,
+    /// Memory the job's [`Sink`] files may grow to, shared with any other job given the same
+    /// budget (`None`: no limit). A write past it fails the job and nothing over budget is
+    /// delivered. If rendering already failed, a diagnostic that does not fit is omitted
+    /// without replacing that error. File-system jobs ignore the budget.
+    pub sink_budget: Option<&'a SinkBudget>,
 }
 
 /// The layer caches of a Render Queue run (see [`JobOptions::caches`]): one per compositor,
@@ -262,7 +270,7 @@ pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> 
     // A cancelled or failed export leaves none of the files it opened: a file at the output
     // path means a finished render. Removed before the log is written, which is not a render.
     let cancelled = matches!(r, Err(ExportError::Cancelled));
-    r = r.map_err(|e| match cx.remove_written_outputs() {
+    r = r.map_err(|e| match cleanup_outputs(&cx) {
         None => e,
         Some(why) => e.with_unremoved(&why),
     });
@@ -273,7 +281,7 @@ pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> 
     if let Some(t) = &timing {
         log::info!(target: "effectcraft_export", "{}: {}", cx.job.options.label, t.summary());
     }
-    let log = cx.write_log(&r, wall, timing.as_ref().or(unfinished.as_ref()));
+    let log = cx.write_log(&r, wall, timing.as_ref().or(unfinished.as_ref()))?;
     if let Ok(rep) = &mut r {
         rep.timing = timing.unwrap_or_default();
         rep.log = log;
@@ -299,10 +307,17 @@ impl Drop for RenderEnd<'_> {
 /// `export_with` returns; `export_async` handles its result itself.
 struct RemoveOutputs<'a, 'b>(Option<&'a Cx<'b>>);
 
+fn cleanup_outputs(cx: &Cx<'_>) -> Option<String> {
+    if cx.job.options.staged_timeline {
+        return None;
+    }
+    cx.remove_written_outputs()
+}
+
 impl Drop for RemoveOutputs<'_, '_> {
     fn drop(&mut self) {
         if let Some(cx) = self.0
-            && let Some(why) = cx.remove_written_outputs()
+            && let Some(why) = cleanup_outputs(cx)
         {
             log::warn!(target: "effectcraft_export", "{}: cannot remove partial output {why}", cx.job.options.label);
         }

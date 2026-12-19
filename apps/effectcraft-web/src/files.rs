@@ -596,6 +596,11 @@ impl Services for WebServices {
         }
         download(file_name(path), data).map_err(|e| std::io::Error::other(format!("download failed: {e:?}")))
     }
+    fn write_timeline(&self, path: &str, data: &[u8], movies: Vec<(String, Vec<u8>)>) -> std::io::Result<(String, Option<String>)> {
+        let mut files: Vec<_> = movies.into_iter().map(|(name, bytes)| (name, Arc::<[u8]>::from(bytes))).collect();
+        files.push((path.to_owned(), data.into()));
+        STORE.publish_timeline(files, |name, archive| download(name, archive).map_err(|e| std::io::Error::other(format!("download failed: {e:?}"))))
+    }
     fn store_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
         put(path, data.into());
         // A job worker's files (Content-Aware Fill) go to the page's storage.
