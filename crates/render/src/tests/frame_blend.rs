@@ -484,9 +484,9 @@ fn a_called_off_vector_draw_latches_no_failure() {
 fn strict_vector_draw_requires_the_selected_ordinary_picture() {
     for (proxy, comp) in [(false, false), (true, false), (true, true)] {
         let (mut p, cid) = setup_rated(FrameBlend::Off, (16, 8), FrameRate::FPS_30, None);
-        let source = p.comp(cid).unwrap().layers[0].source;
+        let source = &p.comp(cid).unwrap().layers[0].source;
         assert!(matches!(source, LayerSource::Footage { .. }), "footage layer");
-        let LayerSource::Footage { item: id } = source else { return };
+        let LayerSource::Footage { item: id } = *source else { return };
         let item = p.item_mut(id).unwrap();
         assert!(matches!(item.kind, ItemKind::Footage(_)), "footage item");
         let ItemKind::Footage(f) = &mut item.kind else { return };
