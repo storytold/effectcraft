@@ -288,6 +288,8 @@ fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let focused = ctx.input(|i| i.focused);
     let tex_id = egui::Id::unique("video-preview-tex");
     if !video_preview_active(app, focused) {
+        // Not shown this frame, so egui closes the window; showing it again opens a new one.
+        ctx.data_mut(|d| d.remove::<bool>(egui::Id::unique("video-preview-open")));
         if !app.session.prefs.video.enable_output {
             release_native_video(app);
             ctx.data_mut(|d| d.remove::<(FrameKey, egui::TextureHandle)>(tex_id));
@@ -323,14 +325,18 @@ fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let title =
         format!("Video Preview — {}", app.session.active_comp_id().and_then(|c| app.session.project.item(c)).map(|i| i.name.clone()).unwrap_or_default());
 
-    let mut builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([960.0, 540.0]);
-
-    if v.device == "fullscreen" {
-        builder = builder.with_fullscreen(true);
-    }
+    let open_id = egui::Id::unique("video-preview-open");
+    let opening = !ctx.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+    ctx.data_mut(|d| d.insert_temp(open_id, true));
+    let builder = preview_builder(&v, title, opening);
 
     let mut closed = false;
-    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("effectcraft-video-preview"), builder, |vctx, _| {
+    let mut seen = None;
+    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("effectcraft-video-preview"), builder, |vctx, class| {
+        // An embedded viewport (no second window on this platform) has the main window's rect.
+        if class != egui::ViewportClass::EmbeddedWindow {
+            seen = vctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
+        }
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(vctx, |ui| {
             let area = ui.max_rect();
             if let Some((id, size)) = native.or_else(|| tex.as_ref().map(|t| (t.id(), t.size()))) {
@@ -345,7 +351,77 @@ fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
         }
     });
 
+    let last_id = egui::Id::unique("video-preview-last-position");
+    let last = ctx.data_mut(|d| d.remove_temp::<egui::Pos2>(last_id));
+    if let Some(p) = seen {
+        ctx.data_mut(|d| d.insert_temp(last_id, p));
+    }
+    if let Some(p) = settled_move(&v, seen, last) {
+        let pos = Value::Array(vec![Value::from(p.x), Value::from(p.y)]);
+        if let Err(e) = app.set_pref("video.windowPosition", pos) {
+            app.ui.status = e;
+        }
+    }
+
     if closed && let Err(e) = app.set_pref("video.enableOutput", Value::Bool(false)) {
         app.ui.status = e;
+    }
+}
+
+/// The saved Video Preview position (`video.windowPosition`), if it holds one.
+fn saved_position(v: &effectcraft_engine::prefs::Video) -> Option<egui::Pos2> {
+    match v.window_position[..] {
+        [x, y] if x.is_finite() && y.is_finite() => Some(egui::pos2(x, y)),
+        _ => None,
+    }
+}
+
+/// The Video Preview window. It opens where it last was, so full screen comes back on that
+/// monitor (#3839). The position goes only into the frame that opens it: on later frames a
+/// changed position would move the window to where it already is.
+fn preview_builder(v: &effectcraft_engine::prefs::Video, title: String, opening: bool) -> egui::ViewportBuilder {
+    let mut builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([960.0, 540.0]);
+    if opening && let Some(p) = saved_position(v) {
+        builder = builder.with_position(p);
+    }
+    if v.device == "fullscreen" {
+        builder = builder.with_fullscreen(true);
+    }
+    builder
+}
+
+/// The position to save once the window has moved: where it is now (`seen`) when it was there a
+/// frame ago too (`last`, so a drag isn't saved every frame) and that isn't the saved one.
+fn settled_move(v: &effectcraft_engine::prefs::Video, seen: Option<egui::Pos2>, last: Option<egui::Pos2>) -> Option<egui::Pos2> {
+    let p = seen.filter(|p| p.is_finite() && Some(*p) == last)?;
+    saved_position(v).is_none_or(|s| s.distance(p) >= 0.5).then_some(p)
+}
+
+#[cfg(test)]
+mod video_position_tests {
+    use super::*;
+
+    /// #3839: the Video Preview window remembers the monitor it was moved to. A settled move is
+    /// saved, survives a settings reload, and the next launch opens the window there.
+    #[test]
+    fn video_preview_reopens_where_it_was_moved() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.prefs.video.device = "fullscreen".into();
+        let fresh = preview_builder(&app.session.prefs.video, String::new(), true);
+        assert_eq!(fresh.position, None);
+
+        // On a monitor left of the main one.
+        let moved = egui::pos2(-1920.0, 40.0);
+        assert_eq!(settled_move(&app.session.prefs.video, Some(moved), None), None, "a drag in progress isn't saved");
+        let p = settled_move(&app.session.prefs.video, Some(moved), Some(moved)).expect("a settled move is saved");
+        app.set_pref("video.windowPosition", Value::Array(vec![Value::from(p.x), Value::from(p.y)])).unwrap();
+        assert_eq!(settled_move(&app.session.prefs.video, Some(moved), Some(moved)), None, "an unchanged position isn't saved again");
+
+        let relaunched = effectcraft_engine::prefs::Prefs::from_json(&app.session.prefs.to_json());
+        let builder = preview_builder(&relaunched.video, String::new(), true);
+        assert_eq!(builder.position, Some(moved));
+        assert_eq!(builder.fullscreen, Some(true));
+        // Once open, the window isn't sent back there.
+        assert_eq!(preview_builder(&relaunched.video, String::new(), false).position, None);
     }
 }
