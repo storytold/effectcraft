@@ -86,8 +86,8 @@ pub(super) fn project_clipped(m: &Mat3, poly: &[[f64; 2]]) -> Vec<[f64; 2]> {
 /// Length of each 3D gizmo arrow in layer units, so it spans 60 screen px whatever the layer's net
 /// scale (its own and its parents') is (#1910). `w` is the layer's world matrix, `pc` the projection
 /// times `w` and `origin` the anchor: the world length is corrected until the arrow really covers
-/// 60 px on screen, also under perspective. An axis that (nearly) points at the camera, which shows far
-/// shorter than the other axes do, keeps its world length.
+/// 60 px on screen, also under perspective. An axis that (nearly) points at the camera, which at the
+/// anchor shows far shorter than the other axes do, keeps its world length unless that covers more than 60 px.
 pub(super) fn gizmo_axis_lengths(
     w: &effectcraft_engine::geom::Mat4,
     pc: &effectcraft_engine::geom::Mat4,
@@ -103,13 +103,14 @@ pub(super) fn gizmo_axis_lengths(
     let world = units.map(|u| {
         let k = w.apply_vec(u).length();
         let len = if k.is_finite() && k > 1e-9 { base / k } else { base };
-        (len, shown(u, len))
+        (len, shown(u, len), shown(u, len * 0.01))
     });
-    // The longest on-screen axis tells the view's own scale (an orthographic view zoomed out shows every axis short).
-    let reference = world.iter().fold(0.0, |m, &(_, s)| f64::max(m, s));
+    // The longest axis tells the view's own scale (an orthographic view zoomed out shows every axis short). Only the
+    // start of each axis counts: one that runs up to the near plane covers a huge length on screen.
+    let reference = world.iter().fold(0.0, |m, &(_, _, start)| f64::max(m, start));
     std::array::from_fn(|i| {
-        let (len, s) = world[i];
-        if s > 0.0 && s >= 0.2 * reference { length_for_shown(len, base, |l| shown(units[i], l)) } else { len }
+        let (len, full, start) = world[i];
+        if full > base || (start > 0.0 && start >= 0.2 * reference) { length_for_shown(len, base, |l| shown(units[i], l)) } else { len }
     })
 }
 

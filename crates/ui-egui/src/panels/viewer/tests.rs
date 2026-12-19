@@ -181,6 +181,12 @@ fn gizmo_arrows_cover_60_px_under_perspective_and_in_a_zoomed_out_view() {
     let l = gizmo_axis_lengths(&turned, &pc, o, 1.0);
     assert!((covered(&pc, vec3(1.0, 0.0, 0.0), l[0]) - 60.0).abs() < 1e-6, "{l:?}");
     assert!((covered(&pc, vec3(0.0, 1.0, 0.0), l[1]) - 60.0).abs() < 1e-6, "{l:?}");
+    // X runs almost straight at the camera and covers a huge length at the near plane; Y is still sized to 60 px.
+    let steep = Mat4([[0.1, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+    let pc = Mat4([[10.0, 0.0, 0.0, 0.0], [0.0, 100.0, 0.0, 0.0], [-1.0, 0.0, 1.0, 0.0], [-1.0, 0.0, 1.0, 60.0]]);
+    let l = gizmo_axis_lengths(&steep, &pc, o, 1.0);
+    assert!((covered(&pc, vec3(1.0, 0.0, 0.0), l[0]) - 60.0).abs() < 1e-6, "{l:?}");
+    assert!((covered(&pc, vec3(0.0, 1.0, 0.0), l[1]) - 60.0).abs() < 1e-6, "{l:?}");
     // An orthographic view at 10 %: the in-plane axes show 6 px at their world length and are lengthened to 60 px;
     // the axis pointing at the camera shows nothing and keeps its world length.
     let id = Mat4([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
