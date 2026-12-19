@@ -129,7 +129,10 @@ pub(crate) fn import_effects<'f, 'a>(
             // fidelity loss, so importing it takes the usual opt-in.
             if crate::import::placeholder::is_pseudo(fx.match_name()) {
                 if !crate::import::placeholder::fully_addressable(&params) {
-                    col.lose_with(LossCategory::Effects, || {
+                    // Named once per match name, in a group of its own (apart from missing
+                    // plug-ins), so many other losses cannot hide it (#3365).
+                    let key = format!("{} (kept flat)", fx.match_name());
+                    col.lose_unmapped_effect(&key, || {
                         format!(
                             "{}: '{}' pseudo effect '{shown}' ({}) kept flat: an expression addressing its controls by match name, or by a numeric index that counts twirl-down groups, can resolve differently",
                             cx.comp,
