@@ -318,7 +318,9 @@ fn a_worker_failure_belongs_to_the_item_after_the_last_finished_one() {
     inbox.push(WorkerReply::Render { state: JobState { current: Some(a), ..Default::default() } });
     s.poll_render();
     // Progress snapshots are throttled: none names `b` before its transfer fails.
-    inbox.push(WorkerReply::Item { update: ItemUpdate::Finished { id: a, status: RenderStatus::Done, seconds: 1.0, output: None, timing: None } });
+    inbox.push(WorkerReply::Item {
+        update: ItemUpdate::Finished { id: a, status: RenderStatus::Done, seconds: 1.0, output: None, reused_exr_frames: false, timing: None },
+    });
     inbox.push(WorkerReply::Item { update: ItemUpdate::Started { id: b, unix: 2 } });
     inbox.push(WorkerReply::Failed { error: "could not receive output".into() });
     inbox.push(WorkerReply::Done);
@@ -339,7 +341,14 @@ fn the_completion_toast_reports_a_failure_applied_by_an_earlier_poll() {
     let inbox = remote_job(&mut s, vec![id]);
     inbox.push(WorkerReply::Item { update: ItemUpdate::Started { id, unix: 1 } });
     inbox.push(WorkerReply::Item {
-        update: ItemUpdate::Finished { id, status: RenderStatus::Failed("downloads full".into()), seconds: 1.0, output: None, timing: None },
+        update: ItemUpdate::Finished {
+            id,
+            status: RenderStatus::Failed("downloads full".into()),
+            seconds: 1.0,
+            output: None,
+            reused_exr_frames: false,
+            timing: None,
+        },
     });
     s.poll_render();
     assert!(s.render_job.is_some(), "the job is still waiting for Done");
