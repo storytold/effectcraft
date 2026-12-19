@@ -216,6 +216,7 @@ impl EffectcraftApp {
     /// Apply the engine events drained this tick: open a comp, show a toast, open a URL, run a frontend command,
     /// purge frame caches or copy an image; command and clipboard failures go to `app.ui.status`.
     pub(crate) fn handle_events(&mut self, ctx: &egui::Context) {
+        let mut source_reloaded = false;
         for ev in self.session.drain_events() {
             match ev {
                 effectcraft_engine::Event::OpenComp(c) => {
@@ -247,7 +248,12 @@ impl EffectcraftApp {
                     // open, Edit ▸ Purge), whose disk peaks stay usable.
                     let reloads = self.session.footage_reloads.load(std::sync::atomic::Ordering::Relaxed);
                     let reloaded = self.session.take_reloaded_paths();
-                    self.waveforms.invalidate_all(&self.session.project, self.session.script_ui.project_epoch, reloads, &reloaded);
+                    // One reload queues several purges (a reload, then its changed paths):
+                    // the first takes all the paths and classifies the drain, and the rest
+                    // would read as generic purges and drop every clip's request.
+                    if !source_reloaded {
+                        source_reloaded = self.waveforms.invalidate_all(&self.session.project, self.session.script_ui.project_epoch, reloads, &reloaded);
+                    }
                     crate::panels::project::forget_thumbnails(ctx);
                     crate::property_display::forget(ctx);
                     // (frames made after it get keys of their own: see `Self::purge_stamp`)

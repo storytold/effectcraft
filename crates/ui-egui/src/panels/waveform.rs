@@ -233,7 +233,11 @@ impl Cache {
     /// a source reload retires and marks only the items reading one of them (their footage,
     /// sequence frames or proxy), keeps every other request, and keeps each retired
     /// request's summary visible until its replacement read finishes.
-    pub(crate) fn invalidate_all(&self, project: &Project, epoch: u64, reloads: u64, reloaded: &BTreeSet<String>) {
+    ///
+    /// Returns whether the purge was a source reload, so the caller can skip the purges
+    /// that the same reload queued after it in one drain (they see unchanged counters
+    /// and would otherwise read as generic ones, dropping every clip's request).
+    pub(crate) fn invalidate_all(&self, project: &Project, epoch: u64, reloads: u64, reloaded: &BTreeSet<String>) -> bool {
         let source_reload = match self.purge_seen.lock() {
             Ok(mut seen) => {
                 let source = seen.is_some_and(|(seen_epoch, seen_reloads)| seen_epoch == epoch && seen_reloads != reloads);
@@ -242,10 +246,10 @@ impl Cache {
             }
             Err(_) => false,
         };
-        let (Ok(mut m), Ok(mut offline), Ok(mut kept)) = (self.map.lock(), self.offline.lock(), self.kept.lock()) else { return };
+        let (Ok(mut m), Ok(mut offline), Ok(mut kept)) = (self.map.lock(), self.offline.lock(), self.kept.lock()) else { return source_reload };
         if !source_reload {
             m.clear();
-            return;
+            return false;
         }
         let reads = |f: &Footage| std::iter::once(&f.path).chain(&f.sequence).any(|p| reloaded.contains(p));
         let items: Vec<ItemId> = project
@@ -269,6 +273,7 @@ impl Cache {
             // successful decode may clear this one.
             offline.insert(item, Arc::new(AtomicBool::new(true)));
         }
+        true
     }
 }
 
@@ -1196,6 +1201,41 @@ mod tests {
         assert!(!recovering(&app, unrequested).load(Ordering::Relaxed), "a generic purge after an import marked an unrequested clip");
     }
 
+    /// One reload queues two purges (the reload's and its changed paths'), drained together.
+    /// The second sees unchanged counters, but must not read as a generic purge that drops
+    /// the requests of clips whose files were not reloaded.
+    #[test]
+    fn second_purge_of_one_reload_keeps_other_clips_waveforms() {
+        let mut app = EffectcraftApp::new(Default::default());
+        let ctx = egui::Context::default();
+        let f = Footage { path: "changed.mpg".into(), has_audio: true, ..Default::default() };
+        let project = Arc::make_mut(&mut app.session.project);
+        let changed = project.add_item("changed", Label::None, None, ItemKind::Footage(f.clone()));
+        let other = project.add_item("other", Label::None, None, ItemKind::Footage(Footage { path: "other.mpg".into(), ..f.clone() }));
+        let epoch = app.session.script_ui.project_epoch;
+        app.waveforms.observe(&app.session.project, &ctx, epoch, 0);
+        for (item, path) in [(changed, "changed.mpg"), (other, "other.mpg")] {
+            let entry = Entry {
+                key: PeakKey::new(item, &f),
+                path: path.to_owned(),
+                retries: 0,
+                previous: None,
+                result: Arc::default(),
+                retry: Arc::default(),
+                source: Arc::default(),
+            };
+            app.waveforms.map.lock().unwrap().insert(item, entry);
+        }
+        // What `forget_media` leaves behind, twice.
+        app.session.reloaded_paths.lock().unwrap().insert("changed.mpg".to_owned());
+        app.session.footage_reloads.fetch_add(1, Ordering::Relaxed);
+        app.session.events.extend([effectcraft_engine::Event::PurgeCaches, effectcraft_engine::Event::PurgeCaches]);
+        app.handle_events(&ctx);
+        let map = app.waveforms.map.lock().unwrap();
+        assert!(!map.contains_key(&changed), "the reloaded clip kept its request");
+        assert!(map.contains_key(&other), "the second purge of one reload dropped an unrelated clip's request");
+    }
+
     /// Queued source checks coalesce by item, and the checker reports a removal only
     /// when it actually retired a request (the repaint condition).
     #[test]
@@ -1275,36 +1315,45 @@ mod tests {
         let src = dir.path().join("clip.mpg");
         std::fs::write(&src, b"one").unwrap();
         let path = src.to_str().unwrap().to_owned();
+        let untouched = dir.path().join("other.mpg");
+        std::fs::write(&untouched, b"one").unwrap();
+        let other = untouched.to_str().unwrap().to_owned();
         let mut app = EffectcraftApp::new(Default::default());
-        let f = Footage { path: path.clone(), has_audio: true, ..Default::default() };
-        let key = PeakKey::new(ItemId(0), &f);
-        let item = Arc::make_mut(&mut app.session.project).add_item("clip", Label::None, None, ItemKind::Footage(f));
-        let key = PeakKey { item, ..key };
-        // The request as its worker left it, without starting a decode.
-        let source = Arc::new(OnceLock::from(media_cache::source(&path).unwrap()));
-        let entry = Entry { key, path: path.clone(), retries: 0, previous: None, result: Arc::default(), retry: Arc::default(), source };
-        app.waveforms.map.lock().unwrap().insert(item, entry);
-        let edit = |app: &mut EffectcraftApp| {
-            let _ = Arc::make_mut(&mut app.session.project);
-            app.waveforms.observe(&app.session.project, &egui::Context::default(), 0, 0);
+        let add = |app: &mut EffectcraftApp, name: &str, path: &str| {
+            let f = Footage { path: path.to_owned(), has_audio: true, ..Default::default() };
+            let key = PeakKey::new(ItemId(0), &f);
+            let item = Arc::make_mut(&mut app.session.project).add_item(name, Label::None, None, ItemKind::Footage(f));
+            // The request as its worker left it, without starting a decode.
+            let source = Arc::new(OnceLock::from(media_cache::source(path).unwrap()));
+            let entry = Entry {
+                key: PeakKey { item, ..key },
+                path: path.to_owned(),
+                retries: 0,
+                previous: None,
+                result: Arc::default(),
+                retry: Arc::default(),
+                source,
+            };
+            app.waveforms.map.lock().unwrap().insert(item, entry);
+            item
         };
-        app.waveforms.observe(&app.session.project, &egui::Context::default(), 0, 0);
-        edit(&mut app);
-        // The version check runs off the UI thread; wait for it to settle either way.
-        let settled = |app: &EffectcraftApp, want: bool| {
-            for _ in 0..200 {
-                if app.waveforms.map.lock().unwrap().contains_key(&item) == want && !app.waveforms.checking.load(Ordering::Relaxed) {
-                    return true;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            false
-        };
-        assert!(settled(&app, true), "an unchanged file lost its waveform");
-        // Missing and back within one tick: observe only sees the new version.
+        let (item, unchanged) = (add(&mut app, "clip", &path), add(&mut app, "other", &other));
+        // Replaced and back within one tick: observe only sees the new version.
         std::fs::write(&src, b"replaced").unwrap();
-        edit(&mut app);
-        assert!(settled(&app, false), "a replaced file kept the old waveform");
+        // The version check runs off the UI thread. It wakes the UI when it retires a
+        // request, which is the step this test waits on.
+        let (woken, repaint) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        ctx.set_request_repaint_callback(move |_| {
+            let _ = woken.send(());
+        });
+        app.waveforms.observe(&app.session.project, &ctx, 0, 0);
+        // (only a hang guard: the wait ends when the checker retires the request)
+        repaint.recv_timeout(Duration::from_secs(60)).expect("the checker never retired the replaced file's waveform");
+        let map = app.waveforms.map.lock().unwrap();
+        assert!(!map.contains_key(&item), "a replaced file kept the old waveform");
+        // Both clips were checked in the batch that retired the first.
+        assert!(map.contains_key(&unchanged), "an unchanged file lost its waveform");
     }
 
     #[test]
