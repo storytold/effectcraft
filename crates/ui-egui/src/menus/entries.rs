@@ -55,9 +55,22 @@ pub(crate) fn panel_shown(app: &EffectcraftApp, p: PanelKind) -> bool {
     }
 }
 
-/// The command a menu entry runs when chosen from a menu: Window ▸ `<panel>` closes a panel whose
-/// entry is checked, as in After Effects (#1630). Shortcuts and agents calling `window.panel`
-/// still only show the panel.
+/// Whether panel `p` is loaded in the workspace: docked in a group (front tab or not, covered by a
+/// maximized panel or not) or floating. Window ▸ `<panel>` is checked then, as in After Effects
+/// (#5006); it is unchecked only when the panel is in no group.
+pub(crate) fn panel_loaded(app: &EffectcraftApp, p: PanelKind) -> bool {
+    app.ui.dock.is_open(p)
+}
+
+/// Whether the ScriptUI panel of the script `name` (File ▸ Scripts ▸ ScriptUI Panels) is loaded.
+pub(crate) fn script_panel_loaded(app: &EffectcraftApp, name: &str) -> bool {
+    app.session.script_ui.windows.iter().any(|w| w.kind == effectcraft_engine::scriptui::WindowKind::Panel && w.script == name)
+}
+
+/// The command a menu entry runs when chosen from a menu: Window ▸ `<panel>` closes a panel that
+/// is on screen, as in After Effects (#1630). A panel loaded behind another tab (checked too) is
+/// brought to the front instead, by `window.panel` itself (#5006). Shortcuts and agents calling
+/// `window.panel` still only show the panel.
 pub(crate) fn menu_choice(app: &EffectcraftApp, id: String, params: Value) -> (String, Value) {
     if id == "window.panel"
         && let Some(p) = params.get("panel").and_then(Value::as_str).and_then(PanelKind::from_name)
@@ -84,7 +97,8 @@ pub(crate) fn entry_checked(app: &EffectcraftApp, e: &MenuEntry) -> Option<bool>
         "playback.audio" => Some(app.session.prefs.preview.active().include_audio),
         "window.workspace" => Some(pstr("name").is_some_and(|n| n == app.ui.workspace)),
         // The Tools panel is the header toolbar: always on screen.
-        "window.panel" => Some(pstr("panel").is_some_and(|n| n.eq_ignore_ascii_case("tools") || PanelKind::from_name(n).is_some_and(|p| panel_shown(app, p)))),
+        "window.panel" => Some(pstr("panel").is_some_and(|n| n.eq_ignore_ascii_case("tools") || PanelKind::from_name(n).is_some_and(|p| panel_loaded(app, p)))),
+        "window.scriptPanel" if pstr("name").is_some() => Some(pstr("name").is_some_and(|n| script_panel_loaded(app, n))),
         "view.panelBackground" if e.params.get("pick").is_none() => {
             let cur = match v.pasteboard {
                 None => "mediumGray",
