@@ -139,9 +139,14 @@ const ANALYSIS_VERSION: &str = "analysis/1";
 /// precomp's contents (#3535). The instance's own settings and the effects below it are not part
 /// of it.
 pub(crate) fn analysis_key(p: &Project, comp: ItemId, layer: &Layer, uid: Uid) -> String {
+    analysis_key_of(signature(p, comp, layer), p, comp, layer, uid)
+}
+
+/// An [`analysis_key`] from a [`signature`] (today's, or the previous representation's).
+fn analysis_key_of(signature: String, p: &Project, comp: ItemId, layer: &Layer, uid: Uid) -> String {
     let mut t = Text::new();
     t.word(ANALYSIS_VERSION);
-    t.word(&signature(p, comp, layer));
+    t.word(&signature);
     // The Effects switch turns the effects above on or off (it has none when it is the first).
     if layer.effects().and_then(|fx| fx.groups().next()).is_some_and(|g| g.uid != uid) {
         t.field("effectsSwitch", layer.switches.effects);
@@ -161,6 +166,12 @@ pub(crate) fn analysis_key(p: &Project, comp: ItemId, layer: &Layer, uid: Uid) -
 /// while each edit (from `before` to `after`) keeps the input: the first edit that changes it
 /// clears the analysis. A layer or instance new in `after` (pasted, opened) keeps such a key
 /// while its frames match.
+///
+/// A key saved by the previous release was made from the previous `frames/1` representation
+/// ([`previous_signature`]) of a precomp's frames, which names no Essential media override. It
+/// is kept as [`key_matches_after_edit`] keeps such a signature: while the overrides in force
+/// are the ones they were (judged as it stands for a layer or instance new in `after`), and
+/// only for the frames [`previous_signature`] can still take it for.
 pub(crate) fn analysis_key_matches(
     before: &Project,
     after: &Project,
@@ -175,10 +186,13 @@ pub(crate) fn analysis_key_matches(
         return true;
     }
     let old = before.comp(comp).and_then(|c| c.layer(layer.id)).filter(|l| l.props.find_group(uid).is_some());
-    match old {
+    let earlier = match old {
         Some(old) => key_matches(before, comp, old, saved, |s, _| key(s)) && analysis_key(before, comp, old, uid) == now,
         None => key_matches(after, comp, layer, saved, |s, _| key(s)),
-    }
+    };
+    earlier
+        || (old.is_none_or(|old| media_entries(before, old) == media_entries(after, layer))
+            && previous_signature(after, comp, layer).is_some_and(|s| key(analysis_key_of(s, after, comp, layer, uid)) == saved))
 }
 
 /// Whether `saved`, a key saved with an analysis of `layer`, is for the layer's current frames.
@@ -374,9 +388,11 @@ impl Text {
     /// instances writes its entry once; the analysed layer's own entry needs no owner,
     /// there being one of it, and stays the same when the layer is pasted elsewhere.)
     /// Whether any override's choice cannot be shown to be indexed footage: it names
-    /// picture-clock footage, or an expression makes the choice.
+    /// picture-clock footage, or an expression makes the choice while the project holds
+    /// picture-clock footage the expression could choose.
     fn media_overrides(p: &Project, layer: &Layer, item: ItemId, out: &mut Vec<String>) -> bool {
-        let mut unverified = Self::layer_media_overrides(p, layer, item, None, out);
+        let picture_clock = p.items.values().any(|i| matches!(&i.kind, ItemKind::Footage(f) if f.mpeg_picture_clock));
+        let mut unverified = Self::layer_media_overrides(p, layer, item, None, picture_clock, out);
         let mut seen = HashSet::new();
         let mut stack = vec![item];
         while let Some(id) = stack.pop() {
@@ -386,7 +402,7 @@ impl Text {
             let Some(c) = p.comp(id) else { continue };
             for l in &c.layers {
                 if let LayerSource::Comp { item: sub } = l.source {
-                    unverified |= Self::layer_media_overrides(p, l, sub, Some((id, l.id)), out);
+                    unverified |= Self::layer_media_overrides(p, l, sub, Some((id, l.id)), picture_clock, out);
                     if !seen.contains(&sub) {
                         stack.push(sub);
                     }
@@ -399,8 +415,9 @@ impl Text {
     /// One precomp layer's overridden Essential media controls, against the comp it nests.
     /// `owner` is the comp and layer a nested override sits on, written into its entry.
     /// Whether any of them cannot be shown to choose indexed footage, as
-    /// [`Self::media_overrides`] says.
-    fn layer_media_overrides(p: &Project, layer: &Layer, item: ItemId, owner: Option<(ItemId, LayerId)>, out: &mut Vec<String>) -> bool {
+    /// [`Self::media_overrides`] says; `picture_clock`: the project holds footage on the
+    /// MPEG picture clock.
+    fn layer_media_overrides(p: &Project, layer: &Layer, item: ItemId, owner: Option<(ItemId, LayerId)>, picture_clock: bool, out: &mut Vec<String>) -> bool {
         let Some(controls) = p.comp(item).and_then(|c| c.essential.as_ref()) else { return false };
         let Some(group) = essential::group(layer) else { return false };
         let overridden = essential::overridden(layer);
@@ -440,7 +457,7 @@ impl Text {
                 }
             }
             named.sort_unstable_by_key(|(id, _)| *id);
-            unverified |= prop.expr.is_some() || named.iter().any(|(_, f)| f.mpeg_picture_clock);
+            unverified |= (prop.expr.is_some() && picture_clock) || named.iter().any(|(_, f)| f.mpeg_picture_clock);
             for (id, f) in named {
                 t.field("footage", id);
                 t.footage(f, Pipe::of(&p.settings));
@@ -1306,6 +1323,115 @@ mod tests {
             *f = unchanged.clone();
             assert_eq!(signature(&s.project, outer, &layer(&s)), today, "{what}: restoring the footage did not restore the key");
         }
+    }
+
+    /// A Warp Stabilizer on a precomp layer with an indexed Essential media override: the
+    /// analysis key the previous release saved (its frames signature named no override)
+    /// still matches after an unrelated edit, so the saved analysis is kept; changing the
+    /// override, or the swapped-in footage moving to the picture clock, still drops it.
+    #[test]
+    fn a_previous_analysis_key_survives_an_unrelated_edit_with_an_indexed_override() {
+        use effectcraft_effects::warp_stab::{ANALYSIS, ANALYSIS_KEY};
+        use serde_json::json;
+
+        let (mut s, outer, instance, control, original, replacement) = essential_media_session();
+        s.execute("essential.set", json!({"layer": instance, "control": control, "item": replacement.0})).unwrap();
+        s.execute_checked("effect.apply", json!({"comp": outer.0, "layers": [instance], "effect": "ec.distort.warpstabilizer"})).unwrap();
+        let layer = |s: &crate::Session| s.project.comp(outer).unwrap().layer(LayerId(instance)).unwrap().clone();
+        let uid = layer(&s).effects().unwrap().groups().next().unwrap().uid;
+        // The key the previous release saved: today's text, from the signature without the override.
+        let previous = {
+            let l = layer(&s);
+            analysis_key_of(previous_signature(&s.project, outer, &l).unwrap(), &s.project, outer, &l, uid)
+        };
+        assert_ne!(previous, analysis_key(&s.project, outer, &layer(&s), uid));
+        let analysed = |s: &crate::Session| matches!(&layer(s).props.find_group(uid).unwrap().prop(ANALYSIS).unwrap().value, Value::Str(a) if !a.is_empty());
+        let analyse = |s: &mut crate::Session, key: &str| {
+            let l = std::sync::Arc::make_mut(&mut s.project).comp_mut(outer).unwrap().layer_mut(LayerId(instance)).unwrap();
+            let g = l.props.find_group_mut(uid).unwrap();
+            g.prop_mut(ANALYSIS).unwrap().value = Value::Str("saved analysis".into());
+            g.prop_mut(ANALYSIS_KEY).unwrap().value = Value::Str(key.into());
+        };
+        analyse(&mut s, &previous);
+        s.execute("layer.rename", json!({"layer": instance, "name": "Renamed"})).unwrap();
+        assert!(analysed(&s), "the previous release's analysis was cleared by an unrelated edit");
+
+        // Changing the override changes the frames: the key made without it is not kept.
+        s.execute("essential.revert", json!({"layer": instance, "control": control})).unwrap();
+        assert!(!analysed(&s), "an analysis of the replacement was kept for the original clip");
+
+        // The swapped-in footage moving to the picture clock changes the frames too.
+        s.execute("essential.set", json!({"layer": instance, "control": control, "item": replacement.0})).unwrap();
+        let previous = {
+            let l = layer(&s);
+            analysis_key_of(previous_signature(&s.project, outer, &l).unwrap(), &s.project, outer, &l, uid)
+        };
+        analyse(&mut s, &previous);
+        let ItemKind::Footage(f) = &mut std::sync::Arc::make_mut(&mut s.project).item_mut(replacement).unwrap().kind else { panic!("footage") };
+        f.mpeg_picture_clock = true;
+        s.execute("layer.rename", json!({"layer": instance, "name": "Renamed again"})).unwrap();
+        assert!(!analysed(&s), "an indexed analysis was kept for picture-clock frames");
+        let _ = original;
+    }
+
+    /// An Essential media override driven by an expression cannot choose picture-clock
+    /// footage in a project that holds none, so a frames/1 key saved by the previous release
+    /// is still kept across an unrelated edit; once the project holds picture-clock footage
+    /// the expression could choose, it is not.
+    #[test]
+    fn a_previous_key_is_kept_for_an_expression_override_without_picture_clock_footage() {
+        use effectcraft_project::Expression;
+        use serde_json::json;
+
+        let (mut s, outer, instance, control, _original, replacement) = essential_media_session();
+        let layer = |s: &crate::Session| s.project.comp(outer).unwrap().layer(LayerId(instance)).unwrap().clone();
+        let plain = signature(&s.project, outer, &layer(&s));
+        let plain_input = input_key(&s.project, outer, &layer(&s), 1);
+        s.execute("essential.set", json!({"layer": instance, "control": control, "item": replacement.0})).unwrap();
+        let overridden = essential::overridden(&layer(&s));
+        std::sync::Arc::make_mut(&mut s.project)
+            .comp_mut(outer)
+            .unwrap()
+            .layer_mut(LayerId(instance))
+            .unwrap()
+            .props
+            .sub_mut(essential::GROUP)
+            .unwrap()
+            .walk_mut(&mut |p| {
+                if overridden.contains(&p.uid) {
+                    p.expr = Some(Expression { text: "value".into(), enabled: true });
+                }
+            });
+        let input_matches = |before: &Project, s: &crate::Session, saved: &str| {
+            let l = layer(s);
+            key_matches_after_edit(before, &s.project, outer, &l, saved, |sig, era| match era {
+                Era::Current => input_key_of(sig, &l, 1),
+                Era::Legacy => sig,
+            })
+        };
+        // An unrelated edit (a rename) of the project as it stands. It is made on the project
+        // itself: the session has no expression host, and drops the expression it is given.
+        let rename = |s: &mut crate::Session, name: &str| {
+            let before = s.project.clone();
+            std::sync::Arc::make_mut(&mut s.project).comp_mut(outer).unwrap().layer_mut(LayerId(instance)).unwrap().name = name.into();
+            before
+        };
+        let before = rename(&mut s, "Renamed");
+        assert!(key_matches_after_edit(&before, &s.project, outer, &layer(&s), &plain, |sig, _| sig), "a previous frames/1 key was dropped");
+        assert!(input_matches(&before, &s, &plain_input), "a previous frames/1 Input Key was dropped");
+        // Picture-clock footage the expression could choose: the previous text is no longer taken for the frames.
+        std::sync::Arc::make_mut(&mut s.project).add_item(
+            "clock.ts",
+            effectcraft_color::Label::None,
+            None,
+            ItemKind::Footage(Footage { path: "clock.ts".into(), mpeg_picture_clock: true, ..Default::default() }),
+        );
+        let before = rename(&mut s, "Renamed again");
+        assert!(
+            !key_matches_after_edit(&before, &s.project, outer, &layer(&s), &plain, |sig, _| sig),
+            "a previous key matched frames an expression can make picture-clock"
+        );
+        assert!(!input_matches(&before, &s, &plain_input));
     }
 
     /// Two copies of the same nested precomp side by side, each given the same media
