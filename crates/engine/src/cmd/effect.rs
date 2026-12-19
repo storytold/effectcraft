@@ -546,6 +546,18 @@ fn load_found(s: &mut Session, uid: Uid, changes: &[effectcraft_effects::plugin:
             load.push((h.load, f.clone()));
         }
     }
+    // The preset folders are listed as anim.refreshPluginPresets would list them.
+    let presets = if presets.is_empty() {
+        presets
+    } else if let Err(e) = s.check_gate("anim.refreshPluginPresets", &json!({ "folders": presets })) {
+        errors.push(format!("preset folders: {e}"));
+        vec![]
+    } else {
+        presets
+    };
+    if load.is_empty() && presets.is_empty() {
+        return json!({"folders": plugins.len(), "errors": errors});
+    }
     // In the background: opening a new folder's plug-ins can take minutes. The effects appear as
     // they register; the toast says what was added when done.
     let store = super::plugin_preset_index::store(s);

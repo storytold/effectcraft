@@ -64,6 +64,10 @@ const REFUSED: &[&str] = &[
     "file.executeFile",
     "effect.helpers.scan",
     "effect.helpers.load",
+    // The plug-in preset list is shared by every caller and lists the names and paths of files in
+    // folders saved earlier (also by an unconfined caller): not filtered per read root.
+    "anim.pluginPresets",
+    "anim.refreshPluginPresets",
     "file.revealInFinder",
     "layer.openSource",
     "help.revealLogFile",
@@ -101,8 +105,6 @@ const READS: &[(&str, &[&str])] = &[
     ("file.setProxy", &["path"]),
     ("anim.applyPreset", &["path"]),
     ("anim.applyRecentPreset", &["path"]),
-    // The folders it lists plug-in presets from (with their names and paths).
-    ("anim.refreshPluginPresets", &["folders"]),
     ("keys.rpfCameraImport", &["path"]),
     ("essential.importTemplate", &["path"]),
     ("view.importGuides", &["path"]),

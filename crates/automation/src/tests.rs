@@ -1892,7 +1892,7 @@ fn a_confined_button_press_loads_no_plug_ins() {
             Ok(())
         }
         fn press(&self, _: &str, _: &PluginParams, _: f64, _: [f64; 2], _: u64) -> Result<Vec<ParamChange>, String> {
-            Ok(vec![ParamChange { id: "ec.loadPaths".into(), values: vec![], text: Some("C:/elsewhere/plug-ins".into()) }])
+            Ok(["ec.loadPaths", "ec.presetPaths"].map(|id| ParamChange { id: id.into(), values: vec![], text: Some("C:/elsewhere/plug-ins".into()) }).to_vec())
         }
     }
     let m = PluginManifest {
@@ -1924,23 +1924,27 @@ fn a_confined_button_press_loads_no_plug_ins() {
     let l = call_json(&mut s, "execute_command", json!({"command": "layer.newSolid", "params": {}}))["layer"].clone();
     let fx = call_json(&mut s, "execute_command", json!({"command": "effect.apply", "params": {"layers": [l], "effect": ID}}))["effects"][0].clone();
     let r = call_json(&mut s, "execute_command", json!({"command": "effect.pressButton", "params": {"layer": l, "effect": fx, "param": "go"}}));
-    assert!(r["found"]["errors"].as_array().is_some_and(|e| !e.is_empty()), "{r}");
+    assert_eq!(r["found"]["errors"].as_array().map(Vec::len), Some(2), "plug-in and preset folders refused: {r}");
     // (the loading runs on its own thread: give it time to run if it wrongly got the folder)
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert_eq!(LOADS.load(Ordering::SeqCst), 0);
 }
 
 #[test]
-fn confined_plugin_preset_folders_stay_inside_the_read_roots() {
+fn confined_agents_get_no_plug_in_preset_list() {
     use crate::confine::Confinement;
     let dir = tempfile::tempdir().unwrap();
     let mut s = McpServer::new(Backend::headless(Session::default()));
     s.backend().confine(Confinement::new(&[dir.path().to_path_buf()], &[]).unwrap());
-    for folders in [json!(["../private"]), json!(["private"]), json!([std::env::temp_dir()])] {
-        let (content, error) = call(&mut s, "execute_command", json!({"command": "anim.refreshPluginPresets", "params": {"folders": folders}}));
-        assert!(error, "{folders}: {content:?}");
+    for (command, params) in [
+        ("anim.pluginPresets", json!({})),
+        ("anim.refreshPluginPresets", json!({})),
+        ("anim.refreshPluginPresets", json!({"folders": [dir.path()]})),
+        ("anim.refreshPluginPresets", json!({"background": true})),
+    ] {
+        let (content, error) = call(&mut s, "execute_command", json!({"command": command, "params": params}));
+        assert!(error, "{command} {params}: {content:?}");
     }
-    call_json(&mut s, "execute_command", json!({"command": "anim.refreshPluginPresets", "params": {"folders": [dir.path()]}}));
 }
 
 // ------------------------------------------------------------------ contact sheets (#3593)
