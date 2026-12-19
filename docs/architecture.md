@@ -263,6 +263,34 @@ result, run it with `--gpu --backend gpu --scale 1 --project <file> --verify-gpu
 After timing, it requires one packed output per frame and compares every RAM image
 with the float GPU render converted on the CPU.
 
+Native preview workers sample the allocator between frames. The sample includes
+resident textures and one render. They reserve the unfilled upload allowance and
+additional render slots before growing the final texture cache. Its initial limit is
+1 GiB. With a known large discrete adapter, a default device cap and measured room,
+the viewer may use up to one eighth of device memory for base-level images. The
+allocator also sees mip levels, temporary textures and outstanding submissions.
+The preview extension never raises the default cap past three quarters of device
+memory. Explicit device caps still apply. Allocation failures reduce the cache
+and slow its recovery. Export suspension revokes the extension and stops new
+background preview work. Already running jobs can finish.
+
+An idle fill can admit a third GPU worker after overlapping renders of the same
+series confirm headroom. Multiple viewers share process-wide render permits.
+On eviction, a native premultiplied RGBA8 viewer texture that took at least
+100 ms to produce may be saved asynchronously in RAM when disk caching is off.
+The copy requires measured spare device and host memory, with one outstanding
+copy per process and at most 64 MiB of staging. The original content key and
+file dependencies travel with the pixels. A late copy cannot replace a newer
+frame or restore a purged entry.
+
+In `cache_bench`, `GPU scheduling` reports byte budgets, device samples, active
+and peak render counts and asynchronous copy counters. `retained series` counts
+GPU-only and RAM entries for the final viewer series after playback. Completion
+counts include worker results subsequently evicted from the cache. Use
+`--gpu --play 8 --direct-gpu --res 1 --uncapped` for an unpaced viewer run.
+The headless playhead counter measures timeline position changes. A retained
+image, a new render and a visible monitor refresh are separate events.
+
 Resolution Auto renders the pixels the magnification needs, as in After Effects (Full above
 50 %, Half down to 33.3 %, Third down to 25 %, then Quarter). The Resolution is the comp's
 (`Comp::resolution`, saved with the project): setting it is no undo step (undo, redo and history

@@ -1246,27 +1246,42 @@ impl GpuContext {
     /// the allocator's peak, one frame's share of it and what the upload cache may still add.
     /// `None` where any is unknown: no allocator report (Metal, WebGPU, GL) or the cap is off.
     pub fn frame_memory(&self) -> Option<effectcraft_render::FrameMemory> {
-        let budget = self.memcap.cap();
         let now = self.allocated_bytes();
-        self.memcap.note(now);
+        let (budget, peak, pressed) = self.memcap.export_sample(now);
         // The allocator's peak (sampled while frames render) holds a frame's working textures
         // at their most; what is gone again after the frame (and at least what the pool keeps
         // for the next) is one frame's share. Frames that had to wait for memory: no room.
-        let peak = self.memcap.peak();
-        self.memory_sample(budget, now, peak, self.memcap.pressed())
+        self.memory_sample(budget, now, peak, pressed)
     }
 
     /// Recent allocator usage for preview scheduling. Sample on a render worker
     /// between frames. Each call starts a new window for this device, leaving
     /// the exporter's lifetime peak and memory-pressure history intact.
+    /// The budget includes any allowance available to a measured preview.
+    /// Sampling alone leaves the allocator gate unchanged.
     pub fn preview_frame_memory(&self) -> Option<effectcraft_render::FrameMemory> {
-        let budget = self.memcap.cap();
+        let budget = self.memcap.preview_cap();
         if budget == 0 {
             return None;
         }
         let now = self.allocated_bytes();
         let peak = self.memcap.take_preview_peak(now);
         self.memory_sample(budget, now, peak, peak >= budget)
+    }
+
+    /// Activate the preview allowance and return the total cache budget for
+    /// final display textures, in base-level bytes. Pass this context's recent
+    /// [`Self::preview_frame_memory`] sample, the base-level bytes already held
+    /// and working bytes reserved for *additional* concurrent frames. Call only
+    /// while preview is enabled, serialized with [`Self::release_preview_budget`].
+    pub fn preview_cache_budget(&self, sample: effectcraft_render::FrameMemory, resident_bytes: usize, working_bytes: u64) -> usize {
+        self.memcap.preview_cache_budget(sample, resident_bytes, working_bytes)
+    }
+
+    /// Restore the normal allocator gate when a preview yields to export.
+    /// The viewer is responsible for trimming the corresponding cached textures.
+    pub fn release_preview_budget(&self) {
+        self.memcap.release_preview_budget();
     }
 
     fn memory_sample(&self, budget: u64, now: u64, peak: u64, pressed: bool) -> Option<effectcraft_render::FrameMemory> {

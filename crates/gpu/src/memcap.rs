@@ -46,6 +46,9 @@ const UPLOAD_DEFAULT: u64 = GIB + GIB / 2;
 
 pub(crate) struct MemCap {
     cap: u64,
+    /// Available only while the viewer is managing its cache from allocator samples.
+    preview_cap: u64,
+    preview_active: AtomicBool,
     /// Bytes of uploaded layer textures to keep (see [`upload_budget`]).
     upload: usize,
     hysteresis: u64,
@@ -56,7 +59,7 @@ pub(crate) struct MemCap {
     floor: AtomicU64,
     /// Set after the first over-cap sample where non-reclaimable memory alone exceeds the cap.
     warned: AtomicBool,
-    /// The most the allocator held in any sample (what frames in flight are sized by, #3335).
+    /// Export high-water mark excluding the temporary expanded preview allowance (#3335).
     peak: AtomicU64,
     /// Preview only: an expensive composition must not limit later, cheaper ones forever.
     preview_peak: AtomicU64,
@@ -97,8 +100,20 @@ impl MemCap {
                 cap
             }
         };
+        // The ordinary cap scales with uploads, leaving the same room on 4 and
+        // 32 GiB cards once those uploads are reserved. Give measured previews
+        // up to 1/8 of a known card for final textures, including the first GiB
+        // already allowed by the viewer. Keep the existing device safety margin.
+        let preview_cap = match vram {
+            Some(bytes) if device_type == wgpu::DeviceType::DiscreteGpu && explicit_cap(cap_var).is_none() => {
+                cap.saturating_add((bytes / 8).saturating_sub(GIB)).min(bytes / 4 * 3).max(cap)
+            }
+            _ => cap,
+        };
         MemCap {
             cap,
+            preview_cap,
+            preview_active: AtomicBool::new(false),
             upload: usize::try_from(upload).unwrap_or(usize::MAX),
             hysteresis: default_hysteresis(cap),
             calls: AtomicU64::new(0),
@@ -117,6 +132,8 @@ impl MemCap {
     pub(crate) fn fresh(&self) -> MemCap {
         MemCap {
             cap: self.cap,
+            preview_cap: self.preview_cap,
+            preview_active: AtomicBool::new(false),
             upload: self.upload,
             hysteresis: self.hysteresis,
             calls: AtomicU64::new(0),
@@ -130,7 +147,33 @@ impl MemCap {
     }
 
     pub(crate) fn cap(&self) -> u64 {
-        self.cap
+        if self.preview_active.load(Relaxed) { self.preview_cap } else { self.cap }
+    }
+
+    pub(crate) fn preview_cap(&self) -> u64 {
+        self.preview_cap
+    }
+
+    pub(crate) fn release_preview_budget(&self) {
+        self.preview_active.store(false, Relaxed);
+    }
+
+    pub(crate) fn preview_cache_budget(&self, sample: effectcraft_render::FrameMemory, resident_bytes: usize, working_bytes: u64) -> usize {
+        let budget = sample.budget.min(self.preview_cap);
+        if budget == 0 || sample.peak == 0 || sample.frame == 0 {
+            self.release_preview_budget();
+            return GIB as usize;
+        }
+        self.preview_active.store(self.preview_cap > self.cap, Relaxed);
+        // Peak includes the current resident textures and one working frame.
+        // Leave the full unfilled upload allowance and additional render slots
+        // free. Growth counts only base-level bytes, so reserve up to twice
+        // those bytes for the full mip chain until the next allocator sample.
+        let resident = (resident_bytes as u64).min(sample.peak);
+        let used = sample.peak.saturating_add(sample.reserve).saturating_add(working_bytes);
+        let target = if used >= budget { resident.saturating_sub(used - budget) } else { resident.saturating_add((budget - used) / 2) };
+        let ceiling = GIB.saturating_add(self.preview_cap - self.cap);
+        usize::try_from(target.clamp(64 * MIB, ceiling)).unwrap_or(usize::MAX)
     }
 
     /// Bytes of uploaded layer textures the context keeps.
@@ -138,26 +181,38 @@ impl MemCap {
         self.upload
     }
 
-    /// Remember an allocator sample: the peak only grows.
+    /// Charging temporarily retained preview images as export working memory
+    /// would lower export concurrency even after they were evicted. Always keep
+    /// genuine pressure samples and the pre-existing high-water mark.
+    fn note_export_peak(&self, allocated: u64) {
+        if allocated >= self.preview_cap || !self.preview_active.load(Relaxed) {
+            self.peak.fetch_max(allocated, Relaxed);
+        }
+    }
+
     pub(crate) fn note(&self, allocated: u64) {
-        self.peak.fetch_max(allocated, Relaxed);
+        self.note_export_peak(allocated);
         self.preview_peak.fetch_max(allocated, Relaxed);
     }
 
     /// Start a new preview sampling window without resetting export's high-water mark.
     pub(crate) fn take_preview_peak(&self, now: u64) -> u64 {
-        self.peak.fetch_max(now, Relaxed);
+        self.note_export_peak(now);
         self.preview_peak.swap(now, Relaxed).max(now)
     }
 
-    /// The most the allocator held in any sample so far.
-    pub(crate) fn peak(&self) -> u64 {
-        self.peak.load(Relaxed)
+    /// If export starts before the viewer yields, conservatively schedule one
+    /// frame. Read the actual allocation too, including textures still retiring.
+    pub(crate) fn export_sample(&self, now: u64) -> (u64, u64, bool) {
+        self.note(now);
+        let peak = self.peak.load(Relaxed).max(now);
+        let pressed = self.preview_active.load(Relaxed) || self.waits.load(Relaxed) > 0;
+        (self.cap, peak, pressed)
     }
 
-    /// Whether frames have had to wait for memory (the device ran over the cap).
-    pub(crate) fn pressed(&self) -> bool {
-        self.waits.load(Relaxed) > 0
+    #[cfg(test)]
+    pub(crate) fn peak(&self) -> u64 {
+        self.peak.load(Relaxed)
     }
 
     /// Whether to sample the allocator on this call.
@@ -168,16 +223,17 @@ impl MemCap {
     /// Whether `allocated` bytes in the allocator with `kept` non-reclaimable bytes (upload
     /// cache, pool free list, live frames) should trigger a submit and wait.
     pub(crate) fn should_wait(&self, allocated: u64, kept: u64) -> bool {
-        if self.cap == 0 || allocated <= self.cap {
+        let cap = self.cap();
+        if cap == 0 || allocated <= cap {
             self.floor.store(0, Relaxed);
             return false;
         }
-        if kept > self.cap && !self.warned.swap(true, Relaxed) {
+        if kept > cap && !self.warned.swap(true, Relaxed) {
             log::warn!(
                 target: "effectcraft_gpu",
                 "gpu: {} MiB held by live frames, the upload cache and the texture pool is over the {} MiB memory cap: waiting cannot free it, so frames are not held back for it ({MEMCAP_ENV} sets the cap)",
                 kept >> 20,
-                self.cap >> 20,
+                cap >> 20,
             );
         }
         let reclaimable = allocated.saturating_sub(kept);
@@ -193,7 +249,7 @@ impl MemCap {
         self.floor.store(allocated_after.saturating_sub(kept_after), Relaxed);
         let n = self.waits.fetch_add(1, Relaxed);
         if n == 0 {
-            log::info!("gpu: allocator over the {} MiB memory cap, frames wait for the GPU to catch up", self.cap >> 20);
+            log::info!("gpu: allocator over the {} MiB memory cap, frames wait for the GPU to catch up", self.cap() >> 20);
         }
     }
 
@@ -556,6 +612,61 @@ mod tests {
         m.note(2 * GIB);
         assert!(m.take_preview_peak(GIB) < m.cap());
         assert!(m.peak() > m.cap());
+    }
+
+    #[test]
+    fn preview_room_counts_resident_frames_once_and_reserves_uploads_and_parallel_work() {
+        let m = MemCap::from_env(None, wgpu::DeviceType::DiscreteGpu, Some(32 * GIB));
+        let base = m.cap();
+        let sample = effectcraft_render::FrameMemory { budget: m.preview_cap(), peak: GIB, frame: GIB / 4, reserve: 12 * GIB };
+        let resident = (GIB / 2) as usize;
+        let target = m.preview_cache_budget(sample, resident, sample.frame);
+        assert!(target as u64 > GIB);
+        assert!(m.cap() > base && m.cap() <= 32 * GIB * 3 / 4);
+        assert!(!m.should_wait(base + GIB, 0), "the allocator must allow the viewer to use its space");
+        assert!(m.preview_cache_budget(sample, resident, sample.frame * 2) < target);
+        let full = effectcraft_render::FrameMemory { peak: sample.budget - sample.reserve - sample.frame, ..sample };
+        assert_eq!(m.preview_cache_budget(full, resident, full.frame), resident);
+        assert!(m.preview_cache_budget(full, resident, full.frame + MIB) < resident);
+        assert!(m.preview_cache_budget(full, resident, u64::MAX) < resident);
+        m.release_preview_budget();
+        assert!(m.should_wait(base + GIB, 0), "export restores the original allocator gate");
+    }
+
+    #[test]
+    fn preview_growth_requires_a_known_large_discrete_card_and_a_default_cap() {
+        let d = wgpu::DeviceType::DiscreteGpu;
+        for m in [
+            MemCap::from_env(None, d, None),
+            MemCap::from_env(None, d, Some(4 * GIB)),
+            MemCap::from_env(None, wgpu::DeviceType::IntegratedGpu, Some(32 * GIB)),
+            MemCap::from_env(Some("4096"), d, Some(32 * GIB)),
+            MemCap::from_env(Some("0"), d, Some(32 * GIB)),
+        ] {
+            let base = m.cap();
+            let sample = effectcraft_render::FrameMemory { budget: m.preview_cap(), peak: MIB, frame: MIB, reserve: 0 };
+            assert!(m.preview_cache_budget(sample, 0, 0) as u64 <= GIB);
+            assert_eq!(m.cap(), base);
+        }
+    }
+
+    #[test]
+    fn export_keeps_pressure_history_but_does_not_count_a_released_preview_as_frame_work() {
+        let m = MemCap::from_env(None, wgpu::DeviceType::DiscreteGpu, Some(32 * GIB));
+        let sample = effectcraft_render::FrameMemory { budget: m.preview_cap(), peak: GIB, frame: GIB / 4, reserve: 12 * GIB };
+        m.note(sample.peak);
+        m.preview_cache_budget(sample, 0, 0);
+        let retained = sample.peak * 3;
+        assert!(m.export_sample(retained).2, "a concurrent export sees the borrowed allowance");
+        assert!(m.take_preview_peak(retained) >= retained);
+        m.release_preview_budget();
+        assert_eq!(m.export_sample(GIB / 2), (m.cap(), sample.peak, false));
+        m.preview_cache_budget(sample, 0, 0);
+        m.note(sample.budget + MIB);
+        m.record_wait(retained, 0);
+        m.release_preview_budget();
+        let (_, peak, pressed) = m.export_sample(GIB / 2);
+        assert!(pressed && peak > sample.budget);
     }
 
     #[test]

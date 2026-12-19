@@ -645,6 +645,46 @@ fn playback_can_request_the_next_4k_frame_at_the_gpu_budget_floor() {
     assert!(frames.prefetch_window(false, bytes as f64, true) > native);
 }
 
+#[test]
+fn a_full_texture_cache_yields_space_before_a_render_lane_can_reopen() {
+    use effectcraft_render::FrameMemory;
+    let size = [1920, 1080];
+    let resident = GPU_BUDGET * 2;
+    let sample = FrameMemory { budget: 3 << 30, peak: 5 << 29, frame: 1 << 28, reserve: 1 << 29 };
+    let working = preview_working_reserve(sample, size, resident, resident, 3);
+    assert!(working >= sample.frame, "return space for another render");
+    assert_eq!(preview_capacity(Some(sample), size, resident, resident), 1, "the submitted textures can still be live");
+    let retired = FrameMemory { peak: sample.peak - working, ..sample };
+    assert!(preview_capacity(Some(retired), size, resident, resident) > 1);
+    assert_eq!(preview_working_reserve(sample, size, resident, GPU_BUDGET, 3), 0);
+}
+
+#[test]
+fn export_reclaims_the_preview_extension_without_losing_ram_or_allocation_backoff() {
+    let frames = Frames::default();
+    let k = key(1, 0, 0);
+    {
+        let mut c = frames.cache.lock().unwrap();
+        c.insert(k, img());
+        c.apply_gpu_budget(3 * GPU_BUDGET);
+        assert!(c.gpu_budget > GPU_BUDGET && c.gpu_budget < c.gpu_target);
+    }
+    frames.suspend_background(true);
+    {
+        let mut c = frames.cache.lock().unwrap();
+        assert!(c.gpu_budget <= GPU_BUDGET);
+        assert!(c.map.contains_key(&k));
+        c.gpu_out_of_memory();
+    }
+    frames.suspend_background(false);
+    let mut c = frames.cache.lock().unwrap();
+    let backed_off = c.gpu_budget;
+    c.apply_gpu_budget(3 * GPU_BUDGET);
+    assert_eq!(c.gpu_budget, backed_off, "a healthy sample cannot undo allocation backoff");
+    c.apply_gpu_budget(backed_off / 2);
+    assert!(c.gpu_budget < backed_off, "further pressure must still take effect");
+}
+
 /// One OOM burst halves once; separate episodes back off to a floor and healthy GPU work recovers.
 #[test]
 fn running_out_of_video_memory_halves_the_gpu_frame_budget() {
@@ -1731,6 +1771,44 @@ fn idle_fill_overlaps_only_with_measured_headroom_for_the_same_series() {
     q.playhead = None;
     q.set_gpu_capacity(1);
     assert!(q.next(true, true).is_none(), "pressure revokes idle concurrency");
+}
+
+#[test]
+fn idle_fill_earns_more_overlap_only_after_a_concurrent_sample_and_yields_to_export() {
+    let mut frames = Frames::default();
+    frames.set_remote(Some(Arc::new(Idle)));
+    let opts = RenderOpts { backend: effectcraft_render::Backend::Gpu, ..Default::default() };
+    for i in 0..4 {
+        frames.request_background(&idle_source(), key(1, i, 0), ItemId(1), Tick::ZERO, opts);
+    }
+    let mut q = frames.queue.lock().unwrap();
+    let sampled = q.jobs.pop().unwrap();
+    q.fake_gpu = true;
+    q.lanes = MEASURED_GPU_RENDERS;
+    q.gpu_sampled = Some(web_time::Instant::now());
+    assert!(q.apply_preview_capacity(&sampled, MEASURED_GPU_RENDERS, true));
+    let initial = q.idle_limit();
+    q.gpu_lanes = initial;
+    assert!(q.next(true, true).is_none(), "one sample cannot start every lane");
+    q.gpu_lanes -= 1;
+    assert!(q.apply_preview_capacity(&sampled, MEASURED_GPU_RENDERS, true));
+    q.gpu_lanes += 1;
+    drop(q);
+    frames.set_playhead(None);
+    let mut q = frames.queue.lock().unwrap();
+    let i = q.next(true, true).expect("a concurrent sample with spare memory allows another lane");
+    assert!(q.render_slots_for(&q.jobs[i]) > initial);
+    q.jobs[i].urgent = true;
+    assert!(q.next(true, true).is_none(), "leave room for the viewer");
+    drop(q);
+    frames.suspend_background(true);
+    let mut q = frames.queue.lock().unwrap();
+    assert!(!q.apply_preview_capacity(&sampled, MEASURED_GPU_RENDERS, true), "a late sample must not compete with export");
+    assert_eq!(q.idle_limit(), 0);
+    assert_eq!(q.gpu_lanes, initial, "resident renders may finish");
+    drop(q);
+    frames.suspend_background(false);
+    assert_eq!(frames.queue.lock().unwrap().idle_limit(), 1, "resume requires fresh headroom");
 }
 
 #[test]
@@ -4407,6 +4485,17 @@ fn preview_frames_ahead_of_the_playhead_outlive_old_footage() {
     // Far over the budget, past the overage: the preview frames go too.
     acc.set_budget(10);
     assert!(preview.bytes() < 32, "{}", preview.bytes());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_new_viewer_cannot_relax_an_active_frames_measured_limit() {
+    let slots = GpuRenderSlots::new();
+    let exclusive = slots.acquire(1);
+    let roomy = RenderRequest::from(MEASURED_GPU_RENDERS);
+    assert!(slots.try_acquire(roomy).is_none());
+    drop(exclusive);
+    assert!(slots.try_acquire(roomy).is_some());
 }
 
 #[cfg(not(target_arch = "wasm32"))]

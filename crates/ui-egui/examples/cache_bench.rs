@@ -385,8 +385,27 @@ fn play(session: effectcraft_engine::Session, cid: ItemId, secs: f64, gpu: bool)
         println!("uncapped UI       {steps} steps in {elapsed:.3} s, {:.1} steps/s", steps as f64 / elapsed.max(1e-9));
     }
     let app = h.state();
+    // Count only this composition at its final scale. This snapshot follows
+    // the timed run and does not fetch pixels from the device.
+    let series = app.shown_series(cid);
+    let mut gpu_only = 0usize;
+    let mut ram = 0usize;
+    let mut gpu_bytes = 0usize;
+    for frame in app.frames.cached_frames(&series) {
+        use effectcraft_ui_egui::frames::{FrameImage, FrameKey};
+        if let Some(img) = app.frames.get(&FrameKey { frame, ..series }) {
+            if matches!(img, FrameImage::Gpu(_)) {
+                gpu_only += 1;
+                gpu_bytes += img.bytes();
+            } else {
+                ram += 1;
+            }
+        }
+    }
+    println!("retained series   {gpu_only} GPU-only frames ({gpu_bytes} bytes), {ram} RAM frames");
     let inspection = effectcraft_ui_egui::control::inspect(app, &h.ctx);
     println!("gpuPreview        {}", inspection["gpuPreview"]);
+    println!("GPU scheduling    {}", app.frames.preview_admission());
     let played = started.map_or(0.0, |t| (end - t).as_secs_f64());
     let shown = shown_at.len();
     let frame = fr.map_or(0, |fr| fr.frame_at(app.session.time()));
