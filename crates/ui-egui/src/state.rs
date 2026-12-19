@@ -413,6 +413,7 @@ impl TimelineState {
 
     /// Apply a click on property `uid`'s chain link (if `clicked`) and return whether it is on
     /// afterwards, so the icon can be painted in its new state in the frame of the click (#2243).
+    /// `linked_by_default` is the state before any click (see [`Self::is_linked`]).
     pub fn click_link(&mut self, uid: u64, linked_by_default: bool, clicked: bool) -> bool {
         if clicked {
             self.toggle_link(uid, linked_by_default);
