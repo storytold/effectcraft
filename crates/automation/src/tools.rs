@@ -558,7 +558,10 @@ fn save_project(b: &mut Backend, a: &Value) -> Result<Reply> {
 }
 
 fn history(b: &mut Backend, a: &Value, id: &str) -> Result<Reply> {
-    let steps = uint_arg(a, "steps")?.unwrap_or(1).max(1);
+    let steps = uint_arg(a, "steps")?.unwrap_or(1);
+    if steps == 0 {
+        return Err(Error::BadArgs("`steps` must be a whole number of at least 1".into()));
+    }
     // One request, so the engine takes all the steps as one command: an edit by the window or by
     // another controller cannot come between two of them, and `expect` guards the whole call. The
     // steps stop early when the history runs out; the engine's answer counts them.

@@ -2245,7 +2245,7 @@ fn whole_number_arguments_written_as_doubles_are_read_as_integers() {
     assert_eq!(r["steps"], 2);
     assert_eq!(undo_stack(&mut s), before);
 
-    for bad in [json!(2.5), json!(-1), json!("2"), json!(true)] {
+    for bad in [json!(0), json!(0.0), json!(2.5), json!(-1), json!("2"), json!(true)] {
         for tool in ["undo", "redo"] {
             let (content, err) = call(&mut s, tool, json!({"steps": bad}));
             let text = content[0]["text"].as_str().unwrap();
