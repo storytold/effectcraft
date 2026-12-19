@@ -2,6 +2,14 @@ use super::item::{ItemId, LayerId};
 use super::settings::Marker;
 use super::{BlendMode, Deserialize, GroupKind, Label, Node, ParamUi, PropGroup, Property, Serialize, Tick, Value};
 
+/// Options of the source popup next to an effect's layer picker.
+pub const LAYER_SOURCE_OPTIONS: [&str; 3] = ["Source", "Masks", "Effects & Masks"];
+
+/// Id of the hidden companion holding layer parameter `id`'s source choice.
+pub fn layer_source_id(id: &str) -> String {
+    format!("{id}Source")
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LightKind {
     Parallel,
@@ -740,16 +748,28 @@ impl Layer {
         self.props.sub("masks")
     }
 
-    /// The labels popup property `p` of this layer offers: Text Path Options ▸ Path lists None and
-    /// the layer's masks (value k = mask k), every other popup its own options. `None` when `p` is
-    /// not a popup.
+    /// Labels for an explicit popup, Text Path Options ▸ Path, or an effect layer picker's source popup.
     pub fn popup_options<'a>(&'a self, p: &'a Property) -> Option<std::borrow::Cow<'a, [String]>> {
+        let effect_parent = if matches!(p.ui, ParamUi::Hidden) && matches!(p.value, Value::Enum(_)) {
+            self.effects().and_then(|effects| effects.groups().find_map(|effect| effect.parent_of(p.uid)))
+        } else {
+            None
+        };
+        self.popup_options_with_effect_parent(p, effect_parent)
+    }
+
+    /// Popup labels when the caller already knows the parent group. Pass `None` outside effect instances.
+    pub fn popup_options_with_effect_parent<'a>(&'a self, p: &'a Property, effect_parent: Option<&PropGroup>) -> Option<std::borrow::Cow<'a, [String]>> {
         if self.props.prop("text/pathOptions/path").is_some_and(|q| q.uid == p.uid) {
             let masks = self.masks().into_iter().flat_map(|m| m.groups().map(|g| g.name.clone()));
             return Some(std::iter::once("None".to_string()).chain(masks).collect::<Vec<_>>().into());
         }
         match &p.ui {
             ParamUi::Popup { options } => Some(options.as_slice().into()),
+            ParamUi::Hidden if matches!(p.value, Value::Enum(_)) => effect_parent?
+                .props()
+                .any(|sibling| matches!(sibling.ui, ParamUi::Layer) && layer_source_id(&sibling.match_id) == p.match_id)
+                .then(|| LAYER_SOURCE_OPTIONS.iter().map(|label| (*label).to_owned()).collect::<Vec<_>>().into()),
             _ => None,
         }
     }
