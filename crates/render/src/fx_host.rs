@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use super::frames::frame_blend_mode;
 use super::{Arc, Buf, EffectHost, EvalCtx, FrameBlend, ItemKind, Layer, LayerPixels, LayerSource, Params, Renderer, Tick, three_d};
 
@@ -14,6 +16,8 @@ pub(crate) struct FxHost<'r, 'a, 'c> {
     /// Index of the effect being rendered (bounds `self_at` to effects before it).
     pub(crate) index: usize,
     pub(crate) original: Option<&'c Buf>,
+    /// All effects in this layer stack read the same channels at the same source time.
+    pub(crate) aux: &'c OnceLock<Option<Arc<effectcraft_raster::AuxChannels>>>,
 }
 
 impl FxHost<'_, '_, '_> {
@@ -92,6 +96,9 @@ impl EffectHost for FxHost<'_, '_, '_> {
             return None;
         }
         let sub = self.r.nested();
+        if other.source.is_model() {
+            return Some(self.pixels(other, sub.solo_3d(self.ctx, other), false));
+        }
         let buf = (*sub.layer_input(self.ctx, other, 0)?).clone();
         Some(self.pixels(other, buf, false))
     }
@@ -120,7 +127,7 @@ impl EffectHost for FxHost<'_, '_, '_> {
     }
 
     fn aux(&self) -> Option<Arc<effectcraft_raster::AuxChannels>> {
-        self.r.layer_aux(self.ctx, self.layer)
+        self.aux.get_or_init(|| self.r.layer_aux(self.ctx, self.layer)).clone()
     }
 
     fn params_at(&self, layer_time: f64) -> Option<Params> {
@@ -174,6 +181,9 @@ impl EffectHost for FxHost<'_, '_, '_> {
         }
         let ctx = self.ctx.at(Tick::from_seconds_f64(comp_time));
         let sub = self.r.nested();
+        if other.source.is_model() {
+            return Some(self.pixels(other, sub.solo_3d(&ctx, other), false));
+        }
         Some(if masks_and_effects {
             self.pixels(other, (*sub.content_buf(&ctx, other)?).clone(), !ctx.effects_in_comp(other))
         } else if other.id == self.layer.id {
@@ -184,6 +194,27 @@ impl EffectHost for FxHost<'_, '_, '_> {
         })
     }
 
+    fn layer_source_at(&self, id: u64, comp_time: f64) -> Option<LayerPixels> {
+        let other = self.ctx.layer(effectcraft_project::LayerId(id))?;
+        if !comp_time.is_finite() || self.r.depth > MAX_FX_DEPTH {
+            return None;
+        }
+        let ctx = self.ctx.at(Tick::from_seconds_f64(comp_time));
+        let sub = self.r.nested();
+        if other.source.is_model() {
+            return Some(self.pixels(other, sub.solo_3d(&ctx, other), false));
+        }
+        Some(self.pixels(other, sub.source(&ctx, other)?, true))
+    }
+
+    fn comp_time_at_layer(&self, layer_time: f64) -> Option<f64> {
+        layer_time.is_finite().then(|| self.layer.comp_time(Tick::from_seconds_f64(layer_time)).seconds())
+    }
+
+    fn layer_time_at_comp(&self, comp_time: f64) -> Option<f64> {
+        comp_time.is_finite().then(|| self.layer.layer_time(Tick::from_seconds_f64(comp_time)).seconds())
+    }
+
     fn layer_masks_at(&self, id: u64, comp_time: f64) -> Option<LayerPixels> {
         let other = self.ctx.layer(effectcraft_project::LayerId(id))?;
         if !comp_time.is_finite() || self.r.depth > MAX_FX_DEPTH {
@@ -191,6 +222,9 @@ impl EffectHost for FxHost<'_, '_, '_> {
         }
         let ctx = self.ctx.at(Tick::from_seconds_f64(comp_time));
         let sub = self.r.nested();
+        if other.source.is_model() {
+            return Some(self.pixels(other, sub.solo_3d(&ctx, other), false));
+        }
         // Source and masks without effects, as `layer_masks`: a self-reference can't recurse.
         Some(self.pixels(other, (*sub.layer_input(&ctx, other, 0)?).clone(), false))
     }
@@ -312,7 +346,7 @@ mod tests {
         let layer = comp.layer(target.layer).unwrap();
         let ctx = EvalCtx::new(&project, cid, comp, Tick::ZERO);
         let renderer = Renderer::new(&project, &NoFootage, RenderOpts::default());
-        let host = FxHost { r: &renderer, ctx: &ctx, layer, origin: [0.0; 2], index: 0, original: None };
+        let host = FxHost { r: &renderer, ctx: &ctx, layer, origin: [0.0; 2], index: 0, original: None, aux: &Default::default() };
         assert_eq!(host.param_key_times("amount"), [0.25, 1.0]);
         assert!(host.param_key_times("missing").is_empty());
     }

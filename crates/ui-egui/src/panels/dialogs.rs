@@ -76,12 +76,16 @@ pub struct DialogState {
     pub aep_losses: super::aep_losses::Pending,
     /// Un-precompose with reasons: the unpack waiting on the prompt.
     pub unprecompose: super::unprecompose::Pending,
+    /// The purge waiting on its prompt.
+    pub purge: super::purge_confirm::Pending,
     /// The Gradient Editor's draft and the property it edits.
     pub gradient: super::gradient_editor::Draft,
     /// Preview of the settings dialog being edited (Solid, Camera, Light, Composition Settings).
     pub live: super::live_preview::LivePreview,
     /// The user template the Delete Template prompt asks about: its id and name.
     pub delete_template: Option<(String, String)>,
+    /// The import file browser (File ▸ Import ▸ File…).
+    pub import: super::import_dialog::Draft,
 }
 
 pub fn open_new_comp(app: &mut EffectcraftApp) {
@@ -409,10 +413,12 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context) {
         Dialog::RenderTemplates => super::rq_templates::show(app, ctx, &t),
         Dialog::UnsavedChanges => super::unsaved::show(app, ctx, &t),
         Dialog::DeleteItems => super::delete_items::show(app, ctx, &t),
+        Dialog::PurgeCaches => super::purge_confirm::show(app, ctx, &t),
         Dialog::AepLosses => super::aep_losses::show(app, ctx, &t),
         Dialog::Unprecompose => super::unprecompose::show(app, ctx, &t),
         Dialog::GradientEditor => super::gradient_editor::show(app, ctx, &t),
         Dialog::DeleteTemplate => super::templates::show_delete(app, ctx, &t),
+        Dialog::ImportFile => super::import_dialog::show(app, ctx, &t),
     }
 }
 

@@ -219,7 +219,8 @@ pub fn output_size(comp: &Comp, settings: &RenderSettings, output: &OutputModule
     output.output_size(comp, settings)
 }
 
-/// Whether the job writes an audio track.
+/// Whether the format and audio settings request an audio track. MP4 omits
+/// the track if the selected time span contains no complete audio sample.
 pub fn wants_audio(job: &Job) -> bool {
     job.output.format.supports_audio()
         && match job.output.audio {

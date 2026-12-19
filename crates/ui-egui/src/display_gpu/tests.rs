@@ -47,16 +47,15 @@ fn exact_enough(d: &Dev, (n, max): (usize, i32), bytes: usize) -> bool {
 
 /// egui-wgpu's render state on the test device, as eframe hands it to the app.
 fn render_state(d: &Dev) -> egui_wgpu::RenderState {
-    let renderer = egui_wgpu::Renderer::new(&d.device, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::RendererOptions::default());
-    egui_wgpu::RenderState {
-        adapter: d.adapter.clone(),
-        available_adapters: vec![d.adapter.clone()],
-        instance: d.instance.clone(),
-        device: d.device.clone(),
-        queue: d.queue.clone(),
-        target_format: wgpu::TextureFormat::Rgba8Unorm,
-        renderer: Arc::new(egui::mutex::RwLock::new(renderer)),
-    }
+    let setup = egui_wgpu::WgpuSetupExisting { adapter: d.adapter.clone(), instance: d.instance.clone(), device: d.device.clone(), queue: d.queue.clone() };
+    let config = egui_wgpu::WgpuConfiguration { wgpu_setup: egui_wgpu::WgpuSetup::Existing(setup), ..Default::default() };
+    pollster::block_on(egui_wgpu::RenderState::create_without_surface(
+        &config,
+        &d.instance,
+        |_| wgpu::TextureFormat::Rgba8Unorm,
+        egui_wgpu::RendererOptions::default(),
+    ))
+    .expect("render state on the display test device")
 }
 
 /// A 17³ LUT that mixes channels and bends the curve (as an ICC profile's device does).

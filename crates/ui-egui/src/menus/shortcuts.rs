@@ -341,6 +341,8 @@ fn escape_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
     } else if app.dialog == Some(crate::Dialog::GradientEditor) {
         // Escape is Cancel: the preview rolls back.
         crate::panels::gradient_editor::finish(app, false, ctx);
+    } else if app.dialog == Some(crate::Dialog::PurgeCaches) {
+        crate::panels::purge_confirm::close(app, ctx);
     } else if app.dialog == Some(crate::Dialog::Info) {
         crate::panels::forms::close_info(app);
     } else {
@@ -363,6 +365,10 @@ fn escape_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
 /// recording, not the editor; so does Escape in its Delete Preset prompt.
 fn cancel_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
     if crate::panels::shortcut_editor::recording(app) || crate::panels::shortcut_editor::confirming(app) {
+        return;
+    }
+    if app.dialog == Some(crate::Dialog::PurgeCaches) {
+        crate::panels::purge_confirm::close(app, ctx);
         return;
     }
     if app.dialog == Some(crate::Dialog::Info) {
@@ -546,7 +552,9 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
             if app.ui.focused == PanelKind::RenderQueue {
                 continue;
             }
-            let _ = invoke(app, ctx, "edit.clear", json!({}));
+            if let Err(e) = invoke(app, ctx, "edit.clear", json!({})) {
+                app.ui.status = e;
+            }
             continue;
         }
         // The narrowest active scope wins a chord: an active context, the focused panel, the
@@ -572,6 +580,16 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
             }
         };
         if let Some((id, params)) = chosen {
+            // Effect Controls leaves modified arrows to their bindings. At the end of the
+            // layer stack there is no navigation, so keep the effect row selected.
+            if app.ui.focused == PanelKind::EffectControls
+                && !app.session.state.selected_props.is_empty()
+                && matches!(id.as_str(), "layer.selectNext" | "layer.selectPrevious")
+                && !app.session.has_layer_step_target(id == "layer.selectNext", params.get("add").and_then(Value::as_bool).unwrap_or(false))
+            {
+                ctx.input_mut(|i| i.consume_key(mods, key));
+                continue;
+            }
             if id == "edit.paste"
                 && let Some(t) = &pasted
             {

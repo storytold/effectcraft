@@ -20,7 +20,14 @@ fn check_rate(p: &Value, cmd: &str) -> Result<()> {
     }
 }
 
-fn apply_settings(c: &mut Comp, p: &Value) {
+fn display_start(p: &Value, rate: FrameRate, cmd: &str) -> Result<Option<Tick>> {
+    if let Some(t) = f_p(p, "startTime") {
+        return Ok(Some(Tick::from_seconds_f64(t)));
+    }
+    str_p(p, "startTimecode").map(|tc| super::time::composition_timecode(tc, rate).map_err(|e| bad(cmd, e))).transpose()
+}
+
+fn apply_settings(c: &mut Comp, p: &Value, start: Option<Tick>) {
     let (ow, oh) = (c.width, c.height);
     if let Some(w) = p.get("width").and_then(Value::as_u64) {
         c.width = limits::size(w).max(4);
@@ -42,12 +49,8 @@ fn apply_settings(c: &mut Comp, p: &Value) {
             }
         }
     }
-    if let Some(t) = f_p(p, "startTime") {
-        c.display_start = Tick::from_seconds_f64(t);
-    } else if let Some(tc) = str_p(p, "startTimecode")
-        && let Ok(f) = effectcraft_time::parse_timecode(tc, c.frame_rate, c.frame_rate.supports_drop_frame(), 0)
-    {
-        c.display_start = c.frame_rate.tick_of(f);
+    if let Some(t) = start {
+        c.display_start = t;
     }
     match str_p(p, "renderer").map(str::to_ascii_lowercase).as_deref() {
         Some("classic3d" | "classic") => c.renderer = effectcraft_project::Renderer::Classic3D,
@@ -106,7 +109,7 @@ fn new_comp(s: &mut Session, p: &Value) -> Result<Value> {
     if s.prefs.three_d.default_renderer == "advanced" {
         c.renderer = effectcraft_project::Renderer::Advanced3D;
     }
-    apply_settings(&mut c, p);
+    apply_settings(&mut c, p, display_start(p, rate, "comp.new")?);
     let id = s.edit("New Composition", None, |proj, st| {
         let name = proj.unique_item_name(&name, |_| false);
         let id = proj.add_item(&name, Label::Sandstone, None, ItemKind::Comp(c.into()));
@@ -122,6 +125,7 @@ fn new_comp(s: &mut Session, p: &Value) -> Result<Value> {
 fn settings(s: &mut Session, p: &Value) -> Result<Value> {
     check_rate(p, "comp.settings")?;
     let cid = comp_id(s, p)?;
+    let start = display_start(p, s.project.comp(cid).ok_or(EngineError::NoComp)?.frame_rate, "comp.settings")?;
     s.edit("Composition Settings", None, |proj, _| {
         if let Some(n) = str_p(p, "name")
             && let Some(it) = proj.item_mut(cid)
@@ -129,7 +133,7 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
             it.name = n.to_string();
         }
         let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
-        apply_settings(c, p);
+        apply_settings(c, p, start);
         super::model3d::sync_geometry_options(proj, cid);
         Ok(())
     })?;

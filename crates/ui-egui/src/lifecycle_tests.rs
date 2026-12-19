@@ -905,6 +905,400 @@ fn an_applied_press_keeps_its_release_when_agents_are_turned_off() {
     assert!(app.session.command_gate.is_some(), "the release must still run under the agent's gate");
 }
 
+/// Stop after the first drag move, with more movement still queued.
+fn drag_in_progress(app: &mut EffectcraftApp, ctx: &egui::Context, frame: &eframe::Frame) -> egui::Pos2 {
+    let start = egui::pos2(40.0, 40.0);
+    for _ in 0..12 {
+        pass(app, ctx, frame, &mut raw(egui::vec2(800.0, 480.0)));
+        if let Some(at) = ctx.input(|i| i.pointer.interact_pos().filter(|pos| i.pointer.primary_down() && pos.x > start.x)) {
+            assert!(at.x < 240.0);
+            return at;
+        }
+    }
+    panic!("the drag never moved with the button down");
+}
+
+fn drag_params() -> serde_json::Value {
+    json!({"from":{"x":40,"y":40},"to":{"x":240,"y":40},"steps":5})
+}
+
+fn queue_floating_paste(ctx: &egui::Context) -> egui::ViewportId {
+    let panel = egui::ViewportId::from_hash_of("panel");
+    craft_ui::runtime::windows::WindowHost::of(ctx).inject_text(panel, "paste");
+    panel
+}
+
+fn blur_panel(ctx: &egui::Context, panel: egui::ViewportId) {
+    let mut blur = raw(egui::vec2(320.0, 200.0));
+    blur.viewport_id = panel;
+    blur.viewports.insert(panel, Default::default());
+    blur.focused = false;
+    blur.events.push(egui::Event::WindowFocused(false));
+    ctx.run_ui(blur, |_| {}).textures_delta.clear();
+}
+
+#[test]
+fn a_floating_paste_cancelled_during_a_root_drag_does_not_discard_queued_input() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let drag = send(&mut app, "ui.drag", drag_params());
+    hidden_tick(&mut app, &ctx, &frame);
+    let later = send(&mut app, "ui.move", json!({"x":400,"y":40}));
+    hidden_tick(&mut app, &ctx, &frame);
+    drag_in_progress(&mut app, &ctx, &frame);
+    let size = egui::vec2(800.0, 480.0);
+    let mut input = raw(size);
+    eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+    blur_panel(&ctx, queue_floating_paste(&ctx));
+    ctx.run_ui(input, |ui| app.draw(ui, &frame)).textures_delta.clear();
+    let mut releases = vec![];
+    for _ in 0..24 {
+        pass(&mut app, &ctx, &frame, &mut raw(size));
+        ctx.input(|i| {
+            if i.pointer.primary_released() {
+                releases.push(i.pointer.latest_pos());
+            }
+        });
+        if let Ok(reply) = later.try_recv() {
+            assert_eq!(drag.try_recv().unwrap()["ok"], true);
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(releases, [Some(egui::pos2(240.0, 40.0))]);
+            assert_eq!(ctx.input(|i| i.pointer.latest_pos()), Some(egui::pos2(400.0, 40.0)));
+            return;
+        }
+    }
+    panic!("queued move did not finish");
+}
+
+#[test]
+fn root_blur_repairs_the_move_delivered_while_another_viewport_was_busy() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let drag = send(&mut app, "ui.drag", drag_params());
+    hidden_tick(&mut app, &ctx, &frame);
+    let previous = drag_in_progress(&mut app, &ctx, &frame);
+    let size = egui::vec2(800.0, 480.0);
+    let panel = queue_floating_paste(&ctx);
+    pass(&mut app, &ctx, &frame, &mut raw(size));
+    let delivered = ctx.input(|i| i.pointer.latest_pos().unwrap());
+    assert!(delivered.x > previous.x && app.synthetic_in_flight());
+    blur_panel(&ctx, panel);
+    let mut blur = raw(size);
+    blur.focused = false;
+    blur.events.push(egui::Event::WindowFocused(false));
+    pass(&mut app, &ctx, &frame, &mut blur);
+    assert_eq!(drag.try_recv().unwrap()["ok"], false);
+    pass(&mut app, &ctx, &frame, &mut raw(size));
+    assert!(ctx.input(|i| i.pointer.primary_released() && i.pointer.latest_pos() == Some(delivered)));
+}
+
+#[test]
+fn a_cancelled_floating_paste_does_not_interrupt_the_next_drag() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    blur_panel(&ctx, queue_floating_paste(&ctx));
+    let drag = send(&mut app, "ui.drag", drag_params());
+    hidden_tick(&mut app, &ctx, &frame);
+    for _ in 0..24 {
+        pass(&mut app, &ctx, &frame, &mut raw(egui::vec2(800.0, 480.0)));
+        if let Ok(reply) = drag.try_recv() {
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(ctx.input(|i| i.pointer.latest_pos()), Some(egui::pos2(240.0, 40.0)));
+            return;
+        }
+    }
+    panic!("drag did not finish after a cancelled paste");
+}
+
+#[test]
+fn withdrawing_an_unapplied_press_clears_the_raw_drag_modifiers() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let mut params = drag_params();
+    params["modifiers"] = json!({"shift":true});
+    let drag = send(&mut app, "ui.drag", params);
+    hidden_tick(&mut app, &ctx, &frame);
+    let size = egui::vec2(800.0, 480.0);
+    // Only the raw modifier change and the initial move have run.
+    for _ in 0..2 {
+        pass(&mut app, &ctx, &frame, &mut raw(size));
+    }
+    assert!(ctx.input(|i| i.modifiers.shift && !i.pointer.primary_down()));
+    let mut input = raw(size);
+    eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+    craft_ui::runtime::windows::WindowHost::of(&ctx).withdraw_injected(egui::ViewportId::ROOT);
+    ctx.run_ui(input, |ui| app.draw(ui, &frame)).textures_delta.clear();
+    assert_eq!(drag.try_recv().unwrap()["ok"], false);
+    pass(&mut app, &ctx, &frame, &mut raw(size));
+    assert!(ctx.input(|i| i.modifiers.is_none() && !i.pointer.primary_down()));
+}
+
+#[test]
+fn revoking_a_drag_before_the_press_resets_modifiers_before_personal_input() {
+    for prepared in [false, true] {
+        let ctx = headless();
+        let frame = eframe::Frame::_new_kittest();
+        let mut app = app_with_comp();
+        ready(&mut app, &ctx, &frame);
+        let dir = tempfile::tempdir().unwrap();
+        let mut params = drag_params();
+        params["modifiers"] = json!({"shift":true});
+        let drag = send_agent(&mut app, &agent_scope(dir.path()), "ui.drag", params);
+        hidden_tick(&mut app, &ctx, &frame);
+        let size = egui::vec2(800.0, 480.0);
+        for _ in 0..2 {
+            pass(&mut app, &ctx, &frame, &mut raw(size));
+        }
+        assert!(ctx.input(|i| i.modifiers.shift && !i.pointer.primary_down()));
+        let mut input = raw(size);
+        if prepared {
+            eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+        }
+        app.agents = Some(agents_turned_off(dir.path()));
+        hidden_tick(&mut app, &ctx, &frame);
+        assert_eq!(drag.try_recv().unwrap()["ok"], false);
+        if prepared {
+            ctx.run_ui(input, |ui| app.draw(ui, &frame)).textures_delta.clear();
+        }
+        app.synthetic.push(egui::Event::Copy);
+        pass(&mut app, &ctx, &frame, &mut raw(size));
+        assert!(ctx.input(|i| i.events.contains(&egui::Event::Copy) && i.modifiers.is_none() && !i.pointer.primary_down()), "prepared={prepared}");
+        assert!(app.session.command_gate.is_none());
+    }
+}
+
+#[test]
+fn control_drag_preserves_ctrl_on_non_mac_platforms() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    ctx.set_os(egui::os::OperatingSystem::Nix);
+    let mut params = drag_params();
+    params["modifiers"] = json!({"ctrl":true});
+    let drag = send(&mut app, "ui.drag", params);
+    hidden_tick(&mut app, &ctx, &frame);
+    let mut buttons = vec![];
+    for _ in 0..24 {
+        pass(&mut app, &ctx, &frame, &mut raw(egui::vec2(800.0, 480.0)));
+        ctx.input(|i| {
+            for event in &i.events {
+                if let egui::Event::PointerButton { pressed, modifiers, .. } = event {
+                    buttons.push((*pressed, modifiers.ctrl, modifiers.command));
+                }
+            }
+        });
+        if let Ok(reply) = drag.try_recv() {
+            assert_eq!(reply["ok"], true);
+            assert_eq!(buttons, [(true, true, true), (false, true, true)]);
+            return;
+        }
+    }
+    panic!("Control drag did not finish");
+}
+
+#[test]
+fn focus_loss_only_interrupts_a_shift_drag_before_its_release_runs() {
+    for released in [true, false] {
+        let ctx = headless();
+        let frame = eframe::Frame::_new_kittest();
+        let mut app = app_with_comp();
+        ready(&mut app, &ctx, &frame);
+        let mut params = drag_params();
+        params["modifiers"] = json!({"shift":true});
+        let drag = send(&mut app, "ui.drag", params);
+        hidden_tick(&mut app, &ctx, &frame);
+        let later = send(&mut app, "ui.move", json!({"x":400,"y":40}));
+        hidden_tick(&mut app, &ctx, &frame);
+        let size = egui::vec2(800.0, 480.0);
+        for _ in 0..24 {
+            pass(&mut app, &ctx, &frame, &mut raw(size));
+            if matches!(app.synthetic.first(), Some(egui::Event::PointerButton { pressed: false, .. })) {
+                break;
+            }
+        }
+        assert!(matches!(app.synthetic.first(), Some(egui::Event::PointerButton { pressed: false, .. })));
+        if released {
+            pass(&mut app, &ctx, &frame, &mut raw(size));
+            assert!(ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, modifiers, .. } if modifiers.shift))));
+        }
+        assert!(drag.try_recv().is_err() && later.try_recv().is_err());
+        // Model a completed request still awaiting a non-discarded pass.
+        let (reply, completed) = std::sync::mpsc::channel();
+        app.input_waiters.insert(0, InputWaiter { event_count: 1, remaining: 0, reply });
+        let mut blur = raw(size);
+        blur.focused = false;
+        blur.events.push(egui::Event::WindowFocused(false));
+        pass(&mut app, &ctx, &frame, &mut blur);
+        assert_eq!(completed.try_recv().expect("a repair release must not delay a completed reply")["ok"], true);
+        for _ in 0..8 {
+            pass(&mut app, &ctx, &frame, &mut raw(size));
+            if app.synthetic.is_empty() && !app.synthetic_in_flight() {
+                break;
+            }
+        }
+        assert_eq!(drag.try_recv().unwrap()["ok"], released);
+        assert_eq!(later.try_recv().unwrap()["ok"], released);
+        assert!(!ctx.input(|i| i.pointer.primary_down()));
+        if released {
+            assert_eq!(ctx.input(|i| i.pointer.latest_pos()), Some(egui::pos2(400.0, 40.0)));
+        }
+    }
+}
+
+#[test]
+fn focus_loss_releases_the_applied_drag_under_its_gate() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let dir = tempfile::tempdir().unwrap();
+    let drag = send_agent(&mut app, &agent_scope(dir.path()), "ui.drag", drag_params());
+    hidden_tick(&mut app, &ctx, &frame);
+    let at = drag_in_progress(&mut app, &ctx, &frame);
+    let mut releases = vec![];
+    for step in 0..8 {
+        assert!(app.session.command_gate.is_some());
+        let mut input = raw(egui::vec2(800.0, 480.0));
+        input.focused = false;
+        if step == 0 {
+            input.events.push(egui::Event::WindowFocused(false));
+        }
+        pass(&mut app, &ctx, &frame, &mut input);
+        ctx.input(|i| {
+            for event in &i.events {
+                if let egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, .. } = event {
+                    releases.push(*pos);
+                }
+            }
+        });
+        if app.session.command_gate.is_none() {
+            break;
+        }
+    }
+    assert_eq!(drag.try_recv().unwrap()["ok"], false);
+    assert_eq!(releases, [at]);
+    assert!(!ctx.input(|i| i.pointer.primary_down()));
+    assert!(app.session.command_gate.is_none() && app.synthetic.is_empty());
+}
+
+#[test]
+fn a_later_drag_interruption_does_not_fail_a_completed_click() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let first = send(&mut app, "ui.click", json!({"x":20,"y":40}));
+    hidden_tick(&mut app, &ctx, &frame);
+    let drag = send(&mut app, "ui.drag", drag_params());
+    hidden_tick(&mut app, &ctx, &frame);
+    app.synthetic.push(egui::Event::Copy);
+    let later = send(&mut app, "ui.click", json!({"x":320,"y":40}));
+    hidden_tick(&mut app, &ctx, &frame);
+    app.synthetic.push(egui::Event::Paste("after".into()));
+    drag_in_progress(&mut app, &ctx, &frame);
+    assert_eq!(first.try_recv().expect("the click already finished")["ok"], true);
+    assert!(drag.try_recv().is_err() && later.try_recv().is_err());
+    let mut input = raw(egui::vec2(800.0, 480.0));
+    eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+    craft_ui::runtime::windows::WindowHost::of(&ctx).withdraw_injected(egui::ViewportId::ROOT);
+    ctx.run_ui(input, |ui| app.draw(ui, &frame)).textures_delta.clear();
+    let interrupted = drag.try_recv().unwrap();
+    let discarded = later.try_recv().unwrap();
+    assert_eq!(interrupted["ok"], false);
+    assert_eq!(discarded["ok"], false);
+    assert_ne!(interrupted["error"], discarded["error"]);
+    assert_eq!(app.synthetic, [egui::Event::Copy, egui::Event::Paste("after".into())]);
+}
+
+#[test]
+fn withdrawn_drag_discards_every_failed_request_but_keeps_the_persons_input() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let dir = tempfile::tempdir().unwrap();
+    let scope = agent_scope(dir.path());
+    let drag = send_agent(&mut app, &scope, "ui.drag", drag_params());
+    hidden_tick(&mut app, &ctx, &frame);
+    let later = send_agent(&mut app, &scope, "ui.click", json!({"x":320,"y":40}));
+    hidden_tick(&mut app, &ctx, &frame);
+    let person = send(&mut app, "ui.move", json!({"x":400,"y":40}));
+    hidden_tick(&mut app, &ctx, &frame);
+    drag_in_progress(&mut app, &ctx, &frame);
+    let mut input = raw(egui::vec2(800.0, 480.0));
+    eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+    craft_ui::runtime::windows::WindowHost::of(&ctx).withdraw_injected(egui::ViewportId::ROOT);
+    ctx.run_ui(input, |ui| app.draw(ui, &frame)).textures_delta.clear();
+    assert_eq!(drag.try_recv().unwrap()["ok"], false);
+    assert_eq!(later.try_recv().unwrap()["ok"], false);
+    assert!(person.try_recv().is_err());
+    for _ in 0..16 {
+        pass(&mut app, &ctx, &frame, &mut raw(egui::vec2(800.0, 480.0)));
+        assert!(!ctx.input(|i| i.pointer.primary_pressed()), "the failed click ran");
+        if let Ok(reply) = person.try_recv() {
+            assert_eq!(reply["ok"], true);
+            assert_eq!(ctx.input(|i| i.pointer.latest_pos()), Some(egui::pos2(400.0, 40.0)));
+            assert!(app.session.command_gate.is_none());
+            return;
+        }
+    }
+    panic!("the person's move did not finish");
+}
+
+#[test]
+fn revoked_drag_releases_at_the_last_applied_point_under_the_gate() {
+    for prepared in [false, true] {
+        let ctx = headless();
+        let frame = eframe::Frame::_new_kittest();
+        let mut app = app_with_comp();
+        ready(&mut app, &ctx, &frame);
+        let dir = tempfile::tempdir().unwrap();
+        let drag = send_agent(&mut app, &agent_scope(dir.path()), "ui.drag", drag_params());
+        hidden_tick(&mut app, &ctx, &frame);
+        let at = drag_in_progress(&mut app, &ctx, &frame);
+        let mut input = raw(egui::vec2(800.0, 480.0));
+        if prepared {
+            eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+        }
+        app.agents = Some(agents_turned_off(dir.path()));
+        hidden_tick(&mut app, &ctx, &frame);
+        assert_eq!(drag.try_recv().unwrap()["ok"], false);
+        let mut releases = vec![];
+        for step in 0..8 {
+            assert!(app.session.command_gate.is_some(), "the release lost its gate");
+            if step == 0 && prepared {
+                ctx.run_ui(input.take(), |ui| app.draw(ui, &frame)).textures_delta.clear();
+            } else {
+                pass(&mut app, &ctx, &frame, &mut raw(egui::vec2(800.0, 480.0)));
+            }
+            ctx.input(|i| {
+                for event in &i.events {
+                    match event {
+                        egui::Event::PointerMoved(pos) => assert_eq!(*pos, at, "revoked motion ran"),
+                        egui::Event::PointerButton { pos, pressed: false, .. } => releases.push(*pos),
+                        _ => {}
+                    }
+                }
+            });
+            if app.session.command_gate.is_none() {
+                break;
+            }
+        }
+        assert_eq!(releases, [at]);
+        assert!(!ctx.input(|i| i.pointer.primary_down()));
+        assert!(app.session.command_gate.is_none() && app.synthetic.is_empty());
+    }
+}
+
 #[test]
 fn input_an_agent_queues_runs_behind_its_gate_until_a_pass_applied_it() {
     let ctx = headless();
