@@ -112,7 +112,7 @@ fn enable_time_remap(s: &mut Session, p: &Value) -> Result<Value> {
     // at the source's end, where its last frame starts to hold (After Effects).
     let src_end: Vec<(LayerId, Tick)> =
         comp.layers.iter().filter(|l| ids.contains(&l.id)).filter_map(|l| Some((l.id, l.source.item().and_then(|i| s.project.item(i))?.duration()?))).collect();
-    let on = s.edit("Enable Time Remapping", None, |proj, _| {
+    let on = s.edit("Enable Time Remapping", None, |proj, st| {
         let mut next = proj.next_id;
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let mut on = false;
@@ -139,7 +139,10 @@ fn enable_time_remap(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 l.props.children.insert(0, Node::Prop(pr));
             } else if !target && has {
-                l.props.children.retain(|c| c.match_id() != "timeRemap");
+                super::prop_groups::remove_and_deselect(st, l, |layer| {
+                    layer.props.children.retain(|c| c.match_id() != "timeRemap");
+                    Ok(())
+                })?;
             }
         }
         proj.next_id = next;
@@ -170,16 +173,7 @@ pub(crate) fn selected_time_remap(s: &Session) -> Vec<LayerId> {
 /// keys from the selection.
 pub(crate) fn disable_time_remap(s: &mut Session, layers: &[LayerId]) -> Result<Value> {
     let ids: Vec<u64> = layers.iter().map(|l| l.0).collect();
-    let r = s.execute("layer.enableTimeRemap", json!({"layers": ids, "value": false}))?;
-    let comp = s.active_comp();
-    let gone = |lid: LayerId, uid: u64| layers.contains(&lid) && comp.and_then(|c| c.layer(lid)).is_none_or(|l| l.props.find(uid).is_none());
-    let (props, keys): (Vec<_>, Vec<_>) = (
-        s.state.selected_props.iter().copied().filter(|(l, u)| !gone(*l, *u)).collect(),
-        s.state.selected_keys.iter().copied().filter(|k| !gone(k.layer, k.prop)).collect(),
-    );
-    s.state.selected_props = props;
-    s.state.selected_keys = keys;
-    Ok(r)
+    s.execute("layer.enableTimeRemap", json!({"layers": ids, "value": false}))
 }
 
 /// Freeze Frame: time remapping holding the current source frame for the whole layer.
