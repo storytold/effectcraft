@@ -311,6 +311,10 @@ pub struct Session {
     /// Footage reloaded so far ([`Session::forget_decoded`]): part of the Project panel's
     /// thumbnail keys ([`Session::thumbnail_key`]), which otherwise look at no file.
     pub footage_reloads: std::sync::atomic::AtomicU64,
+    /// The footage paths forgotten since the frontend last took them
+    /// ([`Session::take_reloaded_paths`]), so a purge after a reload can tell which clips'
+    /// files were actually reloaded.
+    pub reloaded_paths: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// The footage files effects read the channels of, as last given to the footage source
     /// ([`Session::refresh_aux_footage`]); `None` = not given yet.
     pub aux_footage: Option<Vec<String>>,
@@ -531,6 +535,7 @@ impl Default for Session {
             stored_paths: Default::default(),
             footage_stamps: Default::default(),
             footage_reloads: Default::default(),
+            reloaded_paths: Default::default(),
             aux_footage: None,
             aux_needs: None,
             script_calls: ScriptCalls::default(),

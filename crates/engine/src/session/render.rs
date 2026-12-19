@@ -214,9 +214,23 @@ impl Session {
     /// files (it keys frames by path, so an overwritten file would keep showing its old pixels).
     pub(crate) fn forget_decoded(&self, footage: &effectcraft_project::Footage) {
         self.footage_reloads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.note_reloaded(std::iter::once(&footage.path).chain(&footage.sequence));
         forget_files(self.footage.as_ref(), footage);
         self.layer_cache.clear();
         self.drop_crypto_probe();
+    }
+
+    /// Record the footage paths a reload forgot, for [`Session::take_reloaded_paths`].
+    pub(crate) fn note_reloaded<'a>(&self, paths: impl IntoIterator<Item = &'a String>) {
+        let mut noted = self.reloaded_paths.lock().unwrap_or_else(|e| e.into_inner());
+        noted.extend(paths.into_iter().cloned());
+    }
+
+    /// The footage paths forgotten since the last call (empties the record). A frontend takes
+    /// them when it handles [`crate::Event::PurgeCaches`], to refresh only the clips that read
+    /// those files.
+    pub fn take_reloaded_paths(&self) -> std::collections::BTreeSet<String> {
+        std::mem::take(&mut *self.reloaded_paths.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Tell the footage source which files effects read the channels of ([`aux_footage`]), so
