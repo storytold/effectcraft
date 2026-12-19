@@ -112,7 +112,11 @@ pub(crate) fn file_text(s: &Session, path: &str) -> Result<String> {
 
 fn save_to(s: &mut Session, path: &str) -> Result<Value> {
     let json = file_text(s, path)?;
-    s.services.write_file(path, json.as_bytes()).map_err(|e| EngineError::Other(format!("cannot write {path}: {e}")))?;
+    // A save through a symlink edits the file it points to: the link stays and the real project
+    // gets the edit (#2873). Only this boundary resolves the link; exports keep the writer's
+    // plain contract, so the protected-file checks see the path they were given.
+    let target = crate::config::follow_links(std::path::Path::new(path)).map_err(|e| EngineError::Other(format!("cannot write {path}: {e}")))?;
+    s.services.write_file(&target.to_string_lossy(), json.as_bytes()).map_err(|e| EngineError::Other(format!("cannot write {path}: {e}")))?;
     s.path = Some(path.to_string());
     // Only trust the stamp if the file still holds exactly what we wrote. If another process
     // wrote it between our write and this check, leave the stamp unset: the watcher must treat

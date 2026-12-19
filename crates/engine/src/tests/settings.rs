@@ -843,6 +843,96 @@ fn atomic_write_does_not_follow_a_link_at_the_old_temp_name() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// A relative link and a chain resolve to the file they point to (#2873).
+#[cfg(unix)]
+#[test]
+fn follow_links_resolves_a_relative_link_and_a_chain() {
+    use std::os::unix::fs::symlink;
+
+    let d = tmp("link-through");
+    std::fs::create_dir_all(d.join("links")).unwrap();
+    let real = d.join("real.ecproj");
+    std::fs::write(&real, b"before").unwrap();
+    // Relative, from another folder.
+    let link = d.join("links/link.ecproj");
+    symlink("../real.ecproj", &link).unwrap();
+    assert_eq!(crate::config::follow_links(&link).unwrap().canonicalize().unwrap(), real.canonicalize().unwrap());
+    // A chain ends at the same file.
+    let second = d.join("links/second.ecproj");
+    symlink("link.ecproj", &second).unwrap();
+    assert_eq!(crate::config::follow_links(&second).unwrap().canonicalize().unwrap(), real.canonicalize().unwrap());
+    // A path that is not a link is itself.
+    assert_eq!(crate::config::follow_links(&real).unwrap(), real);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A link to nothing, or a loop, is an error (#2873).
+#[cfg(unix)]
+#[test]
+fn follow_links_refuses_a_dangling_link_or_a_loop() {
+    use std::os::unix::fs::symlink;
+
+    let d = tmp("bad-link");
+    let dangling = d.join("dangling.ecproj");
+    symlink("missing.ecproj", &dangling).unwrap();
+    assert!(crate::config::follow_links(&dangling).is_err());
+    let a = d.join("a.ecproj");
+    let b = d.join("b.ecproj");
+    symlink("b.ecproj", &a).unwrap();
+    symlink("a.ecproj", &b).unwrap();
+    assert!(crate::config::follow_links(&a).is_err(), "a loop is refused");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Forty links are followed (Linux's limit) and a forty-first is refused (#2873).
+#[cfg(unix)]
+#[test]
+fn follow_links_follows_forty_links_but_not_forty_one() {
+    use std::os::unix::fs::symlink;
+
+    let d = tmp("link-chain");
+    let real = d.join("real.ecproj");
+    std::fs::write(&real, b"before").unwrap();
+    symlink("real.ecproj", d.join("l0.ecproj")).unwrap();
+    for i in 1..40 {
+        symlink(format!("l{}.ecproj", i - 1), d.join(format!("l{i}.ecproj"))).unwrap();
+    }
+    assert!(crate::config::follow_links(&d.join("l39.ecproj")).is_ok());
+    symlink("l39.ecproj", d.join("l40.ecproj")).unwrap();
+    assert!(crate::config::follow_links(&d.join("l40.ecproj")).is_err(), "a forty-first link is refused");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A normal project save through a symlink edits the real project and keeps the link, while an
+/// export to a link still replaces it (the writer's contract is unchanged) (#2873).
+#[cfg(unix)]
+#[test]
+fn a_project_save_through_a_symlink_edits_the_real_project() {
+    use std::os::unix::fs::symlink;
+
+    let d = tmp("save-through-link");
+    let real = d.join("real.ecproj");
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "First", "width": 320, "height": 180})).unwrap();
+    s.execute("file.saveAs", json!({"path": real.to_string_lossy()})).unwrap();
+    let link = d.join("link.ecproj");
+    symlink("real.ecproj", &link).unwrap();
+    s.execute("comp.new", json!({"name": "Second", "width": 320, "height": 180})).unwrap();
+    s.execute("file.saveAs", json!({"path": link.to_string_lossy()})).unwrap();
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays");
+    let text = std::fs::read_to_string(&real).unwrap();
+    assert!(text.contains("Second"), "the real project got the edit");
+    // The export path keeps the old writer contract: a link there is replaced, not followed.
+    let src = d.join("source.png");
+    std::fs::write(&src, b"source").unwrap();
+    let out_link = d.join("out.png");
+    symlink("source.png", &out_link).unwrap();
+    atomic_write(&out_link, b"exported").unwrap();
+    assert_eq!(std::fs::read(&src).unwrap(), b"source", "an export does not follow the link");
+    assert!(!std::fs::symlink_metadata(&out_link).unwrap().file_type().is_symlink());
+    let _ = std::fs::remove_dir_all(d);
+}
+
 struct AutosaveTestStore {
     config: DirConfig,
     fail_next: std::sync::atomic::AtomicBool,
