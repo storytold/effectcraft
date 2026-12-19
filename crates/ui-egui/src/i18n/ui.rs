@@ -49,6 +49,7 @@ const ROWS: &[(&str, &[(&str, &str)])] = &[
     ("uk", UKRAINIAN),
     ("pt-br", PORTUGUESE),
     ("cs", CZECH),
+    ("sk", super::sk::PANELS),
     ("es", SPANISH),
     ("pl", POLISH),
     ("ka", GEORGIAN),
@@ -65,6 +66,7 @@ fn catalog(language: &str) -> Option<&'static Index> {
     static HANT: OnceLock<Index> = OnceLock::new();
     static UK: OnceLock<Index> = OnceLock::new();
     static PT_BR: OnceLock<Index> = OnceLock::new();
+    static SK: OnceLock<Index> = OnceLock::new();
     static CS: OnceLock<Index> = OnceLock::new();
     static ES: OnceLock<Index> = OnceLock::new();
     static PL: OnceLock<Index> = OnceLock::new();
@@ -78,6 +80,7 @@ fn catalog(language: &str) -> Option<&'static Index> {
         "uk" => (&UK, UKRAINIAN),
         "pt-br" => (&PT_BR, PORTUGUESE),
         "cs" => (&CS, CZECH),
+        "sk" => (&SK, super::sk::PANELS),
         "es" => (&ES, SPANISH),
         "pl" => (&PL, POLISH),
         "fr" => (&FR, FRENCH),
@@ -10471,7 +10474,7 @@ mod tests {
     /// are not subject to this guard, and a missing translation keeps its English fallback.
     #[test]
     fn renamed_panel_labels_do_not_reintroduce_vendor_names() {
-        for language in ["en", "ja", "zh-hans", "zh-hant", "fr", "sv", "ka", "cs", "de", "es", "pl", "pt-br", "ru", "uk"] {
+        for language in ["en", "ja", "zh-hans", "zh-hant", "fr", "sv", "ka", "cs", "sk", "de", "es", "pl", "pt-br", "ru", "uk"] {
             set_current(language);
             for source in ["GPU Acceleration ({})", "GPU Acceleration (no GPU: software)", "Software Rendering", "Video Scopes"] {
                 let rendered = tr(source);
