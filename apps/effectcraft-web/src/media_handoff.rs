@@ -116,7 +116,7 @@ struct PendingCandidate {
 }
 
 /// The revision the pool plays, and the picture-capable one it replaced when the replacement
-/// only plays indexed (see the module docs).
+/// only plays indexed or was installed unmeasured (see the module docs).
 struct Slot {
     current: Entry,
     prior: Option<Entry>,
@@ -663,7 +663,8 @@ mod tests {
         assert_eq!(accepted.for_job(&s, "/b.png", false), s.file_versioned("/b.png"));
     }
 
-    /// An install whose clock was not measured neither snapshots nor drops a kept revision,
+    /// An unmeasured install over an indexed-only current neither replaces nor drops the kept
+    /// revision,
     /// and re-recording the same bytes keeps what a probe measured of them.
     #[test]
     fn unmeasured_installs_keep_the_kept_revision() {
