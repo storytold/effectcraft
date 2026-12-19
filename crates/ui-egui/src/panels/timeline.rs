@@ -440,6 +440,8 @@ const PROPERTY_WHIP_SIZE: f32 = 15.0;
 const PROPERTY_NAME_OFFSET: f32 = 12.0;
 const PROPERTY_NAME_MIN_WIDTH: f32 = 36.0;
 const PROPERTY_VALUE_GAP: f32 = 4.0;
+/// The space between the end of a property's name and the start of its value.
+const PROPERTY_NAME_VALUE_GAP: f32 = 6.0;
 const PROPERTY_POPUP_W: f32 = 150.0;
 const PROPERTY_VECTOR_LINK_W: f32 = 18.0;
 const PROPERTY_VECTOR_SEPARATOR_W: f32 = 8.0;
@@ -1225,6 +1227,7 @@ fn reveal_targets(kind: &str) -> Option<(&'static str, &'static [&'static str])>
         "maskOpacity" => ("masks", &["opacity"]),
         "levels" => ("audio", &["levels"]),
         "timeRemap" => ("", &["timeRemap"]),
+        "sourceText" => ("text", &["sourceText"]),
         "animated" | "expressions" => ("", &[]),
         _ => return None,
     })
@@ -5082,12 +5085,17 @@ fn prop_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCt
     let is_tr_rot = layer.transform().and_then(|t| t.get("rotation")).is_some_and(|r| r.uid == prop.uid);
     let base = if is_tr_rot && prop.name == "Rotation" && layer.is_3d() { "Z Rotation".to_string() } else { prop.name.clone() };
     let shown = if base == prop.name { shown_name(prop) } else { tr(&base) };
-    let pname = if prop.has_expression() { format!("{shown}  =") } else { shown.to_string() };
-    let name_right = navigator.map_or(cw.value_x - 2.0, |rect| (cw.value_x - 2.0).min(rect.min.x - PROPERTY_VALUE_GAP).max(name_x));
+    // The name ends 6 points before its value starts.
+    let name_end = prop_value_x(cw, indent) - PROPERTY_NAME_VALUE_GAP;
+    let name_right = navigator.map_or(name_end, |rect| name_end.min(rect.min.x - PROPERTY_VALUE_GAP)).max(name_x);
     let name_rect = Rect::from_min_max(pos2(name_x, r.min.y), pos2(name_right, r.max.y));
-    let name_painter = if navigator.is_some() { lp.with_clip_rect(name_rect) } else { lp };
+    let name_painter = lp.with_clip_rect(name_rect);
+    let (pname, cut) = fit_prop_name(&name_painter, shown, if prop.has_expression() { "  =" } else { "" }, name_right - name_x);
     name_painter.text(pos2(name_x, cy), Align2::LEFT_CENTER, &pname, Tokens::ui(12.0), if prop.has_expression() { t.expr_text } else { t.text });
-    let name_resp = ui.interact(name_rect, egui::Id::unique(("pname", uid)), Sense::click_and_drag());
+    let mut name_resp = ui.interact(name_rect, egui::Id::unique(("pname", uid)), Sense::click_and_drag());
+    if cut {
+        name_resp = name_resp.on_hover_text(shown);
+    }
     app.auto.add(&format!("timeline.prop.{uid}.name"), name_rect, &prop.name);
     if name_resp.drag_started() {
         // Drop on the Essential Graphics panel to expose the property.
@@ -5121,6 +5129,30 @@ fn prop_context_menu(
     }
 }
 
+/// `name` and then `mark` as they fit in `width`: a name too long is cut short with an ellipsis. Also says whether it
+/// was cut.
+fn fit_prop_name(p: &egui::Painter, name: &str, mark: &str, width: f32) -> (String, bool) {
+    let fits = |s: &str| p.layout_no_wrap(s.to_owned(), Tokens::ui(12.0), Color32::WHITE).size().x <= width;
+    let whole = format!("{name}{mark}");
+    if fits(&whole) {
+        return (whole, false);
+    }
+    let mut short = name.to_owned();
+    while short.pop().is_some() {
+        let cut = format!("{}…{mark}", short.trim_end());
+        if fits(&cut) {
+            return (cut, true);
+        }
+    }
+    (format!("…{mark}"), true)
+}
+
+/// Where the value of a property row indented by `indent` starts: right of the value column, and at least 120 points
+/// right of its name's start in a deeply nested row. The name ends before it.
+fn prop_value_x(cw: &Cols, indent: f32) -> f32 {
+    (cw.value_x + PROPERTY_VALUE_GAP).max(indent + PROPERTY_NAME_OFFSET + 120.0)
+}
+
 /// The value editors and the property pick whip.
 fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, ectx: &EvalCtx<'_>, prop: &Property, navigator: Option<Rect>) {
     let vis = g.tl.vis;
@@ -5132,8 +5164,9 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
     let cy = rc.cy;
     let uid = &prop.uid;
 
-    let value = ectx.value(layer, prop);
-    let start_x = (cw.value_x + PROPERTY_VALUE_GAP).max(rc.indent + PROPERTY_NAME_OFFSET + 120.0);
+    let global = effectcraft_engine::render::styles::global_light_value(ectx, layer, *uid);
+    let value = global.clone().unwrap_or_else(|| ectx.value(layer, prop));
+    let start_x = prop_value_x(cw, rc.indent);
     let mut vx = start_x;
     let whip = (vis.parent && !prop.static_only)
         .then(|| Rect::from_center_size(pos2(cw.parent + PROPERTY_WHIP_CENTER, cy), vec2(PROPERTY_WHIP_SIZE, PROPERTY_WHIP_SIZE)));
@@ -5173,8 +5206,23 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
     }
     g.value_rooms.push((*uid, room));
 
-    let ve = ValueEdit::new(ui, &lp, layer, prop, pos2(vx, cy), ectx.time);
-    let dims = value_editor(app, ui, &ve, &value, &mut *actions);
+    let mut ve = ValueEdit::new(ui, &lp, layer, prop, pos2(vx, cy), ectx.time);
+    let dims = if global.is_some() {
+        // The value shown is the Global Light's: its expression colours it, not the hidden own one.
+        ve.expression = effectcraft_engine::project::styles::global_light_link(layer, *uid).and_then(|link| link.global).is_some_and(|g| g.has_expression());
+        let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()).disabled());
+        let dims = widgets::with_follows_other_value(ui.ctx(), || value_editor(app, &mut cell, &ve, &value, &mut *actions));
+        // The tooltip goes on the degrees and on the revolutions of an angle, both disabled.
+        let tip = crate::i18n::tr(super::layer_styles_dialog::FOLLOWS_GLOBAL_LIGHT);
+        for id in [value_id(*uid, 0), value_id(*uid, 0).with("rev")] {
+            if let Some(r) = ui.ctx().read_response(id) {
+                r.on_disabled_hover_text(tip);
+            }
+        }
+        dims
+    } else {
+        value_editor(app, ui, &ve, &value, &mut *actions)
+    };
     if !dims.is_empty() {
         dim_hits.push((*uid, dims));
     }
@@ -5972,13 +6020,14 @@ fn footer_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw) -> Rect {
     if tresp.clicked() {
         app.ui.timeline.show_modes = !app.ui.timeline.show_modes;
     }
-    let ms = app.frames.last_ms.lock().map(|v| *v).unwrap_or(0.0);
-    let text = crate::i18n::tr_args("Frame Render Time  {}ms", &[&format!("{ms:.0}")]);
-    let galley = p.layout_no_wrap(text.to_string(), Tokens::ui(11.0), t.text_faint);
-    // Only where it clears the zoom controls: the zoom-in button reaches 24 points past the slider.
-    let clear = zoom_track(rect, graph_x0, row).max.x + 24.0 + 8.0;
-    if let Some(x) = render_time_x(graph_x1 - 6.0, galley.size().x, clear) {
-        p.galley(pos2(x, row.center().y - galley.size().y / 2.0), galley, t.text_faint);
+    if let Some(ms) = app.frame_render_ms() {
+        let text = crate::i18n::tr_args("Frame Render Time  {}ms", &[&format!("{ms:.0}")]);
+        let galley = p.layout_no_wrap(text.to_string(), Tokens::ui(11.0), t.text_faint);
+        // Only where it clears the zoom controls: the zoom-in button reaches 24 points past the slider.
+        let clear = zoom_track(rect, graph_x0, row).max.x + 24.0 + 8.0;
+        if let Some(x) = render_time_x(graph_x1 - 6.0, galley.size().x, clear) {
+            p.galley(pos2(x, row.center().y - galley.size().y / 2.0), galley, t.text_faint);
+        }
     }
     row
 }
@@ -6857,6 +6906,10 @@ fn effects_submenu(ui: &mut egui::Ui, layers: &[u64], item: &mut dyn FnMut(&mut 
     });
 }
 
+fn value_id(uid: u64, d: usize) -> egui::Id {
+    egui::Id::unique(("v", uid, d))
+}
+
 fn fmt_num(v: f64, d: usize) -> String {
     format!("{v:.d$}")
 }
@@ -6872,6 +6925,9 @@ struct ValueEdit<'a> {
     merge: String,
     scrub: bool,
     proportional: bool,
+    /// Whether the value shown is driven by an expression: the property's own, or the Global
+    /// Light value a linked Angle shows.
+    expression: bool,
     /// The composition time of the value shown.
     time: Tick,
 }
@@ -6886,7 +6942,7 @@ impl<'a> ValueEdit<'a> {
         // Proportional Scrubbing (After Effects 26.2): Ctrl+Alt (Cmd+Opt) spreads the change over the
         // selected layers by selection order, the first unchanged and the last by all of it.
         let proportional = scrub && ui.input(|i| widgets::proportional_scrub(i.modifiers));
-        Self { p, layer, prop, at, uid, merge: format!("scrub-{uid}"), scrub, proportional, time }
+        Self { p, layer, prop, at, uid, merge: format!("scrub-{uid}"), scrub, proportional, expression: prop.has_expression(), time }
     }
 
     /// Queues the `prop.set` of one edit; consecutive edits of the property (a scrub) are one undo step.
@@ -6903,7 +6959,7 @@ impl<'a> ValueEdit<'a> {
     fn push(&self, actions: &mut Vec<(String, serde_json::Value)>, v: serde_json::Value, merge: Option<&str>) {
         actions.push((
             "prop.set".into(),
-            json!({"layer": self.layer.id.0, "prop": self.uid, "value": v, "merge": merge, "selected": true, "offset": self.scrub, "proportional": self.proportional}),
+            json!({"layer": self.layer.id.0, "prop": self.uid, "value": v, "merge": merge, "selected": true, "offset": self.scrub, "editAllSelected": self.scrub, "proportional": self.proportional}),
         ))
     }
 }
@@ -6988,9 +7044,7 @@ fn value_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>,
         Value::Enum(_) => enum_editor(app, ui, ve, actions, value),
         Value::Layer(_) => layer_editor(app, ui, ve, actions, value),
         Value::Gradient(_) => gradient_editor(app, ui, ve, actions),
-        Value::Path(_) => {
-            ve.p.text(pos2(ve.at.x, ve.at.y), Align2::LEFT_CENTER, crate::i18n::tr("Shape…"), Tokens::ui(12.0), app.tokens.hot_text);
-        }
+        Value::Path(_) => mask_shape_link(app, ui, ve, actions),
         Value::Text(_) => {}
         Value::Str(s) => {
             ve.p.text(pos2(ve.at.x, ve.at.y), Align2::LEFT_CENTER, s.chars().take(30).collect::<String>(), Tokens::ui(12.0), app.tokens.text_dim);
@@ -7003,16 +7057,16 @@ fn value_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>,
 fn scalar_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>, actions: &mut Vec<(String, serde_json::Value)>, value: &Value) {
     let Value::Scalar(v) = value else { return };
     let (layer, prop, at, uid) = (ve.layer, ve.prop, ve.at, ve.uid);
-    // The values themselves: red while an expression drives the property (#1306).
-    let vt = app.tokens.for_value(prop.has_expression());
     let (x, y) = (at.x, at.y - 9.0);
+    // The values themselves: red while an expression drives the property (#1306).
+    let vt = app.tokens.for_value(ve.expression);
     let (min, max, dec, speed) = match &prop.ui {
         ParamUi::Slider { min, max, decimals, .. } => (*min, *max, *decimals as usize, widgets::slider_scrub_speed(&prop.ui)),
         ParamUi::Percent => (-1e6, 1e6, 1, 0.5),
         _ => (-1e9, 1e9, 1, 1.0),
     };
     if matches!(prop.ui, ParamUi::Angle) {
-        let (rr, dr, nv, step) = super::fx_widgets::angle_field_step(ui, pos2(x, y), egui::Id::unique(("v", uid, 0)), *v, 1, &vt);
+        let (rr, dr, nv, step) = super::fx_widgets::angle_field_step(ui, pos2(x, y), value_id(uid, 0), *v, 1, &vt);
         app.auto.add(&format!("timeline.prop.{uid}.value"), dr, &prop.name);
         app.auto.add(&format!("timeline.prop.{uid}.revolutions"), rr, &prop.name);
         if let Some(nv) = nv {
@@ -7024,7 +7078,7 @@ fn scalar_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
         let (r, nv, _, step) = widgets::hot_number_step_at(
             ui,
             pos2(x, y),
-            egui::Id::unique(("v", uid, 0)),
+            value_id(uid, 0),
             *v,
             &widgets::HotSpec { speed, range: (min, max), decimals: dec.max(1), suffix },
             &vt,
@@ -7066,7 +7120,7 @@ fn vector_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
         let (r, nv, _, step) = widgets::hot_number_step_at(
             ui,
             pos2(x, y),
-            egui::Id::unique(("v", uid, d)),
+            value_id(uid, d),
             c[d],
             &widgets::HotSpec { speed: if pct { 0.5 } else { 1.0 }, range, decimals: 1, suffix },
             &vt,
@@ -7225,6 +7279,22 @@ fn layer_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>,
         ve.set_step(actions, chosen.map(|id| json!(id)).unwrap_or(serde_json::Value::Null));
     }
     app.auto.add(&format!("timeline.prop.{uid}.value"), r, &prop.name);
+}
+
+fn mask_shape_link(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>, actions: &mut Vec<(String, serde_json::Value)>) {
+    let (layer, prop, uid) = (ve.layer, ve.prop, ve.uid);
+    let r = ve.p.text(pos2(ve.at.x, ve.at.y), Align2::LEFT_CENTER, crate::i18n::tr("Shape…"), Tokens::ui(12.0), app.tokens.hot_text);
+    let Some(mask) = layer.masks().and_then(|m| m.groups().find(|g| g.get("path").is_some_and(|pr| pr.uid == uid))).map(|g| g.uid) else { return };
+    let resp = ui.interact(r.expand(2.0), egui::Id::unique(("mask-shape", uid)), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::i18n::tr("Shape…")));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    widgets::focus_outline(ui, &resp, &app.tokens);
+    app.auto.add(&format!("timeline.prop.{uid}.value"), r, &prop.name);
+    if resp.clicked() {
+        actions.push(("layer.mask.shape".into(), json!({"layer": layer.id.0, "mask": mask})));
+    }
 }
 
 /// Opens the Gradient Editor at the current time (#612).

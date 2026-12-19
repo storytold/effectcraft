@@ -127,6 +127,8 @@ pub enum Dialog {
     CommandPalette,
     /// Settings (Preferences) on `dialog_state.settings_page`.
     Settings,
+    /// Empty the caches? (`panels::purge_confirm`).
+    PurgeCaches,
     /// Edit ▸ Keyboard Shortcuts.
     Shortcuts,
     /// A generic parameter form for a command (`dialog_state.form`).
@@ -277,6 +279,19 @@ impl Playback {
     }
 }
 
+pub(crate) struct ViewerTexture {
+    pub(crate) handle: egui::TextureHandle,
+    pub(crate) key: FrameKey,
+    pub(crate) minify: usize,
+    pub(crate) render_time: Option<std::time::Duration>,
+}
+
+impl ViewerTexture {
+    pub(crate) fn shown_render_time(&self) -> Option<(FrameKey, std::time::Duration)> {
+        self.render_time.map(|took| (self.key, took))
+    }
+}
+
 /// An error awaiting its first standalone display.
 pub(crate) struct ErrorToast {
     message: String,
@@ -348,6 +363,15 @@ impl ErrorToast {
     }
 }
 
+struct InputWaiter {
+    /// Original length of this request, excluding native Edit events between requests.
+    event_count: usize,
+    /// Events up to this request's end still queued in its own source.
+    /// Zero waits for the in-flight batch and a non-discarded pass.
+    remaining: usize,
+    reply: Sender<serde_json::Value>,
+}
+
 pub struct EffectcraftApp {
     pub session: Session,
     pub ui: UiState,
@@ -387,10 +411,16 @@ pub struct EffectcraftApp {
     want_paint: bool,
     /// The synthetic batch moved into raw input has not been applied by a UI pass yet.
     synthetic_in_flight: bool,
+    /// Modifiers held by a control drag from its runtime press through its release.
+    control_drag: Option<craft_keymap::Mods>,
+    /// The root pass carried this drag step, even if another viewport is still busy.
+    drag_step_applied: bool,
     /// The events of that batch while egui applies them (never fed to a second pass).
     synthetic_in_flight_events: Vec<egui::Event>,
     /// The viewer scale the last UI pass drew at: playback prefetches without a viewer pass.
     last_viewer_scale: Option<f64>,
+    /// The active composition the frame cache was last focused on (`Frames::focus_comp`).
+    last_active_comp: Option<ItemId>,
     /// Scale Auto measured before applying the CPU preview mode's resolution limit.
     viewer_base_scale: Option<(effectcraft_engine::project::ItemId, f64)>,
     pub(crate) control_rx: Option<Receiver<ControlRequest>>,
@@ -405,8 +435,10 @@ pub struct EffectcraftApp {
     pub(crate) agent_pending: usize,
     /// The batch handed to egui ([`Self::synthetic_in_flight`]) is the agent's.
     pub(crate) agent_in_flight: bool,
+    /// Last applied synthetic press or move, for release after withdrawal or revocation.
+    synthetic_pointer: Option<egui::Pos2>,
     /// The agent's `AfterInput` replies, answered once its own input was applied (or dropped).
-    pub(crate) agent_waiters: Vec<Sender<serde_json::Value>>,
+    agent_waiters: Vec<InputWaiter>,
     pub(crate) deferred: Vec<(ControlRequest, f64)>,
     /// Requests a tick left to the next one when it ran out of [`EffectcraftApp::control_budget`],
     /// in the order they came, with their retry deadline once they ran (#3328).
@@ -417,7 +449,7 @@ pub struct EffectcraftApp {
     pub(crate) synthetic: Vec<egui::Event>,
     /// Input from floating panels' own OS windows for the main window's next frame.
     pub(crate) forwarded: ForwardedInput,
-    pub(crate) input_waiters: Vec<Sender<serde_json::Value>>,
+    input_waiters: Vec<InputWaiter>,
     /// Control requests waiting for an offloaded job (`wait: true` in the browser).
     pub(crate) job_waiters: Vec<(control::JobWaiter, Sender<serde_json::Value>)>,
     pub(crate) script_waiters: Vec<(u32, Sender<serde_json::Value>)>,
@@ -432,9 +464,8 @@ pub struct EffectcraftApp {
     pub(crate) toast: Option<(String, f64)>,
     /// Error details survive routine notifications and wait for a foreground status to clear.
     pub(crate) error_toasts: std::collections::VecDeque<ErrorToast>,
-    /// Texture of the last CPU frame shown in the viewer, the key it came from and the factor it
-    /// was averaged down by for the magnification (`panels::viewer::minify_factor`).
-    pub(crate) viewer_tex: Option<(egui::TextureHandle, FrameKey, usize)>,
+    /// Texture of the last CPU frame shown in the viewer.
+    pub(crate) viewer_tex: Option<ViewerTexture>,
     /// The frames the other (passive) Composition viewers show, by viewer id.
     pub(crate) passive_tex: std::collections::HashMap<u32, (FrameKey, panels::viewers::PassiveTexture)>,
     /// The last GPU frame shown: its egui texture id (registered with egui-wgpu), key and texture.
@@ -444,6 +475,9 @@ pub struct EffectcraftApp {
     /// The texture the viewer draws and its frame key (CPU or GPU frame).
     /// (`None` texture: a half-float frame, drawn by the display pass.)
     pub(crate) viewer_shown: Option<(Option<egui::TextureId>, FrameKey)>,
+    /// The measured render time of the frame on screen, taken when it was shown: it stays while
+    /// that frame is on screen, also after the RAM cache drops the frame.
+    pub(crate) viewer_shown_render_time: Option<(FrameKey, std::time::Duration)>,
     /// A Cryptomatte eyedropper probe is being built (one at a time, re-arming included).
     pub(crate) crypto_probe_busy: Arc<std::sync::atomic::AtomicBool>,
     /// Last displayed image (Info panel colour, eyedroppers, histograms). GPU frames and
@@ -503,6 +537,8 @@ pub struct EffectcraftApp {
     pub command_inbox: Option<Receiver<String>>,
     /// Pointer position in comp pixels (Info panel).
     pub(crate) pointer_comp: Option<[f32; 2]>,
+    /// The Type tool's text layouts while the pointer moves ([`panels::viewer_text`]).
+    pub(crate) text_hover: std::cell::RefCell<panels::viewer_text::HoverLayouts>,
     pub(crate) dialog_state: panels::dialogs::DialogState,
     pub integrated_titlebar: bool,
     /// Audio preview while playing (audio clock drives playback).

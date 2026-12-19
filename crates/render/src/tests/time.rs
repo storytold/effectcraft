@@ -259,7 +259,7 @@ fn timed_layer_source_masks_and_effects_are_distinct() {
     let other = &comp.layers[0];
     let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::from_seconds_f64(0.5));
     let renderer = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts::default());
-    let host = crate::FxHost { r: &renderer, ctx: &ctx, layer: &owner, origin: [0.0; 2], index: 0, original: None };
+    let host = crate::FxHost { r: &renderer, ctx: &ctx, layer: &owner, origin: [0.0; 2], index: 0, original: None, aux: &Default::default() };
     let source = host.layer_source_at(other.id.0, 0.0).unwrap().buf.img.get(100, 50);
     let masked = host.layer_masks_at(other.id.0, 0.0).unwrap().buf.img.get(100, 50);
     let effected = host.layer_at(other.id.0, 1.0, true).unwrap().buf.img.get(100, 50);
@@ -291,7 +291,7 @@ fn timed_reads_of_a_model_layer_give_its_solo_render() {
     let comp = p.comp(cid).unwrap();
     let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::from_seconds_f64(0.5));
     let renderer = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts::default());
-    let host = crate::FxHost { r: &renderer, ctx: &ctx, layer: &owner, origin: [0.0; 2], index: 0, original: None };
+    let host = crate::FxHost { r: &renderer, ctx: &ctx, layer: &owner, origin: [0.0; 2], index: 0, original: None, aux: &Default::default() };
     let centre = |l: Option<effectcraft_effects::LayerPixels>| l.expect("a model layer can be read").buf.img.get(100, 50);
     let (corner, solo) = (host.layer_source_at(model, 1.0).unwrap().buf.img.get(2, 2), centre(host.layer_source_at(model, 1.0)));
     assert!(solo[3] > 0.99 && solo[0] > solo[2], "the plane is drawn at the centre: {solo:?}");

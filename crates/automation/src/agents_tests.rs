@@ -201,6 +201,61 @@ fn the_commands_folders_bind_calls_to_the_window_too() {
 }
 
 #[test]
+fn client_roots_block_inferred_footage_reads_only_when_bridged() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = generate_token().unwrap();
+    let (port, seen) = fake_window(token.clone());
+    publish(dir.path(), port, &token);
+    let media = tempfile::tempdir().unwrap();
+    let root = media.path().canonicalize().unwrap();
+    let mut cfg = config(dir.path(), allowed);
+    cfg.read_roots = vec![root.clone()];
+    let mut b = live(cfg).unwrap();
+    let path = root.join("selected.ts");
+    std::fs::write(&path, b"clip").unwrap();
+    for (id, params) in [
+        ("footage.check", json!({})),
+        ("footage.relink", json!({"item": 1, "path": path})),
+        ("file.replaceFootage", json!({"item": 1, "path": path})),
+        ("file.relinkFootage", json!({"folder": root, "dryRun": true})),
+        ("file.reloadFootage", json!({"item": 1})),
+        ("footage.reloadChanged", json!({})),
+        ("file.open", json!({"path": root.join("cut.ecproj")})),
+        ("file.openRecent", json!({"path": root.join("cut.ecproj")})),
+        ("file.revert", json!({})),
+        ("file.importProject", json!({"path": root.join("cut.ecproj")})),
+        ("file.importAep", json!({"path": root.join("cut.aep")})),
+        ("file.import", json!({"path": root.join("cut.ecproj")})),
+        ("file.import", json!({"paths": [path, root.join("cut.AEPX")]})),
+        ("file.importMultiple", json!({"path": root.join("cut.ecprojx")})),
+        ("file.importRecent", json!({"path": root.join("cut.aep")})),
+        ("mediaBrowser.import", json!({"path": root.join("cut.ecproj")})),
+        ("layer.newModel", json!({"path": root.join("cut.ecproj")})),
+        ("engine.batch", json!({"steps": [{"command": "file.import", "params": {"paths": [root.join("cut.ECPROJ")]}}]})),
+        ("engine.batch", json!({"steps": [{"command": "file.importProject", "params": {"path": root.join("cut.ecproj")}}]})),
+        ("engine.batch", json!({"atomic": false, "steps": [{"command": "project.summary"}, {"id": "footage.check"}]})),
+    ] {
+        let error = b.exec(id, params).unwrap_err().to_string();
+        assert!(error.contains("--headless") && error.contains("--bridge"), "{id}: {error}");
+    }
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(b.exec("file.importRecent", json!({"path": [path]})).is_err());
+    assert_eq!(b.exec("file.import", json!({"paths": [path]})).unwrap()["from"], "window");
+    let query = json!({"steps": [{"command": "footage.missing"}]});
+    assert_eq!(b.exec("engine.batch", query).unwrap()["from"], "window");
+
+    // With only the window's own folders, it can enforce the grant itself.
+    let mut window = live(config(dir.path(), allowed)).unwrap();
+    assert_eq!(window.exec("footage.check", json!({})).unwrap()["from"], "window");
+    assert_eq!(window.exec("file.import", json!({"path": root.join("cut.ecproj")})).unwrap()["from"], "window");
+
+    let mut local = Backend::headless(Session::default());
+    local.confine(crate::confine::Confinement::new(&[root], &[]).unwrap());
+    local.exec("comp.new", json!({"name": "Local"})).unwrap();
+    local.exec("footage.check", json!({"wait": true})).unwrap();
+}
+
+#[test]
 fn a_command_that_gives_only_a_read_folder_gets_no_write_folder_when_headless() {
     let dir = temp("partial");
     let roots = temp("partial-read");

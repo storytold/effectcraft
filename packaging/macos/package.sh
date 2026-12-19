@@ -239,7 +239,7 @@ if [[ "$ARCH" = universal || ( "$ARCH" = aarch64 && "$HOST_ARCH" = arm64 ) || ( 
 elif [[ "$ARCH" = x86_64 ]] && arch -x86_64 /usr/bin/true 2>/dev/null; then
   arch -x86_64 "$WORK/bin/effectcraft-cli" --version
 else
-  warn "macOS: skipped effectcraft-cli --version (cannot execute $ARCH binary on $HOST_ARCH host without Rosetta)"
+  warn "macOS: skipped effectcraft-cli --version (cannot execute the $ARCH binary on this $HOST_ARCH host)"
 fi
 echo "==> done"
 ls -lh "$DMG" "$CLI_ZIP"

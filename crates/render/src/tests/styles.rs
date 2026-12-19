@@ -66,7 +66,7 @@ fn drop_shadow_offset_colour_and_opacity() {
         set(l, "dropShadow/blendMode", Value::Enum(NORMAL));
     });
     let img = render(&p, cid);
-    // Global light 120° → the shadow falls down-right by (5, 8.66).
+    // The style's own Angle 120° (Use Global Light is off by default) → the shadow falls down-right by (5, 8.66).
     assert!(near(img.get(123, 75)[0], 0.0, 0.02), "shadow: {:?}", img.get(123, 75));
     assert!(near(img.get(82, 75)[0], 0.5, 0.01), "left of the shadow stays grey");
     assert!(near(img.get(100, 50)[0], 1.0, 0.01), "layer on top");
@@ -139,6 +139,40 @@ fn stroke_positions() {
     assert!(red(c.get(119, 50)) && red(c.get(120, 50)) && red(c.get(121, 50)));
     assert!(white(c.get(116, 50)));
     assert!(c.get(124, 50)[3] < 0.01);
+}
+
+#[test]
+fn stroke_outside_blends_in_its_mode_and_keeps_normal_edges() {
+    let ring = |mode: u32, position: u32| {
+        let (p, cid) = scene([1.0; 3], Some([0.5; 3]), |p, c, l| {
+            add(p, c, l, "stroke");
+            set(l, "stroke/size", Value::Scalar(6.0));
+            set(l, "stroke/position", Value::Enum(position));
+            set(l, "stroke/blendMode", Value::Enum(mode));
+        });
+        render(&p, cid).get(122, 50)
+    };
+    for position in [0, 2] {
+        let (normal, multiply) = (ring(NORMAL, position), ring(MULTIPLY, position));
+        assert!(near(normal[0], 1.0, 0.01) && normal[1] < 0.01, "Normal: {normal:?}");
+        assert!(near(multiply[0], 0.5, 0.01) && multiply[1] < 0.01 && multiply[2] < 0.01, "Multiply over grey: {multiply:?}");
+    }
+
+    let (layer, red, bg) = ([0.2, 0.6, 1.0], [1.0, 0.0, 0.0], [0.25, 0.22, 0.45]);
+    let (p, cid) = scene(layer, Some(bg), |p, c, l| {
+        let mut next = p.next_id;
+        let pts = vec![[0.5, 0.0], [39.5, 0.0], [39.5, 40.0], [0.5, 40.0]];
+        let sp = ShapePath { in_tangents: vec![[0.0; 2]; 4], out_tangents: vec![[0.0; 2]; 4], vertices: pts, closed: true, feather: Vec::new() };
+        let m = build::mask(&mut Ids(&mut next), "Mask 1", sp, MaskMode::Add, [255, 255, 0]);
+        p.next_id = next;
+        l.props.group_mut("masks").unwrap().children.push(m.into());
+        add(p, c, l, "stroke");
+        set(l, "stroke/size", Value::Scalar(4.0));
+    });
+    let px = render(&p, cid).get(119, 50);
+    for ch in 0..3 {
+        assert!(near(px[ch], 0.5 * (layer[ch] + red[ch]), 0.01), "half layer, half stroke: {px:?}");
+    }
 }
 
 #[test]
@@ -246,6 +280,7 @@ fn bevel_scene(angle: f64) -> Image {
     let (p, cid) = scene([0.5; 3], None, |p, c, l| {
         add(p, c, l, "bevelEmboss");
         set(l, "bevelEmboss/size", Value::Scalar(6.0));
+        set(l, "bevelEmboss/useGlobalLight", Value::Bool(true));
         set(l, "blendingOptions/globalLightAngle", Value::Scalar(angle));
     });
     render(&p, cid)
@@ -284,6 +319,27 @@ fn global_light_drives_linked_styles() {
     // Own angle 90° (from above): shadow below.
     let o = shadow_at(false);
     assert!(o.get(100, 75)[3] > 0.98 && o.get(75, 50)[3] < 0.01);
+}
+
+#[test]
+fn new_styles_follow_their_own_angle() {
+    let (p, cid) = scene([1.0; 3], None, |p, c, l| {
+        add(p, c, l, "dropShadow");
+        set(l, "dropShadow/size", Value::Scalar(0.0));
+        set(l, "dropShadow/distance", Value::Scalar(10.0));
+        set(l, "dropShadow/opacity", Value::Scalar(100.0));
+        set(l, "dropShadow/angle", Value::Scalar(90.0));
+        set(l, "blendingOptions/globalLightAngle", Value::Scalar(0.0));
+    });
+    let img = render(&p, cid);
+    assert!(img.get(100, 75)[3] > 0.98 && img.get(75, 50)[3] < 0.01, "lit from above, not from the right: {:?}", img.get(100, 75));
+    let (p, cid) = scene([0.5; 3], None, |p, c, l| {
+        add(p, c, l, "bevelEmboss");
+        set(l, "bevelEmboss/size", Value::Scalar(6.0));
+        set(l, "bevelEmboss/angle", Value::Scalar(-60.0));
+    });
+    let img = render(&p, cid);
+    assert!(img.get(82, 50)[0] < 0.4 && img.get(117, 50)[0] > 0.6, "lit from the lower right: {:?} {:?}", img.get(82, 50), img.get(117, 50));
 }
 
 #[test]
@@ -429,6 +485,7 @@ fn render_cached(p: &Project, cid: ItemId, cache: &crate::LayerCache) -> Image {
 fn style_edits_invalidate_the_cache() {
     let (mut p, cid) = scene([1.0; 3], Some([0.5; 3]), |p, c, l| {
         add(p, c, l, "dropShadow");
+        set(l, "dropShadow/useGlobalLight", Value::Bool(true));
         add(p, c, l, "stroke");
     });
     let cache = crate::LayerCache::default();
@@ -481,6 +538,7 @@ fn gradient_glow_uses_gradient() {
 fn workers_styling_a_layer_at_once_share_its_buffers() {
     let (p, cid) = scene([1.0; 3], None, |p, c, l| {
         add(p, c, l, "dropShadow");
+        set(l, "dropShadow/useGlobalLight", Value::Bool(true));
         add(p, c, l, "stroke");
     });
     let cache = crate::LayerCache::default();
@@ -504,6 +562,328 @@ fn workers_styling_a_layer_at_once_share_its_buffers() {
     for st in &styled {
         assert!(std::sync::Arc::ptr_eq(&st.body, &first.body), "one body");
         assert!(st.passes.iter().zip(&first.passes).all(|(a, b)| std::sync::Arc::ptr_eq(&a.0, &b.0)), "one set of passes");
+    }
+}
+
+#[test]
+fn cached_styled_layers_keep_the_stroke_pass_and_its_mode() {
+    let (p, cid) = scene([1.0; 3], None, |p, c, l| {
+        add(p, c, l, "dropShadow");
+        add(p, c, l, "outerGlow");
+        add(p, c, l, "stroke");
+        set(l, "stroke/blendMode", Value::Enum(MULTIPLY));
+    });
+    let cache = crate::LayerCache::default();
+    let styled = || {
+        let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        r.cache = Some(&cache);
+        let ctx = r.eval_ctx(cid, Tick::ZERO).unwrap();
+        r.styled_layer(&ctx, &p.comp(cid).unwrap().layers[0]).unwrap()
+    };
+    let (fresh, cached) = (styled(), styled());
+    let modes = |st: &crate::StyledLayer| st.passes.iter().map(|(_, b)| b.mode).collect::<Vec<_>>();
+    assert_eq!(modes(&fresh), [effectcraft_color::BlendMode::Multiply, effectcraft_color::BlendMode::Screen, effectcraft_color::BlendMode::Multiply]);
+    assert_eq!(modes(&cached), modes(&fresh));
+    assert!(cached.passes.iter().zip(&fresh.passes).all(|(a, b)| std::sync::Arc::ptr_eq(&a.0, &b.0)), "served from the cache");
+}
+
+#[test]
+fn a_layer_mode_change_never_serves_a_styled_body_made_for_the_other_mode() {
+    use effectcraft_color::BlendMode::{Multiply, Normal};
+    for modes in [[Normal, Multiply, Normal], [Multiply, Normal, Multiply]] {
+        let (mut p, cid) = scene([1.0; 3], Some([0.5; 3]), |p, c, l| {
+            add(p, c, l, "stroke");
+            set(l, "stroke/size", Value::Scalar(6.0));
+        });
+        let cache = crate::LayerCache::default();
+        for mode in modes {
+            p.comp_mut(cid).unwrap().layers[0].blend_mode = mode;
+            assert_eq!(render_cached(&p, cid, &cache).data, render(&p, cid).data, "{modes:?}, now {mode:?}");
+        }
+    }
+}
+
+#[test]
+fn a_normal_stroke_on_a_rotated_scaled_normal_layer_has_no_seam() {
+    let (green, red, blue) = ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0]);
+    let (p, cid) = scene(green, Some(blue), |p, c, l| {
+        l.props.prop_mut("transform/rotation").unwrap().value = Value::Scalar(10.0);
+        l.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([130.0, 130.0, 100.0]);
+        add(p, c, l, "stroke");
+        set(l, "stroke/size", Value::Scalar(4.0));
+        set(l, "stroke/color", Value::Color(red));
+    });
+    let img = render(&p, cid);
+    let w = img.width as usize;
+    let seam: Vec<_> = img.data.iter().enumerate().filter(|(_, px)| px[1].min(px[2]) > 0.02).map(|(i, _)| (i % w, i / w)).collect();
+    assert!(seam.is_empty(), "the background shows between layer and stroke at {:?}", &seam[..seam.len().min(5)]);
+}
+
+#[test]
+fn a_blended_stroke_and_its_layer_cover_together_between_pixels() {
+    for (position, fill) in [(0, 1.0), (2, 1.0), (0, 0.6)] {
+        let (p, cid) = scene([0.0; 3], Some([1.0; 3]), |p, c, l| {
+            l.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.5, 50.0, 0.0]);
+            add(p, c, l, "stroke");
+            set(l, "stroke/size", Value::Scalar(6.0));
+            set(l, "stroke/position", Value::Enum(position));
+            set(l, "stroke/blendMode", Value::Enum(MULTIPLY));
+            set(l, "stroke/color", Value::Color([0.0, 0.0, 0.0, 1.0]));
+            set(l, "blendingOptions/advancedBlending/fillOpacity", Value::Scalar(fill as f64 * 100.0));
+        });
+        let img = render(&p, cid);
+        let content = |x: i64| {
+            if x == 80 || x == 120 {
+                0.5
+            } else if (81..120).contains(&x) {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        let outer = if position == 0 { 6 } else { 3 };
+        let seam: Vec<_> = (30..70)
+            .flat_map(|y| (81 - outer..120 + outer).map(move |x| (x, y)))
+            .filter(|&(x, y)| !near(img.get(x, y)[0], content(x) * (1.0 - fill), 0.02))
+            .map(|(x, y)| (x, y, img.get(x, y)[0]))
+            .collect();
+        assert!(seam.is_empty(), "position {position}, fill {fill}: the backdrop shows through at {:?}", &seam[..seam.len().min(5)]);
+    }
+}
+
+#[test]
+fn a_stroke_and_its_blended_layer_each_blend_with_the_backdrop_between_pixels() {
+    use effectcraft_color::BlendMode::{Multiply, Screen};
+    const WHITE: [f32; 3] = [1.0; 3];
+    const BLACK: [f32; 3] = [0.0; 3];
+    const GREY: [f32; 3] = [0.5; 3];
+    const RED: [f32; 3] = [1.0, 0.0, 0.0];
+    const GREEN: [f32; 3] = [0.0, 1.0, 0.0];
+    struct Case {
+        name: &'static str,
+        layer_mode: effectcraft_color::BlendMode,
+        body: [f32; 3],
+        stroke: (u32, [f32; 3], f64),
+        bg: Option<[f32; 3]>,
+        moving: bool,
+        expect: [[f32; 3]; 3],
+    }
+    let case = |name, layer_mode, body, stroke, bg, expect| Case { name, layer_mode, body, stroke, bg, moving: false, expect };
+    let cases = [
+        case("white Multiply layer, black stroke, white backdrop", Multiply, WHITE, (NORMAL, BLACK, 100.0), Some(WHITE), [BLACK, GREY, WHITE]),
+        case("black Screen layer, white stroke, black backdrop", Screen, BLACK, (NORMAL, WHITE, 100.0), Some(BLACK), [WHITE, GREY, BLACK]),
+        case("white Multiply layer, half-opaque black stroke", Multiply, WHITE, (NORMAL, BLACK, 50.0), Some(WHITE), [GREY, [0.75; 3], WHITE]),
+        case("black Screen layer, black Multiply stroke, grey backdrop", Screen, BLACK, (MULTIPLY, BLACK, 100.0), Some(GREY), [BLACK, [0.25; 3], GREY]),
+        case("green Multiply layer, red stroke, white backdrop", Multiply, GREEN, (NORMAL, RED, 100.0), Some(WHITE), [RED, [0.5, 0.5, 0.0], GREEN]),
+        case("green Multiply layer, red Multiply stroke, white backdrop", Multiply, GREEN, (MULTIPLY, RED, 100.0), Some(WHITE), [RED, [0.5, 0.5, 0.0], GREEN]),
+        case("white Multiply layer, black stroke, no backdrop", Multiply, WHITE, (NORMAL, BLACK, 100.0), None, [BLACK, GREY, WHITE]),
+        Case {
+            moving: true,
+            ..case("white Multiply layer, black stroke, white backdrop, moving", Multiply, WHITE, (NORMAL, BLACK, 100.0), Some(WHITE), [BLACK, GREY, WHITE])
+        },
+    ];
+    for case in cases {
+        let (mode, color, opacity) = case.stroke;
+        let (mut p, cid) = scene(case.body, case.bg, |p, c, l| {
+            l.blend_mode = case.layer_mode;
+            if case.moving {
+                l.switches.motion_blur = true;
+                l.props.prop_mut("transform/position").unwrap().keys = vec![
+                    Keyframe::new(Tick::ZERO, Value::Vec3([100.5, 45.0, 0.0])),
+                    Keyframe::new(FrameRate::FPS_30.tick_of(1), Value::Vec3([100.5, 55.0, 0.0])),
+                ];
+            } else {
+                l.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.5, 50.0, 0.0]);
+            }
+            add(p, c, l, "stroke");
+            set(l, "stroke/size", Value::Scalar(6.0));
+            set(l, "stroke/blendMode", Value::Enum(mode));
+            set(l, "stroke/color", Value::Color([color[0] as f64, color[1] as f64, color[2] as f64, 1.0]));
+            set(l, "stroke/opacity", Value::Scalar(opacity));
+        });
+        if case.moving {
+            let comp = p.comp_mut(cid).unwrap();
+            comp.enable_motion_blur = true;
+            (comp.shutter_angle, comp.shutter_phase) = (360.0, 0.0);
+            (comp.motion_blur_samples, comp.motion_blur_adaptive_limit) = (8, 8);
+        }
+        let img = render(&p, cid);
+        let [ring, seam, inside] = case.expect;
+        let expected = |x: i64| match x {
+            75..=79 | 121..=125 => ring,
+            80 | 120 => seam,
+            _ => inside,
+        };
+        let wrong: Vec<_> = (40..60)
+            .flat_map(|y| (75..126).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let px = img.get(x, y);
+                (0..3).any(|c| !near(px[c], expected(x)[c], 0.02)) || !near(px[3], 1.0, 0.02)
+            })
+            .map(|(x, y)| (x, y, img.get(x, y)))
+            .collect();
+        assert!(wrong.is_empty(), "{}: off the expected pixels at {:?}", case.name, &wrong[..wrong.len().min(4)]);
+    }
+}
+
+#[test]
+fn dissolve_and_classic_seams_stay_in_range() {
+    use effectcraft_color::BlendMode::{ClassicColorBurn, Dissolve, Normal};
+    const DISSOLVE: u32 = 1;
+    // (layer mode, body, stroke mode, stroke colour, backdrop, seam range)
+    let cases = [
+        // A picked Dissolve body covers the seam pixel outright; the black ring beside it
+        // must not subtract the backdrop again (an unpicked pixel keeps the ring's share).
+        (Dissolve, [0.0; 3], NORMAL, [0.0; 3], [1.0; 3], (-0.02, 0.52)),
+        // A picked Dissolve ring is opaque under the body's share, not added to it.
+        (Normal, [1.0; 3], DISSOLVE, [1.0; 3], [0.0; 3], (0.48, 1.02)),
+        // Classic modes fade by coverage, so adding the ring's change double-counted the
+        // backdrop and went below zero at the seam.
+        (ClassicColorBurn, [0.0; 3], NORMAL, [0.0; 3], [0.5; 3], (-0.02, 0.02)),
+    ];
+    for (layer_mode, body, stroke_mode, stroke, bg, (lo, hi)) in cases {
+        let (p, cid) = scene(body, Some(bg), |p, c, l| {
+            l.blend_mode = layer_mode;
+            l.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.5, 50.0, 0.0]);
+            add(p, c, l, "stroke");
+            set(l, "stroke/size", Value::Scalar(6.0));
+            set(l, "stroke/blendMode", Value::Enum(stroke_mode));
+            set(l, "stroke/color", Value::Color([stroke[0], stroke[1], stroke[2], 1.0]));
+        });
+        let img = render(&p, cid);
+        for y in 40..60 {
+            for x in [80, 120] {
+                let px = img.get(x, y);
+                assert!((lo..=hi).contains(&px[0]), "{layer_mode:?} seam ({x}, {y}): {px:?}");
+            }
+        }
+        assert!(img.data.iter().all(|px| px.iter().all(|v| (-0.02..=1.02).contains(v))), "{layer_mode:?}: a pixel left 0..1");
+    }
+}
+
+#[test]
+fn a_moving_dissolve_styled_layer_keeps_its_grain() {
+    let (mut p, cid) = scene([0.0; 3], Some([1.0; 3]), |p, c, l| {
+        l.blend_mode = effectcraft_color::BlendMode::Dissolve;
+        l.switches.motion_blur = true;
+        l.props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Vec3([90.0, 50.0, 0.0])), Keyframe::new(FrameRate::FPS_30.tick_of(1), Value::Vec3([110.0, 50.0, 0.0]))];
+        add(p, c, l, "colorOverlay");
+        set(l, "colorOverlay/color", Value::Color([0.0, 0.0, 0.0, 1.0]));
+    });
+    let comp = p.comp_mut(cid).unwrap();
+    comp.enable_motion_blur = true;
+    (comp.shutter_angle, comp.shutter_phase) = (360.0, 0.0);
+    (comp.motion_blur_samples, comp.motion_blur_adaptive_limit) = (16, 16);
+    let img = render(&p, cid);
+    // Binary grain: every pixel is the black body or the white backdrop, never the averaged
+    // ramp per-sub-sample dissolving would give.
+    let ramp: Vec<_> = img.data.iter().enumerate().filter(|(_, px)| px[0] > 0.02 && px[0] < 0.98).map(|(i, px)| (i, *px)).collect();
+    assert!(ramp.is_empty(), "dissolve grain averaged into a ramp at {:?}", &ramp[..ramp.len().min(4)]);
+    assert!(img.data.iter().any(|px| px[0] < 0.02) && img.data.iter().any(|px| px[0] > 0.98), "both grains present");
+}
+
+#[test]
+fn a_bevel_blends_over_a_blended_outside_stroke_in_its_own_modes() {
+    for style in [0, 2] {
+        let render_with = |stroke_mode: u32, bevel: bool| {
+            let (p, cid) = scene([0.0, 1.0, 0.0], Some([1.0; 3]), |p, c, l| {
+                l.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.5, 50.0, 0.0]);
+                add(p, c, l, "stroke");
+                set(l, "stroke/size", Value::Scalar(6.0));
+                set(l, "stroke/blendMode", Value::Enum(stroke_mode));
+                set(l, "stroke/color", Value::Color([1.0, 0.0, 0.0, 1.0]));
+                if bevel {
+                    add(p, c, l, "bevelEmboss");
+                    set(l, "bevelEmboss/style", Value::Enum(style));
+                    set(l, "bevelEmboss/size", Value::Scalar(8.0));
+                    set(l, "bevelEmboss/shadowColor", Value::Color([0.2, 0.6, 1.0, 1.0]));
+                    set(l, "bevelEmboss/shadowOpacity", Value::Scalar(100.0));
+                    set(l, "bevelEmboss/highlightColor", Value::Color([0.9, 0.3, 0.6, 1.0]));
+                    set(l, "bevelEmboss/highlightOpacity", Value::Scalar(100.0));
+                }
+            });
+            render(&p, cid)
+        };
+        let worst = |a: &Image, b: &Image| {
+            a.data
+                .iter()
+                .zip(&b.data)
+                .enumerate()
+                .map(|(i, (p, q))| ((0..4).map(|c| (p[c] - q[c]).abs()).fold(0.0, f32::max), i % a.width as usize, i / a.width as usize))
+                .fold((0.0, 0, 0), |m, d| if d.0 > m.0 { d } else { m })
+        };
+        let in_body = render_with(NORMAL, true);
+        assert!(worst(&in_body, &render_with(NORMAL, false)).0 > 0.3, "style {style}: the bevel shades the stroke");
+        let (diff, x, y) = worst(&render_with(MULTIPLY, true), &in_body);
+        assert!(diff < 0.02, "style {style}: a Multiply stroke over white differs from a Normal one by {diff} at ({x}, {y})");
+    }
+}
+
+#[test]
+fn a_stencil_or_silhouette_layer_covers_its_stroke_ring() {
+    use effectcraft_color::BlendMode::{SilhouetteAlpha, SilhouetteLuma, StencilAlpha, StencilLuma};
+    for layer_mode in [StencilAlpha, StencilLuma, SilhouetteAlpha, SilhouetteLuma] {
+        for (stroke_mode, position) in [(NORMAL, 0), (MULTIPLY, 0), (NORMAL, 2), (MULTIPLY, 2)] {
+            let (p, cid) = scene([0.0, 1.0, 0.0], Some([0.5; 3]), |p, c, l| {
+                l.blend_mode = layer_mode;
+                add(p, c, l, "stroke");
+                set(l, "stroke/size", Value::Scalar(6.0));
+                set(l, "stroke/position", Value::Enum(position));
+                set(l, "stroke/blendMode", Value::Enum(stroke_mode));
+                set(l, "stroke/color", Value::Color([1.0; 4]));
+            });
+            let img = render(&p, cid);
+            let (ring, away) = (img.get(122, 50), img.get(150, 50));
+            let silhouette = matches!(layer_mode, SilhouetteAlpha | SilhouetteLuma);
+            let (ring_kept, away_kept) = if silhouette { (0.0, 0.5) } else { (0.5, 0.0) };
+            let case = format!("{layer_mode:?}, stroke mode {stroke_mode}, position {position}");
+            assert!(near(ring[0], ring_kept, 0.01) && near(ring[3], 2.0 * ring_kept, 0.01), "{case}: ring {ring:?}");
+            assert!(near(away[0], away_kept, 0.01) && near(away[3], 2.0 * away_kept, 0.01), "{case}: away {away:?}");
+        }
+    }
+}
+
+#[test]
+fn a_moving_styled_layer_blurs_as_the_average_of_its_composited_sub_samples() {
+    const SAMPLES: usize = 16;
+    for preserve_transparency in [false, true] {
+        let (mut p, cid) = scene([0.0, 1.0, 0.0], Some([1.0; 3]), |p, c, l| {
+            l.blend_mode = effectcraft_color::BlendMode::Multiply;
+            l.preserve_transparency = preserve_transparency;
+            l.switches.motion_blur = true;
+            l.props.prop_mut("transform/position").unwrap().keys =
+                vec![Keyframe::new(Tick::ZERO, Value::Vec3([90.0, 50.0, 0.0])), Keyframe::new(FrameRate::FPS_30.tick_of(1), Value::Vec3([114.0, 50.0, 0.0]))];
+            add(p, c, l, "stroke");
+            set(l, "stroke/size", Value::Scalar(8.0));
+            set(l, "stroke/color", Value::Color([1.0, 0.0, 0.0, 1.0]));
+        });
+        let comp = p.comp_mut(cid).unwrap();
+        comp.enable_motion_blur = true;
+        (comp.shutter_angle, comp.shutter_phase) = (360.0, 0.0);
+        (comp.motion_blur_samples, comp.motion_blur_adaptive_limit) = (SAMPLES as u32, SAMPLES as u32);
+        let frame = p.comp(cid).unwrap().frame_duration().seconds();
+        let at = |t: Tick, motion_blur: bool| Renderer::new(&p, &NoFootage, RenderOpts { motion_blur, ..Default::default() }).comp_frame(cid, t);
+
+        let blurred = at(Tick::ZERO, true);
+        let mut reference = Image::new(blurred.width, blurred.height);
+        for i in 0..SAMPLES {
+            let still = at(Tick::from_seconds_f64(i as f64 / (SAMPLES - 1) as f64 * frame), false);
+            for (r, s) in reference.data.iter_mut().zip(&still.data) {
+                for c in 0..4 {
+                    r[c] += s[c] / SAMPLES as f32;
+                }
+            }
+        }
+        assert_ne!(blurred.data, at(Tick::ZERO, false).data, "the layer moves within the shutter");
+        let (worst, at_px) = blurred
+            .data
+            .iter()
+            .zip(&reference.data)
+            .enumerate()
+            .map(|(i, (b, r))| ((0..4).map(|c| (b[c] - r[c]).abs()).fold(0.0, f32::max), (i % blurred.width as usize, i / blurred.width as usize)))
+            .fold((0.0, (0, 0)), |a, b| if b.0 > a.0 { b } else { a });
+        assert!(worst < 2e-3, "preserve transparency {preserve_transparency}: {worst} off the per-sample composite at {at_px:?}");
     }
 }
 
