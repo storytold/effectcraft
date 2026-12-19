@@ -86,17 +86,28 @@ fn catalog(language: &str) -> Option<&'static Index> {
         "sv" => (&SV, SWEDISH),
         _ => return None,
     };
-    Some(index.get_or_init(|| rows.iter().copied().collect()))
+    Some(index.get_or_init(|| {
+        let mut translations: Index = rows.iter().copied().collect();
+        if matches!(language, "zh-hans" | "zh-hant") {
+            // The text animator menu already names these same transform properties.
+            for &(command, source, translated) in super::menu_catalog(language).unwrap_or_default() {
+                if command == "layer.addTextAnimator" && matches!(source, "Position" | "Scale" | "Rotation" | "Opacity") {
+                    translations.entry(source).or_insert(translated);
+                }
+            }
+        }
+        translations
+    }))
 }
 
 /// The panel strings `language` has no row for, for the missing-strings report: every English
 /// source any catalog lists, in catalog order, then the literals the converted panels pass to `tr`
-/// or `tr_args` that no catalog lists yet.
+/// or `tr_args` and the library text they translate, that no catalog lists yet.
 #[cfg(test)]
 pub(super) fn missing(language: &str) -> Vec<String> {
     let table = catalog(language);
     let rows = ROWS.iter().flat_map(|(_, rows)| rows.iter().map(|(en, _)| en.to_string()));
-    let literals = tests::CONVERTED.iter().flat_map(|(_, src)| tr_literals(src));
+    let literals = tests::CONVERTED.iter().flat_map(|(_, src)| tr_literals(src)).chain(tests::library_sources().into_iter().map(String::from));
     let mut seen = std::collections::HashSet::new();
     rows.chain(literals).filter(|en| !table.is_some_and(|c| c.contains_key(en.as_str())) && seen.insert(en.clone())).collect()
 }
@@ -10501,6 +10512,7 @@ mod tests {
         ("panels/comp_settings.rs", include_str!("../panels/comp_settings.rs")),
         ("panels/content_fill_panel.rs", include_str!("../panels/content_fill_panel.rs")),
         ("panels/delete_items.rs", include_str!("../panels/delete_items.rs")),
+        ("panels/purge_confirm.rs", include_str!("../panels/purge_confirm.rs")),
         ("panels/unprecompose.rs", include_str!("../panels/unprecompose.rs")),
         ("panels/gradient_editor.rs", include_str!("../panels/gradient_editor.rs")),
         ("panels/dialogs.rs", include_str!("../panels/dialogs.rs")),
@@ -10519,6 +10531,7 @@ mod tests {
         ("panels/fx_editors.rs", include_str!("../panels/fx_editors.rs")),
         ("panels/graph.rs", include_str!("../panels/graph.rs")),
         ("panels/home.rs", include_str!("../panels/home.rs")),
+        ("panels/import_dialog.rs", include_str!("../panels/import_dialog.rs")),
         ("panels/info.rs", include_str!("../panels/info.rs")),
         ("panels/key_dialogs.rs", include_str!("../panels/key_dialogs.rs")),
         ("panels/layer_panel.rs", include_str!("../panels/layer_panel.rs")),
@@ -10564,6 +10577,14 @@ mod tests {
         // The text animator menu's labels come from the engine as data, like the settings pages.
         ("engine text animator kinds", include_str!("../../../project/src/build.rs")),
     ];
+
+    /// Interface text the panels translate whose English no source here spells, because a library
+    /// names it: craft-media's name of each kind of Dolby Vision base layer
+    /// ([`BaseLayer::NAMES`](effectcraft_engine::project::dolby_vision::BaseLayer::NAMES)), which a
+    /// configuration's label shows in the Project panel's details and in Interpret Footage.
+    pub(super) fn library_sources() -> Vec<&'static str> {
+        effectcraft_engine::project::dolby_vision::BaseLayer::NAMES.to_vec()
+    }
 
     fn catalogs() -> Vec<(&'static str, &'static str)> {
         ROWS.iter().flat_map(|(_, rows)| rows.iter().copied()).collect()
@@ -10931,13 +10952,17 @@ mod tests {
 
     #[test]
     fn every_row_is_used_by_a_converted_panel() {
+        let library = library_sources();
         let mut seen = std::collections::BTreeSet::new();
         for (en, _) in catalogs() {
             if !seen.insert(en) {
                 continue;
             }
             let bare = format!("{en:?}");
-            assert!(CONVERTED.iter().any(|(_, src)| src.contains(&bare)), "{en:?} is in the catalog but no converted panel asks for it");
+            assert!(
+                CONVERTED.iter().any(|(_, src)| src.contains(&bare)) || library.contains(&en),
+                "{en:?} is in the catalog but no converted panel asks for it"
+            );
         }
     }
 }

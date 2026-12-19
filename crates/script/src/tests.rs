@@ -259,6 +259,70 @@ fn undo_steps_without_a_group() {
 }
 
 #[test]
+fn a_helper_scan_inside_a_script_undo_group_keeps_both_edits_together() {
+    use effectcraft_engine::effects::plugin::{EffectPlugin, PluginFrame, PluginManifest, PluginParams, register_plugin};
+    use effectcraft_engine::project::{GroupKind, LayerId};
+
+    const ID: &str = "org.test.script.helper-undo-4210";
+    struct Helper(PluginManifest);
+    impl EffectPlugin for Helper {
+        fn manifest(&self) -> &PluginManifest {
+            &self.0
+        }
+
+        fn render(&self, _: &mut PluginFrame, _: &PluginParams, _: f64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let mut s = session();
+    let comp = s.execute("comp.new", json!({"name": "Helper Test", "width": 64, "height": 36, "duration": 1})).unwrap();
+    let cid = ItemId(comp["comp"].as_u64().unwrap());
+    let layer = s.execute("layer.newSolid", json!({"width": 64, "height": 36})).unwrap();
+    let lid = LayerId(layer["layer"].as_u64().unwrap());
+    let applied = s.execute("effect.apply", json!({"layers": [lid.0], "effect": "Gaussian Blur"})).unwrap();
+    let uid = applied["effects"][0].as_u64().unwrap();
+    let effect = Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(lid).unwrap().props.find_group_mut(uid).unwrap();
+    effect.kind = GroupKind::Effect { effect: ID.to_string() };
+    s.prefs.scripting.allow_scripts_write_files = true;
+    s.helpers = Some(effectcraft_engine::HelperHooks {
+        scan: |_| {
+            let manifest = serde_json::from_value(json!({
+                "api": 2, "id": ID, "name": "Test Helper", "category": "Test Plug-ins", "version": "2",
+                "author": "", "description": "",
+                "params": [{"id": "origin", "name": "Origin", "type": "point", "default": [0.5, 0.5]}]
+            }))
+            .unwrap();
+            register_plugin(Arc::new(Helper(manifest))).unwrap();
+            json!({"loaded": [ID], "errors": []})
+        },
+        load: |_| Ok(json!({})),
+        list: || json!({"helpers": [], "blocked": []}),
+    });
+    s.mark_saved();
+    let prior = s.history.undo.len();
+    ok(
+        &mut s,
+        r#"
+        app.beginUndoGroup("Scan and edit");
+        __exec("effect.helpers.scan", "{}");
+        var c = app.project.activeItem;
+        c.layers.addNull();
+        c.layers.addNull();
+        app.endUndoGroup();
+        "#,
+    );
+    assert_eq!(s.project.comp(cid).unwrap().layers.len(), 3);
+    assert_eq!(s.history.undo.len(), prior + 1);
+    assert_eq!(s.history.undo.last().unwrap().0, "Scan and edit");
+    s.execute("edit.undo", json!({})).unwrap();
+    let comp = s.project.comp(cid).unwrap();
+    assert_eq!(comp.layers.len(), 1);
+    assert!(comp.layer(lid).unwrap().props.find_group(uid).unwrap().get("origin").is_some());
+    assert!(!s.is_dirty());
+}
+
+#[test]
 fn errors_report_line_and_column() {
     let mut s = session();
     let o = run_code(&mut s, "var a = 1;\nvar b = 2;\nfoo.bar();\n", "broken.jsx");
@@ -488,6 +552,103 @@ fn wiggle_transform_by_match_name() {
     let (_, c) = comp_named(&s, "W");
     let sh = c.layers.iter().find(|l| l.props.sub("contents").is_some()).unwrap();
     assert_eq!(sh.props.prop("contents/wiggler/transform/position").unwrap().value, KV::Vec2([20.0, 10.0]));
+}
+
+#[test]
+fn subframe_keys_survive_inserting_and_editing_their_midpoint() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("Close keys", 100, 100, 1, 3, 25);
+        var p = c.layers.addNull().transform.rotation;
+        p.setValuesAtTimes([1.005, 1.015], [20, 80]);
+        var i = p.addKey(1.01);
+        var sampled = p.keyValue(i);
+        p.setValueAtKey(i, 35);
+        var keys = [];
+        for (var k = 1; k <= p.numKeys; k++) keys.push([p.keyTime(k), p.keyValue(k)]);
+        [sampled, keys]
+        "#,
+    );
+    // All three times round to the same frame. addKey samples the original linear segment.
+    assert_eq!(o.result[1], json!([[1.005, 20], [1.01, 35], [1.015, 80]]));
+    assert!((o.result[0].as_f64().unwrap() - 50.0).abs() < 1e-9, "midpoint was {}", o.result[0]);
+}
+
+#[test]
+fn subframe_add_key_returns_the_inserted_index_on_a_stretched_layer() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        &format!(
+            r#"
+            var c = app.project.items.addComp("Adjacent keys", 100, 100, 1, 3, 25);
+            var l = c.layers.addNull();
+            l.stretch = 400;
+            var p = l.transform.rotation;
+            var tick = {};
+            p.setValueAtTime(4 * tick, 17);
+            var i = p.addKey(3 * tick);
+            p.setValueAtKey(i, 99);
+            [p.valueAtTime(3 * tick, true), p.valueAtTime(4 * tick, true)]
+            "#,
+            effectcraft_engine::time::Tick(1).seconds()
+        ),
+    );
+    // Comp tick 3 maps to layer tick 0, even though the next key is closer in comp time.
+    assert_eq!(o.result, json!([99, 17]));
+}
+
+#[test]
+fn subframe_edit_at_reported_time_replaces_the_key_after_rounding_up() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("Long offset", 100, 100, 1, 10800, 25);
+        var l = c.layers.addNull();
+        l.startTime = -7200;
+        l.stretch = 99;
+        l.outPoint = c.duration;
+        var p = l.transform.rotation;
+        var t = 10799.996;
+        p.setValueAtTime(t, 17);
+        p.setValueAtTime(p.keyTime(1), 38);
+        [p.numKeys, p.valueAtTime(t, true)]
+        "#,
+    );
+    // This long offset rounds the first comp-time estimate one tick past the key.
+    assert_eq!(o.result, json!([1, 38]));
+}
+
+#[test]
+fn subframe_hold_changes_at_the_requested_comp_time_on_a_stretched_layer() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("Stretch", 100, 100, 1, 3, 25);
+        var l = c.layers.addNull();
+        l.startTime = 0.4;
+        l.stretch = 130;
+        var p = l.transform.opacity;
+        p.setValueAtTime(0.4, 10);
+        p.setValueAtTime(0.503, 90);
+        p.setInterpolationTypeAtKey(1, KeyframeInterpolationType.HOLD);
+        var before = p.valueAtTime(0.502, true);
+        var at = p.valueAtTime(0.503, true);
+        var reported = app.run("prop.get", {layer: l.id, path: "transform/opacity"}).keys[1].compTime;
+        var atReportedTime = p.valueAtTime(reported, true);
+        p.setSelectedAtKey(2, true);
+        var selected = app.run("keys.info", {})[0].compTime;
+        var atSelectedTime = p.valueAtTime(selected, true);
+        p.setValueAtTime(p.keyTime(2), 75);
+        [before, at, atReportedTime, atSelectedTime, p.numKeys, p.valueAtTime(0.503, true)]
+        "#,
+    );
+    // Converting seconds to layer time before rounding to ticks can put the key one tick late.
+    assert_eq!(o.result, json!([10, 90, 90, 90, 2, 75]));
 }
 
 #[test]
@@ -1816,6 +1977,31 @@ fn a_per_key_method_in_another_comp_changes_only_its_key_and_keeps_both_selectio
     assert_eq!(&v[12..], &[json!(false), json!(true)], "C's key selection kept, the target key not added: {v:?}");
 }
 
+/// A stored key is edited by its place, not through a time that must convert to comp time: on a
+/// layer stretched to 9900 % the key at 100 000 s has no comp time in range, and it is still
+/// eased, re-interpolated and removed by the per-key methods.
+#[test]
+fn per_key_methods_edit_a_stored_key_whose_comp_time_is_out_of_range() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("R", 100, 100, 1, 5, 25);
+        var l = c.layers.addNull();
+        var p = l.transform.opacity;
+        p.setValuesAtTimes([0, 1, 100000], [0, 50, 100]);
+        l.stretch = 9900;
+        var hold = KeyframeInterpolationType.HOLD;
+        p.setInterpolationTypeAtKey(3, hold, hold);
+        var out = [p.numKeys, p.keyInInterpolationType(3) == hold, p.keyOutInterpolationType(3) == hold, p.keyOutInterpolationType(1) == hold];
+        p.removeKey(3);
+        out.push(p.numKeys);
+        out;
+        "#,
+    );
+    assert_eq!(o.result, json!([3, true, true, false, 2]));
+}
+
 /// #808: sourcePointToComp and compPointToSource follow the layer's transform.
 #[test]
 fn source_point_conversions_follow_the_layer_transform() {
@@ -2204,4 +2390,50 @@ fn combined_title_script_keeps_the_project_and_undo_history() {
     assert_eq!(comp.layers.len(), 3);
     s.undo();
     assert_eq!(s.project, before);
+}
+
+#[test]
+fn app_purge_returns_once_the_disk_cache_files_are_deleted() {
+    let dir = std::env::temp_dir().join(format!("effectcraft-script-purge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = session();
+    s.execute_checked("prefs.set", json!({"values": {"disk.diskCacheFolder": dir.to_string_lossy(), "disk.diskCacheEnabled": true}})).unwrap();
+    let dc = s.disk_cache.clone().unwrap();
+    for key in 0..20 {
+        dc.put_frame_now(key, 1, 1, &[1; 4], &effectcraft_render::reads::ReadFiles::default());
+    }
+    fn files(d: &std::path::Path) -> usize {
+        std::fs::read_dir(d).map_or(0, |entries| entries.flatten().map(|e| if e.path().is_dir() { files(&e.path()) } else { 1 }).sum())
+    }
+    assert_eq!(files(&dir), 20);
+    ok(&mut s, "app.purge();");
+    assert!(s.tasks.is_empty(), "no deletion is left running");
+    assert_eq!(files(&dir), 0, "the files are gone when app.purge() returns");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn app_purge_throws_instead_of_continuing_after_failed_disk_cleanup() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("effectcraft-script-purge-failed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = session();
+    s.execute_checked("prefs.set", json!({"values": {"disk.diskCacheFolder": dir.to_string_lossy(), "disk.diskCacheEnabled": true}})).unwrap();
+    let dc = s.disk_cache.clone().unwrap();
+    dc.put_frame_now(1, 1, 1, &[1; 4], &effectcraft_render::reads::ReadFiles::default());
+    dc.flush();
+    let version = dir.join("v1");
+    std::fs::set_permissions(&version, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let restricted = std::fs::read_dir(&version).is_err();
+    let out = run_code(&mut s, "app.purge(); writeLn('completed');", "purge.jsx");
+    std::fs::set_permissions(&version, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    if restricted {
+        assert!(out.output.is_empty());
+        assert!(out.error.unwrap().message.contains("could not be deleted"));
+        let job = s.job_log.last().unwrap();
+        assert_eq!(job.status, "failed");
+        assert!(job.result["left"].as_u64().is_some_and(|n| n > 0));
+    }
 }

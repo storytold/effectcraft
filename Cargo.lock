@@ -125,6 +125,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.3.4",
  "once_cell",
+ "serde",
  "version_check",
  "zerocopy",
 ]
@@ -548,6 +549,12 @@ dependencies = [
 
 [[package]]
 name = "base64"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e1b586273c5702936fe7b7d6896644d8be71e6314cfe09d3167c95f712589e8"
+
+[[package]]
+name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
@@ -585,12 +592,27 @@ dependencies = [
 
 [[package]]
 name = "bit-set"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3"
+dependencies = [
+ "bit-vec 0.8.0",
+]
+
+[[package]]
+name = "bit-set"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09ec2f926cc3060f09db9ebc5b52823d85268d24bb917e472c0c4bea35780a7d"
 dependencies = [
- "bit-vec",
+ "bit-vec 0.9.1",
 ]
+
+[[package]]
+name = "bit-vec"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
 
 [[package]]
 name = "bit-vec"
@@ -965,32 +987,36 @@ dependencies = [
 
 [[package]]
 name = "candle-core"
-version = "0.9.2"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c15b675b80d994b2eadb20a4bbe434eabeb454eac3ee5e2b4cf6f147ee9be091"
+checksum = "d11c8be87cfbaef9ebb62fb3f850d1fc8e00cc1d11d393fdbe55a4d5c2cdb325"
 dependencies = [
  "byteorder",
  "float8",
  "gemm",
  "half",
+ "libc",
  "libm",
  "memmap2",
  "num-traits",
  "num_cpus",
+ "parking_lot",
  "rand 0.9.5",
  "rand_distr",
  "rayon",
  "safetensors",
  "thiserror 2.0.21",
+ "tokenizers",
  "yoke",
- "zip 7.4.0",
+ "zerocopy",
+ "zip",
 ]
 
 [[package]]
 name = "candle-nn"
-version = "0.9.2"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3045fa9e7aef8567d209a27d56b692f60b96f4d0569f4c3011f8ca6715c65e03"
+checksum = "437fabe77547c2447c7bdf3cc946e19db29a2832440176b419f77c80b0a9a05e"
 dependencies = [
  "candle-core",
  "half",
@@ -1007,6 +1033,15 @@ name = "cast"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
+
+[[package]]
+name = "castaway"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dec551ab6e7578819132c713a93c022a05d60159dc86e7a7050223577484c55a"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "cc"
@@ -1147,6 +1182,21 @@ checksum = "cfc320937d09e6de266b31b9afb480f197d7a861be86be7cb2ea7e5d1bfffc5e"
 dependencies = [
  "bytes",
  "memchr",
+]
+
+[[package]]
+name = "compact_str"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9dfdd1c2274d9aa354115b09dc9a901d6c5576818cdf70d14cae2bdb47df00ab"
+dependencies = [
+ "castaway",
+ "cfg-if",
+ "itoa",
+ "rustversion",
+ "ryu",
+ "serde",
+ "static_assertions",
 ]
 
 [[package]]
@@ -1506,6 +1556,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-dds"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=96d844229469f2d40ee567162f3179991e3bcd5c#96d844229469f2d40ee567162f3179991e3bcd5c"
+dependencies = [
+ "rayon",
+]
+
+[[package]]
 name = "craft-doc"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=96d844229469f2d40ee567162f3179991e3bcd5c#96d844229469f2d40ee567162f3179991e3bcd5c"
@@ -1675,6 +1733,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-image-codecs"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=96d844229469f2d40ee567162f3179991e3bcd5c#96d844229469f2d40ee567162f3179991e3bcd5c"
+dependencies = [
+ "bytemuck",
+ "craft-cms",
+ "craft-color",
+ "craft-color-transform",
+ "craft-dds",
+ "craft-jpeg",
+ "craft-metadata",
+ "craft-tiff",
+ "crc32fast",
+ "flate2",
+ "half",
+ "image",
+ "jpeg-encoder",
+ "png 0.18.1",
+ "rayon",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tiff",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "craft-jpeg"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=96d844229469f2d40ee567162f3179991e3bcd5c#96d844229469f2d40ee567162f3179991e3bcd5c"
@@ -1750,6 +1836,18 @@ dependencies = [
  "rayon",
  "serde_json",
  "zlib-rs",
+]
+
+[[package]]
+name = "craft-metadata"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=96d844229469f2d40ee567162f3179991e3bcd5c#96d844229469f2d40ee567162f3179991e3bcd5c"
+dependencies = [
+ "brotli-decompressor",
+ "chrono",
+ "craft-tiff",
+ "quick-xml 0.41.0",
+ "serde",
 ]
 
 [[package]]
@@ -1838,6 +1936,14 @@ dependencies = [
  "x11rb",
  "xcap",
  "zbus",
+]
+
+[[package]]
+name = "craft-preview-policy"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=96d844229469f2d40ee567162f3179991e3bcd5c#96d844229469f2d40ee567162f3179991e3bcd5c"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -1981,6 +2087,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=96d844229469f2d40ee567
 dependencies = [
  "serde",
  "thiserror 2.0.21",
+ "tiff",
 ]
 
 [[package]]
@@ -2202,7 +2309,7 @@ dependencies = [
  "verifysign",
  "winreg",
  "winsafe",
- "zip 9.9.0",
+ "zip",
 ]
 
 [[package]]
@@ -2294,7 +2401,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=96d844229469f2d40ee567
 dependencies = [
  "flate2",
  "thiserror 2.0.21",
- "zip 9.9.0",
+ "zip",
 ]
 
 [[package]]
@@ -2399,6 +2506,56 @@ dependencies = [
 ]
 
 [[package]]
+name = "daachorse"
+version = "3.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5614204febbc33cc07a2806aa6440b904ac012b68eecc37f4493ea4a76455a3d"
+
+[[package]]
+name = "darling"
+version = "0.20.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc7f46116c46ff9ab3eb1597a45688b6715c6e628b5c133e288e709a29bcb4ee"
+dependencies = [
+ "darling_core",
+ "darling_macro",
+]
+
+[[package]]
+name = "darling_core"
+version = "0.20.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d00b9596d185e565c2207a0b01f8bd1a135483d02d9b7b0a54b11da8d53412e"
+dependencies = [
+ "fnv",
+ "ident_case",
+ "proc-macro2",
+ "quote",
+ "strsim",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "darling_macro"
+version = "0.20.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc34b93ccb385b40dc71c6fceac4b2ad23662c7eeb248cf10d529b7e055b6ead"
+dependencies = [
+ "darling_core",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "dary_heap"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b1e3a325bc115f096c8b77bbf027a7c2592230e70be2d985be950d3d5e60ebe"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "dashmap"
 version = "6.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2442,6 +2599,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
 
 [[package]]
+name = "derive_builder"
+version = "0.20.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "507dfb09ea8b7fa618fcf76e953f4f5e192547945816d5358edffe39f6f94947"
+dependencies = [
+ "derive_builder_macro",
+]
+
+[[package]]
+name = "derive_builder_core"
+version = "0.20.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d5bcf7b024d6835cfb3d473887cd966994907effbe9227e8c8219824d06c4e8"
+dependencies = [
+ "darling",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "derive_builder_macro"
+version = "0.20.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab63b0e2bf4d5928aff72e83a7dace85d7bba5fe12dcc3c5a572d78caffd3f3c"
+dependencies = [
+ "derive_builder_core",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2480,7 +2668,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2716,11 +2904,11 @@ dependencies = [
  "craft-aep",
  "craft-cms",
  "craft-mime",
+ "craft-time",
  "effectcraft-color",
  "effectcraft-effects",
  "effectcraft-keyframe",
  "effectcraft-project",
- "effectcraft-time",
  "log",
  "serde",
  "serde_json",
@@ -2752,6 +2940,7 @@ version = "0.26.0"
 dependencies = [
  "cpu-time",
  "craft-control",
+ "craft-time",
  "effectcraft-automation",
  "effectcraft-engine",
  "effectcraft-gpu",
@@ -2759,7 +2948,6 @@ dependencies = [
  "effectcraft-render",
  "effectcraft-sam2",
  "effectcraft-segment",
- "effectcraft-time",
  "effectcraft-track",
  "effectcraft-ui-egui",
  "image",
@@ -2770,6 +2958,7 @@ dependencies = [
 name = "effectcraft-color"
 version = "0.26.0"
 dependencies = [
+ "craft-color-transform",
  "serde",
 ]
 
@@ -2799,6 +2988,7 @@ dependencies = [
  "chrono",
  "craft-doc",
  "craft-docpath",
+ "craft-time",
  "effectcraft-aep",
  "effectcraft-color",
  "effectcraft-effects",
@@ -2818,9 +3008,9 @@ dependencies = [
  "effectcraft-segment",
  "effectcraft-svg",
  "effectcraft-text",
- "effectcraft-time",
  "effectcraft-track",
  "exr",
+ "half",
  "image",
  "kurbo",
  "log",
@@ -2844,6 +3034,7 @@ dependencies = [
  "craft-gif",
  "craft-media",
  "craft-tga",
+ "craft-time",
  "craft-video",
  "effectcraft-color",
  "effectcraft-effects",
@@ -2852,7 +3043,6 @@ dependencies = [
  "effectcraft-project",
  "effectcraft-raster",
  "effectcraft-render",
- "effectcraft-time",
  "exr",
  "gif",
  "image",
@@ -2868,6 +3058,7 @@ name = "effectcraft-expr"
 version = "0.26.0"
 dependencies = [
  "boa_engine",
+ "craft-time",
  "effectcraft-color",
  "effectcraft-effects",
  "effectcraft-geom",
@@ -2876,7 +3067,6 @@ dependencies = [
  "effectcraft-project",
  "effectcraft-render",
  "effectcraft-text",
- "effectcraft-time",
  "serde_json",
 ]
 
@@ -2893,6 +3083,8 @@ name = "effectcraft-gpu"
 version = "0.26.0"
 dependencies = [
  "bytemuck",
+ "craft-color-transform",
+ "craft-time",
  "effectcraft-color",
  "effectcraft-effects",
  "effectcraft-geom",
@@ -2900,7 +3092,6 @@ dependencies = [
  "effectcraft-project",
  "effectcraft-raster",
  "effectcraft-render",
- "effectcraft-time",
  "js-sys",
  "log",
  "pollster 1.0.1",
@@ -2926,7 +3117,10 @@ dependencies = [
 name = "effectcraft-host"
 version = "0.26.0"
 dependencies = [
+ "craft-media",
+ "craft-time",
  "craft-vectorcraft-format",
+ "craft-video",
  "effectcraft-engine",
  "effectcraft-export",
  "effectcraft-expr",
@@ -2940,7 +3134,6 @@ dependencies = [
  "effectcraft-raster",
  "effectcraft-script",
  "effectcraft-svg",
- "effectcraft-time",
  "exr",
  "gif",
  "image",
@@ -2954,11 +3147,11 @@ dependencies = [
 name = "effectcraft-interchange"
 version = "0.26.0"
 dependencies = [
+ "craft-time",
  "craft-timeline",
  "effectcraft-color",
  "effectcraft-keyframe",
  "effectcraft-project",
- "effectcraft-time",
  "filmcraft-geom",
  "filmcraft-interchange",
  "filmcraft-media",
@@ -2972,9 +3165,9 @@ dependencies = [
 name = "effectcraft-keyframe"
 version = "0.26.0"
 dependencies = [
+ "craft-time",
  "effectcraft-color",
  "effectcraft-geom",
- "effectcraft-time",
  "proptest",
  "serde",
  "serde_json",
@@ -2986,6 +3179,7 @@ version = "0.26.0"
 dependencies = [
  "craft-docpath",
  "craft-lottie",
+ "craft-time",
  "effectcraft-color",
  "effectcraft-effects",
  "effectcraft-keyframe",
@@ -2993,7 +3187,6 @@ dependencies = [
  "effectcraft-project",
  "effectcraft-render",
  "effectcraft-text",
- "effectcraft-time",
  "kurbo",
  "serde_json",
  "thiserror 2.0.21",
@@ -3025,7 +3218,6 @@ dependencies = [
  "effectcraft-raster",
  "effectcraft-render",
  "effectcraft-svg",
- "effectcraft-time",
  "exr",
  "filmcraft-codecs",
  "filmcraft-color",
@@ -3103,10 +3295,11 @@ name = "effectcraft-project"
 version = "0.26.0"
 dependencies = [
  "craft-ecproj-format",
+ "craft-media",
+ "craft-time",
  "effectcraft-color",
  "effectcraft-geom",
  "effectcraft-keyframe",
- "effectcraft-time",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3137,6 +3330,7 @@ name = "effectcraft-render"
 version = "0.26.0"
 dependencies = [
  "craft-texture",
+ "craft-time",
  "effectcraft-color",
  "effectcraft-effects",
  "effectcraft-geom",
@@ -3146,11 +3340,11 @@ dependencies = [
  "effectcraft-project",
  "effectcraft-raster",
  "effectcraft-text",
- "effectcraft-time",
  "half",
  "kurbo",
  "log",
  "lz4_flex",
+ "proptest",
  "rayon",
  "serde",
  "tempfile",
@@ -3177,6 +3371,7 @@ name = "effectcraft-script"
 version = "0.26.0"
 dependencies = [
  "boa_engine",
+ "craft-time",
  "effectcraft-aep",
  "effectcraft-engine",
  "effectcraft-expr",
@@ -3185,7 +3380,6 @@ dependencies = [
  "effectcraft-project",
  "effectcraft-psd",
  "effectcraft-render",
- "effectcraft-time",
  "serde_json",
  "socket2",
  "web-time",
@@ -3228,14 +3422,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "effectcraft-time"
-version = "0.26.0"
-dependencies = [
- "proptest",
- "serde",
-]
-
-[[package]]
 name = "effectcraft-track"
 version = "0.26.0"
 dependencies = [
@@ -3261,7 +3447,9 @@ dependencies = [
  "craft-host",
  "craft-keymap",
  "craft-mime",
+ "craft-preview-policy",
  "craft-theme",
+ "craft-time",
  "craft-ui",
  "craft-update",
  "craft-window",
@@ -3276,7 +3464,6 @@ dependencies = [
  "effectcraft-render",
  "effectcraft-segment",
  "effectcraft-text",
- "effectcraft-time",
  "effectcraft-ui-egui",
  "eframe",
  "egui",
@@ -3294,6 +3481,7 @@ dependencies = [
  "sys-locale",
  "tempfile",
  "toml",
+ "wasm-bindgen-futures",
  "web-time",
 ]
 
@@ -3301,6 +3489,7 @@ dependencies = [
 name = "effectcraft-web"
 version = "0.26.0"
 dependencies = [
+ "craft-zip",
  "crc32fast",
  "effectcraft-engine",
  "effectcraft-export",
@@ -3641,7 +3830,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3649,6 +3838,12 @@ name = "error-code"
 version = "3.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
+
+[[package]]
+name = "esaxx-rs"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d817e038c30374a4bcb22f94d0a8a0e216958d4c3dcde369b1439fec4bdda6e6"
 
 [[package]]
 name = "euclid"
@@ -3703,6 +3898,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "af9673d8203fcb076b19dfd17e38b3d4ae9f44959416ea532ce72415a6020365"
 
 [[package]]
+name = "fancy-regex"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72cf461f865c862bb7dc573f643dd6a2b6842f7c30b07882b56bd148cc2761b8"
+dependencies = [
+ "bit-set 0.8.0",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "fast-float2"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3754,7 +3960,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-bitstream"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "craft-media",
 ]
@@ -3762,7 +3968,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-cfb"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "craft-cfb",
 ]
@@ -3770,7 +3976,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-codecs"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "craft-audio",
  "craft-jpeg",
@@ -3794,7 +4000,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-color"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "craft-color",
  "craft-color-transform",
@@ -3804,7 +4010,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-dng"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "craft-raw",
  "craft-tiff",
@@ -3817,7 +4023,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-frame"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "filmcraft-color",
  "filmcraft-time",
@@ -3828,7 +4034,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-geom"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "serde",
 ]
@@ -3836,7 +4042,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-interchange"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "craft-aaf",
  "craft-audio",
@@ -3857,7 +4063,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-isobmff"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "craft-media",
 ]
@@ -3865,7 +4071,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-matroska"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "craft-media",
 ]
@@ -3873,12 +4079,15 @@ dependencies = [
 [[package]]
 name = "filmcraft-media"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "craft-audio",
+ "craft-cms",
+ "craft-doc",
  "craft-dpx",
  "craft-exr",
  "craft-hdr",
+ "craft-image-codecs",
  "craft-media",
  "craft-media-source",
  "craft-psd",
@@ -3899,7 +4108,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-project"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "filmcraft-color",
  "filmcraft-geom",
@@ -3914,7 +4123,7 @@ dependencies = [
 [[package]]
 name = "filmcraft-time"
 version = "0.21.1"
-source = "git+https://github.com/storytold/filmcraft?rev=e7c026a44cbfa7616359aa9b603728f8d13b7012#e7c026a44cbfa7616359aa9b603728f8d13b7012"
+source = "git+https://github.com/storytold/filmcraft?rev=be8743678f55eeeb817ca8b8e9d8d4e2e5204340#be8743678f55eeeb817ca8b8e9d8d4e2e5204340"
 dependencies = [
  "craft-time",
  "craft-timeline",
@@ -3962,9 +4171,9 @@ checksum = "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4"
 
 [[package]]
 name = "float8"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "719a903cc23e4a89e87962c2a80fdb45cdaad0983a89bd150bb57b4c8571a7d5"
+checksum = "c2d1f04709a8ac06e8e8042875a3c466cc4832d3c1a18dbcb9dba3c6e83046bc"
 dependencies = [
  "half",
  "num-traits",
@@ -3982,6 +4191,12 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
 ]
+
+[[package]]
+name = "fnv"
+version = "1.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "foldhash"
@@ -4683,7 +4898,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.61.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -4949,6 +5164,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ident_case"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
+
+[[package]]
 name = "idna"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4984,6 +5205,7 @@ dependencies = [
  "moxcms",
  "num-traits",
  "png 0.18.1",
+ "qoi",
  "tiff",
  "zune-core",
  "zune-jpeg",
@@ -5161,6 +5383,12 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
 ]
+
+[[package]]
+name = "jpeg-encoder"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
 
 [[package]]
 name = "js-sys"
@@ -5432,6 +5660,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
+name = "macro_rules_attribute"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b3ae8f6d608c795738406608304d30a2dfbdc8e58e44f7ba43236da5208ded3c"
+dependencies = [
+ "macro_rules_attribute-proc_macro",
+ "pastey 0.2.3",
+]
+
+[[package]]
+name = "macro_rules_attribute-proc_macro"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
+
+[[package]]
 name = "matrixmultiply"
 version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5545,6 +5789,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "monostate"
+version = "0.1.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3341a273f6c9d5bef1908f17b7267bbab0e95c9bf69a0d4dcf8e9e1b2c76ef67"
+dependencies = [
+ "monostate-impl",
+ "serde",
+ "serde_core",
+]
+
+[[package]]
+name = "monostate-impl"
+version = "0.1.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4db6d5580af57bf992f59068d4ea26fd518574ff48d7639b255a36f9de6e7e9"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "moxcms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5585,7 +5851,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a616d2fb8c89516ac2723a581f69d6c18576046bed761bd6b305e5618e6ae130"
 dependencies = [
  "arrayvec",
- "bit-set",
+ "bit-set 0.10.0",
  "bitflags 2.13.2",
  "cfg-if",
  "cfg_aliases",
@@ -5763,7 +6029,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6475,7 +6741,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.45.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6941,6 +7207,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
+name = "qoi"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f6d64c71eb498fe9eae14ce4ec935c555749aef511cca85b5568910d6e48001"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7131,6 +7406,17 @@ checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
 dependencies = [
  "either",
  "rayon-core",
+]
+
+[[package]]
+name = "rayon-cond"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2964d0cf57a3e7a06e8183d14a8b527195c706b7983549cd5462d5aa3747438f"
+dependencies = [
+ "either",
+ "itertools 0.14.0",
+ "rayon",
 ]
 
 [[package]]
@@ -7411,7 +7697,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7468,7 +7754,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7514,13 +7800,15 @@ checksum = "04d056b875a9d2e6cb9a61d127afee9ac5999b9f87bcb32079d1318e505be714"
 
 [[package]]
 name = "safetensors"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "675656c1eabb620b921efea4f9199f97fc86e36dd6ffd1fbbe48d0f59a4987f5"
+checksum = "79b079b829cb27a1c3c374341345ed2e8b2c0c839034522cee576c140bd7f846"
 dependencies = [
  "hashbrown 0.16.1",
+ "libc",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -7935,6 +8223,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "spm_precompiled"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5851699c4033c63636f7ea4cf7b7c1f1bf06d0cc03cfb42e711de5a5c46cf326"
+dependencies = [
+ "base64 0.13.1",
+ "nom 7.1.3",
+ "serde",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7975,6 +8275,12 @@ dependencies = [
  "unicode-normalization",
  "unicode-properties",
 ]
+
+[[package]]
+name = "strsim"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "strum"
@@ -8503,10 +8809,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8680,6 +8986,39 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
+name = "tokenizers"
+version = "0.23.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7afbf6e88718afcc138bad01d6ccc3051dbbc3b2ce9793d8b8a3aeb610969cfc"
+dependencies = [
+ "ahash",
+ "compact_str",
+ "daachorse",
+ "dary_heap",
+ "derive_builder",
+ "esaxx-rs",
+ "fancy-regex",
+ "getrandom 0.3.4",
+ "itertools 0.14.0",
+ "log",
+ "macro_rules_attribute",
+ "monostate",
+ "paste",
+ "rand 0.9.5",
+ "rayon",
+ "rayon-cond",
+ "regex",
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "spm_precompiled",
+ "thiserror 2.0.21",
+ "unicode-normalization-alignments",
+ "unicode-segmentation",
+ "unicode_categories",
+]
+
+[[package]]
 name = "tokio"
 version = "1.53.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8796,12 +9135,6 @@ dependencies = [
 
 [[package]]
 name = "typed-path"
-version = "0.12.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54ec2755506471f54baf5e4bb5499d8e510cc1caf271270e778a736bd2d7336c"
-
-[[package]]
-name = "typed-path"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
@@ -8869,6 +9202,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "unicode-normalization-alignments"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43f613e4fa046e69818dd287fdc4bc78175ff20331479dab6e1b0f98d57062de"
+dependencies = [
+ "smallvec",
+]
+
+[[package]]
 name = "unicode-properties"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8885,6 +9227,12 @@ name = "unicode-width"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4ac048d71ede7ee76d585517add45da530660ef4390e49b098733c6e897f254"
+
+[[package]]
+name = "unicode_categories"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "39ec24b3121d976906ece63c9daad25b85969647682eee313cb5779fdd69e14e"
 
 [[package]]
 name = "untrusted"
@@ -9479,8 +9827,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "14c018fce9b6270aa203c2fdd56f3cce996713534bd757e4ea58c8560b121f14"
 dependencies = [
  "arrayvec",
- "bit-set",
- "bit-vec",
+ "bit-set 0.10.0",
+ "bit-vec 0.9.1",
  "bitflags 2.13.2",
  "bytemuck",
  "cfg_aliases",
@@ -9552,7 +9900,7 @@ dependencies = [
  "android_system_properties",
  "arrayvec",
  "ash",
- "bit-set",
+ "bit-set 0.10.0",
  "bitflags 2.13.2",
  "block2 0.6.2",
  "bytemuck",
@@ -9653,7 +10001,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9856,20 +10204,11 @@ dependencies = [
 
 [[package]]
 name = "windows-sys"
-version = "0.45.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75283be5efb2831d37ea142365f009c02ec203cd29a3ebecbc093d52315b66d0"
-dependencies = [
- "windows-targets 0.42.2",
-]
-
-[[package]]
-name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
 dependencies = [
- "windows-targets 0.52.6",
+ "windows-targets",
 ]
 
 [[package]]
@@ -9878,7 +10217,7 @@ version = "0.59.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
 dependencies = [
- "windows-targets 0.52.6",
+ "windows-targets",
 ]
 
 [[package]]
@@ -9892,33 +10231,18 @@ dependencies = [
 
 [[package]]
 name = "windows-targets"
-version = "0.42.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e5180c00cd44c9b1c88adb3693291f1cd93605ded80c250a75d472756b4d071"
-dependencies = [
- "windows_aarch64_gnullvm 0.42.2",
- "windows_aarch64_msvc 0.42.2",
- "windows_i686_gnu 0.42.2",
- "windows_i686_msvc 0.42.2",
- "windows_x86_64_gnu 0.42.2",
- "windows_x86_64_gnullvm 0.42.2",
- "windows_x86_64_msvc 0.42.2",
-]
-
-[[package]]
-name = "windows-targets"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b724f72796e036ab90c1021d4780d4d3d648aca59e491e6b98e725b84e99973"
 dependencies = [
- "windows_aarch64_gnullvm 0.52.6",
- "windows_aarch64_msvc 0.52.6",
- "windows_i686_gnu 0.52.6",
+ "windows_aarch64_gnullvm",
+ "windows_aarch64_msvc",
+ "windows_i686_gnu",
  "windows_i686_gnullvm",
- "windows_i686_msvc 0.52.6",
- "windows_x86_64_gnu 0.52.6",
- "windows_x86_64_gnullvm 0.52.6",
- "windows_x86_64_msvc 0.52.6",
+ "windows_i686_msvc",
+ "windows_x86_64_gnu",
+ "windows_x86_64_gnullvm",
+ "windows_x86_64_msvc",
 ]
 
 [[package]]
@@ -9941,33 +10265,15 @@ dependencies = [
 
 [[package]]
 name = "windows_aarch64_gnullvm"
-version = "0.42.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "597a5118570b68bc08d8d59125332c54f1ba9d9adeedeef5b99b02ba2b0698f8"
-
-[[package]]
-name = "windows_aarch64_gnullvm"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a4622180e7a0ec044bb555404c800bc9fd9ec262ec147edd5989ccd0c02cd3"
 
 [[package]]
 name = "windows_aarch64_msvc"
-version = "0.42.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e08e8864a60f06ef0d0ff4ba04124db8b0fb3be5776a5cd47641e942e58c4d43"
-
-[[package]]
-name = "windows_aarch64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09ec2a7bb152e2252b53fa7803150007879548bc709c039df7627cabbd05d469"
-
-[[package]]
-name = "windows_i686_gnu"
-version = "0.42.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c61d927d8da41da96a81f029489353e68739737d3beca43145c8afec9a31a84f"
 
 [[package]]
 name = "windows_i686_gnu"
@@ -9983,21 +10289,9 @@ checksum = "0eee52d38c090b3caa76c563b86c3a4bd71ef1a819287c19d586d7334ae8ed66"
 
 [[package]]
 name = "windows_i686_msvc"
-version = "0.42.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44d840b6ec649f480a41c8d80f9c65108b92d89345dd94027bfe06ac444d1060"
-
-[[package]]
-name = "windows_i686_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "240948bc05c5e7c6dabba28bf89d89ffce3e303022809e73deaefe4f6ec56c66"
-
-[[package]]
-name = "windows_x86_64_gnu"
-version = "0.42.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8de912b8b8feb55c064867cf047dda097f92d51efad5b491dfb98f6bbb70cb36"
 
 [[package]]
 name = "windows_x86_64_gnu"
@@ -10007,21 +10301,9 @@ checksum = "147a5c80aabfbf0c7d901cb5895d1de30ef2907eb21fbbab29ca94c5b08b1a78"
 
 [[package]]
 name = "windows_x86_64_gnullvm"
-version = "0.42.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "26d41b46a36d453748aedef1486d5c7a85db22e56aff34643984ea85514e94a3"
-
-[[package]]
-name = "windows_x86_64_gnullvm"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "24d5b23dc417412679681396f2b49f3de8c1473deb516bd34410872eff51ed0d"
-
-[[package]]
-name = "windows_x86_64_msvc"
-version = "0.42.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9aec5da331524158c6d1a4ac0ab1541149c0b9505fde06423b02f5ef0106b9f0"
 
 [[package]]
 name = "windows_x86_64_msvc"
@@ -10510,18 +10792,6 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "7.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc12baa6db2b15a140161ce53d72209dacea594230798c24774139b54ecaa980"
-dependencies = [
- "crc32fast",
- "indexmap",
- "memchr",
- "typed-path 0.12.4",
-]
-
-[[package]]
-name = "zip"
 version = "9.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
@@ -10534,7 +10804,7 @@ dependencies = [
  "libc",
  "memchr",
  "nix",
- "typed-path 0.13.0",
+ "typed-path",
  "windows-sys 0.61.2",
  "zeroize",
 ]

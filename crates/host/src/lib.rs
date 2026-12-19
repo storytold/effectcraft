@@ -44,9 +44,46 @@ impl Exporter for FileExporter {
         effectcraft_engine::render::passes::block_on(self.export_async(job, progress))
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn timeline_movie(&self, job: &ExportJob, budget: u64, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(ExportResult, Vec<u8>), String> {
+        self.staged_movie(job, budget, progress)
+    }
+
     fn export_async<'a>(
         &'a self,
         job: &'a ExportJob<'a>,
+        progress: &'a mut dyn FnMut(u64, u64) -> bool,
+    ) -> effectcraft_engine::render_queue::LocalFuture<'a, Result<ExportResult, String>> {
+        self.export_with(job, None, progress)
+    }
+}
+
+impl FileExporter {
+    /// A timeline movie rendered to memory, never to the sink, its in-memory files held to
+    /// `budget` bytes: a write past it fails before memory grows, with
+    /// [`effectcraft_engine::render_queue::TIMELINE_MOVIES_TOO_LARGE`].
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn staged_movie(&self, job: &ExportJob, budget: u64, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(ExportResult, Vec<u8>), String> {
+        let files = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let output = files.clone();
+        let sink = move |path: &str, data| {
+            output.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(path.to_owned(), data);
+        };
+        let budget = effectcraft_export::SinkBudget::new(budget);
+        let exporter = Self { sink: Some(Arc::new(sink)) };
+        let result = effectcraft_engine::render::passes::block_on(exporter.export_with(job, Some(&budget), progress));
+        if budget.exceeded() {
+            return Err(effectcraft_engine::render_queue::TIMELINE_MOVIES_TOO_LARGE.into());
+        }
+        let result = result?;
+        let movie = files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&result.path).ok_or("missing timeline movie")?;
+        Ok((result, movie))
+    }
+
+    fn export_with<'a>(
+        &'a self,
+        job: &'a ExportJob<'a>,
+        sink_budget: Option<&'a effectcraft_export::SinkBudget>,
         progress: &'a mut dyn FnMut(u64, u64) -> bool,
     ) -> effectcraft_engine::render_queue::LocalFuture<'a, Result<ExportResult, String>> {
         Box::pin(async move {
@@ -63,6 +100,7 @@ impl Exporter for FileExporter {
                 options: effectcraft_export::JobOptions {
                     log: job.item.log,
                     label: job.label.clone(),
+                    staged_timeline: job.staged_timeline,
                     storage: job.storage,
                     overflow: job.project.render_prefs.overflow_folders.clone(),
                     caches: job.caches.map(|c| effectcraft_export::JobCaches { gpu: &c.gpu, cpu: &c.cpu }),
@@ -70,6 +108,7 @@ impl Exporter for FileExporter {
                     gpu_frames: job.gpu_frames,
                     free_memory: Some(&free_memory),
                     cache_budget: job.cache_budget,
+                    sink_budget,
                 },
                 nested_switches: job.nested_switches,
             };
@@ -165,6 +204,24 @@ fn helper_hooks() -> Option<effectcraft_engine::HelperHooks> {
 #[cfg(target_arch = "wasm32")]
 fn helper_hooks() -> Option<effectcraft_engine::HelperHooks> {
     None
+}
+
+/// Start the external effect helpers now when the user opted in with `EFFECTCRAFT_HELPERS=1`.
+/// Helpers are native programs, so only an environment variable, which writing to the settings
+/// folder can't set, starts them without a request (`docs/external-helpers.md`). The desktop app
+/// and the CLI share this. Returns what the scan reported as errors.
+pub fn start_helpers_if_opted_in(s: &mut Session) -> Vec<String> {
+    start_helpers_when(s, std::env::var_os("EFFECTCRAFT_HELPERS").is_some_and(|v| v == "1"))
+}
+
+fn start_helpers_when(s: &mut Session, opted_in: bool) -> Vec<String> {
+    if !opted_in || s.helpers.is_none() {
+        return Vec::new();
+    }
+    match s.execute("effect.helpers.scan", serde_json::json!({})) {
+        Ok(r) => r["errors"].as_array().into_iter().flatten().map(|e| e.as_str().unwrap_or("error").to_string()).collect(),
+        Err(e) => vec![e.to_string()],
+    }
 }
 
 /// Stop the external effect helpers (when the app quits).

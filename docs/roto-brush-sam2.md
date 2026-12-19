@@ -16,6 +16,10 @@ Apache-2.0). It is optional: nothing changes until you install the model and cho
    whole span in both directions, using SAM 2's streaming memory, so it keeps tracking through occlusion and when the
    object leaves the frame and returns. Each frame's probability map is then refined by the same graph cut as every other
    Roto Brush frame: your strokes stay hard constraints and edges snap to colour.
+   Before the tracker starts, the classic engine carries the matte from the base frame out to the last stroked frame on
+   each side, to box the object on every stroked frame; then SAM 2 is prompted on each of them. Meanwhile the status
+   reads "Preparing Roto Brush (1 of 2): 45%", then "(2 of 2)", and `roto.status` reports `progress.preparing`
+   (`step`, `done` and `total`; `null` once tracking starts).
 4. `roto.status {frame}` reports `source` (`tracker`, `model` for a frame the model segmented on its own, or
    `classical`) and, for tracked frames, `tracker.frames[f]`: `confidence` (0–1, the model's object score times its
    predicted mask quality) and `occluded` (the object is not in the frame: an empty matte). `model` says what Settings
@@ -83,8 +87,9 @@ Mean IoU (after the object returns, in brackets) and seconds per tracked frame:
 | reenter | 0.982 (0.975) | 0.981 (0.970) | 0.978 (0.966) | **0.694 (0.110)** |
 | s / tracked frame | 0.69 | 0.70 | 0.79 | 1.17 |
 
-The classic engine scores 0.98 / 0.98 / 0.49 / 0.62 on the same clips. Peak tracker state is 88 MB for every size (the
-weights are not counted). The clips are synthetic and easy, so they cannot tell the sizes apart on accuracy: **no larger
+The classic engine scores 0.98 / 0.98 / 0.49 / 0.62 on the same clips. These runs used the earlier tracker that stored a
+separate position table with each frame. The tracker now shares that table across frames. The clips are synthetic and
+easy, so they cannot tell the sizes apart on accuracy: **no larger
 size tracked better here, and Large lost the object after it left and came back** (IoU 0.11 after the return, where
 Tiny, Small and Base+ found it again). That is the model's behaviour on this clip, not the port:
 Large matches PyTorch stage by stage. Whether a larger size helps on real footage is not measured.
@@ -94,14 +99,28 @@ measured for the others; Base+ and Large also warn when no GPU was found (they t
 The list carries `recommended` and `hint` per model (`roto.models`).
 
 ### Half-precision weights (optional)
-`EFFECTCRAFT_SAM2_F16=1` keeps the weight matrices on the GPU as half precision, halving their memory (Large: about
-900 MB to 450 MB). It is off by default: the video logit error against PyTorch grows from about 0.003 to 0.06 (Tiny)
+`EFFECTCRAFT_SAM2_F16=1` stores eligible GPU weight matrices as half precision. The GPU mask decoder's weights
+remain f32. Before the decoder moved to the GPU, measured weight storage for Large fell from about 900 MB to 450 MB.
+It is off by default: the video logit error against PyTorch grows from about 0.003 to 0.06 (Tiny)
 and 0.12 (Large) with the same masks, and the speed gain is under 10% (Large encode 0.72 s to 0.66 s).
 
 ### What stays on the CPU
-The mask decoder takes about 110 ms of a tracked frame (attention layers 42 ms, the two upscaling convolutions 50 ms).
-Rewriting the upscaling convolutions as a matrix product and a pixel shuffle did not make them faster, and a GPU port
-would save under 0.1 s of a 0.7 s frame, so it stays on the CPU.
+With a GPU, a tracked frame and a click run there from the encoded frame to the mask: the memory attention (its memory
+bank is put together on the GPU from the stored memories), the mask decoder (its two upscaling convolutions are each one
+matrix product and a pixel shuffle), the mask for the memory (resized to 1024 × 1024, thresholded or through a sigmoid),
+the memory encoder, and the resize of the result to the frame's size. The frame's features and its memory stay on the
+GPU; what comes back is the decoder's four 256 × 256 masks, its scores, the new memory (1 MB, kept on the CPU so that the
+CPU can take over after a GPU failure) and the probability at the frame's size.
+
+On the CPU remain the steps that are too small for a GPU dispatch to pay or that run once per prompt: the prompt
+encoder's tokens for the clicks, the object pointer (a three-layer network on one 256-value token), the positions of the
+object pointers, the choice of the mask, and for a mask prompt its down-sampling and dense embedding. The frame itself is
+still resized to 1024 × 1024 and normalised on the CPU (`preprocess`): the tracker takes its frames through the public
+`FrameSource` trait as that model input, and for frames above about one megapixel a GPU resize would also upload more data
+than the resized frame that is uploaded now.
+
+Before the decoder moved, it took about 110 ms of a tracked frame on the CPU (attention layers 42 ms, the two upscaling
+convolutions 50 ms) in the measurements below.
 
 Every size was checked stage by stage against PyTorch (patch embedding, each Hiera block, neck, prompt encoder,
 decoder, memory encoder, memory attention) and on a whole clip forward and backward, on the CPU and the GPU: the video
@@ -121,8 +140,8 @@ change (its saved tracking is stale as a whole).
 
 ## Memory and limits
 The weights take about 156 MB. A model idle for 10 minutes is unloaded (a toast says so; the choice stays) and loads
-again when a Propagate or a stroke needs it. The tracker holds the memory banks of the objects it follows (about 2 MB per
-stored frame, pruned to the frames later ones can still look at) and refuses to grow past 2 GiB, or past a time limit when
+again when a Propagate or a stroke needs it. The tracker holds the memory banks of the objects it follows (about 1 MB per
+stored frame, 2 MB with the GPU's copy; pruned to the frames later ones can still look at) and refuses to grow past 2 GiB, or past a time limit when
 one is set, with a clear error instead of running out of memory. Two runs of the same prompts give bit-identical masks on
 the CPU.
 
@@ -165,12 +184,16 @@ session, and `roto.status` reports `tracker.device` (the GPU's name, or `CPU`).
 | Encode one 1024 × 1024 frame | 2.05 s | **0.24 s** |
 | Memory attention (full bank of 7 memory frames) | 2.3 s | **0.29 s** |
 | Memory encoder | 0.24 s | 0.05 s |
-| Decoder (CPU on both) | 0.11 s | 0.11 s |
+| Decoder | 0.11 s | 0.11 s (CPU when measured) |
 | **A tracked frame in all** | **4.3 s** | **0.7 s** |
-| A click on an encoded frame | 0.10 s | 0.10 s |
+| A click on an encoded frame | 0.10 s | 0.10 s (CPU when measured) |
 
-A 300-frame clip takes about 21 minutes on the CPU and about 3.5 minutes on this GPU; the decoder, still on the CPU, is the
-next 16 % of a GPU frame. The CPU numbers came down from 3.4 s per encode at the start of the speed
+The GPU column was measured while the decoder still ran on the CPU; it now runs on the GPU too (see
+[What stays on the CPU](#what-stays-on-the-cpu)). On an RTX 5090 (Vulkan) with a synthetic Tiny checkpoint (median of 7
+rounds), that took a tracked frame from 141 ms to 37 ms with one memory frame and from 170 ms to 66 ms with seven, and a
+click on a 1080p frame from 69 ms to 9 ms. In a separate five-round profile, the best decoder-only time went from about
+57 ms to 4 ms.
+A 300-frame clip takes about 21 minutes on the CPU. The CPU numbers came down from 3.4 s per encode at the start of the speed
 work (parallel GELU and bias add, cached position encodings, pooling without permutes); chunking the attention queries was
 tried and did not help. The GPU kernels (`crates/sam2/src/gpu`) are tested against CPU definitions and PyTorch: the
 encoder's 64 × 64 level matches PyTorch to 7e-6, the memory attention to 1.8e-5, and a clip tracked on the GPU matches

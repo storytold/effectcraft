@@ -61,6 +61,40 @@ pub struct HotSpec<'a> {
     pub suffix: &'a str,
 }
 
+const HOT_NUMBER_PAD: f32 = 4.0;
+const HOT_EDITOR_X_INSET: f32 = 2.0;
+const HOT_EDITOR_MIN_W: f32 = 54.0;
+const HOT_EDITOR_EXTRA_W: f32 = 24.0;
+
+/// The horizontal space of a hot number in the current pass, including its wider typing field
+/// while it is typed into. `typing` forces that (`Some(true)`) or the field at rest (`Some(false)`).
+pub(crate) fn hot_number_width(ui: &Ui, id: egui::Id, value: f64, decimals: usize, suffix: &str, color: Color32, typing: Option<bool>) -> f32 {
+    let width = hot_number_text(ui, value, decimals, suffix, color).size().x;
+    let pass = ui.ctx().cumulative_pass_nr();
+    let editing = typing.unwrap_or_else(|| {
+        ui.data_mut(|data| {
+            if data.get_temp::<String>(id.with("editing")).is_some() {
+                return true;
+            }
+
+            let order = data.get_temp_mut_or_default::<TabOrder>(tab_order_id(ui));
+            let Some((from, back, at)) = order.pending else { return false };
+            if pass > at.saturating_add(2) {
+                return false;
+            }
+
+            let previous = if order.pass == pass { &order.last } else { &order.current };
+            let next = previous.iter().position(|field| *field == from).and_then(|i| if back { i.checked_sub(1) } else { i.checked_add(1) });
+            next.and_then(|i| previous.get(i)) == Some(&id)
+        })
+    });
+    if editing { (width + HOT_EDITOR_EXTRA_W).max(HOT_EDITOR_MIN_W) - HOT_EDITOR_X_INSET } else { width + HOT_NUMBER_PAD }
+}
+
+fn hot_number_text(ui: &Ui, value: f64, decimals: usize, suffix: &str, color: Color32) -> std::sync::Arc<egui::Galley> {
+    ui.painter().layout_no_wrap(format!("{value:.decimals$}{suffix}"), Tokens::ui(12.0), color)
+}
+
 /// "Hot text": a blue number you drag horizontally to scrub, click to type. Tab / Shift+Tab
 /// while typing commits and types in the panel's next / previous one, as in After Effects.
 /// Typed text may be arithmetic, `960/2` or `*2` for twice the value ([`crate::num_math`]).
@@ -68,6 +102,23 @@ pub struct HotSpec<'a> {
 pub fn hot_number_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: f64, spec: &HotSpec, t: &Tokens) -> (Rect, Option<f64>, bool) {
     let (rect, out, done, _) = hot_number_step_at(ui, rect_min, id, value, spec, t);
     (rect, out, done)
+}
+
+/// Marks the controls drawn in `f` as showing a value another control sets (a linked Global Light
+/// Angle): their hot numbers are disabled, and a typed edit that ends while disabled is dropped,
+/// not written to the hidden value. A disabled window (a dialog open over it) still commits.
+pub fn with_follows_other_value<R>(ctx: &egui::Context, f: impl FnOnce() -> R) -> R {
+    let key = egui::Id::unique(FOLLOWS_OTHER_VALUE);
+    ctx.data_mut(|d| d.insert_temp(key, true));
+    let out = f();
+    ctx.data_mut(|d| d.remove::<bool>(key));
+    out
+}
+
+const FOLLOWS_OTHER_VALUE: &str = "hot-number-follows-other-value";
+
+fn follows_other_value(ui: &Ui) -> bool {
+    ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique(FOLLOWS_OTHER_VALUE))).unwrap_or(false)
 }
 
 /// [`hot_number_at`], also returning the typed step (`*2`, `+50`) the new value came from, so
@@ -83,14 +134,13 @@ pub fn hot_number_step_at(
     let HotSpec { speed, range, decimals, suffix } = *spec;
     let editing_id = id.with("editing");
     let mut editing: Option<String> = ui.data(|d| d.get_temp(editing_id));
-    if tab_stop(ui, id) && editing.is_none() {
+    if ui.is_enabled() && tab_stop(ui, id) && editing.is_none() {
         editing = Some(format!("{value:.decimals$}"));
     }
-    let text = format!("{value:.decimals$}{suffix}");
-    let galley = ui.painter().layout_no_wrap(text, Tokens::ui(12.0), t.hot_text);
-    let rect = Rect::from_min_size(rect_min, galley.size() + vec2(4.0, 4.0));
+    let galley = hot_number_text(ui, value, decimals, suffix, t.hot_text);
+    let rect = Rect::from_min_size(rect_min, galley.size() + vec2(HOT_NUMBER_PAD, HOT_NUMBER_PAD));
     if let Some(mut buf) = editing {
-        let er = Rect::from_min_size(rect_min - vec2(2.0, 1.0), vec2((galley.size().x + 24.0).max(54.0), 18.0));
+        let er = Rect::from_min_size(rect_min - vec2(HOT_EDITOR_X_INSET, 1.0), vec2((galley.size().x + HOT_EDITOR_EXTRA_W).max(HOT_EDITOR_MIN_W), 18.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(er));
         // (Tab stays with the field: it moves to the next hot-text field, not the next widget.)
         let r = child.add(
@@ -101,12 +151,15 @@ pub fn hot_number_step_at(
                 .margin(egui::Margin::symmetric(2, 1))
                 .lock_focus(true),
         );
+        // The field that holds the keyboard while typed: a hidden one ends its typed value (#4894).
+        crate::pointer_wrap::track_typing(&r);
         let tab = r.has_focus().then(|| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab).then_some(i.modifiers.shift))).flatten();
         let (mut out, mut step) = (None, None);
         if r.lost_focus() || tab.is_some() {
             // Typed arithmetic reads too (`960/2`), a leading `*`, `/` or `+` applied to the value
             // shown (#3195).
-            if !ui.input(|i| i.key_pressed(egui::Key::Escape))
+            if !follows_other_value(ui)
+                && !ui.input(|i| i.key_pressed(egui::Key::Escape))
                 && let Some(typed) = crate::num_math::read(buf.trim().trim_end_matches(suffix), true)
             {
                 let v = match typed {
@@ -114,6 +167,9 @@ pub fn hot_number_step_at(
                     crate::num_math::Typed::Step(s) => s.apply(value).inspect(|_| step = Some(s)),
                 };
                 out = v.map(|v| v.clamp(range.0, range.1));
+            }
+            if out.is_some() {
+                crate::pointer_wrap::end_typed_gesture(ui.ctx());
             }
             ui.data_mut(|d| d.remove::<String>(editing_id));
             if let Some(back) = tab {
@@ -222,11 +278,14 @@ pub fn hot_int_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: i64, s
 /// Standard numeric editors use the same continuous native scrubbing as hot text, and read typed
 /// arithmetic (`960/2`) too. They read their text on every keystroke, so a leading `*` or `/`
 /// (relative to the value) is left to hot text, where it would otherwise compound (#3195).
+/// Leaving the field after typing ends the numeric gesture, so each typed value is its own undo
+/// step (#4894).
 pub fn drag_value(value: egui::DragValue<'_>) -> impl egui::Widget {
     let value = value.custom_parser(|text| crate::num_math::calc(text, None));
     move |ui: &mut Ui| {
         let response = ui.add(value);
         crate::pointer_wrap::track(&response);
+        crate::pointer_wrap::track_typing(&response);
         response
     }
 }
@@ -1187,7 +1246,11 @@ pub fn popup_list<R>(ui: &mut Ui, id: egui::Id, pos: egui::Pos2, anchor: Rect, r
     let area = egui::Area::new(id.with("area")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             // (An area's content is laid out in last frame's size: ask for the estimate.)
-            egui::ScrollArea::vertical().max_height(max_h).min_scrolled_height((est - 16.0).min(max_h)).show(ui, |ui| chosen = body(ui));
+            // Justified: each row spans the list, so a press anywhere along it takes the entry, not
+            // only a press on its words.
+            egui::ScrollArea::vertical().max_height(max_h).min_scrolled_height((est - 16.0).min(max_h)).show(ui, |ui| {
+                ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| chosen = body(ui));
+            });
         });
     });
     note_open_popup_list(ui.ctx());
@@ -1318,6 +1381,177 @@ pub fn menu_style(style: &mut egui::Style) {
     egui::containers::menu::menu_style(style);
     style.spacing.interact_size.y += style.spacing.item_spacing.y;
     style.spacing.item_spacing.y = 0.0;
+}
+
+/// How far the Left / Right Arrow keys move a focused column edge (points per press).
+pub const EDGE_KEY_STEP: f32 = 10.0;
+
+/// A column-resize edge: `full` cut to `clip`, sensing clicks and drags, with the part shown.
+/// An edge moved out of `clip` stays registered (a Tab stop, and it keeps a drag), but its rect is
+/// empty (not positive): it takes no clicks and draws nothing outside `clip`, so callers register
+/// and paint it only while `edge.is_positive()`; focused, it is brought back with
+/// [`reveal_resize_edge`].
+pub fn resize_edge(ui: &Ui, full: Rect, clip: Rect, id: egui::Id) -> (Response, Rect) {
+    let edge = full.intersect(clip);
+    (ui.interact(edge, id, Sense::click_and_drag()), edge)
+}
+
+/// Scroll offset after the focused edge `resp` (whose whole, uncut rect is `full`) gained the
+/// focus or was moved by a key or a screen reader's request: far enough to put it in `clip`.
+/// A pointer drag is not followed, it keeps the edge under the pointer.
+pub fn reveal_resize_edge(ui: &Ui, resp: &Response, full: Rect, clip: Rect, scroll: f32, overflow: f32) -> f32 {
+    let moved = ui.data_mut(|d| d.remove_temp::<bool>(resp.id.with("reveal-edge"))).unwrap_or(false);
+    if !resp.has_focus() || !(resp.gained_focus() || moved) {
+        return scroll;
+    }
+    let delta = if full.min.x < clip.min.x {
+        full.min.x - clip.min.x
+    } else if full.max.x > clip.max.x {
+        full.max.x - clip.max.x
+    } else {
+        0.0
+    };
+    (scroll + delta).clamp(0.0, overflow)
+}
+
+/// Bounds for the accessibility node `id` of a control that is out of `view`: a line down the
+/// nearest edge of `view`, so assistive technology can place it without it taking pointer hits.
+/// Where part of `full` is in `view`, that part.
+pub fn offscreen_bounds(ui: &Ui, id: egui::Id, full: Rect, view: Rect) {
+    let shown = full.intersect(view);
+    let bounds = if shown.is_positive() {
+        shown
+    } else {
+        let x = full.min.x.clamp(view.min.x, view.max.x.max(view.min.x));
+        Rect::from_min_max(pos2(x, view.min.y), pos2(x, view.max.y))
+    };
+    ui.ctx().accesskit_node_builder(id, |node| {
+        node.set_bounds(egui::accesskit::Rect {
+            x0: f64::from(bounds.min.x),
+            y0: f64::from(bounds.min.y),
+            x1: f64::from(bounds.max.x),
+            y1: f64::from(bounds.max.y),
+        })
+    });
+}
+
+/// A [`resize_edge`]'s cues: the resize cursor while hovered or dragged, and its line at `x`
+/// from `top` to `bottom` while hovered, dragged or focused (focused: twice as thick, in the
+/// text colour, which keeps 3:1 against the header in every theme), only where `edge` shows.
+pub fn resize_edge_cue(ui: &Ui, painter: &egui::Painter, resp: &Response, edge: Rect, x: f32, (top, bottom): (f32, f32), t: &Tokens) {
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+    }
+    if (resp.hovered() || resp.dragged() || resp.has_focus()) && edge.is_positive() && edge.x_range().contains(x) {
+        let stroke = if resp.has_focus() { Stroke::new(2.0, t.text) } else { Stroke::new(1.0, t.text_dim) };
+        painter.with_clip_rect(painter.clip_rect().intersect(edge)).line_segment([pos2(x, top), pos2(x, bottom)], stroke);
+    }
+}
+
+/// Name a [`resize_edge`] for assistive technology: a slider called `name` ("Resize the Name
+/// column") whose value is the column's `width`, with how the keyboard moves it.
+pub fn resize_edge_info(resp: &Response, name: &str, width: f32) {
+    resp.widget_info(|| egui::WidgetInfo::slider(true, f64::from(width), name));
+    crate::a11y::slider(resp, name, width, crate::i18n::tr("Left/Right arrow keys resize, Enter resets the width"));
+}
+
+/// Left and Right Arrow presses a focused widget takes for itself. egui moves the focus with the
+/// arrows unless the focused widget's filter locks them, and it stores that filter only once
+/// the widget has had the focus for a pass; an arrow pressed before that already turned into a
+/// focus move, which is cancelled here.
+fn take_horizontal_arrows(ui: &Ui, id: egui::Id) -> (usize, usize) {
+    ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+    let (left, right) = ui.input_mut(|i| {
+        (i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft), i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+    });
+    if left + right > 0 {
+        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
+    (left, right)
+}
+
+/// The width a [`resize_edge`] asks for this pass, given the `width` its column shows: while the
+/// primary button drags it, the width the column had when the drag began plus how far the pointer
+/// moved since (so a drag past the narrowest width and back follows the pointer); otherwise a
+/// screen reader's increase and decrease requests, plus Left / Right Arrow while it has the focus
+/// ([`EDGE_KEY_STEP`] narrower or wider per request or press). A focused edge keeps the arrows
+/// (egui would move the focus with them); Tab and Escape still leave it.
+pub fn resize_edge_width(ui: &Ui, resp: &Response, width: f32) -> Option<f32> {
+    let start_id = resp.id.with("resize-start-width");
+    if resp.drag_started_by(egui::PointerButton::Primary) {
+        ui.data_mut(|d| d.insert_temp(start_id, width));
+    }
+    if resp.dragged_by(egui::PointerButton::Primary)
+        && let Some(start) = ui.data(|d| d.get_temp::<f32>(start_id))
+        && let Some((origin, now)) = ui.input(|i| i.pointer.press_origin().zip(i.pointer.latest_pos()))
+    {
+        let target = start + now.x - origin.x;
+        return (target != width).then_some(target);
+    }
+    let requests = ui.input(|i| {
+        i.num_accesskit_action_requests(resp.id, egui::accesskit::Action::Increment) as f32
+            - i.num_accesskit_action_requests(resp.id, egui::accesskit::Action::Decrement) as f32
+    });
+    let keys = if resp.has_focus() {
+        let (left, right) = take_horizontal_arrows(ui, resp.id);
+        right as f32 - left as f32
+    } else {
+        0.0
+    };
+    let steps = requests + keys;
+    if steps == 0.0 {
+        return None;
+    }
+    ui.data_mut(|d| d.insert_temp(resp.id.with("reveal-edge"), true));
+    Some(width + steps * EDGE_KEY_STEP)
+}
+
+/// Whether a [`resize_edge`] is asked for its default width: a double-click, or Enter while it
+/// has the focus.
+pub fn resize_edge_reset(ui: &Ui, resp: &Response) -> bool {
+    resp.double_clicked() || (resp.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)))
+}
+
+/// The column that a focused header moves before, in the `order` of all the columns of which
+/// `shown` are shown. The column goes right after the shown column that ends up on its left, so a
+/// step back undoes a step even next to hidden columns.
+pub fn column_move_by_keys<'a>(ui: &Ui, resp: &Response, order: &[&'a str], shown: &dyn Fn(&str) -> bool, column: &str, t: &Tokens) -> Option<Option<&'a str>> {
+    ui.ctx().accesskit_node_builder(resp.id, |node| node.set_description(crate::i18n::tr("Left/Right arrow keys move the column")));
+    if !resp.has_focus() {
+        return None;
+    }
+
+    if resp.rect.is_positive() {
+        ui.painter().rect_stroke(resp.rect, 0.0, Stroke::new(1.0, t.text), StrokeKind::Inside);
+    }
+    let (left, right) = take_horizontal_arrows(ui, resp.id);
+    let visible: Vec<&'a str> = order.iter().copied().filter(|id| shown(id)).collect();
+    let from = visible.iter().position(|id| *id == column)?;
+    let to = from.saturating_add_signed(right as isize - left as isize).min(visible.len().saturating_sub(1));
+    if to == from {
+        return None;
+    }
+
+    ui.data_mut(|d| d.insert_temp(resp.id.with("reveal-moved-column"), true));
+    // Right after the shown column that ends up on its left: hidden columns that sat beside it
+    // stay on the side they were, so a step back puts it where it was.
+    let after = |id: &str| order.iter().position(|c| *c == id).map(|at| order.get(at + 1).copied());
+    if to < from { to.checked_sub(1).map_or(Some(order.first().copied()), |previous| after(visible[previous])) } else { after(visible[to]) }
+}
+
+/// Scrolled header offset after moving the focused column, sufficient to put it back in view.
+pub fn reveal_moved_column(ui: &Ui, id: egui::Id, full: Rect, clip: Rect, scroll: f32, overflow: f32) -> f32 {
+    if !ui.data_mut(|d| d.remove_temp::<bool>(id.with("reveal-moved-column"))).unwrap_or(false) {
+        return scroll;
+    }
+
+    reveal_column(full, clip, scroll, overflow)
+}
+
+/// Scroll far enough to reveal a column, keeping its left edge visible if it is wider than the pane.
+pub fn reveal_column(full: Rect, clip: Rect, scroll: f32, overflow: f32) -> f32 {
+    let delta = if full.min.x < clip.min.x { full.min.x - clip.min.x } else { (full.max.x - clip.max.x).clamp(0.0, full.min.x - clip.min.x) };
+    (scroll + delta).clamp(0.0, overflow)
 }
 
 /// `resp`'s context menu in the app's [`menu_style`] (its submenus inherit it).
@@ -1650,6 +1884,44 @@ mod tests {
         frame(&ctx, &mut text, &mut id);
         let r = range(&ctx, id).unwrap();
         assert_eq!((r.primary.index.min(r.secondary.index), r.primary.index.max(r.secondary.index)), (ix(0), ix(6)));
+    }
+
+    /// A typed edit that ends while its field is disabled. On a linked Angle (Global Light sets it)
+    /// the typed text is dropped; under a dialog that disables the whole window it is committed.
+    #[test]
+    fn a_hot_number_disabled_while_typing_follows_its_value_or_commits() {
+        // (enabled, follows the other value) at the commit.
+        for (enabled, follows) in [(true, false), (false, false), (false, true)] {
+            let ctx = egui::Context::default();
+            crate::framework::install_headless(&ctx);
+            let t = Tokens::for_kind(Default::default());
+            let id = egui::Id::unique("angle");
+            let editing = id.with("editing");
+            ctx.data_mut(|d| d.insert_temp(editing, "77".to_string()));
+            let frame = |enabled: bool, follows: bool, events: Vec<egui::Event>| {
+                let mut typed = None;
+                let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    let spec = HotSpec { speed: 1.0, range: (-360.0, 360.0), decimals: 1, suffix: "°" };
+                    let flag_ctx = ui.ctx().clone();
+                    let draw = |ui: &mut Ui| ui.add_enabled_ui(enabled, |ui| hot_number_at(ui, pos2(20.0, 20.0), id, 45.0, &spec, &t).1).inner;
+                    let got = if follows { with_follows_other_value(&flag_ctx, || draw(ui)) } else { draw(ui) };
+                    typed = typed.or(got);
+                });
+                out.textures_delta.clear();
+                typed
+            };
+            for _ in 0..3 {
+                assert_eq!(frame(true, false, vec![]), None);
+            }
+            assert!(ctx.memory(|m| m.has_focus(id.with("text"))), "the field is being typed in");
+            let mut typed = None;
+            for events in [vec![key(egui::Key::Enter, egui::Modifiers::NONE)], vec![], vec![]] {
+                typed = typed.or(frame(enabled, follows, events));
+            }
+            let case = format!("enabled: {enabled}, follows: {follows}");
+            assert_eq!(typed, (!follows).then_some(77.0), "{case}");
+            assert_eq!(ctx.data(|d| d.get_temp::<String>(editing)), None, "{case}: the edit ends");
+        }
     }
 
     /// #581: a field's text edit fills it, so its text and hint sit on the field's middle line
