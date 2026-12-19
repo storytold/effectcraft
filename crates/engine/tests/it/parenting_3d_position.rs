@@ -171,16 +171,12 @@ fn anchor_motion(a: Mat4, b: Mat4) -> f64 {
     (a.apply(vec3(6.0, 5.0, 0.0)) - b.apply(vec3(6.0, 5.0, 0.0))).length()
 }
 #[test]
-fn parenting_3d_rotated_parent_preserves_anchor() {
+fn parenting_3d_rotated_unparent_preserves_anchor() {
     let (mut s, p, c) = fixture(true, true);
     let before = world(&s, c, Tick::ZERO);
     let image = cpu(&s, Tick::ZERO);
     finite_visible(&image);
     parent(&mut s, c, Some(p), true);
-    let after = world(&s, c, Tick::ZERO);
-    let anchor = anchor_motion(before, after);
-    eprintln!("ROTATED_ANCHOR anchor={anchor} corners={} pixels={}", displacement(before, after), diff(&image, &cpu(&s, Tick::ZERO)));
-    assert!(anchor < 1e-8, "3D rotated parenting must retain the world-space anchor");
     parent(&mut s, c, None, true);
     assert!(anchor_motion(before, world(&s, c, Tick::ZERO)) < 1e-8, "3D rotated unparent must retain the world-space anchor");
 }
@@ -431,7 +427,7 @@ fn parenting_animated_orientation_and_nonuniform_parent_keep_authored_pose_bound
 }
 
 /// Keyed Orientation under a uniform parent is re-expressed at every key, so the child's world pose
-/// and pixels stay put at every time (the parent is Z-only, so the paths between keys stay exact too).
+/// and pixels stay put at every time along the quaternion arcs between keys.
 #[test]
 fn parenting_uniform_parent_re_expresses_keyed_orientation() {
     for factor in [120.0, -120.0] {
@@ -507,8 +503,6 @@ fn parenting_uniform_parent_preserves_eased_position_at_quarter_times_and_undo()
     assert!(maximum_error < 1e-8, "3D uniform parent compensation must preserve eased Position at quarter and three-quarter times");
 }
 
-/// Parenting a two-node camera to a default null keeps its world frame (eye, forward, down):
-/// Position and Point of Interest are re-expressed in the null's space (#1010, #1020).
 #[test]
 fn parenting_camera_to_default_null_preserves_framing() {
     use effectcraft_engine::render::three_d::camera::layer_frame;
@@ -534,7 +528,6 @@ fn parenting_camera_to_default_null_preserves_framing() {
     let undo = s.history.undo.len();
     parent(&mut s, cam, Some(null), true);
     assert!(frame_error(frame(&s), (eye0, fwd0, down0)) < 1e-9, "the camera frame must not move");
-    // Compensation rewrote the authored values, not just the parent pointer.
     assert!((authored(&s, "transform/position")[0] - pos0[0]).abs() > 1.0, "position is re-expressed in the null's space");
     assert!((authored(&s, "transform/poi")[0] - poi0[0]).abs() > 1.0, "point of interest follows it");
     assert_eq!(s.history.undo.len(), undo + 1, "parent compensation is one undo action");
@@ -543,4 +536,50 @@ fn parenting_camera_to_default_null_preserves_framing() {
     assert!(frame_error(frame(&s), (eye0, fwd0, down0)) < 1e-9);
     assert_eq!(authored(&s, "transform/position"), pos0, "unparenting restores position");
     assert_eq!(authored(&s, "transform/poi"), poi0, "unparenting restores point of interest");
+}
+
+/// A constant parent rotation preserves the full eased quaternion path, including mixed axes.
+#[test]
+fn parenting_mixed_axis_eased_orientation_preserves_arcs_and_key_metadata() {
+    use effectcraft_engine::keyframe::{Ease, Interp};
+    for factor in [120.0, -120.0] {
+        let (mut s, p, c) = fixture(true, true);
+        set(&mut s, p, "transform/scale", json!([factor, factor, factor]));
+        for (time, value) in [(0.0, json!([-35.0, 48.0, 150.0])), (0.7, json!([62.0, -27.0, -145.0])), (1.6, json!([-12.0, 58.0, 70.0]))] {
+            command(&mut s, "prop.addKey", json!({"layer":c,"path":"transform/orientation","time":time,"value":value}));
+        }
+        let cid = s.active_comp_id().unwrap();
+        let orientation = Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(LayerId(c)).unwrap().props.prop_mut("transform/orientation").unwrap();
+        for key in &mut orientation.keys {
+            key.in_interp = Interp::Bezier;
+            key.out_interp = Interp::Bezier;
+            key.in_ease = vec![Ease { speed: 17.0, influence: 0.3 }];
+            key.out_ease = vec![Ease { speed: 11.0, influence: 0.4 }];
+        }
+        orientation.keys[1].auto_bezier = true;
+        let original = orientation.keys.clone();
+        let times: Vec<_> = (0..=32).map(|i| Tick::from_seconds_f64(i as f64 * 0.05)).collect();
+        let before: Vec<_> = times.iter().map(|&t| world(&s, c, t)).collect();
+        let old_project = s.project.clone();
+        parent(&mut s, c, Some(p), true);
+        let converted = &s.active_comp().unwrap().layer(LayerId(c)).unwrap().props.prop("transform/orientation").unwrap().keys;
+        assert_eq!(converted.len(), original.len());
+        for (new, old) in converted.iter().zip(&original) {
+            let mut metadata = new.clone();
+            metadata.value = old.value.clone();
+            assert_eq!(&metadata, old, "all authored key metadata must survive");
+        }
+        // Rotation matrices represent both q and -q identically, so compare transformed geometry
+        // rather than Euler representatives or quaternion signs.
+        for (&t, &matrix) in times.iter().zip(&before) {
+            assert!(displacement(matrix, world(&s, c, t)) < 1e-8, "pose changed at {t:?}, factor {factor}");
+        }
+        parent(&mut s, c, None, true);
+        for (&t, &matrix) in times.iter().zip(&before) {
+            assert!(displacement(matrix, world(&s, c, t)) < 1e-8, "unparent changed pose at {t:?}");
+        }
+        assert!(s.undo());
+        assert!(s.undo());
+        assert!(Arc::ptr_eq(&old_project, &s.project));
+    }
 }

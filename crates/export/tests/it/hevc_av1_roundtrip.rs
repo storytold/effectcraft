@@ -8,20 +8,18 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use effectcraft_color::Label;
+use crate::support::write_tone;
+use crate::support::{H, W, check_frame, project};
 use effectcraft_export::render_queue::{
     AudioOutput, CodecProfile, OpusApplication, OutputFormat, OutputModule, RateControlMode, RenderSettings, TimeSpan, WebmVideoCodec,
 };
 use effectcraft_export::{Job, Progress, export};
 use effectcraft_media::MediaPool;
-use effectcraft_project::{Comp, ItemId, ItemKind, LayerSource, Project, Solid, build};
+use effectcraft_project::{ItemId, Project};
 use effectcraft_raster::Image;
 use effectcraft_render::{FootageSource, NoFootage};
-use effectcraft_time::{FrameRate, Tick};
+use effectcraft_time::Tick;
 
-const W: u32 = 64;
-const H: u32 = 48;
-const BG: [f32; 3] = [0.1, 0.1, 0.4];
 const FRAMES: u64 = 12;
 
 fn out_dir(name: &str) -> PathBuf {
@@ -29,24 +27,6 @@ fn out_dir(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).expect("mkdir");
     d
-}
-
-fn project(audio: Option<&Path>) -> (Project, ItemId) {
-    let mut p = Project::default();
-    let mut comp = Comp::new(W, H, FrameRate::new(10, 1), Tick::from_seconds_f64(1.2));
-    comp.background = BG;
-    let sid = p.add_item("Red", Label::Red, None, ItemKind::Solid(Solid { color: [1.0, 0.0, 0.0], width: 32, height: H, pixel_aspect: 1.0 }));
-    let mut l = build::layer(&mut p, &comp, "Red", LayerSource::Solid { item: sid }, (32, H), None);
-    l.in_point = comp.frame_rate.tick_of(5);
-    comp.layers.push(l);
-    if let Some(path) = audio {
-        let f = effectcraft_media::probe(path).expect("probe wav");
-        let fid = p.add_item("tone.wav", Label::SeaFoam, None, ItemKind::Footage(f));
-        let l = build::layer(&mut p, &comp, "tone", LayerSource::Footage { item: fid }, (0, 0), None);
-        comp.layers.push(l);
-    }
-    let cid = p.add_item("Comp 1", Label::Sandstone, None, ItemKind::Comp(comp.into()));
-    (p, cid)
 }
 
 fn run(p: &Project, cid: ItemId, footage: &dyn FootageSource, om: &OutputModule, path: &Path) -> effectcraft_export::Report {
@@ -75,22 +55,6 @@ fn run(p: &Project, cid: ItemId, footage: &dyn FootageSource, om: &OutputModule,
     r
 }
 
-fn px(img: &Image, x: u32, y: u32) -> [f32; 4] {
-    img.data[img.idx(x, y)]
-}
-
-fn near(a: [f32; 3], b: [f32; 3], tol: f32) -> bool {
-    a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol)
-}
-
-fn check_frame(img: &Image, k: u64, tol: f32) {
-    let corner = px(img, 2, 2);
-    assert!(near([corner[0], corner[1], corner[2]], BG, tol), "frame {k} corner {corner:?}");
-    let c = px(img, img.width / 2, img.height / 2);
-    let want = if k >= 5 { [1.0, 0.0, 0.0] } else { BG };
-    assert!(near([c[0], c[1], c[2]], want, tol), "frame {k} centre {c:?} want {want:?}");
-}
-
 /// Import our file through the media layer and check every frame.
 fn decode_movie(path: &Path, tol: f32) -> effectcraft_project::Footage {
     let f = effectcraft_media::probe(path).expect("probe our output");
@@ -113,7 +77,7 @@ fn have(tool: &str) -> bool {
 /// `codec|w|h|pix_fmt|frames` of the video stream, or `None` without ffprobe.
 fn ffprobe_video(path: &Path) -> Option<String> {
     if !have("ffprobe") {
-        eprintln!("ffprobe not found: skipping the oracle");
+        crate::ffmpeg_skip("ffprobe not found: skipping the oracle");
         return None;
     }
     let out = Command::new("ffprobe")
@@ -128,7 +92,7 @@ fn ffprobe_video(path: &Path) -> Option<String> {
     // container: pix_fmt and the counted frames come back unknown/N/A, describing the build
     // rather than our output. Skip the oracle, as when ffprobe is absent.
     if s.contains("|unknown|") || s.ends_with("|N/A") {
-        eprintln!("ffprobe cannot decode this codec here: skipping the oracle ({s})");
+        crate::ffmpeg_skip(&format!("ffprobe cannot decode this codec here: skipping the oracle ({s})"));
         return None;
     }
     Some(s)
@@ -137,7 +101,7 @@ fn ffprobe_video(path: &Path) -> Option<String> {
 /// Decode every frame with ffmpeg (no errors allowed) and check frames 0, 4, 5 and the last.
 fn ffmpeg_check(path: &Path, decoder: Option<&str>, tol: f32) {
     if !have("ffmpeg") {
-        eprintln!("ffmpeg not found: skipping the oracle decode");
+        crate::ffmpeg_skip("ffmpeg not found: skipping the oracle decode");
         return;
     }
     let dir = path.with_extension("ffmpeg");
@@ -152,7 +116,7 @@ fn ffmpeg_check(path: &Path, decoder: Option<&str>, tol: f32) {
     // Same as ffprobe: an ffmpeg without this codec's decoder cannot judge our output, so the
     // oracle skips instead of failing (the in-repo decode above already proved the frames).
     if !out.status.success() && err.contains("no decoder found") {
-        eprintln!("ffmpeg cannot decode this codec here: skipping the oracle decode ({err})");
+        crate::ffmpeg_skip(&format!("ffmpeg cannot decode this codec here: skipping the oracle decode ({err})"));
         return;
     }
     assert!(out.status.success() && err.is_empty(), "ffmpeg ({decoder:?}) failed on {}: {}", path.display(), err);
@@ -174,6 +138,7 @@ fn module(format: OutputFormat, keyint: u32) -> OutputModule {
 /// Key-frame flags of the MP4 video samples (via ffprobe), or `None` without it.
 fn ffprobe_keyframes(path: &Path) -> Option<Vec<bool>> {
     if !have("ffprobe") {
+        crate::ffmpeg_skip("ffprobe not found: skipping the key-frame oracle");
         return None;
     }
     let out = Command::new("ffprobe")
@@ -291,6 +256,8 @@ fn webm_low_bitrate_opus_modes() {
             let out =
                 Command::new("ffmpeg").args(["-v", "error", "-xerror", "-i"]).arg(&path).args(["-map", "0:a", "-f", "null", "-"]).output().expect("ffmpeg");
             assert!(out.status.success() && out.stderr.is_empty(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        } else {
+            crate::ffmpeg_skip("ffmpeg not found: skipping the audio oracle");
         }
     }
 }
@@ -298,31 +265,4 @@ fn webm_low_bitrate_opus_modes() {
 fn rms(v: impl Iterator<Item = f32>) -> f32 {
     let (s, n) = v.fold((0.0f64, 0usize), |(s, n), x| (s + (x as f64) * (x as f64), n + 1));
     (s / n.max(1) as f64).sqrt() as f32
-}
-
-/// 16-bit stereo WAV with a 440 Hz sine at amplitude 0.5 (left) and silence (right).
-fn write_tone(path: &Path, secs: f64) {
-    let sr = 48_000u32;
-    let n = (secs * sr as f64) as usize;
-    let mut data = Vec::with_capacity(n * 4);
-    for i in 0..n {
-        let s = (0.5 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / sr as f64).sin() * 32767.0).round() as i16;
-        data.extend_from_slice(&s.to_le_bytes());
-        data.extend_from_slice(&0i16.to_le_bytes());
-    }
-    let mut w = Vec::new();
-    w.extend_from_slice(b"RIFF");
-    w.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
-    w.extend_from_slice(b"WAVEfmt ");
-    w.extend_from_slice(&16u32.to_le_bytes());
-    w.extend_from_slice(&1u16.to_le_bytes());
-    w.extend_from_slice(&2u16.to_le_bytes());
-    w.extend_from_slice(&sr.to_le_bytes());
-    w.extend_from_slice(&(sr * 4).to_le_bytes());
-    w.extend_from_slice(&4u16.to_le_bytes());
-    w.extend_from_slice(&16u16.to_le_bytes());
-    w.extend_from_slice(b"data");
-    w.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    w.extend_from_slice(&data);
-    std::fs::write(path, w).expect("write wav");
 }

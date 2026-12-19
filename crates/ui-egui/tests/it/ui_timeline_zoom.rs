@@ -16,7 +16,7 @@ fn harness() -> (Harness<'static, EffectcraftApp>, u64) {
     let layer = s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
     let mut app = EffectcraftApp::new(s);
     app.ui.timeline.pps = Some(200.0);
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| app);
+    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
     h.run_steps(3);
     (h, layer)
 }
@@ -273,7 +273,7 @@ fn shift_dragging_the_work_area_snaps_to_the_current_time() {
     s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080"})).unwrap();
     let mut app = EffectcraftApp::new(s);
     app.ui.timeline.pps = Some(100.0);
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| app);
+    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
     let reset = |h: &mut Harness<'_, EffectcraftApp>| {
         h.state_mut().session.execute("comp.workArea", json!({"start": 1.0, "end": 4.0})).unwrap();
         h.state_mut().session.execute("time.set", json!({"time": 6.0})).unwrap();
@@ -336,9 +336,6 @@ fn a_press_in_the_ruler_moves_the_current_time() {
     h.step();
 }
 
-/// #275: a marker dragged out of the composition marker bin, at the right end of the time ruler,
-/// adds a composition marker where it is dropped, as one undo step; dragged back onto the bin,
-/// none. Numpad * (typed `*`) adds one at the current time.
 #[test]
 fn dragging_out_of_the_marker_bin_adds_a_comp_marker() {
     let (mut h, _) = harness();
@@ -349,7 +346,6 @@ fn dragging_out_of_the_marker_bin_adds_a_comp_marker() {
     let bin = rect(&h, "timeline.markerBin");
     let ruler = rect(&h, "timeline.ruler");
     assert!(ruler.contains_rect(bin) && bin.max.x > ruler.max.x - 20.0, "at the ruler's right end: {bin:?} in {ruler:?}");
-    // Out to the ruler and back onto the bin: nothing.
     let at = pos2(ruler.min.x + 6.0 + 600.0, ruler.center().y);
     h.event(Event::PointerMoved(bin.center()));
     h.step();
@@ -362,22 +358,121 @@ fn dragging_out_of_the_marker_bin_adds_a_comp_marker() {
     h.event(Event::PointerButton { pos: bin.center(), button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
     h.run_steps(2);
     assert!(markers(&h).is_empty(), "dropped on the bin: {:?}", markers(&h));
-    // Dropped 3 s into the visible span (from 10 s at 200 px/s): a marker at 13 s.
     let undo = h.state().session.history.undo.len();
     drag(&mut h, bin.center(), at);
     assert_eq!(markers(&h), vec![13.0]);
     let history = &h.state().session.history.undo;
     assert_eq!((history.len(), history.last().map(|u| u.0.as_str())), (undo + 1, Some("Add Marker")), "one undo step");
-    // Numpad * (it arrives as text) with no layer selected: Add Marker at the current time.
-    h.state_mut().session.execute("edit.deselectAll", json!({})).unwrap();
-    h.state_mut().session.execute("time.set", json!({"time": 20.0})).unwrap();
-    h.event(Event::Text("*".into()));
-    h.run_steps(2);
-    assert_eq!(markers(&h), vec![13.0, 20.0]);
 }
 
-/// #976: as in After Effects, Numpad * marks the selected layers at the current time; only with
-/// no layer selected does it add a composition marker.
+#[test]
+fn double_clicking_the_marker_bin_adds_a_comp_marker_at_the_current_time() {
+    let (mut h, _) = harness();
+    h.state_mut().ui.timeline.pps = Some(200.0);
+    h.state_mut().ui.timeline.start = 10.0;
+    h.state_mut().session.execute("edit.deselectAll", json!({})).unwrap();
+    h.state_mut().session.execute("time.set", json!({"time": 21.5})).unwrap();
+    h.run_steps(2);
+    let markers = |h: &Harness<'_, EffectcraftApp>| -> Vec<f64> { h.state().session.active_comp().unwrap().markers.iter().map(|m| m.time.seconds()).collect() };
+    let bin = rect(&h, "timeline.markerBin");
+    let ruler = rect(&h, "timeline.ruler");
+    // Presses and releases in one frame each, so a pair falls inside egui's double-click time.
+    let clicks = |h: &mut Harness<'_, EffectcraftApp>, n: usize| {
+        h.event(Event::PointerMoved(bin.center()));
+        h.step();
+        for _ in 0..n {
+            for pressed in [true, false] {
+                h.input_mut().events.push(Event::PointerButton {
+                    pos: bin.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+        }
+        h.step();
+        h.run_steps(3);
+    };
+    clicks(&mut h, 1);
+    assert!(markers(&h).is_empty(), "a single click: {:?}", markers(&h));
+    let undo = h.state().session.history.undo.len();
+    clicks(&mut h, 2);
+    assert_eq!(markers(&h), vec![21.5], "at the current time");
+    let s = &h.state().session;
+    assert_eq!(s.active_comp().unwrap().markers[0].time, s.time(), "exactly the current time");
+    let history = &h.state().session.history.undo;
+    assert_eq!((history.len(), history.last().map(|u| u.0.as_str())), (undo + 1, Some("Add Marker")), "one undo step");
+    assert_eq!(h.state().session.time().seconds(), 21.5, "the current time stays");
+    // The second press in one frame and its release in the next (a frame here is 0.25 s, inside
+    // egui's 0.3 s double-click time): the bin is dragged by then, and still a marker at 22 s.
+    h.state_mut().session.execute("time.set", json!({"time": 22.0})).unwrap();
+    h.event(Event::PointerMoved(bin.center()));
+    h.step();
+    for pressed in [true, false, true] {
+        h.input_mut().events.push(Event::PointerButton { pos: bin.center(), button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+    }
+    h.step();
+    assert!(h.ctx.dragged_id().is_some(), "the second press drags the bin");
+    h.event(Event::PointerButton { pos: bin.center(), button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.step();
+    h.run_steps(3);
+    assert_eq!(markers(&h), vec![21.5, 22.0], "a double-click released while the bin is dragged");
+    // A click on the ruler right beside the bin and then one on the bin, in one frame: egui
+    // takes them for a double-click (they are a few points apart), but only one was on the bin.
+    let (beside, on) = (pos2(bin.min.x - 2.0, bin.center().y), pos2(bin.min.x + 2.0, bin.center().y));
+    assert!(ruler.contains(beside) && !bin.contains(beside) && bin.contains(on));
+    h.event(Event::PointerMoved(beside));
+    h.step();
+    for (pos, pressed) in [(beside, true), (beside, false), (on, true), (on, false)] {
+        h.input_mut().events.push(Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+    }
+    h.step();
+    h.run_steps(3);
+    assert_eq!(markers(&h), vec![21.5, 22.0], "one click beside the bin and one on it");
+    h.run_steps(3);
+    for pos in [on, beside, on] {
+        for pressed in [true, false] {
+            h.input_mut().events.push(Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        }
+    }
+    h.step();
+    h.run_steps(3);
+    assert_eq!(markers(&h), vec![21.5, 22.0], "on, beside, on");
+    h.run_steps(3);
+    for _ in 0..2 {
+        for (pos, pressed) in [(beside, true), (on, false)] {
+            h.input_mut().events.push(Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        }
+    }
+    h.step();
+    h.run_steps(3);
+    assert_eq!(markers(&h), vec![21.5, 22.0], "pressed beside, released on");
+}
+
+/// A marker dragged out of the bin and dropped within one frame (a fast drag, or a slow frame)
+/// still lands where it is dropped: the bin starts its drag as soon as it is pressed.
+#[test]
+fn a_marker_dragged_out_of_the_bin_and_dropped_in_one_frame_is_added() {
+    let (mut h, _) = harness();
+    h.state_mut().ui.timeline.pps = Some(200.0);
+    h.state_mut().ui.timeline.start = 10.0;
+    h.run_steps(2);
+    let bin = rect(&h, "timeline.markerBin");
+    let ruler = rect(&h, "timeline.ruler");
+    let at = pos2(ruler.min.x + 6.0 + 600.0, ruler.center().y);
+    h.event(Event::PointerMoved(bin.center()));
+    h.step();
+    h.event(Event::PointerButton { pos: bin.center(), button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    // Both in one frame (`event` would give each a frame of its own).
+    h.input_mut().events.push(Event::PointerMoved(at));
+    h.input_mut().events.push(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.step();
+    h.run_steps(2);
+    let markers: Vec<f64> = h.state().session.active_comp().unwrap().markers.iter().map(|m| m.time.seconds()).collect();
+    assert_eq!(markers, vec![13.0]);
+}
+
 #[test]
 fn numpad_star_marks_the_selected_layer() {
     let (mut h, layer) = harness();
@@ -395,9 +490,28 @@ fn numpad_star_marks_the_selected_layer() {
     h.state_mut().session.execute("layer.select", json!({"layers": [layer]})).unwrap();
     star(&mut h, 2.0);
     assert_eq!((layer_markers(&h), comp_markers(&h)), (vec![2.0], vec![]));
-    h.state_mut().session.execute("edit.deselectAll", json!({})).unwrap();
-    star(&mut h, 3.0);
-    assert_eq!((layer_markers(&h), comp_markers(&h)), (vec![2.0], vec![3.0]));
+}
+
+#[test]
+fn the_main_keyboard_marker_shortcut_targets_the_current_selection() {
+    let (mut h, layer) = harness();
+    let marker = |h: &mut Harness<'_, EffectcraftApp>| {
+        for pressed in [true, false] {
+            h.event(Event::Key { key: egui::Key::M, physical_key: Some(egui::Key::M), pressed, repeat: false, modifiers: Modifiers::COMMAND | Modifiers::ALT });
+            h.step();
+        }
+        h.run_steps(2);
+    };
+    h.state_mut().session.execute("layer.select", json!({"layers": [layer]})).unwrap();
+    h.state_mut().session.execute("time.set", json!({"time": 2.0})).unwrap();
+    marker(&mut h);
+    h.state_mut().session.execute("layer.select", json!({"layers": []})).unwrap();
+    h.state_mut().session.execute("time.set", json!({"time": 3.0})).unwrap();
+    marker(&mut h);
+
+    let comp = h.state().session.active_comp().unwrap();
+    assert_eq!(comp.layer(effectcraft_engine::project::LayerId(layer)).unwrap().markers[0].time.seconds(), 2.0);
+    assert_eq!(comp.markers[0].time.seconds(), 3.0);
 }
 
 /// #468: zoomed in, a CTI scrub held past the right end of the ruler scrolls the timeline (the

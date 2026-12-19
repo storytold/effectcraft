@@ -13,9 +13,22 @@ pub enum Tool {
     Selection,
     Hand,
     Zoom,
+    /// Orbit Around Cursor.
     Orbit,
+    /// Pan Under Cursor.
     PanCamera,
+    /// Dolly Towards Cursor.
     Dolly,
+    /// Orbit Around Scene (the centre of the comp's 3D layers).
+    OrbitScene,
+    /// Orbit Around Camera POI (the camera's point of interest).
+    OrbitTarget,
+    /// Pan Camera POI (moves as far as the point of interest's depth asks).
+    PanTarget,
+    /// Dolly to Cursor (stops short of the point under the cursor).
+    DollyToCursor,
+    /// Dolly to Camera POI (approaches the point of interest, which stays).
+    DollyTarget,
     Rotate,
     PanBehind,
     Rectangle,
@@ -50,9 +63,9 @@ impl Tool {
         &[Tool::Selection],
         &[Tool::Hand],
         &[Tool::Zoom],
-        &[Tool::Orbit],
-        &[Tool::PanCamera],
-        &[Tool::Dolly],
+        &[Tool::Orbit, Tool::OrbitScene, Tool::OrbitTarget],
+        &[Tool::PanCamera, Tool::PanTarget],
+        &[Tool::Dolly, Tool::DollyToCursor, Tool::DollyTarget],
         &[Tool::Rotate],
         &[Tool::PanBehind],
         &[Tool::Rectangle, Tool::RoundedRect, Tool::Ellipse, Tool::Polygon, Tool::Star],
@@ -64,13 +77,20 @@ impl Tool {
         &[Tool::RotoBrush, Tool::RefineEdge, Tool::ObjectMatte],
         &[Tool::Puppet, Tool::PuppetStarch, Tool::PuppetBend, Tool::PuppetAdvanced, Tool::PuppetOverlap],
     ];
-    pub const ALL: [Tool; 31] = [
+    /// Each slot's first tool comes before its variants: [`Tool::from_name`] matches labels by
+    /// prefix, so `orbit` stays Orbit Around Cursor.
+    pub const ALL: [Tool; 36] = [
         Tool::Selection,
         Tool::Hand,
         Tool::Zoom,
         Tool::Orbit,
         Tool::PanCamera,
         Tool::Dolly,
+        Tool::OrbitScene,
+        Tool::OrbitTarget,
+        Tool::PanTarget,
+        Tool::DollyToCursor,
+        Tool::DollyTarget,
         Tool::Rotate,
         Tool::PanBehind,
         Tool::Rectangle,
@@ -97,6 +117,7 @@ impl Tool {
         Tool::PuppetAdvanced,
         Tool::PuppetOverlap,
     ];
+    /// Returns the tool's name as After Effects shows it, e.g. `Orbit Around Cursor Tool`.
     pub fn label(self) -> &'static str {
         match self {
             Tool::Selection => "Selection Tool",
@@ -105,6 +126,11 @@ impl Tool {
             Tool::Orbit => "Orbit Around Cursor Tool",
             Tool::PanCamera => "Pan Under Cursor Tool",
             Tool::Dolly => "Dolly Towards Cursor Tool",
+            Tool::OrbitScene => "Orbit Around Scene Tool",
+            Tool::OrbitTarget => "Orbit Around Camera POI Tool",
+            Tool::PanTarget => "Pan Camera POI Tool",
+            Tool::DollyToCursor => "Dolly to Cursor Tool",
+            Tool::DollyTarget => "Dolly to Camera POI Tool",
             Tool::Rotate => "Rotation Tool",
             Tool::PanBehind => "Pan Behind (Anchor Point) Tool",
             Tool::Rectangle => "Rectangle Tool",
@@ -132,14 +158,15 @@ impl Tool {
             Tool::PuppetOverlap => "Puppet Overlap Pin Tool",
         }
     }
+    /// Returns the tool's key, shared by the variants in one toolbar slot, or `None` when it has none.
     pub fn shortcut(self) -> Option<&'static str> {
         match self {
             Tool::Selection => Some("V"),
             Tool::Hand => Some("H"),
             Tool::Zoom => Some("Z"),
-            Tool::Orbit => Some("1"),
-            Tool::PanCamera => Some("2"),
-            Tool::Dolly => Some("3"),
+            Tool::Orbit | Tool::OrbitScene | Tool::OrbitTarget => Some("1"),
+            Tool::PanCamera | Tool::PanTarget => Some("2"),
+            Tool::Dolly | Tool::DollyToCursor | Tool::DollyTarget => Some("3"),
             Tool::Rotate => Some("W"),
             Tool::PanBehind => Some("Y"),
             Tool::Rectangle | Tool::RoundedRect | Tool::Ellipse | Tool::Polygon | Tool::Star => Some("Q"),
@@ -150,14 +177,15 @@ impl Tool {
             Tool::Puppet | Tool::PuppetStarch | Tool::PuppetBend | Tool::PuppetAdvanced | Tool::PuppetOverlap => Some("Cmd+P"),
         }
     }
+    /// Returns the toolbar icon of the tool; the variants of one slot share an icon.
     pub fn icon(self) -> Icon {
         match self {
             Tool::Selection => Icon::Selection,
             Tool::Hand => Icon::Hand,
             Tool::Zoom => Icon::Zoom,
-            Tool::Orbit => Icon::Orbit,
-            Tool::PanCamera => Icon::PanCamera,
-            Tool::Dolly => Icon::Dolly,
+            Tool::Orbit | Tool::OrbitScene | Tool::OrbitTarget => Icon::Orbit,
+            Tool::PanCamera | Tool::PanTarget => Icon::PanCamera,
+            Tool::Dolly | Tool::DollyToCursor | Tool::DollyTarget => Icon::Dolly,
             Tool::Rotate => Icon::Rotate,
             Tool::PanBehind => Icon::PanBehind,
             Tool::Rectangle => Icon::Rectangle,
@@ -188,6 +216,33 @@ impl Tool {
     pub fn from_name(s: &str) -> Option<Tool> {
         let n = s.to_ascii_lowercase().replace([' ', '_', '-'], "");
         Tool::ALL.into_iter().find(|t| format!("{t:?}").to_ascii_lowercase() == n || t.label().to_ascii_lowercase().replace(' ', "").starts_with(&n))
+    }
+    /// The camera tools' toolbar slot (0 = the Orbit tools, 1 = Pan, 2 = Dolly); None for other tools.
+    pub fn camera_group(self) -> Option<usize> {
+        match self {
+            Tool::Orbit | Tool::OrbitScene | Tool::OrbitTarget => Some(0),
+            Tool::PanCamera | Tool::PanTarget => Some(1),
+            Tool::Dolly | Tool::DollyToCursor | Tool::DollyTarget => Some(2),
+            _ => None,
+        }
+    }
+    /// Returns whether the tool is one of the orbit, pan or dolly camera tools.
+    pub fn is_camera(self) -> bool {
+        self.camera_group().is_some()
+    }
+    /// A camera tool's engine command and its `mode` (After Effects' variant of the tool).
+    pub fn camera_command(self) -> Option<(&'static str, &'static str)> {
+        Some(match self {
+            Tool::Orbit => ("camera.orbit", "aroundCursor"),
+            Tool::OrbitScene => ("camera.orbit", "aroundScene"),
+            Tool::OrbitTarget => ("camera.orbit", "aroundCameraPoi"),
+            Tool::PanCamera => ("camera.pan", "underCursor"),
+            Tool::PanTarget => ("camera.pan", "cameraPoi"),
+            Tool::Dolly => ("camera.dolly", "towardsCursor"),
+            Tool::DollyToCursor => ("camera.dolly", "toCursor"),
+            Tool::DollyTarget => ("camera.dolly", "toCameraPoi"),
+            _ => return None,
+        })
     }
     /// Puppet pin tools, with the pin kind they place (`puppet.addPin` kind).
     pub fn puppet_kind(self) -> Option<&'static str> {
@@ -251,6 +306,8 @@ pub struct ViewerState {
     pub channel: String,
     pub show_layer_controls: bool,
     pub fast_preview: bool,
+    pub cpu_preview: craft_preview_policy::Mode,
+    pub direct_gpu: bool,
     /// View ▸ Show Guides / Snap to Guides / Lock Guides / Snap to Grid.
     pub guides: bool,
     pub snap_guides: bool,
@@ -265,6 +322,9 @@ pub struct ViewerState {
     /// The pointer is dragging in the viewer this frame (Adaptive Resolution).
     #[serde(skip)]
     pub interacting: bool,
+    /// A drag outside the viewer changed the frame on screen: a property scrub in Effect Controls,
+    /// or any Timeline or Properties drag ([`crate::panels::drag_preview`]). Adaptive Resolution
+    /// draws a draft until the primary button is up, which clears it.
     #[serde(skip)]
     pub property_interacting: bool,
     /// Extended Viewer: the comp-space region the viewer renders this frame (comp frame plus
@@ -274,6 +334,29 @@ pub struct ViewerState {
     /// View ▸ Panel Background Color (`None` = theme default).
     pub pasteboard: Option<[u8; 3]>,
     pub custom_pasteboard: [u8; 3],
+    /// The picture's magnification and pan of each layout position of a 2- or 4-view layout
+    /// while another position is active; the active one's are `zoom` and `pan`.
+    pub pane_frames: [PaneFrame; 4],
+    /// The comp id and layout position whose framing `zoom` and `pan` hold.
+    #[serde(skip)]
+    pub(crate) framed: Option<(u64, usize)>,
+    /// The comp id and layout position the frame on screen was shown for (a pane that became
+    /// active shows its own frame only once that has come).
+    #[serde(skip)]
+    pub(crate) shown_for: Option<(u64, usize)>,
+    /// The key of the frame on screen and the comp region it was rendered for (the region of
+    /// interest or the Extended Viewer's area; None: the whole comp), as the viewer showed it.
+    #[serde(skip)]
+    pub(crate) shown_region: Option<(crate::frames::FrameKey, Option<[f64; 4]>)>,
+}
+
+/// One layout position's picture framing: magnification (None = fit) and pan, as in
+/// [`ViewerState`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaneFrame {
+    pub zoom: Option<f32>,
+    pub pan: [f32; 2],
 }
 
 impl Default for ViewerState {
@@ -290,6 +373,8 @@ impl Default for ViewerState {
             channel: "RGB".into(),
             show_layer_controls: true,
             fast_preview: false,
+            cpu_preview: Default::default(),
+            direct_gpu: false,
             guides: true,
             snap_guides: false,
             lock_guides: false,
@@ -302,14 +387,18 @@ impl Default for ViewerState {
             extended: None,
             pasteboard: None,
             custom_pasteboard: [0x80, 0x80, 0x80],
+            pane_frames: Default::default(),
+            framed: None,
+            shown_for: None,
+            shown_region: None,
         }
     }
 }
 
 impl TimelineState {
     /// Whether property `uid`'s chain link (Constrain Proportions) is on. One that starts linked
-    /// (Scale, Mask Feather) records a click in `unlinked`; one that starts unlinked (shape Size,
-    /// Audio Levels) records it in `linked`.
+    /// (Scale, Mask Feather, Audio Levels) records a click in `unlinked`; one that starts unlinked
+    /// (shape Size) records it in `linked`. A uid in neither set has its default link.
     pub fn is_linked(&self, uid: u64, linked_by_default: bool) -> bool {
         if linked_by_default { !self.unlinked.contains(&uid) } else { self.linked.contains(&uid) }
     }
@@ -390,8 +479,9 @@ pub struct TimelineState {
     #[serde(skip)]
     pub before_fit: Option<(f64, f64)>,
     pub scroll_y: f32,
-    /// Left column area width.
-    pub columns_w: f32,
+    /// Preferred width of the Timeline outline. None sizes it to the visible columns.
+    #[serde(default)]
+    pub outline_width: Option<f32>,
     /// Horizontal scroll of the outline columns (pixels) when they are wider than the pane.
     #[serde(default)]
     pub outline_scroll: f32,
@@ -444,12 +534,12 @@ pub struct TimelineState {
     /// the others grow with their text, up to 8 lines.
     #[serde(default)]
     pub expr_lines: BTreeMap<u64, usize>,
-    /// Scale and Mask Feather properties whose chain link (Constrain Proportions, on by default)
-    /// was turned off.
+    /// Scale, Mask Feather and Audio Levels properties whose chain link (Constrain Proportions or
+    /// Link Channels, on by default) was turned off.
     #[serde(default)]
     pub unlinked: BTreeSet<u64>,
-    /// Shape Rectangle and Ellipse Path Size (#2489) and Audio Levels (#2485) properties whose
-    /// chain link (off by default) was turned on.
+    /// Shape Rectangle and Ellipse Path Size (#2489) properties whose chain link (off by default)
+    /// was turned on.
     #[serde(default)]
     pub linked: BTreeSet<u64>,
     /// The project (its epoch) `unlinked` and `linked` belong to.
@@ -463,9 +553,32 @@ pub struct TimelineState {
     /// The name column shows Source Name instead of Layer Name (click its header).
     #[serde(default)]
     pub source_name: bool,
+    /// Widths dragged at a column header's right edge, by column id (`name`, `comment`, `in`,
+    /// `out`, `duration`, `stretch`); a column without one has its default width. A double-click
+    /// on the edge removes it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub column_widths: BTreeMap<String, f32>,
+    /// The column order dragged in the column headers, left to right (column ids); empty for
+    /// After Effects' order. Columns it does not list follow in After Effects' order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_order: Vec<String>,
     /// A pending scroll, applied when the Timeline is next drawn.
     #[serde(skip)]
     pub scroll_to: Option<ScrollTo>,
+    /// What a box being dragged in the Timeline would select (#2858). The rows show it as
+    /// selected while the box moves; the release commits it through the selection commands and
+    /// Escape drops it, so the engine's selection changes only through commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marquee_preview: Option<SelectionPreview>,
+}
+
+/// A selection shown in the Timeline but not yet made: layers, properties and keys, as the
+/// selection commands would leave them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SelectionPreview {
+    pub layers: Vec<effectcraft_engine::project::LayerId>,
+    pub props: Vec<(effectcraft_engine::project::LayerId, u64)>,
+    pub keys: Vec<effectcraft_engine::KeyRef>,
 }
 
 pub fn default_tl_columns() -> BTreeSet<String> {
@@ -486,7 +599,7 @@ impl Default for TimelineState {
             pps: None,
             before_fit: None,
             scroll_y: 0.0,
-            columns_w: 560.0,
+            outline_width: None,
             outline_scroll: 0.0,
             show_modes: false,
             graph_editor: false,
@@ -511,7 +624,10 @@ impl Default for TimelineState {
             link_epoch: 0,
             columns: default_tl_columns(),
             source_name: false,
+            column_widths: BTreeMap::new(),
+            column_order: vec![],
             scroll_to: None,
+            marquee_preview: None,
         }
     }
 }
@@ -542,6 +658,10 @@ pub struct TextColorPick {
     pub field: String,
     /// Preserve the edited character range when focus moves from the panel to the viewer.
     pub range: Option<[usize; 2]>,
+    /// Without a range, the selected text layers when the pick was armed: the sample goes to
+    /// them even if the selection changes before the click (#2862). Empty: `layer` alone.
+    #[serde(default)]
+    pub layers: Vec<u64>,
 }
 
 /// Effects & Presets contents-menu options.
@@ -603,6 +723,44 @@ impl Default for AnimToolsState {
     }
 }
 
+/// The layer a locked Effect Controls panel keeps showing (the tab's lock icon, as After Effects'
+/// panel lock): comp item id and layer id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectControlsLock {
+    pub comp: u64,
+    pub layer: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProjectStatus {
+    #[default]
+    All,
+    Available,
+    Missing,
+}
+
+impl ProjectStatus {
+    pub const ALL: [Self; 3] = [Self::All, Self::Available, Self::Missing];
+    /// English catalog key; localization belongs at the widget rendering boundary.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Available => "Available",
+            Self::Missing => "Missing",
+        }
+    }
+    /// Filter the dependency inventory, including unused missing proxies. Generated items
+    /// count as available even though they have no external source file.
+    pub fn matches(self, item: &effectcraft_engine::project::Item) -> bool {
+        match self {
+            Self::All => true,
+            Self::Available => !item.has_missing_footage(),
+            Self::Missing => item.has_missing_footage(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UiState {
     pub tool: Tool,
@@ -621,15 +779,24 @@ pub struct UiState {
     /// The panel maximized to fill the dock area (`~`), if any.
     #[serde(default)]
     pub maximized: Option<PanelKind>,
-    /// Floating windows of [`Self::dock`] whose native rect holds the OS window's outer
-    /// position, from a workspace file of an earlier version (see
-    /// `crate::dock_ui::native_outer_to_content`). Workspaces are not saved while any remain.
-    #[serde(skip)]
-    pub native_outer: Vec<u64>,
+    /// Lock Workspace: no panel of [`Self::dock`] moves, floats or closes.
+    #[serde(default)]
+    pub dock_locked: bool,
     /// Locked Composition / Timeline tabs (panel ids): opening another composition does not
     /// bring a locked panel forward (the tab's lock icon, as After Effects' viewer lock).
     #[serde(default)]
     pub locked_tabs: BTreeSet<String>,
+    /// Effect Controls locked to a layer (its tab's lock icon): the panel keeps showing that
+    /// layer whatever is selected while its comp is the active comp. Cleared when the layer or
+    /// its comp is deleted, and when the project is replaced (see
+    /// `panels::effect_controls::set_lock`).
+    #[serde(default)]
+    pub effect_controls_lock: Option<EffectControlsLock>,
+    /// The project the lock was made in (`ScriptUi::project_epoch`): a new or opened project
+    /// reuses comp and layer ids, so its lock is dropped (see
+    /// `panels::effect_controls::scope_lock`).
+    #[serde(skip)]
+    pub effect_controls_lock_epoch: u64,
     /// The comp each Composition viewer shows, by viewer id (0 = the Composition panel; see
     /// `panels::viewers`).
     #[serde(default)]
@@ -647,6 +814,8 @@ pub struct UiState {
     pub effects_search: String,
     pub effects_open: BTreeSet<String>,
     pub project_search: String,
+    #[serde(default)]
+    pub project_status: ProjectStatus,
     pub project_open_folders: BTreeSet<u64>,
     /// Project panel sort column (`name`, `type`, `size`, `fps`) and direction, as in AE's
     /// clickable column headers. Folders sort with everything else.
@@ -654,13 +823,22 @@ pub struct UiState {
     pub project_sort: String,
     #[serde(default)]
     pub project_sort_desc: bool,
-    /// Visible Project panel columns after Name and Label, in order (`type`, `size`, `fps`,
-    /// `duration`, `path`, `comment`); toggled from the column header's context menu.
+    /// Visible Project panel columns after Name and Label, left to right: the keys of
+    /// `panels::project::COLUMNS` in the order the user dragged them to (else that list's order);
+    /// toggled from the column header's context menu, moved by dragging their headers.
     #[serde(default = "default_project_columns")]
     pub project_columns: Vec<String>,
     /// Horizontal scroll of the Project panel's optional columns (Name and Label stay put).
     #[serde(default)]
     pub project_hscroll: f32,
+    /// Width of the Project panel's Name column set by dragging its edge in the header (points);
+    /// `None` fits the longest name shown (double-clicking the edge goes back to that).
+    #[serde(default)]
+    pub project_name_w: Option<f32>,
+    /// Widths of the Project panel's optional columns dragged at their header's right edge, by
+    /// column key; a column without one has its default width (double-clicking the edge).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_col_widths: BTreeMap<String, f32>,
     /// Vertical scroll of the Project panel's item list (points); only visible rows are drawn.
     #[serde(default)]
     pub project_scroll: f32,
@@ -703,6 +881,10 @@ pub struct UiState {
     pub align_to_selection: bool,
     /// Composition ▸ Preview ▸ Cache Frames When Idle.
     pub cache_when_idle: bool,
+    /// Settings ▸ Previews ▸ Only Cache Active Composition: non-urgent frames of inactive comps
+    /// are dropped and called off when switching tabs or playing; switching tabs keeps what is
+    /// already cached.
+    pub only_cache_active_comp: bool,
     /// Tracker panel ▸ Motion Source chosen without a tracker yet (layer id).
     #[serde(default)]
     pub tracker_source: Option<u64>,
@@ -726,10 +908,13 @@ pub struct UiState {
     /// Composition Mini-Flowchart popup position (open when set).
     #[serde(default)]
     pub mini_flowchart: Option<[f32; 2]>,
+    /// The open Mini-Flowchart's keyboard selection and expanded branches.
+    #[serde(default)]
+    pub mini_flow: crate::panels::precomp::MiniFlowState,
     /// Flowchart panel options (layers, effects, solids, direction, root comp).
     #[serde(default)]
     pub flowchart: crate::panels::flowchart::FlowOptions,
-    /// Lumetri Scopes panel options.
+    /// Video Scopes panel options.
     #[serde(default)]
     pub scopes: crate::panels::scopes_panel::ScopesState,
 }
@@ -743,9 +928,11 @@ impl Default for UiState {
             workspace: "Default".into(),
             dock: crate::dock::Workspace::new(crate::dock::workspace("Default")),
             saved_workspaces: Default::default(),
-            native_outer: Vec::new(),
+            dock_locked: false,
             maximized: None,
             locked_tabs: BTreeSet::new(),
+            effect_controls_lock: None,
+            effect_controls_lock_epoch: 0,
             viewers: Default::default(),
             active_viewer: 0,
             focused: PanelKind::Composition,
@@ -757,10 +944,13 @@ impl Default for UiState {
             effects_search: String::new(),
             effects_open: BTreeSet::new(),
             project_search: String::new(),
+            project_status: ProjectStatus::All,
             project_open_folders: BTreeSet::new(),
             project_sort: default_project_sort(),
             project_sort_desc: false,
             project_hscroll: 0.0,
+            project_name_w: None,
+            project_col_widths: BTreeMap::new(),
             project_scroll: 0.0,
             project_columns: default_project_columns(),
             fx_closed: BTreeSet::new(),
@@ -772,12 +962,13 @@ impl Default for UiState {
             fx_levels_channel: BTreeMap::new(),
             effects_recent: Vec::new(),
             effects_view: EffectsView::default(),
-            snapping: true,
+            snapping: false,
             start_screen: false,
             home_learn: false,
             home_templates: false,
             align_to_selection: false,
-            cache_when_idle: false,
+            cache_when_idle: true,
+            only_cache_active_comp: true,
             tracker_source: None,
             layer_panel: None,
             layer_view: None,
@@ -785,6 +976,7 @@ impl Default for UiState {
             layer_pan: [0.0, 0.0],
             anim_tools: AnimToolsState::default(),
             mini_flowchart: None,
+            mini_flow: Default::default(),
             flowchart: Default::default(),
             scopes: Default::default(),
         }

@@ -15,6 +15,10 @@ pub struct RenderOpts {
     pub draft: bool,
     /// 3D view camera override (viewer Front/Top/Custom views); None = the comp's active camera.
     pub view: Option<three_d::CameraState>,
+    /// A camera layer the top-level comp looks through instead of its active camera (viewer 3D
+    /// View menu); evaluated at each frame's own time. Without a [`RenderOpts::view`] override
+    /// only; a layer that is gone or no longer a camera leaves the active camera.
+    pub camera: Option<effectcraft_project::LayerId>,
     /// CPU or GPU compositor (the GPU needs [`Renderer::accel`]).
     pub backend: Backend,
     /// Region of interest `[x, y, w, h]` in comp pixels (viewer only): the top-level frame covers
@@ -28,6 +32,11 @@ pub struct RenderOpts {
     pub nested_switches: bool,
     /// Realtime Shadows in Draft (Settings ▸ 3D): draft renders (`draft`) still cast shadows.
     pub draft_shadows: bool,
+    /// No HDR step: the top-level comp leaves the working space for the output space without
+    /// Project Settings ▸ HDR (compand / tone mapping), so over-range values stay. The consumer
+    /// decodes the frame with [`crate::color::Pipe::output_linear`] (float outputs: OpenEXR)
+    /// or applies the step itself. Part of the viewer's frame keys (`opts_hash`).
+    pub skip_hdr_step: bool,
 }
 
 impl RenderOpts {
@@ -45,10 +54,12 @@ impl Default for RenderOpts {
             guides: false,
             draft: false,
             view: None,
+            camera: None,
             roi: None,
             backend: Backend::Cpu,
             nested_switches: true,
             draft_shadows: true,
+            skip_hdr_step: false,
             proxy: effectcraft_project::render_queue::ProxyUse::CurrentSettings,
         }
     }
