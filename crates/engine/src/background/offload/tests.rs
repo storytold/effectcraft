@@ -318,7 +318,7 @@ fn worker_proxy_files_follow_queue_settings_and_include_sequence_frames() {
     use effectcraft_project::{Footage, Proxy};
     let mut s = Session::default();
     s.execute("file.openDemoProject", serde_json::json!({})).unwrap();
-    let comp = s.project.items.values_mut().find(|it| matches!(it.kind, ItemKind::Comp(_))).unwrap();
+    let comp = std::sync::Arc::make_mut(&mut s.project).items.values_mut().find(|it| matches!(it.kind, ItemKind::Comp(_))).unwrap();
     let footage = Footage { path: "proxy1.png".into(), sequence: vec!["proxy1.png".into(), "proxy2.png".into()], has_video: true, ..Default::default() };
     comp.proxy = Some(Box::new(Proxy { footage, enabled: false }));
     assert!(!files_with_proxies(&s.project, &[ProxyUse::CurrentSettings]).contains(&"proxy1.png".into()));
