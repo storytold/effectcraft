@@ -272,11 +272,22 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
     browse::restore();
     diskcache::init();
     storage::refresh();
+    let mut options = eframe::WebOptions::default();
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        let descriptor = Arc::clone(&setup.device_descriptor);
+        setup.device_descriptor = Arc::new(move |adapter| {
+            let mut desc = descriptor(adapter);
+            // egui asks for 8192 by default, but some Android adapters only offer 4096.
+            let side = &mut desc.required_limits.max_texture_dimension_2d;
+            *side = (*side).min(adapter.limits().max_texture_dimension_2d);
+            desc
+        });
+    }
     let runner = eframe::WebRunner::new();
     runner
         .start(
             canvas,
-            eframe::WebOptions::default(),
+            options,
             Box::new(move |cc| {
                 effectcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
                 EffectcraftApp::install_ime_reset_hooks(&cc.egui_ctx);
