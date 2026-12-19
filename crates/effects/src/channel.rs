@@ -31,16 +31,24 @@ fn set_channels(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let s = ["setRedTo", "setGreenTo", "setBlueTo", "setAlphaTo"].map(|id| src_at(ctx.params.e(id)));
     // Source layers default to the effect's own layer ("None").
     let stretch = ctx.params.b("stretchLayersToFit");
-    let layers: Vec<Option<crate::Image>> =
-        SET_CHANNEL_LAYERS.iter().map(|id| ctx.layer_param(id, true).map(|o| crate::util::fit_layer(ctx, &b, &o, stretch))).collect();
-    if layers.iter().all(Option::is_none) {
+    let mut sources = Vec::new();
+    let layers = SET_CHANNEL_LAYERS.map(|id| {
+        let selection = ctx.layer_param_selection(id, true)?;
+        if let Some(index) = sources.iter().position(|(key, _)| *key == selection) {
+            return Some(index);
+        }
+        let image = ctx.read_layer_param(selection).map(|other| crate::util::fit_layer(ctx, &b, &other, stretch));
+        sources.push((selection, image));
+        Some(sources.len() - 1)
+    });
+    if sources.iter().all(|(_, image)| image.is_none()) {
         route(&mut b, s);
         return b;
     }
     let own = b.img.clone();
     b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
         let v: [f32; 4] = std::array::from_fn(|k| {
-            let q = layers[k].as_ref().map(|l| l.data[i]).unwrap_or(own.data[i]);
+            let q = layers[k].and_then(|index| sources[index].1.as_ref()).map_or(own.data[i], |image| image.data[i]);
             let (c, a) = unpremul(q);
             pick(s[k], c, a)
         });
