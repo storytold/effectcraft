@@ -564,7 +564,33 @@ fn linear_five_args_maps_and_clamps() {
     assert_close!(f.num("linear(time, 0, 2, 0, 100)", 1.0), 50.0);
     assert_close!(f.num("linear(time, 0, 2, 0, 100)", 5.0), 100.0);
     assert_close!(f.num("linear(time, 1, 2, 0, 100)", 0.0), 0.0);
-    assert_close!(f.num("linear(time, 2, 0, 0, 100)", 0.5), 75.0);
+    // Reversed times are the same range (After Effects, #5088): 0.5 is a quarter of 0..2.
+    assert_close!(f.num("linear(time, 2, 0, 0, 100)", 0.5), 25.0);
+}
+
+/// #5088: the interpolation functions order `tMin` and `tMax` before they blend, and equal times
+/// give `value1`, as in After Effects (the issue's values, checked there).
+#[test]
+fn interpolation_orders_reversed_times_and_equal_times_give_value1() {
+    let f = fx();
+    for (e, want) in [
+        ("linear(0.25, 1, 0, 10, 20)", 12.5),
+        ("linear(0.75, 1, 0, 10, 20)", 17.5),
+        ("linear(2, 1, 0, 10, 20)", 20.0),
+        ("linear(-1, 1, 0, 10, 20)", 10.0),
+        ("ease(0.25, 1, 0, 10, 20)", 11.5625),
+        ("easeIn(0.25, 1, 0, 10, 20)", 11.09375),
+        ("easeOut(0.25, 1, 0, 10, 20)", 12.96875),
+        ("linear(0, 0, 0, 10, 20)", 10.0),
+        ("linear(1, 0, 0, 10, 20)", 10.0),
+        ("linear(-1, 0, 0, 10, 20)", 10.0),
+    ] {
+        assert_close!(f.num(e, 0.0), want);
+    }
+    assert_eq!(f.pos("linear(0.25, 1, 0, [0, 0], [100, 40])", 0.0), [25.0, 10.0, 0.0]);
+    // Times given as strings are ordered as numbers, not as text ('2' sorts after '10').
+    assert_close!(f.num("linear(4, '2', '10', 0, 100)", 0.0), 25.0);
+    assert_close!(f.num("linear(4, '10', '2', 0, 100)", 0.0), 25.0);
 }
 
 #[test]
@@ -603,10 +629,10 @@ fn cubic_bezier_curves() {
     assert!(early < 25.0 && late > 75.0, "ease-in-out: {early}, {late}");
     // Control points on the diagonal are linear.
     assert_close!(f.num("bezier(0.3, 0, 1, 0, 100, [0, 0, 1, 1])", 0.0), 30.0);
-    // t is clamped to tMin..tMax; tMin == tMax behaves like the other helpers.
+    // t is clamped to tMin..tMax; tMin == tMax behaves like the other helpers (value1, #5088).
     assert_close!(f.num("bezier(-1, 0, 1, 0, 100, [0.42, 0, 0.58, 1])", 0.0), 0.0);
     assert_close!(f.num("bezier(2, 0, 1, 0, 100, [0.42, 0, 0.58, 1])", 0.0), 100.0);
-    assert_close!(f.num("bezier(5, 2, 2, 0, 100, [0.42, 0, 0.58, 1])", 0.0), 100.0);
+    assert_close!(f.num("bezier(5, 2, 2, 0, 100, [0.42, 0, 0.58, 1])", 0.0), 0.0);
 }
 
 #[test]
