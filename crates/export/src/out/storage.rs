@@ -1303,7 +1303,10 @@ mod tests {
         assert!(error.contains(&format!("cannot restore {}", first.display())), "{error}");
         assert_eq!(fs::read(first).unwrap(), b"successor");
         let recovery = recovery.expect("recovery file named");
-        assert_eq!(recovery.0.parent(), Some(dir.path()));
+        // The recovery path is built from the canonicalised output folder, so on
+        // macOS its parent is /private/var/... where the temp dir says /var/...
+        let parent = fs::canonicalize(dir.path()).unwrap();
+        assert_eq!(recovery.0.parent(), Some(parent.as_path()));
         assert_eq!(fs::metadata(&recovery.0).unwrap().mode() & 0o077, 0);
     }
 
