@@ -18,7 +18,7 @@ var selectorValue = [100, 100, 100];
 
 // Request ops (must match runtime.rs).
 var __COMP = 0, __COMPNAME = 1, __LAYER = 2, __LINFO = 3, __CHILD = 4, __PINFO = 5, __VALUE = 6, __XFORM = 7, __RECT = 8, __MARKERS = 9, __DOC = 10;
-var __FOOT = 11, __FDATA = 12, __SAMPLE = 13, __PROJ = 14, __SOURCE = 15, __ANCESTOR = 16;
+var __FOOT = 11, __FDATA = 12, __SAMPLE = 13, __PROJ = 14, __SOURCE = 15, __ANCESTOR = 16, __DOCLAYOUT = 17;
 
 function __begin(t, v, c, l, path, uid, idx, fd, ti, tt, sv) {
   time = t;
@@ -952,6 +952,17 @@ Prop.prototype = {
     return JSON.parse(d);
   },
   get style() { return this.getStyleAt(0); },
+  // `[has a text box, vertical]` at `time`, from the host without the whole document.
+  __layout: function () {
+    var f = __h(__DOCLAYOUT, this.__c, this.__l, this.__p, time, this.__self);
+    if (f === null) __err('Property "' + this.name + '" is not a Source Text property');
+    return f;
+  },
+  // Point text has no text box; paragraph text does. Vertical text runs in columns.
+  get isPointText() { return !this.__layout()[0]; },
+  get isParagraphText() { return !!this.__layout()[0]; },
+  get isVerticalText() { return !!this.__layout()[1]; },
+  get isHorizontalText() { return !this.__layout()[1]; },
   getStyleAt: function (i, t) {
     if (t === undefined) t = time;
     return new __TextStyle(this.__docAt(__v(t)), i === undefined ? 0 : Math.floor(__v(i)), [], false);
@@ -1066,6 +1077,7 @@ __TextStyle.prototype = {
   get isSmallCaps() { return this.__get('smallCaps'); },
   get tracking() { return this.__get('tracking'); },
   get autoLeading() { return this.__get('leading') === 'auto'; },
+  get isAutoLeading() { return this.__get('leading') === 'auto'; },
   get leading() { var l = this.__get('leading'); return l === 'auto' ? this.fontSize * 1.2 : l; },
   get baselineShift() { return this.__get('baselineShift'); },
   get applyFill() { return this.__get('applyFill'); },
@@ -1086,6 +1098,10 @@ __TextStyle.prototype = {
   get firstLineIndent() { return this.__get('indentFirst', true); },
   get startIndent() { return this.__get('indentLeft', true); },
   get endIndent() { return this.__get('indentRight', true); },
+  get leftMargin() { return this.__get('indentLeft', true); },
+  get rightMargin() { return this.__get('indentRight', true); },
+  // The stroke's corner shape: 'miter', 'round' or 'bevel'.
+  get lineJoin() { return String(this.__d.doc.line_join).toLowerCase(); },
   get spaceBefore() { return this.__get('spaceBefore', true); },
   get spaceAfter() { return this.__get('spaceAfter', true); },
   get direction() { var d = this.__get('direction', true); return d === 'rtl' ? 'right-to-left' : d === 'ltr' ? 'left-to-right' : d; },

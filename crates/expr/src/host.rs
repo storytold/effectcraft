@@ -58,6 +58,8 @@ pub enum Req {
     /// A Source Text value as JSON `{doc, text, runs: [{len, style}], paras}` (styles as
     /// `layer.setText` keys), or null for other properties.
     Doc { comp: u64, layer: u64, path: String, t: Secs, pre: bool },
+    /// The layout flags of a Source Text document, `[has a text box, vertical]`, without the document.
+    DocLayout { comp: u64, layer: u64, path: String, t: Secs, pre: bool },
     /// `footage(name)`: `[name, width, height, duration, frameDuration, pixelAspect, kind,
     /// sourceText|null, dataFormat|null]` or null.
     Footage { name: String },
@@ -503,12 +505,15 @@ impl<'a> Resolver<'a> {
                 let v = if *pre { ctx.effective_property(l, p).value_at(l.layer_time(Tick::from_seconds_f64(t))) } else { ctx.value(l, p) };
                 value_resp(&v, prop_dims(l, p))
             }
-            Req::Doc { comp, layer, path, t, pre } => {
+            Req::Doc { comp, layer, path, t, pre } | Req::DocLayout { comp, layer, path, t, pre } => {
                 let (l, p) = self.prop(*comp, *layer, path)?;
                 let t = f64::from_bits(*t);
                 let ctx = self.ctx_at(*comp, t)?;
                 let v = if *pre { ctx.effective_property(l, p).value_at(l.layer_time(Tick::from_seconds_f64(t))) } else { ctx.value(l, p) };
+                let layout = matches!(req, Req::DocLayout { .. });
                 match v {
+                    Value::Text(d) if layout => Resp::List(vec![Resp::Bool(d.box_size.is_some()), Resp::Bool(d.vertical)]),
+                    Value::Str(_) if layout => Resp::List(vec![Resp::Bool(false), Resp::Bool(false)]),
                     Value::Text(d) => Resp::Str(doc_json(&d)),
                     Value::Str(s) => Resp::Str(doc_json(&effectcraft_keyframe::TextDoc::plain(&s))),
                     _ => Resp::Null,
