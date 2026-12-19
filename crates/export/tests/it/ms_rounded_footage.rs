@@ -155,4 +155,9 @@ fn a_clip_that_changes_rate_part_way_imports_at_the_standard_rate_it_starts_at()
     let path = out_dir("changing_rate").join("mostly-20.mp4");
     write_movie(&path, &[vec![40; 250], vec![50; 300]].concat());
     assert_eq!(effectcraft_media::probe(&path).expect("probe").frame_rate, FrameRate::new(20, 1));
+    // An opening whose frames vary around 25 fps never holds that rate, though its median is 40 ms.
+    let path = out_dir("changing_rate").join("mixed-opening.mp4");
+    let opening = [39, 40, 41].repeat(80);
+    write_movie(&path, &[opening, [41, 42].repeat(300)].concat());
+    assert_ne!(effectcraft_media::probe(&path).expect("probe").frame_rate, FrameRate::FPS_25);
 }

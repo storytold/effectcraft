@@ -442,14 +442,19 @@ const OPENING_FRAMES: usize = 240;
 
 /// The standard rate a movie starts at, when the median of all its frame durations is a rate it
 /// hardly plays at (#4834): a phone clip that goes from 30 to 24 fps has its median in the few
-/// frames between. `None` when the movie does not start at exactly a standard rate, when the median
-/// is within 0.5 % of one, or when most frames last as long as the median (the movie's own rate).
+/// frames between. `None` when the movie does not start at exactly a standard rate, held by at least
+/// nine in ten of its opening frames (a variable-rate opening whose median happens to be one is not
+/// that rate), when the median is within 0.5 % of one, or when most frames last as long as the
+/// median (the movie's own rate).
 fn opening_rate(timescale: u32, durations: impl Iterator<Item = u32>) -> Option<FrameRate> {
     let mut durs: Vec<u64> = durations.filter(|&d| d > 0).map(u64::from).collect();
     let mut opening: Vec<u64> = durs.iter().copied().take(OPENING_FRAMES).collect();
     opening.sort_unstable();
-    let start = i128::from(*opening.get(opening.len() / 2)?);
-    let rate = FrameRate::COMMON.into_iter().find(|r| i128::from(timescale) * i128::from(r.den) == start * i128::from(r.num))?;
+    let start = *opening.get(opening.len() / 2)?;
+    if opening.iter().filter(|&&d| d == start).count() * 10 < opening.len() * 9 {
+        return None;
+    }
+    let rate = FrameRate::COMMON.into_iter().find(|r| i128::from(timescale) * i128::from(r.den) == i128::from(start) * i128::from(r.num))?;
     durs.sort_unstable();
     let median = *durs.get(durs.len() / 2)?;
     if crate::craft_source::snap_common_fps(f64::from(timescale) / median as f64).is_some() {
