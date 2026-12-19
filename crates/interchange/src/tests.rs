@@ -1180,6 +1180,22 @@ fn a_hold_in_a_preserved_source_uses_its_sampled_frame() {
 }
 
 #[test]
+fn frame_mix_prerenders_the_parent_only_when_active() {
+    use effectcraft_project::FrameBlend;
+
+    let opts = ExportOptions::default();
+    for blend in [FrameBlend::Off, FrameBlend::FrameMix, FrameBlend::PixelMotion] {
+        let (mut p, root, id) = nest_one(1.0, |_| {}, |l| l.switches.frame_blend = blend);
+        if blend != FrameBlend::Off {
+            assert_eq!(try_plan_prerender(&p, root, &opts).unwrap(), [(root, id)]);
+            p.comp_mut(root).unwrap().enable_frame_blending = false;
+        }
+        assert!(try_plan_prerender(&p, root, &opts).unwrap().is_empty());
+        assert_eq!(export(&p, root, &opts, &HashMap::new()).unwrap().sequences, 2);
+    }
+}
+
+#[test]
 fn frame_mix_demands_the_next_nested_frame() {
     for mix in [false, true] {
         // A 10 fps source at 200%: the parent's first 0.2 s shows source [0, 0.1 s), and Frame

@@ -130,6 +130,13 @@ fn unsupported(project: &Project, comp: &Comp, l: &Layer, format: TimelineFormat
     if instance_overrides(project, l) {
         return Some("Essential Properties overrides".into());
     }
+    if comp.enable_frame_blending
+        && l.switches.video
+        && l.switches.frame_blend != FrameBlend::Off
+        && matches!(l.source, LayerSource::Comp { .. } | LayerSource::Footage { .. })
+    {
+        return Some("frame blending".into());
+    }
     if l.effects().is_some_and(|e| !e.children.is_empty()) {
         return Some("effects".into());
     }
@@ -337,6 +344,14 @@ pub fn override_carriers(p: &Project, root: ItemId) -> HashSet<(ItemId, LayerId)
                 && (instance_overrides(p, layer)
                     || (sources.contains(&item)
                         && held_sample(p, layer).is_none_or(|t| {
+                            // An instance can replace the master's hold before
+                            // the renderer samples this nested composition.
+                            if let Some(eg) = &comp.essential
+                                && let Some(remap) = layer.props.get("timeRemap")
+                                && eg.driver_of(layer.id, remap.uid).is_some()
+                            {
+                                return true;
+                            }
                             let Some(child) = p.comp(item) else { return false };
                             let active = |at| child.layers.iter().any(|l| l.is_active_at(at) && carriers.contains(&(item, l.id)));
                             if !comp.enable_frame_blending || layer.switches.frame_blend == FrameBlend::Off {

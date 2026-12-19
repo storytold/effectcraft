@@ -815,6 +815,63 @@ fn a_required_parent_movie_must_sample_its_overridden_descendant() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn short_override(name: &str) -> super::render_overwrite::Fixture {
+    use effectcraft_time::{FrameRate, Tick};
+
+    let mut f = overridden_timeline(name);
+    let host = f.s.active_comp_id().unwrap();
+    let comp = std::sync::Arc::make_mut(&mut f.s.project).comp_mut(host).unwrap();
+    comp.frame_rate = FrameRate::new(100, 1);
+    comp.layers[0].in_point = Tick::from_units(5, 100);
+    comp.layers[0].out_point = Tick::from_units(9, 100);
+    f
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn editable_override_between_root_frames_still_requires_its_movie() {
+    let mut f = short_override("override-between-root-frames");
+    let host = f.s.active_comp_id().unwrap();
+    f.comp("Root");
+    f.s.execute("layer.addItem", json!({"item": host.0})).unwrap();
+    f.s.exporter = None;
+    f.write("Cut.xml", b"earlier timeline");
+    let err = f.s.execute("file.exportTimeline", json!({"path": f.text("Cut.xml")})).unwrap_err().to_string();
+    assert!(err.contains("Inner") && err.contains("export is not available in this build"), "{err}");
+    assert_eq!(f.read("Cut.xml"), b"earlier timeline");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn instance_time_remap_can_reveal_an_override_between_bake_frames() {
+    use effectcraft_time::FrameRate;
+
+    let mut f = short_override("override-instance-remap");
+    let host = f.s.active_comp_id().unwrap();
+    f.comp("Template");
+    let template = f.s.active_comp_id().unwrap();
+    let layer = f.s.execute("layer.addItem", json!({"item": host.0})).unwrap()["layer"].clone();
+    f.s.execute("layer.freezeFrame", json!({})).unwrap();
+    f.s.execute("essential.addProperty", json!({"layer": layer, "path": "timeRemap"})).unwrap();
+
+    // The master holds zero. This instance plays through the short override.
+    f.comp("Bake");
+    let bake = f.s.active_comp_id().unwrap();
+    let layer = f.s.execute("layer.addItem", json!({"item": template.0})).unwrap()["layer"].clone();
+    let path = f.s.execute("essential.instance", json!({"layer": layer})).unwrap()["controls"][0]["path"].clone();
+    for t in [0.0, 0.4] {
+        f.s.execute("prop.addKey", json!({"layer": layer, "path": path, "time": t, "value": t})).unwrap();
+    }
+    f.comp("Root");
+    let root = f.s.active_comp_id().unwrap();
+    f.s.execute("layer.addItem", json!({"item": bake.0})).unwrap();
+    std::sync::Arc::make_mut(&mut f.s.project).comp_mut(root).unwrap().frame_rate = FrameRate::new(100, 1);
+    let err = f.s.execute("file.exportTimeline", json!({"path": f.text("Cut.xml")})).unwrap_err().to_string();
+    assert!(err.contains("Bake") && err.contains("no frame at the composition's frame rate"), "{err}");
+    assert!(f.exported().is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_remapped_parent_movie_carries_its_descendant_override() {
     let mut f = overridden_timeline("override-parent-movie");
@@ -963,11 +1020,14 @@ fn an_editable_prefix_does_not_consume_a_timeline_movies_render_depth() {
     layer.props.children.insert(0, effectcraft_project::Node::Prop(remap));
     let movie = (baked_comp, layer.id);
 
-    f.comp("Editable root");
-    let root = f.s.active_comp_id().unwrap();
-    f.s.execute("layer.addItem", json!({"item": baked_comp.0})).unwrap();
+    let mut root = baked_comp;
+    for i in 0..17 {
+        f.comp(&format!("Editable {i}"));
+        f.s.execute("layer.addItem", json!({"item": root.0})).unwrap();
+        root = f.s.active_comp_id().unwrap();
+    }
     assert_eq!(effectcraft_interchange::plan_prerender(&f.s.project, root, &Default::default()), [movie]);
-    // The last override is 16 layers below Bake root, but 17 below Editable root.
+    // The last override is still only 16 layers below Bake root.
     // It still belongs to the bake's picture and cannot be left out.
     f.s.exporter = None;
     f.write("Depth.xml", b"earlier timeline");
