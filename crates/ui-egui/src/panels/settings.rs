@@ -179,8 +179,8 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                         .show_ui(ui, |ui| {
                                             for (l, val) in opts {
                                                 if key == "general.language"
-                                                    && *val == "ar"
-                                                    && (cfg!(target_arch = "wasm32") || !crate::i18n::has_arabic_catalog())
+                                                    && ((*val == "ar" && (cfg!(target_arch = "wasm32") || !crate::i18n::has_arabic_catalog()))
+                                                        || (*val == "hi" && (cfg!(target_arch = "wasm32") || !crate::i18n::has_hindi_catalog())))
                                                 {
                                                     continue;
                                                 }
