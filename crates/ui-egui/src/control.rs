@@ -498,7 +498,18 @@ fn apply_viewer(app: &mut EffectcraftApp, v: &Value) -> Result<(), String> {
     // (zoom and pan are the active pane's, also one activated since the viewer's last pass)
     crate::panels::viewer::sync_framing(app);
     if let Some(z) = v.get("zoom") {
-        app.ui.viewer.zoom = z.as_f64().map(|z| z as f32);
+        if z.is_null() {
+            app.ui.viewer.zoom = None;
+        } else {
+            // A magnification is a positive, finite factor: zero or a negative one leaves the
+            // viewer's composition-to-screen math dividing by zero, and an f64 beyond f32's
+            // range becomes infinity. Refused rather than stored (#4989).
+            let scale = z.as_f64().map(|z| z as f32).filter(|z| z.is_finite() && *z > 0.0);
+            match scale {
+                Some(z) => app.ui.viewer.zoom = Some(z),
+                None => return Err(format!("viewer zoom must be a positive number or null (fit), not {z}")),
+            }
+        }
     }
     // The active comp's Resolution (`view.res.*`), saved with the project.
     if let Some(r) = v.get("res").and_then(Value::as_str) {
