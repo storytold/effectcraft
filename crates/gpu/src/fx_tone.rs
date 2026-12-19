@@ -294,6 +294,7 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             let stops = match pr.e("tones") {
                 0 => vec![g("shadows"), g("highlights")],
                 2 => vec![g("shadows"), g("darktones"), g("midtones"), g("brights"), g("highlights")],
+                3 => vec![g("midtones"); 2],
                 _ => vec![g("shadows"), g("midtones"), g("highlights")],
             };
             p.u[0] = [9, stops.len() as u32 - 1, 0, 0];

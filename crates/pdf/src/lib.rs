@@ -144,7 +144,14 @@ pub fn page_count(bytes: &[u8]) -> usize {
 /// Create PDF-Compatible File. The preview is not read, so a damaged preview does not stop the
 /// import.
 fn carried_pdf(bytes: &[u8]) -> Result<Vec<u8>, Error> {
-    let pdf = craft_doc::rendition(bytes, craft_doc::RenditionKind::Pdf, &carried_limits())
+    // craft-doc can extract a preview from a newer envelope. Import still
+    // requires a supported document version, including for page counts.
+    let limits = carried_limits();
+    let info = craft_doc::info(bytes, &limits).map_err(|e| Error::Read(format!("VectorCraft document: {e}")))?;
+    if !info.supported {
+        return Err(Error::Read(format!("VectorCraft document version {} is newer than this reader supports", info.version)));
+    }
+    let pdf = craft_doc::rendition(bytes, craft_doc::RenditionKind::Pdf, &limits)
         .map_err(|e| Error::Read(format!("VectorCraft document: {e}")))?
         .ok_or(Error::NoCarriedPdf)?;
     if sniff(&pdf.bytes) != Some(Format::Pdf) {

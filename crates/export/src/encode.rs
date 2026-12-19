@@ -4,8 +4,8 @@
 
 use std::io::Write;
 
-use craft_media::isobmff::{Brand, ColorInfo, FourCc, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
-use effectcraft_project::render_queue::{AudioFormat, Channels, OutputFormat, ProResProfile};
+use craft_media::isobmff::{Brand, CodecConfig, ColorInfo, FieldInfo, FourCc, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+use effectcraft_project::render_queue::{AudioFormat, Channels, FieldRender, OutputFormat, ProResProfile, ResizeQuality};
 use effectcraft_project::{Comp, ProjectSettings};
 use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::*;
@@ -184,6 +184,26 @@ impl VideoEncoder for H264 {
 }
 
 pub(crate) use effectcraft_raster::yuv::rgba_to_yuv420;
+
+/// Mark a QuickTime sample entry when its rows still represent two fields. An odd top crop or
+/// padding swaps the field at the first stored row because the frames are woven before Crop.
+fn tag_fields(entry: &mut SampleEntry, fields: FieldRender, top: i32) {
+    let upper = match fields {
+        FieldRender::Off => return,
+        FieldRender::UpperFirst => true,
+        FieldRender::LowerFirst => false,
+    };
+    let upper = upper != (top % 2 != 0);
+    if let CodecConfig::Unknown { raw, .. } = &mut entry.codec {
+        // Apple TN2162: rows stored woven in spatial order use detail 9 when the first row's
+        // field is earlier and 14 when it is later. The raw sample entry is written verbatim.
+        let detail = if upper { 9 } else { 14 };
+        raw.extend_from_slice(&[0, 0, 0, 10, b'f', b'i', b'e', b'l', 2, detail]);
+    } else if let Some(v) = entry.video.as_mut() {
+        // Preserve the ProRes container convention. This does not change the codec's scan mode.
+        v.field_info = Some(FieldInfo { fields: 2, detail: if upper { 1 } else { 6 } });
+    }
+}
 
 struct ProRes {
     enc: craft_video::prores::Encoder,
@@ -404,13 +424,38 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let path = job.place(job.path, 1);
     let fast_start = brand == Brand::Mp4 && job.output.fast_start;
     let mut file = job.timed(Stage::Write, || if fast_start { job.create_readable(&path) } else { job.create(&path) })?;
-    let opts = WriterOptions::new(brand);
+    let sr = job.output.audio_sample_rate.clamp(8_000, 192_000);
+    let (span_start, span_end) = job.settings.span(comp);
+    let mut cursor = span_start.to_units_floor(i64::from(sr));
+    let samples = span_end.to_units_floor(i64::from(sr)) - cursor;
+    let with_audio = wants_audio(job) && (brand != Brand::Mp4 || samples > 0);
+    let mut opts = WriterOptions::new(brand);
+    if brand == Brand::Mp4 && with_audio {
+        // A common clock keeps both sample and frame boundaries exact. If an unusual
+        // rate overflows the movie timescale, still give AAC one tick per sample.
+        let ratio = FrameRate::new(rate.num, i64::from(sr));
+        opts.movie_timescale = u32::try_from(ratio.num).ok().and_then(|n| sr.checked_mul(n)).unwrap_or(sr);
+    }
     let movie_ts = opts.movie_timescale.max(1) as i128;
     let t = Instant::now();
     let mux = Mp4Writer::new(&mut file, opts).map_err(mux_err);
     job.add_time(Stage::Write, t);
     let mut mux: Writer = mux?;
-    let mut vcfg = TrackConfig::new(venc.sample_entry(), rate.num as u32);
+    let mut entry = venc.sample_entry();
+    if brand == Brand::Mov && job.settings.field_render != FieldRender::Off {
+        let (fw, fh) = job.settings.output_size(comp);
+        let (top, left, bottom, right) = job.output.crop.edges(fw, fh, job.settings.effective_scale(comp));
+        let cropped_width = (fw as i32 - left - right).max(1) as u32;
+        let cropped_height = (fh as i32 - top - bottom).max(1) as u32;
+        // Resize works on the woven frame. Changing its height mixes the fields. Low quality
+        // also halves both axes as a prefilter at mean scale < 0.5 (sqrt of the scale product),
+        // even at unchanged height when the new width is less than a quarter of the old one.
+        let mixes_rows = h != cropped_height || (job.output.resize.quality == ResizeQuality::Low && w * 4 < cropped_width);
+        if !mixes_rows {
+            tag_fields(&mut entry, job.settings.field_render, top);
+        }
+    }
+    let mut vcfg = TrackConfig::new(entry, rate.num as u32);
     if let Some(start) = venc.media_start() {
         // An explicit edit: the convenience `media_start` edit would subtract the B-frame delay
         // from the media duration and drop the last frame.
@@ -419,8 +464,6 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         vcfg.edits = vec![craft_media::isobmff::Edit { segment_duration: seg as u64, media_time: start, media_rate: 0x10000 }];
     }
     let vt = mux.add_track(vcfg).map_err(mux_err)?;
-    let sr = job.output.audio_sample_rate.clamp(8_000, 192_000);
-    let with_audio = wants_audio(job);
     let chans = if job.output.audio_channels == 1 { 1u32 } else { 2 };
     let afmt = job.output.audio_format;
     let mut audio = None;
@@ -440,12 +483,15 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
             (Audio::Pcm, SampleEntry::pcm(pcm), None)
         };
         let mut c = TrackConfig::new(entry, sr);
-        c.media_start = start;
+        if let Some(priming) = start {
+            // Keep full AAC packets but present only the mixed range after encoder priming.
+            // A start-only edit would also play the final packet's padding.
+            let segment_duration = samples as u64 * (movie_ts as u64 / u64::from(sr));
+            c.edits = vec![craft_media::isobmff::Edit { segment_duration, media_time: priming, media_rate: 0x10000 }];
+        }
         let at = mux.add_track(c).map_err(mux_err)?;
         audio = Some((a, at));
     }
-    let (span_start, span_end) = job.settings.span(comp);
-    let mut cursor = span_start.to_units_floor(sr as i64);
 
     let write_video = |mux: &mut Writer, ps: Vec<Packet>| -> Result<()> {
         for p in ps {

@@ -194,7 +194,8 @@ fn cubic_w(t: f32) -> vec4<f32> {
     return vec4<f32>(-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);
 }
 
-// Image::sample_bicubic (Catmull-Rom; negatives clamped after ringing).
+// Image::sample_bicubic (Catmull-Rom; coverage ringing above 1 scales the pixel back,
+// negatives clamp after ringing).
 fn sample_bicubic(t: texture_2d<f32>, x: f32, y: f32) -> vec4<f32> {
     let fx = x - 0.5;
     let fy = y - 0.5;
@@ -210,6 +211,9 @@ fn sample_bicubic(t: texture_2d<f32>, x: f32, y: f32) -> vec4<f32> {
             let p = tex_get(t, xi - 1 + i, yi - 1 + j);
             o += p * (wx[i] * wy[j]);
         }
+    }
+    if (o.w > 1.0) {
+        o = o / o.w;
     }
     return max(o, vec4<f32>(0.0));
 }
@@ -248,58 +252,14 @@ fn powz(x: f32, y: f32) -> f32 {
 // indeterminate, so these rescale with frexp/ldexp. A curve near 2^128, or a normalised input
 // beyond f32 at a gamma other than 1, goes through log2/exp2 (about 1e-5 relative). They also
 // differ on a NaN pixel: see `levels_level`.
-const F32_MAX: f32 = 0x1.fffffep+127f;
 const LEVELS_DIRECT_LOG2: f32 = 127.9997;
 const LEVELS_OVERFLOW_LOG2: f32 = 129.0;
-
-struct LevelsValue {
-    value: f32,
-    beyond_f32: bool,
-}
 
 fn levels_gamma(t: f32, g: f32) -> f32 {
     if (t >= 0.0) {
         return powz(t, 1.0 / g);
     }
     return -powz(-t, 1.0 / g);
-}
-
-// ±inf, by its bits: WGSL lets an implementation assume a float operand is finite.
-fn levels_is_inf(x: f32) -> bool {
-    return (bitcast<u32>(x) & 0x7fffffffu) == 0x7f800000u;
-}
-
-fn levels_scaled(mantissa: f32, exponent: i32) -> LevelsValue {
-    let m = frexp(mantissa);
-    let e = m.exp + exponent;
-    if (e > 128) {
-        return LevelsValue(sign(mantissa) * F32_MAX, true);
-    }
-    return LevelsValue(ldexp(m.fract, e), false);
-}
-
-// Below this magnitude an operand leaves room for any quotient or product with another such
-// operand (exponents within ±63), so ordinary pixels skip the frexp split. A NaN takes the direct
-// path too, so it stays NaN.
-const LEVELS_DIRECT_OPERAND: f32 = 0x1p+63f;
-
-fn levels_quotient(x: f32, d: f32) -> LevelsValue {
-    if (!(abs(x) >= LEVELS_DIRECT_OPERAND) && abs(d) >= 1.0 / LEVELS_DIRECT_OPERAND) {
-        return LevelsValue(x / d, false);
-    }
-    // frexp is undefined for an infinity. An infinite quotient saturates, as on the CPU.
-    if (levels_is_inf(x)) {
-        return LevelsValue(sign(x) * sign(d) * F32_MAX, true);
-    }
-    if (levels_is_inf(d)) {
-        return LevelsValue(0.0, false);
-    }
-    let a = frexp(x);
-    let b = frexp(d);
-    if (a.exp - b.exp <= 126) {
-        return LevelsValue(x / d, false);
-    }
-    return levels_scaled(a.fract / b.fract, a.exp - b.exp);
 }
 
 fn levels_product(x: f32, y: f32) -> LevelsValue {
@@ -615,6 +575,9 @@ fn blend_pixel(mode: u32, dst: vec4<f32>, src: vec4<f32>, noise: f32) -> vec4<f3
             if (sa <= 0.0 || noise >= sa) {
                 return dst;
             }
+            if (sa < 0x1p-126f || unpremul_needs_scaling(src.xyz, sa)) {
+                return vec4<f32>(unpremul_rgb(src.xyz, sa), 1.0);
+            }
             let inv = 1.0 / sa;
             return vec4<f32>(src.xyz * inv, 1.0);
         }
@@ -632,8 +595,8 @@ fn blend_pixel(mode: u32, dst: vec4<f32>, src: vec4<f32>, noise: f32) -> vec4<f3
     if (da <= 0.0) {
         return src;
     }
-    var cs = src.xyz / sa;
-    var cb = dst.xyz / da;
+    var cs = unpremul_rgb(src.xyz, sa);
+    var cb = unpremul_rgb(dst.xyz, da);
     if (!supports_hdr(mode)) {
         cs = clamp(cs, vec3<f32>(0.0), vec3<f32>(1.0));
         cb = clamp(cb, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -758,6 +721,32 @@ fn hlg_encode(l: f32) -> f32 {
         return sqrt(3.0 * e);
     }
     return HLG_A * log(12.0 * e - HLG_B) + HLG_C;
+}
+
+// craft_color_transform::hlg's `finite` on each channel: NaN reads as 0 and ±inf as the largest
+// finite value of its sign. Tested by the bits: WGSL lets an implementation assume a float
+// operand is finite.
+fn finite3(v: vec3<f32>) -> vec3<f32> {
+    let bits = bitcast<vec3<u32>>(v);
+    let special = (bits & vec3<u32>(0x7f800000u)) == vec3<u32>(0x7f800000u);
+    let nan = special & ((bits & vec3<u32>(0x007fffffu)) != vec3<u32>(0u));
+    let saturated = select(vec3<f32>(F32_MAX), vec3<f32>(-F32_MAX), (bits & vec3<u32>(0x80000000u)) != vec3<u32>(0u));
+    return select(select(v, saturated, special), vec3<f32>(0.0), nan);
+}
+
+// The BT.2100 HLG OOTF (craft_color_transform::hlg::Ootf::apply, run by
+// effectcraft_color::Conversion): scene light as curve 4 decodes it (1.0 = the BT.2408 reference
+// white) → display light with HLG 100% at 1.0, Fd = E · Ys^exponent, with Ys = dot(weights, E) its
+// luminance. Light whose luminance isn't above 0 is black. The weights and the exponent are the
+// CPU's, passed in. As there, each channel is read as finite before the gain and kept finite
+// after it, so one NaN or infinite channel neither blacks out nor poisons the others.
+fn hlg_ootf(c: vec3<f32>, weights: vec3<f32>, exponent: f32) -> vec3<f32> {
+    let e = finite3(c * HLG_REF);
+    let ys = dot(weights, e);
+    if (!(ys > 0.0)) {
+        return vec3<f32>(0.0);
+    }
+    return finite3(e * pow(ys, exponent));
 }
 
 fn curve_decode(curve: u32, v: f32) -> f32 {

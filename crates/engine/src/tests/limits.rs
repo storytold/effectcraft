@@ -121,6 +121,20 @@ fn time_stretch_refuses_more_than_9900_percent() {
     }
 }
 
+/// Seconds past the tick range clamp to its bounds: a start time of ±1e300 s stores a tick inside
+/// `Tick::MIN..=Tick::MAX` on the correct side of zero, not a value that later arithmetic overflows.
+#[test]
+fn out_of_range_start_seconds_clamp_to_the_tick_bounds() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 32, "frameRate": 30, "duration": 2})).unwrap();
+    for (secs, positive) in [(1e300, true), (-1e300, false)] {
+        s.execute("comp.settings", json!({"startTime": secs})).unwrap();
+        let start = s.active_comp().unwrap().display_start;
+        assert!((Tick::MIN..=Tick::MAX).contains(&start), "{secs} s stored {start:?}");
+        assert_eq!(start > Tick::ZERO, positive, "{secs} s stored {start:?}");
+    }
+}
+
 #[test]
 fn a_project_with_a_precomp_cycle_opens_adds_and_renders_without_running_out_of_stack() {
     // Comps A and B nest each other (a damaged file); C is unrelated. Checking whether A

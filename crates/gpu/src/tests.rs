@@ -133,6 +133,56 @@ fn alpha_division_and_posterization_match_f32_rounding() {
     }
 }
 
+#[test]
+fn near_max_straight_hdr_agrees_with_cpu_across_effect_families() {
+    let source = |w: u32, h: u32| {
+        let mut img = Image::new(w, h);
+        let edge = [f32::MAX, f32::MAX.next_down(), f32::MAX.next_down().next_down()];
+        for (i, px) in img.data.iter_mut().enumerate() {
+            let a = [0.75, 0.3][i % 2];
+            let v = edge[i % edge.len()];
+            *px = [v * a, -v * a, 0.125 * a, a];
+        }
+        img
+    };
+    for (id, settings) in [
+        ("ec.channel.invert", vec![("channel", Value::Enum(3))]),
+        ("ec.channel.shiftchannels", vec![("takeRedFrom", Value::Enum(2))]),
+        ("ec.color.cctoner", vec![("blend", Value::Scalar(25.0))]),
+        // Sample both neighbours at the current pixel so the finite quotient is tested without
+        // asking the emboss arithmetic to subtract unrelated, very large straight colours.
+        ("ec.stylize.coloremboss", vec![("relief", Value::Scalar(0.0))]),
+    ] {
+        for DirectRender { scale, cpu, gpu } in direct_renders_on(id, &settings, false, source) {
+            for (backend, rendered) in [("CPU", &cpu), ("GPU", &gpu)] {
+                assert!(rendered.img.data.iter().flatten().all(|v| v.is_finite()), "{id} at {scale}: {backend} produced a non-finite pixel");
+            }
+            assert_eq!((cpu.offset, cpu.scale), (gpu.offset, gpu.scale), "{id} at {scale}: geometry");
+            let delta = diff(&cpu.img, &gpu.img, tolerance(BitDepth::Bpc32));
+            assert_eq!(delta.over, 0, "{id} at {scale}: worst difference {:?}", delta.worst);
+        }
+    }
+}
+
+/// The ordinary red lane lands exactly on a bin or threshold while the blue lane requires the HDR division path.
+#[test]
+fn mixed_hdr_keeps_ordinary_channel_rounding_in_arithmetic_and_threshold() {
+    let source = |w: u32, h: u32| {
+        let mut img = Image::new(w, h);
+        for (i, px) in img.data.iter_mut().enumerate() {
+            let alpha = [0.75, 0.3][i % 2];
+            *px = [alpha * 0.5, 0.0, alpha * f32::MAX.next_down(), alpha];
+        }
+        img
+    };
+    for (id, settings) in [
+        ("ec.channel.arithmetic", vec![("operator", Value::Enum(0)), ("redValue", Value::Scalar(128.0))]),
+        ("ec.stylize.ccthresholdrgb", vec![("redThreshold", Value::Scalar(127.5))]),
+    ] {
+        effect_direct_on(id, &settings, false, source);
+    }
+}
+
 /// `round_away` is `f32::round`, also from 2^23 up where every value is already an integer
 /// (integer IDs there must not merge: 8388608 and 8388609 both rounded to 8388609).
 #[test]
@@ -242,7 +292,7 @@ pub(crate) fn gpu() -> Option<&'static Gpu> {
 
 /// `g`, or `None` (the GPU tests skip) when there is no GPU, unless `EFFECTCRAFT_REQUIRE_GPU=1`
 /// (as in `tests_init`): then a GPU that didn't start fails the test, with why.
-pub(crate) fn require_gpu<G>(tests: &str, g: Result<G, &String>) -> Option<G> {
+pub(crate) fn require_gpu<G, E: std::fmt::Display>(tests: &str, g: Result<G, E>) -> Option<G> {
     match g {
         Ok(g) => Some(g),
         Err(e) if std::env::var("EFFECTCRAFT_REQUIRE_GPU").is_ok_and(|v| v == "1") => {
@@ -579,6 +629,30 @@ fn motion_blur_accumulates_like_the_cpu() {
         rot.keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.0)), Keyframe::new(Tick::from_seconds_f64(0.5), Value::Scalar(180.0))];
         s.push(l);
         check(&format!("motion blur {depth:?}"), compare_at(&s, opts(), Tick::from_seconds_f64(0.2)), 0.0);
+
+        for (layer_mode, preserve_transparency, knockout) in
+            [(BlendMode::Multiply, false, 0), (BlendMode::Multiply, false, 1), (BlendMode::Multiply, true, 0), (BlendMode::Dissolve, false, 0)]
+        {
+            let mut s = Scene::new(depth);
+            s.p.comp_mut(s.cid).unwrap().enable_motion_blur = true;
+            s.comp.enable_motion_blur = true;
+            let bg = s.footage(97, 61);
+            s.push(bg);
+            let mut l = s.solid([0.8, 0.3, 0.2], 30, 20);
+            let mut next = s.p.next_id;
+            effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "dropShadow", &s.comp.global_light, true).unwrap();
+            effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "stroke", &s.comp.global_light, true).unwrap();
+            s.p.next_id = next;
+            l.blend_mode = layer_mode;
+            l.preserve_transparency = preserve_transparency;
+            l.switches.motion_blur = true;
+            set(&mut l, "layerStyles/blendingOptions/advancedBlending/knockout", Value::Enum(knockout));
+            let pos = l.props.prop_mut("transform/position").unwrap();
+            pos.keys = vec![Keyframe::new(Tick::ZERO, v3(20.0, 25.0)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(80.0, 40.0))];
+            s.push(l);
+            let label = format!("styled motion blur {layer_mode:?} {preserve_transparency} {knockout} {depth:?}");
+            check(&label, compare_at(&s, opts(), Tick::from_seconds_f64(0.2)), 0.0);
+        }
     }
 }
 
@@ -600,19 +674,25 @@ fn colour_management_and_linear_blending() {
 #[test]
 fn layer_styles_collapsed_precomps_and_cpu_fallbacks() {
     for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
-        // Layer styles (drop shadow pass + stroke body).
-        let mut s = Scene::new(depth);
-        let bg = s.footage(97, 61);
-        s.push(bg);
-        let mut l = s.solid([0.8, 0.3, 0.2], 40, 30);
-        let mut next = s.p.next_id;
-        effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "dropShadow", &s.comp.global_light, true).unwrap();
-        effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "stroke", &s.comp.global_light, true).unwrap();
-        s.p.next_id = next;
-        l.blend_mode = BlendMode::Multiply;
-        set(&mut l, "transform/rotation", Value::Scalar(10.0));
-        s.push(l);
-        check(&format!("styles {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
+        // Layer styles (drop shadow and outside stroke passes + body): a Normal stroke outside a
+        // Multiply layer, a Screen stroke centred on a Normal layer, and a Normal stroke on a
+        // Normal layer, whose outside stays in the body.
+        for (layer_mode, stroke_mode, position) in [(BlendMode::Multiply, 0, 0), (BlendMode::Normal, 8, 2), (BlendMode::Normal, 0, 0)] {
+            let mut s = Scene::new(depth);
+            let bg = s.footage(97, 61);
+            s.push(bg);
+            let mut l = s.solid([0.8, 0.3, 0.2], 40, 30);
+            let mut next = s.p.next_id;
+            effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "dropShadow", &s.comp.global_light, true).unwrap();
+            effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "stroke", &s.comp.global_light, true).unwrap();
+            s.p.next_id = next;
+            l.blend_mode = layer_mode;
+            set(&mut l, "layerStyles/stroke/blendMode", Value::Enum(stroke_mode));
+            set(&mut l, "layerStyles/stroke/position", Value::Enum(position));
+            set(&mut l, "transform/rotation", Value::Scalar(10.0));
+            s.push(l);
+            check(&format!("styles {layer_mode:?} {stroke_mode} {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
+        }
 
         // A collapsed precomp (nested blend modes act on the parent) and an adjustment layer
         // (CPU fallback between GPU steps).
@@ -645,6 +725,182 @@ fn layer_styles_collapsed_precomps_and_cpu_fallbacks() {
         set(&mut adj, "transform/opacity", Value::Scalar(60.0));
         s.push(adj);
         check(&format!("collapse + adjustment {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
+    }
+}
+
+#[test]
+fn stroked_stencil_and_silhouette_layers_match_the_cpu() {
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for layer_mode in [
+            BlendMode::StencilAlpha,
+            BlendMode::StencilLuma,
+            BlendMode::SilhouetteAlpha,
+            BlendMode::SilhouetteLuma,
+            BlendMode::Multiply,
+            BlendMode::Dissolve,
+            BlendMode::ClassicColorBurn,
+        ] {
+            for stroke_mode in [0, 3] {
+                let mut s = Scene::new(depth);
+                let bg = s.footage(97, 61);
+                s.push(bg);
+                let mut l = s.solid([0.8, 0.3, 0.2], 40, 30);
+                let mut next = s.p.next_id;
+                effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "dropShadow", &s.comp.global_light, true).unwrap();
+                effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "stroke", &s.comp.global_light, true).unwrap();
+                s.p.next_id = next;
+                l.blend_mode = layer_mode;
+                set(&mut l, "layerStyles/stroke/blendMode", Value::Enum(stroke_mode));
+                set(&mut l, "layerStyles/stroke/color", Value::Color([0.9, 0.9, 0.2, 1.0]));
+                set(&mut l, "transform/rotation", Value::Scalar(10.0));
+                s.push(l);
+                check(&format!("stroked {layer_mode:?} {stroke_mode} {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_blended_stroke_and_its_translated_layer_cover_together_on_the_gpu() {
+    let Some(g) = gpu() else { return };
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for (layer_mode, motion_blur) in [(BlendMode::Normal, false), (BlendMode::Multiply, false), (BlendMode::Normal, true)] {
+            let mut s = Scene::new(depth);
+            let bg = s.solid([1.0; 3], 97, 61);
+            s.push(bg);
+            let mut l = s.solid([0.0; 3], 30, 20);
+            let mut next = s.p.next_id;
+            effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "stroke", &s.comp.global_light, true).unwrap();
+            s.p.next_id = next;
+            l.blend_mode = layer_mode;
+            set(&mut l, "layerStyles/stroke/size", Value::Scalar(4.0));
+            set(&mut l, "layerStyles/stroke/blendMode", Value::Enum(3));
+            set(&mut l, "layerStyles/stroke/color", Value::Color([0.0, 0.0, 0.0, 1.0]));
+            if motion_blur {
+                s.p.comp_mut(s.cid).unwrap().enable_motion_blur = true;
+                s.comp.enable_motion_blur = true;
+                l.switches.motion_blur = true;
+                l.props.prop_mut("transform/position").unwrap().keys =
+                    vec![Keyframe::new(Tick::ZERO, v3(48.5, 30.0)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(63.5, 30.0))];
+            } else {
+                set(&mut l, "transform/position", v3(48.5, 30.0));
+            }
+            s.push(l);
+            let label = format!("translated stroke {layer_mode:?} motion blur {motion_blur} {depth:?}");
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(g);
+            let img = g.render(&r, s.cid, Tick::ZERO).expect("the GPU renders the frame");
+            let seam: Vec<_> = (20..40).flat_map(|y| (30..67).map(move |x| (x, y))).filter(|&(x, y)| img.get(x, y)[0] > 0.02).collect();
+            assert!(seam.is_empty(), "{label}: the backdrop shows through at {:?}", &seam[..seam.len().min(5)]);
+            check(&label, compare_at(&s, opts(), Tick::ZERO), 0.0);
+        }
+    }
+}
+
+#[test]
+fn a_stroke_and_its_blended_layer_each_blend_with_the_backdrop_on_the_gpu() {
+    let Some(g) = gpu() else { return };
+    let (white, black, grey, red, green) = ([1.0; 3], [0.0; 3], [0.5; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let cases = [
+        ("white Multiply layer, black stroke, white backdrop", BlendMode::Multiply, white, (0, black), Some(white), false, [black, grey, white]),
+        ("white Multiply layer, black stroke, white backdrop, moving", BlendMode::Multiply, white, (0, black), Some(white), true, [black, grey, white]),
+        ("black Screen layer, black Multiply stroke, grey backdrop", BlendMode::Screen, black, (3, black), Some(grey), false, [black, [0.25; 3], grey]),
+        ("green Multiply layer, red Multiply stroke, white backdrop", BlendMode::Multiply, green, (3, red), Some(white), false, [red, [0.5, 0.5, 0.0], green]),
+        ("white Multiply layer, black stroke, no backdrop", BlendMode::Multiply, white, (0, black), None, false, [black, grey, white]),
+        (
+            "black Classic Color Burn layer, black stroke, grey backdrop",
+            BlendMode::ClassicColorBurn,
+            black,
+            (0, black),
+            Some(grey),
+            false,
+            [black, black, black],
+        ),
+    ];
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for (name, layer_mode, body, (stroke_mode, stroke), bg, moving, [ring, seam, inside]) in cases {
+            let mut s = Scene::new(depth);
+            if let Some(bg) = bg {
+                let bg = s.solid(bg, 97, 61);
+                s.push(bg);
+            }
+            let mut l = s.solid(body, 30, 20);
+            let mut next = s.p.next_id;
+            effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), "stroke", &s.comp.global_light, true).unwrap();
+            s.p.next_id = next;
+            l.blend_mode = layer_mode;
+            set(&mut l, "layerStyles/stroke/size", Value::Scalar(4.0));
+            set(&mut l, "layerStyles/stroke/blendMode", Value::Enum(stroke_mode));
+            set(&mut l, "layerStyles/stroke/color", Value::Color([stroke[0] as f64, stroke[1] as f64, stroke[2] as f64, 1.0]));
+            if moving {
+                s.p.comp_mut(s.cid).unwrap().enable_motion_blur = true;
+                s.comp.enable_motion_blur = true;
+                l.switches.motion_blur = true;
+                l.props.prop_mut("transform/position").unwrap().keys =
+                    vec![Keyframe::new(Tick::ZERO, v3(48.5, 27.0)), Keyframe::new(FrameRate::FPS_30.tick_of(1), v3(48.5, 33.0))];
+            } else {
+                set(&mut l, "transform/position", v3(48.5, 30.0));
+            }
+            s.push(l);
+            let label = format!("{name} {depth:?}");
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(g);
+            let img = g.render(&r, s.cid, Tick::ZERO).expect("the GPU renders the frame");
+            let expected = |x: i64| match x {
+                30..=32 | 64..=66 => ring,
+                33 | 63 => seam,
+                _ => inside,
+            };
+            let wrong: Vec<_> = (24..34)
+                .flat_map(|y| (30..67).map(move |x| (x, y)))
+                .filter(|&(x, y)| (0..3).any(|c| (img.get(x, y)[c] - expected(x)[c]).abs() > 0.02) || (img.get(x, y)[3] - 1.0).abs() > 0.02)
+                .map(|(x, y)| (x, y, img.get(x, y)))
+                .collect();
+            assert!(wrong.is_empty(), "{label}: off the expected pixels at {:?}", &wrong[..wrong.len().min(4)]);
+            check(&label, compare_at(&s, opts(), Tick::ZERO), 0.0);
+        }
+    }
+}
+
+#[test]
+fn a_bevel_blends_over_a_blended_outside_stroke_on_the_gpu() {
+    let Some(g) = gpu() else { return };
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for style in [0, 2] {
+            let scene = |stroke_mode: u32| {
+                let mut s = Scene::new(depth);
+                let bg = s.solid([1.0; 3], 97, 61);
+                s.push(bg);
+                let mut l = s.solid([0.0, 1.0, 0.0], 30, 20);
+                let mut next = s.p.next_id;
+                for name in ["stroke", "bevelEmboss"] {
+                    effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut next), name, &s.comp.global_light, true).unwrap();
+                }
+                s.p.next_id = next;
+                set(&mut l, "transform/position", v3(48.5, 30.0));
+                set(&mut l, "layerStyles/stroke/size", Value::Scalar(4.0));
+                set(&mut l, "layerStyles/stroke/blendMode", Value::Enum(stroke_mode));
+                set(&mut l, "layerStyles/stroke/color", Value::Color([1.0, 0.0, 0.0, 1.0]));
+                set(&mut l, "layerStyles/bevelEmboss/style", Value::Enum(style));
+                set(&mut l, "layerStyles/bevelEmboss/size", Value::Scalar(6.0));
+                set(&mut l, "layerStyles/bevelEmboss/shadowColor", Value::Color([0.2, 0.6, 1.0, 1.0]));
+                set(&mut l, "layerStyles/bevelEmboss/shadowOpacity", Value::Scalar(100.0));
+                set(&mut l, "layerStyles/bevelEmboss/highlightColor", Value::Color([0.9, 0.3, 0.6, 1.0]));
+                set(&mut l, "layerStyles/bevelEmboss/highlightOpacity", Value::Scalar(100.0));
+                s.push(l);
+                s
+            };
+            let on_gpu = |s: &Scene| {
+                let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+                r.accel = Some(g);
+                g.render(&r, s.cid, Tick::ZERO).expect("the GPU renders the frame")
+            };
+            let label = format!("bevel style {style} over a Multiply stroke {depth:?}");
+            let blended = scene(3);
+            let d = diff(&on_gpu(&scene(0)), &on_gpu(&blended), 0.02);
+            assert!(d.over == 0, "{label}: differs from a Normal stroke over white by {} at {:?}", d.max, d.worst);
+            check(&label, compare_at(&blended, opts(), Tick::ZERO), 0.0);
+        }
     }
 }
 
@@ -762,9 +1018,81 @@ pub(crate) fn c(r: f64, g: f64, b: f64) -> Value {
     Value::Color([r, g, b, 1.0])
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn small_blurs_fall_back_to_the_cpu() {
-    // #1939: small Gaussian sigmas and fractional box radii render on the CPU kernel.
+fn native_2d_roi_matches_cpu_and_full_crop() {
+    let Some(g) = gpu() else { return };
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
+        let mut s = Scene::new(depth);
+        let mut bg = s.solid([0.3, 0.1, 0.6], 97, 61);
+        set(&mut bg, "transform/opacity", n(55.0));
+        s.push(bg);
+        let mut layer = s.footage(62, 38);
+        set(&mut layer, "transform/position", v3(39.0, 28.0));
+        set(&mut layer, "transform/rotation", n(9.0));
+        s.effect(&mut layer, "ec.blur.gaussian", &[("blurriness", n(4.0))]);
+        s.push(layer);
+        for (scale, x, y, w, h) in [(1.0, 14, 8, 52, 34), (0.5, 7, 4, 26, 17)] {
+            let opts = RenderOpts { backend: Backend::Cpu, scale, motion_blur: false, ..Default::default() };
+            let full = Renderer::new(&s.p, &Pattern, opts).comp_frame_cpu(s.cid, Tick::ZERO);
+            let opts = RenderOpts { roi: Some([14.0, 8.0, 52.0, 34.0]), ..opts };
+            let cpu = Renderer::new(&s.p, &Pattern, opts).comp_frame_cpu(s.cid, Tick::ZERO);
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts });
+            r.accel = Some(g);
+            let image = g.render(&r, s.cid, Tick::ZERO).expect("native GPU region");
+            assert_eq!((image.width, image.height), (w, h));
+            let mut crop = Image::new(w, h);
+            for row in 0..h {
+                for col in 0..w {
+                    crop.set(col, row, full.get(i64::from(x + col), i64::from(y + row)));
+                }
+            }
+            for expected in [cpu, crop] {
+                let mut d = diff(&expected, &image, tolerance(depth));
+                d.quantized = depth != BitDepth::Bpc32;
+                check("native 2D ROI", Some(d), 0.0);
+            }
+            assert!(g.render_display(&r, s.cid, Tick::ZERO).is_none());
+            assert!(effectcraft_render::Accelerator::comp_frame_yuv420(g, &r, s.cid, Tick::ZERO, [0.0; 3]).is_none());
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_2d_roi_declines_unsupported_frames_before_cpu_fallback() {
+    let Some(g) = gpu() else { return };
+    let fallback = |s: &Scene, rect| {
+        let opts = RenderOpts { backend: Backend::Gpu, roi: Some(rect), ..Default::default() };
+        let mut r = Renderer::new(&s.p, &Pattern, opts);
+        r.accel = Some(g);
+        assert!(g.render(&r, s.cid, Tick::ZERO).is_none());
+        let got = r.comp_frame_scoped(s.cid, Tick::ZERO, |a| Ok::<_, ()>(a.comp_frame(&r, s.cid, Tick::ZERO))).unwrap();
+        let cpu = r.with_accel(None).comp_frame_cpu(s.cid, Tick::ZERO);
+        assert_eq!(diff(&cpu, &got, 0.0).over, 0);
+    };
+    let mut s = Scene::new(BitDepth::Bpc8);
+    let layer = s.solid([0.5, 0.3, 0.1], 97, 61);
+    s.push(layer.clone());
+    fallback(&s, [-2.0, 0.0, 30.0, 20.0]);
+    fallback(&s, [70.0, 30.0, 30.0, 20.0]);
+    for change in [
+        (|l: &mut Layer| l.switches.adjustment = true) as fn(&mut Layer),
+        |l| l.switches.three_d = true,
+        |l| l.switches.quality = Quality::Wireframe,
+        |l| l.blend_mode = BlendMode::StencilAlpha,
+        |l| l.preserve_transparency = true,
+    ] {
+        let mut altered = layer.clone();
+        change(&mut altered);
+        s.p.comp_mut(s.cid).unwrap().layers[0] = altered;
+        fallback(&s, [14.0, 8.0, 52.0, 34.0]);
+    }
+}
+
+#[test]
+fn small_blurs_match_the_cpu() {
+    // #1939: the sampled Gaussian and the fractional box fallback both match the CPU.
     for (id, vals) in [("ec.blur.gaussian", [("blurriness", n(0.9))]), ("ec.blur.fastbox", [("radius", n(1.5))])] {
         let mut s = Scene::new(BitDepth::Bpc32);
         let bg = s.solid([0.15, 0.1, 0.2], 97, 61);
@@ -773,6 +1101,26 @@ fn small_blurs_fall_back_to_the_cpu() {
         s.effect(&mut l, id, &vals);
         s.push(l);
         check(&format!("{id} {vals:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
+    }
+}
+
+#[test]
+fn sampled_gaussian_runs_on_gpu_and_matches_cpu() {
+    // effect_case requires a successful GPU effects call at full and half scale,
+    // with and without adjustment. It also checks the 8 and 32 bpc composites.
+    for amount in [0.001, 0.9, 4.0, 5.999] {
+        effect_case("ec.blur.gaussian", &[("blurriness", n(amount))]);
+    }
+    // Exercise nontransparent edges with a translucent, premultiplied corner.
+    for dim in [0, 1, 2] {
+        for repeat in [false, true] {
+            let vals = [("blurriness", n(4.0)), ("dimensions", Value::Enum(dim)), ("repeatEdge", Value::Bool(repeat))];
+            effect_direct_on("ec.blur.gaussian", &vals, false, |w, h| {
+                let mut img = pattern(11, w, h);
+                img.set(0, 0, [0.5, 0.25, 0.0, 0.5]);
+                img
+            });
+        }
     }
 }
 
@@ -1032,6 +1380,121 @@ fn quantization_preserves_cpu_levels_and_half_step_neighbors() {
         }
     }
 }
+
+/// The convert kernel's HLG → SDR stage (the BT.2100 OOTF between the decode and the matrix,
+/// with the CPU's weights and exponent) gives craft-libs' reference values, and the CPU
+/// conversion's pixels: greys over the whole signal range, colours, over-range signals, signals
+/// of negative luminance (black) and partly transparent pixels, into each kind of target footage
+/// converts to.
+#[test]
+fn hlg_to_sdr_conversion_matches_the_references_and_the_cpu() {
+    use craft_color_transform::hlg::REFERENCES;
+    let Some(g) = gpu() else { return };
+    // In BT.2020 (no matrix, no curve) the OOTF's display light is what the references give.
+    let mut refs = Image::new(REFERENCES.len() as u32, 1);
+    for (p, r) in refs.data.iter_mut().zip(REFERENCES) {
+        *p = [r.signal[0], r.signal[1], r.signal[2], 1.0];
+    }
+    let c = effectcraft_color::Conversion::hlg_to_sdr(ColorSpace::Rec2020, true);
+    let mut e = crate::context::Enc::new(&g.ctx);
+    let out = crate::ops::convert(&mut e, &g.ctx.upload_image(&refs).unwrap(), &c);
+    let got = e.download(&out).expect("download");
+    for (p, r) in got.data.iter().zip(REFERENCES) {
+        assert!((0..3).all(|i| (f64::from(p[i]) - r.sdr[i]).abs() < 1e-4), "{}: {p:?}, the reference gives {:?}", r.name, r.sdr);
+    }
+    let mut img = Image::new(64, 5);
+    for (i, p) in img.data.iter_mut().enumerate() {
+        let (x, row) = ((i % 64) as f32 / 63.0, i / 64);
+        let (c, a) = match row {
+            0 => ([x; 3], 1.0),
+            1 => ([x, 0.55 * x + 0.2, 1.0 - x], 1.0),
+            2 => ([x * 1.2, 0.0, 0.3], 1.0),
+            3 => ([-x, -0.5 * x, 0.1], 1.0),
+            _ => ([0.68, 0.55, 0.47], x),
+        };
+        *p = [c[0] * a, c[1] * a, c[2] * a, a];
+    }
+    let input = g.ctx.upload_image(&img).unwrap();
+    for (to, linear) in [
+        (ColorSpace::Srgb, false),
+        (ColorSpace::Rec709, false),
+        (ColorSpace::Rec2020, false),
+        (ColorSpace::DisplayP3, false),
+        (ColorSpace::AcesCg, true),
+        (ColorSpace::Srgb, true),
+    ] {
+        let c = effectcraft_color::Conversion::hlg_to_sdr(to, linear);
+        let mut cpu = img.clone();
+        effectcraft_render::color::convert(&mut cpu, &c);
+        let mut e = crate::context::Enc::new(&g.ctx);
+        let out = crate::ops::convert(&mut e, &input, &c);
+        let got = e.download(&out).expect("download");
+        let d = diff(&cpu, &got, 1e-4);
+        assert_eq!(d.over, 0, "{to:?} linear {linear}: max {:.6}, worst {:?}", d.max, d.worst);
+    }
+}
+
+/// The convert kernel's HLG → SDR stage reads NaN and infinite channels as the CPU conversion
+/// does: a NaN channel as 0 and an infinite one as the largest finite value of its sign, beside
+/// finite channels that keep their light.
+#[test]
+fn hlg_to_sdr_conversion_reads_non_finite_channels_as_the_cpu_does() {
+    let Some(g) = gpu() else { return };
+    let (nan, inf) = (f32::NAN, f32::INFINITY);
+    let pixels = [[nan, 0.6, 0.4], [0.6, nan, nan], [inf, 0.5, 0.3], [0.5, -inf, 0.7], [inf, inf, inf], [-inf, 0.4, nan], [nan, nan, nan]];
+    let mut img = Image::new(pixels.len() as u32, 1);
+    for (p, c) in img.data.iter_mut().zip(pixels) {
+        *p = [c[0], c[1], c[2], 1.0];
+    }
+    let input = g.ctx.upload_image(&img).unwrap();
+    for (to, linear) in [(ColorSpace::Rec2020, true), (ColorSpace::Srgb, false)] {
+        let c = effectcraft_color::Conversion::hlg_to_sdr(to, linear);
+        let mut cpu = img.clone();
+        effectcraft_render::color::convert(&mut cpu, &c);
+        let mut e = crate::context::Enc::new(&g.ctx);
+        let out = crate::ops::convert(&mut e, &input, &c);
+        let got = e.download(&out).expect("download");
+        // `diff` counts a NaN on both sides as no difference, so a NaN both conversions leave
+        // would pass it: every channel must be finite first.
+        for (side, img) in [("CPU", &cpu), ("GPU", &got)] {
+            assert!(img.data.iter().flatten().all(|v| v.is_finite()), "{to:?} linear {linear}: the {side} left a channel that isn't finite: {:?}", img.data);
+        }
+        let d = diff(&cpu, &got, 1e-4);
+        assert_eq!(d.over, 0, "{to:?} linear {linear}: max {:.6}, worst {:?}", d.max, d.worst);
+    }
+}
+
+/// HLG footage tone-mapped for SDR (Interpret Footage ▸ Tone Map HDR to SDR) renders on the GPU
+/// as on the CPU at every depth, with and without a working space, under other layers.
+#[test]
+fn hlg_footage_for_sdr_matches_the_cpu() {
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for ws in [None, Some(ColorSpace::Srgb), Some(ColorSpace::Rec709)] {
+            let mut s = Scene::new(depth);
+            s.p.settings.working_space = ws;
+            let l = s.footage(97, 61);
+            let LayerSource::Footage { item } = l.source.clone() else { panic!("footage") };
+            s.push(l);
+            let mut top = s.footage(60, 40);
+            top.blend_mode = BlendMode::Screen;
+            s.push(top);
+            if let Some(ItemKind::Footage(f)) = s.p.item_mut(item).map(|i| &mut i.kind) {
+                f.color_profile = Some(ColorSpace::Rec2100Hlg);
+                f.tone_map_hdr = true;
+            }
+            let label = format!("HLG footage {depth:?} {ws:?}");
+            // (the tone map is on: the frame differs from the one with it off)
+            let mut off = s.p.clone();
+            if let Some(ItemKind::Footage(f)) = off.item_mut(item).map(|i| &mut i.kind) {
+                f.tone_map_hdr = false;
+            }
+            let frame = |p: &Project| Renderer::new(p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, Tick::ZERO);
+            assert_ne!(frame(&s.p).data, frame(&off).data, "{label}");
+            check(&label, compare_at(&s, opts(), Tick::ZERO), 0.0);
+        }
+    }
+}
+
 #[test]
 fn backend_selection_and_display_frames() {
     let Some(g) = gpu() else { return };
@@ -1156,9 +1619,11 @@ fn wgsl_float_literals_fit_f32() {
 fn devices_with_webgl2_limits_are_declined() {
     hold_gpu_lock();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else { return };
+    let made = pollster::block_on(instance.request_adapter(&Default::default()));
+    let Some(adapter) = require_gpu("WebGL2-limits adapter", made) else { return };
     let desc = wgpu::DeviceDescriptor { required_limits: wgpu::Limits::downlevel_webgl2_defaults(), ..Default::default() };
-    let Ok((device, queue)) = pollster::block_on(adapter.request_device(&desc)) else { return };
+    let made = pollster::block_on(adapter.request_device(&desc));
+    let Some((device, queue)) = require_gpu("WebGL2-limits device", made) else { return };
     let err = crate::context::GpuContext::new(&adapter, device, queue).err().expect("declined");
     // A GL adapter (FreeBSD's llvmpipe) is declined for its backend before its limits are checked.
     assert!(err.contains("max_storage_buffers_per_shader_stage") || err.contains("(Gl)"), "{err}");
@@ -1259,7 +1724,7 @@ fn rejected_texture(g: &Gpu) -> wgpu::Texture {
 #[test]
 fn a_view_of_an_invalid_texture_fails_the_frame_not_the_compositor() {
     hold_gpu_lock();
-    let Some(g) = Gpu::headless() else { return };
+    let Some(g) = require_gpu("invalid texture view", Gpu::try_headless()) else { return };
     let rejected = rejected_texture(&g);
     let err = g.within_memory(|| rejected.create_view(&Default::default())).expect_err("the frame fails");
     assert!(matches!(&err, crate::FrameError::Validation(e) if e.contains("deliberately too wide")), "{err:?}");
@@ -1279,7 +1744,7 @@ fn a_view_of_an_invalid_texture_fails_the_frame_not_the_compositor() {
 #[test]
 fn a_failed_frame_returns_no_texture_to_the_pool() {
     hold_gpu_lock();
-    let Some(g) = Gpu::headless() else { return };
+    let Some(g) = require_gpu("failed frame textures", Gpu::try_headless()) else { return };
     let rejected = rejected_texture(&g);
     let earlier = g.within_memory(|| crate::context::Enc::new(&g.ctx).image(48, 16)).expect("an earlier frame");
     let mut other = crate::context::Enc::new(&g.ctx);
@@ -1305,7 +1770,8 @@ fn a_failed_frame_returns_no_texture_to_the_pool() {
 fn a_failed_buffer_allocation_is_an_error_not_a_panic() {
     hold_gpu_lock();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else { return };
+    let made = pollster::block_on(instance.request_adapter(&Default::default()));
+    let Some(adapter) = require_gpu("failed buffer allocation", made) else { return };
     let required_limits =
         wgpu::Limits { max_buffer_size: 4096, max_storage_buffer_binding_size: 4096, max_uniform_buffer_binding_size: 4096, ..Default::default() };
     let desc = wgpu::DeviceDescriptor { required_limits, ..Default::default() };
@@ -1416,7 +1882,7 @@ fn effect_kernels_build_on_first_use() {
 fn glow_constants_match_the_cpu() {
     use effectcraft_effects::{GLOW_GAIN, GLOW_KNEE};
     let kernels = include_str!("shaders/kernels.wgsl");
-    let want = format!("max({GLOW_GAIN:?} * (px.xyz / a - vec3<f32>(thr - {GLOW_KNEE:?})), vec3<f32>(0.0))");
+    let want = format!("max({GLOW_GAIN:?} * (unpremul_rgb(px.xyz, a) - vec3<f32>(thr - {GLOW_KNEE:?})), vec3<f32>(0.0))");
     assert!(kernels.contains(&want), "Glow's bright pass in kernels.wgsl is not `{want}`");
 }
 
@@ -1756,6 +2222,129 @@ fn effect_stacks_render_resident() {
     }
 }
 
+/// Animated layers used to round-trip their GPU effect result through the CPU solely
+/// because a matte or Preserve Transparency required an isolated blend.
+#[test]
+fn isolated_effects_stay_resident() {
+    let Some(g) = gpu() else { return };
+    let pointwise = g.ctx.has_kernel("pointwise");
+    eprintln!("isolated effect pointwise kernel available: {pointwise}");
+    let mut verified = 0;
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for (matte, preserve) in [
+            (None, true),
+            (Some(MatteKind::Alpha), false),
+            (Some(MatteKind::AlphaInverted), true),
+            (Some(MatteKind::Luma), false),
+            (Some(MatteKind::LumaInverted), true),
+        ] {
+            let mut s = Scene::new(depth);
+            let bg = s.footage(97, 61);
+            s.push(bg);
+            let mut fill = s.footage(77, 41);
+            if let Some(kind) = matte {
+                let mut m = s.footage(60, 40);
+                m.switches.video = false;
+                set(&mut m, "transform/rotation", Value::Scalar(-12.0));
+                fill.track_matte = Some(TrackMatte { layer: s.push(m), kind });
+            }
+            fill.preserve_transparency = preserve;
+            fill.blend_mode = BlendMode::Screen;
+            set(&mut fill, "transform/opacity", Value::Scalar(65.0));
+            s.effect(&mut fill, "ec.channel.invert", &[]);
+            let fx = fill.props.sub_mut("effects").unwrap().children.last_mut().unwrap().as_group_mut().unwrap();
+            fx.prop_mut("blend").unwrap().keys = vec![Keyframe::new(Tick::ZERO, n(0.0)), Keyframe::new(Tick::from_seconds_f64(1.0), n(100.0))];
+            s.push(fill);
+            for scale in [1.0, 0.5] {
+                let cache = effectcraft_render::cache::LayerCache::new(8 << 20);
+                let mut renderer = Renderer::new(&s.p, &Pattern, RenderOpts { scale, backend: Backend::Gpu, ..opts() });
+                renderer.cache = Some(&cache);
+                renderer.accel = Some(g);
+                for frame in [6, 7] {
+                    let t = Tick::from_seconds_f64(frame as f64 / 30.0);
+                    let cpu = Renderer::new(&s.p, &Pattern, RenderOpts { scale, backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, t);
+                    let label = format!("{depth:?}, matte={matte:?}, preserve={preserve}, scale={scale}, frame={frame}");
+                    let before = g.ctx.transfer_stats();
+                    let draws = crate::walk::ISOLATED_DRAWS.with(|count| count.get());
+                    let mut e = crate::context::Enc::new(&g.ctx);
+                    let texture = crate::walk::render(&mut e, &renderer, s.cid, t).expect("GPU composite");
+                    let after = g.ctx.transfer_stats();
+                    if pointwise {
+                        let after_draws = crate::walk::ISOLATED_DRAWS.with(|count| count.get());
+                        assert_eq!(after_draws, draws + 1, "{label}: resident path not exercised");
+                        verified += 1;
+                        assert_eq!(after.readbacks, before.readbacks, "{label}: intermediate download");
+                        let inputs = if matte.is_some() { 3 } else { 2 };
+                        assert!(after.uploads - before.uploads <= inputs, "{label}: redundant upload");
+                    }
+                    let rendered = e.download(&texture).expect("read final pixels for parity");
+                    let mut d = diff(&cpu, &rendered, tolerance(depth));
+                    d.quantized = depth != BitDepth::Bpc32;
+                    check(&label, Some(d), 0.0);
+                }
+            }
+        }
+    }
+    eprintln!("verified {verified} isolated resident frames with no intermediate readback");
+    if pointwise {
+        assert_eq!(verified, 60);
+    }
+}
+
+#[test]
+fn isolated_histogram_fallback_reads_input_only_once() {
+    let Some(g) = gpu() else { return };
+    let mut scene = Scene::new(BitDepth::Bpc32);
+    let bg = scene.footage(97, 61);
+    scene.push(bg);
+    let mut layer = scene.footage(70, 44);
+    layer.preserve_transparency = true;
+    scene.effect(&mut layer, "ec.color.autolevels", &[]);
+    scene.effect(&mut layer, "ec.blur.fastbox", &[("radius", n(1.5))]);
+    scene.push(layer);
+    let before = g.ctx.transfer_stats();
+    check("isolated histogram fallback", compare_at(&scene, opts(), Tick::ZERO), 0.0);
+    // At most the ordinary histogram measurement and the final parity read.
+    assert!(g.ctx.transfer_stats().readbacks - before.readbacks <= 2);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn resident_effects_decline_incomplete_coverage() {
+    use effectcraft_render::FxTarget;
+    hold_gpu_lock();
+    let Some(mut ctx) = require_gpu("coverage limit", pollster::block_on(crate::context::GpuContext::request())) else { return };
+    ctx.max_dim = 64;
+    let mut e = crate::context::Enc::new(&ctx);
+    for isolated in [false, true] {
+        for width in [64, 65] {
+            let src = e.zeros(16, 16);
+            let mut fx = crate::effects::GpuFx::new(&mut e, src, [0.0; 2], 1.0, None);
+            if isolated {
+                fx.require_resident();
+            }
+            fx.cover([f64::from(width), 16.0]);
+            assert_eq!(fx.finish().map(|(img, _, _)| img.width), (width <= 64).then_some(width));
+        }
+    }
+}
+
+#[test]
+fn isolated_effects_decline_cpu_steps_without_download() {
+    use effectcraft_render::FxTarget;
+    let Some(g) = gpu() else { return };
+    let mut e = crate::context::Enc::new(&g.ctx);
+    let src = e.zeros(32, 24);
+    let before = g.ctx.transfer_stats();
+    let mut fx = crate::effects::GpuFx::new(&mut e, src, [0.0; 2], 1.0, None);
+    fx.require_resident();
+    fx.cpu(&mut |_| panic!("CPU callback must be deferred to the ordinary layer path"));
+    assert!(fx.finish().is_none());
+    let after = g.ctx.transfer_stats();
+    assert_eq!(after.readbacks, before.readbacks);
+    assert_eq!(after.uploads, before.uploads);
+}
+
 /// A layer whose effects give the same result as last frame draws from the layer cache (its
 /// processed buffer uploads once) instead of re-running the stack on the GPU every frame.
 #[test]
@@ -1838,7 +2427,7 @@ fn skipping_the_hdr_step_on_the_gpu_matches_clip() {
 /// see the budget nor add to what the pool keeps.
 fn private_gpu(budget: usize) -> Option<Gpu> {
     gpu()?;
-    let g = Gpu::headless()?;
+    let g = require_gpu("private gpu", Gpu::try_headless())?;
     g.context().set_pool_budget(budget);
     Some(g)
 }
@@ -2316,3 +2905,6 @@ fn mem_gate_reclaims_over_cap_and_tolerates_timeout() {
         assert!(holder.join().unwrap(), "non-blocking polls must not wait on a contended poll_lock");
     });
 }
+
+mod shape_effect_motion;
+mod shape_effect_off_comp;
