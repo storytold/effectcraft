@@ -872,3 +872,13 @@ fn saved_spans_stay_around_the_base_frame_within_the_limit() {
     e.add(line(StrokeKind::Fg, i64::MAX, [0.0, 0.0], [1.0, 1.0], 3.0), 20, [0, 30]);
     assert_eq!(e.span, [0, 5 + MAX_SPAN_FRAMES]);
 }
+
+#[test]
+fn a_first_stroke_at_the_end_of_the_frame_range_does_not_overflow() {
+    let mut d = RotoData::default();
+    d.add(line(StrokeKind::Fg, i64::MAX, [0.0, 0.0], [1.0, 1.0], 3.0), 20, [i64::MIN, i64::MAX]);
+    assert_eq!(d.span, [i64::MAX - 20, i64::MAX]);
+    let mut d = RotoData::default();
+    d.add(line(StrokeKind::Fg, i64::MIN, [0.0, 0.0], [1.0, 1.0], 3.0), 20, [i64::MIN, i64::MAX]);
+    assert_eq!(d.span, [i64::MIN, i64::MIN + 20]);
+}

@@ -188,7 +188,7 @@ impl RotoData {
         match self.base {
             None if s.kind.is_segmentation() => {
                 self.base = Some(f);
-                self.span = [(f - default_span).max(limits[0]), (f + default_span).min(limits[1]).max(f)];
+                self.span = [f.saturating_sub(default_span).max(limits[0]), f.saturating_add(default_span).min(limits[1]).max(f)];
             }
             Some(_) => {
                 self.span[0] = self.span[0].min(f);
