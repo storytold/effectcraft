@@ -263,7 +263,7 @@ fn track_analysis_runs_through_the_offload_as_one_undo_step() {
     assert!(l.trackers().next().unwrap().0.track_points().next().unwrap().get("featureCenter").unwrap().keys.is_empty());
     // `wait` runs inline.
     s.redo();
-    s.execute("track.analyze", serde_json::json!({"direction": "forward", "wait": true})).ok();
+    s.execute("track.analyze", serde_json::json!({"direction": "forward", "wait": true})).unwrap();
     assert!(s.offloaded.is_empty());
 }
 

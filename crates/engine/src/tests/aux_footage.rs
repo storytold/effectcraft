@@ -317,7 +317,7 @@ fn a_channel_selections_old_expression_is_not_converted_to_keys() {
     assert!(s.execute_checked("prop.convertExpressionToKeyframes", json!({"layer": l, "path": red})).is_err(), "named: refused");
     assert_eq!(keys(&s), 0);
     s.execute_checked("prop.select", json!({"layer": l, "path": red})).unwrap();
-    let _ = s.execute_checked("prop.convertExpressionToKeyframes", json!({}));
+    assert!(s.execute_checked("prop.convertExpressionToKeyframes", json!({})).is_err(), "selected: refused");
     assert_eq!(keys(&s), 0, "selected: left out");
 }
 
