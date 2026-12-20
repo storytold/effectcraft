@@ -12,7 +12,7 @@ use std::time::Instant;
 use effectcraft_media::{MediaPool, probe, probe_bytes};
 use effectcraft_project::{AlphaMode, Footage, FootageKind, ItemId};
 use effectcraft_raster::Image;
-use effectcraft_render::FootageSource;
+use effectcraft_render::{FloatCurve, FootageSource};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 
 fn fixtures() -> PathBuf {
@@ -264,6 +264,37 @@ fn t_of(rate: FrameRate, n: i64) -> Tick {
     rate.tick_of(n)
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn ordinary_relink_measures_the_open_still_instead_of_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original.png");
+    let other = dir.path().join("other.png");
+    image::RgbaImage::new(13, 7).save(&original).unwrap();
+    image::RgbaImage::new(4, 5).save(&other).unwrap();
+    let f = effectcraft_media::probe_relink_file(other.to_str().unwrap(), std::fs::File::open(original).unwrap()).unwrap();
+    assert_eq!((f.width, f.height), (13, 7));
+    assert_eq!(f.path, other.to_str().unwrap());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn checked_handle_refuses_a_model_that_requests_side_files() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let triangle = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    let probe = || effectcraft_media::probe_relink_file("triangle.obj", file.reopen().unwrap());
+    std::fs::write(file.path(), triangle).unwrap();
+    assert_eq!(probe().unwrap().kind, FootageKind::Model);
+    std::fs::write(file.path(), format!("mtllib triangle.mtl\n{triangle}")).unwrap();
+    let error = probe().unwrap_err().to_string();
+    assert!(error.contains("side files"), "{error}");
+
+    let gltf = br#"{"asset":{"version":"2.0"},"buffers":[{"uri":"positions.bin","byteLength":36}]}"#;
+    std::fs::write(file.path(), gltf).unwrap();
+    let error = effectcraft_media::probe_relink_file("triangle.gltf", file.reopen().unwrap()).unwrap_err().to_string();
+    assert!(error.contains("side files"), "{error}");
+}
+
 #[test]
 fn h264_mp4_probe_and_frames() {
     let Some(p) = h264_mp4() else { return };
@@ -315,6 +346,109 @@ fn h264_frames_at_reduced_sizes() {
         assert!(db > 45.0, "frame {n} at {w}×{h}: {db:.2} dB");
         assert!(Arc::ptr_eq(&sized, &pool.frame_at_size(ItemId(1), &f, t, w, h).expect("frame")), "cached");
     }
+}
+
+/// #4782: an 8-bit 4:2:0 movie's frames at Half, Third and Quarter are kept as 8-bit levels at
+/// that size: the levels of the float frame at that size, to the bit. Asking for them doesn't
+/// stop its full-size frames coming as 8-bit levels.
+#[test]
+fn h264_frames_at_reduced_sizes_as_8_bit_levels() {
+    let Some(p) = h264_mp4() else { return };
+    let f = probe(&p).expect("probe");
+    let pool = MediaPool::new();
+    for (n, (w, h)) in [(0i64, (960, 540)), (1, (640, 360)), (2, (480, 270))] {
+        let t = t_of(f.frame_rate, n);
+        let q8 = pool.frame8(ItemId(1), &f, t, Some((w, h)), FloatCurve::Srgb);
+        let float = pool.frame_with(ItemId(1), &f, t, Some((w, h)), FloatCurve::Srgb).expect("frame");
+        let want: Vec<u8> = float.data.iter().flat_map(|p| effectcraft_raster::quantize_px_u8(*p)).collect();
+        let got = q8.as_ref().map(|q| (q.width, q.height));
+        assert_eq!(got, Some((w, h)), "frame {n}: 8-bit levels at {w}×{h}");
+        assert!(q8.is_some_and(|q| q.rgba == want), "frame {n} at {w}×{h}: not the float frame's levels");
+    }
+    let full = pool.frame8(ItemId(1), &f, t_of(f.frame_rate, 3), None, FloatCurve::Srgb);
+    assert_eq!(full.map(|q| (q.width, q.height)), Some((f.width, f.height)), "full-size 8-bit levels after reduced ones");
+}
+
+/// #4782: a frame the pool can't convert at a reduced size (4:4:4 here) isn't 8-bit levels at
+/// that size, nor at full size for it: the renderer takes the float frame. The movie's
+/// full-size frames are still 8-bit levels.
+#[test]
+fn unscaled_frames_at_reduced_sizes_are_not_8_bit_levels() {
+    let args = ["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=1", "-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", "yuvj444p"];
+    let Some(p) = ffmpeg_fixture("testsrc2_mjpeg444.avi", &args) else { return };
+    let f = probe(&p).expect("probe");
+    let pool = MediaPool::new();
+    for (n, size) in [(0i64, (320, 180)), (1, (160, 90))] {
+        let q8 = pool.frame8(ItemId(1), &f, t_of(f.frame_rate, n), Some(size), FloatCurve::Srgb);
+        assert_eq!(q8.map(|q| (q.width, q.height)), None, "frame {n} at {size:?}");
+    }
+    let full = pool.frame8(ItemId(1), &f, t_of(f.frame_rate, 2), None, FloatCurve::Srgb);
+    assert_eq!(full.map(|q| (q.width, q.height)), Some((f.width, f.height)), "full-size 8-bit levels after reduced requests");
+}
+
+/// #4782: playing a movie whose frames aren't 8-bit levels at Half, asking each frame as levels
+/// and then as float (what the renderer does), keeps one entry per frame: a frame read ahead and
+/// waited for isn't kept again under its 8-bit key.
+#[test]
+fn unscaled_frames_played_at_reduced_size_are_kept_once() {
+    let args = ["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=1", "-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", "yuvj444p"];
+    let Some(p) = ffmpeg_fixture("testsrc2_mjpeg444.avi", &args) else { return };
+    let f = probe(&p).expect("probe");
+    let pool = MediaPool::new();
+    let half = Some((320, 180));
+    let n = 20;
+    for i in 0..n {
+        let t = t_of(f.frame_rate, i);
+        assert!(pool.frame8(ItemId(1), &f, t, half, FloatCurve::Srgb).is_none(), "frame {i}");
+        pool.frame_with(ItemId(1), &f, t, half, FloatCurve::Srgb).expect("frame");
+    }
+    // (plus at most the frame read ahead after the last one)
+    let frames = pool.stats().frames;
+    assert!(frames <= n as usize + 1, "{frames} entries for {n} frames");
+    // Played again, warm: every frame is cached as float at that size, which the 8-bit request
+    // takes as a hit, so nothing is read ahead.
+    settle(&pool);
+    let before = pool.stats().prefetched;
+    for i in 0..n {
+        let t = t_of(f.frame_rate, i);
+        assert!(pool.frame8(ItemId(1), &f, t, half, FloatCurve::Srgb).is_none(), "warm frame {i}");
+        pool.frame_with(ItemId(1), &f, t, half, FloatCurve::Srgb).expect("warm frame");
+    }
+    let after = pool.stats().prefetched;
+    assert_eq!(after, before, "read-ahead started for frames already cached as float");
+}
+
+/// Waits (a bounded while) until no read-ahead is decoding: the cache counters stop changing.
+fn settle(pool: &MediaPool) {
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    let (mut last, mut still) = (pool.stats(), 0);
+    while still < 10 && Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let now = pool.stats();
+        still = if now == last { still + 1 } else { 0 };
+        last = now;
+    }
+}
+
+/// #4782: a 10-bit 4:2:0 movie's frames (VP9 here) at Half are scaled by the pool as an 8-bit
+/// movie's are, but they are not 8-bit levels at that size (nor at full size): its float frames
+/// keep the extra bits.
+#[test]
+fn ten_bit_frames_at_reduced_sizes_are_not_8_bit_levels() {
+    let args = ["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=1", "-c:v", "libvpx-vp9", "-profile:v", "2", "-pix_fmt", "yuv420p10le"];
+    let Some(p) = try_ffmpeg_fixture("vp9_10bit_420.webm", &args) else { return };
+    let f = probe(&p).expect("probe");
+    let pool = MediaPool::new();
+    let half = (f.width / 2, f.height / 2);
+    let Some(float) = pool.frame_with(ItemId(1), &f, Tick::ZERO, Some(half), FloatCurve::Srgb) else {
+        crate::ffmpeg_skip("this build cannot decode 10-bit VP9: skipping");
+        return;
+    };
+    assert_eq!((float.width, float.height), half, "the pool scales 10-bit 4:2:0 frames itself");
+    let q8 = pool.frame8(ItemId(1), &f, t_of(f.frame_rate, 1), Some(half), FloatCurve::Srgb);
+    assert_eq!(q8.map(|q| (q.width, q.height)), None, "8-bit levels of a 10-bit movie at Half");
+    let full = pool.frame8(ItemId(1), &f, t_of(f.frame_rate, 2), None, FloatCurve::Srgb);
+    assert_eq!(full.map(|q| (q.width, q.height)), None, "8-bit levels of a 10-bit movie at full size");
 }
 
 #[test]
@@ -698,6 +832,332 @@ fn vector_documents_are_importable() {
     for ext in effectcraft_pdf::EXTENSIONS {
         for name in [format!("art.{ext}"), format!("ART.{}", ext.to_uppercase())] {
             assert!(effectcraft_media::is_importable(&Path::new("/media").join(&name)), "{name}");
+        }
+    }
+}
+
+#[test]
+fn mpeg2_picture_clock_preserves_sparse_ps_and_regular_ts() {
+    // Synthetic brightness ramp and a single impulse 250 ms into the sound.
+    for (name, fps, offset_ms, tracks) in [
+        ("clock-silent.mpg", 25, 0, 0),
+        ("clock-sound.mpg", 25, 0, 1),
+        ("clock-25.ts", 25, 0, 1),
+        ("clock-24.ts", 24, 0, 1),
+        ("clock-late.ts", 25, 200, 1),
+        ("clock-early.ts", 25, -100, 1),
+        ("clock-multi.ts", 25, 0, 2),
+    ] {
+        let ramp = format!("nullsrc=size=160x96:rate={fps}:duration=1,geq=lum=20+8*N:cb=128:cr=128");
+        let offset = format!("{offset_ms}ms");
+        let mut args = vec!["-f", "lavfi", "-i", &ramp];
+        if tracks > 0 {
+            args.extend(["-itsoffset", &offset, "-f", "lavfi", "-i", "aevalsrc='eq(n,12000)':s=48000:d=1"]);
+        }
+        args.extend(["-map", "0:v", "-c:v", "mpeg2video", "-g", "10", "-bf", "0"]);
+        if tracks > 0 {
+            args.extend(["-map", "1:a", "-c:a", "mp2", "-b:a", "192k"]);
+        }
+        if tracks == 2 {
+            args.extend(["-map", "1:a"]);
+        }
+        let Some(path) = ffmpeg_fixture(name, &args) else { return };
+        let disk = probe(&path).expect("probe file");
+        let bytes: Arc<[u8]> = std::fs::read(&path).unwrap().into();
+        let checked_disk = effectcraft_media::probe_picture_clock(&disk.path, std::fs::File::open(&path).unwrap());
+        let checked_memory = effectcraft_media::probe_picture_clock_bytes(name, bytes.clone());
+        let browser = effectcraft_media::probe_picture_clock_bytes_outcome(name, bytes.clone()).unwrap();
+        assert_eq!(browser.mpeg_picture_clock, tracks != 2, "{name}");
+        if tracks == 2 {
+            assert_eq!(disk.codec, "MPEG-2", "{name} must stay on the shared reader");
+            for result in [checked_disk, checked_memory] {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("Replace Footage"), "{error}");
+            }
+            // The decoder opened it: an unsupported clock is a result, not a failed read.
+            let outcome = effectcraft_media::probe_picture_clock_outcome(&disk.path, std::fs::File::open(&path).unwrap()).unwrap();
+            assert!(!outcome.mpeg_picture_clock, "{name}");
+            continue;
+        }
+        let kept = effectcraft_media::probe_picture_clock_outcome(&disk.path, std::fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(kept, disk, "{name}");
+        let memory = probe_bytes(name, bytes.clone()).expect("probe bytes");
+        assert_eq!(checked_disk.unwrap(), disk, "{name}");
+        // A path is just the recorded name. A decoder must not need it to exist.
+        let alias = format!("unmapped-{name}");
+        let by_handle = effectcraft_media::probe_picture_clock(&alias, std::fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(by_handle, Footage { path: alias, ..disk.clone() });
+        assert_eq!(checked_memory.unwrap(), memory, "{name}");
+        for (footage, from_bytes) in [(disk, false), (memory, true)] {
+            let pool = MediaPool::new();
+            if from_bytes {
+                pool.add_bytes(name, bytes.clone());
+            }
+            assert_eq!(footage.frame_rate, FrameRate::new(fps, 1));
+            assert_eq!(footage.duration, Tick(TICKS_PER_SECOND));
+            assert_eq!(footage.has_audio, tracks > 0, "{name}");
+            if tracks > 0 {
+                let samples = pool.audio_samples(&footage, Tick::ZERO, 48_000, 48_000);
+                let (peak, value) = samples.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap();
+                assert!(value.abs() > 0.01, "{name}");
+                if name.ends_with(".ts") {
+                    // Stereo output. Allow rounding between 90 kHz timestamps and 48 kHz samples.
+                    let expected = (250 + offset_ms) * 48;
+                    assert!((peak / 2).abs_diff(expected as usize) <= 2, "{name}: peak at {}, expected {expected}", peak / 2);
+                }
+            }
+            let level = |n| pool.frame_at(&footage, t_of(footage.frame_rate, n)).expect("picture").data[0][0];
+            let last = level(fps - 1);
+            let levels: Vec<_> = (0..fps).map(level).collect();
+            assert!(levels.windows(2).all(|w| w[0] < w[1]), "{name}: {levels:?}");
+            assert_eq!(last, levels[(fps - 1) as usize]);
+        }
+    }
+}
+
+#[test]
+fn mpeg2_picture_clock_reports_rejected_program_stream_audio() {
+    let name = "clock-dts.mpg";
+    let ramp = "nullsrc=size=160x96:rate=25:duration=1,geq=lum=20+8*N:cb=128:cr=128";
+    let tone = "sine=frequency=440:sample_rate=48000:duration=1";
+    let mut args = vec!["-f", "lavfi", "-i", ramp, "-f", "lavfi", "-i", tone];
+    args.extend(["-c:v", "mpeg2video", "-g", "10", "-bf", "0", "-c:a", "dca", "-strict", "-2", "-f", "vob"]);
+    let Some(path) = try_ffmpeg_fixture(name, &args) else { return };
+    let bytes: Arc<[u8]> = std::fs::read(&path).unwrap().into();
+    #[cfg(any(unix, windows))]
+    for picture in [false, true] {
+        let file = std::fs::File::open(&path).unwrap();
+        let (_, note) = effectcraft_media::probe_relink_file_noting(path.to_str().unwrap(), file, picture).unwrap();
+        assert!(note.unwrap().contains("DTS"));
+    }
+    let (_, note) = effectcraft_media::probe_noting_with_origin(&path, false).unwrap();
+    assert!(note.unwrap().contains("DTS"));
+    for (footage, warning) in [effectcraft_media::probe_noting(&path).unwrap(), effectcraft_media::probe_bytes_noting(name, bytes).unwrap()] {
+        assert!(footage.mpeg_picture_clock);
+        assert!(!footage.has_audio, "a rejected track must not become silent audio");
+        let warning = warning.expect("the rejected track must be reported");
+        assert!(warning.contains("DTS") && warning.contains("sound"), "{warning}");
+    }
+}
+
+#[test]
+fn mpeg2_picture_clock_keeps_the_reader_of_saved_program_stream_analyses() {
+    let name = "clock-silent.mpg";
+    let ramp = "nullsrc=size=160x96:rate=25:duration=1,geq=lum=20+8*N:cb=128:cr=128";
+    let Some(path) = ffmpeg_fixture(name, &["-f", "lavfi", "-i", ramp, "-c:v", "mpeg2video", "-g", "10", "-bf", "0"]) else { return };
+    let bytes: Arc<[u8]> = std::fs::read(&path).unwrap().into();
+    for memory in [false, true] {
+        let (fresh, old) = if memory {
+            (probe_bytes(name, bytes.clone()).unwrap(), effectcraft_media::probe_bytes_noting_with_origin(name, bytes.clone(), false).unwrap().0)
+        } else {
+            (probe(&path).unwrap(), effectcraft_media::probe_with_origin(&path, false).unwrap())
+        };
+        assert_eq!(old.codec, "MPEG-2", "reloading the edit must retain the original reader");
+        assert!(!old.mpeg_picture_clock);
+        assert!(fresh.mpeg_picture_clock);
+        // Keep all metadata identical apart from the clock. Existing stabilization
+        // and tracking data describes the pictures returned by the original index.
+        let legacy = Footage { mpeg_picture_clock: false, ..fresh.clone() };
+        for order in [[&legacy, &fresh], [&fresh, &legacy]] {
+            let pool = MediaPool::new();
+            if memory {
+                pool.add_bytes(name, bytes.clone());
+            }
+            let level = |f: &Footage, n| pool.frame_at(f, t_of(f.frame_rate, n)).unwrap().data[0][0];
+            for f in order {
+                level(f, 1);
+            }
+            assert_eq!(level(&legacy, 0), level(&legacy, 1));
+            assert!(level(&fresh, 0) < level(&fresh, 1));
+        }
+    }
+}
+
+fn check_clock_problems(pool: &MediaPool, saved: &Footage, reloaded: &Footage, memory: bool) {
+    assert_eq!(reloaded.path, saved.path);
+    let t = t_of(saved.frame_rate, 5);
+    for legacy_first in [false, true] {
+        if legacy_first {
+            pool.frame_at(reloaded, t).unwrap();
+        }
+        assert!(pool.frame_at(saved, t).is_err());
+        let reason = pool.problem(saved).expect("saved picture clock needs reload");
+        assert!(reason.starts_with("MPEG picture timing changed") && reason.contains("Reload"), "{reason}");
+        assert_eq!(pool.problem(reloaded), None, "memory={memory}, legacy_first={legacy_first}");
+        pool.frame_at(reloaded, t).unwrap();
+        assert_eq!(pool.problem(reloaded), None);
+        assert_eq!(pool.problem(saved), Some(reason));
+        pool.forget(&saved.path);
+        assert_eq!(pool.problem(saved), None);
+    }
+}
+
+#[test]
+fn mpeg2_picture_clock_keeps_saved_ts_edits_at_the_earliest_pts() {
+    use effectcraft_color::Label;
+    use effectcraft_project::{ItemKind, Project};
+
+    // Own ramp and impulses. MP2 adds 481 samples of delay, so advance the
+    // input by another 1439 samples to lead picture zero by exactly one frame.
+    let name = "clock-origin-25.ts";
+    let ramp = "nullsrc=size=160x96:rate=25:duration=1,geq=lum=20+8*N:cb=128:cr=128";
+    let sound = "aevalsrc='0.5*eq(n,480)+eq(n,12000)':s=48000:d=1";
+    let mut args = vec!["-f", "lavfi", "-i", ramp, "-itsoffset", "-0.029979", "-f", "lavfi", "-i", sound];
+    args.extend(["-map", "0:v", "-c:v", "mpeg2video", "-g", "10", "-bf", "0", "-map", "1:a", "-c:a", "mp2", "-b:a", "192k"]);
+    let Some(path) = ffmpeg_fixture(name, &args) else { return };
+    let bytes: Arc<[u8]> = std::fs::read(&path).unwrap().into();
+    #[cfg(any(unix, windows))]
+    {
+        let mut expected = effectcraft_media::probe_with_origin(&path, false).unwrap();
+        expected.path = "different-name.ts".into();
+        let by_handle = effectcraft_media::probe_relink_file(&expected.path, std::fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(by_handle, expected);
+        assert!(!by_handle.mpeg_picture_clock);
+    }
+    let index = craft_media::mpegts::open(&*bytes).unwrap();
+    let first = |i: usize| index.streams[i].pts_range().unwrap().0;
+    assert_eq!(first(0) - first(1), 3600);
+
+    // One trailing byte disqualifies the picture clock without changing the index,
+    // rate or duration. Playback must not substitute the other clock before reload.
+    let mut padded = bytes.to_vec();
+    padded.push(0);
+    let dir = tempfile::tempdir().unwrap();
+    let changed = dir.path().join(name);
+    std::fs::write(&changed, &padded).unwrap();
+    for memory in [false, true] {
+        let pool = MediaPool::new();
+        let mut saved = probe(&path).unwrap();
+        let reloaded = if memory {
+            let data: Arc<[u8]> = padded.clone().into();
+            pool.add_bytes(name, data.clone());
+            saved.path = name.into();
+            effectcraft_media::probe_bytes_noting_with_origin(name, data, true).unwrap().0
+        } else {
+            saved.path = changed.to_string_lossy().into_owned();
+            effectcraft_media::probe_with_origin(&changed, true).unwrap()
+        };
+        assert!(saved.mpeg_picture_clock);
+        assert_eq!(reloaded.duration, saved.duration);
+        assert_eq!(reloaded.frame_rate, saved.frame_rate);
+        assert!(!reloaded.mpeg_picture_clock);
+        check_clock_problems(&pool, &saved, &reloaded, memory);
+    }
+
+    for (probe_result, memory) in [(probe(&path), false), (probe_bytes(name, bytes.clone()), true)] {
+        let mut project = Project::default();
+        let id = project.add_item(name, Label::Aqua, None, ItemKind::Footage(probe_result.unwrap()));
+        let saved = project.to_json_compact();
+        let load = |json: &str| {
+            let p = Project::from_json(json).unwrap();
+            let ItemKind::Footage(f) = &p.item(id).unwrap().kind else { panic!("expected footage") };
+            f.clone()
+        };
+        let fresh = load(&saved);
+        // The old span (24 intervals + audio lead) was also exactly one second.
+        let legacy = load(&saved.replace(r#","mpeg_picture_clock":true"#, ""));
+        assert_eq!(fresh.duration, Tick(TICKS_PER_SECOND));
+        assert_eq!(legacy.duration, fresh.duration);
+        for order in [[&legacy, &fresh], [&fresh, &legacy]] {
+            let pool = MediaPool::new();
+            if memory {
+                pool.add_bytes(name, bytes.clone());
+            }
+            let level = |f: &Footage, n| pool.frame_at(f, t_of(f.frame_rate, n)).unwrap().data[0][0];
+            for f in order {
+                level(f, 5);
+            }
+            assert_eq!(level(&legacy, 5), level(&fresh, 4));
+            assert!(level(&legacy, 5) < level(&fresh, 5));
+            let last = level(&fresh, 24);
+            let levels: Vec<_> = (0..25).map(|n| level(&fresh, n)).collect();
+            assert!(levels.windows(2).all(|w| w[0] < w[1]));
+            assert_eq!(levels[24], last);
+
+            let samples = |f: &Footage| pool.audio_samples(f, Tick::ZERO, 48_000, 48_000);
+            let peak = |s: &[f32]| s.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0 / 2;
+            let old = samples(&legacy);
+            let new = samples(&fresh);
+            assert!(old[..3840].iter().any(|x| x.abs() > 0.01));
+            assert!(new[..3840].iter().all(|x| x.abs() < 0.01));
+            assert_eq!(peak(&old), peak(&new) + 1920);
+            if !memory {
+                // Seed a pre-upgrade conform, then force both items through the warm cache.
+                let folder = tempfile::tempdir().unwrap();
+                pool.set_conform_folder(Some(folder.path().into()));
+                // Distinguish cache hits from a fresh decode, which would otherwise
+                // produce the same samples. Opening once per clock verifies identity.
+                let (mut old, mut new) = (old, new);
+                old[0] += 0.25;
+                new[0] -= 0.25;
+                let file = pool.conformed_path(&legacy.path, 48_000).unwrap();
+                std::fs::write(&file, old.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+                // Seed the other clock directly too. The warm reader must
+                // select the right samples without racing a background write.
+                let picture = pool.conformed_path_for(&fresh, 48_000).unwrap();
+                assert_ne!(file, picture);
+                std::fs::write(picture, new.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+                let warm = MediaPool::new();
+                warm.set_conform_folder(Some(folder.path().into()));
+                for (edit, expected) in [(&legacy, old), (&fresh, new)] {
+                    let before = warm.stats().opened;
+                    assert_eq!(warm.audio_samples(edit, Tick::ZERO, 48_000, 48_000), expected);
+                    assert!(warm.stats().opened - before <= 1);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mpeg2_picture_clock_falls_back_to_the_index_for_inconsistent_sequences() {
+    // Generate small I pictures so the last PS packet holds several pictures
+    // under one timestamp. Leave every PES timestamp and picture header intact.
+    for name in ["clock-change.mpg", "clock-change.ts"] {
+        let ramp = "nullsrc=size=160x96:rate=25:duration=1,geq=lum=20+8*N:cb=128:cr=128";
+        let Some(path) = ffmpeg_fixture(name, &["-f", "lavfi", "-i", ramp, "-c:v", "mpeg2video", "-g", "1", "-bf", "0"]) else { return };
+        let mut bytes = std::fs::read(path).unwrap();
+        let file = craft_media::mpegts::open(bytes.as_slice()).unwrap();
+        let units = &file.streams[0].units;
+        let changed = &units[units.len() - 2];
+        assert!(changed.picture.unwrap().sequence_header);
+        if name.ends_with(".mpg") {
+            assert!(changed.pts.is_none());
+            assert!(units.iter().filter_map(|u| u.pts).count() >= 2);
+        }
+        // Keep the first and last rates equal so checking just the endpoints fails.
+        let (pos, _) = bytes.windows(4).enumerate().rev().filter(|(_, w)| *w == [0, 0, 1, 0xb3]).nth(1).unwrap();
+        assert_eq!(bytes[pos + 7] & 15, 3);
+        assert!(probe_bytes(name, bytes.clone().into()).unwrap().mpeg_picture_clock);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        let ext = pos + bytes[pos..].windows(4).position(|w| w == [0, 0, 1, 0xb5]).unwrap();
+        for offset in [pos + 7, ext + 3] {
+            let original = bytes[offset];
+            // Change 25 to 24 fps, or remove the sequence extension.
+            bytes[offset] = if offset == pos + 7 { (original & 0xf0) | 2 } else { 0xb2 };
+            std::fs::write(&path, &bytes).unwrap();
+            let data: Arc<[u8]> = bytes.clone().into();
+            let indexed = effectcraft_media::probe_with_origin(&path, false).unwrap();
+            let fresh = probe(&path).unwrap();
+            assert_eq!(fresh, indexed, "{name} at {offset}");
+            let memory = probe_bytes(name, data.clone()).unwrap();
+            assert_eq!(memory, effectcraft_media::probe_bytes_noting_with_origin(name, data.clone(), false).unwrap().0);
+            assert!(!fresh.mpeg_picture_clock && !memory.mpeg_picture_clock);
+            assert!(MediaPool::new().frame_at(&fresh, Tick::ZERO).is_ok());
+            // A saved picture-clock edit cannot silently change clocks.
+            assert!(!effectcraft_media::probe_picture_clock_bytes_outcome(name, data.clone()).unwrap().mpeg_picture_clock);
+            assert!(effectcraft_media::probe_picture_clock_bytes(name, data).is_err());
+            let checked = effectcraft_media::probe_picture_clock(path.to_str().unwrap(), std::fs::File::open(&path).unwrap());
+            assert!(checked.is_err(), "{name} at {offset}");
+            // Recovery tells this proven mismatch from a failed read and tries other copies.
+            let outcome = effectcraft_media::probe_picture_clock_outcome(path.to_str().unwrap(), std::fs::File::open(&path).unwrap()).unwrap();
+            assert!(!outcome.mpeg_picture_clock, "{name} at {offset}");
+            // A file the decoder cannot open stays an error.
+            let junk = dir.path().join("junk.ts");
+            std::fs::write(&junk, b"not media").unwrap();
+            assert!(effectcraft_media::probe_picture_clock_outcome(junk.to_str().unwrap(), std::fs::File::open(&junk).unwrap()).is_err());
+            bytes[offset] = original;
         }
     }
 }

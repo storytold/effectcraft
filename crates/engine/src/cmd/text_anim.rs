@@ -49,14 +49,22 @@ pub(super) fn per_char_on(l: &Layer) -> bool {
     l.props.prop("text/perChar3d").is_some_and(|p| p.value.as_bool())
 }
 
-/// The animator a command targets: `animator` (uid or 1-based index; a uid match wins, so an
-/// animator whose uid equals an index is picked over the one at that position), else the animator
+/// The animator a command targets: `animator` (`"@uid"`, which names that uid and no other;
+/// or a uid or 1-based index, where a uid match wins, so an animator whose uid equals an index is
+/// picked over the one at that position), else the animator
 /// holding a selected property, else the last one.
 fn animator_uid(s: &Session, l: &Layer, p: &Value, cmd: &str) -> Result<u64> {
     let anims = l.props.group("text/animators").ok_or_else(|| bad(cmd, "not a text layer"))?;
     let list: Vec<&PropGroup> = anims.groups().collect();
     if let Some(v) = p.get("animator") {
-        let n = v.as_u64().ok_or_else(|| bad(cmd, "`animator` must be a uid or 1-based index"))?;
+        if let Some(r) = super::id_ref(v) {
+            return list
+                .iter()
+                .find(|g| Some(g.uid) == r.uid())
+                .map(|g| g.uid)
+                .ok_or_else(|| bad(cmd, format!("no animator {v}: no animator of the layer has that uid")));
+        }
+        let n = v.as_u64().ok_or_else(|| bad(cmd, "`animator` must be a uid, \"@uid\" or 1-based index"))?;
         if let Some(g) = list.iter().find(|g| g.uid == n) {
             return Ok(g.uid);
         }
