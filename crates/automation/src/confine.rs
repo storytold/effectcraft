@@ -148,6 +148,9 @@ const READS: &[(&str, &[&str])] = &[
     ("file.checkOutput", &["path"]),
     // Reads the template at `path`; what it writes is in `MIXED_WRITES`.
     ("templates.create", &["path"]),
+    // Applies a user animation preset from this path (a serialized `target` with a user-preset
+    // id is an absolute string and is checked by the general absolute-path rule).
+    ("quickLauncher.apply", &["userPreset"]),
 ];
 
 /// Commands that read some parameters (listed in [`READS`]) and write others.
@@ -168,6 +171,7 @@ const WRITES: &[(&str, &[&str])] = &[
     ("comp.saveFrameAs", &["path"]),
     ("comp.saveFrameAsPsd", &["path"]),
     ("comp.saveFrameAsExr", &["path"]),
+    ("quickLauncher.exportCapture", &["path"]),
     ("anim.savePreset", &["path"]),
     ("view.exportGuides", &["path"]),
     ("render.saveCurrentPreview", &["path"]),
@@ -948,6 +952,10 @@ mod tests {
         "prop.setExpression",
         "prop.toggleAnimation",
         "prop.toggleKey",
+        // `target` names an effect/preset target to remember, not a file the command opens;
+        // an absolute user-preset path in it is still checked by the absolute-path rule, and
+        // `quickLauncher.apply` checks the path when it actually reads the preset.
+        "quickLauncher.favorite",
         "track.new",
         "track.property",
         "track.setTarget",
