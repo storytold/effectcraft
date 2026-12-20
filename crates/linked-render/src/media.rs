@@ -126,10 +126,14 @@ pub(super) fn validate(project: &mut Project, comps: &[ItemId], root: &ProjectRo
         // The linked render keeps the current Proxy Use, so an enabled proxy with pictures is
         // drawn instead of the footage (`Renderer::proxy_for`). An original that is offline or
         // outside the project then goes offline here, as in the desktop viewer, instead of
-        // refusing the render. Reads that still need it (audio, effects) find it missing.
+        // refusing the render. The linked audio mix still reads the original, so an original
+        // with audio stays required instead of going silent.
         let proxy_picture = matches!(item.kind, ItemKind::Footage(_)) && item.proxy.as_deref().is_some_and(|px| px.enabled && px.footage.has_video);
         let source = match &mut item.kind {
-            ItemKind::Footage(f) => Some((f, proxy_picture)),
+            ItemKind::Footage(f) => {
+                let optional = proxy_picture && !f.has_audio;
+                Some((f, optional))
+            }
             _ => None,
         };
         let proxy = item.proxy.as_deref_mut().filter(|px| px.enabled).map(|px| (&mut px.footage, false));
@@ -386,10 +390,10 @@ mod tests {
         let path = dir.path().join("linked.ecproj");
         std::fs::write(dir.path().join("proxy.png"), b"proxy")?;
         let still = |path: &str| Footage { kind: FootageKind::Still, path: path.into(), has_video: true, width: 32, height: 24, ..Default::default() };
-        let project = |proxy: &str, enabled: bool| {
+        let project = |proxy: &str, enabled: bool, has_audio: bool| {
             let mut p = Project::default();
             let mut comp = Comp::new(32, 24, FrameRate::FPS_30, Tick::from_seconds_f64(1.));
-            let plate = p.add_item("Plate", Label::None, None, ItemKind::Footage(still("offline.png")));
+            let plate = p.add_item("Plate", Label::None, None, ItemKind::Footage(Footage { has_audio, ..still("offline.png") }));
             if let Some(item) = p.item_mut(plate) {
                 item.proxy = Some(Box::new(Proxy { footage: still(proxy), enabled }));
             }
@@ -402,12 +406,13 @@ mod tests {
             Some(ItemKind::Footage(f)) => f.missing,
             _ => false,
         };
-        let (mut p, comp, plate) = project("proxy.png", true);
+        let (mut p, comp, plate) = project("proxy.png", true, false);
         assert!(validate(&mut p, &[comp], &ProjectRoot::new(&path)?)?);
         assert!(original(&p, plate), "the unused original goes offline");
-        for (proxy, enabled) in [("proxy.png", false), ("missing-proxy.png", true)] {
-            let (mut p, comp, _) = project(proxy, enabled);
-            assert!(validate(&mut p, &[comp], &ProjectRoot::new(&path)?).is_err(), "{proxy} enabled={enabled}");
+        // An unused proxy, a missing proxy, and an original whose audio is still mixed.
+        for (proxy, enabled, audio) in [("proxy.png", false, false), ("missing-proxy.png", true, false), ("proxy.png", true, true)] {
+            let (mut p, comp, _) = project(proxy, enabled, audio);
+            assert!(validate(&mut p, &[comp], &ProjectRoot::new(&path)?).is_err(), "{proxy} enabled={enabled} audio={audio}");
         }
         Ok(())
     }
