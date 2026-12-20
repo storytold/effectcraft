@@ -11,7 +11,9 @@ use crate::{EngineError, Result, Session};
 
 /// Commands that can't run inside a batch (they nest batches), besides the commands that run
 /// scripts ([`super::scripts::RUNS_SCRIPTS`]).
-const NOT_IN_BATCH: &[&str] = &["engine.batch"];
+/// Commands that can't run inside a batch: nested batches, scripts, and gallery commands whose
+/// disk effects (a created/exported/deleted snapshot) an atomic rollback cannot undo.
+const NOT_IN_BATCH: &[&str] = &["engine.batch", "quickLauncher.capture", "quickLauncher.exportCapture", "quickLauncher.deleteCaptures"];
 
 /// Resolve a `$N` / `$N.key.0.key` reference against the results so far.
 fn reference(s: &str, results: &[Value]) -> Option<Result<Value>> {
@@ -33,7 +35,7 @@ fn reference(s: &str, results: &[Value]) -> Option<Result<Value>> {
         };
         match next {
             Some(x) => v = x,
-            None => return Some(Err(bad("engine.batch", format!("`{s}`: step {n} returned {v}, which has no `{p}`")))),
+            None => return Some(Err(bad("engine.batch", format!("`{s}`: step {n}'s result has no `{p}`")))),
         }
     }
     Some(Ok(v.clone()))
@@ -122,10 +124,11 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     s.state = state;
                     // Launcher settings are persisted by their commands, not by the project
                     // undo stack: restore the live settings and their file too, when changed.
+                    let mut restore_failure = None;
                     if s.launcher != launcher_settings {
                         s.launcher = launcher_settings;
                         if let Err(e) = crate::launcher::store(s) {
-                            log::warn!("batch rollback could not restore launcher settings: {e}");
+                            restore_failure = Some(e.to_string());
                         }
                     }
                     s.events.truncate(event_mark);
@@ -133,7 +136,10 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     s.ime_revision = s.ime_revision.max(interim_revision);
                     s.plugin_instances_stale();
                     s.bump();
-                    "; the batch was rolled back (nothing changed)".to_string()
+                    match restore_failure {
+                        Some(e) => format!("; the batch was rolled back, but launcher settings could not be saved back: {e}"),
+                        None => "; the batch was rolled back (nothing changed)".to_string(),
+                    }
                 } else {
                     fold(s, &snap, &label);
                     format!("; steps 1–{i} were applied")

@@ -79,7 +79,7 @@ All of it is available without the GUI:
 
 | Command | |
 |---|---|
-| `quickLauncher.search {query?, limit?}` | Ranked compatible results (`hits`), favorites first; an empty query lists favorites. |
+| `quickLauncher.search {query?, limit?, candidateLimit?}` | Ranked compatible results (`hits`), favorites first; an empty query lists favorites. `candidateLimit` widens the ranked candidates before filtering; `limit` stays the result count. |
 | `quickLauncher.apply {target? \| effect? \| textPreset? \| builtinPreset? \| userPreset? \| query? \| favorite?, layers?}` | Apply a result or favorite to the selected (or named) layers. |
 | `quickLauncher.favorite {target? \| query?, value?}` | Add or remove a favorite. |
 | `quickLauncher.setFavoriteShortcut {index, keys}` | Set or clear a favorite's direct shortcut (`Ctrl+Shift+9`, `Win+0`; empty clears). |
@@ -106,7 +106,9 @@ command gate, so nested `engine.batch` steps resolve and authorize launcher sele
 step's execution boundary (and a failed atomic batch restores launcher settings). On a bridge/live
 session, launcher commands that resolve a preset path are refused inside a confined batch — run
 them as direct commands — because the desktop gate cannot check this client's narrower roots at
-each step. Nested batch search/settings results are still filtered.
+each step. Nested batch search/settings results are still filtered. Gallery commands that write or
+delete snapshot files (`capture`, `exportCapture`, `deleteCaptures`) cannot run inside a batch: an
+atomic rollback cannot undo those disk effects.
 
 The code lives in `crates/engine/src/launcher/`, `crates/engine/src/cmd/launcher.rs` and
 `crates/ui-egui/src/panels/launcher.rs`.

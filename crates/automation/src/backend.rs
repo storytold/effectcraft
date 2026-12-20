@@ -226,16 +226,13 @@ impl Backend {
                 c.check_lookup(&lookup, &found)?;
             }
             if id == "quickLauncher.search" {
-                // Filter client-invisible presets before the requested limit, so they do not
-                // crowd out accessible matches.
-                let limit = self.search_limit(&params)?;
+                // Ask for extra candidates, filter client-invisible presets, then truncate to the
+                // effective limit the engine reports (current settings / resolved at execution).
                 let mut search_params = params.clone();
-                if let Some(o) = search_params.as_object_mut() {
-                    o.insert("limit".into(), json!(200));
-                }
+                widen_search_candidates(&mut search_params);
                 let mut result = self.run(id, search_params)?;
                 filter_launcher_hits(&mut result, c);
-                truncate_hits(&mut result, limit);
+                truncate_to_reported_limit(&mut result);
                 return Ok(result);
             }
         }
@@ -260,14 +257,20 @@ impl Backend {
         for step in steps.iter_mut() {
             let inner = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or("?").to_string();
             commands.push(inner.clone());
-            let inner_params = step.get("params").cloned().unwrap_or_else(|| json!({}));
+            let mut inner_params = step.get("params").cloned().unwrap_or_else(|| json!({}));
+            if inner == "quickLauncher.search" {
+                widen_search_candidates(&mut inner_params);
+                if let Some(o) = step.as_object_mut() {
+                    o.insert("params".into(), inner_params.clone());
+                }
+            }
             match inner.as_str() {
                 "quickLauncher.apply" | "quickLauncher.favorite" | "quickLauncher.setFavoriteShortcut" if !headless => {
                     return Err(Error::BadArgs(format!(
                         "`{inner}` can't run in a batch while file access is confined on a bridge/live session: run it as a direct command so its preset path is checked against this client's roots"
                     )));
                 }
-                "app.quickLauncher" if inner_params.get("favorite").and_then(Value::as_u64).is_some() => {
+                "app.quickLauncher" if inner_params.get("favorite").is_some_and(|f| !f.is_null()) => {
                     return Err(Error::BadArgs(
                         "`app.quickLauncher` with `favorite` can't run in a batch while file access is confined; use `quickLauncher.apply`".into(),
                     ));
@@ -276,16 +279,6 @@ impl Backend {
             }
         }
         Ok(())
-    }
-
-    /// The effective result limit of a search: the given `limit`, else the session's setting.
-    fn search_limit(&mut self, params: &Value) -> Result<usize> {
-        if let Some(n) = params.get("limit").and_then(Value::as_u64) {
-            return Ok(usize::try_from(n).unwrap_or(200).clamp(1, 200));
-        }
-        let settings = self.run("quickLauncher.settings", json!({}))?;
-        let max = settings.get("maxResults").and_then(Value::as_u64).unwrap_or(14);
-        Ok(usize::try_from(max).unwrap_or(14).clamp(1, 200))
     }
 
     /// A confined launcher apply by favorite index or query would let the session that resolves
@@ -610,10 +603,19 @@ fn filter_launcher_hits(result: &mut Value, c: &Confinement) {
     hits.retain(|hit| hit.get("target").is_none_or(|target| target_allowed(c, target)));
 }
 
-/// Truncate a search result's hits to `limit`.
-fn truncate_hits(result: &mut Value, limit: usize) {
+/// Ask the engine for up to 200 ranked candidates while keeping the caller's effective `limit`,
+/// so client-invisible presets can be filtered out before truncation.
+fn widen_search_candidates(params: &mut Value) {
+    if let Some(o) = params.as_object_mut() {
+        o.insert("candidateLimit".into(), json!(200));
+    }
+}
+
+/// Truncate a search result to the effective `limit` the engine reported for this call.
+fn truncate_to_reported_limit(result: &mut Value) {
+    let limit = result.get("limit").and_then(Value::as_u64).map(|n| usize::try_from(n).unwrap_or(200)).unwrap_or(200);
     if let Some(hits) = result.get_mut("hits").and_then(Value::as_array_mut) {
-        hits.truncate(limit);
+        hits.truncate(limit.clamp(1, 200));
     }
 }
 
@@ -623,7 +625,10 @@ fn filter_batch_results(result: &mut Value, c: &Confinement, commands: &[String]
     let Some(results) = result.get_mut("results").and_then(Value::as_array_mut) else { return };
     for (i, r) in results.iter_mut().enumerate() {
         match commands.get(i).map(String::as_str) {
-            Some("quickLauncher.search") => filter_launcher_hits(r, c),
+            Some("quickLauncher.search") => {
+                filter_launcher_hits(r, c);
+                truncate_to_reported_limit(r);
+            }
             Some("quickLauncher.settings") | Some("quickLauncher.setSettings") => filter_launcher_settings(r, c),
             _ => {}
         }

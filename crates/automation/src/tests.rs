@@ -2497,4 +2497,33 @@ fn confined_headless_batch_resolves_launcher_selectors_at_execution() {
         .unwrap();
     let hits = r["results"][1]["hits"].as_array().cloned().unwrap_or_default();
     assert!(!hits.is_empty() && hits.len() <= 5, "the search uses the new maxResults: {r}");
+    // A favorite reference (not just a numeric literal) is refused for app.quickLauncher in a batch.
+    assert!(
+        b.exec(
+            "engine.batch",
+            json!({"steps": [
+                {"command": "quickLauncher.settings"},
+                {"command": "app.quickLauncher", "params": {"favorite": "$1.favorites.0.index"}}
+            ]})
+        )
+        .is_err(),
+        "a referenced favorite can't bypass the batch refusal"
+    );
+    // Gallery deletion is an irreversible disk effect an atomic rollback cannot undo.
+    assert!(
+        b.exec("engine.batch", json!({"steps": [{"command": "quickLauncher.deleteCaptures", "params": {"name": "x.png"}}]})).is_err(),
+        "gallery deletion can't run in a batch"
+    );
+    // A bad reference error must not format the intermediate result (which could hold preset paths).
+    let err = b
+        .exec(
+            "engine.batch",
+            json!({"steps": [
+                {"command": "quickLauncher.setSettings", "params": {}},
+                {"command": "quickLauncher.apply", "params": {"favorite": "$1.settings.favorites.999999"}}
+            ]}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("outside.ecpreset"), "the reference error discloses no preset path: {err}");
 }

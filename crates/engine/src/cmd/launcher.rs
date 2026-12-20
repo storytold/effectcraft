@@ -27,13 +27,17 @@ fn target(p: &Value, cmd: &str) -> Result<Target> {
 fn search(s: &mut Session, p: &Value) -> Result<Value> {
     let q = str_p(p, "query").unwrap_or("").to_string();
     let limit = usize_p(p, "limit").unwrap_or(s.launcher.max_results).clamp(1, MAX_LIMIT);
+    // A confined caller may ask for more candidates than the result limit so it can filter out
+    // presets outside its own roots before truncating; `limit` stays the effective result count.
+    let candidate_limit = usize_p(p, "candidateLimit").unwrap_or(limit).clamp(limit, MAX_LIMIT);
     let profile = launcher::profile_for(s, p)?;
-    let hits = launcher::search_visible_for(s, profile, &q, limit);
+    let hits = launcher::search_visible_for(s, profile, &q, candidate_limit);
     Ok(json!({
         "query": q,
         "hits": hits,
         "hasSelection": profile.any,
         "favoritesOnly": q.trim().is_empty(),
+        "limit": limit,
     }))
 }
 
@@ -208,7 +212,7 @@ pub fn specs() -> Vec<CommandSpec> {
         query!(
             "quickLauncher.search",
             "Quick Launcher Search",
-            "{query?, limit?, layers?/layer?/comp?} — effects, plug-ins and presets compatible with the selected (or named) layers, favorites first",
+            "{query?, limit?, candidateLimit?, layers?/layer?/comp?} — effects, plug-ins and presets compatible with the selected (or named) layers, favorites first; candidateLimit widens the ranked candidates before filtering (limit stays the result count)",
             search
         ),
         cmd!(
