@@ -937,8 +937,12 @@ fn stage_log(dir: &Path, preserve_mode: bool) -> io::Result<(CleanupDir, tempfil
     let stage = CleanupDir::create(dir)?;
     let mut builder = tempfile::Builder::new();
     if !preserve_mode {
-        // Linux default ACLs can grant group access despite the umask.
-        builder.permissions(fs::Permissions::from_mode(0o664));
+        // Mode 0660, not 0664. Group write stays, so a group-shared output folder
+        // (umask 002, #5191/#5200) can still update the log. World access is
+        // removed (Sonar S2612 flags any world bit). The umask only removes bits
+        // from this request. Linux default ACLs can still grant group access
+        // despite the umask.
+        builder.permissions(fs::Permissions::from_mode(0o660));
     }
     let temp = builder.tempfile_in(&stage.path)?;
     Ok((stage, temp))
@@ -1286,8 +1290,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let reference = dir.path().join("reference");
         fs::write(&reference, b"symlink target stays intact").unwrap();
-        // Ordinary creation with only world write capped.
-        let expected = File::create(dir.path().join("mode reference")).unwrap().metadata().unwrap().mode() & !0o002;
+        // Ordinary creation masked to the 0660 request, so world access is excluded.
+        let expected = File::create(dir.path().join("mode reference")).unwrap().metadata().unwrap().mode() & 0o660;
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&reference, &link).unwrap();
         for path in [dir.path().join("new"), link.clone()] {
@@ -1338,8 +1342,9 @@ mod tests {
             let log = std::path::PathBuf::from(log);
             let dir = log.parent().unwrap();
             // On Linux a default ACL may override the child umask. Compare a
-            // normal file in this same directory, excluding only world write.
-            let expected = File::create(dir.join("reference")).unwrap().metadata().unwrap().mode() & 0o664;
+            // normal file in this same directory, masked to the 0660 request so
+            // world access is excluded.
+            let expected = File::create(dir.join("reference")).unwrap().metadata().unwrap().mode() & 0o660;
             let target = dir.join("symlink-target");
             let link = dir.join("symlink-log");
             fs::write(&target, b"symlink target stays intact").unwrap();
