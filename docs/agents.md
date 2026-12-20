@@ -236,7 +236,7 @@ timeBase: "comp", value: 0}` writes a key at comp 15.3 s (layer 4.8 s), matching
 `prop.get {layer: "A", path: "transform/opacity", time: 15.3}`.
 
 Command params are checked against each command's `params` doc. An unknown key, such as
-`layer.select {"index": 2}`, returns an error that lists the accepted keys (here `layers, add, toggle`)
+`layer.select {"index": 2}`, returns an error that lists the accepted keys (here `layers, add, toggle, keepProperties`)
 instead of being ignored.
 
 ### A typical session
