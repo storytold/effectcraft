@@ -893,9 +893,9 @@ pub(super) fn diagnostic(path: &str, data: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     if keep_mode.is_none() {
         use std::os::unix::fs::PermissionsExt;
-        // A new log is readable like an ordinary created file, never group- or
-        // world-writable: 0o644 caps the mode and the umask can only narrow it.
-        builder.permissions(fs::Permissions::from_mode(0o644));
+        // Match ordinary file creation while forbidding world write. The umask
+        // still narrows this mode, including group write when it was not granted.
+        builder.permissions(fs::Permissions::from_mode(0o664));
     }
     let mut temp = builder.tempfile_in(dir)?;
     temp.write_all(data)?;
@@ -1214,37 +1214,72 @@ mod tests {
     fn new_and_symlink_replacing_logs_use_capped_creation_permissions() {
         let dir = tempfile::tempdir().unwrap();
         let reference = dir.path().join("reference");
-        // Normal creation, capped: no group or other write, whatever the umask.
-        let expected = File::create(&reference).unwrap().metadata().unwrap().mode() & !0o022;
+        fs::write(&reference, b"symlink target stays intact").unwrap();
+        // Ordinary creation with only world write capped.
+        let expected = File::create(dir.path().join("mode reference")).unwrap().metadata().unwrap().mode() & !0o002;
         let link = dir.path().join("link");
-        std::os::unix::fs::symlink(reference, &link).unwrap();
-        for path in [dir.path().join("new"), link] {
+        std::os::unix::fs::symlink(&reference, &link).unwrap();
+        for path in [dir.path().join("new"), link.clone()] {
             diagnostic(path.to_str().unwrap(), b"log").unwrap();
-            assert_eq!(fs::symlink_metadata(path).unwrap().mode(), expected);
+            assert_eq!(fs::symlink_metadata(&path).unwrap().mode() & 0o777, expected & 0o777);
+        }
+        assert!(!fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(reference).unwrap(), b"symlink target stays intact");
+    }
+
+    #[test]
+    fn diagnostic_new_log_honors_umask_and_caps_world_write() {
+        use std::os::unix::fs::PermissionsExt;
+        // Run each umask in a child so the process-global setting cannot race
+        // other tests in this binary.
+        if let Some(log) = std::env::var_os("EFFECTCRAFT_TEST_NEW_LOG_PATH") {
+            let expected = std::env::var("EFFECTCRAFT_TEST_NEW_LOG_MODE").unwrap().parse::<u32>().unwrap();
+            let log = std::path::PathBuf::from(log);
+            let dir = log.parent().unwrap();
+            let target = dir.join("symlink-target");
+            let link = dir.join("symlink-log");
+            fs::write(&target, b"symlink target stays intact").unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            diagnostic(log.to_str().unwrap(), b"log").unwrap();
+            diagnostic(link.to_str().unwrap(), b"log").unwrap();
+            for path in [&log, &link] {
+                let mode = fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, expected, "{} mode under child umask", path.display());
+                assert_eq!(mode & 0o002, 0, "world write is always capped");
+            }
+            assert!(!fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            assert_eq!(fs::read(target).unwrap(), b"symlink target stays intact");
+            return;
+        }
+
+        for (umask, expected) in [("000", 0o664), ("002", 0o664), ("022", 0o644), ("077", 0o600)] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("shot_RenderLog.txt");
+            let out = std::process::Command::new("sh")
+                .args(["-c", "umask \"$1\"; shift; exec \"$@\"", "sh", umask])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "out::storage::tests::diagnostic_new_log_honors_umask_and_caps_world_write", "--nocapture"])
+                .env("EFFECTCRAFT_TEST_NEW_LOG_PATH", &log)
+                .env("EFFECTCRAFT_TEST_NEW_LOG_MODE", expected.to_string())
+                .output()
+                .unwrap();
+            let output = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && output.contains("1 passed"), "umask {umask} child failed:\n{output}");
         }
     }
 
     #[test]
-    fn diagnostic_new_log_is_not_group_or_world_writable() {
+    fn existing_render_log_updates_preserve_its_mode() {
         use std::os::unix::fs::PermissionsExt;
-        // The child runs under a permissive umask, where an uncapped mode would
-        // land group- and world-writable; setting it here would race other tests.
-        if let Some(log) = std::env::var_os("EFFECTCRAFT_TEST_NEW_LOG_MODE") {
-            diagnostic(log.to_str().unwrap(), b"log").unwrap();
-            assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o644);
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("shot_RenderLog.txt");
-        let out = std::process::Command::new("sh")
-            .args(["-c", "umask 000; exec \"$0\" \"$@\""])
-            .arg(std::env::current_exe().unwrap())
-            .args(["--exact", "out::storage::tests::diagnostic_new_log_is_not_group_or_world_writable", "--nocapture"])
-            .env("EFFECTCRAFT_TEST_NEW_LOG_MODE", &log)
-            .output()
-            .unwrap();
-        let output = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        assert!(out.status.success() && output.contains("1 passed"), "the permissive-umask child failed:\n{output}");
+        let path = dir.path().join("existing_RenderLog.txt");
+        for mode in [0o600, 0o664] {
+            fs::write(&path, b"old log").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            diagnostic(path.to_str().unwrap(), b"new log").unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, mode);
+            assert_eq!(fs::read(&path).unwrap(), b"new log");
+        }
     }
 
     #[test]
