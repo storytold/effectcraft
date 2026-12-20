@@ -999,7 +999,7 @@ Property.prototype.property = function () { return null; };
   P.setValueAtTime = function (t, v) {
     var info = this.__info();
     t = __num(t, "time");
-    __call("prop.addKey", this.__ref({ time: this.__layer.__layerTime(t), value: this.__toEngine(v, info, t) }));
+    __call("prop.addKey", this.__ref({ time: t, timeBase: "comp", snapToFrame: false, value: this.__toEngine(v, info, t) }));
   };
   P.setValuesAtTimes = function (ts, vs) {
     if (!(ts instanceof Array) || !(vs instanceof Array) || ts.length !== vs.length) throw __err("setValuesAtTimes: times and values must be arrays of the same length");
@@ -1011,8 +1011,7 @@ Property.prototype.property = function () { return null; };
   };
   P.addKey = function (t) {
     t = __num(t, "time");
-    __call("prop.addKey", this.__ref({ time: this.__layer.__layerTime(t) }));
-    return this.nearestKeyIndex(t);
+    return __call("prop.addKey", this.__ref({ time: t, timeBase: "comp", snapToFrame: false })).index + 1;
   };
   P.nearestKeyIndex = function (t) {
     var k = this.__keys(), best = 0, d = Infinity;
@@ -1206,11 +1205,6 @@ Layer.prototype = {
     return o;
   },
   __switch: function (sw, v) { __call("layer.setSwitch", this.__p({ "switch": sw, value: !!v })); },
-  // Comp seconds → layer seconds (keyframe times are layer time).
-  __layerTime: function (t) {
-    var i = this.__info();
-    return (t - i.startTime) * 100 / (i.stretch || 100);
-  },
   toString: function () { return "[object " + this.__kind + "]"; },
   get id() { return this.__id; },
   get name() { return this.__info().name; },
@@ -1264,7 +1258,7 @@ Layer.prototype = {
   set selected(v) {
     var sel = this.containingComp.__info().selectedLayers;
     var on = sel.indexOf(this.__id) >= 0;
-    if (!!v !== on) __call("layer.select", { comp: this.__comp, layers: [this.__id], toggle: true });
+    if (!!v !== on) __call("layer.select", { comp: this.__comp, layers: [this.__id], toggle: true, keepProperties: true });
   },
   get selectedProperties() {
     var c = this.containingComp.__info().selectedProperties, out = [];
@@ -2118,7 +2112,7 @@ var app = {
   endUndoGroup: function () { __undo("end", ""); },
   beginSuppressDialogs: function () {},
   endSuppressDialogs: function () {},
-  purge: function () { __call("edit.purge", { what: "all" }); },
+  purge: function () { __call("edit.purge", { what: "all", wait: true }); },
   findMenuCommandId: function (name) {
     // Well-known After Effects ids must not shift when EffectCraft registers a command.
     if (String(name) === "Undo") return 16;

@@ -41,6 +41,7 @@ use rayon::prelude::*;
 
 mod accel;
 mod footage;
+mod footage_view;
 mod frames;
 mod fx_host;
 mod layers;
@@ -49,18 +50,20 @@ mod pipeline;
 
 pub use accel::{Accelerator, Backend, FrameMemory, FxStep, FxTarget};
 pub use footage::{
-    CancellableFootage, FloatCurve, FootageSource, LocalizeConfig, LocalizeReport, NoFootage, is_vector_footage, missing_item_problem, vector_fit,
+    CancellableFootage, FloatCurve, FootageSource, LocalizeConfig, LocalizeReport, NoFootage, RenderRead, continuously_rasterised, is_vector_footage,
+    missing_item_problem, vector_fit,
 };
+pub use footage_view::FootageView;
 pub use frames::{
-    adaptive_samples, blend_frames, cineon_frame, content_bounds, extended_region, field_frame, frame_position, frame_size, interpret_pixels, kurbo_path,
-    mix_window, render_frame, roi_inside,
+    adaptive_samples, blend_frames, cineon_frame, content_bounds, extended_region, field_frame, footage_analysis_frame, frame_position, frame_size,
+    interpret_pixels, kurbo_path, mix_window, render_frame, roi_inside,
 };
 #[cfg(test)]
 use fx_host::FxHost;
 use fx_host::MAX_FX_DEPTH;
 pub(crate) use fx_host::comp_scene;
 pub use fx_host::essential_overrides;
-pub use layers::{Placement, StyledLayer};
+pub use layers::{Placement, StyledLayer, StyledPlacement};
 pub(crate) use opts::Collapse3d;
 pub use opts::{LayerTiming, RenderOpts};
 use opts::{MAX_THROUGH, Through};
@@ -71,6 +74,10 @@ pub use pipeline::{Collapsed, FootagePicture, MediaOverride, PropertyOverride};
 pub const MAX_COLLAPSE_DEPTH: usize = 12;
 
 pub struct Renderer<'a> {
+    /// First failed vector draw with no usable fallback, or required movie (footage, movie
+    /// proxy or composition proxy) that gave no frame, shared by the frames and nested
+    /// renderers of a strict export. Preview leaves this unset.
+    pub vector_failure: Option<&'a std::sync::OnceLock<String>>,
     pub project: &'a Project,
     pub footage: &'a dyn FootageSource,
     pub expr: Option<&'a dyn ExprHost>,
