@@ -196,6 +196,9 @@ fn same_content_sees_allocated_ids_and_comp_edits() {
     let mut r = p.clone();
     r.settings.bit_depth = crate::BitDepth::Bpc16;
     assert!(!r.same_content(&p));
+    let mut r = p.clone();
+    r.item_mut(cid).unwrap().linked_input = true;
+    assert!(!r.same_content(&p), "the linked input marker is saved content");
 }
 
 #[test]

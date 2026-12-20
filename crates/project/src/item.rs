@@ -355,7 +355,7 @@ impl Project {
                 (ItemKind::Comp(x), ItemKind::Comp(y)) => Arc::ptr_eq(x, y) || x == y,
                 (x, y) => x == y,
             };
-            kind && a.id == b.id && a.name == b.name && a.label == b.label && a.comment == b.comment && a.parent == b.parent && a.proxy == b.proxy
+            kind && a.id == b.id && a.name == b.name && a.label == b.label && a.comment == b.comment && a.parent == b.parent && a.linked_input == b.linked_input && a.proxy == b.proxy
         };
         self.schema == other.schema
             && self.next_id == other.next_id
