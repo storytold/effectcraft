@@ -59,6 +59,9 @@ pub enum ShortcutTarget {
 #[derive(Clone, Debug)]
 pub struct ShortcutDraft {
     pub target: ShortcutTarget,
+    /// For a favorite draft, the target it edits, so the draft follows the favorite when its
+    /// list position shifts after a removal (or closes when that favorite is removed).
+    pub favorite_target: Option<Value>,
     /// Ctrl, Win (Cmd on macOS), Alt, Shift.
     pub mods: [bool; 4],
     pub key: String,
@@ -67,7 +70,7 @@ pub struct ShortcutDraft {
 
 impl ShortcutDraft {
     fn new(target: ShortcutTarget) -> ShortcutDraft {
-        ShortcutDraft { target, mods: [false; 4], key: String::new(), error: None }
+        ShortcutDraft { target, favorite_target: None, mods: [false; 4], key: String::new(), error: None }
     }
 }
 
@@ -594,13 +597,14 @@ pub fn show_gallery(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let selected_index = selected.as_ref().and_then(|f| captures.iter().position(|c| &c.file == f));
     let mut action: Option<GalleryAction> = None;
 
-    // Keyboard: Up / Down select, Delete removes, Cmd/Ctrl+C copies.
+    // Keyboard: Up / Down select, Delete removes, Cmd/Ctrl+C copies. A native copy arrives as
+    // `Event::Copy` (not a pressed C key); the dialog skips the app's key dispatcher.
     let (up, down, delete, copy) = ctx.input(|i| {
         (
             i.key_pressed(egui::Key::ArrowUp),
             i.key_pressed(egui::Key::ArrowDown),
             i.key_pressed(egui::Key::Delete),
-            i.modifiers.command && i.key_pressed(egui::Key::C),
+            i.events.iter().any(|e| matches!(e, egui::Event::Copy)) || (i.modifiers.command && i.key_pressed(egui::Key::C)),
         )
     });
     let mut focus_list_row = false;
@@ -612,13 +616,12 @@ pub fn show_gallery(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             selected = Some(captures[i - 1].file.clone());
             focus_list_row = true;
         }
-        if let Some(file) = captures.get(i).map(|c| c.file.clone()) {
-            if delete {
-                action = Some(GalleryAction::Delete(file));
-            } else if copy {
-                action = Some(GalleryAction::Copy(file));
-            }
-        }
+    }
+    // Delete and Copy act on the selection after this batch's navigation.
+    if (delete || copy)
+        && let Some(file) = selected.as_ref().and_then(|f| captures.iter().find(|c| &c.file == f)).map(|c| c.file.clone())
+    {
+        action = Some(if delete { GalleryAction::Delete(file) } else { GalleryAction::Copy(file) });
     }
 
     super::dialogs::modal_fit(ctx, "Snapshots", vec2(880.0, 560.0), t, |ui, body_h| {
@@ -662,39 +665,47 @@ pub fn show_gallery(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new(tr("No snapshots yet.")).color(t.text_dim).small());
                 }
-                egui::ScrollArea::vertical().id_salt("launcher-gallery-list").max_height(content_h).auto_shrink([false, false]).show(ui, |ui| {
-                    for (i, cap) in captures.iter().enumerate() {
-                        let is_sel = selected.as_deref() == Some(cap.file.as_str());
-                        let (row_rect, resp) = ui.allocate_exact_size(vec2(172.0, 106.0), Sense::click());
-                        let p = ui.painter();
-                        if is_sel || resp.hovered() {
-                            p.rect_filled(row_rect, 4.0, if is_sel { t.row_selected } else { t.hover });
+                // Only visible rows are built and decoded, so a large gallery does not reload
+                // every thumbnail on each repaint.
+                egui::ScrollArea::vertical().id_salt("launcher-gallery-list").max_height(content_h).auto_shrink([false, false]).show_rows(
+                    ui,
+                    106.0,
+                    captures.len(),
+                    |ui, range| {
+                        for i in range {
+                            let Some(cap) = captures.get(i) else { continue };
+                            let is_sel = selected.as_deref() == Some(cap.file.as_str());
+                            let (row_rect, resp) = ui.allocate_exact_size(vec2(172.0, 106.0), Sense::click());
+                            let p = ui.painter();
+                            if is_sel || resp.hovered() {
+                                p.rect_filled(row_rect, 4.0, if is_sel { t.row_selected } else { t.hover });
+                            }
+                            let thumb_rect = Rect::from_min_size(row_rect.min + vec2(6.0, 6.0), vec2(160.0, 90.0));
+                            let path = std::path::Path::new(&folder).join(&cap.file);
+                            if let Some(tex) = texture_for(ctx, &path, "thumb", 160, 90) {
+                                paint_fit(p, &tex, thumb_rect);
+                            } else {
+                                p.rect_filled(thumb_rect, 3.0, t.field_bg);
+                            }
+                            if is_sel {
+                                p.rect_stroke(thumb_rect.expand(1.0), 3.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
+                            }
+                            let label = format!("{} — {}", cap.comp, cap.created);
+                            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, is_sel, &label));
+                            if resp.has_focus() {
+                                widgets::focus_outline(ui, &resp, t);
+                            }
+                            app.auto.add_response(&format!("launcher.gallery.item.{i}"), &resp, &label);
+                            if focus_list_row && is_sel {
+                                resp.request_focus();
+                                ui.scroll_to_rect(row_rect, None);
+                            }
+                            if resp.clicked() {
+                                selected = Some(cap.file.clone());
+                            }
                         }
-                        let thumb_rect = Rect::from_min_size(row_rect.min + vec2(6.0, 6.0), vec2(160.0, 90.0));
-                        let path = std::path::Path::new(&folder).join(&cap.file);
-                        if let Some(tex) = texture_for(ctx, &path, "thumb", 160, 90) {
-                            paint_fit(p, &tex, thumb_rect);
-                        } else {
-                            p.rect_filled(thumb_rect, 3.0, t.field_bg);
-                        }
-                        if is_sel {
-                            p.rect_stroke(thumb_rect.expand(1.0), 3.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
-                        }
-                        let label = format!("{} — {}", cap.comp, cap.created);
-                        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, is_sel, &label));
-                        if resp.has_focus() {
-                            widgets::focus_outline(ui, &resp, t);
-                        }
-                        app.auto.add_response(&format!("launcher.gallery.item.{i}"), &resp, &label);
-                        if focus_list_row && is_sel {
-                            resp.request_focus();
-                            ui.scroll_to_rect(row_rect, None);
-                        }
-                        if resp.clicked() {
-                            selected = Some(cap.file.clone());
-                        }
-                    }
-                });
+                    },
+                );
             });
             ui.add_space(10.0);
             // Preview and details of the selected capture.
@@ -810,7 +821,7 @@ fn texture_for(ctx: &egui::Context, path: &std::path::Path, mode: &str, max_w: u
     };
     ctx.data_mut(|d| {
         let mut cache = d.get_temp::<HashMap<String, egui::TextureHandle>>(cache_id).unwrap_or_default();
-        if cache.len() > 64 {
+        if cache.len() > 128 {
             cache.clear();
         }
         cache.insert(key, tex.clone());
@@ -885,8 +896,9 @@ fn draft_mods(draft: &ShortcutDraft) -> Vec<&'static str> {
     out
 }
 
-fn draft_from_shortcut(target: ShortcutTarget, current: &str) -> ShortcutDraft {
+fn draft_from_shortcut(target: ShortcutTarget, current: &str, favorite_target: Option<Value>) -> ShortcutDraft {
     let mut draft = ShortcutDraft::new(target);
+    draft.favorite_target = favorite_target;
     if let Some((mods, key)) = effectcraft_engine::launcher::parse_chord(current) {
         for m in mods {
             if let Some(i) = effectcraft_engine::launcher::CHORD_MODIFIERS.iter().position(|t| *t == m) {
@@ -1084,6 +1096,20 @@ pub fn show_settings(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) 
     let max_allowed = val["maxAllowedResults"].as_u64().unwrap_or(effectcraft_engine::launcher::MAX_RESULTS as u64) as usize;
     let favorites: Vec<FavoriteView> = serde_json::from_value(val["favorites"].clone()).unwrap_or_default();
     let mut editing = app.dialog_state.launcher.editing.clone();
+    // A favorite draft follows its target: reindex it when a removal shifts the list, or close
+    // it if that favorite is gone, so Save can never land on a successor at the old index.
+    let mut cancel_draft = false;
+    if let Some(d) = editing.as_mut()
+        && matches!(d.target, ShortcutTarget::Favorite(_))
+    {
+        match d.favorite_target.as_ref().and_then(|t| favorites.iter().find(|f| &f.target == t)) {
+            Some(f) => d.target = ShortcutTarget::Favorite(f.index),
+            None => cancel_draft = true,
+        }
+    }
+    if cancel_draft {
+        editing = None;
+    }
     let mut message: Option<String> = app.dialog_state.launcher.message.take();
     let mut action: Option<SettingsAction> = None;
 
@@ -1106,7 +1132,7 @@ pub fn show_settings(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) 
             a11y::button(&r, tr("Activation shortcut"), true);
             app.auto.add_response("launcher.settings.activation", &r, "Activation shortcut");
             if r.clicked() {
-                editing = Some(draft_from_shortcut(ShortcutTarget::Activation, &activation));
+                editing = Some(draft_from_shortcut(ShortcutTarget::Activation, &activation, None));
                 message = None;
             }
             ui.label(egui::RichText::new(tr("Choose 1 or 2 modifiers and a letter or number.")).color(t.text_dim).small());
@@ -1182,7 +1208,7 @@ pub fn show_settings(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) 
                         a11y::button(&r, &format!("{}: {}", tr("Shortcut"), fav.name), true);
                         app.auto.add_response(&format!("launcher.settings.favorite.{}.shortcut", fav.index), &r, &format!("Shortcut: {}", fav.name));
                         if r.clicked() {
-                            editing = Some(draft_from_shortcut(ShortcutTarget::Favorite(fav.index), &fav.shortcut));
+                            editing = Some(draft_from_shortcut(ShortcutTarget::Favorite(fav.index), &fav.shortcut, Some(fav.target.clone())));
                             message = None;
                         }
                     });

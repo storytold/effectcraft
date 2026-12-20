@@ -334,6 +334,11 @@ pub struct Session {
     /// Checks each command before it runs while set ([`Session::execute`]): the desktop app sets it
     /// while it runs an agent's request, so the agent stays inside its agent folders.
     pub command_gate: Option<CommandGate>,
+    /// The gate of the command currently running, kept alongside the check so commands it
+    /// delegates to can validate files they resolve themselves (such as a favorite's preset
+    /// path) without re-running the top-level gate.
+    #[doc(hidden)]
+    pub active_gate: Option<CommandGate>,
     /// Set with the [`Session::command_gate`] while an agent's request or input runs (it stays set
     /// while the gate is taken for the command itself): a project opened then
     /// reads its footage through this wrapper (the agent folders), as a headless agent session does
@@ -544,6 +549,7 @@ impl Default for Session {
             aux_needs: None,
             script_calls: ScriptCalls::default(),
             output_guards: Default::default(),
+            active_gate: None,
             command_gate: None,
             agent_footage: None,
             unconfined_footage: None,

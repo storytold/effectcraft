@@ -93,5 +93,11 @@ All of it is available without the GUI:
 | `app.quickLauncher {query?, favorite?}` | Open/toggle the frontend launcher or apply a favorite. |
 | `quickLauncher.openGallery`, `quickLauncher.openSettings` | Open the frontend gallery/settings windows. |
 
+While file access is confined (`--automation-read-root` / `--automation-write-root`), the gallery
+commands (`quickLauncher.capture`, `.gallery`, `.exportCapture`, `.copyCapture`,
+`.deleteCaptures`) are refused because the snapshot folder lives outside the agent's granted
+folders. `quickLauncher.apply` checks a user preset path, whether given directly, serialized in
+`target`, resolved from a query or replayed from a favorite, against the read roots.
+
 The code lives in `crates/engine/src/launcher/`, `crates/engine/src/cmd/launcher.rs` and
 `crates/ui-egui/src/panels/launcher.rs`.

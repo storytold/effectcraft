@@ -105,6 +105,13 @@ const REFUSED: &[&str] = &[
     // files into the watched folder: neither is a path the agent gives, so neither is checked.
     "file.watchFolder",
     "file.watchFolder.poll",
+    // The snapshot gallery lives in the settings folder, outside the agent's roots, and some of
+    // these commands read, write or delete there without a path parameter to check.
+    "quickLauncher.capture",
+    "quickLauncher.gallery",
+    "quickLauncher.exportCapture",
+    "quickLauncher.deleteCaptures",
+    "quickLauncher.copyCapture",
 ];
 
 /// Most numbered folders `check_render_folder` inspects for one output; more are refused.
@@ -171,7 +178,6 @@ const WRITES: &[(&str, &[&str])] = &[
     ("comp.saveFrameAs", &["path"]),
     ("comp.saveFrameAsPsd", &["path"]),
     ("comp.saveFrameAsExr", &["path"]),
-    ("quickLauncher.exportCapture", &["path"]),
     ("anim.savePreset", &["path"]),
     ("view.exportGuides", &["path"]),
     ("render.saveCurrentPreview", &["path"]),
@@ -404,6 +410,15 @@ impl Confinement {
             return Err(Error::BadArgs(
                 "`prefs.set`: the Scripting settings decide what a script may do, so they can't be changed while file access is confined".into(),
             ));
+        }
+        // A serialized target's preset id is a file path too, including relative paths that
+        // `absolute_strings` does not flag. Check it like the named `userPreset` parameter.
+        if id == "quickLauncher.apply"
+            && let Some(target) = params.get("target").filter(|t| t.is_object())
+            && target.get("type").and_then(Value::as_str) == Some("userPreset")
+            && let Some(path) = target.get("id").and_then(Value::as_str)
+        {
+            self.check(path, Access::Read)?;
         }
         if id == "engine.batch" {
             for step in params.get("steps").and_then(Value::as_array).into_iter().flatten() {
@@ -1101,6 +1116,24 @@ mod tests {
         // And every listed command exists.
         for id in READS.iter().chain(WRITES).chain(MIXED_WRITES).map(|(c, _)| *c).chain(NOT_FILES.iter().copied()) {
             assert!(effectcraft_engine::command_specs().iter().any(|s| s.id == id), "{id} is not a command");
+        }
+    }
+
+    #[test]
+    fn quick_launcher_presets_and_gallery_obey_confinement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let grant = Confinement::new(&[tmp.path().to_owned()], &[tmp.path().to_owned()]).unwrap();
+        for params in
+            [serde_json::json!({"target": {"type": "userPreset", "id": "../outside.ecpreset"}}), serde_json::json!({"userPreset": "../outside.ecpreset"})]
+        {
+            assert!(grant.check_command("quickLauncher.apply", &params).is_err(), "preset read outside the roots is refused: {params}");
+        }
+        for id in ["quickLauncher.capture", "quickLauncher.gallery", "quickLauncher.exportCapture", "quickLauncher.deleteCaptures", "quickLauncher.copyCapture"]
+        {
+            assert!(
+                grant.check_command(id, &serde_json::json!({"name": "a.png", "path": tmp.path().join("a.png")})).is_err(),
+                "{id} is refused while file access is confined"
+            );
         }
     }
 

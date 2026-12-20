@@ -142,7 +142,20 @@ pub fn chord_matches(session: &effectcraft_engine::Session, command: &str, key: 
 /// that would steal an application shortcut.
 pub fn chord_conflicts(session: &effectcraft_engine::Session, chord: &str, ignore_command: Option<&str>) -> Option<String> {
     let (m, k) = parse_shortcut(chord)?;
-    bindings(session).into_iter().find(|(bm, bk, id, _)| Some(id.as_str()) != ignore_command && *bk == k && mods_match(*bm, m)).map(|(_, _, id, _)| id)
+    if let Some(id) =
+        bindings(session).into_iter().find(|(bm, bk, id, _)| Some(id.as_str()) != ignore_command && *bk == k && mods_match(*bm, m)).map(|(_, _, id, _)| id)
+    {
+        return Some(id);
+    }
+    // `bindings` leaves out physical-key bindings; a launcher shortcut runs before them, so a
+    // matching physical binding is a conflict too.
+    session.shortcuts().bindings().into_iter().find_map(|(sc, b)| {
+        if Some(b.command.as_str()) == ignore_command {
+            return None;
+        }
+        let (pm, pk) = parse_shortcut(sc.strip_prefix("Physical+")?)?;
+        (pk == k && mods_match(pm, m)).then(|| b.command.clone())
+    })
 }
 
 /// Whether a Deselect All or Duplicate chord matched by [`chord_matches`] may run while a text
@@ -409,10 +422,36 @@ fn cancel_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
     app.dialog = None;
 }
 
-type KeyEvent = (egui::Key, egui::Modifiers, bool, Option<egui::Key>);
+/// (key, modifiers, pressed, physical key, Super held at this event).
+type KeyEvent = (egui::Key, egui::Modifiers, bool, Option<egui::Key>, bool);
 
-/// The frame's key presses, with clipboard events mapped back to Ctrl+C / X / V.
-fn collect_key_events(ctx: &egui::Context, start: Option<egui::Modifiers>, clipboard: bool, project: bool, queued: &[egui::Event]) -> Vec<KeyEvent> {
+/// The Super/Windows key state after this batch's events (egui-winit reports Super as an
+/// ordinary key press/release on non-mac platforms, not as a modifier).
+fn super_after_events(ctx: &egui::Context, initial: bool) -> bool {
+    ctx.input(|i| {
+        let mut held = initial;
+        for e in &i.events {
+            match e {
+                egui::Event::Key { key: egui::Key::SuperLeft | egui::Key::SuperRight, pressed, .. } => held = *pressed,
+                egui::Event::WindowFocused(false) => held = false,
+                _ => {}
+            }
+        }
+        held
+    })
+}
+
+/// The frame's key presses, with clipboard events mapped back to Ctrl+C / X / V. `super_start`
+/// is the Super key state before the batch, so each event records the Super state at its place
+/// in the stream (a press before Super's release still sees it held).
+fn collect_key_events(
+    ctx: &egui::Context,
+    start: Option<egui::Modifiers>,
+    super_start: bool,
+    clipboard: bool,
+    project: bool,
+    queued: &[egui::Event],
+) -> Vec<KeyEvent> {
     ctx.input(|i| {
         // The windowing layer turns Ctrl+C / Ctrl+X / Ctrl+V into clipboard events instead of
         // key presses: map them back to the keys (with the modifiers held) so Edit ▸ Copy, Cut,
@@ -423,12 +462,17 @@ fn collect_key_events(ctx: &egui::Context, start: Option<egui::Modifiers>, clipb
         let changed = i.events.iter().any(|e| matches!(e, egui::Event::ModifiersChanged(_) | egui::Event::WindowFocused(false)));
         let mut at = if changed { start } else { Some(i.modifiers) };
         let held = |at: Option<egui::Modifiers>| at.filter(|m| m.command).unwrap_or(egui::Modifiers::COMMAND);
+        let mut super_held = super_start;
         let mut out = Vec::new();
         for e in i.events.iter().chain(queued) {
             match e {
                 egui::Event::ModifiersChanged(m) => at = Some(*m),
                 // egui forgets the modifiers held when the window loses focus.
-                egui::Event::WindowFocused(false) => at = Some(egui::Modifiers::NONE),
+                egui::Event::WindowFocused(false) => {
+                    at = Some(egui::Modifiers::NONE);
+                    super_held = false;
+                }
+                egui::Event::Key { key: egui::Key::SuperLeft | egui::Key::SuperRight, pressed, .. } => super_held = *pressed,
                 egui::Event::Key { key, physical_key, pressed: true, modifiers, repeat, .. }
                     if !*repeat
                         || matches!(
@@ -436,18 +480,20 @@ fn collect_key_events(ctx: &egui::Context, start: Option<egui::Modifiers>, clipb
                             egui::Key::PageUp | egui::Key::PageDown | egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowUp | egui::Key::ArrowDown
                         ) =>
                 {
-                    out.push((*key, *modifiers, true, *physical_key));
+                    out.push((*key, *modifiers, true, *physical_key, super_held));
                 }
-                egui::Event::Key { key: egui::Key::Space, pressed: false, .. } => out.push((egui::Key::Space, egui::Modifiers::NONE, false, None)),
-                egui::Event::Copy if clipboard => out.push((egui::Key::C, held(at), true, None)),
+                egui::Event::Key { key: egui::Key::Space, pressed: false, .. } => {
+                    out.push((egui::Key::Space, egui::Modifiers::NONE, false, None, super_held));
+                }
+                egui::Event::Copy if clipboard => out.push((egui::Key::C, held(at), true, None, super_held)),
                 // On Windows, Shift+Delete is the old Cut key and arrives as Cut too. The Project
                 // panel has no clipboard: there a Cut with only Shift held is Shift+Delete (Delete
                 // Project Items Without Confirmation). Never when the modifiers aren't known.
                 egui::Event::Cut if clipboard && project && at.is_some_and(only_shift) => {
-                    out.push((egui::Key::Delete, egui::Modifiers::SHIFT, true, None));
+                    out.push((egui::Key::Delete, egui::Modifiers::SHIFT, true, None, super_held));
                 }
-                egui::Event::Cut if clipboard => out.push((egui::Key::X, held(at), true, None)),
-                egui::Event::Paste(_) if clipboard => out.push((egui::Key::V, held(at), true, None)),
+                egui::Event::Cut if clipboard => out.push((egui::Key::X, held(at), true, None, super_held)),
+                egui::Event::Paste(_) if clipboard => out.push((egui::Key::V, held(at), true, None, super_held)),
                 _ => {}
             }
         }
@@ -478,22 +524,6 @@ fn marker_shortcut_target<'a>(app: &EffectcraftApp, id: &'a str) -> &'a str {
 /// Panels that handle Enter themselves (rename, apply, open the row).
 fn panel_owns_enter(kind: PanelKind) -> bool {
     matches!(kind, PanelKind::Project | PanelKind::EffectsPresets | PanelKind::RenderQueue | PanelKind::Flowchart)
-}
-
-/// Track the Super/Windows key, which egui-winit reports as an ordinary key press/release on
-/// non-mac platforms rather than as a modifier.
-fn update_super_held(app: &mut EffectcraftApp, ctx: &egui::Context) {
-    app.super_held = ctx.input(|i| {
-        let mut held = app.super_held;
-        for e in &i.events {
-            match e {
-                egui::Event::Key { key: egui::Key::SuperLeft | egui::Key::SuperRight, pressed, .. } => held = *pressed,
-                egui::Event::WindowFocused(false) => held = false,
-                _ => {}
-            }
-        }
-        held
-    });
 }
 
 /// The Quick Launcher settings' shortcut text for the key press now, when it combines a letter,
@@ -535,9 +565,9 @@ enum LauncherShortcut {
 /// Which Quick Launcher shortcut the key press is, if any. New settings shortcuts use the
 /// settings builder's format (`Ctrl+Shift+K`, `Win+Alt+3`); older saved favorite shortcuts such
 /// as `Cmd+Shift+ArrowLeft` still match through the regular shortcut parser.
-fn launcher_shortcut(app: &EffectcraftApp, key: egui::Key, mods: egui::Modifiers) -> Option<LauncherShortcut> {
+fn launcher_shortcut(app: &EffectcraftApp, key: egui::Key, mods: egui::Modifiers, super_held: bool) -> Option<LauncherShortcut> {
     use effectcraft_engine::launcher::parse_chord;
-    let current = launcher_chord(key, mods, app.super_held);
+    let current = launcher_chord(key, mods, super_held);
     if let Some(current) = &current {
         if parse_chord(&app.session.launcher.activation)
             .is_some_and(|(m, k)| effectcraft_engine::launcher::normalize_chord(&m, &k).ok().as_deref() == Some(current.as_str()))
@@ -553,7 +583,7 @@ fn launcher_shortcut(app: &EffectcraftApp, key: egui::Key, mods: egui::Modifiers
     }
     // Legacy saved shortcuts used the regular shortcut syntax with named keys (arrows, F-keys,
     // `Cmd`). They carry no Win/Super modifier.
-    if app.super_held {
+    if super_held {
         return None;
     }
     app.session.launcher.shortcuts().find_map(|(index, fav)| {
@@ -567,8 +597,8 @@ fn launcher_shortcut(app: &EffectcraftApp, key: egui::Key, mods: egui::Modifiers
 
 /// Quick Launcher activation and favorite shortcuts run straight away. Returns whether the key
 /// press was one of them (and consumes it).
-fn apply_launcher_shortcut(app: &mut EffectcraftApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers) -> bool {
-    let Some(shortcut) = launcher_shortcut(app, key, mods) else { return false };
+fn apply_launcher_shortcut(app: &mut EffectcraftApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers, super_held: bool) -> bool {
+    let Some(shortcut) = launcher_shortcut(app, key, mods, super_held) else { return false };
     let params = match shortcut {
         LauncherShortcut::Activation => json!({}),
         LauncherShortcut::Favorite(index) => json!({"favorite": index}),
@@ -581,7 +611,8 @@ fn apply_launcher_shortcut(app: &mut EffectcraftApp, ctx: &egui::Context, key: e
 }
 
 fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only: bool) {
-    update_super_held(app, ctx);
+    let super_start = app.super_held;
+    app.super_held = super_after_events(ctx, super_start);
     // The clipboard chords of a window with no canvas wait for this frame's pass only, whatever stops it.
     let queued = if tab_only { Vec::new() } else { std::mem::take(&mut app.forwarded.clips) };
     let start = modifiers_at_start(ctx);
@@ -612,8 +643,8 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
     // The paste event's text: Edit ▸ Paste pastes SVG markup as a shape layer.
     let pasted =
         if clipboard { ctx.input(|i| i.events.iter().rev().find_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None })) } else { None };
-    let mut events = collect_key_events(ctx, start, clipboard, project, &queued);
-    events.retain(|(key, _, _, _)| (*key == egui::Key::Tab) == tab_only);
+    let mut events = collect_key_events(ctx, start, super_start, clipboard, project, &queued);
+    events.retain(|(key, _, _, _, _)| (*key == egui::Key::Tab) == tab_only);
     if !tab_only && clipboard && app.dialog.is_none() {
         numpad_star_marker(app, ctx);
     }
@@ -621,12 +652,13 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
         return;
     }
     let binds = bindings(&app.session);
-    for (key, mods, pressed, physical_key) in events {
+    for (key, mods, pressed, physical_key, super_at) in events {
         // (Per event: a shortcut can change the tool, the selection or the focused panel.)
         let (focused, contexts) = (app.ui.focused.shortcut_scope(), active_contexts(app));
         // Plain Spacebar runs its shortcut (Play Current Preview) on the release: held, it is
         // the Hand tool (After Effects), and a drag with it must not start or stop playback.
-        if key == egui::Key::Space && (!pressed || !mods.any()) {
+        // Win+Space is a Win shortcut, not a plain Space tap.
+        if key == egui::Key::Space && (!pressed || (!mods.any() && !super_at)) {
             if pressed {
                 if app.dialog.is_none() {
                     ctx.data_mut(|d| d.insert_temp(space_tap_id(), true));
@@ -673,7 +705,7 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
             }
             continue;
         }
-        if apply_launcher_shortcut(app, ctx, key, mods) {
+        if apply_launcher_shortcut(app, ctx, key, mods, super_at) {
             continue;
         }
         // The narrowest active scope wins a chord: an active context, the focused panel, the

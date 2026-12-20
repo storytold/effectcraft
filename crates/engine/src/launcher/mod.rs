@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::{EngineError, Result, Session};
 
-pub use search::{Hit, describe_target, search, selected_profile, target_name};
+pub use search::{Hit, SelectedProfile, describe_target, profile_for, search, search_for, selected_profile, target_name};
 
 /// The launcher's settings in the settings store.
 pub const SETTINGS_FILE: &str = "launcher.json";
@@ -260,6 +260,9 @@ impl Settings {
         } else {
             let (mods, key) = parse_chord(keys).ok_or_else(|| "choose one or two modifiers and a key (two or three keys in total)".to_string())?;
             let n = normalize_chord(&mods, &key)?;
+            if parse_chord(&self.activation).and_then(|(m, k)| normalize_chord(&m, &k).ok()).as_deref() == Some(n.as_str()) {
+                return Err(format!("{n} is already in use by the activation shortcut"));
+            }
             if self.favorites.iter().enumerate().any(|(i, f)| i != index && f.shortcut == n) {
                 return Err(format!("{n} is already in use"));
             }
@@ -283,11 +286,18 @@ pub fn load(s: &mut Session) {
     s.launcher = loaded;
 }
 
-/// Save the launcher settings into the settings store (no store: nothing to save).
-pub fn store(s: &Session) -> Result<()> {
+/// Save `settings` into the settings store (no store: nothing to save). Command handlers write
+/// a candidate first and publish it only on success, so a failed write leaves the live session
+/// unchanged.
+pub fn store_settings(s: &Session, settings: &Settings) -> Result<()> {
     let Some(cfg) = &s.config else { return Ok(()) };
-    let text = serde_json::to_string_pretty(&s.launcher).map_err(|e| EngineError::Other(format!("launcher settings: {e}")))?;
+    let text = serde_json::to_string_pretty(settings).map_err(|e| EngineError::Other(format!("launcher settings: {e}")))?;
     cfg.write(SETTINGS_FILE, &text).map_err(|e| EngineError::Other(format!("cannot save launcher settings: {e}")))
+}
+
+/// Save the session's launcher settings.
+pub fn store(s: &Session) -> Result<()> {
+    store_settings(s, &s.launcher)
 }
 
 /// Run another command's implementation (the caller's command is the one journalled).
@@ -318,11 +328,15 @@ pub fn apply_target(s: &mut Session, target: &Target, params: &Value) -> Result<
             run(s, "anim.applyBuiltinPreset", Value::Object(forwarded))
         }
         Target::UserPreset(path) => {
+            // The preset path may come from a serialized target, a search or a stored favorite;
+            // check it with the session's confinement gate before any file access.
+            s.check_gate("anim.applyPreset", &json!({"path": path})).map_err(EngineError::Other)?;
             forwarded.insert("path".into(), json!(path));
             run(s, "anim.applyPreset", Value::Object(forwarded))
         }
         Target::TextPreset(id) => {
-            // Text presets go on text layers, one at a time.
+            // Text presets go on text layers, one at a time. One merge key folds every layer
+            // into a single undo step, as one launcher action should.
             let (cid, layers) = crate::cmd::layers_p(s, params)?;
             let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
             let text: Vec<u64> =
@@ -330,9 +344,10 @@ pub fn apply_target(s: &mut Session, target: &Target, params: &Value) -> Result<
             if text.is_empty() {
                 return Err(EngineError::Other(format!("{} goes on text layers: select a text layer", text_preset_name(id))));
             }
+            let merge = format!("quickLauncher.textPreset.{}", s.revision);
             let mut out = Vec::new();
             for l in text {
-                out.push(run(s, "layer.applyTextPreset", json!({"comp": cid.0, "layer": l, "preset": id}))?);
+                out.push(crate::cmd::apply_text_preset_with_merge(s, &json!({"comp": cid.0, "layer": l, "preset": id}), Some(&merge))?);
             }
             Ok(json!(out))
         }

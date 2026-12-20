@@ -3,6 +3,7 @@
 //! Each capture remembers the project and composition it came from, the frame time, and the
 //! composition's full size and frame rate.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,7 +15,8 @@ use crate::{EngineError, Result, Session};
 /// Folder name inside the settings folder.
 pub const FOLDER_NAME: &str = "Snapshots";
 const INDEX_FILE: &str = ".index.json";
-const MAX_NAME_BYTES: usize = 255;
+/// Longest snapshot file name accepted from a command or produced by `unique_file`.
+pub const MAX_NAME_BYTES: usize = 255;
 /// Largest decoded capture copied to the clipboard.
 const MAX_COPY_BYTES: usize = 512 << 20;
 
@@ -46,6 +48,12 @@ struct Index {
     captures: Vec<Capture>,
 }
 
+impl Index {
+    fn empty() -> Index {
+        Index { version: 1, captures: vec![] }
+    }
+}
+
 /// The gallery folder: `Snapshots` next to the settings, else a folder in the temporary folder.
 pub fn folder(s: &Session) -> PathBuf {
     if let Some(dir) = s.config.as_ref().and_then(|c| c.dir()) {
@@ -54,16 +62,20 @@ pub fn folder(s: &Session) -> PathBuf {
     std::env::temp_dir().join("EffectCraft Snapshots")
 }
 
-fn load_index(dir: &Path) -> Index {
-    let Ok(text) = std::fs::read_to_string(dir.join(INDEX_FILE)) else { return Index { version: 1, captures: vec![] } };
-    let mut index: Index = serde_json::from_str(&text).unwrap_or_else(|e| {
-        log::warn!("snapshot index is not valid ({e}); listing only the files it had not recorded");
-        Index { version: 1, captures: vec![] }
-    });
+/// Read the gallery index. A missing index is an empty gallery; an unreadable or malformed one
+/// is an error, so a later capture or delete cannot overwrite the metadata of existing captures.
+fn load_index(dir: &Path) -> Result<Index> {
+    let path = dir.join(INDEX_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Index::empty()),
+        Err(e) => return Err(EngineError::Other(format!("cannot read the snapshot index {}: {e}", path.display()))),
+    };
+    let mut index: Index = serde_json::from_str(&text).map_err(|e| EngineError::Other(format!("the snapshot index {} is not valid: {e}", path.display())))?;
     index.version = 1;
     // A capture whose file was removed outside the app is no longer listed.
     index.captures.retain(|c| dir.join(&c.file).is_file());
-    index
+    Ok(index)
 }
 
 fn save_index(dir: &Path, index: &Index) -> Result<()> {
@@ -73,11 +85,11 @@ fn save_index(dir: &Path, index: &Index) -> Result<()> {
 }
 
 /// The captures, newest first.
-pub fn captures(s: &Session) -> Vec<Capture> {
+pub fn captures(s: &Session) -> Result<Vec<Capture>> {
     let dir = folder(s);
-    let mut v = load_index(&dir).captures;
+    let mut v = load_index(&dir)?.captures;
     v.sort_by(|a, b| b.created_ms.cmp(&a.created_ms).then_with(|| b.file.cmp(&a.file)));
-    v
+    Ok(v)
 }
 
 /// Resolve capture file name `name` to its path and entry, refusing anything but a plain
@@ -92,7 +104,7 @@ pub fn resolve(s: &Session, name: &str) -> std::result::Result<(PathBuf, Capture
         return Err(format!("`{name}` is not a snapshot file name (see quickLauncher.gallery)"));
     }
     let dir = folder(s);
-    let index = load_index(&dir);
+    let index = load_index(&dir).map_err(|e| e.to_string())?;
     let entry = index.captures.into_iter().find(|c| c.file == name).ok_or_else(|| format!("no snapshot `{name}` in the gallery"))?;
     let path = dir.join(name);
     if !path.is_file() {
@@ -103,14 +115,32 @@ pub fn resolve(s: &Session, name: &str) -> std::result::Result<(PathBuf, Capture
 
 fn sanitize(s: &str) -> String {
     let out: String = s.trim().chars().map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') { c } else { '_' }).collect();
-    let out = out.trim().trim_matches('.').to_string();
-    out.chars().take(48).collect::<String>().trim().to_string()
+    out.trim().trim_matches('.').trim().to_string()
+}
+
+/// The longest prefix of `s` that fits in `max` UTF-8 bytes.
+fn truncate_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = 0;
+    for (i, c) in s.char_indices() {
+        let next = i + c.len_utf8();
+        if next > max {
+            break;
+        }
+        end = next;
+    }
+    &s[..end]
 }
 
 fn timestamp(ms: u64) -> (String, String) {
     let secs = i64::try_from(ms / 1000).unwrap_or(0);
     let dt = chrono::DateTime::from_timestamp(secs, 0).unwrap_or_default();
-    (dt.format("%Y-%m-%d_%H.%M.%S").to_string(), dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+    // Milliseconds keep names distinct when a capture is deleted and another is taken in the
+    // same second, so a pending export cannot resolve to a successor with the same name.
+    let stamp = format!("{}.{:03}", dt.format("%Y-%m-%d_%H.%M.%S"), ms % 1000);
+    (stamp, dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
 }
 
 fn project_name(s: &Session) -> String {
@@ -122,15 +152,39 @@ fn project_name(s: &Session) -> String {
         .unwrap_or_else(|| "Untitled Project".into())
 }
 
+/// A unique PNG file name inside `dir`: project and composition names are sanitized and
+/// truncated to a UTF-8-safe byte budget, reserving room for the stamp, a `_9999` collision
+/// suffix and `.png`, so every name stays within [`MAX_NAME_BYTES`].
 fn unique_file(dir: &Path, project: &str, comp: &str, stamp: &str, index: &Index) -> String {
-    let base = format!("{}_{}_{}", sanitize(project), sanitize(comp), stamp);
+    let mut project_src = sanitize(project);
+    let mut comp_src = sanitize(comp);
+    if project_src.is_empty() {
+        project_src = "Snapshot".into();
+    }
+    if comp_src.is_empty() {
+        comp_src = "Composition".into();
+    }
+    // Two underscores around the stamp, the longest collision suffix and the extension.
+    let reserved = stamp.len() + 2 + "_9999.png".len();
+    let available = MAX_NAME_BYTES.saturating_sub(reserved);
+    let (project, comp) = if project_src.len() + 1 + comp_src.len() <= available {
+        (project_src, comp_src)
+    } else {
+        let p = truncate_utf8(&project_src, available / 2).trim_matches('_').trim().to_string();
+        let rest = available.saturating_sub(p.len() + 1);
+        let c = truncate_utf8(&comp_src, rest).trim_matches('_').trim().to_string();
+        (p, c)
+    };
+    let project = if project.is_empty() { "S" } else { project.as_str() };
+    let comp = if comp.is_empty() { "C" } else { comp.as_str() };
+    let base = format!("{project}_{comp}_{stamp}");
     for n in 1..10_000u32 {
         let file = if n == 1 { format!("{base}.png") } else { format!("{base}_{n}.png") };
-        if !dir.join(&file).exists() && !index.captures.iter().any(|c| c.file == file) {
+        if file.len() <= MAX_NAME_BYTES && !dir.join(&file).exists() && !index.captures.iter().any(|c| c.file == file) {
             return file;
         }
     }
-    format!("snapshot_{}.png", stamp)
+    format!("snapshot_{stamp}.png")
 }
 
 /// Capture the active composition's current frame at full composition resolution into the gallery.
@@ -150,15 +204,21 @@ pub fn capture(s: &mut Session, comp: Option<effectcraft_project::ItemId>, time:
     let png = crate::cmd::comp_more::encode_png(&rgba, img.width, img.height).map_err(|e| EngineError::Other(format!("PNG encoding failed: {e}")))?;
     let dir = folder(s);
     std::fs::create_dir_all(&dir).map_err(|e| EngineError::Other(format!("cannot create the snapshot folder {}: {e}", dir.display())))?;
-    let mut index = load_index(&dir);
+    let mut index = load_index(&dir)?;
     let now_ms = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)).unwrap_or(u64::MAX);
     let (stamp, created) = timestamp(now_ms);
     let project = project_name(s);
     let file = unique_file(&dir, &project, &comp_name, &stamp, &index);
-    crate::config::atomic_write(&dir.join(&file), &png).map_err(|e| EngineError::Other(format!("cannot save snapshot: {e}")))?;
+    let path = dir.join(&file);
+    crate::config::atomic_write(&path, &png).map_err(|e| EngineError::Other(format!("cannot save snapshot: {e}")))?;
     let cap = Capture { file, project, comp: comp_name, time: t.seconds(), width: img.width, height: img.height, frame_rate: fps, created_ms: now_ms, created };
     index.captures.insert(0, cap.clone());
-    save_index(&dir, &index)?;
+    if let Err(e) = save_index(&dir, &index) {
+        // The PNG without an index entry would be invisible in the gallery: remove only this
+        // new file, leaving earlier captures untouched.
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
     s.toast(format!("Snapshot saved to the gallery ({}×{})", cap.width, cap.height));
     Ok(cap)
 }
@@ -175,22 +235,30 @@ fn names_param(p: &Value, cmd: &str) -> Result<Vec<String>> {
     if names.is_empty() || names.len() > 1024 {
         return Err(EngineError::Other(format!("{cmd}: give 1–1024 snapshot names")));
     }
-    Ok(names)
+    // Deleting a name twice would try to resolve it after its file is gone.
+    let mut seen = HashSet::new();
+    Ok(names.into_iter().filter(|n| seen.insert(n.clone())).collect())
 }
 
 /// Delete one or more captures (`names` or `name`) from the gallery and the index.
 pub fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let names = names_param(p, "quickLauncher.deleteCaptures")?;
     let dir = folder(s);
-    let mut index = load_index(&dir);
-    let mut deleted = Vec::new();
+    let mut index = load_index(&dir)?;
+    // Resolve every name before deleting any file, so one bad name does not leave a partly
+    // applied batch.
+    let mut targets = Vec::with_capacity(names.len());
     for name in &names {
         let (path, _) = resolve(s, name).map_err(EngineError::Other)?;
+        targets.push((name.clone(), path));
+    }
+    let mut deleted = Vec::new();
+    for (name, path) in targets {
         if path.is_file() {
             std::fs::remove_file(&path).map_err(|e| EngineError::Other(format!("cannot delete snapshot `{name}`: {e}")))?;
         }
-        index.captures.retain(|c| &c.file != name);
-        deleted.push(name.clone());
+        index.captures.retain(|c| c.file != name);
+        deleted.push(name);
     }
     save_index(&dir, &index)?;
     s.toast(if deleted.len() == 1 { "Snapshot deleted".into() } else { format!("{} snapshots deleted", deleted.len()) });

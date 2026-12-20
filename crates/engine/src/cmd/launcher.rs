@@ -27,8 +27,8 @@ fn target(p: &Value, cmd: &str) -> Result<Target> {
 fn search(s: &mut Session, p: &Value) -> Result<Value> {
     let q = str_p(p, "query").unwrap_or("").to_string();
     let limit = usize_p(p, "limit").unwrap_or(s.launcher.max_results).clamp(1, MAX_LIMIT);
-    let hits = launcher::search(s, &q, limit);
-    let profile = launcher::selected_profile(s);
+    let profile = launcher::profile_for(s, p)?;
+    let hits = launcher::search_for(s, profile, &q, limit);
     Ok(json!({
         "query": q,
         "hits": hits,
@@ -45,7 +45,8 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         };
         s.launcher.favorites.get(i).map(|f| f.target.clone()).ok_or_else(|| bad(C, format!("no favorite #{i}")))?
     } else if let Some(q) = str_p(p, "query") {
-        launcher::search(s, q, 1)
+        let profile = launcher::profile_for(s, p)?;
+        launcher::search_for(s, profile, q, 1)
             .into_iter()
             .next()
             .map(|h| h.target)
@@ -74,8 +75,10 @@ fn favorite(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => v,
         None => s.launcher.favorite_index(&target).is_none(),
     };
-    let index = s.launcher.set_favorite(&target, on).map_err(|e| bad(C, e))?;
-    launcher::store(s)?;
+    let mut next = s.launcher.clone();
+    let index = next.set_favorite(&target, on).map_err(|e| bad(C, e))?;
+    launcher::store_settings(s, &next)?;
+    s.launcher = next;
     Ok(json!({"favorite": on, "index": index, "target": target, "name": launcher::target_name(&target), "count": s.launcher.favorites.len()}))
 }
 
@@ -88,16 +91,20 @@ fn set_favorite_shortcut(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(k)) => k.as_str(),
         Some(_) => return Err(bad(C, "`keys` is a shortcut string (empty clears it)")),
     };
-    let normalized = s.launcher.set_favorite_shortcut(index, keys).map_err(|e| bad(C, e))?;
-    launcher::store(s)?;
+    let mut next = s.launcher.clone();
+    let normalized = next.set_favorite_shortcut(index, keys).map_err(|e| bad(C, e))?;
+    launcher::store_settings(s, &next)?;
+    s.launcher = next;
     Ok(json!({"index": index, "keys": normalized, "shortcut": normalized}))
 }
 
 fn set_activation(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "quickLauncher.setActivation";
     let keys = str_p(p, "keys").ok_or_else(|| bad(C, "missing `keys` (for example Ctrl+Space)"))?;
-    let normalized = s.launcher.set_activation(keys).map_err(|e| bad(C, e))?;
-    launcher::store(s)?;
+    let mut next = s.launcher.clone();
+    let normalized = next.set_activation(keys).map_err(|e| bad(C, e))?;
+    launcher::store_settings(s, &next)?;
+    s.launcher = next;
     Ok(json!({"activation": normalized, "keys": normalized}))
 }
 
@@ -115,8 +122,8 @@ fn set_settings(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("reset").and_then(Value::as_bool) == Some(true) {
         next = crate::launcher::Settings::default();
     }
+    launcher::store_settings(s, &next)?;
     s.launcher = next;
-    launcher::store(s)?;
     Ok(json!({"settings": s.launcher, "maxResults": s.launcher.max_results, "activation": s.launcher.activation}))
 }
 
@@ -149,7 +156,7 @@ fn settings(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 fn gallery_list(s: &mut Session, _: &Value) -> Result<Value> {
-    let captures = gallery::captures(s);
+    let captures = gallery::captures(s).map_err(|e| bad("quickLauncher.gallery", e.to_string()))?;
     Ok(json!({"folder": gallery::folder(s).to_string_lossy(), "captures": captures, "count": captures.len()}))
 }
 
@@ -179,7 +186,7 @@ pub fn specs() -> Vec<CommandSpec> {
         query!(
             "quickLauncher.search",
             "Quick Launcher Search",
-            "{query?, limit?} — effects, plug-ins and presets compatible with the selected layers, favorites first",
+            "{query?, limit?, layers?/layer?/comp?} — effects, plug-ins and presets compatible with the selected (or named) layers, favorites first",
             search
         ),
         cmd!(

@@ -1,8 +1,8 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
-use crate::config::DirConfig;
+use crate::config::{ConfigStore, DirConfig};
 use crate::launcher;
 use crate::time::Tick;
 use crate::{Event, Session};
@@ -90,6 +90,11 @@ fn favorite_shortcuts_are_normalized_unique_and_persisted() {
     let r = s.execute("quickLauncher.setActivation", json!({"keys": "alt+shift+0"})).unwrap();
     assert_eq!(r["activation"], "Alt+Shift+0");
     assert!(s.execute("quickLauncher.setActivation", json!({"keys": "Ctrl+Shift+9"})).is_err(), "activation can't reuse a favorite's shortcut");
+    assert!(
+        s.execute("quickLauncher.setFavoriteShortcut", json!({"index": 1, "keys": "Alt+Shift+0"})).is_err(),
+        "a favorite shortcut can't reuse the activation shortcut"
+    );
+    assert_eq!(s.launcher.favorites[1].shortcut, "Win+0", "the refused shortcut leaves the favorite unchanged");
     assert_eq!(s.execute("quickLauncher.setSettings", json!({"maxResults": 8})).unwrap()["maxResults"], 8);
     assert!(s.execute("quickLauncher.setSettings", json!({"maxResults": 4})).is_err(), "fewer than 5 results is not allowed");
     assert!(s.execute("quickLauncher.setSettings", json!({"maxResults": 5})).is_ok());
@@ -148,6 +153,116 @@ fn capture_gallery_export_copy_and_delete() {
     assert!(!folder.join(&file).exists());
     assert_eq!(s.execute("quickLauncher.gallery", json!({})).unwrap()["captures"].as_array().map(Vec::len), Some(0));
     assert!(s.execute("quickLauncher.copyCapture", json!({"name": file})).is_err(), "a deleted snapshot is gone");
+}
+
+#[test]
+fn query_search_and_apply_use_explicit_target_layers_without_a_selection() {
+    let mut s = session(None);
+    let solid = s.execute("layer.newSolid", json!({"name": "Box", "color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.state.selected_layers.clear();
+    let found = s.execute("quickLauncher.search", json!({"query": "gaussian blur", "layer": solid})).unwrap();
+    assert!(found["hits"].as_array().is_some_and(|h| !h.is_empty()), "explicit layer is used for compatibility: {found}");
+    let r = s.execute("quickLauncher.apply", json!({"query": "gaussian blur", "layer": solid})).unwrap();
+    assert_eq!(r["target"]["id"], "ec.blur.gaussian");
+}
+
+struct FailingConfig;
+
+impl ConfigStore for FailingConfig {
+    fn read(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn write(&self, _: &str, _: &str) -> std::io::Result<()> {
+        Err(std::io::Error::other("disk full"))
+    }
+    fn remove(&self, _: &str) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_failed_settings_write_leaves_the_live_launcher_settings_unchanged() {
+    let mut s = session(None);
+    s.config = Some(Arc::new(FailingConfig));
+    assert!(s.execute("quickLauncher.favorite", json!({"effect": "ec.blur.gaussian"})).is_err());
+    assert!(s.launcher.favorites.is_empty(), "a failed favorite toggle does not stay in memory");
+    assert!(s.execute("quickLauncher.setSettings", json!({"maxResults": 7})).is_err());
+    assert_eq!(s.launcher.max_results, launcher::DEFAULT_RESULTS);
+}
+
+#[test]
+fn user_preset_targets_are_checked_by_the_command_gate() {
+    let mut s = session(None);
+    let solid = s.execute("layer.newSolid", json!({"name": "Box", "color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    let checked: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let log = checked.clone();
+    s.command_gate = Some(Arc::new(move |_, id, p| {
+        if let Ok(mut log) = log.lock() {
+            log.push((id.to_string(), p.clone()));
+        }
+        if id == "anim.applyPreset" { Err("outside automation roots".into()) } else { Ok(()) }
+    }));
+    for params in [json!({"target": {"type": "userPreset", "id": "../outside.ecpreset"}}), json!({"userPreset": "../outside.ecpreset"})] {
+        assert!(s.execute("quickLauncher.apply", params).is_err(), "a preset outside the roots is refused");
+    }
+    let log = checked.lock().unwrap();
+    assert!(log.iter().any(|(id, p)| id == "anim.applyPreset" && p["path"] == "../outside.ecpreset"), "{log:?}");
+}
+
+#[test]
+fn text_presets_on_several_layers_undo_in_one_step() {
+    let mut s = session(None);
+    let a = s.execute("layer.newText", json!({"text": "One"})).unwrap()["layer"].as_u64().unwrap();
+    let b = s.execute("layer.newText", json!({"text": "Two"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [a, b]})).unwrap();
+    s.execute("quickLauncher.apply", json!({"textPreset": "typewriter"})).unwrap();
+    let animators = |s: &Session| -> usize {
+        let comp = s.active_comp().unwrap();
+        comp.layers.iter().map(|l| l.props.group("text/animators").map_or(0, |g| g.children.len())).sum()
+    };
+    assert_eq!(animators(&s), 2, "the preset is on both text layers");
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(animators(&s), 0, "one Undo removes the preset from every text layer");
+}
+
+#[test]
+fn a_malformed_index_is_an_error_not_an_empty_gallery() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = session(Some(dir.path()));
+    s.execute("layer.newSolid", json!({"name": "Red", "color": "#ff0000"})).unwrap();
+    s.execute("quickLauncher.capture", json!({})).unwrap();
+    let index = launcher::gallery::folder(&s).join(".index.json");
+    std::fs::write(&index, "{ not json").unwrap();
+    assert!(s.execute("quickLauncher.gallery", json!({})).is_err());
+    assert!(s.execute("quickLauncher.capture", json!({})).is_err());
+    assert_eq!(std::fs::read_to_string(&index).unwrap(), "{ not json", "the broken index is preserved for recovery");
+}
+
+#[test]
+fn long_unicode_names_fit_the_snapshot_file_name_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = session(Some(dir.path()));
+    let cjk: String = "预设".repeat(24);
+    s.execute("comp.settings", json!({"name": cjk})).unwrap();
+    s.execute("layer.newSolid", json!({"name": "Red", "color": "#ff0000"})).unwrap();
+    let cap = s.execute("quickLauncher.capture", json!({})).unwrap();
+    let file = cap["capture"]["file"].as_str().unwrap();
+    assert!(file.len() <= launcher::gallery::MAX_NAME_BYTES, "{} bytes: {file}", file.len());
+    assert_eq!(launcher::gallery::captures(&s).unwrap().len(), 1);
+    assert!(launcher::gallery::resolve(&s, file).is_ok(), "the long name still resolves");
+}
+
+#[test]
+fn deleting_duplicate_names_in_one_batch_deletes_each_capture_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = session(Some(dir.path()));
+    s.execute("layer.newSolid", json!({"name": "Red", "color": "#ff0000"})).unwrap();
+    let a = s.execute("quickLauncher.capture", json!({})).unwrap()["capture"]["file"].as_str().unwrap().to_string();
+    let b = s.execute("quickLauncher.capture", json!({})).unwrap()["capture"]["file"].as_str().unwrap().to_string();
+    let r = s.execute("quickLauncher.deleteCaptures", json!({"names": [a, a, b]})).unwrap();
+    assert_eq!(r["deleted"], json!([a, b]));
+    assert!(launcher::gallery::captures(&s).unwrap().is_empty());
 }
 
 #[test]

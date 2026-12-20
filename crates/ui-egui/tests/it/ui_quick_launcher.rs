@@ -85,10 +85,14 @@ fn a_win_plus_letter_shortcut_opens_the_launcher() {
     let ctx = h.ctx.clone();
     effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "quickLauncher.openSettings", json!({})).unwrap();
     h.run_steps(3);
+    let mac = cfg!(target_os = "macos");
     click(&mut h, "launcher.settings.activation");
-    // The builder opens with Ctrl (from Ctrl+Space): swap it for Win and the letter 8.
-    click(&mut h, "launcher.settings.editor.ctrl");
-    click(&mut h, "launcher.settings.editor.win");
+    // The builder opens with the platform default: Ctrl+Space elsewhere, Win+Space (Cmd on
+    // macOS) on macOS. Turn it into Win+8.
+    if !mac {
+        click(&mut h, "launcher.settings.editor.ctrl");
+        click(&mut h, "launcher.settings.editor.win");
+    }
     click(&mut h, "launcher.settings.editor.key");
     h.input_mut().events.push(Event::Text("8".into()));
     h.run_steps(2);
@@ -97,17 +101,42 @@ fn a_win_plus_letter_shortcut_opens_the_launcher() {
     click(&mut h, "launcher.settings.close");
     assert_eq!(h.state().dialog, None);
 
-    // egui-winit reports the Windows/Super key as a key press, not as a modifier.
-    let press = |key: Key, pressed: bool| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
-    h.input_mut().events.push(press(Key::SuperLeft, true));
-    h.step();
-    h.input_mut().events.push(press(Key::Num8, true));
-    h.step();
-    h.run_steps(2);
+    if mac {
+        // On macOS Win is the Command key, reported in the modifiers.
+        key(&mut h, Key::Num8, Modifiers::COMMAND);
+    } else {
+        // egui-winit reports the Windows/Super key as a key press, not as a modifier. Press 8
+        // and release Super in the same batch: the press still sees Super held.
+        let press = |key: Key, pressed: bool| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        h.input_mut().events.push(press(Key::SuperLeft, true));
+        h.step();
+        h.input_mut().events.push(press(Key::Num8, true));
+        h.input_mut().events.push(press(Key::SuperLeft, false));
+        h.step();
+        h.run_steps(2);
+        h.input_mut().events.push(press(Key::Num8, false));
+        h.run_steps(2);
+    }
     assert_eq!(h.state().dialog, Some(Dialog::QuickLauncher), "Win+8 opens Quick Launcher");
-    h.input_mut().events.push(press(Key::Num8, false));
-    h.input_mut().events.push(press(Key::SuperLeft, false));
-    h.run_steps(2);
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    assert_eq!(h.state().dialog, None);
+
+    // Win+Space is a Win shortcut, not a plain Spacebar tap.
+    h.state_mut().session.execute("quickLauncher.setActivation", json!({"keys": "Win+Space"})).unwrap();
+    if mac {
+        key(&mut h, Key::Space, Modifiers::COMMAND);
+    } else {
+        let press = |key: Key, pressed: bool| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        h.input_mut().events.push(press(Key::SuperLeft, true));
+        h.step();
+        h.input_mut().events.push(press(Key::Space, true));
+        h.input_mut().events.push(press(Key::SuperLeft, false));
+        h.step();
+        h.run_steps(2);
+        h.input_mut().events.push(press(Key::Space, false));
+        h.run_steps(2);
+    }
+    assert_eq!(h.state().dialog, Some(Dialog::QuickLauncher), "Win+Space opens Quick Launcher");
 }
 
 #[test]
@@ -193,6 +222,17 @@ fn camera_captures_the_full_frame_and_the_gallery_copies_exports_and_deletes_it(
     }
     assert!(copied, "Copy puts the snapshot pixels on the clipboard");
 
+    // A native Ctrl+C / Cmd+C arrives as Event::Copy rather than as a pressed C key.
+    let mut copied_by_event = false;
+    h.input_mut().events.push(Event::Copy);
+    h.step();
+    copied_by_event |= h.output().platform_output.commands.iter().any(|c| matches!(c, OutputCommand::CopyImage(img) if img.size == [64, 36]));
+    for _ in 0..4 {
+        h.step();
+        copied_by_event |= h.output().platform_output.commands.iter().any(|c| matches!(c, OutputCommand::CopyImage(img) if img.size == [64, 36]));
+    }
+    assert!(copied_by_event, "native Ctrl+C / Cmd+C copies the selected snapshot");
+
     // Export asks the host's save dialog without blocking the UI; when its answer arrives the
     // PNG is written to the picked path.
     let exported = dir.path().join("exported.png");
@@ -247,17 +287,23 @@ fn favorites_rank_first_and_favorite_and_activation_shortcuts_are_configurable()
     assert!(h.state().auto.find("launcher.settings.editor.save").is_none(), "saving closes the shortcut builder");
 
     // A shortcut already in use is refused with a notice, and the builder stays open. The
-    // activation builder opens with Ctrl (from Ctrl+Space) already selected.
+    // activation builder opens with the platform default already selected.
+    let default_activation = effectcraft_engine::launcher::default_activation();
     click(&mut h, "launcher.settings.activation");
+    if cfg!(target_os = "macos") {
+        // Win+Space -> Ctrl+Shift+9 (the favorite's shortcut on macOS).
+        click(&mut h, "launcher.settings.editor.ctrl");
+        click(&mut h, "launcher.settings.editor.win");
+    }
     click(&mut h, "launcher.settings.editor.shift");
     click(&mut h, "launcher.settings.editor.key");
     h.input_mut().events.push(Event::Text("9".into()));
     h.run_steps(2);
     click(&mut h, "launcher.settings.editor.save");
     assert!(h.state().auto.find("launcher.settings.editor.save").is_some(), "an in-use shortcut is not saved and the builder stays open");
-    assert_eq!(h.state().session.launcher.activation, "Ctrl+Space", "the refused shortcut leaves the activation shortcut unchanged");
+    assert_eq!(h.state().session.launcher.activation, default_activation, "the refused shortcut leaves the activation shortcut unchanged");
 
-    // Switch the activation builder to Alt + Shift + 9 and save it.
+    // Switch the activation builder (Ctrl+Shift+9) to Alt + Shift + 9 and save it.
     click(&mut h, "launcher.settings.editor.ctrl");
     click(&mut h, "launcher.settings.editor.alt");
     click(&mut h, "launcher.settings.editor.save");

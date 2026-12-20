@@ -1144,3 +1144,10 @@ fn a_picked_project_with_losses_asks_and_the_next_waits() {
     assert!(app.session.project.items.is_empty(), "nothing imported before the answer");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn chord_conflicts_include_physical_bindings() {
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.execute("shortcuts.set", json!({"command": "timeline.zoomIn", "keys": ["Physical+Cmd+Shift+9"]})).unwrap();
+    assert_eq!(chord_conflicts(&app.session, "Cmd+Shift+9", None).as_deref(), Some("timeline.zoomIn"));
+}

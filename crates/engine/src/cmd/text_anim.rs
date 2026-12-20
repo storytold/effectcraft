@@ -325,6 +325,12 @@ fn set_path(g: &mut PropGroup, path: &str, v: &Value, keys: Option<&Value>, at: 
 }
 
 fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
+    apply_with_merge(s, p, None)
+}
+
+/// `layer.applyTextPreset` with an optional undo merge key: Quick Launcher applies one preset
+/// to several text layers under one key so one Undo reverts all of them.
+pub(crate) fn apply_with_merge(s: &mut Session, p: &Value, merge: Option<&str>) -> Result<Value> {
     const C: &str = "layer.applyTextPreset";
     let (cid, lid) = layer_p(s, p, C)?;
     let want = str_p(p, "preset").ok_or_else(|| bad(C, "`preset` id or name required"))?.to_string();
@@ -334,7 +340,7 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
         .ok_or_else(|| bad(C, format!("no preset {want}")))?;
     let name = preset.get("name").and_then(Value::as_str).unwrap_or("Preset").to_string();
     let now = s.time();
-    let uids = s.edit(&format!("Apply Text Preset {name}"), None, |proj, _| {
+    let uids = s.edit(&format!("Apply Text Preset {name}"), merge, |proj, _| {
         let mut next = proj.next_id;
         let mut ids = Ids(&mut next);
         let l = layer_mut(proj, cid, lid)?;

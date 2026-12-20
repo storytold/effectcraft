@@ -176,6 +176,7 @@ pub(crate) use params::{
 };
 pub use prop::key_comp_time;
 pub use schema::{accepted_params, check_params, params_schema};
+pub(crate) use text_anim::apply_with_merge as apply_text_preset_with_merge;
 
 pub fn command_specs() -> &'static [CommandSpec] {
     static SPECS: OnceLock<Vec<CommandSpec>> = OnceLock::new();

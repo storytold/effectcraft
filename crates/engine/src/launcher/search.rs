@@ -71,11 +71,9 @@ pub struct Hit {
     pub score: i64,
 }
 
-/// The selected layers' capabilities in the active composition.
-pub fn selected_profile(s: &Session) -> SelectedProfile {
-    let Some(comp) = s.active_comp() else { return SelectedProfile::default() };
+fn profile_of(comp: &effectcraft_project::Comp, layers: &[crate::LayerId]) -> SelectedProfile {
     let mut p = SelectedProfile { any: false, all_effects: true, all_text: true, all_transform: true };
-    for layer in s.state.selected_layers.iter().filter_map(|id| comp.layer(*id)) {
+    for layer in layers.iter().filter_map(|id| comp.layer(*id)) {
         p.any = true;
         p.all_effects &= layer.effects().is_some();
         p.all_text &= matches!(layer.source, effectcraft_project::LayerSource::Text);
@@ -87,6 +85,24 @@ pub fn selected_profile(s: &Session) -> SelectedProfile {
         p.all_transform = false;
     }
     p
+}
+
+/// The selected layers' capabilities in the active composition.
+pub fn selected_profile(s: &Session) -> SelectedProfile {
+    let Some(comp) = s.active_comp() else { return SelectedProfile::default() };
+    profile_of(comp, &s.state.selected_layers)
+}
+
+/// Capabilities for a command's explicit `layers`, `layer` or `comp` parameters, or the current
+/// layer selection when none of them is given.
+pub fn profile_for(s: &Session, params: &serde_json::Value) -> crate::Result<SelectedProfile> {
+    let explicit = ["layers", "layer", "comp"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null()));
+    if !explicit {
+        return Ok(selected_profile(s));
+    }
+    let (cid, layers) = crate::cmd::layers_p(s, params)?;
+    let comp = s.project.comp(cid).ok_or(crate::EngineError::NoComp)?;
+    Ok(profile_of(comp, &layers))
 }
 
 fn effect_entry(spec: &'static effectcraft_effects::EffectSpec) -> CatalogEntry {
@@ -295,7 +311,12 @@ fn hit(entry: &CatalogEntry, favorite: bool, shortcut: String, score: i64) -> Hi
 /// Ranked results for `query` among the targets compatible with the selected layers. An empty
 /// query lists the favorites; otherwise matching favorites come first, then the best matches.
 pub fn search(s: &Session, query: &str, limit: usize) -> Vec<Hit> {
-    let profile = selected_profile(s);
+    search_for(s, selected_profile(s), query, limit)
+}
+
+/// [`search`] against an explicit layer profile (for commands given `layers`, `layer` or
+/// `comp` instead of using the current selection).
+pub fn search_for(s: &Session, profile: SelectedProfile, query: &str, limit: usize) -> Vec<Hit> {
     if !profile.any {
         return Vec::new();
     }
