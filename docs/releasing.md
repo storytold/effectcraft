@@ -167,8 +167,9 @@ After packaging, run `packaging/macos/verify.sh` to check the default universal 
 
 The verifier checks the DMG checksum and signature, mounts it read-only and checks the app and
 Applications link. It checks the app's bundle ID and version, then checks signatures and architectures
-for the app and both copies of the CLI (in the app and the standalone ZIP). It reads the CLI version
-banner in each architecture without running the binaries.
+for the app and both copies of the CLI (in the app and the standalone ZIP). It reads the GUI and CLI version
+banners in each architecture slice without running the binaries, and checks each slice's
+signature properties.
 
 Set `MACOS_SIGN_IDENTITY` to the signing identity used by the build. With a value other than empty or
 `-`, the verifier requires Developer ID signatures, secure timestamps, the hardened runtime on executables

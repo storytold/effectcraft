@@ -81,14 +81,14 @@ check_archs() {
   [[ "$have" == "$WANT_ARCHS" ]] || die "$1 architectures mismatch (want: $WANT_ARCHS, has: $have)"
 }
 
-# The release CLI embeds the "effectcraft-cli <version>" banner printed by --version.
+# The binaries embed the "<name> <version>" banner printed by --version.
 # Inspect each signed slice separately, including those this host cannot execute.
-check_cli_version() {
-  local what="$1" path="$2" slice binary banner
+check_banner_version() {
+  local what="$1" path="$2" name="$3" slice binary banner
   for slice in $WANT_ARCHS; do
     binary="$path"
     if [[ "$ARCH" = universal ]]; then
-      binary="$WORK/cli-slice"
+      binary="$WORK/banner-slice"
       lipo "$path" -thin "$slice" -output "$binary"
     fi
     # The banner literal has no terminator in the binary, so an open-ended match can run into
@@ -96,31 +96,42 @@ check_cli_version() {
     # optional -prerelease, optional +build) and require it to equal the expected version:
     # a stable banner followed by unrelated text still matches, while a prerelease or build
     # banner never passes for the stable release (or the reverse).
-    banner="$(LC_ALL=C grep -aoE 'effectcraft-cli [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?' "$binary" | sort -u)" \
+    banner="$(LC_ALL=C grep -aoE "$name [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?" "$binary" | sort -u)" \
       || die "$what ($slice) has no readable version banner"
-    [[ "$banner" == "effectcraft-cli $VERSION" ]] \
-      || die "$what ($slice) reports '$banner', expected effectcraft-cli $VERSION"
+    [[ "$banner" == "$name $VERSION" ]] \
+      || die "$what ($slice) reports '$banner', expected $name $VERSION"
   done
 }
 
 # Developer ID, team, hardened runtime and timestamp of one signature (strict checks only warn ad hoc).
 check_release_signature() {
-  local what="$1" path="$2" identifier="${3:-}" details
-  details="$(codesign -d --verbose=2 "$path" 2>&1)" || die "cannot read the signature of $what"
-  grep -E '^(Identifier|CodeDirectory|Authority|Timestamp|TeamIdentifier)[= ]' <<<"$details" || true
-  if [[ -n "$identifier" ]] && ! grep -Fqx "Identifier=$identifier" <<<"$details"; then
-    die "$what has the wrong signing identifier (want $identifier)"
-  fi
-  grep -q '^Authority=Developer ID Application:' <<<"$details" \
-    || fail "$what is not signed with a Developer ID Application identity"
-  [[ -z "${APPLE_TEAM_ID:-}" ]] || grep -Fqx "TeamIdentifier=$APPLE_TEAM_ID" <<<"$details" \
-    || fail "$what is not signed by team $APPLE_TEAM_ID"
-  grep -q '^Timestamp=' <<<"$details" || fail "$what signature has no secure timestamp"
-  # The DMG's signature has no code directory flags; executables must have the hardened runtime.
-  if [[ "$path" != *.dmg ]]; then
-    grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*runtime' <<<"$details" \
-      || fail "$what is not signed with the hardened runtime"
-  fi
+  local what="$1" path="$2" identifier="${3:-}" details slice slices
+  # codesign -d reports only the host slice of a universal binary; inspect every slice.
+  # Bundles and the DMG are not Mach-O, so they get one display without --arch.
+  if [[ -f "$path" && "$path" != *.dmg ]]; then slices="$WANT_ARCHS"; else slices=""; fi
+  for slice in $slices ""; do
+    [[ -n "$slice" || -z "$slices" ]] || continue
+    if [[ -n "$slice" ]]; then
+      details="$(codesign -d --verbose=2 --arch "$slice" "$path" 2>&1)" \
+        || die "cannot read the signature of $what ($slice)"
+    else
+      details="$(codesign -d --verbose=2 "$path" 2>&1)" || die "cannot read the signature of $what"
+    fi
+    grep -E '^(Identifier|CodeDirectory|Authority|Timestamp|TeamIdentifier)[= ]' <<<"$details" || true
+    if [[ -n "$identifier" ]] && ! grep -Fqx "Identifier=$identifier" <<<"$details"; then
+      die "$what${slice:+ ($slice)} has the wrong signing identifier (want $identifier)"
+    fi
+    grep -q '^Authority=Developer ID Application:' <<<"$details" \
+      || fail "$what${slice:+ ($slice)} is not signed with a Developer ID Application identity"
+    [[ -z "${APPLE_TEAM_ID:-}" ]] || grep -Fqx "TeamIdentifier=$APPLE_TEAM_ID" <<<"$details" \
+      || fail "$what${slice:+ ($slice)} is not signed by team $APPLE_TEAM_ID"
+    grep -q '^Timestamp=' <<<"$details" || fail "$what${slice:+ ($slice)} signature has no secure timestamp"
+    # The DMG's signature has no code directory flags; executables must have the hardened runtime.
+    if [[ "$path" != *.dmg ]]; then
+      grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*runtime' <<<"$details" \
+        || fail "$what${slice:+ ($slice)} is not signed with the hardened runtime"
+    fi
+  done
 }
 
 check_notarized() {
@@ -174,7 +185,7 @@ CLI="$WORK/cli/effectcraft-cli-$VERSION-macos-$ARCH/effectcraft-cli"
 check_archs effectcraft-cli "$CLI"
 codesign --verify --strict --verbose=2 "$CLI"
 check_release_signature "effectcraft-cli (zip)" "$CLI"
-check_cli_version "effectcraft-cli (zip)" "$CLI"
+check_banner_version "effectcraft-cli (zip)" "$CLI" effectcraft-cli
 [[ "$NOTARIZED" = 0 ]] || check_notarized "effectcraft-cli (zip)" --type install "$CLI"
 
 # ---- DMG ---------------------------------------------------------------------------------------
@@ -221,7 +232,8 @@ done
 codesign --verify --strict --deep --verbose=2 "$APP"
 check_release_signature "$APP_NAME" "$APP" ai.storyteller.effectcraft
 check_release_signature "$APP_NAME's effectcraft-cli" "$APP/Contents/MacOS/effectcraft-cli" ai.storyteller.effectcraft-cli
-check_cli_version "$APP_NAME's effectcraft-cli" "$APP/Contents/MacOS/effectcraft-cli"
+check_banner_version "$APP_NAME's EffectCraft" "$APP/Contents/MacOS/EffectCraft" effectcraft
+check_banner_version "$APP_NAME's effectcraft-cli" "$APP/Contents/MacOS/effectcraft-cli" effectcraft-cli
 if [[ "$NOTARIZED" = 1 ]]; then
   retry xcrun stapler validate "$APP" || fail "no notarization ticket stapled to $APP_NAME"
   check_notarized "$APP_NAME" --type execute "$APP"
