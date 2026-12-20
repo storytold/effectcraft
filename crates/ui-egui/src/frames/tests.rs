@@ -4853,6 +4853,10 @@ fn gpu_worker_routes_admit_display_readback_and_auto_effects() {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl GpuRenderSlots {
+    fn try_acquire(&self, request: RenderRequest) -> Option<GpuRenderSlot<'_>> {
+        self.try_render(|| Some(request))
+    }
+
     fn acquire(&self, slots: usize) -> GpuRenderSlot<'_> {
         self.wait_for_slot(|| Some(slots.into()), || false).unwrap()
     }
@@ -4934,6 +4938,54 @@ fn gpu_render_slots_refresh_limits_after_a_budget_cut() {
         assert_eq!(refreshed, Ok(true));
         assert_eq!(active, 1, "the remaining live job must now have exclusive use");
     });
+}
+
+/// A lane just woke up with room for a second job. Cut the budget after
+/// reading the old limit, before the lane can lock the permit list.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_render_slots_reject_a_budget_cut_between_sampling_and_admission() {
+    for wait in [true, false] {
+        let slots = GpuRenderSlots::new();
+        let queue = Mutex::new(Queue::default());
+        let first = slots.acquire(2);
+        let last = std::cell::Cell::new(Some(slots.acquire(2)));
+        drop(first);
+        let sample = || {
+            let mut q = queue.lock().unwrap();
+            let limit = q.render_slots();
+            if limit > 1 {
+                slots.reduce_budget(&mut q, None);
+            } else {
+                // Only a fresh sample sees the cut. Let the last render finish.
+                drop(last.take());
+            }
+            Some(RenderRequest::from(limit))
+        };
+        if wait {
+            let permit = slots.wait_for_slot(sample, || false).unwrap();
+            assert_eq!(permit.1.slots, 1, "the lane must resample before it enters");
+        } else {
+            assert!(slots.try_render(sample).is_none(), "nonblocking requests must decline the stale permit");
+        }
+    }
+}
+
+/// Device pressure can shrink the byte allowance without changing the slot count.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_render_slots_recheck_a_smaller_device_budget() {
+    let slots = GpuRenderSlots::new();
+    let queue = Mutex::new(Queue::default());
+    let request = |q: &Queue| RenderRequest::new(2, (2, 2), 128, 128, q.device_canvas_budget);
+    let _active = slots.try_acquire(request(&queue.lock().unwrap())).unwrap();
+    let permit = slots.try_render(|| {
+        let mut q = queue.lock().unwrap();
+        let sampled = request(&q);
+        slots.publish_budget(|| q.device_canvas_budget = Some(sampled.canvas));
+        Some(sampled)
+    });
+    assert!(permit.is_none(), "the device now fits only the active canvas");
 }
 
 /// Early returns and unwinding release admission even before another render starts.

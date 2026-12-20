@@ -154,6 +154,7 @@ struct GpuRenderSlots {
     #[cfg(test)]
     entered: std::sync::atomic::AtomicUsize,
     peak: std::sync::atomic::AtomicUsize,
+    budget_epoch: AtomicU64,
     busy: Mutex<Vec<RenderRequest>>,
     freed: Condvar,
 }
@@ -180,20 +181,39 @@ impl GpuRenderSlots {
             #[cfg(test)]
             entered: std::sync::atomic::AtomicUsize::new(0),
             peak: std::sync::atomic::AtomicUsize::new(0),
+            budget_epoch: AtomicU64::new(0),
             busy: Mutex::new(Vec::new()),
             freed: Condvar::new(),
         }
     }
 
+    /// The caller holds the queue. Publish the new limits under the same lock
+    /// as reservation, so a lane either entered before the change or must resample.
+    fn publish_budget<T>(&self, update: impl FnOnce() -> T) -> T {
+        let _busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        let result = update();
+        self.budget_epoch.fetch_add(1, Ordering::Relaxed);
+        result
+    }
+
+    fn reduce_budget(&self, queue: &mut Queue, sampled: Option<web_time::Instant>) {
+        self.publish_budget(|| {
+            queue.gpu_sampled = sampled;
+            queue.set_gpu_capacity(1);
+        });
+    }
+
     /// The UI-thread display path must hand a frame to the remote worker instead of waiting
     /// behind preview lanes. Never block the window to enforce the native memory cap.
-    fn try_acquire(&self, request: RenderRequest) -> Option<GpuRenderSlot<'_>> {
+    fn try_render(&self, request: impl FnOnce() -> Option<RenderRequest>) -> Option<GpuRenderSlot<'_>> {
+        let epoch = self.budget_epoch.load(Ordering::Relaxed);
+        let request = request()?;
         let mut busy = match self.busy.try_lock() {
             Ok(busy) => busy,
             Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
-        if !request.fits(&busy) {
+        if self.budget_epoch.load(Ordering::Relaxed) != epoch || !request.fits(&busy) {
             return None;
         }
         Some(self.reserve(&mut busy, request))
@@ -212,7 +232,7 @@ impl GpuRenderSlots {
         if DRAINING_LANE.get() {
             return self.wait_for_slot(request, cancelled);
         }
-        if rayon::current_thread_index().is_some() { self.try_acquire(request()?) } else { self.wait_for_slot(request, cancelled) }
+        if rayon::current_thread_index().is_some() { self.try_render(request) } else { self.wait_for_slot(request, cancelled) }
     }
 
     /// A superseded lane can pick up its next job even if a large frame
@@ -221,10 +241,14 @@ impl GpuRenderSlots {
         loop {
             // A budget cut can invalidate both limits while this lane sleeps.
             // Sample outside the permit mutex: cancellation takes queue then busy.
+            let epoch = self.budget_epoch.load(Ordering::Relaxed);
             let request = request()?;
             let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
             if cancelled() {
                 return None;
+            }
+            if self.budget_epoch.load(Ordering::Relaxed) != epoch {
+                continue;
             }
             if request.fits(&busy) {
                 return Some(self.reserve(&mut busy, request));
@@ -2005,8 +2029,7 @@ impl Frames {
         // Never hold the cache lock while waiting for the queue. Invalidate
         // any sampler that took its RAM snapshot before the new limit.
         if reduced && let Ok(mut q) = self.queue.lock() {
-            q.gpu_sampled = None;
-            q.set_gpu_capacity(1);
+            GPU_RENDER_SLOTS.reduce_budget(&mut q, None);
         }
     }
 
@@ -3042,11 +3065,14 @@ impl Worker {
             drop(c);
             // The allocator peak already includes the sampled frame. Charge
             // active canvases against that one canvas plus spare device bytes.
-            q.device_canvas_budget = sample.map(|m| {
+            let device_budget = sample.map(|m| {
                 let canvas = (size[0] as u64).saturating_mul(size[1] as u64).saturating_mul(16);
                 m.budget.saturating_sub(m.peak).saturating_sub(m.reserve).saturating_add(canvas)
             });
-            let _wake = q.apply_preview_capacity(job, capacity, sample.is_some());
+            let _wake = GPU_RENDER_SLOTS.publish_budget(|| {
+                q.device_canvas_budget = device_budget;
+                q.apply_preview_capacity(job, capacity, sample.is_some())
+            });
             #[cfg(not(target_arch = "wasm32"))]
             if _wake {
                 self.start_lanes(&mut q, 1);
@@ -3071,8 +3097,7 @@ impl Worker {
             c.gpu_out_of_memory();
         }
         if let Ok(mut q) = self.queue.lock() {
-            q.gpu_sampled = Some(web_time::Instant::now());
-            q.set_gpu_capacity(1);
+            GPU_RENDER_SLOTS.reduce_budget(&mut q, Some(web_time::Instant::now()));
         }
     }
 
@@ -3105,9 +3130,10 @@ impl Worker {
         r.accel = Some(&display);
         r.active_accel()?;
         let f = {
-            let (limit, device) = self.queue.try_lock().ok().map(|q| (q.render_slots_for(job), q.device_canvas_budget))?;
-            let request = self.cache.try_lock().ok().map(|c| job.render_request(limit, device, &c))?;
-            let _slot = GPU_RENDER_SLOTS.try_acquire(request)?;
+            let _slot = GPU_RENDER_SLOTS.try_render(|| {
+                let (limit, device) = self.queue.try_lock().ok().map(|q| (q.render_slots_for(job), q.device_canvas_budget))?;
+                self.cache.try_lock().ok().map(|c| job.render_request(limit, device, &c))
+            })?;
             g.within_memory(|| g.render_display(&r, job.comp, job.t))
         };
         effectcraft_engine::render::Accelerator::frame_end(g);
