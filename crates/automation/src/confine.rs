@@ -883,6 +883,7 @@ pub(crate) fn has_reference(v: &Value) -> bool {
     match v {
         Value::String(s) => s.starts_with('$'),
         Value::Array(a) => a.iter().any(has_reference),
+        Value::Object(o) => o.values().any(has_reference),
         _ => false,
     }
 }

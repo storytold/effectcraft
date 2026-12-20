@@ -68,6 +68,7 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let label = str_p(p, "label").unwrap_or("Batch").to_string();
     let atomic = p.get("atomic").and_then(Value::as_bool).unwrap_or(true);
     let (project, history, state) = (s.project.clone(), s.history.clone(), s.state.clone());
+    let launcher_settings = s.launcher.clone();
     let (saved, saved_generation) = (s.saved_project.clone(), s.saved_baseline_generation);
     // The state `fold` looks for in the undo stack: the one before the batch's first undo step. A
     // step that replaces the project without an undo step (a plug-in load upgrading the project's
@@ -119,6 +120,14 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     s.project = project;
                     s.history = history;
                     s.state = state;
+                    // Launcher settings are persisted by their commands, not by the project
+                    // undo stack: restore the live settings and their file too, when changed.
+                    if s.launcher != launcher_settings {
+                        s.launcher = launcher_settings;
+                        if let Err(e) = crate::launcher::store(s) {
+                            log::warn!("batch rollback could not restore launcher settings: {e}");
+                        }
+                    }
                     s.events.truncate(event_mark);
                     s.sanitize_after_replacement(edited.as_ref());
                     s.ime_revision = s.ime_revision.max(interim_revision);

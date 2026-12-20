@@ -101,8 +101,12 @@ folders. `quickLauncher.apply` checks a user preset path, whether given directly
 `target`, resolved from a query or replayed from a favorite, against the read roots. Search and
 settings hide user presets and favorites outside those roots, and a favorite or its shortcut cannot
 be bound to a user preset outside them; `app.quickLauncher` with `favorite` resolves the favorite
-before applying so the same check applies. Nested `engine.batch` steps get the same authorization
-and response filtering.
+before applying so the same check applies. A confined headless session carries the same roots as a
+command gate, so nested `engine.batch` steps resolve and authorize launcher selectors at each
+step's execution boundary (and a failed atomic batch restores launcher settings). On a bridge/live
+session, launcher commands that resolve a preset path are refused inside a confined batch — run
+them as direct commands — because the desktop gate cannot check this client's narrower roots at
+each step. Nested batch search/settings results are still filtered.
 
 The code lives in `crates/engine/src/launcher/`, `crates/engine/src/cmd/launcher.rs` and
 `crates/ui-egui/src/panels/launcher.rs`.

@@ -235,6 +235,26 @@ fn user_preset_targets_are_checked_by_the_command_gate() {
 }
 
 #[test]
+fn a_failed_atomic_batch_restores_launcher_settings_and_their_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = session(Some(dir.path()));
+    s.execute("quickLauncher.favorite", json!({"effect": "ec.blur.gaussian"})).unwrap();
+    let before = s.launcher.clone();
+    let r = s.execute(
+        "engine.batch",
+        json!({"steps": [
+            {"command": "quickLauncher.setActivation", "params": {"keys": "Alt+Shift+0"}},
+            {"command": "quickLauncher.setSettings", "params": {"maxResults": 4}}
+        ]}),
+    );
+    assert!(r.is_err(), "the invalid maxResults step fails the batch");
+    assert_eq!(s.launcher, before, "the live launcher settings are restored");
+    let mut again = Session { config: Some(Arc::new(DirConfig::new(dir.path()))), ..Session::default() };
+    again.load_settings();
+    assert_eq!(again.launcher, before, "the settings file is restored too");
+}
+
+#[test]
 fn text_presets_on_several_layers_undo_in_one_step() {
     let mut s = session(None);
     let a = s.execute("layer.newText", json!({"text": "One"})).unwrap()["layer"].as_u64().unwrap();

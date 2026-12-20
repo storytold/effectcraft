@@ -163,6 +163,9 @@ impl Backend {
         if let Target::Headless(s) = &mut self.target {
             s.footage = std::sync::Arc::new(ConfinedFootage::new(s.footage.clone(), confinement.clone()));
             s.services = std::sync::Arc::new(ConfinedServices::new(s.services.clone(), confinement.clone()));
+            // The engine enforces the same roots at each command's execution boundary (including
+            // nested batch steps), so launcher selectors resolve against the state at that step.
+            s.command_gate = Some(confinement.clone().gate());
         }
         self.confinement = Some(confinement);
     }
@@ -192,10 +195,10 @@ impl Backend {
         let mut params = if params.is_null() { json!({}) } else { params };
         let confinement = self.confinement.clone();
         let mut batch_commands: Vec<String> = Vec::new();
-        let mut batch_search_limits: Vec<(usize, usize)> = Vec::new();
+        let headless = matches!(self.target, Target::Headless(_));
         if let Some(c) = &confinement {
             if id == "engine.batch" {
-                self.prepare_launcher_batch(c, &mut params, &mut batch_commands, &mut batch_search_limits)?;
+                self.prepare_launcher_batch(c, &mut params, &mut batch_commands, headless)?;
             } else if id == "app.quickLauncher"
                 && let Some(index) = params.get("favorite").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok())
             {
@@ -205,7 +208,9 @@ impl Backend {
                 check_resolved_target(c, &target)?;
                 self.run("quickLauncher.apply", json!({"target": target}))?;
                 return Ok(Value::Null);
-            } else {
+            } else if !headless {
+                // A headless session carries the client's gate, so the engine authorizes these at
+                // execution; a bridge/live session needs the client-side check before forwarding.
                 match id {
                     "quickLauncher.apply" => self.resolve_launcher_apply(c, &mut params)?,
                     "quickLauncher.favorite" => self.resolve_launcher_favorite(c, &mut params)?,
@@ -239,57 +244,35 @@ impl Backend {
         if let Some(c) = &confinement {
             match id {
                 "quickLauncher.settings" | "quickLauncher.setSettings" => filter_launcher_settings(&mut result, c),
-                "engine.batch" => filter_batch_results(&mut result, c, &batch_commands, &batch_search_limits),
+                "engine.batch" => filter_batch_results(&mut result, c, &batch_commands),
                 _ => {}
             }
         }
         Ok(result)
     }
 
-    /// Apply the same launcher authorization to nested batch steps as to direct requests, and
-    /// record search limits so hidden presets are filtered before truncation.
-    fn prepare_launcher_batch(
-        &mut self,
-        c: &Confinement,
-        params: &mut Value,
-        commands: &mut Vec<String>,
-        search_limits: &mut Vec<(usize, usize)>,
-    ) -> Result<()> {
+    /// Prepare nested batch steps for confinement. A headless session carries the client's gate,
+    /// so launcher selectors resolve and are authorized at each step's execution boundary. A
+    /// bridge/live session runs the desktop's gate, not this client's narrower roots, so launcher
+    /// commands that resolve a preset path are refused inside a batch (run them directly).
+    fn prepare_launcher_batch(&mut self, _c: &Confinement, params: &mut Value, commands: &mut Vec<String>, headless: bool) -> Result<()> {
         let Some(steps) = params.get_mut("steps").and_then(Value::as_array_mut) else { return Ok(()) };
-        for (i, step) in steps.iter_mut().enumerate() {
+        for step in steps.iter_mut() {
             let inner = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or("?").to_string();
             commands.push(inner.clone());
-            let mut inner_params = step.get("params").cloned().unwrap_or_else(|| json!({}));
+            let inner_params = step.get("params").cloned().unwrap_or_else(|| json!({}));
             match inner.as_str() {
-                "quickLauncher.apply" | "quickLauncher.favorite" | "quickLauncher.setFavoriteShortcut" | "app.quickLauncher" => {
-                    for k in ["favorite", "query", "index", "target"] {
-                        if inner_params.get(k).is_some_and(crate::confine::has_reference) {
-                            return Err(Error::BadArgs(format!("`{inner}` in a batch: `{k}` can't be a `$N` reference while file access is confined")));
-                        }
-                    }
-                    match inner.as_str() {
-                        "quickLauncher.apply" => self.resolve_launcher_apply(c, &mut inner_params)?,
-                        "quickLauncher.favorite" => self.resolve_launcher_favorite(c, &mut inner_params)?,
-                        "quickLauncher.setFavoriteShortcut" => self.check_favorite_shortcut(c, &inner_params)?,
-                        "app.quickLauncher" if inner_params.get("favorite").and_then(Value::as_u64).is_some() => {
-                            return Err(Error::BadArgs(
-                                "`app.quickLauncher` with `favorite` can't run in a batch while file access is confined; use `quickLauncher.apply`".into(),
-                            ));
-                        }
-                        _ => {}
-                    }
+                "quickLauncher.apply" | "quickLauncher.favorite" | "quickLauncher.setFavoriteShortcut" if !headless => {
+                    return Err(Error::BadArgs(format!(
+                        "`{inner}` can't run in a batch while file access is confined on a bridge/live session: run it as a direct command so its preset path is checked against this client's roots"
+                    )));
                 }
-                "quickLauncher.search" => {
-                    let limit = self.search_limit(&inner_params)?;
-                    search_limits.push((i, limit));
-                    if let Some(o) = inner_params.as_object_mut() {
-                        o.insert("limit".into(), json!(200));
-                    }
+                "app.quickLauncher" if inner_params.get("favorite").and_then(Value::as_u64).is_some() => {
+                    return Err(Error::BadArgs(
+                        "`app.quickLauncher` with `favorite` can't run in a batch while file access is confined; use `quickLauncher.apply`".into(),
+                    ));
                 }
                 _ => {}
-            }
-            if let Some(o) = step.as_object_mut() {
-                o.insert("params".into(), inner_params);
             }
         }
         Ok(())
@@ -634,17 +617,13 @@ fn truncate_hits(result: &mut Value, limit: usize) {
     }
 }
 
-/// Apply the launcher response filters to each nested batch step result.
-fn filter_batch_results(result: &mut Value, c: &Confinement, commands: &[String], search_limits: &[(usize, usize)]) {
+/// Apply the launcher response filters to each nested batch step result. Search steps keep the
+/// limit the engine applied at their execution boundary (current settings / resolved `$N`).
+fn filter_batch_results(result: &mut Value, c: &Confinement, commands: &[String]) {
     let Some(results) = result.get_mut("results").and_then(Value::as_array_mut) else { return };
     for (i, r) in results.iter_mut().enumerate() {
         match commands.get(i).map(String::as_str) {
-            Some("quickLauncher.search") => {
-                filter_launcher_hits(r, c);
-                if let Some((_, limit)) = search_limits.iter().find(|(idx, _)| *idx == i) {
-                    truncate_hits(r, *limit);
-                }
-            }
+            Some("quickLauncher.search") => filter_launcher_hits(r, c),
             Some("quickLauncher.settings") | Some("quickLauncher.setSettings") => filter_launcher_settings(r, c),
             _ => {}
         }
