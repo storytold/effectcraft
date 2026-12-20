@@ -327,3 +327,33 @@ fn favorites_rank_first_and_favorite_and_activation_shortcuts_are_configurable()
     assert_eq!(h.state().dialog, None, "a favorite shortcut applies directly");
     assert_eq!(h.state().session.state.last_effect.as_deref(), Some("ec.blur.gaussian"));
 }
+
+#[test]
+fn keyboard_navigation_scrolls_an_offscreen_gallery_row_into_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = harness(Some(dir.path()), false);
+    for _ in 0..12 {
+        h.state_mut().session.execute("quickLauncher.capture", json!({})).unwrap();
+    }
+    h.run_steps(2);
+    key(&mut h, Key::Space, Modifiers::COMMAND);
+    click(&mut h, "launcher.gallery");
+    assert_eq!(h.state().dialog, Some(Dialog::QuickGallery));
+    let first = h.state().auto.find("launcher.gallery.item.0").expect("the first capture row").rect;
+    h.input_mut().events.push(Event::PointerMoved(pos2(first[0] + first[2] / 2.0, first[1] + first[3] / 2.0)));
+    h.input_mut().events.push(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -2000.0),
+        modifiers: Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+    });
+    h.run_steps(20);
+    assert!(h.state().auto.find("launcher.gallery.item.11").is_some(), "the list scrolled to the last rows");
+    // Selection is still the first capture, off screen. ArrowDown selects the second one and the
+    // list scrolls it back into view even though its row was not built this frame.
+    key(&mut h, Key::ArrowDown, Modifiers::NONE);
+    h.run_steps(30);
+    assert!(h.state().auto.find("launcher.gallery.item.1").is_some(), "the selected row scrolled into view");
+    assert!(h.state().auto.find("launcher.gallery.item.11").is_none(), "the list scrolled back up away from the end");
+}

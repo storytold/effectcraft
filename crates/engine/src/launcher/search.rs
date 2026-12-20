@@ -2,6 +2,7 @@
 //! with the selected layers, ranked by match quality with favorites first.
 
 use serde::Serialize;
+use serde_json::json;
 
 use super::{Settings, Target, builtin_preset_name, is_plugin, presets_dir, scan_user_presets, text_preset_name, user_preset_name};
 use crate::Session;
@@ -352,4 +353,23 @@ pub fn search_for(s: &Session, profile: SelectedProfile, query: &str, limit: usi
     hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.target.cmp(&b.target)));
     hits.truncate(limit);
     hits
+}
+
+/// Like [`search_for`], but hides user presets the session's command gate refuses (a confined
+/// agent sees only presets inside its read roots). Filtering happens before the limit, so hidden
+/// presets do not crowd out visible results.
+pub fn search_visible_for(s: &mut Session, profile: SelectedProfile, query: &str, limit: usize) -> Vec<Hit> {
+    let mut hits = search_for(s, profile, query, 200);
+    hits.retain(|h| match &h.target {
+        Target::UserPreset(path) => s.check_gate("anim.applyPreset", &json!({"path": path})).is_ok(),
+        _ => true,
+    });
+    hits.truncate(limit.clamp(1, 200));
+    hits
+}
+
+/// [`search_visible_for`] against the current layer selection.
+pub fn search_visible(s: &mut Session, query: &str, limit: usize) -> Vec<Hit> {
+    let profile = selected_profile(s);
+    search_visible_for(s, profile, query, limit)
 }

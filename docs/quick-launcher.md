@@ -19,7 +19,8 @@ results is configurable in the settings (default 14, minimum 5, maximum 50).
 
 - Text animation presets are offered only when every selected layer is a text layer.
 - Effects and plug-ins need layers with an effects stack (footage, solids, shapes, text, nulls).
-- User `.ecpreset` files come from `$EC_PRESETS_DIR` or `~/Documents/EffectCraft/Presets`.
+- User `.ecpreset` files come from `$EC_PRESETS_DIR` or `~/Documents/EffectCraft/Presets`
+  (a Nightly session uses its private profile's `Presets` folder instead, like Effects & Presets).
 
 ↑ and ↓ choose a result, Enter applies it and closes the launcher, and a click applies the row.
 Clicking the star beside a result adds or removes it from Favorites. The effect name search also
@@ -97,7 +98,10 @@ While file access is confined (`--automation-read-root` / `--automation-write-ro
 commands (`quickLauncher.capture`, `.gallery`, `.exportCapture`, `.copyCapture`,
 `.deleteCaptures`) are refused because the snapshot folder lives outside the agent's granted
 folders. `quickLauncher.apply` checks a user preset path, whether given directly, serialized in
-`target`, resolved from a query or replayed from a favorite, against the read roots.
+`target`, resolved from a query or replayed from a favorite, against the read roots. Search and
+settings hide user presets and favorites outside those roots, and a favorite or its shortcut cannot
+be bound to a user preset outside them; `app.quickLauncher` with `favorite` resolves the favorite
+before applying so the same check applies.
 
 The code lives in `crates/engine/src/launcher/`, `crates/engine/src/cmd/launcher.rs` and
 `crates/ui-egui/src/panels/launcher.rs`.

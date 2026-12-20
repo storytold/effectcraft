@@ -413,7 +413,7 @@ impl Confinement {
         }
         // A serialized target's preset id is a file path too, including relative paths that
         // `absolute_strings` does not flag. Check it like the named `userPreset` parameter.
-        if id == "quickLauncher.apply"
+        if matches!(id, "quickLauncher.apply" | "quickLauncher.favorite")
             && let Some(target) = params.get("target").filter(|t| t.is_object())
             && target.get("type").and_then(Value::as_str) == Some("userPreset")
             && let Some(path) = target.get("id").and_then(Value::as_str)

@@ -2343,3 +2343,57 @@ fn bridged_multi_step_undo_is_one_guarded_request() {
     assert_eq!(current_state(&mut s), d, "the other edit was not taken back");
     assert_eq!(requests("edit.undo").len(), 2, "the refused call was one request too");
 }
+
+#[test]
+fn confined_quick_launcher_target_resolution_checks_the_clients_read_roots() {
+    use crate::confine::Confinement;
+    use effectcraft_engine::launcher::{Favorite, Target};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let mut b = Backend::headless(Session::default());
+    b.with_session(|s| {
+        s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 36})).unwrap();
+        let layer = s.execute("layer.newSolid", json!({"name": "Box", "color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.select", json!({"layers": [layer]})).unwrap();
+        s.launcher.favorites.push(Favorite { target: Target::UserPreset("../outside.ecpreset".into()), shortcut: String::new() });
+        s.launcher.favorites.push(Favorite { target: Target::Effect("ec.blur.gaussian".into()), shortcut: String::new() });
+    })
+    .unwrap();
+    b.confine(Confinement::new(std::slice::from_ref(&root), &[]).unwrap());
+    // A favorite that resolves to a user preset outside the client's roots is refused without
+    // disclosing the path, even though the headless session that resolves it has no gate itself.
+    let err = b.exec("quickLauncher.apply", json!({"favorite": 0})).unwrap_err().to_string();
+    assert!(err.contains("outside the automation read roots"), "{err}");
+    assert!(!err.contains("outside.ecpreset"), "the resolved path is not disclosed: {err}");
+    // A query skips the hidden preset and applies the allowed favorite instead.
+    assert_eq!(b.exec("quickLauncher.apply", json!({"query": ""})).unwrap()["name"], "Gaussian Blur");
+    let err = b.exec("app.quickLauncher", json!({"favorite": 0})).unwrap_err().to_string();
+    assert!(err.contains("outside the automation read roots"), "{err}");
+    assert_eq!(b.exec("app.quickLauncher", json!({"favorite": 1})).unwrap(), Value::Null, "an allowed favorite still applies");
+    // Search hides the host preset outside the roots, and it cannot be bound to a favorite or
+    // given a shortcut a person could later trigger.
+    let search = b.exec("quickLauncher.search", json!({"query": ""})).unwrap();
+    let hits = search["hits"].as_array().cloned().unwrap_or_default();
+    assert!(!hits.is_empty() && hits.iter().all(|hit| hit["target"]["type"] != "userPreset"), "{search}");
+    let settings = b.exec("quickLauncher.settings", json!({})).unwrap();
+    assert_eq!(settings["favorites"].as_array().map(Vec::len), Some(1), "settings hide the outside favorite: {settings}");
+    assert_eq!(settings["favorites"][0]["index"], 1, "remaining favorites keep their index: {settings}");
+    assert!(settings["settings"]["favorites"].as_array().is_none_or(|f| f.iter().all(|f| f["target"]["type"] != "userPreset")), "{settings}");
+    for (id, params) in [
+        ("quickLauncher.apply", json!({"query": "outside"})),
+        ("quickLauncher.favorite", json!({"query": "outside", "value": true})),
+        ("quickLauncher.setFavoriteShortcut", json!({"index": 0, "keys": "Alt+Shift+8"})),
+    ] {
+        let err = b.exec(id, params).unwrap_err().to_string();
+        assert!(!err.contains("../outside.ecpreset"), "{id} must not disclose the preset path: {err}");
+    }
+    assert!(
+        b.exec("quickLauncher.favorite", json!({"target": {"type": "userPreset", "id": "../outside.ecpreset"}})).is_err(),
+        "an explicit relative favorite target is refused too"
+    );
+    // Ordinary favorites and queries still resolve and apply inside the roots.
+    assert_eq!(b.exec("quickLauncher.apply", json!({"favorite": 1})).unwrap()["name"], "Gaussian Blur");
+    assert_eq!(b.exec("quickLauncher.apply", json!({"query": "gaussian blur"})).unwrap()["name"], "Gaussian Blur");
+    assert_eq!(b.exec("quickLauncher.favorite", json!({"query": "gaussian blur", "value": true})).unwrap()["favorite"], true);
+}

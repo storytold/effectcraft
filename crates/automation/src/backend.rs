@@ -4,7 +4,7 @@ use effectcraft_engine::Session;
 use effectcraft_engine::time::Tick;
 use serde_json::{Value, json};
 
-use crate::confine::{ConfinedFootage, ConfinedServices, Confinement, Lookup};
+use crate::confine::{Access, ConfinedFootage, ConfinedServices, Confinement, Lookup};
 use crate::{BridgeClient, Error, Result, base64, encode_png, fit, recompress_png};
 
 pub struct Backend {
@@ -190,7 +190,24 @@ impl Backend {
             return lock(&inner).exec(id, params);
         }
         let mut params = if params.is_null() { json!({}) } else { params };
-        if let Some(c) = self.confinement.clone() {
+        let confinement = self.confinement.clone();
+        if let Some(c) = &confinement {
+            // The frontend launcher command applies a favorite by index too: resolve it here and
+            // apply the explicit target so this client's roots are checked.
+            if id == "app.quickLauncher"
+                && let Some(index) = params.get("favorite").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok())
+            {
+                let target = self.favorite_target(index)?;
+                check_resolved_target(c, &target)?;
+                self.run("quickLauncher.apply", json!({"target": target}))?;
+                return Ok(Value::Null);
+            }
+            match id {
+                "quickLauncher.apply" => self.resolve_launcher_apply(c, &mut params)?,
+                "quickLauncher.favorite" => self.resolve_launcher_favorite(c, &mut params)?,
+                "quickLauncher.setFavoriteShortcut" => self.check_favorite_shortcut(c, &params)?,
+                _ => {}
+            }
             for lookup in c.check_command_for_target(id, &params, matches!(self.target, Target::Bridge(_)))? {
                 let found = match lookup {
                     Lookup::ProjectFile | Lookup::ProjectRead | Lookup::QueueDefault => self.run("project.summary", json!({}))?,
@@ -200,7 +217,105 @@ impl Backend {
             }
         }
         refuse_missing_footage(id, &mut params)?;
-        self.run(id, params)
+        let mut result = self.run(id, params)?;
+        if let Some(c) = &confinement {
+            match id {
+                "quickLauncher.search" => filter_launcher_hits(&mut result, c),
+                "quickLauncher.settings" => filter_launcher_settings(&mut result, c),
+                _ => {}
+            }
+        }
+        Ok(result)
+    }
+
+    /// A confined launcher apply by favorite index or query would let the session that resolves
+    /// it read a user preset path this client never sees. Resolve the target here and pass it
+    /// explicitly, so the confinement check below sees the serialized `userPreset` path.
+    fn resolve_launcher_apply(&mut self, c: &Confinement, params: &mut Value) -> Result<()> {
+        let Some(obj) = params.as_object() else { return Ok(()) };
+        let text = if let Some(n) = obj.get("favorite").filter(|v| !v.is_null()) {
+            let Some(i) = n.as_u64().and_then(|i| usize::try_from(i).ok()) else {
+                return Err(Error::BadArgs("`favorite` is a favorite index from quickLauncher.settings".into()));
+            };
+            Some(("favorite", self.favorite_target(i)?))
+        } else if let Some(q) = obj.get("query").and_then(Value::as_str) {
+            Some(("query", self.search_target(c, obj, q)?))
+        } else {
+            None
+        };
+        let Some((key, target)) = text else { return Ok(()) };
+        check_resolved_target(c, &target)?;
+        if let Some(obj) = params.as_object_mut() {
+            obj.remove(key);
+            obj.remove("favorite");
+            obj.insert("target".into(), target);
+        }
+        Ok(())
+    }
+
+    /// The target of favorite `index` from the session's settings (entries keep their original
+    /// index when earlier favorites are hidden).
+    fn favorite_target(&mut self, index: usize) -> Result<Value> {
+        let settings = self.run("quickLauncher.settings", json!({}))?;
+        settings
+            .get("favorites")
+            .and_then(Value::as_array)
+            .and_then(|f| f.iter().find(|entry| entry.get("index").and_then(Value::as_u64) == u64::try_from(index).ok()))
+            .and_then(|f| f.get("target"))
+            .cloned()
+            .ok_or_else(|| Error::BadArgs(format!("no favorite #{index}")))
+    }
+
+    /// The same for persisting a favorite: a query must not bind (and a later shortcut apply) a
+    /// user preset path outside this client's read roots.
+    fn resolve_launcher_favorite(&mut self, c: &Confinement, params: &mut Value) -> Result<()> {
+        let Some(obj) = params.as_object() else { return Ok(()) };
+        let explicit = ["target", "effect", "textPreset", "builtinPreset", "userPreset"].iter().any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+        if explicit {
+            return Ok(());
+        }
+        let Some(q) = obj.get("query").and_then(Value::as_str) else { return Ok(()) };
+        let target = self.search_target(c, obj, q)?;
+        check_resolved_target(c, &target)?;
+        if let Some(obj) = params.as_object_mut() {
+            obj.remove("query");
+            obj.insert("target".into(), target);
+        }
+        Ok(())
+    }
+
+    /// A favorite whose target is a user preset outside the roots must not be given a shortcut a
+    /// person could later trigger under the desktop's authority.
+    fn check_favorite_shortcut(&mut self, c: &Confinement, params: &Value) -> Result<()> {
+        if params.get("keys").and_then(Value::as_str).is_none_or(str::is_empty) {
+            return Ok(());
+        }
+        let Some(index) = params.get("index").or_else(|| params.get("favorite")).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()) else {
+            return Ok(());
+        };
+        let Ok(target) = self.favorite_target(index) else { return Ok(()) };
+        if target.get("type").and_then(Value::as_str) == Some("userPreset") {
+            let path = target.get("id").and_then(Value::as_str).ok_or_else(|| Error::BadArgs("the favorite preset has no path".into()))?;
+            c.check(path, Access::Read).map_err(|_| Error::BadArgs("the favorite is a preset outside the automation read roots".into()))?;
+        }
+        Ok(())
+    }
+
+    /// Resolve a query with the same parameters `quickLauncher.apply` uses for its search,
+    /// choosing the first result whose user preset path is inside this client's read roots.
+    fn search_target(&mut self, c: &Confinement, obj: &serde_json::Map<String, Value>, q: &str) -> Result<Value> {
+        let mut search = serde_json::Map::new();
+        search.insert("query".into(), json!(q));
+        search.insert("limit".into(), json!(200));
+        for k in ["layers", "layer", "comp"] {
+            if let Some(v) = obj.get(k).filter(|v| !v.is_null()) {
+                search.insert(k.into(), v.clone());
+            }
+        }
+        let found = self.run("quickLauncher.search", Value::Object(search))?;
+        let target =
+            found.get("hits").and_then(Value::as_array).into_iter().flatten().filter_map(|h| h.get("target")).find(|target| target_allowed(c, target)).cloned();
+        target.ok_or_else(|| Error::BadArgs(format!("nothing compatible with the selected layers matches `{q}`")))
     }
 
     fn run(&mut self, id: &str, params: Value) -> Result<Value> {
@@ -406,6 +521,43 @@ pub(crate) fn narrow_folders(mut answer: Value, confinement: &Confinement) -> Va
         answer[key] = both.map_or(Value::Null, |p| json!(p.to_string_lossy()));
     }
     answer
+}
+
+/// A user preset target's path must be inside the client's read roots; other targets are fine.
+fn target_allowed(c: &Confinement, target: &Value) -> bool {
+    if target.get("type").and_then(Value::as_str) != Some("userPreset") {
+        return true;
+    }
+    target.get("id").and_then(Value::as_str).is_some_and(|path| c.check(path, Access::Read).is_ok())
+}
+
+/// A resolved preset target is only acceptable when its path is inside the client's read roots.
+fn check_resolved_target(c: &Confinement, target: &Value) -> Result<()> {
+    if target_allowed(c, target) {
+        return Ok(());
+    }
+    if target.get("type").and_then(Value::as_str) == Some("userPreset") && target.get("id").and_then(Value::as_str).is_none() {
+        return Err(Error::BadArgs("the resolved preset has no path".into()));
+    }
+    Err(Error::BadArgs("the matching preset is outside the automation read roots".into()))
+}
+
+/// Leave only launcher hits whose user preset path is inside the client's read roots, so search
+/// does not list host preset names and paths outside them.
+fn filter_launcher_hits(result: &mut Value, c: &Confinement) {
+    let Some(hits) = result.get_mut("hits").and_then(Value::as_array_mut) else { return };
+    hits.retain(|hit| hit.get("target").is_none_or(|target| target_allowed(c, target)));
+}
+
+/// Hide favorites targeting user presets outside the client's read roots as well. Each favorite
+/// entry keeps its original `index`, so the remaining ones still work with the commands.
+fn filter_launcher_settings(result: &mut Value, c: &Confinement) {
+    if let Some(favorites) = result.get_mut("favorites").and_then(Value::as_array_mut) {
+        favorites.retain(|f| f.get("target").is_none_or(|target| target_allowed(c, target)));
+    }
+    if let Some(favorites) = result.get_mut("settings").and_then(|s| s.get_mut("favorites")).and_then(Value::as_array_mut) {
+        favorites.retain(|f| f.get("target").is_none_or(|target| target_allowed(c, target)));
+    }
 }
 
 pub(crate) fn lock(inner: &std::sync::Mutex<Backend>) -> std::sync::MutexGuard<'_, Backend> {

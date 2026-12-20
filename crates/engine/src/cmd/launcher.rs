@@ -28,7 +28,7 @@ fn search(s: &mut Session, p: &Value) -> Result<Value> {
     let q = str_p(p, "query").unwrap_or("").to_string();
     let limit = usize_p(p, "limit").unwrap_or(s.launcher.max_results).clamp(1, MAX_LIMIT);
     let profile = launcher::profile_for(s, p)?;
-    let hits = launcher::search_for(s, profile, &q, limit);
+    let hits = launcher::search_visible_for(s, profile, &q, limit);
     Ok(json!({
         "query": q,
         "hits": hits,
@@ -46,7 +46,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         s.launcher.favorites.get(i).map(|f| f.target.clone()).ok_or_else(|| bad(C, format!("no favorite #{i}")))?
     } else if let Some(q) = str_p(p, "query") {
         let profile = launcher::profile_for(s, p)?;
-        launcher::search_for(s, profile, q, 1)
+        launcher::search_visible_for(s, profile, q, 1)
             .into_iter()
             .next()
             .map(|h| h.target)
@@ -63,7 +63,7 @@ fn favorite(s: &mut Session, p: &Value) -> Result<Value> {
     let target = if Target::from_params(p).is_some() {
         target(p, C)?
     } else if let Some(q) = str_p(p, "query") {
-        launcher::search(s, q, 1)
+        launcher::search_visible(s, q, 1)
             .into_iter()
             .next()
             .map(|h| h.target)
@@ -71,6 +71,10 @@ fn favorite(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         return Err(bad(C, "name the favorite with `target` (or `effect`, `textPreset`, `builtinPreset`, `userPreset`) or `query`"));
     };
+    if let Target::UserPreset(path) = &target {
+        s.check_gate("anim.applyPreset", &json!({"path": path}))
+            .map_err(|_| crate::EngineError::Other("the favorite is a preset outside the allowed read folders".into()))?;
+    }
     let on = match p.get("value").and_then(Value::as_bool) {
         Some(v) => v,
         None => s.launcher.favorite_index(&target).is_none(),
@@ -91,6 +95,12 @@ fn set_favorite_shortcut(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(k)) => k.as_str(),
         Some(_) => return Err(bad(C, "`keys` is a shortcut string (empty clears it)")),
     };
+    if !keys.trim().is_empty()
+        && let Some(Target::UserPreset(path)) = s.launcher.favorites.get(index).map(|f| f.target.clone())
+    {
+        s.check_gate("anim.applyPreset", &json!({"path": path}))
+            .map_err(|_| crate::EngineError::Other("the favorite is a preset outside the allowed read folders".into()))?;
+    }
     let mut next = s.launcher.clone();
     let normalized = next.set_favorite_shortcut(index, keys).map_err(|e| bad(C, e))?;
     launcher::store_settings(s, &next)?;
@@ -127,23 +137,35 @@ fn set_settings(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"settings": s.launcher, "maxResults": s.launcher.max_results, "activation": s.launcher.activation}))
 }
 
-fn describe_favorites(s: &Session) -> Vec<Value> {
-    s.launcher
-        .favorites
-        .iter()
-        .enumerate()
-        .map(|(index, f)| {
-            let (name, kind, category) =
-                launcher::describe_target(&f.target).unwrap_or_else(|| (launcher::target_name(&f.target), f.target.kind(), String::new()));
-            json!({"index": index, "target": f.target, "name": name, "kind": kind, "category": category, "shortcut": f.shortcut})
-        })
-        .collect()
+fn favorite_target_allowed(s: &mut Session, target: &Target) -> bool {
+    match target {
+        Target::UserPreset(path) => s.check_gate("anim.applyPreset", &json!({"path": path})).is_ok(),
+        _ => true,
+    }
+}
+
+fn describe_favorites(s: &mut Session) -> (Vec<Value>, Vec<launcher::Favorite>) {
+    let all = s.launcher.favorites.clone();
+    let mut described = Vec::new();
+    let mut visible = Vec::new();
+    for (index, f) in all.into_iter().enumerate() {
+        if !favorite_target_allowed(s, &f.target) {
+            continue;
+        }
+        let (name, kind, category) = launcher::describe_target(&f.target).unwrap_or_else(|| (launcher::target_name(&f.target), f.target.kind(), String::new()));
+        described.push(json!({"index": index, "target": f.target, "name": name, "kind": kind, "category": category, "shortcut": f.shortcut}));
+        visible.push(f);
+    }
+    (described, visible)
 }
 
 fn settings(s: &mut Session, _: &Value) -> Result<Value> {
+    let (favorites, visible_favorites) = describe_favorites(s);
+    let mut visible = s.launcher.clone();
+    visible.favorites = visible_favorites;
     Ok(json!({
-        "settings": s.launcher,
-        "favorites": describe_favorites(s),
+        "settings": visible,
+        "favorites": favorites,
         "activation": s.launcher.activation,
         "activationShortcut": [s.launcher.activation.clone()],
         "maxResults": s.launcher.max_results,

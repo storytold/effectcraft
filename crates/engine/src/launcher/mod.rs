@@ -13,12 +13,15 @@ mod search;
 #[cfg(test)]
 mod tests;
 
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{EngineError, Result, Session};
 
-pub use search::{Hit, SelectedProfile, describe_target, profile_for, search, search_for, selected_profile, target_name};
+pub use search::{Hit, SelectedProfile, describe_target, profile_for, search, search_for, search_visible, search_visible_for, selected_profile, target_name};
 
 /// The launcher's settings in the settings store.
 pub const SETTINGS_FILE: &str = "launcher.json";
@@ -330,7 +333,8 @@ pub fn apply_target(s: &mut Session, target: &Target, params: &Value) -> Result<
         Target::UserPreset(path) => {
             // The preset path may come from a serialized target, a search or a stored favorite;
             // check it with the session's confinement gate before any file access.
-            s.check_gate("anim.applyPreset", &json!({"path": path})).map_err(EngineError::Other)?;
+            s.check_gate("anim.applyPreset", &json!({"path": path}))
+                .map_err(|_| EngineError::Other("the launcher preset is outside the allowed read folders".into()))?;
             forwarded.insert("path".into(), json!(path));
             run(s, "anim.applyPreset", Value::Object(forwarded))
         }
@@ -369,13 +373,32 @@ pub fn user_preset_name(path: &str) -> String {
     std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| path.to_string())
 }
 
-/// Where user animation presets live: `$EC_PRESETS_DIR`, else `~/Documents/EffectCraft/Presets`.
-pub fn presets_dir() -> Option<std::path::PathBuf> {
-    if let Some(dir) = std::env::var_os("EC_PRESETS_DIR").filter(|s| !s.is_empty()) {
-        return Some(std::path::PathBuf::from(dir));
+/// The launch profile root whose `Presets` folder takes precedence, installed once by the
+/// desktop host for a Nightly session (as the Effects & Presets panel does).
+static PROFILE_PRESETS: OnceLock<PathBuf> = OnceLock::new();
+
+/// Install the Nightly profile root whose `Presets` folder wins over `$EC_PRESETS_DIR` and
+/// Documents. Called by the desktop host before any UI or command runs.
+pub fn set_profile_presets(dir: PathBuf) {
+    let _ = PROFILE_PRESETS.set(dir);
+}
+
+/// Where user animation presets live: `<profile>/Presets` when a Nightly host installed its
+/// profile, else `$EC_PRESETS_DIR`, else `~/Documents/EffectCraft/Presets`.
+pub fn presets_dir() -> Option<PathBuf> {
+    let env = std::env::var_os("EC_PRESETS_DIR").filter(|s| !s.is_empty()).map(PathBuf::from);
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    presets_dir_for(PROFILE_PRESETS.get().map(PathBuf::as_path), env, home.as_deref())
+}
+
+fn presets_dir_for(profile: Option<&Path>, env: Option<PathBuf>, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(root) = profile {
+        return Some(root.join("Presets"));
     }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from)?;
-    Some(home.join("Documents").join("EffectCraft").join("Presets"))
+    if let Some(dir) = env {
+        return Some(dir);
+    }
+    home.map(|h| h.join("Documents").join("EffectCraft").join("Presets"))
 }
 
 /// The `.ecpreset` files in `dir`: (display name, path), sorted by name.

@@ -45,6 +45,9 @@ pub struct LauncherState {
     /// offset from the previous list carries over and clips the first rows.
     pub scroll_generation: u64,
     pub gallery_selected: Option<String>,
+    /// The keyboard moved the gallery selection while its row was off screen: focus it once
+    /// the row has been scrolled into the visible range.
+    pub gallery_focus_pending: bool,
 }
 
 /// Which shortcut the settings builder edits.
@@ -100,6 +103,7 @@ pub fn open(app: &mut EffectcraftApp, ctx: &egui::Context, query: &str) {
 pub fn open_gallery(app: &mut EffectcraftApp, ctx: &egui::Context) {
     remember_focus(app, ctx);
     app.dialog_state.launcher.gallery_selected = None;
+    app.dialog_state.launcher.gallery_focus_pending = false;
     app.dialog_state.launcher.editing = None;
     app.dialog_state.launcher.message = None;
     // Start from fresh files: captures can change between visits.
@@ -148,9 +152,9 @@ fn result_key_filter() -> egui::EventFilter {
     egui::EventFilter { vertical_arrows: true, ..Default::default() }
 }
 
-fn search_hits(app: &EffectcraftApp, query: &str) -> Vec<Hit> {
-    let limit = app.session.launcher.max_results.clamp(effectcraft_engine::launcher::MIN_RESULTS, effectcraft_engine::launcher::MAX_RESULTS);
-    let mut hits = effectcraft_engine::launcher::search(&app.session, query, limit);
+fn search_hits(session: &mut effectcraft_engine::Session, query: &str) -> Vec<Hit> {
+    let limit = session.launcher.max_results.clamp(effectcraft_engine::launcher::MIN_RESULTS, effectcraft_engine::launcher::MAX_RESULTS);
+    let mut hits = effectcraft_engine::launcher::search_visible(session, query, limit);
     // The list is grouped: Effects first (with plug-ins), then Presets. The sort is stable, so
     // favorites and match scores keep their order inside each group.
     hits.sort_by_key(|h| h.kind == "preset");
@@ -199,7 +203,7 @@ pub fn show_launcher(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) 
     // Where the keyboard is now, and the vertical navigation keys, are read before drawing the
     // bar so the search field can take the focus back when Up leaves the first result.
     let focused = ctx.memory(|m| m.focused());
-    let hits_before = if has_selection { search_hits(app, &old_query) } else { Vec::new() };
+    let hits_before = if has_selection { search_hits(&mut app.session, &old_query) } else { Vec::new() };
     let focused_result = (0..hits_before.len()).find(|&i| focused == Some(result_id(i)));
     let nav_allowed = focused.is_none() || focused == Some(search_id()) || focused_result.is_some();
     let (down, up) =
@@ -242,7 +246,7 @@ pub fn show_launcher(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) 
             }
 
             let query_changed = q != old_query;
-            let hits = if query_changed { search_hits(app, &q) } else { hits_before };
+            let hits = if query_changed { search_hits(&mut app.session, &q) } else { hits_before };
             if query_changed {
                 sel = 0;
                 scroll_generation = scroll_generation.wrapping_add(1);
@@ -623,6 +627,9 @@ pub fn show_gallery(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     {
         action = Some(if delete { GalleryAction::Delete(file) } else { GalleryAction::Copy(file) });
     }
+    let selected_index = selected.as_ref().and_then(|f| captures.iter().position(|c| &c.file == f));
+    let focus_selected = selected_index.is_some() && (focus_list_row || app.dialog_state.launcher.gallery_focus_pending);
+    let mut focus_given = false;
 
     super::dialogs::modal_fit(ctx, "Snapshots", vec2(880.0, 560.0), t, |ui, body_h| {
         ui.horizontal(|ui| {
@@ -672,6 +679,17 @@ pub fn show_gallery(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     106.0,
                     captures.len(),
                     |ui, range| {
+                        // Scroll to a keyboard-selected row even when it is outside the
+                        // visible range and so its widget is not built this frame.
+                        if focus_selected
+                            && let Some(sel) = selected_index
+                            && !range.contains(&sel)
+                        {
+                            let row_h = 106.0 + ui.spacing().item_spacing.y;
+                            let top = ui.max_rect().top() + (sel as f32 - range.start as f32) * row_h;
+                            let rect = Rect::from_min_size(pos2(ui.max_rect().left(), top), vec2(ui.max_rect().width(), 106.0));
+                            ui.scroll_to_rect(rect, None);
+                        }
                         for i in range {
                             let Some(cap) = captures.get(i) else { continue };
                             let is_sel = selected.as_deref() == Some(cap.file.as_str());
@@ -696,9 +714,10 @@ pub fn show_gallery(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                                 widgets::focus_outline(ui, &resp, t);
                             }
                             app.auto.add_response(&format!("launcher.gallery.item.{i}"), &resp, &label);
-                            if focus_list_row && is_sel {
+                            if focus_selected && is_sel {
                                 resp.request_focus();
                                 ui.scroll_to_rect(row_rect, None);
+                                focus_given = true;
                             }
                             if resp.clicked() {
                                 selected = Some(cap.file.clone());
@@ -764,6 +783,7 @@ pub fn show_gallery(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     });
 
     app.dialog_state.launcher.gallery_selected = selected.clone();
+    app.dialog_state.launcher.gallery_focus_pending = focus_selected && !focus_given;
     let Some(act) = action else { return };
     match act {
         GalleryAction::Export(file) => {

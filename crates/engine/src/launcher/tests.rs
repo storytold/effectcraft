@@ -23,6 +23,20 @@ fn hits(s: &mut Session, query: &str) -> Vec<Value> {
 }
 
 #[test]
+fn the_nightly_profile_presets_folder_wins_over_env_and_documents() {
+    let profile = std::path::Path::new("/profile");
+    let env = Some(std::path::PathBuf::from("/env/presets"));
+    let home = std::path::Path::new("/home/user");
+    assert_eq!(
+        launcher::presets_dir_for(Some(profile), env.clone(), Some(home)),
+        Some(std::path::PathBuf::from("/profile/Presets")),
+        "a Nightly profile never falls back to an inherited EC_PRESETS_DIR or Stable presets"
+    );
+    assert_eq!(launcher::presets_dir_for(None, env, Some(home)), Some(std::path::PathBuf::from("/env/presets")));
+    assert_eq!(launcher::presets_dir_for(None, None, Some(home)), Some(std::path::PathBuf::from("/home/user/Documents/EffectCraft/Presets")));
+}
+
+#[test]
 fn search_ranks_favorites_first_and_filters_by_selected_layer() {
     let mut s = session(None);
     let solid = s.execute("layer.newSolid", json!({"name": "Box", "color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
@@ -206,6 +220,16 @@ fn user_preset_targets_are_checked_by_the_command_gate() {
     for params in [json!({"target": {"type": "userPreset", "id": "../outside.ecpreset"}}), json!({"userPreset": "../outside.ecpreset"})] {
         assert!(s.execute("quickLauncher.apply", params).is_err(), "a preset outside the roots is refused");
     }
+    assert!(
+        s.execute("quickLauncher.favorite", json!({"target": {"type": "userPreset", "id": "../outside.ecpreset"}})).is_err(),
+        "a favorite can't bind a preset outside the roots"
+    );
+    assert!(s.launcher.favorites.is_empty());
+    s.launcher.favorites.push(launcher::Favorite { target: launcher::Target::UserPreset("../outside.ecpreset".into()), shortcut: String::new() });
+    assert!(s.execute("quickLauncher.setFavoriteShortcut", json!({"index": 0, "keys": "Alt+Shift+8"})).is_err());
+    let settings = s.execute("quickLauncher.settings", json!({})).unwrap();
+    assert_eq!(settings["favorites"].as_array().map(Vec::len), Some(0), "the outside favorite is hidden while confined");
+    assert!(s.launcher.favorites[0].shortcut.is_empty(), "no shortcut is saved for the refused favorite");
     let log = checked.lock().unwrap();
     assert!(log.iter().any(|(id, p)| id == "anim.applyPreset" && p["path"] == "../outside.ecpreset"), "{log:?}");
 }
