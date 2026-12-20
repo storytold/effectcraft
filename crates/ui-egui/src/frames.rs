@@ -928,6 +928,19 @@ const MAX_DISK_SERIES: usize = 8;
 /// Never fewer than two lanes: one would finish frames in a single file.
 const LANE_WIDTH: usize = 4;
 
+/// Stack for each preview pool thread (the lane pools and the frame pool). Preview frames
+/// evaluate expressions like the render queue does, and a debug build's evaluation needs more
+/// than rayon's 2 MiB default (#4982). The render queue gets the same 8 MiB (#4996); this is the
+/// preview counterpart.
+#[cfg(not(target_arch = "wasm32"))]
+const PREVIEW_STACK: usize = 8 << 20;
+
+/// The builder every preview pool starts from: `threads` threads, each with [`PREVIEW_STACK`].
+#[cfg(not(target_arch = "wasm32"))]
+fn preview_pool(threads: usize) -> rayon::ThreadPoolBuilder {
+    rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(PREVIEW_STACK)
+}
+
 impl Default for Frames {
     fn default() -> Self {
         Self::with_lane_width(LANE_WIDTH)
@@ -947,8 +960,7 @@ impl Frames {
         #[cfg(not(target_arch = "wasm32"))]
         let lanes: Vec<rayon::ThreadPool> = (0..(threads / width).max(1))
             .map_while(|i| {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(width)
+                preview_pool(width)
                     .thread_name(move |_| format!("ec-preview-{i}"))
                     .panic_handler(|_| log::error!("a frame render panicked; that frame was skipped"))
                     .build()
@@ -984,8 +996,7 @@ impl Frames {
             #[cfg(not(target_arch = "wasm32"))]
             // A panicking job would abort the whole process (rayon's default for `spawn`): log it
             // and lose only that frame (the panic hook has logged the message).
-            pool: rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
+            pool: preview_pool(threads)
                 .thread_name(|i| format!("ec-frame-{i}"))
                 .panic_handler(|_| log::error!("a frame render panicked; that frame was skipped"))
                 .build()
