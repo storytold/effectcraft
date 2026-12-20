@@ -214,8 +214,12 @@ impl FootageSource for Checked<'_> {
     fn frame(&self, item: ItemId, f: &Footage, t: Tick) -> Option<Arc<Image>> {
         self.frame_with(item, f, t, None, FloatCurve::Srgb)
     }
+    // A required read is tried once more before the frame's failure is latched: the latch makes
+    // `called_off` true, which skips the renderer's own retry (`Renderer::required`). One
+    // transient I/O error must not fail the frame; a picture that stays unreadable still does.
     fn frame_with(&self, item: ItemId, f: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
-        let result = self.inner.frame_with(item, f, t, size, float);
+        let read = || self.inner.frame_with(item, f, t, size, float);
+        let result = read().or_else(|| (!self.inner.called_off()).then(&read).flatten());
         if result.is_none() {
             self.failed.store(true, Ordering::Relaxed);
         }
@@ -356,5 +360,20 @@ mod tests {
         let later = Checked::new(&source);
         assert!(read(&later, 2).is_some());
         later.check()
+    }
+
+    #[test]
+    fn a_transient_read_failure_is_retried_before_the_frame_fails() -> Result<()> {
+        struct Flaky(std::sync::atomic::AtomicUsize);
+        impl FootageSource for Flaky {
+            fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<Image>> {
+                (self.0.fetch_add(1, Ordering::Relaxed) > 0).then(|| Arc::new(Image::new(1, 1)))
+            }
+        }
+        let source = Flaky(Default::default());
+        let footage = Checked::new(&source);
+        assert!(footage.frame(ItemId(1), &Footage::default(), Tick(0)).is_some());
+        assert_eq!(source.0.load(Ordering::Relaxed), 2, "the failed read was tried once more");
+        footage.check()
     }
 }
