@@ -1312,11 +1312,13 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     let committed: Vec<Option<super::relink_moved::CommittedCandidate>> =
         std::iter::once(selected.committed_candidate()).chain(moved.iter().map(|(_, _, committed)| committed.clone())).collect();
     let replaced: Vec<effectcraft_project::Footage> = std::iter::once(f.clone()).chain(moved.iter().map(|(_, nf, _)| nf.clone())).collect();
+    // Model footage uses the 3D source path, even in projects saved with the old Footage link.
+    let replacing_model = f.kind == FootageKind::Model && matches!(existing, Some(ItemKind::Footage(previous)) if previous.kind == FootageKind::Model);
     s.edit("Replace Footage", None, |proj, _| {
         let it = proj.item_mut(item).ok_or_else(|| bad("file.replaceFootage", "no such item"))?;
         it.name = name;
         it.kind = ItemKind::Footage(f);
-        retarget_layers(proj, item, |_| LayerSource::Footage { item });
+        retarget_layers(proj, item, |_| if replacing_model { LayerSource::Model { item } } else { LayerSource::Footage { item } });
         for (id, nf, _) in moved {
             if let Some(it) = proj.item_mut(id) {
                 it.kind = ItemKind::Footage(nf);
