@@ -162,6 +162,12 @@ the `release` branch can use and which holds the signing secrets. The jobs that 
 without it and get no secrets. Every secret is optional: a missing one produces an unsigned artifact
 and a warning in the job summary, never a failed build.
 
+After packaging each macOS architecture, the release job runs `packaging/macos/verify.sh --arch <arch>`.
+It checks the DMG, the `EffectCraft.app` inside it (mounted read-only, never launched) and the CLI zip:
+checksum, signature integrity, version, bundle ID and architectures. With the signing secrets it also
+requires Developer ID signatures from `APPLE_TEAM_ID` with the hardened runtime, stapled tickets on the
+DMG and the app, and Gatekeeper's notarized verdict. To check a local build: `packaging/macos/verify.sh --arch aarch64`.
+
 | Platform | Secrets |
 |---|---|
 | macOS (Developer ID signing and notarization) | `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `KEYCHAIN_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` |
