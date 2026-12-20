@@ -1392,13 +1392,16 @@ mod gpu_adapter {
 }
 
 fn render_demo_stderr(name: &str, end: &str, extra: &[&str]) -> String {
-    let out = tmp(name);
+    // Strict renders reserve the destination folder, even for distinct files.
+    let dir = tmp(name).with_extension("");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join(name);
     let mut args = vec!["render", "--demo", "--format", "gif", "--start", "0", "--end", end, "--resolution", "quarter", "--out", out.to_str().unwrap()];
     args.extend_from_slice(extra);
     let o = bin().args(&args).output().unwrap();
     let stderr = String::from_utf8_lossy(&o.stderr).to_string();
     assert!(o.status.success(), "{args:?}: {stderr}");
-    let _ = std::fs::remove_file(out);
+    let _ = std::fs::remove_dir_all(&dir);
     stderr
 }
 

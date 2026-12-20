@@ -24,7 +24,7 @@ pub(crate) struct Written {
     refused_folder: bool,
     // Declared last so locks outlive cleanup. Aliases share one handle.
     #[cfg(unix)]
-    folder_locks: std::collections::HashMap<Identity, File>,
+    folder_locks: std::collections::HashMap<Identity, LockedOutput>,
 }
 
 // One private directory per output folder, reserved while there is still
@@ -444,12 +444,13 @@ impl Identity {
     }
 }
 
-// Hold a nonblocking lock from the first read through the last write. A
-// competing exporter must leave this frame alone, including during rollback.
-// Unix locks are advisory, so also check the bytes before restoring a frame.
+// Explicitly release an output file or folder lock when its owner ends.
 struct LockedOutput(File);
 
 impl Identity {
+    // A competing exporter must leave this frame alone from the first read
+    // through the last write, including during rollback. Unix locks are
+    // advisory, so also check the bytes before restoring a frame.
     fn lock_output(&self, path: &str) -> io::Result<LockedOutput> {
         let file = self.open(path)?;
         file.try_lock().map_err(|e| io::Error::other(format!("cannot lock output: {e}")))?;
@@ -459,7 +460,7 @@ impl Identity {
 
 impl Drop for LockedOutput {
     fn drop(&mut self) {
-        // The identity can retain a duplicate handle after this copy closes.
+        // A duplicate handle can keep the lock held after this copy closes.
         let _ = self.0.unlock();
     }
 }
@@ -641,7 +642,7 @@ impl Written {
         };
         match lock() {
             Ok(Some((id, dir))) => {
-                self.folder_locks.insert(id, dir);
+                self.folder_locks.insert(id, LockedOutput(dir));
             }
             Err(fs::TryLockError::WouldBlock) => {
                 self.refused_folder = true;
@@ -1417,6 +1418,33 @@ mod tests {
         assert!(later.frame(created.to_str().unwrap(), true, b"later").unwrap().is_none());
         later.publish(None).unwrap();
         assert_eq!(fs::read(&created).unwrap(), b"later");
+    }
+
+    #[test]
+    fn dropping_a_job_releases_a_folder_lock_even_with_a_duplicate_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        let path = path.to_str().unwrap();
+        let mut duplicate = None;
+        let mut owner = Written::default();
+        owner
+            .reserve_folder_with(dir.path(), true, |file, strict| {
+                lock_folder(file, strict)?;
+                duplicate = Some(file.try_clone().map_err(fs::TryLockError::Error)?);
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(busy(Written::default().frame(path, true, b"early")));
+        drop(owner);
+
+        let mut later = Written::default();
+        let mut out = later.stream(path, true).unwrap();
+        out.write_all(b"late").unwrap();
+        out.finish().unwrap();
+        later.publish(None).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"late");
+        drop(duplicate);
     }
 
     #[test]
