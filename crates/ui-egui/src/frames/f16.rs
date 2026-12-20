@@ -1,4 +1,4 @@
-//! Half-float viewer frames (32 bpc projects on the desktop, #2797): the RAM preview keeps the
+//! Half-float viewer frames (32 bpc projects, #2797, #3346): the RAM preview keeps the
 //! rendered frame's full range, without the HDR step, so viewer exposure, Compand / Tone Map and
 //! the display colour run on it in the display pass (`crate::display_gpu`), in that order.
 

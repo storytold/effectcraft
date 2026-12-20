@@ -305,7 +305,7 @@ impl PluginManifest {
     /// Check the manifest against this API version.
     pub fn validate(&self) -> Result<(), String> {
         // API 2 effects from large third-party suites can declare far more parameters.
-        let max_params: usize = if self.api >= 2 { 1024 } else { 256 };
+        let max_params: usize = if self.api >= 2 { 4096 } else { 256 };
         // Opaque plug-in data can be large (some effects keep look-up tables of a few MB).
         const MAX_TEXT: usize = 64 << 20;
         if !(1..=PLUGIN_API_VERSION).contains(&self.api) {
@@ -423,6 +423,10 @@ pub trait PluginHost {
     fn layer_input(&self, param_id: &str, layer_time: f64) -> Option<PluginImage>;
     /// All flattened parameter values (and texts) at another layer time.
     fn params_at(&self, layer_time: f64) -> Option<(Vec<f64>, Vec<String>)>;
+    /// Stored keyframe times of a declared parameter, in ascending layer-time seconds.
+    fn param_key_times(&self, _id: &str) -> Vec<f64> {
+        Vec::new()
+    }
     /// Composition frame rate (30 when unknown).
     fn frame_rate(&self) -> f64;
     /// Layer time of the current render, seconds.
@@ -888,6 +892,16 @@ pub fn plugins() -> Vec<&'static EffectSpec> {
     plugin_specs().read().map(|v| v.clone()).unwrap_or_default()
 }
 
+pub(crate) fn find_spec(id: &str) -> Option<&'static EffectSpec> {
+    plugin_specs().read().ok()?.iter().copied().find(|spec| spec.id == id)
+}
+
+/// How many plug-in effects are registered. It only grows, so a changed count tells that effects
+/// were registered since it was last read (helpers and plug-ins load after a project opened).
+pub fn plugin_count() -> usize {
+    plugin_specs().read().map(|v| v.len()).unwrap_or(0)
+}
+
 /// The last render error of each plug-in effect (cleared by its next good render), so the UI can
 /// show it on the effect.
 fn render_errors() -> &'static RwLock<std::collections::HashMap<String, String>> {
@@ -1067,18 +1081,22 @@ const TRAMPOLINES: [RenderFn; MAX_PLUGINS] = t1024!(0);
 
 /// Flatten an instance's evaluated parameters for the plug-in (points mapped to frame pixels).
 pub fn flatten(m: &PluginManifest, ctx: &EffectCtx, buf: &Buf) -> Vec<f64> {
-    flatten_params(m, ctx.params, buf.offset, buf.scale)
+    flatten_params(m, ctx.params, buf.offset, buf.scale, ctx.layer_size)
 }
 
 /// [`flatten`] for any evaluated parameters, with points mapped by buffer `offset` and `scale`.
-pub fn flatten_params(m: &PluginManifest, params: &Params, offset: [f64; 2], scale: f64) -> Vec<f64> {
+/// A parameter the instance doesn't have (saved before the plug-in gained it, and not upgraded
+/// yet, or restored by Undo) reads as its default in the manifest, not as 0; `layer_size` sizes a
+/// point default, which is a fraction of the layer.
+pub fn flatten_params(m: &PluginManifest, params: &Params, offset: [f64; 2], scale: f64, layer_size: [f64; 2]) -> Vec<f64> {
     let to_px = |q: [f64; 2]| (q[0] * scale + offset[0], q[1] * scale + offset[1]);
     let mut out = Vec::with_capacity(m.flat_len());
     for p in &m.params {
         let v = params.get(&p.id);
         match &p.kind {
-            PluginParamKind::Point { .. } => {
-                let (x, y) = to_px(v.map(Value::as_vec2).unwrap_or([0.0; 2]));
+            PluginParamKind::Point { default } => {
+                let q = v.map(Value::as_vec2).unwrap_or([default[0] * layer_size[0], default[1] * layer_size[1]]);
+                let (x, y) = to_px(q);
                 out.extend([x, y]);
             }
             PluginParamKind::Point3 { default } => {
@@ -1086,16 +1104,16 @@ pub fn flatten_params(m: &PluginManifest, params: &Params, offset: [f64; 2], sca
                 let (x, y) = to_px([q[0], q[1]]);
                 out.extend([x, y, q[2]]);
             }
-            PluginParamKind::Color { .. } => {
-                let c = v.map(Value::as_color).unwrap_or([1.0; 4]);
-                out.extend(c.iter().map(|x| *x as f64));
-            }
-            PluginParamKind::Checkbox { .. } => out.push(if v.map(Value::as_bool).unwrap_or(false) { 1.0 } else { 0.0 }),
-            PluginParamKind::Popup { .. } => out.push(v.map(Value::as_enum).unwrap_or(0) as f64),
+            PluginParamKind::Color { default } => match v {
+                Some(v) => out.extend(v.as_color().iter().map(|x| *x as f64)),
+                None => out.extend(default),
+            },
+            PluginParamKind::Checkbox { default } => out.push(if v.map(Value::as_bool).unwrap_or(*default) { 1.0 } else { 0.0 }),
+            PluginParamKind::Popup { default, .. } => out.push(v.map(Value::as_enum).unwrap_or(*default) as f64),
             PluginParamKind::Layer => out.push(v.and_then(Value::as_layer).map(|l| l as f64).unwrap_or(-1.0)),
             // (a button has no value: it takes no slot)
             PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::Channel { .. } | PluginParamKind::Button => {}
-            PluginParamKind::Slider { .. } | PluginParamKind::Angle { .. } => out.push(v.map(Value::as_f64).unwrap_or(0.0)),
+            PluginParamKind::Slider { default, .. } | PluginParamKind::Angle { default } => out.push(v.map(Value::as_f64).unwrap_or(*default)),
         }
     }
     out
@@ -1157,7 +1175,11 @@ impl PluginHost for RenderHost<'_, '_> {
 
     fn params_at(&self, layer_time: f64) -> Option<(Vec<f64>, Vec<String>)> {
         let p = self.ctx.env.host?.params_at(layer_time)?;
-        Some((flatten_params(self.manifest, &p, self.offset, self.scale), flatten_texts(self.manifest, &p)))
+        Some((flatten_params(self.manifest, &p, self.offset, self.scale, self.ctx.layer_size), flatten_texts(self.manifest, &p)))
+    }
+
+    fn param_key_times(&self, id: &str) -> Vec<f64> {
+        self.ctx.env.host.map_or_else(Vec::new, |host| host.param_key_times(id))
     }
 
     fn frame_rate(&self) -> f64 {
@@ -1556,7 +1578,7 @@ mod mask_tests {
         let buf = Buf { img: crate::Image::new(8, 8), offset: [5.0, 7.0], scale: 2.0 };
         // The point parameter at the mask's vertex lands where the vertex does.
         let man = plugin(spec.id).unwrap().manifest().clone();
-        let flat = flatten_params(&man, &params, [7.0, 9.0], 2.0);
+        let flat = flatten_params(&man, &params, [7.0, 9.0], 2.0, ctx.layer_size);
         let _ = crate::apply(spec, &ctx, buf);
         let (own, other, pad) = SEEN.lock().unwrap().clone().unwrap();
         // Padding: the buffer before padding (offset 5, 7); render: after 2 px (offset 7, 9).

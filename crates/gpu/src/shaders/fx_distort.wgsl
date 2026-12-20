@@ -368,7 +368,7 @@ fn dst_displace(@builtin(global_invocation_id) gid: vec3<u32>) {
     var c = vec3<f32>(0.0);
     let a = m.w;
     if (a > 1e-6) {
-        c = m.xyz / a;
+        c = unpremul_rgb(m.xyz, a);
     }
     let al = max(a, 0.0);
     var dx = 0.0;

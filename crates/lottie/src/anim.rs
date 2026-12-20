@@ -152,7 +152,7 @@ fn segment_ease(keys: &[Keyframe], i: usize, spatial: bool) -> Vec<Tangents> {
 /// Import a Lottie animatable property into `p` (value, keys, expression). `conv` turns a Lottie
 /// value (as found in `k` or a key's `s`, possibly wrapped in a one-element array) into a value of
 /// the property's type.
-pub(crate) fn import_prop(im: &Im, j: &Json, p: &mut Property, conv: &dyn Fn(&Json) -> Option<Value>) {
+pub(crate) fn import_prop(im: &mut Im, j: &Json, p: &mut Property, conv: &dyn Fn(&Json) -> Option<Value>) {
     let prop = read_prop(j);
     if let Some(x) = prop.expression {
         p.expr = Some(Expression { text: x.to_string(), enabled: true });
@@ -183,6 +183,17 @@ pub(crate) fn import_prop(im: &Im, j: &Json, p: &mut Property, conv: &dyn Fn(&Js
     if keys.is_empty() {
         return;
     }
+    // The model keeps keys in time order with one key per time, as the other importers do
+    // (`sort_unique` in effectcraft-aep); a file may list them in any order (#4871). The first
+    // key the file gives for a time is kept.
+    let mut paired: Vec<(Keyframe, _)> = keys.into_iter().zip(kept).collect();
+    paired.sort_by_key(|(k, _)| k.time);
+    let before = paired.len();
+    paired.dedup_by_key(|(k, _)| k.time);
+    if paired.len() != before {
+        im.warn("Keyframes at the same time: the first one of each time was kept");
+    }
+    let (mut keys, kept): (Vec<Keyframe>, Vec<_>) = paired.into_iter().unzip();
     let n = keys.len();
     for i in 0..n.saturating_sub(1) {
         let Some(kj) = kept.get(i) else { break };
@@ -244,7 +255,7 @@ pub(crate) fn import_prop(im: &Im, j: &Json, p: &mut Property, conv: &dyn Fn(&Js
 }
 
 /// [`import_prop`] for a property of the model ([`Animated`]).
-pub(crate) fn import_animated(im: &Im, a: Option<&Animated>, p: &mut Property, conv: &dyn Fn(&Json) -> Option<Value>) {
+pub(crate) fn import_animated(im: &mut Im, a: Option<&Animated>, p: &mut Property, conv: &dyn Fn(&Json) -> Option<Value>) {
     if let Some(a) = a {
         import_prop(im, &a.0, p, conv);
     }

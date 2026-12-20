@@ -52,6 +52,37 @@ fn discord_pill_fits_its_label() {
     assert!((e.rect[2] - (text + 42.0)).abs() < 0.5, "{} for a {text} px label", e.rect[2]);
 }
 
+/// Each of the six newer panels has its own Window-menu row, and running that row's command
+/// opens the panel (docked or floating) and, for all but Progress, registers its controls.
+/// Progress registers controls only per job; `progress_panel_cancels_a_job` checks those. The
+/// row is looked up in the menu table, not clicked; `window_menu_closes_a_checked_panel` clicks.
+#[test]
+fn window_menu_opens_the_new_panels() {
+    let mut h = harness();
+    let menus = effectcraft_engine::menus::entries();
+    for (name, kind, control) in [
+        ("lumetriScopes", PanelKind::LumetriScopes, Some("scopes.kind")),
+        ("footage", PanelKind::Footage, Some("footage.empty")),
+        ("mediaBrowser", PanelKind::MediaBrowser, Some("mediaBrowser.path")),
+        ("metadata", PanelKind::Metadata, Some("metadata.projectComment")),
+        ("progress", PanelKind::Progress, None),
+        ("contentAwareFill", PanelKind::ContentAwareFill, Some("contentFill.method")),
+    ] {
+        let (_, row) = menus
+            .iter()
+            .find(|(path, e)| path.first().is_some_and(|m| m == "Window") && e.command == "window.panel" && e.params["panel"] == name)
+            .unwrap_or_else(|| panic!("no Window menu row for {name}"));
+        assert!(!h.state().ui.dock.is_open(kind), "{name} is open before its row is chosen");
+        let ctx = h.ctx.clone();
+        effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, &row.command, row.params.clone()).unwrap();
+        h.run_steps(3);
+        assert!(h.state().ui.dock.is_open(kind), "{name} shown");
+        if let Some(id) = control {
+            assert!(h.state().auto.find(id).is_some(), "{name}: {id}");
+        }
+    }
+}
+
 /// #1630: choosing a checked panel in the Window menu closes it, as in After Effects (it only
 /// brought the panel to the front, so the check mark never went away); choosing it again opens it.
 #[test]

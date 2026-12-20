@@ -12,6 +12,7 @@ use crate::import::helpers::visit;
 use effectcraft_aep::import::{ImportOptions, ImportResult, LossCategory, import};
 use effectcraft_aep::{AepFile, Body, Chunk, parse, write};
 use effectcraft_project::{FootageKind, ItemKind, Project};
+use effectcraft_time::{TICKS_PER_SECOND, Tick};
 
 const SYNTHETIC: &[u8] = include_bytes!("../../fixtures/synthetic.aep");
 
@@ -317,6 +318,30 @@ fn a_folder_without_its_contents_list_is_reported() {
     };
     assert_eq!(removed, 1, "the synthetic project has one empty folder");
     reported_and_refused(&bytes, LossCategory::DamagedData, "contents list is missing");
+}
+
+/// The composition's duration is the `u32` at `cdta` byte 44 over the `u32` at byte 48, which
+/// need not be the composition's time scale (25 600 here): 720 / 24 is 30 s, not 720 / 25 600 s
+/// (#4502). A zero denominator falls back to the time scale.
+#[test]
+fn a_composition_duration_is_counted_in_its_own_denominator() {
+    let duration = |num: u32, den: u32| {
+        let bytes = mutate(&mut |c| {
+            if c.id == *b"cdta" {
+                set_data(c, 44, &num.to_be_bytes());
+                set_data(c, 48, &den.to_be_bytes());
+            }
+        });
+        let (p, r) = run(&bytes, true);
+        r.unwrap();
+        let comp = p.items.values().find_map(|i| if let ItemKind::Comp(c) = &i.kind { Some(c.clone()) } else { None }).expect("the composition");
+        (comp.duration, comp.work_area)
+    };
+    let seconds = |s: i64| Tick(s * TICKS_PER_SECOND);
+    assert_eq!(duration(720, 24), (seconds(30), (Tick::ZERO, seconds(30))), "720 / 24");
+    assert_eq!(duration(7_035_999, 48_000).0, Tick(7_035_999 * (TICKS_PER_SECOND / 48_000)), "7 035 999 / 48 000");
+    assert_eq!(duration(51_200, 25_600).0, seconds(2), "the time scale as the denominator");
+    assert_eq!(duration(51_200, 0).0, seconds(2), "no denominator");
 }
 
 #[test]
@@ -915,9 +940,28 @@ fn a_photoshop_layer_as_big_as_the_document_off_its_corner_is_reported() {
 /// reported; the merged image itself (index -1) is no layer.
 #[test]
 fn a_photoshop_layer_without_pixels_keeps_the_merged_image() {
-    let (p, r) = run(&as_psd_layer(4, [0; 4], "Levels 1", (1000, 1000)), true);
-    let found = losses(&r.unwrap(), LossCategory::UnsupportedItems);
-    assert!(found.iter().any(|d| d.contains("'Levels 1/art.psd'") && d.contains("without pixels")), "{found:?}");
+    let bytes = as_psd_layer(4, [0; 4], "Levels 1", (1000, 1000));
+    let mut file = parse(&bytes).unwrap();
+    // Glow is on this same footage layer in the composition. Give its instance and
+    // definitions an unmapped match name while preserving the original records.
+    visit(&mut file.chunks, &mut |chunk| {
+        if chunk.is(b"tdmn") && chunk.bytes().is_some_and(|data| data.starts_with(b"ADBE Glo2\0")) {
+            set_data(chunk, 0, b"EC TestFX");
+        }
+    });
+    let (p, r) = run(&write(&file).unwrap(), true);
+    let r = r.unwrap();
+    let found = losses(&r, LossCategory::UnsupportedItems);
+    assert!(
+        found.iter().any(|d| {
+            d.contains("'Levels 1/art.psd'")
+                && d.contains("standalone footage uses the merged Photoshop image")
+                && d.contains("composition effects are reported separately")
+        }),
+        "{found:?}"
+    );
+    let effects = losses(&r, LossCategory::Effects);
+    assert!(effects.iter().any(|detail| detail.contains("(EC TestFX)")), "{effects:?}");
     assert_eq!(the_footage(&p).layer, None);
     let (p, _) = run(&as_psd_layer(-1, [0; 4], "", (1000, 1000)), true);
     assert_eq!(the_footage(&p).layer, None);

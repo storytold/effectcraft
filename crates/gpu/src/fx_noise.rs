@@ -48,25 +48,7 @@ pub(crate) const KERNELS: &[&str] = &[
 ];
 
 /// Effect ids implemented here (Fractal Noise's other modes come through [`fractal_extra`]).
-pub(crate) const IDS: &[&str] = &[
-    "ec.noise.turbulent",
-    "ec.noise.median",
-    "ec.noise.medianlegacy",
-    "ec.noise.dustscratches",
-    "ec.noise.removegrain",
-    "ec.noise.noisealpha",
-    "ec.noise.noisehls",
-    "ec.noise.noisehlsauto",
-    "ec.blur.smart",
-    "ec.blur.bilateral",
-    "ec.blur.sharpen",
-    "ec.blur.unsharp",
-    "ec.blur.compound",
-    "ec.blur.channel",
-    "ec.channel.minimax",
-    "ec.time.echo",
-    "ec.time.posterizetime",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::NOISE;
 
 /// Largest median radius (buffer pixels) taken by bisection over the window; larger radii
 /// slide a histogram along each row (`fxn_median_huang`), whose cost grows with the radius,

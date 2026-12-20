@@ -25,8 +25,7 @@ use crate::effects::{GBuf, kernel};
 pub(crate) const KERNELS: &[&str] = &["ftm_acc", "ftm_mix", "ftm_layer", "ftm_difference", "ftm_displace", "ftm_motion"];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] =
-    &["ec.time.timedifference", "ec.time.timedisplacement", "ec.time.ccforcemotionblur", "ec.time.ccwidetime", "ec.time.pixelmotionblur", "ec.time.timewarp"];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::TIME;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {

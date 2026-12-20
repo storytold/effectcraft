@@ -49,7 +49,7 @@ fn with_host<T>(p: &Project, cid: ItemId, layer: usize, f: impl FnOnce(&dyn Effe
     let ctx = EvalCtx::new(p, cid, comp, Tick::ZERO);
     let l = &comp.layers[layer];
     let origin = ctx.effect_bounds(l).1;
-    let host = FxHost { r: &r, ctx: &ctx, layer: l, origin, index: 0, original: None };
+    let host = FxHost { r: &r, ctx: &ctx, layer: l, origin, index: 0, original: None, aux: &Default::default() };
     f(&host)
 }
 

@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 craft-mime = { workspace = true }
+effectcraft-project = { workspace = true }
 effectcraft-raster = { workspace = true }
 effectcraft-segment = { workspace = true }
 rayon = { workspace = true }

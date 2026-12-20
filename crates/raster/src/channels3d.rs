@@ -203,7 +203,7 @@ impl AuxChannels {
     }
 }
 
-pub use craft_exr::channels::split_channel;
+pub use craft_exr::channels::{is_depth, split_channel};
 
 impl AuxChannels {
     /// The positions in [`AuxChannels::channels`] of OpenEXR layer `layer`'s channels (the

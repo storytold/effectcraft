@@ -1,4 +1,4 @@
-//! Workspace automation: `cargo xtask <layers|assets|pdf-deps|lock-patches|aep-corpus|wasm|web|ico|ci>`.
+//! Workspace automation: `cargo xtask <layers|assets|test-binaries|pdf-deps|lock-patches|aep-corpus|wasm|web|ico|ci>`.
 //!
 //! - `layers`: enforces the dependency layering of `docs/architecture.md` §1 (downward-only edges,
 //!   listed same-layer edges, no UI/OS crates below L5).
@@ -6,6 +6,8 @@
 //!   and the web app.
 //! - `web [--dev] [--serve PORT]`: build the web app (`apps/effectcraft-web`) into
 //!   `<target>/web/dist` with `wasm-bindgen` (docs/web.md); `--serve` serves it on localhost.
+//! - `test-binaries`: every crate's integration tests are one binary, `tests/it/main.rs`
+//!   (`test_binaries.rs`).
 //! - `lock-patches`: `Cargo.lock` records no unused `[patch]` entry (the Nix build cannot vendor one).
 //! - `assets`: every asset file (image, icon, font, LUT, audio, video…) has a complete
 //!   `<file>.attribution` sidecar and an entry in `ATTRIBUTION.md` (AGENTS.md §1).
@@ -13,9 +15,18 @@
 //!   `crates/aep/tests/fixtures/corpus.lock`, verify every file's SHA-256, install into `corpus/aep`.
 //! - `ico <out.ico> <in.png>…`: pack PNGs into a Windows `.ico` (used by `packaging/icons.sh`).
 //! - `ci`: fmt check, clippy -D warnings, tests (`cargo nextest run` when installed) and doctests,
-//!   PDF dependency policy, lock patches, layers, assets, wasm. Everything builds in the dev profile.
+//!   PDF dependency policy, lock patches, layers, assets, test binaries, wasm. Everything builds in the dev profile.
+//!   On CI (`CI` set) the tests run with `EFFECTCRAFT_REQUIRE_GPU=1`, so a runner without a GPU
+//!   adapter fails the GPU tests (effectcraft-gpu, ui-egui and sam2) instead of passing them as skips;
+//!   sam2's still skip on an adapter SAM 2 refuses, such as lavapipe (`ci_required_env`, docs/testing.md).
 //! - `ci --affected [--base REV] [--dry-run]`: the same gates for only the crates the change since
-//!   REV (default: the merge-base with `main`) can affect; see `affected.rs` and docs/testing.md.
+//!   REV (default: the merge-base with `main`) can affect; see `affected.rs` and docs/testing.md. With
+//!   `RED_CHECK=true` (ci.yml sets it on a bug fix's pull request) the first test leg then runs
+//!   `red-check` against REV.
+//! - `ci --tests --shard K/N` (or `--shard=K/N`): one of N test legs' share of the tests (docs/testing.md).
+//! - `red-check [--base REV] [--dry-run] [--share-target]`: a bug fix's new or changed tests fail on the base tree
+//!   with the fix left out; exits 0 proven or skipped, 1 not proven, 2 inconclusive, 3 on an error
+//!   (`red_check.rs`, docs/testing.md).
 //! - `bench [--bin CLI] [--quick] [--compare OLD.jsonl] …`: render benchmark of generated scenarios
 //!   (memory, CPU, wall time) into `target/bench/results.jsonl` (`bench.rs`, docs/testing.md).
 
@@ -25,6 +36,8 @@ mod bench;
 mod ico;
 mod lock_patches;
 mod pdf_deps;
+mod red_check;
+mod test_binaries;
 mod version;
 
 use std::process::{Command, ExitCode};
@@ -82,6 +95,7 @@ const SAME_LAYER: &[(&str, &str)] = &[
     ("effects", "text"),
     ("effects", "path"),
     ("effects", "track"),
+    ("track", "project"),
     ("media", "render"),
     ("expr", "render"),
     ("export", "render"),
@@ -106,7 +120,11 @@ fn layer_of(name: &str) -> Option<u8> {
 }
 
 fn metadata() -> Result<Value, String> {
-    let out = Command::new(env!("CARGO")).args(["metadata", "--format-version", "1", "--no-deps"]).output().map_err(|e| e.to_string())?;
+    metadata_at(std::path::Path::new("."))
+}
+
+fn metadata_at(dir: &std::path::Path) -> Result<Value, String> {
+    let out = Command::new(env!("CARGO")).current_dir(dir).args(["metadata", "--format-version", "1", "--no-deps"]).output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).into());
     }
@@ -231,7 +249,28 @@ fn assets() -> Result<(), String> {
     }
 }
 
+/// Variables that turn a test's skip into a failure, set on CI for the commands xtask runs through
+/// `run` and `run_recording`: every build, test and doctest command. Commands it spawns directly
+/// (`cargo metadata`, git, the `--no-run` build that finds a lib test binary) run no tests and do
+/// not get them. GitHub Actions and most CI services set `CI`. A variable the job sets itself wins, so a
+/// workflow can still opt a runner out (`EFFECTCRAFT_REQUIRE_GPU=0`).
+///
+/// Not here: `EFFECTCRAFT_FFMPEG_REQUIRED` (the Linux gate installs no FFmpeg; the nightly sets it),
+/// `EFFECTCRAFT_AEP_FIXTURES_REQUIRED` (only jobs that fetch the corpus can satisfy it, so ci.yml
+/// sets it) and `CRAFT_FONTS_REQUIRED` (the shared gate sets it when it checks out craft-fonts).
+const CI_REQUIRED_ENV: &[(&str, &str)] = &[("EFFECTCRAFT_REQUIRE_GPU", "1")];
+
+/// The `CI_REQUIRED_ENV` entries to add, given a lookup of xtask's own environment.
+fn ci_required_env(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<(&'static str, &'static str)> {
+    let on_ci = var("CI").is_some_and(|v| !v.is_empty() && v != "false" && v != "0");
+    if !on_ci {
+        return vec![];
+    }
+    CI_REQUIRED_ENV.iter().copied().filter(|(k, _)| var(k).is_none()).collect()
+}
+
 fn run(cmd: &mut Command) -> Result<(), String> {
+    cmd.envs(ci_required_env(|k| std::env::var_os(k)));
     eprintln!("$ {cmd:?}");
     let st = cmd.status().map_err(|e| e.to_string())?;
     if st.success() { Ok(()) } else { Err(format!("failed: {cmd:?}")) }
@@ -487,8 +526,13 @@ fn audio_backend() -> Result<(), String> {
 /// nextest's process per test.
 ///
 /// Each run goes ahead when an earlier one fails; the error names every run that failed.
-fn tests() -> Result<(), String> {
-    TestPlan { packages: vec![], dirs: vec![], nextest: has_nextest(), has_lib: true, doctests: true }.run()
+fn tests(shard: Option<Shard>) -> Result<(), String> {
+    tests_plan(shard).run()
+}
+
+/// The whole workspace's tests, as `ci` runs them.
+fn tests_plan(shard: Option<Shard>) -> TestPlan {
+    TestPlan { packages: vec![], dirs: vec![], nextest: has_nextest(), has_lib: true, doctests: true, shard }
 }
 
 pub fn has_nextest() -> bool {
@@ -512,11 +556,86 @@ pub struct TestPlan {
     /// Whether a selected package has a library (a bin-only set fails `cargo test --lib`).
     pub has_lib: bool,
     pub doctests: bool,
+    /// The share of the tests this leg runs, when CI splits them over several legs.
+    pub shard: Option<Shard>,
+}
+
+/// `--shard K/N` (or `--shard=K/N`): leg K of N that together run one gate's tests. Nextest splits
+/// its tests over the legs by name hash, `hash:K/N`. When the GPU library suite runs, it runs in one
+/// process on leg N with the translation report and the doctests (seconds), and nextest splits over
+/// legs 1 to N-1 instead, `hash:K/(N-1)`, so leg N runs no nextest tests. Without the GPU suite every
+/// leg runs a nextest share, and leg N also runs the rest. With N=1 the one leg runs everything, as an
+/// unsharded gate does (`hash:1/1` is every nextest test). Every leg works out the same split from the
+/// same plan, so any N gives each test to exactly one leg.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shard {
+    /// 1..=n
+    pub k: u32,
+    pub n: u32,
+}
+
+/// A number in `--shard`: decimal digits only, so `+2` and `-1` are refused.
+fn shard_number(t: &str) -> Option<u32> {
+    if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) { t.parse().ok() } else { None }
+}
+
+impl Shard {
+    pub fn parse(s: &str) -> Result<Shard, String> {
+        let bad = || format!("--shard takes K/N with 1 <= K <= N, got `{s}`");
+        let (k, n) = s.split_once('/').ok_or_else(bad)?;
+        let (k, n) = (shard_number(k).ok_or_else(bad)?, shard_number(n).ok_or_else(bad)?);
+        if k == 0 || k > n {
+            return Err(bad());
+        }
+        Ok(Shard { k, n })
+    }
+
+    /// The `--shard K/N` or `--shard=K/N` in `args`. A second one, or a `--shard` with no value, is an error.
+    pub fn from_args(args: &[String]) -> Result<Option<Shard>, String> {
+        let mut found = None;
+        for (i, arg) in args.iter().enumerate() {
+            let value = if arg == "--shard" {
+                args.get(i + 1).map(String::as_str).ok_or("--shard needs K/N")?
+            } else if let Some(value) = arg.strip_prefix("--shard=") {
+                value
+            } else {
+                continue;
+            };
+            if found.replace(Shard::parse(value)?).is_some() {
+                return Err("--shard given twice: pass one K/N".into());
+            }
+        }
+        Ok(found)
+    }
+
+    /// The nextest partition this leg runs; None when the leg runs only the GPU suite and the rest.
+    fn partition(self, gpu_leg: bool) -> Option<String> {
+        if gpu_leg && self.n > 1 { (self.k < self.n).then(|| format!("hash:{}/{}", self.k, self.n - 1)) } else { Some(format!("hash:{}/{}", self.k, self.n)) }
+    }
 }
 
 impl TestPlan {
     fn includes(&self, name: &str) -> bool {
         self.packages.is_empty() || self.packages.iter().any(|p| p == name)
+    }
+
+    /// Whether the GPU library suite runs, in one process beside nextest.
+    fn gpu_suite(&self) -> bool {
+        self.nextest && self.includes("effectcraft-gpu")
+    }
+
+    /// This leg's nextest partition: Some(None) runs every nextest test, None none of them.
+    fn nextest_share(&self) -> Option<Option<String>> {
+        match self.shard {
+            None => Some(None),
+            Some(s) => s.partition(self.gpu_suite()).map(Some),
+        }
+    }
+
+    /// Whether this leg runs the tests outside nextest's: the GPU suite, the translation report and
+    /// the doctests.
+    fn runs_rest(&self) -> bool {
+        self.shard.is_none_or(|s| s.k == s.n)
     }
 
     /// `--workspace`, unless `cargo test` runs a package selection.
@@ -543,7 +662,9 @@ impl TestPlan {
         let mut c = Command::new(env!("CARGO"));
         if self.nextest {
             c.args(["nextest", "run"]);
-            // A selected package can have no tests, or only GPU tests that run separately.
+            // A selected package can have no tests, or only GPU tests that run separately, and a
+            // share of a few packages' tests can be empty. The whole workspace's tests, or a share of
+            // them, are never empty, so there an empty run still fails.
             if !self.packages.is_empty() {
                 c.arg("--no-tests=pass");
             }
@@ -560,6 +681,9 @@ impl TestPlan {
         }
         if self.nextest {
             c.args(["-E", &self.filter()]);
+            if let Some(Some(p)) = self.nextest_share() {
+                c.args(["--partition", &p]);
+            }
         }
         c
     }
@@ -580,11 +704,18 @@ impl TestPlan {
         c
     }
 
-    /// The commands `run` runs, for `ci --affected --dry-run`.
-    pub fn describe(&self) -> Vec<String> {
-        let mut v = vec![shown(&self.test_command(false))];
+    /// The commands `run` runs, for `ci --affected --dry-run`, or the error `run` gives instead.
+    pub fn describe(&self) -> Result<Vec<String>, String> {
+        self.check_shard()?;
+        let mut v = vec![];
+        if self.nextest_share().is_some() {
+            v.push(shown(&self.test_command(false)));
+        }
+        if !self.runs_rest() {
+            return Ok(v);
+        }
         let build = shown(Command::new(env!("CARGO")).arg("test").args(self.build_selection()).args(["--lib", "--bins", "--tests", "--no-run"]));
-        if self.nextest && self.includes("effectcraft-gpu") {
+        if self.gpu_suite() {
             v.push(format!("effectcraft-gpu lib test binary from `{build}`, in one process"));
         }
         if self.includes("effectcraft-ui-egui") {
@@ -593,10 +724,20 @@ impl TestPlan {
         if self.doctests {
             v.push(shown(&self.doctest_command(false)));
         }
-        v
+        Ok(v)
+    }
+
+    /// A shard needs nextest, which splits the tests; `cargo test` cannot, so every leg would run them all.
+    /// `describe` and `run` both check it first, so a dry run gives the error that a real run gives.
+    fn check_shard(&self) -> Result<(), String> {
+        if self.shard.is_some() && !self.nextest {
+            return Err("--shard needs cargo-nextest: cargo test cannot split the tests (install: cargo install cargo-nextest --locked)".into());
+        }
+        Ok(())
     }
 
     fn run(&self) -> Result<(), String> {
+        self.check_shard()?;
         if !self.nextest {
             println!("cargo-nextest not found, running cargo test (install: cargo install cargo-nextest --locked)");
         }
@@ -610,20 +751,31 @@ impl TestPlan {
             }
         }
         let record = record.as_deref();
-        let mut runs = vec![run_recorded(&mut self.test_command(record.is_some()), record)];
-        let selection = self.build_selection();
-        if self.nextest && self.includes("effectcraft-gpu") {
-            // GPU tests share one device, so reuse the selected build in one libtest process.
-            runs.push(lib_test_binary("effectcraft-gpu", &selection, record).and_then(|mut c| run(&mut c)));
+        let mut runs = vec![];
+        if self.nextest_share().is_some() {
+            runs.push(run_recorded(&mut self.test_command(record.is_some()), record));
         }
-        if self.includes("effectcraft-ui-egui") {
-            runs.push(
-                lib_test_binary("effectcraft-ui-egui", &selection, record)
-                    .and_then(|mut c| run(c.args(["missing_translations_report", "--ignored", "--nocapture"]))),
-            );
+        if self.runs_rest() {
+            let selection = self.build_selection();
+            if self.gpu_suite() {
+                // GPU tests share one device, so reuse the selected build in one libtest process.
+                runs.push(lib_test_binary("effectcraft-gpu", &selection, record).and_then(|mut c| run(&mut c)));
+            }
+            // The always-passing report is #[ignore]d, so no test run runs it; it runs here, from the
+            // binary already built, with --nocapture so its output shows.
+            if self.includes("effectcraft-ui-egui") {
+                runs.push(
+                    lib_test_binary("effectcraft-ui-egui", &selection, record)
+                        .and_then(|mut c| run(c.args(["missing_translations_report", "--ignored", "--nocapture"]))),
+                );
+            }
+            if self.doctests {
+                runs.push(run_recorded(&mut self.doctest_command(record.is_some()), record));
+            }
         }
-        if self.doctests {
-            runs.push(run_recorded(&mut self.doctest_command(record.is_some()), record));
+        // Last: its base tree builds in this target directory.
+        if let Some(r) = red_check::gate() {
+            runs.push(r);
         }
         let failed: Vec<String> = runs.into_iter().filter_map(Result::err).collect();
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
@@ -662,6 +814,7 @@ fn run_recorded(cmd: &mut Command, record: Option<&std::path::Path>) -> Result<(
 /// others (test output) through.
 fn run_recording(cmd: &mut Command, record: &std::path::Path) -> Result<(), String> {
     use std::io::{BufRead, Write};
+    cmd.envs(ci_required_env(|k| std::env::var_os(k)));
     eprintln!("$ {cmd:?}");
     let mut file = match std::fs::OpenOptions::new().create(true).append(true).open(record) {
         Ok(f) => Some(f),
@@ -733,8 +886,6 @@ fn lib_test_binary(package: &str, selection: &[String], record: Option<&std::pat
         .ok_or_else(|| format!("no {package} lib test binary in the test build"))
 }
 
-type Stage = fn() -> Result<(), String>;
-
 /// Which gate steps `cargo xtask ci` runs: `--lint` every check except running the tests (CI's
 /// `lint` leg; clippy still checks the test targets), `--tests` the tests (the `gate` leg), neither
 /// of them everything. Both run the audio backend check first.
@@ -774,17 +925,19 @@ pub enum Leg {
 }
 
 /// Every stage runs even when an earlier one fails, so one run reports all the problems.
-fn ci(part: Part) -> Result<(), String> {
-    let stages: [(&str, Leg, Stage); 9] = [
-        ("audio backend", Leg::Both, audio_backend),
-        ("fmt", Leg::Lint, || run(Command::new(env!("CARGO")).args(["fmt", "--check"]))),
-        ("clippy", Leg::Lint, || run(Command::new(env!("CARGO")).args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))),
-        ("tests", Leg::Tests, tests),
-        ("pdf-deps", Leg::Lint, || pdf_deps::run(&root())),
-        ("lock-patches", Leg::Lint, || lock_patches::run(&root())),
-        ("layers", Leg::Lint, layers),
-        ("assets", Leg::Lint, assets),
-        ("wasm", Leg::Lint, wasm),
+fn ci(part: Part, shard: Option<Shard>) -> Result<(), String> {
+    let tests = move || tests(shard);
+    let stages: [(&str, Leg, &dyn Fn() -> Result<(), String>); 10] = [
+        ("audio backend", Leg::Both, &audio_backend),
+        ("fmt", Leg::Lint, &|| run(Command::new(env!("CARGO")).args(["fmt", "--check"]))),
+        ("clippy", Leg::Lint, &|| run(Command::new(env!("CARGO")).args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))),
+        ("tests", Leg::Tests, &tests),
+        ("pdf-deps", Leg::Lint, &|| pdf_deps::run(&root())),
+        ("lock-patches", Leg::Lint, &|| lock_patches::run(&root())),
+        ("layers", Leg::Lint, &layers),
+        ("assets", Leg::Lint, &assets),
+        ("test-binaries", Leg::Lint, &test_binaries::run),
+        ("wasm", Leg::Lint, &wasm),
     ];
     let failed: Vec<&str> = stages
         .iter()
@@ -800,20 +953,25 @@ fn main() -> ExitCode {
         "layers" => layers(),
         "wasm" => wasm(),
         "assets" => assets(),
+        "test-binaries" => test_binaries::run(),
         "pdf-deps" => pdf_deps::run(&root()),
         "lock-patches" => lock_patches::run(&root()),
         "aep-corpus" => aep_corpus::run(&root(), &std::env::args().skip(2).collect::<Vec<_>>()),
         "ci" => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
-            let part = Part::from_args(&rest);
-            match part {
-                Err(e) => Err(e),
-                Ok(part) if rest.iter().any(|a| a == "--affected") => affected::run(&root(), &rest, part),
-                Ok(part) => ci(part),
+            for (k, v) in ci_required_env(|k| std::env::var_os(k)) {
+                println!("ci: CI is set, so {k}={v}: the effectcraft-gpu tests fail instead of skipping without a GPU");
+            }
+            match (Part::from_args(&rest), Shard::from_args(&rest)) {
+                (Err(e), _) | (_, Err(e)) => Err(e),
+                (Ok(part), Ok(Some(_))) if part != Part::Tests => Err("ci: --shard splits the tests, so it needs --tests".into()),
+                (Ok(part), Ok(shard)) if rest.iter().any(|a| a == "--affected") => affected::run(&root(), &rest, part, shard),
+                (Ok(part), Ok(shard)) => ci(part, shard),
             }
         }
         "audio-backend" => audio_backend(),
         "web" => web(&std::env::args().skip(2).collect::<Vec<_>>()),
+        "red-check" => return red_check::main(&std::env::args().skip(2).collect::<Vec<_>>()),
         "bench" => bench::run(&root(), &std::env::args().skip(2).collect::<Vec<_>>()),
         "ico" => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
@@ -823,7 +981,7 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             version::run(&root(), &rest.iter().map(String::as_str).collect::<Vec<_>>())
         }
-        _ => Err("usage: cargo xtask <layers|assets|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests] [--affected [--base REV] [--dry-run]]|audio-backend|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
+        _ => Err("usage: cargo xtask <layers|assets|test-binaries|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests [--shard K/N|--shard=K/N]] [--affected [--base REV] [--dry-run]]|audio-backend|red-check [--base REV] [--dry-run] [--share-target]|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -855,6 +1013,37 @@ mod tests {
     fn alsa_missing_appends_pkg_config_s_own_detail() {
         let e = audio_backend_missing_hint(Some("Package 'alsa' not found"));
         assert!(e.contains("pkg-config said: Package 'alsa' not found"), "detail lost:\n{e}");
+    }
+}
+
+#[cfg(test)]
+mod ci_env_tests {
+    use super::ci_required_env;
+    use std::ffi::OsString;
+
+    fn env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let vars: Vec<(String, OsString)> = vars.iter().map(|(k, v)| (k.to_string(), OsString::from(v))).collect();
+        move |k| vars.iter().find(|(name, _)| name == k).map(|(_, v)| v.clone())
+    }
+
+    #[test]
+    fn ci_requires_a_gpu_unless_the_job_says_otherwise() {
+        // (environment, what xtask adds)
+        let cases: &[(&[(&str, &str)], &[(&str, &str)])] = &[
+            (&[], &[]),
+            (&[("CI", "true")], &[("EFFECTCRAFT_REQUIRE_GPU", "1")]),
+            (&[("CI", "1")], &[("EFFECTCRAFT_REQUIRE_GPU", "1")]),
+            (&[("CI", "")], &[]),
+            (&[("CI", "false")], &[]),
+            (&[("CI", "0")], &[]),
+            // the job's own choice wins
+            (&[("CI", "true"), ("EFFECTCRAFT_REQUIRE_GPU", "0")], &[]),
+            (&[("CI", "true"), ("EFFECTCRAFT_REQUIRE_GPU", "1")], &[]),
+            (&[("EFFECTCRAFT_REQUIRE_GPU", "1")], &[]),
+        ];
+        for (vars, want) in cases {
+            assert_eq!(ci_required_env(env(vars)), *want, "{vars:?}");
+        }
     }
 }
 

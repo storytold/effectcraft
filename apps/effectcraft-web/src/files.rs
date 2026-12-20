@@ -139,6 +139,11 @@ impl Services for WebServices {
         }
         download(file_name(path), data).map_err(|e| std::io::Error::other(format!("download failed: {e:?}")))
     }
+    fn write_timeline(&self, path: &str, data: &[u8], movies: Vec<(String, Vec<u8>)>) -> std::io::Result<(String, Option<String>)> {
+        let mut files: Vec<_> = movies.into_iter().map(|(name, bytes)| (name, Arc::<[u8]>::from(bytes))).collect();
+        files.push((path.to_owned(), data.into()));
+        STORE.publish_timeline(files, |name, archive| download(name, archive).map_err(|e| std::io::Error::other(format!("download failed: {e:?}"))))
+    }
     fn store_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
         put(path, data.into());
         // A job worker's files (Content-Aware Fill) go to the page's storage.
@@ -173,9 +178,14 @@ pub struct WebImporter {
 
 impl effectcraft_engine::Importer for WebImporter {
     fn probe(&self, path: &str) -> Result<Footage, String> {
+        self.probe_noting(path).map(|(footage, _)| footage)
+    }
+    fn probe_noting(&self, path: &str) -> Result<(Footage, Option<String>), String> {
         let bytes = get(path).ok_or_else(|| format!("{path}: not loaded (import it with File ▸ Import or drop it on the page)"))?;
         self.pool.add_bytes(path, bytes.clone());
-        effectcraft_media::probe_bytes(path, bytes).map_err(|e| e.to_string())
+        // What the file left out (streams nothing can play, textures over the limits) comes back
+        // as the import's warning, the same as through a file-based importer.
+        effectcraft_media::probe_bytes_noting(path, bytes).map_err(|e| e.to_string())
     }
     fn register(&self, path: &str, data: &[u8]) {
         self.pool.add_bytes(path, get(path).unwrap_or_else(|| data.into()));
@@ -220,20 +230,10 @@ pub fn flush_downloads() {
 /// A `.zip` with the files stored uncompressed (PKWARE APPNOTE 6.3: local headers, central
 /// directory, end record; no data descriptors, no ZIP64).
 pub fn zip_store(entries: &[(String, Arc<[u8]>)]) -> Vec<u8> {
-    fn crc32(d: &[u8]) -> u32 {
-        let mut c = !0u32;
-        for &b in d {
-            c ^= b as u32;
-            for _ in 0..8 {
-                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-            }
-        }
-        !c
-    }
     let mut out = Vec::new();
     let mut central = Vec::new();
     for (name, data) in entries {
-        let (crc, n, off) = (crc32(data), data.len() as u32, out.len() as u32);
+        let (crc, n, off) = (crc32fast::hash(data), data.len() as u32, out.len() as u32);
         let common = |v: &mut Vec<u8>| {
             v.extend_from_slice(&20u16.to_le_bytes()); // version needed
             v.extend_from_slice(&0x0800u16.to_le_bytes()); // flags: UTF-8 names

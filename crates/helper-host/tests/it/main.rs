@@ -191,6 +191,9 @@ impl EffectPlugin for Fake {
             }
             Kind::Pad => frame.pixels.iter_mut().for_each(|p| *p = [3.0, 0.0, 0.0, 1.0]),
             Kind::Echo => {
+                if host.param_key_times("amount") != [-0.125, 0.375, 0.9] || !host.param_key_times("unknown").is_empty() {
+                    return Err("incorrect parameter keyframe times".into());
+                }
                 let prev = host.input_at(host.time() - 1.0 / host.frame_rate()).ok_or("no input at the previous frame")?;
                 if prev.pixels.len() != frame.pixels.len() {
                     return Err("previous frame has another size".into());
@@ -736,6 +739,10 @@ impl PluginHost for TestHost {
         }
         Some((vec![0.25], vec![]))
     }
+    fn param_key_times(&self, id: &str) -> Vec<f64> {
+        if id == "amount" { vec![-0.125, 0.375, 0.9] } else { Vec::new() }
+    }
+
     fn frame_rate(&self) -> f64 {
         10.0
     }
@@ -805,7 +812,7 @@ fn run_checks() -> bool {
     // Callbacks: the input at another time and parameters at another time.
     let mut px = vec![[0.0; 4]; 4];
     let r = render("org.test.helper.echo", &mut px, 2, 2, 1.0, false);
-    all &= check("input_at / params_at round-trip", r.is_ok() && (px[1][0] - 0.9).abs() < 1e-6 && px[0][3] == 0.25, (&r, &px));
+    all &= check("input_at / params_at and parameter keyframe times round-trip", r.is_ok() && (px[1][0] - 0.9).abs() < 1e-6 && px[0][3] == 0.25, (&r, &px));
 
     // Nested: answering input_at renders another effect of the same helper.
     let mut px = vec![[0.0; 4]; 4];
@@ -923,6 +930,8 @@ impl PluginHost for GateHost {
         let _ = self.ready.lock().ok()?.send(());
         self.go.lock().ok()?.recv_timeout(Duration::from_secs(30)).ok()?;
         render_pool(self.nested, 1.0).ok()?;
+        // A second signal distinguishes a successful nested render from an ignored None.
+        let _ = self.ready.lock().ok()?.send(());
         Some(PluginImage { width: 2, height: 2, pixels: vec![[0.0; 4]; 4], origin: [0.0; 2], scale: 1.0 })
     }
     fn layer_input(&self, _: &str, _: f64) -> Option<PluginImage> {
@@ -1125,7 +1134,7 @@ fn startup_checks(dir: &Path) -> bool {
         (waiting, &first, before, after_first),
     );
     all &= check("a slot's second start is a restart", second.is_err() && after_second == before + 1, (&second, before, after_second));
-    all &= check("the held render finishes", held.is_ok(), &held);
+    all &= check("the held render and its nested render finish", held.is_ok() && ready_rx.try_recv().is_ok(), &held);
     effectcraft_helper_host::stop_all();
     all
 }

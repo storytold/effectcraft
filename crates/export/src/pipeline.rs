@@ -566,6 +566,7 @@ impl<'a> Cx<'a> {
             draft: s.quality == RenderQuality::Draft,
             // Output renders always look through the comp's active camera.
             view: None,
+            camera: None,
             backend,
             roi: None,
             nested_switches: self.job.nested_switches,
@@ -922,6 +923,9 @@ impl<'a> Cx<'a> {
 
     /// Output frames `ks` for the H.264 encoder: the accelerator's planes
     /// ([`Cx::yuv420_frame`]) where it can, otherwise `fallback` of the frame rendered as usual.
+    /// `fallback` (the conversion to 4:2:0) runs as part of rendering the frame, so a job that
+    /// measures its compositor ([`Cx::probe`]) times the CPU's frames with their conversion, as
+    /// the accelerator's planes already include theirs (#3725).
     pub(crate) fn h264_frames<T: Send>(
         &self,
         comp: &Comp,
@@ -935,11 +939,11 @@ impl<'a> Cx<'a> {
         let t = Instant::now();
         let out = self.render_frames(
             ks,
-            |k, on| self.yuv420_frame(comp, k, w, h, on).ok_or_else(|| self.frame_on(comp, k, on)),
-            |k, r| match r {
-                Ok(p) => planes(p),
-                Err(img) => fallback(k, img),
+            |k, on| match self.yuv420_frame(comp, k, w, h, on) {
+                Some(p) => planes(p),
+                None => fallback(k, self.frame_on(comp, k, on)),
             },
+            |_, frame| frame,
         );
         self.phases.add(Stage::Render, t);
         out
@@ -1001,7 +1005,7 @@ impl<'a> Cx<'a> {
     /// Open a file and remember ownership for the cleanup of an export that does not finish
     /// (including overflow paths).
     pub fn create(&self, path: &str) -> crate::Result<out::Out<'_>> {
-        let file = out::create(self.sink, path)?;
+        let file = out::create(self.sink, self.job.options.sink_budget, path)?;
         if self.sink.is_none() {
             self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(path.to_owned());
         }
@@ -1056,11 +1060,13 @@ impl<'a> Cx<'a> {
     }
 
     /// Write the render log next to the output, as the Log setting asks. Returns its path.
-    pub fn write_log(&self, result: &Result<crate::Report, crate::ExportError>, seconds: f64, timing: Option<&RenderTiming>) -> Option<String> {
+    /// A requested sink log must fit a successful job's budget; a failed job's
+    /// diagnostic is best effort and must not replace the render failure.
+    pub fn write_log(&self, result: &Result<crate::Report, crate::ExportError>, seconds: f64, timing: Option<&RenderTiming>) -> crate::Result<Option<String>> {
         let level = self.job.options.log;
         // Errors Only: a log for failures (a user stop is not an error).
         if level == RenderLog::ErrorsOnly && matches!(result, Ok(_) | Err(crate::ExportError::Cancelled)) {
-            return None;
+            return Ok(None);
         }
         let comp = self.comp();
         let path = log_path(self.job.path);
@@ -1112,10 +1118,23 @@ impl<'a> Cx<'a> {
                 s.push_str(&format!("  Frame {} ({:.3} s): rendered in {:.1} ms\n", f0 + i as i64, t.seconds(), secs * 1000.0));
             }
         }
-        let mut f = self.create(&path).ok()?;
-        std::io::Write::write_all(&mut f, s.as_bytes()).ok()?;
-        f.finish().ok()?;
-        Some(path)
+        if let (Some(sink), Some(budget)) = (self.sink, self.job.options.sink_budget) {
+            return match budget.reserve_log(s.len() as u64) {
+                Ok(()) => {
+                    sink(&path, s.into_bytes());
+                    Ok(Some(path))
+                }
+                Err(_) if result.is_err() => Ok(None),
+                Err(e) => Err(crate::io(format!("cannot write render log {path}: {e}"))),
+            };
+        }
+        let written = (|| {
+            let mut f = self.create(&path).ok()?;
+            std::io::Write::write_all(&mut f, s.as_bytes()).ok()?;
+            f.finish().ok()?;
+            Some(path)
+        })();
+        Ok(written)
     }
 }
 
@@ -1679,6 +1698,80 @@ mod tests {
             assert!(later.iter().all(|on| *on == crate::JobRenderer::Gpu));
             assert_eq!(Cx::new(&job).backend(), crate::JobRenderer::Gpu, "the next output module follows");
         }
+    }
+
+    /// An accelerator whose planes come back converted to 4:2:0 after a short wait (the GPU).
+    struct QuickPlanes {
+        wait: std::time::Duration,
+        len: usize,
+    }
+    impl effectcraft_render::Accelerator for QuickPlanes {
+        fn name(&self) -> String {
+            "planes".into()
+        }
+        fn comp_frame(&self, _r: &Renderer, _comp: effectcraft_project::ItemId, _t: Tick) -> Option<Image> {
+            None
+        }
+        fn comp_frame_yuv420(&self, _r: &Renderer, _comp: effectcraft_project::ItemId, _t: Tick, _bg: [f32; 3]) -> Option<Vec<u8>> {
+            std::thread::sleep(self.wait);
+            Some(vec![0; self.len])
+        }
+        fn supports_effect(&self, _id: &str) -> bool {
+            false
+        }
+        fn effects(&self, _chain: &[effectcraft_render::FxStep], _buf: &effectcraft_effects::Buf, _levels: Option<f32>) -> Option<effectcraft_effects::Buf> {
+            None
+        }
+    }
+
+    /// #3725: the GPU's H.264 frames come back converted to 4:2:0, so the CPU's frames are timed
+    /// with their conversion too. A near-empty comp renders on the CPU in no time, but its
+    /// frames convert slowly here: Auto must not pick the CPU on the render alone.
+    #[test]
+    fn auto_times_the_cpus_h264_frames_with_their_conversion() {
+        if overridden(&[RENDERER_ENV]) {
+            return;
+        }
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::H264));
+        let mut p = Project::default();
+        p.settings.gpu_acceleration = true;
+        let comp = Comp::new(16, 8, effectcraft_time::FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let cid = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        let accel = QuickPlanes { wait: std::time::Duration::from_millis(10), len: 16 * 8 + 2 * 8 * 4 };
+        let shared = Mutex::new(None);
+        let job = Job {
+            project: &p,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: Some(&accel),
+            comp: cid,
+            settings: &settings,
+            output: &output,
+            path: "/h/f.mp4",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { renderer: Some(&shared), ..Default::default() },
+        };
+        let cx = Cx::new(&job);
+        let comp = cx.comp().expect("the comp").clone();
+        let out = cx.h264_frames(
+            &comp,
+            (0..12).collect(),
+            16,
+            8,
+            |planes| planes.len(),
+            |_, _img| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                0
+            },
+        );
+        let choice = cx.choice().expect("measured");
+        assert_eq!(choice.renderer, crate::JobRenderer::Gpu, "{choice:?}");
+        assert!(choice.cpu_ms.is_some_and(|c| c >= 20.0), "the CPU's time left out its conversion: {choice:?}");
+        // Every frame is encoded once: the CPU's measured frames are dropped, the GPU's kept.
+        assert_eq!(out.len(), 12);
+        assert!(out.iter().all(|n| *n == 16 * 8 + 2 * 8 * 4), "{out:?}");
     }
 
     #[test]
