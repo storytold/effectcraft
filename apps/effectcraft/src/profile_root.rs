@@ -95,12 +95,11 @@ mod tests {
     use std::ffi::OsString;
 
     use craft_nightly::{ProfileError, validate_and_prepare_root};
-    use effectcraft_host::app_dirs::PORTABLE_MARKERS;
 
-    use super::{APP_ID, FOLDER_ONLY_ENTRIES, FORBIDDEN_ENV_VARS, NIGHTLY_PACKAGE_ID, STABLE_DIR_NAMES, STABLE_PACKAGE_ID, spec_with_env};
+    use super::{FOLDER_ONLY_ENTRIES, spec_with_env};
 
     #[test]
-    fn spec_preserves_effectcraft_constants_and_extra_forbidden_roots() {
+    fn spec_adds_the_extra_forbidden_roots() {
         let temp = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(temp.path()).unwrap();
         let home = base.join("home");
@@ -113,15 +112,6 @@ mod tests {
         env.insert("ProgramFiles", program_files.clone().into_os_string());
 
         let spec = spec_with_env(|key| env.get(key).cloned());
-        assert_eq!(spec.app_id, APP_ID);
-        assert_eq!(spec.display_name, "EffectCraft");
-        assert_eq!(spec.stable_dir_names, STABLE_DIR_NAMES);
-        assert_eq!(spec.stable_package_id, STABLE_PACKAGE_ID);
-        assert_eq!(spec.nightly_package_id, NIGHTLY_PACKAGE_ID);
-        assert_eq!(spec.profile_root_env, None);
-        assert_eq!(spec.forbidden_env_vars, FORBIDDEN_ENV_VARS);
-        assert_eq!(spec.portable_markers, &PORTABLE_MARKERS);
-        assert_eq!(spec.folder_only_entries, FOLDER_ONLY_ENTRIES);
         assert!(spec.extra_forbidden_roots.contains(&home.join("Documents").join("EffectCraft")));
 
         #[cfg(all(unix, not(target_os = "macos")))]

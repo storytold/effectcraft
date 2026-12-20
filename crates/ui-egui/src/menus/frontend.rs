@@ -56,10 +56,14 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
     // Events already queued belong to earlier invocations (`engine.execute` defers them).
     let queued = app.session.events.len();
     let before = home_mark(app);
+    let copies = app.session.copies;
     let mut r = app.session.execute(id, params).map_err(|e| e.to_string());
     if let Err(e) = &r {
         app.ui.status = e.clone();
-    } else if COPY_COMMANDS.contains(&id) && app.session.state.text_edit.is_none() {
+    }
+    // A Cut that copied and then refused still replaces the system clipboard: SVG left on it would
+    // win over what was just copied at the next Paste.
+    if COPY_COMMANDS.contains(&id) && app.session.state.text_edit.is_none() && (r.is_ok() || app.session.copies != copies) {
         ctx.copy_text(clipboard_text(&app.session));
     }
     if let Ok(result) = &r {
@@ -157,7 +161,11 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
         }
         "app.settings" => {
             let page = p.get("page").and_then(Value::as_str).unwrap_or("general");
-            crate::panels::settings::open(app, effectcraft_engine::prefs::page_id(page).unwrap_or("general"));
+            let agents = [crate::panels::settings::AGENTS_PAGE, "AI Agents"].iter().any(|p| p.eq_ignore_ascii_case(page));
+            crate::panels::settings::open(
+                app,
+                if agents { crate::panels::settings::AGENTS_PAGE } else { effectcraft_engine::prefs::page_id(page).unwrap_or("general") },
+            );
             Value::Null
         }
         "app.gpuInfo" => {
@@ -192,6 +200,12 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
         "app.commandPalette" => {
             app.dialog_state.palette_query = p.get("query").and_then(Value::as_str).unwrap_or_default().to_string();
             app.dialog_state.palette_sel = 0;
+            app.dialog_state.palette_focus_on_open = true;
+            if app.dialog != Some(crate::Dialog::CommandPalette) {
+                app.dialog_state.palette_return_focus = ctx.memory(|m| m.focused());
+            }
+            app.dialog_state.palette_pointer =
+                app.session.prefs.appearance.quick_apply_at_pointer.then(|| ctx.pointer_hover_pos().unwrap_or_else(|| ctx.content_rect().center()));
             app.dialog = Some(crate::Dialog::CommandPalette);
             Value::Null
         }
@@ -453,8 +467,20 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
             Value::Null
         }
         "comp.miniFlowchart" => {
-            let at = ctx.input(|i| i.pointer.hover_pos()).unwrap_or_else(|| ctx.content_rect().center());
-            app.ui.mini_flowchart = Some([at.x, at.y]);
+            // Tab toggles it (After Effects), centred on the pointer over the active panel, else
+            // on that panel.
+            if app.ui.mini_flowchart.is_some() {
+                crate::panels::precomp::close_mini(app, ctx);
+            } else {
+                let panel = app.dock_rects.iter().rev().find(|(k, _)| *k == app.ui.focused).map(|(_, r)| *r);
+                let at = match (ctx.input(|i| i.pointer.hover_pos()), panel) {
+                    (Some(p), Some(r)) if r.contains(p) => p,
+                    (_, Some(r)) => r.center(),
+                    (Some(p), None) => p,
+                    (None, None) => ctx.content_rect().center(),
+                };
+                crate::panels::precomp::open_mini(app, [at.x, at.y], false);
+            }
             Value::Null
         }
         "track.editTargetDialog" => {
@@ -595,7 +621,7 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
             for (id, picked) in by_layer {
                 let Some(layer) = comp.as_ref().and_then(|c| c.layer(effectcraft_engine::project::LayerId(id))) else { continue };
                 let previous = targets.contains(&id).then_some(&mut tl.reveal_props);
-                let groups = crate::panels::timeline::reveal_group_paths(layer, modified, previous, |node| picked.contains(&node.uid()));
+                let groups = crate::panels::timeline::reveal_group_paths(layer, modified, &[], previous, |node| picked.contains(&node.uid()));
                 shape_contents |= layer.props.sub("contents").is_some_and(|g| groups.contains(&g.uid));
                 tl.open_groups.extend(groups);
             }
@@ -686,10 +712,15 @@ pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) ->
     {
         return None;
     }
+    // File ▸ Import ▸ File… and Multiple Files…: the import file browser, with the sequence
+    // options under its file list (`panels::import_dialog`), where the host has one.
+    if matches!(id, "file.import" | "file.importMultiple") && crate::panels::import_dialog::open(app, id, params) {
+        return Some(Ok(json!({"dialog": id})));
+    }
     // Importable files besides movies.
     const MEDIA: &[&str] = &[
         "png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "exr", "dpx", "cin", "wav", "aif", "aiff", "mp3", "flac", "ogg", "opus", "svg", "pdf", "ai",
-        "eps", "psd", "psb", "pcraft", "tga", "hdr", "gltf", "glb", "obj", "stl", "fbx", "json", "csv", "tsv",
+        "eps", "epsf", "epsi", "psd", "psb", "pcraft", "tga", "hdr", "gltf", "glb", "obj", "stl", "fbx", "json", "csv", "tsv",
     ];
     // VectorCraft documents, read through the PDF they carry.
     let media = [MEDIA, &["vectorcraft"]].concat();
@@ -819,6 +850,20 @@ fn show_result_errors_after_import(app: &mut EffectcraftApp, reported: bool, res
     {
         app.ui.status = crate::ErrorToast::bounded_text([app.ui.status.as_str()]);
         toast.restate(&app.ui.status);
+    }
+}
+
+/// The import file browser's Import (`panels::import_dialog`): run `file.import` or
+/// `file.importMultiple` (`id`) with `params` and the picked `paths`, as a pick in the system
+/// dialog does: After Effects projects first, Photoshop files asking how to import, the rest in
+/// the background. `params` carries the sequence options, so no second dialog asks about them.
+pub(crate) fn import_picked(app: &mut EffectcraftApp, id: &str, params: &Value, paths: Vec<String>) {
+    if paths.is_empty() {
+        return;
+    }
+    match run_with_picked(app, id, "paths", params, json!(paths)) {
+        Ok(result) => show_command_result_errors(app, id, &result),
+        Err(e) => app.ui.status = e,
     }
 }
 

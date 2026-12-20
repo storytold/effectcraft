@@ -6,6 +6,8 @@ use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 
+use super::settings::yes;
+
 pub type Uid = u64;
 
 /// How a property is presented and edited.
@@ -292,10 +294,6 @@ impl fmt::Debug for PropGroup {
         }
         group.field("children", children).finish()
     }
-}
-
-fn yes() -> bool {
-    true
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

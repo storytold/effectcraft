@@ -8,17 +8,11 @@ use effectcraft_raster::gaussian_blur;
 use rayon::prelude::*;
 
 use crate::util::{Plane, dist_to_poly, gauss_plane, layer_or_self, lerp4, morph_frac, point_in_poly, premul, smoothstep, unpremul};
-use crate::{Buf, EffectCtx, EffectSpec, num, p, popup, slider};
+use crate::{Buf, EffectCtx, EffectSpec, num, p, pct, popup, slider};
 
 fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Keying", params, render, gpu: false, float: true }
 }
-
-fn pct() -> ParamUi {
-    slider(0.0, 100.0, 0.0, 100.0, 1)
-}
-
-// ---------------------------------------------------------------- Difference Matte
 
 fn difference_matte(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let view = ctx.params.e("view");
@@ -55,7 +49,7 @@ fn difference_matte(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Inner/Outer Key
+// Inner/Outer Key
 
 fn mask_options() -> ParamUi {
     popup(&["None", "Mask 1", "Mask 2", "Mask 3", "Mask 4", "Mask 5", "Mask 6", "Mask 7", "Mask 8", "Mask 9", "Mask 10"])
@@ -275,8 +269,6 @@ fn inner_outer_key(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Unmult
-
 /// Turns a black (or white) background into transparency. Alpha ramps up from the level (Black
 /// Level: on the brightest channel; White Level: on the darkest channel, mirrored) over a
 /// transition whose width is Softness (0 % = hard cutoff at the level, 100 % = the whole
@@ -317,7 +309,7 @@ fn unmult(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Line Removal
+// Line Removal
 
 fn wire_removal(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let pa = ctx.params.v2("pointA");

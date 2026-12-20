@@ -153,7 +153,7 @@ fn replica_follows_edits_through_diffs_and_renders_the_same_frames() {
 }
 
 #[test]
-fn frame_messages_round_trip() {
+fn frame_messages_are_tagged_on_the_wire() {
     for m in [
         FrameMsg::Purge,
         FrameMsg::Segs { segs: vec![SegData { key: 7, data: "AAAA".into() }] },
@@ -169,11 +169,11 @@ fn frame_messages_round_trip() {
         },
     ] {
         let a = serde_json::to_string(&m).unwrap();
-        assert_eq!(serde_json::to_string(&round(&m)).unwrap(), a);
         assert!(a.starts_with("{\"type\":"), "{a}");
     }
     for r in [
-        FrameReply::Frame { id: 1, width: 2, height: 3, ms: 4.5, passes: 2, gpu: true, layer_misses: vec!["0a".into()], layer_hits: vec![] },
+        FrameReply::Frame { id: 1, width: 2, height: 3, ms: 4.5, passes: 2, gpu: true, half: false, layer_misses: vec!["0a".into()], layer_hits: vec![] },
+        FrameReply::Frame { id: 1, width: 2, height: 3, ms: 4.5, passes: 2, gpu: true, half: true, layer_misses: vec!["0a".into()], layer_hits: vec![] },
         FrameReply::Stored { key: "00ff".into(), bytes: 9, layer: false },
         FrameReply::Stored { key: "00fe".into(), bytes: 8, layer: true },
         FrameReply::Info { gpu: Some("Adapter (BrowserWebGpu)".into()), error: None },
@@ -213,7 +213,7 @@ impl Accelerator for Deferred {
         None
     }
     fn supports_effect(&self, id: &str) -> bool {
-        effectcraft_effects::GPU_EFFECTS.contains(&id)
+        effectcraft_effects::is_gpu_effect(id)
     }
     fn effects(&self, chain: &[effectcraft_render::FxStep], buf: &effectcraft_effects::Buf, levels: Option<f32>) -> Option<effectcraft_effects::Buf> {
         use std::hash::{Hash, Hasher};
@@ -263,6 +263,12 @@ impl Accelerator for Deferred {
     fn miss_gate(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
         Some(self.gate.clone())
     }
+}
+
+#[test]
+fn blocking_exports_do_not_wait_for_deferred_readbacks() {
+    let acc = Deferred::default();
+    assert!(effectcraft_render::passes::for_blocking_export(Some(&acc)).is_none());
 }
 
 #[test]

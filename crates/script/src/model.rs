@@ -4,6 +4,7 @@
 
 use effectcraft_engine::Session;
 use effectcraft_engine::color::Label;
+use effectcraft_engine::commands::key_comp_time;
 use effectcraft_keyframe::{Interp, TextDoc, Value as KV};
 use effectcraft_project::ae_order::{self, AeChild};
 use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Node, ParamUi, PropGroup};
@@ -592,7 +593,7 @@ fn keys(s: &Session, a: &J) -> R {
         // Spatial tangents as the motion path plays (auto-Bezier and continuous keys too).
         let (spatial_in, spatial_out) = if p.spatial { effectcraft_keyframe::spatial_tangents(&p.keys, i) } else { (k.spatial_in, k.spatial_out) };
         json!({
-            "time": l.comp_time(k.time).seconds(),
+            "time": key_comp_time(l, k.time).seconds(),
             "layerTime": k.time.seconds(),
             "value": js_value(c, &k.value),
             "inInterp": interp(k.in_interp), "outInterp": interp(k.out_interp),

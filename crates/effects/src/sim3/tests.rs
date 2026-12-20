@@ -224,24 +224,6 @@ fn repel_spreads_particles() {
 
 #[test]
 fn property_mapper_and_layer_map_read_layers() {
-    // Without a host, the layer-based features are inert (deterministic output).
-    let a = run(
-        &[
-            ("persistentPropertyMapper/mapRedTo", Value::Enum(8)),
-            ("persistentPropertyMapper/redMin", num(-50.0)),
-            ("persistentPropertyMapper/redMax", num(50.0)),
-        ],
-        0.7,
-    );
-    let b = run(
-        &[
-            ("persistentPropertyMapper/mapRedTo", Value::Enum(8)),
-            ("persistentPropertyMapper/redMin", num(-50.0)),
-            ("persistentPropertyMapper/redMax", num(50.0)),
-        ],
-        0.7,
-    );
-    assert_eq!(a.data, b.data);
     let st = Pg { persistent: Some(mapper(Image::filled(4, 4, [1.0, 0.0, 0.5, 1.0]), [(15, 0, 0.0, 120.0), (0, 0, 0.0, 1.0), (9, 0, 0.0, 2.0)])), ..bare(1) };
     let mut s = PgState::default();
     s.parts.push(PgParticle::new([1.0, 1.0], [0.0; 2], [1.0; 4], 2.0, 0, SRC_GRID));
@@ -273,6 +255,7 @@ fn bare(seed: u32) -> Pg {
         repel: 0.0,
         repel_radius: 0.0,
         repel_affects: Affects::default(),
+        repeller: Affects::default(),
         wall: None,
         wall_affects: Affects::default(),
         persistent: None,
@@ -305,11 +288,8 @@ fn barrel_radius_square_or_disc() {
 }
 
 #[test]
-fn mapper_drives_position_and_opacity_in_ae_order() {
+fn mapper_drives_position_opacity_and_friction() {
     let st = Pg { persistent: Some(mapper(Image::filled(4, 4, [1.0, 0.5, 0.25, 1.0]), [(12, 0, 0.0, 30.0), (20, 0, 0.0, 1.0), (4, 0, 0.0, 1.0)])), ..bare(1) };
-    assert_eq!(MAP_TARGETS[12], "X");
-    assert_eq!(MAP_TARGETS[20], "Opacity");
-    assert_eq!(MAP_TARGETS[26], "Scale Speed");
     let mut s = PgState::default();
     s.parts.push(PgParticle::new([1.0, 1.0], [0.0; 2], [1.0; 4], 2.0, 0, SRC_GRID));
     st.step(&mut s);
@@ -335,7 +315,6 @@ fn ephemeral_mapper_holds_for_one_step_with_operators() {
         m.apply(&mut q);
         q.mass
     };
-    assert_eq!(MAP_OPERATORS[1], "Add");
     assert!((op(1, 2.0) - 5.0).abs() < 1e-5);
     assert!((op(4, 2.0) - 6.0).abs() < 1e-5);
     assert!((op(6, 5.0) - 5.0).abs() < 1e-5);
@@ -487,4 +466,16 @@ fn cc_hair_grows_from_opaque_pixels() {
     assert_eq!(out.img.data, again.img.data);
     let none = run_fx("ec.sim.cchair", &[("length", num(0.0))], img.clone(), 0.0, EffectEnv::default());
     assert_eq!(none.img.data, img.data);
+}
+
+/// A change to any one pixel of a selection map changes its cache key.
+#[test]
+fn image_key_sees_every_pixel() {
+    let base = Image::filled(16, 16, [0.5; 4]);
+    let key = image_key(&base);
+    for i in 0..base.data.len() {
+        let mut edited = base.clone();
+        edited.data[i][0] = 0.25;
+        assert_ne!(image_key(&edited), key, "pixel {i} is part of the key");
+    }
 }

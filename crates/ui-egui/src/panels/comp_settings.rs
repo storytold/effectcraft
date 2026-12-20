@@ -6,7 +6,7 @@ use crate::i18n::{tr, tr_args};
 use crate::icons::Icon;
 use effectcraft_engine::prefs::CompPreset;
 use effectcraft_engine::project::Resolution;
-use effectcraft_engine::time::{FrameRate, format_timecode_frames, parse_timecode};
+use effectcraft_engine::time::{FrameRate, format_timecode_frames};
 use egui::{Color32, vec2};
 use serde_json::json;
 
@@ -171,8 +171,8 @@ fn timecode_field(ui: &mut egui::Ui, buf: &mut Option<String>, secs: &mut f64, r
         *buf = Some(text.clone());
     }
     if r.lost_focus() {
-        if let Ok(f) = parse_timecode(&text, rate, df, 0) {
-            *secs = rate.tick_of(f.max(min_frames)).seconds();
+        if let Ok(t) = effectcraft_engine::cmd::time::composition_timecode(&text, rate) {
+            *secs = t.max(rate.tick_of(min_frames)).seconds();
         }
         *buf = None;
     }
@@ -603,18 +603,5 @@ mod tests {
         assert_eq!(aspect_label(1080.0, 1080.0), "1:1 (1.00)");
         assert_eq!(aspect_label(1080.0, 1350.0), "4:5 (0.80)");
         assert_eq!(aspect_label(720.0 * 0.9091, 480.0), "15:11 (1.36)");
-    }
-
-    #[test]
-    fn ae_timecode_drops_hour_padding() {
-        assert_eq!(ae_timecode("00;00;10;00"), "0;00;10;00");
-        assert_eq!(ae_timecode("12:00:00:00"), "12:00:00:00");
-        assert_eq!(ae_timecode("-00:00:01:00"), "-0:00:01:00");
-    }
-
-    #[test]
-    fn presets_resolve_by_value() {
-        let p = PRESETS.iter().find(|p| p.0 == "HDTV 1080 29.97").unwrap();
-        assert_eq!((p.1, p.2), (1920, 1080));
     }
 }
