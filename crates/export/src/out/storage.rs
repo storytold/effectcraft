@@ -865,21 +865,10 @@ pub(super) fn diagnostic(path: &str, data: &[u8]) -> io::Result<()> {
                 still_named(&id, path)?;
                 single_link(&file)?;
                 // A partial in-place write would mix old and new contents.
-                // Stage a recoverable copy first; on failure put it back
-                // (content and mode survive, the entry is replaced).
+                // Keep a private copy first; restore through this handle so
+                // recovery preserves the original inode, owner, group and ACL.
                 let mut backup = tempfile::NamedTempFile::new_in(dir)?;
-                io::copy(&mut file, &mut backup)?;
-                file.seek(SeekFrom::Start(0))?;
-                backup.as_file().set_permissions(meta.permissions())?;
-                let written = file.write_all(data).and_then(|()| file.set_len(data.len() as u64));
-                if let Err(e) = written {
-                    let named = still_named(&id, path).is_ok();
-                    drop(file);
-                    if named {
-                        let _ = backup.persist(target);
-                    }
-                    return Err(e);
-                }
+                update_log(&id, path, &mut file, &mut backup, data, |file, bytes| file.write_all(bytes))?;
                 return Ok(());
             }
             keep_mode = Some(meta.permissions());
@@ -906,6 +895,40 @@ pub(super) fn diagnostic(path: &str, data: &[u8]) -> io::Result<()> {
         temp.persist(target)?;
     } else {
         temp.persist_noclobber(target)?;
+    }
+    Ok(())
+}
+
+/// Update an existing render log in place, retaining a private recovery copy
+/// if a failed write cannot be rolled back through the opened destination.
+#[cfg(not(target_arch = "wasm32"))]
+fn update_log(
+    identity: &Identity,
+    path: &str,
+    file: &mut File,
+    backup: &mut tempfile::NamedTempFile,
+    data: &[u8],
+    write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let original_len = file.metadata()?.len();
+    file.rewind()?;
+    io::copy(file, backup)?;
+    backup.as_file().sync_all()?;
+    file.rewind()?;
+
+    let written = write(file, data).and_then(|()| file.set_len(data.len() as u64));
+    if let Err(write_error) = written {
+        let restored = still_named(identity, path).and_then(|()| restore(file, backup.as_file_mut(), 0..original_len, None));
+        if let Err(restore_error) = restored {
+            let backup_path = backup.path().to_path_buf();
+            // The only remaining copy must survive this function returning.
+            backup.disable_cleanup(true);
+            return Err(io::Error::other(format!(
+                "cannot update render log: {write_error}; cannot restore original log: {restore_error}; private backup retained at {}",
+                backup_path.display()
+            )));
+        }
+        return Err(write_error);
     }
     Ok(())
 }
@@ -1280,6 +1303,61 @@ mod tests {
             assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, mode);
             assert_eq!(fs::read(&path).unwrap(), b"new log");
         }
+    }
+
+    #[test]
+    fn failed_render_log_update_restores_the_same_inode_and_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared_RenderLog.txt");
+        fs::write(&path, b"original shared log").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+        let mut file = options().open(&path).unwrap();
+        let identity = Identity::capture(&file).unwrap();
+        let before = file.metadata().unwrap();
+        let mut backup = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+
+        let error = update_log(&identity, path.to_str().unwrap(), &mut file, &mut backup, b"replacement log", |file, _| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("injected log write failure"))
+        })
+        .unwrap_err();
+
+        let after = fs::metadata(&path).unwrap();
+        assert!(error.to_string().contains("injected log write failure"));
+        assert_eq!(fs::read(&path).unwrap(), b"original shared log");
+        assert_eq!(before.ino(), after.ino(), "rollback keeps the original inode");
+        assert_eq!(before.uid(), after.uid());
+        assert_eq!(before.gid(), after.gid());
+        assert_eq!(before.mode() & 0o777, after.mode() & 0o777);
+    }
+
+    #[test]
+    fn failed_render_log_rollback_keeps_a_private_recovery_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared_RenderLog.txt");
+        let alias = dir.path().join("alias");
+        fs::write(&path, b"original shared log").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+        let mut file = options().open(&path).unwrap();
+        let identity = Identity::capture(&file).unwrap();
+        let mut backup = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let backup_path = backup.path().to_path_buf();
+
+        let error = update_log(&identity, path.to_str().unwrap(), &mut file, &mut backup, b"replacement log", |file, _| {
+            file.write_all(b"partial")?;
+            file.set_len(b"partial".len() as u64)?;
+            fs::hard_link(&path, &alias)?;
+            Err(io::Error::other("injected log write failure"))
+        })
+        .unwrap_err();
+
+        assert!(error.to_string().contains("private backup retained at"));
+        assert!(error.to_string().contains(&backup_path.display().to_string()));
+        assert_eq!(fs::read(&backup_path).unwrap(), b"original shared log");
+        assert_eq!(fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&alias).unwrap(), b"partial");
+        drop(backup);
+        fs::remove_file(backup_path).unwrap();
     }
 
     #[test]
