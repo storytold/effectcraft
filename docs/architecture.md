@@ -46,12 +46,25 @@ cpal or muda. Everything in L0 to L4, the egui UI and the web app also build for
 | L4 | `host` | A fully wired `Session` (media, expressions, scripting, WebAssembly plug-ins, exporter) for the frontends |
 | L5 | `ui-egui` | The desktop interface: docking, panels, viewer, timeline, graph editor, dialogs, control channel |
 | L5 | `automation` | The MCP server, headless or bridged to the running app |
-| L6 | `linked-render` | Native, headless composition provider. Opens saved projects with confined media and submits finished linear frames on the caller’s GPU queue. The host owns transport and device selection. |
+| L6 | `linked-render` | Native composition provider. The default opens saved projects with confined media. A trusted desktop host can open an approved snapshot with installed effects, expressions, external media and audio. The host owns transport and device selection. |
 | L6 | apps `effectcraft`, `effectcraft-cli`, `effectcraft-web` | Desktop app; command-line tool (render, exec, get/set, MCP); the browser app (wasm32, [web.md](web.md)) |
 
 Allowed same-layer edges: `path → keyframe, raster`, `text → path`, `pdf → svg, text`, `effects → project, text, path, track`, `track → project` (the tracker options),
 `media / expr / export / gpu → render`, `export → media`, `lottie → format`, `host → engine, script`,
 `script → engine`.
+
+The desktop host binds approval to the chosen local path and the bytes returned by
+`catalog_snapshot` (up to 128 MiB). Only an explicit user decision can grant that access.
+The host verifies the same snapshot at selection and again when opening CPU and GPU sources.
+The renderer loads installed effects from EffectCraft’s profile once. Native [helpers](external-helpers.md)
+require the existing environment opt-in or an explicit local scan. The application stops them
+after its render workers exit. Opening a project never installs code or runs editor startup scripts.
+
+Use the shared GPU device first. Finished premultiplied linear frames stay in the caller’s
+storage buffer. The upload counters cover CPU-rendered inputs and mask coverage. If a
+device or pass is unavailable or fails, the host can use the same snapshot’s CPU renderer.
+It returns linear floats in host memory for a CPU consumer or a subsequent upload.
+Both paths report failed effect calls. The desktop audio source uses EffectCraft’s stereo mix.
 
 The frontend uses `craft-ui::docking` for atomic layout transactions and pointer drop targets,
 and `craft-ui::layout` for bounded split geometry and resize interactions. A small adapter
