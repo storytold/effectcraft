@@ -150,8 +150,9 @@ check and a write still require exporter-side revalidation.
 
 ### Shared render logs
 
-On Unix, EffectCraft requests mode `0664` for a new render log. The output folder’s
-creation rules determine the actual permissions. Without a default access control list
+On Unix, EffectCraft requests mode `0660` for a new render log, so it asks for no
+world access. The output folder’s creation rules determine the actual permissions.
+Without a default access control list
 (ACL), a umask of `002` lets the group update the log and `077` keeps it private.
 On Linux a default ACL takes precedence over the umask. Check the folder’s default
 ACL for group and named account access before rendering sensitive material.
