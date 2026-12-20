@@ -434,7 +434,9 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     app.session.state.selected_props.push((layer.id, g.uid));
                 }
             } else if !selected || hresp.clicked() {
-                app.session.state.selected_props = vec![(layer.id, g.uid)];
+                // As `prop.select` does: drop the earlier mask points and keyframes too, so
+                // Delete and the arrows act on this effect, not on them (#3828).
+                actions.push(("prop.select".into(), json!({"layer": layer.id.0, "prop": g.uid})));
             }
         }
         if hresp.drag_started() {
