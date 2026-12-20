@@ -27,7 +27,7 @@ while [[ $# -gt 0 ]]; do
     --arch)
       [[ $# -ge 2 ]] || { echo "missing --arch value" >&2; exit 2; }
       ARCH="$2"; shift 2 ;;
-    -h | --help) sed -n '2,18p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,19p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -91,9 +91,15 @@ check_cli_version() {
       binary="$WORK/cli-slice"
       lipo "$path" -thin "$slice" -output "$binary"
     fi
-    banner="$(LC_ALL=C grep -aoE 'effectcraft-cli [0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*' "$binary" | sort -u)" \
+    # The banner literal has no terminator in the binary, so an open-ended match can run into
+    # whatever string the linker placed next. Match one whole SemVer-shaped banner (core,
+    # optional -prerelease, optional +build) and require it to equal the expected version:
+    # a stable banner followed by unrelated text still matches, while a prerelease or build
+    # banner never passes for the stable release (or the reverse).
+    banner="$(LC_ALL=C grep -aoE 'effectcraft-cli [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?' "$binary" | sort -u)" \
       || die "$what ($slice) has no readable version banner"
-    [[ "$banner" == "effectcraft-cli $VERSION" ]] || die "$what ($slice) reports '$banner', expected effectcraft-cli $VERSION"
+    [[ "$banner" == "effectcraft-cli $VERSION" ]] \
+      || die "$what ($slice) reports '$banner', expected effectcraft-cli $VERSION"
   done
 }
 
