@@ -882,8 +882,8 @@ pub(super) fn diagnostic(path: &str, data: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     if keep_mode.is_none() {
         use std::os::unix::fs::PermissionsExt;
-        // Match ordinary file creation while forbidding world write. The umask
-        // still narrows this mode, including group write when it was not granted.
+        // Match ordinary file creation, capped to exclude world write. On Linux
+        // a directory's default ACL can grant group access despite the umask.
         builder.permissions(fs::Permissions::from_mode(0o664));
     }
     let mut temp = builder.tempfile_in(dir)?;
@@ -920,13 +920,16 @@ fn update_log(
     if let Err(write_error) = written {
         let restored = still_named(identity, path).and_then(|()| restore(file, backup.as_file_mut(), 0..original_len, None));
         if let Err(restore_error) = restored {
-            let backup_path = backup.path().to_path_buf();
-            // The only remaining copy must survive this function returning.
+            // Do not let a failed identity check discard the only remaining copy.
             backup.disable_cleanup(true);
-            return Err(io::Error::other(format!(
-                "cannot update render log: {write_error}; cannot restore original log: {restore_error}; private backup retained at {}",
-                backup_path.display()
-            )));
+            let backup_path = backup.path();
+            let location = if Identity::capture(backup.as_file()).and_then(|id| id.matches(backup_path)).unwrap_or(false) {
+                format!("private backup retained at {}", backup_path.display())
+            } else {
+                let name = backup_path.file_name().unwrap_or_default().to_string_lossy();
+                format!("current location unknown for private backup (search for filename {name})")
+            };
+            return Err(io::Error::other(format!("cannot update render log: {write_error}; cannot restore original log: {restore_error}; {location}")));
         }
         return Err(write_error);
     }
@@ -1256,9 +1259,11 @@ mod tests {
         // Run each umask in a child so the process-global setting cannot race
         // other tests in this binary.
         if let Some(log) = std::env::var_os("EFFECTCRAFT_TEST_NEW_LOG_PATH") {
-            let expected = std::env::var("EFFECTCRAFT_TEST_NEW_LOG_MODE").unwrap().parse::<u32>().unwrap();
             let log = std::path::PathBuf::from(log);
             let dir = log.parent().unwrap();
+            // On Linux a default ACL may override the child umask. Compare a
+            // normal file in this same directory, excluding only world write.
+            let expected = File::create(dir.join("reference")).unwrap().metadata().unwrap().mode() & 0o664;
             let target = dir.join("symlink-target");
             let link = dir.join("symlink-log");
             fs::write(&target, b"symlink target stays intact").unwrap();
@@ -1275,7 +1280,7 @@ mod tests {
             return;
         }
 
-        for (umask, expected) in [("000", 0o664), ("002", 0o664), ("022", 0o644), ("077", 0o600)] {
+        for umask in ["000", "002", "022", "077"] {
             let dir = tempfile::tempdir().unwrap();
             let log = dir.path().join("shot_RenderLog.txt");
             let out = std::process::Command::new("sh")
@@ -1283,7 +1288,6 @@ mod tests {
                 .arg(std::env::current_exe().unwrap())
                 .args(["--exact", "out::storage::tests::diagnostic_new_log_honors_umask_and_caps_world_write", "--nocapture"])
                 .env("EFFECTCRAFT_TEST_NEW_LOG_PATH", &log)
-                .env("EFFECTCRAFT_TEST_NEW_LOG_MODE", expected.to_string())
                 .output()
                 .unwrap();
             let output = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -1358,6 +1362,39 @@ mod tests {
         assert_eq!(fs::read(&alias).unwrap(), b"partial");
         drop(backup);
         fs::remove_file(backup_path).unwrap();
+    }
+
+    #[test]
+    fn failed_render_log_rollback_does_not_report_a_stale_backup_path() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("logs");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("shared_RenderLog.txt");
+        fs::write(&path, b"original shared log").unwrap();
+        let mut file = options().open(&path).unwrap();
+        let identity = Identity::capture(&file).unwrap();
+        let mut backup = tempfile::NamedTempFile::new_in(&dir).unwrap();
+        let old_backup_path = backup.path().to_path_buf();
+        let moved_dir = parent.path().join("moved-logs");
+
+        let error = update_log(&identity, path.to_str().unwrap(), &mut file, &mut backup, b"replacement log", |file, _| {
+            file.write_all(b"partial")?;
+            file.set_len(b"partial".len() as u64)?;
+            fs::rename(&dir, &moved_dir)?;
+            fs::create_dir(&dir)?;
+            fs::write(dir.join(old_backup_path.file_name().unwrap()), b"replacement at stale path")?;
+            Err(io::Error::other("injected log write failure"))
+        })
+        .unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("current location unknown"), "{message}");
+        assert!(message.contains(old_backup_path.file_name().unwrap().to_str().unwrap()), "{message}");
+        assert!(!message.contains(&old_backup_path.display().to_string()), "{message}");
+        assert_eq!(fs::read(moved_dir.join(old_backup_path.file_name().unwrap())).unwrap(), b"original shared log");
+        assert_eq!(fs::read(&old_backup_path).unwrap(), b"replacement at stale path");
+        drop(backup);
+        fs::remove_file(moved_dir.join(old_backup_path.file_name().unwrap())).unwrap();
     }
 
     #[test]
