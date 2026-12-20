@@ -519,6 +519,19 @@ fn a_box_over_keyframes_only_keeps_the_selected_rows_and_a_box_over_a_layer_drop
 }
 
 #[test]
+fn layer_select_toggle_with_keep_properties_keeps_the_selected_rows() {
+    let (mut s, a, b) = two_solids();
+    let uid = group_uid(&s, a, "masks");
+    select(&mut s, a, uid);
+    s.execute("layer.select", json!({"layers": [b], "toggle": true, "keepProperties": true})).unwrap();
+    assert!(s.state.selected_layers.contains(&LayerId(b)), "the layer is selected");
+    assert_eq!(s.state.selected_props, [(LayerId(a), uid)], "the row stays");
+    s.execute("layer.select", json!({"layers": [a], "toggle": true, "keepProperties": true})).unwrap();
+    assert_eq!(s.state.selected_layers, [LayerId(b)]);
+    assert!(s.state.selected_props.is_empty(), "the row goes with its deselected layer");
+}
+
+#[test]
 fn delete_and_cut_of_a_layer_named_with_layer_ignore_selected_rows() {
     for row in ["masks", "transform", "transform/opacity", "layerStyles/dropShadow", "a mask"] {
         for act in ["edit.clear", "edit.cut"] {

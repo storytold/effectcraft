@@ -1258,7 +1258,7 @@ Layer.prototype = {
   set selected(v) {
     var sel = this.containingComp.__info().selectedLayers;
     var on = sel.indexOf(this.__id) >= 0;
-    if (!!v !== on) __call("layer.select", { comp: this.__comp, layers: [this.__id], toggle: true });
+    if (!!v !== on) __call("layer.select", { comp: this.__comp, layers: [this.__id], toggle: true, keepProperties: true });
   },
   get selectedProperties() {
     var c = this.containingComp.__info().selectedProperties, out = [];
