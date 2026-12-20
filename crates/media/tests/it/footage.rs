@@ -973,6 +973,30 @@ fn mpeg2_picture_clock_keeps_the_reader_of_saved_program_stream_analyses() {
     }
 }
 
+/// A pool with a scoped opener plays a saved edit on its MPEG picture clock and an older edit
+/// on indexed timing, from the held file alone.
+#[cfg(any(unix, windows))]
+#[test]
+fn scoped_opener_keeps_each_saved_mpeg_clock() {
+    #[derive(Debug)]
+    struct Held(PathBuf);
+    impl effectcraft_media::SourceOpener for Held {
+        fn open(&self, path: &Path) -> std::io::Result<std::fs::File> {
+            if path == Path::new("held.mpg") { std::fs::File::open(&self.0) } else { Err(std::io::ErrorKind::PermissionDenied.into()) }
+        }
+    }
+    let ramp = "nullsrc=size=160x96:rate=25:duration=1,geq=lum=20+8*N:cb=128:cr=128";
+    let Some(path) = ffmpeg_fixture("clock-scoped.mpg", &["-f", "lavfi", "-i", ramp, "-c:v", "mpeg2video", "-g", "10", "-bf", "0"]) else { return };
+    let fresh = Footage { path: "held.mpg".into(), ..probe(&path).unwrap() };
+    assert!(fresh.mpeg_picture_clock);
+    let legacy = Footage { mpeg_picture_clock: false, ..fresh.clone() };
+    let pool = MediaPool::with_opener(Arc::new(Held(path)));
+    let level = |f: &Footage, n| pool.frame_at(f, t_of(f.frame_rate, n)).unwrap().data[0][0];
+    assert_eq!(level(&legacy, 0), level(&legacy, 1));
+    assert!(level(&fresh, 0) < level(&fresh, 1));
+    assert_eq!(pool.problem(&fresh), None);
+}
+
 fn check_clock_problems(pool: &MediaPool, saved: &Footage, reloaded: &Footage, memory: bool) {
     assert_eq!(reloaded.path, saved.path);
     let t = t_of(saved.frame_rate, 5);
