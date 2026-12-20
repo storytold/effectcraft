@@ -328,17 +328,18 @@ RISC-V 64-bit: `effectcraft-<ver>-linux-riscv64.tar.gz` (tarball only; needs gli
 The AppImage and tarball rely on your system for the following desktop libraries.
 The x86_64 and aarch64 builds also need glibc 2.35 or newer.
 
-- **All desktops** need libxkbcommon, ALSA (libasound) and either Vulkan with a driver or EGL/OpenGL.
+- **All desktops** need `libgcc_s`, libxkbcommon, ALSA (libasound) and either Vulkan with a driver or EGL/OpenGL.
 - **Wayland** needs libwayland-client.
 - **X11 and XWayland** need libX11, libX11-xcb, libxkbcommon-x11, libXcursor, libXi and libXrandr.
 - **File dialogs** use xdg-desktop-portal with a backend for your desktop.
 
 For example, on Debian 12 or Ubuntu 22.04, install the libraries for both display backends
 and Mesa Vulkan drivers with the following command. On Debian 13 and Ubuntu 24.04 or later,
-replace `libasound2` with `libasound2t64`.
+replace `libasound2` with `libasound2t64`. If your desktop has no file chooser backend,
+also install one such as `xdg-desktop-portal-gtk`.
 
 ```sh
-sudo apt install libxkbcommon0 libasound2 libvulkan1 mesa-vulkan-drivers libwayland-client0 \
+sudo apt install libgcc-s1 libxkbcommon0 libasound2 libvulkan1 mesa-vulkan-drivers libwayland-client0 \
   libx11-6 libx11-xcb1 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 xdg-desktop-portal
 ```
 
